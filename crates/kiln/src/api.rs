@@ -1635,6 +1635,19 @@ async fn authorized(hub: Arc<Hub>, caller: crate::authz::Caller, req: Request, m
             }
             boxed(|| own_op(&hub, &caller, &name, body)).await
         }
+        // A machine's managed install of a harness kiln installs itself (agy-t3code A12 to A18): read, or started.
+        (&Method::GET, ["api", "harness", "installs", harness]) => {
+            let target = q.get("target").map_or("local", String::as_str);
+            boxed(|| own_op(&hub, &caller, "harnesses.installation", json!({ "harness": harness, "target": target }))).await
+        }
+        (&Method::POST, ["api", "harness", "installs", harness]) => {
+            let harness = (*harness).to_owned();
+            let mut body = boxed(|| body_value(req)).await?;
+            if let Some(o) = body.as_object_mut() {
+                o.insert("harness".into(), json!(harness));
+            }
+            boxed(|| own_op(&hub, &caller, "harnesses.installation.start", body)).await
+        }
         (&Method::GET, ["api", "harness", "kinds"]) => Ok(harness_kinds(&hub, &q)),
         (&Method::GET, ["api", "harness", "workspaces"]) => Ok(boxed(|| harness_workspaces(&hub)).await),
         (&Method::GET, ["api", "harness", "waiting"]) => Ok(boxed(|| harness_waiting(&hub, &caller)).await),

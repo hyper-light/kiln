@@ -310,6 +310,7 @@ pub fn own() -> &'static [Op] {
         crate::harness::ops::list_ops()
             .into_iter()
             .chain(crate::harness::overrides::list_ops())
+            .chain(crate::harness::agy_install::list_ops())
             .chain(crate::plans::ops::list_ops())
             .chain(crate::agentfiles::ops::list_ops())
             .chain(crate::secrets::mine::list_ops())
@@ -502,7 +503,7 @@ mod tests {
     /// runners' `runners.read` or `runners.manage`), and reads exactly when its route is a GET.
     #[test]
     fn kiln_s_own_operations_are_routes_of_the_table() {
-        let probe = json!({"agent": "a1", "id": "p1", "run": "r1", "step": 1, "action": "start", "text": "x", "goals": ["g"], "runner": "mac", "policy": "auto", "attachment": "ci-doctor", "incident": "i1", "user": "ada", "grant": "g1", "name": "auditor", "token": "t1", "program": "p1", "track": "T1", "skill": "s1", "machine": "m1", "experiment": "e1", "variant": "v1", "criterion": "c1"});
+        let probe = json!({"agent": "a1", "id": "p1", "run": "r1", "step": 1, "action": "start", "text": "x", "goals": ["g"], "runner": "mac", "policy": "auto", "attachment": "ci-doctor", "incident": "i1", "user": "ada", "grant": "g1", "name": "auditor", "token": "t1", "program": "p1", "track": "T1", "skill": "s1", "machine": "m1", "experiment": "e1", "variant": "v1", "criterion": "c1", "harness": "antigravity"});
         assert!(own().iter().any(|o| o.name == "agents.start") && own().iter().any(|o| o.name == "plans.run") && own().iter().any(|o| o.name == "goals.add"));
         for op in own() {
             let route = (op.route)(&probe);
