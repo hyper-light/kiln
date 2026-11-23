@@ -296,7 +296,7 @@ fn installed_devin_reloads_credentials_without_restarting_or_losing_queued_work(
 /// own (by their ids, a model and its thinking levels, not its CLI's listing's id for each level), a model, effort and
 /// mode chosen over ACP, an edit asked about in its Default and denied (no file made), a turn stopped mid-reply (ACP's
 /// cancel), each turn's tokens counted, a stopped one's too (what `Kind::says_tokens` holds a token limit to), a message
-/// steered into a turn under way taken into it, and its conversation loaded again by its id (`session/load`), said once.
+/// steered into a turn under way taken into it, and its conversation resumed by its id (`session/resume`, agy-t3code A33), said once.
 #[test]
 #[ignore = "requires an installed, signed-in Antigravity CLI (agy 1.5 or newer)"]
 fn installed_antigravity_runs_over_its_acp_server_says_its_tokens_and_resumes() -> anyhow::Result<()> {

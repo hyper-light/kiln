@@ -538,6 +538,13 @@ pub enum Effect {
     /// gets it as `Pause::checkpoint`), when the folder is a repository. Nothing in the folder,
     /// its index or its branches changes.
     Checkpoint { at: i64 },
+    /// Antigravity's file work, done off the event loop with the session's attachments folder
+    /// (agy-t3code A36, A48): `work.run`'s answer comes back as a run's end (`run_done`, code 0)
+    /// under `job`.
+    AgyFiles { job: String, work: super::acp::AgyWork },
+    /// Stop the harness's process, its exit then taken as any other: SIGTERM to its process group,
+    /// then SIGKILL a second later where `force` and any of it lives on (agy-t3code A59).
+    Stop { force: bool },
 }
 
 /// The output of a task kiln keeps itself (a harness that streams it rather than writing a
