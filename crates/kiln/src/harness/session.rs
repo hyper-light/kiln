@@ -3448,6 +3448,29 @@ pub(crate) const RUN_TIMEOUT: Duration = Duration::from_secs(120);
 fn ended_within(container: bool) -> Duration {
     if container { Duration::from_secs(60) } else { Duration::from_secs(5) }
 }
+
+/// Its harness's process, unspawned: Antigravity's from its profile made ready (agy-t3code A1-A9), its
+/// run folder kept in `run_dir` to end with it; any other kind's as its kind starts it.
+fn launched(kind: &Kind, spec: &Spec, session: &str, agy: Option<anyhow::Result<super::agy_launch::Ready>>, run_dir: &mut Option<super::agy_launch::RunDir>) -> anyhow::Result<std::process::Command> {
+    let Some(ready) = agy else { return kind.launch(spec, session) };
+    let (process, dir) = ready?.process();
+    *run_dir = Some(dir);
+    Ok(process)
+}
+
+/// A forced stop's wait between SIGTERM and SIGKILL: kiln's 2 s, agy's 1 s (agy-t3code A59).
+fn forced_grace(kind: &Kind) -> Duration {
+    if kind.id == "antigravity" { kiln_ci::agy::launch::FORCE_KILL_AFTER } else { Duration::from_secs(2) }
+}
+
+/// A stop that can't wait: SIGTERM, then SIGKILL 2 s on; agy's own, with its 1 s (agy-t3code A59, W7).
+async fn force_stop(p: &mut crate::proc::Duplex, agy: bool) {
+    if agy {
+        super::agy_launch::stop(p, kiln_ci::agy::launch::Stop::Forced).await;
+    } else {
+        p.terminate(Duration::from_secs(2));
+    }
+}
 /// Most of a run's output handed back.
 const RUN_OUTPUT_MAX: usize = 32 * 1024;
 /// Largest file a read hands back.
@@ -5679,17 +5702,18 @@ async fn drive(s: Arc<Session>, kind: &'static Kind, ctl_rx: crate::memory::queu
         // ready (`READY_SLOWEST`).
         let launching = Instant::now();
         // The process the previous image handed over, still running; else a new one.
-        let (mut adapter, spawned, partial, adopted) = match adopt.take() {
+        // Antigravity's run folder (agy-t3code A6): its process's own, deleted once that process ends here.
+        let (mut adapter, spawned, partial, adopted, mut run_dir) = match adopt.take() {
             Some(a) => match crate::proc::adopt_duplex(a.process) {
                 Ok(p) => {
                     tracing::info!(session = %s.id, pid = p.pid, "agent session went on with its process across the upgrade");
-                    (a.adapter, Ok(p), a.partial, true)
+                    (a.adapter, Ok(p), a.partial, true, None)
                 }
                 Err(e) => {
                     // Its process can't be reached: stopped, and started again (its conversation
                     // goes on), so two of it never run.
                     tracing::warn!(session = %s.id, error = %format!("{e:#}"), "couldn't take over the agent's process after the upgrade: it starts again");
-                    crate::proc::terminate_tree(i32::try_from(a.process.pid).unwrap_or(0), Duration::from_secs(2)).await;
+                    crate::proc::terminate_tree(i32::try_from(a.process.pid).unwrap_or(0), forced_grace(kind)).await;
                     // What its adapter held for it goes to the new one.
                     let mut gone = a.adapter;
                     gone.let_go(&mut s.core.lock());
@@ -5759,6 +5783,10 @@ async fn drive(s: Arc<Session>, kind: &'static Kind, ctl_rx: crate::memory::queu
                 if blocked.is_none() && !isolated && spec.container.is_none() {
                     kind.prepare(&spec).await;
                 }
+                // Antigravity on this machine: found, its private profile made ready and its BROWSER helper checked, with a
+                // run folder of its own (agy-t3code A1-A9).
+                let agy = if blocked.is_none() && !isolated && spec.container.is_none() && kind.id == "antigravity" { Some(super::agy_launch::ready(&spec).await) } else { None };
+                let mut run_dir = None;
                 let spawned = match blocked {
                     Some(why) => Err(anyhow::anyhow!(why)),
                     // Isolated: its harness is a member of its image in a microVM of its own, through
@@ -5779,7 +5807,7 @@ async fn drive(s: Arc<Session>, kind: &'static Kind, ctl_rx: crate::memory::queu
                     }
                     // In the session's group of processes where the machine has them, and marked as
                     // its, and so is everything it starts (`survivors`).
-                    None => match kind.launch(&spec, &s.id) {
+                    None => match launched(kind, &spec, &s.id, agy, &mut run_dir) {
                         Ok(mut p) => {
                             p.env(super::survivors::MARK, &s.id);
                             // Its git signs as the agent, through this runner (W27-R03), where the
@@ -5806,7 +5834,7 @@ async fn drive(s: Arc<Session>, kind: &'static Kind, ctl_rx: crate::memory::queu
                         Err(e) => Err(e),
                     },
                 };
-                (adapter, spawned, Vec::new(), false)
+                (adapter, spawned, Vec::new(), false, run_dir)
             }
         };
         again_at = None;
@@ -5816,7 +5844,12 @@ async fn drive(s: Arc<Session>, kind: &'static Kind, ctl_rx: crate::memory::queu
         let mut code = None;
         let mut error = None;
         match spawned {
-            Err(e) => error = Some(format!("{e:#}")),
+            Err(e) => {
+                error = Some(format!("{e:#}"));
+                if let Some(dir) = run_dir.take() {
+                    dir.remove().await;
+                }
+            }
             Ok(mut p) => {
                 // Its process here; none for a harness its boundary holds (a microVM's member).
                 let host_pid = p.host_pid();
@@ -5889,6 +5922,8 @@ async fn drive(s: Arc<Session>, kind: &'static Kind, ctl_rx: crate::memory::queu
                 // Its run's boundary as its end records it (P7.1's measures): kept apart from `p`, which a switch in
                 // its microVM hands on to the next harness's launch (P6c.5), and read again as a resume replaces `p`.
                 let mut boundary = p.boundary();
+                // agy as a process of this machine's, which it stops as t3code does (agy-t3code A59, W7).
+                let agy_group = if kind.id == "antigravity" { p.host_pid() } else { None };
                 loop {
                     for job in jobs.previews.drain(..) {
                         let tx = pv_tx.clone();
@@ -6258,7 +6293,7 @@ async fn drive(s: Arc<Session>, kind: &'static Kind, ctl_rx: crate::memory::queu
                             let Some(process) = detached else {
                                 // It can't be handed over: stopped, so the next image starts it again
                                 // (its conversation goes on) without two of it running.
-                                p.terminate(Duration::from_secs(2));
+                                force_stop(&mut p, agy_group.is_some()).await;
                                 let within = ended_within(s.spec.lock().container.is_some());
                                 let _ = crate::rt::timeout(within, &mut p.exit).await;
                                 *s.pid.lock() = None;
@@ -6286,7 +6321,7 @@ async fn drive(s: Arc<Session>, kind: &'static Kind, ctl_rx: crate::memory::queu
                                 match crate::proc::adopt_duplex(process) {
                                     Ok(resumed) => { p = resumed; boundary = p.boundary(); out_open = true; err_open = true; continue; }
                                     Err(error) => {
-                                        crate::proc::terminate_tree(i32::try_from(process.pid).unwrap_or(0), Duration::from_secs(2)).await;
+                                        crate::proc::terminate_tree(i32::try_from(process.pid).unwrap_or(0), forced_grace(kind)).await;
                                         let mut core = s.core.lock();
                                         adapter.let_go(&mut core);
                                         core.upsert("input-handover-retained", None, super::model::Body::Notice { level: Level::Error, text: format!("Source handover was refused; accepted communications remain retained. The provider must restart: {error:#}") });
@@ -6350,6 +6385,9 @@ async fn drive(s: Arc<Session>, kind: &'static Kind, ctl_rx: crate::memory::queu
                                         if !retry_provider_fence(&s, &ctl_rx, e).await { return; }
                                     }
                                 }
+                            } else if agy_group.is_some() {
+                                // agy's close: SIGTERM to its group, then its exit, with no SIGKILL (agy-t3code A59).
+                                super::agy_launch::stop(&mut p, kiln_ci::agy::launch::Stop::Close).await;
                             } else {
                                 p.terminate(Duration::from_secs(3));
                                 if s.spec.lock().container.is_some() {
@@ -6359,6 +6397,9 @@ async fn drive(s: Arc<Session>, kind: &'static Kind, ctl_rx: crate::memory::queu
                             *s.pid.lock() = None;
                             keep_ran_in(&s, &files, kept_in.as_deref()).await;
                             s.ended_run(None, p.boundary());
+                            if let Some(dir) = run_dir.take() {
+                                dir.remove().await;
+                            }
                             if let Some(g) = group {
                                 if fenced {
                                     while let Err(e) = end_fenced_group(&g).await {
@@ -6437,7 +6478,7 @@ async fn drive(s: Arc<Session>, kind: &'static Kind, ctl_rx: crate::memory::queu
                     if forcing {
                         // Terminate stuck child processes immediately BEFORE flushing stdout/stdin
                         // so a blocked stdin pipe or slow sink never delays ForceStop / Reset.
-                        p.terminate(Duration::from_secs(2));
+                        force_stop(&mut p, agy_group.is_some()).await;
                         let within = ended_within(s.spec.lock().container.is_some());
                         let _ = crate::rt::timeout(within, &mut p.exit).await;
                         let _ = flush(&s, &sink, None).await;
@@ -6458,7 +6499,7 @@ async fn drive(s: Arc<Session>, kind: &'static Kind, ctl_rx: crate::memory::queu
                         rewind_to = Some(at);
                     }
                     if rewind_to.is_some() {
-                        p.terminate(Duration::from_secs(2));
+                        force_stop(&mut p, agy_group.is_some()).await;
                         let within = ended_within(s.spec.lock().container.is_some());
                         let _ = crate::rt::timeout(within, &mut p.exit).await;
                         break;
@@ -6512,7 +6553,7 @@ async fn drive(s: Arc<Session>, kind: &'static Kind, ctl_rx: crate::memory::queu
                         }
                         p.stdin.close();
                         if crate::rt::timeout(Duration::from_secs(5), &mut p.exit).await.is_err() {
-                            p.terminate(Duration::from_secs(2));
+                            force_stop(&mut p, agy_group.is_some()).await;
                             let within = ended_within(s.spec.lock().container.is_some());
                             let _ = crate::rt::timeout(within, &mut p.exit).await;
                         }
@@ -6554,6 +6595,13 @@ async fn drive(s: Arc<Session>, kind: &'static Kind, ctl_rx: crate::memory::queu
                         last_pause = pause;
                         on_change();
                     }
+                }
+                // What agy left in its group ends with it, and its run folder goes (agy-t3code A59, A6).
+                if let Some(pid) = agy_group {
+                    super::agy_launch::ended(pid);
+                }
+                if let Some(dir) = run_dir.take() {
+                    dir.remove().await;
                 }
                 *s.pid.lock() = None;
                 keep_ran_in(&s, &files, kept_in.as_deref()).await;

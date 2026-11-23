@@ -271,6 +271,16 @@ pub async fn interrupt_group(running: &mut Running, int_grace: Duration, term_gr
     }
 }
 
+/// SIGTERM the process group `pgid` leads, and nothing after (best effort): what an agent left in
+/// its group ends with it (agy-t3code A59).
+pub fn term_group(pgid: u32) {
+    if let Ok(pgid) = i32::try_from(pgid)
+        && pgid > 1
+    {
+        let _ = killpg(Pid::from_raw(pgid), Signal::SIGTERM);
+    }
+}
+
 /// Kill a whole process group immediately (best effort).
 pub fn kill_group(pgid: i32) {
     if pgid > 0 {

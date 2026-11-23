@@ -245,6 +245,13 @@ pub async fn launch(kind: &Kind, spec: &Spec, session: &str, vms: &Microvms, hom
     if lanes.is_some() {
         offer_mcp(kind, layout.as_ref(), &mut launch.args).await;
     }
+    // Antigravity on its private profile in its person's volume, launched as on a machine where that applies
+    // (agy-t3code A19).
+    if kind.id == "antigravity"
+        && let Some(layout) = layout.as_ref()
+    {
+        crate::harness::agy_launch::in_microvm(layout, &mut launch.args, &mut launch.env).await;
+    }
     // Every folder it starts with is its harness's own: given to that member at its start, where it sees it
     // (Shards' share member scope). A start share given to no member reaches its microVM's root alone, which
     // its harness never sees: its project, its working directory, wasn't there (kiln plan P1.4 on HVF).

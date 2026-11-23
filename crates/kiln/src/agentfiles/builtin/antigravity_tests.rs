@@ -161,7 +161,7 @@ fn check_harness(harness: &str, pin: &Value, agentfile: &str, command: &[String]
     let homes: Vec<&str> = harness_volumes(agentfile);
     let home = value("HOME");
     ensure!(homes == [home], "HOME={home} isn't the Agentfile's home volume (its volumes are {homes:?})");
-    ensure!(value("AGY_CLI_DISABLE_AUTO_UPDATE") == "true", "harness.json doesn't turn agy's self-updater off");
+    ensure!(value("AGY_CLI_DISABLE_AUTO_UPDATE") == "1", "harness.json doesn't turn agy's self-updater off as t3code does (agy-t3code A5, A19)");
     let cache = value("XDG_CACHE_HOME");
     ensure!(cache.starts_with("/tmp/") && !cache.starts_with(&format!("{home}/")), "XDG_CACHE_HOME={cache} isn't on the harness's /tmp scratch");
     Ok(())
@@ -318,7 +318,7 @@ fn antigravity_harness_file_runs_agys_acp_server_with_its_home_in_the_volume() -
         ("\"acp\"]", "\"acp\", \"--dangerously-skip-permissions\"]"),
         ("\"HOME=/home/antigravity\"", "\"HOME=/tmp\""),
         ("\"HOME=/home/antigravity\"", "\"HOME=/home/antigravity/.gemini\""),
-        ("\"AGY_CLI_DISABLE_AUTO_UPDATE=true\"", "\"AGY_CLI_DISABLE_AUTO_UPDATE=false\""),
+        ("\"AGY_CLI_DISABLE_AUTO_UPDATE=1\"", "\"AGY_CLI_DISABLE_AUTO_UPDATE=0\""),
         ("\"XDG_CACHE_HOME=/tmp/.cache\"", "\"XDG_CACHE_HOME=/home/antigravity/.cache\""),
         ("\"XDG_CACHE_HOME=/tmp/.cache\"", "\"XDG_CACHE_HOME=/tmp/.cache\", \"PATH=/usr/bin:/bin\""),
         ("\"XDG_CACHE_HOME=/tmp/.cache\"", "\"XDG_CACHE_HOME=/tmp/.cache\", \"HOME=/tmp\""),

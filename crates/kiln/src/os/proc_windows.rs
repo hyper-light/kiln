@@ -374,6 +374,10 @@ pub async fn interrupt_group(running: &mut Running, int_grace: Duration, term_gr
     terminate_group(running, int_grace + term_grace).await;
 }
 
+/// Windows signals no process tree short of ending it: a stop there is the tree's forced end
+/// (agy-t3code W7), so this sends nothing.
+pub fn term_group(_pid: u32) {}
+
 /// Kill the process tree rooted at `pid` (`taskkill /T /F`; a PTY step's shell is not in a job,
 /// since ConPTY spawns it). There is no graceful stop on Windows, so `grace` is unused.
 pub async fn terminate_tree(pid: i32, _grace: Duration) {

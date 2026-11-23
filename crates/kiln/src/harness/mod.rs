@@ -29,6 +29,7 @@ pub mod about;
 pub mod acp;
 pub mod admission;
 pub mod agentenv;
+pub mod agy_launch;
 pub mod answers;
 pub mod archive;
 pub mod attention;

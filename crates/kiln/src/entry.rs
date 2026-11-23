@@ -584,6 +584,15 @@ pub fn main() -> ExitCode {
         let args: Vec<String> = std::env::args_os().skip(2).map(|a| a.to_string_lossy().into_owned()).collect();
         return kiln::ci::pushsig::hook_main(&args);
     }
+    // Antigravity's BROWSER (agy-t3code A9): the line its sign-in link comes back on, and exit 0 whatever becomes of
+    // stderr; it needs no runtime, and writes nothing else.
+    if std::env::args_os().nth(1).is_some_and(|a| a == kiln::harness::agy_launch::BROWSER_ARG) {
+        return kiln::harness::agy_launch::browser_main(std::env::args_os().nth(2));
+    }
+    // agy's own interface beside an Antigravity session (`/screen`), on this machine's Antigravity profile.
+    if std::env::args_os().nth(1).is_some_and(|a| a == kiln::harness::agy_launch::SCREEN_ARG) {
+        return kiln::harness::agy_launch::screen_main();
+    }
     // `kiln rustc` (docs/ci.md W24-R09): cargo runs a `RUSTC_WRAPPER` as `<wrapper> <rustc> <args>`,
     // so this binary as one, or `kiln rustc <rustc> <args>`.
     {
