@@ -11,6 +11,7 @@ use kiln_ci::agy::{ACCOUNT, Method, Os, Profile};
 
 pub use kiln_ci::agy::launch::BROWSER_ARG;
 
+use super::agy_install::Held;
 use super::session::Spec;
 
 /// kiln's hidden subcommand that is agy's own interface on this machine's profile (`/screen`).
@@ -117,13 +118,21 @@ fn args(p: &mut std::process::Command, planned: &plan::Plan) {
 /// alone, deleted once the process has ended ([`RunDir::remove`]). One handed on with its process
 /// (an upgrade) goes with it, unknown to its new owner: a later start of kiln deletes it once nothing
 /// runs from it ([`retire_once`]).
-#[derive(Debug)]
-pub struct RunDir(String);
+pub struct RunDir(String, Option<Held>);
+
+impl std::fmt::Debug for RunDir {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("RunDir").field(&self.0).finish()
+    }
+}
 
 impl RunDir {
+    /// The folder deleted, and the managed release's lease, if any, given back with it: the process that ran
+    /// from the release has ended (A15).
     pub async fn remove(self) {
-        let dir = self.0;
+        let RunDir(dir, lease) = self;
         let _ = crate::rt::blocking(move || std::fs::remove_dir_all(dir)).await;
+        drop(lease);
     }
 }
 
@@ -145,11 +154,12 @@ async fn prepare(configured: Option<String>, base: Vec<(String, String)>, cwd: S
         if let Some(why) = kept.auth().issue() {
             anyhow::bail!(why);
         }
-        let exe = find(configured.as_deref(), &base)?;
+        let (exe, held) = find(configured.as_deref(), &base)?;
         let ca_bundle = plan::ca_bundle(os, &base, |p| Path::new(p).exists());
-        Ok((kept, exe, ca_bundle, base))
+        Ok((kept, (exe, held), ca_bundle, base))
     })
     .await??;
+    let (exe, held) = exe;
     let browser = plan::browser(os, &crate::os::this_kiln()?.to_string_lossy())?;
     let profile = profile();
     let env = plan::env(&plan::Launch {
@@ -172,7 +182,7 @@ async fn prepare(configured: Option<String>, base: Vec<(String, String)>, cwd: S
         let retired = retire_once(&laid);
         lay_out(&laid, &settings, &home)?;
         let run = temp_dir(Path::new(&laid.tmp_root), plan::RUN_PREFIX).map_err(|_| anyhow::anyhow!("Could not create an Antigravity runtime temp directory."))?;
-        Ok((RunDir(run.to_string_lossy().into_owned()), retired))
+        Ok((RunDir(run.to_string_lossy().into_owned(), held), retired))
     })
     .await??;
     if !retired.is_empty() {
@@ -401,14 +411,27 @@ fn live_temps() -> Vec<PathBuf> {
 
 /// agy on this machine (A1, W1, W6): the configured executable, the managed runtime, then `agy` on the
 /// base's `PATH`, entry by entry.
-fn find(configured: Option<&str>, base: &[(String, String)]) -> anyhow::Result<String> {
+fn find(configured: Option<&str>, base: &[(String, String)]) -> anyhow::Result<(String, Option<Held>)> {
     let home = crate::os::home_dir().to_string_lossy().into_owned();
     let cwd = std::env::current_dir().map(|d| d.to_string_lossy().into_owned()).unwrap_or_default();
-    let versions = managed_versions();
+    let versions = super::agy_install::versions_real().map(|v| v.to_string_lossy().into_owned());
     let f = plan::Find { os: os(), configured, home: &home, env: base, cwd: &cwd, versions: versions.as_deref() };
-    match plan::find(&f, managed_runtime, seen)? {
-        plan::Found::Exe(exe) => Ok(exe),
-        plan::Found::Release(id) => managed_release(&id),
+    let mut held = None;
+    let active = || match super::agy_install::managed() {
+        Ok(Some(h)) => {
+            let exe = h.executable.to_string_lossy().into_owned();
+            held = Some(h);
+            Some(Ok(exe))
+        }
+        Ok(None) => None,
+        Err(why) => Some(Err(why)),
+    };
+    match plan::find(&f, active, seen)? {
+        plan::Found::Exe(exe) => Ok((exe, held)),
+        plan::Found::Release(id) => {
+            let h = super::agy_install::release(&id).map_err(anyhow::Error::msg)?;
+            Ok((h.executable.to_string_lossy().into_owned(), Some(h)))
+        }
     }
 }
 
@@ -424,22 +447,6 @@ fn seen(path: &str) -> Option<Seen> {
     #[cfg(not(unix))]
     let (runnable, exec_bits) = (true, true);
     Some(Seen { file: meta.is_file(), runnable, exec_bits, real })
-}
-
-/// The managed runtime's executable where its `active.json` names one, or why it can't run (A15). kiln's
-/// managed installs answer here; until they do, there is none.
-fn managed_runtime() -> Option<Result<String, String>> {
-    None
-}
-
-/// The realpath of the managed runtime's `versions` folder, where it exists (A15).
-fn managed_versions() -> Option<String> {
-    None
-}
-
-/// Managed release `id`'s executable, reached through another path (A1, A15).
-fn managed_release(id: &str) -> anyhow::Result<String> {
-    anyhow::bail!("Antigravity's managed release {id} is not installed here")
 }
 
 /// Antigravity in a microVM of its own (A19): its profile in its person's volume, at the path its

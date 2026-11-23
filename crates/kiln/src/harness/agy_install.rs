@@ -142,19 +142,36 @@ pub fn managed() -> Result<Option<Held>, String> {
 /// A configured or `PATH` agy whose real path is a release in the managed `versions/` (INST:550-581): that release,
 /// checked under the lock as the active one is and leased, else none. Blocking, as [`managed`].
 pub fn managed_at(real: &Path) -> Option<Result<Held, String>> {
-    let i = here().ok()?;
-    let versions = std::fs::canonicalize(i.versions()).ok()?;
+    let versions = versions_real()?;
     let dir = real.parent()?;
     let id = dir.file_name()?.to_str()?.to_owned();
     if dir.parent()? != versions || !decide::is_release_id(&id) {
         return None;
     }
+    Some(release(&id))
+}
+
+/// Whether a managed release is active here, by its pointer alone (`Kind::available`): no lock taken and nothing
+/// checked, which a start does ([`managed`]).
+pub fn installed() -> bool {
+    here().is_ok_and(|i| Path::new(&i.layout.active).exists())
+}
+
+/// The realpath of the managed runtime's `versions/` folder, where it exists (A1, A15).
+pub fn versions_real() -> Option<PathBuf> {
+    std::fs::canonicalize(here().ok()?.versions()).ok()
+}
+
+/// Managed release `id`, reached through a configured or `PATH` agy whose real path is in `versions/` (A1;
+/// INST:550-581): checked under the lock as the active one is, and leased. Blocking, as [`managed`].
+pub fn release(id: &str) -> Result<Held, String> {
+    let i = here()?;
     let _gate = i.gate.lock();
     let found = match Locked::take(&i.lock_path()) {
-        Ok(_lock) => i.inspect(&id).map_err(|d| d.message()),
+        Ok(_lock) => i.inspect(id).map_err(|d| d.message()),
         Err(refused) => Err(refused.message().to_owned()),
     };
-    Some(found.map(|f| i.lease(f)))
+    found.map(|f| i.lease(f))
 }
 
 /// A release whose record and executable check out.

@@ -73,7 +73,7 @@ impl Kind {
 
     /// Installed on this machine.
     pub fn available(&self) -> bool {
-        self.find().is_some()
+        self.find().is_some() || (self.id == "antigravity" && super::agy_install::installed())
     }
 
     /// Its executable, on [`search_path`].
