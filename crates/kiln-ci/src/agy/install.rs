@@ -73,17 +73,17 @@ pub fn withdrawn(version: &str) -> bool {
 }
 
 /// Where the agy a session runs came from (A1), as its refusal names it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Runtime<'a> {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Runtime {
     /// kiln's managed install.
     Managed,
     /// A configured path or one on `PATH`, invoked as this.
-    At(&'a str),
+    At(String),
 }
 
 /// A session start refuses only a broken version, and only one agy reported (A12, A22; DRV:337-357): why, for
 /// the person, as `brokenVersionDetail` words it.
-pub fn start_refusal(version: &str, runtime: Runtime<'_>) -> Option<String> {
+pub fn start_refusal(version: &str, runtime: &Runtime) -> Option<String> {
     if version.is_empty() || status(version) != Status::Broken {
         return None;
     }
@@ -104,6 +104,9 @@ pub const WITHDRAWN_RELEASE: &str = "This Antigravity release was withdrawn. Che
 pub fn withdrawn_installed(version: &str) -> String {
     format!("Antigravity {version} no longer works with this kiln release. Update it with {INSTALL}.")
 }
+
+/// Resolving that failed otherwise, as a record that doesn't parse (INST:704-709).
+pub const READ_FAILED: &str = "Could not read the Antigravity installation. Reinstall it or set a custom executable path.";
 
 /// Which of two versions is newer, as upstream's `compareSemverVersions` (packages/shared/src/semver.ts:97-141)
 /// orders the plain `X.Y.Z` versions kiln records; others fall back to their text.
@@ -246,6 +249,9 @@ pub fn room(available: Option<u64>) -> Result<(), String> {
     }
 }
 
+/// How often a download says how far it is (INST:974).
+pub const PROGRESS_EVERY: Duration = Duration::from_millis(250);
+
 /// Download failures (INST:966-1001).
 pub const DOWNLOAD_TOO_LARGE: &str = "The Antigravity download exceeded its allowed size.";
 pub const DOWNLOAD_FAILED: &str = "Could not download Antigravity from Google. Check the network connection and any proxy settings, then try again.";
@@ -293,6 +299,14 @@ pub const DOWNLOAD: &str = "download";
 pub const STAGED_RELEASE: &str = "runtime";
 pub const POINTER_PREFIX: &str = "active.json.";
 pub const POINTER: &str = "contents.tmp";
+
+/// Where a damaged release is moved aside, in the staging folder, while its replacement is published (INST:1137).
+pub const DISPLACED: &str = "displaced";
+
+/// How often, and how far apart, a file operation is tried again on Windows, which briefly keeps a fresh runtime's
+/// files open after a stop or an antivirus scan (INST:206-217): 40 more times, 250 ms apart. Elsewhere, once.
+pub const WINDOWS_RETRIES: u32 = 40;
+pub const WINDOWS_RETRY_EVERY: Duration = Duration::from_millis(250);
 
 /// The modes upstream gives what it makes, except on Windows (INST:321-353, 355-380, 947-953, 1041, 1051, 1073,
 /// 1077-1080): a published release can't be changed by agy's own updater.
@@ -446,6 +460,127 @@ pub const ACTIVATE_FAILED: &str = "Could not activate Antigravity. The previous 
 /// A release already there with another version (INST:917-921).
 pub const WRONG_VERSION: &str = "The existing managed release has the wrong version. Remove it before reinstalling.";
 
+/// Publishing a new release (INST:1111-1197): one that didn't move into place, one another process published
+/// first at another version, a damaged one a running agy holds, and a damaged one that couldn't be replaced.
+pub const PUBLISH_FAILED: &str = "Could not publish the Antigravity runtime. The previous release is unchanged. Try again.";
+pub const PUBLISHED_ELSEWHERE: &str = "Another installation published a different Antigravity release.";
+pub const RELEASE_HELD: &str = "Stop Antigravity sessions and sign-in flows before reinstalling its managed runtime.";
+pub const REPLACE_FAILED: &str = "Could not replace the damaged Antigravity runtime. Check for open processes and try again.";
+pub const REPLACE_RESTORED: &str = "Could not replace the damaged Antigravity runtime. The previous files were restored. Try again.";
+pub const REPLACE_LOST: &str = "Could not replace the damaged Antigravity runtime, and the damaged files could not be restored. Reinstall Antigravity.";
+pub const REPAIR_RESTORED: &str = "Could not activate the repaired Antigravity runtime. The previous files were restored. Try again.";
+pub const REPAIR_LOST: &str = "Could not activate the repaired Antigravity runtime, and the damaged files could not be restored. Reinstall Antigravity.";
+
+/// An install that failed for a reason of the machine's (INST:1213-1219), a check of the release installed that
+/// failed so (INST:1331-1333), and a start that couldn't begin (INST:1365).
+pub const INSTALL_FAILED: &str = "Could not install Antigravity. Check free disk space and directory access, then try again.";
+pub const VERIFY_FAILED: &str = "Could not verify the installed Antigravity runtime.";
+pub const START_FAILED: &str = "Could not start the Antigravity installation.";
+
+/// What an install says as it goes (INST:923, 1004, 1052, 1308-1311).
+pub const DOWNLOADING: &str = "Downloading Google's official Antigravity runtime.";
+pub const CHECKING_INSTALLED: &str = "Checking the installed runtime.";
+pub const EXTRACTING: &str = "Extracting the verified runtime.";
+pub const CHECKING_DOWNLOADED: &str = "Checking the downloaded runtime.";
+
+// ------------------------------------------------------------------------------ requests as `fetch` makes them (A56)
+
+/// The most redirects Node's `fetch` follows: the Fetch Standard's HTTP-redirect fetch, step 5 ("If request's
+/// redirect count is 20, then return a network error"), which undici implements.
+pub const MAX_REDIRECTS: usize = 20;
+
+/// Where a GET that was answered `status` goes next, as `fetch` follows redirects by default (A56; INST:959-961,
+/// 1238): a 301, 302, 303, 307 or 308 with a `Location`, resolved against the URL that answered. None for any
+/// other answer, which is the response.
+pub fn redirect(status: u16, url: &str, location: Option<&str>) -> Option<String> {
+    if !matches!(status, 301 | 302 | 303 | 307 | 308) {
+        return None;
+    }
+    resolve(url, js_trim(location?))
+}
+
+/// `reference` resolved against absolute URL `base` (RFC 3986 §5.2, the fragment left off as a request leaves it).
+fn resolve(base: &str, reference: &str) -> Option<String> {
+    let reference = reference.split('#').next().unwrap_or_default();
+    let (scheme, rest) = base.split_once("://")?;
+    let has_scheme = reference.split_once(':').is_some_and(|(s, _)| s.starts_with(|c: char| c.is_ascii_alphabetic()) && s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.')));
+    if has_scheme {
+        return Some(reference.to_owned());
+    }
+    if let Some(net) = reference.strip_prefix("//") {
+        return Some(format!("{scheme}://{net}"));
+    }
+    let (authority, target) = rest.find(['/', '?']).map_or((rest, "/"), |at| (rest.get(..at).unwrap_or(rest), rest.get(at..).unwrap_or("/")));
+    let (path, query) = target.split_once('?').map_or((target, None), |(p, q)| (p, Some(q)));
+    let path = if path.is_empty() { "/" } else { path };
+    let joined = if reference.is_empty() {
+        format!("{path}{}", query.map(|q| format!("?{q}")).unwrap_or_default())
+    } else if reference.starts_with('?') {
+        format!("{path}{reference}")
+    } else if reference.starts_with('/') {
+        reference.to_owned()
+    } else {
+        format!("{}{reference}", path.get(..path.rfind('/').map_or(0, |i| i + 1)).unwrap_or("/"))
+    };
+    let (path, query) = joined.split_once('?').map_or((joined.as_str(), None), |(p, q)| (p, Some(q)));
+    Some(format!("{scheme}://{authority}{}{}", without_dots(path), query.map(|q| format!("?{q}")).unwrap_or_default()))
+}
+
+/// A path's `.` and `..` segments taken out (RFC 3986 §5.2.4).
+fn without_dots(path: &str) -> String {
+    let mut out: Vec<&str> = Vec::new();
+    let segments: Vec<&str> = path.split('/').collect();
+    let last = segments.len().saturating_sub(1);
+    for (i, segment) in segments.iter().enumerate() {
+        match *segment {
+            "." | ".." => {
+                if *segment == ".." && out.len() > 1 {
+                    out.pop();
+                }
+                if i == last {
+                    out.push("");
+                }
+            }
+            s => out.push(s),
+        }
+    }
+    let joined = out.join("/");
+    if joined.starts_with('/') { joined } else { format!("/{joined}") }
+}
+
+/// A content coding `fetch` takes off a response body.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Coding {
+    /// `gzip` or `x-gzip`, members one after another.
+    Gzip,
+    /// `deflate`: zlib's wrapping, or raw where the first byte says so (`(b & 0x0F) != 0x08`).
+    Deflate,
+}
+
+/// The codings to take off a body with `content-encoding` (A56), in the order to take them off, as undici's fetch
+/// does: names lowercased, split on commas and trimmed, the last applied first. A coding it doesn't know stops it,
+/// and the body is handed over as it came. `br` and `zstd`, which undici takes off, kiln can't: refused, so a body
+/// is never checked as other bytes than upstream's.
+pub fn codings(content_encoding: Option<&str>) -> Result<Vec<Coding>, String> {
+    let header = content_encoding.unwrap_or_default().to_lowercase();
+    let mut out = Vec::new();
+    for name in header.split(',').map(js_trim).rev() {
+        match name {
+            "gzip" | "x-gzip" => out.push(Coding::Gzip),
+            "deflate" => out.push(Coding::Deflate),
+            "br" | "zstd" => return Err(format!("kiln can't take {name} off a response")),
+            _ => return Ok(Vec::new()),
+        }
+    }
+    Ok(out)
+}
+
+/// A body read as `response.json()` reads it: UTF-8, a byte-order mark dropped and what isn't UTF-8 replaced.
+pub fn json_body(body: &[u8]) -> Option<Value> {
+    let text = String::from_utf8_lossy(body);
+    serde_json::from_str(text.strip_prefix('\u{feff}').unwrap_or(&text)).ok()
+}
+
 // ------------------------------------------------------------------------------------------- the archive (A16)
 
 /// Whether a gzip tar holds exactly the executable `name`, a regular file (INST:1009-1021): `list` is what
@@ -516,6 +651,10 @@ pub fn choose(offer: Option<&Release>, installed: Option<&str>) -> Result<Work, 
 }
 
 // ---------------------------------------------------------------------------------- validating a runtime (A18)
+
+/// The throwaway profile a new runtime is checked on, made in the system's temp folder (INST:750, where upstream's
+/// prefix is `t3-antigravity-validate-`; kiln names itself, as in `initialize`).
+pub const VALIDATE_PREFIX: &str = "kiln-antigravity-validate-";
 
 /// How long a new runtime has to answer `initialize` (INST:57).
 pub const VALIDATION_TIMEOUT: Duration = Duration::from_secs(90);
@@ -630,6 +769,8 @@ mod tests {
             assert_eq!(release(&m, Os::Macos, Arch::Arm64, false), None, "{m}");
         }
         assert!(release(&manifest(DARWIN_ARM), Os::Macos, Arch::Arm64, false).is_some());
+        // AntigravityInstallation.test.ts:508-523: a "foreign download" offered to Windows.
+        assert_eq!(release(&manifest("https://example.com/agy.exe"), Os::Windows, Arch::X64, false), None);
     }
 
     /// REL:6-10's schema: a version of three numbers, 128 hex digits (either case, kept lowercase), other fields
@@ -676,15 +817,15 @@ mod tests {
     #[test]
     fn agy_t3code_a12_a22_a_start_refuses_only_a_broken_version() {
         assert_eq!(
-            start_refusal("1.4.5", Runtime::At("/opt/agy/bin/agy")).as_deref(),
+            start_refusal("1.4.5", &Runtime::At("/opt/agy/bin/agy".into())).as_deref(),
             Some("Antigravity 1.4.5 does not work with this kiln release. Update the Antigravity executable at /opt/agy/bin/agy to >=1.5.12 <2, then retry.")
         );
         assert_eq!(
-            start_refusal("1.4.9", Runtime::Managed).as_deref(),
+            start_refusal("1.4.9", &Runtime::Managed).as_deref(),
             Some("Antigravity 1.4.9 does not work with this kiln release. Update it with kiln's Antigravity install to >=1.5.12 <2, then retry.")
         );
         for v in ["", "1.5.0", "1.5.7", "2.0.0", "nightly"] {
-            assert_eq!(start_refusal(v, Runtime::Managed), None, "{v:?}");
+            assert_eq!(start_refusal(v, &Runtime::Managed), None, "{v:?}");
         }
     }
 
@@ -766,6 +907,7 @@ mod tests {
     fn agy_t3code_a15_modes_lock_a_published_release() {
         assert_eq!((mode::RELEASE, mode::EXECUTABLE, mode::RECORD), (0o500, 0o555, 0o400));
         assert_eq!((mode::WRITTEN, mode::EXTRACTING, mode::EXTRACTED, mode::UNLOCKED), (0o600, 0o700, 0o755, 0o700));
+        assert_eq!((WINDOWS_RETRIES, WINDOWS_RETRY_EVERY), (40, Duration::from_millis(250)));
     }
 
     /// INST:821-830: pruning keeps the active release, leased ones and anything that isn't a release.
@@ -785,6 +927,41 @@ mod tests {
         assert!(waits.iter().skip(3).all(|w| *w == 150));
         assert!(!lock_stale(Duration::from_secs(30)) && lock_stale(Duration::from_millis(30_001)));
         assert_eq!(LOCK_UPDATE, Duration::from_secs(10));
+    }
+
+    /// A56: the requests to Google follow redirects as `fetch` does, resolving where each says to go.
+    #[test]
+    fn agy_t3code_a56_downloads_follow_redirects_as_fetch_does() {
+        let at = "https://storage.googleapis.com/antigravity-public/antigravity-cli/1.5.7-123/linux-x64/cli_linux_x64.tar.gz";
+        for status in [301, 302, 303, 307, 308] {
+            assert_eq!(redirect(status, at, Some("https://dl.google.com/x.tar.gz")).as_deref(), Some("https://dl.google.com/x.tar.gz"), "{status}");
+        }
+        for status in [200, 304, 300, 404] {
+            assert_eq!(redirect(status, at, Some("https://dl.google.com/x.tar.gz")), None, "{status}");
+        }
+        assert_eq!(redirect(302, at, None), None, "no Location: the response is the answer");
+        assert_eq!(redirect(302, at, Some("//mirror.example/a?b=1#c")).as_deref(), Some("https://mirror.example/a?b=1"));
+        assert_eq!(redirect(302, at, Some("/elsewhere/agy.tar.gz")).as_deref(), Some("https://storage.googleapis.com/elsewhere/agy.tar.gz"));
+        assert_eq!(redirect(302, at, Some("../../2.0.0-1/x.tar.gz")).as_deref(), Some("https://storage.googleapis.com/antigravity-public/antigravity-cli/2.0.0-1/x.tar.gz"));
+        assert_eq!(redirect(302, at, Some("./y.tar.gz")).as_deref(), Some("https://storage.googleapis.com/antigravity-public/antigravity-cli/1.5.7-123/linux-x64/y.tar.gz"));
+        assert_eq!(redirect(307, "https://example.run.app/manifests/linux_amd64.json?a=1", Some("?a=2")).as_deref(), Some("https://example.run.app/manifests/linux_amd64.json?a=2"));
+        assert_eq!(redirect(301, "https://example.run.app", Some("next")).as_deref(), Some("https://example.run.app/next"));
+        assert_eq!(MAX_REDIRECTS, 20);
+    }
+
+    /// A56: `accept-encoding: gzip, deflate` is sent, so what comes back encoded is taken off as undici takes it off.
+    #[test]
+    fn agy_t3code_a56_bodies_are_decoded_as_undici_decodes_them() {
+        assert_eq!(codings(None), Ok(vec![]));
+        assert_eq!(codings(Some("gzip")), Ok(vec![Coding::Gzip]));
+        assert_eq!(codings(Some("X-GZIP")), Ok(vec![Coding::Gzip]));
+        assert_eq!(codings(Some("gzip, deflate")), Ok(vec![Coding::Deflate, Coding::Gzip]), "the last applied comes off first");
+        assert_eq!(codings(Some("identity")), Ok(vec![]));
+        assert_eq!(codings(Some("deflate, identity")), Ok(vec![]), "a coding it doesn't know stops it");
+        assert!(codings(Some("br")).is_err() && codings(Some("gzip, zstd")).is_err());
+        assert_eq!(json_body(b"\xef\xbb\xbf{\"version\":\"1.5.7\"}"), Some(json!({"version": "1.5.7"})));
+        assert_eq!(json_body(b"{\"version\":\"1.5.7\",\"notes\":\"\xff\"}").and_then(|v| v.get("version").cloned()), Some(json!("1.5.7")));
+        assert_eq!(json_body(b"not json"), None);
     }
 
     /// Ported from AntigravityInstallation.test.ts:339-361, whose three archives are a link named `antigravity`, a
