@@ -5,6 +5,8 @@
 
 use sha2::{Digest, Sha256};
 
+pub mod http;
+
 /// The platform agy runs on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Os {
@@ -44,6 +46,23 @@ impl Os {
             out.push_str(part);
         }
         out
+    }
+}
+
+/// The processor agy runs on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Arch {
+    X64,
+    Arm64,
+}
+
+impl Arch {
+    /// Node's `process.arch`, the spelling upstream sends (A53) and names release folders by (A15).
+    pub fn node_arch(self) -> &'static str {
+        match self {
+            Arch::X64 => "x64",
+            Arch::Arm64 => "arm64",
+        }
     }
 }
 
