@@ -338,6 +338,7 @@ classes! {
         ServerMsg::Volumes { .. } => Class::Ask,
         ServerMsg::UserEnv { .. } => Class::Ask,
         ServerMsg::RunnerRole { .. } => Class::Handshake,
+        ServerMsg::HarnessInstall { .. } => Class::Ask,
     }
 }
 

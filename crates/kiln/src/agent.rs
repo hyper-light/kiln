@@ -5253,6 +5253,16 @@ pub(crate) async fn run_node(o: Opts, shutdown: Shutdown, embedded: Option<Arc<c
                         }));
                         continue;
                     }
+                    // How this machine's managed install of a harness stands, or one started (agy-t3code A12 to A18):
+                    // on a task of its own, as its answer may first read Google's manifest.
+                    Carried::Read(FromServer::HarnessInstall { req, ask }) => {
+                        let up = uplink.0.clone();
+                        drop(crate::rt::spawn(async move {
+                            let json = serde_json::to_string(&crate::harness::agy_install::answer(ask).await).ok();
+                            let _ = up.send(Up::Term(AgentMsg::Answer { req, json })).await;
+                        }));
+                        continue;
+                    }
                     Carried::Read(FromServer::Volumes { req, ask }) => {
                         let up = uplink.0.clone();
                         drop(crate::rt::spawn(async move {
@@ -6514,7 +6524,8 @@ pub(crate) async fn run_node(o: Opts, shutdown: Shutdown, embedded: Option<Arc<c
                     | ServerMsg::AdoptPolicy { .. }
                     | ServerMsg::Replay { .. }
                     | ServerMsg::Volumes { .. }
-                    | ServerMsg::UserEnv { .. } => {}
+                    | ServerMsg::UserEnv { .. }
+                    | ServerMsg::HarnessInstall { .. } => {}
                 }
             }
             Ev::Headroom => {

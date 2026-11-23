@@ -910,7 +910,11 @@ pub mod feature {
     /// AD-1. This node has a running, authenticated, kernel-stamped failure detector.
     pub const CONVO_LIVENESS: &str = "convo-liveness";
     pub const CONVO_MOVE: &str = "convo-raft-move";
-    pub const ALL: &[&str] = &[PLACE, LINK_FEATURES, OFFERS, TOLD, SIZES, SESSIONS, PLACE_HEALTH, PLACE_SYNC, FAST, KEEP, PLACE_BUDGET, PLACE_HANDOFF, PLACE_TOKENS, SKILLS, STATE_PAGES, MAIL_FLOW, MAIL_TRANSFER, NATIVE_RESUME, PLACE_KEEPER, HISTORY_VOLUMES, RUNNER_ENGINE, ADOPT_POLICY, PREBUILD, LEASES, VOLUMES, PREBUILD_END, SLATES_MOVE, AGENTENV, VOLUME_EXEC, RUNNER_ROLE, WORKSPACE_HOLD, MAIL_ROUTE, RESET, P2P_MAIL, CONVO_RAFT, CONVO_RAFT_V2, ROUTE_RECEIPT, CONVO_MOVE, CONVO_EXECUTOR, CONVO_NAME_CHARTER, CONVO_LIVENESS, SESSION_STARTS, AUTHORITY_MAIL];
+    /// This runner installs the harnesses kiln installs itself (Antigravity's agy CLI, from Google's manifest;
+    /// agy-t3code A12 to A18) and says how each install stands, as the server asks
+    /// ([`super::ServerMsg::HarnessInstall`]). A runner that didn't name it isn't asked: a person is told to upgrade it.
+    pub const HARNESS_INSTALL: &str = "harness.install";
+    pub const ALL: &[&str] = &[PLACE, LINK_FEATURES, OFFERS, TOLD, SIZES, SESSIONS, PLACE_HEALTH, PLACE_SYNC, FAST, KEEP, PLACE_BUDGET, PLACE_HANDOFF, PLACE_TOKENS, SKILLS, STATE_PAGES, MAIL_FLOW, MAIL_TRANSFER, NATIVE_RESUME, PLACE_KEEPER, HISTORY_VOLUMES, RUNNER_ENGINE, ADOPT_POLICY, PREBUILD, LEASES, VOLUMES, PREBUILD_END, SLATES_MOVE, AGENTENV, VOLUME_EXEC, RUNNER_ROLE, WORKSPACE_HOLD, MAIL_ROUTE, RESET, P2P_MAIL, CONVO_RAFT, CONVO_RAFT_V2, ROUTE_RECEIPT, CONVO_MOVE, CONVO_EXECUTOR, CONVO_NAME_CHARTER, CONVO_LIVENESS, SESSION_STARTS, AUTHORITY_MAIL, HARNESS_INSTALL];
 
     /// [`ALL`], as a message carries them.
     pub fn for_session_host(executable: bool, detector: bool) -> Vec<String> {
@@ -1357,6 +1361,11 @@ pub enum ServerMsg {
     RunnerRole { cert_pem: String },
     /// CP-T3.2. The authorized API asks the current session leader to transfer after native staging.
     ConvoTransferOwnership { session: String, target: String, epoch: u64, digest: String },
+    /// How this machine's managed install of a harness stands, or one started (JSON
+    /// `crate::harness::agy_install::Ask`; agy-t3code A12 to A18): answered by [`AgentMsg::Answer`] under `req`
+    /// (`crate::harness::agy_install::Answer`). Only to runners that named [`feature::HARNESS_INSTALL`]. Appended
+    /// last, after `ConvoTransferOwnership`: postcard encodes variants by index.
+    HarnessInstall { req: u64, json: String },
 }
 
 /// What the server's copy of one agent session has of its events, said in digests
@@ -2214,8 +2223,9 @@ mod tests {
         // kiln plan 01a1dd2e… P6.2 an agent's volumes on a runner, Volumes (85); docs/agents.md "Environments" a
         // runner's user's variables, UserEnv (86); docs/agentic.md W10 a runner's certificate reissued in its role and its
         // word it took it, RunnerRole (87 and 74); docs/sends.md "Routed to its session" a routed message a runner doesn't
-        // hold the session of, sent on, HarnessForward (75).
-        assert_eq!((crate::wire::agent_classes().len(), crate::wire::server_classes().len()), (76, 88), "each table has every variant once");
+        // hold the session of, sent on, HarnessForward (75); agy-t3code A12 to A18 a harness's managed install, read or
+        // started, HarnessInstall (89).
+        assert_eq!((crate::wire::agent_classes().len(), crate::wire::server_classes().len()), (76, 89), "each table has every variant once");
         assert!(CAP_UNREAD.is_power_of_two() && CAP_UNREAD == 1 << 41 && CAP_UNREAD & (CAP_WIRE | CAP_NET_DROPS | CAP_INBOX | CAP_HANDOVER | CAP_WORK | CAP_AGENT_LIMIT | CAP_IDENTITY | CAP_HEADROOM | CAP_CHANGES_PATCH) == 0);
         assert!(CAP_WORKSPACE_COMMITS.is_power_of_two() && CAP_WORKSPACE_COMMITS == 1 << 42 && CAP_WORKSPACE_COMMITS & (CAP_WIRE | CAP_NET_DROPS | CAP_INBOX | CAP_HANDOVER | CAP_WORK | CAP_AGENT_LIMIT | CAP_IDENTITY | CAP_HEADROOM | CAP_CHANGES_PATCH | CAP_UNREAD) == 0);
         assert!(CAP_WORKSPACE_COMPARE.is_power_of_two() && CAP_WORKSPACE_COMPARE == 1 << 43 && CAP_WORKSPACE_COMPARE & (CAP_WIRE | CAP_NET_DROPS | CAP_INBOX | CAP_HANDOVER | CAP_WORK | CAP_AGENT_LIMIT | CAP_IDENTITY | CAP_HEADROOM | CAP_CHANGES_PATCH | CAP_UNREAD | CAP_WORKSPACE_COMMITS) == 0);
@@ -2454,6 +2464,7 @@ mod tests {
             ("UserEnv", ServerMsg::UserEnv { req: 1, json: "{}".into() }),
             ("RunnerRole", ServerMsg::RunnerRole { cert_pem: String::new() }),
             ("ConvoTransferOwnership", ServerMsg::ConvoTransferOwnership { session: "s".into(), target: "to".into(), epoch: 1, digest: "a".repeat(64) }),
+            ("HarnessInstall", ServerMsg::HarnessInstall { req: 1, json: "{}".into() }),
         ];
         // After main's `HarnessArchive` (69) and `HarnessRestoreCopy` (70).
         let mut last = 70u8;

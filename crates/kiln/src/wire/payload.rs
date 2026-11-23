@@ -1163,6 +1163,8 @@ pub enum FromServer {
     Volumes { req: u64, ask: crate::agentdefs::volumes::Ask },
     /// `UserEnv`: which variables its user has, by name (docs/agents.md, "Environments").
     UserEnv { req: u64, ask: crate::harness::agentenv::Ask },
+    /// `HarnessInstall`: how its managed install of a harness stands, or one started (agy-t3code A12 to A18).
+    HarnessInstall { req: u64, ask: crate::harness::agy_install::Ask },
 }
 
 impl Carries for ServerMsg {
@@ -1238,6 +1240,7 @@ impl Carries for ServerMsg {
             }
             ServerMsg::Volumes { req, json } => FromServer::Volumes { req, ask: payload(W, "Volumes", &json).map_err(|e| e.waits(Waits::Asking(req)))? },
             ServerMsg::UserEnv { req, json } => FromServer::UserEnv { req, ask: payload(W, "UserEnv", &json).map_err(|e| e.waits(Waits::Asking(req)))? },
+            ServerMsg::HarnessInstall { req, json } => FromServer::HarnessInstall { req, ask: payload(W, "HarnessInstall", &json).map_err(|e| e.waits(Waits::Asking(req)))? },
             m @ (ServerMsg::Welcome { .. }
             | ServerMsg::Refused { .. }
             | ServerMsg::Assign(_)
