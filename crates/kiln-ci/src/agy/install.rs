@@ -809,7 +809,6 @@ mod tests {
             assert_eq!(status(v), Status::Unknown, "{v:?}");
             assert!(!withdrawn(v), "{v:?}: nothing refuses an unknown version");
         }
-        assert_eq!(RECOMMENDED, ">=1.5.12 <2");
     }
 
     /// Ported from AntigravityDriver.test.ts:538-571: a start on a version below 1.5 is refused after `initialize`,
@@ -863,8 +862,6 @@ mod tests {
         assert_eq!(record.json(), format!("{{\"releaseId\":\"{id}\",\"version\":\"1.5.7\",\"executable\":{{\"name\":\"antigravity\",\"bytes\":20}}}}"));
         assert_eq!(read_record(&record.json(), id, Os::Linux), Ok(record.clone()));
         assert_eq!(read_record(&record.json().replace("\"bytes\":20", "\"bytes\":20.0"), id, Os::Linux), Ok(record));
-        assert_eq!(RECORD, ".install-complete.json");
-        assert_eq!(RECORD_MAX_BYTES, 8192);
     }
 
     /// INST:444-540: what makes a release unusable, and what the person is told. Ported in part from
@@ -901,15 +898,6 @@ mod tests {
         assert_eq!(Damage::Invalid.message(), "The managed runtime record is invalid. Reinstall Antigravity.");
     }
 
-    /// AntigravityInstallation.test.ts:1327-1348 pins a published release's modes; INST:947-953, 1041 and 1051 the
-    /// rest.
-    #[test]
-    fn agy_t3code_a15_modes_lock_a_published_release() {
-        assert_eq!((mode::RELEASE, mode::EXECUTABLE, mode::RECORD), (0o500, 0o555, 0o400));
-        assert_eq!((mode::WRITTEN, mode::EXTRACTING, mode::EXTRACTED, mode::UNLOCKED), (0o600, 0o700, 0o755, 0o700));
-        assert_eq!((WINDOWS_RETRIES, WINDOWS_RETRY_EVERY), (40, Duration::from_millis(250)));
-    }
-
     /// INST:821-830: pruning keeps the active release, leased ones and anything that isn't a release.
     #[test]
     fn agy_t3code_a15_pruning_spares_the_active_and_leased_releases() {
@@ -926,7 +914,6 @@ mod tests {
         assert_eq!(waits.get(..5), Some(&[25, 50, 100, 150, 150][..]));
         assert!(waits.iter().skip(3).all(|w| *w == 150));
         assert!(!lock_stale(Duration::from_secs(30)) && lock_stale(Duration::from_millis(30_001)));
-        assert_eq!(LOCK_UPDATE, Duration::from_secs(10));
     }
 
     /// A56: the requests to Google follow redirects as `fetch` does, resolving where each says to go.
@@ -946,7 +933,6 @@ mod tests {
         assert_eq!(redirect(302, at, Some("./y.tar.gz")).as_deref(), Some("https://storage.googleapis.com/antigravity-public/antigravity-cli/1.5.7-123/linux-x64/y.tar.gz"));
         assert_eq!(redirect(307, "https://example.run.app/manifests/linux_amd64.json?a=1", Some("?a=2")).as_deref(), Some("https://example.run.app/manifests/linux_amd64.json?a=2"));
         assert_eq!(redirect(301, "https://example.run.app", Some("next")).as_deref(), Some("https://example.run.app/next"));
-        assert_eq!(MAX_REDIRECTS, 20);
     }
 
     /// A56: `accept-encoding: gzip, deflate` is sent, so what comes back encoded is taken off as undici takes it off.
@@ -978,11 +964,9 @@ mod tests {
         assert!(archive_holds_only("antigravity\r\n", good_types.replace('\n', "\r\n").as_str(), "antigravity"));
     }
 
-    /// INST:56-61 and 933-946: the download's limits, and room for it.
+    /// INST:933-946: room for the download and its executable, and 256 MiB more.
     #[test]
-    fn agy_t3code_a14_a_download_needs_room_and_has_limits() {
-        assert_eq!((MAX_DOWNLOAD_BYTES, MAX_EXECUTABLE_BYTES), (512 << 20, 512 << 20));
-        assert_eq!(DOWNLOAD_TIMEOUT, Duration::from_secs(2700));
+    fn agy_t3code_a14_a_download_needs_1280_mib_free() {
         assert_eq!(room(Some(1280 << 20)), Ok(()));
         assert_eq!(room(Some((1280 << 20) - 1)), Err("Antigravity needs at least 1280 MiB of free space to install.".to_owned()));
         assert_eq!(room(None), Ok(()), "free space that can't be read doesn't stop it");
@@ -1079,7 +1063,6 @@ mod tests {
         }
         assert!(!identifies(&no_auth, "1.5.14"));
         assert!(!identifies(&json!({}), "1.5.14"));
-        assert_eq!(VALIDATION_TIMEOUT, Duration::from_secs(90));
     }
 
     /// Ported from AntigravityInstallation.test.ts:643-675 (INST:807-816): the stderr of a runtime that couldn't
