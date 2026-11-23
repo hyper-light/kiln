@@ -42,7 +42,10 @@
 //!   next run, its ask the ceiling (docs/reach.md, "Sizes from history"; docs/needs.md E6).
 //! - [`pools`]: the warm microVM pools kiln asks a runner's node to keep, from its agents' starts,
 //!   and when it lets each go (kiln plan 01a1dd2e313f72f69c6d93061143cc2e, P3.2).
+//! - [`agy`]: Antigravity's CLI as t3code drives it: profiles, launches and what goes over its wire
+//!   (docs/research/agy-t3code/README.md).
 
+pub mod agy;
 pub mod attention;
 pub mod attention_examination;
 pub mod attention_lifecycle;
