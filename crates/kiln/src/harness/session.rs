@@ -4039,6 +4039,13 @@ fn effects(s: &Arc<Session>, kind: &'static Kind, files: &Files, done: &crate::m
                     let _ = tx.send(Done::Run { job, code, output }).await;
                 });
             }
+            super::core::Effect::AgyLimits { method, fresh } => {
+                let tx = done.clone();
+                crate::rt::spawn(async move {
+                    let output = super::agy_quota::answer(&method, fresh).await;
+                    let _ = tx.send(Done::Run { job: super::agy_quota::JOB.to_owned(), code: Some(0), output }).await;
+                });
+            }
         }
     }
     restart

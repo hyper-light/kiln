@@ -1047,7 +1047,9 @@ impl Adapter {
             Self::Claude(a) => a.check_limits(core),
             Self::Codex(a) => a.check_limits(core),
             Self::Acp(a) => {
-                if let Some(p) = super::pause::release(core, "The limit's reset time came; going on.") {
+                if !a.check_limits(core)
+                    && let Some(p) = super::pause::release(core, "The limit's reset time came; going on.")
+                {
                     a.go_on(core, p);
                 }
             }

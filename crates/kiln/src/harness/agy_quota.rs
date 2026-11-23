@@ -1,0 +1,374 @@
+//! Antigravity's usage limits, read from Google as t3code reads them (agy-t3code A52-A56, A28,
+//! A66, W8). `kiln_ci::agy::quota` decides each step of a read; this is its edge: agy's token from
+//! the account's profile or the OS keyring, the requests through kiln's HTTP client with their own
+//! head, and one read at a time per profile, its result kept for the sessions that ask (A55).
+
+use std::collections::HashMap;
+use std::sync::LazyLock;
+
+use kiln_ci::agy::quota::{Call, Google, Limits, READ_TIMEOUT, REQUEST_TIMEOUT, Read, Reads, Spans, Step, Window};
+use kiln_ci::agy::{Arch, Method, Os};
+use parking_lot::Mutex;
+
+use super::core::{Core, Effect};
+use super::model::{Known, Limit, account_id, window_words};
+
+/// The job a read's result comes back to its session under (`run_done`).
+pub const JOB: &str = "agy-limits";
+
+/// Each profile's reads in this process.
+static READS: LazyLock<Mutex<HashMap<String, Shared>>> = LazyLock::new(Default::default);
+
+#[derive(Default)]
+struct Shared {
+    reads: Reads,
+    /// The sessions waiting on the read under way.
+    waiting: Vec<futures::channel::oneshot::Sender<Limits>>,
+    /// Stops the read under way.
+    stop: Option<futures::future::AbortHandle>,
+}
+
+/// Asks for the account's limits where its sign-in has some (A52, A55): `fresh` reads them anew (a
+/// pause's check), else a good result kept will do (a session starting, PROV:459). False where
+/// there are none to read.
+pub fn ask(core: &mut Core, method: Option<Method>, fresh: bool) -> bool {
+    let Some(method) = method.filter(|m| Google::of(*m).is_some()) else { return false };
+    core.effects.push(Effect::AgyLimits { method: method.id().to_owned(), fresh });
+    true
+}
+
+/// A read's result (`Effect::AgyLimits`'s output) as the session's limits: its windows in kiln's
+/// terms, or none, the limits then unsupported.
+pub fn landed(core: &mut Core, method: Method, output: &str) {
+    match serde_json::from_str::<Limits>(output) {
+        Ok(Limits::Read { windows, account, .. }) => {
+            let account = account_id("antigravity", method.id(), Some(account.as_str()));
+            core.state.limits = windows.into_iter().map(|w| limit(w, &account)).collect();
+            core.state.inventory.limits = Known::Ready;
+        }
+        Ok(Limits::Unavailable { .. }) | Err(_) => {
+            core.state.limits.clear();
+            core.state.inventory.limits = Known::Unsupported;
+        }
+    }
+    core.touch_state();
+}
+
+fn limit(w: Window, account: &str) -> Limit {
+    Limit { id: w.id, label: w.label, used_percent: Some(w.used_percent), resets_at: w.resets_at, window: w.minutes.map(window_words), account: Some(account.to_owned()), ..Limit::default() }
+}
+
+/// The read `Effect::AgyLimits` asks for, off the event loop: its result as [`landed`] takes it.
+pub async fn answer(method: &str, fresh: bool) -> String {
+    let found = match Method::parse(method).and_then(Google::of) {
+        Some(google) => limits(&profile(), google, fresh).await,
+        None => Limits::failed(crate::util::now_ms()),
+    };
+    serde_json::to_string(&found).unwrap_or_default()
+}
+
+/// The account's profile: agy's `GEMINI_HOME` under kiln's state folder (A3), as the launch gives it.
+pub fn profile() -> String {
+    let state = crate::os::state_home().join("kiln");
+    kiln_ci::agy::Profile::of(os(), &state.to_string_lossy(), kiln_ci::agy::ACCOUNT).dir
+}
+
+/// The limits of `google`'s account from the profile at `profile` (A55): the read under way's, or a
+/// new read's; without `fresh`, a good result kept will do. Each read is run by the session that
+/// began it, and one a sign-in or sign-out stopped is followed by another.
+pub async fn limits(profile: &str, google: Google, fresh: bool) -> Limits {
+    let answer = {
+        let mut all = READS.lock();
+        let shared = all.entry(profile.to_owned()).or_default();
+        if !fresh && let Some(good) = shared.reads.good() {
+            return good.clone();
+        }
+        let (tx, rx) = futures::channel::oneshot::channel();
+        shared.waiting.push(tx);
+        rx
+    };
+    loop {
+        let (reading, stop) = futures::future::abortable(read(profile, google));
+        let ticket = {
+            let mut all = READS.lock();
+            let Some(shared) = all.get_mut(profile) else { break };
+            let ticket = shared.reads.begin();
+            if ticket.is_some() {
+                shared.stop = Some(stop);
+            }
+            ticket
+        };
+        let Some(ticket) = ticket else { break };
+        let ended = match crate::rt::timeout(READ_TIMEOUT, reading).await {
+            Ok(Ok(found)) => found,
+            Ok(Err(_)) | Err(_) => Limits::failed(crate::util::now_ms()),
+        };
+        let mut all = READS.lock();
+        let Some(shared) = all.get_mut(profile) else { break };
+        if let Some(kept) = shared.reads.end(ticket, ended) {
+            let kept = kept.clone();
+            shared.stop = None;
+            for waiting in shared.waiting.drain(..) {
+                let _ = waiting.send(kept.clone());
+            }
+            break;
+        }
+    }
+    answer.await.unwrap_or_else(|_| Limits::failed(crate::util::now_ms()))
+}
+
+/// A sign-in or sign-out of the account at `profile`, or agy asking for one (A55; PROV:300-303,
+/// 507-531, 573-591): the read under way stops and what's kept goes, so another account's limits
+/// never land. Sessions waiting get the next read's.
+pub fn interrupt(profile: &str) {
+    if let Some(shared) = READS.lock().get_mut(profile) {
+        shared.reads.interrupt();
+        if let Some(stop) = shared.stop.take() {
+            stop.abort();
+        }
+    }
+}
+
+/// One read (LIM:350-484), each step as `kiln_ci::agy::quota::Read` says.
+async fn read(profile: &str, google: Google) -> Limits {
+    let now = crate::util::now_ms;
+    let Some(arch) = arch() else { return Limits::failed(now()) };
+    let user_agent = kiln_ci::agy::http::user_agent(env!("CARGO_PKG_VERSION"), os(), arch);
+    let Ok(client) = crate::http::client::Client::public() else { return Limits::failed(now()) };
+    let (mut read, mut step) = Read::start(os(), profile, google, spans(), now());
+    loop {
+        step = match step {
+            Step::Done(limits) => return limits,
+            Step::File(path) => match crate::rt::blocking(move || token_file(&path)).await {
+                Ok(Ok(text)) => read.file(text, now()),
+                _ => return Limits::failed(now()),
+            },
+            Step::Keyring => match crate::rt::blocking(keyring).await {
+                Ok(Ok(secret)) => read.keyring(secret, now()),
+                _ => return Limits::failed(now()),
+            },
+            Step::Send(calls) => {
+                let answers = futures::future::join_all(calls.iter().map(|call| send(&client, call, &user_agent))).await;
+                read.answers(&answers, now())
+            }
+        };
+    }
+}
+
+/// One request: its own head in A56's order, no redirect followed (A53), and the body of a 2xx
+/// answer within its time, decoded as `fetch` decodes it.
+async fn send(client: &crate::http::client::Client, call: &Call, user_agent: &str) -> Option<Vec<u8>> {
+    let method = if call.body().is_some() { crate::http::client::Method::Post } else { crate::http::client::Method::Get };
+    let mut req = client.request(method, &call.url).own_head().followed();
+    for (name, value) in call.headers(user_agent, &hex::encode(rand::random::<[u8; 8]>())) {
+        req = req.header(name, &value);
+    }
+    if let Some(body) = call.body() {
+        req = req.body(body);
+    }
+    let answered = async move {
+        let resp = req.send().await.ok()?;
+        if !resp.is_success() {
+            return None;
+        }
+        let coding = resp.header("content-encoding").map(str::to_owned);
+        let body = resp.bytes(usize::MAX).await.ok()?;
+        decoded(&body, coding.as_deref())
+    };
+    crate::rt::timeout(REQUEST_TIMEOUT, answered).await.ok().flatten()
+}
+
+/// The body as `fetch` hands it over, the `accept-encoding` A56 sends undone.
+fn decoded(body: &[u8], coding: Option<&str>) -> Option<Vec<u8>> {
+    use std::io::Read as _;
+    let mut out = Vec::new();
+    let read = match coding.map(|c| c.trim().to_ascii_lowercase()).as_deref() {
+        None | Some("" | "identity") => return Some(body.to_vec()),
+        Some("gzip" | "x-gzip") => flate2::read::MultiGzDecoder::new(body).read_to_end(&mut out),
+        Some("deflate") => flate2::read::ZlibDecoder::new(body).read_to_end(&mut out),
+        Some(_) => return None,
+    };
+    read.ok().map(|_| out)
+}
+
+/// The token file's text, or None where there's no file (A28).
+fn token_file(path: &str) -> std::io::Result<Option<String>> {
+    match std::fs::read(path) {
+        Ok(bytes) => Ok(Some(String::from_utf8_lossy(&bytes).into_owned())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// Gemini Enterprise's sign-in in the keychain, service `gemini`, account `antigravity`, or None
+/// where there's none (A28, W8). agy's go-keyring writes and reads it through `/usr/bin/security`,
+/// which the entry's access list then trusts, so reading it the same way asks no one.
+#[cfg(target_os = "macos")]
+fn keyring() -> anyhow::Result<Option<Vec<u8>>> {
+    let out = std::process::Command::new("/usr/bin/security").args(["find-generic-password", "-s", "gemini", "-wa", "antigravity"]).output()?;
+    if out.status.success() {
+        return Ok(Some(out.stdout.trim_ascii().to_vec()));
+    }
+    let said = String::from_utf8_lossy(&out.stderr);
+    if said.contains("could not be found") {
+        return Ok(None);
+    }
+    anyhow::bail!("the keychain: {}", said.trim())
+}
+
+/// The same from the Secret Service, where go-keyring keeps it under `service` and `username`.
+#[cfg(all(unix, not(target_os = "macos")))]
+fn keyring() -> anyhow::Result<Option<Vec<u8>>> {
+    let out = std::process::Command::new("secret-tool").args(["lookup", "service", "gemini", "username", "antigravity"]).output()?;
+    if out.status.success() {
+        return Ok(Some(out.stdout));
+    }
+    // It says nothing when no item matches.
+    if out.stderr.is_empty() {
+        return Ok(None);
+    }
+    anyhow::bail!("the Secret Service: {}", String::from_utf8_lossy(&out.stderr).trim())
+}
+
+/// The same from Windows' credentials, go-keyring's generic credential `gemini:antigravity`.
+#[cfg(windows)]
+fn keyring() -> anyhow::Result<Option<Vec<u8>>> {
+    wincred::read()
+}
+
+#[cfg(windows)]
+#[allow(unsafe_code)]
+mod wincred {
+    use std::ffi::c_void;
+
+    /// `CREDENTIALW`.
+    #[repr(C)]
+    struct Credential {
+        _flags: u32,
+        _kind: u32,
+        _target_name: *mut u16,
+        _comment: *mut u16,
+        _last_written: [u32; 2],
+        blob_size: u32,
+        blob: *mut u8,
+        _persist: u32,
+        _attribute_count: u32,
+        _attributes: *mut c_void,
+        _target_alias: *mut u16,
+        _user_name: *mut u16,
+    }
+
+    /// `CRED_TYPE_GENERIC`.
+    const GENERIC: u32 = 1;
+    /// `ERROR_NOT_FOUND`: there's no such credential.
+    const NOT_FOUND: i32 = 1168;
+
+    #[link(name = "advapi32")]
+    unsafe extern "system" {
+        fn CredReadW(target: *const u16, kind: u32, flags: u32, credential: *mut *mut Credential) -> i32;
+        fn CredFree(buffer: *mut c_void);
+    }
+
+    /// Its blob as it is, go-keyring's UTF-8 (LIM:172-228). Read where upstream reads it, on x64 and
+    /// arm64 (W8).
+    pub(super) fn read() -> anyhow::Result<Option<Vec<u8>>> {
+        anyhow::ensure!(cfg!(any(target_arch = "x86_64", target_arch = "aarch64")), "no credential access on this processor");
+        let target: Vec<u16> = "gemini:antigravity".encode_utf16().chain(std::iter::once(0)).collect();
+        let mut credential: *mut Credential = std::ptr::null_mut();
+        // SAFETY: `target` is NUL-terminated UTF-16 that outlives the call, and `credential` takes the pointer it writes.
+        if unsafe { CredReadW(target.as_ptr(), GENERIC, 0, &mut credential) } == 0 {
+            let e = std::io::Error::last_os_error();
+            return if e.raw_os_error() == Some(NOT_FOUND) { Ok(None) } else { Err(e.into()) };
+        }
+        // SAFETY: the read succeeded, so `credential` is a CREDENTIALW whose blob holds `blob_size` bytes until CredFree.
+        let blob = unsafe {
+            let c = &*credential;
+            let blob = if c.blob.is_null() || c.blob_size == 0 { None } else { Some(std::slice::from_raw_parts(c.blob, c.blob_size as usize).to_vec()) };
+            CredFree(credential.cast());
+            blob
+        };
+        Ok(blob)
+    }
+}
+
+/// A read's trace and the spans its requests run in, drawn as upstream's tracer draws them (A56).
+fn spans() -> Spans {
+    let span = || hex::encode(rand::random::<[u8; 8]>());
+    Spans { trace: hex::encode(rand::random::<[u8; 16]>()), read: span(), summary: span(), models: span() }
+}
+
+fn os() -> Os {
+    if cfg!(windows) {
+        Os::Windows
+    } else if cfg!(target_os = "macos") {
+        Os::Macos
+    } else {
+        Os::Linux
+    }
+}
+
+fn arch() -> Option<Arch> {
+    if cfg!(target_arch = "x86_64") {
+        Some(Arch::X64)
+    } else if cfg!(target_arch = "aarch64") {
+        Some(Arch::Arm64)
+    } else {
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn agy_t3code_a56_gzip_and_deflate_answers_are_read_as_fetch_reads_them() -> anyhow::Result<()> {
+        use std::io::Write as _;
+        let body = br#"{"buckets":[]}"#;
+        let mut gzip = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        gzip.write_all(body)?;
+        let mut zlib = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+        zlib.write_all(body)?;
+        assert_eq!(decoded(&gzip.finish()?, Some("gzip")).as_deref(), Some(body.as_slice()));
+        assert_eq!(decoded(&zlib.finish()?, Some("deflate")).as_deref(), Some(body.as_slice()));
+        assert_eq!(decoded(body, None).as_deref(), Some(body.as_slice()));
+        assert_eq!(decoded(body, Some("br")), None);
+        assert_eq!(decoded(b"not gzip", Some("gzip")), None);
+        Ok(())
+    }
+
+    #[test]
+    fn agy_t3code_a54_a_reads_windows_are_the_sessions_limits_and_an_unread_one_has_none() -> anyhow::Result<()> {
+        let w = |id: &str, label: &str, kind, used, resets_at, minutes| Window { id: id.into(), label: label.into(), kind, used_percent: used, resets_at, minutes };
+        let read = Limits::Read {
+            checked_at: 1,
+            windows: vec![w("gemini-5h", "Gemini · 5-hour", kiln_ci::agy::quota::Kind::Session, 9.0, Some(1_800_000_000_000), Some(300)), w("3p-weekly", "Claude & GPT (shared) · Weekly", kiln_ci::agy::quota::Kind::Weekly, 100.0, None, Some(10080))],
+            account: "1297ef214ded1eeb0d9c1761e311b620516d8935abd9f29eeaa07b18cfe89a5c".into(),
+        };
+        let mut core = Core::new();
+        landed(&mut core, Method::OauthPersonal, &serde_json::to_string(&read)?);
+        let account = account_id("antigravity", "oauth-personal", Some("1297ef214ded1eeb0d9c1761e311b620516d8935abd9f29eeaa07b18cfe89a5c"));
+        let seen: Vec<(&str, &str, Option<f64>, Option<i64>, Option<&str>, Option<&str>)> =
+            core.state.limits.iter().map(|l| (l.id.as_str(), l.label.as_str(), l.used_percent, l.resets_at, l.window.as_deref(), l.account.as_deref())).collect();
+        assert_eq!(
+            seen,
+            [
+                ("gemini-5h", "Gemini · 5-hour", Some(9.0), Some(1_800_000_000_000), Some("5h"), Some(account.as_str())),
+                ("3p-weekly", "Claude & GPT (shared) · Weekly", Some(100.0), None, Some("7d"), Some(account.as_str())),
+            ]
+        );
+        assert_eq!(core.state.inventory.limits, Known::Ready);
+        landed(&mut core, Method::OauthPersonal, &serde_json::to_string(&Limits::failed(2))?);
+        assert!(core.state.limits.is_empty() && core.state.inventory.limits == Known::Unsupported);
+        Ok(())
+    }
+
+    #[test]
+    fn agy_t3code_a52_only_googles_sign_ins_ask_for_a_read() {
+        let mut core = Core::new();
+        assert!(!ask(&mut core, Some(Method::GeminiApiKey), true) && !ask(&mut core, Some(Method::AgentPlatform), false) && !ask(&mut core, None, true));
+        assert!(core.effects.is_empty());
+        assert!(ask(&mut core, Some(Method::OauthBusiness), true));
+        assert_eq!(core.effects, [Effect::AgyLimits { method: "oauth-business".into(), fresh: true }]);
+    }
+}
