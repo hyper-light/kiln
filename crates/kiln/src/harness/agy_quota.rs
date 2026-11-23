@@ -363,6 +363,42 @@ mod tests {
         Ok(())
     }
 
+    /// A paused Antigravity session asks Google at its check, where it used to go on blind, and goes on once the
+    /// window it waited for has room; an API key's session has no limits to read and goes on as before.
+    #[test]
+    fn agy_t3code_a55_a_paused_session_checks_its_limits_with_google_and_goes_on_when_they_have_room() -> anyhow::Result<()> {
+        let spec = super::super::session::Spec { kind: "antigravity".into(), ..Default::default() };
+        let mut a = super::super::acp::Acp::from_spec(&spec);
+        let mut core = Core::new();
+        a.start(&mut core);
+        assert!(core.effects.contains(&Effect::AgyLimits { method: "oauth-personal".into(), fresh: false }), "{:?}", core.effects);
+        assert_eq!(core.state.inventory.limits, Known::Loading);
+        let now = crate::util::now_ms();
+        let five_hours = Window { id: "gemini-5h".into(), label: "Gemini · 5-hour".into(), kind: kiln_ci::agy::quota::Kind::Session, used_percent: 100.0, resets_at: Some(now + 3_600_000), minutes: Some(300) };
+        let full = Limits::Read { checked_at: now, windows: vec![five_hours.clone()], account: "a".into() };
+        a.run_done(&mut core, JOB, Some(0), &serde_json::to_string(&full)?);
+        assert_eq!(core.state.inventory.limits, Known::Ready);
+        let hit = super::super::pause::Hit::from_limits(&core.state.limits, "usage limit reached", None, now);
+        assert_eq!((hit.window.as_deref(), hit.until), (Some("gemini-5h"), Some(now + 3_600_000)));
+        super::super::pause::hold(&mut core, super::super::pause::LIMIT, "harness", hit, None);
+        core.effects.clear();
+        if let Some(p) = core.state.pause.as_mut() {
+            p.checking = Some(now);
+        }
+        assert!(a.check_limits(&mut core));
+        assert_eq!(core.effects, [Effect::AgyLimits { method: "oauth-personal".into(), fresh: true }]);
+        let room = Limits::Read { checked_at: now, windows: vec![Window { used_percent: 4.0, resets_at: Some(now + 5 * 3_600_000), ..five_hours }], account: "a".into() };
+        a.run_done(&mut core, JOB, Some(0), &serde_json::to_string(&room)?);
+        assert!(core.state.pause.is_none());
+
+        let mut key = super::super::acp::Acp::from_spec(&spec).with_sign_in(Some("gemini-api-key".into()));
+        let mut core = Core::new();
+        key.start(&mut core);
+        assert!(!core.effects.iter().any(|e| matches!(e, Effect::AgyLimits { .. })) && core.state.inventory.limits == Known::Unsupported);
+        assert!(!key.check_limits(&mut core));
+        Ok(())
+    }
+
     #[test]
     fn agy_t3code_a52_only_googles_sign_ins_ask_for_a_read() {
         let mut core = Core::new();
