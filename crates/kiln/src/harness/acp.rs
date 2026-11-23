@@ -889,9 +889,13 @@ impl Acp {
         }
     }
 
-    /// A message refused here, never sent to agy (A62, A63, A36): shown with why.
+    /// A message refused here, never sent to agy (A36, A62, A63): shown with why, and given up as
+    /// never accepted.
     fn agy_refuse(&mut self, core: &mut Core, m: &QueueItem, words: &str) {
-        self.show(core, m, Delivery::Cancelled);
+        self.show(core, m, Delivery::Queued);
+        core.state.delivery.insert(m.id.clone(), Delivery::Cancelled);
+        core.input_cancelled(&m.id, super::admission::CancelReason::BeforeAcceptance);
+        core.touch_state();
         self.notice(core, Level::Warn, words);
     }
 
@@ -1820,7 +1824,8 @@ impl Acp {
     }
 
     /// A prompt to Antigravity: kiln's carried conversation once, the message with its attachments'
-    /// paths, then their blocks (A36, A37). During a turn it's a steer.
+    /// paths, then their blocks (A36, A37). During a turn it's a steer. A slash command of agy's own
+    /// goes alone, as upstream gives one no context (ADAPTER:9139, 9960).
     fn agy_write_prompt(&mut self, core: &mut Core, m: QueueItem, blocks: Vec<Value>) {
         let Some(s) = self.session.clone() else { return };
         self.empty = false;
@@ -1828,7 +1833,9 @@ impl Acp {
         let views: Vec<wire::prompt::Attachment<'_>> = m.attachments.iter().map(agy_attachment).collect();
         let text = wire::prompt::with_notes(&m.text, &views);
         let mut prompt = Vec::new();
-        if let Some(c) = self.context.take() {
+        if !m.text.trim_start().starts_with('/')
+            && let Some(c) = self.context.take()
+        {
             prompt.push(json!({"type": "text", "text": c}));
         }
         if !text.is_empty() {

@@ -66,14 +66,6 @@ impl Write {
             Write::Mode { id } => ("session/set_mode", json!({"sessionId": session, "modeId": id})),
         }
     }
-
-    /// The option it changes, where it changes one.
-    pub fn config_id(&self) -> Option<&str> {
-        match self {
-            Write::Config { id, .. } => Some(id),
-            Write::Mode { .. } => None,
-        }
-    }
 }
 
 /// A setting kiln wants of agy's session.

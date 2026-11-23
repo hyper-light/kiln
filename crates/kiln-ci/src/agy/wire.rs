@@ -357,9 +357,6 @@ pub const CANCEL_SECS: u64 = 15;
 /// A38: what Stop says when agy didn't end its prompt in time, and its process was stopped (RT:2645-2653).
 pub const CANCEL_FAILED: &str = "The ACP agent did not finish cancellation. Its process was stopped.";
 
-/// A38: how long Stop waits for the turn to end before it leaves it open (ADAPTER:2039-2040, 10778-10790).
-pub const STOP_CONFIRM_SECS: u64 = 10;
-
 /// A62: a message that compacts: `/compact` alone, with no attachments (ADAPTER:990-992).
 pub fn compacts(text: &str, attachments: usize) -> bool {
     trim(text) == "/compact" && attachments == 0
