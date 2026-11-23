@@ -2943,7 +2943,7 @@ mock-up, a small tool) as a page: see docs/previews.md.
   - **Its HOME.** agy keeps its settings, MCP servers, conversations and, with no D-Bus, its
     sign-in tokens under `$HOME`, and no variable of its own moves them. A harness sees its image
     read-only, so harness.json's run.env sets `HOME=/home/antigravity`, and that whole home is a
-    harness volume, the person's. It also sets `AGY_CLI_DISABLE_AUTO_UPDATE=true` (the pin is the
+    harness volume, the person's. It also sets `AGY_CLI_DISABLE_AUTO_UPDATE=1` (the pin is the
     version that runs) and `XDG_CACHE_HOME=/tmp/.cache` (caches on the harness's scratch).
   - **The Shards it needs.** One whose run.env's HOME replaces init's `HOME=/tmp` (Shards main
     997f4e47e, first released in v0.8.0). The Shards kiln carries has it: there's nothing to install.

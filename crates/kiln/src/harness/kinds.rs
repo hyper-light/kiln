@@ -130,6 +130,10 @@ impl Kind {
         if self.protocol == Protocol::Terminal {
             anyhow::bail!("{} has no structured mode; run it in a terminal ({})", self.name, self.program);
         }
+        // Antigravity starts on its private profile, as `agy_launch` makes it ready (agy-t3code A1-A9).
+        if self.id == "antigravity" {
+            anyhow::bail!("{} starts on its own profile (harness::agy_launch), never from here", self.name);
+        }
         let program = match &spec.program {
             Some(p) => std::path::PathBuf::from(p),
             None => self.find().ok_or_else(|| anyhow::anyhow!("{} ({}) is not installed on this machine", self.name, self.program))?,
@@ -210,12 +214,6 @@ impl Kind {
                 // machine: its link is shown wherever the person is (`crate::accounts`).
                 if self.id == "cursor" {
                     p.env("NO_OPEN_BROWSER", "1");
-                }
-                // What the sign-in kiln keeps for Antigravity reads (its key, its project).
-                if self.id == "antigravity"
-                    && let Some(s) = agy_sign_in(spec)
-                {
-                    p.envs(s.env);
                 }
             }
             // Its session, model, thinking level and mode's tools are flags (`pi::args`).
@@ -394,23 +392,30 @@ impl Kind {
 /// with (`gemini-api-key`, `agent-platform`), `gemini-api-key` the key, `project` Google Cloud's.
 pub const AGY_SIGN_IN: &str = ".gemini/antigravity-cli/kiln";
 
-/// How an Antigravity session signs in where kiln keeps it ([`AGY_SIGN_IN`]).
+/// How an Antigravity session signs in where kiln keeps it ([`AGY_SIGN_IN`]): its ACP sign-in method,
+/// and what that method reads, which its launch gives agy (agy-t3code A5, A7).
 #[derive(Debug, PartialEq, Eq)]
 pub struct AgySignIn {
-    /// Its ACP sign-in method.
     pub method: String,
-    /// What that method reads from agy's environment, where the session's own lacks it.
-    pub env: Vec<(&'static str, String)>,
+    /// `gemini-api-key`'s key.
+    pub key: String,
+    /// `agent-platform`'s Google Cloud project.
+    pub project: String,
 }
 
-/// How session `spec` signs in, where kiln keeps it on this machine ([`AGY_SIGN_IN`]); its own
-/// environment's key or project stays its own. None: as agy itself does (its Google account), and
-/// for an isolated session, which has its person's own home and none of this machine's.
+/// How session `spec` signs in, where kiln keeps it on this machine ([`AGY_SIGN_IN`]). None: as agy
+/// itself does (its Google account), and for an isolated session, which has its person's own home and
+/// none of this machine's.
 fn agy_sign_in(spec: &Spec) -> Option<AgySignIn> {
     if spec.isolation.is_some() || spec.container.is_some() {
         return None;
     }
-    agy_sign_in_at(&crate::os::home_dir().join(AGY_SIGN_IN), &spec.env)
+    agy_kept()
+}
+
+/// The sign-in kiln keeps for Antigravity on this machine ([`AGY_SIGN_IN`]).
+pub(crate) fn agy_kept() -> Option<AgySignIn> {
+    agy_sign_in_at(&crate::os::home_dir().join(AGY_SIGN_IN))
 }
 
 /// Session `spec` signs in as kiln keeps it on this machine ([`AGY_SIGN_IN`]), not as agy does itself.
@@ -418,26 +423,15 @@ pub(crate) fn agy_signs_in_as_kiln_keeps(spec: &Spec) -> bool {
     agy_sign_in(spec).is_some()
 }
 
-fn agy_sign_in_at(dir: &std::path::Path, env: &[(String, String)]) -> Option<AgySignIn> {
+fn agy_sign_in_at(dir: &std::path::Path) -> Option<AgySignIn> {
     let read = |name: &str| std::fs::read_to_string(dir.join(name)).ok().map(|s| s.trim().to_owned()).filter(|s| !s.is_empty());
-    let unset = |k: &str| !env.iter().any(|(n, _)| n == k);
     let method = read("method")?;
-    let mut out = Vec::new();
-    match method.as_str() {
-        "gemini-api-key" => {
-            let key = read("gemini-api-key")?;
-            if unset("GEMINI_API_KEY") {
-                out.push(("GEMINI_API_KEY", key));
-            }
-        }
-        "agent-platform" => {
-            if let Some(project) = read("project").filter(|_| unset("GOOGLE_CLOUD_PROJECT")) {
-                out.push(("GOOGLE_CLOUD_PROJECT", project));
-            }
-        }
+    let (key, project) = match method.as_str() {
+        "gemini-api-key" => (read("gemini-api-key")?, String::new()),
+        "agent-platform" => (String::new(), read("project").unwrap_or_default()),
         _ => return None,
-    }
-    Some(AgySignIn { method, env: out })
+    };
+    Some(AgySignIn { method, key, project })
 }
 
 /// kiln's own entries taken out of agy's global config in `dir` (`~/.gemini/config`), where kilns before its ACP server
@@ -729,6 +723,31 @@ fn set_env_over(p: &mut Process, spec: &Spec, user: &[(String, String)]) {
     for k in super::claude::SCRUB_ENV {
         p.env_remove(k);
     }
+}
+
+/// The whole environment [`set_env_over`] gives a harness of `spec` that starts in `cwd`, `PWD` as
+/// [`Kind::launch_over`] sets it, as name and value pairs: Antigravity's base (agy-t3code A5), which
+/// nothing past its plan's environment is inherited over. The session's mark and its git's signing
+/// variables are its spawn's, set after.
+pub(crate) fn base_env_over(spec: &Spec, user: &[(String, String)], cwd: &str) -> Vec<(String, String)> {
+    let mut scratch = Process::new("agy");
+    set_env_over(&mut scratch, spec, user);
+    if cfg!(unix) {
+        scratch.env("PWD", cwd);
+    }
+    let clean = spec.agentenv.as_ref().is_some_and(|e| e.base == super::agentenv::Base::Clean);
+    let lossy = |s: &std::ffi::OsStr| s.to_string_lossy().into_owned();
+    // As `Process` reads names: case-blind on Windows.
+    let same = |a: &str, b: &str| if cfg!(windows) { a.eq_ignore_ascii_case(b) } else { a == b };
+    let mut env: Vec<(String, String)> = if clean { Vec::new() } else { std::env::vars_os().map(|(k, v)| (lossy(&k), lossy(&v))).collect() };
+    for (k, v) in scratch.get_envs() {
+        let k = lossy(k);
+        env.retain(|(e, _)| !same(e, &k));
+        if let Some(v) = v {
+            env.push((k, lossy(v)));
+        }
+    }
+    env
 }
 
 /// Whether `name` is one of kiln's own variables (`KILN_*`).
@@ -1514,25 +1533,23 @@ mod tests {
     }
 
     /// The sign-in kiln keeps for Antigravity (`crate::accounts`) is what its sessions authenticate
-    /// with, and what that method reads goes in their environment, unless they were given it; an
+    /// with, and what that method reads goes to agy as its launch says (agy-t3code A5, A7); an
     /// isolated session has its person's own home, and none of this machine's.
     #[test]
     fn antigravitys_sign_in_kept_by_kiln_is_read_for_its_sessions() -> anyhow::Result<()> {
         let dir = tempfile::tempdir()?;
-        let at = |env: &[(String, String)]| agy_sign_in_at(dir.path(), env);
-        assert_eq!(at(&[]), None, "nothing kept: agy's own sign-in");
+        let at = || agy_sign_in_at(dir.path());
+        assert_eq!(at(), None, "nothing kept: agy's own sign-in");
         std::fs::write(dir.path().join("method"), "gemini-api-key\n")?;
-        assert_eq!(at(&[]), None, "a method without its key");
+        assert_eq!(at(), None, "a method without its key");
         std::fs::write(dir.path().join("gemini-api-key"), "AIza-synthetic")?;
-        assert_eq!(at(&[]), Some(AgySignIn { method: "gemini-api-key".into(), env: vec![("GEMINI_API_KEY", "AIza-synthetic".into())] }));
-        // A key the session was given itself is its own.
-        assert_eq!(at(&[("GEMINI_API_KEY".into(), "mine".into())]).map(|s| s.env), Some(Vec::new()));
+        assert_eq!(at(), Some(AgySignIn { method: "gemini-api-key".into(), key: "AIza-synthetic".into(), project: String::new() }));
         std::fs::write(dir.path().join("method"), "agent-platform")?;
-        assert_eq!(at(&[]), Some(AgySignIn { method: "agent-platform".into(), env: Vec::new() }), "no project: Google Cloud's own default");
+        assert_eq!(at(), Some(AgySignIn { method: "agent-platform".into(), key: String::new(), project: String::new() }), "no project: none in settings.json");
         std::fs::write(dir.path().join("project"), "my-project\n")?;
-        assert_eq!(at(&[]).map(|s| s.env), Some(vec![("GOOGLE_CLOUD_PROJECT", "my-project".to_owned())]));
+        assert_eq!(at().map(|s| s.project).as_deref(), Some("my-project"));
         std::fs::write(dir.path().join("method"), "oauth-personal")?;
-        assert_eq!(at(&[]), None, "only the methods kiln signs in with");
+        assert_eq!(at(), None, "only the methods kiln signs in with");
         let isolated = Spec { kind: "antigravity".into(), isolation: Some(super::super::session::Isolation::microvm()), ..Spec::default() };
         assert_eq!(agy_sign_in(&isolated), None, "an isolated session's sign-in is its person's own");
         assert!(!agy_signs_in_as_kiln_keeps(&isolated));

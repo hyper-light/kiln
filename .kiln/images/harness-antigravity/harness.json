@@ -6,7 +6,7 @@
     "command": ["agy", "acp"],
     "env": [
       "HOME=/home/antigravity",
-      "AGY_CLI_DISABLE_AUTO_UPDATE=true",
+      "AGY_CLI_DISABLE_AUTO_UPDATE=1",
       "XDG_CACHE_HOME=/tmp/.cache"
     ]
   }

@@ -126,8 +126,16 @@ pub async fn open(hub: &Arc<Hub>, agent: &str, o: Open) -> anyhow::Result<Beside
     let screen_command = command.clone().filter(|_| o.what == What::Screen);
     let start = screen_command.clone().filter(|_| kind.screen_takes_command);
     let mark = format!("{MARK}{agent}:{}{}", o.what.as_str(), screen_command.as_deref().map(|c| format!(":{c}")).unwrap_or_default());
+    // agy's own interface runs on its session's private profile, with the environment the session's agy gets and a run
+    // folder of its own, which kiln makes on that machine (`agy_launch::screen_main`; agy-t3code, Decisions, `/screen`):
+    // this kiln here, the one its machine's PATH finds there.
+    let kiln = match &machine {
+        None => crate::os::this_kiln().map_or_else(|_| "kiln".to_owned(), |p| p.to_string_lossy().into_owned()),
+        Some(_) => "kiln".to_owned(),
+    };
     let program: Vec<&str> = match o.what {
         What::Shell => Vec::new(),
+        What::Screen if kind.id == "antigravity" => vec![kiln.as_str(), super::agy_launch::SCREEN_ARG],
         What::Screen => kind.screen.to_vec(),
     };
     let line = command_line(windows, &info.cwd, &program, start.as_deref(), &mark);

@@ -1,0 +1,581 @@
+//! Antigravity's launch on this machine (agy-t3code A1-A9, A59, W1-W7, and `/screen`): its private
+//! profile, a run folder for each process, the BROWSER helper and its preflight, as t3code's driver
+//! makes them. What to do is `kiln_ci::agy::launch`'s; this is the disk and the processes.
+
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use kiln_ci::agy::launch::{self as plan, At, Auth, Clear, CopyStep, LinkKind, LinkStep, Seen, Stop, Stopping};
+use kiln_ci::agy::{ACCOUNT, Method, Os, Profile};
+
+pub use kiln_ci::agy::launch::BROWSER_ARG;
+
+use super::session::Spec;
+
+/// kiln's hidden subcommand that is agy's own interface on this machine's profile (`/screen`).
+pub const SCREEN_ARG: &str = "agy-screen";
+
+/// This machine's platform.
+pub fn os() -> Os {
+    if cfg!(windows) {
+        Os::Windows
+    } else if cfg!(target_os = "macos") {
+        Os::Macos
+    } else {
+        Os::Linux
+    }
+}
+
+/// This machine's one Antigravity account's folders, under kiln's per-machine state folder (A3):
+/// `~/.local/state/kiln` on Linux and macOS, `%LOCALAPPDATA%\kiln` on Windows.
+pub fn profile() -> Profile {
+    Profile::of(os(), &crate::os::state_home().join("kiln").to_string_lossy(), ACCOUNT)
+}
+
+/// How the account signs in, as kiln keeps it on this machine (`kinds::agy_kept`), else agy's own
+/// Google account.
+#[derive(Debug, Clone, Default)]
+struct Kept {
+    method: Option<Method>,
+    key: String,
+    project: String,
+}
+
+impl Kept {
+    fn read() -> Kept {
+        super::kinds::agy_kept().map(|s| Kept { method: Method::parse(&s.method), key: s.key, project: s.project }).unwrap_or_default()
+    }
+
+    fn auth(&self) -> Auth<'_> {
+        Auth { method: self.method.unwrap_or(Method::OauthPersonal), key: &self.key, project: &self.project, location: "" }
+    }
+}
+
+/// Antigravity made ready to start on this machine (A1-A9): found, its profile laid out and its
+/// BROWSER helper's preflight passed, with a run folder of its own.
+pub struct Ready {
+    exe: String,
+    profile: Profile,
+    base: Vec<(String, String)>,
+    kept: Kept,
+    browser: plan::Browser,
+    ca_bundle: Option<String>,
+    cwd: String,
+    run: RunDir,
+}
+
+impl Ready {
+    fn launch(&self) -> plan::Launch<'_> {
+        plan::Launch {
+            os: os(),
+            exe: &self.exe,
+            profile: &self.profile,
+            temp: &self.run.0,
+            cwd: &self.cwd,
+            base: &self.base,
+            auth: self.kept.auth(),
+            browser: &self.browser.command,
+            ca_bundle: self.ca_bundle.as_deref(),
+            login: false,
+        }
+    }
+
+    /// Its ACP server's process for a conversation, unspawned, with nothing inherited past its plan's
+    /// environment, and the run folder that ends with it (A2-A6, W1, W2).
+    pub fn process(self) -> (std::process::Command, RunDir) {
+        let planned = plan::plan(&self.launch());
+        let mut p = std::process::Command::new(&planned.program);
+        args(&mut p, &planned);
+        p.current_dir(&planned.cwd).env_clear().envs(planned.env);
+        (p, self.run)
+    }
+
+    /// agy's own interface, `agy` with no arguments, with the environment and folder its ACP server gets (`/screen`).
+    fn screen(self) -> (std::process::Command, RunDir) {
+        let env = plan::env(&self.launch());
+        let mut p = std::process::Command::new(&self.exe);
+        p.current_dir(&self.cwd).env_clear().envs(env);
+        (p, self.run)
+    }
+}
+
+/// The plan's arguments: on Windows, cmd.exe's go into the command line as they are (W1).
+fn args(p: &mut std::process::Command, planned: &plan::Plan) {
+    #[cfg(windows)]
+    if planned.verbatim {
+        use std::os::windows::process::CommandExt as _;
+        for a in &planned.args {
+            p.raw_arg(a);
+        }
+        return;
+    }
+    p.args(&planned.args);
+}
+
+/// A process's own temp folder (A6): `run-XXXXXX` under the account's runtime temp root, its user's
+/// alone, deleted once the process has ended ([`RunDir::remove`]). One handed on with its process
+/// (an upgrade) goes with it, unknown to its new owner: a later start of kiln deletes it once nothing
+/// runs from it ([`retire_once`]).
+#[derive(Debug)]
+pub struct RunDir(String);
+
+impl RunDir {
+    pub async fn remove(self) {
+        let dir = self.0;
+        let _ = crate::rt::blocking(move || std::fs::remove_dir_all(dir)).await;
+    }
+}
+
+/// [`Ready`] for a session of `spec`, whose environment kiln makes as for every harness: agy's base (A5).
+pub async fn ready(spec: &Spec) -> anyhow::Result<Ready> {
+    let cwd = super::session::resolve_cwd(spec.cwd.as_deref());
+    anyhow::ensure!(Path::new(&cwd).is_dir(), "{cwd} is not a directory on this machine");
+    let base = super::kinds::base_env_over(spec, &super::agentenv::said(), &cwd);
+    prepare(spec.program.clone(), base, cwd).await
+}
+
+/// What t3code's driver does before each launch (DRV:236-300): the sign-in checked, agy found, the
+/// profile laid out once its preflight passed (AUTHSUP:393-544), leftovers of earlier kilns retired
+/// once (A6), and a run folder made.
+async fn prepare(configured: Option<String>, base: Vec<(String, String)>, cwd: String) -> anyhow::Result<Ready> {
+    let os = os();
+    let (kept, exe, ca_bundle, base) = crate::rt::blocking(move || -> anyhow::Result<_> {
+        let kept = Kept::read();
+        if let Some(why) = kept.auth().issue() {
+            anyhow::bail!(why);
+        }
+        let exe = find(configured.as_deref(), &base)?;
+        let ca_bundle = plan::ca_bundle(os, &base, |p| Path::new(p).exists());
+        Ok((kept, exe, ca_bundle, base))
+    })
+    .await??;
+    let browser = plan::browser(os, &crate::os::this_kiln()?.to_string_lossy())?;
+    let profile = profile();
+    let env = plan::env(&plan::Launch {
+        os,
+        exe: &exe,
+        profile: &profile,
+        temp: &profile.tmp_root,
+        cwd: &cwd,
+        base: &base,
+        auth: kept.auth(),
+        browser: &browser.command,
+        ca_bundle: ca_bundle.as_deref(),
+        login: false,
+    });
+    preflight(&browser, env).await?;
+    let (laid, settings) = (profile.clone(), plan::settings(&kept.auth()));
+    let home = plan::home(os, &base, &crate::os::home_dir().to_string_lossy());
+    let (run, retired) = crate::rt::blocking(move || -> anyhow::Result<_> {
+        // Before its folders are made again: a retired temp root is made anew.
+        let retired = retire_once(&laid);
+        lay_out(&laid, &settings, &home)?;
+        let run = temp_dir(Path::new(&laid.tmp_root), plan::RUN_PREFIX).map_err(|_| anyhow::anyhow!("Could not create an Antigravity runtime temp directory."))?;
+        Ok((RunDir(run.to_string_lossy().into_owned()), retired))
+    })
+    .await??;
+    if !retired.is_empty() {
+        drop(crate::rt::spawn(async move {
+            let _ = crate::rt::blocking(move || {
+                for dir in retired {
+                    let _ = std::fs::remove_dir_all(dir);
+                }
+            })
+            .await;
+        }));
+    }
+    Ok(Ready { exe, profile, base, kept, browser, ca_bundle, cwd, run })
+}
+
+/// The BROWSER helper run once before a launch, directly with agy's environment and no shell (A9;
+/// AUTHSUP:474-512).
+async fn preflight(browser: &plan::Browser, env: Vec<(String, String)>) -> anyhow::Result<()> {
+    let mut helper = std::process::Command::new(&browser.helper);
+    helper.args(plan::PREFLIGHT_ARGS).env_clear().envs(env);
+    match crate::proc::output(helper, plan::PREFLIGHT_WITHIN).await {
+        Ok(out) if plan::preflight_passed(out.status.code(), &out.stdout, &out.stderr) => Ok(()),
+        // `output`'s own failures are its spawn's and its pipes'; its timeout is none of those.
+        Err(e) if e.downcast_ref::<std::io::Error>().is_none() => anyhow::bail!("Antigravity browser suppression verification timed out."),
+        _ => anyhow::bail!("Antigravity browser suppression could not be verified."),
+    }
+}
+
+/// The profile's folders, private (0700) except on Windows, its settings, and its links and copies
+/// (A3, A7, A8, W3, W4; AUTHSUP:514-542).
+fn lay_out(profile: &Profile, settings: &str, home: &str) -> anyhow::Result<()> {
+    let os = os();
+    let acp = profile.app_data(os);
+    for dir in [&profile.dir, &acp, &profile.tmp_root] {
+        private_dirs(Path::new(dir))?;
+    }
+    std::fs::write(Path::new(&acp).join("settings.json"), settings).map_err(|_| anyhow::anyhow!("The Antigravity profile settings could not be written."))?;
+    for link in plan::links(os, &profile.dir, home) {
+        let step = plan::link_step(&link, Path::new(&link.to).exists(), &at(&link.at));
+        if let Err(e) = carry_out(&link, step) {
+            tracing::warn!(link = %link.at, target = %link.to, error = %e, "Antigravity's user configuration is not linked into its profile");
+        }
+    }
+    copy_rules(os, profile, home);
+    Ok(())
+}
+
+fn private_dirs(dir: &Path) -> anyhow::Result<()> {
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    builder.create(dir).map_err(|_| anyhow::anyhow!("The Antigravity profile directory could not be created."))?;
+    #[cfg(unix)]
+    std::fs::set_permissions(dir, std::os::unix::fs::PermissionsExt::from_mode(0o700)).map_err(|_| anyhow::anyhow!("The Antigravity profile directory permissions could not be set."))?;
+    Ok(())
+}
+
+/// A new folder `<prefix>XXXXXX` in `parent`, its user's alone, as `mkdtemp` makes one: a taken name
+/// is drawn again, as often as glibc's `mkdtemp` draws (`ATTEMPTS_MIN`, 62³: sysdeps/posix/tempname.c).
+fn temp_dir(parent: &Path, prefix: &str) -> std::io::Result<PathBuf> {
+    for _ in 0..62 * 62 * 62 {
+        let dir = parent.join(plan::temp_name(prefix, rand::random()));
+        let mut builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+        match builder.create(&dir) {
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            made => return made.map(|()| dir),
+        }
+    }
+    Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, "every temp folder name tried was taken"))
+}
+
+/// What is at a link's path, links not followed.
+fn at(path: &str) -> At {
+    match std::fs::symlink_metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => At::Nothing,
+        Err(_) => At::Other,
+        Ok(m) if m.file_type().is_symlink() => match std::fs::read_link(path) {
+            Ok(to) => At::Link(Path::new(path).parent().map_or_else(|| to.clone(), |dir| dir.join(&to)).to_string_lossy().into_owned()),
+            Err(_) => At::Other,
+        },
+        Ok(m) if m.is_dir() => At::Dir,
+        Ok(_) => At::Other,
+    }
+}
+
+fn carry_out(link: &plan::Link, step: LinkStep) -> std::io::Result<()> {
+    match step {
+        LinkStep::Leave => Ok(()),
+        LinkStep::Blocked => Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, "the profile keeps a file or folder of its own there")),
+        LinkStep::Unlink => unlink(&link.at),
+        LinkStep::Make { clear } => {
+            match clear {
+                Some(Clear::Link) => unlink(&link.at)?,
+                // rmdir: a folder with anything in it stays, and nothing is linked.
+                Some(Clear::Dir) => std::fs::remove_dir(&link.at)?,
+                None => {}
+            }
+            if let Some(dir) = Path::new(&link.at).parent() {
+                std::fs::create_dir_all(dir)?;
+            }
+            make_link(&link.to, &link.at, link.kind)
+        }
+    }
+}
+
+/// A link taken away, not what it points to. Windows takes a directory link away as a folder.
+fn unlink(at: &str) -> std::io::Result<()> {
+    std::fs::remove_file(at).or_else(|e| if cfg!(windows) { std::fs::remove_dir(at) } else { Err(e) })
+}
+
+#[cfg(unix)]
+fn make_link(to: &str, at: &str, _kind: LinkKind) -> std::io::Result<()> {
+    std::os::unix::fs::symlink(to, at)
+}
+
+/// Windows: the skill folders as junctions, which need no privilege a symbolic link does (W3), made as
+/// kiln places skills (`skills::place`).
+#[cfg(windows)]
+fn make_link(to: &str, at: &str, kind: LinkKind) -> std::io::Result<()> {
+    match kind {
+        LinkKind::Junction => {
+            let out = std::process::Command::new("cmd").args(["/C", "mklink", "/J"]).arg(at).arg(to).output()?;
+            if out.status.success() { Ok(()) } else { Err(std::io::Error::other(String::from_utf8_lossy(&out.stderr).into_owned())) }
+        }
+        LinkKind::Dir => std::os::windows::fs::symlink_dir(to, at),
+        LinkKind::File => std::os::windows::fs::symlink_file(to, at),
+    }
+}
+
+/// Windows: the person's rule files copied in on each launch, a copy the profile changed kept, with
+/// kiln's record of what it copied (W4; AUTHSUP:340-391).
+fn copy_rules(os: Os, profile: &Profile, home: &str) {
+    let copies = plan::copies(os, &profile.dir, home);
+    if copies.is_empty() {
+        return;
+    }
+    let record_at = Path::new(&profile.dir).join(plan::COPIES_RECORD);
+    let mut record = plan::read_copies(std::fs::read_to_string(&record_at).ok().as_deref());
+    for c in copies {
+        let recorded = record.iter().find(|(k, _)| *k == c.key).map(|(_, v)| v.clone());
+        let current = std::fs::read_to_string(&c.at).ok();
+        let source = std::fs::read_to_string(&c.from).ok();
+        let done = match plan::copy_step(recorded.as_deref(), current.as_deref(), source.as_deref()) {
+            CopyStep::Own | CopyStep::Gone { remove: false } => Ok(None),
+            CopyStep::Gone { remove: true } => std::fs::remove_file(&c.at).map(|()| None),
+            CopyStep::Write => {
+                let text = source.unwrap_or_default();
+                Path::new(&c.at).parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|()| std::fs::write(&c.at, &text)).map(|()| Some(text))
+            }
+        };
+        match done {
+            Ok(copied) => {
+                record.retain(|(k, _)| *k != c.key);
+                record.extend(copied.map(|text| (c.key.clone(), text)));
+            }
+            Err(e) => tracing::warn!(file = %c.at, source = %c.from, error = %e, "Antigravity's user configuration is not copied into its profile"),
+        }
+    }
+    if let Err(e) = std::fs::write(&record_at, plan::copies_text(&record)) {
+        tracing::warn!(error = %e, "Antigravity's record of the rule files it copied could not be written");
+    }
+}
+
+static RETIRED_ONCE: std::sync::Once = std::sync::Once::new();
+
+/// Once a kiln process, before its first agy starts, the leftovers of earlier ones moved aside (A6;
+/// DRV:201-210; FILES:174-201). kiln keeps agy running through its own upgrades and hands it between
+/// its runners, so a run folder a live process still has as its temp folder stays. What was moved
+/// aside, and older retirees, are returned, to be deleted off the start's path.
+fn retire_once(profile: &Profile) -> Vec<PathBuf> {
+    let mut old = Vec::new();
+    RETIRED_ONCE.call_once(|| {
+        let live = live_temps();
+        for root in [PathBuf::from(&profile.tmp_root), Path::new(&profile.app_data(os())).join("tmp")] {
+            old.extend(retire(&root, &live));
+        }
+    });
+    old
+}
+
+fn retire(root: &Path, live: &[PathBuf]) -> Vec<PathBuf> {
+    let (Some(parent), Some(name)) = (root.parent(), root.file_name().and_then(|n| n.to_str())) else { return Vec::new() };
+    let prefix = format!("{name}{}", plan::RETIRED);
+    if root.exists() {
+        let runs: Vec<String> = std::fs::read_dir(root).map(|d| d.flatten().filter_map(|e| e.file_name().to_str().map(str::to_owned)).collect()).unwrap_or_default();
+        let marked: Vec<(&str, bool)> = runs.iter().map(|r| (r.as_str(), live.iter().any(|l| l.starts_with(root.join(r))))).collect();
+        match plan::retire(&marked) {
+            plan::Retire::Root => match temp_dir(parent, &prefix) {
+                Ok(aside) if std::fs::rename(root, aside.join("runtime")).is_ok() => {}
+                _ => {
+                    let _ = std::fs::remove_dir_all(root);
+                }
+            },
+            plan::Retire::Runs(dead) if !dead.is_empty() => {
+                if let Ok(aside) = temp_dir(parent, &prefix) {
+                    for d in dead {
+                        let _ = std::fs::rename(root.join(d), aside.join(d));
+                    }
+                }
+            }
+            plan::Retire::Runs(_) => {}
+        }
+    }
+    std::fs::read_dir(parent).map(|d| d.flatten().filter(|e| e.file_name().to_str().is_some_and(|n| n.starts_with(&prefix))).map(|e| e.path()).collect()).unwrap_or_default()
+}
+
+/// The temp folders this user's live processes have (`TMPDIR`, or `TEMP` and `TMP` on Windows).
+fn live_temps() -> Vec<PathBuf> {
+    use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
+    let mut sys = System::new();
+    sys.refresh_processes_specifics(ProcessesToUpdate::All, true, ProcessRefreshKind::nothing().with_environ(UpdateKind::Always));
+    let names: &[&str] = if cfg!(windows) { &["TEMP", "TMP"] } else { &["TMPDIR"] };
+    sys.processes()
+        .values()
+        .flat_map(|p| p.environ().iter())
+        .filter_map(|kv| {
+            let kv = kv.to_string_lossy();
+            let (k, v) = kv.split_once('=')?;
+            names.iter().any(|n| if cfg!(windows) { k.eq_ignore_ascii_case(n) } else { k == *n }).then(|| PathBuf::from(v))
+        })
+        .collect()
+}
+
+/// agy on this machine (A1, W1, W6): the configured executable, the managed runtime, then `agy` on the
+/// base's `PATH`, entry by entry.
+fn find(configured: Option<&str>, base: &[(String, String)]) -> anyhow::Result<String> {
+    let home = crate::os::home_dir().to_string_lossy().into_owned();
+    let cwd = std::env::current_dir().map(|d| d.to_string_lossy().into_owned()).unwrap_or_default();
+    let versions = managed_versions();
+    let f = plan::Find { os: os(), configured, home: &home, env: base, cwd: &cwd, versions: versions.as_deref() };
+    match plan::find(&f, managed_runtime, seen)? {
+        plan::Found::Exe(exe) => Ok(exe),
+        plan::Found::Release(id) => managed_release(&id),
+    }
+}
+
+/// What is at `path`, links followed (A1).
+fn seen(path: &str) -> Option<Seen> {
+    let meta = std::fs::metadata(path).ok()?;
+    let real = std::fs::canonicalize(path).ok().map(|r| r.to_string_lossy().into_owned());
+    #[cfg(unix)]
+    let (runnable, exec_bits) = {
+        use std::os::unix::fs::PermissionsExt as _;
+        (rustix::fs::access(path, rustix::fs::Access::EXEC_OK).is_ok(), meta.permissions().mode() & 0o111 != 0)
+    };
+    #[cfg(not(unix))]
+    let (runnable, exec_bits) = (true, true);
+    Some(Seen { file: meta.is_file(), runnable, exec_bits, real })
+}
+
+/// The managed runtime's executable where its `active.json` names one, or why it can't run (A15). kiln's
+/// managed installs answer here; until they do, there is none.
+fn managed_runtime() -> Option<Result<String, String>> {
+    None
+}
+
+/// The realpath of the managed runtime's `versions` folder, where it exists (A15).
+fn managed_versions() -> Option<String> {
+    None
+}
+
+/// Managed release `id`'s executable, reached through another path (A1, A15).
+fn managed_release(id: &str) -> anyhow::Result<String> {
+    anyhow::bail!("Antigravity's managed release {id} is not installed here")
+}
+
+/// Antigravity in a microVM of its own (A19): its profile in its person's volume, at the path its
+/// image's home has there, laid out private with its settings from here, and the flags and
+/// environment that need nothing of this machine's (`kiln_ci::agy::launch::microvm`).
+pub async fn in_microvm(layout: &super::isolated::home::Layout, args: &mut Vec<String>, env: &mut Vec<(String, String)>) {
+    let profile = Profile::of(Os::Linux, &format!("{}/.local/state/kiln", layout.guest_home().trim_end_matches('/')), ACCOUNT);
+    let (flags, agy_env) = plan::microvm(&profile, env, Auth::PERSONAL);
+    // Outside its volumes is its microVM's scratch, which kiln never makes.
+    let in_volume = |guest: &str| layout.host_of(guest).filter(|at| layout.mounts().iter().any(|m| at.starts_with(&m.host)));
+    let app_data = profile.app_data(Os::Linux);
+    let dirs: Vec<PathBuf> = [profile.dir.as_str(), app_data.as_str()].into_iter().filter_map(in_volume).collect();
+    let settings = in_volume(&format!("{app_data}/settings.json"));
+    let laid = crate::rt::blocking(move || -> anyhow::Result<()> {
+        for dir in &dirs {
+            private_dirs(dir)?;
+        }
+        if let Some(at) = settings {
+            std::fs::write(at, plan::settings(&Auth::PERSONAL))?;
+        }
+        Ok(())
+    })
+    .await;
+    if let Err(e) = laid.and_then(|r| r) {
+        tracing::warn!(error = %format!("{e:#}"), "Antigravity's profile in its person's volume couldn't be laid out");
+    }
+    args.extend(flags);
+    *env = agy_env;
+}
+
+/// Stops agy as t3code's spawner does (A59, W7): `kiln_ci::agy::launch::stopping` says how.
+pub async fn stop(p: &mut crate::proc::Duplex, why: Stop) {
+    match plan::stopping(os(), why) {
+        Stopping::Group { kill_after: Some(after), .. } => p.terminate(after),
+        Stopping::Group { kill_after: None, wait } => {
+            if let Some(pid) = p.host_pid() {
+                crate::proc::term_group(pid);
+            }
+            if wait {
+                let _ = (&mut p.exit).await;
+            }
+        }
+        Stopping::Tree { wait } => {
+            p.terminate(Duration::ZERO);
+            if wait {
+                let _ = (&mut p.exit).await;
+            }
+        }
+        Stopping::Nothing => {}
+    }
+}
+
+/// agy ended by itself: what it left in its process group gets SIGTERM, and nothing more (A59;
+/// SPAWN:681-688, 711-719).
+pub fn ended(pid: u32) {
+    if let Stopping::Group { .. } = plan::stopping(os(), Stop::Exited) {
+        crate::proc::term_group(pid);
+    }
+}
+
+/// `kiln agy-browser <url>`, agy's BROWSER (A9): the marker line with the URL as JSON on stderr, and
+/// exit 0 however that write goes, so agy's Python never falls back to a real browser (AUTHSUP:55-59).
+pub fn browser_main(url: Option<std::ffi::OsString>) -> std::process::ExitCode {
+    let url = url.map(|u| u.to_string_lossy().into_owned()).unwrap_or_default();
+    let _ = std::io::stderr().write_all(plan::marker_line(&url).as_bytes());
+    std::process::ExitCode::SUCCESS
+}
+
+/// `kiln agy-screen`: agy's own interface (`agy`, no arguments) in this terminal, on this machine's
+/// Antigravity profile, with the environment a session's agy gets and a run folder of its own
+/// (Decisions, `/screen`). Its exit code is agy's.
+pub fn screen_main() -> std::process::ExitCode {
+    crate::rt::configure(crate::rt::Profile::tool());
+    match crate::rt::block_on(screen()) {
+        Ok(code) => code,
+        Err(e) => {
+            let _ = writeln!(std::io::stderr(), "kiln: {e:#}");
+            std::process::ExitCode::FAILURE
+        }
+    }
+}
+
+async fn screen() -> anyhow::Result<std::process::ExitCode> {
+    let lossy = |s: std::ffi::OsString| s.to_string_lossy().into_owned();
+    let base: Vec<(String, String)> = std::env::vars_os().map(|(k, v)| (lossy(k), lossy(v))).collect();
+    let cwd = lossy(std::env::current_dir()?.into_os_string());
+    let (mut agy, run) = prepare(None, base, cwd).await?.screen();
+    let status = crate::rt::blocking(move || agy.status()).await;
+    run.remove().await;
+    let code = status??.code().and_then(|c| u8::try_from(c).ok()).unwrap_or(1);
+    Ok(std::process::ExitCode::from(code))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A3, A7: a launch lays the profile out private, its settings rewritten every time, and a run
+    /// folder of its own; the link to a person's skills is made only while they have them.
+    #[cfg(unix)]
+    #[test]
+    fn agy_t3code_a3_a7_a8_a_launch_lays_out_a_private_profile() -> anyhow::Result<()> {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir()?;
+        let state = dir.path().join("state");
+        let home = dir.path().join("home");
+        std::fs::create_dir_all(home.join(".gemini/config/skills"))?;
+        let profile = Profile::of(Os::Linux, &state.to_string_lossy(), ACCOUNT);
+        lay_out(&profile, &plan::settings(&Auth::PERSONAL), &home.to_string_lossy())?;
+        for d in [&profile.dir, &profile.app_data(Os::Linux), &profile.tmp_root] {
+            anyhow::ensure!(std::fs::metadata(d)?.permissions().mode() & 0o777 == 0o700, "{d} isn't its user's alone");
+        }
+        let settings = Path::new(&profile.app_data(Os::Linux)).join("settings.json");
+        anyhow::ensure!(std::fs::read_to_string(&settings)? == "{\"auth\":{\"type\":\"oauth-personal\"}}\n");
+        let skills = Path::new(&profile.dir).join("config/skills");
+        anyhow::ensure!(std::fs::read_link(&skills)? == home.join(".gemini/config/skills"));
+        anyhow::ensure!(std::fs::symlink_metadata(Path::new(&profile.dir).join("AGENTS.md")).is_err(), "a rule file the person hasn't is never linked");
+        let run = temp_dir(Path::new(&profile.tmp_root), plan::RUN_PREFIX)?;
+        anyhow::ensure!(run.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.len() == 10 && n.starts_with("run-")));
+        anyhow::ensure!(std::fs::metadata(&run)?.permissions().mode() & 0o777 == 0o700);
+        Ok(())
+    }
+
+    /// A6: a start moves aside what no live process runs from, and keeps what one does.
+    #[test]
+    fn agy_t3code_a6_a_start_retires_only_what_nothing_runs_from() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path().join("ac0a3dfd6ddd");
+        std::fs::create_dir_all(root.join("run-live00"))?;
+        std::fs::create_dir_all(root.join("run-dead00"))?;
+        let old = retire(&root, &[root.join("run-live00")]);
+        anyhow::ensure!(root.join("run-live00").is_dir(), "a live agy's folder was moved");
+        anyhow::ensure!(!root.join("run-dead00").exists());
+        anyhow::ensure!(old.len() == 1 && old.iter().all(|o| o.join("run-dead00").is_dir()), "{old:?}");
+        let old = retire(&root, &[]);
+        anyhow::ensure!(!root.exists() && old.len() == 2 && old.iter().any(|o| o.join("runtime/run-live00").is_dir()), "{old:?}");
+        Ok(())
+    }
+}
