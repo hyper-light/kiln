@@ -99,6 +99,7 @@ impl Client {
             body: Payload::None,
             timeout: Some(DEFAULT_TIMEOUT),
             reach: None,
+            own_head: false,
         }
     }
 
@@ -170,6 +171,9 @@ pub struct RequestBuilder<'c> {
     /// ([`RequestBuilder::followed`]).
     timeout: Option<Duration>,
     reach: Option<super::io::Reach>,
+    /// Its headers are its whole head, in their order: no `host` or `user-agent` of the client's
+    /// ([`RequestBuilder::own_head`]).
+    own_head: bool,
 }
 
 impl RequestBuilder<'_> {
@@ -181,6 +185,13 @@ impl RequestBuilder<'_> {
 
     pub fn header(mut self, name: &str, value: &str) -> Self {
         self.headers.push((name.to_owned(), value.to_owned()));
+        self
+    }
+
+    /// Its headers alone make its head, in the order they were added: the client puts no `host`
+    /// or `user-agent` of its own before them (an Antigravity quota read's, agy-t3code A56).
+    pub fn own_head(mut self) -> Self {
+        self.own_head = true;
         self
     }
 
@@ -286,6 +297,7 @@ impl RequestBuilder<'_> {
             body,
             timeout: self.timeout,
             reach: self.reach.clone(),
+            own_head: self.own_head,
         })
     }
 
@@ -307,12 +319,11 @@ impl RequestBuilder<'_> {
             Payload::Stream(rx) => channel_body(rx),
             Payload::Reopen(open) => channel_body(open()?),
         };
-        let mut req = http::Request::builder()
-            .method(self.method.as_http())
-            .uri(path)
-            .header(header::HOST, authority)
-            .header(header::USER_AGENT, self.client.user_agent)
-            .body(body)?;
+        let mut req = http::Request::builder().method(self.method.as_http()).uri(path);
+        if !self.own_head {
+            req = req.header(header::HOST, authority).header(header::USER_AGENT, self.client.user_agent);
+        }
+        let mut req = req.body(body)?;
         for (k, v) in &self.headers {
             let (Ok(name), Ok(value)) = (HeaderName::from_bytes(k.as_bytes()), HeaderValue::from_str(v)) else {
                 anyhow::bail!("invalid header {k}");
@@ -487,6 +498,46 @@ mod tests {
         })?;
         let bodies = server.join().map_err(|_| anyhow::anyhow!("the server thread panicked"))??;
         anyhow::ensure!(bodies.len() == 2 && bodies.iter().all(|b| *b == content), "the file went whole each time: {:?} of {}", bodies.iter().map(Vec::len).collect::<Vec<_>>(), content.len());
+        Ok(())
+    }
+
+    /// agy-t3code A56: a request with its own head goes out with its headers alone, in their order, nothing of the
+    /// client's added: an Antigravity quota POST, byte for byte as Google reads it.
+    #[test]
+    fn agy_t3code_a56_a_request_with_its_own_head_carries_its_headers_alone_in_their_order() -> anyhow::Result<()> {
+        use std::io::{Read as _, Write as _};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+        let addr = listener.local_addr()?;
+        let server = std::thread::spawn(move || -> anyhow::Result<String> {
+            let (mut s, _) = listener.accept()?;
+            s.set_read_timeout(Some(std::time::Duration::from_secs(10)))?;
+            let (mut got, mut buf) = (Vec::new(), [0u8; 4096]);
+            while !got.ends_with(b"\r\n\r\n{}") {
+                let n = s.read(&mut buf)?;
+                if n == 0 {
+                    break;
+                }
+                got.extend_from_slice(buf.get(..n).unwrap_or_default());
+            }
+            s.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{}")?;
+            Ok(String::from_utf8_lossy(&got).into_owned())
+        });
+        let trace = kiln_ci::agy::http::Trace { trace: "0af7651916cd43dd8448eb211c80319c".into(), parent: "c2fb0f5bdd8d4f4a".into(), span: "00f067aa0ba902b7".into() };
+        let ua = kiln_ci::agy::http::user_agent("0.2.0", kiln_ci::agy::Os::Linux, kiln_ci::agy::Arch::X64);
+        let head = kiln_ci::agy::http::headers(kiln_ci::agy::http::Request::Quota { token: "tok", body_len: 2 }, "cloudcode-pa.googleapis.com", &ua, &trace);
+        crate::rt::block_on(async move {
+            let c = Client::public()?;
+            let mut req = c.post(&format!("http://{addr}/v1internal:retrieveUserQuotaSummary")).own_head();
+            for (name, value) in &head {
+                req = req.header(name, value);
+            }
+            let r = req.body("{}").send().await?;
+            anyhow::ensure!(r.status() == 200, "answered {}", r.status());
+            Ok(())
+        })?;
+        let got = server.join().map_err(|_| anyhow::anyhow!("the server thread panicked"))??;
+        let want = "POST /v1internal:retrieveUserQuotaSummary HTTP/1.1\r\nhost: cloudcode-pa.googleapis.com\r\nconnection: keep-alive\r\nauthorization: Bearer tok\r\nuser-agent: kiln/0.2.0 (os_type=linux; arch=x64)\r\ncontent-type: application/json\r\nb3: 0af7651916cd43dd8448eb211c80319c-00f067aa0ba902b7-1-c2fb0f5bdd8d4f4a\r\ntraceparent: 00-0af7651916cd43dd8448eb211c80319c-00f067aa0ba902b7-01\r\naccept: */*\r\naccept-language: *\r\nsec-fetch-mode: cors\r\naccept-encoding: gzip, deflate\r\ncontent-length: 2\r\n\r\n{}";
+        anyhow::ensure!(got == want, "sent {got:?}");
         Ok(())
     }
 
