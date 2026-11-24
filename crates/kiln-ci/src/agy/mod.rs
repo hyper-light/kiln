@@ -5,6 +5,7 @@
 
 use sha2::{Digest, Sha256};
 
+pub mod account;
 pub mod helper;
 pub mod http;
 pub mod install;
