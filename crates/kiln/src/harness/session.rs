@@ -3976,7 +3976,7 @@ fn effects(s: &Arc<Session>, kind: &'static Kind, files: &Files, done: &crate::m
                             s.spec.lock().resume = None;
                             core.state.queue.insert(0, super::model::QueueItem { id: crate::util::new_id(), text: format!("The conversation was rewound here. What it is now:\n\n{transcript}\n\nGo on from the last message."), at: Core::now(), attachments: Vec::new(), overrides: None, reply_to: None });
                             super::goback::notice(&mut core, super::model::Level::Info, format!("Rewound to \"{words}\": {did}. The agent starts again with the conversation up to here."));
-                            restart = Some(None);
+                            asked.restart = Some(None);
                         }
                         core.touch_state();
                     }
