@@ -13,8 +13,12 @@ use super::Method;
 pub mod ask;
 pub mod files;
 pub mod link;
+pub mod outcome;
 pub mod prompt;
+pub mod reads;
+pub mod records;
 pub mod settings;
+pub mod turn;
 
 /// An error kiln answers one of agy's requests with, or refuses one of its own with: JSON-RPC's code and message.
 #[derive(Debug, Clone, PartialEq, Eq)]
