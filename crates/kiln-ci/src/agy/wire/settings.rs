@@ -58,10 +58,11 @@ pub enum Write {
 }
 
 impl Write {
-    /// Its method and params: a boolean option's carries `"type":"boolean"` (RT:2270-2284, 2958-2962).
+    /// Its method and params: a boolean option's carries `"type":"boolean"`, last, as its schema has it (RT:2270-2284,
+    /// 2958-2962; packages/effect-acp/src/_generated/schema.gen.ts:2962-2980).
     pub fn request(&self, session: &str) -> (&'static str, Value) {
         match self {
-            Write::Config { id, value: ConfigValue::Flag(b) } => ("session/set_config_option", json!({"sessionId": session, "configId": id, "type": "boolean", "value": b})),
+            Write::Config { id, value: ConfigValue::Flag(b) } => ("session/set_config_option", json!({"sessionId": session, "configId": id, "value": b, "type": "boolean"})),
             Write::Config { id, value: ConfigValue::Text(t) } => ("session/set_config_option", json!({"sessionId": session, "configId": id, "value": t})),
             Write::Mode { id } => ("session/set_mode", json!({"sessionId": session, "modeId": id})),
         }
@@ -293,6 +294,19 @@ mod tests {
         let written = step(&flag, None, &Want::Option { id: "deep".into(), value: ConfigValue::Flag(true) });
         assert_eq!(written.as_ref().ok().and_then(|s| match s { Step::Write(w) => Some(w.request("s1")), _ => None }), Some(("session/set_config_option", json!({"sessionId": "s1", "configId": "deep", "type": "boolean", "value": true}))));
         assert_eq!(step(&flag, None, &Want::Option { id: "deep".into(), value: ConfigValue::Text("yes".into()) }).err().map(|e| (e.code, e.message)), Some((-32602, "Invalid value \"yes\" for session config option \"deep\": expected boolean".into())));
+    }
+
+    #[test]
+    fn agy_t3code_a42_a_write_puts_its_keys_in_its_schemas_order() {
+        // packages/effect-acp/src/_generated/schema.gen.ts:2962-2980 (a boolean's `type` comes last).
+        let line = |w: Write| {
+            let (method, params) = w.request("s1");
+            super::super::request(4, method, params).to_string()
+        };
+        let config = |value| Write::Config { id: "deep".into(), value };
+        assert_eq!(line(config(ConfigValue::Flag(true))), r#"{"jsonrpc":"2.0","method":"session/set_config_option","params":{"sessionId":"s1","configId":"deep","value":true,"type":"boolean"},"id":4}"#);
+        assert_eq!(line(config(ConfigValue::Text("on".into()))), r#"{"jsonrpc":"2.0","method":"session/set_config_option","params":{"sessionId":"s1","configId":"deep","value":"on"},"id":4}"#);
+        assert_eq!(line(Write::Mode { id: "plan".into() }), r#"{"jsonrpc":"2.0","method":"session/set_mode","params":{"sessionId":"s1","modeId":"plan"},"id":4}"#);
     }
 
     #[test]

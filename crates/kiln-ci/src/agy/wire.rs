@@ -1,7 +1,9 @@
 //! What kiln sends agy and answers it over ACP, as t3code f58085a1c2 does (docs/research/agy-t3code/README.md:
 //! A10, A20-A25, A31-A38, A42-A51, A60-A63). Upstream paths are short names from that file's head. Messages are
-//! built in upstream's key order: kiln's binary keeps it (serde_json's `preserve_order`), while this crate's own
-//! tests compare values.
+//! built in upstream's key order, the order its schemas declare their fields in and not its object literals': Effect
+//! encodes every request's params but `initialize`'s through its method's schema
+//! (packages/effect-acp/src/rpc.ts:144-280; .repos/effect/packages/effect/src/SchemaAST.ts:3143-3178). kiln's binary
+//! keeps the order it's written in (serde_json's `preserve_order`), as this crate's tests do.
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -47,6 +49,13 @@ impl RpcError {
     pub fn json(&self) -> Value {
         json!({"code": self.code, "message": self.message})
     }
+}
+
+/// A60: a request's frame, `id` last, as Effect's JSON-RPC codec writes it
+/// (.repos/effect/packages/effect/src/rpc/RpcSerialization.ts:497-511). kiln sends none of its trace fields and numbers
+/// requests from 1 (Decisions).
+pub fn request(id: u64, method: &str, params: Value) -> Value {
+    json!({"jsonrpc": "2.0", "method": method, "params": params, "id": id})
 }
 
 /// A process kiln runs agy as (A20, A31): one a conversation runs in, or a helper (a sign-in, the model catalog, a
@@ -246,40 +255,26 @@ pub struct Opening<'a> {
     pub system_prompt: Option<&'a str>,
 }
 
-/// A31, A33: the method and params that open a session. `additionalDirectories` goes only where agy advertises it and
-/// there are folders, `_meta.antigravity.systemPrompt.append` only where it advertises that and only for a
-/// conversation, and a helper's `mcpServers` is `[]` (RT:2376-2387, 2452-2482; ACP:97-104). `session/new` keeps its
-/// own key order (RT:2478-2482).
+/// A31, A33: the method and params that open a session, each method's in its own schema's order
+/// (packages/effect-acp/src/_generated/schema.gen.ts:5082-5106, 5160-5193;
+/// packages/effect-acp/src/_generated/schema-v1.gen.ts:5363-5388). `additionalDirectories` goes only where agy
+/// advertises it and there are folders, `_meta.antigravity.systemPrompt.append` only where it advertises that and only
+/// for a conversation, and a helper's `mcpServers` is `[]` (RT:2376-2387, 2452-2482; ACP:97-104).
 pub fn session(agent: &Agent, process: Process, open: Open<'_>, with: &Opening<'_>) -> (&'static str, Value) {
     let conversation = process == Process::Conversation;
+    let cwd = Some(json!(with.cwd));
     let dirs = (conversation && agent.directories && !with.dirs.is_empty()).then(|| json!(with.dirs));
+    let mcp = Some(if conversation { Value::Array(with.mcp.clone()) } else { json!([]) });
     let meta = with
         .system_prompt
         .filter(|text| conversation && agent.system_prompt && !text.is_empty())
         .map(|text| json!({"antigravity": {"systemPrompt": {"append": text}}}));
-    let mcp = if conversation { Value::Array(with.mcp.clone()) } else { json!([]) };
-    let mut params = Map::new();
-    let (method, id) = match open {
-        Open::New => ("session/new", None),
-        Open::Resume(id) => ("session/resume", Some(id)),
-        Open::Load(id) => ("session/load", Some(id)),
+    let (method, fields) = match open {
+        Open::New => ("session/new", vec![("cwd", cwd), ("additionalDirectories", dirs), ("mcpServers", mcp), ("_meta", meta)]),
+        Open::Resume(id) => ("session/resume", vec![("sessionId", Some(json!(id))), ("cwd", cwd), ("additionalDirectories", dirs), ("mcpServers", mcp), ("_meta", meta)]),
+        Open::Load(id) => ("session/load", vec![("mcpServers", mcp), ("cwd", cwd), ("additionalDirectories", dirs), ("sessionId", Some(json!(id))), ("_meta", meta)]),
     };
-    if let Some(id) = id {
-        params.insert("sessionId".into(), json!(id));
-    }
-    params.insert("cwd".into(), json!(with.cwd));
-    if id.is_none() {
-        params.insert("mcpServers".into(), mcp.clone());
-    }
-    if let Some(dirs) = dirs {
-        params.insert("additionalDirectories".into(), dirs);
-    }
-    if let Some(meta) = meta {
-        params.insert("_meta".into(), meta);
-    }
-    if id.is_some() {
-        params.insert("mcpServers".into(), mcp);
-    }
+    let params: Map<String, Value> = fields.into_iter().filter_map(|(key, value)| Some((key.to_owned(), value?))).collect();
     (method, Value::Object(params))
 }
 
@@ -314,7 +309,8 @@ pub fn close(session: &str) -> Value {
 }
 
 /// A34: whether a teardown sends `session/close`: where agy advertises it, with no teardown or restart under way and
-/// no answer outstanding (ADAPTER:10127-10148).
+/// no answer of kiln's to one of agy's requests outstanding. A prompt still open doesn't hold it back
+/// (ADAPTER:10103-10108, 10127-10148).
 pub fn closes(agent: &Agent, restarting: bool, outstanding: bool) -> bool {
     agent.close && !restarting && !outstanding
 }
@@ -433,17 +429,40 @@ pub enum During {
 }
 
 /// A37, A63: a message sent during a turn. `now`: the person asked for it to go now rather than wait. `goal`: the
-/// message is `/goal <objective>` and agy has its own goal command. A new message never cancels the turn
+/// message is `/goal <objective>` and agy has its own goal command. `alone`: it's a slash command ([`slash_command`]),
+/// or the running turn's message takes no steers ([`maintenance`]). A new message never cancels the turn
 /// (ADAPT:254-258; ADAPTER:9957-10093); `/goal <objective>` never steers it
-/// (apps/server/src/orchestration-v2/Orchestrator.ts:7527-7534, 7648-7670).
-pub fn during(steers: bool, now: bool, goal: bool) -> During {
+/// (apps/server/src/orchestration-v2/Orchestrator.ts:7527-7534, 7648-7670); agy would run a steered command in place of
+/// the turn's task, so commands wait (apps/server/src/orchestration-v2/CommandPolicy.ts:117-136).
+pub fn during(steers: bool, now: bool, goal: bool, alone: bool) -> During {
     if goal {
         During::StopFirst
-    } else if now && steers {
+    } else if now && steers && !alone {
         During::Steer
     } else {
         During::Wait
     }
+}
+
+/// A36, A62, A63: a turn's own message as it goes to agy, before its attachments' lines: trimmed, as upstream's flavor
+/// with attachment blocks of its own sends it (ADAPTER:9176; ADAPT:228). A steer's goes as it is (ADAPTER:10024-10031).
+pub fn turn_text(text: &str) -> &str {
+    trim(text)
+}
+
+/// A37: a message that only invokes a slash command, such as `/context all`, and isn't a path such as `/src/a.ts`:
+/// `/^\/[\w:-]+(?:\s|$)/u` on its trimmed text, with no attachments (packages/shared/src/composerTrigger.ts:164-170).
+pub fn slash_command(text: &str, attachments: usize) -> bool {
+    let Some(rest) = trim(text).strip_prefix('/') else { return false };
+    let mut after = rest.chars().skip_while(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | ':' | '-'));
+    let named = rest.starts_with(|c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | ':' | '-'));
+    attachments == 0 && named && after.next().is_none_or(is_space)
+}
+
+/// A37, A62: a message whose turn takes no steers: `/compact` or `/logout` alone, in any case, with no attachments
+/// (apps/server/src/orchestration-v2/CommandPolicy.ts:74-83, 131-136).
+pub fn maintenance(text: &str, attachments: usize) -> bool {
+    attachments == 0 && matches!(trim(text).to_lowercase().as_str(), "/compact" | "/logout")
 }
 
 /// The updates agy sends while its session starts that upstream keeps (RT:1823-1838, 3042-3051).

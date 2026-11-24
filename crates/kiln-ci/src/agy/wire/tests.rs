@@ -42,6 +42,40 @@ fn agy_t3code_a20_initialize_for_a_conversation_and_for_a_helper() {
     assert!(initialize(Process::Conversation, "0.2.0").get("_meta").is_none(), "no _meta");
 }
 
+/// A request's line, as kiln writes it to agy.
+fn line((method, params): (&str, Value)) -> String {
+    request(3, method, params).to_string()
+}
+
+#[test]
+fn agy_t3code_a60_a_request_puts_its_id_last() {
+    // .repos/effect/packages/effect/src/rpc/RpcSerialization.ts:497-511, without the trace fields (Decisions).
+    assert_eq!(line(("authenticate", authenticate(Method::OauthPersonal))), r#"{"jsonrpc":"2.0","method":"authenticate","params":{"methodId":"oauth-personal"},"id":3}"#);
+    assert_eq!(
+        line(("session/prompt", json!({"sessionId": "s1", "prompt": [{"type": "text", "text": "hi"}]}))),
+        r#"{"jsonrpc":"2.0","method":"session/prompt","params":{"sessionId":"s1","prompt":[{"type":"text","text":"hi"}]},"id":3}"#
+    );
+}
+
+#[test]
+fn agy_t3code_a20_initialize_is_the_one_request_in_its_literals_order() {
+    // Its payload schema is `Schema.Unknown` (packages/effect-acp/src/rpc.ts:144-148), so it goes as CLIENT:697-716
+    // builds it.
+    let info = r#"{"name":"kiln","title":"kiln","version":"0.2.0"}"#;
+    assert_eq!(
+        line(("initialize", initialize(Process::Conversation, "0.2.0"))),
+        format!(
+            r#"{{"jsonrpc":"2.0","method":"initialize","params":{{"protocolVersion":2,"info":{info},"capabilities":{{"elicitation":{{"form":{{}}}}}},"clientCapabilities":{{"fs":{{"readTextFile":true,"writeTextFile":false}},"terminal":false,"session":{{"notices":{{}},"compaction":{{}}}},"elicitation":{{"form":{{}}}}}},"clientInfo":{info}}},"id":3}}"#
+        )
+    );
+    assert_eq!(
+        line(("initialize", initialize(Process::Helper, "0.2.0"))),
+        format!(
+            r#"{{"jsonrpc":"2.0","method":"initialize","params":{{"protocolVersion":2,"info":{info},"capabilities":{{}},"clientCapabilities":{{"fs":{{"readTextFile":false,"writeTextFile":false}},"terminal":false,"session":{{"notices":{{}},"compaction":{{}}}}}},"clientInfo":{info}}},"id":3}}"#
+        )
+    );
+}
+
 #[test]
 fn agy_t3code_a22_reads_what_agy_1_5_14_says() {
     let agent = Agent::read(&agy_1_5_14());
@@ -151,6 +185,25 @@ fn agy_t3code_a33_resume_and_load_name_the_session_with_the_same_fields() {
 }
 
 #[test]
+fn agy_t3code_a31_a33_a_session_opens_with_its_methods_keys_in_order() {
+    let agent = Agent::read(&agy_1_5_14());
+    let dirs = vec!["/other".to_owned()];
+    let opened = |open, with: &Opening<'_>| line(session(&agent, Process::Conversation, open, with));
+    let (full, bare) = (opening(&dirs, Some("skills")), opening(&[], None));
+    let mcp = r#""mcpServers":[{"name":"kiln","command":"kiln","args":["reach","mcp"],"env":[]}]"#;
+    let meta = r#""_meta":{"antigravity":{"systemPrompt":{"append":"skills"}}}"#;
+    // packages/effect-acp/src/_generated/schema.gen.ts:5082-5106.
+    assert_eq!(opened(Open::New, &full), format!(r#"{{"jsonrpc":"2.0","method":"session/new","params":{{"cwd":"/w","additionalDirectories":["/other"],{mcp},{meta}}},"id":3}}"#));
+    assert_eq!(opened(Open::New, &bare), format!(r#"{{"jsonrpc":"2.0","method":"session/new","params":{{"cwd":"/w",{mcp}}},"id":3}}"#));
+    // schema.gen.ts:5160-5193.
+    assert_eq!(opened(Open::Resume("s0"), &full), format!(r#"{{"jsonrpc":"2.0","method":"session/resume","params":{{"sessionId":"s0","cwd":"/w","additionalDirectories":["/other"],{mcp},{meta}}},"id":3}}"#));
+    assert_eq!(opened(Open::Resume("s0"), &bare), format!(r#"{{"jsonrpc":"2.0","method":"session/resume","params":{{"sessionId":"s0","cwd":"/w",{mcp}}},"id":3}}"#));
+    // packages/effect-acp/src/_generated/schema-v1.gen.ts:5363-5388.
+    assert_eq!(opened(Open::Load("s0"), &full), format!(r#"{{"jsonrpc":"2.0","method":"session/load","params":{{{mcp},"cwd":"/w","additionalDirectories":["/other"],"sessionId":"s0",{meta}}},"id":3}}"#));
+    assert_eq!(opened(Open::Load("s0"), &bare), format!(r#"{{"jsonrpc":"2.0","method":"session/load","params":{{{mcp},"cwd":"/w","sessionId":"s0"}},"id":3}}"#));
+}
+
+#[test]
 fn agy_t3code_a32_kilns_mcp_server_in_the_form_agy_takes() {
     let stdio = vec![json!({"name": "kiln", "command": "/bin/kiln", "args": ["reach", "mcp"], "env": []})];
     let kiln = KilnMcp { acp: true, http: Some(("http://127.0.0.1:7/mcp".into(), "Bearer t".into())), stdio: stdio.clone() };
@@ -182,12 +235,31 @@ fn agy_t3code_a61_the_requests_that_wait_and_those_that_dont() {
 #[test]
 fn agy_t3code_a37_a_new_message_steers_or_waits_and_never_cancels() {
     // apps/server/src/orchestration-v2/Adapters/AntigravityAdapterV2.test.ts:2104-2108: a new message cancels nothing.
-    assert_eq!(during(true, true, false), During::Steer);
-    assert_eq!(during(true, false, false), During::Wait);
-    assert_eq!(during(false, true, false), During::Wait, "below 1.5.0 it waits");
-    assert_eq!([during(true, true, true), during(false, false, true)], [During::StopFirst; 2]);
+    assert_eq!(during(true, true, false, false), During::Steer);
+    assert_eq!(during(true, false, false, false), During::Wait);
+    assert_eq!(during(false, true, false, false), During::Wait, "below 1.5.0 it waits");
+    assert_eq!([during(true, true, true, false), during(false, false, true, true)], [During::StopFirst; 2]);
     assert!(busy("Agent is already processing a prompt") && !busy("agent is already processing"));
     assert_eq!(cancel("s1"), json!({"sessionId": "s1"}));
+}
+
+#[test]
+fn agy_t3code_a37_a_slash_command_waits_for_the_turn_and_compaction_takes_no_steers() {
+    // apps/server/src/orchestration-v2/CommandPolicy.test.ts:255-263.
+    for (text, command) in [("/compact", true), ("/context", true), (" /context all\n", true), ("/plugin:review-pr 12", true), ("/home/me/x.ts fails", false), ("/ context", false), ("$skill /context", false), ("/", false), ("", false)] {
+        assert_eq!(slash_command(text, 0), command, "{text}");
+        assert_eq!(during(true, true, false, slash_command(text, 0)), if command { During::Wait } else { During::Steer }, "{text}");
+    }
+    assert!(!slash_command("/context", 1), "with an attachment it's an ordinary message");
+    // CommandPolicy.test.ts:279-303: a running `/compact` or `/logout` takes no steers.
+    assert!(["/compact", " /LOGOUT "].into_iter().all(|t| maintenance(t, 0) && during(true, true, false, maintenance(t, 0)) == During::Wait));
+    assert!(!maintenance("/compact now", 0) && !maintenance("/compact", 1) && !maintenance("/goal ship", 0));
+}
+
+#[test]
+fn agy_t3code_a62_a63_a_turns_own_text_goes_trimmed() {
+    // ADAPTER:9176, by JS's trim: agy then reads `/compact` and `/goal` as its commands.
+    assert_eq!(["  /compact ", "\u{feff}/goal ship it\n", "\u{a0}x\u{85}"].map(turn_text), ["/compact", "/goal ship it", "x\u{85}"]);
 }
 
 #[test]
