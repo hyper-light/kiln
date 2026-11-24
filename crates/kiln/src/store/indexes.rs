@@ -423,13 +423,26 @@ mod tests {
     const AUDIT: &[&str] = &["20261106-2101_dbq_trail", "20261106-2105_dbq_agents", "20261106-2108_dbq_custody_indexes"];
     const CI: &str = "20261106-2104_dbq_ci";
 
+    /// Every index migration of kiln's list, each index by its migration: what a new database leaves to the
+    /// builder.
+    fn every_index() -> Vec<(String, Index)> {
+        crate::store::migrations::later_of(MIGRATIONS, &Default::default()).into_iter().flat_map(|l| l.indexes.into_iter().map(move |i| (l.migration.clone(), i))).collect()
+    }
+
     /// A database as a build from before the audit's migrations left it, with rows the audit's indexes
-    /// serve: every other migration applied and recorded.
+    /// serve: every other migration applied and recorded, the index migrations of later features too, so
+    /// the audit's alone are left for the builder.
     fn before_the_audit(path: &std::path::Path) -> anyhow::Result<()> {
         let mut c = Connection::open(path)?;
         c.execute_batch(crate::store::SCHEMA)?;
         let older: Vec<(&str, &str)> = MIGRATIONS.iter().copied().filter(|(n, _)| !AUDIT.contains(n) && *n != CI).collect();
-        crate::store::migrations::apply_list(&mut c, &older)?;
+        let (_, later) = crate::store::migrations::apply_list(&mut c, &older)?;
+        for l in later {
+            for i in &l.indexes {
+                c.execute_batch(&i.sql)?;
+            }
+            c.execute("INSERT OR IGNORE INTO migrations (name, applied_at) VALUES (?1, ?2)", params![l.migration, crate::util::now_unix()])?;
+        }
         for n in 0..300_i64 {
             let kind = ["handed-on", "received", "taken", "passed-on"].get(usize::try_from(n % 4)?).copied().unwrap_or("received");
             c.execute(
@@ -585,7 +598,7 @@ mod tests {
     #[test]
     fn dbq_r4_the_builder_makes_every_index_migration() -> anyhow::Result<()> {
         let dir = tempfile::tempdir()?;
-        let indexes = audits_indexes()?;
+        let indexes = every_index();
         crate::rt::block_on(async move {
             let s = Store::open(&dir.path().join("new.db"))?;
             anyhow::ensure!(s.inner.builds.of == indexes.len(), "a new database's are the builder's too: {}", s.inner.builds.of);
