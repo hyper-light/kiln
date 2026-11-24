@@ -570,9 +570,9 @@ with no arguments, beside a session (`crates/kiln/src/harness/screen.rs`;
   when agy reported modes but offers no `category: "mode"` select option, and skip the current mode
   there too (RT:2948-2978).
 - **A43.** Order: model, then the other options in order (thinking level), then mode, then a plan
-  switch (ADAPTER:8176-8453). They go when a session opens. After that they go only right before a
-  turn's prompt, when what is picked isn't what was written last. A steer writes none (ADAPTER:8455-8462,
-  9563-9589).
+  switch (ADAPTER:8176-8453). They go when a session opens. After that they go only as a turn starts,
+  before its prompt, and only when what is picked isn't what was written last. A turn agy opens by itself
+  (A39) starts so too. A steer writes none, and waits for them (ADAPTER:8455-8462, 9563-9589, 9951-9971).
 - **A44.** Modes: full access and auto-accept edits are sent as `default` ("the agy CLI rejects
   yolo and auto_edit"), Auto as `auto` only when offered (else `default`), approval required as
   `default`. kiln answers approvals itself from the chosen mode (A47). A mode agy leaves by itself, such

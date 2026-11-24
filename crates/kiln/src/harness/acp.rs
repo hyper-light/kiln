@@ -586,7 +586,9 @@ impl wire::files::Files for Disk {
         } else {
             Is::Other
         };
-        Some(wire::files::At { is, size: meta.len(), identity: identity(path, &meta)? })
+        // A folder can't be opened as a file is on Windows, where that says which it is.
+        let identity = if is == Is::File { identity(path, &meta)? } else { (0, 0) };
+        Some(wire::files::At { is, size: meta.len(), identity })
     }
 
     fn list(&self, path: &str) -> Option<Vec<String>> {
@@ -2245,9 +2247,9 @@ impl Acp {
         first.map_or(self.agy.maintenance, |m| wire::maintenance(&m.text, m.attachments.len()))
     }
 
-    /// Something is being read that a steer waits for: a message's files, agy's record, or its turn's end.
+    /// A steer waits: a message's files, agy's record or its turn's end is being read, or its turn is being set up.
     fn agy_reading(&self) -> bool {
-        self.agy.preparing.is_some() || self.agy.compact.is_some() || self.agy.settling.is_some() || self.agy.going_on.is_some()
+        self.agy.preparing.is_some() || self.agy.compact.is_some() || self.agy.settling.is_some() || self.agy.going_on.is_some() || self.agy.writing.is_some()
     }
 
     /// A steer goes into the turn, once nothing is being read it waits for (A37).
@@ -2578,6 +2580,10 @@ impl Acp {
                     self.agy_begins(core);
                     core.state.doing = Some("Going on by itself".to_owned());
                     self.settle(core);
+                    // It's set up with what a person picked since, as any turn's start is (A43; ADAPTER:9565-9588).
+                    if self.agy_unset() && self.agy.writing.is_none() && self.failed_setting.is_none() {
+                        self.agy_set_up(core);
+                    }
                 }
                 turn::Act::Look { id, calls } => self.agy_look(core, id, calls),
                 turn::Act::End(ended) => self.agy_over(core, if ended == turn::Ended::Cancelled { "cancelled" } else { "end_turn" }),
@@ -5976,6 +5982,27 @@ mod tests {
         reply(&mut a, &mut core, &next, json!({"stopReason": "end_turn"}));
         message(&mut a, &mut core, "again", SendMode::Queue);
         assert_eq!(methods(&written(&mut core)), ["session/prompt"], "written once");
+        Ok(())
+    }
+
+    /// agy-t3code A43: what a person picked since the last turn is written as agy goes on by itself too, and a steer waits
+    /// for it (ADAPTER:9565-9588, 9623-9625, 9971).
+    #[test]
+    fn agy_t3code_a43_what_is_picked_goes_as_agy_goes_on_by_itself() -> anyhow::Result<()> {
+        let mut a = Acp::from_spec(&agy_spec());
+        let mut core = Core::new();
+        agy_opened(&mut a, &mut core)?;
+        let main = turn(&mut a, &mut core, "main")?;
+        reply(&mut a, &mut core, &main, json!({"stopReason": "end_turn"}));
+        a.command(&mut core, Command::SetEffort { effort: "low".into() });
+        assert!(written(&mut core).is_empty(), "with no turn nothing goes");
+        feed(&mut a, &mut core, &[update("s1", json!({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "One more thing."}}))]);
+        let set = request(&mut core, "session/set_config_option")?;
+        assert_eq!((set.pointer("/params/configId"), set.pointer("/params/value")), (Some(&json!("thought_level")), Some(&json!("low"))));
+        message(&mut a, &mut core, "steer", SendMode::Steer);
+        assert!(written(&mut core).is_empty(), "it waits");
+        reply(&mut a, &mut core, &set, json!({"configOptions": agy_options("gemini-4-neon", "low", "default")}));
+        assert_eq!(methods(&written(&mut core)), ["session/prompt"]);
         Ok(())
     }
 

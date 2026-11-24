@@ -29,7 +29,7 @@ pub trait Files {
 pub struct At {
     pub is: Is,
     pub size: u64,
-    /// The device and the file on it: what a path still names where both are as they were.
+    /// A file's device and its number there: what a path still names where both are as they were.
     pub identity: (u64, u64),
 }
 
