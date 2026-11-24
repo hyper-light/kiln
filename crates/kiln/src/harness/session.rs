@@ -3055,6 +3055,13 @@ fn gather(s: &Session, ctl_rx: &crate::memory::queue::Receiver<Ctl>, carry: &mut
     held
 }
 
+/// `c` is `/logout` to a session on this machine's Antigravity account (agy-t3code A30).
+fn logs_out(s: &Session, kind: &Kind, c: &Command) -> bool {
+    let Command::Send { text, attachments, .. } = c else { return false };
+    let spec = s.spec.lock();
+    kind.id == "antigravity" && spec.isolation.is_none() && spec.container.is_none() && kiln_ci::agy::account::is_logout(text, attachments.len())
+}
+
 /// A message as it waits in a session's queue.
 fn queued(c: Command) -> Option<super::model::QueueItem> {
     let at = Core::now();
@@ -6961,6 +6968,13 @@ async fn drive(s: Arc<Session>, kind: &'static Kind, ctl_rx: crate::memory::queu
                     // For a subagent: it ended with its harness, so it isn't started again for it.
                     c @ Command::Send { task: Some(_), .. } => {
                         adapter.command(&mut s.core.lock(), c);
+                        on_change();
+                    }
+                    // `/logout` to Antigravity starts no agy: its account is signed out (agy-t3code A30).
+                    c @ Command::Send { .. } if logs_out(&s, kind, &c) => {
+                        if let Some(m) = self::queued(c) {
+                            super::agy_account::takes_logout(&mut s.core.lock(), &m);
+                        }
                         on_change();
                     }
                     c @ (Command::Send { .. } | Command::SkillRun { .. }) => {

@@ -124,6 +124,29 @@ fn agy_t3code_a35_a_helpers_own_session_goes_and_anothers_stays() -> anyhow::Res
     Ok(())
 }
 
+/// A30 (ProviderTurnStartService.ts:738-780; ProviderAuthService.ts:308-330): a person's `/logout` alone signs out, shown
+/// and never sent; an agent's is refused; anything more than `/logout` goes to agy.
+#[test]
+fn agy_t3code_a30_only_a_persons_logout_signs_out() {
+    let message = |id: &str, text: &str| QueueItem { id: id.into(), text: text.into(), at: 0, attachments: Vec::new(), overrides: None, reply_to: None };
+    let mut core = Core::new();
+    assert!(takes_logout(&mut core, &message("m1", "  /logout\n")));
+    assert_eq!(core.effects, [Effect::AgySignOut]);
+    assert_eq!(core.state.delivery.get("m1"), Some(&Delivery::Cancelled));
+    assert!(core.events().any(|e| e.id == "m1" && matches!(&e.body, Body::User { text, .. } if text.trim() == "/logout")));
+
+    let mut core = Core::new();
+    assert!(takes_logout(&mut core, &message(&crate::harness::queued::from_agent("a1"), "/logout")));
+    assert!(core.effects.is_empty());
+    assert!(core.events().any(|e| matches!(&e.body, Body::Notice { text, .. } if text == account::ONLY_A_PERSON)));
+
+    for text in ["/logout now", "/login", "please /logout"] {
+        let mut core = Core::new();
+        assert!(!takes_logout(&mut core, &message("m1", text)), "{text}");
+        assert!(core.effects.is_empty() && core.state.delivery.is_empty());
+    }
+}
+
 #[cfg(unix)]
 mod stand_in {
     use super::*;

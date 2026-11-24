@@ -549,8 +549,8 @@ pub enum Effect {
     /// `fresh`, a new read; else a good result kept will do. The result comes back as a run's end
     /// (`run_done`) under `harness::agy_quota::JOB`.
     AgyLimits { method: String, fresh: bool },
-    /// Sign this machine's Antigravity account out (`/logout` as a person's message; agy-t3code A30): its sessions stop
-    /// for it, this one's among them, and how it went is said here.
+    /// Sign this machine's Antigravity account out (a person's `/logout`: `harness::agy_account::takes_logout`;
+    /// agy-t3code A30): its sessions stop for it, this one's among them, and how it went is said here.
     AgySignOut,
 }
 
