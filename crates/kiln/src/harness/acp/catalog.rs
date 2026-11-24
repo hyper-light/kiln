@@ -1,8 +1,7 @@
 //! The installed Devin's catalog for the existing start dialog, before a person starts a session: asked of the Devin
-//! installed on this machine only where its runner's sessions run on its host ([`sessions_on_host`]). On a runner whose
-//! sessions run in microVMs nothing of a harness runs on the host (kiln goal 3cd82843), and the catalog stays unknown
-//! until a session, in its microVM, tells it (`session`'s `note_models`). Antigravity's is its account's
-//! (`crate::harness::agy_account`).
+//! installed on this machine's host, on every runner (`warm_models`): a session that asks for no microVM runs there, the
+//! default everywhere (the person's decision of 2026-11-23). A session in a microVM tells its own as it runs
+//! (`session`'s `note_models`). Antigravity's is its account's (`crate::harness::agy_account`; agy-t3code A11, A46).
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -38,20 +37,12 @@ impl Warmup {
     }
 }
 
-/// Whether a runner whose owner set its engine to `engine` (none: none set), its kiln carrying Shards or not
-/// (`carried`), surely runs its sessions on its host (`harness::engine`): its owner set `host`, or none was set and it
-/// can hold no microVMs. One that may run them in microVMs asks no harness on its host for anything.
-fn sessions_on_host(engine: Option<crate::harness::engine::Engine>) -> bool {
-    // None set: kiln carries Shards, so its sessions may run in microVMs.
-    matches!(engine, Some(crate::harness::engine::Engine::Host))
-}
-
+/// The catalogs of the harnesses installed on this machine's host, on every runner, whether or not it holds microVMs: a
+/// session that asks for no microVM runs on its machine's host, the default everywhere (the person's decision of
+/// 2026-11-23: each session chooses its engine), so host sessions happen on every runner. A session in a microVM says
+/// its own catalog as it runs. Asked at each listing of kinds (`kinds::offered`).
 #[cfg(not(test))]
 pub(super) fn warm_models() {
-    // Asked again at each listing of kinds (`kinds::offered`): a runner set to `host` later warms it then.
-    if !sessions_on_host(crate::harness::engine::here().engine) {
-        return;
-    }
     warm_devin();
 }
 
@@ -233,16 +224,6 @@ fn probe_config(user: &Path) -> Value {
 
 #[cfg(test)]
 mod tests {
-    /// kiln goal 3cd82843: on a runner whose sessions run in microVMs, no harness on its host is asked for its
-    /// catalog; only one set to `host`, or one that can hold no microVMs, asks its installed Devin.
-    #[test]
-    fn s35_a_microvm_runner_asks_no_harness_on_its_host_for_its_catalog() {
-        use crate::harness::engine::Engine;
-        assert!(!super::sessions_on_host(Some(Engine::Microvm)));
-        assert!(!super::sessions_on_host(None), "none set, its kiln carrying Shards: its sessions may run in microVMs");
-        assert!(super::sessions_on_host(Some(Engine::Host)));
-    }
-
     use super::*;
 
     #[test]
