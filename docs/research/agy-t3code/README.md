@@ -171,8 +171,10 @@ is upstream's vendored Effect 4.1.5. kiln's paths are relative to this worktree 
     1 s later if any member of the group lives (RT:1730, 2590-2595; SPAWN:584-613).
   - Closing a session sends SIGTERM to the group and waits for agy to exit, with no SIGKILL
     (SPAWN:601-604, 677-695).
-  - When agy exits, its group gets SIGTERM too, so what agy left running ends with it
-    (SPAWN:681-688, 711-719).
+  - When agy exits by itself, upstream sends its group SIGTERM too, so what agy left running ends with
+    it (SPAWN:681-688, 711-719). kiln doesn't (Decisions, scope): what a harness left running stays and
+    kiln takes it over, as for every harness, and neither agy nor Google can see that signal, agy having
+    exited. Its group is signalled only when kiln stops agy itself, as above.
   - On Windows, W7.
 
   kiln adds no wrapper, scope or OOM score change (Decisions).

@@ -6632,10 +6632,8 @@ async fn drive(s: Arc<Session>, kind: &'static Kind, ctl_rx: crate::memory::queu
                         on_change();
                     }
                 }
-                // What agy left in its group ends with it, and its run folder goes (agy-t3code A59, A6).
-                if let Some(pid) = agy_group {
-                    super::agy_launch::ended(pid);
-                }
+                // Its run folder goes with it (agy-t3code A6). What it left running stays, as every harness's does:
+                // kiln signals agy's group only where it stops agy itself (A59).
                 if let Some(dir) = run_dir.take() {
                     dir.remove().await;
                 }

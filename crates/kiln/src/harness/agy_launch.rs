@@ -539,14 +539,6 @@ pub async fn stop(p: &mut crate::proc::Duplex, why: Stop, within: Duration) {
     }
 }
 
-/// agy ended by itself: what it left in its process group gets SIGTERM, and nothing more (A59;
-/// SPAWN:681-688, 711-719).
-pub fn ended(pid: u32) {
-    if let Stopping::Group { .. } = plan::stopping(os(), Stop::Exited) {
-        crate::proc::term_group(pid);
-    }
-}
-
 /// `kiln agy-browser <url>`, agy's BROWSER (A9): the marker line with the URL as JSON on stderr, and
 /// exit 0 however that write goes, so agy's Python never falls back to a real browser (AUTHSUP:55-59).
 pub fn browser_main(url: Option<std::ffi::OsString>) -> std::process::ExitCode {
