@@ -423,6 +423,12 @@ pub fn is_logout(text: &str, attachments: usize) -> bool {
     attachments == 0 && trim(text) == "/logout"
 }
 
+/// A message that is `/logout` in any case, which an agent may not edit a waiting message into, though only
+/// [`is_logout`]'s signs out (A30; `orchestration-v2/CommandPolicy.ts:67-72`).
+pub fn is_sign_out_prompt(text: &str, attachments: usize) -> bool {
+    attachments == 0 && trim(text).to_lowercase() == "/logout"
+}
+
 /// Who a message is from, as kiln knows it.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Sender {

@@ -529,6 +529,7 @@ fn agy_t3code_a30_an_agent_edits_no_waiting_message_into_a_logout() -> anyhow::R
             let refused = gate(caller, "agy", &edit(" /logout\n"));
             anyhow::ensure!(refused.as_ref().err().is_some_and(|(c, m)| c.as_u16() == 403 && m == kiln_ci::agy::account::ONLY_A_PERSON), "{refused:?}");
             anyhow::ensure!(gate(caller, "agy", &queued("/logout")).is_err(), "nor queued behind a state");
+            anyhow::ensure!(gate(caller, "agy", &edit("/LOGOUT")).is_err(), "nor in another case");
             anyhow::ensure!(gate(caller, "agy", &edit("go on")).is_ok() && gate(caller, "asker", &edit("/logout")).is_ok(), "any other edit, and another harness's");
         }
         anyhow::ensure!(gate(&Caller::owner(), "agy", &edit("/logout")).is_ok(), "a person's own");

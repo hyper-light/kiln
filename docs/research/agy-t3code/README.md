@@ -347,7 +347,8 @@ with no arguments, beside a session (`crates/kiln/src/harness/screen.rs`;
     (`apps/server/src/orchestration-v2/ProviderTurnStartService.ts:734-833`). So it waits for no session (A31,
     A33), setting (A43) or start again (A40, A41). Sent during a turn, it waits for that turn's end (A37).
   - An agent can't edit a person's waiting message into one
-    (`apps/server/src/mcp/toolkits/thread/handlers.ts:355-367`).
+    (`apps/server/src/mcp/toolkits/thread/handlers.ts:355-367`), nor into `/logout` in any other case
+    (`apps/server/src/orchestration-v2/CommandPolicy.ts:67-72`), which goes to agy as a prompt.
   - Once agy answered `logout`, the account's models go, with their thinking levels, and so do its usage
     limits (PROV:508-538, 590-591; AUTH:620-621). A sign-out that fails clears nothing (AUTH:611-626). The
     read of the limits under way stops, and none that ends later lands (A55; PROV:300-303).
