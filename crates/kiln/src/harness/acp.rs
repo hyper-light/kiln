@@ -1550,6 +1550,9 @@ impl Acp {
     }
 
     fn agy_send_open(&mut self, core: &mut Core, open: wire::Open<'_>, starting: bool) {
+        if self.agy.signing_out {
+            return;
+        }
         let cwd = self.cwd(core);
         let kiln = wire::KilnMcp { acp: false, http: self.agy.mcp_http.clone(), stdio: self.mcp.clone() };
         let mcp = wire::mcp_servers(&self.agy.agent, &kiln);
@@ -1915,7 +1918,7 @@ impl Acp {
     /// Antigravity's settings, one write at a time, each decided with the session as it is now (A42-A45).
     /// It's ready once none waits.
     fn agy_configure(&mut self, core: &mut Core) {
-        let Some(session) = self.session.clone() else { return };
+        let Some(session) = self.session.clone().filter(|_| !self.agy.signing_out) else { return };
         while !self.agy.wants.is_empty() {
             let want = self.agy.wants.remove(0);
             let modes = settings::Modes::read(self.agy.modes.as_ref(), &self.config);
@@ -3642,6 +3645,10 @@ impl Acp {
                     // A start refused for its version stops after initialize (agy-t3code A22, A12).
                     if let Some(words) = self.agy.agent.version.as_deref().and_then(wire::refuses) {
                         self.startup_failed(core, Pending::Initialize, words);
+                        return;
+                    }
+                    // Nor once a person's `/logout` was taken as it started: the sign-out stops it (A30).
+                    if self.agy.signing_out {
                         return;
                     }
                     // Its account's method at once, whether agy lists it or not (A23).
@@ -6893,17 +6900,30 @@ mod tests {
     #[test]
     fn agy_t3code_a30_a_logout_waits_for_no_session_of_agys() -> anyhow::Result<()> {
         let signs_out = |core: &Core| core.effects.contains(&Effect::AgySignOut);
-        // As its session opens.
-        let mut a = Acp::from_spec(&agy_spec());
-        let mut core = Core::new();
-        a.start(&mut core);
-        let init = request(&mut core, "initialize")?;
-        message(&mut a, &mut core, "/logout", SendMode::Queue);
-        assert!(signs_out(&core) && core.state.queue.is_empty());
-        message(&mut a, &mut core, "after", SendMode::Queue);
-        reply(&mut a, &mut core, &init, agy_init("1.5.14"));
-        assert!(!methods(&written(&mut core)).iter().any(|m| m == "session/prompt"));
-        assert_eq!(core.state.queue.len(), 1, "what comes after it waits for the next process");
+        // As its process starts, and as its session opens: the process the sign-out stops is sent nothing more.
+        for opening in [false, true] {
+            let mut a = Acp::from_spec(&agy_spec());
+            let mut core = Core::new();
+            a.start(&mut core);
+            let init = request(&mut core, "initialize")?;
+            let new = if opening {
+                reply(&mut a, &mut core, &init, agy_init("1.5.14"));
+                let auth = request(&mut core, "authenticate")?;
+                reply(&mut a, &mut core, &auth, json!({}));
+                Some(request(&mut core, "session/new")?)
+            } else {
+                None
+            };
+            message(&mut a, &mut core, "/logout", SendMode::Queue);
+            assert!(signs_out(&core) && core.state.queue.is_empty(), "opening {opening}");
+            message(&mut a, &mut core, "after", SendMode::Now);
+            match &new {
+                Some(new) => reply(&mut a, &mut core, new, agy_new("s1")),
+                None => reply(&mut a, &mut core, &init, agy_init("1.5.14")),
+            }
+            assert!(written(&mut core).is_empty() && !a.ready, "opening {opening}");
+            assert_eq!(core.state.queue.iter().map(|q| q.text.as_str()).collect::<Vec<_>>(), ["after"], "opening {opening}: it waits for the next process");
+        }
 
         // Behind what came before it, which goes first.
         let mut a = Acp::from_spec(&agy_spec());
