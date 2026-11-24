@@ -55,6 +55,10 @@ proptest = "1"
 rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem", "x509-parser"] }
 # Placement's model under kiln-sim's nemesis (docs/sim.md): `place::model`.
 kiln-sim = { path = "../kiln-sim" }
+# kiln's own binary keeps a JSON object's keys as they were written (its build turns `preserve_order`
+# on), and so does the whole workspace's test run: what Antigravity is sent is checked byte for byte
+# (`agy::wire`).
+serde_json = { version = "1.0.154", features = ["preserve_order"] }
 
 [[bench]]
 name = "expr"

@@ -529,9 +529,9 @@ mod tests {
     }
 
     /// Ada, 2026-11-13: a crashed session resumed in place starts every harness kiln supports
-    /// natively on its own stored id: Claude Code `--resume`, Antigravity `--conversation`, Pi
-    /// `--session-id`, Codex `thread/resume` with its `threadId`, an ACP agent `session/load` with
-    /// its `sessionId` (where it advertises `loadSession`); the words only for an ACP agent.
+    /// natively on its own stored id: Claude Code `--resume`, Pi `--session-id`, Codex
+    /// `thread/resume` with its `threadId`, an ACP agent `session/load` with its `sessionId` (where it
+    /// advertises `loadSession`), Antigravity `session/resume`; the words only for an ACP agent.
     #[test]
     fn resume_in_place_every_harness_starts_natively_on_its_own_id() -> anyhow::Result<()> {
         use super::super::kinds::{Kind, Protocol};
@@ -564,8 +564,13 @@ mod tests {
                     let mut a = super::super::acp::Acp::from_spec(&pkg.spec);
                     a.start(&mut core);
                     let _ = core.take_writes();
-                    a.line(&mut core, &serde_json::json!({"jsonrpc": "2.0", "id": 1, "result": {"protocolVersion": 1, "agentCapabilities": {"loadSession": true}}}).to_string());
-                    let r = asked(&mut core, "session/load").unwrap_or_default();
+                    a.line(&mut core, &serde_json::json!({"jsonrpc": "2.0", "id": 1, "result": {"protocolVersion": 1, "agentCapabilities": {"loadSession": true, "sessionCapabilities": {"resume": {}}}}}).to_string());
+                    // Antigravity signs in, then resumes its own (agy-t3code A23, A33).
+                    let agy = k.id == "antigravity";
+                    if agy {
+                        a.line(&mut core, &serde_json::json!({"jsonrpc": "2.0", "id": 2, "result": {}}).to_string());
+                    }
+                    let r = asked(&mut core, if agy { "session/resume" } else { "session/load" }).unwrap_or_default();
                     assert_eq!(r.pointer("/params/sessionId").and_then(Value::as_str), Some("own-1"), "{}", k.id);
                 }
                 Protocol::Terminal => {}

@@ -79,26 +79,31 @@ for name, ranges in re.findall(r"(?<![\w./`-])([A-Za-z][\w-]*\.(?:ts|rs|json|log
     else:
         check_ranges(f"{name}:{ranges}", next(iter(paths)), ranges)
 
-# IDs: A1-A66 and W1-W8, each defined exactly once.
-for prefix, last in (("A", 66), ("W", 8)):
+# kiln's code is cited by file, with no lines.
+for path in set(re.findall(r"`(crates/[\w./-]+\.rs)`", text)):
+    if not resolve(path).is_file():
+        fail(f"kiln cite {path} is not a file")
+
+# IDs: A1-A67 and W1-W8, each defined exactly once.
+for prefix, last in (("A", 67), ("W", 8)):
     for n in range(1, last + 1):
         count = len(re.findall(rf"\*\*{prefix}{n}\.\*\*", text))
         if count != 1:
             fail(f"{prefix}{n} is defined {count} times")
-extra = set(re.findall(r"\*\*([AW]\d+)\.\*\*", text)) - {f"A{n}" for n in range(1, 67)} - {f"W{n}" for n in range(1, 9)}
+extra = set(re.findall(r"\*\*([AW]\d+)\.\*\*", text)) - {f"A{n}" for n in range(1, 68)} - {f"W{n}" for n in range(1, 9)}
 if extra:
     fail(f"unexpected IDs {sorted(extra)}")
 # Every ID the text refers to exists.
 for ref in set(re.findall(r"\b([AW]\d+)\b", text)):
     kind, n = ref[0], int(ref[1:])
-    if (kind == "A" and not 1 <= n <= 66) or (kind == "W" and not 1 <= n <= 8):
+    if (kind == "A" and not 1 <= n <= 67) or (kind == "W" and not 1 <= n <= 8):
         fail(f"reference to missing item {ref}")
 
 for bad in ("—", "–"):
     if bad in text:
         fail(f"long dash {bad!r} at offset {text.index(bad)}")
 
-# Literals the contract states, at the lines it cites.
+# Literals the contract states, at the lines it cites. kiln's own are anywhere in their file (no lines).
 ASSERT = [
     ("AUTHSUP", 27, 28, "Open the following link to authenticate the ACP server: "),
     ("AUTHSUP", 38, 38, "16 * 1024 * 1024"),
@@ -158,13 +163,29 @@ ASSERT = [
     ("INST", 346, 346, "0o500"),
     ("apps/server/package.json", 105, 107, '"node": "^22.16 || ^23.11 || >=24.10"'),
     ("package.json", 76, 78, '"node": "26.13.1"'),
-    ("crates/kiln/src/harness/pause.rs", 38, 38, "pub const CONTINUE"),
-    ("crates/kiln/src/harness/session.rs", 3709, 3711, "never cut or dropped"),
-    ("crates/kiln/src/harness/survivors.rs", 174, 174, '"KILN_AGENT"'),
-    ("crates/kiln/src/harness/kinds.rs", 57, 57, 'screen: &["agy"]'),
-    ("crates/kiln/src/harness/kinds.rs", 714, 728, '"KILN_RUNNER_SOCK"'),
-    ("crates/kiln/src/harness/acp.rs", 1278, 1278, "super::pause::CONTINUE"),
-    ("crates/kiln/src/reach/mcp.rs", 1444, 1444, '"name": "kiln"'),
+    ("apps/server/src/orchestration-v2/UsageLimitRecoveryWorker.ts", 57, 78, "Continue where you left off."),
+    ("packages/contracts/src/settings.ts", 1481, 1481, "autoResumeLimitedThreads"),
+    ("apps/server/src/orchestration-v2/ProviderTurnStartService.ts", 1739, 1769, "Recovering provider context in a fresh native session"),
+    ("apps/server/src/orchestration-v2/ProviderTurnControlService.ts", 311, 317, "requestRuntimeRestart: true"),
+    ("apps/server/src/orchestration-v2/CommandPolicy.ts", 117, 119, "so commands wait"),
+    ("packages/shared/src/composerTrigger.ts", 164, 170, "/^\\/[\\w:-]+(?:\\s|$)/u"),
+    ("ADAPT", 254, 256, "so only Stop sends it once the prompt"),
+    ("ADAPT", 309, 314, "readAntigravityChildrenAtWork"),
+    ("ADAPTER", 150, 150, '"3000 millis"'),
+    ("ADAPTER", 152, 152, '"2 minutes"'),
+    ("ADAPTER", 1783, 1783, "Duration.seconds(5)"),
+    ("ADAPTER", 10614, 10616, "context?.providerTurnId !== turnInput.providerTurnId"),
+    ("CHILD", 39, 39, "MAX_DETACHED_CHILDREN = 64"),
+    ("CHILD", 807, 807, '"SUBAGENT_STATE_KILLED"'),
+    ("PROTO", 549, 556, '"Run invoke_subagent"'),
+    ("PROTO", 571, 571, "is_mcp_tool_call === true"),
+    ("crates/kiln/src/harness/pause.rs", None, None, "pub const CONTINUE"),
+    ("crates/kiln/src/harness/session.rs", None, None, "never cut or dropped"),
+    ("crates/kiln/src/harness/survivors.rs", None, None, 'pub const MARK: &str = "KILN_AGENT"'),
+    ("crates/kiln/src/harness/kinds.rs", None, None, 'screen: &["agy"]'),
+    ("crates/kiln/src/harness/kinds.rs", None, None, '"KILN_RUNNER_SOCK"'),
+    ("crates/kiln/src/harness/acp.rs", None, None, "super::pause::CONTINUE"),
+    ("crates/kiln/src/reach/mcp.rs", None, None, 'json!({"name": "kiln"'),
     ("docs/research/agy-acp/live-1.5.14-macos-arm64.log", 10, 10, '"close":{}'),
     ("docs/research/agy-acp/live-1.5.14-macos-arm64.log", 10, 10, '"audio":false'),
     ("docs/research/agy-acp/live-1.5.14-macos-arm64.log", 12, 12, '"value":"gemini-3.8-flash"'),
@@ -174,8 +195,25 @@ ASSERT = [
 for where, lo, hi, needle in ASSERT:
     path = short.get(where, where)
     lines = resolve(path).read_text(errors="replace").splitlines()
-    if needle not in "\n".join(lines[lo - 1 : hi]):
-        fail(f"{where}:{lo}-{hi} lacks {needle!r}")
+    if lo is not None:
+        lines = lines[lo - 1 : hi]
+    if needle not in "\n".join(lines):
+        fail(f"{where}:{lo}-{hi} lacks {needle!r}" if lo is not None else f"{where} lacks {needle!r}")
+
+# A31, A33, A36, A42: the order upstream's schemas declare the keys in, which is the order they go in.
+ORDERS = [
+    ("packages/effect-acp/src/_generated/schema.gen.ts", 5082, 5106, ["cwd", "additionalDirectories", "mcpServers", "_meta"]),
+    ("packages/effect-acp/src/_generated/schema.gen.ts", 5160, 5193, ["sessionId", "cwd", "additionalDirectories", "mcpServers", "_meta"]),
+    ("packages/effect-acp/src/_generated/schema-v1.gen.ts", 5363, 5388, ["mcpServers", "cwd", "additionalDirectories", "sessionId", "_meta"]),
+    ("packages/effect-acp/src/_generated/schema.gen.ts", 5343, 5388, ["type", "name", "uri", "mimeType", "size"]),
+    ("packages/effect-acp/src/_generated/schema.gen.ts", 2418, 2438, ["text", "uri", "mimeType"]),
+    ("packages/effect-acp/src/_generated/schema.gen.ts", 2962, 2980, ["sessionId", "configId", "value", "type"]),
+]
+for path, lo, hi, keys in ORDERS:
+    declared = [line.strip() for line in resolve(path).read_text().splitlines()[lo - 1 : hi]]
+    at = [next((i for i, line in enumerate(declared) if line.startswith(f"{key}: ")), None) for key in keys]
+    if None in at or at != sorted(at):
+        fail(f"{path}:{lo}-{hi} doesn't declare {keys} in that order")
 live = resolve("docs/research/agy-acp/live-1.5.14-macos-arm64.log").read_text().splitlines()[9]
 if "mcpCapabilities" in live:
     fail("agy 1.5.14's initialize answer advertises mcpCapabilities after all (A32)")
@@ -197,7 +235,7 @@ else:
             fail(f"{request['url']} on {measured['node']}: {names_seen} over HTTP/{request['httpVersion']}")
     print(f"measured on Node {measured['node']}")
 
-print(f"{len(short)} short names, {len(short_cites)} short cites, {len(full_cites)} full-path cites, {len(ASSERT)} literals")
+print(f"{len(short)} short names, {len(short_cites)} short cites, {len(full_cites)} full-path cites, {len(ASSERT)} literals, {len(ORDERS)} key orders")
 if failures:
     print("\n".join(f"FAIL {f}" for f in failures))
     sys.exit(1)

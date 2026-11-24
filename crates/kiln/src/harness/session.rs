@@ -3318,16 +3318,24 @@ async fn flush(s: &Session, sink: &Sink, stdin: Option<&crate::memory::queue::Se
         let writes = if let Some(protocol) = protocol.filter(|p| crate::skills::bridge::needed(*p, &writes)) {
             let folder = crate::skills::place::root().join("sessions").join(&s.id);
             let pending = writes.clone();
-            let (native, bridge, refresh) = { let mut core = s.core.lock(); (core.installed_skill_roots, Arc::clone(&core.skill_bridge), std::mem::take(&mut core.skill_refresh)) };
+            let (native, bridge, refresh, told) = {
+                let mut core = s.core.lock();
+                let told = std::mem::take(&mut core.skill_told).then(|| core.skill_system.clone());
+                (core.installed_skill_roots, Arc::clone(&core.skill_bridge), std::mem::take(&mut core.skill_refresh), told)
+            };
+            let was_told = told.is_some();
             match crate::rt::blocking(move || {
                 let mut bridge = bridge.lock();
+                if let Some(standing) = told {
+                    bridge.told(standing);
+                }
                 refresh.apply(&mut bridge);
                 let delivered = bridge.deliver(&folder, protocol, native, pending);
                 let advertised = bridge.advertised();
                 (delivered, advertised)
             }).await {
                 Ok((delivered, advertised)) => { s.core.lock().skills_delivered(delivered.projections, advertised); delivered.writes }
-                Err(_) => { let mut core = s.core.lock(); core.skill_refresh = core.skill_refresh.merge(refresh); writes }
+                Err(_) => { let mut core = s.core.lock(); core.skill_refresh = core.skill_refresh.merge(refresh); core.skill_told |= was_told; writes }
             }
         } else { writes };
         for w in writes {
@@ -3467,6 +3475,38 @@ fn launched(kind: &Kind, spec: &Spec, session: &str, agy: Option<anyhow::Result<
     let (process, dir) = ready?.process();
     *run_dir = Some(dir);
     Ok(process)
+}
+
+/// agy's session closes before its process does (agy-t3code A34): `session/close` goes where it may, and its answer is
+/// waited for, agy's output read meanwhile, for the 10 s that request has (A61).
+async fn close_agy(s: &Arc<Session>, sink: &Sink, adapter: &mut super::kinds::Adapter, p: &crate::proc::Duplex, buf: &mut Vec<u8>, scanned: &mut usize) {
+    if !adapter.teardown(&mut s.core.lock()) {
+        return;
+    }
+    let _ = flush(s, sink, Some(&p.stdin)).await;
+    let within = kiln_ci::agy::wire::timeout_secs("session/close", false).map_or(Duration::ZERO, Duration::from_secs);
+    let by = Instant::now() + within;
+    while adapter.closing() {
+        let Ok(Ok(chunk)) = crate::rt::timeout(by.saturating_duration_since(Instant::now()), p.stdout.recv()).await else { return };
+        buf.extend_from_slice(&chunk);
+        let mut core = s.core.lock();
+        for line in whole_lines(buf, scanned) {
+            adapter.line(&mut core, &String::from_utf8_lossy(&line));
+        }
+    }
+}
+
+/// The conversation so far in words, for a session of its own Antigravity starts where the one it had can't be opened
+/// again or go on (agy-t3code A33, A40), as a switch carries it in; none with nothing said yet.
+fn said_so_far(core: &Core, kind: &Kind) -> Option<Vec<serde_json::Value>> {
+    use super::handoff;
+    let mut conv = timeline(core.events(), &core.state.todos, &core.state.queue);
+    let dropped = handoff::fit(&mut conv, handoff::WORDS_BUDGET);
+    if conv.entries.is_empty() && conv.summary.is_none() {
+        return None;
+    }
+    let note = handoff::note(kind.name, &core.state.model, kind.name, &conv.todos, dropped, true);
+    Some(vec![serde_json::json!({"type": super::moving::CONTEXT, "text": handoff::as_words(conv, &note, usize::MAX)})])
 }
 
 /// A forced stop's wait between SIGTERM and SIGKILL: kiln's 2 s, agy's 1 s (agy-t3code A59).
@@ -5674,6 +5714,11 @@ async fn drive(s: Arc<Session>, kind: &'static Kind, ctl_rx: crate::memory::queu
     let mut swap_from: Option<crate::proc::Duplex> = None;
     // A session that moved here with a new thread's history starts with it.
     let mut seed: Option<Vec<serde_json::Value>> = carried;
+    // Antigravity's next process loads its session rather than resuming it (agy-t3code A33), or starts one of its own,
+    // given the conversation so far (A33, A40), which that start alone is given.
+    let mut reloads = false;
+    let mut fresh = false;
+    let mut fresh_seed = false;
     // A move to another runner, waiting for the turn under way to end.
     let mut moving: Option<Move> = None;
     // A setting its harness takes when it starts (where its commands run) changed: it starts
@@ -5754,8 +5799,10 @@ async fn drive(s: Arc<Session>, kind: &'static Kind, ctl_rx: crate::memory::queu
         spec.dirs = super::overrides::dirs(&s.core.lock().state.overrides);
         // The components a person swapped in: laid in its microVM, or its harness run from where kiln installed it.
         lay_components(&s, &files, kind, &mut spec).await;
-        // A start that takes a carried conversation is the harness's new session, not an old one.
-        if seed.is_some() {
+        // A start that takes a carried conversation is the harness's new session, not an old one, and so is
+        // Antigravity's of its own (agy-t3code A33, A40).
+        let anew = std::mem::take(&mut fresh) && kind.id == "antigravity";
+        if seed.is_some() || anew {
             spec.resume = None;
         }
         s.core.lock().harness = Some(kind.name.to_owned());
@@ -5794,6 +5841,21 @@ async fn drive(s: Arc<Session>, kind: &'static Kind, ctl_rx: crate::memory::queu
                     servers.clear();
                 }
                 adapter.offer_mcp(servers);
+                if std::mem::take(&mut reloads) {
+                    adapter.reload();
+                }
+                // Where Antigravity's own records are, its files this machine's (agy-t3code A39, A40, A67), and kiln's
+                // skills as they are now, for its system prompt (A31).
+                if kind.id == "antigravity" {
+                    if spec.isolation.is_none() && spec.container.is_none() {
+                        adapter.offer_profile(Some(super::agy_launch::profile().dir));
+                    }
+                    let bridge = Arc::clone(&s.core.lock().skill_bridge);
+                    let folder = crate::skills::place::root().join("sessions").join(&s.id);
+                    if let Ok((text, standing)) = crate::rt::blocking(move || bridge.lock().standing(&folder)).await {
+                        adapter.offer_system_prompt(Some(text), Some(standing));
+                    }
+                }
                 if let Some(items) = &seed {
                     adapter.seed(items.clone());
                 }
@@ -5912,6 +5974,9 @@ async fn drive(s: Arc<Session>, kind: &'static Kind, ctl_rx: crate::memory::queu
                 if let Some(dir) = run_dir.take() {
                     dir.remove().await;
                 }
+                // Its next start is as this one was to be (agy-t3code A33, A40).
+                reloads = adapter.reloads();
+                fresh = anew;
             }
             Ok(mut p) => {
                 // Its process here; none for a harness its boundary holds (a microVM's member).
@@ -6016,6 +6081,8 @@ async fn drive(s: Arc<Session>, kind: &'static Kind, ctl_rx: crate::memory::queu
                             (abs, change)
                         });
                     }
+                    // Antigravity's turn has limits of its own between ticks (agy-t3code A37-A41).
+                    let wake = adapter.due().map_or(next_tick, |at| next_tick.min(Instant::now() + Duration::from_millis(u64::try_from(at.saturating_sub(Core::now())).unwrap_or(0))));
                     let ev = futures::select_biased! {
                         c = ctl_rx.recv().fuse() => Ev::Ctl(c.ok()),
                         () = input_budget(&s).fuse() => Ev::InputBudget,
@@ -6027,7 +6094,7 @@ async fn drive(s: Arc<Session>, kind: &'static Kind, ctl_rx: crate::memory::queu
                         f = fx_rx.recv().fuse() => Ev::Fx(f.ok()),
                         x = (&mut p.exit).fuse() => Ev::Exit(x.ok().flatten()),
                         l = linking => Ev::Linked(l),
-                        _ = crate::rt::sleep_until(next_tick).fuse() => Ev::Tick,
+                        _ = crate::rt::sleep_until(wake).fuse() => Ev::Tick,
                         () = held_room(&s.core).fuse() => Ev::Room,
                         () = super::agy_account::stopped(account.as_ref().filter(|_| !account_stop)).fuse() => Ev::AccountStop,
                     };
@@ -6412,6 +6479,9 @@ async fn drive(s: Arc<Session>, kind: &'static Kind, ctl_rx: crate::memory::queu
                         Ev::Ctl(ctl @ (Some(Ctl::Close | Ctl::LetGo) | None)) => {
                             let fenced = s.fencing.load(Ordering::Acquire);
                             s.stop_owned_reach(None);
+                            if !fenced {
+                                close_agy(&s, &sink, &mut adapter, &p, &mut buf, &mut scanned).await;
+                            }
                             // Ending the agent ends what it left running: stopped through the
                             // harness first, then whatever is still under it (shells and
                             // terminals that left its process group included), then the harness.
@@ -6539,9 +6609,13 @@ async fn drive(s: Arc<Session>, kind: &'static Kind, ctl_rx: crate::memory::queu
                             break;
                         }
                     }
-                    // Polls the harness only answers when asked: every few seconds, however busy.
-                    if Instant::now() >= next_tick {
+                    // Polls the harness only answers when asked: every few seconds, however busy. And Antigravity's
+                    // limits as they come.
+                    let polls = Instant::now() >= next_tick;
+                    if polls {
                         next_tick = Instant::now() + TICK;
+                    }
+                    if polls || adapter.due().is_some_and(|at| at <= Core::now()) {
                         let mut core = s.core.lock();
                         adapter.tick(&mut core);
                         // A step that ended without a word after it (limits that grew meanwhile).
@@ -6582,7 +6656,12 @@ async fn drive(s: Arc<Session>, kind: &'static Kind, ctl_rx: crate::memory::queu
                         }
                     }
                     if rewind_to.is_some() {
-                        force_stop(&mut p, agy_group.is_some()).await;
+                        if agy_group.is_some() {
+                            // agy starts again closed, not forced (agy-t3code A59; ADAPTER:7819-7826).
+                            super::agy_launch::stop(&mut p, kiln_ci::agy::launch::Stop::Close, ended_within(true)).await;
+                        } else {
+                            force_stop(&mut p, false).await;
+                        }
                         let within = ended_within(s.spec.lock().container.is_some());
                         let _ = crate::rt::timeout(within, &mut p.exit).await;
                         break;
@@ -6634,9 +6713,18 @@ async fn drive(s: Arc<Session>, kind: &'static Kind, ctl_rx: crate::memory::queu
                                 }
                             }
                         }
+                        // agy's session closes as it goes on elsewhere, not where it starts again (agy-t3code A34).
+                        if switching.is_some() || moving.is_some() {
+                            close_agy(&s, &sink, &mut adapter, &p, &mut buf, &mut scanned).await;
+                        }
+                        if agy_group.is_some() {
+                            super::agy_launch::stop(&mut p, kiln_ci::agy::launch::Stop::Close, ended_within(true)).await;
+                            ending = true;
+                            break;
+                        }
                         p.stdin.close();
                         if crate::rt::timeout(Duration::from_secs(5), &mut p.exit).await.is_err() {
-                            force_stop(&mut p, agy_group.is_some()).await;
+                            force_stop(&mut p, false).await;
                             let within = ended_within(s.spec.lock().container.is_some());
                             let _ = crate::rt::timeout(within, &mut p.exit).await;
                         }
@@ -6702,6 +6790,21 @@ async fn drive(s: Arc<Session>, kind: &'static Kind, ctl_rx: crate::memory::queu
                     seed = None;
                     if s.carried.lock().take().is_some() { on_change(); }
                 }
+                // Antigravity's next start (agy-t3code A33, A40). A session of its own that never opened leaves it the one
+                // it had, which its next start tries again.
+                reloads = adapter.reloads();
+                if std::mem::take(&mut fresh_seed) && !adapter.opened() {
+                    seed = None;
+                    if s.carried.lock().take().is_some() { on_change(); }
+                }
+                if adapter.fresh() {
+                    fresh = true;
+                    if seed.is_none() {
+                        seed = said_so_far(&s.core.lock(), kind);
+                        fresh_seed = seed.is_some();
+                        *s.carried.lock() = seed.clone();
+                    }
+                }
                 if rewind_to.is_some() {
                     adapter.let_go(&mut s.core.lock());
                     first = false;
@@ -6762,7 +6865,17 @@ async fn drive(s: Arc<Session>, kind: &'static Kind, ctl_rx: crate::memory::queu
         // waits for a person (a restart or a message), saying why.
         ran.cut = s.turn_open.load(std::sync::atomic::Ordering::Relaxed);
         let slowest = ready_slowest(kind.id);
-        match again(ran, slowest) {
+        // Antigravity's process kiln ended itself (agy-t3code A22-A25, A38, A41, A60): the turn it was on is over, and it
+        // starts again for what waits for it or for its next message; where its start failed, for a person alone.
+        let rests = adapter.rests();
+        if let Some(rest) = rests {
+            s.turn_open.store(false, std::sync::atomic::Ordering::Relaxed);
+            let core = s.core.lock();
+            if rest == super::acp::Rest::Message && !core.state.queue.is_empty() && core.state.pause.is_none() && !core.hold {
+                again_at = Some(Instant::now());
+            }
+        }
+        match rests.is_none().then(|| again(ran, slowest)) {
             // Its account's sign-in or sign-out stopped it, or kept it from starting: no end of its own. What waits to
             // go to it (the turn that was cut first) goes once a sign-in is over; with nothing waiting, and after a
             // sign-out, it starts at its next message, as t3code's sessions do (agy-t3code A26, A30).
@@ -6782,7 +6895,8 @@ async fn drive(s: Arc<Session>, kind: &'static Kind, ctl_rx: crate::memory::queu
                 flush(&s, &sink, None).await;
                 on_change();
             }
-            Again::After(wait) => {
+            None => {}
+            Some(Again::After(wait)) => {
                 again_at = Instant::now().checked_add(wait);
                 picks_up = ran.cut;
                 {
@@ -6801,7 +6915,7 @@ async fn drive(s: Arc<Session>, kind: &'static Kind, ctl_rx: crate::memory::queu
                 flush(&s, &sink, None).await;
                 on_change();
             }
-            Again::Halt(halt) => {
+            Some(Again::Halt(halt)) => {
                 if let Some(why) = halt_words(halt, &ended_how(code), slowest) {
                     {
                         let mut core = s.core.lock();

@@ -3,7 +3,7 @@
 use serde_json::{Value, json};
 
 use super::{Adapter, Kind, Protocol};
-use crate::harness::core::Core;
+use crate::harness::core::{Core, Effect};
 use crate::harness::model::{Attachment, Body, Command, Delivery, SendMode, Status};
 use crate::harness::session::Spec;
 
@@ -32,7 +32,13 @@ fn ready(kind: &Kind, adapter: &mut Adapter, core: &mut Core) -> anyhow::Result<
         Protocol::CodexAppServer | Protocol::Acp(_) => {
             let initialize = request(&initial, "initialize")?;
             line(adapter, core, json!({"id": initialize.get("id"), "result": {}}));
-            let opening = writes(core)?;
+            let mut opening = writes(core)?;
+            // Antigravity signs in first (agy-t3code A23).
+            if kind.id == "antigravity" {
+                let sign_in = request(&opening, "authenticate")?;
+                line(adapter, core, json!({"id": sign_in.get("id"), "result": {}}));
+                opening = writes(core)?;
+            }
             let (method, result) = if kind.protocol == Protocol::CodexAppServer {
                 ("thread/start", json!({"thread": {"id": "destination", "turns": []}}))
             } else {
@@ -40,6 +46,7 @@ fn ready(kind: &Kind, adapter: &mut Adapter, core: &mut Core) -> anyhow::Result<
             };
             let opening = request(&opening, method)?;
             line(adapter, core, json!({"id": opening.get("id"), "result": result}));
+            files_read(adapter, core);
         }
         // Pi says its session when asked (`get_state`): it takes prompts from then on.
         Protocol::PiRpc => {
@@ -49,6 +56,16 @@ fn ready(kind: &Kind, adapter: &mut Adapter, core: &mut Core) -> anyhow::Result<
         Protocol::Terminal => anyhow::bail!("{} has no structured message protocol", kind.id),
     }
     writes(core)
+}
+
+/// A message's attachments were read for Antigravity beside its session's loop, each going as its path alone
+/// (agy-t3code A36); the other harnesses read none there.
+fn files_read(adapter: &mut Adapter, core: &mut Core) {
+    let jobs: Vec<String> = core.effects.iter().filter_map(|e| match e { Effect::AgyFiles { job, .. } => Some(job.clone()), _ => None }).collect();
+    core.effects.retain(|e| !matches!(e, Effect::AgyFiles { .. }));
+    for job in jobs {
+        adapter.run_done(core, &job, Some(0), &json!({"blocks": []}).to_string());
+    }
 }
 
 fn messages(writes: &[Value]) -> Vec<&Value> {

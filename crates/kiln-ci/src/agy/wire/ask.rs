@@ -136,6 +136,15 @@ pub struct Question {
     pub choices: Vec<(String, String)>,
 }
 
+impl Question {
+    /// What kiln shows a person for each choice: its label, with its id where two choices share one, so each can be
+    /// told from the others as upstream tells them by id (PROTO:151-162).
+    pub fn labels(&self) -> Vec<String> {
+        let shared = |label: &str| self.choices.iter().filter(|(_, l)| l == label).count() > 1;
+        self.choices.iter().map(|(id, label)| if shared(label) { format!("{label} ({id})") } else { label.clone() }).collect()
+    }
+}
+
 /// A47: agy's question, or none where it can't be asked: no options, or an id blank or twice (PROTO:138-164).
 pub fn question(request: &Value) -> Option<Question> {
     if !is_question(request) {
@@ -177,6 +186,18 @@ pub fn question_answer(request: &Value, answer: &Value) -> Value {
     match (labelled.next(), labelled.next()) {
         (Some((id, _)), None) => selected(Some(id)),
         _ => cancelled(),
+    }
+}
+
+/// A47: what kiln answers agy's question where a person picked the choice shown as `label` ([`Question::labels`]): that
+/// choice's own id, whatever other choice's id or label it is. Upstream's choices carry ids, and so do their answers
+/// (PROTO:151-185).
+pub fn question_pick(request: &Value, label: &str) -> Value {
+    let Some(q) = question(request) else { return cancelled() };
+    let id = q.labels().iter().position(|l| l == label).and_then(|i| q.choices.get(i)).map(|(id, _)| id.clone());
+    match id {
+        Some(id) => selected(Some(&id)),
+        None => question_answer(request, &json!(label)),
     }
 }
 
@@ -634,6 +655,28 @@ mod tests {
         let q = question(&long);
         assert_eq!(q.as_ref().map(|q| q.text.clone()), Some(format!("{}\u{1f9ea}...", "Q".repeat(7_994))));
         assert_eq!(q.map(|q| q.choices), Some(vec![("stable-choice".into(), format!("{}\u{1f9ea}...", "O".repeat(506)))]));
+    }
+
+    #[test]
+    fn agy_t3code_a47_a_picked_choice_goes_back_as_its_own_id_whatever_its_label() {
+        // The second choice's label is the first's id.
+        let mut crossed = question_request();
+        if let Some(options) = crossed.get_mut("options") {
+            *options = json!([{"optionId": "2", "name": "First", "kind": "allow_once"}, {"optionId": "x", "name": "2", "kind": "allow_once"}]);
+        }
+        assert_eq!(question(&crossed).map(|q| q.labels()), Some(vec!["First".into(), "2".into()]));
+        assert_eq!(question_pick(&crossed, "2"), json!({"outcome": {"outcome": "selected", "optionId": "x"}}));
+        // Two choices with one label are told apart by their ids.
+        let mut same = question_request();
+        if let Some(options) = same.get_mut("options").and_then(Value::as_array_mut) {
+            for o in options.iter_mut().filter_map(Value::as_object_mut) {
+                o.insert("name".into(), json!("Same label"));
+            }
+        }
+        assert_eq!(question(&same).map(|q| q.labels()), Some(vec!["Same label (1)".into(), "Same label (2)".into()]));
+        assert_eq!(question_pick(&same, "Same label (2)"), json!({"outcome": {"outcome": "selected", "optionId": "2"}}));
+        assert_eq!(question_pick(&same, "Same label"), cancelled());
+        assert_eq!(question_pick(&question_request(), "nothing it offered"), cancelled());
     }
 
     #[test]

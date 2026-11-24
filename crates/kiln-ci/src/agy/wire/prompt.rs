@@ -108,7 +108,8 @@ pub fn blocks(os: Os, text: &str, attachments: &[Attachment<'_>], agent: &Agent,
         }
         let uri = file_url(os, path).ok_or_else(|| RpcError::invalid_params(format!("Invalid attachment '{}'.", a.name)))?;
         if sort == Sort::Pdf {
-            blocks.push(json!({"type": "resource_link", "uri": uri, "name": a.name, "mimeType": mime, "size": size}));
+            // Keys as the schema orders them (packages/effect-acp/src/_generated/schema.gen.ts:5343-5388).
+            blocks.push(json!({"type": "resource_link", "name": a.name, "uri": uri, "mimeType": mime, "size": size}));
             continue;
         }
         let bytes = files.read(path, limit.saturating_add(1)).ok_or_else(unread)?;
@@ -127,7 +128,8 @@ pub fn blocks(os: Os, text: &str, attachments: &[Attachment<'_>], agent: &Agent,
                 if text.contains('\0') {
                     return Err(RpcError::invalid_params(format!("Attachment '{}' contains binary data.", a.name)));
                 }
-                blocks.push(json!({"type": "resource", "resource": {"uri": uri, "mimeType": mime, "text": text}}));
+                // `TextResourceContents`' order (packages/effect-acp/src/_generated/schema.gen.ts:2418-2438).
+                blocks.push(json!({"type": "resource", "resource": {"text": text, "uri": uri, "mimeType": mime}}));
             }
         }
     }
@@ -304,6 +306,22 @@ mod tests {
         let got = run(&Fake::default(), &[image("screen.png", "image/png", "/a/screen.png")], ALL);
         assert_eq!(got.err().map(|e| (e.code, e.message)), Some((-32602, "Could not read attachment 'screen.png'.".to_owned())));
         assert_eq!(run(&Fake::default(), &[file("x.zip", "application/zip", "/a/x.zip")], (false, false, false)).err().map(|e| e.code), Some(-32602), "a path-only one too");
+    }
+
+    #[test]
+    fn agy_t3code_a36_blocks_put_their_keys_in_their_schemas_order() {
+        // packages/effect-acp/src/_generated/schema.gen.ts:5343-5388 (a link), 2418-2438 (text), and 5264-5342 (image).
+        let fake = files_of([("/a/r.pdf", b"%PDF-1.7".to_vec()), ("/a/t.md", b"# T".to_vec()), ("/a/i.png", b"png".to_vec())]);
+        let all = [file("r.pdf", "application/pdf", "/a/r.pdf"), file("t.md", "text/markdown", "/a/t.md"), image("i.png", "image/png", "/a/i.png")];
+        assert_eq!(
+            run(&fake, &all, ALL).map(|b| Value::Array(b).to_string()),
+            Ok(concat!(
+                r#"[{"type":"resource_link","name":"r.pdf","uri":"file:///a/r.pdf","mimeType":"application/pdf","size":8},"#,
+                r##"{"type":"resource","resource":{"text":"# T","uri":"file:///a/t.md","mimeType":"text/markdown"}},"##,
+                r#"{"type":"image","data":"cG5n","mimeType":"image/png"}]"#
+            )
+            .to_owned())
+        );
     }
 
     #[test]

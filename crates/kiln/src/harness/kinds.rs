@@ -67,7 +67,7 @@ const KINDS: &[Kind] = &[
 pub async fn agy_probe(executable: &std::path::Path, profile: &std::path::Path) -> anyhow::Result<super::agy_install::Probe> {
     let command = super::agy_launch::helper_on(executable, profile).await?;
     let params = kiln_ci::agy::wire::initialize(kiln_ci::agy::wire::Process::Helper, env!("CARGO_PKG_VERSION"));
-    let mut initialize = serde_json::to_vec(&serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": params}))?;
+    let mut initialize = serde_json::to_vec(&kiln_ci::agy::wire::request(1, "initialize", params))?;
     initialize.push(b'\n');
     Ok(super::agy_install::Probe { command, initialize, id: 1 })
 }
@@ -483,8 +483,24 @@ pub fn acp_servers(spec: &Spec, session: &str) -> Vec<serde_json::Value> {
     if let Some((kiln, sock, prefer)) = local_tools(spec) {
         return vec![crate::reach::mcp::acp_config(&kiln, sock, prefer, session)];
     }
+    #[cfg(windows)]
+    if let Some(server) = windows_server(spec, session) {
+        return vec![server];
+    }
     let _ = (spec, session);
     Vec::new()
+}
+
+/// Antigravity's kiln MCP on a Windows runner, which t3code gives it on every platform (agy-t3code A32): `kiln reach
+/// mcp` over the runner's loopback, as Claude Code's is there ([`windows_tools`]).
+#[cfg(windows)]
+fn windows_server(spec: &Spec, session: &str) -> Option<serde_json::Value> {
+    let pref = spec.reach.as_deref().map(str::trim).filter(|r| !r.is_empty());
+    if spec.kind != "antigravity" || pref == Some("off") {
+        return None;
+    }
+    let kiln = crate::os::this_kiln().ok()?;
+    crate::reach::loopback::acp_config(&kiln, pref, session)
 }
 
 /// Where harnesses are looked for, and the PATH they run with: this process's, then the folders
@@ -777,10 +793,49 @@ impl Adapter {
         }
     }
 
-    /// Antigravity's alone: the standing text kiln's skills list is, for its system prompt (agy-t3code A31).
-    pub fn offer_system_prompt(&mut self, text: Option<String>) {
+    /// Antigravity's alone: the standing text kiln's skills list is, for its system prompt (agy-t3code A31), and
+    /// the catalogue it says.
+    pub fn offer_system_prompt(&mut self, text: Option<String>, standing: Option<(String, bool)>) {
         if let Self::Acp(a) = self {
-            a.offer_system_prompt(text);
+            a.offer_system_prompt(text, standing);
+        }
+    }
+
+    /// Antigravity's alone: its account's profile on this machine, where its records are (agy-t3code A39, A40, A67).
+    pub fn offer_profile(&mut self, dir: Option<String>) {
+        if let Self::Acp(a) = self {
+            a.offer_profile(dir);
+        }
+    }
+
+    /// Antigravity's alone: its next process loads its session rather than resuming it (agy-t3code A33).
+    pub fn reloads(&self) -> bool {
+        matches!(self, Self::Acp(a) if a.reloads())
+    }
+
+    /// Antigravity's alone: its next process starts a session of its own (agy-t3code A33, A40).
+    pub fn fresh(&self) -> bool {
+        matches!(self, Self::Acp(a) if a.fresh())
+    }
+
+    /// An ACP agent's session opened in this process.
+    pub fn opened(&self) -> bool {
+        matches!(self, Self::Acp(a) if a.opened())
+    }
+
+    /// Antigravity's alone: kiln ended its process, and what starts it again (agy-t3code A22-A25, A38, A41, A60).
+    pub fn rests(&self) -> Option<super::acp::Rest> {
+        match self {
+            Self::Acp(a) => a.rests(),
+            Self::Claude(_) | Self::Codex(_) | Self::Pi(_) => None,
+        }
+    }
+
+    /// Antigravity's alone: when its turn's limits next come to something (agy-t3code A37-A41; Unix ms).
+    pub fn due(&self) -> Option<i64> {
+        match self {
+            Self::Acp(a) => a.due(),
+            Self::Claude(_) | Self::Codex(_) | Self::Pi(_) => None,
         }
     }
 
@@ -805,6 +860,11 @@ impl Adapter {
             Self::Acp(a) => a.teardown(core),
             Self::Claude(_) | Self::Codex(_) | Self::Pi(_) => false,
         }
+    }
+
+    /// Antigravity's alone: what it sent for that isn't answered (agy-t3code A34).
+    pub fn closing(&self) -> bool {
+        matches!(self, Self::Acp(a) if a.closing())
     }
 
     /// Its state, whole, to go on with in the next image ([`Adapter::thaw`]).
@@ -1190,7 +1250,11 @@ impl Adapter {
     /// A session an older image handed over runs on this one: it says what this image's harness
     /// can do, as a start would (its adapter doesn't start again), keeping what its harness turned
     /// on or off while it ran.
-    pub fn upgraded(&self, core: &mut Core) {
+    pub fn upgraded(&mut self, core: &mut Core) {
+        // What Antigravity's had being read for it was left behind (agy-t3code A36, A39, A40, A48).
+        if let Self::Acp(a) = self {
+            a.adopted(core);
+        }
         let (features, learned) = match self {
             Self::Claude(_) => (super::claude::FEATURES, super::claude::LEARNED),
             Self::Codex(_) => (super::codex::FEATURES, super::codex::LEARNED),

@@ -25,7 +25,7 @@
 use std::collections::HashMap;
 
 use kiln_ci::agy::Method;
-use kiln_ci::agy::wire::{self, link, settings};
+use kiln_ci::agy::wire::{self, flight, link, outcome, reads, records, settings, turn};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -323,13 +323,21 @@ pub struct Acp {
 }
 
 /// Antigravity's wire state (agy-t3code): what it said it takes, kiln's mode for it, and the opens,
-/// settings and limits its sessions go through.
+/// settings, turns and limits its sessions go through.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
 struct Agy {
     /// What its `initialize` said (A22).
     agent: wire::Agent,
-    /// kiln's mode for it (A44), which agy's own isn't; none is Ask.
-    mode: Option<settings::Mode>,
+    /// What a person picked for it, kiln's mode among it (A43, A44), which agy's own isn't.
+    selection: settings::Selection,
+    /// What its session was last set up with; none where it has still to be.
+    configured: Option<settings::Selection>,
+    /// What it's being set up with now.
+    writing: Option<settings::Selection>,
+    /// agy's own mode as that left it, and kiln's mode before agy last changed its own (A44).
+    left_mode: Option<String>,
+    mode_before: Option<settings::Mode>,
     /// The mode the turn under way started in: what kiln answers its requests by (A47).
     turn_mode: Option<settings::Mode>,
     /// Its session answer's `modes`, its current mode kept as it changes (A42).
@@ -348,28 +356,87 @@ struct Agy {
     deadlines: Vec<(u64, String, i64)>,
     /// When the prompt Stop cancelled must have ended (A38).
     cancel_by: Option<i64>,
-    /// A message waiting on its attachments' files before it goes (A36).
+    /// A message waiting on its attachments' files, and agy's record, before it goes (A36, A40): kiln's
+    /// queue has it until it does.
     preparing: Option<QueueItem>,
-    /// Stop came while it waited: its cancel follows the prompt (A38).
-    stop_prepared: bool,
-    /// `/compact` held for its session's commands, until when (A62).
+    /// Stop came while its turn's first message waited so: by when it goes, else it's given up (A38).
+    stop_by: Option<i64>,
+    /// `/compact` held for its session's commands, until when (A62); kiln's queue has it meanwhile.
     compact: Option<(QueueItem, i64)>,
     /// The commands it advertises for its session; none until they come (A62, A63).
     commands: Option<Vec<String>>,
-    /// Prompts it turned away as busy, sent again once their time comes (A37): the message's id,
-    /// the prompt's params, and when.
-    busy: Vec<(String, Value, i64)>,
-    /// Each prompt in flight's params, by request id, to send again if it's turned away (A37).
-    sent: Vec<(u64, Value)>,
-    /// kiln's standing text for its system prompt: kiln's installed-skills list (Decisions).
+    /// The turn's prompts (A37).
+    flights: flight::Flights,
+    /// The turn, kept open through agy's work past its prompt (A39, A41, A67).
+    turn: turn::Turn,
+    /// The turn's message takes no steers: it's `/compact` or `/logout` (A37).
+    maintenance: bool,
+    /// The turn's tokens, its prompts' together (A51).
+    usage: Option<Value>,
+    /// A passing failure was gone on from in this turn (A40).
+    resumed: bool,
+    /// What kiln says to go on from one, while agy's record is read before it goes (A40).
+    going_on: Option<String>,
+    /// Its newest prompt was answered, or is silent, and agy's records are being read for how it ended
+    /// (A39-A41).
+    settling: Option<Settling>,
+    /// Queued messages to go into the turn once what's being read is (A37).
+    steers: Vec<String>,
+    /// The files agy's subagents read through kiln (A48), and its reads kiln hasn't answered: each
+    /// request's id, its params and the turn's folder.
+    reads: reads::Reads,
+    file_reads: Vec<(Value, Value, String)>,
+    /// Its process starts again before its next message (A40, A41), in a fresh session where its saved
+    /// one can't go on.
+    restart: bool,
+    fresh: bool,
+    /// Its account's profile on this machine, whose records are read for its turns (A39, A40, A67); none
+    /// where its files aren't this machine's.
+    profile: Option<String>,
+    /// kiln's standing text for its system prompt: kiln's installed-skills list (Decisions), the
+    /// catalogue it says, and whether its session opened with it.
     system_prompt: Option<String>,
+    standing: Option<(String, bool)>,
+    told: bool,
     /// kiln's MCP server over HTTP where kiln serves it: endpoint and `Authorization` (A32).
     mcp_http: Option<(String, String)>,
+    /// Why kiln ended its process, which its exit's own words don't replace, and what starts it again.
+    ended: Option<String>,
+    rest: Option<Rest>,
+    /// Its start was refused, or it asked for a sign-in: one starts it again (A25).
+    refused: bool,
+    /// It starts again for a sign-in: its session is resumed, not loaded (A33).
+    signing_in: bool,
+}
+
+/// What starts Antigravity again once kiln ended its process (agy-t3code A22-A25, A38, A41, A60).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Rest {
+    /// Its next message.
+    Message,
+    /// A person: its start failed, or it's signed out.
+    Person,
+}
+
+/// How a prompt ended is being read in agy's records.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct Settling {
+    rpc: u64,
+    /// The log as it was before the prompt (A40), and the prompt's stop reason.
+    watch: outcome::Watch,
+    stop: String,
+    /// It's a silent prompt's, which ends by then whatever they say (A41; Unix ms).
+    silent_by: Option<i64>,
 }
 
 /// Job names of Antigravity's file work, its request's id or its message's after them.
 const AGY_READ: &str = "agy-read:";
 const AGY_PROMPT: &str = "agy-prompt:";
+/// Those of reading how a prompt ended, its request's id after it, agy's records later in its turn, a
+/// look's after it, and agy's record before kiln goes on from a passing failure.
+const AGY_SETTLE: &str = "agy-settle:";
+const AGY_LOOK: &str = "agy-look:";
+const AGY_GO_ON: &str = "agy-go-on";
 
 /// kiln's mode for Antigravity by its id: agy's own, as kiln offers them, and kiln's Ask and Bypass
 /// (agy-t3code A44).
@@ -419,13 +486,26 @@ fn agy_attachment(a: &super::model::Attachment) -> wire::prompt::Attachment<'_> 
 }
 
 /// Antigravity's file work, done off the event loop, as adapters do no filesystem work (agy-t3code
-/// A36, A48). [`AgyWork::run`]'s answer comes back as a run's end.
+/// A36, A39, A40, A48, A67). [`AgyWork::run`]'s answer comes back as a run's end.
 #[derive(Debug, Clone, PartialEq)]
 pub enum AgyWork {
     /// `fs/read_text_file`'s params, served from the turn's folder and kiln's attachments folder.
     Read { params: Value, cwd: String },
-    /// The blocks a message's attachments go to agy as, after `text`, its words with their paths.
-    Prompt { text: String, attachments: Vec<super::model::Attachment>, agent: wire::Agent },
+    /// The blocks a message's attachments go to agy as, after `text`, its words with their paths; and
+    /// agy's log as it is before the message goes, in this profile and of this session (A40).
+    Prompt { text: String, attachments: Vec<super::model::Attachment>, agent: wire::Agent, record: Option<(String, String)> },
+    /// What agy's records of `session` in `profile` say: of the children `calls` launched and a queued
+    /// reply (A39, A67), and of how a prompt ended (A40).
+    Records { profile: String, session: String, calls: Vec<String>, outcome: Option<Outcome> },
+}
+
+/// A prompt whose outcome is read (A40): the log as it was before it, its stop reason, and whether it's a
+/// silent prompt's (A41).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Outcome {
+    watch: outcome::Watch,
+    stop: String,
+    silent: bool,
 }
 
 impl AgyWork {
@@ -446,12 +526,18 @@ impl AgyWork {
                     Err(e) => json!({"error": e.json()}),
                 }
             }
-            AgyWork::Prompt { text, attachments, agent } => {
+            AgyWork::Prompt { text, attachments, agent, record } => {
                 let views: Vec<wire::prompt::Attachment<'_>> = attachments.iter().map(agy_attachment).collect();
-                match wire::prompt::blocks(os, text, &views, agent, &Disk) {
-                    Ok(blocks) => json!({"blocks": blocks}),
+                let blocks = if views.is_empty() { Ok(Vec::new()) } else { wire::prompt::blocks(os, text, &views, agent, &Disk) };
+                let watch = record.as_ref().map(|(profile, session)| outcome::Watch::before(os, &Disk, &SessionLog, profile, session));
+                match blocks {
+                    Ok(blocks) => json!({"blocks": blocks, "watch": watch}),
                     Err(e) => json!({"error": e.json()}),
                 }
+            }
+            AgyWork::Records { profile, session, calls, outcome } => {
+                let failure = outcome.as_ref().and_then(|o| o.watch.after(os, &Disk, &SessionLog, &o.stop, (!o.silent).then(Core::now)));
+                json!({"failure": failure, "looked": records::look(os, &Disk, profile, session, calls)})
             }
         };
         answer.to_string()
@@ -486,6 +572,115 @@ impl wire::files::Files for Disk {
         std::fs::File::open(path).ok()?.take(most).read_to_end(&mut bytes).ok()?;
         Some(bytes)
     }
+
+    fn at(&self, path: &str) -> Option<wire::files::At> {
+        use wire::files::Is;
+        let meta = std::fs::symlink_metadata(path).ok()?;
+        let kind = meta.file_type();
+        let is = if kind.is_symlink() {
+            Is::Link
+        } else if kind.is_file() {
+            Is::File
+        } else if kind.is_dir() {
+            Is::Folder
+        } else {
+            Is::Other
+        };
+        // A folder can't be opened as a file is on Windows, where that says which it is.
+        let identity = if is == Is::File { identity(path, &meta)? } else { (0, 0) };
+        Some(wire::files::At { is, size: meta.len(), identity })
+    }
+
+    fn list(&self, path: &str) -> Option<Vec<String>> {
+        std::fs::read_dir(path).ok()?.map(|e| e.ok().map(|e| e.file_name().to_string_lossy().into_owned())).collect()
+    }
+
+    fn tail(&self, path: &str, from: u64, most: u64) -> Option<Vec<u8>> {
+        use std::io::{Read as _, Seek as _};
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.custom_flags(nix::libc::O_NOFOLLOW);
+        }
+        let mut file = options.open(path).ok()?;
+        file.seek(std::io::SeekFrom::Start(from)).ok()?;
+        let mut bytes = Vec::new();
+        file.take(most).read_to_end(&mut bytes).ok()?;
+        Some(bytes)
+    }
+}
+
+/// A file's device and its number there.
+#[cfg(unix)]
+fn identity(_: &str, meta: &std::fs::Metadata) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt as _;
+    Some((meta.dev(), meta.ino()))
+}
+
+#[cfg(windows)]
+fn identity(path: &str, _: &std::fs::Metadata) -> Option<(u64, u64)> {
+    crate::os::file_identity(std::path::Path::new(path)).ok()
+}
+
+/// agy's session log on this machine, opened read-only for each read and closed right after it (A65).
+struct SessionLog;
+
+impl SessionLog {
+    /// The log, where it has steps; `Err` where it can't be read.
+    fn open(path: &str) -> Result<Option<rusqlite::Connection>, rusqlite::Error> {
+        let db = rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX)?;
+        db.busy_timeout(std::time::Duration::from_millis(outcome::BUSY_TIMEOUT_MS))?;
+        Ok(Self::has(&db, outcome::HAS_STEPS, [])?.then_some(db))
+    }
+
+    fn has(db: &rusqlite::Connection, sql: &str, params: impl rusqlite::Params) -> Result<bool, rusqlite::Error> {
+        match db.query_row(sql, params, |_| Ok(())) {
+            Ok(()) => Ok(true),
+            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+}
+
+impl outcome::Log for SessionLog {
+    fn last_index(&self, path: &str) -> Option<i64> {
+        let Some(db) = Self::open(path).ok()? else { return Some(-1) };
+        let index: Option<i64> = db.query_row(outcome::LAST_INDEX, [], |r| r.get(0)).ok()?;
+        Some(index.unwrap_or(-1))
+    }
+
+    fn last_step(&self, path: &str, index: i64) -> Option<outcome::Step> {
+        use rusqlite::types::Value as Sql;
+        let db = Self::open(path).ok()??;
+        let (kind, payload) = db.query_row(outcome::LAST_STEP, [outcome::PAYLOAD_MAX, index], |r| Ok((r.get::<_, Sql>(0)?, r.get::<_, Sql>(1)?))).ok()?;
+        let Sql::Integer(kind) = kind else { return None };
+        let payload = match payload {
+            Sql::Blob(bytes) => Some(bytes),
+            _ => None,
+        };
+        let reached_model = Self::has(&db, outcome::HAS_STEP, [index, outcome::MODEL_STEP]).ok()?;
+        Some(outcome::Step { kind, payload, reached_model })
+    }
+}
+
+/// A field of a file work's answer.
+fn answered<T: serde::de::DeserializeOwned>(answer: &Value, key: &str) -> Option<T> {
+    answer.get(key).cloned().and_then(|v| serde_json::from_value(v).ok())
+}
+
+/// A request's id as kiln's approvals name it.
+fn rpc_id(rpc: &Value) -> String {
+    match rpc {
+        Value::String(s) => s.clone(),
+        other => other.to_string(),
+    }
+}
+
+/// `secs` from now, in Unix ms.
+fn in_secs(secs: u64) -> i64 {
+    Core::now().saturating_add(i64::try_from(secs.saturating_mul(1000)).unwrap_or(i64::MAX))
 }
 
 fn ready() -> bool {
@@ -521,7 +716,7 @@ pub(super) fn kiln_modes() -> Vec<ModeOption> {
 }
 
 impl Acp {
-    pub(crate) fn retained_input_ids(&self) -> Vec<super::admission::LegacyFlight> { self.pending.iter().filter_map(|(request, pending)| match pending { Pending::Prompt(id) => Some(super::admission::LegacyFlight { id: id.clone(), protocol: super::admission::FlightProtocol::Acp, request: Some(*request) }), _ => None }).collect() }
+    pub(crate) fn retained_input_ids(&self) -> Vec<super::admission::LegacyFlight> { self.pending.iter().filter_map(|(request, pending)| match pending { Pending::Prompt(id) if !id.is_empty() => Some(super::admission::LegacyFlight { id: id.clone(), protocol: super::admission::FlightProtocol::Acp, request: Some(*request) }), _ => None }).collect() }
     pub fn new(resume: Option<String>) -> Self {
         let empty = resume.is_none();
         Self {
@@ -594,7 +789,7 @@ impl Acp {
     }
 
     fn agy_mode(&self) -> settings::Mode {
-        self.agy.mode.unwrap_or(settings::Mode::Ask)
+        self.agy.selection.mode()
     }
 
     pub fn from_spec(spec: &super::session::Spec) -> Self {
@@ -613,8 +808,8 @@ impl Acp {
         if a.agy() {
             // kiln's mode is kiln's (A44): agy's own is set from it, after its model and thinking level (A43).
             let mode = agy_mode_of(spec.mode.as_deref().unwrap_or("")).unwrap_or(settings::Mode::Ask);
-            a.agy.mode = Some(mode);
-            a.agy.wants = settings::wants(spec.model.as_deref(), spec.effort.as_deref(), &[], Some(mode));
+            let given = |v: &Option<String>| v.clone().filter(|v| !v.is_empty());
+            a.agy.selection = settings::Selection { model: given(&spec.model), thinking: given(&spec.effort), options: Vec::new(), mode: Some(mode) };
             a.settings.clear();
             a.startup_mode = None;
             a.bypass = false;
@@ -625,9 +820,17 @@ impl Acp {
 
     /// kiln's standing text for Antigravity's system prompt (Decisions: kiln's installed-skills
     /// list), which its session takes as `_meta.antigravity.systemPrompt.append` where agy says it
-    /// does (agy-t3code A31).
-    pub fn offer_system_prompt(&mut self, text: Option<String>) {
+    /// does (agy-t3code A31), and the catalogue it says (`skills::bridge::Session::standing`).
+    pub fn offer_system_prompt(&mut self, text: Option<String>, standing: Option<(String, bool)>) {
         self.agy.system_prompt = text.filter(|t| !t.is_empty());
+        self.agy.standing = standing;
+    }
+
+    /// Antigravity's account's profile on this machine: agy's records of its turns are read there
+    /// (agy-t3code A39, A40, A67).
+    pub fn offer_profile(&mut self, dir: Option<String>) {
+        self.agy.turn.set_reads(dir.is_some());
+        self.agy.profile = dir;
     }
 
     /// kiln's MCP server over HTTP, its endpoint and `Authorization` value: Antigravity's session
@@ -642,6 +845,41 @@ impl Acp {
         if self.agy() {
             self.agy.reload.clone_from(&self.resume);
         }
+    }
+
+    /// Antigravity's next process reloads its session rather than resuming it (agy-t3code A33): this one
+    /// had it open, or was to load it, and doesn't end for a sign-in.
+    pub fn reloads(&self) -> bool {
+        self.agy() && !self.agy.signing_in && (self.session.is_some() || self.agy.reload.is_some())
+    }
+
+    /// Its session opened in this process.
+    pub fn opened(&self) -> bool {
+        self.session.is_some()
+    }
+
+    /// Antigravity's next process starts a session of its own, given the conversation so far: the one it has
+    /// can't be opened again, or go on (agy-t3code A33, A40).
+    pub fn fresh(&self) -> bool {
+        self.agy() && self.agy.fresh
+    }
+
+    /// Why Antigravity doesn't start again by itself: kiln ended its process (agy-t3code A22-A25, A38,
+    /// A41, A60), and what starts it again.
+    pub fn rests(&self) -> Option<Rest> {
+        self.agy.rest.filter(|_| self.agy())
+    }
+
+    /// When Antigravity's limits next come to something (agy-t3code A37-A41, A61, A62; Unix ms).
+    pub fn due(&self) -> Option<i64> {
+        if !self.agy() {
+            return None;
+        }
+        let a = &self.agy;
+        let answer = a.deadlines.iter().filter(|(id, ..)| self.pending.contains_key(id)).map(|(.., by)| *by).min();
+        let compact = a.compact.as_ref().map(|(_, by)| *by);
+        let silent = a.settling.as_ref().and_then(|s| s.silent_by);
+        [a.turn.due(), a.flights.next_due(), a.cancel_by, a.stop_by, compact, silent, answer].into_iter().flatten().min()
     }
 
     /// The sign-in its account's usage limits are read with: Antigravity's, on this machine, the
@@ -718,15 +956,16 @@ impl Acp {
     fn request(&mut self, core: &mut Core, kind: Pending, method: &str, params: Value) {
         self.next_id += 1;
         self.pending.insert(self.next_id, kind);
-        core.write(&json!({"jsonrpc": "2.0", "id": self.next_id, "method": method, "params": params}));
+        // Antigravity's has its keys in upstream's order (agy-t3code A60).
+        let line = if self.agy() { wire::request(self.next_id, method, params) } else { json!({"jsonrpc": "2.0", "id": self.next_id, "method": method, "params": params}) };
+        core.write(&line);
     }
 
     /// A request of Antigravity's wire, with the time agy has to answer it where it has one (A61).
     fn agy_request(&mut self, core: &mut Core, kind: Pending, method: &str, params: Value, starting: bool) {
         self.request(core, kind, method, params);
         if let Some(secs) = wire::timeout_secs(method, starting) {
-            let by = Core::now().saturating_add(i64::try_from(secs.saturating_mul(1000)).unwrap_or(i64::MAX));
-            self.agy.deadlines.push((self.next_id, method.to_owned(), by));
+            self.agy.deadlines.push((self.next_id, method.to_owned(), in_secs(secs)));
         }
     }
 
@@ -745,10 +984,16 @@ impl Acp {
             || !core.state.approvals.is_empty()
             || self.agy.preparing.is_some()
             || self.agy.compact.is_some()
+            || self.agy.turn.is_open()
+    }
+
+    /// A turn is under way: a prompt, or agy's work past one (agy-t3code A39).
+    fn in_turn(&self) -> bool {
+        self.prompting.is_some() || self.agy.turn.is_open()
     }
 
     fn settle(&self, core: &mut Core) {
-        core.settle_status(self.prompting.is_some());
+        core.settle_status(self.in_turn() || self.agy.preparing.is_some());
     }
 
     /// CP-T3.2: adopt an older image's startup/cancel buffer once. The durable queue's copy may
@@ -792,6 +1037,11 @@ impl Acp {
         self.startup_refusal = Some(request);
         self.replaying = false;
         self.notice(core, Level::Error, text.clone());
+        // Antigravity's process ends with its start (ADAPTER:7819-7834, 8078-8096), and a sign-in starts it again.
+        if self.agy() {
+            self.agy.refused = true;
+            self.agy_stops(core, &text, Rest::Person, false);
+        }
         core.state.exit = Some(ExitInfo::now(None, Some(text)));
         core.state.doing = None;
         core.set_status(Status::Exited);
@@ -871,8 +1121,8 @@ impl Acp {
     }
 
     /// Antigravity's limits as time passes: a start request it didn't answer (A61), a cancelled prompt
-    /// that didn't end (A38), prompts it turned away as busy (A37), and `/compact` waiting for its
-    /// commands (A62).
+    /// that didn't end (A38), prompts it turned away as busy (A37), `/compact` waiting for its
+    /// commands (A62), and its turn's own (A39, A41).
     fn agy_tick(&mut self, core: &mut Core) {
         let now = Core::now();
         let pending = &self.pending;
@@ -882,67 +1132,116 @@ impl Acp {
             let Some(kind) = self.pending.remove(&id) else { continue };
             if !matches!(kind, Pending::Close) {
                 self.startup_failed(core, kind, wire::timed_out(&method));
-                core.effects.push(Effect::Stop { force: false });
             }
         }
-        if self.agy.cancel_by.is_some_and(|by| by <= now) {
-            self.agy.cancel_by = None;
-            if self.prompting.is_some() {
-                self.notice(core, Level::Error, wire::CANCEL_FAILED);
-                core.effects.push(Effect::Stop { force: true });
-            }
+        if self.agy.cancel_by.take_if(|by| *by <= now).is_some() && self.cancelling && self.agy.flights.is_open() {
+            self.agy_ends(core, wire::CANCEL_FAILED, Rest::Message, true);
         }
-        let (due, waiting): (Vec<_>, Vec<_>) = std::mem::take(&mut self.agy.busy).into_iter().partition(|(.., at)| *at <= now);
-        self.agy.busy = waiting;
-        for (client, params, _) in due {
-            self.request(core, Pending::Prompt(client), "session/prompt", params.clone());
-            self.agy.sent.push((self.next_id, params));
+        if let Some(f) = self.agy.flights.due(now) {
+            self.request(core, Pending::Prompt(f.message.clone().unwrap_or_default()), "session/prompt", f.params.clone());
+            self.agy.flights.sent(flight::Flight { rpc: self.next_id, ..f });
+            self.agy.reads.reset();
         }
-        if self.agy.compact.as_ref().is_some_and(|(_, by)| *by <= now)
-            && let Some((m, _)) = self.agy.compact.take()
-        {
+        if let Some((m, _)) = self.agy.compact.take_if(|(_, by)| *by <= now) {
             self.agy_refuse(core, &m, wire::COMPACT_REFUSED);
             self.next(core);
         }
+        if self.agy.stop_by.take_if(|by| *by <= now).is_some()
+            && let Some(m) = self.agy.preparing.take()
+        {
+            self.agy_refuse(core, &m, "Stopped before it was sent: its attachments were still being read.");
+            self.next(core);
+        }
+        if self.agy.settling.take_if(|s| s.silent_by.is_some_and(|by| by <= now)).is_some() {
+            self.agy_silent(core, None);
+        }
+        let acts = self.agy.turn.tick(now);
+        self.agy_acts(core, acts);
+        self.settle(core);
     }
 
     /// A message refused here, never sent to agy (A36, A62, A63): shown with why, and given up as
     /// never accepted.
     fn agy_refuse(&mut self, core: &mut Core, m: &QueueItem, words: &str) {
         self.show(core, m, Delivery::Queued);
+        core.state.queue.retain(|q| q.id != m.id);
         core.state.delivery.insert(m.id.clone(), Delivery::Cancelled);
         core.input_cancelled(&m.id, super::admission::CancelReason::BeforeAcceptance);
         core.touch_state();
         self.notice(core, Level::Warn, words);
     }
 
-    /// Antigravity's session ends here (A10, A25, A60): what it says, and its process is stopped,
+    /// Antigravity's session ends here (A10, A25, A38, A60): what it says, and its process is stopped,
     /// by force where A59 forces it.
-    fn agy_ends(&mut self, core: &mut Core, words: &str, force: bool) {
-        self.ready = false;
+    fn agy_ends(&mut self, core: &mut Core, words: &str, rest: Rest, force: bool) {
         self.notice(core, Level::Error, words);
         core.state.exit = Some(ExitInfo::now(None, Some(words.to_owned())));
         core.touch_state();
+        self.agy_stops(core, words, rest, force);
+    }
+
+    /// kiln ends agy's process: why, which its exit's own words don't replace, and what starts it again.
+    fn agy_stops(&mut self, core: &mut Core, words: &str, rest: Rest, force: bool) {
+        self.ready = false;
+        self.agy.ended = Some(words.to_owned());
+        self.agy.rest = Some(rest);
         core.effects.push(Effect::Stop { force });
     }
 
     /// agy's stderr as it comes (A10): a sign-in link no sign-in takes ends its session, its process
     /// stopped by force (A59). Every other line is passed over.
     pub fn stderr(&mut self, core: &mut Core, text: &str) {
-        if self.agy() && self.agy.stderr.feed(text, false).contains(&link::ErrLine::SignIn) {
-            self.agy_ends(core, wire::SIGN_IN_REQUIRED, true);
+        if self.agy() && self.agy.ended.is_none() && self.agy.stderr.feed(text, false).contains(&link::ErrLine::SignIn) {
+            self.agy.refused = true;
+            self.agy_ends(core, wire::SIGN_IN_REQUIRED, Rest::Person, true);
+        }
+    }
+
+    /// Adopted by this process's next image: what it had being read off the event loop was left behind, and is
+    /// read again.
+    pub fn adopted(&mut self, core: &mut Core) {
+        if !self.agy() {
+            return;
+        }
+        for (rpc, params, cwd) in &self.agy.file_reads {
+            core.effects.push(Effect::AgyFiles { job: format!("{AGY_READ}{rpc}"), work: AgyWork::Read { params: params.clone(), cwd: cwd.clone() } });
+        }
+        if let Some(m) = self.agy.preparing.clone() {
+            let record = self.agy.profile.clone().zip(self.session.clone());
+            let work = AgyWork::Prompt { text: self.agy_text(&m), attachments: m.attachments.clone(), agent: self.agy.agent.clone(), record };
+            core.effects.push(Effect::AgyFiles { job: format!("{AGY_PROMPT}{}", m.id), work });
+        }
+        if let Some((s, (profile, session))) = self.agy.settling.clone().zip(self.agy.profile.clone().zip(self.session.clone())) {
+            let outcome = (!matches!(s.stop.as_str(), "error" | "cancelled")).then(|| Outcome { watch: s.watch, stop: s.stop.clone(), silent: s.silent_by.is_some() });
+            let work = AgyWork::Records { profile, session, calls: self.agy.turn.calls(), outcome };
+            core.effects.push(Effect::AgyFiles { job: format!("{AGY_SETTLE}{}", s.rpc), work });
+        }
+        if let Some(words) = self.agy.going_on.clone() {
+            let record = self.agy.profile.clone().zip(self.session.clone());
+            let work = AgyWork::Prompt { text: words, attachments: Vec::new(), agent: self.agy.agent.clone(), record };
+            core.effects.push(Effect::AgyFiles { job: AGY_GO_ON.to_owned(), work });
+        }
+        if let Some(turn::Act::Look { id, calls }) = self.agy.turn.look_again() {
+            self.agy_look(core, id, calls);
         }
     }
 
     /// Antigravity's session closes cleanly where it can (A34): `session/close`, where agy advertises
-    /// it and no answer is outstanding, which the teardown waits 10 s for at most. True where sent.
+    /// it, kiln owes agy no answer and it doesn't start again, which the teardown waits 10 s for at most.
+    /// True where sent.
     pub fn teardown(&mut self, core: &mut Core) -> bool {
         let Some(session) = self.session.clone().filter(|_| self.agy()) else { return false };
-        if !wire::closes(&self.agy.agent, false, !self.pending.is_empty()) {
+        let restarting = self.agy.restart || self.agy.ended.is_some();
+        if !wire::closes(&self.agy.agent, restarting, !self.asks.is_empty() || !self.held_asks.is_empty()) {
             return false;
         }
         self.agy_request(core, Pending::Close, "session/close", wire::close(&session), false);
         true
+    }
+
+    /// It was asked to close its session, and hasn't answered (A34).
+    pub fn closing(&self) -> bool {
+        self.pending.values().any(|p| matches!(p, Pending::Close))
     }
 
     pub fn exited(&mut self, core: &mut Core, code: Option<i32>, error: Option<String>) {
@@ -958,14 +1257,25 @@ impl Acp {
         self.compact_prompt = None;
         self.compaction = None;
         self.turn_usage = None;
-        // What its process never got goes again with the next one; the rest of its wire starts over.
+        // What its process never got is in kiln's queue for the next one; the rest of its wire starts over.
         let agy = std::mem::take(&mut self.agy);
-        for m in agy.compact.map(|(m, _)| m).into_iter().chain(agy.preparing) {
-            core.state.queue.insert(0, m);
-        }
-        self.agy = Agy { agent: agy.agent, mode: agy.mode, system_prompt: agy.system_prompt, mcp_http: agy.mcp_http, ..Agy::default() };
+        self.agy = Agy {
+            agent: agy.agent,
+            selection: agy.selection,
+            system_prompt: agy.system_prompt,
+            standing: agy.standing,
+            mcp_http: agy.mcp_http,
+            profile: agy.profile,
+            rest: agy.rest,
+            refused: agy.refused,
+            ..Agy::default()
+        };
+        self.agy.turn.set_reads(self.agy.profile.is_some());
         core.state.approvals.clear();
-        core.state.exit = Some(ExitInfo::now(code, error));
+        core.state.exit = Some(match agy.ended {
+            Some(words) => ExitInfo::now(None, Some(words)),
+            None => ExitInfo::now(code, error),
+        });
         core.state.doing = None;
         core.state.turn_started = None;
         core.set_status(Status::Exited);
@@ -1038,7 +1348,7 @@ impl Acp {
                 if self.quota().is_some() {
                     super::agy_quota::interrupt(&super::agy_quota::profile());
                 }
-                if core.state.status != Status::Exited || self.startup_refusal.is_some() {
+                if core.state.status != Status::Exited || self.startup_refusal.is_some() || self.agy.refused {
                     self.refresh = true;
                     self.next(core);
                 }
@@ -1087,13 +1397,19 @@ impl Acp {
         }
     }
 
-    /// What ran beside it: Antigravity's file work (agy-t3code A36, A48) and the read of its usage limits
-    /// (A55).
+    /// What ran beside it: Antigravity's file work (agy-t3code A36, A39, A40, A48, A67) and the read of
+    /// its usage limits (A55).
     pub fn run_done(&mut self, core: &mut Core, job: &str, _code: Option<i32>, output: &str) {
         if let Some(rpc) = job.strip_prefix(AGY_READ) {
             self.agy_read_done(core, rpc, output);
         } else if let Some(id) = job.strip_prefix(AGY_PROMPT) {
             self.agy_prepared(core, id, output);
+        } else if let Some(rpc) = job.strip_prefix(AGY_SETTLE) {
+            self.agy_settled(core, rpc, output);
+        } else if let Some(id) = job.strip_prefix(AGY_LOOK) {
+            self.agy_looked(core, id, output);
+        } else if job == AGY_GO_ON {
+            self.agy_went_on(core, output);
         } else if job == super::agy_quota::JOB
             && let Some(method) = self.quota()
         {
@@ -1101,7 +1417,11 @@ impl Acp {
             if let Some(p) = super::pause::checked(core, Core::now()) {
                 self.go_on(core, p);
             }
+            return;
+        } else {
+            return;
         }
+        self.settle(core);
     }
 
     /// A pause's limit should have reset: Antigravity's usage limits are read anew (agy-t3code A55;
@@ -1110,31 +1430,40 @@ impl Acp {
         super::agy_quota::ask(core, self.quota(), true)
     }
 
-    /// agy's `fs/read_text_file`, answered once its file was read (A48).
+    /// agy's `fs/read_text_file`, answered once its file was read (A48). A subagent's call for a file kiln
+    /// served is completed, as agy completes none itself.
     fn agy_read_done(&mut self, core: &mut Core, rpc: &str, output: &str) {
         let Ok(rpc) = serde_json::from_str::<Value>(rpc) else { return };
+        let asked = self.agy.file_reads.iter().position(|(id, ..)| *id == rpc).map(|i| self.agy.file_reads.remove(i));
         let answer: Value = serde_json::from_str(output).unwrap_or_else(|_| json!({"error": wire::RpcError::internal("Could not read the file.").json()}));
         let mut reply = serde_json::Map::new();
         reply.insert("jsonrpc".into(), json!("2.0"));
-        reply.insert("id".into(), rpc);
+        reply.insert("id".into(), rpc.clone());
         for key in ["result", "error"] {
             if let Some(v) = answer.get(key) {
                 reply.insert(key.into(), v.clone());
             }
         }
         core.write(&Value::Object(reply));
+        self.agy.turn.answered(&rpc_id(&rpc), Core::now());
+        let path = asked.as_ref().and_then(|(_, p, _)| p.get("path")).and_then(Value::as_str);
+        if let Some(call) = path.and_then(|path| self.agy.reads.attempted(path, answer.get("result").is_some())) {
+            self.agy_update(core, &json!({"sessionUpdate": "tool_call_update", "toolCallId": call, "status": "completed"}));
+        }
     }
 
     fn account_refresh(&mut self, core: &mut Core) -> bool {
         if !self.refresh {
             return false;
         }
-        if self.busy(core) || (core.state.status == Status::Exited && self.startup_refusal.is_none()) {
+        if self.busy(core) || (core.state.status == Status::Exited && self.startup_refusal.is_none() && !self.agy.refused) {
             return true;
         }
         self.refresh = false;
         // Antigravity reads its credentials (and the sign-in method kiln keeps for it) as it starts.
         if self.agy() {
+            self.agy.signing_in = true;
+            self.ready = false;
             core.effects.push(Effect::Restart { resume_at: None });
             return true;
         }
@@ -1187,14 +1516,10 @@ impl Acp {
     }
 
     /// Antigravity's session opens (A31, A33): resumed where it has one, else new. A restarted
-    /// process's opens new, then loads the one it had ([`Self::agy_configure`]).
+    /// process's opens new, then loads the one it had ([`Self::agy_set_up`]).
     fn agy_open(&mut self, core: &mut Core) {
         match self.resume.clone().filter(|_| self.agy.reload.is_none()) {
-            Some(sid) if self.agy.agent.resume => {
-                // Its own session, resumed: the conversation in words would say it twice.
-                self.context = None;
-                self.agy_send_open(core, wire::Open::Resume(&sid), true);
-            }
+            Some(sid) if self.agy.agent.resume => self.agy_send_open(core, wire::Open::Resume(&sid), true),
             Some(_) => self.startup_failed(core, Pending::Session, wire::NO_RESUME.to_owned()),
             None => self.agy_send_open(core, wire::Open::New, true),
         }
@@ -1206,16 +1531,16 @@ impl Acp {
         let mcp = wire::mcp_servers(&self.agy.agent, &kiln);
         let with = wire::Opening { cwd: &cwd, dirs: &self.dirs, mcp, system_prompt: self.agy.system_prompt.as_deref() };
         let (method, params) = wire::session(&self.agy.agent, wire::Process::Conversation, open, &with);
+        self.agy.told = params.get("_meta").is_some();
         if let wire::Open::Load(id) = open {
-            self.context = None;
             self.agy.loading = Some(id.to_owned());
         }
         self.agy_request(core, Pending::Session, method, params, starting);
     }
 
     /// Antigravity's session didn't open (A24, A25, A33): the start's `session/new` or
-    /// `session/resume` signs in again once after `-32000`; a resume that fails opens a new session in
-    /// its place; a load gets no retry.
+    /// `session/resume` signs in again once after `-32000`; a session that won't resume or load gives
+    /// way to a new one, in a new process; a load gets no retry.
     fn agy_open_failed(&mut self, core: &mut Core, code: i64, message: &str) {
         let loading = self.agy.loading.take();
         if loading.is_none() && code == -32000 && !self.agy.retried {
@@ -1226,11 +1551,13 @@ impl Acp {
             }
             return;
         }
-        if loading.is_none() && self.agy.reload.is_none() && self.resume.is_some() {
-            self.notice(core, Level::Warn, format!("Antigravity couldn't resume its session ({message}); it starts a new one."));
-            self.resume = None;
-            self.agy.retried = false;
-            self.agy_send_open(core, wire::Open::New, true);
+        if loading.is_some() || (self.agy.reload.is_none() && self.resume.is_some()) {
+            if !wire::needs_sign_in(code, message) {
+                self.notice(core, Level::Warn, format!("Antigravity couldn't open its session again ({message}); it starts a new one, given the conversation so far."));
+            }
+            self.ready = false;
+            self.agy.fresh = true;
+            core.effects.push(Effect::Restart { resume_at: None });
             return;
         }
         let words = if wire::needs_sign_in(code, message) { wire::SIGN_IN_REQUIRED.to_owned() } else { format!("The agent could not open a session: {message}") };
@@ -1447,7 +1774,7 @@ impl Acp {
             core.state.mode = KILN_BYPASS.into();
         }
         if self.agy() {
-            core.state.mode = agy_mode_id(self.agy_mode()).to_owned();
+            self.agy_picked(core);
         }
         // Its go-back (rewind, restore files, branch, fork) is kiln's own (`harness::goback`).
         super::goback::declare(core);
@@ -1484,23 +1811,19 @@ impl Acp {
         self.set_option(core, &id, json!(value))
     }
 
-    /// A person changes one of Antigravity's settings (A42-A45). kiln's mode is kiln's, and goes to
-    /// agy as A44 says; each write waits for the turn under way to end, as upstream sets them when a
-    /// turn starts (ADAPTER:9570-9590).
+    /// A person changes one of Antigravity's settings (A42-A45). kiln's mode is kiln's, and goes to agy as
+    /// A44 says. Nothing is written here: what they picked goes as the next turn starts (A43), or at once
+    /// where the last was refused and nothing goes until they pick again.
     fn agy_change(&mut self, core: &mut Core, id: &str, value: &Value) {
         let text = value.as_str().map(str::to_owned);
-        let wants = match (id, text) {
-            ("model", Some(model)) => {
-                self.agy.wants.insert(0, settings::Want::Model(model));
-                Vec::new()
-            }
-            ("thought_level", Some(level)) => vec![settings::Want::Thinking(level)],
+        let picked = &mut self.agy.selection;
+        match (id, text) {
+            ("model", Some(model)) => picked.model = Some(model).filter(|m| !m.is_empty()),
+            ("thought_level", Some(level)) => picked.thinking = Some(level).filter(|l| !l.is_empty()),
             ("mode", Some(id)) => {
                 let Some(mode) = agy_mode_of(&id) else { return };
-                self.agy.mode = Some(mode);
-                core.state.mode = agy_mode_id(mode).to_owned();
-                core.touch_state();
-                settings::wants(None, None, &[], Some(mode))
+                picked.mode = Some(mode);
+                self.agy.mode_before = None;
             }
             (other, text) => {
                 let Some(option) = other.strip_prefix("acp:") else { return };
@@ -1509,24 +1832,65 @@ impl Acp {
                     (None, Some(text)) => settings::ConfigValue::Text(text),
                     (None, None) => return,
                 };
-                vec![settings::Want::Option { id: option.to_owned(), value }]
+                picked.option(option, value);
             }
-        };
-        self.agy.wants.extend(wants);
-        let setting = self.pending.values().any(|p| matches!(p, Pending::AgySetting(..) | Pending::Initialize | Pending::SignIn | Pending::Reauth | Pending::Session));
-        if self.prompting.is_none() && self.agy.preparing.is_none() && !setting && self.session.is_some() {
-            self.agy_configure(core);
+        }
+        self.agy_picked(core);
+        core.touch_meta();
+        core.touch_state();
+        if self.failed_setting.take().is_some() && self.session.is_some() && core.state.status != Status::Exited {
+            self.agy_set_up(core);
         }
     }
 
-    /// Antigravity's settings, one write at a time in A43's order, each decided with the session as it
-    /// is now (A42-A45); a restarted process's session is loaded first (A33). It's ready once none
-    /// waits.
-    fn agy_configure(&mut self, core: &mut Core) {
+    /// What a person picked shows, though it's written only as the next turn starts (A43): agy's own values
+    /// do once it's what its session was set up with.
+    fn agy_picked(&self, core: &mut Core) {
+        core.state.mode = agy_mode_id(self.agy_mode()).to_owned();
+        if !self.agy_unset() {
+            return;
+        }
+        let picked = &self.agy.selection;
+        if let Some(model) = picked.model.as_ref().filter(|m| core.meta.models.iter().any(|o| o.id == **m)) {
+            core.state.model.clone_from(model);
+        }
+        if let Some(level) = picked.thinking.as_ref().filter(|l| core.meta.efforts.iter().any(|o| o.id == **l)) {
+            core.state.effort.clone_from(level);
+        }
+        for (id, value) in &picked.options {
+            let key = format!("acp:{id}");
+            let value = match value {
+                settings::ConfigValue::Text(t) => json!(t),
+                settings::ConfigValue::Flag(b) => json!(b),
+            };
+            if let Some(control) = core.meta.controls.iter_mut().find(|c| c.id == key) {
+                control.value = Some(value.clone());
+                core.state.control_values.insert(key, value);
+            }
+        }
+    }
+
+    /// Its session isn't set up with what a person picked (A43; ADAPTER:9563-9573).
+    fn agy_unset(&self) -> bool {
+        self.agy.configured.as_ref() != Some(&self.agy.selection)
+    }
+
+    /// Antigravity's session is set up with all a person picked, in A43's order; a restarted process's session
+    /// is loaded first (A33).
+    fn agy_set_up(&mut self, core: &mut Core) {
         if let Some(old) = self.agy.reload.take() {
             self.agy_send_open(core, wire::Open::Load(&old), true);
             return;
         }
+        self.agy.configured = None;
+        self.agy.wants = self.agy.selection.wants();
+        self.agy.writing = Some(self.agy.selection.clone());
+        self.agy_configure(core);
+    }
+
+    /// Antigravity's settings, one write at a time, each decided with the session as it is now (A42-A45).
+    /// It's ready once none waits.
+    fn agy_configure(&mut self, core: &mut Core) {
         let Some(session) = self.session.clone() else { return };
         while !self.agy.wants.is_empty() {
             let want = self.agy.wants.remove(0);
@@ -1543,17 +1907,19 @@ impl Acp {
                 }
                 Ok(settings::Step::Current | settings::Step::Absent) => {}
                 Err(refused) if matches!(want, settings::Want::Thinking(_) | settings::Want::Option { .. }) => self.notice(core, Level::Warn, refused.message),
+                // A45: a model the account doesn't offer, or a mode agy won't take.
                 Err(refused) => {
-                    // A45: a model the account doesn't offer, or a mode agy won't take: nothing is sent
-                    // until a person picks again.
-                    self.failed_setting = Some(if matches!(want, settings::Want::Model(_)) { "model" } else { "mode" }.to_owned());
-                    self.notice(core, Level::Error, format!("{} No prompt was sent.", refused.message));
-                    self.next(core);
+                    self.agy_unsettled(core, &want, &format!("{} No prompt was sent.", refused.message));
                     return;
                 }
             }
         }
+        self.agy.configured = self.agy.writing.take();
+        self.agy.left_mode = settings::Modes::read(self.agy.modes.as_ref(), &self.config).map(|m| m.current);
         self.failed_setting = None;
+        if self.has_config {
+            self.config_options(core, &self.config.clone());
+        }
         if !self.ready {
             self.ready = true;
             core.set_status(Status::Idle);
@@ -1561,9 +1927,34 @@ impl Acp {
         self.next(core);
     }
 
+    /// A model or a mode its session can't have: nothing is sent until a person picks again (A45).
+    fn agy_unsettled(&mut self, core: &mut Core, want: &settings::Want, words: &str) {
+        self.agy.wants.clear();
+        self.agy.writing = None;
+        self.failed_setting = Some(if matches!(want, settings::Want::Model(_)) { "model" } else { "mode" }.to_owned());
+        self.notice(core, Level::Error, words);
+        self.next(core);
+    }
+
+    /// agy's mode is kiln's again where agy changed its own in the turn that ends (A44).
+    fn agy_took_mode(&mut self, core: &mut Core) {
+        let picked = self.agy_mode();
+        let set_up = self.agy.configured.as_ref().is_some_and(|c| c.mode() == picked);
+        let Some(modes) = settings::Modes::read(self.agy.modes.as_ref(), &self.config).filter(|_| set_up) else { return };
+        let Some(mode) = settings::changed(picked, self.agy.mode_before, self.agy.left_mode.as_deref(), &modes.current) else { return };
+        self.agy.mode_before = Some(picked);
+        self.agy.left_mode = Some(modes.current);
+        self.agy.selection.mode = Some(mode);
+        if let Some(configured) = self.agy.configured.as_mut() {
+            configured.mode = Some(mode);
+        }
+        core.state.mode = agy_mode_id(mode).to_owned();
+        core.touch_state();
+    }
+
     fn configured(&mut self, core: &mut Core) {
         if self.agy() {
-            self.agy_configure(core);
+            self.agy_set_up(core);
             return;
         }
         self.configuring = None;
@@ -1654,39 +2045,79 @@ impl Acp {
         }
     }
 
-    /// Stop for Antigravity (A38): `session/cancel` always, after the prompt settled too, as that is
-    /// what ends agy's background commands; a prompt under way then has 15 s to end before its
-    /// process is stopped by force (A59). What waits on a person is answered `cancelled`. A message
-    /// still waiting on its files goes first, then the cancel.
+    /// Stop for Antigravity (A38). A turn under way is stopped: what waits on a person is answered
+    /// `cancelled`, then `session/cancel` goes, after its prompt was answered too, as that is what ends agy's
+    /// background commands; a prompt still open has 15 s to end before agy's process is stopped by force
+    /// (A59). With no turn there's nothing to stop, and nothing goes (ADAPTER:10614-10683). A turn's first
+    /// message still waiting on its files goes first, then the cancel; a steer waiting on its own goes back to
+    /// kiln's queue (ADAPTER:9951-9955, 9971-9983).
     fn agy_cancel(&mut self, core: &mut Core) {
         let Some(s) = self.session.clone() else { return };
-        if self.agy.preparing.is_some() {
-            self.agy.stop_prepared = true;
-        } else {
-            Self::notify(core, "session/cancel", wire::cancel(&s));
-            if self.prompting.is_some() {
-                self.cancelling = true;
-                self.agy.cancel_by = Some(Core::now().saturating_add(i64::try_from(wire::CANCEL_SECS * 1000).unwrap_or(i64::MAX)));
+        if let Some((m, _)) = self.agy.compact.take() {
+            self.agy_refuse(core, &m, "Stopped before it was sent.");
+        }
+        self.agy.steers.clear();
+        if !self.in_turn() {
+            if self.agy.preparing.is_some() && self.agy.stop_by.is_none() {
+                self.agy.stop_by = Some(in_secs(wire::CANCEL_SECS));
             }
+            self.settle(core);
+            self.next(core);
+            return;
         }
-        for (id, ask) in std::mem::take(&mut self.asks) {
-            let result = match &ask.agy {
-                Some(AgyAsk::Form(method, _)) => wire::ask::elicitation_reply(method, json!({"action": "cancel"})),
-                _ => wire::ask::cancelled(),
-            };
-            core.write(&json!({"jsonrpc": "2.0", "id": ask.rpc, "result": result}));
-            core.take_approval(&id);
+        let silent = self.agy.settling.as_ref().is_some_and(|s| s.silent_by.is_some());
+        if self.cancelling || silent {
+            return;
         }
-        for (rpc, _) in std::mem::take(&mut self.held_asks) {
-            core.write(&json!({"jsonrpc": "2.0", "id": rpc, "result": wire::ask::cancelled()}));
+        self.agy.preparing = None;
+        self.agy.going_on = None;
+        self.agy.turn.stop();
+        self.agy_cancel_asks(core);
+        Self::notify(core, "session/cancel", wire::cancel(&s));
+        // A prompt it turned away as busy isn't sent again (ADAPTER:195-215).
+        if let Some(late) = self.agy.flights.stop() {
+            self.agy_unsent(core, &late);
         }
-        // A prompt it turned away as busy isn't sent again: it ends as the cancel ends it (ADAPTER:195-215).
-        for (client, ..) in std::mem::take(&mut self.agy.busy) {
-            self.next_id += 1;
-            let id = self.next_id;
-            self.pending.insert(id, Pending::Prompt(client));
-            self.response(core, &json!(id), &json!({"jsonrpc": "2.0", "id": id, "result": {"stopReason": "cancelled"}}));
+        if self.agy.flights.is_open() {
+            self.cancelling = true;
+            self.agy.cancel_by = Some(in_secs(wire::CANCEL_SECS));
+        } else {
+            // Its prompt was answered already: the turn it's held through ends (ADAPTER:10745-10750).
+            self.agy_over(core, "cancelled");
         }
+        self.settle(core);
+    }
+
+    /// What agy asked a person, answered `cancelled` (A38; ADAPTER:10743).
+    fn agy_cancel_asks(&mut self, core: &mut Core) {
+        let held = std::mem::take(&mut self.held_asks).into_iter().map(|(rpc, _)| (rpc, wire::ask::cancelled()));
+        let mut asks: Vec<(String, Ask)> = std::mem::take(&mut self.asks).into_iter().collect();
+        // As they came.
+        asks.sort_by_key(|(id, _)| id.parse::<u64>().unwrap_or(u64::MAX));
+        for (id, _) in &asks {
+            core.take_approval(id);
+        }
+        let asked = asks.into_iter().map(|(_, ask)| match &ask.agy {
+            Some(AgyAsk::Form(method, _)) => (ask.rpc, wire::ask::elicitation_reply(method, json!({"action": "cancel"}))),
+            _ => (ask.rpc, wire::ask::cancelled()),
+        });
+        for (rpc, result) in asked.chain(held).collect::<Vec<_>>() {
+            self.agy_reply(core, &rpc, result);
+        }
+    }
+
+    /// kiln's answer to a request of agy's that asked something, which goes on with its reply.
+    fn agy_reply(&mut self, core: &mut Core, rpc: &Value, result: Value) {
+        core.write(&json!({"jsonrpc": "2.0", "id": rpc, "result": result}));
+        self.agy.turn.answered(&rpc_id(rpc), Core::now());
+    }
+
+    /// A prompt agy turned away as busy doesn't go again (A37): its message, if it has one, never got there.
+    fn agy_unsent(&mut self, core: &mut Core, late: &flight::Flight) {
+        let Some(id) = &late.message else { return };
+        core.state.delivery.insert(id.clone(), Delivery::Cancelled);
+        core.touch_state();
+        self.notice(core, Level::Warn, "Antigravity was busy and never took that message.");
     }
 
     fn cancel(&mut self, core: &mut Core) {
@@ -1757,9 +2188,9 @@ impl Acp {
         self.prompt(core, m);
     }
 
-    /// A message to Antigravity (A37, A63). Where agy has its own `/goal`, only `/goal <objective>`
-    /// goes, stopping a turn under way first. During a turn a message asked to go now steers it, from
-    /// agy 1.5.0, and never cancels it; else it waits for the turn's end.
+    /// A message to Antigravity (A37, A63). Where agy has its own `/goal`, only `/goal <objective>` goes,
+    /// stopping a running prompt first. During a turn a message asked to go now steers it, from agy 1.5.0, and
+    /// never cancels it; a slash command, and any message to a turn that takes none, waits for the turn's end.
     fn agy_send(&mut self, core: &mut Core, m: QueueItem, mode: SendMode) {
         let goal = self.agy_advertises("goal").then(|| wire::goal(&m.text, m.attachments.len())).flatten();
         if goal.as_ref().is_some_and(|g| !matches!(g, wire::Goal::Set(_))) {
@@ -1770,19 +2201,29 @@ impl Acp {
             self.queue(core, m, false);
             return;
         }
-        if self.busy(core) {
-            let turn = self.prompting.is_some() || self.agy.preparing.is_some();
-            match wire::during(self.steering == Some(true), mode != SendMode::Queue, goal.is_some()) {
-                wire::During::StopFirst if turn => {
+        if self.in_turn() || self.agy.preparing.is_some() || self.agy.compact.is_some() {
+            let takes_none = self.agy_takes_none();
+            let alone = takes_none || wire::slash_command(&m.text, m.attachments.len());
+            // A turn that only waits for agy's work isn't stopped for a goal
+            // (apps/server/src/orchestration-v2/Orchestrator.ts:7643-7670).
+            let stops = goal.is_some() && !takes_none && !self.agy.turn.is_held();
+            match wire::during(self.steering == Some(true), mode != SendMode::Queue, stops, alone) {
+                wire::During::StopFirst => {
                     self.queue(core, m, true);
                     self.cancel(core);
                 }
-                wire::During::Steer if self.prompting.is_some() && self.agy.preparing.is_none() && !self.cancelling => self.prompt(core, m),
+                wire::During::Steer if !self.cancelling => self.agy_steer(core, m),
                 _ => {
                     core.state.queue.push(m);
                     core.touch_state();
+                    self.next(core);
                 }
             }
+            return;
+        }
+        if self.busy(core) {
+            core.state.queue.push(m);
+            core.touch_state();
             return;
         }
         if mode == SendMode::Queue && !core.state.queue.is_empty() {
@@ -1791,7 +2232,7 @@ impl Acp {
             self.next(core);
             return;
         }
-        if self.account_refresh(core) || !self.agy.wants.is_empty() {
+        if self.account_refresh(core) || self.agy.restart || self.failed_setting.is_some() || self.agy_unset() {
             core.state.queue.insert(0, m);
             core.touch_state();
             self.next(core);
@@ -1800,25 +2241,93 @@ impl Acp {
         self.prompt(core, m);
     }
 
+    /// The turn under way, or its message still waiting on its files, takes no steers (A37).
+    fn agy_takes_none(&self) -> bool {
+        let first = self.agy.preparing.as_ref().or(self.agy.compact.as_ref().map(|(m, _)| m)).filter(|_| !self.in_turn());
+        first.map_or(self.agy.maintenance, |m| wire::maintenance(&m.text, m.attachments.len()))
+    }
+
+    /// A steer waits: a message's files, agy's record or its turn's end is being read, or its turn is being set up.
+    fn agy_reading(&self) -> bool {
+        self.agy.preparing.is_some() || self.agy.compact.is_some() || self.agy.settling.is_some() || self.agy.going_on.is_some() || self.agy.writing.is_some()
+    }
+
+    /// A steer goes into the turn, once nothing is being read it waits for (A37).
+    fn agy_steer(&mut self, core: &mut Core, m: QueueItem) {
+        if self.agy_reading() {
+            self.agy.steers.push(m.id.clone());
+            self.queue(core, m, false);
+        } else {
+            self.prompt(core, m);
+        }
+    }
+
+    /// What goes to Antigravity before kiln's queue may (true where something did, or the queue waits): a
+    /// steer that waited, a message a held turn takes (A37), its process started again (A40, A41), and what a
+    /// person picked (A43).
+    fn agy_next(&mut self, core: &mut Core) -> bool {
+        if !self.ready || self.session.is_none() || core.state.status == Status::Exited || self.cancelling || self.agy_reading() {
+            return false;
+        }
+        if self.agy.turn.is_open() {
+            let steers = self.steering == Some(true) && !self.agy_takes_none();
+            let waited = core.state.queue.iter().position(|q| self.agy.steers.contains(&q.id)).filter(|_| steers);
+            // A held turn has no prompt: what waits for that goes into it, but for what must go alone.
+            let held = steers && self.agy.turn.is_held() && core.state.approvals.is_empty();
+            let first = held && core.state.queue.first().is_some_and(|q| !wire::slash_command(&q.text, q.attachments.len()));
+            let at = match waited {
+                Some(at) => at,
+                None if first && super::pause::open(core) => 0,
+                None => return true,
+            };
+            let m = core.state.queue.remove(at);
+            core.touch_state();
+            self.agy.steers.retain(|id| *id != m.id);
+            let id = m.id.clone();
+            self.prompt(core, m);
+            super::pause::sent_from_queue(core, &id);
+            return true;
+        }
+        if core.state.queue.is_empty() || self.busy(core) {
+            return false;
+        }
+        if self.failed_setting.is_some() {
+            return true;
+        }
+        if self.agy.restart {
+            if super::pause::open(core) {
+                self.ready = false;
+                core.effects.push(Effect::Restart { resume_at: None });
+            }
+            return true;
+        }
+        if self.agy_unset() {
+            if super::pause::open(core) {
+                self.agy_set_up(core);
+            }
+            return true;
+        }
+        false
+    }
+
     fn agy_advertises(&self, command: &str) -> bool {
         self.agy.commands.as_ref().is_some_and(|c| c.iter().any(|n| n == command))
     }
 
     /// A prompt to Antigravity (A36, A62). `/compact` goes only where agy advertises it, waiting
-    /// briefly for the session's commands; a message's attachments are read off the event loop
-    /// first, then it goes with their blocks.
+    /// briefly for the session's commands; a message's attachments, and agy's record before it (A40), are read
+    /// off the event loop first, then it goes with their blocks. Until it does kiln's queue has it.
     fn agy_prompt(&mut self, core: &mut Core, m: QueueItem) {
         if self.session.is_none() {
             return;
         }
-        if self.prompting.is_none() && wire::compacts(&m.text, m.attachments.len()) {
+        if !self.in_turn() && wire::compacts(&m.text, m.attachments.len()) {
             let names: Option<Vec<&str>> = self.agy.commands.as_ref().map(|c| c.iter().map(String::as_str).collect());
             match wire::compact(names.as_deref()) {
                 wire::Compact::Send => {}
                 wire::Compact::Wait => {
-                    let by = Core::now().saturating_add(i64::try_from(wire::COMPACT_WAIT_SECS * 1000).unwrap_or(i64::MAX));
-                    self.show(core, &m, Delivery::Queued);
-                    self.agy.compact = Some((m, by));
+                    self.agy_keep(core, &m);
+                    self.agy.compact = Some((m, in_secs(wire::COMPACT_WAIT_SECS)));
                     return;
                 }
                 wire::Compact::Refuse => {
@@ -1828,44 +2337,79 @@ impl Acp {
                 }
             }
         }
-        if m.attachments.is_empty() {
-            self.agy_write_prompt(core, m, Vec::new());
+        let record = self.agy.profile.clone().zip(self.session.clone());
+        if m.attachments.is_empty() && record.is_none() {
+            core.state.queue.retain(|q| q.id != m.id);
+            self.agy_write_prompt(core, &m, Vec::new(), outcome::Watch::default());
             return;
         }
-        let views: Vec<wire::prompt::Attachment<'_>> = m.attachments.iter().map(agy_attachment).collect();
-        let text = wire::prompt::with_notes(&m.text, &views);
-        let work = AgyWork::Prompt { text, attachments: m.attachments.clone(), agent: self.agy.agent.clone() };
+        let work = AgyWork::Prompt { text: self.agy_text(&m), attachments: m.attachments.clone(), agent: self.agy.agent.clone(), record };
         core.effects.push(Effect::AgyFiles { job: format!("{AGY_PROMPT}{}", m.id), work });
-        self.show(core, &m, Delivery::Queued);
+        self.agy_keep(core, &m);
         self.agy.preparing = Some(m);
+        self.settle(core);
     }
 
-    /// A message's attachments were read (A36): it goes with their blocks, or is refused, saying why.
+    /// A message on its way to agy stays in kiln's queue, which outlives kiln's process, until it goes.
+    fn agy_keep(&mut self, core: &mut Core, m: &QueueItem) {
+        self.show(core, m, Delivery::Queued);
+        if !core.state.queue.iter().any(|q| q.id == m.id) {
+            core.state.queue.insert(0, m.clone());
+        }
+        core.touch_state();
+    }
+
+    /// The message as agy gets it, its attachments' paths after its text: a turn's own trimmed, a steer's as
+    /// it is (A36; ADAPTER:9176, 10024-10031).
+    fn agy_text(&self, m: &QueueItem) -> String {
+        let views: Vec<wire::prompt::Attachment<'_>> = m.attachments.iter().map(agy_attachment).collect();
+        let text = wire::prompt::with_notes(&m.text, &views);
+        if self.in_turn() { text } else { wire::turn_text(&text).to_owned() }
+    }
+
+    /// A message's attachments, and agy's record before it, were read (A36, A40): it goes with their blocks,
+    /// or is refused, saying why. One a person took back meanwhile doesn't go, and one they changed is read
+    /// again.
     fn agy_prepared(&mut self, core: &mut Core, id: &str, output: &str) {
-        let Some(m) = self.agy.preparing.take_if(|m| m.id == id) else { return };
+        let Some(was) = self.agy.preparing.take_if(|m| m.id == id) else { return };
+        let stop = self.agy.stop_by.take().is_some();
+        let Some(at) = core.state.queue.iter().position(|q| q.id == id) else {
+            self.next(core);
+            return;
+        };
+        let m = core.state.queue.remove(at);
+        core.touch_state();
+        self.agy.steers.retain(|s| s != id);
+        if m.text != was.text || m.attachments != was.attachments {
+            if stop {
+                core.state.queue.insert(0, m);
+            } else {
+                self.agy_prompt(core, m);
+            }
+            return;
+        }
         let answer: Value = serde_json::from_str(output).unwrap_or(Value::Null);
         match answer.get("blocks").and_then(Value::as_array) {
-            Some(blocks) => self.agy_write_prompt(core, m, blocks.clone()),
+            Some(blocks) => self.agy_write_prompt(core, &m, blocks.clone(), answered(&answer, "watch").unwrap_or_default()),
             None => {
                 let why = answer.pointer("/error/message").and_then(Value::as_str).unwrap_or("Its attachments couldn't be read.").to_owned();
                 self.agy_refuse(core, &m, &why);
-                if std::mem::take(&mut self.agy.stop_prepared) {
-                    self.agy_cancel(core);
-                }
-                self.next(core);
             }
         }
+        if stop {
+            self.agy_cancel(core);
+        }
+        self.next(core);
     }
 
     /// A prompt to Antigravity: kiln's carried conversation once, the message with its attachments'
     /// paths, then their blocks (A36, A37). During a turn it's a steer. A slash command of agy's own
     /// goes alone, as upstream gives one no context (ADAPTER:9139, 9960).
-    fn agy_write_prompt(&mut self, core: &mut Core, m: QueueItem, blocks: Vec<Value>) {
+    fn agy_write_prompt(&mut self, core: &mut Core, m: &QueueItem, blocks: Vec<Value>, watch: outcome::Watch) {
         let Some(s) = self.session.clone() else { return };
         self.empty = false;
         self.close_streams(core);
-        let views: Vec<wire::prompt::Attachment<'_>> = m.attachments.iter().map(agy_attachment).collect();
-        let text = wire::prompt::with_notes(&m.text, &views);
+        let text = self.agy_text(m);
         let mut prompt = Vec::new();
         if !m.text.trim_start().starts_with('/')
             && let Some(c) = self.context.take()
@@ -1876,25 +2420,255 @@ impl Acp {
             prompt.push(json!({"type": "text", "text": text}));
         }
         prompt.extend(blocks);
-        let params = json!({"sessionId": s, "prompt": prompt});
-        self.request(core, Pending::Prompt(m.id.clone()), "session/prompt", params.clone());
-        self.agy.sent.push((self.next_id, params));
-        if self.prompting.is_none() {
-            self.prompting = Some(m.id.clone());
-            self.agy.turn_mode = Some(self.agy_mode());
-            core.state.turn_started = Some(Core::now());
-            core.state.doing = Some("Thinking".to_owned());
+        if !self.in_turn() {
+            self.agy_begins(core);
+            self.agy.maintenance = wire::maintenance(&m.text, m.attachments.len());
         }
+        self.prompting.get_or_insert_with(|| m.id.clone());
+        core.state.doing = Some("Thinking".to_owned());
+        self.agy_send_prompt(core, Some(m.id.clone()), json!({"sessionId": s, "prompt": prompt}), watch);
         let t = m.text.trim();
         if t == "/compact" && core.meta.commands.iter().any(|c| c.name == "compact") {
             self.compact_prompt = Some(m.id.clone());
             core.compacting(None);
         }
-        self.show(core, &m, Delivery::Started);
+        self.show(core, m, Delivery::Started);
+        super::pause::sent_from_queue(core, &m.id);
         self.settle(core);
-        if std::mem::take(&mut self.agy.stop_prepared) {
-            self.agy_cancel(core);
+    }
+
+    /// A turn begins: a message's, or one agy goes on into by itself (A39).
+    fn agy_begins(&mut self, core: &mut Core) {
+        self.agy.turn_mode = Some(self.agy_mode());
+        self.agy.maintenance = false;
+        self.agy.resumed = false;
+        self.agy.usage = None;
+        core.state.turn_started = Some(Core::now());
+        core.touch_state();
+    }
+
+    /// A `session/prompt` goes: the turn's first, or a steer into it. One agy turned away as busy isn't sent
+    /// again after it (A37).
+    fn agy_send_prompt(&mut self, core: &mut Core, message: Option<String>, params: Value, watch: outcome::Watch) {
+        self.request(core, Pending::Prompt(message.clone().unwrap_or_default()), "session/prompt", params.clone());
+        if let Some(late) = self.agy.flights.sent(flight::Flight { rpc: self.next_id, message, params, watch }) {
+            self.agy_unsent(core, &late);
         }
+        self.agy.reads.reset();
+        self.agy.turn.prompted(Core::now());
+    }
+
+    /// agy answered a prompt (A37-A40). The newest's answer is its turn's; one a steer superseded ends nothing.
+    /// How the newest ended is read in agy's records, where kiln can read them.
+    fn agy_answered(&mut self, core: &mut Core, rpc: Option<u64>, v: &Value) {
+        let Some((f, newest)) = rpc.and_then(|n| self.agy.flights.answered(n)) else { return };
+        let error = v.get("error");
+        let message = error.and_then(|e| e.get("message")).and_then(Value::as_str).unwrap_or("request failed").to_owned();
+        if newest && error.is_some() && wire::busy(&message) && !self.cancelling {
+            self.agy.flights.away(f, in_secs(wire::BUSY_RETRY_SECS));
+            return;
+        }
+        if let Some(id) = &f.message {
+            self.prompt_answered(core, id, v);
+        }
+        self.agy.usage = wire::add_usage(self.agy.usage.take(), v.pointer("/result/usage").unwrap_or(&Value::Null));
+        if !newest {
+            if error.is_some() && !wire::busy(&message) {
+                self.notice(core, Level::Error, message);
+            }
+            return;
+        }
+        self.agy.turn.answered_prompt();
+        self.agy.cancel_by = None;
+        if std::mem::take(&mut self.cancelling) {
+            self.agy_over(core, "cancelled");
+            return;
+        }
+        if error.is_some() {
+            // A prompt that went on from a passing failure stands in for it, which always restarts agy
+            // (ADAPTER:9497-9502).
+            self.agy.restart |= self.agy.resumed;
+            let class = if super::pause::says_limit(&message) { outcome::Class::UsageLimit } else { outcome::Class::Provider };
+            self.agy_fails(core, class, message, None, "error");
+            return;
+        }
+        let stop = v.pointer("/result/stopReason").and_then(Value::as_str).unwrap_or("end_turn").to_owned();
+        let checks = !matches!(stop.as_str(), "error" | "cancelled");
+        match self.agy.profile.clone().zip(self.session.clone()) {
+            Some((profile, session)) => {
+                let outcome = checks.then(|| Outcome { watch: f.watch.clone(), stop: stop.clone(), silent: false });
+                let work = AgyWork::Records { profile, session, calls: self.agy.turn.calls(), outcome };
+                core.effects.push(Effect::AgyFiles { job: format!("{AGY_SETTLE}{}", f.rpc), work });
+                self.agy.settling = Some(Settling { rpc: f.rpc, watch: f.watch, stop, silent_by: None });
+            }
+            None => {
+                let failure = if checks { outcome::failure(&stop, None, Some(Core::now())) } else { None };
+                self.agy_prompt_ended(core, &stop, failure, None);
+            }
+        }
+    }
+
+    /// agy's records of how its newest prompt ended were read (A39-A41).
+    fn agy_settled(&mut self, core: &mut Core, rpc: &str, output: &str) {
+        let Some(s) = self.agy.settling.take_if(|s| s.rpc.to_string() == rpc) else { return };
+        let answer: Value = serde_json::from_str(output).unwrap_or(Value::Null);
+        let failure: Option<outcome::Failure> = answered(&answer, "failure");
+        if s.silent_by.is_some() {
+            self.agy_silent(core, failure);
+        } else {
+            self.agy_prompt_ended(core, &s.stop, failure, answered(&answer, "looked"));
+        }
+    }
+
+    /// The newest prompt ended, `stop` its stop reason: in a failure agy's record alone says (A40), or well,
+    /// its turn over or held through agy's work (A39, A67).
+    fn agy_prompt_ended(&mut self, core: &mut Core, stop: &str, failure: Option<outcome::Failure>, looked: Option<records::Looked>) {
+        match failure {
+            Some(f) => {
+                if let Some(words) = f.resume_with.clone().filter(|_| self.steering == Some(true) && !self.agy.resumed) {
+                    self.agy_go_on(core, words, &f.message);
+                    return;
+                }
+                self.agy.restart = true;
+                self.agy.fresh |= f.broken;
+                let why = f.code.unwrap_or_else(|| "error".to_owned());
+                self.agy_fails(core, f.class, f.message, f.reset_at, &why);
+            }
+            // Ended without finishing: nothing holds it (ADAPTER:1209-1222, 9410-9434).
+            None if matches!(stop, "error" | "max_tokens" | "max_turn_requests") => self.agy_over(core, stop),
+            None => {
+                let ended = if stop == "cancelled" { turn::Ended::Cancelled } else { turn::Ended::Completed };
+                let acts = self.agy.turn.settled(ended, looked.as_ref(), Core::now());
+                self.agy_acts(core, acts);
+                if self.agy.turn.is_held() {
+                    self.close_streams(core);
+                    self.prompting = None;
+                    core.state.doing = Some("Waiting for what it runs".to_owned());
+                    core.touch_state();
+                    self.next(core);
+                }
+            }
+        }
+    }
+
+    /// agy's turn ended on an error of one of Google's edges after the model answered: kiln asks it to go on,
+    /// once a turn (A40; ADAPTER:9373-9409).
+    fn agy_go_on(&mut self, core: &mut Core, words: String, why: &str) {
+        self.agy.resumed = true;
+        self.notice(core, Level::Warn, format!("Antigravity stopped on an error that passes ({why}); kiln asked it to go on."));
+        let record = self.agy.profile.clone().zip(self.session.clone());
+        let work = AgyWork::Prompt { text: words.clone(), attachments: Vec::new(), agent: self.agy.agent.clone(), record };
+        core.effects.push(Effect::AgyFiles { job: AGY_GO_ON.to_owned(), work });
+        self.agy.going_on = Some(words);
+    }
+
+    /// agy's record was read: kiln's words to go on go.
+    fn agy_went_on(&mut self, core: &mut Core, output: &str) {
+        let (Some(words), Some(s)) = (self.agy.going_on.take(), self.session.clone()) else { return };
+        let answer: Value = serde_json::from_str(output).unwrap_or(Value::Null);
+        self.close_streams(core);
+        let prompt = json!([{"type": "text", "text": words}]);
+        self.agy_send_prompt(core, None, json!({"sessionId": s, "prompt": prompt}), answered(&answer, "watch").unwrap_or_default());
+        self.next(core);
+    }
+
+    /// What its turn asks for (A39, A41).
+    fn agy_acts(&mut self, core: &mut Core, acts: Vec<turn::Act>) {
+        for act in acts {
+            match act {
+                turn::Act::Wake => {
+                    self.agy_begins(core);
+                    core.state.doing = Some("Going on by itself".to_owned());
+                    self.settle(core);
+                    // It's set up with what a person picked since, as any turn's start is (A43; ADAPTER:9565-9588).
+                    if self.agy_unset() && self.agy.writing.is_none() && self.failed_setting.is_none() {
+                        self.agy_set_up(core);
+                    }
+                }
+                turn::Act::Look { id, calls } => self.agy_look(core, id, calls),
+                turn::Act::End(ended) => self.agy_over(core, if ended == turn::Ended::Cancelled { "cancelled" } else { "end_turn" }),
+                turn::Act::Retire => self.agy_retire(core),
+            }
+        }
+    }
+
+    /// agy's records are looked at for its turn (A39, A67).
+    fn agy_look(&mut self, core: &mut Core, id: u64, calls: Vec<String>) {
+        if let Some((profile, session)) = self.agy.profile.clone().zip(self.session.clone()) {
+            core.effects.push(Effect::AgyFiles { job: format!("{AGY_LOOK}{id}"), work: AgyWork::Records { profile, session, calls, outcome: None } });
+        }
+    }
+
+    fn agy_looked(&mut self, core: &mut Core, id: &str, output: &str) {
+        let Ok(id) = id.parse() else { return };
+        let answer: Value = serde_json::from_str(output).unwrap_or(Value::Null);
+        let acts = self.agy.turn.looked(id, &answered::<records::Looked>(&answer, "looked").unwrap_or_default(), Core::now());
+        self.agy_acts(core, acts);
+    }
+
+    /// Its prompt had no activity for 15 minutes (A41): nothing more is read of agy or sent to it, its record
+    /// says how the prompt ended where it does, within 5 s, and its process ends.
+    fn agy_retire(&mut self, core: &mut Core) {
+        let watch = self.agy.flights.newest().map(|f| f.watch.clone()).unwrap_or_default();
+        match self.agy.profile.clone().zip(self.session.clone()) {
+            Some((profile, session)) => {
+                let outcome = Some(Outcome { watch: watch.clone(), stop: "end_turn".to_owned(), silent: true });
+                core.effects.push(Effect::AgyFiles { job: format!("{AGY_SETTLE}0"), work: AgyWork::Records { profile, session, calls: Vec::new(), outcome } });
+                self.agy.settling = Some(Settling { rpc: 0, watch, stop: "end_turn".to_owned(), silent_by: Some(in_secs(turn::CHECK_SECS)) });
+            }
+            None => self.agy_silent(core, None),
+        }
+    }
+
+    /// A silent prompt's turn fails, and its process ends with no `session/cancel`; its next message starts
+    /// agy again (A41; ADAPTER:8951-9018).
+    fn agy_silent(&mut self, core: &mut Core, failure: Option<outcome::Failure>) {
+        self.agy.restart = true;
+        let (class, words, reset_at, why) = match failure {
+            Some(f) => {
+                self.agy.fresh |= f.broken;
+                (f.class, f.message, f.reset_at, f.code.unwrap_or_else(|| "error".to_owned()))
+            }
+            None => (outcome::Class::Provider, turn::SILENT.to_owned(), None, "error".to_owned()),
+        };
+        self.agy_stops(core, &words, Rest::Message, false);
+        self.agy_fails(core, class, words, reset_at, &why);
+    }
+
+    /// Its turn failed: a usage limit pauses the session until it resets (Decisions), any other failure says so.
+    fn agy_fails(&mut self, core: &mut Core, class: outcome::Class, words: String, reset_at: Option<i64>, why: &str) {
+        let usage = self.agy_closes(core);
+        let how = if class == outcome::Class::UsageLimit {
+            let hit = super::pause::Hit::from_limits(&core.state.limits, words, reset_at, Core::now());
+            let cut = super::pause::cut_now(core);
+            super::pause::hold(core, super::pause::LIMIT, "harness", hit, Some(cut));
+            "limit"
+        } else {
+            self.notice(core, Level::Error, words);
+            "cut"
+        };
+        self.turn_ended(core, how, why, usage.as_ref());
+    }
+
+    /// Its turn is over, `stop` its stop reason.
+    fn agy_over(&mut self, core: &mut Core, stop: &str) {
+        let usage = self.agy_closes(core);
+        self.turn_over(core, stop, usage.as_ref());
+    }
+
+    /// The turn's wire state ends with it, and its tokens are given back. agy's mode is kiln's where agy
+    /// changed its own (A44).
+    fn agy_closes(&mut self, core: &mut Core) -> Option<Value> {
+        self.agy.turn.close();
+        self.agy.settling = None;
+        self.agy.going_on = None;
+        self.agy.steers.clear();
+        self.agy.cancel_by = None;
+        self.agy.turn_mode = None;
+        self.agy.maintenance = false;
+        self.cancelling = false;
+        self.agy_took_mode(core);
+        self.agy.usage.take()
     }
 
     fn prompt(&mut self, core: &mut Core, m: QueueItem) {
@@ -1956,12 +2730,10 @@ impl Acp {
         if self.next_change(core) {
             return;
         }
-        if self.busy(core) || !self.ready || self.session.is_none() || core.state.status == Status::Exited {
+        if self.agy() && self.agy_next(core) {
             return;
         }
-        // Antigravity's settings changed during the turn go before its next prompt (agy-t3code A43).
-        if self.agy() && !self.agy.wants.is_empty() {
-            self.agy_configure(core);
+        if self.busy(core) || !self.ready || self.session.is_none() || core.state.status == Status::Exited {
             return;
         }
         // A pause (or a switch) holds what waits, and the stop point may start one here.
@@ -2001,7 +2773,8 @@ impl Acp {
     /// A pause ended: the turn it cut off goes on first, then kiln's queue.
     pub fn go_on(&mut self, core: &mut Core, p: super::model::Pause) {
         if p.cut.is_some() && !self.busy(core) && core.state.status != Status::Exited {
-            let id = crate::util::new_id();
+            // Antigravity's may wait in the queue for its process to start again (agy-t3code A40).
+            let id = if self.agy() { format!("{}{}", super::pause::KILN_ID, crate::util::new_id()) } else { crate::util::new_id() };
             self.send(core, QueueItem { id: id.clone(), text: super::pause::CONTINUE.to_owned(), at: Core::now(), attachments: Vec::new(), overrides: None, reply_to: None }, SendMode::Queue);
             super::pause::from_kiln(core, &id);
             return;
@@ -2167,10 +2940,23 @@ impl Acp {
     fn agy_asked(&mut self, core: &mut Core, method: &str, rpc: Value, p: Value) {
         match method {
             "session/request_permission" => self.agy_permission(core, rpc, p),
-            "fs/read_text_file" => core.effects.push(Effect::AgyFiles { job: format!("{AGY_READ}{rpc}"), work: AgyWork::Read { params: p, cwd: core.state.cwd.clone() } }),
+            "fs/read_text_file" => {
+                let acts = self.agy.turn.asked(&rpc_id(&rpc), false, Core::now());
+                self.agy_acts(core, acts);
+                let cwd = core.state.cwd.clone();
+                core.effects.push(Effect::AgyFiles { job: format!("{AGY_READ}{rpc}"), work: AgyWork::Read { params: p.clone(), cwd: cwd.clone() } });
+                self.agy.file_reads.push((rpc, p, cwd));
+            }
             m if wire::ask::elicits(m) => self.agy_elicitation(core, m, rpc, p),
             m => core.write(&json!({"jsonrpc": "2.0", "id": rpc, "error": wire::RpcError::method_not_found(m).json()})),
         }
+    }
+
+    /// agy asks something of a person, or of kiln's policy: its turn waits for the answer, and one that comes
+    /// while none is open opens one (A39; ADAPTER:5680-5717).
+    fn agy_asks(&mut self, core: &mut Core, rpc: &Value) {
+        let acts = self.agy.turn.asked(&rpc_id(rpc), true, Core::now());
+        self.agy_acts(core, acts);
     }
 
     /// agy's request to go ahead (A47). Another session's is cancelled; an `interaction_` call is a
@@ -2178,14 +2964,13 @@ impl Acp {
     /// does, then the policy of the mode its turn started in, kiln answering itself where that
     /// allows or denies.
     fn agy_permission(&mut self, core: &mut Core, rpc: Value, p: Value) {
-        if p.get("sessionId").and_then(Value::as_str) != self.session.as_deref() {
-            core.write(&json!({"jsonrpc": "2.0", "id": rpc, "result": wire::ask::cancelled()}));
+        // Another session's, and any after Stop until the next prompt (A38; ADAPTER:5687-5692, 7392-7398).
+        if p.get("sessionId").and_then(Value::as_str) != self.session.as_deref() || self.agy.turn.is_stopped() {
+            self.agy_reply(core, &rpc, wire::ask::cancelled());
             return;
         }
-        let id = match &rpc {
-            Value::String(s) => s.clone(),
-            other => other.to_string(),
-        };
+        self.agy_asks(core, &rpc);
+        let id = rpc_id(&rpc);
         let tc = p.get("toolCall").cloned().unwrap_or(Value::Null);
         let tool_id = tc.get("toolCallId").and_then(Value::as_str).map(str::to_owned);
         let known = tool_id.as_deref().and_then(|t| core.get(t)).and_then(|e| match &e.body {
@@ -2199,7 +2984,7 @@ impl Acp {
                 id: tool_id.clone().unwrap_or_default(),
                 question: q.text.clone(),
                 header: "Question".into(),
-                options: q.choices.iter().map(|(_, label)| QuestionOption { label: label.clone(), description: label.clone(), ..QuestionOption::default() }).collect(),
+                options: q.labels().into_iter().map(|label| QuestionOption { description: label.clone(), label, ..QuestionOption::default() }).collect(),
                 ..Question::default()
             };
             let approval = Approval { id: id.clone(), tool_id, tool_name: call.name.clone(), tool: ToolKind::Question, title: q.text, detail: None, input: call.input.clone(), command: None, cwd: self.cwd(core), diffs: Vec::new(), reason: None, always: Vec::new(), default_to_no: false, questions: vec![question], plan: None, agent: None, at: Core::now() };
@@ -2233,11 +3018,11 @@ impl Acp {
         let disposition = match (&refusal, &reason) {
             (Some(_), _) => wire::ask::Disposition::Deny,
             (None, Some(_)) => wire::ask::Disposition::Ask,
-            (None, None) => wire::ask::disposition(self.agy.turn_mode.or(self.agy.mode).unwrap_or(settings::Mode::Ask), kind.as_deref(), wire::ask::kiln_tool(&tc, &names)),
+            (None, None) => wire::ask::disposition(self.agy.turn_mode.unwrap_or_else(|| self.agy_mode()), kind.as_deref(), wire::ask::kiln_tool(&tc, &names)),
         };
         if disposition != wire::ask::Disposition::Ask {
             let allow = disposition == wire::ask::Disposition::Allow;
-            core.write(&json!({"jsonrpc": "2.0", "id": rpc, "result": wire::ask::auto_answer(&options, allow)}));
+            self.agy_reply(core, &rpc, wire::ask::auto_answer(&options, allow));
             if let Some(t) = &tool_id {
                 let mut answered = call;
                 answered.status = if allow { ToolStatus::Running } else { ToolStatus::Denied };
@@ -2287,13 +3072,13 @@ impl Acp {
     /// agy's elicitation (A50): refused, answered at once, or its form's questions go to a person.
     fn agy_elicitation(&mut self, core: &mut Core, method: &str, rpc: Value, p: Value) {
         match wire::ask::elicitation(wire::Process::Conversation, method, &p) {
-            wire::ask::Elicit::Reply(result) => core.write(&json!({"jsonrpc": "2.0", "id": rpc, "result": wire::ask::elicitation_reply(method, result)})),
+            wire::ask::Elicit::Reply(result) => self.agy_reply(core, &rpc, wire::ask::elicitation_reply(method, result)),
             wire::ask::Elicit::Refuse(err) => core.write(&json!({"jsonrpc": "2.0", "id": rpc, "error": err.json()})),
+            // After Stop, until the next prompt (A38; ADAPTER:6656-6658).
+            wire::ask::Elicit::Ask(_) if self.agy.turn.is_stopped() => self.agy_reply(core, &rpc, wire::ask::elicitation_reply(method, json!({"action": "cancel"}))),
             wire::ask::Elicit::Ask(form) => {
-                let id = match &rpc {
-                    Value::String(s) => s.clone(),
-                    other => other.to_string(),
-                };
+                self.agy_asks(core, &rpc);
+                let id = rpc_id(&rpc);
                 let questions = form
                     .questions
                     .iter()
@@ -2329,10 +3114,11 @@ impl Acp {
                 wire::ask::answer(options, &wire::ask::offer(options), choice)
             }
             AgyAsk::Question(params) => {
-                let chosen = choices.first().and_then(|c| c.selected.first().cloned().or_else(|| c.other.clone()));
-                match chosen.filter(|_| decision != Decision::Deny) {
-                    Some(answer) => wire::ask::question_answer(params, &json!(answer)),
-                    None => wire::ask::cancelled(),
+                let choice = choices.first().filter(|_| decision != Decision::Deny);
+                match choice.map(|c| (c.selected.first(), c.other.as_ref())) {
+                    Some((Some(label), _)) => wire::ask::question_pick(params, label),
+                    Some((None, Some(words))) => wire::ask::question_answer(params, &json!(words)),
+                    _ => wire::ask::cancelled(),
                 }
             }
             AgyAsk::Form(method, params) => {
@@ -2346,7 +3132,7 @@ impl Acp {
                 wire::ask::elicitation_reply(method, answered)
             }
         };
-        core.write(&json!({"jsonrpc": "2.0", "id": ask.rpc, "result": result}));
+        self.agy_reply(core, &ask.rpc, result);
         if let AgyAsk::Permission(_) = asked
             && let Some(tid) = approval.tool_id.as_deref()
             && let Some(e) = core.get_mut(tid)
@@ -2500,11 +3286,19 @@ impl Acp {
     pub fn line(&mut self, core: &mut Core, line: &str) {
         self.restore_waiting(core);
         if self.agy() {
+            // Nothing more is read of one kiln ends (A41, A60).
+            if self.agy.ended.is_some() || self.agy.settling.as_ref().is_some_and(|s| s.silent_by.is_some()) {
+                return;
+            }
             // agy's sign-in lines never reach the parser, and a line that isn't JSON ends its session
             // (A10, A60).
             match link::stdout(line, false) {
                 link::Out::Blank | link::Out::Link(_) => {}
-                link::Out::End(end) => self.agy_ends(core, end.words(), false),
+                link::Out::End(end) => {
+                    self.agy.refused |= end == link::End::SignIn;
+                    let rest = if end == link::End::SignIn { Rest::Person } else { Rest::Message };
+                    self.agy_ends(core, end.words(), rest, false);
+                }
                 link::Out::Messages(messages) => {
                     for v in &messages {
                         self.message(core, v);
@@ -2537,8 +3331,11 @@ impl Acp {
             (Some(m), None) => {
                 if m == "session/update" {
                     // Antigravity's own session's alone, none replayed or being loaded (A33, A51).
-                    if !self.agy() || wire::takes_update(&params, self.session.as_deref(), self.agy.loading.as_deref()) {
-                        self.update(core, params.get("update").unwrap_or(&Value::Null));
+                    let update = params.get("update").unwrap_or(&Value::Null);
+                    if !self.agy() {
+                        self.update(core, update);
+                    } else if wire::takes_update(&params, self.session.as_deref(), self.agy.loading.as_deref()) {
+                        self.agy_update(core, update);
                     }
                 } else if !self.agy() && m.strip_prefix('_').unwrap_or(&m) == OPENCODE_CHILD_UPDATE {
                     self.child_update(core, &params);
@@ -2551,25 +3348,29 @@ impl Acp {
         }
     }
 
+    /// An update of Antigravity's session: its turn's first (A39, A41), then shown. A read kiln served a
+    /// subagent counts as completed (A48).
+    fn agy_update(&mut self, core: &mut Core, update: &Value) {
+        let repaired = self.agy.reads.repair(update);
+        let update = repaired.as_ref().unwrap_or(update);
+        let acts = self.agy.turn.update(update, Core::now());
+        self.agy_acts(core, acts);
+        self.update(core, update);
+    }
+
     /// The answers Antigravity's wire takes itself (A24, A33, A37, A42); the rest go on as every ACP
     /// agent's do.
     fn agy_response(&mut self, core: &mut Core, kind: Pending, id: &Value, v: &Value) -> Option<Pending> {
         let n = id.as_u64();
         self.agy.deadlines.retain(|(d, ..)| Some(*d) != n);
-        let sent = n.and_then(|n| self.agy.sent.iter().position(|(d, _)| *d == n)).map(|i| self.agy.sent.remove(i).1);
         let error = v.get("error");
         let code = error.and_then(|e| e.get("code")).and_then(Value::as_i64).unwrap_or(0);
         let message = error.and_then(|e| e.get("message")).and_then(Value::as_str).unwrap_or("request failed").to_owned();
         match kind {
-            // A prompt it turned away as busy goes again in a second; its turn goes on (A37).
-            Pending::Prompt(client) if error.is_some() && wire::busy(&message) && !self.cancelling => match sent {
-                Some(params) => {
-                    let at = Core::now().saturating_add(i64::try_from(wire::BUSY_RETRY_SECS * 1000).unwrap_or(i64::MAX));
-                    self.agy.busy.push((client, params, at));
-                    None
-                }
-                None => Some(Pending::Prompt(client)),
-            },
+            Pending::Prompt(_) => {
+                self.agy_answered(core, n, v);
+                None
+            }
             Pending::Reauth => {
                 match error {
                     None => self.agy_open(core),
@@ -2585,12 +3386,15 @@ impl Acp {
                 None
             }
             Pending::Session => {
-                // A resumed or loaded session is the one it named, whatever the answer says of it.
+                // A resumed or loaded session is the one it named, whatever the answer says of it, and has the
+                // conversation: in words, it would be said twice.
                 let named = self.agy.loading.take().or_else(|| self.resume.clone().filter(|_| self.agy.reload.is_none()));
                 if let Some(sid) = named {
+                    self.context = None;
                     self.session = Some(sid.clone());
                     core.state.harness_session = Some(sid);
                 }
+                core.skills_told(self.agy.standing.clone().filter(|_| self.agy.told));
                 if let Some(modes) = v.pointer("/result/modes") {
                     self.agy.modes = Some(modes.clone());
                 }
@@ -2611,9 +3415,7 @@ impl Acp {
                         self.notice(core, Level::Warn, format!("Antigravity didn't take a setting: {message}"));
                     }
                     Some(_) => {
-                        self.failed_setting = Some(if matches!(want, settings::Want::Model(_)) { "model" } else { "mode" }.to_owned());
-                        self.notice(core, Level::Error, format!("The agent could not apply the requested settings: {message}. No prompt was sent."));
-                        self.next(core);
+                        self.agy_unsettled(core, &want, &format!("The agent could not apply the requested settings: {message}. No prompt was sent."));
                         return None;
                     }
                 }
@@ -2648,21 +3450,9 @@ impl Acp {
         };
         let response;
         let v = if let Pending::Prompt(client) = &kind {
-            let cancelled = v.get("error").is_some() || v.pointer("/result/stopReason").and_then(Value::as_str) == Some("cancelled");
-            let refused = v.get("error").is_some() || v.pointer("/result/stopReason").and_then(Value::as_str) == Some("refusal");
-            if !cancelled && v.pointer("/result/stopReason").and_then(Value::as_str) == Some("end_turn") { core.input_consumed(client, super::admission::Consumption::ProviderCompleted); }
-            if !refused || !core.input_retained(client) { core.state.delivery.insert(client.clone(), if cancelled { Delivery::Cancelled } else { Delivery::Completed }); }
-            core.touch_state();
-            // Its `/compact` is over: its words say how it went (one it reports ends as it says).
-            if self.compact_prompt.as_deref() == Some(client.as_str()) {
-                self.compact_prompt = None;
-                if self.compaction.is_none() {
-                    core.compacting_over(None);
-                }
-            }
+            self.prompt_answered(core, client, v);
             // The turn's usage is whichever of its answers gives one: Devin gives each prompt of a turn the
-            // turn's own, Antigravity answers the prompt a message steered into at once, with none, and gives
-            // the whole turn's with the last.
+            // turn's own.
             let usage = v.pointer("/result/usage").cloned();
             if self.prompting.as_deref() == Some(client.as_str()) {
                 let mut own = v.clone();
@@ -2685,14 +3475,11 @@ impl Acp {
                     }
                 }
             }
-            // A prompt Antigravity turned away as busy goes again: its turn goes on (A37).
-            if self.pending.values().any(|p| matches!(p, Pending::Prompt(_))) || !self.agy.busy.is_empty() {
+            if self.pending.values().any(|p| matches!(p, Pending::Prompt(_))) {
                 return;
             }
             self.cancelling = false;
             self.turn_usage = None;
-            self.agy.cancel_by = None;
-            self.agy.turn_mode = None;
             response = self.prompt_result.take().unwrap_or_else(|| v.clone());
             &response
         } else {
@@ -2812,7 +3599,10 @@ impl Acp {
                 self.replaying = false;
                 if let Some(s) = result.get("sessionId").and_then(Value::as_str) {
                     self.session = Some(s.to_owned());
-                    core.state.harness_session = Some(s.to_owned());
+                    // One Antigravity opens to load its own in isn't its conversation's (agy-t3code A33).
+                    if !self.agy() || self.agy.reload.is_none() {
+                        core.state.harness_session = Some(s.to_owned());
+                    }
                 }
                 if let Some(modes) = result.get("modes") {
                     core.meta.modes = modes
@@ -2909,48 +3699,8 @@ impl Acp {
                 self.configured(core);
             }
             Pending::Prompt(_) => {
-                self.close_streams(core);
-                self.prompting = None;
                 let stop = result.get("stopReason").and_then(Value::as_str).unwrap_or("end_turn");
-                match stop {
-                    "cancelled" => self.notice(core, Level::Info, "Interrupted"),
-                    "refusal" => self.notice(core, Level::Warn, "The agent refused to continue."),
-                    "max_tokens" => self.notice(core, Level::Warn, "Stopped: the output limit was reached."),
-                    "max_turn_requests" => self.notice(core, Level::Warn, "Stopped: the turn limit was reached."),
-                    _ => {}
-                }
-                // Calls the turn left open were cut off with it.
-                let open: Vec<String> = core
-                    .events()
-                    .filter(|e| matches!(&e.body, Body::Tool(t) if matches!(t.status, ToolStatus::Running | ToolStatus::Pending)))
-                    .map(|e| e.id.clone())
-                    .collect();
-                for tid in open {
-                    if let Some(e) = core.get_mut(&tid)
-                        && let Body::Tool(t) = &mut e.body
-                    {
-                        t.status = ToolStatus::Cancelled;
-                    }
-                }
-                core.state.usage.turns += 1;
-                if let Some(usage) = result.get("usage") {
-                    core.state.usage.input_tokens += usage.get("inputTokens").and_then(Value::as_u64).unwrap_or(0);
-                    core.state.usage.output_tokens += usage.get("outputTokens").and_then(Value::as_u64).unwrap_or(0);
-                    core.state.usage.cache_read_tokens += usage.get("cachedReadTokens").and_then(Value::as_u64).unwrap_or(0);
-                }
-                // How it ended, for kiln's keep-going.
-                let how = match stop {
-                    "end_turn" => "done",
-                    "cancelled" => "stopped",
-                    "refusal" => "refused",
-                    "max_turn_requests" => "limit",
-                    _ => "cut",
-                };
-                core.end_turn(core.state.turn_started, how, Some(stop));
-                core.state.turn_started = None;
-                core.state.doing = None;
-                core.touch_state();
-                self.next(core);
+                self.turn_over(core, stop, result.get("usage"));
             }
             Pending::SetMode(m) => {
                 let bypass = super::lineage::acp_level(&m) == Some(super::lineage::Level::Bypass);
@@ -2982,6 +3732,72 @@ impl Acp {
                 }
             }
         }
+    }
+
+    /// A prompt was answered: where its message is now.
+    fn prompt_answered(&mut self, core: &mut Core, client: &str, v: &Value) {
+        let cancelled = v.get("error").is_some() || v.pointer("/result/stopReason").and_then(Value::as_str) == Some("cancelled");
+        let refused = v.get("error").is_some() || v.pointer("/result/stopReason").and_then(Value::as_str) == Some("refusal");
+        if !cancelled && v.pointer("/result/stopReason").and_then(Value::as_str) == Some("end_turn") { core.input_consumed(client, super::admission::Consumption::ProviderCompleted); }
+        if !refused || !core.input_retained(client) { core.state.delivery.insert(client.to_owned(), if cancelled { Delivery::Cancelled } else { Delivery::Completed }); }
+        core.touch_state();
+        // Its `/compact` is over: its words say how it went (one it reports ends as it says).
+        if self.compact_prompt.as_deref() == Some(client) {
+            self.compact_prompt = None;
+            if self.compaction.is_none() {
+                core.compacting_over(None);
+            }
+        }
+    }
+
+    /// A turn is over, `stop` its stop reason.
+    fn turn_over(&mut self, core: &mut Core, stop: &str, usage: Option<&Value>) {
+        match stop {
+            "cancelled" => self.notice(core, Level::Info, "Interrupted"),
+            "refusal" => self.notice(core, Level::Warn, "The agent refused to continue."),
+            "max_tokens" => self.notice(core, Level::Warn, "Stopped: the output limit was reached."),
+            "max_turn_requests" => self.notice(core, Level::Warn, "Stopped: the turn limit was reached."),
+            _ => {}
+        }
+        // How it ended, for kiln's keep-going.
+        let how = match stop {
+            "end_turn" => "done",
+            "cancelled" => "stopped",
+            "refusal" => "refused",
+            "max_turn_requests" => "limit",
+            _ => "cut",
+        };
+        self.turn_ended(core, how, stop, usage);
+    }
+
+    /// A turn ended (`how`, `why`: see `TurnEnd`), and what waits goes.
+    fn turn_ended(&mut self, core: &mut Core, how: &str, why: &str, usage: Option<&Value>) {
+        self.close_streams(core);
+        self.prompting = None;
+        // Calls the turn left open were cut off with it.
+        let open: Vec<String> = core
+            .events()
+            .filter(|e| matches!(&e.body, Body::Tool(t) if matches!(t.status, ToolStatus::Running | ToolStatus::Pending)))
+            .map(|e| e.id.clone())
+            .collect();
+        for tid in open {
+            if let Some(e) = core.get_mut(&tid)
+                && let Body::Tool(t) = &mut e.body
+            {
+                t.status = ToolStatus::Cancelled;
+            }
+        }
+        core.state.usage.turns += 1;
+        if let Some(usage) = usage {
+            core.state.usage.input_tokens += usage.get("inputTokens").and_then(Value::as_u64).unwrap_or(0);
+            core.state.usage.output_tokens += usage.get("outputTokens").and_then(Value::as_u64).unwrap_or(0);
+            core.state.usage.cache_read_tokens += usage.get("cachedReadTokens").and_then(Value::as_u64).unwrap_or(0);
+        }
+        core.end_turn(core.state.turn_started, how, Some(why));
+        core.state.turn_started = None;
+        core.state.doing = None;
+        core.touch_state();
+        self.next(core);
     }
 
     fn agent_request(&mut self, core: &mut Core, method: &str, rpc: Value, p: Value) {
@@ -3215,6 +4031,7 @@ impl Acp {
                     let names = u.get("availableCommands").and_then(Value::as_array).into_iter().flatten().filter_map(|c| c.get("name").and_then(Value::as_str).map(str::to_owned)).collect();
                     self.agy.commands = Some(names);
                     if let Some((m, _)) = self.agy.compact.take() {
+                        core.state.queue.retain(|q| q.id != m.id);
                         self.agy_prompt(core, m);
                     }
                 }
@@ -4861,12 +5678,30 @@ mod tests {
         a.start(&mut core);
         let v = env!("CARGO_PKG_VERSION");
         let info = format!("{{\"name\":\"kiln\",\"title\":\"kiln\",\"version\":\"{v}\"}}");
-        let expected = String::from("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":2,\"info\":")
+        let expected = String::from("{\"jsonrpc\":\"2.0\",\"method\":\"initialize\",\"params\":{\"protocolVersion\":2,\"info\":")
             + &info
             + ",\"capabilities\":{\"elicitation\":{\"form\":{}}},\"clientCapabilities\":{\"fs\":{\"readTextFile\":true,\"writeTextFile\":false},\"terminal\":false,\"session\":{\"notices\":{},\"compaction\":{}},\"elicitation\":{\"form\":{}}},\"clientInfo\":"
             + &info
-            + "}}";
+            + "},\"id\":1}";
         assert_eq!(core.take_writes().first(), Some(&expected));
+    }
+
+    /// agy-t3code A60: a request puts its id last, as upstream's codec writes it
+    /// (.repos/effect/packages/effect/src/rpc/RpcSerialization.ts:497-511); every other ACP agent's is as it was.
+    #[test]
+    fn agy_t3code_a60_antigravitys_requests_put_their_id_last_and_no_other_agents_do() -> anyhow::Result<()> {
+        let mut a = Acp::from_spec(&agy_spec());
+        let mut core = Core::new();
+        agy_opened(&mut a, &mut core)?;
+        message(&mut a, &mut core, "main", SendMode::Queue);
+        assert_eq!(core.take_writes(), [r#"{"jsonrpc":"2.0","method":"session/prompt","params":{"sessionId":"s1","prompt":[{"type":"text","text":"main"}]},"id":4}"#]);
+        for kind in acp_kinds() {
+            let mut a = Acp::from_spec(&super::super::session::Spec { kind: kind.into(), ..Default::default() });
+            let mut core = Core::new();
+            a.start(&mut core);
+            assert!(core.take_writes().first().is_some_and(|w| w.starts_with(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":"#)), "{kind}");
+        }
+        Ok(())
     }
 
     /// agy-t3code A23: `authenticate` goes at once, with the account's method whether agy lists it or not, and the
@@ -4963,10 +5798,11 @@ mod tests {
     /// (RT:2452-2482; ACP:86-104).
     #[test]
     fn agy_t3code_a31_session_new_takes_kilns_skills_and_mcp_server() -> anyhow::Result<()> {
-        let mut a = Acp::from_spec(&super::super::session::Spec { kind: "antigravity".into(), cwd: Some("/w".into()), ..Default::default() });
+        let dirs = vec![super::super::overrides::Dir { at: "/data".into(), writable: true }];
+        let mut a = Acp::from_spec(&super::super::session::Spec { kind: "antigravity".into(), cwd: Some("/w".into()), dirs, ..Default::default() });
         let stdio = json!({"name": "kiln", "command": "/usr/bin/kiln", "args": ["reach", "mcp"], "env": []});
         a.offer_mcp(vec![stdio.clone()]);
-        a.offer_system_prompt(Some("<kiln_installed_skills/>".into()));
+        a.offer_system_prompt(Some("<kiln_installed_skills/>".into()), Some(("rev".into(), true)));
         let mut core = Core::new();
         core.state.cwd = "/w".into();
         a.start(&mut core);
@@ -4975,17 +5811,39 @@ mod tests {
         let auth = request(&mut core, "authenticate")?;
         reply(&mut a, &mut core, &auth, json!({}));
         let new = core.take_writes();
-        let expected = String::from("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"session/new\",\"params\":{\"cwd\":\"/w\",\"mcpServers\":[")
+        let expected = String::from("{\"jsonrpc\":\"2.0\",\"method\":\"session/new\",\"params\":{\"cwd\":\"/w\",\"additionalDirectories\":[\"/data\"],\"mcpServers\":[")
             + &stdio.to_string()
-            + "],\"_meta\":{\"antigravity\":{\"systemPrompt\":{\"append\":\"<kiln_installed_skills/>\"}}}}}";
+            + "],\"_meta\":{\"antigravity\":{\"systemPrompt\":{\"append\":\"<kiln_installed_skills/>\"}}}},\"id\":3}";
         assert_eq!(new.first(), Some(&expected));
+        // The bridge says it with no prompt while the system prompt does (Decisions).
+        let open: Value = serde_json::from_str(new.first().map_or("", String::as_str))?;
+        reply(&mut a, &mut core, &open, agy_new("s1"));
+        assert_eq!((core.skill_told, core.skill_system.clone()), (true, Some(("rev".into(), true))));
+
+        // An agy that doesn't take it there is told with its prompts, as it was.
+        let mut a = Acp::from_spec(&agy_spec());
+        a.offer_system_prompt(Some("<kiln_installed_skills/>".into()), Some(("rev".into(), true)));
+        let mut core = Core::new();
+        a.start(&mut core);
+        let init = request(&mut core, "initialize")?;
+        let mut plain = agy_init("1.5.14");
+        if let Some(caps) = plain.pointer_mut("/agentCapabilities").and_then(Value::as_object_mut) {
+            caps.remove("_meta");
+        }
+        reply(&mut a, &mut core, &init, plain);
+        let auth = request(&mut core, "authenticate")?;
+        reply(&mut a, &mut core, &auth, json!({}));
+        let new = request(&mut core, "session/new")?;
+        assert_eq!(new.pointer("/params/_meta"), None);
+        reply(&mut a, &mut core, &new, agy_new("s1"));
+        assert_eq!((core.skill_told, core.skill_system.clone()), (true, None));
         Ok(())
     }
 
-    /// agy-t3code A33: a stored session is resumed, and one that won't resume gives way to a new session
-    /// (RT:2446-2470; ADAPTER:8075-8097).
+    /// agy-t3code A33: a stored session is resumed; one that won't resume gives way to a new one in a new process,
+    /// nothing more written to this one (RT:2446-2470; ADAPTER:7819-7826, 8075-8097).
     #[test]
-    fn agy_t3code_a33_a_stored_session_resumes_and_one_that_wont_opens_new() -> anyhow::Result<()> {
+    fn agy_t3code_a33_a_stored_session_resumes_and_one_that_wont_starts_again_fresh() -> anyhow::Result<()> {
         for fails in [false, true] {
             let mut a = Acp::from_spec(&super::super::session::Spec { kind: "antigravity".into(), resume: Some("old".into()), ..Default::default() });
             let mut core = Core::new();
@@ -4997,15 +5855,20 @@ mod tests {
             let resume = request(&mut core, "session/resume")?;
             assert_eq!(resume.get("params"), Some(&json!({"sessionId": "old", "cwd": "", "mcpServers": []})));
             if fails {
+                a.offer_context(Some("what was said".into()));
                 refuse(&mut a, &mut core, &resume, -32602, "Session not found");
-                let new = request(&mut core, "session/new")?;
-                reply(&mut a, &mut core, &new, agy_new("fresh"));
-                assert_eq!(core.state.harness_session.as_deref(), Some("fresh"));
+                assert!(written(&mut core).is_empty(), "the process whose resume failed gets nothing more");
+                assert!(core.effects.iter().any(|e| matches!(e, Effect::Restart { resume_at: None })) && a.fresh());
+                assert!(!a.seeded(), "the conversation in words is still to be given");
+                message(&mut a, &mut core, "waits", SendMode::Queue);
+                assert!(written(&mut core).is_empty() && core.state.queue.len() == 1);
             } else {
+                a.offer_context(Some("what was said".into()));
                 reply(&mut a, &mut core, &resume, json!({"configOptions": agy_options("gemini-4-neon", "high", "default")}));
                 assert_eq!(core.state.harness_session.as_deref(), Some("old"));
+                assert!(a.seeded() && !a.fresh(), "its own session has the conversation");
+                assert_eq!(core.state.status, Status::Idle);
             }
-            assert_eq!(core.state.status, Status::Idle);
         }
         Ok(())
     }
@@ -5023,7 +5886,9 @@ mod tests {
         let auth = request(&mut core, "authenticate")?;
         reply(&mut a, &mut core, &auth, json!({}));
         let new = request(&mut core, "session/new")?;
+        assert!(a.reloads(), "one whose start fails reloads again");
         reply(&mut a, &mut core, &new, agy_new("s2"));
+        assert_eq!(core.state.harness_session, None, "the one it opens to load in isn't the conversation's");
         let load = request(&mut core, "session/load")?;
         assert_eq!(load.pointer("/params/sessionId"), Some(&json!("old")));
         let said = |core: &Core| core.events().filter(|e| matches!(&e.body, Body::Assistant { .. })).count();
@@ -5078,9 +5943,92 @@ mod tests {
         assert!(written(&mut core).is_empty(), "accept-edits is agy's default, already current");
         assert_eq!(core.state.mode, "accept-edits", "kiln's own mode");
         a.command(&mut core, Command::SetMode { mode: "plan".into() });
+        assert!(written(&mut core).is_empty(), "nothing goes until the next turn starts");
+        assert_eq!(core.state.mode, "plan", "what was picked shows");
+        message(&mut a, &mut core, "go", SendMode::Queue);
         let plan = written(&mut core);
         assert_eq!(plan.first().and_then(|v| v.get("params")), Some(&json!({"sessionId": "s1", "configId": "mode", "value": "plan"})));
-        assert!(!methods(&plan).iter().any(|m| m == "session/set_model" || m == "session/set_mode"));
+        assert_eq!(methods(&plan), ["session/set_config_option"], "the prompt waits for it");
+        reply(&mut a, &mut core, plan.first().unwrap_or(&Value::Null), json!({"configOptions": agy_options("gemini-4-neon", "high", "plan")}));
+        assert_eq!(request(&mut core, "session/prompt")?.pointer("/params/prompt/0/text"), Some(&json!("go")));
+        Ok(())
+    }
+
+    /// agy-t3code A43: what a person picks, in whatever order and during a turn too, is written right before the next
+    /// turn's prompt, once each, in upstream's order (ADAPTER:8176-8453, 9563-9589).
+    #[test]
+    fn agy_t3code_a43_what_is_picked_goes_before_the_next_turns_prompt_in_order() -> anyhow::Result<()> {
+        let mut a = Acp::from_spec(&agy_spec());
+        let mut core = Core::new();
+        agy_opened(&mut a, &mut core)?;
+        let main = turn(&mut a, &mut core, "main")?;
+        for c in [Command::SetMode { mode: "auto".into() }, Command::SetEffort { effort: "low".into() }, Command::SetModel { model: "gemini-4-carbon".into(), kind: None }, Command::SetModel { model: "gemini-3.8-flash".into(), kind: None }] {
+            a.command(&mut core, c);
+        }
+        assert!(written(&mut core).is_empty(), "nothing during the turn");
+        assert_eq!((core.state.model.as_str(), core.state.effort.as_str(), core.state.mode.as_str()), ("gemini-3.8-flash", "low", "auto"));
+        reply(&mut a, &mut core, &main, json!({"stopReason": "end_turn"}));
+        assert!(written(&mut core).is_empty(), "nor as it ends, with nothing to send");
+        message(&mut a, &mut core, "next", SendMode::Queue);
+        let mut sent = Vec::new();
+        for now in [("gemini-3.8-flash", "high", "default"), ("gemini-3.8-flash", "low", "default"), ("gemini-3.8-flash", "low", "auto")] {
+            let set = request(&mut core, "session/set_config_option")?;
+            sent.push((set.pointer("/params/configId").cloned(), set.pointer("/params/value").cloned()));
+            reply(&mut a, &mut core, &set, json!({"configOptions": agy_options(now.0, now.1, now.2)}));
+        }
+        assert_eq!(sent, [("model", "gemini-3.8-flash"), ("thought_level", "low"), ("mode", "auto")].map(|(id, v)| (Some(json!(id)), Some(json!(v)))));
+        let next = request(&mut core, "session/prompt")?;
+        assert_eq!(next.pointer("/params/prompt/0/text"), Some(&json!("next")));
+        reply(&mut a, &mut core, &next, json!({"stopReason": "end_turn"}));
+        message(&mut a, &mut core, "again", SendMode::Queue);
+        assert_eq!(methods(&written(&mut core)), ["session/prompt"], "written once");
+        Ok(())
+    }
+
+    /// agy-t3code A43: what a person picked since the last turn is written as agy goes on by itself too, and a steer waits
+    /// for it (ADAPTER:9565-9588, 9623-9625, 9971).
+    #[test]
+    fn agy_t3code_a43_what_is_picked_goes_as_agy_goes_on_by_itself() -> anyhow::Result<()> {
+        let mut a = Acp::from_spec(&agy_spec());
+        let mut core = Core::new();
+        agy_opened(&mut a, &mut core)?;
+        let main = turn(&mut a, &mut core, "main")?;
+        reply(&mut a, &mut core, &main, json!({"stopReason": "end_turn"}));
+        a.command(&mut core, Command::SetEffort { effort: "low".into() });
+        assert!(written(&mut core).is_empty(), "with no turn nothing goes");
+        feed(&mut a, &mut core, &[update("s1", json!({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "One more thing."}}))]);
+        let set = request(&mut core, "session/set_config_option")?;
+        assert_eq!((set.pointer("/params/configId"), set.pointer("/params/value")), (Some(&json!("thought_level")), Some(&json!("low"))));
+        message(&mut a, &mut core, "steer", SendMode::Steer);
+        assert!(written(&mut core).is_empty(), "it waits");
+        reply(&mut a, &mut core, &set, json!({"configOptions": agy_options("gemini-4-neon", "low", "default")}));
+        assert_eq!(methods(&written(&mut core)), ["session/prompt"]);
+        Ok(())
+    }
+
+    /// agy-t3code A44: agy leaving Plan by itself isn't undone: kiln's mode follows it at the turn's end, and the next
+    /// turn writes no mode (ADAPTER:8633-8664).
+    #[test]
+    fn agy_t3code_a44_a_mode_agy_leaves_by_itself_isnt_put_back() -> anyhow::Result<()> {
+        let mut a = Acp::from_spec(&super::super::session::Spec { kind: "antigravity".into(), mode: Some("plan".into()), ..Default::default() });
+        let mut core = Core::new();
+        a.start(&mut core);
+        let init = request(&mut core, "initialize")?;
+        reply(&mut a, &mut core, &init, agy_init("1.5.14"));
+        let auth = request(&mut core, "authenticate")?;
+        reply(&mut a, &mut core, &auth, json!({}));
+        let new = request(&mut core, "session/new")?;
+        reply(&mut a, &mut core, &new, agy_new("s1"));
+        let set = request(&mut core, "session/set_config_option")?;
+        assert_eq!(set.pointer("/params/value"), Some(&json!("plan")));
+        reply(&mut a, &mut core, &set, json!({"configOptions": agy_options("gemini-4-neon", "high", "plan")}));
+        let main = turn(&mut a, &mut core, "main")?;
+        feed(&mut a, &mut core, &[update("s1", json!({"sessionUpdate": "current_mode_update", "currentModeId": "default"}))]);
+        assert_eq!(core.state.mode, "plan", "its turn's");
+        reply(&mut a, &mut core, &main, json!({"stopReason": "end_turn"}));
+        assert_eq!(core.state.mode, "default");
+        message(&mut a, &mut core, "next", SendMode::Queue);
+        assert_eq!(methods(&written(&mut core)), ["session/prompt"]);
         Ok(())
     }
 
@@ -5191,6 +6139,8 @@ mod tests {
         agy_opened(&mut a, &mut core)?;
         core.state.cwd = work.to_string_lossy().into_owned();
         let notes = work.join("notes.txt").to_string_lossy().into_owned();
+        // A subagent's call for it, which agy announces and never completes (PROTO:319-377).
+        feed(&mut a, &mut core, &[update("s1", json!({"sessionUpdate": "tool_call", "toolCallId": "call_view", "title": "Running client_view_file", "kind": "read", "status": "in_progress", "locations": [{"path": notes}]}))]);
         feed(&mut a, &mut core, &[json!({"jsonrpc": "2.0", "id": 21, "method": "fs/read_text_file", "params": {"sessionId": "s1", "path": notes, "line": 2, "limit": 1}})]);
         assert!(written(&mut core).is_empty(), "nothing read on the event loop");
         let (job, read) = core.effects.iter().find_map(|e| match e {
@@ -5200,9 +6150,16 @@ mod tests {
         let output = read.run(&attachments);
         a.run_done(&mut core, &job, Some(0), &output);
         assert_eq!(written(&mut core).first(), Some(&json!({"jsonrpc": "2.0", "id": 21, "result": {"content": "two"}})));
-        let outside = AgyWork::Read { params: json!({"path": dir.path().join("secret.txt").to_string_lossy()}), cwd: work.to_string_lossy().into_owned() };
+        let shown = core.get("call_view").and_then(|e| match &e.body {
+            Body::Tool(t) => Some(t.status),
+            _ => None,
+        });
+        assert_eq!(shown, Some(ToolStatus::Done), "kiln served it");
+        let outside = AgyWork::Read { params: json!({"sessionId": "s1", "path": dir.path().join("secret.txt").to_string_lossy()}), cwd: work.to_string_lossy().into_owned() };
         let refused: Value = serde_json::from_str(&outside.run(&attachments))?;
         assert_eq!(refused.pointer("/error/code"), Some(&json!(-32602)));
+        let odd = AgyWork::Read { params: json!({"sessionId": "s1", "path": notes, "line": -1}), cwd: work.to_string_lossy().into_owned() };
+        assert_eq!(serde_json::from_str::<Value>(&odd.run(&attachments))?.get("error"), Some(&json!({"code": -32603, "message": "Internal error"})));
         Ok(())
     }
 
@@ -5303,9 +6260,8 @@ mod tests {
         let prompt = turn(&mut a, &mut core, "main")?;
         refuse(&mut a, &mut core, &prompt, -32603, "Agent is already processing a prompt");
         assert_eq!((core.state.status, core.state.delivery.get("main")), (Status::Running, Some(&Delivery::Started)));
-        for busy in &mut a.agy.busy {
-            busy.2 = 0;
-        }
+        let busy = a.agy.flights.due(i64::MAX).ok_or_else(|| anyhow::anyhow!("it doesn't go again"))?;
+        a.agy.flights.away(busy, 0);
         a.tick(&mut core);
         let again = request(&mut core, "session/prompt")?;
         assert_eq!(again.get("params"), prompt.get("params"));
@@ -5314,26 +6270,500 @@ mod tests {
         Ok(())
     }
 
-    /// agy-t3code A38: Stop always sends `session/cancel`, after the prompt settled too, answers what waits on a
-    /// person `cancelled`, and stops agy by force when its prompt doesn't end in time (RT:2590-2661).
+    /// agy-t3code A38: Stop answers what waits on a person `cancelled`, then sends `session/cancel`, and stops agy by
+    /// force when its prompt doesn't end in time (RT:2590-2661; ADAPTER:10737-10776). With no turn it sends nothing
+    /// (ADAPTER:10614-10683).
     #[test]
-    fn agy_t3code_a38_stop_always_cancels_and_a_stuck_prompt_is_stopped() -> anyhow::Result<()> {
+    fn agy_t3code_a38_stop_cancels_a_turn_and_a_stuck_prompt_is_stopped() -> anyhow::Result<()> {
         let mut a = Acp::from_spec(&agy_spec());
         let mut core = Core::new();
         agy_opened(&mut a, &mut core)?;
         a.command(&mut core, Command::Interrupt);
-        assert_eq!(written(&mut core), [json!({"jsonrpc": "2.0", "method": "session/cancel", "params": {"sessionId": "s1"}})], "with no prompt open");
+        assert!(written(&mut core).is_empty(), "no turn, nothing to cancel");
         turn(&mut a, &mut core, "main")?;
         feed(&mut a, &mut core, &[json!({"jsonrpc": "2.0", "id": 40, "method": "session/request_permission", "params": {"sessionId": "s1", "toolCall": {"toolCallId": "t40", "kind": "execute", "title": "Run"}, "options": [{"optionId": "y", "kind": "allow_once"}]}})]);
         a.command(&mut core, Command::Interrupt);
-        let w = written(&mut core);
-        assert!(methods(&w).iter().any(|m| m == "session/cancel"));
-        assert!(w.iter().any(|v| v.get("id") == Some(&json!(40)) && v.pointer("/result/outcome") == Some(&json!({"outcome": "cancelled"}))));
-        assert!(a.agy.cancel_by.is_some());
+        assert_eq!(written(&mut core), [json!({"jsonrpc": "2.0", "id": 40, "result": {"outcome": {"outcome": "cancelled"}}}), json!({"jsonrpc": "2.0", "method": "session/cancel", "params": {"sessionId": "s1"}})]);
+        a.command(&mut core, Command::Interrupt);
+        assert!(written(&mut core).is_empty(), "one cancel is under way");
+        assert!(a.agy.cancel_by.is_some() && a.due().is_some());
         a.agy.cancel_by = Some(0);
         a.tick(&mut core);
-        assert_eq!(stopped(&core), Some(true));
+        assert_eq!((stopped(&core), a.rests()), (Some(true), Some(Rest::Message)));
         assert!(core.events().any(|e| matches!(&e.body, Body::Notice { text, .. } if text == wire::CANCEL_FAILED)));
+        a.exited(&mut core, Some(137), None);
+        assert_eq!((a.rests(), exit_words(&core)), (Some(Rest::Message), wire::CANCEL_FAILED.to_owned()), "its next message starts it again");
+        Ok(())
+    }
+
+    /// agy-t3code A38: after Stop, until the next prompt, what agy asks is cancelled (ADAPTER:5687-5692, 6656-6658,
+    /// 7436-7442).
+    #[test]
+    fn agy_t3code_a38_after_stop_agys_requests_are_cancelled_until_the_next_prompt() -> anyhow::Result<()> {
+        let mut a = Acp::from_spec(&agy_spec());
+        let mut core = Core::new();
+        agy_opened(&mut a, &mut core)?;
+        let main = turn(&mut a, &mut core, "main")?;
+        a.command(&mut core, Command::Interrupt);
+        assert_eq!(methods(&written(&mut core)), ["session/cancel"]);
+        let ask = |rpc: u64| json!({"jsonrpc": "2.0", "id": rpc, "method": "session/request_permission", "params": {"sessionId": "s1", "toolCall": {"toolCallId": format!("t{rpc}"), "kind": "read", "title": "Read"}, "options": [{"optionId": "y", "kind": "allow_once"}]}});
+        let form = json!({"jsonrpc": "2.0", "id": 51, "method": "elicitation/create", "params": {"mode": "form", "message": "Pick", "requestedSchema": {"type": "object", "properties": {"answer": {"type": "string"}}}}});
+        feed(&mut a, &mut core, &[ask(50), form]);
+        assert_eq!(written(&mut core).iter().map(|v| v.get("result").cloned()).collect::<Vec<_>>(), [Some(json!({"outcome": {"outcome": "cancelled"}})), Some(json!({"action": "cancel"}))]);
+        reply(&mut a, &mut core, &main, json!({"stopReason": "cancelled"}));
+        feed(&mut a, &mut core, &[ask(52), update("s1", json!({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "late"}}))]);
+        assert_eq!(written(&mut core).first().and_then(|v| v.pointer("/result/outcome/outcome")), Some(&json!("cancelled")));
+        assert_eq!(core.state.status, Status::Idle, "nor does its late output open a turn");
+        turn(&mut a, &mut core, "next")?;
+        feed(&mut a, &mut core, &[ask(53)]);
+        assert_eq!(written(&mut core).first().and_then(|v| v.pointer("/result/outcome/optionId")), Some(&json!("y")), "a new turn's read goes ahead");
+        Ok(())
+    }
+
+    /// The last file work asked for, taken.
+    fn work(core: &mut Core) -> anyhow::Result<(String, AgyWork)> {
+        let at = core.effects.iter().rposition(|e| matches!(e, Effect::AgyFiles { .. })).ok_or_else(|| anyhow::anyhow!("no file work"))?;
+        match core.effects.remove(at) {
+            Effect::AgyFiles { job, work } => Ok((job, work)),
+            other => anyhow::bail!("{other:?}"),
+        }
+    }
+
+    /// agy-t3code A38: Stop while a turn's first message waits on its files: it goes, then the cancel, and it's given up
+    /// where they aren't read in 15 s (ADAPTER:9951-9955, 10513). A steer waiting on its files goes back to the queue, and
+    /// the cancel goes at once (ADAPTER:9971-9983).
+    #[test]
+    fn agy_t3code_a38_stop_while_attachments_are_read() -> anyhow::Result<()> {
+        let file = || vec![super::super::model::Attachment { name: "a.png".into(), mime: "image/png".into(), data_base64: String::new(), file_id: None, path: Some("/at/a.png".into()) }];
+        let send = |a: &mut Acp, core: &mut Core, id: &str, mode| a.command(core, Command::Send { id: id.into(), text: "Look.".into(), mode, attachments: file(), overrides: None, reply_to: None, task: None });
+        for late in [false, true] {
+            let mut a = Acp::from_spec(&agy_spec());
+            let mut core = Core::new();
+            agy_opened(&mut a, &mut core)?;
+            send(&mut a, &mut core, "look", SendMode::Queue);
+            let (job, _) = work(&mut core)?;
+            assert_eq!(core.state.queue.len(), 1, "kiln's queue keeps it until it goes");
+            a.command(&mut core, Command::Interrupt);
+            assert!(written(&mut core).is_empty());
+            if late {
+                a.agy.stop_by = Some(0);
+                a.tick(&mut core);
+                a.run_done(&mut core, &job, Some(0), &json!({"blocks": []}).to_string());
+                assert!(written(&mut core).is_empty(), "nothing goes of one given up");
+                assert_eq!((core.state.delivery.get("look"), core.state.queue.len(), core.state.status), (Some(&Delivery::Cancelled), 0, Status::Idle));
+            } else {
+                a.run_done(&mut core, &job, Some(0), &json!({"blocks": []}).to_string());
+                assert_eq!(methods(&written(&mut core)), ["session/prompt", "session/cancel"]);
+            }
+        }
+        let mut a = Acp::from_spec(&agy_spec());
+        let mut core = Core::new();
+        agy_opened(&mut a, &mut core)?;
+        turn(&mut a, &mut core, "main")?;
+        send(&mut a, &mut core, "steer", SendMode::Steer);
+        let (job, _) = work(&mut core)?;
+        a.command(&mut core, Command::Interrupt);
+        assert_eq!(methods(&written(&mut core)), ["session/cancel"]);
+        a.run_done(&mut core, &job, Some(0), &json!({"blocks": []}).to_string());
+        assert!(written(&mut core).is_empty());
+        assert_eq!(core.state.queue.iter().map(|q| q.id.as_str()).collect::<Vec<_>>(), ["steer"]);
+        Ok(())
+    }
+
+    /// agy-t3code A37: a slash command waits for the running turn's end, and a `/compact` turn takes no steers
+    /// (apps/server/src/orchestration-v2/CommandPolicy.ts:117-136).
+    #[test]
+    fn agy_t3code_a37_a_slash_command_waits_for_the_turns_end() -> anyhow::Result<()> {
+        let mut a = Acp::from_spec(&agy_spec());
+        let mut core = Core::new();
+        agy_opened(&mut a, &mut core)?;
+        feed(&mut a, &mut core, &[update("s1", json!({"sessionUpdate": "available_commands_update", "availableCommands": [{"name": "compact", "description": "c"}]}))]);
+        let main = turn(&mut a, &mut core, "main")?;
+        message(&mut a, &mut core, "/context all", SendMode::Now);
+        assert!(written(&mut core).is_empty());
+        message(&mut a, &mut core, "/src/a.ts fails", SendMode::Now);
+        let path = request(&mut core, "session/prompt")?;
+        reply(&mut a, &mut core, &main, json!({"stopReason": "end_turn"}));
+        reply(&mut a, &mut core, &path, json!({"stopReason": "end_turn"}));
+        let context = request(&mut core, "session/prompt")?;
+        assert_eq!(context.pointer("/params/prompt"), Some(&json!([{"type": "text", "text": "/context all"}])));
+        reply(&mut a, &mut core, &context, json!({"stopReason": "end_turn"}));
+        let compact = turn(&mut a, &mut core, "/compact")?;
+        message(&mut a, &mut core, "steer", SendMode::Steer);
+        assert!(written(&mut core).is_empty(), "a compaction takes no steer");
+        reply(&mut a, &mut core, &compact, json!({"stopReason": "end_turn"}));
+        assert_eq!(request(&mut core, "session/prompt")?.pointer("/params/prompt/0/text"), Some(&json!("steer")));
+        Ok(())
+    }
+
+    /// agy-t3code A37: a prompt agy turned away as busy isn't sent again once a steer went after it (ADAPTER:195-215).
+    #[test]
+    fn agy_t3code_a37_a_prompt_turned_away_gives_way_to_a_newer_one() -> anyhow::Result<()> {
+        let mut a = Acp::from_spec(&agy_spec());
+        let mut core = Core::new();
+        agy_opened(&mut a, &mut core)?;
+        let main = turn(&mut a, &mut core, "main")?;
+        refuse(&mut a, &mut core, &main, -32603, "Agent is already processing a prompt");
+        message(&mut a, &mut core, "steer", SendMode::Steer);
+        let steer = request(&mut core, "session/prompt")?;
+        assert_eq!(a.agy.flights.due(i64::MAX), None);
+        a.tick(&mut core);
+        assert!(written(&mut core).is_empty());
+        assert_eq!(core.state.delivery.get("main"), Some(&Delivery::Cancelled));
+        reply(&mut a, &mut core, &steer, json!({"stopReason": "end_turn"}));
+        assert_eq!((core.state.status, core.state.usage.turns), (Status::Idle, 1));
+        Ok(())
+    }
+
+    /// agy-t3code A62, A63: a turn's own text goes trimmed, so that agy reads its command, and a steer's as it is
+    /// (ADAPTER:9176, 10024-10031).
+    #[test]
+    fn agy_t3code_a62_a_turns_own_text_goes_trimmed_and_a_steers_as_it_is() -> anyhow::Result<()> {
+        let mut a = Acp::from_spec(&agy_spec());
+        let mut core = Core::new();
+        agy_opened(&mut a, &mut core)?;
+        let prompt = turn(&mut a, &mut core, "  /goal ship it")?;
+        assert_eq!(prompt.pointer("/params/prompt"), Some(&json!([{"type": "text", "text": "/goal ship it"}])));
+        message(&mut a, &mut core, "  and fast", SendMode::Steer);
+        assert_eq!(request(&mut core, "session/prompt")?.pointer("/params/prompt"), Some(&json!([{"type": "text", "text": "  and fast"}])));
+        Ok(())
+    }
+
+    /// agy-t3code A47: a picked choice goes back as its own option's id, whatever another's id or label (PROTO:151-185).
+    #[test]
+    fn agy_t3code_a47_a_picked_choice_is_its_own_option() -> anyhow::Result<()> {
+        let mut a = Acp::from_spec(&agy_spec());
+        let mut core = Core::new();
+        agy_opened(&mut a, &mut core)?;
+        let options = json!([{"optionId": "2", "name": "Same", "kind": "allow_once"}, {"optionId": "x", "name": "2", "kind": "allow_once"}, {"optionId": "y", "name": "Same", "kind": "allow_once"}]);
+        for (rpc, label, id) in [(5, "2", "x"), (6, "Same (2)", "2"), (7, "Same (y)", "y")] {
+            feed(&mut a, &mut core, &[json!({"jsonrpc": "2.0", "id": rpc, "method": "session/request_permission", "params": {"sessionId": "s1", "toolCall": {"toolCallId": format!("interaction_{rpc}"), "status": "pending", "title": "Which?"}, "options": options}})]);
+            let shown = core.state.approvals.first().and_then(|ap| ap.questions.first()).map(|q| q.options.iter().map(|o| o.label.clone()).collect::<Vec<_>>());
+            assert_eq!(shown, Some(vec!["Same (2)".into(), "2".into(), "Same (y)".into()]));
+            let choice = ChoiceAnswer { question: "Which?".into(), selected: vec![label.into()], ..ChoiceAnswer::default() };
+            a.command(&mut core, approve(&rpc.to_string(), Decision::Allow, None, Some(vec![choice])));
+            assert_eq!(written(&mut core).first().and_then(|v| v.pointer("/result/outcome/optionId")), Some(&json!(id)), "{label}");
+        }
+        Ok(())
+    }
+
+    /// A command agy awaits, as it reports it.
+    fn runs(status: &str) -> Value {
+        update("s1", json!({"sessionUpdate": "tool_call", "toolCallId": "call_fetch", "kind": "execute", "title": "node fetch.mjs", "status": status, "rawInput": {"CommandLine": "node fetch.mjs", "WaitMsBeforeAsync": 10000}}))
+    }
+
+    /// Time passes for agy's turn, far past everything due.
+    fn later(a: &mut Acp, core: &mut Core, ms: i64) {
+        let acts = a.agy.turn.tick(Core::now() + ms);
+        a.agy_acts(core, acts);
+        a.settle(core);
+    }
+
+    /// agy-t3code A39, A38: a command agy awaits holds its turn past its prompt. A message then goes into it, Stop sends
+    /// `session/cancel` and ends it (ADAPTER:4339-4375, 10737-10776; AntigravityAdapterV2.test.ts:2104-2131), and one that
+    /// ends by itself ends with agy's reply.
+    #[test]
+    fn agy_t3code_a39_a_command_agy_awaits_holds_its_turn() -> anyhow::Result<()> {
+        let held = |a: &mut Acp, core: &mut Core| -> anyhow::Result<()> {
+            agy_opened(a, core)?;
+            let main = turn(a, core, "main")?;
+            feed(a, core, &[runs("in_progress")]);
+            reply(a, core, &main, json!({"stopReason": "end_turn"}));
+            anyhow::ensure!((core.state.status, core.state.usage.turns) == (Status::Running, 0), "not held");
+            anyhow::ensure!(core.state.delivery.get("main") == Some(&Delivery::Completed));
+            Ok(())
+        };
+        let mut a = Acp::from_spec(&agy_spec());
+        let mut core = Core::new();
+        held(&mut a, &mut core)?;
+        a.command(&mut core, Command::Interrupt);
+        assert_eq!(written(&mut core), [json!({"jsonrpc": "2.0", "method": "session/cancel", "params": {"sessionId": "s1"}})]);
+        assert_eq!((core.state.status, core.state.usage.turns, core.state.last_turn.as_ref().map(|t| t.how.as_str())), (Status::Idle, 1, Some("stopped")));
+
+        let mut a = Acp::from_spec(&agy_spec());
+        let mut core = Core::new();
+        held(&mut a, &mut core)?;
+        feed(&mut a, &mut core, &[update("s1", json!({"sessionUpdate": "tool_call_update", "toolCallId": "call_fetch", "status": "completed"})), update("s1", json!({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "Done."}})), update("s1", json!({"sessionUpdate": "usage_update", "used": 1, "size": 2}))]);
+        assert_eq!(core.state.status, Status::Running);
+        later(&mut a, &mut core, 3_000);
+        assert_eq!((core.state.status, core.state.last_turn.as_ref().map(|t| t.how.as_str())), (Status::Idle, Some("done")));
+        assert!(written(&mut core).is_empty());
+
+        // A message waiting for the prompt goes into the held turn, but for a slash command, which waits for its end.
+        let mut a = Acp::from_spec(&agy_spec());
+        let mut core = Core::new();
+        held(&mut a, &mut core)?;
+        message(&mut a, &mut core, "also", SendMode::Queue);
+        let also = request(&mut core, "session/prompt")?;
+        reply(&mut a, &mut core, &also, json!({"stopReason": "end_turn"}));
+        message(&mut a, &mut core, "/context", SendMode::Queue);
+        assert!(written(&mut core).is_empty());
+        later(&mut a, &mut core, 40 * 60_000);
+        assert_eq!(request(&mut core, "session/prompt")?.pointer("/params/prompt/0/text"), Some(&json!("/context")), "a silent command holds it 30 minutes");
+        Ok(())
+    }
+
+    /// agy-t3code A39: agy going on by itself opens a turn with no prompt, which Stop cancels (ADAPTER:5446-5562,
+    /// 9807-9878); a daemon's command holds none.
+    #[test]
+    fn agy_t3code_a39_agy_going_on_by_itself_is_a_turn() -> anyhow::Result<()> {
+        let mut a = Acp::from_spec(&agy_spec());
+        let mut core = Core::new();
+        agy_opened(&mut a, &mut core)?;
+        let main = turn(&mut a, &mut core, "main")?;
+        feed(&mut a, &mut core, &[update("s1", json!({"sessionUpdate": "tool_call", "toolCallId": "d", "kind": "execute", "title": "npm run dev", "status": "in_progress", "rawInput": {"CommandLine": "npm run dev", "IsDaemon": true}}))]);
+        reply(&mut a, &mut core, &main, json!({"stopReason": "end_turn"}));
+        assert_eq!(core.state.status, Status::Idle, "a daemon holds nothing");
+        feed(&mut a, &mut core, &[update("s1", json!({"sessionUpdate": "tool_call_update", "toolCallId": "d", "status": "failed"}))]);
+        assert_eq!(core.state.status, Status::Running, "its end wakes agy");
+        a.command(&mut core, Command::Interrupt);
+        assert_eq!(methods(&written(&mut core)), ["session/cancel"]);
+        assert_eq!(core.state.status, Status::Idle);
+        Ok(())
+    }
+
+    /// agy-t3code A22-A25: a start that fails ends agy's process, its words kept past the process's end, and a sign-in
+    /// starts it again (ADAPTER:7819-7834, 8078-8096).
+    #[test]
+    fn agy_t3code_a25_a_failed_start_ends_its_process_and_a_sign_in_starts_it_again() -> anyhow::Result<()> {
+        let mut a = Acp::from_spec(&agy_spec());
+        let mut core = Core::new();
+        a.start(&mut core);
+        let init = request(&mut core, "initialize")?;
+        reply(&mut a, &mut core, &init, agy_init("1.5.14"));
+        let auth = request(&mut core, "authenticate")?;
+        refuse(&mut a, &mut core, &auth, -32000, "Authentication required");
+        assert_eq!((stopped(&core), a.rests(), a.reloads()), (Some(false), Some(Rest::Person), false));
+        a.exited(&mut core, Some(143), Some("Terminated".into()));
+        assert_eq!((exit_words(&core), a.rests()), (wire::SIGN_IN_REQUIRED.to_owned(), Some(Rest::Person)));
+        core.effects.clear();
+        a.command(&mut core, Command::Control { id: "account".into(), value: None });
+        assert!(core.effects.iter().any(|e| matches!(e, Effect::Restart { resume_at: None })), "its next start signs in");
+        Ok(())
+    }
+
+    /// agy-t3code A33: its next process loads its session, but after a sign-in, which resumes it (ADAPTER:8075-8077,
+    /// 8120-8146).
+    #[test]
+    fn agy_t3code_a33_a_process_that_ends_is_reloaded_but_for_a_sign_in() -> anyhow::Result<()> {
+        let mut a = Acp::from_spec(&agy_spec());
+        let mut core = Core::new();
+        assert!(!a.reloads(), "nothing opened yet");
+        agy_opened(&mut a, &mut core)?;
+        assert!(a.reloads());
+        a.command(&mut core, Command::Control { id: "account".into(), value: None });
+        assert!(!a.reloads());
+        message(&mut a, &mut core, "waits", SendMode::Queue);
+        assert!(written(&mut core).is_empty(), "nothing goes to a process that starts again");
+        Ok(())
+    }
+
+    /// An Antigravity session whose records kiln reads, its first prompt sent and answered `stop`: how its records are
+    /// asked for.
+    fn recorded(a: &mut Acp, core: &mut Core, stop: &str) -> anyhow::Result<String> {
+        a.offer_profile(Some("/p".into()));
+        agy_opened(a, core)?;
+        message(a, core, "main", SendMode::Queue);
+        anyhow::ensure!(written(core).is_empty(), "agy's record is read first");
+        let (job, read) = work(core)?;
+        anyhow::ensure!(matches!(&read, AgyWork::Prompt { record: Some((p, s)), .. } if p == "/p" && s == "s1"), "{read:?}");
+        a.run_done(core, &job, Some(0), &json!({"blocks": [], "watch": {"log": null}}).to_string());
+        let main = request(core, "session/prompt")?;
+        anyhow::ensure!(main.pointer("/params/prompt") == Some(&json!([{"type": "text", "text": "main"}])), "{main}");
+        reply(a, core, &main, json!({"stopReason": stop}));
+        anyhow::ensure!(core.state.status == Status::Running, "it ended before its records were read");
+        let (job, read) = work(core)?;
+        anyhow::ensure!(matches!(&read, AgyWork::Records { outcome, .. } if outcome.is_some() == (stop != "cancelled")), "{read:?}");
+        Ok(job)
+    }
+
+    fn failed(class: &str, code: &str, resume: Option<&str>, broken: bool) -> String {
+        json!({"failure": {"class": class, "message": "It failed.", "code": code, "retryable": true, "reset_at": null, "broken": broken, "resume_with": resume}, "looked": {"asked": [], "at_work": [], "pending": false}}).to_string()
+    }
+
+    /// agy-t3code A40: agy's record is read before a prompt and after its answer. A usage limit pauses the session, and
+    /// any failure there starts agy again before the next message (ADAPTER:9366-9434).
+    #[test]
+    fn agy_t3code_a40_a_failure_agys_answer_hides_pauses_or_restarts() -> anyhow::Result<()> {
+        let mut a = Acp::from_spec(&agy_spec());
+        let mut core = Core::new();
+        let job = recorded(&mut a, &mut core, "end_turn")?;
+        a.run_done(&mut core, &job, Some(0), &failed("UsageLimit", "RESOURCE_EXHAUSTED", None, false));
+        assert_eq!(core.state.pause.as_ref().map(|p| (p.reason.as_str(), p.said.as_str(), p.cut.is_some())), Some((super::super::pause::LIMIT, "It failed.", true)));
+        assert_eq!((core.state.status, core.state.last_turn.as_ref().map(|t| t.how.as_str())), (Status::Idle, Some("limit")));
+
+        for (broken, says) in [(false, false), (true, true)] {
+            let mut a = Acp::from_spec(&agy_spec());
+            let mut core = Core::new();
+            let job = recorded(&mut a, &mut core, "end_turn")?;
+            a.run_done(&mut core, &job, Some(0), &failed("Provider", "INVALID_ARGUMENT", None, broken));
+            assert_eq!(core.state.last_turn.as_ref().map(|t| (t.how.as_str(), t.why.as_deref())), Some(("cut", Some("INVALID_ARGUMENT"))));
+            core.effects.clear();
+            message(&mut a, &mut core, "next", SendMode::Queue);
+            assert!(written(&mut core).is_empty(), "nothing goes before agy starts again");
+            assert!(core.effects.iter().any(|e| matches!(e, Effect::Restart { resume_at: None })) && core.state.queue.len() == 1);
+            assert_eq!(a.fresh(), says, "a saved conversation that can't go on starts a session of its own");
+        }
+        // A turn that ended well ends once its records say so.
+        let mut a = Acp::from_spec(&agy_spec());
+        let mut core = Core::new();
+        let job = recorded(&mut a, &mut core, "end_turn")?;
+        a.run_done(&mut core, &job, Some(0), &json!({"failure": null, "looked": {"asked": [], "at_work": [], "pending": false}}).to_string());
+        assert_eq!((core.state.status, core.state.last_turn.as_ref().map(|t| t.how.as_str())), (Status::Idle, Some("done")));
+        Ok(())
+    }
+
+    /// agy-t3code A40: a 404 after the model answered is gone on from once, with "continue" as a steer; a second fails
+    /// the turn (ADAPTER:9373-9412). A typed `refusal` is a usage limit with no record to read (OUTCOME:131-153).
+    #[test]
+    fn agy_t3code_a40_a_passing_error_is_gone_on_from_once() -> anyhow::Result<()> {
+        let mut a = Acp::from_spec(&agy_spec());
+        let mut core = Core::new();
+        let job = recorded(&mut a, &mut core, "end_turn")?;
+        a.run_done(&mut core, &job, Some(0), &failed("Provider", "NOT_FOUND", Some("continue"), false));
+        assert!(written(&mut core).is_empty(), "agy's record is read before it goes");
+        let (go_on, _) = work(&mut core)?;
+        a.run_done(&mut core, &go_on, Some(0), &json!({"blocks": [], "watch": {"log": null}}).to_string());
+        let steer = request(&mut core, "session/prompt")?;
+        assert_eq!(steer.get("params"), Some(&json!({"sessionId": "s1", "prompt": [{"type": "text", "text": "continue"}]})));
+        assert_eq!(core.state.status, Status::Running, "in the same turn");
+        reply(&mut a, &mut core, &steer, json!({"stopReason": "end_turn"}));
+        let (job, _) = work(&mut core)?;
+        a.run_done(&mut core, &job, Some(0), &failed("Provider", "NOT_FOUND", Some("continue"), false));
+        assert_eq!((core.state.status, core.state.last_turn.as_ref().map(|t| t.how.as_str())), (Status::Idle, Some("cut")));
+        assert!(a.agy.restart && written(&mut core).is_empty(), "once a turn");
+
+        let mut a = Acp::from_spec(&agy_spec());
+        let mut core = Core::new();
+        agy_opened(&mut a, &mut core)?;
+        let main = turn(&mut a, &mut core, "main")?;
+        reply(&mut a, &mut core, &main, json!({"stopReason": "refusal"}));
+        assert_eq!(core.state.pause.as_ref().map(|p| p.said.as_str()), Some("You have reached your Antigravity quota for this period."));
+        Ok(())
+    }
+
+    /// agy-t3code A40, A65: agy's own log is read on its machine, read-only, the steps the prompt added alone
+    /// (OUTCOME:199-274).
+    #[test]
+    fn agy_t3code_a40_the_log_on_this_machine_says_how_the_prompt_ended() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let conversations = dir.path().join("antigravity-acp/conversations");
+        std::fs::create_dir_all(&conversations)?;
+        let profile = dir.path().to_string_lossy().into_owned();
+        let db = conversations.join("s1.db");
+        let step = |kind: i64, payload: &str| -> anyhow::Result<()> {
+            let conn = rusqlite::Connection::open(&db)?;
+            conn.execute("CREATE TABLE IF NOT EXISTS steps (idx INTEGER PRIMARY KEY, step_type INTEGER, step_payload BLOB)", [])?;
+            conn.execute("INSERT INTO steps (step_type, step_payload) VALUES (?1, ?2)", rusqlite::params![kind, payload.as_bytes()])?;
+            Ok(())
+        };
+        let run = |work: AgyWork| -> anyhow::Result<Value> { Ok(serde_json::from_str(&work.run(dir.path()))?) };
+        let before = || run(AgyWork::Prompt { text: "x".into(), attachments: Vec::new(), agent: wire::Agent::default(), record: Some((profile.clone(), "s1".into())) });
+        let after = |watch: Value| -> anyhow::Result<Value> {
+            let outcome = Some(Outcome { watch: serde_json::from_value(watch)?, stop: "end_turn".into(), silent: false });
+            run(AgyWork::Records { profile: profile.clone(), session: "s1".into(), calls: Vec::new(), outcome })
+        };
+        let error = "agent executor error: Error 429, Message: Quota exhausted., Status: RESOURCE_EXHAUSTED, Details: [reason:QUOTA_EXHAUSTED]";
+        step(17, error)?;
+        let watch = before()?.get("watch").cloned().unwrap_or_default();
+        step(14, "Run it.")?;
+        step(15, "FIXTURE_OK")?;
+        assert_eq!(after(watch)?.get("failure"), Some(&Value::Null), "an earlier turn's error isn't this one's");
+        let watch = before()?.get("watch").cloned().unwrap_or_default();
+        step(17, error)?;
+        let said = after(watch.clone())?;
+        assert_eq!((said.pointer("/failure/class"), said.pointer("/failure/code")), (Some(&json!("UsageLimit")), Some(&json!("RESOURCE_EXHAUSTED"))));
+        // Another file in its place isn't this session's log.
+        std::fs::rename(&db, conversations.join("old.db"))?;
+        step(17, error)?;
+        assert_eq!(after(watch)?.get("failure"), Some(&Value::Null));
+        Ok(())
+    }
+
+    /// agy-t3code A67: a subagent agy's records show at work holds the turn until they show it done
+    /// (ADAPTER:4339-4408).
+    #[test]
+    fn agy_t3code_a67_a_subagent_at_work_holds_its_turn() -> anyhow::Result<()> {
+        let mut a = Acp::from_spec(&agy_spec());
+        let mut core = Core::new();
+        a.offer_profile(Some("/p".into()));
+        agy_opened(&mut a, &mut core)?;
+        message(&mut a, &mut core, "main", SendMode::Queue);
+        let (job, _) = work(&mut core)?;
+        a.run_done(&mut core, &job, Some(0), &json!({"blocks": [], "watch": {"log": null}}).to_string());
+        let main = request(&mut core, "session/prompt")?;
+        feed(&mut a, &mut core, &[update("s1", json!({"sessionUpdate": "tool_call", "toolCallId": "call_research", "kind": "other", "title": "Run invoke_subagent", "status": "completed", "rawInput": {"Role": "Researcher", "Prompt": "Find it"}}))]);
+        reply(&mut a, &mut core, &main, json!({"stopReason": "end_turn"}));
+        let (job, read) = work(&mut core)?;
+        assert!(matches!(&read, AgyWork::Records { calls, .. } if *calls == ["call_research"]), "{read:?}");
+        let says = |at_work: &[&str]| json!({"failure": null, "looked": {"asked": ["call_research"], "at_work": at_work, "pending": false}}).to_string();
+        a.run_done(&mut core, &job, Some(0), &says(&["call_research"]));
+        assert_eq!(core.state.status, Status::Running);
+        feed(&mut a, &mut core, &[update("s1", json!({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "Found."}})), update("s1", json!({"sessionUpdate": "usage_update", "used": 1, "size": 2}))]);
+        let (job, _) = work(&mut core)?;
+        a.run_done(&mut core, &job, Some(0), &says(&[]));
+        later(&mut a, &mut core, 3_000);
+        let (job, _) = work(&mut core)?;
+        a.run_done(&mut core, &job, Some(0), &says(&[]));
+        assert_eq!((core.state.status, core.state.last_turn.as_ref().map(|t| t.how.as_str())), (Status::Idle, Some("done")));
+        Ok(())
+    }
+
+    /// agy-t3code A41: a silent prompt ends agy's process, with no `session/cancel`, its record read first; its next
+    /// message starts agy again (ADAPTER:8951-9018).
+    #[test]
+    fn agy_t3code_a41_a_silent_prompt_ends_its_process_and_sends_nothing() -> anyhow::Result<()> {
+        for reads in [false, true] {
+            let mut a = Acp::from_spec(&agy_spec());
+            let mut core = Core::new();
+            if reads {
+                a.offer_profile(Some("/p".into()));
+            }
+            agy_opened(&mut a, &mut core)?;
+            message(&mut a, &mut core, "main", SendMode::Queue);
+            if reads {
+                let (job, _) = work(&mut core)?;
+                a.run_done(&mut core, &job, Some(0), &json!({"blocks": [], "watch": {"log": null}}).to_string());
+            }
+            request(&mut core, "session/prompt")?;
+            core.effects.clear();
+            // Each slice as it ends, as the session's loop wakes for it.
+            for minute in 1..=15 {
+                later(&mut a, &mut core, minute * 60_000);
+            }
+            if reads {
+                let (job, read) = work(&mut core)?;
+                assert!(matches!(&read, AgyWork::Records { outcome: Some(o), .. } if o.silent), "{read:?}");
+                feed(&mut a, &mut core, &[update("s1", json!({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "late"}}))]);
+                assert!(!core.events().any(|e| matches!(&e.body, Body::Assistant { .. })), "nothing more is read of it");
+                a.run_done(&mut core, &job, Some(0), &json!({"failure": null, "looked": {"asked": [], "at_work": [], "pending": false}}).to_string());
+            }
+            assert!(written(&mut core).is_empty(), "no session/cancel");
+            assert_eq!((stopped(&core), a.rests(), a.reloads()), (Some(false), Some(Rest::Message), true));
+            assert!(core.events().any(|e| matches!(&e.body, Body::Notice { text, .. } if text == turn::SILENT)));
+            message(&mut a, &mut core, "next", SendMode::Queue);
+            assert!(written(&mut core).is_empty() && core.state.queue.len() == 1, "it waits for agy to start again");
+        }
+        Ok(())
+    }
+
+    /// agy-t3code A36, A39, A40, A48: a session this process's next image adopts has read again what it had being read.
+    #[test]
+    fn agy_t3code_a40_an_adopted_session_reads_again_what_it_had_being_read() -> anyhow::Result<()> {
+        let mut a = Acp::from_spec(&agy_spec());
+        let mut core = Core::new();
+        let job = recorded(&mut a, &mut core, "end_turn")?;
+        feed(&mut a, &mut core, &[json!({"jsonrpc": "2.0", "id": 9, "method": "fs/read_text_file", "params": {"sessionId": "s1", "path": "/w/a"}})]);
+        core.effects.clear();
+        let mut next: Acp = serde_json::from_str(&serde_json::to_string(&a)?)?;
+        next.adopted(&mut core);
+        let jobs: Vec<String> = core.effects.iter().filter_map(|e| match e {
+            Effect::AgyFiles { job, .. } => Some(job.clone()),
+            _ => None,
+        }).collect();
+        assert_eq!(jobs, [format!("{AGY_READ}9"), job.clone()]);
+        next.run_done(&mut core, &job, Some(0), &json!({"failure": null, "looked": {"asked": [], "at_work": [], "pending": false}}).to_string());
+        assert_eq!(core.state.status, Status::Idle);
         Ok(())
     }
 
@@ -5416,8 +6846,23 @@ mod tests {
         let mut a = Acp::from_spec(&agy_spec());
         let mut core = Core::new();
         agy_opened(&mut a, &mut core)?;
+        assert!(a.teardown(&mut core) && a.closing());
+        let close = written(&mut core);
+        assert_eq!(close, [json!({"jsonrpc": "2.0", "id": 4, "method": "session/close", "params": {"sessionId": "s1"}})]);
+        reply(&mut a, &mut core, close.first().unwrap_or(&Value::Null), json!({}));
+        assert!(!a.closing());
+
+        // A prompt still open doesn't hold it back, and an answer kiln owes agy does (ADAPTER:10103-10148).
+        let mut a = Acp::from_spec(&agy_spec());
+        let mut core = Core::new();
+        agy_opened(&mut a, &mut core)?;
+        turn(&mut a, &mut core, "main")?;
+        feed(&mut a, &mut core, &[json!({"jsonrpc": "2.0", "id": 40, "method": "session/request_permission", "params": {"sessionId": "s1", "toolCall": {"toolCallId": "t40", "kind": "execute", "title": "Run"}, "options": [{"optionId": "y", "kind": "allow_once"}]}})]);
+        assert!(!a.teardown(&mut core) && written(&mut core).is_empty());
+        a.command(&mut core, approve("40", Decision::Allow, None, None));
+        let _ = written(&mut core);
         assert!(a.teardown(&mut core));
-        assert_eq!(written(&mut core), [json!({"jsonrpc": "2.0", "id": 4, "method": "session/close", "params": {"sessionId": "s1"}})]);
+        assert_eq!(methods(&written(&mut core)), ["session/close"]);
 
         let mut a = Acp::from_spec(&agy_spec());
         let mut core = Core::new();

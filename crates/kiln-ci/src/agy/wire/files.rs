@@ -16,6 +16,29 @@ pub trait Files {
     fn stat(&self, path: &str) -> Option<Stat>;
     /// Up to `most` of the file's first bytes; none where it can't be read.
     fn read(&self, path: &str, most: u64) -> Option<Vec<u8>>;
+    /// What is at `path` itself (`lstat`); none where that fails.
+    fn at(&self, path: &str) -> Option<At>;
+    /// The names in the folder at `path`; none where it can't be read.
+    fn list(&self, path: &str) -> Option<Vec<String>>;
+    /// Up to `most` of the file's bytes from `from` on, a link at `path` not followed; none where it can't be read.
+    fn tail(&self, path: &str, from: u64, most: u64) -> Option<Vec<u8>>;
+}
+
+/// What is at a path itself, a link as a link.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct At {
+    pub is: Is,
+    pub size: u64,
+    /// A file's device and its number there: what a path still names where both are as they were.
+    pub identity: (u64, u64),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Is {
+    File,
+    Folder,
+    Link,
+    Other,
 }
 
 /// What is at a path.
@@ -101,11 +124,10 @@ pub const READ_MAX: u64 = 8 * 1024 * 1024;
 /// A48: agy's `fs/read_text_file`, served from `roots`: the current turn's folder and kiln's attachments folder,
 /// whatever session the request names. The deepest part of the path that exists is resolved, so a link above
 /// missing folders can't lead out; a dangling or unreadable link counts as outside (CLIENTFILES:15-111;
-/// ADAPT:150-151, 275-283). A relative path is outside: ACP's paths are absolute.
+/// ADAPT:150-151, 275-283). A relative path is outside: ACP's paths are absolute. Params that aren't the request's get
+/// `-32603 "Internal error"`, as a request upstream can't decode does (packages/effect-acp/src/protocol.test.ts:840).
 pub fn read_text_file(os: Os, files: &dyn Files, roots: &[&str], params: &Value) -> Result<Value, RpcError> {
-    let Some(path) = params.get("path").and_then(Value::as_str) else {
-        return Err(RpcError::invalid_params("Invalid params"));
-    };
+    let (path, line, limit) = decode(params).ok_or_else(|| RpcError::internal("Internal error"))?;
     let outside = || RpcError::invalid_params(format!("Path '{path}' is outside the session workspace."));
     let mut candidate = Parts::of(os, path).ok_or_else(outside)?;
     let mut missing: Vec<String> = Vec::new();
@@ -141,8 +163,6 @@ pub fn read_text_file(os: Os, files: &dyn Files, roots: &[&str], params: &Value)
     if text.contains('\0') {
         return Err(RpcError::invalid_params(format!("File '{path}' contains binary data.")));
     }
-    let number = |key: &str| params.get(key).and_then(|v| v.as_i64().or_else(|| v.as_f64().map(|f| f.trunc() as i64)));
-    let (line, limit) = (number("line"), number("limit"));
     if line.is_none() && limit.is_none() {
         return Ok(json!({"content": text}));
     }
@@ -152,6 +172,24 @@ pub fn read_text_file(os: Os, files: &dyn Files, roots: &[&str], params: &Value)
     let end = limit.map_or(len, |limit| start.saturating_add(limit).min(len)).max(start);
     let take = |n: i64| usize::try_from(n).unwrap_or(0);
     Ok(json!({"content": lines.get(take(start)..take(end)).unwrap_or_default().join("\n")}))
+}
+
+/// `ReadTextFileRequest`: a session, a path, and a line and a limit that are whole numbers from 0, or null
+/// (packages/effect-acp/src/_generated/schema-v1.gen.ts:2121-2162).
+fn decode(params: &Value) -> Option<(&str, Option<i64>, Option<i64>)> {
+    let path = params.get("path")?.as_str()?;
+    params.get("sessionId")?.as_str()?;
+    if params.get("_meta").is_some_and(|m| !m.is_object() && !m.is_null()) {
+        return None;
+    }
+    let count = |key: &str| match params.get(key) {
+        None | Some(Value::Null) => Some(None),
+        Some(v) => {
+            let whole = v.as_u64().or_else(|| v.as_f64().filter(|f| *f >= 0.0 && f.fract() == 0.0).map(|f| f as u64))?;
+            Some(Some(i64::try_from(whole).unwrap_or(i64::MAX)))
+        }
+    };
+    Some((path, count("line")?, count("limit")?))
 }
 
 /// Strict UTF-8 without its byte-order mark, as `TextDecoder("utf-8", {fatal: true})` decodes.
@@ -172,6 +210,8 @@ pub(crate) mod tests {
         pub links: BTreeMap<String, String>,
         pub folders: Vec<String>,
         pub unreadable: Vec<String>,
+        /// Files put in another's place: what each is now.
+        pub moved: BTreeMap<String, (u64, u64)>,
     }
 
     impl Fake {
@@ -229,6 +269,26 @@ pub(crate) mod tests {
             let bytes = self.files.get(&real)?;
             Some(bytes.iter().take(usize::try_from(most).ok()?).copied().collect())
         }
+        fn at(&self, path: &str) -> Option<At> {
+            let key = self.key(path)?;
+            let identity = |n: Option<usize>| (1, n.and_then(|n| u64::try_from(n).ok()).unwrap_or(0));
+            if self.links.contains_key(&key) {
+                return Some(At { is: Is::Link, size: 0, identity: identity(None) });
+            }
+            if let Some(i) = self.files.keys().position(|f| *f == key) {
+                return Some(At { is: Is::File, size: u64::try_from(self.files.get(&key)?.len()).ok()?, identity: self.moved.get(&key).copied().unwrap_or_else(|| identity(Some(i + 1))) });
+            }
+            self.is_folder(&key).then_some(At { is: Is::Folder, size: 0, identity: identity(None) })
+        }
+        fn list(&self, path: &str) -> Option<Vec<String>> {
+            let key = self.key(path)?;
+            let named = self.files.keys().chain(self.links.keys());
+            Some(named.filter_map(|k| Parts::of(self.os(), k)?.parent().filter(|(up, _)| up.path(self.os()) == key).map(|(_, name)| name)).collect())
+        }
+        fn tail(&self, path: &str, from: u64, most: u64) -> Option<Vec<u8>> {
+            let bytes = self.files.get(&self.key(path)?)?;
+            Some(bytes.iter().skip(usize::try_from(from).ok()?).take(usize::try_from(most).ok()?).copied().collect())
+        }
     }
 
     fn workspace() -> Fake {
@@ -246,7 +306,10 @@ pub(crate) mod tests {
         fake
     }
 
-    fn read(fake: &Fake, params: Value) -> Result<Value, RpcError> {
+    fn read(fake: &Fake, mut params: Value) -> Result<Value, RpcError> {
+        if let Some(o) = params.as_object_mut() {
+            o.entry("sessionId").or_insert(json!("s"));
+        }
         read_text_file(Os::Linux, fake, &["/w", "/a"], &params)
     }
 
@@ -258,10 +321,28 @@ pub(crate) mod tests {
         assert_eq!(read(&fake, json!({"path": "/w/notes.txt", "line": 2, "limit": 2})), Ok(json!({"content": "two\nthree"})));
         assert_eq!(read(&fake, json!({"path": "/w/notes.txt", "line": 3})), Ok(json!({"content": "three\nfour"})));
         assert_eq!(read(&fake, json!({"path": "/w/notes.txt", "limit": 1})), Ok(json!({"content": "one"})));
-        assert_eq!(read(&fake, json!({"path": "/w/notes.txt", "line": 0, "limit": -1})), Ok(json!({"content": ""})));
+        assert_eq!(read(&fake, json!({"path": "/w/notes.txt", "line": 0, "limit": 2.0})), Ok(json!({"content": "one\ntwo"})), "JSON's 2.0 is a whole number to JS");
+        assert_eq!(read(&fake, json!({"path": "/w/notes.txt", "limit": 0})), Ok(json!({"content": ""})));
         assert_eq!(read(&fake, json!({"path": "/w/notes.txt", "line": null, "limit": null})), Ok(json!({"content": "one\ntwo\nthree\nfour"})));
         assert_eq!(read(&fake, json!({"path": "/w/bom.txt"})), Ok(json!({"content": "hello"})), "a byte-order mark is dropped");
         assert_eq!(read(&fake, json!({"path": "/a/upload.png"})), Ok(json!({"content": "png"})), "kiln's attachments folder is the other root");
+    }
+
+    #[test]
+    fn agy_t3code_a48_params_the_request_hasnt_get_an_internal_error() {
+        // packages/effect-acp/src/_generated/schema-v1.gen.ts:2121-2162: what doesn't decode isn't read.
+        let fake = workspace();
+        for params in [
+            json!({"path": "/w/notes.txt", "line": -1}),
+            json!({"path": "/w/notes.txt", "limit": 1.5}),
+            json!({"path": "/w/notes.txt", "line": "2"}),
+            json!({"path": "/w/notes.txt", "_meta": 1}),
+            json!({"line": 1}),
+            json!({"path": 7}),
+        ] {
+            assert_eq!(read(&fake, params.clone()).err().map(|e| (e.code, e.message)), Some((-32603, "Internal error".to_owned())), "{params}");
+        }
+        assert_eq!(read_text_file(Os::Linux, &fake, &["/w"], &json!({"path": "/w/notes.txt"})).err().map(|e| e.code), Some(-32603), "no session");
     }
 
     #[test]
@@ -290,7 +371,7 @@ pub(crate) mod tests {
         let mut fake = Fake { os: Some(Os::Windows), ..Fake::default() };
         fake.files.insert(r"C:\Work\a.txt".into(), b"hi".to_vec());
         fake.files.insert(r"D:\other\b.txt".into(), b"no".to_vec());
-        let read = |path: &str| read_text_file(Os::Windows, &fake, &[r"c:\work"], &json!({"path": path}));
+        let read = |path: &str| read_text_file(Os::Windows, &fake, &[r"c:\work"], &json!({"sessionId": "s", "path": path}));
         assert_eq!(read(r"C:\Work\a.txt"), Ok(json!({"content": "hi"})));
         assert_eq!(read("C:/Work/sub/../a.txt"), Ok(json!({"content": "hi"})));
         assert_eq!(read(r"D:\other\b.txt").err().map(|e| e.code), Some(-32602), "another drive is outside");
