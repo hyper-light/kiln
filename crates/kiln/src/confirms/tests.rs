@@ -508,6 +508,34 @@ fn w6_an_agent_never_sets_a_mode_above_its_own_grant() -> anyhow::Result<()> {
     })
 }
 
+/// agy-t3code A30 (t3code's mcp/toolkits/thread/handlers.ts:355-367): an agent can't edit a message waiting for an
+/// Antigravity agent into a sign-out of its machine's account, nor a CI job, not even queued behind a state; a person can,
+/// and any other edit goes on.
+#[test]
+fn agy_t3code_a30_an_agent_edits_no_waiting_message_into_a_logout() -> anyhow::Result<()> {
+    use crate::harness::model::Command;
+    crate::rt::block_on(async {
+        let hub = crate::hub::tests::scratch_hub_with(|_| {}).await?;
+        hub.put_agent(crate::hub::tests::live_runner("box", "linux", "x86_64"));
+        launched_in(&hub, "asker", None, "default", "default", None).await?;
+        let agy = crate::harness::session::Info { id: "agy".into(), kind: "antigravity".into(), target: "agent:box".into(), ..Default::default() };
+        hub.harness.ingest(&Location::Machine("box".into()), "agy", crate::harness::core::Update::Open { info: Box::new(agy), since: None }).await;
+        let edit = |text: &str| Command::QueueEdit { id: "m1".into(), text: text.into(), attachments: None };
+        let queued = |text: &str| Command::AtState { client: "c1".into(), revision: "r1".into(), command: Box::new(edit(text)) };
+        let gate = |caller: &Caller, id: &str, c: &Command| crate::harness::lineage::may_command(&hub, caller, id, c);
+        let asker = agent(&hub, "asker").await?.caller;
+        let job = Caller::with(crate::authz::gate::Kind::Job, "job:leg", None, None);
+        for caller in [&asker, &job] {
+            let refused = gate(caller, "agy", &edit(" /logout\n"));
+            anyhow::ensure!(refused.as_ref().err().is_some_and(|(c, m)| c.as_u16() == 403 && m == kiln_ci::agy::account::ONLY_A_PERSON), "{refused:?}");
+            anyhow::ensure!(gate(caller, "agy", &queued("/logout")).is_err(), "nor queued behind a state");
+            anyhow::ensure!(gate(caller, "agy", &edit("go on")).is_ok() && gate(caller, "asker", &edit("/logout")).is_ok(), "any other edit, and another harness's");
+        }
+        anyhow::ensure!(gate(&Caller::owner(), "agy", &edit("/logout")).is_ok(), "a person's own");
+        Ok(())
+    })
+}
+
 /// The person's rule of 2026-11-18 (an agent never raises its own permission; docs/agentic.md W6), by use through
 /// `agents.control`, which the gate lets an agent call on itself at once: a control that sets its permissions (an ACP
 /// agent's mode option, which kiln doesn't list as a control: `lineage::permission_control`) is refused, saying a person

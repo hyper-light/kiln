@@ -853,6 +853,13 @@ impl Adapter {
         }
     }
 
+    /// Antigravity's alone: its account's models or limits went with it (agy-t3code A29, A30).
+    pub fn account_gone(&mut self, core: &mut Core, gone: kiln_ci::agy::account::Gone) {
+        if let Self::Acp(a) = self {
+            a.account_gone(core, gone);
+        }
+    }
+
     /// Antigravity's alone: its session closes cleanly where it can (agy-t3code A34). True where it sent something to
     /// wait for.
     pub fn teardown(&mut self, core: &mut Core) -> bool {

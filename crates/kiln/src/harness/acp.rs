@@ -25,6 +25,7 @@
 use std::collections::HashMap;
 
 use kiln_ci::agy::Method;
+use kiln_ci::agy::account::{self, Chat, Gone};
 use kiln_ci::agy::wire::{self, flight, link, outcome, reads, records, settings, turn};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -407,6 +408,8 @@ struct Agy {
     refused: bool,
     /// It starts again for a sign-in: its session is resumed, not loaded (A33).
     signing_in: bool,
+    /// A person's `/logout` was taken: it's stopped for that, and nothing more goes to it (A30).
+    signing_out: bool,
 }
 
 /// What starts Antigravity again once kiln ended its process (agy-t3code A22-A25, A38, A41, A60).
@@ -1203,6 +1206,10 @@ impl Acp {
         if !self.agy() {
             return;
         }
+        // The sign-out it was to be stopped for ended with that image.
+        if std::mem::take(&mut self.agy.signing_out) {
+            self.ready = self.session.is_some();
+        }
         for (rpc, params, cwd) in &self.agy.file_reads {
             core.effects.push(Effect::AgyFiles { job: format!("{AGY_READ}{rpc}"), work: AgyWork::Read { params: params.clone(), cwd: cwd.clone() } });
         }
@@ -1382,7 +1389,12 @@ impl Acp {
                     Some(a) => format!("/{name} {a}"),
                     None => format!("/{name}"),
                 };
-                self.send(core, QueueItem { id: id.unwrap_or_else(crate::util::new_id), text, at: Core::now(), attachments: Vec::new(), overrides: None, reply_to: None }, mode);
+                let m = QueueItem { id: id.unwrap_or_else(crate::util::new_id), text, at: Core::now(), attachments: Vec::new(), overrides: None, reply_to: None };
+                // A skill signs Antigravity's account out no more than an agent does (agy-t3code A30).
+                if self.agy_logs_out(core, &m, true) {
+                    return;
+                }
+                self.send(core, m, mode);
             }
             Command::SkillView { client, .. } | Command::McpAuth { client, .. } => core.reply(client, json!({"error": UNSUPPORTED})),
             Command::StateRead { client, .. } => core.reply(client, json!({"error": {"code": super::state_view::Error::Unreadable}})),
@@ -1410,10 +1422,10 @@ impl Acp {
             self.agy_looked(core, id, output);
         } else if job == AGY_GO_ON {
             self.agy_went_on(core, output);
-        } else if job == super::agy_quota::JOB
+        } else if let Some(lands) = super::agy_quota::lands(job)
             && let Some(method) = self.quota()
         {
-            super::agy_quota::landed(core, method, output);
+            super::agy_quota::landed(core, method, if lands { output } else { "" });
             if let Some(p) = super::pause::checked(core, Core::now()) {
                 self.go_on(core, p);
             }
@@ -1428,6 +1440,18 @@ impl Acp {
     /// the answer goes to `pause::checked`). False where it has none to read.
     pub fn check_limits(&mut self, core: &mut Core) -> bool {
         super::agy_quota::ask(core, self.quota(), true)
+    }
+
+    /// The account's models or limits went with it: the session's own copies go too (agy-t3code A29, A30).
+    pub fn account_gone(&mut self, core: &mut Core, gone: Gone) {
+        if gone.models {
+            core.meta.models.clear();
+            core.meta.efforts.clear();
+            core.touch_meta();
+        }
+        if gone.limits {
+            super::agy_quota::clear(core);
+        }
     }
 
     /// agy's `fs/read_text_file`, answered once its file was read (A48). A subagent's call for a file kiln
@@ -1526,6 +1550,9 @@ impl Acp {
     }
 
     fn agy_send_open(&mut self, core: &mut Core, open: wire::Open<'_>, starting: bool) {
+        if self.agy.signing_out {
+            return;
+        }
         let cwd = self.cwd(core);
         let kiln = wire::KilnMcp { acp: false, http: self.agy.mcp_http.clone(), stdio: self.mcp.clone() };
         let mcp = wire::mcp_servers(&self.agy.agent, &kiln);
@@ -1891,7 +1918,7 @@ impl Acp {
     /// Antigravity's settings, one write at a time, each decided with the session as it is now (A42-A45).
     /// It's ready once none waits.
     fn agy_configure(&mut self, core: &mut Core) {
-        let Some(session) = self.session.clone() else { return };
+        let Some(session) = self.session.clone().filter(|_| !self.agy.signing_out) else { return };
         while !self.agy.wants.is_empty() {
             let want = self.agy.wants.remove(0);
             let modes = settings::Modes::read(self.agy.modes.as_ref(), &self.config);
@@ -2199,6 +2226,7 @@ impl Acp {
         }
         if !self.ready || self.session.is_none() {
             self.queue(core, m, false);
+            self.agy_next_logs_out(core);
             return;
         }
         if self.in_turn() || self.agy.preparing.is_some() || self.agy.compact.is_some() {
@@ -2229,6 +2257,10 @@ impl Acp {
         if mode == SendMode::Queue && !core.state.queue.is_empty() {
             core.state.queue.push(m);
             core.touch_state();
+            self.next(core);
+            return;
+        }
+        if self.agy_logs_out(core, &m, false) {
             self.next(core);
             return;
         }
@@ -2314,11 +2346,47 @@ impl Acp {
         self.agy.commands.as_ref().is_some_and(|c| c.iter().any(|n| n == command))
     }
 
+    /// Whether `m` is a `/logout`, taken now and never sent: a person's own signs this machine's account out, which stops
+    /// this session with its others, and anyone else's is refused (A30).
+    fn agy_logs_out(&mut self, core: &mut Core, m: &QueueItem, skill: bool) -> bool {
+        if !self.agy() || !self.local {
+            return false;
+        }
+        match super::agy_account::takes_logout(core, m, skill) {
+            Chat::ToAgy => return false,
+            Chat::SignsOut => {
+                self.ready = false;
+                self.agy.signing_out = true;
+            }
+            Chat::Refused(_) => {}
+        }
+        core.state.queue.retain(|q| q.id != m.id);
+        self.agy.steers.retain(|id| *id != m.id);
+        true
+    }
+
+    /// The next in kiln's queue is a `/logout`, with no turn under way: it's taken before anything of agy's its turn would
+    /// start with, its session's opening, its settings or its process's start again (A30). True where it was.
+    fn agy_next_logs_out(&mut self, core: &mut Core) -> bool {
+        let waits = self.in_turn() || self.cancelling || self.agy_reading() || !core.state.approvals.is_empty() || self.agy.signing_out;
+        let next = core.state.queue.first().filter(|q| !waits && account::is_logout(&q.text, q.attachments.len())).cloned();
+        let Some(m) = next.filter(|_| super::pause::open(core)) else { return false };
+        let taken = self.agy_logs_out(core, &m, false);
+        if taken {
+            self.next(core);
+        }
+        taken
+    }
+
     /// A prompt to Antigravity (A36, A62). `/compact` goes only where agy advertises it, waiting
     /// briefly for the session's commands; a message's attachments, and agy's record before it (A40), are read
     /// off the event loop first, then it goes with their blocks. Until it does kiln's queue has it.
     fn agy_prompt(&mut self, core: &mut Core, m: QueueItem) {
         if self.session.is_none() {
+            return;
+        }
+        if self.agy_logs_out(core, &m, false) {
+            self.next(core);
             return;
         }
         if !self.in_turn() && wire::compacts(&m.text, m.attachments.len()) {
@@ -2724,6 +2792,9 @@ impl Acp {
 
     pub(crate) fn next(&mut self, core: &mut Core) {
         self.restore_waiting(core);
+        if self.agy.signing_out || (self.agy() && self.agy_next_logs_out(core)) {
+            return;
+        }
         if self.account_refresh(core) {
             return;
         }
@@ -3574,6 +3645,10 @@ impl Acp {
                     // A start refused for its version stops after initialize (agy-t3code A22, A12).
                     if let Some(words) = self.agy.agent.version.as_deref().and_then(wire::refuses) {
                         self.startup_failed(core, Pending::Initialize, words);
+                        return;
+                    }
+                    // Nor once a person's `/logout` was taken as it started: the sign-out stops it (A30).
+                    if self.agy.signing_out {
                         return;
                     }
                     // Its account's method at once, whether agy lists it or not (A23).
@@ -6796,6 +6871,103 @@ mod tests {
         Ok(())
     }
 
+    /// agy-t3code A30: a person's `/logout` signs the account out as its turn starts and never goes to agy, whatever its
+    /// turn would start with (apps/server/src/orchestration-v2/ProviderTurnStartService.ts:734-833); one during a turn
+    /// waits for its end (A37).
+    #[test]
+    fn agy_t3code_a30_a_logout_is_taken_as_its_turn_starts() -> anyhow::Result<()> {
+        let signs_out = |core: &Core| core.effects.iter().filter(|e| matches!(e, Effect::AgySignOut)).count();
+        let mut a = Acp::from_spec(&agy_spec());
+        let mut core = Core::new();
+        agy_opened(&mut a, &mut core)?;
+        let main = turn(&mut a, &mut core, "main")?;
+        message(&mut a, &mut core, "next", SendMode::Queue);
+        message(&mut a, &mut core, "/logout", SendMode::Steer);
+        message(&mut a, &mut core, "after", SendMode::Queue);
+        assert_eq!((signs_out(&core), written(&mut core).len()), (0, 0), "it steers no turn");
+        reply(&mut a, &mut core, &main, json!({"stopReason": "end_turn"}));
+        let next = request(&mut core, "session/prompt")?;
+        assert_eq!((signs_out(&core), next.pointer("/params/prompt/0/text")), (0, Some(&json!("next"))), "what came before it first");
+        reply(&mut a, &mut core, &next, json!({"stopReason": "end_turn"}));
+        assert_eq!((signs_out(&core), written(&mut core).len()), (1, 0));
+        assert_eq!(core.state.delivery.get("/logout"), Some(&Delivery::Cancelled));
+        assert_eq!(core.state.queue.iter().map(|q| q.text.as_str()).collect::<Vec<_>>(), ["after"], "what comes after it waits for the next process");
+        Ok(())
+    }
+
+    /// agy-t3code A30: `/logout` waits for none of agy's: not its session's opening, what a person picked, nor its
+    /// process's start again. Once it's taken nothing more goes to agy, and a refused one lets the next go.
+    #[test]
+    fn agy_t3code_a30_a_logout_waits_for_no_session_of_agys() -> anyhow::Result<()> {
+        let signs_out = |core: &Core| core.effects.contains(&Effect::AgySignOut);
+        // As its process starts, and as its session opens: the process the sign-out stops is sent nothing more.
+        for opening in [false, true] {
+            let mut a = Acp::from_spec(&agy_spec());
+            let mut core = Core::new();
+            a.start(&mut core);
+            let init = request(&mut core, "initialize")?;
+            let new = if opening {
+                reply(&mut a, &mut core, &init, agy_init("1.5.14"));
+                let auth = request(&mut core, "authenticate")?;
+                reply(&mut a, &mut core, &auth, json!({}));
+                Some(request(&mut core, "session/new")?)
+            } else {
+                None
+            };
+            message(&mut a, &mut core, "/logout", SendMode::Queue);
+            assert!(signs_out(&core) && core.state.queue.is_empty(), "opening {opening}");
+            message(&mut a, &mut core, "after", SendMode::Now);
+            match &new {
+                Some(new) => reply(&mut a, &mut core, new, agy_new("s1")),
+                None => reply(&mut a, &mut core, &init, agy_init("1.5.14")),
+            }
+            assert!(written(&mut core).is_empty() && !a.ready, "opening {opening}");
+            assert_eq!(core.state.queue.iter().map(|q| q.text.as_str()).collect::<Vec<_>>(), ["after"], "opening {opening}: it waits for the next process");
+        }
+
+        // Behind what came before it, which goes first.
+        let mut a = Acp::from_spec(&agy_spec());
+        let mut core = Core::new();
+        a.start(&mut core);
+        message(&mut a, &mut core, "first", SendMode::Queue);
+        message(&mut a, &mut core, "/logout", SendMode::Queue);
+        assert!(!signs_out(&core) && core.state.queue.len() == 2);
+
+        // With a setting picked, and with a start again due.
+        for restart in [false, true] {
+            let mut a = Acp::from_spec(&agy_spec());
+            let mut core = Core::new();
+            agy_opened(&mut a, &mut core)?;
+            core.effects.clear();
+            if restart {
+                a.agy.restart = true;
+            } else {
+                a.command(&mut core, Command::SetModel { model: "claude-opus-5-5".into(), kind: None });
+            }
+            message(&mut a, &mut core, "/logout", SendMode::Queue);
+            assert!(signs_out(&core) && written(&mut core).is_empty(), "restart {restart}");
+            assert!(!core.effects.iter().any(|e| matches!(e, Effect::Restart { .. })), "restart {restart}");
+        }
+
+        // An agent's is refused, and the next message goes.
+        let mut a = Acp::from_spec(&agy_spec());
+        let mut core = Core::new();
+        agy_opened(&mut a, &mut core)?;
+        a.command(&mut core, Command::Send { id: super::super::queued::from_agent("a1"), text: "/logout".into(), mode: SendMode::Steer, attachments: vec![], overrides: None, reply_to: None, task: None });
+        a.command(&mut core, Command::SkillRun { name: "logout".into(), args: None, id: Some("skill".into()), mode: SendMode::Queue });
+        assert!(!signs_out(&core) && written(&mut core).is_empty());
+        assert_eq!(turn(&mut a, &mut core, "go on")?.pointer("/params/prompt/0/text"), Some(&json!("go on")));
+
+        // One in a microVM signs nothing of this machine's out.
+        let spec = super::super::session::Spec { isolation: Some(super::super::session::Isolation::microvm()), ..agy_spec() };
+        let mut a = Acp::from_spec(&spec);
+        let mut core = Core::new();
+        agy_opened(&mut a, &mut core)?;
+        assert_eq!(turn(&mut a, &mut core, "/logout")?.pointer("/params/prompt/0/text"), Some(&json!("/logout")));
+        assert!(!signs_out(&core));
+        Ok(())
+    }
+
     /// agy-t3code A36: a message's attachments are read off the event loop, then it goes with their paths in its text
     /// and their blocks after it (ACP:406-545; packages/provider-core/src/server/attachmentPrompt.ts:160-183).
     #[test]
@@ -6819,6 +6991,30 @@ mod tests {
         a.command(&mut core, Command::Send { id: "big".into(), text: "And this.".into(), mode: SendMode::Queue, attachments: vec![], overrides: None, reply_to: None, task: None });
         reply(&mut a, &mut core, &prompt, json!({"stopReason": "end_turn"}));
         assert_eq!(request(&mut core, "session/prompt")?.pointer("/params/prompt/0/text"), Some(&json!("And this.")));
+        Ok(())
+    }
+
+    /// agy-t3code A30: a session shows none of the models, thinking levels and limits of an account signed out, then what
+    /// agy lists as its next process opens (PROV:508-538; apps/server/src/provider/AntigravityProvider.test.ts:460-496).
+    #[test]
+    fn agy_t3code_a30_a_sessions_models_and_limits_go_with_the_account() -> anyhow::Result<()> {
+        let mut a = Acp::from_spec(&agy_spec());
+        let mut core = Core::new();
+        agy_opened(&mut a, &mut core)?;
+        let listed = core.meta.models.clone();
+        anyhow::ensure!(!listed.is_empty() && !core.meta.efforts.is_empty());
+        let limit = || vec![super::super::model::Limit { id: "gemini-5h".into(), ..Default::default() }];
+        core.state.limits = limit();
+        a.account_gone(&mut core, Gone { models: false, limits: true });
+        anyhow::ensure!(core.state.limits.is_empty() && core.meta.models == listed, "a new sign-in's: {:?}", core.meta.models);
+        core.state.limits = limit();
+        a.account_gone(&mut core, Gone { models: true, limits: true });
+        anyhow::ensure!(core.state.limits.is_empty() && core.meta.models.is_empty() && core.meta.efforts.is_empty());
+        anyhow::ensure!(core.state.inventory.limits == Known::Unsupported);
+        a.exited(&mut core, Some(0), None);
+        let mut a = Acp::from_spec(&agy_spec());
+        agy_opened(&mut a, &mut core)?;
+        anyhow::ensure!(core.meta.models.iter().map(|m| &m.id).eq(listed.iter().map(|m| &m.id)), "{:?}", core.meta.models);
         Ok(())
     }
 

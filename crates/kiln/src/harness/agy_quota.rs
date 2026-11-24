@@ -13,7 +13,8 @@ use parking_lot::Mutex;
 use super::core::{Core, Effect};
 use super::model::{Known, Limit, account_id, window_words};
 
-/// The job a read's result comes back to its session under (`run_done`).
+/// The job a read's result comes back to its session under (`run_done`), and how often the account's limits had gone
+/// as it was read ([`lands`]).
 pub const JOB: &str = "agy-limits";
 
 /// Each profile's reads in this process.
@@ -23,10 +24,13 @@ static READS: LazyLock<Mutex<HashMap<String, Shared>>> = LazyLock::new(Default::
 struct Shared {
     reads: Reads,
     /// The sessions waiting on the read under way.
-    waiting: Vec<futures::channel::oneshot::Sender<Limits>>,
+    waiting: Vec<futures::channel::oneshot::Sender<Given>>,
     /// Stops the read under way.
     stop: Option<futures::future::AbortHandle>,
 }
+
+/// A read's result, and [`Reads::dropped`] as it was given.
+type Given = (Limits, u64);
 
 /// Asks for the account's limits where its sign-in has some (A52, A55): `fresh` reads them anew (a
 /// pause's check), else a good result kept will do (a session starting, PROV:459). False where
@@ -46,25 +50,41 @@ pub fn landed(core: &mut Core, method: Method, output: &str) {
             core.state.limits = windows.into_iter().map(|w| limit(w, &account)).collect();
             core.state.inventory.limits = Known::Ready;
         }
-        Ok(Limits::Unavailable { .. }) | Err(_) => {
-            core.state.limits.clear();
-            core.state.inventory.limits = Known::Unsupported;
-        }
+        Ok(Limits::Unavailable { .. }) | Err(_) => clear(core),
     }
     core.touch_state();
+}
+
+/// The session has no limits to show: none were read, or the account they were of has gone (A30).
+pub fn clear(core: &mut Core) {
+    core.state.limits.clear();
+    core.state.inventory.limits = Known::Unsupported;
+    core.touch_state();
+}
+
+/// Whether `job` is one of these reads', and if so whether its result is still the account's: its limits haven't gone
+/// since it was read (A30; AntigravityProvider.test.ts:800-824).
+pub fn lands(job: &str) -> Option<bool> {
+    lands_at(job, READS.lock().get(&profile()).map_or(0, |shared| shared.reads.dropped()))
+}
+
+fn lands_at(job: &str, dropped: u64) -> Option<bool> {
+    let read_at = job.strip_prefix(JOB)?.strip_prefix(':').and_then(|at| at.parse::<u64>().ok());
+    Some(read_at.is_none_or(|at| at == dropped))
 }
 
 fn limit(w: Window, account: &str) -> Limit {
     Limit { id: w.id, label: w.label, used_percent: Some(w.used_percent), resets_at: w.resets_at, window: w.minutes.map(window_words), account: Some(account.to_owned()), ..Limit::default() }
 }
 
-/// The read `Effect::AgyLimits` asks for, off the event loop: its result as [`landed`] takes it.
-pub async fn answer(method: &str, fresh: bool) -> String {
-    let found = match Method::parse(method).and_then(Google::of) {
+/// The read `Effect::AgyLimits` asks for, off the event loop: its result as [`landed`] takes it, and the job it comes
+/// back under.
+pub async fn answer(method: &str, fresh: bool) -> (String, String) {
+    let (found, dropped) = match Method::parse(method).and_then(Google::of) {
         Some(google) => limits(&profile(), google, fresh).await,
-        None => Limits::failed(crate::util::now_ms()),
+        None => (Limits::failed(crate::util::now_ms()), 0),
     };
-    serde_json::to_string(&found).unwrap_or_default()
+    (format!("{JOB}:{dropped}"), serde_json::to_string(&found).unwrap_or_default())
 }
 
 /// The account's profile: agy's `GEMINI_HOME` under kiln's state folder (A3), as the launch gives it.
@@ -76,12 +96,12 @@ pub fn profile() -> String {
 /// The limits of `google`'s account from the profile at `profile` (A55): the read under way's, or a
 /// new read's; without `fresh`, a good result kept will do. Each read is run by the session that
 /// began it, and one a sign-in or sign-out stopped is followed by another.
-pub async fn limits(profile: &str, google: Google, fresh: bool) -> Limits {
+pub async fn limits(profile: &str, google: Google, fresh: bool) -> Given {
     let answer = {
         let mut all = READS.lock();
         let shared = all.entry(profile.to_owned()).or_default();
         if !fresh && let Some(good) = shared.reads.good() {
-            return good.clone();
+            return (good.clone(), shared.reads.dropped());
         }
         let (tx, rx) = futures::channel::oneshot::channel();
         shared.waiting.push(tx);
@@ -106,15 +126,15 @@ pub async fn limits(profile: &str, google: Google, fresh: bool) -> Limits {
         let mut all = READS.lock();
         let Some(shared) = all.get_mut(profile) else { break };
         if let Some(kept) = shared.reads.end(ticket, ended) {
-            let kept = kept.clone();
+            let given = (kept.clone(), shared.reads.dropped());
             shared.stop = None;
             for waiting in shared.waiting.drain(..) {
-                let _ = waiting.send(kept.clone());
+                let _ = waiting.send(given.clone());
             }
             break;
         }
     }
-    answer.await.unwrap_or_else(|_| Limits::failed(crate::util::now_ms()))
+    answer.await.unwrap_or_else(|_| (Limits::failed(crate::util::now_ms()), 0))
 }
 
 /// A sign-in or sign-out of the account at `profile`, or agy asking for one (A55; PROV:300-303,
@@ -397,6 +417,20 @@ mod tests {
         assert!(!core.effects.iter().any(|e| matches!(e, Effect::AgyLimits { .. })) && core.state.inventory.limits == Known::Unsupported);
         assert!(!key.check_limits(&mut core));
         Ok(())
+    }
+
+    /// AntigravityProvider.test.ts:800-824: a read a session was given before its account's limits went shows none of
+    /// them after.
+    #[test]
+    fn agy_t3code_a30_a_read_given_before_a_sign_out_shows_no_limits_after_it() {
+        let job = format!("{JOB}:3");
+        assert_eq!((lands_at(&job, 3), lands_at(&job, 4)), (Some(true), Some(false)));
+        assert_eq!((lands_at(JOB, 4), lands_at("agy-read:3", 3)), (Some(true), None));
+        let mut core = Core::new();
+        core.state.limits = vec![Limit { id: "gemini-5h".into(), ..Limit::default() }];
+        core.state.inventory.limits = Known::Ready;
+        clear(&mut core);
+        assert!(core.state.limits.is_empty() && core.state.inventory.limits == Known::Unsupported);
     }
 
     #[test]

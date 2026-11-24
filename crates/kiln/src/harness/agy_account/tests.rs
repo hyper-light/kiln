@@ -36,6 +36,29 @@ fn agy_t3code_a28_a_key_kept_before_goes_with_the_next_sign_in() -> anyhow::Resu
     Ok(())
 }
 
+/// A29 (ProviderRegistry.test.ts:2126-2177): whether it's signed in is in the account's own folder, for its user alone,
+/// and the next kiln reads it back from there, for the method it signs in with and where agy is installed.
+#[test]
+fn agy_t3code_a29_the_signed_in_state_is_kept_for_the_next_kiln() -> anyhow::Result<()> {
+    let home = tempfile::tempdir()?;
+    let dir = home.path().join("state");
+    anyhow::ensure!(recorded_at(&dir, Method::OauthPersonal, true) == SignedIn::Unknown);
+    for was in [SignedIn::Yes, SignedIn::No, SignedIn::Yes] {
+        record_at(&dir, was, Method::OauthPersonal)?;
+        anyhow::ensure!(recorded_at(&dir, Method::OauthPersonal, true) == was, "{was:?}");
+    }
+    anyhow::ensure!(recorded_at(&dir, Method::AgentPlatform, true) == SignedIn::Unknown);
+    anyhow::ensure!(recorded_at(&dir, Method::OauthPersonal, false) == SignedIn::Unknown);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        anyhow::ensure!(std::fs::metadata(dir.join(RECORD))?.permissions().mode() & 0o777 == 0o600);
+    }
+    std::fs::write(dir.join(RECORD), "{\"signed_in\":")?;
+    anyhow::ensure!(recorded_at(&dir, Method::OauthPersonal, true) == SignedIn::Unknown, "one cut short");
+    Ok(())
+}
+
 /// What a machine is asked reads back as it was asked, in the form docs/wire.md says.
 #[test]
 fn agy_t3code_a26_the_asks_are_as_the_wire_says() -> anyhow::Result<()> {
@@ -124,27 +147,59 @@ fn agy_t3code_a35_a_helpers_own_session_goes_and_anothers_stays() -> anyhow::Res
     Ok(())
 }
 
-/// A30 (ProviderTurnStartService.ts:738-780; ProviderAuthService.ts:308-330): a person's `/logout` alone signs out, shown
-/// and never sent; an agent's is refused; anything more than `/logout` goes to agy.
+fn message(id: &str, text: &str) -> QueueItem {
+    QueueItem { id: id.into(), text: text.into(), at: 0, attachments: Vec::new(), overrides: None, reply_to: None }
+}
+
+fn refused(core: &Core) -> bool {
+    core.effects.is_empty() && core.events().any(|e| matches!(&e.body, Body::Notice { text, .. } if text == account::ONLY_A_PERSON))
+}
+
+/// A30 (ProviderTurnStartService.test.ts:3341-3405; ProviderAuthService.ts:308-330): a person's own `/logout` signs out,
+/// shown and never sent; one an agent, a goal, kiln or a skill sent is refused; anything more than `/logout` goes to agy.
 #[test]
-fn agy_t3code_a30_only_a_persons_logout_signs_out() {
-    let message = |id: &str, text: &str| QueueItem { id: id.into(), text: text.into(), at: 0, attachments: Vec::new(), overrides: None, reply_to: None };
+fn agy_t3code_a30_only_a_persons_own_logout_signs_out() {
     let mut core = Core::new();
-    assert!(takes_logout(&mut core, &message("m1", "  /logout\n")));
+    assert_eq!(takes_logout(&mut core, &message("m1", "  /logout\n"), false), Chat::SignsOut);
     assert_eq!(core.effects, [Effect::AgySignOut]);
     assert_eq!(core.state.delivery.get("m1"), Some(&Delivery::Cancelled));
     assert!(core.events().any(|e| e.id == "m1" && matches!(&e.body, Body::User { text, .. } if text.trim() == "/logout")));
 
+    let others = [queued::from_agent("a1"), queued::made(queued::GOAL), queued::made(queued::NEWS), "kiln-plan-1".into(), "kiln-keep-1".into(), "opening".into()];
+    for id in &others {
+        let mut core = Core::new();
+        core.agent_opening = Some("opening".into());
+        assert!(matches!(takes_logout(&mut core, &message(id, "/logout"), false), Chat::Refused(_)), "{id}");
+        assert!(refused(&core) && core.state.delivery.get(id) == Some(&Delivery::Cancelled), "{id}");
+    }
     let mut core = Core::new();
-    assert!(takes_logout(&mut core, &message(&crate::harness::queued::from_agent("a1"), "/logout")));
-    assert!(core.effects.is_empty());
-    assert!(core.events().any(|e| matches!(&e.body, Body::Notice { text, .. } if text == account::ONLY_A_PERSON)));
+    assert!(matches!(takes_logout(&mut core, &message("m1", "/logout"), true), Chat::Refused(_)));
+    assert!(refused(&core), "a skill a person ran");
 
     for text in ["/logout now", "/login", "please /logout"] {
         let mut core = Core::new();
-        assert!(!takes_logout(&mut core, &message("m1", text)), "{text}");
+        assert_eq!(takes_logout(&mut core, &message("m1", text), false), Chat::ToAgy, "{text}");
         assert!(core.effects.is_empty() && core.state.delivery.is_empty());
     }
+}
+
+/// A30: whoever the session's inbox took a message down as from is whose it is, whatever id it came under: an agent's
+/// broadcast or command has one like a person's.
+#[test]
+fn agy_t3code_a30_the_sender_the_inbox_took_down_decides() -> anyhow::Result<()> {
+    use crate::harness::admission::{Input, Lease, PhysicalBudget, Stage};
+    for (peer, signs_out) in [("admin", true), ("user:u1", true), ("owner", true), ("", true), ("agent:a1", false), ("server", false), ("job:leg1", false)] {
+        let records = Arc::new(kiln_seams::records::SimRecords::new());
+        let inbox = Arc::new(crate::harness::inbox::Inbox::new(records, crate::harness::inbox::Limits::default()));
+        let input = Input::new(0, PhysicalBudget::new(1024), inbox);
+        let lease = Lease { message: "m1".into(), peer: peer.into(), epoch: 0, bytes: 8, stage: Stage::Queued, token: None, handoff: None };
+        input.controller.lock().restore(lease).map_err(|e| anyhow::anyhow!("{e:?}"))?;
+        let mut core = Core::new();
+        core.input = Some(input);
+        let chat = takes_logout(&mut core, &message("m1", "/logout"), false);
+        anyhow::ensure!((chat == Chat::SignsOut) == signs_out && refused(&core) != signs_out, "{peer}: {chat:?}");
+    }
+    Ok(())
 }
 
 #[cfg(unix)]
@@ -163,7 +218,7 @@ mod stand_in {
         std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700))?;
         let mut command = std::process::Command::new(program);
         command.current_dir(dir);
-        Ok(Own { p: crate::proc::spawn_duplex(command)?, run: RunDir::of(&run), cwd, session: None, out: Vec::new(), scanned: 0, out_open: true, err_open: true, exit: None })
+        Ok(Own { p: crate::proc::spawn_duplex(command)?, run: RunDir::of(&run), cwd, since: Since::default(), session: None, out: Vec::new(), scanned: 0, out_open: true, err_open: true, exit: None })
     }
 
     fn a_minute() -> Until {

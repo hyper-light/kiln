@@ -115,29 +115,132 @@ pub enum SignedIn {
     No,
 }
 
-/// What a start, or a sign-out, says of the account.
+/// When a process of the account's started, among the account's sign-outs. By default before this kiln did, which took
+/// it over.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Since(Option<u64>);
+
+/// What a start, a sign-in or a sign-out says of the account.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Said {
-    /// A session opened, a helper's included (PROV:405-457).
-    Started,
+    /// A session opened, a helper's included, in a process that started then (PROV:405-457).
+    Started(Since),
+    /// A sign-in opened its session: the account may be another (PROV:573-589).
+    SignedIn,
     /// agy asked for a sign-in (A25; DRV:366-373, 690-692).
     NeedsSignIn,
     /// agy signed out (A30).
     SignedOut,
 }
 
+/// What went with the account as it was: its models, their thinking levels with them, and its usage limits.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Gone {
+    pub models: bool,
+    pub limits: bool,
+}
+
 impl Said {
-    pub fn signed_in(self) -> SignedIn {
+    fn takes(self) -> Gone {
         match self {
-            Said::Started => SignedIn::Yes,
-            Said::NeedsSignIn | Said::SignedOut => SignedIn::No,
+            Said::Started(_) => Gone::default(),
+            Said::SignedIn => Gone { models: false, limits: true },
+            Said::NeedsSignIn | Said::SignedOut => Gone { models: true, limits: true },
         }
     }
+}
 
-    /// The account's models and limits go with it (PROV:508-538).
-    pub fn forgets(self) -> bool {
-        self.signed_in() == SignedIn::No
+/// What a helper opens its session for (AUTH:331-372; DRV:663-678).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Errand {
+    SignIn { takes_links: bool },
+    Refresh,
+}
+
+/// What a helper that failed says of the account, its session `opened` first or not. An A25 error is a sign-in lost: of a
+/// start, but not where a sign-in takes agy's links (DRV:366-373), and anywhere in a refresh (DRV:690-692).
+pub fn lost(errand: Errand, failure: &Failure, opened: bool) -> Option<Said> {
+    let counts = match errand {
+        Errand::SignIn { takes_links } => !takes_links && !opened,
+        Errand::Refresh => true,
+    };
+    (counts && failure.needs_sign_in()).then_some(Said::NeedsSignIn)
+}
+
+/// How often the account's models and its limits had gone when a session last looked.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Seen {
+    models: u64,
+    limits: u64,
+}
+
+/// The account as kiln has heard of it, from when it started (PROV:158-161, 235-238).
+#[derive(Debug, Default)]
+pub struct Standing {
+    signed_in: Option<SignedIn>,
+    sign_outs: u64,
+    went: Seen,
+}
+
+impl Standing {
+    /// A process of the account's starts now.
+    pub fn since(&self) -> Since {
+        Since(Some(self.sign_outs))
     }
+
+    /// As it was heard here; none before anything was.
+    pub fn signed_in(&self) -> Option<SignedIn> {
+        self.signed_in
+    }
+
+    /// What went with `what` (PROV:508-538, 573-591); none where it doesn't count: a start that ends after a sign-out
+    /// (PROV:411-421), and one that the kiln before heard, whose word of the account was kept.
+    pub fn hears(&mut self, what: Said) -> Option<Gone> {
+        match what {
+            Said::Started(since) if since != self.since() => return None,
+            Said::Started(_) => self.signed_in = Some(SignedIn::Yes),
+            Said::SignedIn => {}
+            Said::NeedsSignIn => self.signed_in = Some(SignedIn::No),
+            Said::SignedOut => {
+                self.signed_in = Some(SignedIn::No);
+                self.sign_outs += 1;
+            }
+        }
+        let gone = what.takes();
+        self.went.models += u64::from(gone.models);
+        self.went.limits += u64::from(gone.limits);
+        Some(gone)
+    }
+
+    /// As a session looks at it now.
+    pub fn seen(&self) -> Seen {
+        self.went
+    }
+
+    /// What has gone since a session looked.
+    pub fn gone(&self, seen: Seen) -> Gone {
+        Gone { models: self.went.models != seen.models, limits: self.went.limits != seen.limits }
+    }
+
+    /// Whether the models a session lists are the account's: only while it's signed in (PROV:462-471).
+    pub fn lists_models(&self) -> bool {
+        self.signed_in == Some(SignedIn::Yes)
+    }
+
+    /// As it was kept past a restart ([`SignedIn::recorded`]), where nothing has been heard since (PROV:332-333).
+    pub fn restore(&mut self, kept: SignedIn) -> SignedIn {
+        if self.signed_in.is_none() && kept != SignedIn::Unknown {
+            self.signed_in = Some(kept);
+        }
+        self.signed_in.unwrap_or(kept)
+    }
+}
+
+/// What's kept of it past a restart, with the method it signed in with.
+#[derive(Deserialize)]
+struct Record {
+    signed_in: SignedIn,
+    method: String,
 }
 
 impl SignedIn {
@@ -146,6 +249,21 @@ impl SignedIn {
             SignedIn::Unknown => None,
             SignedIn::Yes => Some(true),
             SignedIn::No => Some(false),
+        }
+    }
+
+    /// Its file's text, for an account that signs in with `method` (`provider/providerStatusCache.ts:77-95`).
+    pub fn record(self, method: Method) -> String {
+        json!({"signed_in": self, "method": method.id()}).to_string()
+    }
+
+    /// Its file read back, for one that signs in with `method` now: it says nothing of another method's account, no file
+    /// that can't be read says anything, and none is signed in where agy isn't `installed`
+    /// (`provider/ProviderRegistry.ts:302-323`; `provider/providerStatusCache.ts:108-133`).
+    pub fn recorded(text: Option<&str>, method: Method, installed: bool) -> SignedIn {
+        match text.and_then(|t| serde_json::from_str::<Record>(t).ok()) {
+            Some(kept) if kept.method == method.id() && (installed || kept.signed_in != SignedIn::Yes) => kept.signed_in,
+            _ => SignedIn::Unknown,
         }
     }
 
@@ -303,6 +421,43 @@ fn query_text(query: &str) -> String {
 /// A message that is exactly `/logout`, which signs out instead of being sent (A30; AUTH:690).
 pub fn is_logout(text: &str, attachments: usize) -> bool {
     attachments == 0 && trim(text) == "/logout"
+}
+
+/// Who a message is from, as kiln knows it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Sender {
+    /// Whether it's a person, as the session's inbox took it down; none where it took nothing down.
+    pub person: Option<bool>,
+    /// Its id is one kiln gives words of its own, a goal's, an agent's or its children's news.
+    pub made: bool,
+    /// It's a skill's run, whoever asked for that.
+    pub skill: bool,
+}
+
+impl Sender {
+    /// Upstream's `sentByPerson`: a person, and neither an agent, kiln itself nor a task a person scheduled
+    /// (`orchestration-v2/ProviderTurnStartService.ts:774-777`).
+    fn is_a_person(self) -> bool {
+        !self.made && !self.skill && self.person != Some(false)
+    }
+}
+
+/// What becomes of a message as its turn starts, before any session of agy's (A30).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Chat {
+    ToAgy,
+    SignsOut,
+    Refused(&'static str),
+}
+
+/// A person's own `/logout` signs out, and anyone else's is refused (`provider/ProviderAuthService.ts:308-330`;
+/// `orchestration-v2/ProviderTurnStartService.ts:734-833`).
+pub fn chat(text: &str, attachments: usize, from: Sender) -> Chat {
+    match (is_logout(text, attachments), from.is_a_person()) {
+        (false, _) => Chat::ToAgy,
+        (true, true) => Chat::SignsOut,
+        (true, false) => Chat::Refused(ONLY_A_PERSON),
+    }
 }
 
 // --------------------------------------------------------------------------------- one sign-in
