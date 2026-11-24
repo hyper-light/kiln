@@ -8,6 +8,7 @@ use sha2::{Digest, Sha256};
 pub mod http;
 pub mod install;
 pub mod launch;
+pub mod wire;
 
 /// The platform agy runs on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

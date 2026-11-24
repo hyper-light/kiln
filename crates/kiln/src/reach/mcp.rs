@@ -243,6 +243,14 @@ fn tools() -> Value {
     t
 }
 
+/// The names of the tools kiln's MCP server offers, as this binary knows them: kiln's own, which
+/// Antigravity's Auto and Accept edits run unasked (agy-t3code A47).
+pub(crate) fn tool_names() -> Vec<String> {
+    let mut tools = base_tools().as_array().cloned().unwrap_or_default();
+    tools.extend(agent_tools());
+    tools.iter().filter_map(|t| t.get("name").and_then(Value::as_str).map(str::to_owned)).collect()
+}
+
 fn base_tools() -> Value {
     let schema = |tool: &str| tool_input(tool).map_or(Value::Null, |i| i.schema());
     json!([
