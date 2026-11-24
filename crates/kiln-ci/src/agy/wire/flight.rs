@@ -1,5 +1,5 @@
 //! The prompts of a turn (A37): agy answers each, and its turn is the newest's to end. One agy turned away as busy goes
-//! again, every second, until the turn stops or a newer one goes (ADAPTER:153-215, 9277-9283).
+//! again, every second, until the turn stops or a newer one goes (ADAPTER:153-215, 9282-9283).
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -81,7 +81,7 @@ mod tests {
 
     #[test]
     fn agy_t3code_a37_the_newest_prompts_answer_is_the_turns() {
-        // ADAPTER:9277-9299, 9366: a steer supersedes the prompt before it.
+        // ADAPTER:9282-9305, 9364: a steer supersedes the prompt before it.
         let mut f = Flights::default();
         assert!(!f.is_open());
         assert_eq!(f.sent(flight(3, "main")), None);

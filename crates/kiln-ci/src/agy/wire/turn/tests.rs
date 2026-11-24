@@ -104,7 +104,7 @@ fn agy_t3code_a39_a_turn_with_nothing_running_ends_with_its_prompt() {
 
 #[test]
 fn agy_t3code_a39_a_finished_daemon_wakes_agy_into_one_turn_with_no_prompt() {
-    // AntigravityAdapterV2.test.ts:1253-1308.
+    // AntigravityAdapterV2.test.ts:1253-1320.
     let mut s = Sim::new(false);
     s.prompt();
     s.send(&command(json!({"IsDaemon": true, "WaitMsBeforeAsync": 500}), "in_progress"));
@@ -134,7 +134,7 @@ fn agy_t3code_a39_a_finished_daemon_wakes_agy_into_one_turn_with_no_prompt() {
 
 #[test]
 fn agy_t3code_a39_a_command_agy_awaits_holds_its_turn_while_it_reports() {
-    // AntigravityAdapterV2.test.ts:1310-1349: progress keeps it past 30 minutes, which count silence alone.
+    // AntigravityAdapterV2.test.ts:1324-1360: progress keeps it past 30 minutes, which count silence alone.
     let mut s = Sim::new(false);
     s.prompt();
     s.send(&command(json!({"WaitMsBeforeAsync": 10000}), "in_progress"));
@@ -155,7 +155,7 @@ fn agy_t3code_a39_a_command_agy_awaits_holds_its_turn_while_it_reports() {
 
 #[test]
 fn agy_t3code_a39_a_silent_command_holds_its_turn_30_minutes() {
-    // AntigravityAdapterV2.test.ts:1351-1383.
+    // AntigravityAdapterV2.test.ts:1364-1394.
     let mut s = Sim::new(false);
     s.prompt();
     s.send(&command(json!({"WaitMsBeforeAsync": 10000}), "in_progress"));
@@ -168,7 +168,7 @@ fn agy_t3code_a39_a_silent_command_holds_its_turn_30_minutes() {
 
 #[test]
 fn agy_t3code_a39_a_scheduled_wake_holds_its_turn_with_no_limit() {
-    // AntigravityAdapterV2.test.ts:1385-1430.
+    // AntigravityAdapterV2.test.ts:1396-1433.
     let mut s = Sim::new(false);
     s.prompt();
     s.send(&json!({"sessionUpdate": "tool_call", "toolCallId": "call_schedule", "kind": "other", "title": "Run schedule", "status": "in_progress", "rawInput": {"DurationSeconds": 3600, "Prompt": "Continue the task"}}));
@@ -184,7 +184,7 @@ fn agy_t3code_a39_a_scheduled_wake_holds_its_turn_with_no_limit() {
 
 #[test]
 fn agy_t3code_a39_an_unanswered_question_holds_its_turn_past_a_silent_commands_limit() {
-    // AntigravityAdapterV2.test.ts:1432-1468.
+    // AntigravityAdapterV2.test.ts:1435-1469.
     let mut s = Sim::new(false);
     s.prompt();
     s.send(&command(json!({"WaitMsBeforeAsync": 10000}), "in_progress"));
@@ -203,7 +203,7 @@ fn agy_t3code_a39_an_unanswered_question_holds_its_turn_past_a_silent_commands_l
 
 #[test]
 fn agy_t3code_a39_two_commands_ending_together_wake_agy_once_or_twice() {
-    // AntigravityAdapterV2.test.ts:1470-1690: the second's wake is queued as the first's reply ends.
+    // AntigravityAdapterV2.test.ts:1474-1694: the second's wake is queued as the first's reply ends.
     for (batched, stalls) in [(false, false), (true, false), (false, true)] {
         let mut s = Sim::new(true);
         s.prompt();
@@ -247,7 +247,7 @@ fn agy_t3code_a39_two_commands_ending_together_wake_agy_once_or_twice() {
 
 #[test]
 fn agy_t3code_a39_a_command_that_ended_before_its_prompt_leaves_its_wake_queued() {
-    // AntigravityAdapterV2.test.ts:1695-1765.
+    // AntigravityAdapterV2.test.ts:1699-1773.
     let mut s = Sim::new(true);
     s.prompt();
     let mix = json!({"CommandLine": "python3 voice.py mix", "WaitMsBeforeAsync": 10000});
@@ -268,7 +268,7 @@ fn agy_t3code_a39_a_command_that_ended_before_its_prompt_leaves_its_wake_queued(
 
 #[test]
 fn agy_t3code_a37_a_steer_carries_the_turn_on_and_leaves_its_work_running() {
-    // AntigravityAdapterV2.test.ts:1787-1866: the steered prompt is answered, and the turn goes on under the steer.
+    // AntigravityAdapterV2.test.ts:1796-1875: the steered prompt is answered, and the turn goes on under the steer.
     let mut s = Sim::new(true);
     s.prompt();
     s.send(&command(json!({}), "in_progress"));
@@ -285,7 +285,7 @@ fn agy_t3code_a37_a_steer_carries_the_turn_on_and_leaves_its_work_running() {
 
 #[test]
 fn agy_t3code_a37_a_wake_takes_a_steer_whose_silence_still_counts() {
-    // AntigravityAdapterV2.test.ts:1869-1940.
+    // AntigravityAdapterV2.test.ts:1878-1942.
     let mut s = Sim::new(false);
     s.prompt();
     s.send(&command(json!({"IsDaemon": true, "WaitMsBeforeAsync": 500}), "in_progress"));
@@ -303,7 +303,7 @@ fn agy_t3code_a37_a_wake_takes_a_steer_whose_silence_still_counts() {
 
 #[test]
 fn agy_t3code_a67_a_subagent_holds_the_turn_until_it_reports() {
-    // AntigravityAdapterV2.test.ts:1994-2054: `during` is a report that came while the prompt ran.
+    // AntigravityAdapterV2.test.ts:2013-2071: `during` is a report that came while the prompt ran.
     for during in [false, true] {
         let mut s = Sim::new(true);
         s.prompt();
@@ -330,7 +330,7 @@ fn agy_t3code_a67_a_subagent_holds_the_turn_until_it_reports() {
 
 #[test]
 fn agy_t3code_a67_a_turn_held_by_a_subagent_takes_a_steer() {
-    // AntigravityAdapterV2.test.ts:1942-1992.
+    // AntigravityAdapterV2.test.ts:1944-2009.
     let mut s = Sim::new(true);
     s.prompt();
     s.send(&json!({"sessionUpdate": "tool_call", "toolCallId": "call_research", "kind": "other", "title": "Run invoke_subagent", "status": "completed", "rawInput": {"Role": "Researcher", "Prompt": "Find it"}}));
@@ -348,8 +348,8 @@ fn agy_t3code_a67_a_turn_held_by_a_subagent_takes_a_steer() {
 
 #[test]
 fn agy_t3code_a67_with_no_records_a_subagent_holds_nothing() {
-    // AntigravityAdapterV2.test.ts:2056-2087: nothing proves a child at work, so none holds a turn open; and where
-    // kiln can't read agy's records (no profile), none does either (ADAPTER:4361-4366).
+    // AntigravityAdapterV2.test.ts:2073-2102: nothing proves a child at work, so none holds a turn open; and where
+    // kiln can't read agy's records (no profile), none does either (ADAPTER:4363-4368).
     for reads in [true, false] {
         let mut s = Sim::new(reads);
         s.prompt();
@@ -365,7 +365,7 @@ fn agy_t3code_a67_with_no_records_a_subagent_holds_nothing() {
 
 #[test]
 fn agy_t3code_a67_a_subagent_call_by_its_title_and_its_failure() {
-    // ADAPT:113-137; PROTO:549-573.
+    // ADAPT:113-137; PROTO:549-572.
     let holds = |call: Value| {
         let mut s = Sim::new(true);
         s.prompt();
@@ -395,7 +395,7 @@ fn agy_t3code_a67_a_subagent_call_by_its_title_and_its_failure() {
 
 #[test]
 fn agy_t3code_a39_the_calls_that_outlive_their_prompt() {
-    // apps/server/src/provider/acp/AntigravityProtocol.test.ts:27-59.
+    // apps/server/src/provider/acp/AntigravityProtocol.test.ts:27-58.
     let outlives = |updates: &[Value]| {
         let mut turn = Turn::default();
         turn.prompted(0);
@@ -458,7 +458,7 @@ fn agy_t3code_a39_a_reply_ends_with_its_usage_update() {
 
 #[test]
 fn agy_t3code_a39_a_turn_agy_cancels_is_held_like_one_it_completes_but_for_a_queued_reply() {
-    // ADAPTER:9442-9471.
+    // ADAPTER:9426-9473.
     let mut turn = Turn::default();
     turn.set_reads(true);
     turn.prompted(0);
@@ -493,7 +493,7 @@ fn agy_t3code_a39_a_look_out_of_date_is_passed_over() {
 
 #[test]
 fn agy_t3code_a38_after_stop_agys_own_doings_open_no_turn_until_the_next_prompt() {
-    // ADAPTER:8616-8631, 5455-5461, 9747.
+    // ADAPTER:8616-8631, 5456-5462, 9754.
     let mut s = Sim::new(false);
     s.prompt();
     s.turn.stop();

@@ -346,7 +346,7 @@ pub fn busy(message: &str) -> bool {
 /// A37: how often a prompt agy turned away as busy is sent again, until the turn stops (ADAPTER:153, 195-215).
 pub const BUSY_RETRY_SECS: u64 = 1;
 
-/// A51: a turn's tokens, its prompts' together (ADAPTER:340-359, 9287-9299).
+/// A51: a turn's tokens, its prompts' together (ADAPTER:340-359, 9296-9300).
 pub fn add_usage(total: Option<Value>, usage: &Value) -> Option<Value> {
     let Some(more) = usage.as_object() else { return total };
     let Some(Value::Object(total)) = total else { return Some(usage.clone()) };

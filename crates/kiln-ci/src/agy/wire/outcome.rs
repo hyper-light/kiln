@@ -16,18 +16,18 @@ use crate::agy::Os;
 pub const BUSY_TIMEOUT_MS: u64 = 100;
 /// The database has steps to read (OUTCOME:74-77).
 pub const HAS_STEPS: &str = "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'steps'";
-/// The last step's index (OUTCOME:88).
+/// The last step's index (OUTCOME:87).
 pub const LAST_INDEX: &str = "SELECT max(idx) AS idx FROM steps";
 /// The last step after an index: its type and [`PAYLOAD_MAX`] of its payload (OUTCOME:95-99).
 pub const LAST_STEP: &str = "SELECT step_type AS type, substr(step_payload, 1, ?) AS payload FROM steps WHERE idx > ? ORDER BY idx DESC LIMIT 1";
 /// Whether a step after an index is of a type (OUTCOME:101-104).
 pub const HAS_STEP: &str = "SELECT 1 FROM steps WHERE idx > ? AND step_type = ? LIMIT 1";
 
-/// `CORTEX_STEP_TYPE_ERROR_MESSAGE` (OUTCOME:15-16).
+/// `CORTEX_STEP_TYPE_ERROR_MESSAGE` (OUTCOME:16-17).
 const ERROR_STEP: i64 = 17;
-/// `CORTEX_STEP_TYPE_PLANNER_RESPONSE`: the model answered within the turn (OUTCOME:17-18).
+/// `CORTEX_STEP_TYPE_PLANNER_RESPONSE`: the model answered within the turn (OUTCOME:18-19).
 pub const MODEL_STEP: i64 = 15;
-/// The error's text leads its payload; a stack trace follows (OUTCOME:19-20).
+/// The error's text leads its payload; a stack trace follows (OUTCOME:20-21).
 pub const PAYLOAD_MAX: i64 = 16_384;
 
 /// The last step of a turn.
@@ -89,20 +89,20 @@ struct Before {
 
 const CONVERSATIONS: [&str; 2] = ["antigravity-acp", "conversations"];
 
-/// A session's log under the profile (OUTCOME:213).
+/// A session's log under the profile (OUTCOME:214).
 fn log_of(name: &str) -> [&str; 3] {
     let [app, conversations] = CONVERSATIONS;
     [app, conversations, name]
 }
 
 impl Watch {
-    /// Before a prompt or a steer (OUTCOME:207-254; ADAPTER:9880-9884, 9986-9989).
+    /// Before a prompt or a steer (OUTCOME:207-248; ADAPTER:9881-9884, 9986-9989).
     pub fn before(os: Os, files: &dyn Files, log: &dyn Log, profile: &str, session: &str) -> Watch {
         Watch { log: Before::read(os, files, log, profile, session) }
     }
 
     /// Once it answered: how it failed, or none. `stop` is its stop reason. `now` (Unix ms) anchors a reset given as a
-    /// delay; none for a prompt ended long after its error (A41), whose delay has no anchor (OUTCOME:255-274).
+    /// delay; none for a prompt ended long after its error (A41), whose delay has no anchor (OUTCOME:249-274).
     pub fn after(&self, os: Os, files: &dyn Files, log: &dyn Log, stop: &str, now: Option<i64>) -> Option<Failure> {
         let step = self.log.as_ref().and_then(|before| {
             let (path, at) = managed(os, files, &before.root, &log_of(&format!("{}.db", before.session)), true)?;
@@ -190,7 +190,7 @@ fn error_head(text: &str) -> Option<(u16, &str)> {
 }
 
 /// `API_ERROR`: `Error NNN, Message: …, Status: …`, the message ending at the next error, so that each start reads its
-/// own span. The status is a gRPC code, or an HTTP status line such as `502 Bad Gateway` (OUTCOME:21-25).
+/// own span. The status is a gRPC code, or an HTTP status line such as `502 Bad Gateway` (OUTCOME:22-26).
 fn api_error(text: &str) -> Option<ApiError<'_>> {
     text.match_indices("Error ").find_map(|(at, _)| {
         let (http, rest) = error_head(text.get(at..)?)?;
@@ -210,7 +210,7 @@ fn api_error(text: &str) -> Option<ApiError<'_>> {
     })
 }
 
-/// `STATUS_ERROR`: agy 1.5's `STATUS (code NNN): message` with a Google account (OUTCOME:26-27).
+/// `STATUS_ERROR`: agy 1.5's `STATUS (code NNN): message` with a Google account (OUTCOME:27-28).
 fn status_error(text: &str) -> Option<ApiError<'_>> {
     text.match_indices(" (code ").find_map(|(at, _)| {
         let before = text.get(..at)?;
@@ -301,7 +301,7 @@ mod tests {
     const OWN: &str = "e6aba774-5472-4277-b6ee-27b2e05570a7";
     const DB: &str = "/p/antigravity-acp/conversations/e6aba774-5472-4277-b6ee-27b2e05570a7.db";
 
-    /// Error-step payloads, as apps/server/src/provider/acp/AntigravityTurnOutcome.test.ts:18-71 trims agy 1.4.5's.
+    /// Error-step payloads, as apps/server/src/provider/acp/AntigravityTurnOutcome.test.ts:18-70 trims agy 1.4.5's.
     fn payload(error: &str) -> Vec<u8> {
         let mut bytes = vec![0x0a, 0x24];
         bytes.extend(format!("Agent execution terminated due to error.\u{12}agent executor error: {error}: {error}\n(1) attached stack trace\n  -- stack trace:").into_bytes());
@@ -395,7 +395,7 @@ mod tests {
 
     #[test]
     fn agy_t3code_a40_only_turns_whose_own_steps_end_in_an_upstream_error_fail() {
-        // apps/server/src/provider/acp/AntigravityTurnOutcome.test.ts:74-258, each turn in its order.
+        // apps/server/src/provider/acp/AntigravityTurnOutcome.test.ts:71-267, each turn in its order.
         let log = Steps::default();
         let (input, reply) = (b"Run the fixture.".to_vec(), b"FIXTURE_OK".to_vec());
         let ask = |answer: (i64, Vec<u8>)| turn(&log, &[(USER_INPUT, input.clone()), answer], "end_turn", false);
@@ -429,7 +429,7 @@ mod tests {
 
     #[test]
     fn agy_t3code_a40_only_this_sessions_own_unlinked_log_is_read_and_a_typed_refusal_still_fails() {
-        // AntigravityTurnOutcome.test.ts:260-318.
+        // AntigravityTurnOutcome.test.ts:269-318.
         let log = Steps::default();
         let mut linked = profile(false);
         linked.files.insert("/p/antigravity-acp/conversations/peer.db".into(), b"db".to_vec());
@@ -452,7 +452,7 @@ mod tests {
 
     #[test]
     fn agy_t3code_a40_the_same_file_or_one_the_prompt_created() {
-        // OUTCOME:255-270.
+        // OUTCOME:253-269.
         let log = Steps::default();
         let watch = Watch::before(Os::Linux, &profile(true), &log, "/p", OWN);
         log.steps.borrow_mut().push((ERROR_MESSAGE, quota()));
@@ -466,7 +466,7 @@ mod tests {
 
     #[test]
     fn agy_t3code_a40_the_errors_texts_as_agy_writes_them() {
-        // OUTCOME:21-48: a message stops at the next error, and each start reads its own span.
+        // OUTCOME:22-48: a message stops at the next error, and each start reads its own span.
         assert_eq!(api_error("Error 500, Message: a Error 503, Message: b, Status: UNAVAILABLE"), Some(ApiError { http: 503, message: "b", status: "UNAVAILABLE" }));
         assert_eq!(api_error("Error 500, Message: , Status: INTERNAL"), None, "a message has a character");
         assert_eq!(api_error("Error 500, Message: x, Status: lower"), None);
@@ -491,7 +491,7 @@ mod tests {
 
     #[test]
     fn agy_t3code_a65_the_reads_are_upstreams_queries_and_limits() {
-        // OUTCOME:68-110, 19-20.
+        // OUTCOME:68-110, 20-21.
         assert_eq!((BUSY_TIMEOUT_MS, PAYLOAD_MAX, MODEL_STEP), (100, 16_384, 15));
         assert!(LAST_STEP.contains("substr(step_payload, 1, ?)") && LAST_STEP.ends_with("WHERE idx > ? ORDER BY idx DESC LIMIT 1"));
         assert!(HAS_STEP.ends_with("LIMIT 1"));

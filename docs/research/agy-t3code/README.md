@@ -18,7 +18,8 @@ CLIENT `packages/effect-acp/src/client.ts`, WIRE `packages/effect-acp/src/protoc
 `apps/server/src/provider/model-manifest.json`, SPAWN
 `.repos/effect/packages/platform/node-shared/src/NodeChildProcessSpawner.ts`, SPAWNOPT
 `.repos/effect/packages/platform/node-shared/src/internal/nodeChildProcessSpawner.ts`. `.repos/effect`
-is upstream's vendored Effect 4.1.5. kiln's paths are relative to this worktree at `fd5bd770c`.
+is upstream's vendored Effect 4.1.5. kiln's code is cited by its file and the item's name, without
+lines, because its lines move.
 
 ## Decisions (Ada, 2026-11-23)
 
@@ -53,14 +54,18 @@ is upstream's vendored Effect 4.1.5. kiln's paths are relative to this worktree 
   Antigravity hub string and Node's `node`. TLS and ALPN can't match Node's (Not copied).
 - **Processes.** kiln keeps its own rule for agy: no systemd scope and no OOM score change (Not
   copied). It copies upstream's process group and its stop (A59).
-- **Automatic continue.** kiln keeps its automatic "continue" after a usage limit for Antigravity,
-  as for every harness (A40). t3code has no such behaviour. kiln keeps it by Ada's choice.
+- **Automatic continue.** kiln keeps its automatic "continue" after a usage limit for Antigravity, as
+  for every harness (A40). t3code has one too. Its `UsageLimitRecoveryWorker` sends "Continue where you
+  left off." once the limit resets, and only when a person has turned on `autoResumeLimitedThreads`
+  (`apps/server/src/orchestration-v2/UsageLimitRecoveryWorker.ts:57-78`;
+  `packages/contracts/src/settings.ts:1481`). kiln keeps its own, with its own text and default, by
+  Ada's choice.
 - **`/screen`.** kiln keeps `/screen` for Antigravity. It opens agy's own terminal interface, `agy`
-  with no arguments, beside a session (`crates/kiln/src/harness/screen.rs:1-6`;
-  `crates/kiln/src/harness/kinds.rs:57`). It runs on the session's private profile with the same
-  environment as the session's agy (A3, A5). While the screen is open, two agy processes share the
-  profile. When it closes, kiln starts the session's agy again once the session is idle
-  (`crates/kiln/src/harness/screen.rs:168-173`).
+with no arguments, beside a session (`crates/kiln/src/harness/screen.rs`;
+  `crates/kiln/src/harness/kinds.rs`, Antigravity's `screen`). It runs on the session's private profile
+  with the same environment as the session's agy (A3, A5). While the screen is open, two agy processes
+  share the profile. When it closes, kiln starts the session's agy again once the session is idle
+  (`crates/kiln/src/harness/screen.rs`, `watch`).
 - **Effect's side effects.** These are not copied, because they come from t3code's RPC library
   (Effect), not from its choices: the `traceId`, `spanId` and `sampled` fields on JSON-RPC requests,
   and request ids starting at 2^30. kiln numbers from 1. The JSON-RPC trace fields to agy stay off.
@@ -120,8 +125,8 @@ is upstream's vendored Effect 4.1.5. kiln's paths are relative to this worktree 
   Upstream's base is its own environment merged with the instance's configured variables (DRV:166).
   A conversation also gets the app's own variables, and a helper gets none (DRV:321-329;
   ADAPTER:1125-1136). Upstream's are t3code's. kiln's are `KILN_REACH_SOCK`, `KILN_HARNESS_SOCK`,
-  `KILN_RUNNER_SOCK` and `KILN_AGENT`, its session mark (Decisions; `crates/kiln/src/harness/kinds.rs:714-728`;
-  `crates/kiln/src/harness/survivors.rs:169-174`).
+  `KILN_RUNNER_SOCK` and `KILN_AGENT`, its session mark (Decisions; `crates/kiln/src/harness/kinds.rs`,
+  `set_env_over`; `crates/kiln/src/harness/survivors.rs`, `MARK`).
 - **A6.** Each process gets `<state>/antigravity-tmp/<first 12 hex of the profile hash>/run-XXXXXX`
   (0700), deleted after it exits (DRV:277-300). agy is a PyInstaller bundle that unpacks about 1 GB
   per launch. When the driver starts, it moves the runtime temp root aside as
@@ -180,10 +185,15 @@ is upstream's vendored Effect 4.1.5. kiln's paths are relative to this worktree 
   kiln adds no wrapper, scope or OOM score change (Decisions).
 - **A60.** agy speaks NDJSON JSON-RPC on stdio (ADAPTER:147). After A10, split stdout on newlines,
   skip blank lines, and end the session on any other line that isn't valid JSON-RPC. A truncated last
-  line at exit is left to the exit status (WIRE:193-230). Never send a request cancel, such as
-  `$/cancel_request`, for an abandoned request. Upstream drops its RPC library's interrupt message,
-  because ACP has no such method (WIRE:370-377). An incoming `$/cancel_request` is an unknown
-  notification and is ignored (A49; CLIENT:869-877).
+  line at exit is left to the exit status (WIRE:193-230). A request's frame is
+  `{jsonrpc, method, params, id}`, in that order
+  (`.repos/effect/packages/effect/src/rpc/RpcSerialization.ts:497-511`). Its params go in the order the
+  method's schema declares them, whatever order upstream's code builds them in, because Effect encodes
+  them through the schema. `initialize` is the exception, and goes as built
+  (`packages/effect-acp/src/rpc.ts:144-280`; `.repos/effect/packages/effect/src/SchemaAST.ts:3143-3178`).
+  Never send a request cancel, such as `$/cancel_request`, for an abandoned request. Upstream drops its
+  RPC library's interrupt message, because ACP has no such method (WIRE:370-377). An incoming
+  `$/cancel_request` is an unknown notification and is ignored (A49; CLIENT:869-877).
 
 ## Versions and installs
 
@@ -315,11 +325,12 @@ is upstream's vendored Effect 4.1.5. kiln's paths are relative to this worktree 
 
 ## Sessions
 
-- **A31.** `session/new {cwd, mcpServers}`, adding `additionalDirectories` only when advertised and
-  there are extra roots, and `_meta {"antigravity":{"systemPrompt":{"append":<text>}}}` only when
-  advertised and only for conversations. Helpers send `mcpServers: []`. kiln's `<text>` is its
-  installed-skills list, where upstream's is its pull-request instructions (Decisions; ADAPT:161).
-  RT:2452-2482; ACP:86-104.
+- **A31.** `session/new {cwd, [additionalDirectories], mcpServers, [_meta]}`, its keys in that order
+  (A60; `packages/effect-acp/src/_generated/schema.gen.ts:5082-5106`). `additionalDirectories` goes only
+  when advertised and there are extra roots, and `_meta
+  {"antigravity":{"systemPrompt":{"append":<text>}}}` only when advertised and only for conversations.
+  Helpers send `mcpServers: []`. kiln's `<text>` is its installed-skills list, where upstream's is its
+  pull-request instructions (Decisions; ADAPT:161). RT:2452-2482; ACP:86-104.
 - **A32.** The MCP servers a conversation sends follow agy's `mcpCapabilities` (RT:2360-2374):
   - with `acp`, `[{"type":"acp","name":"kiln","serverId":"kiln"}]`, served over ACP;
   - else with `http`,
@@ -328,27 +339,37 @@ is upstream's vendored Effect 4.1.5. kiln's paths are relative to this worktree 
 
   Upstream's server is `t3-code`. Its stdio form runs t3code's bridge (`acp-mcp-bridge`) with
   `ELECTRON_RUN_AS_NODE=1`, `T3_ACP_MCP_ENDPOINT` and `T3_ACP_MCP_AUTHORIZATION` (ADAPTER:1082-1122).
-  kiln's is `kiln reach mcp` under the name `kiln` (Decisions; `crates/kiln/src/reach/mcp.rs:1444`).
+  kiln's is `kiln reach mcp` under the name `kiln` (Decisions; `crates/kiln/src/reach/mcp.rs`,
+  `acp_config`). On Windows it reaches the runner over the loopback, where it uses a socket elsewhere
+  (`crates/kiln/src/reach/loopback.rs`, `acp_config`).
   Upstream adds no other header, because agy doesn't set `deferMcpTools`. agy 1.5.14 advertises no
   `mcpCapabilities` (`docs/research/agy-acp/live-1.5.14-macos-arm64.log:10`, answering kiln's own
   `initialize`), so upstream sends it the stdio form. The 1.1.1 answer upstream recorded advertises
   `http` and `sse` (`packages/effect-acp/test/fixtures/antigravity-initialize.json:10-13`).
 - **A33.** Opening a conversation that already has an agy session sends
-  `session/resume {sessionId, cwd, [additionalDirectories], [_meta], mcpServers}`, within 90 s
-  (RT:2446-2470; ACP:126). If that fails with a `session/resume` or `session/load` error, the process
-  is closed, and a new one sends `initialize`, `authenticate` and `session/new` (ADAPTER:7819-7826,
-  8075-8097). After agy's process ended or has to restart (A40, A41, A59), the next turn starts a new
-  process. It sends `initialize`, `authenticate`, `session/new`, then
-  `session/load {sessionId, cwd, [additionalDirectories], [_meta], mcpServers}` within 90 s
-  (ADAPTER:8120-8146, 9206-9225, 9551-9562; RT:87, 2697-2710). While a load runs, drop
-  notifications marked `_meta.isReplay` and any for the session being loaded (RT:1800-1849).
-  `session/new` keeps its own key order, `{cwd, mcpServers, [additionalDirectories], [_meta]}`
-  (RT:2478-2482). Test: `packages/effect-acp/src/client.test.ts:880-882`. A58 closes idle sessions.
+  `session/resume {sessionId, cwd, [additionalDirectories], mcpServers, [_meta]}`, within 90 s
+  (RT:2446-2470; ACP:126; `packages/effect-acp/src/_generated/schema.gen.ts:5160-5193`). If that fails
+  with a `session/resume` or `session/load` error, the process is closed, and a new one sends
+  `initialize`, `authenticate` and `session/new` (ADAPTER:7819-7826, 8075-8097). After agy's process
+  ended or has to restart (A40, A41, A59), the next turn starts a new process. It sends `initialize`,
+  `authenticate`, `session/new`, then
+  `session/load {mcpServers, cwd, [additionalDirectories], sessionId, [_meta]}` within 90 s
+  (ADAPTER:8120-8146, 9206-9225, 9551-9562; RT:87, 2697-2710;
+  `packages/effect-acp/src/_generated/schema-v1.gen.ts:5363-5388`). Each method's keys go in its own
+  schema's order (A60). While a load runs, drop notifications marked `_meta.isReplay` and any for the
+  session being loaded (RT:1800-1849). Test: `packages/effect-acp/src/client.test.ts:880-882`. A58
+  closes idle sessions.
+  - A session that can't be resumed or loaded, and one whose history can't be sent (A40), goes on in a
+    new session. Its first prompt says the conversation so far, as upstream's recovery does
+    (`apps/server/src/orchestration-v2/ProviderTurnStartService.ts:1739-1769`).
+  - Upstream's recovery starts one more agy before the first prompt and then closes the one it replaces
+    (ADAPTER:7864-8034, 10221-10249). kiln closes the old process first and starts one new one.
 - **A34.** Never send `session/fork`, `session/delete` or `session/list`. Send `session/close` only
   at session teardown, within 10 s, when agy advertises `sessionCapabilities.close`, no teardown or
-  restart is pending, and no response was outstanding (ADAPTER:10127-10148). agy 1.5.14 advertises
-  `close` (`docs/research/agy-acp/live-1.5.14-macos-arm64.log:10`), so upstream sends it when a
-  conversation closes cleanly, such as A58's idle close.
+  restart is pending, and no request of agy's waits for its answer. A prompt that is still open doesn't
+  hold it back (ADAPTER:2618-2652, 10103-10148). agy 1.5.14 advertises `close`
+  (`docs/research/agy-acp/live-1.5.14-macos-arm64.log:10`), so upstream sends it when a conversation
+  closes cleanly, such as A58's idle close.
 - **A35.** After a helper process closes, delete its session files only if the helper provably owns
   them. The session id must be a UUID v4.
   - With a `.meta` (agy before 1.5), its `cwd` must equal the helper's temp folder.
@@ -377,12 +398,13 @@ is upstream's vendored Effect 4.1.5. kiln's paths are relative to this worktree 
   - Audio, one of 11 MIME types, goes as `{"type":"audio","data":<base64>,"mimeType"}` when
     `promptCapabilities.audio` is true, at most 20 MiB (ACP:330-343). agy 1.5.14 advertises no audio
     (`docs/research/agy-acp/live-1.5.14-macos-arm64.log:10`).
-  - A PDF goes as `{"type":"resource_link","uri":<file URL>,"name","mimeType","size":<bytes on disk>}`
-    when `promptCapabilities.embeddedContext` is true (ACP:494-496).
+  - A PDF goes as `{"type":"resource_link","name","uri":<file URL>,"mimeType","size":<bytes on disk>}`
+    when `promptCapabilities.embeddedContext` is true (ACP:494-496;
+    `packages/effect-acp/src/_generated/schema.gen.ts:5343-5388`).
   - A text file (`text/*`, one of 8 MIME types, or one of 47 extensions) goes as
-    `{"type":"resource","resource":{"uri","mimeType","text"}}` when `embeddedContext` is true. At
+    `{"type":"resource","resource":{"text","uri","mimeType"}}` when `embeddedContext` is true. At
     most 1 MiB. A UTF-16 byte-order mark selects UTF-16, and invalid text or a NUL refuses the prompt
-    (ACP:344-404, 517-536).
+    (ACP:344-404, 517-536; `packages/effect-acp/src/_generated/schema.gen.ts:2418-2438`).
   - Pasted text, any other file, and a file over its limit or past the 50 MiB total go as their path
     only, in the message (ACP:440-446, 476-481).
 
@@ -391,36 +413,65 @@ is upstream's vendored Effect 4.1.5. kiln's paths are relative to this worktree 
   `session/prompt` while the first is open, with no cancel (ADAPT:257-258; ACP:76-84). Its blocks are
   the app context not yet sent, the message with its attachment paths, and the attachment blocks. It
   has no instruction wrapper and no runtime instructions (ADAPTER:10024-10031). When agy answers a
-  prompt or a steer with "Agent is already processing", send it again every 1 s until the turn stops
-  (ADAPTER:153, 161-165, 195-215). `/goal <objective>` is the exception (A63). ADAPTER:9957-10093.
-- **A38.** Stop always sends `session/cancel {sessionId}`, also after the prompt settled, because
-  that is what ends agy's background commands. A new message never cancels (A37). ADAPT:254-256;
-  `apps/server/src/orchestration-v2/ProviderTurnControlService.ts:312-318`; ADAPTER:10572-10594,
-  10769-10773.
+  prompt or a steer with "Agent is already processing", send it again every 1 s until the turn stops,
+  ends or takes a newer prompt (ADAPTER:153, 161-165, 195-215, 9282-9283). `/goal <objective>` is the
+  exception (A63). ADAPTER:9957-10093.
+  - The newest prompt's answer is the turn's. An earlier one's adds its tokens to the turn's, and ends
+    nothing (ADAPTER:9292-9305, 9364).
+  - A turn's own text goes trimmed, and a steer's as it is (ADAPTER:9176, 10024-10031; ADAPT:228).
+  - A slash command waits for the turn's end, because agy would run a steered one in place of the turn's
+    task. One is a message with no attachments whose trimmed text matches `/^\/[\w:-]+(?:\s|$)/u`. A
+    turn that is exactly `/compact` or `/logout` takes no steers, and what is sent during it waits
+    (`apps/server/src/orchestration-v2/CommandPolicy.ts:74-83, 117-136`;
+    `packages/shared/src/composerTrigger.ts:164-170`).
+  - A steer still reading its attachments when the turn ends or stops isn't sent, and waits for the next
+    turn (ADAPTER:9971-9983).
+- **A38.** Stop sends `session/cancel {sessionId}` while the turn's prompt is open. It cancels a turn
+  whose prompt settled only while agy's background work goes on (A39, A67), because the cancel is what
+  ends that work. With no turn open, Stop sends nothing. A new message never cancels (A37).
+  ADAPT:254-256; `apps/server/src/orchestration-v2/ProviderTurnControlService.ts:311-317`;
+  ADAPTER:10572-10596, 10614-10683, 10737-10776.
+  - What agy waits for a person to answer is answered `cancelled` before the cancel goes
+    (ADAPTER:6709-6766, 10743). A settled turn ends at once (ADAPTER:10745-10750).
   - With a prompt open, the cancel waits until the prompt is queued, for at most 15 s. The prompt
     then has 15 s to end. Otherwise agy is stopped as A59 forces a stop (RT:91, 2590-2595, 2608-2661).
+  - A turn whose attachments are still being read is starting, and Stop waits for it (ADAPTER:9951-9955,
+    10513). kiln waits at most 15 s, then gives the message up and sends neither it nor a cancel.
   - Stop waits 10 s for the turn to finish, then leaves it open (ADAPTER:2039-2040, 10778-10790).
-  - Pending permission requests get `cancelled` (ADAPTER:10743).
+  - From Stop until the next prompt, nothing agy does opens a turn, and what it asks is answered
+    `cancelled` (ADAPTER:5456-5462, 5687-5692, 6656-6658, 7436-7442, 8616-8631, 9754).
 
-  Test: `apps/server/src/orchestration-v2/Adapters/AntigravityAdapterV2.test.ts:2104-2108`.
-- **A39.** `usage_update` ends a reply (ADAPT:246). After a prompt returns, the turn stays open while
-  agy still works (ADAPT:241-253; ADAPTER:8867-8930):
-  - 3 s after the reply, or 2 minutes while a reply is open (ADAPTER:150-152, 8874). Before the turn
-    ends, check whether agy has queued a reply. A pending reply is an unread high-priority message in
-    `brain/<session>/.system_generated/messages/*.json`, against `read.json`, or a `SYSTEM_MESSAGE`
-    without low priority as the last line of `brain/<session>/.system_generated/logs/transcript.jsonl`.
-    A pending reply holds the turn 2 more minutes (ADAPTER:8883-8892; CHILD:671-777). These reads
-    take only a session id matching `^[A-Za-z0-9-]{1,64}$` and prove each path (PATHS). An inbox of
-    more than 256 message files, or a `read.json` over 1 MiB, counts as no message, and a message
-    file over 1 MiB is skipped. Only the transcript's last 64 KiB is read, then its last 256 KiB.
-    Every failure counts as no pending reply (CHILD:30-38, 134, 654).
+  Test: `apps/server/src/orchestration-v2/Adapters/AntigravityAdapterV2.test.ts:2104-2131`.
+- **A39.** A turn outlives its prompt while agy still works (ADAPT:241-253). When its newest prompt is
+  answered with no failure (A40), a turn that nothing holds ends at once, and any other stays open
+  (ADAPTER:4339-4375, 9426-9473). What holds it:
+  - A permission or a form agy waits on (ADAPTER:4343, 5703-5734).
   - A running `execute` call that isn't a daemon (`rawInput.IsDaemon` not true) holds the turn until
     it ends, or until 30 minutes pass with no activity (PROTO:61-66; ADAPT:250-253; ADAPTER:8899-8930).
+    A daemon command never holds it.
   - A `Run schedule` or `Running schedule` call holds the turn, with no limit, until it fires or Stop
     (PROTO:49-59). Test: `apps/server/src/orchestration-v2/Adapters/AntigravityAdapterV2.test.ts:1403-1413`.
-  - A daemon command never holds the turn.
+  - A subagent at work (A67).
+  - A reply agy has queued, when the prompt completed (ADAPTER:9452-9467). It's an unread high-priority
+    message in `brain/<session>/.system_generated/messages/*.json`, against `read.json`, or a
+    `SYSTEM_MESSAGE` without low priority as the last line of
+    `brain/<session>/.system_generated/logs/transcript.jsonl` (CHILD:671-777). These reads take only a
+    session id matching `^[A-Za-z0-9-]{1,64}$` and prove each path (PATHS). An inbox of more than 256
+    message files, or a `read.json` over 1 MiB, counts as no message, and a message file over 1 MiB is
+    skipped. Only the transcript's last 64 KiB is read, then its last 256 KiB. Every failure counts as no
+    pending reply (CHILD:30-38, 134, 654).
 
-  Permission requests during such a wake wait for it. ADAPTER:5680-5844, 7436-7442.
+  A held turn that nothing holds any more ends 3 s after the last update, or 2 minutes after it while a
+  reply is open. `usage_update` ends a reply. agy's output opens one, and so does kiln's answer to a
+  permission or a form, or a reply found queued (ADAPT:246; ADAPTER:150-152, 4420-4427, 5718-5734,
+  5826-5844, 8867-8897). At the end of the 3 s, kiln checks for a queued reply again, and one holds the
+  turn 2 more minutes (ADAPTER:8882-8892).
+
+  agy can also go on by itself once its turn has ended. A message, a tool call that ends, a permission
+  or a form then opens a turn with no prompt. It holds what agy did since the last turn, and it ends as
+  a held turn does (ADAPTER:1797-1869, 5446-5562, 5680-5717, 9807-9878). Such a request waits for the
+  turn it opens (ADAPTER:7436-7442). A message sent during a held turn steers it, and its prompt carries
+  the turn on (ADAPTER:10032-10055).
 - **A40.** agy reports upstream failures as `end_turn`, so read the turn's outcome from
   `<profile>/antigravity-acp/conversations/<sessionId>.db`, table `steps` (OUTCOME:199-274).
   - Before each prompt and each steer, record the file's device and inode and `max(idx)` of `steps`.
@@ -441,8 +492,8 @@ is upstream's vendored Effect 4.1.5. kiln's paths are relative to this worktree 
 
   When a usage limit pauses the session, kiln's own pause applies (Decisions). Once the limit
   resets, kiln goes on with the turn the limit cut off by sending its `CONTINUE` text as a new prompt
-  (`crates/kiln/src/harness/pause.rs:13-17, 38`; `crates/kiln/src/harness/acp.rs:1273-1284`).
-  Upstream has no such prompt.
+  (`crates/kiln/src/harness/pause.rs`, `CONTINUE`; `crates/kiln/src/harness/acp.rs`, `go_on`).
+  Upstream's own is off unless a person turns it on (Decisions).
 - **A41.** A prompt with no activity for 15 minutes ends the process, with no `session/cancel`
   (ADAPT:300-301). Activity is one of `agent_message`, `agent_message_chunk`, `agent_thought`,
   `agent_thought_chunk`, `tool_call`, `tool_call_update`, `tool_call_content_chunk`,
@@ -451,8 +502,32 @@ is upstream's vendored Effect 4.1.5. kiln's paths are relative to this worktree 
   prompt is dispatched. It pauses while agy has a request open to kiln, a permission is pending, a
   tool is pending, running or waiting, or a subagent works (ADAPTER:8932-8945). A host sleep that
   overruns a 60 s slice by more than 10 s starts it over (ADAPTER:156-157, 9020-9047). On expiry,
-  kiln checks the outcome (A40), cancels pending requests, fails the turn and closes the process
-  (ADAPTER:8951-9018). The next message restarts agy (A33). A58 is the separate idle close.
+  kiln cancels pending requests, checks the outcome (A40) within 5 s, fails the turn and closes the
+  process (ADAPTER:1783, 8951-9018). The next message restarts agy (A33). A turn agy opened by itself
+  (A39) has no such clock until a prompt goes in it (ADAPTER:9026-9027, 10090-10092). A58 is the separate
+  idle close.
+- **A67.** A subagent at work holds the turn (ADAPT:309-314; ADAPTER:4339-4375). A tool call launches one
+  when its title is `Running start_subagent`, `Run start_subagent?`, `Running invoke_subagent`,
+  `Run invoke_subagent?` or `Run invoke_subagent`, its kind is `other` or absent, and its `_meta` doesn't
+  carry `is_mcp_tool_call` true (PROTO:549-572). agy reports no end for a subagent. It's pending while
+  its call is, failed when its call fails, and at work from then on, also once its call completed
+  (ADAPT:113-137). One that failed or is idle isn't at work again in that turn (ADAPTER:1973-1985,
+  3716-3723).
+  - When the newest prompt is answered, when a reply of a held turn ends, and when a turn opens by itself
+    (A39), kiln reads the records of the subagents that are at work or pending. One they don't prove at
+    work is idle, and holds the turn no more (ADAPTER:4377-4408, 5836-5841, 9446, 9857-9858).
+  - The records are under `brain/<session>/.system_generated/`. Each `subagents/<child>.json` is a child.
+    A child is at work until a message it sent is in the session's `messages/`, or its record's `state`
+    is `SUBAGENT_STATE_KILLED`. The call that launched it is in the child's own `messages/`. There the
+    session's message has `sourceMetadata.tool.toolCall`, with the name `invoke_subagent` and the call's
+    id (CHILD:500-609, 779-822).
+  - Ids match `^[A-Za-z0-9-]{1,64}$`, and each path is proven as in A65. More than 64 children, an inbox
+    of more than 256 messages, or a message that is over 1 MiB or can't be read proves nothing, so no
+    subagent holds the turn. `read.json` is not a message (CHILD:30, 38-39, 134, 539-576). Where kiln
+    can't reach agy's records, a subagent never holds the turn (ADAPTER:4363-4368).
+
+  Tests: `apps/server/src/provider/acp/AntigravityChildWork.test.ts:502-542`;
+  `apps/server/src/orchestration-v2/Adapters/AntigravityAdapterV2.test.ts:1944-2102`.
 - **A62.** A message that is exactly `/compact` after trimming, with no attachments, compacts. Wait up
   to 2 s for the commands agy advertises for the session, and refuse locally unless `compact` is among
   them (ADAPTER:155, 990-992, 9590-9614). Otherwise it goes to agy as an ordinary `session/prompt`
@@ -461,16 +536,18 @@ is upstream's vendored Effect 4.1.5. kiln's paths are relative to this worktree 
 - **A63.** When agy advertises a `goal` command, `/goal` is agy's own goal command (DRV:628-632). agy
   1.5.14 advertises it (`docs/research/agy-acp/live-1.5.14-macos-arm64.log:14`). Refuse every `/goal`
   form but `/goal <objective>` locally. `/goal <objective>` during a running turn never steers it.
-  Stop the turn (A38, so `session/cancel`), then send the objective as a new `session/prompt`
-  (`apps/server/src/orchestration-v2/Orchestrator.ts:1701-1718, 7527-7534, 7648-7670`;
+  Stop the turn (A38, so `session/cancel`), then send the objective as a new `session/prompt`. A turn
+  held only by agy's background work (A39) isn't stopped, and the objective waits for its end
+  (`apps/server/src/orchestration-v2/Orchestrator.ts:1701-1718, 7527-7534, 7643-7670`;
   `apps/server/src/orchestration-v2/CommandPolicy.ts:89-103`).
 - **A64.** Not copied (Decisions, scope): the layout of upstream's own prompt text, its app context,
   wrappers and runtime instructions around the message (ADAPTER:9133-9203). kiln lays out its own text
   as it does for every harness. What agy receives for attachments follows A36. kiln's installed-skills
-  list goes in `systemPrompt.append` when agy advertises it (A31), and stays where kiln puts it today
-  when agy doesn't.
+  list goes in `systemPrompt.append` when agy advertises it (A31), and no prompt then carries it. A list
+  that changes while the session runs goes with the next prompt, as for every harness. When agy doesn't
+  advertise it, the list stays where kiln puts it today.
 - **A65.** Every read kiln makes of agy's databases follows upstream's limits. Today these are A40's
-  outcome reads, and A35's ownership check reads the same way.
+  outcome reads, and A35's ownership check reads the same way. The path proof is also A39's and A67's.
   - Prove the path first. From the profile's realpath, every component must exist with the expected
     type and none may be a link, and the file's realpath must be its literal path (PATHS:6-37).
   - Open the database read-only and set `PRAGMA busy_timeout = 100`. Close it right after the read,
@@ -484,7 +561,8 @@ is upstream's vendored Effect 4.1.5. kiln's paths are relative to this worktree 
 ## Settings and models
 
 - **A42.** Write settings only with `session/set_config_option {sessionId, configId, value}`, adding
-  `"type":"boolean"` for a boolean option (RT:2248-2308). Skip a write whose value is already
+  `"type":"boolean"` last for a boolean option (RT:2248-2308;
+  `packages/effect-acp/src/_generated/schema.gen.ts:2962-2980`). Skip a write whose value is already
   current. Refuse an unlisted value locally with `-32602`. The one exception is an unlisted model id
   that starts with a listed id plus `-`. It is sent as it is, and the longest such listed id wins.
   The example is 1.3's `gemini-3.8-flash-high` against `gemini-3.8-flash` (RT:1902-1958;
@@ -492,10 +570,14 @@ is upstream's vendored Effect 4.1.5. kiln's paths are relative to this worktree 
   when agy reported modes but offers no `category: "mode"` select option, and skip the current mode
   there too (RT:2948-2978).
 - **A43.** Order: model, then the other options in order (thinking level), then mode, then a plan
-  switch. ADAPTER:8176-8453.
+  switch (ADAPTER:8176-8453). They go when a session opens. After that they go only right before a
+  turn's prompt, when what is picked isn't what was written last. A steer writes none (ADAPTER:8455-8462,
+  9563-9589).
 - **A44.** Modes: full access and auto-accept edits are sent as `default` ("the agy CLI rejects
   yolo and auto_edit"), Auto as `auto` only when offered (else `default`), approval required as
-  `default`. kiln answers approvals itself from the chosen mode (A47). ACP:156-184.
+  `default`. kiln answers approvals itself from the chosen mode (A47). A mode agy leaves by itself, such
+  as plan mode once the plan was approved, is taken as picked and not written back (ADAPTER:8633-8664).
+  ACP:156-184.
 - **A45.** The model list is the `model` option's choices, flattened; thinking levels are the
   option with category `thought_level`. A model the account doesn't offer fails with
   "unavailable for this Google account". The default model is A57's. ACP:238-252, 315-322.
@@ -514,7 +596,8 @@ is upstream's vendored Effect 4.1.5. kiln's paths are relative to this worktree 
 - **A47.** `session/request_permission` (ADAPTER:7390-7575):
   - A request for another session gets `cancelled` (ADAPTER:7392-7398).
   - A `toolCallId` starting `interaction_` is a question. Its options are the choices, and the answer
-    picks an option by id, else by a unique label. No usable answer gets `cancelled` (PROTO:68-73,
+    picks an option by id, else by a unique label. kiln shows each choice by its label, with its id where
+    two share one, and sends back the id of the one picked. No usable answer gets `cancelled` (PROTO:68-73,
     138-185; ADAPTER:7408-7427).
   - Otherwise policy decides. A deny always wins. In Auto and in Auto-accept edits, kiln's own MCP
     tools are allowed when there is no approval policy or it is `never`. In Auto, everything else
@@ -540,7 +623,12 @@ is upstream's vendored Effect 4.1.5. kiln's paths are relative to this worktree 
   ancestor. A dangling link or an unreadable entry counts as outside. Read at most 8 MiB, as strict
   UTF-8 with no NUL, dropping a byte-order mark. `line` is 1-indexed and `limit` counts lines. Answer
   `{"content"}`. Errors: `-32602` outside the folders, `-32002` not found, `-32602` not text or too
-  large, `-32603` a failed read. CLIENTFILES:8-111.
+  large, `-32603` a failed read. Params the request's schema refuses, such as a `line` or a `limit` that
+  isn't a whole number of 0 or more, get `-32603` "Internal error"
+  (`packages/effect-acp/src/_generated/schema-v1.gen.ts:2121-2162`;
+  `packages/effect-acp/src/protocol.test.ts:837-841`). A subagent reads through a `client_view_file` call
+  that agy never completes, and then fails with the next step's error. One kiln served counts as
+  completed (PROTO:298-377; ADAPT:165-199). CLIENTFILES:8-111.
 - **A49.** `fs/write_text_file`, `terminal/*` and unknown requests get `-32601` with the message
   `Method not found: <method>`. Unknown notifications are ignored. CLIENT:869-893;
   `packages/effect-acp/src/_internal/shared.ts:48-50`; `packages/effect-acp/src/errors.ts:379-384`.
@@ -552,7 +640,12 @@ is upstream's vendored Effect 4.1.5. kiln's paths are relative to this worktree 
     `{"action":{"action":"decline"}}`.
   - A URL elicitation that comes through those methods is declined. A form without
     `requestedSchema`, or one kiln can't parse, is declined. An unanswered form gets
-    `{"action":"cancel"}`, and an answered one gets `{"action":"accept","content":{...}}`.
+    `{"action":"cancel"}`, and an answered one gets `{"action":"accept","content":{...}}`. One sent after
+    Stop and before the next prompt gets `{"action":"cancel"}` (A38).
+  - Upstream answers any `elicitation/create` payload its schema refuses with `-32602` "Invalid payload
+    for ACP extension method 'elicitation/create'.", and a `data` that counts its issues (CLIENT:980-987).
+    kiln answers so only for a payload with no `mode`, without the `data`, and declines the others. agy
+    sends neither.
 - **A51.** Handle `config_option_update`, `available_commands_update`, `current_mode_update`,
   `plan`, `plan_update`, `plan_removed`, `tool_call`, `tool_call_update`, `agent_message_chunk`,
   `agent_thought_chunk`, `compaction_update`, `compaction_summary_chunk`, `usage_update`,
@@ -665,7 +758,7 @@ is upstream's vendored Effect 4.1.5. kiln's paths are relative to this worktree 
 - `t3-runtime-modes.json` in the profile (DRV:189-200, 596-604). kiln keeps its own state outside the
   profile (Decisions).
 - A10's 16 MiB stdout line cap (AUTHSUP:38, 689-693). kiln never cuts a harness's line
-  (`crates/kiln/src/harness/session.rs:3709-3714`), and neither agy nor Google can observe the cap.
+  (`crates/kiln/src/harness/session.rs`, `whole_lines`), and neither agy nor Google can observe the cap.
 - t3code's own prompt wrappers (`<t3_code_instructions>`, `<runtime_info>`, `<external_*>`) and
   product names, and their layout (A64). kiln uses its own text, laid out as for every harness.
 - t3code's product machinery around agy (Decisions, scope): its model manifest fetched from GitHub
@@ -685,6 +778,5 @@ is upstream's vendored Effect 4.1.5. kiln's paths are relative to this worktree 
   (ADAPTER:7864-7874, 10966-10975), and a transcript read that sends `session/load` with no prompt
   after it (ADAPTER:10896-10910). kiln has neither feature. Copy upstream's behaviour if kiln builds
   one. kiln's rewind and its moves come closest. A rewind starts agy again on a new session and sends
-  the conversation so far as the next prompt (`crates/kiln/src/harness/session.rs:3930-3938`). A move
-  sends the conversation it carried as the first text block of the next prompt
-  (`crates/kiln/src/harness/acp.rs:1186-1194`).
+  the conversation so far as the next prompt (`crates/kiln/src/harness/session.rs`). A move sends the
+  conversation it carried as the first text block of the next prompt (`crates/kiln/src/harness/acp.rs`).

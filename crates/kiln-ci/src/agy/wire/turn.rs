@@ -190,7 +190,7 @@ fn native(o: &Map<String, Value>, keys: &[&str]) -> bool {
     sound && keys.iter().find_map(|k| o.get(*k)).and_then(Value::as_str).is_some_and(|c| !trim(c).is_empty())
 }
 
-/// A command in an input's `command`, or its `executable` (packages/provider-acp/src/server/runtimeModel.ts:562-588).
+/// A command in an input's `command`, or its `executable` (packages/provider-acp/src/server/runtimeModel.ts:562-586).
 fn direct_command(o: &Map<String, Value>) -> bool {
     let words = |v: &Value| match v {
         Value::String(s) => !trim(s).is_empty(),
@@ -206,7 +206,7 @@ fn direct_command(o: &Map<String, Value>) -> bool {
 enum Child {
     Pending,
     Running,
-    /// Its records prove no work of it (ADAPTER:4377-4409).
+    /// Its records prove no work of it (ADAPTER:4377-4408).
     Idle,
     Failed,
 }
@@ -290,7 +290,7 @@ impl Turn {
     }
 
     /// A prompt goes: a new turn's, or a steer into the one that is open, which it carries on past a prompt that was
-    /// already answered (ADAPTER:9692-9743, 9881-9903, 10034-10062).
+    /// already answered (ADAPTER:9676-9754, 9890-9898, 10032-10055).
     pub fn prompted(&mut self, now: i64) {
         let fresh = !self.open;
         if fresh {
@@ -318,7 +318,7 @@ impl Turn {
     }
 
     /// The newest prompt ended with no failure: the turn ends, or agy's work holds it. `looked` is what agy's records
-    /// say now ([`Self::calls`]), where they can be read (ADAPTER:9442-9471).
+    /// say now ([`Self::calls`]), where they can be read (ADAPTER:9426-9473).
     pub fn settled(&mut self, ended: Ended, looked: Option<&Looked>, now: i64) -> Vec<Act> {
         if !self.open {
             return Vec::new();
@@ -448,7 +448,7 @@ impl Turn {
                 if self.tools.values().any(|t| t.running() && t.awaited()) && !self.holds(true) {
                     return self.end(ended);
                 }
-                // Something else holds it: its silence is counted again once that clears (ADAPTER:8920-8924).
+                // Something else holds it: its silence is counted again once that clears (ADAPTER:8925-8926).
                 self.quiet_since = now;
             }
         }
@@ -492,7 +492,7 @@ impl Turn {
         !self.asking.is_empty() || self.tools.values().any(|t| t.running() && t.outlives() && !(but_commands && t.awaited())) || (self.reads && self.children.values().any(|c| c.at_work()))
     }
 
-    /// The children its records prove no work of are done, or wait for guidance (ADAPTER:4377-4409).
+    /// The children its records prove no work of are done, or wait for guidance (ADAPTER:4377-4408).
     fn idle(&mut self, looked: Option<&Looked>) {
         let Some(looked) = looked.filter(|_| self.reads) else { return };
         for call in looked.asked.iter().filter(|call| !looked.at_work.contains(call)) {
@@ -583,7 +583,7 @@ impl Turn {
                         Status::Running | Status::Completed => Child::Running,
                     };
                     let child = self.children.entry(id.to_owned()).or_insert(said);
-                    // One that's done isn't at work again (ADAPTER:3726-3733).
+                    // One that's done isn't at work again (ADAPTER:3716-3723).
                     if child.at_work() || !said.at_work() {
                         *child = said;
                     }

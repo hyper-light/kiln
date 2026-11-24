@@ -245,13 +245,13 @@ fn agy_t3code_a37_a_new_message_steers_or_waits_and_never_cancels() {
 
 #[test]
 fn agy_t3code_a37_a_slash_command_waits_for_the_turn_and_compaction_takes_no_steers() {
-    // apps/server/src/orchestration-v2/CommandPolicy.test.ts:255-263.
+    // apps/server/src/orchestration-v2/CommandPolicy.test.ts:256-277.
     for (text, command) in [("/compact", true), ("/context", true), (" /context all\n", true), ("/plugin:review-pr 12", true), ("/home/me/x.ts fails", false), ("/ context", false), ("$skill /context", false), ("/", false), ("", false)] {
         assert_eq!(slash_command(text, 0), command, "{text}");
         assert_eq!(during(true, true, false, slash_command(text, 0)), if command { During::Wait } else { During::Steer }, "{text}");
     }
     assert!(!slash_command("/context", 1), "with an attachment it's an ordinary message");
-    // CommandPolicy.test.ts:279-303: a running `/compact` or `/logout` takes no steers.
+    // CommandPolicy.test.ts:279-301: a running `/compact` or `/logout` takes no steers.
     assert!(["/compact", " /LOGOUT "].into_iter().all(|t| maintenance(t, 0) && during(true, true, false, maintenance(t, 0)) == During::Wait));
     assert!(!maintenance("/compact now", 0) && !maintenance("/compact", 1) && !maintenance("/goal ship", 0));
 }

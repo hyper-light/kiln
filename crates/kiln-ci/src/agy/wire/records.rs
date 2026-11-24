@@ -130,7 +130,7 @@ fn unread_wake(os: Os, files: &dyn Files, root: &str, session: &str) -> Option<b
     }))
 }
 
-/// The last line of the session's transcript: its step's type and content (CHILD:711-752, 309-319).
+/// The last line of the session's transcript: its step's type and content (CHILD:711-750, 309-319).
 fn last_step(os: Os, files: &dyn Files, root: &str, session: &str) -> Option<(String, Option<String>)> {
     let (path, at) = managed(os, files, root, &generated(session, &["logs", "transcript.jsonl"]), true)?;
     for most in TAILS {
@@ -160,7 +160,7 @@ fn last_step(os: Os, files: &dyn Files, root: &str, session: &str) -> Option<(St
 }
 
 /// A message in a conversation's inbox: who sent it, and where a call of the sender's launched the conversation,
-/// that call (CHILD:500-519, 588-595).
+/// that call (CHILD:500-523, 578-586).
 struct Message {
     sender: String,
     /// The calling conversation where it's named, the call's id and its name.
@@ -187,7 +187,7 @@ impl Message {
         Some(Message { sender, call })
     }
 
-    /// The id of the `invoke_subagent` call of `root`'s that launched the conversation it's in (CHILD:588-595).
+    /// The id of the `invoke_subagent` call of `root`'s that launched the conversation it's in (CHILD:578-586).
     fn launch(&self, root: &str) -> Option<&str> {
         let (from, id, name) = self.call.as_ref()?;
         (self.sender == root && from.as_deref().is_none_or(|f| f == root) && name == "invoke_subagent").then_some(id)
@@ -195,7 +195,7 @@ impl Message {
 }
 
 /// A conversation's inbox; none where it's past its bound or has a message that can't be read, so that nothing is
-/// proven (CHILD:533-550).
+/// proven (CHILD:539-556).
 fn inbox(os: Os, files: &dyn Files, root: &str, conversation: &str) -> Option<Vec<Message>> {
     let folder = generated(conversation, &["messages"]);
     let Some((path, _)) = managed(os, files, root, &folder, false) else { return Some(Vec::new()) };
@@ -208,7 +208,7 @@ fn inbox(os: Os, files: &dyn Files, root: &str, conversation: &str) -> Option<Ve
 
 /// A67: the calls of `calls` whose children still work. agy 1.5's children outlive the call that launched them, and agy
 /// reports no end for them: one is done, or waits for guidance, once its message is in the session's inbox, or its
-/// record says it was killed. None where the records prove nothing (CHILD:552-567, 597-617, 779-822).
+/// record says it was killed. None where the records prove nothing (CHILD:560-576, 588-609, 779-822).
 pub fn children_at_work(os: Os, files: &dyn Files, profile: &str, session: &str, calls: &[String]) -> Option<Vec<String>> {
     if !native_id(session) {
         return None;
@@ -231,7 +231,7 @@ pub fn children_at_work(os: Os, files: &dyn Files, profile: &str, session: &str,
     Some(at_work)
 }
 
-/// A subagent's record says it was killed; none where it has no record that can be read (CHILD:597-617, 805-807).
+/// A subagent's record says it was killed; none where it has no record that can be read (CHILD:588-609, 805-807).
 fn killed(os: Os, files: &dyn Files, root: &str, folder: &[&str], child: &str) -> Option<bool> {
     let name = format!("{child}.json");
     let record = json_at(os, files, root, &folder.iter().copied().chain([name.as_str()]).collect::<Vec<_>>())?;
@@ -303,7 +303,7 @@ mod tests {
 
     #[test]
     fn agy_t3code_a39_the_limits_of_a_pending_replys_reads() {
-        // CHILD:38, 671-752: past a bound a file proves nothing.
+        // CHILD:38, 671-750: past a bound a file proves nothing.
         let message = |id: &str| json!({"id": id, "priority": "MESSAGE_PRIORITY_HIGH", "sender": "s"}).to_string();
         let mut many = profile(&[]);
         for i in 0..257 {
@@ -363,8 +363,8 @@ mod tests {
 
     #[test]
     fn agy_t3code_a67_a_child_works_until_its_message_is_in_the_sessions_inbox() {
-        // apps/server/src/orchestration-v2/Adapters/AntigravityAdapterV2.test.ts:1994-2054, and
-        // AntigravityChildWork.test.ts:435-444: a follow-up message is no launch.
+        // apps/server/src/orchestration-v2/Adapters/AntigravityAdapterV2.test.ts:2013-2071, and
+        // AntigravityChildWork.test.ts:443-452: a follow-up message is no launch.
         let mut fake = one_child();
         assert_eq!(at_work(&fake, &["call_research"]), ["call_research"]);
         assert_eq!(at_work(&fake, &["call_other"]), Vec::<String>::new());
@@ -392,7 +392,7 @@ mod tests {
 
     #[test]
     fn agy_t3code_a67_records_that_cant_be_read_prove_no_child_at_work() {
-        // CHILD:533-550, 552-567, 779-822.
+        // CHILD:539-556, 560-576, 779-822.
         assert_eq!(at_work(&profile(&[]), &["call_research"]), Vec::<String>::new(), "no records");
         let mut unreadable = one_child();
         put(&mut unreadable, "messages/odd.json", "not json");

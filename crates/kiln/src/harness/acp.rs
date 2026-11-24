@@ -6433,7 +6433,7 @@ mod tests {
     }
 
     /// agy-t3code A39, A38: a command agy awaits holds its turn past its prompt. A message then goes into it, Stop sends
-    /// `session/cancel` and ends it (ADAPTER:4339-4375, 10737-10776; AntigravityAdapterV2.test.ts:2089-2130), and one that
+    /// `session/cancel` and ends it (ADAPTER:4339-4375, 10737-10776; AntigravityAdapterV2.test.ts:2104-2131), and one that
     /// ends by itself ends with agy's reply.
     #[test]
     fn agy_t3code_a39_a_command_agy_awaits_holds_its_turn() -> anyhow::Result<()> {
@@ -6654,7 +6654,7 @@ mod tests {
     }
 
     /// agy-t3code A67: a subagent agy's records show at work holds the turn until they show it done
-    /// (ADAPTER:4339-4409).
+    /// (ADAPTER:4339-4408).
     #[test]
     fn agy_t3code_a67_a_subagent_at_work_holds_its_turn() -> anyhow::Result<()> {
         let mut a = Acp::from_spec(&agy_spec());
