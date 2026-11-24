@@ -97,6 +97,9 @@ fn step18_a_microvms_harness_homes_are_its_volumes_on_any_machine() -> anyhow::R
     let knowledge_home = agy.host_of("/home/antigravity/.gemini/antigravity-cli").ok_or_else(|| anyhow::anyhow!("no host path"))?;
     let dirs = crate::harness::homes::Dirs::microvm(&agy.host_env()).ok_or_else(|| anyhow::anyhow!("no home"))?;
     anyhow::ensure!(dirs.harness_homes().contains(&knowledge_home), "{:?}", dirs.harness_homes());
+    let profile = kiln_ci::agy::Profile::of(kiln_ci::agy::Os::Linux, "/home/antigravity/.local/state/kiln", kiln_ci::agy::ACCOUNT);
+    let profile_home = agy.host_of(&profile.dir).ok_or_else(|| anyhow::anyhow!("no host path"))?;
+    anyhow::ensure!(dirs.harness_homes().contains(&profile_home), "{:?}", dirs.harness_homes());
     Ok(())
 }
 

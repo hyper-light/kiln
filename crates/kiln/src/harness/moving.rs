@@ -858,11 +858,16 @@ mod tests {
     }
 
     /// Antigravity's knowledge and Goose's memories, kept for every project: merged, the
-    /// knowledge that differs beside, Goose's memories entry by entry.
+    /// knowledge that differs beside, Goose's memories entry by entry. Antigravity's is in the profile
+    /// kiln runs it on, and nothing else of that goes (agy-t3code A2, A3).
     #[test]
     fn antigravitys_knowledge_and_gooses_memories_merge_into_the_ones_there() -> anyhow::Result<()> {
+        use kiln_ci::agy::{ACCOUNT, Profile};
         let (_t, a, b) = machines()?;
-        let (ka, kb) = (a.join(".gemini").join("antigravity-cli"), b.join(".gemini").join("antigravity-cli"));
+        let os = crate::harness::agy_launch::os();
+        let own = |home: &Path| PathBuf::from(Profile::of(os, &home.join(".local").join("state").join("kiln").to_string_lossy(), ACCOUNT).app_data(os));
+        let (ka, kb) = (own(&a), own(&b));
+        write(&ka.join("antigravity-oauth-token"), SECRET)?;
         write(&ka.join("knowledge").join("ki-1").join("metadata.json"), r#"{"title":"kiln deploys","v":2}"#)?;
         write(&ka.join("knowledge").join("ki-1").join("artifacts").join("overview.md"), "deploys need approval")?;
         write(&ka.join("knowledge").join("knowledge.lock"), "")?;
@@ -872,12 +877,13 @@ mod tests {
         let carry = Carry::Words { text: "moved".into() };
         let home = homes::pack("antigravity", &Dirs::at(&a, &[]), Some("c1"), "/a/w", &[], None);
         let pkg = over_the_wire(&pack("k4", Spec { kind: "antigravity".into(), ..Spec::default() }, "/b/w", "lab-a", "/a/w", carry.clone(), Vec::new(), State::default()).with_home(home))?;
-        assert!(!serde_json::to_string(&pkg)?.contains("a conversation"));
+        let carried = serde_json::to_string(&pkg)?;
+        assert!(!carried.contains("a conversation") && !carried.contains(SECRET));
         let said = install_home_in(&pkg, &Dirs::at(&b, &[]), "/b/w", true);
         assert_eq!(read(&kb.join("knowledge").join("ki-1").join("metadata.json")), r#"{"title":"kiln deploys","v":1}"#);
         assert_eq!(read(&kb.join("knowledge").join("ki-1").join("metadata.from-lab-a.json")), r#"{"title":"kiln deploys","v":2}"#);
         assert_eq!(read(&kb.join("knowledge").join("ki-1").join("artifacts").join("overview.md")), "deploys need approval");
-        assert!(!kb.join("knowledge").join("knowledge.lock").exists() && !kb.join("brain").exists() && !kb.join("conversations").exists());
+        assert!(!kb.join("knowledge").join("knowledge.lock").exists() && !kb.join("brain").exists() && !kb.join("conversations").exists() && !kb.join("antigravity-oauth-token").exists());
         assert!(said.iter().any(|s| s.starts_with("Antigravity's knowledge came from lab-a: 1 file new here; 1 differs here")), "{said:?}");
 
         let (ga, gb) = (a.join(".config").join("goose"), b.join(".config").join("goose"));
