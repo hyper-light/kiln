@@ -3347,7 +3347,7 @@ async fn flush(s: &Session, sink: &Sink, stdin: Option<&crate::memory::queue::Se
 /// closed channel is always ready, so it would be chosen first on every turn of the loop, which
 /// would spin without ever yielding (starving every task on its thread, the one that reaps the
 /// harness among them) and never see the other pipe close or the process exit.
-async fn pipe(rx: &crate::memory::queue::Receiver<Vec<u8>>, open: bool) -> Option<Vec<u8>> {
+pub(super) async fn pipe(rx: &crate::memory::queue::Receiver<Vec<u8>>, open: bool) -> Option<Vec<u8>> {
     if open { rx.recv().await.ok() } else { std::future::pending().await }
 }
 
@@ -3366,6 +3366,8 @@ enum Ev {
     Tick,
     /// Headroom has room for work it held (docs/headroom.md).
     Room,
+    /// Antigravity's account signs in or out, which stops its processes (agy-t3code A26, A30).
+    AccountStop,
 }
 
 /// Resolve the epoch in the actor's own turn, after any earlier handover or fence.
@@ -3435,6 +3437,8 @@ enum Done {
     Run { job: String, code: Option<i32>, output: String },
     /// The answer for one client.
     Reply { client: String, value: serde_json::Value },
+    /// How it went, said in the session's timeline.
+    Said { level: Level, text: String },
 }
 
 /// Longest a run of the harness's CLI may take.
@@ -3445,7 +3449,7 @@ pub(crate) const RUN_TIMEOUT: Duration = Duration::from_secs(120);
 /// (`sandbox::container`), which an engine may take seconds over (Docker Desktop: w-k90-containers' r49, its container
 /// still listed after the session read ended), and a session must never read ended while its container is still there
 /// (docs/agentic.md W9).
-fn ended_within(container: bool) -> Duration {
+pub(super) fn ended_within(container: bool) -> Duration {
     if container { Duration::from_secs(60) } else { Duration::from_secs(5) }
 }
 
@@ -3528,6 +3532,15 @@ impl Ran {
             }
         }
     }
+}
+
+/// The turn its harness's end cut short, first in its queue, to be picked up as it starts again.
+fn queue_pick_up(core: &mut Core) {
+    if core.state.queue.first().is_some_and(|q| q.text == PICK_UP) {
+        return;
+    }
+    let now = Core::now();
+    core.state.queue.insert(0, super::model::QueueItem { id: format!("{}again-{now}", super::core::KEEP_ID), text: PICK_UP.to_owned(), at: now, attachments: Vec::new(), overrides: None, reply_to: None });
 }
 
 /// What kiln does once a harness's run ended ([`again`]).
@@ -3735,7 +3748,7 @@ fn read_tail(p: &std::path::Path, since: Option<u64>) -> Option<(String, u64, bo
 /// pending, the session never took its queue again, and the rest of that line was read as a line of
 /// its own.) `scanned`: how much of `buf` is known to hold no newline, so a long line that comes in
 /// pieces is searched once, not once a piece.
-fn whole_lines(buf: &mut Vec<u8>, scanned: &mut usize) -> Vec<Vec<u8>> {
+pub(super) fn whole_lines(buf: &mut Vec<u8>, scanned: &mut usize) -> Vec<Vec<u8>> {
     let mut lines = Vec::new();
     let (mut taken, mut at) = (0usize, (*scanned).min(buf.len()));
     while let Some(nl) = buf.get(at..).and_then(|rest| rest.iter().position(|b| *b == b'\n')) {
@@ -3899,6 +3912,9 @@ impl Done {
         match self {
             Self::Run { job, code, output } => adapter.run_done(core, &job, code, &output),
             Self::Reply { client, value } => core.reply(client, value),
+            Self::Said { level, text } => {
+                core.upsert(&format!("said:{}", Core::now()), None, super::model::Body::Notice { level, text });
+            }
         }
     }
 }
@@ -4085,6 +4101,17 @@ fn effects(s: &Arc<Session>, kind: &'static Kind, files: &Files, done: &crate::m
                 crate::rt::spawn(async move {
                     let output = super::agy_quota::answer(&method, fresh).await;
                     let _ = tx.send(Done::Run { job: super::agy_quota::JOB.to_owned(), code: Some(0), output }).await;
+                });
+            }
+            // It stops this session too, with the account's others; its loop, which outlives its process, says how it went.
+            super::core::Effect::AgySignOut => {
+                let tx = done.clone();
+                crate::rt::spawn(async move {
+                    let said = match super::agy_account::sign_out().await {
+                        Ok(()) => Done::Said { level: Level::Info, text: "Signed out of Antigravity.".to_owned() },
+                        Err(text) => Done::Said { level: Level::Error, text },
+                    };
+                    let _ = tx.send(said).await;
                 });
             }
         }
@@ -5591,6 +5618,8 @@ async fn drive(s: Arc<Session>, kind: &'static Kind, ctl_rx: crate::memory::queu
     let mut again_at: Option<Instant>;
     let mut ours = false;
     let mut picks_up = false;
+    // A sign-in of its account's stopped it with something waiting to go to it: it starts again once that is over.
+    let mut account_wait: bool;
     // A message that arrived while the process was down, sent once it is back.
     let mut carry: Vec<Command> = Vec::new();
     // Skill runs sent while there was no room on its machine for it to go to work: run once there
@@ -5863,6 +5892,8 @@ async fn drive(s: Arc<Session>, kind: &'static Kind, ctl_rx: crate::memory::queu
             }
         };
         again_at = None;
+        account_wait = false;
+        let mut account_stop = false;
         // What kiln's restart rule reads of this run ([`Ran`]): one taken over across an upgrade
         // isn't a start, so it times none.
         let mut ran = Ran { launched: spawned.is_ok(), again: std::mem::take(&mut ours), picking_up: std::mem::take(&mut picks_up), ..Ran::default() };
@@ -5949,6 +5980,9 @@ async fn drive(s: Arc<Session>, kind: &'static Kind, ctl_rx: crate::memory::queu
                 let mut boundary = p.boundary();
                 // agy as a process of this machine's, which it stops as t3code does (agy-t3code A59, W7).
                 let agy_group = if kind.id == "antigravity" { p.host_pid() } else { None };
+                // Its place among its account's processes, and what it says of the account (agy-t3code A26, A29, A30).
+                let account = agy_group.map(|_| run_dir.as_ref().and_then(super::agy_launch::RunDir::running).unwrap_or_else(super::agy_account::Running::adopted));
+                let mut heard = super::agy_account::Heard::default();
                 loop {
                     for job in jobs.previews.drain(..) {
                         let tx = pv_tx.clone();
@@ -5988,6 +6022,7 @@ async fn drive(s: Arc<Session>, kind: &'static Kind, ctl_rx: crate::memory::queu
                         l = linking => Ev::Linked(l),
                         _ = crate::rt::sleep_until(next_tick).fuse() => Ev::Tick,
                         () = held_room(&s.core).fuse() => Ev::Room,
+                        () = super::agy_account::stopped(account.as_ref().filter(|_| !account_stop)).fuse() => Ev::AccountStop,
                     };
                     let Some((ev, control)) = owned_event(&s, ev) else { continue };
                     match ev {
@@ -6474,6 +6509,11 @@ async fn drive(s: Arc<Session>, kind: &'static Kind, ctl_rx: crate::memory::queu
                             let mut core = s.core.lock();
                             adapter.drain(&mut core);
                         }
+                        // Closed as agy's sessions are, its exit then taken as any other.
+                        Ev::AccountStop => {
+                            account_stop = true;
+                            s.core.lock().effects.push(super::core::Effect::Stop { force: false });
+                        }
                         Ev::Exit(c) => {
                             code = c;
                             // Read what is left on stdout (the last lines often explain the exit).
@@ -6623,6 +6663,9 @@ async fn drive(s: Arc<Session>, kind: &'static Kind, ctl_rx: crate::memory::queu
                     let open = turn_open(status, was);
                     // Ready: its session open, its first answer.
                     ran.saw(status, kind.id, (!adopted).then(|| launching.elapsed()));
+                    if account.is_some() {
+                        heard.look(ran.ready, s.core.lock().state.exit.as_ref().and_then(|x| x.error.as_deref()));
+                    }
                     ran.turned |= was && !open;
                     s.turn_open.store(open, std::sync::atomic::Ordering::Relaxed);
                     if session != last_session || queue != last_queue || pause != last_pause || open != was {
@@ -6635,7 +6678,9 @@ async fn drive(s: Arc<Session>, kind: &'static Kind, ctl_rx: crate::memory::queu
                 // What agy left in its group ends with it, and its run folder goes (agy-t3code A59, A6).
                 if let Some(pid) = agy_group {
                     super::agy_launch::ended(pid);
+                    heard.look(ran.ready, s.core.lock().state.exit.as_ref().and_then(|x| x.error.as_deref()));
                 }
+                drop(account);
                 if let Some(dir) = run_dir.take() {
                     dir.remove().await;
                 }
@@ -6710,6 +6755,25 @@ async fn drive(s: Arc<Session>, kind: &'static Kind, ctl_rx: crate::memory::queu
         ran.cut = s.turn_open.load(std::sync::atomic::Ordering::Relaxed);
         let slowest = ready_slowest(kind.id);
         match again(ran, slowest) {
+            // Its account's sign-in or sign-out stopped it, or kept it from starting: no end of its own. What waits to
+            // go to it (the turn that was cut first) goes once a sign-in is over; with nothing waiting, and after a
+            // sign-out, it starts at its next message, as t3code's sessions do (agy-t3code A26, A30).
+            _ if account_stop || (kind.id == "antigravity" && error.as_deref() == Some(kiln_ci::agy::account::IN_PROGRESS)) => {
+                picks_up = ran.cut;
+                {
+                    let mut core = s.core.lock();
+                    if ran.cut {
+                        queue_pick_up(&mut core);
+                    }
+                    let waits = !carry.is_empty() || (!core.state.queue.is_empty() && core.state.pause.is_none() && !core.hold);
+                    account_wait = waits && super::agy_account::goes_on();
+                    let then = if account_wait { "this one goes on once that is over" } else { "this one starts again with its next message" };
+                    core.upsert(&format!("account-stop:{}", Core::now()), None, super::model::Body::Notice { level: Level::Info, text: format!("Antigravity is signing in or out on this machine, which stops its agents there: {then}.") });
+                    core.touch_state();
+                }
+                flush(&s, &sink, None).await;
+                on_change();
+            }
             Again::After(wait) => {
                 again_at = Instant::now().checked_add(wait);
                 picks_up = ran.cut;
@@ -6721,8 +6785,8 @@ async fn drive(s: Arc<Session>, kind: &'static Kind, ctl_rx: crate::memory::queu
                     }
                     let then = if ran.cut { ", and picks up the turn it was on" } else { "" };
                     core.upsert(&format!("harness-again:{now}"), None, super::model::Body::Notice { level: Level::Warn, text: format!("Its process ended ({}). kiln starts it again{then}: its conversation goes on.", ended_how(code)) });
-                    if ran.cut && !core.state.queue.first().is_some_and(|q| q.text == PICK_UP) {
-                        core.state.queue.insert(0, super::model::QueueItem { id: format!("{}again-{now}", super::core::KEEP_ID), text: PICK_UP.to_owned(), at: now, attachments: Vec::new(), overrides: None, reply_to: None });
+                    if ran.cut {
+                        queue_pick_up(&mut core);
                     }
                     core.touch_state();
                 }
@@ -6773,11 +6837,12 @@ async fn drive(s: Arc<Session>, kind: &'static Kind, ctl_rx: crate::memory::queu
                 flush(&s, &sink, None).await;
             }
             // Its process ended without anyone ending it: it starts again when its wait is over.
-            let due = again_at;
+            let (due, account) = (again_at, account_wait);
             let mut woke = false;
             let wake = async move {
                 match due {
                     Some(at) => crate::rt::sleep(at.saturating_duration_since(Instant::now())).await,
+                    None if account => super::agy_account::reopened().await,
                     None => futures::future::pending::<()>().await,
                 }
             };
@@ -6788,6 +6853,7 @@ async fn drive(s: Arc<Session>, kind: &'static Kind, ctl_rx: crate::memory::queu
                 f = fx_rx.recv().fuse() => Ev::Fx(f.ok()),
                 () = wake.fuse() => {
                     again_at = None;
+                    account_wait = false;
                     woke = true;
                     Ev::Ctl(Some(Ctl::Cmd(Box::new(Command::Restart))))
                 }

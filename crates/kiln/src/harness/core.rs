@@ -549,6 +549,9 @@ pub enum Effect {
     /// `fresh`, a new read; else a good result kept will do. The result comes back as a run's end
     /// (`run_done`) under `harness::agy_quota::JOB`.
     AgyLimits { method: String, fresh: bool },
+    /// Sign this machine's Antigravity account out (`/logout` as a person's message; agy-t3code A30): its sessions stop
+    /// for it, this one's among them, and how it went is said here.
+    AgySignOut,
 }
 
 /// The output of a task kiln keeps itself (a harness that streams it rather than writing a

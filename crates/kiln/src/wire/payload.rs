@@ -1165,6 +1165,8 @@ pub enum FromServer {
     UserEnv { req: u64, ask: crate::harness::agentenv::Ask },
     /// `HarnessInstall`: how its managed install of a harness stands, or one started (agy-t3code A12 to A18).
     HarnessInstall { req: u64, ask: crate::harness::agy_install::Ask },
+    /// `HarnessAccount`: this machine's Antigravity account, read, signed in or signed out (agy-t3code A26 to A30).
+    HarnessAccount { req: u64, ask: crate::harness::agy_account::Ask },
 }
 
 impl Carries for ServerMsg {
@@ -1241,6 +1243,13 @@ impl Carries for ServerMsg {
             ServerMsg::Volumes { req, json } => FromServer::Volumes { req, ask: payload(W, "Volumes", &json).map_err(|e| e.waits(Waits::Asking(req)))? },
             ServerMsg::UserEnv { req, json } => FromServer::UserEnv { req, ask: payload(W, "UserEnv", &json).map_err(|e| e.waits(Waits::Asking(req)))? },
             ServerMsg::HarnessInstall { req, json } => FromServer::HarnessInstall { req, ask: payload(W, "HarnessInstall", &json).map_err(|e| e.waits(Waits::Asking(req)))? },
+            // It may carry an API key or a sign-in's answer: read straight into its type, with no copy kept for its unknown
+            // fields, its words wiped once read; what can't be read is refused as any payload is.
+            ServerMsg::HarnessAccount { req, mut json } => {
+                let ask = serde_json::from_str(&json).or_else(|_| payload(W, "HarnessAccount", &json).map_err(|e| e.waits(Waits::Asking(req))));
+                crate::secrets::lessor::wipe_text(&mut json);
+                FromServer::HarnessAccount { req, ask: ask? }
+            }
             m @ (ServerMsg::Welcome { .. }
             | ServerMsg::Refused { .. }
             | ServerMsg::Assign(_)

@@ -339,6 +339,7 @@ classes! {
         ServerMsg::UserEnv { .. } => Class::Ask,
         ServerMsg::RunnerRole { .. } => Class::Handshake,
         ServerMsg::HarnessInstall { .. } => Class::Ask,
+        ServerMsg::HarnessAccount { .. } => Class::Ask,
     }
 }
 
