@@ -298,6 +298,7 @@ dropped by a later migration, is listed too, and says so.
 | `trail_nodes` | `crates/kiln/src/store/migrations/20261031-0300_w27_trail.sql` |  |  |
 | `trail_signatures` | `crates/kiln/src/store/migrations/20261031-0300_w27_trail.sql` |  |  |
 | `trail_subjects` | `crates/kiln/src/store/migrations/20261031-0300_w27_trail.sql` |  |  |
+| `trajectory_metadata_blob` | `crates/kiln/src/harness/agy_account/tests.rs` |  | yes |
 | `transcript_archives` | `crates/kiln/src/store/migrations/20261021-1200_t10_blobs.sql` |  |  |
 | `transcript_segments` | `crates/kiln/src/store/migrations/20261021-1200_t10_blobs.sql` |  |  |
 | `transfer_refusals` | `crates/kiln/src/store/migrations/20261030-0100_w27_custody.sql` |  |  |

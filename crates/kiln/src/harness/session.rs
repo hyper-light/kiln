@@ -6678,12 +6678,15 @@ async fn drive(s: Arc<Session>, kind: &'static Kind, ctl_rx: crate::memory::queu
                 // What agy left in its group ends with it, and its run folder goes (agy-t3code A59, A6).
                 if let Some(pid) = agy_group {
                     super::agy_launch::ended(pid);
-                    heard.look(ran.ready, s.core.lock().state.exit.as_ref().and_then(|x| x.error.as_deref()));
                 }
-                drop(account);
                 if let Some(dir) = run_dir.take() {
                     dir.remove().await;
                 }
+                // Its last words on its account, before its end takes their place (agy-t3code A29).
+                if account.is_some() {
+                    heard.look(ran.ready, s.core.lock().state.exit.as_ref().and_then(|x| x.error.as_deref()));
+                }
+                drop(account);
                 *s.pid.lock() = None;
                 keep_ran_in(&s, &files, kept_in.as_deref()).await;
                 s.ended_run(code, boundary);

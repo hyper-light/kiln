@@ -587,6 +587,9 @@ struct Own {
     exit: Option<Option<i32>>,
 }
 
+/// How long what is left of its output is waited for once it has ended, as a session's is (`session`'s `Ev::Exit`).
+const LAST_WORDS: Duration = Duration::from_millis(300);
+
 /// What comes of one next.
 enum Came {
     /// Whole lines of its stdout, their line breaks with them; the last it said may have none.
@@ -667,24 +670,39 @@ impl Own {
                     }
                 }
                 Ev::Out(None) => {
-                    self.out_open = false;
-                    self.scanned = 0;
-                    let last = std::mem::take(&mut self.out);
+                    let last = self.last_lines();
                     if !last.is_empty() {
-                        return Came::Lines(vec![last]);
+                        return Came::Lines(last);
                     }
                 }
                 Ev::Err(Some(chunk)) => return Came::Err(chunk),
                 Ev::Err(None) => self.err_open = false,
-                // What it left in its group ends with it, and with that its output (A59).
                 Ev::Exit(code) => {
                     self.exit = Some(code);
-                    agy_launch::ended(self.p.pid);
+                    while let Ok(Ok(chunk)) = rt::timeout(LAST_WORDS, self.p.stdout.recv()).await {
+                        self.out.extend_from_slice(&chunk);
+                    }
+                    let last = self.last_lines();
+                    if !last.is_empty() {
+                        return Came::Lines(last);
+                    }
                 }
                 Ev::Code(code) => return Came::Code(code),
                 Ev::Due => return Came::Due,
             }
         }
+    }
+
+    /// Its output is over: what is left of it, the last line's end missing or not.
+    fn last_lines(&mut self) -> Vec<Vec<u8>> {
+        self.out_open = false;
+        let mut lines = whole_lines(&mut self.out, &mut self.scanned);
+        self.scanned = 0;
+        let rest = std::mem::take(&mut self.out);
+        if !rest.is_empty() {
+            lines.push(rest);
+        }
+        lines
     }
 
     /// Stopped where it hasn't ended, by force where A59 forces it; then its run folder, the files of the session it
@@ -694,7 +712,6 @@ impl Own {
             let why = if force { Stop::Forced } else { Stop::Close };
             agy_launch::stop(&mut self.p, why, ended_within(true)).await;
             let _ = rt::timeout(ended_within(false), &mut self.p.exit).await;
-            agy_launch::ended(self.p.pid);
         }
         self.run.remove().await;
         let (cwd, session) = (self.cwd, self.session);

@@ -1551,16 +1551,16 @@ mod tests {
         assert_eq!(upgraded_features(super::super::acp::FEATURES, super::super::acp::LEARNED, &now), now);
     }
 
-    /// PROV:508-538: an account signed out takes its models with it, told as new ones are, and once.
+    /// PROV:508-538: an account signed out takes its models with it, and no other harness's.
     #[test]
     fn agy_t3code_a29_models_go_with_the_account_they_were_of() {
         let models = [super::super::model::ModelOption { id: "a29-model".into(), label: "a29".into(), ..Default::default() }];
+        note_models("a29-other", &models);
         note_models("a29-kind", &models);
         assert_eq!(models_of("a29-kind"), models);
         forget_models("a29-kind");
         assert!(models_of("a29-kind").is_empty());
-        forget_models("a29-kind");
-        assert!(models_of("a29-kind").is_empty());
+        assert_eq!(models_of("a29-other"), models);
     }
 
     /// A5: a process of Antigravity's with no conversation starts from its user's environment, with none of kiln's own.
