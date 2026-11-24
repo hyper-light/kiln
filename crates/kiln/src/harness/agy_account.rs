@@ -188,7 +188,7 @@ pub fn kept() -> Kept {
 fn kept_at(dir: &Path, before: &Path) -> Kept {
     let read = |path: PathBuf| std::fs::read_to_string(path).ok();
     if let Some(text) = read(dir.join(KEPT)) {
-        return Kept::read(Some(&text));
+        return Kept::read(Some(text.as_str()));
     }
     let key = read(before.join("method")).filter(|m| m.trim() == Method::GeminiApiKey.id()).and_then(|_| read(before.join("gemini-api-key")));
     key.map(|key| Kept::new(Method::GeminiApiKey, &key, "", "")).unwrap_or_default()

@@ -1246,7 +1246,7 @@ impl Carries for ServerMsg {
             // It may carry an API key or a sign-in's answer: read straight into its type, with no copy kept for its unknown
             // fields, its words wiped once read; what can't be read is refused as any payload is.
             ServerMsg::HarnessAccount { req, mut json } => {
-                let ask = serde_json::from_str(&json).or_else(|_| payload(W, "HarnessAccount", &json).map_err(|e| e.waits(Waits::Asking(req))));
+                let ask = serde_json::from_str::<crate::harness::agy_account::Ask>(&json).or_else(|_| payload(W, "HarnessAccount", &json).map_err(|e| e.waits(Waits::Asking(req))));
                 crate::secrets::lessor::wipe_text(&mut json);
                 FromServer::HarnessAccount { req, ask: ask? }
             }
