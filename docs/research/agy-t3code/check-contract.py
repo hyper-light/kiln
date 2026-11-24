@@ -192,6 +192,7 @@ ASSERT = [
     ("apps/server/src/provider/ProviderAuthService.ts", 318, 318, "Only a person can sign out of a provider from chat. Sign out in Settings."),
     ("apps/server/src/orchestration-v2/ProviderTurnStartService.ts", 774, 777, "providerMessage.scheduledTaskId === undefined"),
     ("apps/server/src/mcp/toolkits/thread/handlers.ts", 355, 355, "An agent must not turn a person's queued message into a provider sign-out."),
+    ("apps/server/src/orchestration-v2/CommandPolicy.ts", 71, 71, 'message.text.trim().toLowerCase() === "/logout"'),
     ("apps/server/src/provider/providerStatusCache.ts", 77, 95, "auth: input.cachedProvider.auth"),
     ("apps/server/src/provider/ProviderRegistry.ts", 302, 302, "preserve previously verified Google auth across restarts"),
     ("apps/server/src/provider/ProviderRegistry.ts", 313, 313, 'previousProvider.auth.status !== "authenticated"'),

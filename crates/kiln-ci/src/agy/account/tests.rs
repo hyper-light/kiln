@@ -373,6 +373,19 @@ fn agy_t3code_a30_only_a_whole_logout_message_signs_out() {
     assert!(!is_logout("/logout", 1));
 }
 
+/// CommandPolicy.ts:67-72 and ThreadMessageIntake.ts:99-123: no case of `/logout` is a waiting message's edit an agent
+/// may make, though only the lowercase one signs out (AUTH:690).
+#[test]
+fn agy_t3code_a30_logout_in_any_case_is_a_sign_out_prompt() {
+    for text in ["/logout", " /LOGOUT\n", "/LogOut\u{feff}"] {
+        assert!(is_sign_out_prompt(text, 0), "{text}");
+    }
+    assert!(!is_logout("/LOGOUT", 0), "it goes to agy");
+    for (text, attachments) in [("/logout", 1), ("/logout now", 0), ("logout", 0), ("please /logout", 0), ("", 0)] {
+        assert!(!is_sign_out_prompt(text, attachments), "{text}");
+    }
+}
+
 /// ProviderAuthService.test.ts:682-706 and ProviderTurnStartService.test.ts:3341-3405: a person's own `/logout` signs
 /// out. One an agent, kiln, a goal or a skill sent is refused, and any other message goes to agy whoever sent it.
 #[test]

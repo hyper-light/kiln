@@ -217,10 +217,10 @@ pub fn permission_control(meta: Option<&Value>, control: &str) -> bool {
     }
 }
 
-/// Whether command `c` edits a waiting message into Antigravity's `/logout` (agy-t3code A30).
+/// Whether command `c` edits a waiting message into Antigravity's `/logout`, in any case (agy-t3code A30).
 fn edits_into_logout(c: &super::model::Command) -> bool {
     match c {
-        super::model::Command::QueueEdit { text, attachments, .. } => kiln_ci::agy::account::is_logout(text, attachments.as_ref().map_or(0, Vec::len)),
+        super::model::Command::QueueEdit { text, attachments, .. } => kiln_ci::agy::account::is_sign_out_prompt(text, attachments.as_ref().map_or(0, Vec::len)),
         super::model::Command::AtState { command, .. } => edits_into_logout(command),
         _ => false,
     }
