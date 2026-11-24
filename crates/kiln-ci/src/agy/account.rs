@@ -119,22 +119,58 @@ pub enum SignedIn {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Since(u64);
 
-/// What a start, or a sign-out, says of the account.
+/// What a start, a sign-in or a sign-out says of the account.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Said {
     /// A session opened, a helper's included, in a process that started then (PROV:405-457).
     Started(Since),
+    /// A sign-in opened its session: the account may be another (PROV:573-589).
+    SignedIn,
     /// agy asked for a sign-in (A25; DRV:366-373, 690-692).
     NeedsSignIn,
     /// agy signed out (A30).
     SignedOut,
 }
 
+/// What went with the account as it was: its models, their thinking levels with them, and its usage limits.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Gone {
+    pub models: bool,
+    pub limits: bool,
+}
+
 impl Said {
-    /// The account's models and limits go with it (PROV:508-538).
-    pub fn forgets(self) -> bool {
-        matches!(self, Said::NeedsSignIn | Said::SignedOut)
+    fn takes(self) -> Gone {
+        match self {
+            Said::Started(_) => Gone::default(),
+            Said::SignedIn => Gone { models: false, limits: true },
+            Said::NeedsSignIn | Said::SignedOut => Gone { models: true, limits: true },
+        }
     }
+}
+
+/// What a helper opens its session for (AUTH:331-372; DRV:663-678).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Errand {
+    SignIn { takes_links: bool },
+    Refresh,
+}
+
+/// What a helper that failed says of the account, its session `opened` first or not. An A25 error is a sign-in lost: of a
+/// start, but not where a sign-in takes agy's links (DRV:366-373), and anywhere in a refresh (DRV:690-692).
+pub fn lost(errand: Errand, failure: &Failure, opened: bool) -> Option<Said> {
+    let counts = match errand {
+        Errand::SignIn { takes_links } => !takes_links && !opened,
+        Errand::Refresh => true,
+    };
+    (counts && failure.needs_sign_in()).then_some(Said::NeedsSignIn)
+}
+
+/// How often the account's models and its limits had gone when a session last looked.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Seen {
+    models: u64,
+    limits: u64,
 }
 
 /// The account as kiln has heard of it, from when it started (PROV:158-161, 235-238).
@@ -142,6 +178,7 @@ impl Said {
 pub struct Standing {
     signed_in: Option<SignedIn>,
     sign_outs: u64,
+    went: Seen,
 }
 
 impl Standing {
@@ -155,18 +192,38 @@ impl Standing {
         self.signed_in
     }
 
-    /// Whether `what` counts: a start that ends after a sign-out doesn't (PROV:411-421).
-    pub fn hears(&mut self, what: Said) -> bool {
+    /// What went with `what` (PROV:508-538, 573-591); none where it doesn't count: a start that ends after a sign-out
+    /// (PROV:411-421).
+    pub fn hears(&mut self, what: Said) -> Option<Gone> {
         match what {
-            Said::Started(since) if since != self.since() => return false,
+            Said::Started(since) if since != self.since() => return None,
             Said::Started(_) => self.signed_in = Some(SignedIn::Yes),
+            Said::SignedIn => {}
             Said::NeedsSignIn => self.signed_in = Some(SignedIn::No),
             Said::SignedOut => {
                 self.signed_in = Some(SignedIn::No);
                 self.sign_outs += 1;
             }
         }
-        true
+        let gone = what.takes();
+        self.went.models += u64::from(gone.models);
+        self.went.limits += u64::from(gone.limits);
+        Some(gone)
+    }
+
+    /// As a session looks at it now.
+    pub fn seen(&self) -> Seen {
+        self.went
+    }
+
+    /// What has gone since a session looked.
+    pub fn gone(&self, seen: Seen) -> Gone {
+        Gone { models: self.went.models != seen.models, limits: self.went.limits != seen.limits }
+    }
+
+    /// Whether the models a session lists are the account's: only while it's signed in (PROV:462-471).
+    pub fn lists_models(&self) -> bool {
+        self.signed_in == Some(SignedIn::Yes)
     }
 
     /// As it was kept past a restart ([`SignedIn::recorded`]), where nothing has been heard since (PROV:332-333).

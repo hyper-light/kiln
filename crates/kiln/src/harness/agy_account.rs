@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use futures::FutureExt as _;
 use http::{Method as Verb, StatusCode};
-use kiln_ci::agy::account::{self, Account, Begun, Callback, Kept, Reply, Said, Shown, SignedIn, Since, Standing, Step};
+use kiln_ci::agy::account::{self, Account, Begun, Callback, Errand, Gone, Kept, Reply, Said, Seen, Shown, SignedIn, Since, Standing, Step};
 use kiln_ci::agy::helper::{self, Event, Failure, Helper, Model, Task};
 use kiln_ci::agy::launch::Stop;
 use kiln_ci::agy::session_files::{self, Entry, Read, SessionFiles};
@@ -219,19 +219,51 @@ pub fn method_of(spec: &Spec) -> Option<String> {
     (spec.isolation.is_none() && spec.container.is_none()).then(|| kept().method.id().to_owned())
 }
 
-/// What agy's starts say of the account (A29): kept, and known at once. Signed out, its models go, and so does a read
-/// of its limits under way (PROV:508-538).
+/// What agy's starts, sign-ins and sign-outs say of the account (A29, A30): known at once, and kept. The models and the
+/// limits that go with it go from here, and from its sessions ([`gone`]).
 fn said(what: Said) {
-    if !STATE.lock().standing.hears(what) {
-        return;
-    }
-    if what.forgets() {
+    let Some(gone) = STATE.lock().standing.hears(what) else { return };
+    if gone.models {
         super::kinds::forget_models("antigravity");
+    }
+    if gone.limits {
         super::agy_quota::interrupt(&super::agy_quota::profile());
+    }
+    if gone != Gone::default() {
+        NEWS.notify();
     }
     drop(rt::spawn(async {
         let _ = rt::blocking(keep_record).await;
     }));
+}
+
+/// The account as a session looks at it now ([`gone`]).
+pub fn seen() -> Seen {
+    STATE.lock().standing.seen()
+}
+
+/// Once its models or its limits have gone since a session on it (`here`) looked: what has, and the account as it is
+/// then. Never for a session with a sign-in of its own.
+pub async fn gone(here: bool, looked: Seen) -> (Gone, Seen) {
+    if !here {
+        return std::future::pending().await;
+    }
+    loop {
+        let news = NEWS.listen();
+        let (gone, now) = {
+            let s = STATE.lock();
+            (s.standing.gone(looked), s.standing.seen())
+        };
+        if gone != Gone::default() {
+            return (gone, now);
+        }
+        news.await;
+    }
+}
+
+/// Whether the models a session on it lists are its own (A29).
+pub fn lists_models() -> bool {
+    STATE.lock().standing.lists_models()
 }
 
 /// What's known as it's written: of two writes under way, the later says the latest.
@@ -331,10 +363,9 @@ struct SignIn<'a> {
 }
 
 impl SignIn<'_> {
-    /// agy opened a session on the new sign-in: kiln keeps it from here on, and a read of the limits of the account
-    /// before it stops (PROV:575-589).
+    /// agy opened a session on the new sign-in: kiln keeps it from here on.
     async fn opened(&self) -> Result<(), Failure> {
-        super::agy_quota::interrupt(&super::agy_quota::profile());
+        said(Said::SignedIn);
         keep(self.kept).await?;
         change(|a| a.opened(self.id));
         Ok(())
@@ -364,10 +395,8 @@ fn sign_in(kept: Kept) -> Result<String, String> {
     drop(rt::spawn(async move {
         let done = signing_in(&SignIn { id: &flow, kept: &kept, codes: &given }, &until).await;
         let done = if until.stop.is_cancelled() { Err(Ended::Stopped) } else { done };
-        match &done {
-            Ok(models) => note_models(models),
-            Err(Ended::Failed(why)) if why.needs_sign_in() => said(Said::NeedsSignIn),
-            Err(_) => {}
+        if let Ok(models) = &done {
+            note_models(models);
         }
         let mut s = STATE.lock();
         match &done {
@@ -410,6 +439,7 @@ async fn signing_in(sign_in: &SignIn<'_>, until: &Until) -> Result<Vec<Model>, E
                 change(|a| a.helper_started(sign_in.id, now_ms()));
                 let mut helper = Helper::new(Task::Catalog { cwd: own.at() }, sign_in.kept.method, VERSION, takes_links);
                 let (done, force) = drive(&mut own, &mut helper, until, Some(sign_in)).await;
+                own.lost(Errand::SignIn { takes_links }, &done);
                 own.close(force).await;
                 return done;
             }
@@ -583,6 +613,7 @@ async fn refreshing() -> Result<(), Failure> {
     let mut own = Own::start(&kept, false, &place).await?;
     let mut helper = Helper::new(Task::Catalog { cwd: own.at() }, kept.method, VERSION, false);
     let (done, force) = drive(&mut own, &mut helper, &until, None).await;
+    own.lost(Errand::Refresh, &done);
     own.close(force).await;
     match done {
         Ok(models) => {
@@ -590,17 +621,15 @@ async fn refreshing() -> Result<(), Failure> {
             Ok(())
         }
         Err(Ended::Stopped) => Err(Failure::Said(account::IN_PROGRESS.to_owned())),
-        Err(Ended::Failed(why)) => {
-            if why.needs_sign_in() {
-                said(Said::NeedsSignIn);
-            }
-            Err(why)
-        }
+        Err(Ended::Failed(why)) => Err(why),
     }
 }
 
 fn note_models(models: &[Model]) {
     use super::model::ModelOption;
+    if !lists_models() {
+        return;
+    }
     let listed: Vec<ModelOption> = models.iter().map(|m| ModelOption { id: m.id.clone(), label: m.name.clone(), efforts: m.levels.clone(), default: m.default, ..ModelOption::default() }).collect();
     super::kinds::note_models("antigravity", &listed);
 }
@@ -663,6 +692,15 @@ impl Own {
                 run.remove().await;
                 Err(if login { Failure::Said(account::LOGIN_UNSTARTED.to_owned()) } else { Failure::Transport(format!("{e:#}")) })
             }
+        }
+    }
+
+    /// It ended so: its sign-in may be lost (A29).
+    fn lost(&self, errand: Errand, done: &Result<Vec<Model>, Ended>) {
+        if let Err(Ended::Failed(why)) = done
+            && let Some(lost) = account::lost(errand, why, self.session.is_some())
+        {
+            said(lost);
         }
     }
 

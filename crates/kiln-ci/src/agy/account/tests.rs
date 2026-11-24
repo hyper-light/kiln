@@ -374,16 +374,15 @@ fn agy_t3code_a30_only_a_whole_logout_message_signs_out() {
 }
 
 /// PROV:405-457, 508-538 and AntigravityProvider.test.ts:324-356, 460-496: unknown until something starts, signed in by
-/// a start, and signed out by an A25 error or a sign-out, which forget the account's models and limits.
+/// a start, and signed out by an A25 error or a sign-out.
 #[test]
 fn agy_t3code_a29_starts_and_sign_outs_alone_say_whether_the_account_is_signed_in() {
     let mut account = Standing::default();
     assert_eq!((account.signed_in(), SignedIn::default().known()), (None, None));
     for out in [Said::NeedsSignIn, Said::SignedOut] {
-        let started = Said::Started(account.since());
-        assert!(account.hears(started) && !started.forgets());
+        assert!(account.hears(Said::Started(account.since())).is_some());
         assert_eq!(account.signed_in().and_then(SignedIn::known), Some(true));
-        assert!(account.hears(out) && out.forgets());
+        assert!(account.hears(out).is_some());
         assert_eq!(account.signed_in().and_then(SignedIn::known), Some(false));
     }
     let words = |s: SignedIn, m: Method| s.words(m).unwrap_or_default();
@@ -401,17 +400,79 @@ fn agy_t3code_a29_starts_and_sign_outs_alone_say_whether_the_account_is_signed_i
 fn agy_t3code_a29_a_start_that_ends_after_a_sign_out_doesnt_count() {
     let mut account = Standing::default();
     let before = account.since();
-    assert!(account.hears(Said::SignedOut));
-    assert!(!account.hears(Said::Started(before)));
-    assert_eq!(account.signed_in(), Some(SignedIn::No));
-    assert!(account.hears(Said::Started(account.since())), "one that began after it does");
+    assert!(account.hears(Said::SignedOut).is_some());
+    assert_eq!(account.hears(Said::Started(before)), None);
+    assert_eq!((account.signed_in(), account.lists_models()), (Some(SignedIn::No), false));
+    assert!(account.hears(Said::Started(account.since())).is_some(), "one that began after it does");
     assert_eq!(account.signed_in(), Some(SignedIn::Yes));
 
     let before = account.since();
-    assert!(account.hears(Said::NeedsSignIn));
+    assert!(account.hears(Said::NeedsSignIn).is_some());
     assert_eq!(account.signed_in(), Some(SignedIn::No));
-    assert!(account.hears(Said::Started(before)));
+    assert!(account.hears(Said::Started(before)).is_some());
     assert_eq!(account.signed_in(), Some(SignedIn::Yes));
+}
+
+/// PROV:508-538, 590-591 and AntigravityProvider.test.ts:460-496, 745-798: an account signed out, or one agy asks a
+/// sign-in of, has none of its models and limits left, again each time, and what its sessions go on to list is none of
+/// its own until a start. The limits half is also `Reads::interrupt`'s (A55).
+#[test]
+fn agy_t3code_a30_a_sign_out_and_a_lost_sign_in_take_the_models_and_the_limits() {
+    let both = Gone { models: true, limits: true };
+    let mut account = Standing::default();
+    assert!(!account.lists_models(), "not before a start says whose they are");
+    for out in [Said::SignedOut, Said::NeedsSignIn, Said::NeedsSignIn, Said::SignedOut] {
+        assert_eq!(account.hears(Said::Started(account.since())), Some(Gone::default()));
+        assert!(account.lists_models());
+        let session = account.seen();
+        for _ in 0..2 {
+            assert_eq!(account.hears(out), Some(both), "{out:?}");
+            assert!(!account.lists_models());
+        }
+        assert_eq!((account.gone(session), account.gone(account.seen())), (both, Gone::default()), "seen once");
+        assert_eq!(account.signed_in().and_then(|s| s.words(Method::GeminiApiKey)).as_deref(), Some("Connect with Gemini API key to use Antigravity and load models."));
+    }
+}
+
+/// PROV:573-589 and AntigravityProvider.test.ts:563-582, 855-888: a sign-in may be another account's, so the limits go,
+/// and the models its session lists take the place of those before.
+#[test]
+fn agy_t3code_a30_a_new_sign_in_takes_the_limits_alone() {
+    let mut account = Standing::default();
+    assert!(account.hears(Said::Started(account.since())).is_some());
+    let session = account.seen();
+    let limits = Gone { models: false, limits: true };
+    assert_eq!(account.hears(Said::SignedIn), Some(limits));
+    assert_eq!((account.gone(session), account.signed_in()), (limits, Some(SignedIn::Yes)));
+    assert_eq!(account.hears(Said::Started(account.since())), Some(Gone::default()));
+    assert_eq!(account.gone(session), limits, "a session that was down through it finds so as it looks");
+}
+
+/// DRV:366-373, 690-692 and AntigravityDriver.test.ts:574-630: agy asking for a sign-in loses the account in a refresh,
+/// and as a sign-in's helper starts, unless that takes agy's links. Every other failure keeps it, its models too.
+#[test]
+fn agy_t3code_a29_only_an_a25_error_loses_the_account() {
+    let asked = [Failure::SignIn, refused("authenticate", -32000, "Authentication required"), refused("authenticate", -32603, "No browser is available here (SSH)")];
+    let helper = Errand::SignIn { takes_links: false };
+    for failure in &asked {
+        assert_eq!(lost(Errand::Refresh, failure, false), Some(Said::NeedsSignIn), "{failure:?}");
+        assert_eq!(lost(Errand::Refresh, failure, true), Some(Said::NeedsSignIn), "{failure:?}");
+        assert_eq!(lost(helper, failure, false), Some(Said::NeedsSignIn), "{failure:?}");
+        assert_eq!(lost(helper, failure, true), None, "its start ended well: {failure:?}");
+        assert_eq!(lost(Errand::SignIn { takes_links: true }, failure, false), None, "{failure:?}");
+    }
+    let kept = [
+        Failure::Said("Antigravity is not installed.".into()),
+        refused("session/new", -32603, "Internal error"),
+        Failure::Exited { code: Some(1), signal: None },
+        Failure::Transport("not ACP".into()),
+        Failure::Late,
+    ];
+    for failure in &kept {
+        for errand in [helper, Errand::Refresh] {
+            assert_eq!(lost(errand, failure, false), None, "{errand:?} {failure:?}");
+        }
+    }
 }
 
 /// ProviderRegistry.test.ts:2126-2140, 2170-2176 and providerStatusCache.test.ts:35-94: the account a restart finds is
@@ -451,10 +512,10 @@ fn agy_t3code_a29_a_restart_invents_no_account() {
 #[test]
 fn agy_t3code_a29_what_a_restart_kept_never_outranks_what_was_heard_since() {
     let mut account = Standing::default();
-    assert!(account.hears(Said::SignedOut));
+    assert!(account.hears(Said::SignedOut).is_some());
     assert_eq!((account.restore(SignedIn::Yes), account.signed_in()), (SignedIn::No, Some(SignedIn::No)));
     let mut account = Standing::default();
-    assert!(account.hears(Said::Started(account.since())));
+    assert!(account.hears(Said::Started(account.since())).is_some());
     assert_eq!(account.restore(SignedIn::No), SignedIn::Yes);
 }
 

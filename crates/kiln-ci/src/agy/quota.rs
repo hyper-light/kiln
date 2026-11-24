@@ -146,6 +146,7 @@ pub struct Reads {
     under_way: Option<u64>,
     started: u64,
     kept: Option<Limits>,
+    dropped: u64,
 }
 
 impl Reads {
@@ -185,6 +186,12 @@ impl Reads {
     pub fn interrupt(&mut self) {
         self.under_way = None;
         self.kept = None;
+        self.dropped += 1;
+    }
+
+    /// How often it was interrupted: what a session was given before the last time isn't the account's.
+    pub fn dropped(&self) -> u64 {
+        self.dropped
     }
 }
 

@@ -3383,6 +3383,8 @@ enum Ev {
     Room,
     /// Antigravity's account signs in or out, which stops its processes (agy-t3code A26, A30).
     AccountStop,
+    /// Its models or its limits went with it, and the account as it is then (agy-t3code A29, A30).
+    AccountGone(kiln_ci::agy::account::Gone, kiln_ci::agy::account::Seen),
 }
 
 /// Resolve the epoch in the actor's own turn, after any earlier handover or fence.
@@ -4146,8 +4148,8 @@ fn effects(s: &Arc<Session>, kind: &'static Kind, files: &Files, done: &crate::m
             super::core::Effect::AgyLimits { method, fresh } => {
                 let tx = done.clone();
                 crate::rt::spawn(async move {
-                    let output = super::agy_quota::answer(&method, fresh).await;
-                    let _ = tx.send(Done::Run { job: super::agy_quota::JOB.to_owned(), code: Some(0), output }).await;
+                    let (job, output) = super::agy_quota::answer(&method, fresh).await;
+                    let _ = tx.send(Done::Run { job, code: Some(0), output }).await;
                 });
             }
             // It stops this session too, with the account's others; its loop, which outlives its process, says how it went.
@@ -5733,6 +5735,8 @@ async fn drive(s: Arc<Session>, kind: &'static Kind, ctl_rx: crate::memory::queu
     let mut ran_here = false;
     // Tasks the harness left running that a switch stopped.
     let mut left = 0usize;
+    // Antigravity's account as it last looked (agy-t3code A29, A30).
+    let mut account_seen = super::agy_account::seen();
     // The models it last listed (the machine keeps the list for its "new agent" and switches): not
     // those kiln named ahead of its harness (`named_ahead`), which are the machine's list already.
     let mut models_seen = s.core.lock().meta.models.clone();
@@ -6097,6 +6101,7 @@ async fn drive(s: Arc<Session>, kind: &'static Kind, ctl_rx: crate::memory::queu
                         _ = crate::rt::sleep_until(wake).fuse() => Ev::Tick,
                         () = held_room(&s.core).fuse() => Ev::Room,
                         () = super::agy_account::stopped(account.as_ref().filter(|_| !account_stop)).fuse() => Ev::AccountStop,
+                        (gone, now) = super::agy_account::gone(account.is_some(), account_seen).fuse() => Ev::AccountGone(gone, now),
                     };
                     let Some((ev, control)) = owned_event(&s, ev) else { continue };
                     match ev {
@@ -6591,6 +6596,13 @@ async fn drive(s: Arc<Session>, kind: &'static Kind, ctl_rx: crate::memory::queu
                             account_stop = true;
                             s.core.lock().effects.push(super::core::Effect::Stop { force: false });
                         }
+                        Ev::AccountGone(gone, now) => {
+                            account_seen = now;
+                            adapter.account_gone(&mut s.core.lock(), gone);
+                            if gone.models {
+                                models_seen.clear();
+                            }
+                        }
                         Ev::Exit(c) => {
                             code = c;
                             // Read what is left on stdout (the last lines often explain the exit).
@@ -6639,7 +6651,8 @@ async fn drive(s: Arc<Session>, kind: &'static Kind, ctl_rx: crate::memory::queu
                         let core = s.core.lock();
                         (core.meta.models != models_seen).then(|| core.meta.models.clone())
                     };
-                    if let Some(m) = listed {
+                    // Antigravity's are its account's while that is signed in (agy-t3code A29).
+                    if let Some(m) = listed.filter(|_| account.is_none() || super::agy_account::lists_models()) {
                         super::kinds::note_models(kind.id, &m);
                         models_seen = m;
                     }
@@ -6960,6 +6973,7 @@ async fn drive(s: Arc<Session>, kind: &'static Kind, ctl_rx: crate::memory::queu
             }
             // Its process ended without anyone ending it: it starts again when its wait is over.
             let (due, account) = (again_at, account_wait);
+            let on_account = kind.id == "antigravity" && spec.isolation.is_none() && spec.container.is_none();
             let mut woke = false;
             let wake = async move {
                 match due {
@@ -6973,6 +6987,7 @@ async fn drive(s: Arc<Session>, kind: &'static Kind, ctl_rx: crate::memory::queu
                 () = input_budget(&s).fuse() => Ev::InputBudget,
                         () = promotion_journal(&s).fuse() => Ev::PromotionJournal,
                 f = fx_rx.recv().fuse() => Ev::Fx(f.ok()),
+                (gone, now) = super::agy_account::gone(on_account, account_seen).fuse() => Ev::AccountGone(gone, now),
                 () = wake.fuse() => {
                     again_at = None;
                     account_wait = false;
@@ -7251,6 +7266,13 @@ async fn drive(s: Arc<Session>, kind: &'static Kind, ctl_rx: crate::memory::queu
                     return;
                 }
                 Ev::Fx(Some(d)) => d.apply(&mut adapter, &mut s.core.lock()),
+                Ev::AccountGone(gone, now) => {
+                    account_seen = now;
+                    adapter.account_gone(&mut s.core.lock(), gone);
+                    if gone.models {
+                        models_seen.clear();
+                    }
+                }
                 _ => {}
             }
             flush(&s, &sink, None).await;

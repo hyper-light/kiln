@@ -25,6 +25,7 @@
 use std::collections::HashMap;
 
 use kiln_ci::agy::Method;
+use kiln_ci::agy::account::Gone;
 use kiln_ci::agy::wire::{self, flight, link, outcome, reads, records, settings, turn};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -1410,10 +1411,10 @@ impl Acp {
             self.agy_looked(core, id, output);
         } else if job == AGY_GO_ON {
             self.agy_went_on(core, output);
-        } else if job == super::agy_quota::JOB
+        } else if let Some(lands) = super::agy_quota::lands(job)
             && let Some(method) = self.quota()
         {
-            super::agy_quota::landed(core, method, output);
+            super::agy_quota::landed(core, method, if lands { output } else { "" });
             if let Some(p) = super::pause::checked(core, Core::now()) {
                 self.go_on(core, p);
             }
@@ -1428,6 +1429,18 @@ impl Acp {
     /// the answer goes to `pause::checked`). False where it has none to read.
     pub fn check_limits(&mut self, core: &mut Core) -> bool {
         super::agy_quota::ask(core, self.quota(), true)
+    }
+
+    /// The account's models or limits went with it: the session's own copies go too (agy-t3code A29, A30).
+    pub fn account_gone(&mut self, core: &mut Core, gone: Gone) {
+        if gone.models {
+            core.meta.models.clear();
+            core.meta.efforts.clear();
+            core.touch_meta();
+        }
+        if gone.limits {
+            super::agy_quota::clear(core);
+        }
     }
 
     /// agy's `fs/read_text_file`, answered once its file was read (A48). A subagent's call for a file kiln
@@ -6819,6 +6832,30 @@ mod tests {
         a.command(&mut core, Command::Send { id: "big".into(), text: "And this.".into(), mode: SendMode::Queue, attachments: vec![], overrides: None, reply_to: None, task: None });
         reply(&mut a, &mut core, &prompt, json!({"stopReason": "end_turn"}));
         assert_eq!(request(&mut core, "session/prompt")?.pointer("/params/prompt/0/text"), Some(&json!("And this.")));
+        Ok(())
+    }
+
+    /// agy-t3code A30: a session shows none of the models, thinking levels and limits of an account signed out, then what
+    /// agy lists as its next process opens (PROV:508-538; apps/server/src/provider/AntigravityProvider.test.ts:460-496).
+    #[test]
+    fn agy_t3code_a30_a_sessions_models_and_limits_go_with_the_account() -> anyhow::Result<()> {
+        let mut a = Acp::from_spec(&agy_spec());
+        let mut core = Core::new();
+        agy_opened(&mut a, &mut core)?;
+        let listed = core.meta.models.clone();
+        anyhow::ensure!(!listed.is_empty() && !core.meta.efforts.is_empty());
+        let limit = || vec![super::super::model::Limit { id: "gemini-5h".into(), ..Default::default() }];
+        core.state.limits = limit();
+        a.account_gone(&mut core, Gone { models: false, limits: true });
+        anyhow::ensure!(core.state.limits.is_empty() && core.meta.models == listed, "a new sign-in's: {:?}", core.meta.models);
+        core.state.limits = limit();
+        a.account_gone(&mut core, Gone { models: true, limits: true });
+        anyhow::ensure!(core.state.limits.is_empty() && core.meta.models.is_empty() && core.meta.efforts.is_empty());
+        anyhow::ensure!(core.state.inventory.limits == Known::Unsupported);
+        a.exited(&mut core, Some(0), None);
+        let mut a = Acp::from_spec(&agy_spec());
+        agy_opened(&mut a, &mut core)?;
+        anyhow::ensure!(core.meta.models.iter().map(|m| &m.id).eq(listed.iter().map(|m| &m.id)), "{:?}", core.meta.models);
         Ok(())
     }
 

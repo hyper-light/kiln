@@ -758,8 +758,11 @@ fn agy_t3code_a55_a_read_ending_after_a_sign_in_or_sign_out_lands_nothing() -> R
     assert_eq!(reads.end(old, read_at(1, 10.0, "a")), None);
     assert_eq!(reads.kept(), Some(&new_limits));
 
+    // What a session was given and hasn't taken is told from what the next read gives it.
+    let given = reads.dropped();
     // Switching again never brings the previous account's back, even when the read fails.
     reads.interrupt();
+    assert_ne!(reads.dropped(), given);
     let next = reads.begin().ok_or("a read starts")?;
     let failed = Limits::failed(3);
     assert_eq!(reads.end(next, failed.clone()), Some(&failed));

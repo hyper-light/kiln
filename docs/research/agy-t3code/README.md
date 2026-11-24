@@ -313,6 +313,10 @@ with no arguments, beside a session (`crates/kiln/src/harness/screen.rs`;
   reach agy only through A5. kiln ignores `acp_token.json` (A66).
 - **A29.** Signed-in state: never launch agy to check (A11). An account is signed in after any
   successful start, and signed out after an A25 error. PROV:405-460; DRV:366-373, 690-692.
+  - The A25 error of a sign-in that takes agy's links (A27) is that sign-in's own and says nothing of the
+    account (DRV:369-371). Neither does one of a sign-in's helper after its session opened (DRV:367-374).
+    kiln also counts one that ends an open session (A10), where upstream waits for the next start.
+  - An A25 error clears what a sign-out clears (A30), each time (PROV:590-591).
   - A start that ends after a sign-out doesn't count (PROV:411-421). kiln's sign-out ends every process
     of the account before it signs out (A30), and a start counts only when no sign-out came after its
     process began.
@@ -326,11 +330,24 @@ with no arguments, beside a session (`crates/kiln/src/harness/screen.rs`;
     not checked yet (`apps/server/src/provider/ProviderRegistry.ts:307-319`). kiln makes no health check
     (A11), so a signed-out account stays signed out until a start or a sign-in.
 
-  Test: `apps/server/src/provider/ProviderRegistry.test.ts:2094-2177`.
+  Tests: `apps/server/src/provider/ProviderRegistry.test.ts:2094-2177`;
+  `apps/server/src/provider/Drivers/AntigravityDriver.test.ts:574-630`.
 - **A30.** Sign-out cancels a sign-in in progress, then stops the sessions and the helper processes.
   A fresh process sends `initialize`, requires `agentCapabilities.auth.logout`, then sends
   `logout {}`, with no `authenticate`. 90 s in all. A message that is exactly `/logout` after
   trimming, with no attachments, signs out instead of being sent. AUTH:580-656, 690.
+  - Once agy answered `logout`, the account's models go, with their thinking levels, and so do its usage
+    limits (PROV:508-538, 590-591; AUTH:620-621). A sign-out that fails clears nothing (AUTH:611-626). The
+    read of the limits under way stops, and none that ends later lands (A55; PROV:300-303).
+  - The models and limits go from kiln's list for the machine and from the account's sessions. What a
+    session lists afterwards counts as the account's only while the account is signed in (PROV:462-471).
+  - A sign-in clears the limits alone, as it may be another account's (PROV:573-589). Its session's models
+    take the place of the ones before (PROV:438).
+  - Upstream clears its cached slash commands, skills, workspaces and permission modes too (PROV:525-537).
+    kiln caches none of these for the account. Each session lists its own as it opens.
+
+  Tests: `apps/server/src/provider/AntigravityProvider.test.ts:460-496, 563-582, 745-824, 855-888`;
+  `apps/server/src/provider/AntigravityAuth.test.ts:543-577, 605-630, 659-667`.
 - **A61.** Request timeouts. `initialize`, `session/new` and a start's `session/resume` have 90 s
   each, and `session/load` has 90 s (RT:87-89, 1404-1420, 2310-2322, 2446-2487, 2138-2195).
   `authenticate`, `session/set_config_option`, `session/prompt` and a mid-session `session/resume`
