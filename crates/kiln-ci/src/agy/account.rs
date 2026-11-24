@@ -418,53 +418,15 @@ fn query_text(query: &str) -> String {
     out
 }
 
-/// A message that is exactly `/logout`, which signs out instead of being sent (A30; AUTH:690).
+/// A message that is exactly `/logout`, upstream's typed sign-out (AUTH:690). kiln doesn't copy that (A30; Decisions,
+/// scope, Ada 2026-11-24): it refuses the message, whoever sent it, and never sends it to agy.
 pub fn is_logout(text: &str, attachments: usize) -> bool {
     attachments == 0 && trim(text) == "/logout"
 }
 
-/// A message that is `/logout` in any case, which an agent may not edit a waiting message into, though only
-/// [`is_logout`]'s signs out (A30; `orchestration-v2/CommandPolicy.ts:67-72`).
-pub fn is_sign_out_prompt(text: &str, attachments: usize) -> bool {
-    attachments == 0 && trim(text).to_lowercase() == "/logout"
-}
-
-/// Who a message is from, as kiln knows it.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct Sender {
-    /// Whether it's a person, as the session's inbox took it down; none where it took nothing down.
-    pub person: Option<bool>,
-    /// Its id is one kiln gives words of its own, a goal's, an agent's or its children's news.
-    pub made: bool,
-    /// It's a skill's run, whoever asked for that.
-    pub skill: bool,
-}
-
-impl Sender {
-    /// Upstream's `sentByPerson`: a person, and neither an agent, kiln itself nor a task a person scheduled
-    /// (`orchestration-v2/ProviderTurnStartService.ts:774-777`).
-    fn is_a_person(self) -> bool {
-        !self.made && !self.skill && self.person != Some(false)
-    }
-}
-
-/// What becomes of a message as its turn starts, before any session of agy's (A30).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Chat {
-    ToAgy,
-    SignsOut,
-    Refused(&'static str),
-}
-
-/// A person's own `/logout` signs out, and anyone else's is refused (`provider/ProviderAuthService.ts:308-330`;
-/// `orchestration-v2/ProviderTurnStartService.ts:734-833`).
-pub fn chat(text: &str, attachments: usize, from: Sender) -> Chat {
-    match (is_logout(text, attachments), from.is_a_person()) {
-        (false, _) => Chat::ToAgy,
-        (true, true) => Chat::SignsOut,
-        (true, false) => Chat::Refused(ONLY_A_PERSON),
-    }
-}
+/// What a person who sent one reads: they sign out as for every harness, with kiln's own `/logout` or on the account
+/// card, which send agy the same `logout {}` (A30).
+pub const LOGOUT_REFUSED: &str = "Not sent to Antigravity. To sign out, type /logout in kiln's composer, or use the account card.";
 
 // --------------------------------------------------------------------------------- one sign-in
 
@@ -597,8 +559,6 @@ pub const NO_WORKSPACE: &str = "Could not create an Antigravity setup workspace.
 /// A sign-out that ran out of time, and one that failed otherwise (AUTH:624-627, 645-649).
 pub const SIGN_OUT_LATE: &str = "Antigravity sign-out timed out.";
 pub const SIGN_OUT_FAILED: &str = "Antigravity sign-out failed. Try again.";
-/// Only a person's `/logout` signs out (`apps/server/src/provider/ProviderAuthService.ts:314-320`).
-pub const ONLY_A_PERSON: &str = "Only a person can sign out of Antigravity from chat.";
 
 impl Account {
     /// Whether a process of the account's may start now (AUTH:230-243).

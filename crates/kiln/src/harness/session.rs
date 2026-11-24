@@ -3046,19 +3046,14 @@ fn gather(s: &Session, ctl_rx: &crate::memory::queue::Receiver<Ctl>, carry: &mut
     held
 }
 
-/// `c` is `/logout` to a session on this machine's Antigravity account, with nothing waiting before it: its turn starts
-/// (agy-t3code A30).
-fn logs_out(s: &Session, kind: &Kind, c: &Command) -> bool {
+/// `c` is `/logout` to Antigravity, which its adapter refuses and never sends (agy-t3code A30).
+fn agy_logout(kind: &Kind, c: &Command) -> bool {
     let logout = match c {
         Command::Send { text, attachments, .. } => kiln_ci::agy::account::is_logout(text, attachments.len()),
         Command::SkillRun { name, args, .. } => args.as_deref().is_none_or(|a| a.trim().is_empty()) && kiln_ci::agy::account::is_logout(&format!("/{}", name.trim().trim_start_matches('/')), 0),
         _ => false,
     };
-    let on_account = || {
-        let spec = s.spec.lock();
-        kind.id == "antigravity" && spec.isolation.is_none() && spec.container.is_none()
-    };
-    logout && on_account() && s.core.lock().state.queue.is_empty()
+    logout && kind.id == "antigravity"
 }
 
 /// A message as it waits in a session's queue.
@@ -3453,8 +3448,6 @@ enum Done {
     Run { job: String, code: Option<i32>, output: String },
     /// The answer for one client.
     Reply { client: String, value: serde_json::Value },
-    /// How it went, said in the session's timeline.
-    Said { level: Level, text: String },
 }
 
 /// Longest a run of the harness's CLI may take.
@@ -3960,9 +3953,6 @@ impl Done {
         match self {
             Self::Run { job, code, output } => adapter.run_done(core, &job, code, &output),
             Self::Reply { client, value } => core.reply(client, value),
-            Self::Said { level, text } => {
-                core.upsert(&format!("said:{}", Core::now()), None, super::model::Body::Notice { level, text });
-            }
         }
     }
 }
@@ -4149,17 +4139,6 @@ fn effects(s: &Arc<Session>, kind: &'static Kind, files: &Files, done: &crate::m
                 crate::rt::spawn(async move {
                     let (job, output) = super::agy_quota::answer(&method, fresh).await;
                     let _ = tx.send(Done::Run { job, code: Some(0), output }).await;
-                });
-            }
-            // It stops this session too, with the account's others; its loop, which outlives its process, says how it went.
-            super::core::Effect::AgySignOut => {
-                let tx = done.clone();
-                crate::rt::spawn(async move {
-                    let said = match super::agy_account::sign_out().await {
-                        Ok(()) => Done::Said { level: Level::Info, text: "Signed out of Antigravity.".to_owned() },
-                        Err(text) => Done::Said { level: Level::Error, text },
-                    };
-                    let _ = tx.send(said).await;
                 });
             }
         }
@@ -7096,12 +7075,9 @@ async fn drive(s: Arc<Session>, kind: &'static Kind, ctl_rx: crate::memory::queu
                         adapter.command(&mut s.core.lock(), c);
                         on_change();
                     }
-                    // `/logout` to Antigravity starts no agy: its account is signed out, or it's refused (agy-t3code A30).
-                    c @ (Command::Send { .. } | Command::SkillRun { .. }) if logs_out(&s, kind, &c) => {
-                        let skill = matches!(c, Command::SkillRun { .. });
-                        if let Some(m) = self::queued(c) {
-                            super::agy_account::takes_logout(&mut s.core.lock(), &m, skill);
-                        }
+                    // `/logout` to Antigravity starts no agy: its adapter refuses it (agy-t3code A30).
+                    c @ (Command::Send { .. } | Command::SkillRun { .. }) if agy_logout(kind, &c) => {
+                        adapter.command(&mut s.core.lock(), c);
                         on_change();
                     }
                     c @ (Command::Send { .. } | Command::SkillRun { .. }) => {

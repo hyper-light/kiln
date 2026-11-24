@@ -217,27 +217,13 @@ pub fn permission_control(meta: Option<&Value>, control: &str) -> bool {
     }
 }
 
-/// Whether command `c` edits a waiting message into Antigravity's `/logout`, in any case (agy-t3code A30).
-fn edits_into_logout(c: &super::model::Command) -> bool {
-    match c {
-        super::model::Command::QueueEdit { text, attachments, .. } => kiln_ci::agy::account::is_sign_out_prompt(text, attachments.as_ref().map_or(0, Vec::len)),
-        super::model::Command::AtState { command, .. } => edits_into_logout(command),
-        _ => false,
-    }
-}
-
 /// Whether `caller` may send agent `id` command `c`, as far as its permissions go (the person's rule, 2026-11-18: an
 /// agent never raises its own permission; docs/agentic.md W6). A person sends any. An agent sets a mode, its own or that
 /// of an agent it started, no higher than the level it was granted itself ([`granted`]), as a child starts no higher than
 /// its parent ([`child_mode`]); and it sets no permission control ([`permission_control`]): a person does, and it lowers
-/// its own mode with `set_mode`. Nor does one that isn't a person turn a person's waiting message into a sign-out of
-/// Antigravity (agy-t3code A30; t3code's `mcp/toolkits/thread/handlers.ts:355-367`). Every way a command comes in from a
-/// caller asks this first (the REST command, the console's socket, `agents.broadcast`, `agents.control`).
+/// its own mode with `set_mode`. Every way a command comes in from a caller asks this first (the REST command, the
+/// console's socket, `agents.broadcast`, `agents.control`).
 pub fn may_command(hub: &Hub, caller: &crate::authz::Caller, id: &str, c: &super::model::Command) -> Result<(), Refused> {
-    let person = caller.agent.is_none() && !matches!(caller.kind, crate::authz::gate::Kind::Agent | crate::authz::gate::Kind::Job);
-    if !person && edits_into_logout(c) && hub.harness.info(id).is_some_and(|i| i.kind == "antigravity") {
-        return Err(refuse(kiln_ci::agy::account::ONLY_A_PERSON));
-    }
     let Some(ask) = permission_ask(c) else { return Ok(()) };
     if caller.agent.is_none() && caller.kind != crate::authz::gate::Kind::Agent {
         return Ok(());

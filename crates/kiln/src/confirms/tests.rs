@@ -508,11 +508,11 @@ fn w6_an_agent_never_sets_a_mode_above_its_own_grant() -> anyhow::Result<()> {
     })
 }
 
-/// agy-t3code A30 (t3code's mcp/toolkits/thread/handlers.ts:355-367): an agent can't edit a message waiting for an
-/// Antigravity agent into a sign-out of its machine's account, nor a CI job, not even queued behind a state; a person can,
-/// and any other edit goes on.
+/// agy-t3code A30 (Decisions, scope, Ada 2026-11-24): editing a message waiting for an Antigravity agent into `/logout`
+/// asks no permission, whoever does it, not even queued behind a state, as for every harness. No `/logout` message signs
+/// out: Antigravity's adapter refuses one as it comes up (`harness::acp`).
 #[test]
-fn agy_t3code_a30_an_agent_edits_no_waiting_message_into_a_logout() -> anyhow::Result<()> {
+fn agy_t3code_a30_an_edit_into_a_logout_asks_no_permission() -> anyhow::Result<()> {
     use crate::harness::model::Command;
     crate::rt::block_on(async {
         let hub = crate::hub::tests::scratch_hub_with(|_| {}).await?;
@@ -522,17 +522,15 @@ fn agy_t3code_a30_an_agent_edits_no_waiting_message_into_a_logout() -> anyhow::R
         hub.harness.ingest(&Location::Machine("box".into()), "agy", crate::harness::core::Update::Open { info: Box::new(agy), since: None }).await;
         let edit = |text: &str| Command::QueueEdit { id: "m1".into(), text: text.into(), attachments: None };
         let queued = |text: &str| Command::AtState { client: "c1".into(), revision: "r1".into(), command: Box::new(edit(text)) };
-        let gate = |caller: &Caller, id: &str, c: &Command| crate::harness::lineage::may_command(&hub, caller, id, c);
         let asker = agent(&hub, "asker").await?.caller;
         let job = Caller::with(crate::authz::gate::Kind::Job, "job:leg", None, None);
-        for caller in [&asker, &job] {
-            let refused = gate(caller, "agy", &edit(" /logout\n"));
-            anyhow::ensure!(refused.as_ref().err().is_some_and(|(c, m)| c.as_u16() == 403 && m == kiln_ci::agy::account::ONLY_A_PERSON), "{refused:?}");
-            anyhow::ensure!(gate(caller, "agy", &queued("/logout")).is_err(), "nor queued behind a state");
-            anyhow::ensure!(gate(caller, "agy", &edit("/LOGOUT")).is_err(), "nor in another case");
-            anyhow::ensure!(gate(caller, "agy", &edit("go on")).is_ok() && gate(caller, "asker", &edit("/logout")).is_ok(), "any other edit, and another harness's");
+        let owner = Caller::owner();
+        for caller in [&asker, &job, &owner] {
+            for c in [edit(" /logout\n"), queued("/logout"), edit("/LOGOUT")] {
+                let gate = crate::harness::lineage::may_command(&hub, caller, "agy", &c);
+                anyhow::ensure!(gate.is_ok(), "{c:?}: {gate:?}");
+            }
         }
-        anyhow::ensure!(gate(&Caller::owner(), "agy", &edit("/logout")).is_ok(), "a person's own");
         Ok(())
     })
 }

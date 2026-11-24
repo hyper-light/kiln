@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use futures::FutureExt as _;
 use http::{Method as Verb, StatusCode};
-use kiln_ci::agy::account::{self, Account, Begun, Callback, Chat, Errand, Gone, Kept, Reply, Said, Seen, Sender, Shown, SignedIn, Since, Standing, Step};
+use kiln_ci::agy::account::{self, Account, Begun, Callback, Errand, Gone, Kept, Reply, Said, Seen, Shown, SignedIn, Since, Standing, Step};
 use kiln_ci::agy::helper::{self, Event, Failure, Helper, Model, Task};
 use kiln_ci::agy::launch::Stop;
 use kiln_ci::agy::session_files::{self, Entry, Read, SessionFiles};
@@ -21,10 +21,6 @@ use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 
 use super::agy_launch::{self, RunDir};
-use super::core::{Core, Effect};
-use super::mail;
-use super::model::{Body, Delivery, Level, QueueItem};
-use super::queued;
 use super::session::{Spec, ended_within, pipe, whole_lines};
 use crate::memory::queue;
 use crate::ops::{Cx, Input, Op, Out, path, text};
@@ -562,36 +558,6 @@ pub async fn sign_out() -> Result<(), String> {
         done.map_err(|why| account::sign_out_words(&why))
     });
     done.await.unwrap_or_else(|_| Err(account::SIGN_OUT_FAILED.to_owned()))
-}
-
-/// What a message to a session on this machine's account becomes as its turn starts (A30;
-/// `orchestration-v2/ProviderTurnStartService.ts:734-833`): a person's own `/logout` signs the account out instead of
-/// going to agy, and anyone else's is refused, a `skill`'s run too. One that doesn't go to agy is shown, and given up as
-/// never accepted.
-pub fn takes_logout(core: &mut Core, m: &QueueItem, skill: bool) -> Chat {
-    let chat = account::chat(&m.text, m.attachments.len(), sender(core, &m.id, skill));
-    if chat == Chat::ToAgy {
-        return chat;
-    }
-    core.upsert(&m.id, None, Body::User { text: m.text.clone(), images: 0, client_id: Some(m.id.clone()), origin: Some(core.origin_of(&m.id).into()), attachments: Vec::new(), reply_to: m.reply_to.clone() });
-    core.state.delivery.insert(m.id.clone(), Delivery::Cancelled);
-    core.input_cancelled(&m.id, super::admission::CancelReason::BeforeAcceptance);
-    if let Chat::Refused(why) = chat {
-        core.upsert(&format!("logout:{}", m.id), None, Body::Notice { level: Level::Warn, text: why.to_owned() });
-    } else {
-        core.effects.push(Effect::AgySignOut);
-    }
-    core.touch_state();
-    chat
-}
-
-/// Who message `id` is from: as the session's inbox took it down, and as its id says (A30). An opening prompt's sender is
-/// its session's opener (`Spec::opener`).
-fn sender(core: &Core, id: &str, skill: bool) -> Sender {
-    let peer = core.input.as_ref().and_then(|input| input.controller.lock().lease(id).map(|lease| lease.peer.clone()));
-    let person = peer.filter(|peer| !peer.is_empty()).map(|peer| mail::person(mail::opener_sender(&peer).as_deref().unwrap_or(&peer)));
-    let made = !queued::persons(id) || id.starts_with(super::pause::KILN_ID) || core.origin_of(id) != "human";
-    Sender { person, made, skill }
 }
 
 async fn signing_out(until: &Until) -> Result<(), Failure> {
