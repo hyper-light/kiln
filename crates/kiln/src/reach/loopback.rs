@@ -160,6 +160,19 @@ pub fn claude_config(kiln: &std::path::Path, prefer: Option<&str>, session: &str
     }
 }
 
+/// An ACP agent's MCP server for session `session`'s harness: the same `kiln reach mcp`, as its `session/new` takes a
+/// stdio server.
+pub fn acp_config_json(kiln: &std::path::Path, addr: SocketAddr, token: &str, prefer: Option<&str>, session: &str) -> Value {
+    let env: Vec<Value> = env_of(addr, token, prefer, session).into_iter().map(|(name, value)| json!({"name": name, "value": value})).collect();
+    json!({"name": "kiln", "command": kiln, "args": ["reach", "mcp"], "env": env})
+}
+
+/// That server, where this runner serves a loopback ([`grant`]).
+pub fn acp_config(kiln: &std::path::Path, prefer: Option<&str>, session: &str) -> Option<Value> {
+    let (addr, token) = grant(session)?;
+    Some(acp_config_json(kiln, addr, &token, prefer, session))
+}
+
 /// `kiln reach mcp` where its runner serves the loopback: says whose it is, then carries `input` to the runner and
 /// the runner's answers to `output` until either ends.
 pub fn pipe(addr: &str, token: &str, cwd: &str, input: impl Read + Send + 'static, mut output: impl Write) -> anyhow::Result<()> {
@@ -221,6 +234,18 @@ mod tests {
         assert_eq!(c.pointer("/mcpServers/kiln/args"), Some(&json!(["reach", "mcp"])));
         assert_eq!(c.pointer("/mcpServers/kiln/env"), Some(&json!({ADDR_ENV: "127.0.0.1:50123", TOKEN_ENV: "tok", "KILN_REACH_ON": "windows", "KILN_SESSION": "s1"})));
         assert!(c.pointer("/mcpServers/kiln/env/KILN_REACH_SOCK").is_none());
+    }
+
+    /// agy-t3code A32: Antigravity's session on a Windows runner is given the same server, in the stdio form its
+    /// `session/new` takes.
+    #[test]
+    fn agy_t3code_a32_an_acp_agents_server_on_windows_is_kilns_over_the_loopback() {
+        let addr = SocketAddr::from(([127, 0, 0, 1], 50123));
+        let server = acp_config_json(std::path::Path::new("C:\\kiln\\kiln.exe"), addr, "tok", None, "s1");
+        let expected = json!({"name": "kiln", "command": "C:\\kiln\\kiln.exe", "args": ["reach", "mcp"], "env": [{"name": ADDR_ENV, "value": "127.0.0.1:50123"}, {"name": TOKEN_ENV, "value": "tok"}, {"name": "KILN_SESSION", "value": "s1"}]});
+        assert_eq!(server.to_string(), expected.to_string());
+        let on = acp_config_json(std::path::Path::new("kiln"), addr, "tok", Some("windows"), "");
+        assert_eq!(on.pointer("/env/2"), Some(&json!({"name": "KILN_REACH_ON", "value": "windows"})));
     }
 
     /// `kiln reach mcp`'s pipe says whose it is first, then carries its input to the runner and the runner's answers

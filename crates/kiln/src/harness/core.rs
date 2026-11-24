@@ -634,6 +634,10 @@ pub struct Core {
     pub skill_bridge: std::sync::Arc<parking_lot::Mutex<crate::skills::bridge::Session>>,
     pub skill_refresh: SkillRefresh,
     skill_advertised: Option<(String, bool)>,
+    /// The catalogue the provider's system prompt says (Antigravity's, agy-t3code A31), none where it says none,
+    /// and that its session opened so, for the bridge to know with its next prompt.
+    pub skill_system: Option<(String, bool)>,
+    pub skill_told: bool,
     skill_projections: Vec<crate::skills::bridge::Projection>,
     pub state: State,
     pub input: Option<super::admission::Input>,
@@ -723,6 +727,10 @@ pub struct Frozen {
     #[serde(default)]
     skill_advertised: Option<(String, bool)>,
     #[serde(default)]
+    skill_system: Option<(String, bool)>,
+    #[serde(default)]
+    skill_told: bool,
+    #[serde(default)]
     skill_refresh: SkillRefresh,
     #[serde(default)]
     skill_projections: Vec<crate::skills::bridge::Projection>,
@@ -801,6 +809,8 @@ impl Core {
             skill_bridge: std::sync::Arc::new(parking_lot::Mutex::new(crate::skills::bridge::Session::default())),
             skill_refresh: SkillRefresh::Current,
             skill_advertised: None,
+            skill_system: None,
+            skill_told: false,
             skill_projections: Vec::new(),
             state: State::default(),
             input: None,
@@ -866,6 +876,8 @@ impl Core {
         Frozen {
             state: self.state.clone(),
             skill_advertised: self.skill_advertised.clone(),
+            skill_system: self.skill_system.clone(),
+            skill_told: self.skill_told,
             skill_refresh: self.skill_refresh,
             skill_projections: self.skill_projections.clone(),
             input_receipts: self.input_receipts.clone(),
@@ -901,8 +913,10 @@ impl Core {
         c.events = f.events.into();
         c.next_seq = f.next_seq;
         c.state = f.state;
-        c.skill_bridge = std::sync::Arc::new(parking_lot::Mutex::new(crate::skills::bridge::Session::restore(f.skill_advertised.clone())));
+        c.skill_bridge = std::sync::Arc::new(parking_lot::Mutex::new(crate::skills::bridge::Session::restore(f.skill_advertised.clone(), f.skill_system.clone())));
         c.skill_advertised = f.skill_advertised;
+        c.skill_system = f.skill_system;
+        c.skill_told = f.skill_told;
         c.skill_refresh = f.skill_refresh;
         c.skill_projections = f.skill_projections;
         c.input_receipts = f.input_receipts;
@@ -1272,6 +1286,13 @@ impl Core {
     }
 
     pub fn skills_changed(&mut self) { self.skill_refresh = self.skill_refresh.merge(SkillRefresh::InstalledChanged); }
+
+    /// The provider's session opened with the catalogue `standing` in its system prompt (its revision, and
+    /// whether it says any skill), or with none there: its prompts say what isn't there.
+    pub fn skills_told(&mut self, standing: Option<(String, bool)>) {
+        self.skill_system = standing;
+        self.skill_told = true;
+    }
 
     pub fn skills_provider_ready(&mut self) {
         self.skill_refresh = self.skill_refresh.merge(SkillRefresh::ProviderChanged);

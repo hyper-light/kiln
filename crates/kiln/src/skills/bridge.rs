@@ -185,15 +185,32 @@ pub fn prompt_text(protocol: Protocol, value: &Value) -> Option<String> {
 pub struct Session {
     catalogue: Option<Catalogue>,
     advertised: Option<(String, bool)>,
+    /// What the provider's system prompt says, for as long as its session lives (Antigravity's,
+    /// agy-t3code A31): a context it starts over still has that.
+    system: Option<(String, bool)>,
 }
 
 impl Session {
     pub fn changed(&mut self) { self.catalogue = None; }
-    pub fn provider_ready(&mut self) { self.advertised = None; }
+    pub fn provider_ready(&mut self) { self.advertised.clone_from(&self.system); }
     pub fn advertised(&self) -> Option<(String, bool)> { self.advertised.clone() }
     /// Adopting the same live provider preserves its acknowledgement across a kiln upgrade;
     /// installed files are loaded again lazily, without retaining their bodies in Frozen.
-    pub fn restore(advertised: Option<(String, bool)>) -> Self { Self { catalogue: None, advertised } }
+    pub fn restore(advertised: Option<(String, bool)>, system: Option<(String, bool)>) -> Self { Self { catalogue: None, advertised, system } }
+
+    /// The catalogue as it is now, in the words a system prompt takes it in (none with no skill to
+    /// say), and which it is, for [`Self::told`]. Blocking: it reads the installed files.
+    pub fn standing(&mut self, folder: &Path) -> (String, (String, bool)) {
+        let catalogue = self.catalogue.insert(snapshot(folder));
+        (catalogue.metadata.clone(), (catalogue.revision.clone(), !catalogue.metadata.is_empty()))
+    }
+
+    /// The provider's session opened with that catalogue in its system prompt, or with none there. What
+    /// is there isn't said again with a prompt; a catalogue that changes after is, with the next one.
+    pub fn told(&mut self, standing: Option<(String, bool)>) {
+        if standing.is_some() { self.advertised.clone_from(&standing); }
+        self.system = standing;
+    }
 
     /// Blocking: called on the existing delivery pool, never by a timer or as another user turn.
     pub fn deliver(&mut self, folder: &Path, protocol: Protocol, native: bool, writes: Vec<String>) -> Delivered {
@@ -307,6 +324,37 @@ mod tests {
         assert!(ready.writes.first().is_some_and(|w| w.contains("<kiln_installed_skills>")));
         let later = prompt("Same provider context");
         assert_eq!(session.deliver(root.path(), Protocol::Acp(&[]), false, vec![later.clone()]).writes, vec![later]);
+        Ok(())
+    }
+
+    /// agy-t3code A31 (Decisions, system prompt): a catalogue in the provider's system prompt isn't said again
+    /// with its prompts, not after it starts its context over either; one that changes goes with the next
+    /// prompt, and so does the whole of it where its session opened without.
+    #[test]
+    fn agy_t3code_a31_a_catalogue_in_the_system_prompt_goes_with_no_prompt_until_it_changes() -> anyhow::Result<()> {
+        let root = tempfile::tempdir()?;
+        let skill = root.path().join("tools/skills/review");
+        std::fs::create_dir_all(&skill)?;
+        std::fs::write(skill.join("SKILL.md"), "---\nname: review\ndescription: Review changes.\n---\nRead the diff.")?;
+        let prompt = |text: &str| json!({"jsonrpc":"2.0","method":"session/prompt","params":{"sessionId":"s1","prompt":[{"type":"text","text":text}]},"id":7}).to_string();
+        let sent = |session: &mut Session, text: &str| session.deliver(root.path(), Protocol::Acp(&[]), false, vec![prompt(text)]).writes;
+        let mut session = Session::default();
+        let (text, standing) = session.standing(root.path());
+        anyhow::ensure!(text.starts_with("<kiln_installed_skills>") && text.contains("tools:review") && standing.1);
+        session.told(Some(standing));
+        anyhow::ensure!(sent(&mut session, "First") == [prompt("First")], "the system prompt said it");
+        session.provider_ready();
+        anyhow::ensure!(sent(&mut session, "After a compaction") == [prompt("After a compaction")], "and says it still");
+        std::fs::write(skill.join("SKILL.md"), "---\nname: review\ndescription: Review changes and tests.\n---\nRead the diff.")?;
+        session.changed();
+        anyhow::ensure!(sent(&mut session, "Changed").join("").contains("Review changes and tests."), "a changed catalogue goes with the next prompt");
+        anyhow::ensure!(sent(&mut session, "Same") == [prompt("Same")], "once");
+        // A session that opened without it is told with its prompts, as every other harness's is.
+        session.told(None);
+        session.provider_ready();
+        anyhow::ensure!(sent(&mut session, "Without").join("").contains("<kiln_installed_skills>"));
+        let empty = tempfile::tempdir()?;
+        anyhow::ensure!(Session::default().standing(empty.path()).0.is_empty(), "no skills say nothing");
         Ok(())
     }
 
