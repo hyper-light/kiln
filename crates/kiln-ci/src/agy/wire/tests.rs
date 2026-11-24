@@ -263,6 +263,16 @@ fn agy_t3code_a62_a63_a_turns_own_text_goes_trimmed() {
 }
 
 #[test]
+fn agy_t3code_a51_a_turns_tokens_are_its_prompts_together() {
+    // ADAPTER:340-359.
+    let first = json!({"totalTokens": 10, "inputTokens": 7, "outputTokens": 3, "cachedReadTokens": 2});
+    let last = json!({"totalTokens": 5, "inputTokens": 4, "outputTokens": 1, "thoughtTokens": 1, "cachedWriteTokens": null});
+    assert_eq!(add_usage(None, &first), Some(first.clone()));
+    assert_eq!(add_usage(Some(first.clone()), &Value::Null), Some(first.clone()), "a steered prompt's answer gives none");
+    assert_eq!(add_usage(Some(first), &last), Some(json!({"totalTokens": 15, "inputTokens": 11, "outputTokens": 4, "thoughtTokens": 1, "cachedReadTokens": 2})));
+}
+
+#[test]
 fn agy_t3code_a62_compact_goes_only_where_agy_advertises_it() {
     assert!(compacts("  /compact ", 0) && !compacts("/compact", 1) && !compacts("/compact now", 0));
     assert_eq!(compact(None), Compact::Wait);

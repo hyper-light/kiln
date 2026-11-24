@@ -12,6 +12,7 @@ use super::Method;
 
 pub mod ask;
 pub mod files;
+pub mod flight;
 pub mod link;
 pub mod outcome;
 pub mod prompt;
@@ -344,6 +345,19 @@ pub fn busy(message: &str) -> bool {
 
 /// A37: how often a prompt agy turned away as busy is sent again, until the turn stops (ADAPTER:153, 195-215).
 pub const BUSY_RETRY_SECS: u64 = 1;
+
+/// A51: a turn's tokens, its prompts' together (ADAPTER:340-359, 9287-9299).
+pub fn add_usage(total: Option<Value>, usage: &Value) -> Option<Value> {
+    let Some(more) = usage.as_object() else { return total };
+    let Some(Value::Object(total)) = total else { return Some(usage.clone()) };
+    let count = |of: &Map<String, Value>, key: &str| of.get(key).and_then(Value::as_u64);
+    let sum = |key: &str| match (count(&total, key), count(more, key)) {
+        (None, None) => None,
+        (a, b) => Some((key.to_owned(), json!(a.unwrap_or(0).saturating_add(b.unwrap_or(0))))),
+    };
+    let keys = ["totalTokens", "inputTokens", "outputTokens", "thoughtTokens", "cachedReadTokens", "cachedWriteTokens"];
+    Some(Value::Object(keys.into_iter().filter_map(sum).collect()))
+}
 
 /// A38: `session/cancel`'s params (RT:2614-2621).
 pub fn cancel(session: &str) -> Value {

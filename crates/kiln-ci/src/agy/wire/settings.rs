@@ -96,6 +96,55 @@ pub fn wants(model: Option<&str>, thinking: Option<&str>, options: &[(String, Co
     out
 }
 
+/// What a person picked for a conversation. All of it is written as its session opens, and again before a turn's first
+/// prompt where it isn't what was written last (A43; ADAPTER:8455-8462, 9563-9589).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Selection {
+    pub model: Option<String>,
+    pub thinking: Option<String>,
+    pub options: Vec<(String, ConfigValue)>,
+    /// None asks.
+    pub mode: Option<Mode>,
+}
+
+impl Selection {
+    pub fn mode(&self) -> Mode {
+        self.mode.unwrap_or(Mode::Ask)
+    }
+
+    /// An option that isn't the model, the thinking level or the mode.
+    pub fn option(&mut self, id: &str, value: ConfigValue) {
+        match self.options.iter_mut().find(|(i, _)| i == id) {
+            Some((_, v)) => *v = value,
+            None => self.options.push((id.to_owned(), value)),
+        }
+    }
+
+    pub fn wants(&self) -> Vec<Want> {
+        wants(self.model.as_deref(), self.thinking.as_deref(), &self.options, Some(self.mode()))
+    }
+}
+
+/// agy's own mode for a kiln mode (A44).
+fn agy_mode(mode: Mode) -> &'static str {
+    match mode {
+        Mode::Plan => "plan",
+        Mode::Auto => "auto",
+        Mode::Ask | Mode::AcceptEdits | Mode::Bypass => "default",
+    }
+}
+
+/// A44: kiln's mode at a turn's end, where agy changed its own in it, as it does when it leaves Plan once its plan is
+/// approved: writing kiln's again would undo that (ADAPTER:8633-8664). `mode` is kiln's, `left` agy's as kiln last left
+/// it, `live` agy's now, and `before` kiln's as agy last changed its own, which it has again where agy goes back. None
+/// where agy's is as kiln left it, or isn't one of kiln's.
+pub fn changed(mode: Mode, before: Option<Mode>, left: Option<&str>, live: &str) -> Option<Mode> {
+    if left? == live || agy_mode(mode) == live {
+        return None;
+    }
+    before.filter(|b| agy_mode(*b) == live).or_else(|| Mode::of_agy(live))
+}
+
 /// What one want comes to now.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Step {
@@ -348,6 +397,35 @@ mod tests {
         assert_eq!(step(&planning, modes.as_ref(), &Want::Mode(Mode::Ask)), write("mode", "default"));
         assert_eq!(step(&planning, modes.as_ref(), &Want::Plan), Ok(Step::Current));
         assert_eq!(Mode::of_agy("accept-edits"), Some(Mode::AcceptEdits));
+    }
+
+    #[test]
+    fn agy_t3code_a43_a_selection_is_written_whole_in_one_order_however_it_was_picked() {
+        // ADAPTER:8176-8453: picked mode first, then thinking, then the model.
+        let mut picked = Selection { mode: Some(Mode::Plan), ..Selection::default() };
+        picked.thinking = Some("low".into());
+        picked.option("speed", ConfigValue::Flag(false));
+        picked.option("speed", ConfigValue::Flag(true));
+        picked.model = Some("gemini-3.8-flash".into());
+        assert_eq!(
+            picked.wants(),
+            vec![Want::Model("gemini-3.8-flash".into()), Want::Thinking("low".into()), Want::Option { id: "speed".into(), value: ConfigValue::Flag(true) }, Want::Mode(Mode::Plan), Want::Plan]
+        );
+        assert_eq!(Selection::default().wants(), vec![Want::Mode(Mode::Ask)]);
+    }
+
+    #[test]
+    fn agy_t3code_a44_a_mode_agy_leaves_by_itself_isnt_put_back() {
+        // ADAPTER:8633-8664.
+        assert_eq!(changed(Mode::Plan, None, Some("plan"), "default"), Some(Mode::Ask), "it left Plan");
+        assert_eq!(changed(Mode::Plan, None, Some("plan"), "plan"), None);
+        assert_eq!(changed(Mode::Ask, None, Some("default"), "accept-edits"), Some(Mode::AcceptEdits));
+        assert_eq!(changed(Mode::Auto, None, Some("default"), "default"), None, "agy offers no auto: kiln left it at default");
+        assert_eq!(changed(Mode::Ask, None, Some("default"), "yolo"), None, "a mode kiln hasn't");
+        assert_eq!(changed(Mode::Plan, None, None, "default"), None, "kiln hasn't set its session up");
+        // Into Plan and out of it again by itself: kiln's mode is what it was.
+        assert_eq!(changed(Mode::Bypass, None, Some("default"), "plan"), Some(Mode::Plan));
+        assert_eq!(changed(Mode::Plan, Some(Mode::Bypass), Some("plan"), "default"), Some(Mode::Bypass));
     }
 
     #[test]
