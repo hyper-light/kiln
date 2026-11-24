@@ -5,10 +5,12 @@
 
 use sha2::{Digest, Sha256};
 
+pub mod helper;
 pub mod http;
 pub mod install;
 pub mod launch;
 pub mod quota;
+pub mod session_files;
 pub mod wire;
 
 /// The platform agy runs on.
