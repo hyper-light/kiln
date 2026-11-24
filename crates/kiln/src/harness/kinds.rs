@@ -62,6 +62,16 @@ const KINDS: &[Kind] = &[
     Kind { id: "pi", name: "Pi", program: "pi", verified: false, protocol: Protocol::PiRpc, screen: &["pi"], screen_takes_command: false },
 ];
 
+/// agy started as a helper on `profile` to check a new runtime (agy-t3code A18): launched as every helper is (A2-A9)
+/// and the helper's `initialize` (A20) as its first line, under id 1.
+pub async fn agy_probe(executable: &std::path::Path, profile: &std::path::Path) -> anyhow::Result<super::agy_install::Probe> {
+    let command = super::agy_launch::helper_on(executable, profile).await?;
+    let params = kiln_ci::agy::wire::initialize(kiln_ci::agy::wire::Process::Helper, env!("CARGO_PKG_VERSION"));
+    let mut initialize = serde_json::to_vec(&serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": params}))?;
+    initialize.push(b'\n');
+    Ok(super::agy_install::Probe { command, initialize, id: 1 })
+}
+
 impl Kind {
     pub fn all() -> &'static [Kind] {
         KINDS
@@ -805,6 +815,36 @@ impl Adapter {
     pub fn offer_mcp(&mut self, servers: Vec<serde_json::Value>) {
         if let Self::Acp(a) = self {
             a.offer_mcp(servers);
+        }
+    }
+
+    /// Antigravity's alone: the standing text kiln's skills list is, for its system prompt (agy-t3code A31).
+    pub fn offer_system_prompt(&mut self, text: Option<String>) {
+        if let Self::Acp(a) = self {
+            a.offer_system_prompt(text);
+        }
+    }
+
+    /// Antigravity's alone: its process starts again in a conversation it had open (agy-t3code A33).
+    pub fn reload(&mut self) {
+        if let Self::Acp(a) = self {
+            a.reload();
+        }
+    }
+
+    /// Antigravity's alone: what its stderr said (agy-t3code A10).
+    pub fn stderr(&mut self, core: &mut Core, text: &str) {
+        if let Self::Acp(a) = self {
+            a.stderr(core, text);
+        }
+    }
+
+    /// Antigravity's alone: its session closes cleanly where it can (agy-t3code A34). True where it sent something to
+    /// wait for.
+    pub fn teardown(&mut self, core: &mut Core) -> bool {
+        match self {
+            Self::Acp(a) => a.teardown(core),
+            Self::Claude(_) | Self::Codex(_) | Self::Pi(_) => false,
         }
     }
 

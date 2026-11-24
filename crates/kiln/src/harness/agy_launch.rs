@@ -198,6 +198,44 @@ async fn prepare(configured: Option<String>, base: Vec<(String, String)>, cwd: S
     Ok(Ready { exe, profile, base, kept, browser, ca_bundle, cwd, run })
 }
 
+/// agy as a helper on a profile of its own, for checking a new runtime (A18): `exe` on `dir`, laid out for a Google
+/// account with its BROWSER helper checked as before every launch (A2-A9), from kiln's own environment as upstream's
+/// helpers take the server's (AUTHSUP:202-245). The run folder is inside `dir`, which its caller deletes.
+pub async fn helper_on(exe: &Path, dir: &Path) -> anyhow::Result<std::process::Command> {
+    let os = os();
+    let lossy = |s: std::ffi::OsString| s.to_string_lossy().into_owned();
+    let base: Vec<(String, String)> = std::env::vars_os().map(|(k, v)| (lossy(k), lossy(v))).collect();
+    let dir = dir.to_string_lossy().into_owned();
+    let profile = Profile { tmp_root: os.join(&dir, &["tmp"]), dir: dir.clone() };
+    let exe = exe.to_string_lossy().into_owned();
+    let kept = Kept::default();
+    let ca_bundle = plan::ca_bundle(os, &base, |p| Path::new(p).exists());
+    let browser = plan::browser(os, &crate::os::this_kiln()?.to_string_lossy())?;
+    let env = plan::env(&plan::Launch {
+        os,
+        exe: &exe,
+        profile: &profile,
+        temp: &profile.tmp_root,
+        cwd: &dir,
+        base: &base,
+        auth: kept.auth(),
+        browser: &browser.command,
+        ca_bundle: ca_bundle.as_deref(),
+        login: false,
+    });
+    preflight(&browser, env).await?;
+    let (laid, settings) = (profile.clone(), plan::settings(&kept.auth()));
+    let home = plan::home(os, &base, &crate::os::home_dir().to_string_lossy());
+    let run = crate::rt::blocking(move || -> anyhow::Result<String> {
+        lay_out(&laid, &settings, &home)?;
+        let run = temp_dir(Path::new(&laid.tmp_root), plan::RUN_PREFIX).map_err(|_| anyhow::anyhow!("Could not create an Antigravity runtime temp directory."))?;
+        Ok(run.to_string_lossy().into_owned())
+    })
+    .await??;
+    let ready = Ready { exe, profile, base, kept, browser, ca_bundle, cwd: dir, run: RunDir(run, None) };
+    Ok(ready.process().0)
+}
+
 /// The BROWSER helper run once before a launch, directly with agy's environment and no shell (A9;
 /// AUTHSUP:474-512).
 async fn preflight(browser: &plan::Browser, env: Vec<(String, String)>) -> anyhow::Result<()> {
@@ -478,21 +516,23 @@ pub async fn in_microvm(layout: &super::isolated::home::Layout, args: &mut Vec<S
 }
 
 /// Stops agy as t3code's spawner does (A59, W7): `kiln_ci::agy::launch::stopping` says how.
-pub async fn stop(p: &mut crate::proc::Duplex, why: Stop) {
+pub async fn stop(p: &mut crate::proc::Duplex, why: Stop, within: Duration) {
     match plan::stopping(os(), why) {
         Stopping::Group { kill_after: Some(after), .. } => p.terminate(after),
         Stopping::Group { kill_after: None, wait } => {
             if let Some(pid) = p.host_pid() {
                 crate::proc::term_group(pid);
             }
-            if wait {
-                let _ = (&mut p.exit).await;
+            // Upstream waits for agy's exit, however long (A59). kiln's wait is bounded, so a close agy ignores
+            // ends as any other stop that can't be waited for.
+            if wait && crate::rt::timeout(within, &mut p.exit).await.is_err() {
+                p.terminate(Duration::ZERO);
             }
         }
         Stopping::Tree { wait } => {
             p.terminate(Duration::ZERO);
             if wait {
-                let _ = (&mut p.exit).await;
+                let _ = crate::rt::timeout(within, &mut p.exit).await;
             }
         }
         Stopping::Nothing => {}

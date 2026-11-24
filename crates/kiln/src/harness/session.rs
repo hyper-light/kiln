@@ -3466,7 +3466,7 @@ fn forced_grace(kind: &Kind) -> Duration {
 /// A stop that can't wait: SIGTERM, then SIGKILL 2 s on; agy's own, with its 1 s (agy-t3code A59, W7).
 async fn force_stop(p: &mut crate::proc::Duplex, agy: bool) {
     if agy {
-        super::agy_launch::stop(p, kiln_ci::agy::launch::Stop::Forced).await;
+        super::agy_launch::stop(p, kiln_ci::agy::launch::Stop::Forced, ended_within(false)).await;
     } else {
         p.terminate(Duration::from_secs(2));
     }
@@ -3906,9 +3906,18 @@ impl Done {
 /// Carry out what the adapter asked for. A branch starts another session; runs, reads and fetches
 /// go off the event loop and come back on `done`. A restart is the caller's: its point (the
 /// harness's own resume point, if any) is returned.
-fn effects(s: &Arc<Session>, kind: &'static Kind, files: &Files, done: &crate::memory::queue::Sender<Done>) -> Option<Option<String>> {
+/// What a session's effects ask of the loop that runs its harness.
+#[derive(Default)]
+struct Asked {
+    /// Start it again, going back to the event named, if any.
+    restart: Option<Option<String>>,
+    /// Stop its process: by force, or as a close does (agy-t3code A59).
+    stop: Option<bool>,
+}
+
+fn effects(s: &Arc<Session>, kind: &'static Kind, files: &Files, done: &crate::memory::queue::Sender<Done>) -> Asked {
     let effects = std::mem::take(&mut s.core.lock().effects);
-    let mut restart = None;
+    let mut asked = Asked::default();
     for e in effects {
         match e {
             super::core::Effect::Branch { resume, resume_at } => {
@@ -3919,7 +3928,16 @@ fn effects(s: &Arc<Session>, kind: &'static Kind, files: &Files, done: &crate::m
                 b.name = Some(format!("{} (branch)", s.info().name));
                 (files.spawn)(b);
             }
-            super::core::Effect::Restart { resume_at } => restart = Some(resume_at),
+            super::core::Effect::Restart { resume_at } => asked.restart = Some(resume_at),
+            super::core::Effect::Stop { force } => asked.stop = Some(asked.stop.unwrap_or(false) || force),
+            super::core::Effect::AgyFiles { job, work } => {
+                let tx = done.clone();
+                let dir = files.dir.clone();
+                crate::rt::spawn(async move {
+                    let output = crate::rt::blocking(move || work.run(&dir)).await.unwrap_or_else(|e| serde_json::json!({"error": {"code": -32603, "message": format!("{e:#}")}}).to_string());
+                    let _ = tx.send(Done::Run { job, code: Some(0), output }).await;
+                });
+            }
             // The go-back a harness without one gets from kiln (`harness::goback`): the store's
             // timeline truncates, its transcript seeds a branch, the workspace's checkpoint
             // (a hidden ref) restores its files.
@@ -4071,7 +4089,7 @@ fn effects(s: &Arc<Session>, kind: &'static Kind, files: &Files, done: &crate::m
             }
         }
     }
-    restart
+    asked
 }
 
 /// What a session of harness `kind` isolated in a microVM booting `image` (none: kiln's own for its harness) is
@@ -5997,6 +6015,8 @@ async fn drive(s: Arc<Session>, kind: &'static Kind, ctl_rx: crate::memory::queu
                             stderr_tail.extend_from_slice(&chunk);
                             let excess = stderr_tail.len().saturating_sub(8192);
                             stderr_tail.drain(..excess);
+                            // agy's sign-in asked for outside a sign-in (agy-t3code A10).
+                            adapter.stderr(&mut s.core.lock(), &String::from_utf8_lossy(&chunk));
                         }
                         Ev::Err(None) => {
                             err_open = false;
@@ -6394,7 +6414,7 @@ async fn drive(s: Arc<Session>, kind: &'static Kind, ctl_rx: crate::memory::queu
                                 }
                             } else if agy_group.is_some() {
                                 // agy's close: SIGTERM to its group, then its exit, with no SIGKILL (agy-t3code A59).
-                                super::agy_launch::stop(&mut p, kiln_ci::agy::launch::Stop::Close).await;
+                                super::agy_launch::stop(&mut p, kiln_ci::agy::launch::Stop::Close, ended_within(true)).await;
                             } else {
                                 p.terminate(Duration::from_secs(3));
                                 if s.spec.lock().container.is_some() {
@@ -6502,8 +6522,17 @@ async fn drive(s: Arc<Session>, kind: &'static Kind, ctl_rx: crate::memory::queu
                         super::kinds::note_models(kind.id, &m);
                         models_seen = m;
                     }
-                    if let Some(at) = effects(&s, kind, &files, &fx_tx) {
+                    let asked = effects(&s, kind, &files, &fx_tx);
+                    if let Some(at) = asked.restart {
                         rewind_to = Some(at);
+                    }
+                    if let Some(force) = asked.stop {
+                        // Its exit is taken as any other: it comes back through its pipes.
+                        if force || agy_group.is_none() {
+                            force_stop(&mut p, agy_group.is_some()).await;
+                        } else {
+                            super::agy_launch::stop(&mut p, kiln_ci::agy::launch::Stop::Close, ended_within(true)).await;
+                        }
                     }
                     if rewind_to.is_some() {
                         force_stop(&mut p, agy_group.is_some()).await;
@@ -7031,7 +7060,7 @@ async fn drive(s: Arc<Session>, kind: &'static Kind, ctl_rx: crate::memory::queu
             }
             flush(&s, &sink, None).await;
             if let Some(reply) = control { let _ = reply.send(true); }
-            if let Some(at) = effects(&s, kind, &files, &fx_tx) {
+            if let Some(at) = effects(&s, kind, &files, &fx_tx).restart {
                 rewind_to = Some(at);
                 break;
             }
