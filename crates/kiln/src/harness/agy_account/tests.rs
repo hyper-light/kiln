@@ -147,27 +147,59 @@ fn agy_t3code_a35_a_helpers_own_session_goes_and_anothers_stays() -> anyhow::Res
     Ok(())
 }
 
-/// A30 (ProviderTurnStartService.ts:738-780; ProviderAuthService.ts:308-330): a person's `/logout` alone signs out, shown
-/// and never sent; an agent's is refused; anything more than `/logout` goes to agy.
+fn message(id: &str, text: &str) -> QueueItem {
+    QueueItem { id: id.into(), text: text.into(), at: 0, attachments: Vec::new(), overrides: None, reply_to: None }
+}
+
+fn refused(core: &Core) -> bool {
+    core.effects.is_empty() && core.events().any(|e| matches!(&e.body, Body::Notice { text, .. } if text == account::ONLY_A_PERSON))
+}
+
+/// A30 (ProviderTurnStartService.test.ts:3341-3405; ProviderAuthService.ts:308-330): a person's own `/logout` signs out,
+/// shown and never sent; one an agent, a goal, kiln or a skill sent is refused; anything more than `/logout` goes to agy.
 #[test]
-fn agy_t3code_a30_only_a_persons_logout_signs_out() {
-    let message = |id: &str, text: &str| QueueItem { id: id.into(), text: text.into(), at: 0, attachments: Vec::new(), overrides: None, reply_to: None };
+fn agy_t3code_a30_only_a_persons_own_logout_signs_out() {
     let mut core = Core::new();
-    assert!(takes_logout(&mut core, &message("m1", "  /logout\n")));
+    assert_eq!(takes_logout(&mut core, &message("m1", "  /logout\n"), false), Chat::SignsOut);
     assert_eq!(core.effects, [Effect::AgySignOut]);
     assert_eq!(core.state.delivery.get("m1"), Some(&Delivery::Cancelled));
     assert!(core.events().any(|e| e.id == "m1" && matches!(&e.body, Body::User { text, .. } if text.trim() == "/logout")));
 
+    let others = [queued::from_agent("a1"), queued::made(queued::GOAL), queued::made(queued::NEWS), "kiln-plan-1".into(), "kiln-keep-1".into(), "opening".into()];
+    for id in &others {
+        let mut core = Core::new();
+        core.agent_opening = Some("opening".into());
+        assert!(matches!(takes_logout(&mut core, &message(id, "/logout"), false), Chat::Refused(_)), "{id}");
+        assert!(refused(&core) && core.state.delivery.get(id) == Some(&Delivery::Cancelled), "{id}");
+    }
     let mut core = Core::new();
-    assert!(takes_logout(&mut core, &message(&crate::harness::queued::from_agent("a1"), "/logout")));
-    assert!(core.effects.is_empty());
-    assert!(core.events().any(|e| matches!(&e.body, Body::Notice { text, .. } if text == account::ONLY_A_PERSON)));
+    assert!(matches!(takes_logout(&mut core, &message("m1", "/logout"), true), Chat::Refused(_)));
+    assert!(refused(&core), "a skill a person ran");
 
     for text in ["/logout now", "/login", "please /logout"] {
         let mut core = Core::new();
-        assert!(!takes_logout(&mut core, &message("m1", text)), "{text}");
+        assert_eq!(takes_logout(&mut core, &message("m1", text), false), Chat::ToAgy, "{text}");
         assert!(core.effects.is_empty() && core.state.delivery.is_empty());
     }
+}
+
+/// A30: whoever the session's inbox took a message down as from is whose it is, whatever id it came under: an agent's
+/// broadcast or command has one like a person's.
+#[test]
+fn agy_t3code_a30_the_sender_the_inbox_took_down_decides() -> anyhow::Result<()> {
+    use crate::harness::admission::{Input, Lease, PhysicalBudget, Stage};
+    for (peer, signs_out) in [("admin", true), ("user:u1", true), ("owner", true), ("", true), ("agent:a1", false), ("server", false), ("job:leg1", false)] {
+        let records = Arc::new(kiln_seams::records::SimRecords::new());
+        let inbox = Arc::new(crate::harness::inbox::Inbox::new(records, crate::harness::inbox::Limits::default()));
+        let input = Input::new(0, PhysicalBudget::new(1024), inbox);
+        let lease = Lease { message: "m1".into(), peer: peer.into(), epoch: 0, bytes: 8, stage: Stage::Queued, token: None, handoff: None };
+        input.controller.lock().restore(lease).map_err(|e| anyhow::anyhow!("{e:?}"))?;
+        let mut core = Core::new();
+        core.input = Some(input);
+        let chat = takes_logout(&mut core, &message("m1", "/logout"), false);
+        anyhow::ensure!((chat == Chat::SignsOut) == signs_out && refused(&core) != signs_out, "{peer}: {chat:?}");
+    }
+    Ok(())
 }
 
 #[cfg(unix)]

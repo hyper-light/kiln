@@ -3055,11 +3055,19 @@ fn gather(s: &Session, ctl_rx: &crate::memory::queue::Receiver<Ctl>, carry: &mut
     held
 }
 
-/// `c` is `/logout` to a session on this machine's Antigravity account (agy-t3code A30).
+/// `c` is `/logout` to a session on this machine's Antigravity account, with nothing waiting before it: its turn starts
+/// (agy-t3code A30).
 fn logs_out(s: &Session, kind: &Kind, c: &Command) -> bool {
-    let Command::Send { text, attachments, .. } = c else { return false };
-    let spec = s.spec.lock();
-    kind.id == "antigravity" && spec.isolation.is_none() && spec.container.is_none() && kiln_ci::agy::account::is_logout(text, attachments.len())
+    let logout = match c {
+        Command::Send { text, attachments, .. } => kiln_ci::agy::account::is_logout(text, attachments.len()),
+        Command::SkillRun { name, args, .. } => args.as_deref().is_none_or(|a| a.trim().is_empty()) && kiln_ci::agy::account::is_logout(&format!("/{}", name.trim().trim_start_matches('/')), 0),
+        _ => false,
+    };
+    let on_account = || {
+        let spec = s.spec.lock();
+        kind.id == "antigravity" && spec.isolation.is_none() && spec.container.is_none()
+    };
+    logout && on_account() && s.core.lock().state.queue.is_empty()
 }
 
 /// A message as it waits in a session's queue.
@@ -7097,10 +7105,11 @@ async fn drive(s: Arc<Session>, kind: &'static Kind, ctl_rx: crate::memory::queu
                         adapter.command(&mut s.core.lock(), c);
                         on_change();
                     }
-                    // `/logout` to Antigravity starts no agy: its account is signed out (agy-t3code A30).
-                    c @ Command::Send { .. } if logs_out(&s, kind, &c) => {
+                    // `/logout` to Antigravity starts no agy: its account is signed out, or it's refused (agy-t3code A30).
+                    c @ (Command::Send { .. } | Command::SkillRun { .. }) if logs_out(&s, kind, &c) => {
+                        let skill = matches!(c, Command::SkillRun { .. });
                         if let Some(m) = self::queued(c) {
-                            super::agy_account::takes_logout(&mut s.core.lock(), &m);
+                            super::agy_account::takes_logout(&mut s.core.lock(), &m, skill);
                         }
                         on_change();
                     }

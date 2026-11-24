@@ -1079,8 +1079,10 @@ Antigravity, its machine's kiln runs it itself, with no terminal), and shows wha
   stops the account's agents on the machine first, and none starts meanwhile; one with something to
   do goes on after it, and the rest start at their next message. Signing out (`/logout`) stops them
   too, runs agy's own `logout`, and forgets the key, the account's models and its usage limits. agy
-  asking for a sign-in forgets the models and the limits too. Its card says what its agents' starts
-  last showed, past a restart of kiln too: signed in, signed out, or not checked yet.
+  asking for a sign-in forgets the models and the limits too. A `/logout` message signs out only where
+  a person sent it: an agent's, a goal's or a skill's is refused, and an agent can't edit a waiting
+  message into one. Its card says what its agents' starts last showed, past a restart of kiln too:
+  signed in, signed out, or not checked yet.
 
 Not on Windows machines yet, but for Antigravity. What is typed in goes to the CLI only: never
 logged, kept once the sign-in ends, or shown in its output.

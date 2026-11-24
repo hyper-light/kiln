@@ -422,6 +422,43 @@ pub fn is_logout(text: &str, attachments: usize) -> bool {
     attachments == 0 && trim(text) == "/logout"
 }
 
+/// Who a message is from, as kiln knows it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Sender {
+    /// Whether it's a person, as the session's inbox took it down; none where it took nothing down.
+    pub person: Option<bool>,
+    /// Its id is one kiln gives words of its own, a goal's, an agent's or its children's news.
+    pub made: bool,
+    /// It's a skill's run, whoever asked for that.
+    pub skill: bool,
+}
+
+impl Sender {
+    /// Upstream's `sentByPerson`: a person, and neither an agent, kiln itself nor a task a person scheduled
+    /// (`orchestration-v2/ProviderTurnStartService.ts:774-777`).
+    fn is_a_person(self) -> bool {
+        !self.made && !self.skill && self.person != Some(false)
+    }
+}
+
+/// What becomes of a message as its turn starts, before any session of agy's (A30).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Chat {
+    ToAgy,
+    SignsOut,
+    Refused(&'static str),
+}
+
+/// A person's own `/logout` signs out, and anyone else's is refused (`provider/ProviderAuthService.ts:308-330`;
+/// `orchestration-v2/ProviderTurnStartService.ts:734-833`).
+pub fn chat(text: &str, attachments: usize, from: Sender) -> Chat {
+    match (is_logout(text, attachments), from.is_a_person()) {
+        (false, _) => Chat::ToAgy,
+        (true, true) => Chat::SignsOut,
+        (true, false) => Chat::Refused(ONLY_A_PERSON),
+    }
+}
+
 // --------------------------------------------------------------------------------- one sign-in
 
 /// What a sign-in runs, in order (A26, A27; AUTH:331-372).

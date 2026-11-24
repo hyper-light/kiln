@@ -373,6 +373,31 @@ fn agy_t3code_a30_only_a_whole_logout_message_signs_out() {
     assert!(!is_logout("/logout", 1));
 }
 
+/// ProviderAuthService.test.ts:682-706 and ProviderTurnStartService.test.ts:3341-3405: a person's own `/logout` signs
+/// out. One an agent, kiln, a goal or a skill sent is refused, and any other message goes to agy whoever sent it.
+#[test]
+fn agy_t3code_a30_only_a_persons_own_logout_signs_out() {
+    let person = Sender { person: Some(true), ..Sender::default() };
+    let others = [
+        ("an agent or kiln, as the inbox took its sender down", Sender { person: Some(false), ..Sender::default() }),
+        ("an agent, kiln or a goal, by its id", Sender { made: true, ..person }),
+        ("one of those the inbox took nothing down of", Sender { made: true, ..Sender::default() }),
+        ("a skill a person ran", Sender { skill: true, ..person }),
+    ];
+    for text in ["/logout", "  /logout\n"] {
+        assert_eq!(chat(text, 0, person), Chat::SignsOut);
+        assert_eq!(chat(text, 0, Sender::default()), Chat::SignsOut, "the inbox took nothing down, and its id is a person's");
+        for (who, from) in others {
+            assert_eq!(chat(text, 0, from), Chat::Refused(ONLY_A_PERSON), "{who}");
+        }
+    }
+    for (text, attachments) in [("hello", 0), ("/logout now", 0), ("/LOGOUT", 0), ("/logout", 1)] {
+        for from in others.map(|(_, from)| from).into_iter().chain([person]) {
+            assert_eq!(chat(text, attachments, from), Chat::ToAgy, "{text} {from:?}");
+        }
+    }
+}
+
 /// PROV:405-457, 508-538 and AntigravityProvider.test.ts:324-356, 460-496: unknown until something starts, signed in by
 /// a start, and signed out by an A25 error or a sign-out.
 #[test]

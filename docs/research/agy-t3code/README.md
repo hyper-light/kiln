@@ -336,6 +336,17 @@ with no arguments, beside a session (`crates/kiln/src/harness/screen.rs`;
   A fresh process sends `initialize`, requires `agentCapabilities.auth.logout`, then sends
   `logout {}`, with no `authenticate`. 90 s in all. A message that is exactly `/logout` after
   trimming, with no attachments, signs out instead of being sent. AUTH:580-656, 690.
+  - Only a person's own `/logout` signs out: their message, and no delivery of a task they scheduled
+    (`apps/server/src/orchestration-v2/ProviderTurnStartService.ts:774-777`). Anyone else's is refused with
+    `Only a person can sign out of a provider from chat. Sign out in Settings.`, and never sent
+    (`apps/server/src/provider/ProviderAuthService.ts:308-330`). kiln says `Only a person can sign out of
+    Antigravity from chat.` It refuses an agent's, a CI job's, a goal's, its own and a skill's run. A message
+    is a person's where neither its id nor the sender the session's inbox took down says otherwise.
+  - It is taken as its turn starts, before anything of agy's, as the rest of a turn's start is never reached
+    (`apps/server/src/orchestration-v2/ProviderTurnStartService.ts:734-833`). So it waits for no session (A31,
+    A33), setting (A43) or start again (A40, A41). Sent during a turn, it waits for that turn's end (A37).
+  - An agent can't edit a person's waiting message into one
+    (`apps/server/src/mcp/toolkits/thread/handlers.ts:355-367`).
   - Once agy answered `logout`, the account's models go, with their thinking levels, and so do its usage
     limits (PROV:508-538, 590-591; AUTH:620-621). A sign-out that fails clears nothing (AUTH:611-626). The
     read of the limits under way stops, and none that ends later lands (A55; PROV:300-303).
@@ -347,7 +358,9 @@ with no arguments, beside a session (`crates/kiln/src/harness/screen.rs`;
     kiln caches none of these for the account. Each session lists its own as it opens.
 
   Tests: `apps/server/src/provider/AntigravityProvider.test.ts:460-496, 563-582, 745-824, 855-888`;
-  `apps/server/src/provider/AntigravityAuth.test.ts:543-577, 605-630, 659-667`.
+  `apps/server/src/provider/AntigravityAuth.test.ts:543-577, 605-630, 659-667`;
+  `apps/server/src/provider/ProviderAuthService.test.ts:682-706`;
+  `apps/server/src/orchestration-v2/ProviderTurnStartService.test.ts:3341-3405`.
 - **A61.** Request timeouts. `initialize`, `session/new` and a start's `session/resume` have 90 s
   each, and `session/load` has 90 s (RT:87-89, 1404-1420, 2310-2322, 2446-2487, 2138-2195).
   `authenticate`, `session/set_config_option`, `session/prompt` and a mid-session `session/resume`
