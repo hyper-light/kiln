@@ -726,8 +726,14 @@ impl Installer {
                 Work::Download(release) => self.install(release, &child(&root)).await,
                 Work::Reverify(version) => self.reverify(&version).await,
             };
-            if let Err(why) = done {
-                self.fail(&operation, why);
+            match done {
+                // The account's models on the release sessions now run (A46; PINST:139-185).
+                Ok(()) => {
+                    if let Err(why) = super::agy_account::refresh().await {
+                        tracing::info!(%why, "Antigravity's models weren't read after its install");
+                    }
+                }
+                Err(why) => self.fail(&operation, why),
             }
         }));
         Ok(state)

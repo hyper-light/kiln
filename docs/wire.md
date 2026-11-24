@@ -769,6 +769,9 @@ run out, and two lines can't take the same one by accident as they could a bit.
   `harness.install`: the runner installs the harnesses kiln installs itself (Antigravity's agy CLI, from Google's
   manifest, checked as t3code checks it; agy-t3code A12 to A18) and says how each install stands, as the server
   asks (`ServerMsg::HarnessInstall`); a runner that didn't name it isn't asked: a person is told to upgrade it.
+  `harness.account`: the runner signs its machine's Antigravity account in and out itself, as the server asks, and
+  says whether it's signed in and which models it has (agy-t3code A26 to A30, A46; `ServerMsg::HarnessAccount`); a
+  runner that didn't name it isn't asked: a person is told to upgrade it.
 
 ## Registry
 
@@ -843,6 +846,7 @@ code: each bit once, each appended variant at its index, in this order.
 | `ServerMsg` | 87 | `RunnerRole` | | this line (docs/agentic.md W10): a certificate in the runner's role for a runner's key and name, reissued over its link in place of its dual-usage one, PEM, to a runner that named `runner-role` |
 | `ServerMsg` | 88 | `ConvoTransferOwnership` | | CP-T3.2: a staged native session move, addressed to its committed owner at an exact epoch; requires `convo-raft-move` |
 | `ServerMsg` | 89 | `HarnessInstall` | | agy-t3code A12 to A18: how a runner's managed install of a harness stands, or one started, JSON, to a runner that named `harness.install` |
+| `ServerMsg` | 90 | `HarnessAccount` | | agy-t3code A26 to A30, A46: a runner's Antigravity account, read, signed in or out, or its models read again, JSON, to a runner that named `harness.account` |
 | `ServerMsg` | 65–68 | `Amphora`, `ReceivedV2`, `RetainedReceived`, `JobLogReplyV1` | | in flight (fb1bf362): collide; go after the last when they land |
 | `reach::wire::Ask` | 0–11 | `Hello` … `Unread` | reach links | main |
 | `reach::wire::Ask` | 12 | `Custody` | reach links | main (ci.md W27-R08; on a link at reach version `CUSTODY`, 2, or later) |
@@ -1115,6 +1119,7 @@ Four edges are left, and the lab steers clear of each:
 | `UserEnv` | ask | Which variables the runner's user has (`harness::agentenv::Ask`, JSON: `{}`): each by name, with where it's set (`login_shell`, `launchd`, `systemd_user`, `pam`, `user_registry`, `system_registry`, `runner`), never a value. Answered by `Answer` (`harness::agentenv::Answer`: `{vars: [{name, sources}]}`). | New: to runners that named `agentenv`; a runner that didn't isn't asked. |
 | `RunnerRole` | handshake | A certificate in the runner's role (clientAuth alone, PEM) for the runner's key and name, reissued over its link in place of the dual-usage one it connected with, which kiln issued before machines' certificates held their role (docs/agentic.md W10). The runner checks it is for its key and name, from its CA and in its role, keeps it, and presents it from its link's next connection on. | New: to runners that named `runner-role` and connected with such a certificate; another keeps its certificate until it names it. |
 | `HarnessInstall` | ask | How the runner's managed install of a harness stands, or one started (`harness::agy_install::Ask`, JSON: `{harness, start}`): Google's manifest read first where an install asks or an hour has passed since the last read. Answered by `Answer` (`harness::agy_install::Answer`: `{state}` with the install's phase, the version offered and the one installed, or `{error}`). | New: to runners that named `harness.install`; a runner that didn't isn't asked. |
+| `HarnessAccount` | ask | The runner's Antigravity account (`harness::agy_account::Ask`, JSON: `"status"`, `{"sign_in": {method, key, project, location}}`, `{"follow": {flow, seen}}`, `{"answer": {flow, text}}`, `{"cancel": {flow}}`, `"sign_out"` or `"refresh"`): how it stands, a sign-in begun, followed (held until it has news past revision `seen`, `COMMAND_WITHIN / 2` at most), answered or cancelled, a sign-out, or its models read again. Nothing but a sign-in, a sign-out and a refresh starts agy. Answered by `Answer` (`harness::agy_account::Answer`: `{status}`, `{flow}` or `{error}`). It may carry an API key or a person's answer, which the runner wipes once read. | New: to runners that named `harness.account`; a runner that didn't isn't asked. |
 
 ## Commands to a session: `Command`
 

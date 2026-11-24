@@ -311,6 +311,7 @@ pub fn own() -> &'static [Op] {
             .into_iter()
             .chain(crate::harness::overrides::list_ops())
             .chain(crate::harness::agy_install::list_ops())
+            .chain(crate::harness::agy_account::list_ops())
             .chain(crate::plans::ops::list_ops())
             .chain(crate::agentfiles::ops::list_ops())
             .chain(crate::secrets::mine::list_ops())

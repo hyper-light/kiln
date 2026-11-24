@@ -1,21 +1,25 @@
 //! Signing a machine's harnesses in and out from kiln (Claude Code, Codex, Devin, Cursor, Pi,
 //! Antigravity), so `/login` and `/logout` work from the console: each harness's own CLI (`claude
-//! auth …`, `codex login …`, `devin auth …`, Cursor's `agent login`, `pi auth …`, `agy acp
-//! --login`) runs in a terminal kiln opens on that machine for the purpose (never listed as
-//! anyone's), and
+//! auth …`, `codex login …`, `devin auth …`, Cursor's `agent login`, `pi auth …`) runs in a
+//! terminal kiln opens on that machine for the purpose (never listed as anyone's), and
 //! what a sign-in asks for (a page to open, a code to enter there, a code or an API key to give
 //! back) is read from its output and shown in the console. What is typed in goes to the CLI only:
-//! it is never logged, kept once the sign-in ends, or shown again.
+//! it is never logged, kept once the sign-in ends, or shown again. Antigravity's is signed in and out
+//! by the machine's kiln itself, with no terminal (`crate::harness::agy_account`; agy-t3code
+//! A26-A30), and its sign-in is followed here as the others' are.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, LazyLock, OnceLock};
 use std::time::{Duration, Instant};
 
+use kiln_ci::agy::account::{self as agy, Phase, Shown};
 use parking_lot::Mutex;
 use serde::Serialize;
 use serde_json::Value;
 
-use crate::hub::Hub;
+use crate::harness::agy_account::{self, Ask};
+use crate::hub::{COMMAND_WITHIN, Hub};
+use crate::memory::queue;
 use crate::termsess::{Frame, Input, Session};
 
 /// Marks a terminal kiln opened for an account: never listed ([`crate::termsess::hidden`]).
@@ -41,13 +45,9 @@ const DEVIN_PASTE: &str = "Paste the code from the sign-in page";
 /// Pi's Claude sign-in without a browser (`pi auth login anthropic --no-browser`, its "Copy code
 /// login") waits for the code Anthropic's page shows.
 const PI_PASTE: &str = "Paste the code Anthropic shows after you sign in";
-/// Antigravity's terminal sign-in (`agy acp --login`) waits for the code its page shows.
-const AGY_PASTE: &str = "paste the authorization code, or the full URL of the page you land on, and press Enter:";
-/// gcloud's application-default sign-in (`--no-launch-browser`) waits for the code its page shows.
-const GCLOUD_PASTE: &str = "enter the verification code provided in your browser:";
 /// What the prompts that wait for a code say: counted, and kept out of the output shown (the
 /// console asks for the code instead).
-const PASTES: [&str; 5] = [CLAUDE_PASTE, DEVIN_PASTE, PI_PASTE, AGY_PASTE, GCLOUD_PASTE];
+const PASTES: [&str; 3] = [CLAUDE_PASTE, DEVIN_PASTE, PI_PASTE];
 
 /// A way to sign in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -61,78 +61,59 @@ pub struct Method {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
     pub asks: Option<&'static str>,
+    /// What its CLI signs in with; for Antigravity, agy's own id of the method.
     #[serde(skip)]
     args: &'static str,
 }
 
-/// A harness whose account kiln can manage, through its CLI.
+/// A harness whose account kiln can manage.
 struct Cli {
     kind: &'static str,
     name: &'static str,
     program: &'static str,
+    methods: &'static [Method],
+    /// Its CLI in a terminal; none for Antigravity, which the machine's kiln signs in and out itself.
+    terminal: Option<Terminal>,
+}
+
+/// How a harness's own CLI says and changes its account.
+struct Terminal {
     /// What its CLI runs with besides its user's environment (`NAME=value`), else nothing.
     env: &'static str,
-    /// `status`, `logout`'s steps and its methods' `args` are whole scripts, not its CLI's arguments.
-    shell: bool,
     status: &'static str,
     /// Signing out: each run in turn.
     logout: &'static [&'static str],
-    methods: &'static [Method],
     read: fn(&str) -> Account,
 }
-
-/// A script of Antigravity's, in the folder where kiln keeps how its sessions sign in on the
-/// machine past what agy keeps itself (`crate::harness::kinds::AGY_SIGN_IN`: the ACP method, a
-/// Gemini API key, the Google Cloud project), as `$D`.
-macro_rules! agy {
-    ($body:literal) => {
-        concat!("D=$HOME/.gemini/antigravity-cli/kiln\n", $body)
-    };
-}
-
-/// What Antigravity's status script says of a sign-in kiln keeps (else it's agy's own: `agy models`).
-const AGY_SAYS: &str = "kiln-agy:";
 
 const CLIS: &[Cli] = &[
     Cli {
         kind: "claude",
         name: "Claude Code",
         program: "claude",
-        env: "",
-        shell: false,
-        status: "auth status --json",
-        logout: &["auth logout"],
         methods: &[
             Method { id: "subscription", label: "Claude subscription", asks: Some("code"), args: "auth login --claudeai" },
             Method { id: "console", label: "Anthropic Console", asks: Some("code"), args: "auth login --console" },
             Method { id: "sso", label: "Single sign-on", asks: Some("code"), args: "auth login --sso" },
         ],
-        read: read_claude,
+        terminal: Some(Terminal { env: "", status: "auth status --json", logout: &["auth logout"], read: read_claude }),
     },
     Cli {
         kind: "codex",
         name: "Codex",
         program: "codex",
-        env: "",
-        shell: false,
-        status: "login status",
-        logout: &["logout"],
         methods: &[
             Method { id: "chatgpt", label: "ChatGPT account", asks: None, args: "login --device-auth" },
             Method { id: "api_key", label: "OpenAI API key", asks: Some("api_key"), args: "login --with-api-key" },
         ],
-        read: read_codex,
+        terminal: Some(Terminal { env: "", status: "login status", logout: &["logout"], read: read_codex }),
     },
     Cli {
         kind: "devin",
         name: "Devin",
         program: "devin",
-        env: "",
-        shell: false,
-        status: "auth status",
-        logout: &["auth logout"],
         methods: &[Method { id: "devin", label: "Devin account", asks: Some("code"), args: "auth login --force-manual-token-flow" }],
-        read: read_devin,
+        terminal: Some(Terminal { env: "", status: "auth status", logout: &["auth logout"], read: read_devin }),
     },
     // Cursor's CLI signs in on a page opened on any device and finishes by itself; with
     // NO_OPEN_BROWSER it opens no browser on the machine and prints the page instead
@@ -141,12 +122,8 @@ const CLIS: &[Cli] = &[
         kind: "cursor",
         name: "Cursor CLI",
         program: "agent",
-        env: "NO_OPEN_BROWSER=1",
-        shell: false,
-        status: "status --format json",
-        logout: &["logout"],
         methods: &[Method { id: "cursor", label: "Cursor account", asks: None, args: "login" }],
-        read: read_cursor,
+        terminal: Some(Terminal { env: "NO_OPEN_BROWSER=1", status: "status --format json", logout: &["logout"], read: read_cursor }),
     },
     // Pi signs in to each model provider on its own (`pi auth login <provider>`, its docs/cli.md):
     // kiln offers the subscriptions it signs in to without a browser on the machine
@@ -157,64 +134,27 @@ const CLIS: &[Cli] = &[
         kind: "pi",
         name: "Pi",
         program: "pi",
-        env: "",
-        shell: false,
-        status: "--offline --list-models",
-        logout: &["auth logout anthropic", "auth logout openai-codex"],
         methods: &[
             Method { id: "anthropic", label: "Claude Pro or Max", asks: Some("code"), args: "auth login anthropic --no-browser" },
             Method { id: "openai-codex", label: "ChatGPT Plus or Pro", asks: None, args: "auth login openai-codex --no-browser" },
         ],
-        read: read_pi,
+        terminal: Some(Terminal { env: "", status: "--offline --list-models", logout: &["auth logout anthropic", "auth logout openai-codex"], read: read_pi }),
     },
-    // agy has no status or sign-out of its own outside its interface: `agy models` says whether a
-    // Google account is signed in, and its ACP server's `logout` signs it out. A Gemini API key or
-    // Google Cloud's application-default credentials are ACP sign-in methods kiln keeps for its
-    // sessions (`crate::harness::kinds::agy_sign_in`): a sign-in with one replaces the other.
+    // Antigravity (agy-t3code A5, A26, A27): a Google account's page shows a code, or lands on an
+    // address, either pasted back; Gemini Enterprise's lands on an address, pasted back, and takes a
+    // Google Cloud project and location. The rest is an API key, with a project and location where
+    // Agent Platform's has them.
     Cli {
         kind: "antigravity",
         name: "Antigravity CLI",
         program: "agy",
-        env: "",
-        shell: true,
-        status: agy!(
-            "case $(cat $D/method 2>/dev/null) in\n\
-             gemini-api-key) if [ -s $D/gemini-api-key ]; then echo kiln-agy: gemini-api-key; else echo kiln-agy: none; fi;;\n\
-             agent-platform) if [ -s ${GOOGLE_APPLICATION_CREDENTIALS:-$HOME/.config/gcloud/application_default_credentials.json} ]; then echo kiln-agy: agent-platform $(cat $D/project 2>/dev/null); else echo kiln-agy: none; fi;;\n\
-             *) exec agy models;;\n\
-             esac"
-        ),
-        logout: &[agy!(
-            "rm -f $D/method $D/gemini-api-key $D/project\n\
-             { cat <<EOF\n\
-             {\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":1,\"clientCapabilities\":{}}}\n\
-             {\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"logout\",\"params\":{}}\n\
-             EOF\n\
-             sleep 3; } | agy acp >/dev/null 2>&1\n\
-             exit 0"
-        )],
         methods: &[
-            Method { id: "google", label: "Google account", asks: Some("code"), args: agy!("agy acp --login && rm -f $D/method $D/gemini-api-key $D/project") },
-            Method {
-                id: "api_key",
-                label: "Gemini API key",
-                asks: Some("api_key"),
-                args: agy!(
-                    "if command -v curl >/dev/null 2>&1 && ! printf %s \"x-goog-api-key: $secret\" | curl -fsS -o /dev/null -H @- https://generativelanguage.googleapis.com/v1beta/models; then echo Error: Google turned that API key down; exit 1; fi\n\
-                     mkdir -p $D && chmod 700 $D && rm -f $D/project && (umask 077 && printf %s \"$secret\" > $D/gemini-api-key) && echo gemini-api-key > $D/method && echo Signed in with a Gemini API key."
-                ),
-            },
-            Method {
-                id: "adc",
-                label: "Google Cloud (ADC)",
-                asks: Some("code"),
-                args: agy!(
-                    "gcloud auth application-default login --no-launch-browser || exit $?\n\
-                     mkdir -p $D && chmod 700 $D && rm -f $D/gemini-api-key && gcloud config get-value project 2>/dev/null > $D/project; echo agent-platform > $D/method"
-                ),
-            },
+            Method { id: "google", label: "Google account", asks: Some("code"), args: "oauth-personal" },
+            Method { id: "enterprise", label: "Gemini Enterprise", asks: Some("code"), args: "oauth-business" },
+            Method { id: "api_key", label: "Gemini API key", asks: Some("api_key"), args: "gemini-api-key" },
+            Method { id: "agent_platform", label: "Agent Platform", asks: Some("api_key"), args: "agent-platform" },
         ],
-        read: read_agy,
+        terminal: None,
     },
 ];
 
@@ -223,15 +163,8 @@ fn cli(kind: &str) -> anyhow::Result<&'static Cli> {
 }
 
 /// How its CLI is run: the program, with what it runs with first.
-fn invocation(cli: &Cli) -> String {
-    if cli.env.is_empty() { cli.program.to_owned() } else { format!("env {} {}", cli.env, cli.program) }
-}
-
-impl Cli {
-    /// The command a flow's terminal runs for `args`: its CLI's arguments, or its script (`shell`).
-    fn script(&self, id: &str, args: &str, secret: bool) -> String {
-        if self.shell { shell_script(id, args, secret) } else { script(id, &invocation(self), args, secret) }
-    }
+fn invocation(cli: &Cli, terminal: &Terminal) -> String {
+    if terminal.env.is_empty() { cli.program.to_owned() } else { format!("env {} {}", terminal.env, cli.program) }
 }
 
 /// A harness's account on a machine.
@@ -343,28 +276,14 @@ fn read_pi(out: &str) -> Account {
     Account { signed_in: Some(true), method: Some(providers.join(", ")), ..Account::default() }
 }
 
-/// Antigravity's status script: a sign-in kiln keeps (`kiln-agy: <method> [project]`), else
-/// `agy models` (its models, one "id<TAB>label" a line, or that nobody is signed in).
-fn read_agy(out: &str) -> Account {
-    let text = plain(out);
-    if let Some(said) = text.lines().find_map(|l| l.trim().strip_prefix(AGY_SAYS)) {
-        let mut words = said.split_whitespace();
-        return match words.next() {
-            Some("gemini-api-key") => Account { signed_in: Some(true), method: Some("Gemini API key".to_owned()), ..Account::default() },
-            Some("agent-platform") => Account { signed_in: Some(true), method: Some("Google Cloud (ADC)".to_owned()), org: words.next().map(str::to_owned), ..Account::default() },
-            _ => Account { signed_in: Some(false), ..Account::default() },
-        };
-    }
-    if let Some(error) = text.lines().map(str::trim).find(|l| l.starts_with("Error:")) {
-        if error.to_ascii_lowercase().contains("sign in") {
-            return Account { signed_in: Some(false), ..Account::default() };
-        }
-        return Account { error: Some(error.to_owned()), ..Account::default() };
-    }
-    if text.lines().any(|l| l.contains('\t')) {
-        return Account { signed_in: Some(true), method: Some("Google account".to_owned()), ..Account::default() };
-    }
-    Account { error: Some(last_words(&text).unwrap_or_else(|| "it gave no status".to_owned())), ..Account::default() }
+/// Antigravity's, as its machine's kiln says it (agy-t3code A29).
+fn read_agy(status: &agy_account::Status) -> Account {
+    let method = kiln_ci::agy::Method::parse(&status.method).unwrap_or(kiln_ci::agy::Method::OauthPersonal);
+    let signed_in = status.signed_in.known();
+    let label = (signed_in == Some(true)).then(|| agy::label(method).to_owned());
+    // Not known yet is no refusal: a start, or a sign-in, says.
+    let error = status.signed_in.words(method).filter(|_| signed_in.is_none());
+    Account { signed_in, method: label, org: status.project.clone().filter(|_| signed_in == Some(true)), error, ..Account::default() }
 }
 
 /// `devin auth status`: its sign-in method, then the user and account fields.
@@ -425,11 +344,22 @@ pub struct Flow {
 
 struct Entry {
     flow: Flow,
-    session: Option<Arc<Session>>,
+    /// What a sign-in under way takes its person's input through; none for a sign-out, and once it ended.
+    reach: Option<Reach>,
     /// What it asks for once it waits (`Method::asks`).
     expects: Option<&'static str>,
     /// What was typed in: kept out of `lines`, and forgotten when the flow ends.
     typed: Vec<String>,
+}
+
+#[derive(Clone)]
+enum Reach {
+    /// The terminal its CLI runs in.
+    Terminal(Arc<Session>),
+    /// Its machine's kiln, which waits for an API key first.
+    Key(queue::Sender<String>),
+    /// Its machine's kiln, by its own id of the sign-in.
+    Machine(String),
 }
 
 fn flows() -> &'static Mutex<Vec<Entry>> {
@@ -511,11 +441,22 @@ pub async fn status(hub: &Arc<Hub>, target: &str) -> anyhow::Result<Vec<Account>
 
 /// One harness's account on `target`.
 async fn account(hub: &Arc<Hub>, target: &str, cli: &'static Cli) -> Account {
-    let id = crate::util::new_id();
-    let mut a = match run(hub, target, cli.script(&id, cli.status, false), QUICK_TIMEOUT).await {
-        Ok((Some(127), _)) => Account { error: Some(format!("{} isn't installed there", cli.program)), ..Account::default() },
-        Ok((_, out)) => (cli.read)(&out),
-        Err(e) => Account { error: Some(format!("{e:#}")), ..Account::default() },
+    let mut a = match &cli.terminal {
+        None => match agy_account::ask(hub, target, Ask::Status, COMMAND_WITHIN).await {
+            Ok(answer) => read_agy(&answer.status.unwrap_or_default()),
+            Err(e) => Account { error: Some(format!("{e:#}")), ..Account::default() },
+        },
+        Some(terminal) => match runs_there(hub, target, cli) {
+            Err(e) => Account { error: Some(format!("{e:#}")), ..Account::default() },
+            Ok(()) => {
+                let id = crate::util::new_id();
+                match run(hub, target, script(&id, &invocation(cli, terminal), terminal.status, false), QUICK_TIMEOUT).await {
+                    Ok((Some(127), _)) => Account { error: Some(format!("{} isn't installed there", cli.program)), ..Account::default() },
+                    Ok((_, out)) => (terminal.read)(&out),
+                    Err(e) => Account { error: Some(format!("{e:#}")), ..Account::default() },
+                }
+            }
+        },
     };
     a.kind = cli.kind.to_owned();
     a.name = cli.name.to_owned();
@@ -523,9 +464,17 @@ async fn account(hub: &Arc<Hub>, target: &str, cli: &'static Cli) -> Account {
     a
 }
 
+/// What a sign-in is given besides its method: a Google Cloud project and location, where one takes
+/// them (Antigravity's Gemini Enterprise and Agent Platform).
+#[derive(Debug, Clone, Default)]
+pub struct Given {
+    pub project: String,
+    pub location: String,
+}
+
 /// Start signing `kind` in on `target` (`method`: one of its methods; the first by default).
 /// The flow runs on: follow it with [`get`] or `account_flow` events.
-pub async fn login(hub: &Arc<Hub>, target: &str, kind: &str, method: Option<&str>) -> anyhow::Result<Flow> {
+pub async fn login(hub: &Arc<Hub>, target: &str, kind: &str, method: Option<&str>, given: Given) -> anyhow::Result<Flow> {
     let cli = cli(kind)?;
     let m = match method {
         Some(id) => cli.methods.iter().find(|m| m.id == id).ok_or_else(|| anyhow::anyhow!("{} has no sign-in method {id:?}", cli.name))?,
@@ -534,7 +483,13 @@ pub async fn login(hub: &Arc<Hub>, target: &str, kind: &str, method: Option<&str
     reachable(hub, target)?;
     let id = crate::util::new_id();
     let key = m.asks == Some("api_key");
-    let session = open(hub, target, cli.script(&id, m.args, key))?;
+    let session = match &cli.terminal {
+        Some(terminal) => {
+            runs_there(hub, target, cli)?;
+            Some(open(hub, target, script(&id, &invocation(cli, terminal), m.args, key))?)
+        }
+        None => None,
+    };
     let flow = Flow {
         id: id.clone(),
         target: target.to_owned(),
@@ -551,11 +506,21 @@ pub async fn login(hub: &Arc<Hub>, target: &str, kind: &str, method: Option<&str
         started_at: crate::util::now_unix(),
         ended_at: None,
     };
-    remember(Entry { flow: flow.clone(), session: Some(Arc::clone(&session)), expects: m.asks, typed: Vec::new() });
+    let (keys, keyed) = queue::unbounded::<String>(&crate::memory::owners::CHANNELS);
+    let reach = match &session {
+        Some(session) => Some(Reach::Terminal(Arc::clone(session))),
+        None => key.then(|| Reach::Key(keys)),
+    };
+    remember(Entry { flow: flow.clone(), reach, expects: m.asks, typed: Vec::new() });
     emit(hub, &flow);
     let hub = Arc::clone(hub);
     let target = target.to_owned();
-    crate::rt::spawn(async move { drive(&hub, cli, &id, &target, &session).await });
+    crate::rt::spawn(async move {
+        match session {
+            Some(session) => drive(&hub, cli, &id, &target, &session).await,
+            None => drive_there(&hub, cli, &id, &target, m, given, keyed).await,
+        }
+    });
     Ok(flow)
 }
 
@@ -583,6 +548,89 @@ async fn drive(hub: &Arc<Hub>, cli: &'static Cli, id: &str, target: &str, sessio
     // Signed in (perhaps as someone else): the machine's sessions of this harness take it up.
     if ok {
         hub.harness.signed_in(hub, target, cli.kind, told.as_ref()).await;
+    }
+}
+
+/// Follow a sign-in its machine's kiln makes until it ends, then read the account as it is now. Its
+/// machine's kiln sees to its sessions there.
+async fn drive_there(hub: &Arc<Hub>, cli: &'static Cli, id: &str, target: &str, m: &'static Method, given: Given, keyed: queue::Receiver<String>) {
+    let ended = follow_there(hub, id, target, m, given, &keyed).await;
+    let cancelled = get(id).is_none_or(|f| f.state != "running");
+    let account = if cancelled { None } else { Some(account(hub, target, cli).await) };
+    if let Some(a) = &account {
+        learned(target, a);
+    }
+    finish(hub, id, |f| {
+        if f.state == "running" {
+            (f.state, f.error) = match ended {
+                Ok(shown) => match shown.phase {
+                    Phase::Succeeded => ("done", None),
+                    Phase::Cancelled => ("cancelled", Some(shown.message)),
+                    Phase::Failed | Phase::Starting | Phase::Waiting | Phase::Verifying => ("failed", Some(shown.message)),
+                },
+                Err(e) => ("failed", Some(format!("{e:#}"))),
+            };
+        }
+        f.account = account;
+    });
+}
+
+/// The sign-in as it ended on its machine, its key given first where it takes one.
+async fn follow_there(hub: &Arc<Hub>, id: &str, target: &str, m: &'static Method, given: Given, keyed: &queue::Receiver<String>) -> anyhow::Result<Shown> {
+    let key = if m.asks == Some("api_key") {
+        match crate::rt::timeout(SIGN_IN_TIMEOUT, keyed.recv()).await {
+            Ok(Ok(key)) => key,
+            Ok(Err(_)) => anyhow::bail!("it was cancelled"),
+            Err(_) => anyhow::bail!("nobody finished signing in within 15 minutes"),
+        }
+    } else {
+        String::new()
+    };
+    let mut ask = Ask::SignIn { method: m.args.to_owned(), key, project: given.project, location: given.location };
+    loop {
+        let answer = agy_account::ask(hub, target, ask, COMMAND_WITHIN).await?;
+        let shown = answer.flow.ok_or_else(|| anyhow::anyhow!("{} answered nothing", hub.shown(target.strip_prefix("agent:").unwrap_or(target))))?;
+        if shown.phase.ended() {
+            return Ok(shown);
+        }
+        // Cancelled before its machine had said which it is.
+        if !update_there(hub, id, &shown) {
+            let _ = agy_account::ask(hub, target, Ask::Cancel { flow: shown.id.clone() }, COMMAND_WITHIN).await;
+            return Ok(shown);
+        }
+        ask = Ask::Follow { seen: shown.revision, flow: shown.id };
+    }
+}
+
+/// Puts the sign-in as its machine says it into its flow, said to the console when that changed it.
+/// False once the flow has ended here.
+fn update_there(hub: &Hub, id: &str, shown: &Shown) -> bool {
+    let changed = {
+        let mut g = flows().lock();
+        let Some(e) = g.iter_mut().find(|e| e.flow.id == id && e.flow.state == "running") else { return false };
+        e.reach = Some(Reach::Machine(shown.id.clone()));
+        let mut lines = e.flow.lines.clone();
+        if lines.last() != Some(&shown.message) {
+            lines.push(shown.message.clone());
+            lines.drain(..lines.len().saturating_sub(LINES));
+        }
+        let asks = (shown.phase == Phase::Waiting).then_some("code");
+        let next = Flow { url: shown.url.clone().or_else(|| e.flow.url.clone()), asks, lines, ..e.flow.clone() };
+        let changed = (&next.url, next.asks, &next.lines) != (&e.flow.url, e.flow.asks, &e.flow.lines);
+        e.flow = next;
+        changed.then(|| e.flow.clone())
+    };
+    if let Some(flow) = changed {
+        emit(hub, &flow);
+    }
+    true
+}
+
+/// What placement knows of one harness's account on `target` ([`known`]) is this now.
+fn learned(target: &str, now: &Account) {
+    if let Some((_, accounts)) = KNOWN.lock().get_mut(target) {
+        accounts.retain(|a| a.kind != now.kind);
+        accounts.push(now.clone());
     }
 }
 
@@ -699,44 +747,71 @@ fn finish(hub: &Hub, id: &str, f: impl FnOnce(&mut Flow)) {
         f(&mut e.flow);
         e.flow.asks = None;
         e.flow.ended_at = Some(crate::util::now_unix());
-        e.session = None;
+        e.reach = None;
         e.typed.clear();
         e.flow.clone()
     };
     emit(hub, &flow);
 }
 
-/// Give a waiting sign-in what it asks for: the code its page showed, or an API key.
-pub fn input(id: &str, text: &str) -> anyhow::Result<()> {
+/// Give a waiting sign-in what it asks for: the code its page showed (or the address it landed on), or an API key.
+pub async fn input(hub: &Arc<Hub>, id: &str, text: &str) -> anyhow::Result<()> {
     let text = text.trim();
     anyhow::ensure!(!text.is_empty(), "nothing to send");
-    anyhow::ensure!(text.len() <= 4096 && !text.chars().any(char::is_control), "that isn't a code or a key");
-    let session = {
+    let typed = text.len() <= 4096 && !text.chars().any(char::is_control);
+    let (reach, target) = {
         let mut g = flows().lock();
         let e = g.iter_mut().find(|e| e.flow.id == id).ok_or_else(|| anyhow::anyhow!("no such sign-in"))?;
         anyhow::ensure!(e.flow.state == "running", "that sign-in has ended");
-        let session = e.session.clone().ok_or_else(|| anyhow::anyhow!("that sign-in has ended"))?;
-        e.typed.push(text.to_owned());
-        e.flow.asks = None;
-        session
+        // Its machine says what an answer is.
+        anyhow::ensure!(typed || matches!(e.reach, Some(Reach::Machine(_))), "that isn't a code or a key");
+        match &e.reach {
+            None => anyhow::bail!("that sign-in isn't waiting for anything"),
+            Some(Reach::Machine(_)) => {}
+            Some(Reach::Terminal(_) | Reach::Key(_)) => {
+                e.typed.push(text.to_owned());
+                e.flow.asks = None;
+            }
+        }
+        (e.reach.clone(), e.flow.target.clone())
     };
-    session.send(Input::Data(format!("{text}\r").into_bytes()));
+    match reach {
+        Some(Reach::Terminal(session)) => session.send(Input::Data(format!("{text}\r").into_bytes())),
+        Some(Reach::Key(keys)) => {
+            let _ = keys.try_send(text.to_owned());
+        }
+        Some(Reach::Machine(flow)) => {
+            let answer = agy_account::ask(hub, &target, Ask::Answer { flow, text: text.to_owned() }, COMMAND_WITHIN).await?;
+            if let Some(shown) = answer.flow {
+                update_there(hub, id, &shown);
+            }
+        }
+        None => {}
+    }
     Ok(())
 }
 
 /// Stop a running sign-in.
-pub fn cancel(id: &str) -> anyhow::Result<()> {
-    let session = {
+pub fn cancel(hub: &Arc<Hub>, id: &str) -> anyhow::Result<()> {
+    let (reach, target) = {
         let mut g = flows().lock();
         let e = g.iter_mut().find(|e| e.flow.id == id).ok_or_else(|| anyhow::anyhow!("no such sign-in"))?;
         if e.flow.state != "running" {
             return Ok(());
         }
         e.flow.state = "cancelled";
-        e.session.clone()
+        (e.reach.take(), e.flow.target.clone())
     };
-    if let Some(s) = session {
-        s.close();
+    match reach {
+        Some(Reach::Terminal(session)) => session.close(),
+        Some(Reach::Machine(flow)) => {
+            let hub = Arc::clone(hub);
+            crate::rt::spawn(async move {
+                let _ = agy_account::ask(&hub, &target, Ask::Cancel { flow }, COMMAND_WITHIN).await;
+            });
+        }
+        // Its key's queue closes, and it ends.
+        Some(Reach::Key(_)) | None => {}
     }
     Ok(())
 }
@@ -745,6 +820,7 @@ pub fn cancel(id: &str) -> anyhow::Result<()> {
 pub async fn logout(hub: &Arc<Hub>, target: &str, kind: &str) -> anyhow::Result<Flow> {
     let cli = cli(kind)?;
     reachable(hub, target)?;
+    runs_there(hub, target, cli)?;
     let id = crate::util::new_id();
     let flow = Flow {
         id: id.clone(),
@@ -762,12 +838,26 @@ pub async fn logout(hub: &Arc<Hub>, target: &str, kind: &str) -> anyhow::Result<
         started_at: crate::util::now_unix(),
         ended_at: None,
     };
-    remember(Entry { flow: flow.clone(), session: None, expects: None, typed: Vec::new() });
+    remember(Entry { flow: flow.clone(), reach: None, expects: None, typed: Vec::new() });
     emit(hub, &flow);
+    let Some(terminal) = &cli.terminal else {
+        // Its sessions there stop first, and agy answers (agy-t3code A30).
+        let ended = agy_account::ask(hub, target, Ask::SignOut, agy::SIGN_OUT_TIMEOUT.saturating_add(COMMAND_WITHIN)).await;
+        let now = account(hub, target, cli).await;
+        learned(target, &now);
+        finish(hub, &id, |f| {
+            (f.state, f.error) = match ended {
+                Ok(_) => ("done", None),
+                Err(e) => ("failed", Some(format!("{e:#}"))),
+            };
+            f.account = Some(now);
+        });
+        return get(&id).ok_or_else(|| anyhow::anyhow!("the sign-out was forgotten"));
+    };
     // Each step in turn, its output after the one before; the first that fails says how it went.
     let mut ran: anyhow::Result<(Option<i32>, String)> = Ok((Some(0), String::new()));
-    for args in cli.logout {
-        match run(hub, target, cli.script(&id, args, false), QUICK_TIMEOUT).await {
+    for args in terminal.logout {
+        match run(hub, target, script(&id, &invocation(cli, terminal), args, false), QUICK_TIMEOUT).await {
             Ok((code, out)) => {
                 if let Ok((was, all)) = &mut ran {
                     all.push_str(&out);
@@ -806,21 +896,34 @@ pub async fn logout(hub: &Arc<Hub>, target: &str, kind: &str) -> anyhow::Result<
     get(&id).ok_or_else(|| anyhow::anyhow!("the sign-out was forgotten"))
 }
 
-/// Whether kiln can run a harness's CLI on `target`: a connected machine with terminals on. Not
-/// on Windows yet (its shells read these scripts differently).
+/// Whether kiln can see to a harness's account on `target`: a connected machine with terminals on.
 fn reachable(hub: &Hub, target: &str) -> anyhow::Result<()> {
-    let windows = if target == "local" {
+    if target == "local" {
         anyhow::ensure!(hub.cfg.terminal.enabled, "terminals (and so agents) are disabled on this server");
-        cfg!(windows)
     } else {
         let machine = target.strip_prefix("agent:").unwrap_or(target);
         let g = hub.agents.load();
         let a = g.get(machine).ok_or_else(|| anyhow::anyhow!("there is no machine called {machine}"))?;
         anyhow::ensure!(a.connected, "{} is not connected", a.shown());
         anyhow::ensure!(a.terminal && !a.ephemeral, "{} has terminals (and so agents) turned off", a.shown());
-        a.os == "windows"
+    }
+    Ok(())
+}
+
+/// Whether what kiln runs for `cli` runs on `target`: a CLI's script doesn't on Windows yet (its
+/// shells read it differently); Antigravity's machine's kiln needs none.
+fn runs_there(hub: &Hub, target: &str, cli: &Cli) -> anyhow::Result<()> {
+    let windows = match target.strip_prefix("agent:").unwrap_or(target) {
+        "local" => cfg!(windows),
+        machine => hub.agents.load().get(machine).is_some_and(|a| a.os == "windows"),
     };
-    anyhow::ensure!(!windows, "signing in from kiln isn't available on Windows yet: run `claude auth login`, `codex login`, `devin auth login`, `agent login`, `pi auth login` or `agy acp --login` on that machine");
+    anyhow::ensure!(
+        !windows || cli.terminal.is_none(),
+        "signing {} in from kiln isn't available on Windows yet: run `{} {}` on that machine",
+        cli.name,
+        cli.program,
+        cli.methods.first().map_or("", |m| m.args)
+    );
     Ok(())
 }
 
@@ -886,15 +989,6 @@ fn script(id: &str, program: &str, args: &str, secret: bool) -> String {
     }
 }
 
-/// The same around a whole script (`Cli::shell`), which reads a secret into `$secret`.
-fn shell_script(id: &str, body: &str, secret: bool) -> String {
-    if secret {
-        format!("sh -c '{MARK}{id}\nstty -echo 2>/dev/null\nread -r secret\nstty echo 2>/dev/null\n{body}'")
-    } else {
-        format!("sh -c '{MARK}{id}\n{body}'")
-    }
-}
-
 /// What a CLI's output says so far.
 #[derive(Debug, Default, PartialEq, Eq)]
 struct Seen {
@@ -911,7 +1005,7 @@ fn seen(out: &str, typed: &[String]) -> Seen {
     let url = links(out).into_iter().chain(urls(&text)).find(|u| u.starts_with("https://"));
     let mut lines: Vec<String> = Vec::new();
     for l in text.lines().map(str::trim) {
-        let l = l.split_once(CLAUDE_PROMPT).or_else(|| l.split_once(AGY_PASTE)).or_else(|| l.split_once(GCLOUD_PASTE)).map_or(l, |(_, rest)| rest.trim());
+        let l = l.split_once(CLAUDE_PROMPT).map_or(l, |(_, rest)| rest.trim());
         if l.is_empty() || l.contains(DEVIN_PASTE) || l.contains(PI_PASTE) || typed.iter().any(|t| l.contains(t.as_str())) || lines.last().is_some_and(|p| p == l) {
             continue;
         }
@@ -1014,6 +1108,10 @@ fn last_words(text: &str) -> Option<String> {
 mod tests {
     use super::*;
 
+    fn terminal(kind: &str) -> Option<(&'static Cli, &'static Terminal)> {
+        cli(kind).ok().and_then(|c| Some((c, c.terminal.as_ref()?)))
+    }
+
     #[test]
     fn a_claude_sign_in_gives_its_page_and_asks_for_the_code() {
         let link = "https://claude.com/cai/oauth/authorize?code=true&client_id=9d1c&response_type=code&redirect_uri=https%3A%2F%2Fplatform.claude.com%2Foauth%2Fcode%2Fcallback&scope=user%3Ainference&state=abc";
@@ -1077,9 +1175,8 @@ mod tests {
         assert_eq!(read_devin("Not logged in.\r\n  Credentials path: /tmp/devin/credentials.toml\r\nRun `devin auth login` to authenticate.\r\n").signed_in, Some(false));
         assert_eq!(read_devin("Error: status unavailable\r\n").error.as_deref(), Some("Error: status unavailable"));
         assert_eq!(read_devin("").signed_in, None);
-        let c = cli("devin").ok();
-        assert_eq!(c.map(|c| (c.status, c.logout)), Some(("auth status", &["auth logout"][..])));
-        assert_eq!(c.and_then(|c| c.methods.first()).map(|m| (m.asks, m.args)), Some((Some("code"), "auth login --force-manual-token-flow")));
+        assert_eq!(terminal("devin").map(|(_, t)| (t.status, t.logout)), Some(("auth status", &["auth logout"][..])));
+        assert_eq!(terminal("devin").and_then(|(c, _)| c.methods.first()).map(|m| (m.asks, m.args)), Some((Some("code"), "auth login --force-manual-token-flow")));
     }
 
     /// Cursor's `agent status --format json`, as its `src/commands/status.ts` (CLI 2026.11.11)
@@ -1096,8 +1193,7 @@ mod tests {
         assert_eq!(read_cursor("{\n  \"status\": \"error\",\n  \"message\": \"Status check error: fetch failed\"\n}\n").error.as_deref(), Some("Status check error: fetch failed"));
         assert_eq!(read_cursor("sh: 1: agent: not found\r\n").error.as_deref(), Some("sh: 1: agent: not found"));
         assert_eq!(read_cursor("").signed_in, None);
-        let c = cli("cursor").ok();
-        assert_eq!(c.map(|c| (invocation(c), c.status, c.logout)), Some(("env NO_OPEN_BROWSER=1 agent".to_owned(), "status --format json", &["logout"][..])));
+        assert_eq!(terminal("cursor").map(|(c, t)| (invocation(c, t), t.status, t.logout)), Some(("env NO_OPEN_BROWSER=1 agent".to_owned(), "status --format json", &["logout"][..])));
     }
 
     /// `agent login` with NO_OPEN_BROWSER (its `src/commands/login.ts`): the page to open on any
@@ -1110,9 +1206,9 @@ mod tests {
         let s = seen(&out, &[]);
         assert_eq!((s.url.as_deref(), s.code.as_deref(), s.prompts), (Some(link), None, 0));
         assert!(s.lines.iter().any(|l| l.starts_with("Waiting for browser authentication")));
-        let c = cli("cursor").ok();
-        assert_eq!(c.and_then(|c| c.methods.first()).map(|m| (m.asks, m.args)), Some((None, "login")));
-        let script = c.map(|c| script("01abc", &invocation(c), "login", false)).unwrap_or_default();
+        let c = terminal("cursor");
+        assert_eq!(c.and_then(|(c, _)| c.methods.first()).map(|m| (m.asks, m.args)), Some((None, "login")));
+        let script = c.map(|(c, t)| script("01abc", &invocation(c, t), "login", false)).unwrap_or_default();
         assert!(crate::termsess::hidden(Some(&script)));
         assert!(script.ends_with("exec env NO_OPEN_BROWSER=1 agent login'") && !script.trim_start_matches("sh -c '").trim_end_matches('\'').contains(['\'', '\\']), "{script}");
     }
@@ -1130,8 +1226,7 @@ mod tests {
         assert_eq!(read_pi("No models available. Use /login or set an API key environment variable. See https://pi.dev/docs/latest/providers\r\n").signed_in, Some(false));
         assert_eq!(read_pi("sh: 1: pi: not found\r\n").error.as_deref(), Some("sh: 1: pi: not found"));
         assert_eq!(read_pi("").signed_in, None);
-        let c = cli("pi").ok();
-        assert_eq!(c.map(|c| (invocation(c), c.status, c.logout)), Some(("pi".to_owned(), "--offline --list-models", &["auth logout anthropic", "auth logout openai-codex"][..])));
+        assert_eq!(terminal("pi").map(|(c, t)| (invocation(c, t), t.status, t.logout)), Some(("pi".to_owned(), "--offline --list-models", &["auth logout anthropic", "auth logout openai-codex"][..])));
     }
 
     /// Pi's sign-ins without a browser on the machine (its `src/cli/auth-login.ts` and its
@@ -1153,60 +1248,34 @@ mod tests {
         assert_eq!(methods, [("anthropic", Some("code"), "auth login anthropic --no-browser"), ("openai-codex", None, "auth login openai-codex --no-browser")]);
     }
 
-    /// Antigravity's terminal sign-in (`agy acp --login`, agy 1.5.14) gives the Google page to open
-    /// and asks for the code it shows; gcloud's application-default sign-in does the same.
+    /// agy-t3code A5, A27: each of Antigravity's methods is one of agy's own, by upstream's name of it, asking for what
+    /// that takes; nothing of it runs in a terminal, or asks agy how it stands.
     #[test]
-    fn an_antigravity_sign_in_gives_its_page_and_asks_for_the_code() {
-        let link = "https://accounts.google.com/o/oauth2/auth?access_type=offline&client_id=synthetic.apps.googleusercontent.com&code_challenge=abc&code_challenge_method=S256&prompt=consent&redirect_uri=https%3A%2F%2Fantigravity.google%2Foauth-callback&response_type=code&scope=openid&state=xyz";
-        let out = format!("Open this link in a browser to log in with Google:\r\n\r\n  {link}\r\n\r\nThen {AGY_PASTE}\r\n");
-        let s = seen(&out, &[]);
-        assert_eq!((s.url.as_deref(), s.prompts, s.code), (Some(link), 1, None));
-        assert!(s.lines.iter().all(|l| !l.contains("paste the authorization code")), "{:?}", s.lines);
-        let s = seen(&format!("{out}4/0Asynthetic-code\r\nlogin cancelled: no authorization code was entered\r\n"), &["4/0Asynthetic-code".to_owned()]);
-        assert!(s.lines.iter().all(|l| !l.contains("synthetic-code")));
-        // gcloud's application-default sign-in, for Google Cloud's credentials.
-        let out = format!("Go to the following link in your browser, and complete the sign-in prompts:\r\n\r\n    {link}\r\n\r\nOnce finished, {GCLOUD_PASTE} ");
-        let s = seen(&out, &[]);
-        assert_eq!((s.url.as_deref(), s.prompts), (Some(link), 1));
-        assert!(s.lines.iter().all(|l| !l.contains("verification code")), "{:?}", s.lines);
-    }
-
-    #[test]
-    fn antigravity_status_is_read() {
-        assert_eq!(read_agy("Fetching available models...\r\nError: Please sign in to view available models. Launch the CLI without arguments to sign in.\r\n").signed_in, Some(false));
-        let a = read_agy("Fetching available models...\r\ngemini-3.1-pro\tGemini 3.1 Pro\r\ngemini-3.8-flash\tGemini 3.8 Flash\r\n");
-        assert_eq!((a.signed_in, a.method.as_deref()), (Some(true), Some("Google account")));
-        assert_eq!(read_agy("kiln-agy: gemini-api-key\r\n").method.as_deref(), Some("Gemini API key"));
-        let a = read_agy("kiln-agy: agent-platform my-project\r\n");
-        assert_eq!((a.signed_in, a.method.as_deref(), a.org.as_deref()), (Some(true), Some("Google Cloud (ADC)"), Some("my-project")));
-        assert_eq!(read_agy("kiln-agy: none\r\n").signed_in, Some(false));
-        assert_eq!(read_agy("Error: secret keyring is locked\r\n").error.as_deref(), Some("Error: secret keyring is locked"));
-        assert_eq!(read_agy("").signed_in, None);
-    }
-
-    /// Antigravity's are whole scripts, in the folder its sessions read (`kinds::AGY_SIGN_IN`), free
-    /// of single quotes and backslashes like every other; its API key is read unechoed and goes to
-    /// no command's arguments.
-    #[test]
-    fn antigravity_s_scripts_keep_its_sign_in_where_its_sessions_read_it() -> anyhow::Result<()> {
+    fn agy_t3code_a27_antigravitys_methods_are_agys_own() -> anyhow::Result<()> {
         let c = cli("antigravity")?;
-        let dir = format!("D=$HOME/{}\n", crate::harness::kinds::AGY_SIGN_IN);
-        let inner = |s: &str| s.strip_prefix("sh -c '").and_then(|r| r.strip_suffix('\'')).map(str::to_owned).unwrap_or_default();
-        let steps = [(c.status, false)].into_iter().chain(c.logout.iter().map(|l| (*l, false))).chain(c.methods.iter().map(|m| (m.args, m.asks == Some("api_key"))));
-        for (args, secret) in steps {
-            let s = c.script("01abc", args, secret);
-            assert!(crate::termsess::hidden(Some(&s)));
-            let body = inner(&s);
-            assert!(!body.is_empty() && !body.contains('\'') && !body.contains('\\'), "{body}");
-            assert!(body.contains(&dir), "{body}");
+        assert!(c.terminal.is_none() && CLIS.iter().all(|c| c.terminal.is_none() == (c.kind == "antigravity")));
+        let methods: Vec<kiln_ci::agy::Method> = c.methods.iter().filter_map(|m| kiln_ci::agy::Method::parse(m.args)).collect();
+        assert_eq!(methods, kiln_ci::agy::Method::ALL);
+        for (m, method) in c.methods.iter().zip(methods) {
+            assert_eq!(m.label, agy::label(method));
+            assert_eq!(m.asks, Some(if agy::uses_browser(method) { "code" } else { "api_key" }));
         }
-        let key = c.methods.iter().find(|m| m.id == "api_key").map(|m| c.script("01abc", m.args, true)).unwrap_or_default();
-        assert!(key.contains("stty -echo") && key.contains("read -r secret") && key.contains("-H @-") && key.contains("umask 077"), "{key}");
-        assert_eq!(c.methods.iter().map(|m| (m.id, m.asks)).collect::<Vec<_>>(), [("google", Some("code")), ("api_key", Some("api_key")), ("adc", Some("code"))]);
-        assert!(c.logout.len() == 1 && c.logout.iter().all(|l| l.contains("\"method\":\"logout\"") && l.contains("agy acp")));
-        // Every other CLI's are its arguments.
-        assert!(CLIS.iter().all(|c| c.shell == (c.kind == "antigravity")));
         Ok(())
+    }
+
+    /// agy-t3code A29: the card says what Antigravity's starts have said; not yet known is no sign-out.
+    #[test]
+    fn agy_t3code_a29_an_account_is_as_its_starts_have_said() {
+        use kiln_ci::agy::account::SignedIn;
+        let status = |method: &str, project: Option<&str>, signed_in| agy_account::Status { method: method.into(), project: project.map(str::to_owned), signed_in };
+        let a = read_agy(&status("oauth-personal", None, SignedIn::Yes));
+        assert_eq!((a.signed_in, a.method.as_deref(), a.org, a.error), (Some(true), Some("Google account"), None, None));
+        let a = read_agy(&status("agent-platform", Some("my-project"), SignedIn::Yes));
+        assert_eq!((a.signed_in, a.method.as_deref(), a.org.as_deref()), (Some(true), Some("Agent Platform"), Some("my-project")));
+        let a = read_agy(&status("oauth-personal", None, SignedIn::No));
+        assert_eq!((a.signed_in, a.method, a.error), (Some(false), None, None));
+        let a = read_agy(&status("oauth-personal", None, SignedIn::Unknown));
+        assert_eq!((a.signed_in, a.error.as_deref()), (None, Some("Antigravity is installed. Google account access is not checked yet.")));
     }
 
     #[test]

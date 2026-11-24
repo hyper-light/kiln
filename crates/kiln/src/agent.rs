@@ -5263,6 +5263,16 @@ pub(crate) async fn run_node(o: Opts, shutdown: Shutdown, embedded: Option<Arc<c
                         }));
                         continue;
                     }
+                    // This machine's Antigravity account (agy-t3code A26 to A30): on a task of its own, as a sign-out waits
+                    // for agy, and one that follows a sign-in for its news.
+                    Carried::Read(FromServer::HarnessAccount { req, ask }) => {
+                        let up = uplink.0.clone();
+                        drop(crate::rt::spawn(async move {
+                            let json = serde_json::to_string(&crate::harness::agy_account::answer(ask).await).ok();
+                            let _ = up.send(Up::Term(AgentMsg::Answer { req, json })).await;
+                        }));
+                        continue;
+                    }
                     Carried::Read(FromServer::Volumes { req, ask }) => {
                         let up = uplink.0.clone();
                         drop(crate::rt::spawn(async move {
@@ -6525,7 +6535,8 @@ pub(crate) async fn run_node(o: Opts, shutdown: Shutdown, embedded: Option<Arc<c
                     | ServerMsg::Replay { .. }
                     | ServerMsg::Volumes { .. }
                     | ServerMsg::UserEnv { .. }
-                    | ServerMsg::HarnessInstall { .. } => {}
+                    | ServerMsg::HarnessInstall { .. }
+                    | ServerMsg::HarnessAccount { .. } => {}
                 }
             }
             Ev::Headroom => {

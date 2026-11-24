@@ -1561,9 +1561,9 @@ async fn authorized(hub: Arc<Hub>, caller: crate::authz::Caller, req: Request, m
         (&Method::GET, ["api", "accounts", "flows", id]) => {
             crate::accounts::get(id).map(|f| srv::json(StatusCode::OK, &f)).ok_or_else(|| err(StatusCode::NOT_FOUND, "no such sign-in"))
         }
-        (&Method::POST, ["api", "accounts", "flows", id, "input"]) => boxed(|| accounts_input(id, req)).await,
+        (&Method::POST, ["api", "accounts", "flows", id, "input"]) => boxed(|| accounts_input(&hub, id, req)).await,
         (&Method::DELETE, ["api", "accounts", "flows", id]) => {
-            crate::accounts::cancel(id).map(|()| srv::status(StatusCode::NO_CONTENT)).map_err(|e| err(StatusCode::NOT_FOUND, format!("{e:#}")))
+            crate::accounts::cancel(&hub, id).map(|()| srv::status(StatusCode::NO_CONTENT)).map_err(|e| err(StatusCode::NOT_FOUND, format!("{e:#}")))
         }
         (&Method::GET, ["api", "machines", target, "dirs"]) => boxed(|| machine_dirs(&hub, target, &q)).await,
         (&Method::GET, ["api", "terminal", "sessions"]) => Ok(srv::json(StatusCode::OK, &hub.terminals.visible())),
@@ -1647,6 +1647,15 @@ async fn authorized(hub: Arc<Hub>, caller: crate::authz::Caller, req: Request, m
                 o.insert("harness".into(), json!(harness));
             }
             boxed(|| own_op(&hub, &caller, "harnesses.installation.start", body)).await
+        }
+        // A machine's harness's models, read anew (agy-t3code A46).
+        (&Method::POST, ["api", "harness", "models", harness]) => {
+            let harness = (*harness).to_owned();
+            let mut body = boxed(|| body_value(req)).await?;
+            if let Some(o) = body.as_object_mut() {
+                o.insert("harness".into(), json!(harness));
+            }
+            boxed(|| own_op(&hub, &caller, "harnesses.models.refresh", body)).await
         }
         (&Method::GET, ["api", "harness", "kinds"]) => Ok(harness_kinds(&hub, &q)),
         (&Method::GET, ["api", "harness", "workspaces"]) => Ok(boxed(|| harness_workspaces(&hub)).await),
@@ -2495,6 +2504,11 @@ struct AccountAsk {
     kind: String,
     #[serde(default)]
     method: Option<String>,
+    /// A Google Cloud project and location, where its method takes them (Antigravity's Gemini Enterprise and Agent Platform).
+    #[serde(default)]
+    project: Option<String>,
+    #[serde(default)]
+    location: Option<String>,
 }
 
 /// The harnesses' accounts on a machine (`?target=local|agent:<name>`), as their CLIs report.
@@ -2507,7 +2521,8 @@ async fn accounts_status(hub: &Arc<Hub>, q: &HashMap<String, String>) -> R {
 /// Start signing a harness in on a machine; follow it at `/api/accounts/flows/:id`.
 async fn accounts_login(hub: &Arc<Hub>, req: Request) -> R {
     let a: AccountAsk = srv::body_json(req.into_body(), JSON_LIMIT).await.map_err(|e| err(StatusCode::BAD_REQUEST, format!("{e:#}")))?;
-    let flow = crate::accounts::login(hub, &a.target, &a.kind, a.method.as_deref()).await.map_err(|e| err(StatusCode::CONFLICT, format!("{e:#}")))?;
+    let given = crate::accounts::Given { project: a.project.unwrap_or_default(), location: a.location.unwrap_or_default() };
+    let flow = crate::accounts::login(hub, &a.target, &a.kind, a.method.as_deref(), given).await.map_err(|e| err(StatusCode::CONFLICT, format!("{e:#}")))?;
     hub.store.audit("admin".into(), "account.login".into(), format!("{} on {} ({})", a.kind, a.target, flow.method.as_deref().unwrap_or("-"))).await;
     Ok(srv::json(StatusCode::OK, &flow))
 }
@@ -2527,9 +2542,9 @@ struct AccountInput {
 
 /// Give a waiting sign-in what it asks for (the code its page showed, an API key): never logged,
 /// nor shown again.
-async fn accounts_input(id: &str, req: Request) -> R {
-    let a: AccountInput = srv::body_json(req.into_body(), 16 * 1024).await.map_err(|_| err(StatusCode::BAD_REQUEST, "expected {\"text\": \"…\"}"))?;
-    crate::accounts::input(id, &a.text).map_err(|e| err(StatusCode::CONFLICT, format!("{e:#}")))?;
+async fn accounts_input(hub: &Arc<Hub>, id: &str, req: Request) -> R {
+    let a: AccountInput = srv::body_json(req.into_body(), JSON_LIMIT).await.map_err(|_| err(StatusCode::BAD_REQUEST, "expected {\"text\": \"…\"}"))?;
+    crate::accounts::input(hub, id, &a.text).await.map_err(|e| err(StatusCode::CONFLICT, format!("{e:#}")))?;
     Ok(srv::status(StatusCode::NO_CONTENT))
 }
 

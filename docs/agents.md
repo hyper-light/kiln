@@ -88,16 +88,13 @@ Its modes are its own Default (it asks: kiln shows each request to go ahead, but
 in its temporary folder, `TMPDIR`, which agy lets through unasked), Accept edits and
 Plan, and kiln's Bypass, as it has none of its own (and its Auto, where agy offers it); its models
 and thinking levels are its session's config options, and a stop is ACP's cancel. Before a session
-says them, its models are what `agy models` lists, folded into a model and its thinking levels as its
-ACP server gives them (`gemini-4-neon-high` and its kin become Gemini 4 Neon, low to xhigh), asked on
-a machine whose agents run on it and where agy signs in itself (with a sign-in kiln keeps, its sessions
-tell them); a session never prompted would leave a conversation in agy's history, its listing none. It signs in with the Google account agy keeps
-in the machine's keyring, or with what kiln keeps for it on the machine
-(`~/.gemini/antigravity-cli/kiln`, written by `/login`): a Gemini API key or Google Cloud's
-application-default credentials, which kiln signs its session in with (ACP's `authenticate`,
-`gemini-api-key` or `agent-platform`) and whose key or project it starts agy with (a session given
-its own `GEMINI_API_KEY` or `GOOGLE_CLOUD_PROJECT` keeps it). A sign-in from kiln starts its
-sessions on that machine again once their turn ends, as agy reads its credentials as it starts. In
+says them, its models are the ones a process of its own with no conversation learned, each with its
+thinking levels, after a sign-in, after kiln installs agy, or when asked
+(`harnesses.models.refresh`), its files deleted after (agy-t3code A46, A35): kiln starts agy for
+nothing else, and never to ask whether it's signed in. It signs in as its machine's account, on the
+profile kiln gives it (A3): a Google account or Gemini Enterprise, whose sign-in agy keeps there, or
+an API key kiln keeps beside it (`~/.local/state/kiln/antigravity-account`, its user's alone) and
+gives agy in its environment alone. kiln signs each session in with it (ACP's `authenticate`). In
 a microVM of its own it signs in as its person's volume says, never with what kiln keeps on the
 machine. Its own terminal interface is `agy`.
 
@@ -1046,8 +1043,8 @@ broadcast is in the audit log.
 ### Signing harnesses in and out
 
 `/login` and `/logout` open kiln's account card (the views `login` and `logout`). kiln runs the
-harness's own CLI on the agent's machine, in a terminal it opens for the purpose (never listed),
-and shows what a sign-in asks for:
+harness's own CLI on the agent's machine, in a terminal it opens for the purpose (never listed; for
+Antigravity, its machine's kiln runs it itself, with no terminal), and shows what a sign-in asks for:
 
 - Claude Code (`claude auth login --claudeai|--console|--sso`): a page to open on any device, then
   the code that page shows, pasted back (a browser on the same machine may finish without one).
@@ -1072,21 +1069,25 @@ and shows what a sign-in asks for:
   method. Signing out runs `pi auth logout` for each of the two. Its other providers sign in in its
   own screen (`/screen`, then its `/login`), or by their API keys in its environment. A session
   starts again on its conversation once idle, to take the sign-in.
-- Antigravity CLI (`agy acp --login`): a Google sign-in page to open on any device, then the code
-  that page shows (or the address it lands on), pasted back; signing out is its ACP server's
-  `logout`, and its account card reads `agy models`. Or a Gemini API key, never echoed, checked
-  with Google before kiln keeps it on the machine; or Google Cloud's application-default
-  credentials (`gcloud auth application-default login --no-launch-browser`, the same page and
-  code), with gcloud's default project. One replaces the other; signing out forgets both. A
-  session starts again on its conversation once its turn ends, to take the sign-in.
+- Antigravity CLI, as t3code signs it in (docs/research/agy-t3code, A26 to A30), on Windows too. A
+  Google account (`agy acp --login`): a page to open on any device, then the code that page shows,
+  or the address it lands on, pasted back, within five minutes. Gemini Enterprise (its ACP server's
+  `authenticate`): a page, then the address it lands on, pasted back, which kiln gives agy on the
+  machine's loopback; it takes a Google Cloud project and location. Or a Gemini API key, or an Agent
+  Platform one (with a project and location where it has them), which agy signs in with and kiln
+  then keeps on the machine. One replaces the other, once agy has opened a session on it. A sign-in
+  stops the account's agents on the machine first, and none starts meanwhile; one with something to
+  do goes on after it, and the rest start at their next message. Signing out (`/logout`) stops them
+  too, runs agy's own `logout`, and forgets the key. Its card says what its agents' starts last
+  showed: signed in, signed out, or not checked yet.
 
-Not on Windows machines yet. What is typed in goes to the CLI only: never logged, kept once the
-sign-in ends, or shown in its output.
+Not on Windows machines yet, but for Antigravity. What is typed in goes to the CLI only: never
+logged, kept once the sign-in ends, or shown in its output.
 
 | Method | Path | |
 |---|---|---|
 | GET | `/api/accounts?target=local\|agent:<name>` | `Account[]`, for the harnesses installed there: `kind`, `name`, `signed_in` (`null`: couldn't tell, see `error`), `method?`, `email?`, `org?`, `plan?`, `methods` (`{id, label, asks?}`) |
-| POST | `/api/accounts/login` | `{target, kind, method?}` → `Flow` (running) |
+| POST | `/api/accounts/login` | `{target, kind, method?, project?, location?}` → `Flow` (running). `project` and `location`: Google Cloud's, for Antigravity's `enterprise` (which needs both) and `agent_platform` |
 | GET | `/api/accounts/flows/:id` | `Flow`: `state` (`running`, `done`, `failed`, `cancelled`), `url?` (the page to open), `code?` (to enter there), `asks?` (`code` or `api_key`: waiting for it), `lines` (its output, never what was typed), `account?` (once ended), `error?` |
 | POST | `/api/accounts/flows/:id/input` | `{text}`: the code or the key it asks for → 204 |
 | DELETE | `/api/accounts/flows/:id` | cancel it → 204 |

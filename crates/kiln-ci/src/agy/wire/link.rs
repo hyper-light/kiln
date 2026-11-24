@@ -16,7 +16,7 @@ pub const STDOUT_PREFIX: &str = "Open the following link to authenticate the ACP
 pub const BROWSER_MARKER: &str = "__KILN_ANTIGRAVITY_AUTH_URL__";
 
 /// The longest link (AUTHSUP:33).
-const MAX_URL: usize = 16_384;
+pub(in crate::agy) const MAX_URL: usize = 16_384;
 
 /// The longest stderr line read for a link: the longer of the two markers, the link and a line break
 /// (AUTHSUP:34-37), in UTF-16 units.
@@ -85,20 +85,20 @@ fn loopback_port(redirect: &str) -> Option<u32> {
 }
 
 /// The parts of an `http:` or `https:` URL the check reads.
-struct Url<'a> {
-    scheme: String,
-    host: String,
+pub(in crate::agy) struct Url<'a> {
+    pub scheme: String,
+    pub host: String,
     /// None for none, or the scheme's default.
-    port: Option<u16>,
+    pub port: Option<u16>,
     /// After dot segments are taken out, `/`-joined.
-    path: String,
-    query: Option<&'a str>,
+    pub path: String,
+    pub query: Option<&'a str>,
     /// A fragment that isn't empty (`URL.hash` isn't `""`).
-    fragment: bool,
+    pub fragment: bool,
 }
 
 impl<'a> Url<'a> {
-    fn parse(input: &'a str) -> Option<Url<'a>> {
+    pub fn parse(input: &'a str) -> Option<Url<'a>> {
         if input.chars().any(|c| c.is_control()) {
             return None;
         }
@@ -164,7 +164,7 @@ fn path_of(raw: &str) -> String {
 }
 
 /// `application/x-www-form-urlencoded`'s parser, as `URLSearchParams` reads a query (URL Standard).
-fn form_pairs(query: &str) -> Vec<(String, String)> {
+pub(in crate::agy) fn form_pairs(query: &str) -> Vec<(String, String)> {
     query
         .split('&')
         .filter(|pair| !pair.is_empty())

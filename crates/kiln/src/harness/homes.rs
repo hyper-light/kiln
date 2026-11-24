@@ -22,7 +22,7 @@
 //! - Gemini CLI (`GEMINI_CLI_HOME`, else home: `.gemini/`): its memory of the project
 //!   (`tmp/<project>/memory/`), merged into the project's there: under the name Gemini CLI knows
 //!   the folder by there, else the one it would give it, marked so that it finds it.
-//! - Antigravity (`~/.gemini/antigravity-cli`): its knowledge (`knowledge/`), merged.
+//! - Antigravity (the profile kiln runs it on: agy-t3code A2, A3): its knowledge (`knowledge/`), merged.
 //! - Goose (`~/.config/goose`): its memories (`memory/<category>.txt`), merged entry by entry.
 //! - opencode, Amp and Devin keep nothing of the kind: what they keep is the session's own record,
 //!   and an ACP agent goes on there in a new session, given the conversation in words.
@@ -42,6 +42,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 
 use base64::Engine as _;
+use kiln_ci::agy::{ACCOUNT, Os, Profile};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -208,6 +209,8 @@ enum Merge {
 #[derive(Debug, Clone)]
 pub struct Dirs {
     home: PathBuf,
+    /// Where kiln's own state for it is (`os::state_home`): Antigravity's profile among it.
+    state: PathBuf,
     env: Vec<(String, String)>,
     /// The machine's own environment counts after the session's.
     machine: bool,
@@ -219,7 +222,7 @@ pub struct Dirs {
 impl Dirs {
     /// This machine's, for a session with environment `env`.
     pub fn here(env: &[(String, String)]) -> Self {
-        Self { home: crate::os::home_dir(), env: env.to_vec(), machine: true, linux: false }
+        Self { home: crate::os::home_dir(), state: crate::os::state_home(), env: env.to_vec(), machine: true, linux: false }
     }
 
     /// Those of a harness in a microVM of its own, from `env`, its person's volume as this machine
@@ -230,7 +233,7 @@ impl Dirs {
     /// view): then nothing of its harness's is read here, never this machine's own instead.
     pub fn microvm(env: &[(String, String)]) -> Option<Self> {
         let home = env.iter().rev().find(|(k, _)| k == "HOME").map(|(_, v)| PathBuf::from(v)).filter(|h| h.is_absolute())?;
-        Some(Self { home, env: env.to_vec(), machine: false, linux: true })
+        Some(Self { state: home.join(".local").join("state"), home, env: env.to_vec(), machine: false, linux: true })
     }
 
     /// Session `spec`'s: a microVM's when it's held in one ([`Self::microvm`]), else this
@@ -242,7 +245,7 @@ impl Dirs {
     /// Those of a machine whose home is `home`, from `env` alone (a test's).
     #[cfg(test)]
     pub fn at(home: &Path, env: &[(String, String)]) -> Self {
-        Self { home: home.to_path_buf(), env: env.to_vec(), machine: false, linux: false }
+        Self { home: home.to_path_buf(), state: home.join(".local").join("state"), env: env.to_vec(), machine: false, linux: false }
     }
 
     fn var(&self, key: &str) -> Option<PathBuf> {
@@ -261,7 +264,16 @@ impl Dirs {
         self.var("GEMINI_CLI_HOME").unwrap_or_else(|| self.home.clone()).join(".gemini")
     }
 
-    fn antigravity(&self) -> PathBuf {
+    /// The profile kiln runs Antigravity on, and agy's own folder in it (agy-t3code A2, A3).
+    fn antigravity(&self) -> (PathBuf, PathBuf) {
+        let os = if self.linux { Os::Linux } else { super::agy_launch::os() };
+        let profile = Profile::of(os, &self.state.join("kiln").to_string_lossy(), ACCOUNT);
+        let own = PathBuf::from(profile.app_data(os));
+        (PathBuf::from(profile.dir), own)
+    }
+
+    /// Where Antigravity finds its person's own skills, which its profile links to (A8).
+    fn antigravity_persons(&self) -> PathBuf {
         self.home.join(".gemini").join("antigravity-cli")
     }
 
@@ -286,7 +298,7 @@ impl Dirs {
     /// Each harness's home: what's in it is its own, but for what a person keeps there to tell it
     /// what to do (`super::whose`).
     pub fn harness_homes(&self) -> Vec<PathBuf> {
-        vec![self.claude(), self.codex(), self.antigravity(), self.gemini(), self.goose()]
+        vec![self.claude(), self.codex(), self.antigravity().0, self.antigravity_persons(), self.gemini(), self.goose()]
     }
 
     /// The machine's home folder.
@@ -698,7 +710,7 @@ fn pack_within(kind: &str, dirs: &Dirs, session: Option<&str>, cwd: &str, transc
                 walk(&gemini.join("tmp").join(id).join("memory"), Root::GeminiMemory, &|_| false, &mut found);
             }
         }
-        "antigravity" => walk(&dirs.antigravity().join("knowledge"), Root::AntigravityKnowledge, &|_| false, &mut found),
+        "antigravity" => walk(&dirs.antigravity().1.join("knowledge"), Root::AntigravityKnowledge, &|_| false, &mut found),
         "goose" => walk(&dirs.goose().join("memory"), Root::GooseMemory, &|_| false, &mut found),
         _ => {}
     }
@@ -745,7 +757,7 @@ fn place(root: Root, dirs: &Dirs, session: Option<&str>, cwd: &str) -> Result<Pa
             let gemini = dirs.gemini();
             gemini_claim(&gemini, &gemini_key(cwd)).map(|id| gemini.join("tmp").join(id).join("memory")).ok_or_else(|| "Gemini CLI's projects here couldn't take it".to_owned())
         }
-        Root::AntigravityKnowledge => Ok(dirs.antigravity().join("knowledge")),
+        Root::AntigravityKnowledge => Ok(dirs.antigravity().1.join("knowledge")),
         Root::GooseMemory => Ok(dirs.goose().join("memory")),
     }
 }

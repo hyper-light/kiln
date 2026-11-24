@@ -6,11 +6,13 @@ use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use kiln_ci::agy::account::Kept;
 use kiln_ci::agy::launch::{self as plan, At, Auth, Clear, CopyStep, LinkKind, LinkStep, Seen, Stop, Stopping};
-use kiln_ci::agy::{ACCOUNT, Method, Os, Profile};
+use kiln_ci::agy::{ACCOUNT, Os, Profile};
 
 pub use kiln_ci::agy::launch::BROWSER_ARG;
 
+use super::agy_account::Running;
 use super::agy_install::Held;
 use super::session::Spec;
 
@@ -34,25 +36,6 @@ pub fn profile() -> Profile {
     Profile::of(os(), &crate::os::state_home().join("kiln").to_string_lossy(), ACCOUNT)
 }
 
-/// How the account signs in, as kiln keeps it on this machine (`kinds::agy_kept`), else agy's own
-/// Google account.
-#[derive(Debug, Clone, Default)]
-struct Kept {
-    method: Option<Method>,
-    key: String,
-    project: String,
-}
-
-impl Kept {
-    fn read() -> Kept {
-        super::kinds::agy_kept().map(|s| Kept { method: Method::parse(&s.method), key: s.key, project: s.project }).unwrap_or_default()
-    }
-
-    fn auth(&self) -> Auth<'_> {
-        Auth { method: self.method.unwrap_or(Method::OauthPersonal), key: &self.key, project: &self.project, location: "" }
-    }
-}
-
 /// Antigravity made ready to start on this machine (A1-A9): found, its profile laid out and its
 /// BROWSER helper's preflight passed, with a run folder of its own.
 pub struct Ready {
@@ -63,6 +46,7 @@ pub struct Ready {
     browser: plan::Browser,
     ca_bundle: Option<String>,
     cwd: String,
+    login: bool,
     run: RunDir,
 }
 
@@ -72,17 +56,17 @@ impl Ready {
             os: os(),
             exe: &self.exe,
             profile: &self.profile,
-            temp: &self.run.0,
+            temp: &self.run.dir,
             cwd: &self.cwd,
             base: &self.base,
             auth: self.kept.auth(),
             browser: &self.browser.command,
             ca_bundle: self.ca_bundle.as_deref(),
-            login: false,
+            login: self.login,
         }
     }
 
-    /// Its ACP server's process for a conversation, unspawned, with nothing inherited past its plan's
+    /// Its ACP server's process, or its Google sign-in's (A26), unspawned, with nothing inherited past its plan's
     /// environment, and the run folder that ends with it (A2-A6, W1, W2).
     pub fn process(self) -> (std::process::Command, RunDir) {
         let planned = plan::plan(&self.launch());
@@ -118,48 +102,79 @@ fn args(p: &mut std::process::Command, planned: &plan::Plan) {
 /// alone, deleted once the process has ended ([`RunDir::remove`]). One handed on with its process
 /// (an upgrade) goes with it, unknown to its new owner: a later start of kiln deletes it once nothing
 /// runs from it ([`retire_once`]).
-pub struct RunDir(String, Option<Held>);
+pub struct RunDir {
+    dir: String,
+    /// The managed release's, where the process runs one (A15).
+    lease: Option<Held>,
+    /// The process's place among its account's, where a sign-in or a sign-out stops it (A26, A30).
+    running: Option<Running>,
+}
 
 impl std::fmt::Debug for RunDir {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_tuple("RunDir").field(&self.0).finish()
+        f.debug_tuple("RunDir").field(&self.dir).finish()
     }
 }
 
 impl RunDir {
-    /// The folder deleted, and the managed release's lease, if any, given back with it: the process that ran
-    /// from the release has ended (A15).
+    /// `dir`, a stand-in's.
+    #[cfg(test)]
+    pub(super) fn of(dir: &Path) -> RunDir {
+        RunDir { dir: dir.to_string_lossy().into_owned(), lease: None, running: None }
+    }
+
+    /// The process's place among its account's.
+    pub fn running(&self) -> Option<Running> {
+        self.running.clone()
+    }
+
+    /// The folder deleted, and the managed release's lease, if any, given back with it, the process's place too: the
+    /// process that ran from the release has ended (A15).
     pub async fn remove(self) {
-        let RunDir(dir, lease) = self;
+        let RunDir { dir, lease, running } = self;
         let _ = crate::rt::blocking(move || std::fs::remove_dir_all(dir)).await;
-        drop(lease);
+        drop((lease, running));
     }
 }
 
-/// [`Ready`] for a session of `spec`, whose environment kiln makes as for every harness: agy's base (A5).
+/// [`Ready`] for a session of `spec`, whose environment kiln makes as for every harness: agy's base (A5). None starts
+/// while its account signs in or out (A26, A30).
 pub async fn ready(spec: &Spec) -> anyhow::Result<Ready> {
+    let running = Running::enter().map_err(anyhow::Error::msg)?;
     let cwd = super::session::resolve_cwd(spec.cwd.as_deref());
     anyhow::ensure!(Path::new(&cwd).is_dir(), "{cwd} is not a directory on this machine");
     let base = super::kinds::base_env_over(spec, &super::agentenv::said(), &cwd);
-    prepare(spec.program.clone(), base, cwd).await
+    let kept = crate::rt::blocking(super::agy_account::kept).await?;
+    let mut ready = prepare(spec.program.clone(), base, cwd, kept, false).await?;
+    ready.run.running = Some(running);
+    Ok(ready)
+}
+
+/// [`Ready`] for one of the account's own processes (A26, A30, A46), which `running` is, signing in as `kept` says: a
+/// helper, or its Google sign-in with `login`, in its temp folder `cwd`. It starts from a session's environment with
+/// none of kiln's own variables (A5).
+pub async fn own(kept: Kept, login: bool, cwd: String, running: Running) -> anyhow::Result<Ready> {
+    let user = super::agentenv::refresh().await;
+    let base = super::kinds::agy_helper_env(&user.vars, &cwd);
+    let mut ready = prepare(None, base, cwd, kept, login).await?;
+    ready.run.running = Some(running);
+    Ok(ready)
 }
 
 /// What t3code's driver does before each launch (DRV:236-300): the sign-in checked, agy found, the
 /// profile laid out once its preflight passed (AUTHSUP:393-544), leftovers of earlier kilns retired
 /// once (A6), and a run folder made.
-async fn prepare(configured: Option<String>, base: Vec<(String, String)>, cwd: String) -> anyhow::Result<Ready> {
+async fn prepare(configured: Option<String>, base: Vec<(String, String)>, cwd: String, kept: Kept, login: bool) -> anyhow::Result<Ready> {
     let os = os();
-    let (kept, exe, ca_bundle, base) = crate::rt::blocking(move || -> anyhow::Result<_> {
-        let kept = Kept::read();
-        if let Some(why) = kept.auth().issue() {
-            anyhow::bail!(why);
-        }
+    if let Some(why) = kept.auth().issue() {
+        anyhow::bail!(why);
+    }
+    let (exe, held, ca_bundle, base) = crate::rt::blocking(move || -> anyhow::Result<_> {
         let (exe, held) = find(configured.as_deref(), &base)?;
         let ca_bundle = plan::ca_bundle(os, &base, |p| Path::new(p).exists());
-        Ok((kept, (exe, held), ca_bundle, base))
+        Ok((exe, held, ca_bundle, base))
     })
     .await??;
-    let (exe, held) = exe;
     let browser = plan::browser(os, &crate::os::this_kiln()?.to_string_lossy())?;
     let profile = profile();
     let env = plan::env(&plan::Launch {
@@ -182,7 +197,7 @@ async fn prepare(configured: Option<String>, base: Vec<(String, String)>, cwd: S
         let retired = retire_once(&laid);
         lay_out(&laid, &settings, &home)?;
         let run = temp_dir(Path::new(&laid.tmp_root), plan::RUN_PREFIX).map_err(|_| anyhow::anyhow!("Could not create an Antigravity runtime temp directory."))?;
-        Ok((RunDir(run.to_string_lossy().into_owned(), held), retired))
+        Ok((RunDir { dir: run.to_string_lossy().into_owned(), lease: held, running: None }, retired))
     })
     .await??;
     if !retired.is_empty() {
@@ -195,7 +210,7 @@ async fn prepare(configured: Option<String>, base: Vec<(String, String)>, cwd: S
             .await;
         }));
     }
-    Ok(Ready { exe, profile, base, kept, browser, ca_bundle, cwd, run })
+    Ok(Ready { exe, profile, base, kept, browser, ca_bundle, cwd, login, run })
 }
 
 /// agy as a helper on a profile of its own, for checking a new runtime (A18): `exe` on `dir`, laid out for a Google
@@ -232,7 +247,7 @@ pub async fn helper_on(exe: &Path, dir: &Path) -> anyhow::Result<std::process::C
         Ok(run.to_string_lossy().into_owned())
     })
     .await??;
-    let ready = Ready { exe, profile, base, kept, browser, ca_bundle, cwd: dir, run: RunDir(run, None) };
+    let ready = Ready { exe, profile, base, kept, browser, ca_bundle, cwd: dir, login: false, run: RunDir { dir: run, lease: None, running: None } };
     Ok(ready.process().0)
 }
 
@@ -268,7 +283,7 @@ fn lay_out(profile: &Profile, settings: &str, home: &str) -> anyhow::Result<()> 
     Ok(())
 }
 
-fn private_dirs(dir: &Path) -> anyhow::Result<()> {
+pub(super) fn private_dirs(dir: &Path) -> anyhow::Result<()> {
     let mut builder = std::fs::DirBuilder::new();
     builder.recursive(true);
     #[cfg(unix)]
@@ -281,7 +296,7 @@ fn private_dirs(dir: &Path) -> anyhow::Result<()> {
 
 /// A new folder `<prefix>XXXXXX` in `parent`, its user's alone, as `mkdtemp` makes one: a taken name
 /// is drawn again, as often as glibc's `mkdtemp` draws (`ATTEMPTS_MIN`, 62³: sysdeps/posix/tempname.c).
-fn temp_dir(parent: &Path, prefix: &str) -> std::io::Result<PathBuf> {
+pub(super) fn temp_dir(parent: &Path, prefix: &str) -> std::io::Result<PathBuf> {
     for _ in 0..62 * 62 * 62 {
         let dir = parent.join(plan::temp_name(prefix, rand::random()));
         let mut builder = std::fs::DirBuilder::new();
@@ -565,7 +580,8 @@ async fn screen() -> anyhow::Result<std::process::ExitCode> {
     let lossy = |s: std::ffi::OsString| s.to_string_lossy().into_owned();
     let base: Vec<(String, String)> = std::env::vars_os().map(|(k, v)| (lossy(k), lossy(v))).collect();
     let cwd = lossy(std::env::current_dir()?.into_os_string());
-    let (mut agy, run) = prepare(None, base, cwd).await?.screen();
+    let kept = crate::rt::blocking(super::agy_account::kept).await?;
+    let (mut agy, run) = prepare(None, base, cwd, kept, false).await?.screen();
     let status = crate::rt::blocking(move || agy.status()).await;
     run.remove().await;
     let code = status??.code().and_then(|c| u8::try_from(c).ok()).unwrap_or(1);

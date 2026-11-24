@@ -123,8 +123,8 @@ impl Kind {
             Protocol::ClaudeStreamJson => Adapter::Claude(Box::new(Claude::new(spec.allow_bypass).with_config_dir(claude_config_dir(spec)).with_speed(spec.speed.clone()).with_seen(crate::sandbox::isolated::Seen::of(spec)))),
             Protocol::CodexAppServer => Adapter::Codex(Box::new(Codex::from_spec(spec))),
             Protocol::PiRpc => Adapter::Pi(Box::new(Pi::new(spec))),
-            // Signed in the way kiln keeps for it on this machine, where it does.
-            Protocol::Acp(_) if self.id == "antigravity" => Adapter::Acp(Box::new(Acp::from_spec(spec).with_sign_in(agy_sign_in(spec).map(|s| s.method)))),
+            // Signed in as its account on this machine does.
+            Protocol::Acp(_) if self.id == "antigravity" => Adapter::Acp(Box::new(Acp::from_spec(spec).with_sign_in(super::agy_account::method_of(spec)))),
             Protocol::Acp(_) | Protocol::Terminal => Adapter::Acp(Box::new(Acp::from_spec(spec))),
         }
     }
@@ -394,54 +394,6 @@ impl Kind {
             }
         }
     }
-}
-
-/// Where kiln keeps how Antigravity's sessions sign in on a machine (under its home folder), past
-/// what agy keeps itself (a Google account, in the machine's keyring): written by its sign-ins
-/// from kiln (`crate::accounts`). `method` is the ACP sign-in method its sessions authenticate
-/// with (`gemini-api-key`, `agent-platform`), `gemini-api-key` the key, `project` Google Cloud's.
-pub const AGY_SIGN_IN: &str = ".gemini/antigravity-cli/kiln";
-
-/// How an Antigravity session signs in where kiln keeps it ([`AGY_SIGN_IN`]): its ACP sign-in method,
-/// and what that method reads, which its launch gives agy (agy-t3code A5, A7).
-#[derive(Debug, PartialEq, Eq)]
-pub struct AgySignIn {
-    pub method: String,
-    /// `gemini-api-key`'s key.
-    pub key: String,
-    /// `agent-platform`'s Google Cloud project.
-    pub project: String,
-}
-
-/// How session `spec` signs in, where kiln keeps it on this machine ([`AGY_SIGN_IN`]). None: as agy
-/// itself does (its Google account), and for an isolated session, which has its person's own home and
-/// none of this machine's.
-fn agy_sign_in(spec: &Spec) -> Option<AgySignIn> {
-    if spec.isolation.is_some() || spec.container.is_some() {
-        return None;
-    }
-    agy_kept()
-}
-
-/// The sign-in kiln keeps for Antigravity on this machine ([`AGY_SIGN_IN`]).
-pub(crate) fn agy_kept() -> Option<AgySignIn> {
-    agy_sign_in_at(&crate::os::home_dir().join(AGY_SIGN_IN))
-}
-
-/// Session `spec` signs in as kiln keeps it on this machine ([`AGY_SIGN_IN`]), not as agy does itself.
-pub(crate) fn agy_signs_in_as_kiln_keeps(spec: &Spec) -> bool {
-    agy_sign_in(spec).is_some()
-}
-
-fn agy_sign_in_at(dir: &std::path::Path) -> Option<AgySignIn> {
-    let read = |name: &str| std::fs::read_to_string(dir.join(name)).ok().map(|s| s.trim().to_owned()).filter(|s| !s.is_empty());
-    let method = read("method")?;
-    let (key, project) = match method.as_str() {
-        "gemini-api-key" => (read("gemini-api-key")?, String::new()),
-        "agent-platform" => (String::new(), read("project").unwrap_or_default()),
-        _ => return None,
-    };
-    Some(AgySignIn { method, key, project })
 }
 
 /// kiln's own entries taken out of agy's global config in `dir` (`~/.gemini/config`), where kilns before its ACP server
@@ -758,6 +710,13 @@ pub(crate) fn base_env_over(spec: &Spec, user: &[(String, String)], cwd: &str) -
         }
     }
     env
+}
+
+/// The base of one of Antigravity's own processes that has no conversation, in `cwd` (agy-t3code A5): a session's, its
+/// `user`'s environment the same, with none of the variables kiln gives a session.
+pub(crate) fn agy_helper_env(user: &[(String, String)], cwd: &str) -> Vec<(String, String)> {
+    let spec = Spec { kind: "antigravity".into(), ..Spec::default() };
+    base_env_over(&spec, user, cwd).into_iter().filter(|(k, _)| !kilns(std::ffi::OsStr::new(k))).collect()
 }
 
 /// Whether `name` is one of kiln's own variables (`KILN_*`).
@@ -1473,9 +1432,27 @@ pub fn note_models(kind: &str, models: &[super::model::ModelOption]) {
         g.models.insert(key.to_owned(), models.to_vec());
         (g.file.clone(), g.models.clone())
     };
-    // What the machine offers changed: said again (`changed`).
+    models_changed(file, &all);
+}
+
+/// Harness `kind`'s models here go with the account they were of (agy-t3code A29): what it's known to have, until a
+/// session lists them again.
+pub fn forget_models(kind: &str) {
+    let (file, all) = {
+        let mut g = SEEN.lock();
+        if g.models.remove(catalog_key(kind)).is_none() {
+            return;
+        }
+        (g.file.clone(), g.models.clone())
+    };
+    models_changed(file, &all);
+}
+
+/// What the machine offers changed: said again (`changed`), and written to the file its models are kept in, off the
+/// caller's thread.
+fn models_changed(file: Option<std::path::PathBuf>, all: &std::collections::HashMap<String, Vec<super::model::ModelOption>>) {
     CHANGED.notify();
-    if let (Some(file), Ok(json)) = (file, serde_json::to_vec_pretty(&all)) {
+    if let (Some(file), Ok(json)) = (file, serde_json::to_vec_pretty(all)) {
         crate::rt::spawn(async move {
             let _ = crate::rt::blocking(move || crate::util::write_secret(&file, &json, 0o600)).await;
         });
@@ -1574,28 +1551,25 @@ mod tests {
         assert_eq!(upgraded_features(super::super::acp::FEATURES, super::super::acp::LEARNED, &now), now);
     }
 
-    /// The sign-in kiln keeps for Antigravity (`crate::accounts`) is what its sessions authenticate
-    /// with, and what that method reads goes to agy as its launch says (agy-t3code A5, A7); an
-    /// isolated session has its person's own home, and none of this machine's.
+    /// PROV:508-538: an account signed out takes its models with it, and no other harness's.
     #[test]
-    fn antigravitys_sign_in_kept_by_kiln_is_read_for_its_sessions() -> anyhow::Result<()> {
-        let dir = tempfile::tempdir()?;
-        let at = || agy_sign_in_at(dir.path());
-        assert_eq!(at(), None, "nothing kept: agy's own sign-in");
-        std::fs::write(dir.path().join("method"), "gemini-api-key\n")?;
-        assert_eq!(at(), None, "a method without its key");
-        std::fs::write(dir.path().join("gemini-api-key"), "AIza-synthetic")?;
-        assert_eq!(at(), Some(AgySignIn { method: "gemini-api-key".into(), key: "AIza-synthetic".into(), project: String::new() }));
-        std::fs::write(dir.path().join("method"), "agent-platform")?;
-        assert_eq!(at(), Some(AgySignIn { method: "agent-platform".into(), key: String::new(), project: String::new() }), "no project: none in settings.json");
-        std::fs::write(dir.path().join("project"), "my-project\n")?;
-        assert_eq!(at().map(|s| s.project).as_deref(), Some("my-project"));
-        std::fs::write(dir.path().join("method"), "oauth-personal")?;
-        assert_eq!(at(), None, "only the methods kiln signs in with");
-        let isolated = Spec { kind: "antigravity".into(), isolation: Some(super::super::session::Isolation::microvm()), ..Spec::default() };
-        assert_eq!(agy_sign_in(&isolated), None, "an isolated session's sign-in is its person's own");
-        assert!(!agy_signs_in_as_kiln_keeps(&isolated));
-        Ok(())
+    fn agy_t3code_a29_models_go_with_the_account_they_were_of() {
+        let models = [super::super::model::ModelOption { id: "a29-model".into(), label: "a29".into(), ..Default::default() }];
+        note_models("a29-other", &models);
+        note_models("a29-kind", &models);
+        assert_eq!(models_of("a29-kind"), models);
+        forget_models("a29-kind");
+        assert!(models_of("a29-kind").is_empty());
+        assert_eq!(models_of("a29-other"), models);
+    }
+
+    /// A5: a process of Antigravity's with no conversation starts from its user's environment, with none of kiln's own.
+    #[test]
+    fn agy_t3code_a5_a_helper_starts_with_none_of_kilns_variables() {
+        let user = [("MACHINE_SAYS".to_owned(), "kept".to_owned()), ("KILN_AGENT".to_owned(), "s1".to_owned())];
+        let env = agy_helper_env(&user, "/tmp");
+        assert!(env.iter().any(|(k, v)| k == "MACHINE_SAYS" && v == "kept"));
+        assert!(env.iter().all(|(k, _)| !k.starts_with("KILN_")), "{:?}", env.iter().map(|(k, _)| k).filter(|k| k.starts_with("KILN_")).collect::<Vec<_>>());
     }
 
     /// kiln's own entries from before (its MCP server and its hook, as kilns before agy's ACP server put them) go from

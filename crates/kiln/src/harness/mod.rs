@@ -29,6 +29,7 @@ pub mod about;
 pub mod acp;
 pub mod admission;
 pub mod agentenv;
+pub mod agy_account;
 pub mod agy_install;
 pub mod agy_launch;
 pub mod agy_quota;
