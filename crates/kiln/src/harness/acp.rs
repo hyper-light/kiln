@@ -309,6 +309,10 @@ pub struct Acp {
     /// None: its own.
     #[serde(default)]
     sign_in: Option<String>,
+    /// It runs on this machine, in no microVM or container: its account's profile, where its usage
+    /// limits are read from, is this machine's (agy-t3code A55).
+    #[serde(default)]
+    local: bool,
     /// The usage an answer of the turn under way gave before its own prompt's answer came
     /// (Antigravity gives a steered turn's with its last answer): the turn's, where its own has none.
     #[serde(default)]
@@ -568,6 +572,7 @@ impl Acp {
             todo_ids: Vec::new(),
             seen: None,
             sign_in: None,
+            local: false,
             turn_usage: None,
             agy: Agy::default(),
         }
@@ -614,6 +619,7 @@ impl Acp {
             a.startup_mode = None;
             a.bypass = false;
         }
+        a.local = spec.isolation.is_none() && spec.container.is_none();
         a
     }
 
@@ -636,6 +642,15 @@ impl Acp {
         if self.agy() {
             self.agy.reload.clone_from(&self.resume);
         }
+    }
+
+    /// The sign-in its account's usage limits are read with: Antigravity's, on this machine, the
+    /// method it authenticates with (agy-t3code A52, A55; Google's own where kiln keeps none).
+    fn quota(&self) -> Option<kiln_ci::agy::Method> {
+        if !self.agy() || !self.local {
+            return None;
+        }
+        kiln_ci::agy::Method::parse(self.sign_in.as_deref().unwrap_or(kiln_ci::agy::Method::OauthPersonal.id()))
     }
 
     /// Signs in with this ACP sign-in method before it opens its session, where it offers that one.
@@ -804,8 +819,10 @@ impl Acp {
         if core.meta.commands.is_empty() {
             core.meta.commands = sort_catalog(acp_extras(self.account));
         }
-        // ACP has no way to report MCP servers, skills, plugins or plan limits.
-        core.state.inventory = Inventory { mcp: Known::Unsupported, skills: Known::Unsupported, plugins: Known::Unsupported, limits: Known::Unsupported };
+        // ACP has no way to report MCP servers, skills, plugins or plan limits: Antigravity's are read
+        // from Google (agy-t3code A55).
+        let limits = if super::agy_quota::ask(core, self.quota(), false) { Known::Loading } else { Known::Unsupported };
+        core.state.inventory = Inventory { mcp: Known::Unsupported, skills: Known::Unsupported, plugins: Known::Unsupported, limits };
         core.touch_state();
         self.initialize(core, Pending::Initialize);
     }
@@ -1018,6 +1035,9 @@ impl Acp {
                 core.reply(client, json!({"title": "Conversation", "text": core.export(), "format": "markdown", "filename": "conversation.md"}));
             }
             Command::Control { id, .. } if id == "account" && self.account => {
+                if self.quota().is_some() {
+                    super::agy_quota::interrupt(&super::agy_quota::profile());
+                }
                 if core.state.status != Status::Exited || self.startup_refusal.is_some() {
                     self.refresh = true;
                     self.next(core);
@@ -1067,13 +1087,27 @@ impl Acp {
         }
     }
 
-    /// What ran beside it: Antigravity's file work (agy-t3code A36, A48).
+    /// What ran beside it: Antigravity's file work (agy-t3code A36, A48) and the read of its usage limits
+    /// (A55).
     pub fn run_done(&mut self, core: &mut Core, job: &str, _code: Option<i32>, output: &str) {
         if let Some(rpc) = job.strip_prefix(AGY_READ) {
             self.agy_read_done(core, rpc, output);
         } else if let Some(id) = job.strip_prefix(AGY_PROMPT) {
             self.agy_prepared(core, id, output);
+        } else if job == super::agy_quota::JOB
+            && let Some(method) = self.quota()
+        {
+            super::agy_quota::landed(core, method, output);
+            if let Some(p) = super::pause::checked(core, Core::now()) {
+                self.go_on(core, p);
+            }
         }
+    }
+
+    /// A pause's limit should have reset: Antigravity's usage limits are read anew (agy-t3code A55;
+    /// the answer goes to `pause::checked`). False where it has none to read.
+    pub fn check_limits(&mut self, core: &mut Core) -> bool {
+        super::agy_quota::ask(core, self.quota(), true)
     }
 
     /// agy's `fs/read_text_file`, answered once its file was read (A48).
