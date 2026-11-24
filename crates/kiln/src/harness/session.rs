@@ -6054,7 +6054,7 @@ async fn drive(s: Arc<Session>, kind: &'static Kind, ctl_rx: crate::memory::queu
                 let agy_group = if kind.id == "antigravity" { p.host_pid() } else { None };
                 // Its place among its account's processes, and what it says of the account (agy-t3code A26, A29, A30).
                 let account = agy_group.map(|_| run_dir.as_ref().and_then(super::agy_launch::RunDir::running).unwrap_or_else(super::agy_account::Running::adopted));
-                let mut heard = super::agy_account::Heard::default();
+                let mut heard = super::agy_account::Heard::of(account.as_ref());
                 loop {
                     for job in jobs.previews.drain(..) {
                         let tx = pv_tx.clone();

@@ -36,6 +36,29 @@ fn agy_t3code_a28_a_key_kept_before_goes_with_the_next_sign_in() -> anyhow::Resu
     Ok(())
 }
 
+/// A29 (ProviderRegistry.test.ts:2126-2177): whether it's signed in is in the account's own folder, for its user alone,
+/// and the next kiln reads it back from there, for the method it signs in with and where agy is installed.
+#[test]
+fn agy_t3code_a29_the_signed_in_state_is_kept_for_the_next_kiln() -> anyhow::Result<()> {
+    let home = tempfile::tempdir()?;
+    let dir = home.path().join("state");
+    anyhow::ensure!(recorded_at(&dir, Method::OauthPersonal, true) == SignedIn::Unknown);
+    for was in [SignedIn::Yes, SignedIn::No, SignedIn::Yes] {
+        record_at(&dir, was, Method::OauthPersonal)?;
+        anyhow::ensure!(recorded_at(&dir, Method::OauthPersonal, true) == was, "{was:?}");
+    }
+    anyhow::ensure!(recorded_at(&dir, Method::AgentPlatform, true) == SignedIn::Unknown);
+    anyhow::ensure!(recorded_at(&dir, Method::OauthPersonal, false) == SignedIn::Unknown);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        anyhow::ensure!(std::fs::metadata(dir.join(RECORD))?.permissions().mode() & 0o777 == 0o600);
+    }
+    std::fs::write(dir.join(RECORD), "{\"signed_in\":")?;
+    anyhow::ensure!(recorded_at(&dir, Method::OauthPersonal, true) == SignedIn::Unknown, "one cut short");
+    Ok(())
+}
+
 /// What a machine is asked reads back as it was asked, in the form docs/wire.md says.
 #[test]
 fn agy_t3code_a26_the_asks_are_as_the_wire_says() -> anyhow::Result<()> {
@@ -163,7 +186,7 @@ mod stand_in {
         std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700))?;
         let mut command = std::process::Command::new(program);
         command.current_dir(dir);
-        Ok(Own { p: crate::proc::spawn_duplex(command)?, run: RunDir::of(&run), cwd, session: None, out: Vec::new(), scanned: 0, out_open: true, err_open: true, exit: None })
+        Ok(Own { p: crate::proc::spawn_duplex(command)?, run: RunDir::of(&run), cwd, since: Since::default(), session: None, out: Vec::new(), scanned: 0, out_open: true, err_open: true, exit: None })
     }
 
     fn a_minute() -> Until {

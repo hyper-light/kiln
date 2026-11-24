@@ -115,11 +115,15 @@ pub enum SignedIn {
     No,
 }
 
+/// When a process of the account's started, among the account's sign-outs.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Since(u64);
+
 /// What a start, or a sign-out, says of the account.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Said {
-    /// A session opened, a helper's included (PROV:405-457).
-    Started,
+    /// A session opened, a helper's included, in a process that started then (PROV:405-457).
+    Started(Since),
     /// agy asked for a sign-in (A25; DRV:366-373, 690-692).
     NeedsSignIn,
     /// agy signed out (A30).
@@ -127,17 +131,58 @@ pub enum Said {
 }
 
 impl Said {
-    pub fn signed_in(self) -> SignedIn {
-        match self {
-            Said::Started => SignedIn::Yes,
-            Said::NeedsSignIn | Said::SignedOut => SignedIn::No,
-        }
-    }
-
     /// The account's models and limits go with it (PROV:508-538).
     pub fn forgets(self) -> bool {
-        self.signed_in() == SignedIn::No
+        matches!(self, Said::NeedsSignIn | Said::SignedOut)
     }
+}
+
+/// The account as kiln has heard of it, from when it started (PROV:158-161, 235-238).
+#[derive(Debug, Default)]
+pub struct Standing {
+    signed_in: Option<SignedIn>,
+    sign_outs: u64,
+}
+
+impl Standing {
+    /// A process of the account's starts now.
+    pub fn since(&self) -> Since {
+        Since(self.sign_outs)
+    }
+
+    /// As it was heard here; none before anything was.
+    pub fn signed_in(&self) -> Option<SignedIn> {
+        self.signed_in
+    }
+
+    /// Whether `what` counts: a start that ends after a sign-out doesn't (PROV:411-421).
+    pub fn hears(&mut self, what: Said) -> bool {
+        match what {
+            Said::Started(since) if since != self.since() => return false,
+            Said::Started(_) => self.signed_in = Some(SignedIn::Yes),
+            Said::NeedsSignIn => self.signed_in = Some(SignedIn::No),
+            Said::SignedOut => {
+                self.signed_in = Some(SignedIn::No);
+                self.sign_outs += 1;
+            }
+        }
+        true
+    }
+
+    /// As it was kept past a restart ([`SignedIn::recorded`]), where nothing has been heard since (PROV:332-333).
+    pub fn restore(&mut self, kept: SignedIn) -> SignedIn {
+        if self.signed_in.is_none() && kept != SignedIn::Unknown {
+            self.signed_in = Some(kept);
+        }
+        self.signed_in.unwrap_or(kept)
+    }
+}
+
+/// What's kept of it past a restart, with the method it signed in with.
+#[derive(Deserialize)]
+struct Record {
+    signed_in: SignedIn,
+    method: String,
 }
 
 impl SignedIn {
@@ -146,6 +191,21 @@ impl SignedIn {
             SignedIn::Unknown => None,
             SignedIn::Yes => Some(true),
             SignedIn::No => Some(false),
+        }
+    }
+
+    /// Its file's text, for an account that signs in with `method` (`provider/providerStatusCache.ts:77-95`).
+    pub fn record(self, method: Method) -> String {
+        json!({"signed_in": self, "method": method.id()}).to_string()
+    }
+
+    /// Its file read back, for one that signs in with `method` now: it says nothing of another method's account, no file
+    /// that can't be read says anything, and none is signed in where agy isn't `installed`
+    /// (`provider/ProviderRegistry.ts:302-323`; `provider/providerStatusCache.ts:108-133`).
+    pub fn recorded(text: Option<&str>, method: Method, installed: bool) -> SignedIn {
+        match text.and_then(|t| serde_json::from_str::<Record>(t).ok()) {
+            Some(kept) if kept.method == method.id() && (installed || kept.signed_in != SignedIn::Yes) => kept.signed_in,
+            _ => SignedIn::Unknown,
         }
     }
 

@@ -377,10 +377,14 @@ fn agy_t3code_a30_only_a_whole_logout_message_signs_out() {
 /// a start, and signed out by an A25 error or a sign-out, which forget the account's models and limits.
 #[test]
 fn agy_t3code_a29_starts_and_sign_outs_alone_say_whether_the_account_is_signed_in() {
-    assert_eq!(SignedIn::default().known(), None);
-    assert_eq!((Said::Started.signed_in().known(), Said::Started.forgets()), (Some(true), false));
+    let mut account = Standing::default();
+    assert_eq!((account.signed_in(), SignedIn::default().known()), (None, None));
     for out in [Said::NeedsSignIn, Said::SignedOut] {
-        assert_eq!((out.signed_in().known(), out.forgets()), (Some(false), true));
+        let started = Said::Started(account.since());
+        assert!(account.hears(started) && !started.forgets());
+        assert_eq!(account.signed_in().and_then(SignedIn::known), Some(true));
+        assert!(account.hears(out) && out.forgets());
+        assert_eq!(account.signed_in().and_then(SignedIn::known), Some(false));
     }
     let words = |s: SignedIn, m: Method| s.words(m).unwrap_or_default();
     assert_eq!(words(SignedIn::Unknown, Method::OauthPersonal), "Antigravity is installed. Google account access is not checked yet.");
@@ -389,6 +393,69 @@ fn agy_t3code_a29_starts_and_sign_outs_alone_say_whether_the_account_is_signed_i
     assert_eq!(words(SignedIn::No, Method::GeminiApiKey), "Connect with Gemini API key to use Antigravity and load models.");
     assert_eq!(SignedIn::Yes.words(Method::OauthPersonal), None);
     assert_eq!(serde_json::to_string(&SignedIn::Yes).ok().and_then(|t| serde_json::from_str(&t).ok()), Some(SignedIn::Yes));
+}
+
+/// PROV:411-421: a start overtaken by a sign-out is of an account signed out since. One that ends after another
+/// process's A25 error counts, as upstream looks at the account as the start ends (PROV:411).
+#[test]
+fn agy_t3code_a29_a_start_that_ends_after_a_sign_out_doesnt_count() {
+    let mut account = Standing::default();
+    let before = account.since();
+    assert!(account.hears(Said::SignedOut));
+    assert!(!account.hears(Said::Started(before)));
+    assert_eq!(account.signed_in(), Some(SignedIn::No));
+    assert!(account.hears(Said::Started(account.since())), "one that began after it does");
+    assert_eq!(account.signed_in(), Some(SignedIn::Yes));
+
+    let before = account.since();
+    assert!(account.hears(Said::NeedsSignIn));
+    assert_eq!(account.signed_in(), Some(SignedIn::No));
+    assert!(account.hears(Said::Started(before)));
+    assert_eq!(account.signed_in(), Some(SignedIn::Yes));
+}
+
+/// ProviderRegistry.test.ts:2126-2140, 2170-2176 and providerStatusCache.test.ts:35-94: the account a restart finds is
+/// the one it was, each time it's looked at, with no start of agy (A11).
+#[test]
+fn agy_t3code_a29_the_signed_in_state_outlives_a_restart() {
+    for method in Method::ALL {
+        for was in [SignedIn::Yes, SignedIn::No] {
+            let kept = was.record(method);
+            let mut restarted = Standing::default();
+            for _ in 0..2 {
+                assert_eq!(restarted.restore(SignedIn::recorded(Some(&kept), method, true)), was, "{method:?}");
+            }
+            assert_eq!(restarted.signed_in().unwrap_or_default().words(method), was.words(method), "{method:?}");
+        }
+    }
+}
+
+/// ProviderRegistry.test.ts:2142-2177 and providerStatusCache.ts:108-133: none is invented of another method's account,
+/// where agy isn't installed, of one not checked, or from a file that can't be read.
+#[test]
+fn agy_t3code_a29_a_restart_invents_no_account() {
+    let kept = SignedIn::Yes.record(Method::OauthPersonal);
+    assert_eq!(SignedIn::recorded(Some(&kept), Method::GeminiApiKey, true), SignedIn::Unknown);
+    assert_eq!(SignedIn::recorded(Some(&kept), Method::OauthPersonal, false), SignedIn::Unknown);
+    let unchecked = SignedIn::Unknown.record(Method::OauthPersonal);
+    let unread = ["", "not json", "{}", r#"{"signed_in":"yes"}"#, r#"{"signed_in":"maybe","method":"oauth-personal"}"#];
+    for file in unread.into_iter().chain([unchecked.as_str()]).map(Some).chain([None]) {
+        assert_eq!(SignedIn::recorded(file, Method::OauthPersonal, true), SignedIn::Unknown, "{file:?}");
+    }
+    let mut account = Standing::default();
+    assert_eq!((account.restore(SignedIn::Unknown), account.signed_in()), (SignedIn::Unknown, None), "looked at again once agy is installed");
+    assert_eq!(account.restore(SignedIn::Yes), SignedIn::Yes);
+}
+
+/// AntigravityProvider.test.ts:655-679: what was read of the account before a sign-out doesn't bring it back.
+#[test]
+fn agy_t3code_a29_what_a_restart_kept_never_outranks_what_was_heard_since() {
+    let mut account = Standing::default();
+    assert!(account.hears(Said::SignedOut));
+    assert_eq!((account.restore(SignedIn::Yes), account.signed_in()), (SignedIn::No, Some(SignedIn::No)));
+    let mut account = Standing::default();
+    assert!(account.hears(Said::Started(account.since())));
+    assert_eq!(account.restore(SignedIn::No), SignedIn::Yes);
 }
 
 /// A28, A5, A7: a method keeps only what it takes, its file reads back, and nothing prints its key.

@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use futures::FutureExt as _;
 use http::{Method as Verb, StatusCode};
-use kiln_ci::agy::account::{self, Account, Begun, Callback, Kept, Reply, Said, Shown, SignedIn, Step};
+use kiln_ci::agy::account::{self, Account, Begun, Callback, Kept, Reply, Said, Shown, SignedIn, Since, Standing, Step};
 use kiln_ci::agy::helper::{self, Event, Failure, Helper, Model, Task};
 use kiln_ci::agy::launch::Stop;
 use kiln_ci::agy::session_files::{self, Entry, Read, SessionFiles};
@@ -40,8 +40,8 @@ struct State {
     signing: Option<Signing>,
     /// The account's processes.
     running: Vec<Weak<Place>>,
-    /// Whether it's signed in, once it has been read or said.
-    signed_in: Option<SignedIn>,
+    /// Whether it's signed in.
+    standing: Standing,
     /// What it does, or did last, is a sign-in ([`goes_on`]).
     goes_on: bool,
 }
@@ -61,7 +61,7 @@ static NEWS: LazyLock<rt::Changed> = LazyLock::new(rt::Changed::new);
 
 impl State {
     fn place(&mut self, stop: rt::Shutdown) -> Running {
-        let place = Arc::new(Place { stop });
+        let place = Arc::new(Place { stop, since: self.standing.since() });
         self.running.retain(|p| p.strong_count() > 0);
         self.running.push(Arc::downgrade(&place));
         Running(place)
@@ -90,6 +90,7 @@ pub struct Running(Arc<Place>);
 
 struct Place {
     stop: rt::Shutdown,
+    since: Since,
 }
 
 impl Drop for Place {
@@ -170,14 +171,8 @@ fn kept_in() -> PathBuf {
 
 /// How the account signs in, its key with it: its user's alone (A28).
 const KEPT: &str = "sign-in.json";
-/// Whether it's signed in, kept past a restart as upstream's is (`provider/providerStatusCache.ts:77-95`).
+/// Whether it's signed in, kept past a restart (A29).
 const RECORD: &str = "signed-in.json";
-
-#[derive(Default, Serialize, Deserialize)]
-struct Record {
-    #[serde(default)]
-    signed_in: SignedIn,
-}
 
 /// Where kilns before kept a Gemini API key, beneath the home folder: read until a sign-in or a sign-out, then gone.
 const BEFORE: &str = ".gemini/antigravity-cli/kiln";
@@ -227,8 +222,7 @@ pub fn method_of(spec: &Spec) -> Option<String> {
 /// What agy's starts say of the account (A29): kept, and known at once. Signed out, its models go, and so does a read
 /// of its limits under way (PROV:508-538).
 fn said(what: Said) {
-    let now = what.signed_in();
-    if STATE.lock().signed_in.replace(now) == Some(now) {
+    if !STATE.lock().standing.hears(what) {
         return;
     }
     if what.forgets() {
@@ -244,35 +238,53 @@ fn said(what: Said) {
 fn keep_record() {
     static ONE: Mutex<()> = parking_lot::const_mutex(());
     let _one = ONE.lock();
-    let Some(signed_in) = STATE.lock().signed_in else { return };
-    let written = serde_json::to_string(&Record { signed_in }).map_err(anyhow::Error::from).and_then(|text| write_in(&kept_in(), RECORD, &text));
-    if let Err(e) = written {
+    let Some(signed_in) = STATE.lock().standing.signed_in() else { return };
+    if let Err(e) = record_at(&kept_in(), signed_in, kept().method) {
         tracing::warn!(error = %format!("{e:#}"), "whether Antigravity is signed in couldn't be kept on this machine");
     }
 }
 
-/// Whether it's signed in, as its starts have said: agy is never started to ask (A11, A29). Blocking.
+fn record_at(dir: &Path, signed_in: SignedIn, method: Method) -> anyhow::Result<()> {
+    let text = signed_in.record(method);
+    if std::fs::read_to_string(dir.join(RECORD)).is_ok_and(|was| was == text) {
+        return Ok(());
+    }
+    write_in(dir, RECORD, &text)
+}
+
+/// Whether it's signed in, as its starts have said, before a restart too: agy is never started to ask (A11, A29).
+/// Blocking.
 fn signed_in() -> SignedIn {
-    if let Some(known) = STATE.lock().signed_in {
+    if let Some(known) = STATE.lock().standing.signed_in() {
         return known;
     }
-    let read = std::fs::read_to_string(kept_in().join(RECORD)).ok().and_then(|t| serde_json::from_str::<Record>(&t).ok()).unwrap_or_default();
-    *STATE.lock().signed_in.get_or_insert(read.signed_in)
+    let installed = super::kinds::Kind::get("antigravity").is_some_and(super::kinds::Kind::available);
+    let was = recorded_at(&kept_in(), kept().method, installed);
+    STATE.lock().standing.restore(was)
+}
+
+fn recorded_at(dir: &Path, method: Method, installed: bool) -> SignedIn {
+    SignedIn::recorded(std::fs::read_to_string(dir.join(RECORD)).ok().as_deref(), method, installed)
 }
 
 /// What a session's run has said of the account so far (A29).
-#[derive(Default)]
 pub struct Heard {
+    since: Since,
     started: bool,
     refused: bool,
 }
 
 impl Heard {
+    /// Of the run whose process `running` is held for.
+    pub fn of(running: Option<&Running>) -> Heard {
+        Heard { since: running.map(|r| r.0.since).unwrap_or_default(), started: false, refused: false }
+    }
+
     /// Its session has opened (`ready`), and it has ended, or stays up, with the words `error`.
     pub fn look(&mut self, ready: bool, error: Option<&str>) {
         if ready && !self.started {
             self.started = true;
-            said(Said::Started);
+            said(Said::Started(self.since));
         }
         // A25: agy asked for a sign-in.
         if !self.refused && error == Some(wire::SIGN_IN_REQUIRED) {
@@ -461,7 +473,7 @@ async fn drive(own: &mut Own, helper: &mut Helper, until: &Until, sign_in: Optio
                     {
                         return (Err(Ended::Failed(why)), false);
                     }
-                    said(Said::Started);
+                    said(Said::Started(own.since));
                 }
                 Event::Done { result, force } => return (result.map_err(Ended::Failed), force),
             }
@@ -547,9 +559,10 @@ async fn signing_out(until: &Until) -> Result<(), Failure> {
     let (done, force) = drive(&mut own, &mut helper, until, None).await;
     own.close(force).await;
     done.map_err(failure)?;
-    said(Said::SignedOut);
     // kiln's own key goes with it, or the next session would sign in again with it.
-    keep(&Kept::default()).await
+    let kept = keep(&Kept::default()).await;
+    said(Said::SignedOut);
+    kept
 }
 
 /// The account's models read anew, in a helper's session (A46): for a person who asked (DRV:663-711), and once kiln
@@ -599,6 +612,7 @@ struct Own {
     p: Duplex,
     run: RunDir,
     cwd: PathBuf,
+    since: Since,
     /// The session a helper opened, whose files go after it (A35).
     session: Option<String>,
     out: Vec<u8>,
@@ -631,7 +645,7 @@ impl Own {
         let made = rt::blocking(move || agy_launch::temp_dir(&std::env::temp_dir(), prefix)).await;
         let cwd = made.ok().and_then(Result::ok).ok_or_else(|| Failure::Said(account::NO_WORKSPACE.to_owned()))?;
         match Own::spawn(kept, login, &cwd, place).await {
-            Ok((p, run)) => Ok(Own { p, run, cwd, session: None, out: Vec::new(), scanned: 0, out_open: true, err_open: true, exit: None }),
+            Ok((p, run)) => Ok(Own { p, run, cwd, since: place.0.since, session: None, out: Vec::new(), scanned: 0, out_open: true, err_open: true, exit: None }),
             Err(why) => {
                 let _ = rt::blocking(move || std::fs::remove_dir_all(cwd)).await;
                 Err(why)

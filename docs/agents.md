@@ -1079,7 +1079,7 @@ Antigravity, its machine's kiln runs it itself, with no terminal), and shows wha
   stops the account's agents on the machine first, and none starts meanwhile; one with something to
   do goes on after it, and the rest start at their next message. Signing out (`/logout`) stops them
   too, runs agy's own `logout`, and forgets the key. Its card says what its agents' starts last
-  showed: signed in, signed out, or not checked yet.
+  showed, past a restart of kiln too: signed in, signed out, or not checked yet.
 
 Not on Windows machines yet, but for Antigravity. What is typed in goes to the CLI only: never
 logged, kept once the sign-in ends, or shown in its output.

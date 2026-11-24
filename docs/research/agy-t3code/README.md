@@ -313,6 +313,20 @@ with no arguments, beside a session (`crates/kiln/src/harness/screen.rs`;
   reach agy only through A5. kiln ignores `acp_token.json` (A66).
 - **A29.** Signed-in state: never launch agy to check (A11). An account is signed in after any
   successful start, and signed out after an A25 error. PROV:405-460; DRV:366-373, 690-692.
+  - A start that ends after a sign-out doesn't count (PROV:411-421). kiln's sign-out ends every process
+    of the account before it signs out (A30), and a start counts only when no sign-out came after its
+    process began.
+  - The state outlives a restart (`apps/server/src/provider/providerStatusCache.ts:77-95`). kiln keeps it
+    with the account's method, outside the profile (Decisions), and shows it with no start of agy (A11).
+    A signed-in account counts again only for the method it signed in with, and only where agy is
+    installed (`apps/server/src/provider/ProviderRegistry.ts:302-323`). A file that can't be read says
+    nothing (`apps/server/src/provider/providerStatusCache.ts:108-133`). Whatever a start or a sign-out
+    said since kiln started wins over the file (PROV:332-333).
+  - Upstream carries only a signed-in account past its next health check, which turns a signed-out one to
+    not checked yet (`apps/server/src/provider/ProviderRegistry.ts:307-319`). kiln makes no health check
+    (A11), so a signed-out account stays signed out until a start or a sign-in.
+
+  Test: `apps/server/src/provider/ProviderRegistry.test.ts:2094-2177`.
 - **A30.** Sign-out cancels a sign-in in progress, then stops the sessions and the helper processes.
   A fresh process sends `initialize`, requires `agentCapabilities.auth.logout`, then sends
   `logout {}`, with no `authenticate`. 90 s in all. A message that is exactly `/logout` after
