@@ -63,7 +63,12 @@ static NEWS: LazyLock<rt::Changed> = LazyLock::new(rt::Changed::new);
 
 impl State {
     fn place(&mut self, stop: rt::Shutdown) -> Running {
-        let place = Arc::new(Place { stop, since: self.standing.since() });
+        let since = self.standing.since();
+        self.hold(Place { stop, since })
+    }
+
+    fn hold(&mut self, place: Place) -> Running {
+        let place = Arc::new(place);
         self.running.retain(|p| p.strong_count() > 0);
         self.running.push(Arc::downgrade(&place));
         Running(place)
@@ -111,7 +116,7 @@ impl Running {
 
     /// For a process taken over from this process's image before (an upgrade).
     pub fn adopted() -> Running {
-        STATE.lock().place(rt::Shutdown::new())
+        STATE.lock().hold(Place { stop: rt::Shutdown::new(), since: Since::default() })
     }
 }
 

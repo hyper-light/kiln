@@ -115,9 +115,10 @@ pub enum SignedIn {
     No,
 }
 
-/// When a process of the account's started, among the account's sign-outs.
+/// When a process of the account's started, among the account's sign-outs. By default before this kiln did, which took
+/// it over.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct Since(u64);
+pub struct Since(Option<u64>);
 
 /// What a start, a sign-in or a sign-out says of the account.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -184,7 +185,7 @@ pub struct Standing {
 impl Standing {
     /// A process of the account's starts now.
     pub fn since(&self) -> Since {
-        Since(self.sign_outs)
+        Since(Some(self.sign_outs))
     }
 
     /// As it was heard here; none before anything was.
@@ -193,7 +194,7 @@ impl Standing {
     }
 
     /// What went with `what` (PROV:508-538, 573-591); none where it doesn't count: a start that ends after a sign-out
-    /// (PROV:411-421).
+    /// (PROV:411-421), and one that the kiln before heard, whose word of the account was kept.
     pub fn hears(&mut self, what: Said) -> Option<Gone> {
         match what {
             Said::Started(since) if since != self.since() => return None,

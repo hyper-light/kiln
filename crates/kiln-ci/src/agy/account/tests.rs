@@ -533,6 +533,21 @@ fn agy_t3code_a29_a_restart_invents_no_account() {
     assert_eq!(account.restore(SignedIn::Yes), SignedIn::Yes);
 }
 
+/// providerStatusCache.ts:77-95: a process that went on through a restart was heard as it started, so what was kept of
+/// the account stands, an A25 error since that start too.
+#[test]
+fn agy_t3code_a29_a_process_taken_over_is_no_start() {
+    for was in [SignedIn::Unknown, SignedIn::Yes, SignedIn::No] {
+        let mut account = Standing::default();
+        let over = Said::Started(Since::default());
+        assert_eq!((account.hears(over), account.signed_in()), (None, None));
+        assert_eq!((account.restore(was), account.hears(over)), (was, None));
+        assert_eq!(account.signed_in().unwrap_or_default(), was);
+        assert!(account.hears(Said::Started(account.since())).is_some(), "one that starts now is");
+        assert_eq!(account.signed_in(), Some(SignedIn::Yes));
+    }
+}
+
 /// AntigravityProvider.test.ts:655-679: what was read of the account before a sign-out doesn't bring it back.
 #[test]
 fn agy_t3code_a29_what_a_restart_kept_never_outranks_what_was_heard_since() {

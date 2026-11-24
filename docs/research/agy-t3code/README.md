@@ -325,7 +325,8 @@ with no arguments, beside a session (`crates/kiln/src/harness/screen.rs`;
     A signed-in account counts again only for the method it signed in with, and only where agy is
     installed (`apps/server/src/provider/ProviderRegistry.ts:302-323`). A file that can't be read says
     nothing (`apps/server/src/provider/providerStatusCache.ts:108-133`). Whatever a start or a sign-out
-    said since kiln started wins over the file (PROV:332-333).
+    said since kiln started wins over the file (PROV:332-333). A process that goes on through an upgrade of
+    kiln was heard by the kiln before, so it is no start.
   - Upstream carries only a signed-in account past its next health check, which turns a signed-out one to
     not checked yet (`apps/server/src/provider/ProviderRegistry.ts:307-319`). kiln makes no health check
     (A11), so a signed-out account stays signed out until a start or a sign-in.
