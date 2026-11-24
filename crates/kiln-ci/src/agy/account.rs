@@ -216,9 +216,22 @@ impl Callback {
     }
 }
 
-/// Whether agy took it, which only means it arrived: its answer's status, the body read to its end (CB:86-93).
-pub fn delivered(status: u16) -> bool {
-    (200..300).contains(&status)
+/// Whether agy took a forwarded redirect, which only means it arrived: a 2xx, its body read to its end (CB:86-93).
+/// None while `answer`, what agy has answered so far, goes on. `closed`: the connection ended.
+pub fn taken(answer: &[u8], closed: bool) -> Option<bool> {
+    let cut = closed.then_some(false);
+    let Some(end) = answer.windows(4).position(|w| w == b"\r\n\r\n") else { return cut };
+    let (head, body) = answer.split_at_checked(end.saturating_add(4))?;
+    let head = String::from_utf8_lossy(head);
+    let mut lines = head.split("\r\n");
+    let Some(status) = lines.next().and_then(|l| l.split(' ').nth(1)?.parse::<u16>().ok()) else { return Some(false) };
+    let field = |name: &str| lines.clone().find_map(|l| l.split_once(':').filter(|(n, _)| n.eq_ignore_ascii_case(name)).map(|(_, v)| v.trim()));
+    let whole = match (field("transfer-encoding"), field("content-length").and_then(|v| v.parse::<usize>().ok())) {
+        (Some(_), _) => body.ends_with(b"0\r\n\r\n"),
+        (None, Some(length)) => body.len() >= length,
+        (None, None) => closed || status == 204,
+    };
+    if whole { Some((200..300).contains(&status)) } else { cut }
 }
 
 /// Why a pasted redirect isn't forwarded.
@@ -396,10 +409,12 @@ pub struct Account {
     revision: u64,
 }
 
-const IN_PROGRESS: &str = "Antigravity sign-in or sign-out is in progress. Try again after it finishes.";
+/// What a process that may not start is told (AUTH:230-243).
+pub const IN_PROGRESS: &str = "Antigravity sign-in or sign-out is in progress. Try again after it finishes.";
 const ALREADY: &str = "Antigravity setup is already in progress.";
 const STOPPING: &str = "Antigravity setup is already stopping.";
-const NOT_ACTIVE: &str = "This sign-in is no longer active.";
+/// What whoever follows or answers a sign-in that is over is told (AUTH:425-439).
+pub const NOT_ACTIVE: &str = "This sign-in is no longer active.";
 const EXPIRED: &str = "Google sign-in expired. Start sign-in again.";
 const ALREADY_SENT: &str = "The sign-in response was already sent. Wait for Google to finish.";
 const NO_LINK_YET: &str = "Wait for the Google sign-in link before you send a code.";

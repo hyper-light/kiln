@@ -88,7 +88,28 @@ fn agy_t3code_a27_the_exact_redirect_and_an_explicit_denial_are_forwarded() {
         let got = callback(&owned(), pasted).map(|c| c.request());
         assert_eq!(got.as_deref(), Ok("GET /?state=owned-state&code=4/0Ab%22c%27d%20%C3%A9%3Cx%3E HTTP/1.1\r\nHost: 127.0.0.1:51234\r\nConnection: close\r\n\r\n"), "{pasted:?}");
     }
-    assert!(delivered(200) && delivered(204) && !delivered(302) && !delivered(500) && !delivered(0));
+}
+
+/// antigravityCallback.ts:83-96: agy took a redirect once it has answered a 2xx whose body has come whole.
+#[test]
+fn agy_t3code_a27_a_redirect_is_taken_at_the_end_of_a_2xx() {
+    for (answer, closed, expected) in [
+        ("HTTP/1.1 200 OK\r\nContent-Length: 4\r\n", false, None),
+        ("HTTP/1.1 200 OK\r\ncontent-length: 4\r\n\r\nok", false, None),
+        ("HTTP/1.1 200 OK\r\ncontent-length: 4\r\n\r\nokay", false, Some(true)),
+        ("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nokay\r\n", false, None),
+        ("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nokay\r\n0\r\n\r\n", false, Some(true)),
+        ("HTTP/1.0 200 OK\r\nServer: SimpleHTTP/0.6\r\n\r\nThe sign-in", false, None),
+        ("HTTP/1.0 200 OK\r\nServer: SimpleHTTP/0.6\r\n\r\nThe sign-in", true, Some(true)),
+        ("HTTP/1.1 204 No Content\r\n\r\n", false, Some(true)),
+        ("HTTP/1.1 302 Found\r\nContent-Length: 0\r\n\r\n", false, Some(false)),
+        ("HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\n\r\n", false, Some(false)),
+        ("HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nok", true, Some(false)),
+        ("garbage\r\n\r\n", false, Some(false)),
+        ("", true, Some(false)),
+    ] {
+        assert_eq!(taken(answer.as_bytes(), closed), expected, "{answer:?} closed: {closed}");
+    }
 }
 
 /// antigravityCallback.test.ts:21-48, the same inputs.
