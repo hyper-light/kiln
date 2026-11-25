@@ -508,9 +508,14 @@ fn in_browser(prefixes: &[String], path: &str) -> bool {
     !prefixes.iter().any(|p| path.starts_with(p.as_str()))
 }
 
-/// Precomputed RFC 8288 `Link: </assets/...>; rel=modulepreload` header values per route family,
-/// read once from `_entry-preloads.json` so browsers discover route JS chunks on the very first
-/// round trip (eliminating 3G discovery waterfalls) without mutating `_shell.html` HTML.
+/// Precomputed RFC 8288 `Link: </assets/...>; rel=preload; as=script; crossorigin` header values per
+/// route family, read once from `_entry-preloads.json` so browsers discover route JS chunks on the
+/// very first round trip (eliminating 3G discovery waterfalls) without mutating `_shell.html` HTML.
+/// Never `modulepreload`: a header's is parsed as a module before the page's import map exists, so
+/// Chrome settles the chunks' stable-name imports (`/assets/k/...`) without it and drops the map's
+/// rules for them. Mission control then fetched `/assets/k/index.js` itself, had a 404 and reloaded,
+/// never past its skeleton (2026-11-24). A preload fetches only the bytes, which the page's modules
+/// take up once the map is read; `crossorigin`, as a module's fetch is CORS.
 #[derive(Default)]
 struct RoutePreloads {
     agent: Option<String>,
@@ -524,7 +529,7 @@ fn format_preload_header(paths: Option<&[String]>) -> Option<String> {
     let mut parts = Vec::new();
     for p in paths.iter().take(16) {
         if p.starts_with("/assets/") && p.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'.' | b'-' | b'_')) {
-            parts.push(format!("<{p}>; rel=modulepreload"));
+            parts.push(format!("<{p}>; rel=preload; as=script; crossorigin"));
         }
     }
     (!parts.is_empty()).then(|| parts.join(", "))
@@ -552,7 +557,7 @@ fn route_preloads() -> &'static RoutePreloads {
     })
 }
 
-/// Selects the route-specific `Link` modulepreload header for a browser navigation path.
+/// Selects the route-specific `Link` preload header for a browser navigation path.
 fn preload_for_path(path: &str) -> Option<&'static str> {
     let p = route_preloads();
     if path == "/ship" || path.starts_with("/ship/") {
@@ -673,6 +678,17 @@ fn none_match(header: Option<&str>, tag: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A route's early hints are plain preloads: a `modulepreload` there resolves the chunks' imports
+    /// before the page's import map, and Mission control never got past its skeleton (2026-11-24).
+    #[test]
+    fn route_hints_preload_bytes_and_leave_module_resolution_to_the_import_map() {
+        let paths = vec!["/assets/_app.agents.index-8hWYzmm_.js".to_owned(), "/assets/harness-PomSfmjd.js".to_owned(), "/assets/../etc/passwd?x".to_owned()];
+        let header = format_preload_header(Some(&paths)).unwrap_or_default();
+        assert_eq!(header, "</assets/_app.agents.index-8hWYzmm_.js>; rel=preload; as=script; crossorigin, </assets/harness-PomSfmjd.js>; rel=preload; as=script; crossorigin");
+        assert!(!header.contains("modulepreload"));
+        assert_eq!(format_preload_header(Some(&[])), None);
+    }
 
     #[test]
     fn brotli_and_gzip_are_taken_as_the_browser_says() {
