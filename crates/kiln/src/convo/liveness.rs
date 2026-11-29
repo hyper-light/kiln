@@ -318,6 +318,10 @@ impl Membership {
         }
     }
 
+    pub fn has_detector(&self) -> bool {
+        self.shared.with(|_| ()).is_some()
+    }
+
     pub fn can_receive_lead(&self, member: u64) -> bool {
         let p = self.physical(member);
         self.shared.with(|l| {

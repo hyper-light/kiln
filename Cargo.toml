@@ -85,6 +85,12 @@ opt-level = 3
 opt-level = 3
 [profile.release.package.hyper-durable]
 opt-level = 3
+[profile.release.package.hyper-datagram]
+opt-level = 3
+[profile.release.package.hyper-liveness]
+opt-level = 3
+[profile.release.package.hyper-swim]
+opt-level = 3
 [profile.release.package.hyper-seal]
 opt-level = 3
 [profile.release.package.quiver]
@@ -139,6 +145,7 @@ focal-bus = { path = "vendor/focal-bus/crates/focal-bus" }
 focal-memory = { path = "vendor/focal-bus/crates/focal-memory" }
 focal-platform = { path = "vendor/focal-bus/crates/focal-platform" }
 hyper-block = { path = "vendor/hyper-raft/crates/hyper-block" }
+hyper-datagram = { path = "vendor/hyper-raft/crates/hyper-datagram" }
 hyper-durable = { path = "vendor/hyper-raft/crates/hyper-durable" }
 hyper-liveness = { path = "vendor/hyper-raft/crates/hyper-liveness" }
 hyper-log = { path = "vendor/hyper-raft/crates/hyper-log" }

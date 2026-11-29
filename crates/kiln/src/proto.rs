@@ -894,6 +894,19 @@ pub mod feature {
     /// Append-only extension of [`CONVO_RAFT`] negotiating chunked `KRC1` snapshot wire framing
     /// and multi-part `WireEntry::Part` WAL entries for oversized single rows.
     pub const CONVO_RAFT_V2: &str = "convo-raft-v2";
+    /// Append-only extension of [`CONVO_RAFT_V2`] negotiating compact binary postcard
+    /// `ConvoEntry` (`KCE3`) and raw binary multi-part (`KCP3`) WAL entries (eliminating
+    /// JSON+base64 payload bloat while decoding legacy JSON entries cleanly during rolling upgrades).
+    pub const CONVO_RAFT_V3: &str = "convo-raft-v3";
+    /// Dedicated AES-256-GCM UDP control plane (`hyper-datagram::Plane` + `PlaneSocket`) keyed
+    /// from the peer's QUIC TLS exporter, coalescing `hyper-liveness` heartbeats, `hyper-swim`
+    /// peer-address hints, and per-conversation Raft control/small-append RPCs into one datagram
+    /// per peer per flush.
+    pub const P2P_DATAGRAM_V1: &str = "p2p-datagram-v1";
+    /// Prioritized persistent-lane peer-to-peer QUIC transport (`hyper-transport::Endpoint` +
+    /// `hyper-rt-transport::Driver`) with `Control`, `SessionRpc`, `RaftData`, and `SnapshotBulk`
+    /// lanes and bidirectional `ExchangeId` RPCs.
+    pub const P2P_TRANSPORT_V1: &str = "p2p-transport-v1";
     /// A process with a session host can take over execution of a replicated conversation.
     pub const CONVO_EXECUTOR: &str = "convo-executor";
     /// CP-T3.2. Can durably witness a fleet session-name claim under a signed charter.
@@ -913,7 +926,7 @@ pub mod feature {
     /// signed in and which models it has (agy-t3code A26 to A30, A46; [`super::ServerMsg::HarnessAccount`]). A runner
     /// that didn't name it isn't asked: a person is told to upgrade it.
     pub const HARNESS_ACCOUNT: &str = "harness.account";
-    pub const ALL: &[&str] = &[PLACE, LINK_FEATURES, OFFERS, TOLD, SIZES, SESSIONS, PLACE_HEALTH, PLACE_SYNC, FAST, KEEP, PLACE_BUDGET, PLACE_HANDOFF, PLACE_TOKENS, SKILLS, STATE_PAGES, MAIL_FLOW, MAIL_TRANSFER, NATIVE_RESUME, PLACE_KEEPER, HISTORY_VOLUMES, ADOPT_POLICY, PREBUILD, LEASES, VOLUMES, PREBUILD_END, SLATES_MOVE, AGENTENV, VOLUME_EXEC, RUNNER_ROLE, WORKSPACE_HOLD, MAIL_ROUTE, RESET, P2P_MAIL, CONVO_RAFT, CONVO_RAFT_V2, ROUTE_RECEIPT, CONVO_MOVE, CONVO_EXECUTOR, CONVO_NAME_CHARTER, CONVO_LIVENESS, SESSION_STARTS, AUTHORITY_MAIL, HARNESS_INSTALL, HARNESS_ACCOUNT];
+    pub const ALL: &[&str] = &[PLACE, LINK_FEATURES, OFFERS, TOLD, SIZES, SESSIONS, PLACE_HEALTH, PLACE_SYNC, FAST, KEEP, PLACE_BUDGET, PLACE_HANDOFF, PLACE_TOKENS, SKILLS, STATE_PAGES, MAIL_FLOW, MAIL_TRANSFER, NATIVE_RESUME, PLACE_KEEPER, HISTORY_VOLUMES, ADOPT_POLICY, PREBUILD, LEASES, VOLUMES, PREBUILD_END, SLATES_MOVE, AGENTENV, VOLUME_EXEC, RUNNER_ROLE, WORKSPACE_HOLD, MAIL_ROUTE, RESET, P2P_MAIL, CONVO_RAFT, CONVO_RAFT_V2, CONVO_RAFT_V3, P2P_DATAGRAM_V1, P2P_TRANSPORT_V1, ROUTE_RECEIPT, CONVO_MOVE, CONVO_EXECUTOR, CONVO_NAME_CHARTER, CONVO_LIVENESS, SESSION_STARTS, AUTHORITY_MAIL, HARNESS_INSTALL, HARNESS_ACCOUNT];
 
     /// [`ALL`], as a message carries them.
     pub fn for_session_host(executable: bool, detector: bool) -> Vec<String> {

@@ -26,6 +26,7 @@ pub mod rows;
 pub mod sql;
 pub mod store;
 pub mod telemetry;
+pub mod transport;
 pub mod turso;
 
 /// The store file in a machine's state folder.

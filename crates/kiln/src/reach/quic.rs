@@ -1,74 +1,101 @@
-//! Direct runner-to-runner forwarding over `hyper-quic` (TLS 1.3 mutual authentication pinned by
-//! each runner's reach identity fingerprint, AES-256-GCM + ML-KEM hybrid post-quantum key exchange,
-//! multiplexed bidirectional QUIC streams on `hyper_rt::udp::Batched`).
+//! Dual-plane direct peer-to-peer transport over `hyper-transport` (`hyper-rt-transport::Driver`,
+//! prioritized persistent QUIC lanes & bidirectional `ExchangeId` RPCs) and `hyper-datagram`
+//! (`PlaneSocket`, dedicated 41B-overhead AES-256-GCM UDP control plane keyed via TLS 1.3 exporter).
 //!
-//! Strictly separates forwarding from Raft replication:
-//! - `KIND_HARNESS_SEND` (1): forwards a user/agent message directly to the session's owning runner
-//!   over a dedicated bidirectional QUIC stream and returns the owning inbox's [`wire::P2pSendReply`]
-//!   on the same stream — zero central server hop, zero WebSocket framing, zero Raft hijacking.
-//! - `KIND_CONVO_RAFT` (2): carries per-session conversation Raft messages ([`crate::convo::raft`])
-//!   directly between peers over QUIC when UDP reaches them (falling back transparently to relayed
-//!   QUIC on `LANE_REACH` when NAT prevents direct UDP).
+//! Architecture:
+//! - **UDP Control Plane (`hyper-datagram::Plane` + `PlaneSocket`)**: Dedicated batched UDP socket
+//!   (RFC 9221 §5 separation from QUIC bulk CWND), keyed via `Endpoint::export_keying_material`
+//!   (`EXPORTER_LABEL`) after `PlaneHello` binds the peer's UDP port & shared monotonic epoch to
+//!   the live TLS 1.3 handshake. Packs `hyper-liveness` heartbeats, `hyper-swim` peer-address
+//!   gossip hints, and per-conversation Raft control/small-append messages across all conversations
+//!   into ONE AES-256-GCM UDP datagram per peer per flush.
+//! - **QUIC Data & RPC Plane (`hyper-transport::Endpoint` + `Driver`)**:
+//!   - `LANE_CONTROL` (`P2pClass::Control`): `PlaneHello` key/epoch/port binding.
+//!   - Bidirectional `ExchangeId` (`P2pClass::SessionRpc`): `HarnessSend` / `P2pSendReply`.
+//!   - `LANE_RAFT_DATA` (`P2pClass::RaftData`): ordered multi-KiB conversation Raft appends (and
+//!     seamless fallback for control frames while a peer's UDP plane is unkeyed or lacks
+//!     `p2p-datagram-v1`), driven by `Event::LaneRoom` backpressure.
+//!   - `LANE_SNAPSHOT_BULK` (`P2pClass::SnapshotBulk`): lowest-priority `KRC1` / `MsgSnapshot`
+//!     transfers so bulk snapshots never starve elections, heartbeats, or interactive RPCs.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::{Future as _, poll_fn};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::pin::Pin;
+use std::path::PathBuf;
+use std::pin::pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::task::{Context, Poll};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::task::Poll;
 use std::time::{Duration, Instant};
 
 use anyhow::Context as _;
-use bytes::BytesMut;
 use futures::channel::oneshot;
-use hyper_quic::crypto::rustls::{QuicClientConfig, QuicServerConfig};
-use hyper_quic::rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use hyper_datagram::{
+    CONFIDENTIALITY_LIMIT, DEFAULT_WIDTH, EXPORTER_LABEL, ExporterSecret, Fence,
+    Plane as DatagramPlane, PlaneLimits, Refusal as DatagramRefusal, SECRET_BYTES,
+    UNMEASURED_DATAGRAM_BYTES,
+};
+use hyper_quic::rustls::client::danger::{
+    HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier,
+};
 use hyper_quic::rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use hyper_quic::rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
 use hyper_quic::rustls::{self, DigitallySignedStruct, DistinguishedName, SignatureScheme};
-use hyper_quic::{
-    ClientConfig, ClientConfigHandle, Connection, ConnectionHandle, DatagramEvent, Dir, Endpoint, EndpointConfig,
-    Event as QuicEvent, ReadError, ServerConfig, StreamEvent, StreamId, TransportConfig, VarInt, WriteError,
+use hyper_rt::futures::sleep;
+use hyper_rt::runtime::LocalRuntime;
+use hyper_rt::udp::Io;
+use hyper_rt_transport::{Driver, PlaneSocket, shard_instant};
+use hyper_transport::tls::Tls;
+use hyper_transport::{
+    Acknowledgement, AdmissionLimits, AskQueue, Authenticated, Classes as _,
+    Config as TransportConfig, Directory, Endpoint, Event as TransportEvent, ExchangeId, Fixed,
+    Limits, PeerId, Progress, RECEIVE_CHUNK, Refusal as TransportRefusal, StreamCredit, congestion,
 };
-use hyper_rt::futures::{Sleep, sleep};
-use hyper_rt::readiness::Ready;
-use hyper_rt::udp::{Batched, Io, Sent};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 
 use super::e2e::{self, Identity};
 use super::wire::{self, P2pSendReply};
+use crate::convo::raft::node_id;
+use crate::convo::transport::{
+    ConvoRaftOutbox, DG_TAG_CONVO_RAFT, DG_TAG_LIVENESS, DG_TAG_SWIM, LANE_CONTROL,
+    LANE_CONVO_HEADER_BYTES, LANE_RAFT_DATA, LANE_SNAPSHOT_BULK, LANES_PER_PEER,
+    P2P_TRANSPORT_ALPN, P2pClass, P2pClasses, P2pKind, PLANE_BIND_LABEL, PeerCaps, PeerRole,
+    PlaneHello, datagram_role_for, decode_dg_convo_raft, decode_lane_convo_raft,
+    is_canonical_role,
+};
 
-/// ALPN for direct runner-to-runner `hyper-quic` forwarding connections.
-const ALPN: &[u8] = b"kiln-p2p-quic/1";
-/// Stream tag: direct peer-to-peer routed harness message (request + reply on one bidi stream).
-const KIND_HARNESS_SEND: u8 = 1;
-/// Stream tag: per-session conversation Raft frame (one-way framed message).
-const KIND_CONVO_RAFT: u8 = 2;
-/// Maximum payload carried on one direct QUIC stream (matches reach wire limit).
+/// Maximum payload carried on one direct QUIC frame or exchange (matches reach wire ceiling).
 const MAX_STREAM_PAYLOAD: usize = wire::MAX_MESSAGE;
 const CONNECTION_WINDOW: u32 = 16 << 20;
-/// Datagram batch per syscall.
+/// Datagram batch per syscall (`hyper_rt::udp::Io`).
 const BATCH: usize = 32;
-/// Max turns per poll before yielding to the shard.
-const TURNS: usize = 64;
-/// Max concurrent bidirectional streams per peer QUIC connection.
+/// Max concurrent bidirectional exchanges per peer connection.
 const MAX_BIDI_STREAMS: u32 = 128;
-/// Max concurrent unidirectional streams per peer QUIC connection.
-const MAX_UNI_STREAMS: u32 = 64;
-/// A cold path has no measured RTT; use the transport's initial estimate and allow QUIC to retry.
-pub(super) const DIAL_TIMEOUT: Duration = Duration::from_millis(crate::harness::told::Rto::INITIAL_MS).saturating_mul(4);
+/// Frames buffered per persistent lane before `Refusal::LaneFull` -> `Event::LaneRoom`.
+const LANE_WINDOW: usize = 64;
+/// A cold path has no measured RTT; derive dial timeout from initial RTO × 4 probes.
+pub(super) const DIAL_TIMEOUT: Duration =
+    Duration::from_millis(crate::harness::told::Rto::INITIAL_MS).saturating_mul(4);
 /// QUIC NAT keep-alive interval for established direct peer connections.
 const KEEP_ALIVE: Duration = Duration::from_secs(15);
 /// Idle timeout for direct peer QUIC connections (six keep-alive intervals).
 const IDLE_TIMEOUT: Duration = KEEP_ALIVE.saturating_mul(6);
 /// An established RPC may await a durable destination receipt for its entire connection idle window.
 pub(crate) const REQUEST_WAIT: Duration = IDLE_TIMEOUT;
-/// Maximum queued outbound frames per peer: matches one full stream-window wave (bidi + uni).
-const MAX_PENDING_OUT: usize = (MAX_BIDI_STREAMS as usize) + (MAX_UNI_STREAMS as usize);
+/// Maximum queued outbound frames per peer for legacy relay `FrameRoom` accounting.
+const MAX_PENDING_OUT: usize = 192;
+/// Maximum fleet peers tracked by one node's direct `hyper-transport` + `hyper-datagram` mesh.
+const MAX_MESH_PEERS: usize = 1024;
+/// Epochs retained per peer in `hyper-datagram::Plane` so a fresh connection's datagrams overlap
+/// cleanly with the retiring connection's final in-flight datagram across one RTT.
+const PLANE_EPOCHS_PER_PEER: usize = 2;
+/// Proactive key-rotation threshold derived from RFC 9001 §6.6 `CONFIDENTIALITY_LIMIT` (2^23):
+/// rotate at 7/8 of the AEAD confidentiality limit so 2^20 datagrams of overlap remain while the
+/// 1-RTT `PlaneHello` rekey completes on `LANE_CONTROL`.
+const PLANE_REKEY_THRESHOLD: u64 = CONFIDENTIALITY_LIMIT - (CONFIDENTIALITY_LIMIT >> 3);
 
-/// An inbound routed harness message received over direct `hyper-quic` (or relayed reach link).
+/// An inbound routed harness message received over direct `hyper-transport` (or relayed reach link).
 pub struct HarnessSendAsk {
     pub from: String,
     pub session: String,
@@ -101,13 +128,6 @@ struct DirectHarnessSend {
     json: String,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
-struct DirectConvoRaft {
-    session: String,
-    from: String,
-    bytes: Vec<u8>,
-}
-
 /// Encode a 64-hex SHA-256 SPKI fingerprint into a valid DNS SNI label pair (`<32>.<32>.kiln-p2p`).
 fn fp_server_name(fp: &str) -> Option<String> {
     if fp.len() != 64 || !fp.bytes().all(|b| b.is_ascii_hexdigit()) {
@@ -120,7 +140,9 @@ fn fp_server_name(fp: &str) -> Option<String> {
 
 /// Decode `<32>.<32>.kiln-p2p` back into the expected 64-hex fingerprint.
 fn fp_from_server_name(name: &ServerName<'_>) -> Option<String> {
-    let ServerName::DnsName(dns) = name else { return None };
+    let ServerName::DnsName(dns) = name else {
+        return None;
+    };
     let raw = dns.as_ref().strip_suffix(".kiln-p2p")?;
     let (a, b) = raw.split_once('.')?;
     if a.len() == 32 && b.len() == 32 {
@@ -150,21 +172,44 @@ impl ClientCertVerifier for KnownPeersVerifier {
         &[]
     }
 
-    fn verify_client_cert(&self, end_entity: &CertificateDer<'_>, _: &[CertificateDer<'_>], _: UnixTime) -> Result<ClientCertVerified, rustls::Error> {
-        let fp = e2e::fingerprint_of_cert(end_entity).ok_or(rustls::Error::InvalidCertificate(rustls::CertificateError::BadEncoding))?;
+    fn verify_client_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        _: &[CertificateDer<'_>],
+        _: UnixTime,
+    ) -> Result<ClientCertVerified, rustls::Error> {
+        let fp = e2e::fingerprint_of_cert(end_entity)
+            .ok_or(rustls::Error::InvalidCertificate(rustls::CertificateError::BadEncoding))?;
         if self.by_fp.lock().contains_key(&fp) {
             Ok(ClientCertVerified::assertion())
         } else {
-            Err(rustls::Error::InvalidCertificate(rustls::CertificateError::ApplicationVerificationFailure))
+            Err(rustls::Error::InvalidCertificate(
+                rustls::CertificateError::ApplicationVerificationFailure,
+            ))
         }
     }
 
-    fn verify_tls12_signature(&self, _: &[u8], _: &CertificateDer<'_>, _: &DigitallySignedStruct) -> Result<HandshakeSignatureValid, rustls::Error> {
+    fn verify_tls12_signature(
+        &self,
+        _: &[u8],
+        _: &CertificateDer<'_>,
+        _: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
         Err(rustls::Error::PeerIncompatible(rustls::PeerIncompatible::Tls13RequiredForQuic))
     }
 
-    fn verify_tls13_signature(&self, message: &[u8], cert: &CertificateDer<'_>, dss: &DigitallySignedStruct) -> Result<HandshakeSignatureValid, rustls::Error> {
-        rustls::crypto::verify_tls13_signature(message, cert, dss, &e2e::provider().signature_verification_algorithms)
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls13_signature(
+            message,
+            cert,
+            dss,
+            &e2e::provider().signature_verification_algorithms,
+        )
     }
 
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
@@ -178,22 +223,49 @@ impl ClientCertVerifier for KnownPeersVerifier {
 struct PinnedServerVerifier;
 
 impl ServerCertVerifier for PinnedServerVerifier {
-    fn verify_server_cert(&self, end_entity: &CertificateDer<'_>, _: &[CertificateDer<'_>], server_name: &ServerName<'_>, _: &[u8], _: UnixTime) -> Result<ServerCertVerified, rustls::Error> {
-        let want = fp_from_server_name(server_name).ok_or(rustls::Error::InvalidCertificate(rustls::CertificateError::ApplicationVerificationFailure))?;
-        let got = e2e::fingerprint_of_cert(end_entity).ok_or(rustls::Error::InvalidCertificate(rustls::CertificateError::BadEncoding))?;
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        _: &[CertificateDer<'_>],
+        server_name: &ServerName<'_>,
+        _: &[u8],
+        _: UnixTime,
+    ) -> Result<ServerCertVerified, rustls::Error> {
+        let want = fp_from_server_name(server_name).ok_or(rustls::Error::InvalidCertificate(
+            rustls::CertificateError::ApplicationVerificationFailure,
+        ))?;
+        let got = e2e::fingerprint_of_cert(end_entity)
+            .ok_or(rustls::Error::InvalidCertificate(rustls::CertificateError::BadEncoding))?;
         if got.eq_ignore_ascii_case(&want) {
             Ok(ServerCertVerified::assertion())
         } else {
-            Err(rustls::Error::InvalidCertificate(rustls::CertificateError::ApplicationVerificationFailure))
+            Err(rustls::Error::InvalidCertificate(
+                rustls::CertificateError::ApplicationVerificationFailure,
+            ))
         }
     }
 
-    fn verify_tls12_signature(&self, _: &[u8], _: &CertificateDer<'_>, _: &DigitallySignedStruct) -> Result<HandshakeSignatureValid, rustls::Error> {
+    fn verify_tls12_signature(
+        &self,
+        _: &[u8],
+        _: &CertificateDer<'_>,
+        _: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
         Err(rustls::Error::PeerIncompatible(rustls::PeerIncompatible::Tls13RequiredForQuic))
     }
 
-    fn verify_tls13_signature(&self, message: &[u8], cert: &CertificateDer<'_>, dss: &DigitallySignedStruct) -> Result<HandshakeSignatureValid, rustls::Error> {
-        rustls::crypto::verify_tls13_signature(message, cert, dss, &e2e::provider().signature_verification_algorithms)
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls13_signature(
+            message,
+            cert,
+            dss,
+            &e2e::provider().signature_verification_algorithms,
+        )
     }
 
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
@@ -201,54 +273,113 @@ impl ServerCertVerifier for PinnedServerVerifier {
     }
 }
 
-fn transport_config() -> TransportConfig {
-    let mut t = TransportConfig::default();
-    t.max_concurrent_bidi_streams(VarInt::from_u32(MAX_BIDI_STREAMS))
-        .max_concurrent_uni_streams(VarInt::from_u32(MAX_UNI_STREAMS))
-        .receive_window(VarInt::from_u32(CONNECTION_WINDOW))
-        .stream_receive_window(VarInt::from_u32(4 << 20))
-        .send_window(u64::from(CONNECTION_WINDOW))
-        .max_idle_timeout(hyper_quic::IdleTimeout::try_from(IDLE_TIMEOUT).ok())
-        .keep_alive_interval(Some(KEEP_ALIVE));
-    t
-}
-
-fn build_server_config(identity: &Identity, by_fp: Arc<Mutex<HashMap<String, String>>>) -> anyhow::Result<ServerConfig> {
+fn build_p2p_tls(
+    identity: &Identity,
+    by_fp: Arc<Mutex<HashMap<String, String>>>,
+) -> anyhow::Result<Tls> {
     let verifier = Box::new(KnownPeersVerifier { by_fp });
-    let mut tls = rustls::ServerConfig::builder_with_provider(e2e::provider())
+    let mut server = rustls::ServerConfig::builder_with_provider(e2e::provider())
         .with_protocol_versions(&[&rustls::version::TLS13])
-        .context("p2p QUIC server TLS versions")?
+        .context("p2p transport server TLS versions")?
         .with_client_cert_verifier(verifier)
         .with_single_cert(identity.chain(), identity.key())
-        .context("p2p QUIC server identity")?;
-    tls.alpn_protocols = vec![ALPN.to_vec()];
-    tls.max_early_data_size = 0;
-    tls.send_tls13_tickets = 0;
-    let crypto = QuicServerConfig::try_from(tls).map_err(|e| anyhow::anyhow!("p2p QUIC server crypto: {e:?}"))?;
-    let mut cfg = ServerConfig::with_crypto(Box::new(crypto));
-    cfg.transport_config(transport_config());
-    cfg.migration(true);
-    Ok(cfg)
-}
+        .context("p2p transport server identity")?;
+    server.alpn_protocols = vec![P2P_TRANSPORT_ALPN.to_vec()];
+    server.max_early_data_size = 0;
+    server.send_tls13_tickets = 0;
 
-fn build_client_config(identity: &Identity) -> anyhow::Result<ClientConfig> {
-    let mut tls = rustls::ClientConfig::builder_with_provider(e2e::provider())
+    let mut client = rustls::ClientConfig::builder_with_provider(e2e::provider())
         .with_protocol_versions(&[&rustls::version::TLS13])
-        .context("p2p QUIC client TLS versions")?
+        .context("p2p transport client TLS versions")?
         .dangerous()
         .with_custom_certificate_verifier(Box::new(PinnedServerVerifier))
         .with_client_auth_cert(identity.chain(), identity.key())
-        .context("p2p QUIC client identity")?;
-    tls.alpn_protocols = vec![ALPN.to_vec()];
-    tls.resumption = rustls::client::Resumption::disabled();
-    tls.enable_early_data = false;
-    let crypto = QuicClientConfig::try_from(tls).map_err(|e| anyhow::anyhow!("p2p QUIC client crypto: {e:?}"))?;
-    let mut cfg = ClientConfig::new(Box::new(crypto));
-    cfg.transport_config(transport_config());
-    Ok(cfg)
+        .context("p2p transport client identity")?;
+    client.alpn_protocols = vec![P2P_TRANSPORT_ALPN.to_vec()];
+    client.resumption = rustls::client::Resumption::disabled();
+    client.enable_early_data = false;
+
+    Ok(Tls { server: Some(server), client })
 }
 
-/// Discover advertised UDP `ip:port` endpoints for a direct `hyper-quic` listener bound to `local`.
+/// Directory binding pinned SPKI fingerprints to stable `PeerId`s (`convo::raft::node_id`) and
+/// connection roles (`Initiator` vs `Acceptor`) for `hyper-transport::Endpoint`.
+struct P2pBook {
+    by_fp: Arc<Mutex<HashMap<String, String>>>,
+    id_to_name: HashMap<PeerId, String>,
+    id_to_sni: HashMap<PeerId, String>,
+}
+
+impl P2pBook {
+    fn new(by_fp: Arc<Mutex<HashMap<String, String>>>) -> Self {
+        Self { by_fp, id_to_name: HashMap::new(), id_to_sni: HashMap::new() }
+    }
+
+    fn update(&mut self, peers: &[PeerEntry]) {
+        let mut by_fp = self.by_fp.lock();
+        by_fp.clear();
+        self.id_to_name.clear();
+        self.id_to_sni.clear();
+        for p in peers {
+            let fp = p.fingerprint.to_ascii_lowercase();
+            let Some(sni) = fp_server_name(&fp) else {
+                continue;
+            };
+            let id = node_id(&p.name);
+            by_fp.insert(fp, p.name.clone());
+            self.id_to_name.insert(id, p.name.clone());
+            self.id_to_sni.insert(id, sni);
+        }
+    }
+
+    fn name_of(&self, peer: PeerId) -> Option<&str> {
+        self.id_to_name.get(&peer).map(String::as_str)
+    }
+}
+
+impl Directory for P2pBook {
+    type Role = PeerRole;
+
+    fn identify(&mut self, authenticated: &Authenticated<'_>) -> Option<(PeerId, Self::Role)> {
+        if authenticated.protocol != P2P_TRANSPORT_ALPN {
+            return None;
+        }
+        let cert_bytes = authenticated.certificate?;
+        let cert = CertificateDer::from(cert_bytes);
+        let fp = e2e::fingerprint_of_cert(&cert)?;
+        let name = self.by_fp.lock().get(&fp)?.clone();
+        let id = node_id(&name);
+        if authenticated.dialed.is_some_and(|want| want != id) {
+            return None;
+        }
+        let role = if authenticated.dialed.is_some() {
+            PeerRole::Initiator
+        } else {
+            PeerRole::Acceptor
+        };
+        self.id_to_name.insert(id, name);
+        Some((id, role))
+    }
+
+    fn server_name(&self, peer: PeerId) -> Option<&str> {
+        self.id_to_sni.get(&peer).map(String::as_str)
+    }
+}
+
+/// Epoch fence for `hyper-datagram::Plane::open`: admits only installed epochs >= each peer's
+/// active minimum epoch so retired connections cannot inject stale packets.
+#[derive(Default)]
+struct PeerEpochFence {
+    min_admitted: HashMap<PeerId, u32>,
+}
+
+impl Fence for PeerEpochFence {
+    fn admits(&self, sender: PeerId, epoch: u32) -> bool {
+        self.min_admitted.get(&sender).is_some_and(|&min| epoch >= min)
+    }
+}
+
+/// Discover advertised UDP `ip:port` endpoints for a direct `hyper-transport` listener bound to `local`.
 pub fn advertised_addrs(local: SocketAddr) -> Vec<String> {
     let port = local.port();
     if port == 0 {
@@ -275,44 +406,50 @@ pub fn advertised_addrs(local: SocketAddr) -> Vec<String> {
     addrs
 }
 
-/// Commands into the direct `hyper-quic` driver task.
 enum Cmd {
     UpdatePeers(Vec<PeerEntry>),
+    UpdateCaps(HashMap<String, PeerCaps>),
     WarmPeer(String),
     ReapCanceled(String),
     SendHarness {
         peer: String,
-        payload: OutFrame,
+        head: Vec<u8>,
         reply: oneshot::Sender<anyhow::Result<P2pSendReply>>,
     },
     SendConvoRaft {
         peer: String,
-        payload: OutFrame,
+        session: String,
+        bytes: Vec<u8>,
     },
-    StreamReply {
-        conn_id: usize,
-        incarnation: Arc<()>,
-        stream_id: StreamId,
-        frame: Option<ReplyFrame>,
+    ExchangeReply {
+        exchange: ExchangeId,
+        reply_json: Vec<u8>,
     },
 }
 
-/// Handle to this runner's direct `hyper-quic` forwarding endpoint (pointer-sized `Arc` handle).
+/// Handle to this runner's direct dual-plane `hyper-transport` + `hyper-datagram` endpoint.
 #[derive(Clone)]
 pub struct PeerQuic(Arc<PeerQuicInner>);
 
 /// The reply receiver is dropped first, so even cancellation by the caller can wake the driver
-/// to withdraw work still waiting for stream credit.
-struct CancelRequest { quic: PeerQuic, peer: String, reply: Option<oneshot::Receiver<anyhow::Result<P2pSendReply>>> }
+/// to withdraw work still waiting for a connection or exchange slot.
+struct CancelRequest {
+    quic: PeerQuic,
+    peer: String,
+    reply: Option<oneshot::Receiver<anyhow::Result<P2pSendReply>>>,
+}
+
 impl CancelRequest {
     async fn wait(mut self, since: Instant) -> anyhow::Result<P2pSendReply> {
         let rx = self.reply.as_mut().context("reply already taken")?;
-        let result = crate::rt::timeout(REQUEST_WAIT.saturating_sub(since.elapsed()), rx).await?
+        let result = crate::rt::timeout(REQUEST_WAIT.saturating_sub(since.elapsed()), rx)
+            .await?
             .map_err(|_| anyhow::anyhow!("direct QUIC request to {} dropped", self.peer))?;
         self.reply.take();
         result
     }
 }
+
 impl Drop for CancelRequest {
     fn drop(&mut self) {
         if self.reply.take().is_some() {
@@ -330,23 +467,28 @@ impl Drop for PeerQuicInner {
 }
 
 struct PeerQuicInner {
+    local_name: String,
     detector: Option<(std::sync::Weak<crate::liveness::Shared>, u64)>,
-    start_liveness:std::sync::OnceLock<crate::liveness::Subscription>,
-    start_waits:Mutex<HashMap<u64,std::sync::Weak<crate::rt::Changed>>>,
+    start_liveness: std::sync::OnceLock<crate::liveness::Subscription>,
+    start_waits: Mutex<HashMap<u64, std::sync::Weak<crate::rt::Changed>>>,
     stopping: Arc<AtomicBool>,
     tx: crate::memory::queue::Sender<Cmd>,
     wake: Arc<crate::rt::Notify>,
     local_addr: SocketAddr,
+    plane_addr: SocketAddr,
     advertised: Vec<String>,
     known_peers: Arc<Mutex<HashMap<String, Vec<SocketAddr>>>>,
+    peer_caps: Arc<Mutex<HashMap<String, PeerCaps>>>,
     connected_peers: Arc<Mutex<HashSet<String>>>,
+    plane_ready_peers: Arc<Mutex<HashSet<String>>>,
     starts: Arc<std::sync::OnceLock<std::sync::Weak<crate::frontdoor::start_outbox::Outbox>>>,
     failed_until: Arc<Mutex<HashMap<String, Instant>>>,
-    frames: Arc<FrameRoom>,
+    plane_sent_datagrams: Arc<AtomicU64>,
 }
 
 impl PeerQuic {
-    /// Start a direct `hyper-quic` listener on `bind` (`0.0.0.0:0` or `127.0.0.1:0` in tests).
+    /// Start a dual-plane `hyper-transport` + `hyper-datagram` listener on `bind` (`0.0.0.0:0` or
+    /// `127.0.0.1:0` in tests).
     pub fn start(
         bind: SocketAddr,
         identity: &Identity,
@@ -357,73 +499,126 @@ impl PeerQuic {
     }
 
     pub(super) fn start_on_node(
-        bind: SocketAddr, identity: &Identity,
+        bind: SocketAddr,
+        identity: &Identity,
         harness_send: Option<crate::memory::queue::Sender<HarnessSendAsk>>,
         convo_raft: Option<crate::memory::queue::Sender<ConvoRaftIn>>,
         state_dir: Option<&std::path::Path>,
     ) -> anyhow::Result<Self> {
+        let local_name = identity.name.clone();
+        let local_id = node_id(&local_name);
         let by_fp: Arc<Mutex<HashMap<String, String>>> = Arc::default();
-        let server_cfg = build_server_config(identity, Arc::clone(&by_fp))?;
-        let client_cfg = build_client_config(identity)?;
-        let mut endpoint = Endpoint::new(EndpointConfig::default(), Some(server_cfg), true, None)
-            .map_err(|e| anyhow::anyhow!("create p2p hyper-quic endpoint: {e:?}"))?;
-        let client_handle = endpoint.insert_client_config(client_cfg).map_err(|e| anyhow::anyhow!("insert p2p client config: {e:?}"))?;
-        let socket = Batched::bind(bind, Io { batch: BATCH }, state_dir.is_some()).map_err(|e| anyhow::anyhow!("bind p2p hyper-quic socket {bind}: {e}"))?;
-        let local_addr = socket.local_addr().map_err(|e| anyhow::anyhow!("p2p hyper-quic local_addr: {e}"))?;
-        let advertised = advertised_addrs(local_addr);
+        let tls = build_p2p_tls(identity, Arc::clone(&by_fp))?;
         let (tx, rx) = crate::memory::queue::unbounded::<Cmd>(&crate::memory::owners::CHANNELS);
         let wake = Arc::new(crate::rt::Notify::new());
         let known_peers: Arc<Mutex<HashMap<String, Vec<SocketAddr>>>> = Arc::default();
+        let peer_caps: Arc<Mutex<HashMap<String, PeerCaps>>> = Arc::default();
         let connected_peers: Arc<Mutex<HashSet<String>>> = Arc::default();
+        let plane_ready_peers: Arc<Mutex<HashSet<String>>> = Arc::default();
         let starts = Arc::new(std::sync::OnceLock::new());
         let failed_until: Arc<Mutex<HashMap<String, Instant>>> = Arc::default();
-        let frames = Arc::new(FrameRoom::new());
-        let incoming = Arc::new(crate::memory::queue::Room::new(&crate::memory::owners::CHANNELS, frame_budget()));
-
         let stopping = Arc::new(AtomicBool::new(false));
-        let liveness = state_dir.filter(|_| socket.stats().kernel_stamps)
-            .map(|dir| super::heartbeat::Plane::open(dir, identity, &wake)).transpose()?;
-        let detector = liveness.as_ref().map(super::heartbeat::Plane::incarnation);
-        let state = DriverState {
-            liveness,
-            stopping: Arc::clone(&stopping),
-            endpoint,
-            client_handle,
-            socket,
-            by_fp,
-            peers: HashMap::new(),
-            addr_cursor: HashMap::new(),
-            dial_time: HashMap::new(),
-            connected_peers: Arc::clone(&connected_peers),
-            starts: Arc::clone(&starts),
-            failed_until: Arc::clone(&failed_until),
-            incoming,
-            conns: Vec::new(),
-            by_peer: HashMap::new(),
-            dirty: VecDeque::new(),
-            out_buf: Vec::with_capacity(1500),
-            arrived: Vec::new(),
-            replies: Vec::new(),
-            readable: None,
-            writable: None,
-            timer: None,
-            cmd_rx: rx,
-            cmd_tx: tx.clone(),
-            wake: Arc::clone(&wake),
-            harness_send,
-            convo_raft,
-        };
-        crate::rt::spawn(async move {
-            let mut state = state;
-            if let Err(error) = state.run().await {tracing::warn!(%error, "reach datagram driver stopped");}
-        });
+        let plane_sent_datagrams = Arc::new(AtomicU64::new(0));
+        let incoming = Arc::new(crate::memory::queue::Room::new(
+            &crate::memory::owners::CHANNELS,
+            frame_budget(),
+        ));
 
-        Ok(Self(Arc::new(PeerQuicInner { detector, start_liveness:Default::default(),start_waits:Default::default(),stopping, tx, wake, local_addr, advertised, known_peers, connected_peers, starts, failed_until, frames })))
+        let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<
+            anyhow::Result<(
+                SocketAddr,
+                SocketAddr,
+                Option<(std::sync::Weak<crate::liveness::Shared>, u64)>,
+            )>,
+        >(1);
+
+        let local_name_for_thread = local_name.clone();
+        let state_dir_owned: Option<PathBuf> = state_dir.map(PathBuf::from);
+        let wake_t = Arc::clone(&wake);
+        let stopping_t = Arc::clone(&stopping);
+        let connected_t = Arc::clone(&connected_peers);
+        let plane_ready_t = Arc::clone(&plane_ready_peers);
+        let starts_t = Arc::clone(&starts);
+        let failed_t = Arc::clone(&failed_until);
+        let plane_sent_t = Arc::clone(&plane_sent_datagrams);
+        let cmd_tx = tx.clone();
+
+        std::thread::Builder::new()
+            .name("kiln-p2p-net".into())
+            .spawn(move || {
+                let config = crate::rt::runtime_config(1, 256);
+                let Ok(mut local_rt) = LocalRuntime::new(&config) else {
+                    let _ = ready_tx.send(Err(anyhow::anyhow!("cannot start p2p net LocalRuntime")));
+                    return;
+                };
+                let _ = local_rt.block_on(async move {
+                    let init = init_driver(
+                        bind,
+                        local_id,
+                        tls,
+                        by_fp,
+                        &local_name_for_thread,
+                        state_dir_owned.as_deref(),
+                        Arc::clone(&wake_t),
+                        Arc::clone(&stopping_t),
+                        connected_t,
+                        plane_ready_t,
+                        starts_t,
+                        failed_t,
+                        incoming,
+                        plane_sent_t,
+                        rx,
+                        cmd_tx,
+                        harness_send,
+                        convo_raft,
+                    );
+                    match init {
+                        Ok(mut state) => {
+                            let local_addr = state.local_addr;
+                            let plane_addr = state.plane_addr;
+                            let detector =
+                                state.liveness.as_ref().map(super::heartbeat::Plane::incarnation);
+                            let _ = ready_tx.send(Ok((local_addr, plane_addr, detector)));
+                            state.run().await;
+                        }
+                        Err(e) => {
+                            let _ = ready_tx.send(Err(e));
+                        }
+                    }
+                });
+            })
+            .context("spawn kiln-p2p-net thread")?;
+
+        let (local_addr, plane_addr, detector) = ready_rx
+            .recv()
+            .map_err(|_| anyhow::anyhow!("p2p net thread exited before bind"))??;
+        let advertised = advertised_addrs(local_addr);
+
+        Ok(Self(Arc::new(PeerQuicInner {
+            local_name,
+            detector,
+            start_liveness: Default::default(),
+            start_waits: Default::default(),
+            stopping,
+            tx,
+            wake,
+            local_addr,
+            plane_addr,
+            advertised,
+            known_peers,
+            peer_caps,
+            connected_peers,
+            plane_ready_peers,
+            starts,
+            failed_until,
+            plane_sent_datagrams,
+        })))
     }
 
     pub(crate) fn has_liveness(&self) -> bool {
-        self.0.detector.as_ref().is_some_and(|(service, generation)| service.upgrade()
-            .is_some_and(|s| s.with_generation(*generation, |_| ()).is_some()))
+        self.0.detector.as_ref().is_some_and(|(service, generation)| {
+            service.upgrade().is_some_and(|s| s.with_generation(*generation, |_| ()).is_some())
+        })
     }
 
     pub(crate) fn watch_starts(&self, outbox: &Arc<crate::frontdoor::start_outbox::Outbox>) {
@@ -445,16 +640,27 @@ impl PeerQuic {
                 return;
             };
             let peer = match change {
-                hyper_liveness::Change::Trusted { peer, .. } | hyper_liveness::Change::Restarted { peer, .. } => peer,
+                hyper_liveness::Change::Trusted { peer, .. }
+                | hyper_liveness::Change::Restarted { peer, .. } => peer,
                 hyper_liveness::Change::Suspected(_) | hyper_liveness::Change::Stopped { .. } => {
-                    if let Some(signal) = endpoint.start_waits.lock().remove(&change.peer()).and_then(|weak| weak.upgrade()) {
+                    if let Some(signal) = endpoint
+                        .start_waits
+                        .lock()
+                        .remove(&change.peer())
+                        .and_then(|weak| weak.upgrade())
+                    {
                         signal.notify();
                     }
                     return;
                 }
                 _ => return,
             };
-            let name = endpoint.known_peers.lock().keys().find(|name| crate::convo::raft::node_id(name) == peer).cloned();
+            let name = endpoint
+                .known_peers
+                .lock()
+                .keys()
+                .find(|name| crate::convo::raft::node_id(name) == peer)
+                .cloned();
             if let Some(name) = name
                 && let Some(outbox) = endpoint.starts.get().and_then(std::sync::Weak::upgrade)
             {
@@ -466,7 +672,11 @@ impl PeerQuic {
 
     /// Stop waiting for an established dead connection when the shared node-pair detector
     /// has evidence for this peer. A live runner may take longer to commit a founding record.
-    pub(crate) async fn forward_start(&self, peer: &str, body: String) -> anyhow::Result<P2pSendReply> {
+    pub(crate) async fn forward_start(
+        &self,
+        peer: &str,
+        body: String,
+    ) -> anyhow::Result<P2pSendReply> {
         let Some((shared, generation)) = &self.0.detector else {
             return self.begin_harness_message(peer, "", None, body)?.await;
         };
@@ -485,12 +695,18 @@ impl PeerQuic {
             }
         };
         let wait = signal.listen();
-        if shared.with_generation(*generation, |l| l.stopped(id) || l.trust(id) == Some(hyper_timing::Trust::Suspected)) == Some(true) {
+        if shared.with_generation(*generation, |l| {
+            l.stopped(id) || l.trust(id) == Some(hyper_timing::Trust::Suspected)
+        }) == Some(true)
+        {
             anyhow::bail!("the selected runner is unreachable");
         }
-        match futures::future::select(self.begin_harness_message(peer, "", None, body)?, wait).await {
+        match futures::future::select(self.begin_harness_message(peer, "", None, body)?, wait).await
+        {
             futures::future::Either::Left((answer, _)) => answer,
-            futures::future::Either::Right(_) => anyhow::bail!("the selected runner's link went down before its receipt"),
+            futures::future::Either::Right(_) => {
+                anyhow::bail!("the selected runner's link went down before its receipt")
+            }
         }
     }
 
@@ -498,8 +714,17 @@ impl PeerQuic {
         self.0.local_addr
     }
 
+    pub fn plane_addr(&self) -> SocketAddr {
+        self.0.plane_addr
+    }
+
     pub fn advertised_addrs(&self) -> &[String] {
         &self.0.advertised
+    }
+
+    /// Count of encrypted `hyper-datagram` UDP control-plane datagrams sent by this peer.
+    pub fn plane_datagrams_sent(&self) -> u64 {
+        self.0.plane_sent_datagrams.load(Ordering::Acquire)
     }
 
     /// Update the peer directory (fingerprint + direct UDP `quic_addrs`).
@@ -508,10 +733,22 @@ impl PeerQuic {
         let mut by_key = HashMap::new();
         let mut bad_names = HashSet::new();
         let mut bad_keys = HashSet::new();
-        for entry in &mut peers { entry.fingerprint.make_ascii_lowercase(); }
+        for entry in &mut peers {
+            entry.fingerprint.make_ascii_lowercase();
+        }
         for entry in &peers {
-            if by_name.insert(&entry.name, &entry.fingerprint).is_some_and(|previous| previous != &entry.fingerprint) { bad_names.insert(entry.name.clone()); }
-            if by_key.insert(&entry.fingerprint, &entry.name).is_some_and(|previous| previous != &entry.name) { bad_keys.insert(entry.fingerprint.clone()); }
+            if by_name
+                .insert(&entry.name, &entry.fingerprint)
+                .is_some_and(|previous| previous != &entry.fingerprint)
+            {
+                bad_names.insert(entry.name.clone());
+            }
+            if by_key
+                .insert(&entry.fingerprint, &entry.name)
+                .is_some_and(|previous| previous != &entry.name)
+            {
+                bad_keys.insert(entry.fingerprint.clone());
+            }
         }
         peers.retain(|p| !bad_names.contains(&p.name) && !bad_keys.contains(&p.fingerprint));
         {
@@ -527,27 +764,42 @@ impl PeerQuic {
         self.0.wake.notify();
     }
 
-    /// Whether `peer` currently advertises at least one direct `hyper-quic` UDP endpoint and is not
-    /// in post-timeout cooldown (e.g. NAT/firewall blocking direct UDP).
+    /// Update advertised transport/datagram feature flags per peer for rolling-upgrade
+    /// interoperability. Peers lacking `p2p-transport-v1` fall back directly to `LANE_REACH` relay
+    /// without wasting a QUIC dial timeout.
+    pub(crate) fn update_peer_caps(&self, caps: HashMap<String, PeerCaps>) {
+        *self.0.peer_caps.lock() = caps.clone();
+        let _ = self.0.tx.try_send(Cmd::UpdateCaps(caps));
+        self.0.wake.notify();
+    }
+
     pub(crate) fn knows_peer(&self, peer: &str) -> bool {
         self.0.known_peers.lock().contains_key(peer)
     }
 
+    /// Whether `peer` currently advertises at least one direct UDP endpoint, supports
+    /// `p2p-transport-v1` (unless unknown/unlisted in caps), and is not in post-timeout cooldown.
     pub fn has_direct(&self, peer: &str) -> bool {
+        if self.0.peer_caps.lock().get(peer).is_some_and(|c| !c.transport_v1) {
+            return false;
+        }
         if self.0.failed_until.lock().get(peer).is_some_and(|until| Instant::now() < *until) {
             return false;
         }
         self.0.known_peers.lock().get(peer).is_some_and(|a| !a.is_empty())
     }
 
-    /// Whether a direct `hyper-quic` connection to `peer` is already handshaked and ready right now
-    /// (zero dial latency).
+    /// Whether a direct `hyper-transport` connection to `peer` is already handshaked and ready.
     pub fn is_connected(&self, peer: &str) -> bool {
         self.0.connected_peers.lock().contains(peer)
     }
 
-    /// Initiate a non-blocking background direct `hyper-quic` handshake to `peer` if eligible so
-    /// subsequent traffic can route over QUIC without stalling a live WebSocket stream.
+    /// Whether the peer's AES-256-GCM UDP `PlaneSocket` keys and endpoint address are installed.
+    pub fn is_plane_ready(&self, peer: &str) -> bool {
+        self.0.plane_ready_peers.lock().contains(peer)
+    }
+
+    /// Initiate a non-blocking background direct handshake to `peer`.
     pub fn warm_peer(&self, peer: &str) {
         if self.has_direct(peer) && !self.is_connected(peer) {
             let _ = self.0.tx.try_send(Cmd::WarmPeer(peer.to_owned()));
@@ -555,31 +807,71 @@ impl PeerQuic {
         }
     }
 
-    /// Forward a routed harness message directly to `peer` over a bidirectional `hyper-quic` stream.
-    pub(crate) fn begin_harness_message(&self, peer: &str, session: &str, epoch: Option<u64>, json: String) -> anyhow::Result<futures::future::BoxFuture<'static, anyhow::Result<P2pSendReply>>> {
-        let payload = self.0.frames.encode(peer, KIND_HARNESS_SEND, &(session, epoch, json.as_str()))?;
+    /// Forward a routed harness message directly to `peer` over a bidirectional `ExchangeId` RPC.
+    pub(crate) fn begin_harness_message(
+        &self,
+        peer: &str,
+        session: &str,
+        epoch: Option<u64>,
+        json: String,
+    ) -> anyhow::Result<futures::future::BoxFuture<'static, anyhow::Result<P2pSendReply>>> {
+        let head = postcard::to_allocvec(&DirectHarnessSend {
+            session: session.to_owned(),
+            epoch,
+            json,
+        })?;
+        anyhow::ensure!(head.len() <= MAX_STREAM_PAYLOAD, "direct QUIC payload exceeds limit");
         let (reply_tx, reply_rx) = oneshot::channel();
-        self.0.tx.try_send(Cmd::SendHarness { peer: peer.to_owned(), payload, reply: reply_tx })
+        self.0
+            .tx
+            .try_send(Cmd::SendHarness { peer: peer.to_owned(), head, reply: reply_tx })
             .map_err(|_| anyhow::anyhow!("direct QUIC driver stopped"))?;
         self.0.wake.notify();
-        let cancel = CancelRequest { quic: self.clone(), peer: peer.to_owned(), reply: Some(reply_rx) };
+        let cancel =
+            CancelRequest { quic: self.clone(), peer: peer.to_owned(), reply: Some(reply_rx) };
         Ok(Box::pin(cancel.wait(Instant::now())))
     }
 
     #[cfg(test)]
-    async fn send_harness_message(&self, peer: &str, session: &str, epoch: Option<u64>, json: String) -> anyhow::Result<P2pSendReply> {
+    async fn send_harness_message(
+        &self,
+        peer: &str,
+        session: &str,
+        epoch: Option<u64>,
+        json: String,
+    ) -> anyhow::Result<P2pSendReply> {
         self.begin_harness_message(peer, session, epoch, json)?.await
     }
 
-    /// Send a per-session conversation Raft message directly to `peer` over `hyper-quic`.
-    /// Returns `false` if `peer` has no direct QUIC address, is in cooldown, or its outbound QUIC
-    /// pending queue is saturated (so callers can fall back or report snapshot failure accurately).
+    /// Send a per-session conversation Raft message directly to `peer` via the dual-plane
+    /// `ConvoRaftOutbox` (UDP `PlaneSocket` for control & small appends, QUIC `LANE_RAFT_DATA` /
+    /// `LANE_SNAPSHOT_BULK` for large appends & snapshots).
+    ///
+    /// Returns `false` if `peer` lacks `p2p-transport-v1`, has no direct address, or is in
+    /// cooldown (so callers fall back transparently to `LANE_REACH` relay).
     pub fn send_convo_raft(&self, peer: &str, session: &str, from: &str, bytes: &[u8]) -> bool {
         if !self.has_direct(peer) {
             return false;
         }
-        let Ok(payload) = self.0.frames.encode(peer, KIND_CONVO_RAFT, &(session, from, Octets(bytes))) else { return false };
-        let sent = self.0.tx.try_send(Cmd::SendConvoRaft { peer: peer.to_owned(), payload }).is_ok();
+        // Reject local sender spoofing at the source; receivers also derive `from` exclusively
+        // from the mutual-TLS-authenticated `PeerId`.
+        if from != self.0.local_name {
+            return true;
+        }
+        let max_lane_frame =
+            usize::try_from(P2pClasses::frame_bound(P2pClass::RaftData)).unwrap_or(MAX_STREAM_PAYLOAD);
+        if LANE_CONVO_HEADER_BYTES.saturating_add(session.len()).saturating_add(bytes.len()) > max_lane_frame {
+            return false;
+        }
+        let sent = self
+            .0
+            .tx
+            .try_send(Cmd::SendConvoRaft {
+                peer: peer.to_owned(),
+                session: session.to_owned(),
+                bytes: bytes.to_vec(),
+            })
+            .is_ok();
         if sent {
             self.0.wake.notify();
         }
@@ -587,950 +879,1345 @@ impl PeerQuic {
     }
 }
 
-// Postcard encodes a byte string identically to Vec<u8>. Borrowing it keeps Raft's original
-// available for relay without a deep clone, and permits size calculation in constant time.
-struct Octets<'a>(&'a [u8]);
-impl Serialize for Octets<'_> {
-    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> { s.serialize_bytes(self.0) }
-}
-
+/// Outbound relay frame budget (`reach/node.rs` uses `FrameRoom` for relayed `LANE_REACH` sends).
 pub(super) fn frame_budget() -> usize {
     crate::memory::room::share().clamp(MAX_STREAM_PAYLOAD + 5, CONNECTION_WINDOW as usize)
 }
+
 pub(super) struct FrameRoom {
     bytes: crate::memory::queue::Room,
     counts: Mutex<HashMap<String, usize>>,
 }
+
 impl FrameRoom {
     pub(super) fn new() -> Self {
-        Self { bytes: crate::memory::queue::Room::new(&crate::memory::owners::CHANNELS, frame_budget()), counts: Mutex::default() }
+        Self {
+            bytes: crate::memory::queue::Room::new(&crate::memory::owners::CHANNELS, frame_budget()),
+            counts: Mutex::default(),
+        }
     }
 
     pub(super) fn reserve(self: &Arc<Self>, peer: &str, bytes: usize) -> anyhow::Result<FrameCharge> {
         {
             let mut counts = self.counts.lock();
-            anyhow::ensure!(counts.get(peer).copied().unwrap_or_default() < MAX_PENDING_OUT && self.bytes.try_take(bytes), "direct QUIC send budget is full");
+            anyhow::ensure!(
+                counts.get(peer).copied().unwrap_or_default() < MAX_PENDING_OUT
+                    && self.bytes.try_take(bytes),
+                "direct QUIC send budget is full"
+            );
             *counts.entry(peer.to_owned()).or_default() += 1;
         }
         Ok(FrameCharge { room: Arc::clone(self), peer: peer.to_owned(), bytes })
     }
+}
 
-    fn encode<T: Serialize>(self: &Arc<Self>, peer: &str, kind: u8, body: &T) -> anyhow::Result<OutFrame> {
-        let size = postcard::experimental::serialized_size(body)?;
-        anyhow::ensure!(size <= MAX_STREAM_PAYLOAD, "direct QUIC payload exceeds limit");
-        let bytes = size.saturating_add(5);
-        let charge = self.reserve(peer, bytes)?;
-        let mut out = Vec::with_capacity(bytes);
-        out.push(kind);
-        out.extend_from_slice(&u32::try_from(size)?.to_be_bytes());
-        Ok(OutFrame { data: postcard::to_extend(body, out)?, charge })
-    }
+pub struct FrameCharge {
+    room: Arc<FrameRoom>,
+    peer: String,
+    bytes: usize,
 }
-struct OutFrame { data: Vec<u8>, charge: FrameCharge }
-pub struct FrameCharge { room: Arc<FrameRoom>, peer: String, bytes: usize }
-impl FrameCharge {
-    fn wrote(&mut self) { self.room.bytes.give(std::mem::take(&mut self.bytes)); }
-}
+
 impl Drop for FrameCharge {
     fn drop(&mut self) {
-        if self.bytes != 0 { self.wrote(); }
+        if self.bytes != 0 {
+            self.room.bytes.give(std::mem::take(&mut self.bytes));
+        }
         let mut counts = self.room.counts.lock();
         if let Some(n) = counts.get_mut(&self.peer) {
             *n = n.saturating_sub(1);
-            if *n == 0 { counts.remove(&self.peer); }
+            if *n == 0 {
+                counts.remove(&self.peer);
+            }
         }
     }
 }
-pub(super) struct ReadRoom { room: Arc<crate::memory::queue::Room>, bytes: usize }
+
+pub(super) struct ReadRoom {
+    room: Arc<crate::memory::queue::Room>,
+    bytes: usize,
+}
+
 impl ReadRoom {
     pub(super) fn take(room: &Arc<crate::memory::queue::Room>, bytes: usize) -> Option<Self> {
-        room.try_take(bytes).then(|| Self { room: room.clone(), bytes })
+        room.try_take(bytes).then(|| Self { room: Arc::clone(room), bytes })
     }
 }
+
 impl Drop for ReadRoom {
-    fn drop(&mut self) { if self.bytes != 0 { self.room.give(self.bytes); } }
-}
-
-struct ReplyFrame { data: Vec<u8>, charge: ReadRoom }
-impl std::io::Write for ReplyFrame {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        let needed = self.data.len().saturating_add(bytes.len());
-        if needed > MAX_STREAM_PAYLOAD + 4 { return Err(std::io::ErrorKind::FileTooLarge.into()); }
-        if needed > self.charge.bytes {
-            let to = needed.next_power_of_two().min(MAX_STREAM_PAYLOAD + 4);
-            if !self.charge.room.try_take(to - self.charge.bytes) { return Err(std::io::ErrorKind::WouldBlock.into()); }
-            self.charge.bytes = to;
-            self.data.try_reserve_exact(to - self.data.len()).map_err(std::io::Error::other)?;
+    fn drop(&mut self) {
+        if self.bytes != 0 {
+            self.room.give(std::mem::take(&mut self.bytes));
         }
-        self.data.extend_from_slice(bytes);
-        Ok(bytes.len())
     }
-    fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
 }
-fn frame_reply(reply: &P2pSendReply, room: Arc<crate::memory::queue::Room>) -> Option<ReplyFrame> {
-    use std::io::Write as _;
-    let mut frame = ReplyFrame { data: Vec::new(), charge: ReadRoom {room,bytes:0} };
-    frame.write_all(&[0; 4]).ok()?;
-    if serde_json::to_writer(&mut frame, reply).is_err() {
-        frame.data.truncate(4);
-        frame.write_all(br#"{"t":"error","why":"reply exceeds frame budget"}"#).ok()?;
+
+struct PendingHarness {
+    head: Vec<u8>,
+    reply: oneshot::Sender<anyhow::Result<P2pSendReply>>,
+}
+
+struct LiveConn {
+    quic_epoch: u64,
+    conn_tag: [u8; 8],
+    secret: [u8; SECRET_BYTES],
+    sent_min_epoch: u32,
+    canonical: bool,
+    remote_addr: Option<SocketAddr>,
+    rekey: u32,
+    pending_rekey: Option<(u32, u32)>,
+}
+
+struct PeerState {
+    name: String,
+    addrs: Vec<SocketAddr>,
+    addr_cursor: usize,
+    caps: PeerCaps,
+    connected_epoch: Option<u64>,
+    /// Exported TLS secrets & tags for active QUIC connections to this peer (bounded to
+    /// `per_identity = 2` so simultaneous mutual dials never overwrite each other's secret).
+    live_conns: Vec<LiveConn>,
+    /// Minimum strictly-monotonic `hyper-datagram` base epoch advertised in our `PlaneHello`.
+    local_min_epoch: u32,
+    /// Active installed `hyper-datagram` epoch (once peer's `PlaneHello` matched a live `conn_tag`).
+    installed_epoch: Option<u32>,
+    /// Datagrams sealed under the current `installed_epoch` (drives proactive RFC 9001 §6.6 rekey).
+    epoch_sent: u64,
+    /// Peer's dedicated UDP `PlaneSocket` destination address.
+    plane_addr: Option<SocketAddr>,
+    /// Peer's measured path max datagram payload bytes.
+    path_mtu: usize,
+    /// True while a dial attempt is in progress.
+    dialing_until: Option<Instant>,
+    /// Pending `HarnessSend` asks awaiting connection establishment.
+    pending_harness: VecDeque<PendingHarness>,
+    /// True when `LANE_RAFT_DATA` or `LANE_SNAPSHOT_BULK` hit `LaneFull` and awaits `Event::LaneRoom`.
+    data_lane_full: bool,
+    snap_lane_full: bool,
+}
+
+impl PeerState {
+    fn new(name: String, addrs: Vec<SocketAddr>, caps: PeerCaps) -> Self {
+        Self {
+            name,
+            addrs,
+            addr_cursor: 0,
+            caps,
+            connected_epoch: None,
+            live_conns: Vec::new(),
+            local_min_epoch: 1,
+            installed_epoch: None,
+            epoch_sent: 0,
+            plane_addr: None,
+            path_mtu: UNMEASURED_DATAGRAM_BYTES,
+            dialing_until: None,
+            pending_harness: VecDeque::new(),
+            data_lane_full: false,
+            snap_lane_full: false,
+        }
     }
-    let len = u32::try_from(frame.data.len().saturating_sub(4)).ok()?;
-    *frame.data.first_chunk_mut::<4>()? = len.to_be_bytes();
-    Some(frame)
+
+    fn datagram_ready(&self) -> bool {
+        self.caps.datagram_v1 && self.installed_epoch.is_some() && self.plane_addr.is_some()
+    }
+
+    fn fail_pending_harness(&mut self, reason: &str) {
+        for p in self.pending_harness.drain(..) {
+            let _ = p.reply.send(Err(anyhow::anyhow!("{reason}")));
+        }
+    }
+
+    fn next_dial_addr(&mut self) -> Option<SocketAddr> {
+        if self.addrs.is_empty() {
+            return None;
+        }
+        let idx = self.addr_cursor % self.addrs.len();
+        self.addr_cursor = self.addr_cursor.wrapping_add(1);
+        self.addrs.get(idx).copied()
+    }
 }
 
-fn write_reply(quic: &mut Connection, stream: StreamId, sb: &mut StreamBuf, frame: Option<ReplyFrame>) -> bool {
-    let Some(frame) = frame else {
-        let _ = quic.send_stream(stream).reset(VarInt::from_u32(0));
-        return false;
-    };
-    sb.write = frame.data;
-    sb.read_room = frame.charge;
-    sb.write_pos = 0;
-    sb.finish_write = true;
-    flush_stream_write(quic, stream, sb)
-}
-
-struct PendingOut {
-    payload: OutFrame,
-    reply: Option<oneshot::Sender<anyhow::Result<P2pSendReply>>>,
-}
-
-struct StreamBuf {
-    send_charge: Option<FrameCharge>,
-    read_room: ReadRoom,
-    write: Vec<u8>,
-    write_pos: usize,
-    finish_write: bool,
-    read: Vec<u8>,
-    reply: Option<oneshot::Sender<anyhow::Result<P2pSendReply>>>,
-    inbound: bool,
-    dispatched: bool,
-}
-
-struct PeerConn {
-    incoming: Arc<crate::memory::queue::Room>,
-    incarnation: Arc<()>,
-    fingerprint: Option<String>,
-    handle: ConnectionHandle,
-    quic: Connection,
-    peer_name: Option<String>,
-    connected: bool,
-    dial_timed_out: bool,
-    started_at: Instant,
-    dial_due: Instant,
-    dirty: bool,
-    pending_out: VecDeque<PendingOut>,
-    streams: HashMap<StreamId, StreamBuf>,
-}
-
-struct DriverState {
+struct P2pDriver {
+    local_id: PeerId,
+    local_addr: SocketAddr,
+    plane_addr: SocketAddr,
+    plane_advertised: Vec<SocketAddr>,
+    driver: Driver<P2pClasses, Fixed, P2pBook>,
+    plane_socket: PlaneSocket,
+    plane: DatagramPlane,
+    fence: PeerEpochFence,
+    outbox: ConvoRaftOutbox,
     liveness: Option<super::heartbeat::Plane>,
+    peers: HashMap<PeerId, PeerState>,
+    name_to_id: HashMap<String, PeerId>,
+    caps_by_name: HashMap<String, PeerCaps>,
+    /// Outbound `HarnessSend` exchanges awaiting `Event::Reply` / `Event::Refused`.
+    outbound_exchanges: HashMap<ExchangeId, oneshot::Sender<anyhow::Result<P2pSendReply>>>,
     stopping: Arc<AtomicBool>,
-    endpoint: Endpoint,
-    client_handle: ClientConfigHandle,
-    socket: Batched,
-    by_fp: Arc<Mutex<HashMap<String, String>>>,
-    peers: HashMap<String, PeerEntry>,
-    addr_cursor: HashMap<String, usize>,
-    dial_time: HashMap<String, crate::harness::told::Rto>,
     connected_peers: Arc<Mutex<HashSet<String>>>,
+    plane_ready_peers: Arc<Mutex<HashSet<String>>>,
     starts: Arc<std::sync::OnceLock<std::sync::Weak<crate::frontdoor::start_outbox::Outbox>>>,
     failed_until: Arc<Mutex<HashMap<String, Instant>>>,
     incoming: Arc<crate::memory::queue::Room>,
-    conns: Vec<Option<PeerConn>>,
-    by_peer: HashMap<String, usize>,
-    dirty: VecDeque<usize>,
-    out_buf: Vec<u8>,
-    arrived: Vec<(SocketAddr, BytesMut)>,
-    replies: Vec<(SocketAddr, Vec<u8>)>,
-    readable: Option<Ready>,
-    writable: Option<Ready>,
-    timer: Option<(Instant, Sleep)>,
+    plane_sent_datagrams: Arc<AtomicU64>,
     cmd_rx: crate::memory::queue::Receiver<Cmd>,
     cmd_tx: crate::memory::queue::Sender<Cmd>,
     wake: Arc<crate::rt::Notify>,
     harness_send: Option<crate::memory::queue::Sender<HarnessSendAsk>>,
     convo_raft: Option<crate::memory::queue::Sender<ConvoRaftIn>>,
+    scratch: Vec<u8>,
+    established_buf: Vec<(PeerId, SocketAddr)>,
+    pending_peers_buf: Vec<PeerId>,
+    sealed_buf: Vec<PeerId>,
+    refused_buf: Vec<(PeerId, Option<DatagramRefusal>)>,
 }
 
-impl DriverState {
-    async fn run(&mut self) -> Result<(), hyper_rt::RtError> {
-        let mut wake_fut: Option<Pin<Box<dyn Future<Output = ()> + Send + '_>>> = None;
-        // Drive via a dedicated poll loop waking on UDP socket readiness, QUIC timers, and app commands.
-        let wake = Arc::clone(&self.wake);
-        poll_fn(|cx| self.poll_step(cx, &wake, &mut wake_fut)).await
+#[allow(clippy::too_many_arguments)]
+fn init_driver(
+    bind: SocketAddr,
+    local_id: PeerId,
+    tls: Tls,
+    by_fp: Arc<Mutex<HashMap<String, String>>>,
+    local_name: &str,
+    state_dir: Option<&std::path::Path>,
+    wake: Arc<crate::rt::Notify>,
+    stopping: Arc<AtomicBool>,
+    connected_peers: Arc<Mutex<HashSet<String>>>,
+    plane_ready_peers: Arc<Mutex<HashSet<String>>>,
+    starts: Arc<std::sync::OnceLock<std::sync::Weak<crate::frontdoor::start_outbox::Outbox>>>,
+    failed_until: Arc<Mutex<HashMap<String, Instant>>>,
+    incoming: Arc<crate::memory::queue::Room>,
+    plane_sent_datagrams: Arc<AtomicU64>,
+    cmd_rx: crate::memory::queue::Receiver<Cmd>,
+    cmd_tx: crate::memory::queue::Sender<Cmd>,
+    harness_send: Option<crate::memory::queue::Sender<HarnessSendAsk>>,
+    convo_raft: Option<crate::memory::queue::Sender<ConvoRaftIn>>,
+) -> anyhow::Result<P2pDriver> {
+    let window_ceiling = u64::from(CONNECTION_WINDOW);
+    let max_head = u32::try_from(MAX_STREAM_PAYLOAD).unwrap_or(u32::MAX);
+    let budget_bytes = u64::try_from(frame_budget())
+        .unwrap_or(window_ceiling)
+        .max(window_ceiling.saturating_mul(4));
+    let receive_chunks = (usize::try_from(window_ceiling).unwrap_or(16 << 20) / RECEIVE_CHUNK).max(32);
+
+    let limits = Limits {
+        admission: AdmissionLimits {
+            pending: 128,
+            identities: MAX_MESH_PEERS,
+            connections: MAX_MESH_PEERS.saturating_mul(2),
+            per_identity: 2,
+        },
+        streams_per_connection: MAX_BIDI_STREAMS,
+        stream_credit: StreamCredit::Fixed,
+        ask_queue: AskQueue::Table,
+        exchanges: 512,
+        lanes_per_peer: LANES_PER_PEER,
+        lane_window: LANE_WINDOW,
+        max_head,
+        window_ceiling,
+        serve_period: REQUEST_WAIT,
+        idle_timeout: IDLE_TIMEOUT,
+        keep_alive: Some(KEEP_ALIVE),
+        max_responses: 128,
+        receive_chunks,
+        retry_bytes: None,
+        acknowledgement: Acknowledgement::Replies,
+        fec_window: None,
+    };
+
+    let config = TransportConfig {
+        tls,
+        role: PeerRole::Initiator,
+        limits,
+        congestion: congestion::Congestion::default(),
+    };
+    let book = P2pBook::new(by_fp);
+    let now = shard_instant();
+    let endpoint = Endpoint::<P2pClasses, Fixed, P2pBook>::new(
+        config,
+        Fixed::new(budget_bytes, 64),
+        book,
+        now,
+    )
+    .map_err(|e| anyhow::anyhow!("create p2p hyper-transport endpoint: {e:?}"))?;
+
+    let io = Io { batch: BATCH };
+    let driver = Driver::bind(endpoint, bind, io)
+        .map_err(|e| anyhow::anyhow!("bind p2p hyper-transport socket {bind}: {e}"))?;
+    let local_addr = driver
+        .local_addr()
+        .map_err(|e| anyhow::anyhow!("p2p hyper-transport local_addr: {e}"))?;
+
+    let plane_bind = SocketAddr::new(bind.ip(), 0);
+    let plane_socket = PlaneSocket::bind(plane_bind, io)
+        .map_err(|e| anyhow::anyhow!("bind p2p hyper-datagram plane socket {plane_bind}: {e}"))?;
+    let plane_addr = plane_socket
+        .local_addr()
+        .map_err(|e| anyhow::anyhow!("p2p hyper-datagram plane local_addr: {e}"))?;
+    let plane_advertised: Vec<SocketAddr> =
+        advertised_addrs(plane_addr).into_iter().filter_map(|s| s.parse().ok()).collect();
+
+    let plane = DatagramPlane::new(
+        local_id,
+        PlaneLimits {
+            max_peers: MAX_MESH_PEERS,
+            epochs_per_peer: PLANE_EPOCHS_PER_PEER,
+            window_limit: DEFAULT_WIDTH,
+        },
+    )
+    .map_err(|e| anyhow::anyhow!("create hyper-datagram Plane: {e:?}"))?;
+
+    let liveness = state_dir
+        .filter(|_| plane_socket.stats().kernel_stamps)
+        .map(|dir| super::heartbeat::Plane::open(dir, local_name, &wake))
+        .transpose()?;
+
+    Ok(P2pDriver {
+        local_id,
+        local_addr,
+        plane_addr,
+        plane_advertised,
+        driver,
+        plane_socket,
+        plane,
+        fence: PeerEpochFence::default(),
+        outbox: ConvoRaftOutbox::new(usize::try_from(window_ceiling).unwrap_or(16 << 20)),
+        liveness,
+        peers: HashMap::new(),
+        name_to_id: HashMap::new(),
+        caps_by_name: HashMap::new(),
+        outbound_exchanges: HashMap::new(),
+        stopping,
+        connected_peers,
+        plane_ready_peers,
+        starts,
+        failed_until,
+        incoming,
+        plane_sent_datagrams,
+        cmd_rx,
+        cmd_tx,
+        wake,
+        harness_send,
+        convo_raft,
+        scratch: Vec::with_capacity(2048),
+        established_buf: Vec::new(),
+        pending_peers_buf: Vec::new(),
+        sealed_buf: Vec::new(),
+        refused_buf: Vec::new(),
+    })
+}
+
+enum StepWake {
+    Transport(TransportEvent<P2pClasses>),
+    Plane(Vec<(PeerId, SocketAddr, u64, Vec<u8>)>),
+    Cmd,
+    Timer,
+    Stopped,
+}
+
+impl P2pDriver {
+    fn now_ns(&self) -> u64 {
+        hyper_rt::registry::with_current(|ctx| ctx.now_ns()).unwrap_or(0)
     }
 
-    fn poll_step(&mut self, cx: &mut Context<'_>, wake: &Arc<crate::rt::Notify>, wake_fut: &mut Option<Pin<Box<dyn Future<Output = ()> + Send + '_>>>) -> Poll<Result<(), hyper_rt::RtError>> {
-        for _ in 0..TURNS {
+    async fn run(&mut self) {
+        loop {
             if self.stopping.load(Ordering::Acquire) {
-                if let Some(plane)=&mut self.liveness { plane.drive(hyper_rt::machine::clock::shard_clock_ns(),true); plane.send(&mut self.socket); self.socket.send(); }
-                return Poll::Ready(Ok(()));
-            }
-            let now = Instant::now();
-            // 1. Process incoming commands from local callers and inbound stream reply tasks.
-            let mut moved = false;
-            for _ in 0..MAX_PENDING_OUT {
-                let Ok(cmd) = self.cmd_rx.try_recv() else { break };
-                moved = true;
-                self.on_cmd(cmd, now);
+                let now_ns = self.now_ns();
+                if let Some(lp) = &mut self.liveness {
+                    lp.drive(now_ns, true);
+                    let _ = lp.queue_into_plane(&mut self.plane);
+                    self.flush_plane(shard_instant());
+                }
+                let _ = self.driver.flush();
+                break;
             }
 
-            // 2. Receive UDP datagrams from the socket.
-            // AD-1. Judge at a time sampled before draining UDP. A scheduling pause after
-            // draining cannot turn an already-arrived heartbeat into apparent silence.
-            let epoch = hyper_rt::registry::with_current(|ctx| ctx.host_epoch_ns()).flatten();
-            let judge_at = hyper_rt::machine::clock::shard_clock_ns();
-            let mut through = None;
-            let mut got = 0usize;
-            loop {
-                let arrived = &mut self.arrived;
-                let plane = &mut self.liveness;
-                let (n, observed) = match self.socket.receive_observed(|a, bytes| {
-                    // The driver epoch is fixed. A deschedule before, during or after the
-                    // drain cannot shift the time at which a queued heartbeat arrived.
-                    let heartbeat = super::heartbeat::Plane::recognizes(bytes);
-                    if let Some(stamp) = a.kernel_at_ns.and_then(|at| epoch?.checked_add(at)) {
-                        through = Some(stamp);
-                        if heartbeat && let Some(plane) = plane { plane.receive(a.from,stamp,bytes); }
-                    }
-                    if !heartbeat {
-                        arrived.push((a.from, BytesMut::from(&*bytes)));
-                    }
-                }) {
-                    Ok(n) => n,
-                    Err(e) => return Poll::Ready(Err(e)),
-                };
-                got += n;
-                if observed == hyper_rt::udp::Queued::Emptied {
-                    through = Some(through.map_or(judge_at, |at| judge_at.max(at)));
-                    break;
-                }
-                if n == 0 {moved = true; break;}
-                if got >= BATCH * 4 {break;}
-            }
-            let mut arrived = std::mem::take(&mut self.arrived);
-            for (from,data) in arrived.drain(..) { self.on_datagram(now,from,data); }
-            if let (Some(at),Some(plane))=(through,&mut self.liveness) { plane.drive(at,false); }
-            self.arrived = arrived;
+            let now = shard_instant();
+            self.drain_cmds(now);
+            self.check_dial_timeouts(now);
+            self.drive_liveness_and_flush(now);
+            let _ = self.driver.flush();
 
-            // 3. Fire due QUIC connection timers and reap half-open dials past `DIAL_TIMEOUT`
-            // ONCE (setting `dial_timed_out = true` and continuing to service QUIC's close timer so
-            // a timed-out dial never pins the driver loop).
-            for i in 0..self.conns.len() {
-                if let Some(Some(c)) = self.conns.get_mut(i) && !c.connected && !c.dial_timed_out && now >= c.dial_due {
-                    c.dial_timed_out = true;
-                    if let Some(peer) = &c.peer_name {
-                        let timing = self.dial_time.entry(peer.clone()).or_default();
-                        timing.expired();
-                        if self.by_peer.get(peer) == Some(&i) {
-                            self.failed_until.lock().insert(peer.clone(), now + timing.timeout());
-                        }
-                    }
-                    for p in c.pending_out.drain(..) {
-                        if let Some(r) = p.reply { let _ = r.send(Err(anyhow::anyhow!("direct QUIC handshake timed out"))); }
-                    }
-                    c.quic.close(now, VarInt::from_u32(0), bytes::Bytes::from_static(b"dial timeout"));
-                    self.after_conn(i, now);
-                }
-                let due = self.conns.get_mut(i).and_then(|c| c.as_mut()).and_then(|c| c.quic.poll_timeout());
-                if due.is_some_and(|d| d <= now) {
-                    if let Some(Some(c)) = self.conns.get_mut(i) {
-                        c.quic.handle_timeout(now);
-                    }
-                    self.after_conn(i, now);
-                }
-            }
-
-            // 4. Queue endpoint-generated replies (VersionNegotiation / Retry / Refuse) and connection transmits.
-            for (to, bytes) in self.replies.drain(..) {
-                self.socket.queue(to, &bytes);
-            }
-            let mut sent = 0usize;
-            while sent < BATCH && self.socket.slot().is_some() {
-                let Some(t) = self.poll_transmit(now) else { break };
-                self.socket.queue(t.destination, self.out_buf.get(..t.size).unwrap_or_default());
-                sent += 1;
-            }
-            let blocked = self.socket.send() == Sent::Blocked;
-            let mut beats_wait = false;
-            let mut beat_blocked = false;
-            if let Some(plane) = &mut self.liveness {
-                beats_wait = plane.send(&mut self.socket);
-                if self.socket.pending() && !blocked { beat_blocked = self.socket.send() == Sent::Blocked; }
-            }
-            if moved || got > 0 || ((sent == BATCH || beats_wait) && !blocked && !beat_blocked) {
+            if self.stopping.load(Ordering::Acquire) {
                 continue;
             }
 
-            // 5. Park until socket readable/writable, command wake, or next QUIC timer.
-            let readable = self.readable.get_or_insert_with(|| self.socket.readable());
-            if let Poll::Ready(r) = Pin::new(readable).poll(cx) {
-                self.readable = None;
-                if let Err(e) = r {
-                    return Poll::Ready(Err(e));
-                }
-                continue;
-            }
-            if self.socket.pending() {
-                let writable = self.writable.get_or_insert_with(|| self.socket.writable());
-                if let Poll::Ready(r) = Pin::new(writable).poll(cx) {
-                    self.writable = None;
-                    if let Err(e) = r {
-                        return Poll::Ready(Err(e));
+            let woke = self.next_wake(now).await;
+            match woke {
+                StepWake::Stopped => break,
+                StepWake::Transport(first) => {
+                    let now = shard_instant();
+                    self.handle_transport_event(first, now);
+                    while let Some(ev) = self.driver.endpoint().poll_event() {
+                        self.handle_transport_event(ev, now);
                     }
-                    continue;
                 }
-            }
-            // Arm wakeup future for command arrivals.
-            let w = wake_fut.get_or_insert_with(|| {
-                let notify = Arc::clone(wake);
-                Box::pin(async move {
-                    notify.notified().await;
-                })
-            });
-            if w.as_mut().poll(cx).is_ready() {
-                *wake_fut = None;
-                continue;
-            }
-            if let Some(due) = self.next_timeout().into_iter().chain(self.liveness.as_ref().and_then(super::heartbeat::Plane::deadline)).min() {
-                if self.timer.as_ref().is_none_or(|(armed, _)| *armed != due) {
-                    let wait = u64::try_from(due.saturating_duration_since(now).as_nanos()).unwrap_or(u64::MAX);
-                    self.timer = Some((due, sleep(wait)));
-                }
-                if let Some((_, timer)) = self.timer.as_mut()
-                    && let Poll::Ready(r) = Pin::new(timer).poll(cx)
-                {
-                    self.timer = None;
-                    if let Err(e) = r {
-                        return Poll::Ready(Err(e));
+                StepWake::Plane(messages) => {
+                    for (sender, from_addr, stamp, msg) in messages {
+                        self.handle_plane_message(sender, from_addr, stamp, &msg);
                     }
-                    continue;
                 }
+                StepWake::Cmd | StepWake::Timer => {}
             }
-            return Poll::Pending;
         }
-        cx.waker().wake_by_ref();
-        Poll::Pending
+    }
+
+    async fn next_wake(&mut self, now: Instant) -> StepWake {
+        let due = self.next_deadline();
+        let wait_ns = due.map(|d| u64::try_from(d.saturating_duration_since(now).as_nanos()).unwrap_or(u64::MAX));
+
+        let P2pDriver { driver, plane_socket, plane, fence, wake, stopping, .. } = self;
+        let mut arrived: Vec<(PeerId, SocketAddr, u64, Vec<u8>)> = Vec::new();
+        let outcome = {
+            let mut ev_fut = pin!(driver.event());
+            let mut plane_fut = pin!(plane_socket.receive(plane, fence, |arrival, result| {
+                if let Ok(opened) = result {
+                    for msg in opened.messages() {
+                        arrived.push((opened.sender, arrival.from, arrival.at_ns, msg.to_vec()));
+                    }
+                }
+            }));
+            let mut wake_fut = pin!(wake.notified());
+            let mut timer_fut = wait_ns.map(sleep);
+
+            poll_fn(|cx| {
+                if stopping.load(Ordering::Acquire) {
+                    return Poll::Ready(Some(StepWake::Stopped));
+                }
+                if wake_fut.as_mut().poll(cx).is_ready() {
+                    return Poll::Ready(Some(StepWake::Cmd));
+                }
+                if let Poll::Ready(res) = ev_fut.as_mut().poll(cx) {
+                    return match res {
+                        Ok(ev) => Poll::Ready(Some(StepWake::Transport(ev))),
+                        Err(_) => Poll::Ready(Some(StepWake::Stopped)),
+                    };
+                }
+                if let Poll::Ready(res) = plane_fut.as_mut().poll(cx) {
+                    return match res {
+                        Ok(_) => Poll::Ready(None),
+                        Err(_) => Poll::Ready(Some(StepWake::Stopped)),
+                    };
+                }
+                if let Some(t) = timer_fut.as_mut()
+                    && std::pin::Pin::new(t).poll(cx).is_ready()
+                {
+                    return Poll::Ready(Some(StepWake::Timer));
+                }
+                Poll::Pending
+            })
+            .await
+        };
+        outcome.unwrap_or(StepWake::Plane(arrived))
+    }
+
+    fn next_deadline(&self) -> Option<Instant> {
+        let liveness_due = self.liveness.as_ref().and_then(super::heartbeat::Plane::deadline);
+        let dial_due = self.peers.values().filter_map(|p| p.dialing_until).min();
+        match (liveness_due, dial_due) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
+    }
+
+    fn drain_cmds(&mut self, now: Instant) {
+        while let Ok(cmd) = self.cmd_rx.try_recv() {
+            self.on_cmd(cmd, now);
+        }
     }
 
     fn on_cmd(&mut self, cmd: Cmd, now: Instant) {
         match cmd {
-            Cmd::UpdatePeers(list) => {
-                if let Some(plane)=&mut self.liveness {plane.directory(&list);}
-                let mut fp_map = self.by_fp.lock();
-                fp_map.clear();
-                self.peers.clear();
-                for p in list {
-                    let fp = p.fingerprint.to_ascii_lowercase();
-                    fp_map.insert(fp, p.name.clone());
-                    self.peers.insert(p.name.clone(), p);
+            Cmd::UpdatePeers(entries) => {
+                if let Some(lp) = &mut self.liveness {
+                    lp.directory(&entries);
                 }
-                self.dial_time.retain(|p,_| self.peers.contains_key(p));
-                self.addr_cursor.retain(|p,_| self.peers.contains_key(p));
-                self.failed_until.lock().retain(|p,_| self.peers.contains_key(p));
-                drop(fp_map);
-                for cid in 0..self.conns.len() {
-                    let Some(Some(c)) = self.conns.get_mut(cid) else { continue };
-                    if c.connected && c.fingerprint.as_ref().and_then(|fp| self.by_fp.lock().get(fp).cloned()) != c.peer_name {
-                        if let Some(peer) = &c.peer_name { self.connected_peers.lock().remove(peer); }
-                        c.connected = false;
-                        c.dial_timed_out = true;
-                        c.quic.close(now, VarInt::from_u32(0), bytes::Bytes::from_static(b"fleet identity changed"));
-                        self.mark(cid);
+                self.driver.endpoint().directory_mut().update(&entries);
+                let mut seen_ids = HashSet::with_capacity(entries.len());
+                self.name_to_id.clear();
+                for entry in entries {
+                    let id = node_id(&entry.name);
+                    seen_ids.insert(id);
+                    self.name_to_id.insert(entry.name.clone(), id);
+                    let caps = self.caps_by_name.get(&entry.name).copied().unwrap_or_default();
+                    let state = self
+                        .peers
+                        .entry(id)
+                        .or_insert_with(|| PeerState::new(entry.name.clone(), Vec::new(), caps));
+                    state.name = entry.name;
+                    state.caps = caps;
+                    if state.addrs != entry.addrs {
+                        state.addrs = entry.addrs;
+                        state.addr_cursor = 0;
+                    }
+                    if state.connected_epoch.is_none() && (state.addrs.is_empty() || !state.caps.transport_v1) {
+                        let name = state.name.clone();
+                        state.fail_pending_harness(&format!("direct QUIC peer {name} has no eligible direct transport"));
                     }
                 }
+                let removed: Vec<PeerId> =
+                    self.peers.keys().copied().filter(|id| !seen_ids.contains(id)).collect();
+                for id in removed {
+                    self.remove_peer(id, now);
+                }
             }
-            Cmd::ReapCanceled(peer) => {
-                for cid in 0..self.conns.len() {
-                    let Some(Some(c)) = self.conns.get_mut(cid) else { continue };
-                    if c.peer_name.as_deref() != Some(peer.as_str()) { continue; }
-                    c.pending_out.retain(|p| !p.reply.as_ref().is_some_and(oneshot::Sender::is_canceled));
-                    c.streams.retain(|id, sb| {
-                        if !sb.reply.as_ref().is_some_and(oneshot::Sender::is_canceled) { return true; }
-                        let _ = c.quic.send_stream(*id).reset(VarInt::from_u32(0));
-                        let _ = c.quic.recv_stream(*id).stop(VarInt::from_u32(0));
-                        false
-                    });
-                    self.mark(cid);
+            Cmd::UpdateCaps(caps) => {
+                self.caps_by_name = caps;
+                let mut ready = self.plane_ready_peers.lock();
+                for state in self.peers.values_mut() {
+                    state.caps = self.caps_by_name.get(&state.name).copied().unwrap_or_default();
+                    if !state.datagram_ready() {
+                        ready.remove(&state.name);
+                    } else {
+                        ready.insert(state.name.clone());
+                    }
+                    if !state.caps.transport_v1 && state.connected_epoch.is_none() {
+                        let name = state.name.clone();
+                        state.fail_pending_harness(&format!("direct QUIC peer {name} does not support p2p-transport-v1"));
+                    }
                 }
             }
             Cmd::WarmPeer(peer) => {
-                self.warm_peer_conn(&peer, now);
+                self.ensure_connected(&peer, now);
             }
-            Cmd::SendHarness { peer, payload, reply } => {
-                self.enqueue_outbound(&peer, PendingOut { payload, reply: Some(reply) }, now);
-            }
-            Cmd::SendConvoRaft { peer, payload } => {
-                self.enqueue_outbound(&peer, PendingOut { payload, reply: None }, now);
-            }
-            Cmd::StreamReply { conn_id, incarnation, stream_id, frame } => {
-                if let Some(Some(c)) = self.conns.get_mut(conn_id)
-                    && Arc::ptr_eq(&incarnation, &c.incarnation)
-                    && let Some(sb) = c.streams.get_mut(&stream_id)
+            Cmd::ReapCanceled(peer) => {
+                if let Some(&id) = self.name_to_id.get(&peer)
+                    && let Some(state) = self.peers.get_mut(&id)
                 {
-                    if !write_reply(&mut c.quic, stream_id, sb, frame) { c.streams.remove(&stream_id); }
-                    self.mark(conn_id);
+                    state.pending_harness.retain(|p| !p.reply.is_canceled());
                 }
             }
-        }
-    }
-
-    fn warm_peer_conn(&mut self, peer: &str, now: Instant) {
-        if let Some(&cid) = self.by_peer.get(peer)
-            && let Some(Some(c)) = self.conns.get(cid)
-            && !c.quic.is_closed()
-        {
-            return;
-        }
-        let Some(entry) = self.peers.get(peer).cloned() else { return };
-        if entry.addrs.is_empty() {
-            return;
-        }
-        let cursor = self.addr_cursor.entry(peer.to_owned()).or_insert(0);
-        let idx = *cursor % entry.addrs.len();
-        *cursor = cursor.wrapping_add(1);
-        let Some(addr) = entry.addrs.get(idx).copied() else { return };
-        let Some(sni) = fp_server_name(&entry.fingerprint) else { return };
-        if let Ok((handle, quic)) = self.endpoint.connect(now, self.client_handle, addr, &sni, None) {
-            let cid = handle.0;
-            if self.conns.len() <= cid {
-                self.conns.resize_with(cid + 1, || None);
-            }
-            let pc = PeerConn {
-                incoming: Arc::clone(&self.incoming),
-                incarnation: Arc::new(()),
-                fingerprint: None,
-                handle,
-                quic,
-                peer_name: Some(peer.to_owned()),
-                connected: false,
-                dial_timed_out: false,
-                started_at: now,
-                dial_due: now + self.dial_time.get(peer).map_or(DIAL_TIMEOUT, crate::harness::told::Rto::timeout),
-                dirty: false,
-                pending_out: VecDeque::new(),
-                streams: HashMap::new(),
-            };
-            if let Some(slot) = self.conns.get_mut(cid) {
-                *slot = Some(pc);
-            }
-            self.by_peer.insert(peer.to_owned(), cid);
-            self.after_conn(cid, now);
-        }
-    }
-
-    fn enqueue_outbound(&mut self, peer: &str, item: PendingOut, now: Instant) {
-        if let Some(&cid) = self.by_peer.get(peer)
-            && let Some(Some(c)) = self.conns.get_mut(cid)
-            && !c.quic.is_closed()
-        {
-            c.pending_out.push_back(item);
-            if c.connected {
-                open_pending_streams(c);
-            }
-            self.mark(cid);
-            return;
-        }
-        let Some(entry) = self.peers.get(peer).cloned() else {
-            if let Some(r) = item.reply {
-                let _ = r.send(Err(anyhow::anyhow!("no direct QUIC entry for peer {peer}")));
-            }
-            return;
-        };
-        if entry.addrs.is_empty() {
-            if let Some(r) = item.reply {
-                let _ = r.send(Err(anyhow::anyhow!("peer {peer} advertises no direct QUIC address")));
-            }
-            return;
-        }
-        let cursor = self.addr_cursor.entry(peer.to_owned()).or_insert(0);
-        let idx = *cursor % entry.addrs.len();
-        *cursor = cursor.wrapping_add(1);
-        let Some(addr) = entry.addrs.get(idx).copied() else {
-            if let Some(r) = item.reply {
-                let _ = r.send(Err(anyhow::anyhow!("peer {peer} advertises no direct QUIC address")));
-            }
-            return;
-        };
-        let Some(sni) = fp_server_name(&entry.fingerprint) else {
-            if let Some(r) = item.reply {
-                let _ = r.send(Err(anyhow::anyhow!("peer {peer} has invalid fingerprint")));
-            }
-            return;
-        };
-        match self.endpoint.connect(now, self.client_handle, addr, &sni, None) {
-            Ok((handle, quic)) => {
-                let cid = handle.0;
-                if self.conns.len() <= cid {
-                    self.conns.resize_with(cid + 1, || None);
-                }
-                let mut pc = PeerConn {
-                    incoming: Arc::clone(&self.incoming),
-                    incarnation: Arc::new(()),
-                    fingerprint: None,
-                    handle,
-                    quic,
-                    peer_name: Some(peer.to_owned()),
-                    connected: false,
-                    dial_timed_out: false,
-                    started_at: now,
-                    dial_due: now + self.dial_time.get(peer).map_or(DIAL_TIMEOUT, crate::harness::told::Rto::timeout),
-                    dirty: false,
-                    pending_out: VecDeque::new(),
-                    streams: HashMap::new(),
+            Cmd::SendHarness { peer, head, reply } => {
+                let Some(&id) = self.name_to_id.get(&peer) else {
+                    let _ = reply.send(Err(anyhow::anyhow!("unknown direct QUIC peer {peer}")));
+                    return;
                 };
-                pc.pending_out.push_back(item);
-                if let Some(slot) = self.conns.get_mut(cid) {
-                    *slot = Some(pc);
+                let (connected, can_dial, reason) = match self.peers.get(&id) {
+                    Some(p) if p.connected_epoch.is_some() => (true, false, ""),
+                    Some(p) if !p.caps.transport_v1 => (false, false, "peer does not support p2p-transport-v1"),
+                    Some(p) if p.addrs.is_empty() => (false, false, "peer has no direct QUIC addresses"),
+                    Some(_) => (false, true, ""),
+                    None => (false, false, "unknown direct QUIC peer"),
+                };
+                if connected {
+                    self.open_harness_exchange(id, head, reply, now);
+                } else if !can_dial {
+                    let _ = reply.send(Err(anyhow::anyhow!("direct QUIC send to {peer} refused: {reason}")));
+                } else {
+                    if let Some(state) = self.peers.get_mut(&id) {
+                        state.pending_harness.push_back(PendingHarness { head, reply });
+                    }
+                    self.ensure_connected(&peer, now);
                 }
-                self.by_peer.insert(peer.to_owned(), cid);
-                self.after_conn(cid, now);
             }
-            Err(e) => {
-                if let Some(r) = item.reply {
-                    let _ = r.send(Err(anyhow::anyhow!("direct QUIC connect to {peer} ({addr}): {e:?}")));
+            Cmd::SendConvoRaft { peer, session, bytes } => {
+                let Some(&id) = self.name_to_id.get(&peer) else {
+                    return;
+                };
+                let (mtu, dg_ready, connected) = match self.peers.get(&id) {
+                    Some(p) => (p.path_mtu, p.datagram_ready(), p.connected_epoch.is_some()),
+                    None => return,
+                };
+                let _ = self.outbox.enqueue(id, session, bytes, mtu, dg_ready);
+                if !connected {
+                    self.ensure_connected(&peer, now);
+                }
+            }
+            Cmd::ExchangeReply { exchange, reply_json } => {
+                let ep = self.driver.endpoint();
+                if ep.reply(exchange, &reply_json, None).is_ok() {
+                    ep.end(exchange);
+                } else {
+                    ep.refuse_exchange(exchange, TransportRefusal::Closed);
                 }
             }
         }
     }
 
-    fn on_datagram(&mut self, now: Instant, from: SocketAddr, data: BytesMut) {
-        self.out_buf.clear();
-        let Some(ev) = self.endpoint.handle(now, from, None, None, data, &mut self.out_buf) else {
+    fn remove_peer(&mut self, id: PeerId, now: Instant) {
+        if let Some(mut state) = self.peers.remove(&id) {
+            self.connected_peers.lock().remove(&state.name);
+            self.plane_ready_peers.lock().remove(&state.name);
+            self.failed_until.lock().remove(&state.name);
+            let name = state.name.clone();
+            state.fail_pending_harness(&format!("peer {name} removed from directory"));
+        }
+        self.plane.remove_peer(id);
+        self.fence.min_admitted.remove(&id);
+        self.outbox.forget_peer(id);
+        self.driver.endpoint().disconnect(now, id);
+    }
+
+    fn ensure_connected(&mut self, peer: &str, now: Instant) {
+        let Some(&id) = self.name_to_id.get(peer) else {
             return;
         };
-        match ev {
-            DatagramEvent::Response(t) => {
-                self.replies.push((t.destination, self.out_buf.get(..t.size).unwrap_or_default().to_vec()));
+        let addr = {
+            let Some(state) = self.peers.get_mut(&id) else {
+                return;
+            };
+            if state.connected_epoch.is_some() || state.dialing_until.is_some() {
+                return;
             }
-            DatagramEvent::ConnectionEvent(h, cev) => {
-                let cid = h.0;
-                if let Some(Some(c)) = self.conns.get_mut(cid) {
-                    c.quic.handle_event(cev, self.endpoint.configs_mut());
-                }
-                self.after_conn(cid, now);
+            if !state.caps.transport_v1 {
+                state.fail_pending_harness(&format!("direct QUIC peer {peer} does not support p2p-transport-v1"));
+                return;
             }
-            DatagramEvent::NewConnection(incoming) => {
-                self.out_buf.clear();
-                match self.endpoint.accept(incoming, now, &mut self.out_buf, None, None) {
-                    Ok((handle, quic)) => {
-                        let cid = handle.0;
-                        if self.conns.len() <= cid {
-                            self.conns.resize_with(cid + 1, || None);
-                        }
-                        if let Some(slot) = self.conns.get_mut(cid) {
-                            *slot = Some(PeerConn {
-                                incoming: Arc::clone(&self.incoming),
-                                incarnation: Arc::new(()),
-                                fingerprint: None,
-                                handle,
-                                quic,
-                                peer_name: None,
-                                connected: false,
-                                dial_timed_out: false,
-                                started_at: now,
-                                dial_due: now + DIAL_TIMEOUT,
-                                dirty: false,
-                                pending_out: VecDeque::new(),
-                                streams: HashMap::new(),
-                            });
-                        }
-                        self.after_conn(cid, now);
-                    }
-                    Err(e) => {
-                        if let Some(t) = e.response {
-                            self.replies.push((t.destination, self.out_buf.get(..t.size).unwrap_or_default().to_vec()));
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    fn after_conn(&mut self, cid: usize, now: Instant) {
-        let mut closed_peer: Option<String> = None;
-        let mut newly_identified: Option<String> = None;
-        {
-            let Some(Some(c)) = self.conns.get_mut(cid) else { return };
-            while let Some(ev) = c.quic.poll() {
-                match ev {
-                    QuicEvent::Connected => {
-                        let fingerprint = c.quic.crypto_session().peer_identity()
-                            .and_then(|id| id.downcast::<Vec<CertificateDer<'static>>>().ok())
-                            .and_then(|certs| e2e::fingerprint_of_cert(certs.first()?));
-                        let name = fingerprint.as_ref().and_then(|fp| self.by_fp.lock().get(fp).cloned());
-                        let Some(name) = name.filter(|name| c.peer_name.as_ref().is_none_or(|expected| expected == name)) else {
-                            c.quic.close(now, VarInt::from_u32(0), bytes::Bytes::from_static(b"unknown fleet identity"));
-                            continue;
-                        };
-                        if c.peer_name.is_some() {
-                            self.dial_time.entry(name.clone()).or_default().sample(u64::try_from(now.saturating_duration_since(c.started_at).as_millis()).unwrap_or(u64::MAX));
-                        }
-                        c.fingerprint = fingerprint;
-                        c.connected = true;
-                        c.peer_name = Some(name.clone());
-                        newly_identified = Some(name.clone());
-                        self.failed_until.lock().remove(&name);
-                        if self.connected_peers.lock().insert(name.clone()) && let Some(outbox)=self.starts.get().and_then(std::sync::Weak::upgrade) {outbox.linked(&name);}
-                        open_pending_streams(c);
-                    }
-                    QuicEvent::Stream(StreamEvent::Available { .. }) if c.connected => open_pending_streams(c),
-                    QuicEvent::Stream(StreamEvent::Finished { id }) => {
-                        if let Some(sb) = c.streams.get_mut(&id) {
-                            // QUIC now knows the peer has the complete frame. Bytes retained
-                            // for retransmission counted against the budget until this event.
-                            if let Some(charge) = &mut sb.send_charge { charge.wrote(); }
-                            if sb.reply.is_none() { c.streams.remove(&id); }
-                        }
-                    }
-                    QuicEvent::Stream(StreamEvent::Stopped { id, .. }) => {
-                        let _ = c.quic.send_stream(id).reset(VarInt::from_u32(0));
-                        if let Some(sb) = c.streams.remove(&id) && let Some(reply) = sb.reply {
-                            let _ = reply.send(Err(anyhow::anyhow!("destination stopped QUIC stream")));
-                        }
-                    }
-                    QuicEvent::Stream(StreamEvent::Opened { dir }) => {
-                        while let Some(s) = c.quic.streams().accept(dir) {
-                            c.streams.insert(
-                                s,
-                                StreamBuf {
-                                    send_charge: None,
-                                    read_room: ReadRoom { room: Arc::clone(&c.incoming), bytes: 0 },
-                                    write: Vec::new(),
-                                    write_pos: 0,
-                                    finish_write: false,
-                                    read: Vec::new(),
-                                    reply: None,
-                                    inbound: true,
-                                    dispatched: false,
-                                },
-                            );
-                            drain_stream_read(cid, s, c, &self.harness_send, &self.convo_raft, &self.cmd_tx, &self.wake);
-                        }
-                    }
-                    QuicEvent::Stream(StreamEvent::Readable { id }) => {
-                        drain_stream_read(cid, id, c, &self.harness_send, &self.convo_raft, &self.cmd_tx, &self.wake);
-                    }
-                    QuicEvent::Stream(StreamEvent::Writable { id }) => {
-                        if let Some(sb) = c.streams.get_mut(&id) && !flush_stream_write(&mut c.quic, id, sb) { c.streams.remove(&id); }
-                    }
-                    QuicEvent::ConnectionLost { .. } => {
-                        c.connected = false;
-                        c.dial_timed_out = true;
-                        closed_peer = c.peer_name.clone();
-                        for p in c.pending_out.drain(..) {
-                            if let Some(r) = p.reply {
-                                let _ = r.send(Err(anyhow::anyhow!("direct QUIC connection terminated")));
-                            }
-                        }
-                        for (_, mut sb) in c.streams.drain() {
-                            if let Some(r) = sb.reply.take() {
-                                let _ = r.send(Err(anyhow::anyhow!("direct QUIC stream closed before reply")));
-                            }
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            while let Some(ev) = c.quic.poll_endpoint_events() {
-                if let Some(back) = self.endpoint.handle_event(c.handle, ev) {
-                    c.quic.handle_event(back, self.endpoint.configs_mut());
-                }
-            }
-            if c.quic.is_drained() {
-                closed_peer = closed_peer.or_else(|| c.peer_name.clone());
-                if let Some(slot) = self.conns.get_mut(cid) {
-                    *slot = None;
-                }
-            }
-        }
-        if let Some(name) = newly_identified {
-            // A restarted member proves the same pin on a new connection while its dead
-            // path can still look established until QUIC's idle timeout. Send fresh frames
-            // on the newer authenticated path. Existing streams finish on their own path.
-            let current = self.by_peer.get(&name).and_then(|i| self.conns.get(*i)?.as_ref());
-            let new = self.conns.get(cid).and_then(Option::as_ref);
-            if let Some(new) = new && current.is_none_or(|old| !old.connected || new.started_at >= old.started_at) {
-                self.by_peer.insert(name, cid);
-            }
-        }
-        if let Some(name) = closed_peer && self.by_peer.get(&name) == Some(&cid) {
-            // Crossed dials can leave another healthy authenticated path to the same peer.
-            let other = self.conns.iter().enumerate().filter_map(|(id, slot)| {
-                let peer = slot.as_ref()?;
-                (peer.connected && !peer.quic.is_closed() && peer.peer_name.as_deref() == Some(&name)).then_some((peer.started_at,id))
-            }).max();
-            if let Some((_, id)) = other {
-                self.by_peer.insert(name.clone(), id);
-                self.failed_until.lock().remove(&name);
-            } else {
-                self.by_peer.remove(&name);
-                self.connected_peers.lock().remove(&name);
-            }
-        }
-        self.mark(cid);
-    }
-
-    fn mark(&mut self, cid: usize) {
-        if let Some(Some(c)) = self.conns.get_mut(cid)
-            && !c.dirty
-        {
-            c.dirty = true;
-            self.dirty.push_back(cid);
-        }
-    }
-
-    fn poll_transmit(&mut self, now: Instant) -> Option<hyper_quic::Transmit> {
-        while let Some(cid) = self.dirty.pop_front() {
-            let Some(Some(c)) = self.conns.get_mut(cid) else { continue };
-            self.out_buf.clear();
-            let t = c.quic.poll_transmit(now, 1, &mut self.out_buf, self.endpoint.configs());
-            match t {
-                Some(t) => {
-                    self.dirty.push_back(cid);
-                    return Some(t);
-                }
-                None => c.dirty = false,
-            }
-        }
-        None
-    }
-
-    fn next_timeout(&mut self) -> Option<Instant> {
-        self.conns
-            .iter_mut()
-            .filter_map(|c| {
-                let c = c.as_mut()?;
-                let quic_due = c.quic.poll_timeout();
-                let dial_due = (!c.connected && !c.dial_timed_out).then_some(c.dial_due);
-                match (quic_due, dial_due) {
-                    (Some(a), Some(b)) => Some(a.min(b)),
-                    (a, b) => a.or(b),
-                }
-            })
-            .min()
-    }
-}
-
-fn open_pending_streams(c: &mut PeerConn) {
-    for _ in 0..c.pending_out.len() {
-        let Some(item) = c.pending_out.pop_front() else { break };
-        if item.reply.as_ref().is_some_and(oneshot::Sender::is_canceled) { continue; }
-        let dir = if item.reply.is_some() { Dir::Bi } else { Dir::Uni };
-        let Some(stream_id) = c.quic.streams().open(dir) else {
-            // Stream credit temporarily full: put back at front and retry when stream closes.
-            c.pending_out.push_back(item);
-            continue;
+            let Some(addr) = state.next_dial_addr() else {
+                state.fail_pending_harness(&format!("direct QUIC peer {peer} has no direct addresses"));
+                return;
+            };
+            state.dialing_until = Some(now + DIAL_TIMEOUT);
+            addr
         };
-        let mut sb = StreamBuf {
-            send_charge: Some(item.payload.charge),
-            read_room: ReadRoom { room: Arc::clone(&c.incoming), bytes: 0 },
-            write: item.payload.data,
-            write_pos: 0,
-            finish_write: true,
-            read: Vec::new(),
-            reply: item.reply,
-            inbound: false,
-            dispatched: false,
-        };
-        if !flush_stream_write(&mut c.quic, stream_id, &mut sb) { continue; }
-        c.streams.insert(stream_id, sb);
-    }
-}
-
-fn flush_stream_write(quic: &mut Connection, id: StreamId, sb: &mut StreamBuf) -> bool {
-    while sb.write_pos < sb.write.len() {
-        let slice = sb.write.get(sb.write_pos..).unwrap_or_default();
-        match quic.send_stream(id).write(slice) {
-            Ok(0) | Err(WriteError::Blocked) => return true,
-            Ok(n) => sb.write_pos = sb.write_pos.saturating_add(n),
-            Err(e) => {
-                if let Some(reply) = sb.reply.take() { let _ = reply.send(Err(anyhow::anyhow!("QUIC stream write failed: {e:?}"))); }
-                sb.write = Vec::new();
-                sb.write_pos = 0;
-                sb.finish_write = false;
-                return false;
-            }
-        }
-    }
-    if sb.finish_write {
-        if quic.send_stream(id).finish().is_err() { return false; }
-        sb.write = Vec::new();
-        sb.write_pos = 0;
-        sb.finish_write = false;
-    }
-    true
-}
-
-fn drain_stream_read(
-    conn_id: usize,
-    stream_id: StreamId,
-    c: &mut PeerConn,
-    harness_send: &Option<crate::memory::queue::Sender<HarnessSendAsk>>,
-    convo_raft: &Option<crate::memory::queue::Sender<ConvoRaftIn>>,
-    cmd_tx: &crate::memory::queue::Sender<Cmd>,
-    wake: &Arc<crate::rt::Notify>,
-) {
-    let mut fin = false;
-    let mut reset = false;
-    {
-        let Some(sb) = c.streams.get_mut(&stream_id) else { return };
-        let mut recv = c.quic.recv_stream(stream_id);
-        if let Ok(mut chunks) = recv.read(true) {
-            loop {
-                match chunks.next(64 << 10) {
-                    Ok(Some(chunk)) => {
-                        let len = sb.read.len().saturating_add(chunk.bytes.len());
-                        if len > MAX_STREAM_PAYLOAD + 5 {
-                            reset = true;
-                            break;
-                        }
-                        if len > sb.read_room.bytes {
-                            let to = len.next_power_of_two().min(MAX_STREAM_PAYLOAD + 5);
-                            if !sb.read_room.room.try_take(to - sb.read_room.bytes) { reset = true; break; }
-                            sb.read_room.bytes = to;
-                            if sb.read.try_reserve_exact(to - sb.read.len()).is_err() { reset = true; break; }
-                        }
-                        sb.read.extend_from_slice(&chunk.bytes);
-                    }
-                    Ok(None) => {
-                        fin = true;
-                        break;
-                    }
-                    Err(ReadError::Blocked) => break,
-                    Err(ReadError::Reset(_)) => {
-                        reset = true;
-                        break;
-                    }
-                }
-            }
-            let _ = chunks.finalize();
-        }
-    }
-    if reset {
-        let _ = c.quic.recv_stream(stream_id).stop(VarInt::from_u32(0));
-        if stream_id.dir() == Dir::Bi { let _ = c.quic.send_stream(stream_id).reset(VarInt::from_u32(0)); }
-        if let Some(mut sb) = c.streams.remove(&stream_id)
-            && let Some(r) = sb.reply.take()
+        if let Err(err) = self.driver.endpoint().connect(now, id, addr)
+            && let Some(state) = self.peers.get_mut(&id)
         {
-            let _ = r.send(Err(anyhow::anyhow!("direct QUIC stream reset by peer")));
+            state.dialing_until = None;
+            state.fail_pending_harness(&format!("direct QUIC dial {peer} refused: {err:?}"));
         }
-        return;
     }
-    if !fin { return; }
-    let Some(sb) = c.streams.get_mut(&stream_id) else { return };
-    if sb.dispatched {
-        return;
-    }
-    sb.dispatched = true;
-    if !sb.inbound {
-        // Client side received reply to HarnessSend.
-        let reply = parse_reply(&sb.read);
-        if let Ok(P2pSendReply::Started { status, .. }) = &reply {
-            tracing::debug!(target: "kiln.session_latency", peer = c.peer_name.as_deref(), status,
-                rtt_ns = c.quic.rtt().as_nanos(), "direct session start reply");
-        }
-        if let Some(tx) = sb.reply.take() {
-            let _ = tx.send(reply);
-        }
-        c.streams.remove(&stream_id);
-        return;
-    }
-    // Server side received complete inbound stream from peer.
-    let Some(from) = c.peer_name.clone().filter(|_| c.connected && !c.quic.is_closed()) else {
-        c.streams.remove(&stream_id);
-        return;
-    };
-    let read = std::mem::take(&mut sb.read);
-    let room = Arc::clone(&c.incoming);
-    let admitted = std::mem::replace(&mut sb.read_room, ReadRoom { room: room.clone(), bytes: 0 });
-    let decoded = read.split_first().and_then(|(&kind, rest)| {
-        let (head, body) = rest.split_at_checked(4)?;
-        let len = usize::try_from(u32::from_be_bytes(head.try_into().ok()?)).ok()?;
-        (body.len() == len && matches!((kind, stream_id.dir()), (KIND_HARNESS_SEND, Dir::Bi) | (KIND_CONVO_RAFT, Dir::Uni))).then_some((kind, body))
-    });
-    let Some((kind, body)) = decoded else {
-        if stream_id.dir() == Dir::Bi { let _ = c.quic.send_stream(stream_id).reset(VarInt::from_u32(0)); }
-        c.streams.remove(&stream_id);
-        return;
-    };
-    match kind {
-        KIND_HARNESS_SEND => {
-            let parsed = postcard::from_bytes::<DirectHarnessSend>(body);
-            match (parsed, harness_send) {
-                (Ok(ask), Some(tx)) => {
-                    let (rtx, rrx) = oneshot::channel();
-                    let sent = tx.try_send(HarnessSendAsk { from, session: ask.session, epoch: ask.epoch, json: ask.json, reply: rtx, _room: Some(admitted) }).is_ok();
-                    let incarnation = Arc::clone(&c.incarnation);
-                    let (cmd_tx, wake) = (cmd_tx.clone(), Arc::clone(wake));
-                    if sent {
-                        crate::rt::spawn(async move {
-                            let reply = match crate::rt::timeout(REQUEST_WAIT, rrx).await {
-                                Ok(Ok(reply)) => reply,
-                                Ok(Err(_)) => P2pSendReply::Error { why: "target runner dropped send".into() },
-                                Err(_) => P2pSendReply::Error { why: "timed out waiting for target receipt; retry with the same message id".into() },
-                            };
-                            let _ = cmd_tx.try_send(Cmd::StreamReply { conn_id, incarnation, stream_id, frame: frame_reply(&reply, room) });
-                            wake.notify();
-                        });
-                    } else {
-                        if !write_reply(&mut c.quic, stream_id, sb, frame_reply(&P2pSendReply::Error { why: "target runner queue full".into() }, room)) { c.streams.remove(&stream_id); }
-                    }
-                }
-                (Ok(_), None) => {
-                    if !write_reply(&mut c.quic, stream_id, sb, frame_reply(&P2pSendReply::NoSession, room)) { c.streams.remove(&stream_id); }
-                }
-                (Err(e), _) => {
-                    if !write_reply(&mut c.quic, stream_id, sb, frame_reply(&P2pSendReply::Error { why: format!("malformed direct QUIC send: {e}") }, room)) { c.streams.remove(&stream_id); }
-                }
-            }
-        }
-        KIND_CONVO_RAFT => {
-            if let Ok(msg) = postcard::from_bytes::<DirectConvoRaft>(body)
-                && msg.from == from
-                && let Some(tx) = convo_raft
+
+    fn check_dial_timeouts(&mut self, now: Instant) {
+        let mut expired = Vec::new();
+        for (&id, state) in &self.peers {
+            if let Some(due) = state.dialing_until
+                && now >= due
+                && state.connected_epoch.is_none()
             {
-                let _ = tx.try_send(ConvoRaftIn { from, session: msg.session, bytes: msg.bytes, _room: Some(admitted) });
+                expired.push(id);
             }
-            c.streams.remove(&stream_id);
         }
-        _ => {
-            c.streams.remove(&stream_id);
+        for id in expired {
+            if let Some(state) = self.peers.get_mut(&id) {
+                state.dialing_until = None;
+                self.failed_until.lock().insert(state.name.clone(), Instant::now() + DIAL_TIMEOUT);
+                for p in state.pending_harness.drain(..) {
+                    let _ = p
+                        .reply
+                        .send(Err(anyhow::anyhow!("direct QUIC dial to {} timed out", state.name)));
+                }
+            }
+            self.driver.endpoint().disconnect(now, id);
         }
     }
-}
 
-fn parse_reply(buf: &[u8]) -> anyhow::Result<P2pSendReply> {
-    let head = buf.first_chunk::<4>().ok_or_else(|| anyhow::anyhow!("short direct QUIC reply"))?;
-    let len = usize::try_from(u32::from_be_bytes(*head))?;
-    let body = buf.get(4..).filter(|body| body.len() == len).ok_or_else(|| anyhow::anyhow!("bad direct QUIC reply length"))?;
-    serde_json::from_slice(body).context("decode direct QUIC P2pSendReply")
+    fn open_harness_exchange(
+        &mut self,
+        peer: PeerId,
+        head: Vec<u8>,
+        reply: oneshot::Sender<anyhow::Result<P2pSendReply>>,
+        now: Instant,
+    ) {
+        if reply.is_canceled() {
+            return;
+        }
+        let Ok(deadline) = Progress::new(REQUEST_WAIT) else {
+            let _ = reply.send(Err(anyhow::anyhow!("invalid progress deadline")));
+            return;
+        };
+        match self.driver.endpoint().open(now, peer, P2pKind::HarnessSend, &head, None, deadline) {
+            Ok(exchange) => {
+                self.outbound_exchanges.insert(exchange, reply);
+            }
+            Err(err) => {
+                let _ = reply.send(Err(anyhow::anyhow!("direct QUIC open exchange refused: {err:?}")));
+            }
+        }
+    }
+
+    fn handle_transport_event(&mut self, event: TransportEvent<P2pClasses>, now: Instant) {
+        match event {
+            TransportEvent::Connected { peer, role, epoch } => {
+                self.on_connected(peer, role, epoch, now);
+            }
+            TransportEvent::Frame { peer, lane, kind, frame } => {
+                let data = frame.bytes().to_vec();
+                self.driver.endpoint().release(frame);
+                self.on_lane_frame(peer, lane, kind, &data, now);
+            }
+            TransportEvent::LaneRoom { peer, lane, .. } => {
+                if let Some(state) = self.peers.get_mut(&peer) {
+                    if lane == LANE_RAFT_DATA {
+                        state.data_lane_full = false;
+                    } else if lane == LANE_SNAPSHOT_BULK {
+                        state.snap_lane_full = false;
+                    }
+                }
+            }
+            TransportEvent::Request { exchange, peer, kind: P2pKind::HarnessSend, .. } => {
+                self.on_harness_request(exchange, peer);
+            }
+            TransportEvent::Request { exchange, .. } => {
+                self.driver.endpoint().refuse_exchange(exchange, TransportRefusal::Kind);
+            }
+            TransportEvent::Reply { exchange, .. } => {
+                let parsed = self
+                    .driver
+                    .endpoint()
+                    .head(exchange)
+                    .ok_or_else(|| anyhow::anyhow!("missing direct QUIC reply header"))
+                    .and_then(|head| {
+                        serde_json::from_slice::<P2pSendReply>(head)
+                            .context("decode direct QUIC P2pSendReply")
+                    });
+                self.driver.endpoint().end(exchange);
+                if let Some(tx) = self.outbound_exchanges.remove(&exchange) {
+                    let _ = tx.send(parsed);
+                }
+            }
+            TransportEvent::Refused { exchange, refusal, by_peer } => {
+                if let Some(tx) = self.outbound_exchanges.remove(&exchange) {
+                    let _ = tx.send(Err(anyhow::anyhow!(
+                        "direct QUIC exchange refused ({refusal:?}, by_peer={by_peer})"
+                    )));
+                }
+            }
+            TransportEvent::Closed { peer, epoch, .. } => {
+                if let Some(state) = self.peers.get_mut(&peer) {
+                    state.live_conns.retain(|c| c.quic_epoch != epoch);
+                    if state.connected_epoch == Some(epoch) {
+                        state.connected_epoch = None;
+                        state.installed_epoch = None;
+                        state.epoch_sent = 0;
+                        state.plane_addr = None;
+                        state.data_lane_full = false;
+                        state.snap_lane_full = false;
+                        self.connected_peers.lock().remove(&state.name);
+                        self.plane_ready_peers.lock().remove(&state.name);
+                    }
+                }
+            }
+            TransportEvent::Unreachable { peer, refusal } => {
+                if let Some(state) = self.peers.get_mut(&peer) {
+                    state.dialing_until = None;
+                    if state.connected_epoch.is_none() {
+                        self.failed_until
+                            .lock()
+                            .insert(state.name.clone(), Instant::now() + DIAL_TIMEOUT);
+                        for p in state.pending_harness.drain(..) {
+                            let _ = p.reply.send(Err(anyhow::anyhow!(
+                                "direct QUIC peer {} unreachable ({refusal:?})",
+                                state.name
+                            )));
+                        }
+                    }
+                }
+            }
+            TransportEvent::BodyReady { .. }
+            | TransportEvent::Writable { .. }
+            | TransportEvent::Degrading { .. }
+            | TransportEvent::Progressing { .. } => {}
+        }
+    }
+
+    fn on_connected(&mut self, peer: PeerId, role: PeerRole, epoch: u64, now: Instant) {
+        let Some(peer_name) = self.driver.endpoint().directory().name_of(peer).map(str::to_owned) else {
+            return;
+        };
+        let mut secret = [0u8; SECRET_BYTES];
+        let mut conn_tag = [0u8; 8];
+        let secret_ok = self
+            .driver
+            .endpoint()
+            .export_keying_material(peer, EXPORTER_LABEL, b"", &mut secret)
+            .is_ok();
+        let tag_ok = self
+            .driver
+            .endpoint()
+            .export_keying_material(peer, PLANE_BIND_LABEL, b"", &mut conn_tag)
+            .is_ok();
+        let path_mtu = self
+            .driver
+            .endpoint()
+            .path(peer)
+            .map_or(UNMEASURED_DATAGRAM_BYTES, |p| usize::from(p.max_datagram));
+        self.established_buf.clear();
+        self.driver.endpoint().established(&mut self.established_buf);
+
+        let caps = self.caps_by_name.get(&peer_name).copied().unwrap_or_default();
+        self.name_to_id.insert(peer_name.clone(), peer);
+        let canonical = is_canonical_role(self.local_id, peer, role);
+        let ep = self.driver.endpoint();
+        let state = self
+            .peers
+            .entry(peer)
+            .or_insert_with(|| PeerState::new(peer_name.clone(), Vec::new(), caps));
+        state.live_conns.retain(|c| c.quic_epoch != epoch && ep.connection_live(peer, c.quic_epoch));
+        // Resolve the exact remote SocketAddr belonging to this newly established connection rather
+        // than picking an arbitrary slot from `established_buf` when 2 connections coexist.
+        let remote_addr = self
+            .established_buf
+            .iter()
+            .filter(|(id, _)| *id == peer)
+            .map(|(_, addr)| *addr)
+            .find(|addr| !state.live_conns.iter().any(|c| c.remote_addr == Some(*addr)))
+            .or_else(|| self.established_buf.iter().rev().find(|(id, _)| *id == peer).map(|(_, a)| *a));
+
+        state.connected_epoch = Some(epoch);
+        state.dialing_until = None;
+        state.path_mtu = path_mtu;
+        state.data_lane_full = false;
+        state.snap_lane_full = false;
+        // Re-bind the datagram plane on every new QUIC epoch so a restarted peer immediately
+        // switches to its new UDP port and fresh exporter keys (frames during the 1-RTT bind ride
+        // QUIC LANE_RAFT_DATA seamlessly onto the new connection). Keep all live connections'
+        // secrets in `live_conns` so simultaneous mutual dials converge deterministically.
+        state.installed_epoch = None;
+        state.epoch_sent = 0;
+        state.plane_addr = None;
+        let min_epoch = state.local_min_epoch;
+        if secret_ok && tag_ok {
+            state.live_conns.retain(|c| c.conn_tag != conn_tag);
+            state.live_conns.push(LiveConn {
+                quic_epoch: epoch,
+                conn_tag,
+                secret,
+                sent_min_epoch: min_epoch,
+                canonical,
+                remote_addr,
+                rekey: 0,
+                pending_rekey: None,
+            });
+            while state.live_conns.len() > 2 {
+                state.live_conns.remove(0);
+            }
+        }
+        let pending: Vec<PendingHarness> = state.pending_harness.drain(..).collect();
+
+        self.connected_peers.lock().insert(peer_name.clone());
+        self.plane_ready_peers.lock().remove(&peer_name);
+        self.failed_until.lock().remove(&peer_name);
+        if let Some(outbox) = self.starts.get().and_then(std::sync::Weak::upgrade) {
+            outbox.linked(&peer_name);
+        }
+
+        // Send PlaneHello over LANE_CONTROL so both ends install the exact same shared epoch and
+        // learn each other's dedicated UDP PlaneSocket port.
+        if secret_ok && tag_ok {
+            self.send_plane_hello(peer, conn_tag, min_epoch, 0);
+        }
+
+        for item in pending {
+            self.open_harness_exchange(peer, item.head, item.reply, now);
+        }
+    }
+
+    fn send_plane_hello(&mut self, peer: PeerId, conn_tag: [u8; 8], min_epoch: u32, rekey: u32) -> bool {
+        let hello = PlaneHello {
+            conn_tag,
+            plane_port: self.plane_addr.port(),
+            min_epoch,
+            run: self.liveness.as_ref().map_or(0, super::heartbeat::Plane::local_run),
+            plane_addrs: self.plane_advertised.clone(),
+            rekey,
+        };
+        let Ok(encoded) = postcard::to_allocvec(&hello) else {
+            return false;
+        };
+        self.driver
+            .endpoint()
+            .send_frame(peer, LANE_CONTROL, P2pKind::PlaneHello, &encoded)
+            .is_ok()
+    }
+
+    fn on_lane_frame(&mut self, peer: PeerId, lane: u32, kind: P2pKind, data: &[u8], now: Instant) {
+        match (lane, kind) {
+            (LANE_CONTROL, P2pKind::PlaneHello) => {
+                let Ok(hello) = postcard::from_bytes::<PlaneHello>(data) else {
+                    return;
+                };
+                self.on_plane_hello(peer, hello, now);
+            }
+            (LANE_RAFT_DATA, P2pKind::RaftData) | (LANE_SNAPSHOT_BULK, P2pKind::SnapshotBulk) => {
+                let Some(from) = self.peers.get(&peer).map(|p| p.name.clone()) else {
+                    return;
+                };
+                let Some((session, raft)) = decode_lane_convo_raft(data) else {
+                    return;
+                };
+                self.deliver_convo_raft(from, session, raft);
+            }
+            _ => {}
+        }
+    }
+
+    fn on_plane_hello(&mut self, peer: PeerId, hello: PlaneHello, now: Instant) {
+        let (conn_idx, current_connected_epoch, unkeyed) = match self.peers.get(&peer) {
+            Some(state) => (
+                state.live_conns.iter().position(|c| c.conn_tag == hello.conn_tag),
+                state.connected_epoch,
+                state.installed_epoch.is_none(),
+            ),
+            None => return,
+        };
+        let Some(conn_idx) = conn_idx else {
+            // If both ends coalesced their first simultaneous-dial `Event::Connected` in the same
+            // poll turn, neither has the other's `conn_tag`. Have the non-canonical side reset so
+            // the canonical dialer (`local_id < peer`) converges cleanly on a single connection.
+            if unkeyed && self.local_id > peer {
+                self.driver.endpoint().disconnect(now, peer);
+            }
+            return;
+        };
+
+        let mut rekey_secret = [0u8; SECRET_BYTES];
+        if hello.rekey > 0 {
+            let matches_current = self
+                .peers
+                .get(&peer)
+                .and_then(|s| s.live_conns.get(conn_idx))
+                .is_some_and(|c| current_connected_epoch == Some(c.quic_epoch) && hello.rekey >= c.rekey);
+            if !matches_current {
+                return;
+            }
+            if self
+                .driver
+                .endpoint()
+                .export_keying_material(peer, EXPORTER_LABEL, &hello.rekey.to_be_bytes(), &mut rekey_secret)
+                .is_err()
+            {
+                return;
+            }
+        }
+
+        let dg_role = datagram_role_for(self.local_id, peer);
+        let mut echo: Option<(u32, u32)> = None;
+        let (peer_name, target_addr, is_ready) = {
+            let Some(state) = self.peers.get_mut(&peer) else {
+                return;
+            };
+            let local_min = state.local_min_epoch;
+            let Some(conn) = state.live_conns.get_mut(conn_idx) else {
+                return;
+            };
+            let (secret, agreed_min) = if hello.rekey == 0 {
+                (conn.secret, conn.sent_min_epoch.max(hello.min_epoch).max(1))
+            } else {
+                let agreed = match conn.pending_rekey {
+                    Some((rekey_gen, sent_min)) if rekey_gen == hello.rekey => sent_min.max(hello.min_epoch).max(1),
+                    _ => {
+                        let agreed = local_min.max(hello.min_epoch).max(1);
+                        echo = Some((agreed, hello.rekey));
+                        agreed
+                    }
+                };
+                (rekey_secret, agreed)
+            };
+            // Canonical connections occupy odd epochs (`2k + 1`) and non-canonical connections
+            // occupy even epochs (`2k`), so simultaneous mutual dials never tie and both ends
+            // always converge to the exact same `(secret, shared_epoch)` regardless of message order.
+            let shared_epoch = agreed_min.saturating_mul(2).saturating_add(u32::from(conn.canonical));
+            if state.installed_epoch.is_some_and(|cur| shared_epoch <= cur) {
+                return;
+            }
+            if self
+                .plane
+                .install_epoch(peer, shared_epoch, &ExporterSecret::new(secret), dg_role)
+                .is_err()
+            {
+                return;
+            }
+            let _ = self.plane.set_path(peer, state.path_mtu);
+            self.fence.min_admitted.insert(peer, shared_epoch);
+            let conn_remote_ip = conn.remote_addr.map(|a| a.ip());
+            if hello.rekey > 0 {
+                conn.rekey = hello.rekey;
+                conn.pending_rekey = None;
+            }
+            state.installed_epoch = Some(shared_epoch);
+            state.epoch_sent = 0;
+            state.local_min_epoch = (shared_epoch / 2).saturating_add(1);
+
+            let target_addr = conn_remote_ip
+                .filter(|ip| !ip.is_unspecified())
+                .map(|ip| SocketAddr::new(ip, hello.plane_port))
+                .or_else(|| hello.plane_addrs.first().copied())
+                .or_else(|| state.addrs.first().map(|a| SocketAddr::new(a.ip(), hello.plane_port)));
+            state.plane_addr = target_addr;
+            (state.name.clone(), target_addr, state.datagram_ready())
+        };
+
+        if is_ready {
+            self.plane_ready_peers.lock().insert(peer_name);
+        } else {
+            self.plane_ready_peers.lock().remove(&peer_name);
+        }
+
+        if let Some((agreed_min, rekey)) = echo {
+            let _ = self.send_plane_hello(peer, hello.conn_tag, agreed_min, rekey);
+        }
+
+        if let Some(lp) = &mut self.liveness {
+            lp.note_peer_run(peer, hello.run);
+            if let Some(addr) = target_addr {
+                lp.note_peer_plane_addr(peer, addr);
+            }
+        }
+    }
+
+    fn initiate_rekey(&mut self, peer: PeerId, now: Instant, exhausted: bool) {
+        let live_attempt = self.peers.get_mut(&peer).and_then(|state| {
+            let cur_epoch = state.connected_epoch?;
+            let min_epoch = state.local_min_epoch;
+            let conn = state.live_conns.iter_mut().find(|c| c.quic_epoch == cur_epoch)?;
+            if conn.pending_rekey.is_some() && !exhausted {
+                return None;
+            }
+            let next_rekey = conn.rekey.saturating_add(1);
+            if next_rekey == conn.rekey {
+                return None;
+            }
+            conn.pending_rekey = Some((next_rekey, min_epoch));
+            Some((conn.conn_tag, min_epoch, next_rekey))
+        });
+
+        if let Some((conn_tag, min_epoch, next_rekey)) = live_attempt {
+            if self.send_plane_hello(peer, conn_tag, min_epoch, next_rekey) {
+                return;
+            }
+            if let Some(state) = self.peers.get_mut(&peer)
+                && let Some(conn) = state.live_conns.iter_mut().find(|c| c.conn_tag == conn_tag)
+            {
+                conn.pending_rekey = None;
+            }
+        }
+
+        if exhausted {
+            let peer_name = self.peers.get_mut(&peer).map(|state| {
+                state.connected_epoch = None;
+                state.live_conns.clear();
+                state.installed_epoch = None;
+                state.epoch_sent = 0;
+                state.plane_addr = None;
+                state.name.clone()
+            });
+            self.plane.remove_peer(peer);
+            self.driver.endpoint().disconnect(now, peer);
+            if let Some(name) = peer_name {
+                self.connected_peers.lock().remove(&name);
+                self.plane_ready_peers.lock().remove(&name);
+                self.ensure_connected(&name, now);
+            }
+        }
+    }
+
+    fn on_harness_request(&mut self, exchange: ExchangeId, peer: PeerId) {
+        let Some(from) = self.peers.get(&peer).map(|p| p.name.clone()) else {
+            self.driver.endpoint().refuse_exchange(exchange, TransportRefusal::Identity);
+            return;
+        };
+        let Some(head) = self.driver.endpoint().head(exchange) else {
+            self.driver.endpoint().refuse_exchange(exchange, TransportRefusal::Closed);
+            return;
+        };
+        let parsed = postcard::from_bytes::<DirectHarnessSend>(head);
+        let reply_immediate = |ep: &mut Endpoint<P2pClasses, Fixed, P2pBook>, reply: &P2pSendReply| {
+            if let Ok(json) = serde_json::to_vec(reply)
+                && ep.reply(exchange, &json, None).is_ok()
+            {
+                ep.end(exchange);
+            } else {
+                ep.refuse_exchange(exchange, TransportRefusal::Closed);
+            }
+        };
+        match (parsed, &self.harness_send) {
+            (Ok(ask), Some(tx)) => {
+                let retained = ask
+                    .json
+                    .capacity()
+                    .saturating_add(ask.session.capacity())
+                    .saturating_add(from.capacity())
+                    .saturating_add(size_of::<HarnessSendAsk>());
+                let Some(room) = ReadRoom::take(&self.incoming, retained) else {
+                    reply_immediate(
+                        self.driver.endpoint(),
+                        &P2pSendReply::Error { why: "target runner receive budget full".into() },
+                    );
+                    return;
+                };
+                let (rtx, rrx) = oneshot::channel();
+                let sent = tx
+                    .try_send(HarnessSendAsk {
+                        from,
+                        session: ask.session,
+                        epoch: ask.epoch,
+                        json: ask.json,
+                        reply: rtx,
+                        _room: Some(room),
+                    })
+                    .is_ok();
+                if sent {
+                    let cmd_tx = self.cmd_tx.clone();
+                    let wake = Arc::clone(&self.wake);
+                    crate::rt::spawn(async move {
+                        let reply = match crate::rt::timeout(REQUEST_WAIT, rrx).await {
+                            Ok(Ok(r)) => r,
+                            Ok(Err(_)) => {
+                                P2pSendReply::Error { why: "target runner dropped send".into() }
+                            }
+                            Err(_) => P2pSendReply::Error {
+                                why: "timed out waiting for target receipt; retry with the same message id".into(),
+                            },
+                        };
+                        let reply_json = serde_json::to_vec(&reply).unwrap_or_default();
+                        let _ = cmd_tx.try_send(Cmd::ExchangeReply { exchange, reply_json });
+                        wake.notify();
+                    });
+                } else {
+                    reply_immediate(
+                        self.driver.endpoint(),
+                        &P2pSendReply::Error { why: "target runner queue full".into() },
+                    );
+                }
+            }
+            (Ok(_), None) => reply_immediate(self.driver.endpoint(), &P2pSendReply::NoSession),
+            (Err(e), _) => reply_immediate(
+                self.driver.endpoint(),
+                &P2pSendReply::Error { why: format!("malformed direct QUIC send: {e}") },
+            ),
+        }
+    }
+
+    fn handle_plane_message(
+        &mut self,
+        sender: PeerId,
+        from_addr: SocketAddr,
+        stamp: u64,
+        msg: &[u8],
+    ) {
+        let Some((&tag, body)) = msg.split_first() else {
+            return;
+        };
+        // Update peer's observed PlaneSocket source address on any authenticated datagram (NAT
+        // traversal / port rebinding).
+        if let Some(state) = self.peers.get_mut(&sender)
+            && state.plane_addr != Some(from_addr)
+        {
+            state.plane_addr = Some(from_addr);
+        }
+
+        match tag {
+            DG_TAG_LIVENESS => {
+                if let Some(lp) = &mut self.liveness {
+                    lp.receive_liveness(sender, from_addr, stamp, body);
+                }
+            }
+            DG_TAG_SWIM => {
+                if let Some(lp) = &mut self.liveness {
+                    for (hint_peer, hint_addr) in lp.receive_swim(sender, body) {
+                        if let Some(p) = self.peers.get_mut(&hint_peer)
+                            && p.plane_addr.is_none()
+                        {
+                            p.plane_addr = Some(hint_addr);
+                        }
+                    }
+                }
+            }
+            DG_TAG_CONVO_RAFT => {
+                let Some(from) = self.peers.get(&sender).map(|p| p.name.clone()) else {
+                    return;
+                };
+                let Some((session, raft)) = decode_dg_convo_raft(body) else {
+                    return;
+                };
+                self.deliver_convo_raft(from, session, raft);
+            }
+            _ => {}
+        }
+    }
+
+    fn deliver_convo_raft(&self, from: String, session: &str, raft: &[u8]) {
+        let Some(tx) = &self.convo_raft else {
+            return;
+        };
+        let retained = raft
+            .len()
+            .saturating_add(session.len())
+            .saturating_add(from.len())
+            .saturating_add(size_of::<ConvoRaftIn>());
+        let Some(room) = ReadRoom::take(&self.incoming, retained) else {
+            return;
+        };
+        let _ = tx.try_send(ConvoRaftIn {
+            from,
+            session: session.to_owned(),
+            bytes: raft.to_vec(),
+            _room: Some(room),
+        });
+    }
+
+    fn drive_liveness_and_flush(&mut self, now: Instant) {
+        let now_ns = self.now_ns();
+        let mut more_work = false;
+        if let Some(lp) = &mut self.liveness {
+            lp.drive(now_ns, false);
+            more_work |= lp.queue_into_plane(&mut self.plane);
+        }
+
+        // Refresh measured path MTUs from hyper-transport and pack pending Raft control/small
+        // appends into `hyper_datagram::Plane`, flushing packed AES-256-GCM datagrams via
+        // `PlaneSocket` (up to BATCH datagrams per peer per turn so 100+ sessions drain fast).
+        self.outbox.peers_with_pending(&mut self.pending_peers_buf);
+        let peer_ids = std::mem::take(&mut self.pending_peers_buf);
+
+        for &peer in &peer_ids {
+            let (connected, dg_ready, mtu, data_full, snap_full) = {
+                let path_mtu = self.driver.endpoint().path(peer).map(|p| usize::from(p.max_datagram));
+                let Some(state) = self.peers.get_mut(&peer) else {
+                    continue;
+                };
+                if let Some(m) = path_mtu
+                    && m != state.path_mtu
+                {
+                    state.path_mtu = m;
+                    let _ = self.plane.set_path(peer, m);
+                }
+                (
+                    state.connected_epoch.is_some(),
+                    state.datagram_ready(),
+                    state.path_mtu,
+                    state.data_lane_full,
+                    state.snap_lane_full,
+                )
+            };
+
+            if dg_ready {
+                let mut hit_batch_cap = false;
+                for _ in 0..BATCH {
+                    let d = self.outbox.drain_for_plane(peer, &mut self.plane, mtu, &mut self.scratch);
+                    if d.queued > 0 {
+                        self.flush_plane(now);
+                    }
+                    if !d.datagram_full {
+                        hit_batch_cap = false;
+                        break;
+                    }
+                    hit_batch_cap = true;
+                }
+                more_work |= hit_batch_cap;
+            }
+
+            // Re-read `dg_ready` after `flush_plane` in case `CounterExhausted` cleared
+            // `installed_epoch` so pending frames fall back onto `LANE_RAFT_DATA` immediately!
+            let dg_ready = self.peers.get(&peer).is_some_and(PeerState::datagram_ready);
+            if connected {
+                if !data_full {
+                    let ep = self.driver.endpoint();
+                    let drain = self.outbox.drain_raft_data_lane(peer, dg_ready, &mut self.scratch, |frame| {
+                        ep.send_frame(peer, LANE_RAFT_DATA, P2pKind::RaftData, frame)
+                    });
+                    if drain.lane_full
+                        && let Some(state) = self.peers.get_mut(&peer)
+                    {
+                        state.data_lane_full = true;
+                    }
+                }
+                if !snap_full {
+                    let ep = self.driver.endpoint();
+                    let drain = self.outbox.drain_snapshot_lane(peer, &mut self.scratch, |frame| {
+                        ep.send_frame(peer, LANE_SNAPSHOT_BULK, P2pKind::SnapshotBulk, frame)
+                    });
+                    if drain.lane_full
+                        && let Some(state) = self.peers.get_mut(&peer)
+                    {
+                        state.snap_lane_full = true;
+                    }
+                }
+            }
+        }
+        self.pending_peers_buf = peer_ids;
+
+        // Flush any liveness/SWIM datagrams even if no Raft traffic was queued.
+        self.flush_plane(now);
+        if more_work {
+            self.wake.notify();
+        }
+    }
+
+    fn flush_plane(&mut self, now: Instant) {
+        self.sealed_buf.clear();
+        self.refused_buf.clear();
+        {
+            let peers = &self.peers;
+            let sent_counter = &self.plane_sent_datagrams;
+            let sealed_buf = &mut self.sealed_buf;
+            let refused_buf = &mut self.refused_buf;
+            self.plane_socket.flush(
+                &mut self.plane,
+                |peer| {
+                    let addr = peers.get(&peer).and_then(|p| p.plane_addr);
+                    if addr.is_some() {
+                        sent_counter.fetch_add(1, Ordering::Relaxed);
+                        sealed_buf.push(peer);
+                    }
+                    addr
+                },
+                |peer, reason| {
+                    refused_buf.push((peer, reason));
+                },
+            );
+        }
+        let mut to_rekey: Vec<(PeerId, bool)> = Vec::new();
+        for &peer in &self.sealed_buf {
+            if let Some(state) = self.peers.get_mut(&peer) {
+                state.epoch_sent = state.epoch_sent.saturating_add(1);
+                if state.epoch_sent >= PLANE_REKEY_THRESHOLD
+                    && !to_rekey.iter().any(|(id, _)| *id == peer)
+                {
+                    to_rekey.push((peer, false));
+                }
+            }
+        }
+        for &(peer, reason) in &self.refused_buf {
+            if matches!(
+                reason,
+                Some(DatagramRefusal::CounterExhausted | DatagramRefusal::IntegrityExhausted)
+            ) {
+                if let Some(state) = self.peers.get_mut(&peer) {
+                    tracing::warn!(
+                        peer = %state.name,
+                        ?reason,
+                        "UDP datagram plane reached AEAD limit; falling back to QUIC LANE_RAFT_DATA and rotating epoch"
+                    );
+                    state.installed_epoch = None;
+                    state.epoch_sent = 0;
+                    self.plane_ready_peers.lock().remove(&state.name);
+                }
+                if let Some(entry) = to_rekey.iter_mut().find(|(id, _)| *id == peer) {
+                    entry.1 = true;
+                } else {
+                    to_rekey.push((peer, true));
+                }
+            }
+        }
+        for (peer, exhausted) in to_rekey {
+            self.initiate_rekey(peer, now, exhausted);
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::harness::inbox::Answer;
+    use hyper_raft::proto::{Entry, Message, MessageType};
+    use hyper_raft::wire::Record as _;
 
     #[test]
     fn cp_t3_2_frames_hold_the_byte_and_peer_budgets_until_release() -> anyhow::Result<()> {
         let room = Arc::new(FrameRoom::new());
-        let old = DirectConvoRaft {session:"s".into(),from:"p".into(),bytes:(0..=255).collect()};
-        let frame = room.encode("p", KIND_CONVO_RAFT, &("s","p",Octets(&old.bytes)))?;
-        anyhow::ensure!(frame.data.get(5..) == Some(postcard::to_allocvec(&old)?.as_slice()));
-        let mut held = vec![frame];
-        for _ in 1..MAX_PENDING_OUT { held.push(room.encode("p",KIND_CONVO_RAFT,&())?); }
-        anyhow::ensure!(room.encode("p",KIND_CONVO_RAFT,&()).is_err() && room.encode("q",KIND_CONVO_RAFT,&()).is_ok());
+        let mut held = Vec::new();
+        for _ in 0..MAX_PENDING_OUT {
+            held.push(room.reserve("p", 32)?);
+        }
+        anyhow::ensure!(room.reserve("p", 32).is_err() && room.reserve("q", 32).is_ok());
         drop(held);
         anyhow::ensure!(room.counts.lock().is_empty());
-        let reply = P2pSendReply::Error { why:"a".repeat(1024) };
-        let replies = Arc::new(crate::memory::queue::Room::new(&crate::memory::owners::CHANNELS,128));
-        let frame = frame_reply(&reply,replies.clone()).context("budget refusal frame")?;
-        anyhow::ensure!(matches!(parse_reply(&frame.data)?,P2pSendReply::Error {why} if why.contains("budget")));
-        drop(frame);
+        let replies = Arc::new(crate::memory::queue::Room::new(&crate::memory::owners::CHANNELS, 128));
+        let taken = ReadRoom::take(&replies, 128).context("take room")?;
+        anyhow::ensure!(ReadRoom::take(&replies, 1).is_none());
+        drop(taken);
         anyhow::ensure!(replies.try_take(128));
         replies.give(128);
         Ok(())
@@ -1548,7 +2235,9 @@ mod tests {
                 Ok((PeerQuic::start("127.0.0.1:0".parse()?, id, None, Some(tx))?, rx))
             };
             let peer = |name: &str, id: &Identity, quic: &PeerQuic| PeerEntry {
-                name: name.into(), fingerprint: id.fingerprint.clone(), addrs: vec![quic.local_addr()],
+                name: name.into(),
+                fingerprint: id.fingerprint.clone(),
+                addrs: vec![quic.local_addr()],
             };
             let (source, source_rx) = open(&a)?;
             let (old, old_rx) = open(&b)?;
@@ -1561,12 +2250,17 @@ mod tests {
             let (new, new_rx) = open(&b)?;
             new.update_peers(vec![peer("a", &a, &source)]);
             anyhow::ensure!(new.send_convo_raft("a", "reconnected", "b", &[2]));
-            anyhow::ensure!(crate::rt::timeout(DIAL_TIMEOUT, source_rx.recv()).await??.session == "reconnected");
+            anyhow::ensure!(
+                crate::rt::timeout(DIAL_TIMEOUT, source_rx.recv()).await??.session == "reconnected"
+            );
             anyhow::ensure!(source.send_convo_raft("b", "after", "a", &[3]));
             let frame = futures::future::select(Box::pin(new_rx.recv()), Box::pin(old_rx.recv()));
             match crate::rt::timeout(DIAL_TIMEOUT, frame).await? {
                 futures::future::Either::Left((frame, _)) => anyhow::ensure!(frame?.session == "after"),
-                futures::future::Either::Right((frame, _)) => anyhow::bail!("sent {} to the retired connection after replacement handshake", frame?.session),
+                futures::future::Either::Right((frame, _)) => anyhow::bail!(
+                    "sent {} to the retired connection after replacement handshake",
+                    frame?.session
+                ),
             }
             Ok(())
         })
@@ -1580,21 +2274,37 @@ mod tests {
             let id_a = Identity::load_or_create(dir_a.path(), "laptop-a")?;
             let id_b = Identity::load_or_create(dir_b.path(), "laptop-b")?;
 
-            let (b_send_tx, b_send_rx) = crate::memory::queue::unbounded::<HarnessSendAsk>(&crate::memory::owners::CHANNELS);
-            let (a_raft_tx, a_raft_rx) = crate::memory::queue::unbounded::<ConvoRaftIn>(&crate::memory::owners::CHANNELS);
+            let (b_send_tx, b_send_rx) =
+                crate::memory::queue::unbounded::<HarnessSendAsk>(&crate::memory::owners::CHANNELS);
+            let (a_raft_tx, a_raft_rx) =
+                crate::memory::queue::unbounded::<ConvoRaftIn>(&crate::memory::owners::CHANNELS);
 
             let quic_a = PeerQuic::start("127.0.0.1:0".parse()?, &id_a, None, Some(a_raft_tx))?;
             let quic_b = PeerQuic::start("127.0.0.1:0".parse()?, &id_b, Some(b_send_tx), None)?;
 
-            quic_a.update_peers(vec![PeerEntry { name: "laptop-b".into(), fingerprint: id_b.fingerprint.clone(), addrs: vec![quic_b.local_addr()] }]);
-            quic_b.update_peers(vec![PeerEntry { name: "laptop-a".into(), fingerprint: id_a.fingerprint.clone(), addrs: vec![quic_a.local_addr()] }]);
+            quic_a.update_peers(vec![PeerEntry {
+                name: "laptop-b".into(),
+                fingerprint: id_b.fingerprint.clone(),
+                addrs: vec![quic_b.local_addr()],
+            }]);
+            quic_b.update_peers(vec![PeerEntry {
+                name: "laptop-a".into(),
+                fingerprint: id_a.fingerprint.clone(),
+                addrs: vec![quic_a.local_addr()],
+            }]);
 
-            // Simulate laptop-b owning "sess-1" (enqueues locally) and NOT owning "sess-other" (NoSession, zero enqueue).
             crate::rt::spawn(async move {
                 while let Ok(ask) = b_send_rx.recv().await {
                     let reply = if ask.session == "sess-1" {
                         P2pSendReply::Accepted {
-                            answer: Answer { session: ask.session, message: "m1".into(), epoch: ask.epoch.unwrap_or(1), at: 100, seq: 1, repeat: false },
+                            answer: Answer {
+                                session: ask.session,
+                                message: "m1".into(),
+                                epoch: ask.epoch.unwrap_or(1),
+                                at: 100,
+                                seq: 1,
+                                repeat: false,
+                            },
                         }
                     } else {
                         P2pSendReply::NoSession
@@ -1603,25 +2313,309 @@ mod tests {
                 }
             });
 
-            // 1. laptop-a forwards message for sess-1 directly to laptop-b over hyper-quic!
-            let r1 = quic_a.send_harness_message("laptop-b", "sess-1", Some(1), r#"{"type":"send","id":"m1","text":"hi"}"#.into()).await?;
-            anyhow::ensure!(matches!(r1, P2pSendReply::Accepted { ref answer } if answer.session == "sess-1" && answer.message == "m1"), "expected Accepted over direct hyper-quic: {r1:?}");
+            // 1. Bidirectional ExchangeId RPC on P2pClass::SessionRpc
+            let r1 = quic_a
+                .send_harness_message(
+                    "laptop-b",
+                    "sess-1",
+                    Some(1),
+                    r#"{"type":"send","id":"m1","text":"hi"}"#.into(),
+                )
+                .await?;
+            anyhow::ensure!(
+                matches!(r1, P2pSendReply::Accepted { ref answer } if answer.session == "sess-1" && answer.message == "m1"),
+                "expected Accepted over direct hyper-transport: {r1:?}"
+            );
 
-            // 2. laptop-a forwards message for sess-other -> laptop-b returns NoSession (never enqueued locally).
-            let r2 = quic_a.send_harness_message("laptop-b", "sess-other", Some(1), r#"{"type":"send","id":"m2","text":"hi"}"#.into()).await?;
+            // 2. Non-owning session -> NoSession
+            let r2 = quic_a
+                .send_harness_message(
+                    "laptop-b",
+                    "sess-other",
+                    Some(1),
+                    r#"{"type":"send","id":"m2","text":"hi"}"#.into(),
+                )
+                .await?;
             anyhow::ensure!(matches!(r2, P2pSendReply::NoSession), "expected NoSession: {r2:?}");
 
-            // 3. laptop-b sends a per-session conversation Raft frame directly to laptop-a over hyper-quic!
+            // 3. Per-session conversation Raft frame (forged sender rejected, authentic delivered)
             anyhow::ensure!(quic_b.send_convo_raft("laptop-a", "forged", "different-runner", &[0]));
             anyhow::ensure!(quic_b.send_convo_raft("laptop-a", "sess-1", "laptop-b", &[1, 2, 3, 4]));
             let got = crate::rt::timeout(Duration::from_secs(3), a_raft_rx.recv()).await??;
-            anyhow::ensure!(got.from == "laptop-b" && got.session == "sess-1" && got.bytes == vec![1, 2, 3, 4], "unexpected raft frame: {} {} {:?}", got.from, got.session, got.bytes);
+            anyhow::ensure!(
+                got.from == "laptop-b" && got.session == "sess-1" && got.bytes == vec![1, 2, 3, 4],
+                "unexpected raft frame: {} {} {:?}",
+                got.from,
+                got.session,
+                got.bytes
+            );
+
             let addr = quic_a.local_addr();
             drop(quic_a);
             crate::rt::timeout(Duration::from_secs(3), async {
-                while std::net::UdpSocket::bind(addr).is_err() { crate::rt::sleep(Duration::from_millis(1)).await; }
-            }).await?;
+                while std::net::UdpSocket::bind(addr).is_err() {
+                    crate::rt::sleep(Duration::from_millis(1)).await;
+                }
+            })
+            .await?;
             Ok(())
         })
+    }
+
+    /// W1-E: 120 concurrent conversation Raft groups pack control RPCs over the AES-256-GCM UDP
+    /// `PlaneSocket` while large multi-KiB appends and `KRC1` snapshots ride prioritized QUIC lanes.
+    #[test]
+    fn w1e_dual_plane_packs_120_conversations_over_plane_socket_and_quic_lanes() -> anyhow::Result<()> {
+        crate::rt::block_on(async {
+            let dir_a = tempfile::tempdir()?;
+            let dir_b = tempfile::tempdir()?;
+            let id_a = Identity::load_or_create(dir_a.path(), "node-a")?;
+            let id_b = Identity::load_or_create(dir_b.path(), "node-b")?;
+
+            let (a_tx, _a_rx) =
+                crate::memory::queue::unbounded::<ConvoRaftIn>(&crate::memory::owners::CHANNELS);
+            let (b_tx, b_rx) =
+                crate::memory::queue::unbounded::<ConvoRaftIn>(&crate::memory::owners::CHANNELS);
+
+            let quic_a = PeerQuic::start("127.0.0.1:0".parse()?, &id_a, None, Some(a_tx))?;
+            let quic_b = PeerQuic::start("127.0.0.1:0".parse()?, &id_b, None, Some(b_tx))?;
+
+            quic_a.update_peers(vec![PeerEntry {
+                name: "node-b".into(),
+                fingerprint: id_b.fingerprint.clone(),
+                addrs: vec![quic_b.local_addr()],
+            }]);
+            quic_b.update_peers(vec![PeerEntry {
+                name: "node-a".into(),
+                fingerprint: id_a.fingerprint.clone(),
+                addrs: vec![quic_a.local_addr()],
+            }]);
+
+            // Warm connection + PlaneHello key exchange before measuring UDP plane traffic.
+            quic_a.warm_peer("node-b");
+            crate::rt::timeout(DIAL_TIMEOUT, async {
+                while !quic_a.is_plane_ready("node-b") || !quic_b.is_plane_ready("node-a") {
+                    crate::rt::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await?;
+
+            let before_dg = quic_a.plane_datagrams_sent();
+
+            // Send 120 concurrent conversation heartbeats (UDP PlaneSocket) + 1 large 8 KiB
+            // append (QUIC LANE_RAFT_DATA) + 1 KRC1 snapshot chunk (QUIC LANE_SNAPSHOT_BULK).
+            let hb = Message {
+                msg_type: MessageType::MsgHeartbeat,
+                to: node_id("node-b"),
+                from: node_id("node-a"),
+                term: 5,
+                ..Default::default()
+            };
+            let hb_wire = hb.encode_to_vec();
+
+            for i in 0..120 {
+                anyhow::ensure!(quic_a.send_convo_raft("node-b", &format!("sess-{i:03}"), "node-a", &hb_wire));
+            }
+            let big_entry = Entry { data: vec![0x5A; 8192], ..Default::default() };
+            let big_msg = Message {
+                msg_type: MessageType::MsgAppend,
+                to: node_id("node-b"),
+                from: node_id("node-a"),
+                term: 5,
+                entries: vec![big_entry],
+                ..Default::default()
+            };
+            let big_wire = big_msg.encode_to_vec();
+            anyhow::ensure!(quic_a.send_convo_raft("node-b", "big-append", "node-a", &big_wire));
+            let snap_wire = b"KRC1snapshot-payload-bytes".to_vec();
+            anyhow::ensure!(quic_a.send_convo_raft("node-b", "big-snap", "node-a", &snap_wire));
+
+            let mut got_sessions = HashSet::new();
+            let mut got_big = false;
+            let mut got_snap = false;
+            crate::rt::timeout(Duration::from_secs(5), async {
+                while got_sessions.len() < 120 || !got_big || !got_snap {
+                    let frame = b_rx.recv().await?;
+                    if frame.session == "big-append" {
+                        anyhow::ensure!(frame.bytes == big_wire);
+                        got_big = true;
+                    } else if frame.session == "big-snap" {
+                        anyhow::ensure!(frame.bytes == snap_wire);
+                        got_snap = true;
+                    } else if frame.session.starts_with("sess-") {
+                        got_sessions.insert(frame.session);
+                    }
+                }
+                anyhow::Ok(())
+            })
+            .await??;
+
+            let sent_dg = quic_a.plane_datagrams_sent().saturating_sub(before_dg);
+            anyhow::ensure!(
+                sent_dg > 0 && sent_dg < 120,
+                "expected 120 sessions packed into <120 AES-256-GCM UDP datagrams, got {sent_dg}"
+            );
+            Ok(())
+        })
+    }
+
+    /// W1-E: rolling upgrade fallback — marking a peer without `p2p-transport-v1` immediately
+    /// disables direct QUIC so `reach::node::Handle` falls back to `LANE_REACH` relay cleanly.
+    #[test]
+    fn w1e_legacy_peer_without_p2p_transport_v1_reports_no_direct() -> anyhow::Result<()> {
+        crate::rt::block_on(async {
+            let dir = tempfile::tempdir()?;
+            let id_a = Identity::load_or_create(&dir.path().join("a"), "node-a")?;
+            let id_b = Identity::load_or_create(&dir.path().join("b"), "legacy-b")?;
+            let quic = PeerQuic::start("127.0.0.1:0".parse()?, &id_a, None, None)?;
+            quic.update_peers(vec![PeerEntry {
+                name: "legacy-b".into(),
+                fingerprint: id_b.fingerprint.clone(),
+                addrs: vec!["127.0.0.1:19999".parse()?],
+            }]);
+            anyhow::ensure!(quic.has_direct("legacy-b"));
+            quic.update_peer_caps(HashMap::from([(
+                "legacy-b".into(),
+                PeerCaps { transport_v1: false, datagram_v1: false },
+            )]));
+            anyhow::ensure!(!quic.has_direct("legacy-b"));
+            anyhow::ensure!(!quic.send_convo_raft("legacy-b", "s1", "node-a", &[1, 2, 3]));
+            // SendHarness to a legacy peer without p2p-transport-v1 MUST fail immediately (never hang 90s).
+            let res = crate::rt::timeout(
+                Duration::from_secs(2),
+                quic.send_harness_message("legacy-b", "s1", Some(1), "{}".into()),
+            )
+            .await
+            .map_err(|_| anyhow::anyhow!("SendHarness to legacy peer hung instead of failing immediately"))?;
+            anyhow::ensure!(res.is_err(), "SendHarness to legacy peer must fail immediately: {res:?}");
+            Ok(())
+        })
+    }
+
+    /// W1-E P0: simultaneous mutual dial (`A` dials `B` AND `B` dials `A` concurrently) must
+    /// converge both ends onto the exact same AES-256-GCM UDP plane key and opposite `Role`s so
+    /// bidirectional Raft datagrams deliver cleanly with zero `BadSeal` blackholing.
+    #[test]
+    fn w1e_simultaneous_mutual_dial_converges_on_matching_udp_plane_keys() -> anyhow::Result<()> {
+        crate::rt::block_on(async {
+            let dir = tempfile::tempdir()?;
+            let id_a = Identity::load_or_create(&dir.path().join("a"), "sim-dial-a")?;
+            let id_b = Identity::load_or_create(&dir.path().join("b"), "sim-dial-b")?;
+
+            let (a_tx, a_rx) =
+                crate::memory::queue::unbounded::<ConvoRaftIn>(&crate::memory::owners::CHANNELS);
+            let (b_tx, b_rx) =
+                crate::memory::queue::unbounded::<ConvoRaftIn>(&crate::memory::owners::CHANNELS);
+
+            let quic_a = PeerQuic::start("127.0.0.1:0".parse()?, &id_a, None, Some(a_tx))?;
+            let quic_b = PeerQuic::start("127.0.0.1:0".parse()?, &id_b, None, Some(b_tx))?;
+
+            quic_a.update_peers(vec![PeerEntry {
+                name: "sim-dial-b".into(),
+                fingerprint: id_b.fingerprint.clone(),
+                addrs: vec![quic_b.local_addr()],
+            }]);
+            quic_b.update_peers(vec![PeerEntry {
+                name: "sim-dial-a".into(),
+                fingerprint: id_a.fingerprint.clone(),
+                addrs: vec![quic_a.local_addr()],
+            }]);
+
+            // Trigger simultaneous mutual dial in both directions!
+            quic_a.warm_peer("sim-dial-b");
+            quic_b.warm_peer("sim-dial-a");
+
+            crate::rt::timeout(DIAL_TIMEOUT, async {
+                while !quic_a.is_plane_ready("sim-dial-b") || !quic_b.is_plane_ready("sim-dial-a") {
+                    crate::rt::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await?;
+
+            let before_a = quic_a.plane_datagrams_sent();
+            let before_b = quic_b.plane_datagrams_sent();
+
+            let hb_ab = Message {
+                msg_type: MessageType::MsgHeartbeat,
+                to: node_id("sim-dial-b"),
+                from: node_id("sim-dial-a"),
+                term: 7,
+                ..Default::default()
+            }
+            .encode_to_vec();
+            let hb_ba = Message {
+                msg_type: MessageType::MsgHeartbeat,
+                to: node_id("sim-dial-a"),
+                from: node_id("sim-dial-b"),
+                term: 7,
+                ..Default::default()
+            }
+            .encode_to_vec();
+
+            anyhow::ensure!(quic_a.send_convo_raft("sim-dial-b", "sess-ab", "sim-dial-a", &hb_ab));
+            anyhow::ensure!(quic_b.send_convo_raft("sim-dial-a", "sess-ba", "sim-dial-b", &hb_ba));
+
+            let got_b = crate::rt::timeout(Duration::from_secs(3), b_rx.recv()).await??;
+            let got_a = crate::rt::timeout(Duration::from_secs(3), a_rx.recv()).await??;
+            anyhow::ensure!(got_b.from == "sim-dial-a" && got_b.session == "sess-ab" && got_b.bytes == hb_ab);
+            anyhow::ensure!(got_a.from == "sim-dial-b" && got_a.session == "sess-ba" && got_a.bytes == hb_ba);
+            anyhow::ensure!(
+                quic_a.plane_datagrams_sent() > before_a && quic_b.plane_datagrams_sent() > before_b,
+                "both ends must deliver heartbeats over matching UDP plane keys"
+            );
+            Ok(())
+        })
+    }
+
+    /// Deterministic verification (runs without sockets) that `datagram_role_for` and
+    /// `is_canonical_role` converge both peers onto identical `(secret, epoch)` and opposite
+    /// `hyper_datagram::Role`s across every simultaneous-dial arrival ordering.
+    #[test]
+    fn w1e_simultaneous_dial_epoch_and_role_math_is_order_invariant() -> anyhow::Result<()> {
+        let a = node_id("peer-alpha");
+        let b = node_id("peer-beta");
+        anyhow::ensure!(a != b);
+        let role_a = datagram_role_for(a, b);
+        let role_b = datagram_role_for(b, a);
+        anyhow::ensure!(role_a != role_b, "peers must derive opposite datagram roles");
+
+        // C1: A dialed B (Initiator on A, Acceptor on B). Both agree on canonical bit!
+        let c1_canon_a = is_canonical_role(a, b, PeerRole::Initiator);
+        let c1_canon_b = is_canonical_role(b, a, PeerRole::Acceptor);
+        anyhow::ensure!(c1_canon_a == c1_canon_b);
+        // C2: B dialed A (Acceptor on A, Initiator on B). Opposite canonical bit to C1!
+        let c2_canon_a = is_canonical_role(a, b, PeerRole::Acceptor);
+        let c2_canon_b = is_canonical_role(b, a, PeerRole::Initiator);
+        anyhow::ensure!(c2_canon_a == c2_canon_b && c1_canon_a != c2_canon_a);
+
+        // Shared epochs for C1 vs C2 are strictly disjoint (odd vs even) so both peers pick the
+        // exact same winner regardless of whether C1 or C2 arrives first.
+        let s1 = ExporterSecret::new([0x11; SECRET_BYTES]);
+        let s2 = ExporterSecret::new([0x22; SECRET_BYTES]);
+        let e1 = 2u32 + u32::from(c1_canon_a);
+        let e2 = 2u32 + u32::from(c2_canon_a);
+        anyhow::ensure!(e1 != e2);
+
+        let mut plane_a = DatagramPlane::new(a, PlaneLimits { max_peers: 4, epochs_per_peer: 2, window_limit: 64 })?;
+        let mut plane_b = DatagramPlane::new(b, PlaneLimits { max_peers: 4, epochs_per_peer: 2, window_limit: 64 })?;
+        // Peer A sees loser first then winner; Peer B sees winner first then ignores loser.
+        let ((win_e, win_s), (lose_e, lose_s)) = if e1 > e2 { ((e1, &s1), (e2, &s2)) } else { ((e2, &s2), (e1, &s1)) };
+        plane_a.install_epoch(b, lose_e, lose_s, role_a)?;
+        plane_a.install_epoch(b, win_e, win_s, role_a)?;
+        plane_b.install_epoch(a, win_e, win_s, role_b)?;
+
+        // Seal from A and open on B, and vice versa!
+        plane_a.queue(b, b"from-a")?;
+        let mut wire_ab = Vec::new();
+        plane_a.flush(|_, res| { if let Ok(bytes) = res { wire_ab = bytes.to_vec(); } });
+        let opened_b = plane_b.open(&mut wire_ab, &hyper_datagram::AdmitAll)?;
+        anyhow::ensure!(opened_b.messages().next() == Some(b"from-a".as_slice()));
+
+        plane_b.queue(a, b"from-b")?;
+        let mut wire_ba = Vec::new();
+        plane_b.flush(|_, res| { if let Ok(bytes) = res { wire_ba = bytes.to_vec(); } });
+        let opened_a = plane_a.open(&mut wire_ba, &hyper_datagram::AdmitAll)?;
+        anyhow::ensure!(opened_a.messages().next() == Some(b"from-b".as_slice()));
+        Ok(())
     }
 }
