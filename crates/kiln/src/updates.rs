@@ -1735,15 +1735,45 @@ async fn fetch_release_sha256(client: &crate::http::client::Client, asset_url: &
     (hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit())).then(|| hex.to_ascii_lowercase())
 }
 
+/// RAII cleanup guard for staged `.part` downloads (Redteam-R3): removes the partial file on every
+/// early `?` exit, verification failure, checksum mismatch, 404, or task cancellation unless
+/// explicitly disarmed right before returning a verified download.
+struct PartGuard {
+    path: Option<PathBuf>,
+}
+
+impl PartGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path: Some(path) }
+    }
+
+    fn disarm(&mut self) {
+        self.path = None;
+    }
+}
+
+impl Drop for PartGuard {
+    fn drop(&mut self) {
+        if let Some(path) = self.path.take() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
 /// Download a release asset into a file under `dir` (`None`: the release has no such asset),
 /// using resumable RFC 9110 `Range` retries, off-shard disk writes on `SHARE_FS`, `Content-Length`
 /// verification, static target header validation, and SHA-256 verification when published.
-#[allow(clippy::disallowed_methods)] // (b) jittered exponential retry backoff on transient network drops
 async fn download_release(version: &str, target: &str, dir: &Path) -> anyhow::Result<Option<Arrived>> {
     let url = release_asset_url(version, target);
     let client = crate::http::client::Client::public()?;
     let expected_sha = fetch_release_sha256(&client, &url).await;
+    download_release_from(&client, &url, expected_sha, target, dir).await
+}
+
+#[allow(clippy::disallowed_methods)] // (b) jittered exponential retry backoff on transient network drops
+async fn download_release_from(client: &crate::http::client::Client, url: &str, expected_sha: Option<String>, target: &str, dir: &Path) -> anyhow::Result<Option<Arrived>> {
     let part = dir.join(format!(".release-{target}-{}.part", crate::util::new_id()));
+    let mut part_guard = PartGuard::new(part.clone());
     let dir_owned = dir.to_path_buf();
     crate::rt::blocking_in(crate::rt::SHARE_FS, move || std::fs::create_dir_all(&dir_owned)).await??;
     let mut offset = 0u64;
@@ -1758,7 +1788,7 @@ async fn download_release(version: &str, target: &str, dir: &Path) -> anyhow::Re
         let req_start = Instant::now();
         // RFC 9110 §13.1.5: omit `If-Range` when ETag is weak (`W/` / `w/`).
         let if_range = (offset > 0).then_some(etag.as_deref()).flatten().filter(|t| !is_weak_etag(t));
-        let mut resp = match get_following_from_with(&client, &url, None, offset, if_range).await {
+        let mut resp = match get_following_from_with(client, url, None, offset, if_range).await {
             Ok(r) => r,
             Err(e) => {
                 last_err = Some(e);
@@ -1773,6 +1803,7 @@ async fn download_release(version: &str, target: &str, dir: &Path) -> anyhow::Re
         if resp.status() == 404 {
             let p = part.clone();
             let _ = crate::rt::blocking_in(crate::rt::SHARE_FS, move || std::fs::remove_file(&p)).await;
+            part_guard.disarm();
             return Ok(None);
         }
         if resp.status() == 416 {
@@ -1905,24 +1936,19 @@ async fn download_release(version: &str, target: &str, dir: &Path) -> anyhow::Re
     if let Some(e) = last_err {
         let p = part.clone();
         let _ = crate::rt::blocking_in(crate::rt::SHARE_FS, move || std::fs::remove_file(&p)).await;
+        part_guard.disarm();
         return Err(e.context(format!("download {url}")));
     }
     let p = part.clone();
     let target_chk = target.to_owned();
     let verified = crate::rt::blocking_in(crate::rt::SHARE_FS, move || -> anyhow::Result<Arrived> {
         use std::io::Read as _;
-        let res = (|| -> anyhow::Result<Arrived> {
-            let (sha256, size) = hash_file(&p)?;
-            let mut head = vec![0u8; HEADER_INSPECT.min(usize::try_from(size).unwrap_or(HEADER_INSPECT))];
-            let n = std::fs::File::open(&p)?.read(&mut head)?;
-            head.truncate(n);
-            verify_executable_file(&target_chk, &p).map_err(anyhow::Error::msg)?;
-            Ok(Arrived { path: p.clone(), sha256, size, head })
-        })();
-        if res.is_err() {
-            let _ = std::fs::remove_file(&p);
-        }
-        res
+        let (sha256, size) = hash_file(&p)?;
+        let mut head = vec![0u8; HEADER_INSPECT.min(usize::try_from(size).unwrap_or(HEADER_INSPECT))];
+        let n = std::fs::File::open(&p)?.read(&mut head)?;
+        head.truncate(n);
+        verify_executable_file(&target_chk, &p).map_err(anyhow::Error::msg)?;
+        Ok(Arrived { path: p, sha256, size, head })
     })
     .await??;
     if let Some(want) = expected_sha
@@ -1930,8 +1956,10 @@ async fn download_release(version: &str, target: &str, dir: &Path) -> anyhow::Re
     {
         let p = part.clone();
         let _ = crate::rt::blocking_in(crate::rt::SHARE_FS, move || std::fs::remove_file(&p)).await;
+        part_guard.disarm();
         anyhow::bail!("release download sha256 mismatch: got {}, expected {want}", verified.sha256);
     }
+    part_guard.disarm();
     Ok(Some(verified))
 }
 
@@ -5249,5 +5277,96 @@ mod tests {
             assert!(hub.blobs.blobs.head(&legacy_key).await.is_ok(), "legacy key must NOT be deleted when a retained build lacks its content_binary_key");
             Ok(())
         })
+    }
+
+    /// Redteam-R3 (P4): `download_release_from` cleans up its `.part` file on EVERY error path
+    /// (invalid binary header, sha256 mismatch, 404, early `?` drop) via `PartGuard`, and retains
+    /// the verified `.part` only when disarmed on `Ok(Some(_))`.
+    #[test]
+    fn download_release_part_guard_cleans_up_on_errors_and_keeps_on_success() -> anyhow::Result<()> {
+        use std::io::{Read as _, Write as _};
+
+        // 1. Direct RAII guard checks (armed drop removes; disarmed drop preserves).
+        let dir = tempfile::tempdir()?;
+        let armed = dir.path().join("armed.part");
+        let disarmed = dir.path().join("disarmed.part");
+        std::fs::write(&armed, b"partial")?;
+        std::fs::write(&disarmed, b"complete")?;
+        {
+            let _g1 = PartGuard::new(armed.clone());
+            let mut g2 = PartGuard::new(disarmed.clone());
+            g2.disarm();
+        }
+        assert!(!armed.exists(), "armed PartGuard must remove .part file on drop");
+        assert!(disarmed.exists(), "disarmed PartGuard must preserve verified .part file");
+        let _ = std::fs::remove_file(&disarmed);
+
+        // 2. End-to-end `download_release_from` checks against a local HTTP stub.
+        let target = "x86_64-unknown-linux-musl";
+        let valid_bin = fake_binary_for(target, 7, usize::try_from(MIN_BINARY)?);
+        let valid_sha = hex::encode(Sha256::digest(&valid_bin));
+        let invalid_bin = b"not an executable header".to_vec();
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+        let port = listener.local_addr()?.port();
+        let responses: Vec<(&'static str, Vec<u8>)> = vec![
+            ("200 OK", invalid_bin),
+            ("200 OK", valid_bin.clone()),
+            ("404 Not Found", Vec::new()),
+            ("200 OK", valid_bin),
+        ];
+        let server = std::thread::spawn(move || {
+            for (status, body) in responses {
+                let Ok((mut stream, _)) = listener.accept() else { break };
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                let mut req = [0u8; 2048];
+                let _ = stream.read(&mut req);
+                let head = format!("HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+                let _ = stream.write_all(head.as_bytes());
+                let _ = stream.write_all(&body);
+                let _ = stream.flush();
+            }
+        });
+
+        let part_files = |d: &Path| -> Vec<PathBuf> {
+            std::fs::read_dir(d)
+                .into_iter()
+                .flatten()
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| p.extension().is_some_and(|e| e == "part"))
+                .collect()
+        };
+
+        let result = crate::rt::block_on(async move {
+            let client = crate::http::client::Client::public()?;
+            let url = format!("http://127.0.0.1:{port}/kiln");
+            let staging = dir.path().join("staging");
+
+            // Case A: executable header verification fails -> Err and zero .part files left.
+            let res_bad = download_release_from(&client, &url, None, target, &staging).await;
+            assert!(res_bad.is_err(), "invalid binary must fail verification");
+            assert!(part_files(&staging).is_empty(), "verification error left orphan .part files: {:?}", part_files(&staging));
+
+            // Case B: sha256 mismatch -> Err and zero .part files left.
+            let res_sha = download_release_from(&client, &url, Some("0".repeat(64)), target, &staging).await;
+            assert!(res_sha.is_err(), "mismatched sha256 must fail");
+            assert!(part_files(&staging).is_empty(), "sha256 mismatch left orphan .part files: {:?}", part_files(&staging));
+
+            // Case C: 404 -> Ok(None) and zero .part files left.
+            let res_404 = download_release_from(&client, &url, None, target, &staging).await?;
+            assert!(res_404.is_none());
+            assert!(part_files(&staging).is_empty(), "404 left orphan .part files: {:?}", part_files(&staging));
+
+            // Case D: valid binary + matching sha256 -> Ok(Some(arrived)) and file retained.
+            let arrived = download_release_from(&client, &url, Some(valid_sha.clone()), target, &staging)
+                .await?
+                .ok_or_else(|| anyhow::anyhow!("expected Ok(Some(arrived))"))?;
+            assert_eq!(arrived.sha256, valid_sha);
+            assert!(arrived.path.exists(), "verified download must disarm PartGuard and retain file");
+            Ok(())
+        });
+        let _ = server.join();
+        result
     }
 }

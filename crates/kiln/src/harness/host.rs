@@ -163,6 +163,10 @@ pub struct Saved {
     local_mail: Option<transfer::NativeReceipt>,
     #[serde(skip)]
     native_guard: Option<Arc<futures::lock::OwnedMutexGuard<()>>>,
+    /// Non-detachable harness PID preserved by [`Host::move_out_signing`] so ZERO live processes
+    /// are killed before supervisor promotion commits; stopped & reaped on promotion or rollback.
+    #[serde(skip)]
+    deferred_stop_pid: Option<u32>,
 }
 
 impl Saved {
@@ -173,6 +177,9 @@ impl Saved {
     pub(crate) fn mail_manifest(&self) -> Option<&super::mail::TransferManifest> { self.mail.as_ref() }
     pub(crate) fn journal(&self) -> Option<&Arc<std::fs::File>> { self.journal.as_ref() }
     pub(crate) fn attach_journal(&mut self, file: std::fs::File) { self.journal = Some(Arc::new(file)); }
+    pub(crate) fn deferred_stop_pid(&self) -> Option<u32> { self.deferred_stop_pid }
+    pub(crate) fn set_deferred_stop_pid(&mut self, pid: Option<u32>) { self.deferred_stop_pid = pid; }
+    pub(crate) fn take_deferred_stop_pid(&mut self) -> Option<u32> { self.deferred_stop_pid.take() }
 }
 
 /// What became of an End ([`Host::end`]).
@@ -449,6 +456,7 @@ fn record(s: &Session) -> Saved {
         mail_bound: false,
         local_mail: None,
         native_guard: None,
+        deferred_stop_pid: None,
     }
 }
 
@@ -3646,14 +3654,12 @@ impl Host {
         self.handed_over.store(true, Ordering::Release);
         let mut out = Vec::new();
         for (s, h) in handed {
-            if h.is_none()
-                && let Some(pid) = s.pid.lock().take()
-            {
-                stop_process(pid);
-                #[cfg(unix)]
-                let _ = crate::os::try_reap(pid);
-            }
+            // ZERO pre-promotion kills (Redteam-1): preserve any non-detachable harness PID on
+            // `Saved` so `agent.rs` stops & reaps it ONLY after `sup.promote` commits (or during
+            // rollback when the session is skipped/restarted).
+            let deferred_stop_pid = if h.is_none() { s.pid.lock().take() } else { None };
             let mut rec = record(&s);
+            rec.deferred_stop_pid = deferred_stop_pid;
             rec.native_guard = guards.remove(&s.id);
             if let Some(Some((manifest, journal, bound))) = exports.remove(&s.id) {
                 rec.mail = Some(manifest);
@@ -4770,6 +4776,13 @@ pub(crate) fn stop_process(pid: u32) {
 #[cfg(windows)]
 pub(crate) fn stop_process(pid: u32) {
     crate::os::proc::taskkill_tree(pid);
+}
+
+/// Stop a harness process group and reap its PID on Unix so no zombie lingers.
+pub(crate) fn stop_and_reap_process(pid: u32) {
+    stop_process(pid);
+    #[cfg(unix)]
+    let _ = crate::os::try_reap(pid);
 }
 
 /// The working directory and environment of a shell (by pid), to start an agent in.
@@ -8428,6 +8441,53 @@ while True:
             let after: Vec<Saved> = serde_json::from_slice(&std::fs::read(&file)?)?;
             assert_eq!(after.len(), 1, "harness.json must remain intact before green promotes (must not be wiped to [])");
             assert_eq!(after.first().map(|s| s.id.as_str()), Some("bg-keep"));
+            Ok(())
+        })
+    }
+
+    /// Redteam-1 (P3): `Host::move_out_signing` must NOT kill a non-detachable session's live PID
+    /// before supervisor promotion commits; it preserves the PID on `Saved` (skipped by serde) so
+    /// promotion/rollback stops & reaps it at the exact commit/rollback boundary.
+    #[cfg(unix)]
+    #[test]
+    fn rt1_move_out_signing_defers_non_detachable_pid_without_pre_promotion_kill() -> anyhow::Result<()> {
+        use std::os::unix::process::CommandExt as _;
+        struct ChildGuard(Option<u32>);
+        impl Drop for ChildGuard {
+            fn drop(&mut self) {
+                if let Some(pid) = self.0.take() {
+                    stop_and_reap_process(pid);
+                }
+            }
+        }
+        crate::rt::block_on(async {
+            let dir = tempfile::tempdir()?;
+            let (tx, _rx) = async_channel::unbounded();
+            let host = Host::with_clock(tx, Some(dir.path().join("harness.json")), Limits::default(), Arc::new(SimClock::new()));
+            host.open(Some("non-detach".into()), no_harness(dir.path()))?;
+            let child = std::process::Command::new("sleep").arg("60").process_group(0).spawn()?;
+            let pid = child.id();
+            let mut guard = ChildGuard(Some(pid));
+            let session = host.get("non-detach").ok_or_else(|| anyhow::anyhow!("missing session"))?;
+            *session.pid.lock() = Some(pid);
+            drop(session);
+
+            let moved = host.move_out_signing(false, None).await.map_err(anyhow::Error::msg)?;
+            anyhow::ensure!(moved.len() == 1, "expected 1 exported session");
+            let (mut rec, handed, _) = moved.into_iter().next().ok_or_else(|| anyhow::anyhow!("missing exported tuple"))?;
+            assert!(handed.is_none(), "non-detachable session should have handed=None");
+            assert_eq!(rec.deferred_stop_pid(), Some(pid), "non-detachable PID must be preserved on Saved for post-promotion stop");
+            assert!(crate::os::pid_alive(pid), "move_out_signing must NOT kill live PID before promotion commits");
+            let wire = serde_json::to_string(&rec)?;
+            assert!(!wire.contains("deferred_stop_pid"), "deferred_stop_pid must stay internal (#[serde(skip)])");
+
+            // Post-promotion stop & reap cleanly terminates and reaps the deferred PID.
+            let deferred = rec.take_deferred_stop_pid().ok_or_else(|| anyhow::anyhow!("missing deferred pid"))?;
+            assert_eq!(deferred, pid);
+            assert!(rec.deferred_stop_pid().is_none());
+            stop_and_reap_process(deferred);
+            guard.0 = None;
+            assert!(!crate::os::pid_alive(pid), "post-promotion stop_and_reap_process must terminate deferred PID");
             Ok(())
         })
     }

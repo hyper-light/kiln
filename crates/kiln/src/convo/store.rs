@@ -254,7 +254,13 @@ pub trait Engine: Send + 'static {
     fn pending_inbox_sessions(&mut self) -> anyhow::Result<Vec<String>> { Err(no_inbox()) }
     fn inbox_outbox_tip(&mut self, _session: &str, _epoch: u64) -> anyhow::Result<Option<u64>> { Err(no_inbox()) }
     fn next_inbox_tx(&mut self, _session: &str, _epoch: u64, _through: u64) -> anyhow::Result<Option<(u64, Vec<Row>)>> { Err(no_inbox()) }
+    fn next_inbox_batch(&mut self, session: &str, epoch: u64, through: u64, _max_bytes: usize) -> anyhow::Result<Option<(u64, Vec<Row>)>> {
+        self.next_inbox_tx(session, epoch, through)
+    }
     fn confirm_inbox_tx(&mut self, _session: &str, _rev: u64) -> anyhow::Result<()> { Err(no_inbox()) }
+    fn confirm_inbox_through(&mut self, session: &str, rev: u64) -> anyhow::Result<()> {
+        self.confirm_inbox_tx(session, rev)
+    }
     fn has_legacy_name_catalog(&mut self)->anyhow::Result<bool> {Ok(false)}
     fn historical_names(&mut self) -> anyhow::Result<std::collections::BTreeSet<String>> { anyhow::bail!("no durable conversation catalog") }
     fn founding_rows(&mut self,_session:&str,_epoch:u64,_owner:&str)->anyhow::Result<Vec<Row>> { anyhow::bail!("no founding projection") }
@@ -866,17 +872,20 @@ impl Store {
         self.replicate_inbox_held(session, epoch, submit)
     }
 
-    /// Send the durable local prefix that existed on entry, one original transaction at a time.
+    /// Send the durable local prefix that existed on entry, coalescing consecutive whole
+    /// transactions up to one unchunked Raft entry budget (`sync::group::MESSAGE / 3`) so a busy
+    /// streaming turn never stalls receipts behind hundreds of serial `F_FULLFSYNC` round-trips.
     /// The writer is free during replication and a failed send leaves the original bytes on disk.
     pub(crate) fn replicate_inbox_held(&self, session: &str, epoch: u64, mut submit: impl FnMut(Vec<Row>) -> anyhow::Result<()>) -> anyhow::Result<()> {
+        const OUTBOX_BATCH_BYTES: usize = crate::sync::group::MESSAGE / 3;
         let id = session.to_owned();
         let Some(tip) = self.run(move |e| e.inbox_outbox_tip(&id, epoch))? else { return Ok(()) };
         loop {
             let id = session.to_owned();
-            let Some((rev, rows)) = self.run(move |e| e.next_inbox_tx(&id, epoch, tip))? else { return Ok(()) };
+            let Some((rev, rows)) = self.run(move |e| e.next_inbox_batch(&id, epoch, tip, OUTBOX_BATCH_BYTES))? else { return Ok(()) };
             submit(rows)?;
             let id = session.to_owned();
-            self.durable(move |e| e.confirm_inbox_tx(&id, rev))?;
+            self.durable(move |e| e.confirm_inbox_through(&id, rev))?;
         }
     }
 

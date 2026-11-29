@@ -2416,9 +2416,81 @@ impl Engine for Turso {
         Ok(result)
     }
 
+    /// Read consecutive whole outbox transactions for `session` (`rev <= through`) in `(rev, ord)`
+    /// order up to `max_bytes`, returning the highest included `rev` and all rows. Never splits a
+    /// single `rev`, and isolates `Row::Closed` / `Row::Machine` revisions in their own batch so
+    /// Raft close-only and ownership checks remain exact.
+    fn next_inbox_batch(&mut self, session: &str, epoch: u64, through: u64, max_bytes: usize) -> anyhow::Result<Option<(u64, Vec<Row>)>> {
+        self.check_outbox_epoch(session, epoch)?;
+        let mut stmt = self.prepare("SELECT rev,family,key,value,epoch,row_body FROM inbox_outbox WHERE session=?1 AND rev<=?2 ORDER BY rev, ord")?;
+        let mut out_last_rev: Option<u64> = None;
+        let mut out_rows: Vec<Row> = Vec::new();
+        let mut out_bytes: usize = 0;
+        let mut cur_rev: Option<u64> = None;
+        let mut cur_rows: Vec<Row> = Vec::new();
+        let mut cur_bytes: usize = 0;
+        let mut cur_isolated = false;
+        let mut stop_early = false;
+        let flush = |out_last_rev: &mut Option<u64>,
+                     out_rows: &mut Vec<Row>,
+                     out_bytes: &mut usize,
+                     cur_rev: &mut Option<u64>,
+                     cur_rows: &mut Vec<Row>,
+                     cur_bytes: &mut usize,
+                     cur_isolated: &mut bool|
+         -> bool {
+            let Some(rev) = cur_rev.take() else { return true };
+            let rows = std::mem::take(cur_rows);
+            let bytes = std::mem::take(cur_bytes);
+            let isolated = std::mem::take(cur_isolated);
+            if out_rows.is_empty() {
+                *out_last_rev = Some(rev);
+                *out_rows = rows;
+                *out_bytes = bytes;
+                !isolated && *out_bytes < max_bytes
+            } else if isolated || out_bytes.saturating_add(bytes) > max_bytes {
+                false
+            } else {
+                *out_last_rev = Some(rev);
+                out_rows.extend(rows);
+                *out_bytes = out_bytes.saturating_add(bytes);
+                *out_bytes < max_bytes
+            }
+        };
+        self.run_while(&mut stmt, &[txt(session), seq(through)], |r| {
+            let rev = u(r, 0);
+            if cur_rev.is_some_and(|prev| prev != rev)
+                && !flush(&mut out_last_rev, &mut out_rows, &mut out_bytes, &mut cur_rev, &mut cur_rows, &mut cur_bytes, &mut cur_isolated)
+            {
+                stop_early = true;
+                return Ok(false);
+            }
+            if !matches!(r.get_value(4), Value::Null) {
+                anyhow::ensure!(u(r, 4) == epoch, "inbox transaction belongs to ownership epoch {}, current is {epoch}", u(r, 4));
+            }
+            let row = Self::outbox_row(session, r)?;
+            cur_rev = Some(rev);
+            cur_bytes = cur_bytes.saturating_add(row.bytes());
+            cur_isolated |= matches!(&row, Row::Closed { .. } | Row::Machine { .. });
+            cur_rows.push(row);
+            Ok(true)
+        })?;
+        if !stop_early {
+            let _ = flush(&mut out_last_rev, &mut out_rows, &mut out_bytes, &mut cur_rev, &mut cur_rows, &mut cur_bytes, &mut cur_isolated);
+        }
+        Ok(out_last_rev.map(|rev| (rev, out_rows)))
+    }
+
     fn confirm_inbox_tx(&mut self, session: &str, rev: u64) -> anyhow::Result<()> {
         self.transaction(|t| {
             let mut stmt = t.prepare("DELETE FROM inbox_outbox WHERE session=?1 AND rev=?2")?;
+            t.run(&mut stmt, &[txt(session), seq(rev)], |_| Ok(()))
+        })
+    }
+
+    fn confirm_inbox_through(&mut self, session: &str, rev: u64) -> anyhow::Result<()> {
+        self.transaction(|t| {
+            let mut stmt = t.prepare("DELETE FROM inbox_outbox WHERE session=?1 AND rev<=?2")?;
             t.run(&mut stmt, &[txt(session), seq(rev)], |_| Ok(()))
         })
     }
@@ -3077,6 +3149,53 @@ mod tests {
             .collect();
         assert_eq!(values, [Some(b"old".as_slice()), Some(b"new".as_slice()), None]);
         assert!(matches!(seen.last(), Some(Row::Event(_))));
+        assert!(t.pending_inbox_sessions()?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn cp_t3_2_outbox_batching_preserves_rev_boundaries_order_and_isolates_close() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("conversations.db");
+        let mut t = Turso::open(&path)?;
+        t.enable_inbox_replication()?;
+
+        // 1. Multiple consecutive small transactions coalesce into one batch in exact `(rev, ord)` order.
+        for n in 1u64..=5 {
+            t.journal_raft_rows("s", Some(0), &super::super::rows::of("s", &said(&format!("e{n}"), n, &format!("line {n}")), i64::try_from(n)?), false)?;
+        }
+        // 2. A close row must be isolated in its own batch so Raft's `is_close_only` stays exact.
+        t.journal_raft_rows("s", Some(0), &[Row::Closed { session: "s".into(), at: 99 }], false)?;
+        // 3. A multi-row transaction after close that exceeds a tight byte budget must never split.
+        let big_rows = vec![
+            super::super::rows::of("s", &said("big1", 6, &"x".repeat(400)), 6).into_iter().next().ok_or_else(|| anyhow::anyhow!("missing row"))?,
+            super::super::rows::of("s", &said("big2", 7, &"y".repeat(400)), 7).into_iter().next().ok_or_else(|| anyhow::anyhow!("missing row"))?,
+        ];
+        t.journal_raft_rows("s", Some(0), &big_rows, false)?;
+
+        let tip = t.inbox_outbox_tip("s", 0)?.ok_or_else(|| anyhow::anyhow!("missing outbox"))?;
+
+        // First batch: all 5 events coalesced, stopping BEFORE the isolated Row::Closed.
+        let (rev1, batch1) = t.next_inbox_batch("s", 0, tip, 64 << 10)?.ok_or_else(|| anyhow::anyhow!("expected batch1"))?;
+        assert_eq!(batch1.len(), 5, "all 5 streaming events should coalesce into one batch");
+        let seqs: Vec<u64> = batch1.iter().filter_map(|r| match r { Row::Event(e) => Some(e.seq), _ => None }).collect();
+        assert_eq!(seqs, vec![1, 2, 3, 4, 5]);
+        // Retry before confirmation returns the exact same batch.
+        assert_eq!(t.next_inbox_batch("s", 0, tip, 64 << 10)?, Some((rev1, batch1)));
+        t.confirm_inbox_through("s", rev1)?;
+
+        // Second batch: isolated Row::Closed alone.
+        let (rev2, batch2) = t.next_inbox_batch("s", 0, tip, 64 << 10)?.ok_or_else(|| anyhow::anyhow!("expected batch2"))?;
+        assert_eq!(batch2.len(), 1);
+        assert!(matches!(batch2.first(), Some(Row::Closed { at: 99, .. })));
+        t.confirm_inbox_through("s", rev2)?;
+
+        // Third batch: tight byte budget (100 bytes < single rev size) still delivers the whole 2-row rev intact.
+        let (rev3, batch3) = t.next_inbox_batch("s", 0, tip, 100)?.ok_or_else(|| anyhow::anyhow!("expected batch3"))?;
+        assert_eq!(batch3.len(), 2, "an oversized single rev must never be split across batches");
+        t.confirm_inbox_through("s", rev3)?;
+
+        assert!(t.next_inbox_batch("s", 0, tip, 64 << 10)?.is_none());
         assert!(t.pending_inbox_sessions()?.is_empty());
         Ok(())
     }

@@ -683,13 +683,13 @@ struct BlueGreenReady { job: String, conn: Arc<crate::bluegreen::Conn>, instance
 enum NativePreparation {
     BlueGreen { ready: BlueGreenReady, machine: String },
     InPlace { exe: PathBuf, mtime: Option<std::time::SystemTime> },
-    Rollback { job: String, why: String, acks: Vec<Ack>, records: Vec<crate::harness::host::Saved> },
+    Rollback { job: String, why: String, records: Vec<crate::harness::host::Saved> },
 }
 
 enum NativePrepared {
     BlueGreen { ready: BlueGreenReady, sessions: Result<PreparedSessions, String> },
     InPlace { exe: PathBuf, mtime: Option<std::time::SystemTime>, result: Result<usize, String> },
-    Rollback { job: String, why: String, acks: Vec<Ack>, allowed: Result<bool, String> },
+    Rollback { job: String, why: String, allowed: Result<bool, String> },
 }
 
 #[derive(PartialEq, Eq)]
@@ -749,9 +749,9 @@ impl NativeHandover {
                     let result = match host { Some(host) => host.hand_over_all().await, None => Ok(0) };
                     NativePrepared::InPlace { exe, mtime, result }
                 }
-                NativePreparation::Rollback { job, why, acks, records } => {
+                NativePreparation::Rollback { job, why, records } => {
                     let allowed = match host { Some(host) => host.abort_native_records(&records).await, None if records.is_empty() => Ok(true), None => Err("the rollback source journal is unavailable; native owners remain retained".into()) };
-                    NativePrepared::Rollback { job, why, acks, allowed }
+                    NativePrepared::Rollback { job, why, allowed }
                 }
             })
         }.boxed());
@@ -883,7 +883,7 @@ enum Bg {
     /// The new build didn't come up: this runner goes on.
     Failed { job: String, why: String },
     /// Exact source manifest Abort is durable; only this event may stop green and resume blue.
-    RollbackAuthorized { job: String, why: String, acks: Vec<Ack> },
+    RollbackAuthorized { job: String, why: String },
     ReopenRestoredWal { attempt: i64, device: u64, inode: u64 },
     /// (The new build's runner.) A terminal handed over (Unix PTY): take it, and say how it went.
     #[cfg(unix)]
@@ -1674,16 +1674,16 @@ fn serve_sockets(reach: Option<&crate::reach::node::Handle>, harness: Option<&Ar
 }
 
 /// Take back everything handed to the new build (it didn't take over).
-#[allow(unused_variables)]
 async fn roll_back(
     mv: &mut Moving,
-    acks: &[Ack],
     why: &str,
     harness: Option<&Arc<crate::harness::host::Host>>,
     terms: &mut HashMap<String, (PtySession, Arc<crate::termsess::Session>)>,
     term_tx: &crate::memory::queue::Sender<(String, PtyOut)>,
     state_dir: &std::path::Path,
 ) -> (Vec<String>, Option<crate::convo::store::Store>, bool, bool) {
+    #[cfg(not(unix))]
+    let _ = (terms, term_tx);
     let empty = tracing::field::Empty;
     let span = tracing::info_span!(target: "kiln::upgrade", parent: &mv.root, "upgrade.rollback", reason = %why, result = empty, error = empty);
     if !mv.stopped_green && !stop_new_build(crate::bluegreen::Supervisor::from_env(), mv.green, Duration::from_secs(5)).await {
@@ -1730,9 +1730,10 @@ async fn roll_back(
                     problems.push(format!("terminal {session}"));
                 }
             }
-            Item::Session { record, kept } => {
+            Item::Session { mut record, kept } => {
                 let Some(h) = harness.filter(|_| stores_ready) else { continue };
                 let id = record.id().to_owned();
+                let deferred_pid = record.take_deferred_stop_pid();
                 // Bugbash #15 (M7/B4/B5): never resurrect a session that was closed in the store,
                 // in the durable per-machine tombstone log, or during handover.
                 let closed_in_store = match store.as_ref() {
@@ -1744,10 +1745,11 @@ async fn roll_back(
                 };
                 if closed_in_store || mv.closed_during_handover.contains(&id) || crate::bluegreen::is_closed_tombstone(state_dir, &id) {
                     tracing::info!(session = %id, "skipping blue/green rollback restore of durably closed session");
-                    if let Some((json, _)) = kept
-                        && let Ok(hd) = serde_json::from_slice::<crate::harness::session::Handed>(&json)
-                    {
-                        crate::harness::host::stop_process(hd.process.pid);
+                    let stop_pid = kept
+                        .and_then(|(json, _)| serde_json::from_slice::<crate::harness::session::Handed>(&json).ok().map(|hd| hd.process.pid))
+                        .or(deferred_pid);
+                    if let Some(pid) = stop_pid {
+                        let _ = crate::rt::blocking(move || crate::harness::host::stop_and_reap_process(pid)).await;
                     }
                     continue;
                 }
@@ -1758,6 +1760,14 @@ async fn roll_back(
                     restore_kept_handles(&mut hd, unwrap_kept_handles(handles)?);
                     Some(Box::new(hd))
                 });
+                // Non-detachable (or uncapturable) sessions restart via `h.move_in(*record, None)`
+                // with a fresh process: stop & reap the deferred old PID right here so rollback
+                // never leaks an orphan while pre-promotion abort never killed it prematurely.
+                if handed.is_none()
+                    && let Some(pid) = deferred_pid
+                {
+                    let _ = crate::rt::blocking(move || crate::harness::host::stop_and_reap_process(pid)).await;
+                }
                 if let Err(e) = h.move_in(*record, handed).await {
                     problems.push(format!("agent session {id}: {e:#}"));
                 }
@@ -2505,6 +2515,18 @@ struct Me {
 fn hand_overs_word(msg: &ServerMsg) -> Option<&str> {
     let ServerMsg::HarnessCmd { session, json } = msg else { return None };
     crate::runner::custody::hand_overs_word(json).then_some(session.as_str())
+}
+
+/// (The runner being upgraded, blue/green.) Whether this runner must refuse new local opens
+/// because it is retiring, actively handing over, or permanently fenced after rollback (Redteam-R4).
+fn is_leaving(retiring: bool, moving: Option<&Moving>) -> bool {
+    retiring || moving.is_some_and(|m| m.handing || m.fenced_why.is_some())
+}
+
+/// Whether `ServerMsg::Welcome` may clear `draining` (Redteam-R4): reconnecting while permanently
+/// fenced after an unkillable-green rollback must keep `draining = true`.
+fn welcome_clears_draining(ephemeral: bool, retiring: bool, moving: Option<&Moving>) -> bool {
+    !ephemeral && !retiring && !moving.is_some_and(|m| m.fenced_why.is_some())
 }
 
 /// (The runner being upgraded, blue/green.) Whether a server frame goes on to the new build.
@@ -3987,10 +4009,10 @@ async fn run_node_inner(o: Opts, shutdown: Shutdown, embedded: Option<Arc<crate:
             Ev::HarnessApplied(HarnessApplied::Native(NativePrepared::BlueGreen { ready, sessions })) => {
                 taken.push_front(Ev::Bg(Bg::Prepared { ready, sessions }));
             }
-            Ev::HarnessApplied(HarnessApplied::Native(NativePrepared::Rollback { job, why, acks, allowed })) => {
+            Ev::HarnessApplied(HarnessApplied::Native(NativePrepared::Rollback { job, why, allowed })) => {
                 native_handover.finish();
                 match allowed {
-                    Ok(true) => taken.push_front(Ev::Bg(Bg::RollbackAuthorized { job, why, acks })),
+                    Ok(true) => taken.push_front(Ev::Bg(Bg::RollbackAuthorized { job, why })),
                     Ok(false) => {
                         // A verified green owns the journal now. Keep both control/FD records
                         // fenced; neither a lost socket nor failed supervisor promotion can
@@ -4178,7 +4200,12 @@ async fn run_node_inner(o: Opts, shutdown: Shutdown, embedded: Option<Arc<crate:
                         };
                         let Some(mv) = moving.as_mut() else {
                             if let Some(host) = &harness {
-                                for (record, handed, _) in sessions {
+                                for (mut record, handed, _) in sessions {
+                                    if handed.is_none()
+                                        && let Some(pid) = record.take_deferred_stop_pid()
+                                    {
+                                        let _ = crate::rt::blocking(move || crate::harness::host::stop_and_reap_process(pid)).await;
+                                    }
                                     if let Err(error) = host.move_in(record, handed).await { tracing::error!(%error, "a stale native preparation could not resume; its source journal remains retained"); }
                                 }
                             }
@@ -4193,7 +4220,7 @@ async fn run_node_inner(o: Opts, shutdown: Shutdown, embedded: Option<Arc<crate:
                         let mut frames: Vec<(Frame, Vec<crate::bluegreen::RawTransferHandle>)> = Vec::new();
                         let mut keep_alive: Vec<HandoverKeepAlive> = Vec::new();
                         {
-                            for (rec, handed, hand_on) in sessions {
+                            for (mut rec, handed, hand_on) in sessions {
                                 let id = rec.id().to_owned();
                                 let mut handed = handed;
                                 let kept = match handed.as_ref() {
@@ -4203,11 +4230,16 @@ async fn run_node_inner(o: Opts, shutdown: Shutdown, embedded: Option<Arc<crate:
                                     },
                                     None => None,
                                 };
-                                // ZERO pre-promotion kills: if handles couldn't be captured, defer
-                                // stopping the process until AFTER `sup.promote` commits!
+                                // ZERO pre-promotion kills: defer stopping non-detachable PIDs and
+                                // any process whose handles couldn't be captured until AFTER
+                                // `sup.promote` commits (while keeping the PID on `rec` for rollback)!
+                                if let Some(pid) = rec.deferred_stop_pid() {
+                                    mv.stop_after_promote.push(pid);
+                                }
                                 if kept.is_none()
                                     && let Some(hd) = handed.take()
                                 {
+                                    rec.set_deferred_stop_pid(Some(hd.process.pid));
                                     mv.stop_after_promote.push(hd.process.pid);
                                 }
                                 let mut fds: Vec<crate::bluegreen::RawTransferHandle> = match kept.as_ref() {
@@ -4472,7 +4504,7 @@ async fn run_node_inner(o: Opts, shutdown: Shutdown, embedded: Option<Arc<crate:
                                 if !stop_after_promote.is_empty() {
                                     let _ = crate::rt::blocking(move || {
                                         for pid in stop_after_promote {
-                                            crate::harness::host::stop_process(pid);
+                                            crate::harness::host::stop_and_reap_process(pid);
                                         }
                                     })
                                     .await;
@@ -4542,7 +4574,7 @@ async fn run_node_inner(o: Opts, shutdown: Shutdown, embedded: Option<Arc<crate:
                                 if !close_pids.is_empty() {
                                     let _ = crate::rt::blocking(move || {
                                         for pid in close_pids {
-                                            crate::harness::host::stop_process(pid);
+                                            crate::harness::host::stop_and_reap_process(pid);
                                         }
                                     })
                                     .await;
@@ -4629,10 +4661,14 @@ async fn run_node_inner(o: Opts, shutdown: Shutdown, embedded: Option<Arc<crate:
                                                         acked = true;
                                                         break;
                                                     }
-                                                    Ok((Frame::ForwardAck { .. }, _)) if Instant::now() < ack_deadline => continue,
+                                                    Ok((Frame::ForwardAck { .. }, _)) if Instant::now() < ack_deadline => {
+                                                        let _ = c.set_read_timeout(Some(ack_deadline.saturating_duration_since(Instant::now()).max(Duration::from_millis(1))));
+                                                        continue;
+                                                    }
                                                     _ => break,
                                                 }
                                             }
+                                            let _ = c.set_read_timeout(Some(crate::bluegreen::FORWARD_ACK_TIMEOUT));
                                         }
                                         if let Some(tx) = ack_tx {
                                             let _ = tx.send(acked);
@@ -4678,7 +4714,7 @@ async fn run_node_inner(o: Opts, shutdown: Shutdown, embedded: Option<Arc<crate:
                             Err(why) => {
                                 let records = mv.items.iter().filter_map(|item| match item { Item::Session { record, .. } => Some((**record).clone()), #[cfg(unix)] Item::Terminal { .. } => None }).collect();
                                 moving = Some(mv);
-                                native_handover.prepare(&mut harness_operations, harness.clone(), NativePreparation::Rollback { job, why, acks, records });
+                                native_handover.prepare(&mut harness_operations, harness.clone(), NativePreparation::Rollback { job, why, records });
                             }
                         }
                     }
@@ -4686,7 +4722,7 @@ async fn run_node_inner(o: Opts, shutdown: Shutdown, embedded: Option<Arc<crate:
                         if moving.as_ref().is_some_and(|mv| mv.fenced_why.is_some()) { continue; }
                         if native_handover.cancel(Some(&job), why.clone()) { continue; }
                         let records = moving.as_ref().map(|moving| moving.items.iter().filter_map(|item| match item { Item::Session { record, .. } => Some((**record).clone()), #[cfg(unix)] Item::Terminal { .. } => None }).collect()).unwrap_or_default();
-                        native_handover.prepare(&mut harness_operations, harness.clone(), NativePreparation::Rollback { job, why, acks: Vec::new(), records });
+                        native_handover.prepare(&mut harness_operations, harness.clone(), NativePreparation::Rollback { job, why, records });
                     }
                     Bg::ReopenRestoredWal { attempt, device, inode } => {
                         let wal = own_dir.join("convo-raft");
@@ -4716,13 +4752,13 @@ async fn run_node_inner(o: Opts, shutdown: Shutdown, embedded: Option<Arc<crate:
                             }
                         }
                     }
-                    Bg::RollbackAuthorized { job, why, acks } => {
+                    Bg::RollbackAuthorized { job, why } => {
                         if let Some(mut mv) = moving.take() {
                             if let Some(h) = mv.healthy.take() {
                                 h.record("result", "failed");
                                 h.record("error", why.as_str());
                             }
-                            let (mut rb_problems, back, wal_ready, custody_ready) = roll_back(&mut mv, &acks, &why, harness.as_ref(), &mut terms, &term_tx, &o.state_dir).await;
+                            let (mut rb_problems, back, wal_ready, custody_ready) = roll_back(&mut mv, &why, harness.as_ref(), &mut terms, &term_tx, &o.state_dir).await;
                             if !custody_ready {
                                 if let Some(host) = &harness { host.hold(true); }
                                 draining = true;
@@ -4735,7 +4771,7 @@ async fn run_node_inner(o: Opts, shutdown: Shutdown, embedded: Option<Arc<crate:
                                     tracing::warn!(%job, %reason, "rollback waiting for its original durable stores");
                                     crate::rt::spawn(async move {
                                         if matches!(futures::future::select(end.cancelled().boxed(), crate::rt::sleep(delay).boxed()).await, futures::future::Either::Right(_)) {
-                                            let _ = send.send(Bg::RollbackAuthorized { job, why, acks }).await;
+                                            let _ = send.send(Bg::RollbackAuthorized { job, why }).await;
                                         }
                                     });
                                 } else {
@@ -5545,8 +5581,8 @@ async fn run_node_inner(o: Opts, shutdown: Shutdown, embedded: Option<Arc<crate:
                     }
                 };
                 // About something handed to the new build (blue/green), or new while this runner
-                // hands everything over or retires: it goes there.
-                if let Some(what) = goes_on(&msg, &moved, retiring || moving.as_ref().is_some_and(|m| m.handing)) {
+                // hands everything over, retires, or stays permanently fenced after rollback: it goes there.
+                if let Some(what) = goes_on(&msg, &moved, is_leaving(retiring, moving.as_ref())) {
                     moved.insert(what.clone());
                     // Bugbash #15 (M7/B4): persist close tombstone synchronously BEFORE forwarding
                     // or buffering `HarnessClose`. NEVER mutate `mv.items` while `kiln-handover`
@@ -6382,8 +6418,9 @@ async fn run_node_inner(o: Opts, shutdown: Shutdown, embedded: Option<Arc<crate:
                             net.send(SERVER_PEER, lane, kind, data).await;
                         }
                         // Drained or not is the server's to say again on each connection (it sends
-                        // Drain next when this one isn't the machine's newest).
-                        if !o.ephemeral && !retiring {
+                        // Drain next when this one isn't the machine's newest), unless this runner
+                        // is ephemeral, retiring, or permanently fenced after a failed rollback.
+                        if welcome_clears_draining(o.ephemeral, retiring, moving.as_ref()) {
                             draining = false;
                         }
                         if o.instance.is_some() {
@@ -6947,9 +6984,9 @@ async fn run_node_inner(o: Opts, shutdown: Shutdown, embedded: Option<Arc<crate:
                             refuse(&mut answer_after, crate::wire::channel::Refusal::Unsupported, "agent sessions are not enabled on this runner");
                             continue;
                         };
-                        // Handing everything to a new build of it, or retiring: an older process's
-                        // hand-over isn't taken here (`Host::adopt_package`).
-                        let leaving = retiring || moving.as_ref().is_some_and(|m| m.handing);
+                        // Handing everything to a new build of it, retiring, or permanently fenced:
+                        // an older process's hand-over isn't taken here (`Host::adopt_package`).
+                        let leaving = is_leaving(retiring, moving.as_ref());
                         match h.receive_package(&session, offset, &data, done) {
                             Ok(Some(path)) => {
                                 let up = uplink.0.clone();
@@ -10019,7 +10056,7 @@ mod native_handover_tests {
             };
             let (term_tx, _term_rx) = crate::memory::queue::unbounded::<(String, PtyOut)>(&crate::memory::owners::CHANNELS);
             let mut terms = HashMap::new();
-            let (problems, _, _, _) = roll_back(&mut mv, &[], "test rollback", Some(&host), &mut terms, &term_tx, &fresh_state).await;
+            let (problems, _, _, _) = roll_back(&mut mv, "test rollback", Some(&host), &mut terms, &term_tx, &fresh_state).await;
             assert!(problems.is_empty(), "rollback problems: {problems:?}");
             assert!(host.get("bg-close-1").is_none(), "rollback must never resurrect closed session");
             Ok(())
@@ -10103,10 +10140,9 @@ mod native_handover_tests {
                 stores: None,
                 raft_move: None,
             };
-            let acks = vec![Ack::Taken, Ack::Refused("green refused s-kept".into())];
             let (term_tx, _term_rx) = crate::memory::queue::unbounded::<(String, PtyOut)>(&crate::memory::owners::CHANNELS);
             let mut terms = HashMap::new();
-            let (problems, _, _, _) = roll_back(&mut mv, &acks, "alignment rollback", Some(&host), &mut terms, &term_tx, &state_dir).await;
+            let (problems, _, _, _) = roll_back(&mut mv, "alignment rollback", Some(&host), &mut terms, &term_tx, &state_dir).await;
             assert!(problems.is_empty(), "rollback problems: {problems:?}");
             assert!(host.get("s-closed").is_none(), "closed session must not resurrect on rollback");
             assert!(host.get("s-kept").is_some(), "unclosed sibling session must restore cleanly via intact ack alignment");
@@ -10174,8 +10210,10 @@ mod native_handover_tests {
             let res = journal_session_update(&mgr, &store, &session, epoch + 99, &crate::harness::core::Update::Closed).await?;
             assert!(matches!(res, SessionJournal::Current));
             assert!(store.is_closed("non-leader-close")?, "local SQLite must record durable close tombstone");
-            let status = mgr.status("non-leader-close").ok_or_else(|| anyhow::anyhow!("missing Raft status"))?;
-            assert!(status.closed, "Raft group must record committed Row::Closed instead of silently dropping on !owned");
+            match mgr.status("non-leader-close") {
+                Some(status) => assert!(status.closed, "Raft group must record committed Row::Closed instead of silently dropping on !owned"),
+                None => assert!(mgr.is_closed_or_terminal("non-leader-close"), "Raft group disappeared without recording committed close or terminal retirement"),
+            }
             assert!(!session.is_moving(), "active host session remains unfenced when not drained via leadership transfer");
             mgr.shutdown();
             Ok(())
@@ -10589,6 +10627,161 @@ mod native_handover_tests {
 
             drop(ftx);
             assert!(recv_uncanceled_forward(&frx).is_none());
+            Ok(())
+        })
+    }
+
+    /// Redteam-R4 (P3): a runner permanently fenced after a pre-handover unkillable-green rollback
+    /// (`handing == false`, `fenced_why.is_some()`) must treat itself as leaving (`goes_on` catches
+    /// new `HarnessOpen` / `TermOpen` so they are refused rather than opened locally) AND must keep
+    /// `draining = true` across `ServerMsg::Welcome` reconnects.
+    #[test]
+    fn pre_handover_fenced_runner_refuses_new_opens_and_keeps_draining_on_welcome() -> anyhow::Result<()> {
+        use crate::wire::channel::Refusal;
+        let moved: std::collections::HashSet<crate::instances::Owned> = std::collections::HashSet::new();
+        let mut ops: HarnessOperations = futures::stream::FuturesUnordered::new();
+        let mut mv = Moving {
+            stopped_green: false,
+            rollback_attempts: 0,
+            green: crate::bluegreen::Green { pid: 0 },
+            instance: "inst-green".into(),
+            build: "deadbeef1234".into(),
+            root: tracing::Span::none(),
+            healthy: None,
+            handing: false,
+            fenced_why: None,
+            items: Vec::new(),
+            held: Vec::new(),
+            closed_during_handover: std::collections::HashSet::new(),
+            stop_after_promote: Vec::new(),
+            relays: false,
+            forward_ack: true,
+            stores: None,
+            raft_move: None,
+        };
+        let open_harness = ServerMsg::HarnessOpen { session: "new-sess".into(), json: "{}".into() };
+        let open_term = ServerMsg::TermOpen { session: "new-term".into(), cols: 80, rows: 24, command: None };
+
+        // Before fencing (green still starting, `handing == false`), new opens stay local and Welcome clears draining.
+        assert!(!is_leaving(false, Some(&mv)));
+        assert!(goes_on(&open_harness, &moved, is_leaving(false, Some(&mv))).is_none());
+        assert!(goes_on(&open_term, &moved, is_leaving(false, Some(&mv))).is_none());
+        assert!(welcome_clears_draining(false, false, Some(&mv)));
+
+        // Permanently fenced pre-handover (`handing` is still `false`, `fenced_why` is `Some`):
+        let fence_why = "rollback kept this runner fenced";
+        mv.fence(fence_why, &mut ops);
+        assert!(!mv.handing);
+        assert!(is_leaving(false, Some(&mv)));
+        assert_eq!(
+            goes_on(&open_harness, &moved, is_leaving(false, Some(&mv))),
+            Some(crate::instances::Owned::Agent("new-sess".into())),
+            "fenced runner must intercept new HarnessOpen so it is refused instead of opened locally"
+        );
+        assert_eq!(
+            goes_on(&open_term, &moved, is_leaving(false, Some(&mv))),
+            Some(crate::instances::Owned::Terminal("new-term".into())),
+            "fenced runner must intercept new TermOpen so it is refused instead of opened locally"
+        );
+        let mut answer_after = Some(PendingWireReply { stream: "p:1.1/new-sess".into(), seq: 1, refusal: None, from_rollback: false });
+        let mut rollback_wires_pending = 0usize;
+        hold_wire_during_handover(&mut mv, proto::encode(&open_harness)?, &mut answer_after, &mut rollback_wires_pending);
+        assert!(mv.held.is_empty(), "fenced runner must never buffer new open into mv.held");
+        assert_eq!(answer_after.as_ref().and_then(|p| p.refusal.as_ref()), Some(&(Refusal::Unknown, fence_why.to_owned())));
+
+        // Reconnecting (`ServerMsg::Welcome`) while fenced must NEVER clear `draining`.
+        assert!(!welcome_clears_draining(false, false, Some(&mv)));
+        assert!(!welcome_clears_draining(true, false, None));
+        assert!(!welcome_clears_draining(false, true, None));
+        assert!(welcome_clears_draining(false, false, None));
+        Ok(())
+    }
+
+    /// Redteam-1 (P3): `roll_back` stops & reaps deferred non-detachable PIDs both when skipping a
+    /// session closed during handover AND when restarting an unclosed non-detachable session via
+    /// `h.move_in(*record, None)`, so rollback never leaks orphan processes.
+    #[cfg(unix)]
+    #[test]
+    fn rollback_stops_and_reaps_deferred_non_detachable_pid_on_restart_and_close() -> anyhow::Result<()> {
+        use std::os::unix::process::CommandExt as _;
+        use crate::harness::host::{Host, Limits};
+        use crate::harness::session::Spec;
+
+        struct ChildGuard(Option<u32>);
+        impl Drop for ChildGuard {
+            fn drop(&mut self) {
+                if let Some(pid) = self.0.take() {
+                    crate::harness::host::stop_and_reap_process(pid);
+                }
+            }
+        }
+
+        crate::rt::block_on(async {
+            let dir = tempfile::tempdir()?;
+            let state_dir = dir.path().join("state");
+            let own_dir = dir.path().join("own");
+            std::fs::create_dir_all(&state_dir)?;
+            std::fs::create_dir_all(&own_dir)?;
+            let (tx, _rx) = crate::memory::queue::unbounded::<crate::harness::session::Taken>(&crate::memory::owners::CHANNELS);
+            let host = Host::keeping_in(tx, Some(own_dir.join("harness.json")), Limits::default(), crate::rt::clock(), None);
+            let spec = Spec {
+                kind: "claude".into(),
+                cwd: Some(dir.path().to_string_lossy().into_owned()),
+                program: Some(dir.path().join("no-provider").to_string_lossy().into_owned()),
+                ..Spec::default()
+            };
+            host.open(Some("rb-restart".into()), spec.clone())?;
+            host.open(Some("rb-closed".into()), spec)?;
+
+            let c_restart = std::process::Command::new("sleep").arg("60").process_group(0).spawn()?;
+            let pid_restart = c_restart.id();
+            let mut g_restart = ChildGuard(Some(pid_restart));
+            let c_closed = std::process::Command::new("sleep").arg("60").process_group(0).spawn()?;
+            let pid_closed = c_closed.id();
+            let mut g_closed = ChildGuard(Some(pid_closed));
+
+            if let Some(s) = host.get("rb-restart") {
+                *s.pid.lock() = Some(pid_restart);
+            }
+            if let Some(s) = host.get("rb-closed") {
+                *s.pid.lock() = Some(pid_closed);
+            }
+
+            // Export without pre-promotion kills: both live PIDs stay running and carried on Saved.
+            let exported = host.move_out_signing(false, None).await.map_err(anyhow::Error::msg)?;
+            assert!(crate::os::pid_alive(pid_restart), "move_out_signing must not kill rb-restart pre-promotion");
+            assert!(crate::os::pid_alive(pid_closed), "move_out_signing must not kill rb-closed pre-promotion");
+
+            let items: Vec<Item> = exported.into_iter().map(|(record, _, _)| Item::Session { record: Box::new(record), kept: None }).collect();
+            let mut mv = Moving {
+                stopped_green: true,
+                rollback_attempts: 0,
+                green: crate::bluegreen::Green { pid: 0 },
+                instance: "inst-green".into(),
+                build: "deadbeef1234".into(),
+                root: tracing::Span::none(),
+                healthy: None,
+                handing: true,
+                fenced_why: None,
+                items,
+                held: Vec::new(),
+                closed_during_handover: std::collections::HashSet::from(["rb-closed".to_owned()]),
+                stop_after_promote: vec![pid_restart, pid_closed],
+                relays: false,
+                forward_ack: true,
+                stores: None,
+                raft_move: None,
+            };
+            let (term_tx, _term_rx) = crate::memory::queue::unbounded::<(String, PtyOut)>(&crate::memory::owners::CHANNELS);
+            let mut terms = HashMap::new();
+            let (problems, _, _, _) = roll_back(&mut mv, "test rollback deferred pids", Some(&host), &mut terms, &term_tx, &state_dir).await;
+            assert!(problems.is_empty(), "rollback problems: {problems:?}");
+            assert!(!crate::os::pid_alive(pid_restart), "rollback restart via move_in(None) must stop & reap deferred old PID");
+            assert!(!crate::os::pid_alive(pid_closed), "rollback skip of closed session must stop & reap deferred old PID");
+            g_restart.0 = None;
+            g_closed.0 = None;
+            assert!(host.get("rb-restart").is_some(), "unclosed session must be restarted on rollback");
+            assert!(host.get("rb-closed").is_none(), "closed session must remain closed on rollback");
             Ok(())
         })
     }

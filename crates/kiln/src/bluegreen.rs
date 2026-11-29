@@ -195,8 +195,9 @@ pub enum Frame {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         note: Option<String>,
     },
-    /// green → blue: startup readiness progress heartbeat (`starting`, `hashing`, `connecting`,
-    /// `welcomed`) so slow cold starts extend readiness while genuinely stuck processes fail fast.
+    /// green → blue: startup readiness progress heartbeat (green emits `phase: "welcomed"` once
+    /// welcomed before `Frame::Ready`; blue accepts any `Frame::Phase` heartbeat from green's PID,
+    /// extending its readiness deadline up to [`MAX_READY_WAIT`]).
     Phase { pid: u32, phase: String },
     /// green → blue: synchronous acknowledgement that `Forward { seq }` was durably processed.
     ForwardAck { seq: u64 },
