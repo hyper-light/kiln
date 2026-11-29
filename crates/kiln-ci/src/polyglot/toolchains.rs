@@ -32,11 +32,35 @@ pub enum VersionManager {
     NodeVersion,
     PythonVersion,
     PackageManagerField,
+    PackageEngines,
     GoDirective,
     DotNetGlobalJson,
     SwiftVersion,
     ZigZon,
     JavaVersion,
+}
+
+impl VersionManager {
+    /// Explicit precedence within the same directory (lower wins):
+    /// dedicated tool pin file > `packageManager` > `.mise.toml` > `.tool-versions` >
+    /// `flake.nix` > `package.json` `engines`.
+    pub fn precedence(self) -> u8 {
+        match self {
+            Self::RustToolchain
+            | Self::NodeVersion
+            | Self::PythonVersion
+            | Self::GoDirective
+            | Self::DotNetGlobalJson
+            | Self::SwiftVersion
+            | Self::ZigZon
+            | Self::JavaVersion => 0,
+            Self::PackageManagerField => 1,
+            Self::Mise => 2,
+            Self::ToolVersions => 3,
+            Self::NixFlake => 4,
+            Self::PackageEngines => 5,
+        }
+    }
 }
 
 /// One pinned toolchain or runtime version discovered in the repository snapshot.
@@ -103,21 +127,26 @@ pub fn scan_toolchains(snapshot: &Snapshot, filtered_paths: &[String]) -> Vec<To
 }
 
 /// Selects the effective toolchain pins in scope for a subproject at `dir` given the tools its
-/// ecosystem uses. Closer directories win over parent directories for the same tool; repository-
-/// wide version managers (`nix` / `.mise.toml` tools matching `relevant_tools`) are included.
+/// ecosystem uses. Closer directories win over parent directories for the same tool; within the
+/// same directory, explicit [`VersionManager::precedence`] wins (dedicated tool file >
+/// `packageManager` > `.mise.toml` > `.tool-versions` > `flake.nix` > `engines`).
 pub fn pins_for_subproject(all_pins: &[ToolchainPin], dir: &str, relevant_tools: &[&str]) -> Vec<ToolchainPin> {
     let ancestors = ancestor_dirs(dir);
     let mut chosen: BTreeMap<String, ToolchainPin> = BTreeMap::new();
     // Walk from closest directory up to root so nearer pins win per tool.
     for anc in ancestors {
-        for pin in all_pins {
-            if pin.scope_dir != anc {
-                continue;
-            }
-            let relevant = relevant_tools.contains(&pin.tool.as_str()) || pin.tool == "nix";
-            if !relevant {
-                continue;
-            }
+        let mut here: Vec<&ToolchainPin> = all_pins
+            .iter()
+            .filter(|pin| pin.scope_dir == anc && (relevant_tools.contains(&pin.tool.as_str()) || pin.tool == "nix"))
+            .collect();
+        here.sort_by(|a, b| {
+            a.manager
+                .precedence()
+                .cmp(&b.manager.precedence())
+                .then_with(|| a.source_file.cmp(&b.source_file))
+                .then_with(|| a.version.cmp(&b.version))
+        });
+        for pin in here {
             chosen.entry(pin.tool.clone()).or_insert_with(|| pin.clone());
         }
     }
@@ -380,7 +409,7 @@ fn parse_package_json_pins(snapshot: &Snapshot, path: &str, dir: &str, out: &mut
             out.push(ToolchainPin {
                 tool: "node".to_owned(),
                 version: trimmed.to_owned(),
-                manager: VersionManager::PackageManagerField,
+                manager: VersionManager::PackageEngines,
                 source_file: path.to_owned(),
                 scope_dir: dir.to_owned(),
                 components: Vec::new(),

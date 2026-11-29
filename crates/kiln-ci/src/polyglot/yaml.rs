@@ -2,7 +2,8 @@
 //!
 //! Produces valid, idiomatic `.kiln/ci.yaml` (and `.github/workflows/*.yml` when requested by
 //! [`crate::scaffold`]) that round-trips cleanly through [`crate::wf::parse_workflow`] with zero
-//! validation errors and zero distro-specific package-manager commands.
+//! validation errors, zero injected template expressions, and zero distro-specific
+//! package-manager commands.
 
 use super::ecosystems::sanitize_id;
 use super::platform::TargetPlatform;
@@ -50,18 +51,23 @@ pub fn scaffold_yaml_with(plan: &DetectedPlan, opts: &ScaffoldOptions) -> String
 
     let mut out = String::new();
     out.push_str("# Synthesized by kiln-ci polyglot detector (AD-3)\n");
-    out.push_str(&format!("name: {}\n", yaml_scalar(wf_name)));
+    out.push_str(&format!("name: {}\n", yaml_scalar(&neutralize_template_display(wf_name))));
 
     if opts.reusable {
         out.push_str("on:\n  workflow_call:\n    inputs:\n      target:\n        type: string\n        default: main\n");
     } else if kiln {
         out.push_str(&format!("on:\n  push:\n    branches: [{}]\n  pull_request: {{}}\n  manual: true\n", yaml_scalar(branch)));
     } else {
-        out.push_str(&format!("on:\n  push:\n    branches: [{}]\n  pull_request:\n    branches: [{}]\n  workflow_dispatch:\n", yaml_scalar(branch), yaml_scalar(branch)));
+        out.push_str(&format!(
+            "on:\n  push:\n    branches: [{}]\n  pull_request:\n    branches: [{}]\n  workflow_dispatch:\n",
+            yaml_scalar(branch),
+            yaml_scalar(branch)
+        ));
     }
 
     out.push_str("jobs:\n");
-    if plan.subprojects.is_empty() {
+    let runnable: Vec<&Subproject> = plan.subprojects.iter().filter(|s| !s.targets.is_empty()).collect();
+    if runnable.is_empty() {
         let fallback_id = valid_job_id(wf_name);
         let runs_on = if kiln { "[baremetal]" } else { "ubuntu-latest" };
         let checkout = if kiln { "kiln/checkout@v1" } else { "actions/checkout@v4" };
@@ -71,7 +77,7 @@ pub fn scaffold_yaml_with(plan: &DetectedPlan, opts: &ScaffoldOptions) -> String
         return out;
     }
 
-    for sub in &plan.subprojects {
+    for sub in runnable {
         emit_job(&mut out, sub, kiln);
     }
     out
@@ -79,36 +85,69 @@ pub fn scaffold_yaml_with(plan: &DetectedPlan, opts: &ScaffoldOptions) -> String
 
 fn emit_job(out: &mut String, sub: &Subproject, kiln: bool) {
     let job_id = valid_job_id(&sub.id);
-    let darwin_only = !sub.targets.is_empty() && sub.targets.iter().all(|t| t.target.is_darwin());
-    let linux_only = !sub.targets.is_empty() && sub.targets.iter().all(|t| t.target.is_linux());
+    let darwin_only = sub.targets.iter().all(|t| t.target.is_darwin());
+    let linux_only = sub.targets.iter().all(|t| t.target.is_linux());
+    let windows_only = sub.targets.iter().all(|t| t.target.is_windows());
+    let single_arch = sub
+        .targets
+        .first()
+        .map(|f| f.target.kiln_arch())
+        .filter(|&a| sub.targets.iter().all(|t| t.target.kiln_arch() == a));
 
+    let display_name = neutralize_template_display(&format!("{} ({})", sub.name, sub.tool.as_str()));
     out.push_str(&format!("  {job_id}:\n"));
-    out.push_str(&format!("    name: {}\n", yaml_scalar(&format!("{} ({})", sub.name, sub.tool.as_str()))));
+    out.push_str(&format!("    name: {}\n", yaml_scalar(&display_name)));
 
     if kiln {
         out.push_str("    runs-on: [baremetal]\n");
+        let mut reqs: Vec<String> = Vec::new();
         if darwin_only {
-            out.push_str("    requires: [\"os == macos\", \"arch == aarch64\"]\n");
+            reqs.push("os == macos".to_owned());
+            reqs.push("arch == aarch64".to_owned());
+        } else if windows_only {
+            reqs.push("os == windows".to_owned());
+            if let Some(arch) = single_arch {
+                reqs.push(format!("arch == {arch}"));
+            }
         } else if linux_only {
-            out.push_str("    requires: [\"os == linux\"]\n");
+            reqs.push("os == linux".to_owned());
+            if let Some(arch) = single_arch {
+                reqs.push(format!("arch == {arch}"));
+            }
+        } else if let Some(arch) = single_arch {
+            reqs.push(format!("arch == {arch}"));
+        }
+        if !reqs.is_empty() {
+            let formatted: Vec<String> = reqs.iter().map(|r| serde_json::to_string(r).unwrap_or_else(|_| "\"\"".to_owned())).collect();
+            out.push_str(&format!("    requires: [{}]\n", formatted.join(", ")));
         }
     } else if darwin_only {
         out.push_str("    runs-on: macos-14\n");
+    } else if windows_only {
+        out.push_str("    runs-on: windows-latest\n");
     } else {
         out.push_str("    runs-on: ubuntu-latest\n");
     }
 
-    if !sub.root_dir.is_empty() {
-        out.push_str(&format!("    defaults:\n      run:\n        working-directory: {}\n", yaml_scalar(&sub.root_dir)));
+    if windows_only || !sub.root_dir.is_empty() {
+        out.push_str("    defaults:\n      run:\n");
+        if windows_only {
+            out.push_str("        shell: pwsh\n");
+        }
+        if !sub.root_dir.is_empty() {
+            let safe_wd = escape_template_literal(&sub.root_dir);
+            out.push_str(&format!("        working-directory: {}\n", yaml_scalar(&safe_wd)));
+        }
     }
 
     // Emit structured kiln/cache@v1 entries (never legacy v1 string-dir kiln/keep@v1).
     if kiln {
-        let workspace_paths: Vec<&str> = sub
+        let workspace_paths: Vec<String> = sub
             .cow_volumes
             .iter()
             .map(|v| v.mount_path.as_str())
             .filter(|p| !p.starts_with('$') && !p.is_empty())
+            .map(escape_template_literal)
             .collect();
         if !workspace_paths.is_empty() {
             let prefix = format!("{}-{}-", sub.tool.as_str(), if sub.root_dir.is_empty() { "root".to_owned() } else { sanitize_id(&sub.root_dir) });
@@ -133,11 +172,13 @@ fn emit_job(out: &mut String, sub: &Subproject, kiln: bool) {
         .find(|t| t.target == TargetPlatform::LinuxAmd64)
         .or_else(|| sub.targets.iter().find(|t| t.target == TargetPlatform::LinuxArm64))
         .or_else(|| sub.targets.iter().find(|t| t.target == TargetPlatform::DarwinArm64))
+        .or_else(|| sub.targets.iter().find(|t| t.target == TargetPlatform::WindowsAmd64))
         .or_else(|| sub.targets.first());
 
     if let Some(spec) = preferred_spec {
         for cmd in &spec.commands {
-            out.push_str(&format!("      - name: {}\n", yaml_scalar(&cmd.name)));
+            let safe_step_name = neutralize_template_display(&cmd.name);
+            out.push_str(&format!("      - name: {}\n", yaml_scalar(&safe_step_name)));
             out.push_str(&format!("        run: {}\n", yaml_scalar(&cmd.run)));
         }
     }
@@ -154,9 +195,30 @@ fn valid_job_id(raw: &str) -> String {
     }
 }
 
-/// Formats `s` as a YAML 1.2 scalar, double-quoting whenever any character or literal could be
-/// misinterpreted by a YAML parser.
-fn yaml_scalar(s: &str) -> String {
+/// Neutralizes any `${{` sequence in untrusted display text (such as `package.json` `"name"` or
+/// `.csproj` stems) iteratively so neither `${{` nor nested `$${{{` can ever survive into
+/// template-evaluated display fields (`jobs.<id>.name`, `steps[*].name`).
+fn neutralize_template_display(s: &str) -> String {
+    let mut out = s.to_owned();
+    while out.contains("${{") {
+        out = out.replace("${{", "$ {");
+    }
+    out
+}
+
+/// Escapes any literal `${{` in a filesystem path evaluated as a workflow template
+/// (`working-directory`, `cache.paths`) using a constant string literal expression
+/// (`${{ '${{' }}`), preserving the exact literal path with zero variable/secret references.
+fn escape_template_literal(s: &str) -> String {
+    if !s.contains("${{") {
+        return s.to_owned();
+    }
+    s.replace("${{", "${{ '${{' }}")
+}
+
+/// Formats `s` as a YAML 1.2 scalar, double-quoting whenever any character or YAML 1.2 core-schema
+/// literal could be misinterpreted by a YAML parser.
+pub(crate) fn yaml_scalar(s: &str) -> String {
     if is_safe_plain_yaml(s) {
         s.to_owned()
     } else {
@@ -169,17 +231,26 @@ fn is_safe_plain_yaml(s: &str) -> bool {
         return false;
     }
     let lower = s.to_ascii_lowercase();
-    if matches!(lower.as_str(), "true" | "false" | "null" | "yes" | "no" | "on" | "off" | "~") {
+    if matches!(
+        lower.as_str(),
+        "true" | "false" | "null" | "yes" | "no" | "on" | "off" | "~" | ".inf" | "+.inf" | "-.inf" | ".nan" | "..." | "---"
+    ) {
         return false;
     }
-    if s.parse::<f64>().is_ok() {
+    // YAML 1.2 core-schema integers/floats (including 0x*, 0o*, 0b*).
+    if lower.starts_with("0x") || lower.starts_with("0o") || lower.starts_with("0b") || s.parse::<f64>().is_ok() {
         return false;
     }
     let first = s.chars().next();
-    if first.is_some_and(|c| matches!(c, '-' | '?' | ':' | ',' | '[' | ']' | '{' | '}' | '#' | '&' | '*' | '!' | '|' | '>' | '\'' | '"' | '%' | '@' | '`')) {
+    if first.is_some_and(|c| {
+        matches!(
+            c,
+            '-' | '?' | ':' | ',' | '[' | ']' | '{' | '}' | '#' | '&' | '*' | '!' | '|' | '>' | '\'' | '"' | '%' | '@' | '`' | '.' | '+'
+        )
+    }) {
         return false;
     }
-    s.chars().all(|c| {
-        c.is_ascii_graphic() || c == ' '
-    }) && !s.contains(": ") && !s.contains(" #") && !s.contains(['{', '}', '[', ']', ',', '"', '\'', '\\', '\n', '\r', '\t'])
+    // Reject any `:` (trailing `:`, `: `, sexagesimal), `#`, quotes, brackets, braces, or control chars.
+    s.chars().all(|c| c.is_ascii_graphic() || c == ' ')
+        && !s.contains([':', '#', '{', '}', '[', ']', ',', '"', '\'', '\\', '\n', '\r', '\t'])
 }

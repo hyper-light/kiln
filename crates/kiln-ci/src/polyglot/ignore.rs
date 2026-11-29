@@ -2,9 +2,12 @@
 //!
 //! Reads root and nested `.gitignore` files directly from [`Snapshot`] with zero disk I/O,
 //! supporting comments, blank lines, `!` negation, trailing `/` directory-only rules,
-//! leading `/` or internal `/` anchored rules, `*`, `?`, `[...]`, and `**`.
+//! leading `/` / `./` / internal `/` anchored rules, trailing `/**` (children-only per
+//! `gitignore(5)`), `*`, `?`, `[...]`, and `**` in $O(n \cdot m)$ time (no exponential
+//! backtracking). Braces `{a,b}` are literal in `.gitignore` rules (preserving Next.js /
+//! SvelteKit route folders) and expanded only in workspace/input [`glob_match`].
 
-use super::snapshot::{Snapshot, dir_depth, path_base, path_dir, strip_dir};
+use super::snapshot::{Snapshot, dir_depth, normalize_path, path_base, path_dir, strip_dir};
 
 /// Directories always skipped during polyglot scanning (VCS metadata, dependency caches,
 /// build outputs).
@@ -59,6 +62,9 @@ struct IgnoreRule {
     negated: bool,
     dir_only: bool,
     anchored: bool,
+    /// Trailing `/**` per `gitignore(5)`: matches paths strictly beneath the prefix (`>= 1`
+    /// segment), never the prefix directory itself, so `dir/**` + `!dir/keep/` works cleanly.
+    children_only: bool,
 }
 
 /// Pure, compiled set of `.gitignore` rules extracted from a [`Snapshot`].
@@ -89,16 +95,19 @@ impl GitIgnoreSet {
         Self { rules }
     }
 
-    /// Returns true if `path` (a normalized repo-relative file path) or any of its parent
-    /// directories is ignored by `.gitignore` rules.
+    /// Returns true if `path` (normalized with `\` -> `/` and leading `./` stripped) or any of
+    /// its parent directories is ignored by `.gitignore` rules.
     pub fn is_ignored(&self, path: &str) -> bool {
         if self.rules.is_empty() {
             return false;
         }
+        let Some(norm) = normalize_path(path) else {
+            return false;
+        };
         // Check parent directories top-down: in git, once a parent directory is ignored,
         // files beneath it cannot be un-ignored unless the directory itself is un-ignored.
         let mut prefix = String::new();
-        let parts: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+        let parts: Vec<&str> = norm.split('/').filter(|s| !s.is_empty()).collect();
         let last_idx = parts.len().saturating_sub(1);
         for (idx, seg) in parts.iter().enumerate() {
             if !prefix.is_empty() {
@@ -133,7 +142,6 @@ impl GitIgnoreSet {
 
 fn parse_rule(base_dir: &str, raw_line: &str) -> Option<IgnoreRule> {
     let line = raw_line.trim_end_matches('\r');
-    // Trim unescaped trailing spaces.
     let line = trim_unescaped_trailing_spaces(line);
     if line.is_empty() || line.starts_with('#') {
         return None;
@@ -151,25 +159,46 @@ fn parse_rule(base_dir: &str, raw_line: &str) -> Option<IgnoreRule> {
         Some(r) => (true, r),
         None => (false, rest),
     };
-    let rest = rest.trim_start_matches("./");
+    let (leading_dot_slash, rest) = match rest.strip_prefix("./") {
+        Some(r) => (true, r.trim_start_matches("./")),
+        None => (false, rest),
+    };
     if rest.is_empty() {
         return None;
     }
-    let anchored = leading_slash || rest.contains('/');
+    let anchored = leading_slash || leading_dot_slash || rest.contains('/');
+    let (children_only, pattern) = if let Some(prefix) = rest.strip_suffix("/**") {
+        if prefix.is_empty() {
+            (false, rest.to_owned())
+        } else {
+            (true, prefix.to_owned())
+        }
+    } else {
+        (false, rest.to_owned())
+    };
     Some(IgnoreRule {
         base_dir: base_dir.to_owned(),
-        pattern: rest.to_owned(),
+        pattern,
         negated,
         dir_only,
         anchored,
+        children_only,
     })
 }
 
-fn trim_unescaped_trailing_spaces(s: &str) -> &str {
+/// Trims trailing spaces that are NOT escaped by an odd number of preceding backslashes
+/// (`foo\ ` keeps its space; `foo\\ ` trims its space).
+pub(crate) fn trim_unescaped_trailing_spaces(s: &str) -> &str {
     let bytes = s.as_bytes();
     let mut end = bytes.len();
     while end > 0 && bytes.get(end - 1) == Some(&b' ') {
-        if end >= 2 && bytes.get(end - 2) == Some(&b'\\') {
+        let mut backslashes = 0usize;
+        let mut k = end - 1;
+        while k > 0 && bytes.get(k - 1) == Some(&b'\\') {
+            backslashes += 1;
+            k -= 1;
+        }
+        if backslashes % 2 == 1 {
             break;
         }
         end -= 1;
@@ -178,22 +207,51 @@ fn trim_unescaped_trailing_spaces(s: &str) -> &str {
 }
 
 fn rule_matches(rule: &IgnoreRule, rel: &str) -> bool {
-    if !rule.anchored && !rule.pattern.contains("**") {
-        // Matches against the basename at any depth beneath `base_dir`.
+    if !rule.anchored && !rule.children_only && !rule.pattern.contains("**") {
+        // Matches against the basename at any depth beneath `base_dir` (no brace expansion!).
         name_matches(&rule.pattern, path_base(rel))
     } else {
-        glob_match(&rule.pattern, rel)
+        gitignore_glob_match(&rule.pattern, rel, rule.children_only)
     }
 }
 
-/// Pure path glob matcher supporting `*`, `?`, `[...]`, `{a,b}`, and `**` segments.
+/// Segment kind for $O(n \cdot m)$ DP path glob matching.
+#[derive(Clone, Copy)]
+enum Seg<'a> {
+    /// `**`: zero or more path segments.
+    StarStarZeroOrMore,
+    /// Trailing `/**` in `.gitignore`: one or more path segments strictly beneath prefix.
+    StarStarOneOrMore,
+    /// Single path segment pattern (`*`, `?`, `[...]`, `\`).
+    Literal(&'a str),
+}
+
+/// `.gitignore` glob matcher (NO `{a,b}` brace expansion, $O(n \cdot m)$ DP).
+fn gitignore_glob_match(pattern: &str, path: &str, children_only: bool) -> bool {
+    let names: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+    let mut segs: Vec<Seg<'_>> = pattern
+        .split('/')
+        .filter(|s| !s.is_empty() && *s != ".")
+        .map(|s| if s == "**" { Seg::StarStarZeroOrMore } else { Seg::Literal(s) })
+        .collect();
+    if children_only {
+        segs.push(Seg::StarStarOneOrMore);
+    }
+    match_segments_dp(&segs, &names)
+}
+
+/// Pure path glob matcher supporting `*`, `?`, `[...]`, `{a,b}`, and `**` segments in $O(n \cdot m)$ time.
 pub fn glob_match(pattern: &str, path: &str) -> bool {
     let mut alts = Vec::new();
     expand_braces(pattern, &mut alts);
     let names: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
     alts.iter().any(|p| {
-        let parts: Vec<&str> = p.split('/').filter(|s| !s.is_empty() && *s != ".").collect();
-        match_segments(&parts, &names)
+        let segs: Vec<Seg<'_>> = p
+            .split('/')
+            .filter(|s| !s.is_empty() && *s != ".")
+            .map(|s| if s == "**" { Seg::StarStarZeroOrMore } else { Seg::Literal(s) })
+            .collect();
+        match_segments_dp(&segs, &names)
     })
 }
 
@@ -232,12 +290,47 @@ fn expand_braces(pattern: &str, out: &mut Vec<String>) {
     }
 }
 
-fn match_segments(pattern: &[&str], names: &[&str]) -> bool {
-    match pattern.split_first() {
-        None => names.is_empty(),
-        Some((&"**", rest)) => (0..=names.len()).any(|skip| names.get(skip..).is_some_and(|tail| match_segments(rest, tail))),
-        Some((first, rest)) => names.split_first().is_some_and(|(name, tail)| name_matches(first, name) && match_segments(rest, tail)),
+/// $O(|segs| \cdot |names|)$ dynamic-programming path-segment matcher (immune to `**/**/...` DoS).
+fn match_segments_dp(segs: &[Seg<'_>], names: &[&str]) -> bool {
+    let n = names.len();
+    let mut curr = vec![false; n + 1];
+    if let Some(first) = curr.first_mut() {
+        *first = true;
     }
+    for &seg in segs {
+        let mut next = vec![false; n + 1];
+        match seg {
+            Seg::StarStarZeroOrMore => {
+                let mut seen = false;
+                for (j, slot) in next.iter_mut().enumerate() {
+                    if curr.get(j).copied().unwrap_or(false) {
+                        seen = true;
+                    }
+                    *slot = seen;
+                }
+            }
+            Seg::StarStarOneOrMore => {
+                let mut seen = false;
+                for (j, slot) in next.iter_mut().enumerate() {
+                    *slot = seen;
+                    if curr.get(j).copied().unwrap_or(false) {
+                        seen = true;
+                    }
+                }
+            }
+            Seg::Literal(pat) => {
+                for (j, &name) in names.iter().enumerate() {
+                    if curr.get(j).copied().unwrap_or(false) && name_matches(pat, name)
+                        && let Some(slot) = next.get_mut(j + 1)
+                    {
+                        *slot = true;
+                    }
+                }
+            }
+        }
+        curr = next;
+    }
+    curr.get(n).copied().unwrap_or(false)
 }
 
 /// Single path-segment glob matcher (`*`, `?`, `[...]`, `\`).

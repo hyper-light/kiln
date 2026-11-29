@@ -303,7 +303,7 @@ mod tests {
     /// YAML one's commands; a reusable workflow, a copy and a starter stay YAML.
     #[test]
     fn w29_r27_new_writes_a_typescript_workflow() {
-        let files = scaffold(Kind::Workflow, Dialect::TypeScript, "build-all", Start::Recommended, &["Cargo.toml"], "trunk").unwrap_or_default();
+        let files = scaffold(Kind::Workflow, Dialect::TypeScript, "build-all", Start::Recommended, &["Cargo.toml", "Cargo.lock"], "trunk").unwrap_or_default();
         assert_eq!(files.len(), 1, "{files:?}");
         let Some(f) = files.first() else { return };
         assert_eq!(f.path, ".kiln/build-all.ts");

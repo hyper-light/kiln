@@ -101,7 +101,7 @@ impl Snapshot {
 /// drops empty/`.` segments, and rejects any path containing `..`.
 pub fn normalize_path(raw: &str) -> Option<String> {
     let mut parts: Vec<&str> = Vec::new();
-    for seg in raw.trim().split(['/', '\\']) {
+    for seg in raw.trim_matches(['\r', '\n']).split(['/', '\\']) {
         match seg {
             "" | "." => {}
             ".." => return None,
@@ -138,10 +138,12 @@ pub fn dir_depth(dir: &str) -> usize {
 }
 
 /// Resolves relative path `rel` from directory `base`, returning `None` if it escapes the repo
-/// or is absolute.
+/// or is absolute (including POSIX `/`, UNC `\\`, and Windows drive prefixes like `C:`).
 pub fn join_rel(base: &str, rel: &str) -> Option<String> {
     let trimmed = rel.trim();
-    if trimmed.starts_with('/') || trimmed.starts_with('\\') {
+    let bytes = trimmed.as_bytes();
+    let has_drive_prefix = bytes.len() >= 2 && bytes.first().is_some_and(u8::is_ascii_alphabetic) && bytes.get(1) == Some(&b':');
+    if trimmed.starts_with('/') || trimmed.starts_with('\\') || has_drive_prefix {
         return None;
     }
     let mut parts: Vec<&str> = base.split('/').filter(|s| !s.is_empty()).collect();

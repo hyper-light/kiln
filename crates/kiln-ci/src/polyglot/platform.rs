@@ -120,11 +120,13 @@ impl TargetPlatform {
                 Some((a, v)) => (a, Some(v)),
                 None => (rest, None),
             };
+            // Check OS/arch first so `darwin/amd64/v2` is rejected specifically as IntelMacOs.
+            let parsed = Self::from_os_arch_raw(os, arch, raw)?;
             // Reject extra unexpected segments beyond optional v8/v1 normalization.
             if extra.is_some_and(|v| v.contains('/') || !matches!(v, "" | "v1" | "v8" | "v8.0" | "8")) {
                 return Err(UnsupportedTarget::Unknown { raw: raw.to_owned() });
             }
-            return Self::from_os_arch_raw(os, arch, raw);
+            return Ok(parsed);
         }
         // Rust / LLVM triple form.
         match lower.as_str() {

@@ -72,8 +72,8 @@ fn ad3_five_target_matrix_and_intel_macos_rejection() {
     assert_eq!(TargetPlatform::WindowsAmd64.cow_backend(), "refs-duplicate-extents");
     assert_eq!(TargetPlatform::WindowsArm64.cow_backend(), "refs-duplicate-extents");
 
-    // Intel macOS is explicitly rejected with UnsupportedTarget::IntelMacOs.
-    for rejected in ["darwin/amd64", "darwin/x86_64", "macos/amd64", "macos/x86_64", "osx/x64", "x86_64-apple-darwin", "x86_64h-apple-darwin"] {
+    // Intel macOS is explicitly rejected with UnsupportedTarget::IntelMacOs (including variant suffix).
+    for rejected in ["darwin/amd64", "darwin/amd64/v2", "darwin/x86_64", "macos/amd64", "macos/x86_64", "osx/x64", "x86_64-apple-darwin", "x86_64h-apple-darwin"] {
         let err = TargetPlatform::parse(rejected);
         assert!(
             matches!(err, Err(UnsupportedTarget::IntelMacOs { .. })),
@@ -198,6 +198,7 @@ fn ad3_matrix_all_nine_ecosystems_and_roundtrip_yaml() -> Result<(), DetectError
                 ("build.gradle.kts", "plugins { kotlin(\"jvm\") }\n"),
                 ("core/build.gradle.kts", "plugins { kotlin(\"jvm\") }\n"),
                 ("gradlew", "#!/bin/sh\n"),
+                ("gradlew.bat", "@rem\n"),
                 ("gradle.lockfile", ""),
             ],
             Ecosystem::Jvm,
@@ -210,6 +211,7 @@ fn ad3_matrix_all_nine_ecosystems_and_roundtrip_yaml() -> Result<(), DetectError
                 ("pom.xml", "<project><modules><module>api</module></modules></project>"),
                 ("api/pom.xml", "<project></project>"),
                 ("mvnw", "#!/bin/sh\n"),
+                ("mvnw.cmd", "@rem\n"),
             ],
             Ecosystem::Jvm,
             ToolKind::Maven,
@@ -293,15 +295,34 @@ fn ad3_matrix_all_nine_ecosystems_and_roundtrip_yaml() -> Result<(), DetectError
         assert!(!sub.reasons.is_empty(), "{label}: expected explainability reasons");
         seen_ecosystems.insert(eco);
 
-        // Verify Windows vs Unix wrapper commands for Gradle & Maven.
+        // Verify Windows vs Unix wrapper commands for Gradle & Maven (pwsh requires `.\` prefix!).
         if tool == ToolKind::Gradle {
             let win_cmd = sub.targets.iter().find(|t| t.target == TargetPlatform::WindowsArm64).and_then(|t| t.commands.first()).map(|c| c.run.as_str());
             let unix_cmd = sub.targets.iter().find(|t| t.target == TargetPlatform::LinuxArm64).and_then(|t| t.commands.first()).map(|c| c.run.as_str());
-            assert!(win_cmd.is_some_and(|c| c.starts_with("gradlew.bat")), "expected gradlew.bat on Windows: {win_cmd:?}");
+            assert!(win_cmd.is_some_and(|c| c.starts_with(".\\gradlew.bat")), "expected .\\gradlew.bat on Windows: {win_cmd:?}");
             assert!(unix_cmd.is_some_and(|c| c.starts_with("./gradlew")), "expected ./gradlew on Unix: {unix_cmd:?}");
+        }
+        if tool == ToolKind::Maven {
+            let win_cmd = sub.targets.iter().find(|t| t.target == TargetPlatform::WindowsAmd64).and_then(|t| t.commands.first()).map(|c| c.run.as_str());
+            let unix_cmd = sub.targets.iter().find(|t| t.target == TargetPlatform::LinuxAmd64).and_then(|t| t.commands.first()).map(|c| c.run.as_str());
+            assert!(win_cmd.is_some_and(|c| c.starts_with(".\\mvnw.cmd")), "expected .\\mvnw.cmd on Windows: {win_cmd:?}");
+            assert!(unix_cmd.is_some_and(|c| c.starts_with("./mvnw")), "expected ./mvnw on Unix: {unix_cmd:?}");
         }
         if tool == ToolKind::Xcode {
             assert_eq!(sub.targets.iter().map(|t| t.target).collect::<Vec<_>>(), vec![TargetPlatform::DarwinArm64]);
+            assert!(
+                sub.targets
+                    .first()
+                    .and_then(|t| t.commands.first())
+                    .is_some_and(|c| c.run.contains("-derivedDataPath DerivedData")),
+                "xcodebuild must pass -derivedDataPath DerivedData"
+            );
+        }
+        if tool == ToolKind::Meson {
+            let unix_setup = sub.targets.iter().find(|t| t.target == TargetPlatform::LinuxAmd64).and_then(|t| t.commands.first()).map(|c| c.run.as_str());
+            let win_setup = sub.targets.iter().find(|t| t.target == TargetPlatform::WindowsAmd64).and_then(|t| t.commands.first()).map(|c| c.run.as_str());
+            assert!(unix_setup.is_some_and(|c| c.contains("--reconfigure")), "unix meson setup must support warm CoW --reconfigure: {unix_setup:?}");
+            assert!(win_setup.is_some_and(|c| c.contains("--reconfigure") && c.contains("Test-Path")), "win meson setup must support pwsh warm CoW --reconfigure: {win_setup:?}");
         }
 
         // Round-trip both Kiln and GHA scaffold YAML through kiln-ci's own workflow parser!
@@ -454,5 +475,276 @@ fn ad3_empty_repo_scaffolds_valid_yaml() -> Result<(), DetectError> {
     let yaml = scaffold_yaml(&plan);
     assert_zero_distro_pkg_managers(&plan, &yaml);
     assert_workflow_parses_clean(".kiln/ci.yaml", &yaml, ExprDialect::Kiln);
+    Ok(())
+}
+
+/// Blocker #1: adversarial filenames with spaces, shell metacharacters, command substitution, and
+/// `${{` in .NET, Xcode, and Dockerfiles must be safely quoted per shell (sh & pwsh) and never
+/// inject commands or workflow expressions.
+#[test]
+fn ad3_adversarial_shell_quoting_and_no_injection() -> Result<(), DetectError> {
+    let snap = Snapshot::from_files([
+        ("spaces/My App.sln", ""),
+        ("inject/App;id;.csproj", "<Project/>"),
+        ("expr/App${{secrets.TOKEN}}.csproj", "<Project/>"),
+        ("ios/App$(id).xcodeproj/project.pbxproj", "//"),
+        ("ops/Dockerfile.$(id)", "FROM scratch\n"),
+        ("ops/Dockerfile.dockerignore", "target\n"),
+    ]);
+    let plan = detect(&snap, &DetectOptions::default())?;
+    // P3 #6: Dockerfile.dockerignore must NOT be detected as a Dockerfile!
+    assert!(!plan.subprojects.iter().any(|s| s.manifest.ends_with(".dockerignore")), "{:#?}", plan.subprojects);
+    assert_eq!(plan.subprojects.len(), 5, "{:#?}", plan.subprojects);
+
+    let find_sub = |manifest: &str| plan.subprojects.iter().find(|s| s.manifest == manifest);
+
+    // Spaces quoted cleanly on both sh & pwsh.
+    let spaces = find_sub("spaces/My App.sln");
+    let unix_sln = spaces.and_then(|s| s.targets.iter().find(|t| t.target == TargetPlatform::LinuxAmd64)).and_then(|t| t.commands.first()).map(|c| c.run.as_str());
+    let win_sln = spaces.and_then(|s| s.targets.iter().find(|t| t.target == TargetPlatform::WindowsAmd64)).and_then(|t| t.commands.first()).map(|c| c.run.as_str());
+    assert_eq!(unix_sln, Some("dotnet restore 'My App.sln'"));
+    assert_eq!(win_sln, Some("dotnet restore 'My App.sln'"));
+
+    // Semicolon injection quoted cleanly.
+    let semi = find_sub("inject/App;id;.csproj");
+    let unix_semi = semi.and_then(|s| s.targets.iter().find(|t| t.target == TargetPlatform::LinuxAmd64)).and_then(|t| t.commands.first()).map(|c| c.run.as_str());
+    assert_eq!(unix_semi, Some("dotnet restore 'App;id;.csproj'"));
+
+    // `${{` inside filename broken safely across both sh & pwsh so zero `${{` appears in run commands!
+    let expr_sub = find_sub("expr/App${{secrets.TOKEN}}.csproj");
+    for spec in expr_sub.into_iter().flat_map(|s| s.targets.iter()) {
+        for cmd in &spec.commands {
+            assert!(!cmd.run.contains("${{"), "raw `${{{{` survived into run command ({}): {}", spec.target, cmd.run);
+        }
+    }
+
+    // Xcode & Docker `$(id)` safely single-quoted.
+    let xcode = find_sub("ios/App$(id).xcodeproj");
+    let xcode_cmd = xcode.and_then(|s| s.targets.first()).and_then(|t| t.commands.first()).map(|c| c.run.as_str());
+    assert!(xcode_cmd.is_some_and(|c| c.contains("'App$(id).xcodeproj'") && c.contains("'App$(id)'")), "{xcode_cmd:?}");
+
+    let docker = find_sub("ops/Dockerfile.$(id)");
+    let docker_cmd = docker.and_then(|s| s.targets.first()).and_then(|t| t.commands.first()).map(|c| c.run.as_str());
+    assert_eq!(docker_cmd, Some("docker build -f 'Dockerfile.$(id)' ."));
+
+    // Whole adversarial plan round-trips cleanly through BOTH Kiln and GHA workflow parsers!
+    let kiln_yaml = scaffold_yaml(&plan);
+    assert_zero_distro_pkg_managers(&plan, &kiln_yaml);
+    assert_workflow_parses_clean(".kiln/ci.yaml", &kiln_yaml, ExprDialect::Kiln);
+
+    let gha_yaml = scaffold_yaml_with(
+        &plan,
+        &ScaffoldOptions { name: "ci".to_owned(), branch: "main".to_owned(), dialect: ScaffoldDialect::Gha, reusable: false },
+    );
+    assert_workflow_parses_clean(".github/workflows/ci.yml", &gha_yaml, ExprDialect::Gha);
+    Ok(())
+}
+
+/// Blocker #2: `hashFiles(...)` single-quote escaping prevents expression breakout; YAML 1.2
+/// literals & colons are safely quoted; untrusted `${{` in package names / dirs never injects
+/// expressions or breaks `wf::parse_workflow`.
+#[test]
+fn ad3_expression_escaping_and_yaml_scalar_hardening() -> Result<(), DetectError> {
+    let snap = Snapshot::from_files([
+        ("o'reilly/Cargo.toml", "[package]\nname = \"oreilly\"\n"),
+        ("o'reilly/Cargo.lock", "version = 4\n"),
+        ("a') || secrets.TOKEN || hashFiles('/Cargo.toml", "[package]\nname = \"tricky\"\n"),
+        ("a') || secrets.TOKEN || hashFiles('/Cargo.lock", "version = 4\n"),
+        ("dir:/package.json", "{\"name\": \"web-${{bad\"}"),
+        ("0x10/package.json", "{\"name\": \"0x10\"}"),
+        ("apps/${{secrets.LEAK}}/package.json", "{\"name\": \"$${{{secrets.LEAK}}\"}"),
+    ]);
+    let plan = detect(&snap, &DetectOptions::default())?;
+
+    // Verify `hashFiles` escaped single quotes as `''` and NEVER leaks a `secrets` expression reference!
+    let tricky = plan.subprojects.iter().find(|s| s.root_dir.contains("secrets.TOKEN"));
+    assert!(tricky.is_some(), "expected tricky Cargo subproject");
+    if let Some(sub) = tricky {
+        assert!(sub.cache_key.contains("hashFiles('a'') || secrets.TOKEN || hashFiles(''/Cargo.lock')"), "unescaped cache_key: {}", sub.cache_key);
+        // Parse the actual expression inside `${{ ... }}` and verify ZERO `secrets` references exist!
+        let spans = crate::expr::template_spans(&sub.cache_key, ExprDialect::Kiln).unwrap_or_default();
+        assert_eq!(spans.len(), 1, "expected 1 template span in {}", sub.cache_key);
+        for (a, b) in spans {
+            let body = sub.cache_key.get(a..b).unwrap_or_default();
+            let parsed = crate::expr::Expr::parse_with(
+                body,
+                &crate::expr::ParseOptions { dialect: ExprDialect::Kiln, contexts: Some(vec!["github".to_owned()]), status_functions: false, hash_files: true },
+            );
+            assert!(parsed.is_ok(), "failed to parse escaped hashFiles expr `{body}`: {parsed:?}");
+            if let Ok(expr) = parsed {
+                assert!(
+                    !expr.references().iter().any(|r| r.root() == "secrets"),
+                    "expression injection detected! references: {:?}",
+                    expr.references()
+                );
+            }
+        }
+    }
+
+    // Verify `yaml_scalar` quotes colons and YAML 1.2 core-schema literals.
+    for tricky_scalar in ["feat:", "dir:", "0x10", "0o755", ".inf", "+.inf", "-.inf", ".nan", "...", "---"] {
+        let rendered = yaml::yaml_scalar(tricky_scalar);
+        assert!(rendered.starts_with('"') && rendered.ends_with('"'), "`{tricky_scalar}` must be quoted, got `{rendered}`");
+    }
+
+    // Verify scaffold with adversarial branch `feat:` parses cleanly in both dialects!
+    let kiln_yaml = scaffold_yaml_with(
+        &plan,
+        &ScaffoldOptions { name: "ci".to_owned(), branch: "feat:".to_owned(), dialect: ScaffoldDialect::Kiln, reusable: false },
+    );
+    assert_workflow_parses_clean(".kiln/ci.yaml", &kiln_yaml, ExprDialect::Kiln);
+    assert!(kiln_yaml.contains("branches: [\"feat:\"]"), "{kiln_yaml}");
+    assert!(kiln_yaml.contains("working-directory: \"dir:\""), "{kiln_yaml}");
+    assert!(kiln_yaml.contains("working-directory: \"0x10\""), "{kiln_yaml}");
+
+    let gha_yaml = scaffold_yaml_with(
+        &plan,
+        &ScaffoldOptions { name: "ci".to_owned(), branch: "feat:".to_owned(), dialect: ScaffoldDialect::Gha, reusable: false },
+    );
+    assert_workflow_parses_clean(".github/workflows/ci.yml", &gha_yaml, ExprDialect::Gha);
+    Ok(())
+}
+
+/// Blocker #4: Windows-only target routing (`windows/arm64`), per-OS wrapper fallback (`gradlew`
+/// without `gradlew.bat` falls back to `gradle`), and skipping empty-target jobs in scaffolded YAML.
+#[test]
+fn ad3_windows_only_routing_and_empty_target_job_skipping() -> Result<(), DetectError> {
+    let snap = Snapshot::from_files([
+        ("Cargo.toml", "[package]\nname = \"app\"\n"),
+        ("Cargo.lock", "version = 4\n"),
+        // Unix-only gradlew without gradlew.bat: Windows must fall back to `gradle`, NOT emit `.\gradlew.bat`!
+        ("jvm/build.gradle", ""),
+        ("jvm/gradlew", "#!/bin/sh\n"),
+        // Linux-only Dockerfile & Darwin-only Xcode project: empty targets under `windows/arm64`!
+        ("ops/Dockerfile", "FROM scratch\n"),
+        ("ios/MyApp.xcodeproj/project.pbxproj", "//"),
+    ]);
+
+    let opts = DetectOptions::with_target_strings(&["windows/arm64"])?;
+    let plan = detect(&snap, &opts)?;
+
+    // Verify Gradle without gradlew.bat falls back to `gradle` on Windows.
+    let jvm = plan.subprojects.iter().find(|s| s.tool == ToolKind::Gradle);
+    let jvm_win_cmd = jvm.and_then(|s| s.targets.first()).and_then(|t| t.commands.first()).map(|c| c.run.as_str());
+    assert_eq!(jvm_win_cmd, Some("gradle assemble"));
+
+    // Verify Linux-only Docker and Darwin-only Xcode have 0 targets and are SKIPPED in scaffold YAML!
+    let docker = plan.subprojects.iter().find(|s| s.tool == ToolKind::Docker);
+    let xcode = plan.subprojects.iter().find(|s| s.tool == ToolKind::Xcode);
+    assert!(docker.is_some_and(|s| s.targets.is_empty()));
+    assert!(xcode.is_some_and(|s| s.targets.is_empty()));
+
+    let kiln_yaml = scaffold_yaml(&plan);
+    assert_workflow_parses_clean(".kiln/ci.yaml", &kiln_yaml, ExprDialect::Kiln);
+    assert!(kiln_yaml.contains("requires: [\"os == windows\", \"arch == aarch64\"]"), "{kiln_yaml}");
+    assert!(kiln_yaml.contains("shell: pwsh"), "{kiln_yaml}");
+    assert!(!kiln_yaml.contains("ops-docker:"), "empty-target Docker job must be skipped:\n{kiln_yaml}");
+    assert!(!kiln_yaml.contains("ios-xcodebuild:"), "empty-target Xcode job must be skipped:\n{kiln_yaml}");
+
+    let gha_yaml = scaffold_yaml_with(
+        &plan,
+        &ScaffoldOptions { name: "ci".to_owned(), branch: "main".to_owned(), dialect: ScaffoldDialect::Gha, reusable: false },
+    );
+    assert_workflow_parses_clean(".github/workflows/ci.yml", &gha_yaml, ExprDialect::Gha);
+    assert!(gha_yaml.contains("runs-on: windows-latest"), "{gha_yaml}");
+    assert!(!gha_yaml.contains("ops-docker:"), "{gha_yaml}");
+    Ok(())
+}
+
+/// Blocker #5: `.gitignore` `dir/**` + `!dir/keep/` + `!dir/keep/**` negation, $O(n \cdot m)$
+/// pathological `**/**/...` speed, literal `{id}` braces in `.gitignore`, `./` anchoring,
+/// trailing escaped/unescaped spaces, and Windows backslash normalization.
+#[test]
+fn ad3_gitignore_negation_dp_braces_anchoring_and_backslashes() -> Result<(), DetectError> {
+    let snap = Snapshot::from_files([
+        (
+            ".gitignore",
+            "packages/**\n!packages/keep/\n!packages/keep/**\n./build/\nsrc/routes/{id}/\nfoo\\\\ \nbar\\ \n**/**/**/**/**/**/**/**/**/**/**/**/**/never-match-tail\n",
+        ),
+        ("packages/keep/package.json", "{\"name\": \"keep\"}"),
+        ("packages/drop/package.json", "{\"name\": \"drop\"}"),
+        ("build/package.json", "{\"name\": \"root-build\"}"),
+        ("sub/build/package.json", "{\"name\": \"nested-build\"}"),
+        ("src/routes/{id}/package.json", "{\"name\": \"literal-brace\"}"),
+        ("src/routes/id/package.json", "{\"name\": \"plain-id\"}"),
+    ]);
+
+    let gi = GitIgnoreSet::from_snapshot(&snap);
+    // 1. Trailing `/**` + negation keeps `packages/keep/package.json` while ignoring `packages/drop/package.json`.
+    assert!(!gi.is_ignored("packages/keep/package.json"), "packages/keep/package.json must be un-ignored!");
+    assert!(gi.is_ignored("packages/drop/package.json"), "packages/drop/package.json must be ignored!");
+    // 2. `./build/` stays anchored to repo root!
+    assert!(gi.is_ignored("build/package.json"), "./build/ must ignore root build/");
+    assert!(!gi.is_ignored("sub/build/package.json"), "./build/ must stay anchored and NOT ignore sub/build/");
+    // 3. Literal `{id}` in .gitignore is NOT brace-expanded!
+    assert!(gi.is_ignored("src/routes/{id}/package.json"), "literal brace dir must be ignored");
+    assert!(!gi.is_ignored("src/routes/id/package.json"), "plain dir must not match literal brace rule");
+    // 4. Consecutive trailing backslash parity (`foo\\ ` trims space; `bar\ ` keeps escaped space; `foo\\\ ` keeps escaped space).
+    assert_eq!(ignore::trim_unescaped_trailing_spaces("foo\\\\ "), "foo\\\\");
+    assert_eq!(ignore::trim_unescaped_trailing_spaces("foo\\\\\\ "), "foo\\\\\\ ");
+    assert_eq!(ignore::trim_unescaped_trailing_spaces("bar\\ "), "bar\\ ");
+    assert_eq!(ignore::trim_unescaped_trailing_spaces("baz   "), "baz");
+    assert!(gi.is_ignored("bar "), "odd backslash escapes trailing space in gitignore(5)");
+    assert!(!gi.is_ignored("bar"));
+    // 5. Backslash and `./` normalization in is_ignored.
+    assert!(gi.is_ignored("packages\\drop\\package.json"));
+    assert!(gi.is_ignored("./packages/drop/package.json"));
+    // 6. Pathological repeated `**` completes instantaneously via O(n*m) DP!
+    assert!(!gi.is_ignored("a/b/c/d/e/f/g/h/i/j/k/l/m/n/o/p/q/r/s/t/u/v/w/x/y/z/file.rs"));
+
+    // Verify end-to-end detect keeps `packages/keep` and `sub/build` and `src/routes/id`.
+    let plan = detect(&snap, &DetectOptions::default())?;
+    let dirs: BTreeSet<&str> = plan.subprojects.iter().map(|s| s.root_dir.as_str()).collect();
+    assert_eq!(dirs, BTreeSet::from(["packages/keep", "src/routes/id", "sub/build"]));
+    Ok(())
+}
+
+/// P3 #7, #9, #10: lockfile gating (`cargo build` without `Cargo.lock`, `npm install` without
+/// `package-lock.json`), explicit toolchain manager precedence, and Windows drive-letter rejection.
+#[test]
+fn ad3_lockfile_gating_toolchain_precedence_and_drive_letter_rejection() -> Result<(), DetectError> {
+    // P3 #7: no lockfiles -> `cargo build` (not `--locked`), `npm install` (not `npm ci`).
+    let unlocked = Snapshot::from_files([
+        ("Cargo.toml", "[package]\nname = \"lib\"\n"),
+        ("ui/package.json", "{\"name\": \"ui\"}"),
+    ]);
+    let unlocked_plan = detect(&unlocked, &DetectOptions::default())?;
+    let rust_cmd = unlocked_plan.subprojects.iter().find(|s| s.ecosystem == Ecosystem::Rust).and_then(|s| s.targets.first()).and_then(|t| t.commands.first()).map(|c| c.run.as_str());
+    let npm_cmd = unlocked_plan.subprojects.iter().find(|s| s.ecosystem == Ecosystem::JavaScript).and_then(|s| s.targets.first()).and_then(|t| t.commands.first()).map(|c| c.run.as_str());
+    assert_eq!(rust_cmd, Some("cargo build"));
+    assert_eq!(npm_cmd, Some("npm install"));
+
+    // P3 #9: same-dir toolchain precedence: dedicated `.nvmrc` (NodeVersion) beats `.mise.toml`,
+    // `.tool-versions`, and `package.json` `engines.node` even when version sorts higher lexicographically!
+    let tc_snap = Snapshot::from_files([
+        ("package.json", "{\"name\": \"app\", \"engines\": {\"node\": \">=18\"}}"),
+        (".tool-versions", "nodejs 18.0.0\n"),
+        (".mise.toml", "[tools]\nnode = \"20.0.0\"\n"),
+        (".nvmrc", "22.11.0\n"),
+    ]);
+    let tc_plan = detect(&tc_snap, &DetectOptions::default())?;
+    let node_pin = tc_plan
+        .subprojects
+        .first()
+        .and_then(|s| s.toolchains.iter().find(|p| p.tool == "node"));
+    assert_eq!(node_pin.map(|p| (p.manager, p.version.as_str())), Some((VersionManager::NodeVersion, "22.11.0")));
+
+    // Without .nvmrc, .mise.toml beats .tool-versions and engines.node.
+    let tc_snap_mise = Snapshot::from_files([
+        ("package.json", "{\"name\": \"app\", \"engines\": {\"node\": \">=18\"}}"),
+        (".tool-versions", "nodejs 18.0.0\n"),
+        (".mise.toml", "[tools]\nnode = \"20.0.0\"\n"),
+    ]);
+    let tc_plan_mise = detect(&tc_snap_mise, &DetectOptions::default())?;
+    let node_pin_mise = tc_plan_mise
+        .subprojects
+        .first()
+        .and_then(|s| s.toolchains.iter().find(|p| p.tool == "node"));
+    assert_eq!(node_pin_mise.map(|p| (p.manager, p.version.as_str())), Some((VersionManager::Mise, "20.0.0")));
+
+    // P3 #10: Windows drive letters rejected in join_rel.
+    assert_eq!(snapshot::join_rel("sub", "C:\\Windows\\System32"), None);
+    assert_eq!(snapshot::join_rel("", "d:/foo/bar"), None);
+    assert_eq!(snapshot::join_rel("sub", "../ok"), Some("ok".to_owned()));
     Ok(())
 }

@@ -255,7 +255,7 @@ pub fn affected_sliced(graph: &Graph, ecosystem: Ecosystem, changed: &[String], 
             shared.insert(file(w, base), (w, ecosystem.is_lockfile(base)));
         }
     }
-    let diffs: BTreeMap<&str, &LockfileDiff<'_>> = lockfiles.iter().map(|d| (d.path.trim_start_matches("./"), d)).collect();
+    let diffs: BTreeMap<String, &LockfileDiff<'_>> = lockfiles.iter().map(|d| (norm_changed_path(d.path), d)).collect();
     // Non-empty package/workspace roots owned by OTHER ecosystems in this polyglot repo: a file
     // inside a deeper foreign-ecosystem subproject (e.g. `ui/pnpm-lock.yaml`) belongs to that
     // subproject, not to a shallower enclosing package (e.g. a root Cargo `[package]` at `""`).
@@ -272,7 +272,8 @@ pub fn affected_sliced(graph: &Graph, ecosystem: Ecosystem, changed: &[String], 
 
     let mut hit: BTreeSet<usize> = BTreeSet::new();
     for raw in changed {
-        let f = raw.trim_start_matches("./");
+        let f_owned = norm_changed_path(raw);
+        let f = f_owned.as_str();
         let mut sliced_lockfile_handled = false;
         if let Some(&(w, is_lock)) = shared.get(f) {
             if is_lock
@@ -350,6 +351,11 @@ fn owner_idx(by_dir: &BTreeMap<&str, usize>, path: &str) -> Option<usize> {
     by_dir.get("").copied()
 }
 
+fn norm_changed_path(raw: &str) -> String {
+    let slashes = raw.replace('\\', "/");
+    slashes.trim_start_matches("./").to_owned()
+}
+
 // ------------------------------------------------------------------ package-level lockfile slicing
 
 fn slice_lockfile(ecosystem: Ecosystem, workspace: &str, path: &str, diff: &LockfileDiff<'_>, packages: &[&Package]) -> Option<Vec<usize>> {
@@ -364,76 +370,116 @@ fn slice_lockfile(ecosystem: Ecosystem, workspace: &str, path: &str, diff: &Lock
     }
 }
 
-/// Canonical per-package signature parsed from `Cargo.lock`: name -> sorted entries of
-/// `(version, source, checksum, sorted_deps)`.
-type CargoLockMap = BTreeMap<String, Vec<(String, String, String, Vec<String>)>>;
+struct ParsedCargoLock {
+    /// All top-level keys except `package` (`version`, `[metadata]`, etc.).
+    meta: BTreeMap<String, toml::Value>,
+    /// Canonical per-package serialized tables, sorted per name.
+    packages: BTreeMap<String, Vec<String>>,
+    rev: BTreeMap<String, BTreeSet<String>>,
+}
 
-fn parse_cargo_lock(text: &str) -> Option<(CargoLockMap, BTreeMap<String, BTreeSet<String>>)> {
+fn parse_cargo_lock(text: &str) -> Option<ParsedCargoLock> {
     let doc: toml::Table = text.parse().ok()?;
+    let mut meta: BTreeMap<String, toml::Value> = BTreeMap::new();
+    for (k, v) in &doc {
+        if k != "package" {
+            meta.insert(k.clone(), v.clone());
+        }
+    }
     let pkgs = doc.get("package")?.as_array()?;
-    let mut map: CargoLockMap = BTreeMap::new();
+    let mut packages: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut rev: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     for entry in pkgs {
-        let Some(t) = entry.as_table() else { continue };
-        let Some(name) = t.get("name").and_then(toml::Value::as_str) else { continue };
-        let version = t.get("version").and_then(toml::Value::as_str).unwrap_or_default().to_owned();
-        let source = t.get("source").and_then(toml::Value::as_str).unwrap_or_default().to_owned();
-        let checksum = t.get("checksum").and_then(toml::Value::as_str).unwrap_or_default().to_owned();
-        let mut deps: Vec<String> = t
-            .get("dependencies")
-            .and_then(toml::Value::as_array)
-            .into_iter()
-            .flatten()
-            .filter_map(toml::Value::as_str)
-            .map(str::to_owned)
-            .collect();
-        deps.sort();
-        for dep in &deps {
-            if let Some(dep_name) = dep.split_whitespace().next() {
-                rev.entry(dep_name.to_owned()).or_default().insert(name.to_owned());
+        // Soundness: never silently skip a malformed `[[package]]` entry.
+        let t = entry.as_table()?;
+        let name = t.get("name").and_then(toml::Value::as_str).filter(|s| !s.is_empty())?;
+        if let Some(raw_deps) = t.get("dependencies") {
+            let dep_arr = raw_deps.as_array()?;
+            for dep_val in dep_arr {
+                let dep = dep_val.as_str()?;
+                if let Some(dep_name) = dep.split_whitespace().next() {
+                    rev.entry(dep_name.to_owned()).or_default().insert(name.to_owned());
+                }
             }
         }
-        map.entry(name.to_owned()).or_default().push((version, source, checksum, deps));
+        packages.entry(name.to_owned()).or_default().push(entry.to_string());
     }
-    for entries in map.values_mut() {
+    for entries in packages.values_mut() {
         entries.sort();
     }
-    Some((map, rev))
+    Some(ParsedCargoLock { meta, packages, rev })
 }
 
 fn slice_cargo_lock(workspace: &str, before: &str, after: &str, packages: &[&Package]) -> Option<Vec<usize>> {
-    let (b_map, b_rev) = parse_cargo_lock(before)?;
-    let (a_map, a_rev) = parse_cargo_lock(after)?;
-    let mut changed_names: BTreeSet<String> = BTreeSet::new();
-    for k in b_map.keys().chain(a_map.keys()) {
-        if b_map.get(k) != a_map.get(k) {
-            changed_names.insert(k.clone());
+    let b = parse_cargo_lock(before)?;
+    let a = parse_cargo_lock(after)?;
+    if b.meta != a.meta {
+        return None;
+    }
+    let mut seeds: BTreeSet<String> = BTreeSet::new();
+    for k in b.packages.keys().chain(a.packages.keys()) {
+        if b.packages.get(k) != a.packages.get(k) {
+            seeds.insert(k.clone());
         }
     }
-    let reached = reverse_closure_names(changed_names, &b_rev, &a_rev);
-    let indices = packages
+    let has_changes = !seeds.is_empty();
+    let reached = reverse_closure_names(seeds, &b.rev, &a.rev);
+    let indices: Vec<usize> = packages
         .iter()
         .enumerate()
         .filter(|(_, p)| p.workspace.as_deref() == Some(workspace) && reached.contains(&p.name))
         .map(|(i, _)| i)
         .collect();
+    if has_changes && indices.is_empty() {
+        return None;
+    }
     Some(indices)
 }
 
-fn parse_pnpm_lock(text: &str) -> Option<(BTreeMap<String, serde_yaml::Value>, BTreeMap<String, serde_yaml::Value>, BTreeMap<String, BTreeSet<String>>)> {
+struct ParsedPnpmLock {
+    /// All top-level keys except `importers`, `packages`, `snapshots` (`lockfileVersion`,
+    /// `patchedDependencies`, `overrides`, `catalogs`, `settings`, etc.).
+    meta: BTreeMap<String, serde_yaml::Value>,
+    importers: BTreeMap<String, serde_yaml::Value>,
+    pkgs: BTreeMap<String, serde_yaml::Value>,
+    rev: BTreeMap<String, BTreeSet<String>>,
+}
+
+fn parse_pnpm_lock(text: &str) -> Option<ParsedPnpmLock> {
     let doc: serde_yaml::Value = serde_yaml::from_str(text).ok()?;
+    let top_map = doc.as_mapping()?;
+    // pnpm v5 uses `/name/ver` keys and incompatible importer layout: fall back conservatively.
+    let ver = doc
+        .get("lockfileVersion")
+        .and_then(|v| v.as_f64().or_else(|| v.as_str().and_then(|s| s.trim().parse::<f64>().ok())))?;
+    if ver < 6.0 {
+        return None;
+    }
+    let mut meta: BTreeMap<String, serde_yaml::Value> = BTreeMap::new();
+    for (k, v) in top_map {
+        let key = k.as_str()?;
+        if !matches!(key, "importers" | "packages" | "snapshots") {
+            meta.insert(key.to_owned(), v.clone());
+        }
+    }
     let importers_map = doc.get("importers")?.as_mapping()?;
     let mut importers = BTreeMap::new();
     let mut rev: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     for (k, v) in importers_map {
-        let Some(imp_dir) = k.as_str() else { continue };
+        let imp_dir = k.as_str()?;
+        if !v.is_mapping() && !v.is_null() {
+            return None;
+        }
         importers.insert(imp_dir.to_owned(), v.clone());
-        // Link each importer's dependencies to normalized package names.
         for section in ["dependencies", "devDependencies", "optionalDependencies", "peerDependencies"] {
-            if let Some(deps) = v.get(section).and_then(serde_yaml::Value::as_mapping) {
-                for (dep_k, _) in deps {
-                    if let Some(dep_name) = dep_k.as_str() {
-                        rev.entry(dep_name.to_owned()).or_default().insert(format!("importer:{imp_dir}"));
+            if let Some(sec_val) = v.get(section)
+                && !sec_val.is_null()
+            {
+                let deps = sec_val.as_mapping()?;
+                for (dep_k, dep_v) in deps {
+                    let dep_name = dep_k.as_str()?;
+                    for target in extract_pnpm_dep_targets(dep_name, dep_v) {
+                        rev.entry(target).or_default().insert(format!("importer:{imp_dir}"));
                     }
                 }
             }
@@ -441,16 +487,26 @@ fn parse_pnpm_lock(text: &str) -> Option<(BTreeMap<String, serde_yaml::Value>, B
     }
     let mut pkgs: BTreeMap<String, serde_yaml::Value> = BTreeMap::new();
     for top in ["packages", "snapshots"] {
-        if let Some(m) = doc.get(top).and_then(serde_yaml::Value::as_mapping) {
+        if let Some(top_val) = doc.get(top)
+            && !top_val.is_null()
+        {
+            let m = top_val.as_mapping()?;
             for (k, v) in m {
-                let Some(key) = k.as_str() else { continue };
+                let key = k.as_str()?;
+                if !v.is_mapping() && !v.is_null() {
+                    return None;
+                }
                 let pkg_name = pnpm_pkg_name(key);
                 pkgs.insert(format!("{top}:{key}"), v.clone());
-                for section in ["dependencies", "optionalDependencies"] {
-                    if let Some(deps) = v.get(section).and_then(serde_yaml::Value::as_mapping) {
-                        for (dep_k, _) in deps {
-                            if let Some(dep_name) = dep_k.as_str() {
-                                rev.entry(dep_name.to_owned()).or_default().insert(pkg_name.clone());
+                for section in ["dependencies", "optionalDependencies", "peerDependencies"] {
+                    if let Some(sec_val) = v.get(section)
+                        && !sec_val.is_null()
+                    {
+                        let deps = sec_val.as_mapping()?;
+                        for (dep_k, dep_v) in deps {
+                            let dep_name = dep_k.as_str()?;
+                            for target in extract_pnpm_dep_targets(dep_name, dep_v) {
+                                rev.entry(target).or_default().insert(pkg_name.clone());
                             }
                         }
                     }
@@ -458,7 +514,7 @@ fn parse_pnpm_lock(text: &str) -> Option<(BTreeMap<String, serde_yaml::Value>, B
             }
         }
     }
-    Some((importers, pkgs, rev))
+    Some(ParsedPnpmLock { meta, importers, pkgs, rev })
 }
 
 fn pnpm_pkg_name(raw: &str) -> String {
@@ -470,23 +526,66 @@ fn pnpm_pkg_name(raw: &str) -> String {
     }
 }
 
+/// Extracts both the declared dependency key AND any aliased target package name from pnpm
+/// lockfile values (e.g. `wrap-ansi-cjs: { specifier: "npm:wrap-ansi@^7.0.0", version: "wrap-ansi@7.0.0" }`
+/// or `wrap-ansi-cjs: /wrap-ansi@7.0.0`).
+fn extract_pnpm_dep_targets(dep_name: &str, dep_val: &serde_yaml::Value) -> Vec<String> {
+    let mut targets = vec![dep_name.to_owned()];
+    let mut maybe_add = |raw: &str| {
+        if let Some(target) = pnpm_alias_target(raw)
+            && !targets.contains(&target)
+        {
+            targets.push(target);
+        }
+    };
+    if let Some(s) = dep_val.as_str() {
+        maybe_add(s);
+    } else if let Some(m) = dep_val.as_mapping() {
+        for field in ["version", "specifier"] {
+            if let Some(s) = m.get(serde_yaml::Value::String(field.to_owned())).and_then(serde_yaml::Value::as_str) {
+                maybe_add(s);
+            }
+        }
+    }
+    targets
+}
+
+fn pnpm_alias_target(raw: &str) -> Option<String> {
+    let clean = raw.split('(').next().unwrap_or(raw).trim();
+    if clean.is_empty() || clean.starts_with("link:") || clean.starts_with("file:") || clean.starts_with("workspace:") {
+        return None;
+    }
+    let body = clean.strip_prefix("npm:").or_else(|| clean.strip_prefix('/')).unwrap_or(clean);
+    let at = body.get(1..)?.find('@')? + 1;
+    let name = body.get(..at)?;
+    if !name.is_empty() && !name.starts_with(|c: char| c.is_ascii_digit()) {
+        Some(name.to_owned())
+    } else {
+        None
+    }
+}
+
 fn slice_pnpm_lock(workspace: &str, before: &str, after: &str, packages: &[&Package]) -> Option<Vec<usize>> {
-    let (b_imp, b_pkgs, b_rev) = parse_pnpm_lock(before)?;
-    let (a_imp, a_pkgs, a_rev) = parse_pnpm_lock(after)?;
+    let b = parse_pnpm_lock(before)?;
+    let a = parse_pnpm_lock(after)?;
+    if b.meta != a.meta {
+        return None;
+    }
     let mut seeds: BTreeSet<String> = BTreeSet::new();
-    for imp in b_imp.keys().chain(a_imp.keys()) {
-        if b_imp.get(imp) != a_imp.get(imp) {
+    for imp in b.importers.keys().chain(a.importers.keys()) {
+        if b.importers.get(imp) != a.importers.get(imp) {
             seeds.insert(format!("importer:{imp}"));
         }
     }
-    for k in b_pkgs.keys().chain(a_pkgs.keys()) {
-        if b_pkgs.get(k) != a_pkgs.get(k)
+    for k in b.pkgs.keys().chain(a.pkgs.keys()) {
+        if b.pkgs.get(k) != a.pkgs.get(k)
             && let Some((_, raw)) = k.split_once(':')
         {
             seeds.insert(pnpm_pkg_name(raw));
         }
     }
-    let reached = reverse_closure_names(seeds, &b_rev, &a_rev);
+    let has_changes = !seeds.is_empty();
+    let reached = reverse_closure_names(seeds, &b.rev, &a.rev);
     let mut hit_dirs: BTreeSet<String> = BTreeSet::new();
     for item in &reached {
         if let Some(imp) = item.strip_prefix("importer:") {
@@ -498,21 +597,42 @@ fn slice_pnpm_lock(workspace: &str, before: &str, after: &str, packages: &[&Pack
     if hit_dirs.contains(workspace) && !packages.iter().any(|p| p.workspace.as_deref() == Some(workspace) && p.dir == workspace) {
         return None;
     }
-    let indices = packages
+    let indices: Vec<usize> = packages
         .iter()
         .enumerate()
         .filter(|(_, p)| p.workspace.as_deref() == Some(workspace) && hit_dirs.contains(&p.dir))
         .map(|(i, _)| i)
         .collect();
+    if has_changes && indices.is_empty() {
+        return None;
+    }
     Some(indices)
 }
 
-fn parse_npm_lock(text: &str) -> Option<(BTreeMap<String, Json>, BTreeMap<String, BTreeSet<String>>)> {
+struct ParsedNpmLock {
+    meta: BTreeMap<String, Json>,
+    pkgs: BTreeMap<String, Json>,
+    rev: BTreeMap<String, BTreeSet<String>>,
+}
+
+fn parse_npm_lock(text: &str) -> Option<ParsedNpmLock> {
     let doc: Json = serde_json::from_str(text).ok()?;
-    let pkgs_obj = doc.get("packages")?.as_object()?;
+    let top_obj = doc.as_object()?;
+    let lock_ver = top_obj.get("lockfileVersion").and_then(Json::as_u64)?;
+    if lock_ver < 2 {
+        return None;
+    }
+    let mut meta: BTreeMap<String, Json> = BTreeMap::new();
+    for (k, v) in top_obj {
+        if k != "packages" {
+            meta.insert(k.clone(), v.clone());
+        }
+    }
+    let pkgs_obj = top_obj.get("packages")?.as_object()?;
     let mut pkgs: BTreeMap<String, Json> = BTreeMap::new();
     let mut rev: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     for (k, v) in pkgs_obj {
+        let obj = v.as_object()?;
         pkgs.insert(k.clone(), v.clone());
         let owner_token = if k.contains("node_modules/") {
             let name = k.rsplit_once("node_modules/").map_or(k.as_str(), |(_, n)| n);
@@ -520,23 +640,39 @@ fn parse_npm_lock(text: &str) -> Option<(BTreeMap<String, Json>, BTreeMap<String
         } else {
             format!("ws:{k}")
         };
+        if let Some(real_name) = obj.get("name").and_then(Json::as_str)
+            && k.contains("node_modules/")
+        {
+            rev.entry(format!("pkg:{real_name}")).or_default().insert(owner_token.clone());
+        }
         for section in ["dependencies", "devDependencies", "optionalDependencies", "peerDependencies"] {
-            if let Some(deps) = v.get(section).and_then(Json::as_object) {
-                for dep_name in deps.keys() {
+            if let Some(sec_val) = obj.get(section)
+                && !sec_val.is_null()
+            {
+                let deps = sec_val.as_object()?;
+                for (dep_name, dep_spec) in deps {
                     rev.entry(format!("pkg:{dep_name}")).or_default().insert(owner_token.clone());
+                    if let Some(spec) = dep_spec.as_str()
+                        && let Some(alias) = pnpm_alias_target(spec)
+                    {
+                        rev.entry(format!("pkg:{alias}")).or_default().insert(owner_token.clone());
+                    }
                 }
             }
         }
     }
-    Some((pkgs, rev))
+    Some(ParsedNpmLock { meta, pkgs, rev })
 }
 
 fn slice_npm_lock(workspace: &str, before: &str, after: &str, packages: &[&Package]) -> Option<Vec<usize>> {
-    let (b_pkgs, b_rev) = parse_npm_lock(before)?;
-    let (a_pkgs, a_rev) = parse_npm_lock(after)?;
+    let b = parse_npm_lock(before)?;
+    let a = parse_npm_lock(after)?;
+    if b.meta != a.meta {
+        return None;
+    }
     let mut seeds: BTreeSet<String> = BTreeSet::new();
-    for k in b_pkgs.keys().chain(a_pkgs.keys()) {
-        if b_pkgs.get(k) != a_pkgs.get(k) {
+    for k in b.pkgs.keys().chain(a.pkgs.keys()) {
+        if b.pkgs.get(k) != a.pkgs.get(k) {
             if let Some((_, name)) = k.rsplit_once("node_modules/") {
                 seeds.insert(format!("pkg:{name}"));
             } else {
@@ -544,7 +680,8 @@ fn slice_npm_lock(workspace: &str, before: &str, after: &str, packages: &[&Packa
             }
         }
     }
-    let reached = reverse_closure_names(seeds, &b_rev, &a_rev);
+    let has_changes = !seeds.is_empty();
+    let reached = reverse_closure_names(seeds, &b.rev, &a.rev);
     let mut hit_dirs: BTreeSet<String> = BTreeSet::new();
     for item in &reached {
         if let Some(ws_rel) = item.strip_prefix("ws:") {
@@ -555,71 +692,122 @@ fn slice_npm_lock(workspace: &str, before: &str, after: &str, packages: &[&Packa
     if hit_dirs.contains(workspace) && !packages.iter().any(|p| p.workspace.as_deref() == Some(workspace) && p.dir == workspace) {
         return None;
     }
-    let indices = packages
+    let indices: Vec<usize> = packages
         .iter()
         .enumerate()
         .filter(|(_, p)| p.workspace.as_deref() == Some(workspace) && hit_dirs.contains(&p.dir))
         .map(|(i, _)| i)
         .collect();
+    if has_changes && indices.is_empty() {
+        return None;
+    }
     Some(indices)
 }
 
-fn parse_uv_lock(text: &str) -> Option<(BTreeMap<String, Vec<String>>, BTreeMap<String, BTreeSet<String>>)> {
+struct ParsedUvLock {
+    /// All top-level keys except `package` (`version`, `revision`, `requires-python`,
+    /// `resolution-markers`, `[options]`, etc.).
+    meta: BTreeMap<String, toml::Value>,
+    sigs: BTreeMap<String, Vec<String>>,
+    rev: BTreeMap<String, BTreeSet<String>>,
+    /// Normalized names of packages whose `source` is `{ virtual = "." }` or `{ editable = "." }`.
+    root_sources: BTreeSet<String>,
+}
+
+fn parse_uv_lock(text: &str) -> Option<ParsedUvLock> {
     let doc: toml::Table = text.parse().ok()?;
+    let mut meta: BTreeMap<String, toml::Value> = BTreeMap::new();
+    for (k, v) in &doc {
+        if k != "package" {
+            meta.insert(k.clone(), v.clone());
+        }
+    }
     let pkgs = doc.get("package")?.as_array()?;
     let mut sigs: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut rev: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut root_sources: BTreeSet<String> = BTreeSet::new();
     for entry in pkgs {
-        let Some(t) = entry.as_table() else { continue };
-        let Some(raw_name) = t.get("name").and_then(toml::Value::as_str) else { continue };
+        // Soundness: never silently skip malformed entries.
+        let t = entry.as_table()?;
+        let raw_name = t.get("name").and_then(toml::Value::as_str).filter(|s| !s.is_empty())?;
         let name = pep503(raw_name);
+        if let Some(src) = t.get("source").and_then(toml::Value::as_table) {
+            let is_root = ["virtual", "editable"]
+                .iter()
+                .filter_map(|k| src.get(*k).and_then(toml::Value::as_str))
+                .any(|p| matches!(p.trim(), "." | "" | "./"));
+            if is_root {
+                root_sources.insert(name.clone());
+            }
+        }
         sigs.entry(name.clone()).or_default().push(entry.to_string());
         for field in ["dependencies", "dev-dependencies", "optional-dependencies"] {
             if let Some(val) = t.get(field) {
-                collect_uv_lock_dep_names(val, &name, &mut rev);
+                collect_uv_lock_dep_names(val, &name, &mut rev)?;
             }
         }
     }
     for v in sigs.values_mut() {
         v.sort();
     }
-    Some((sigs, rev))
+    Some(ParsedUvLock { meta, sigs, rev, root_sources })
 }
 
-fn collect_uv_lock_dep_names(val: &toml::Value, importer: &str, rev: &mut BTreeMap<String, BTreeSet<String>>) {
+fn collect_uv_lock_dep_names(val: &toml::Value, importer: &str, rev: &mut BTreeMap<String, BTreeSet<String>>) -> Option<()> {
     match val {
         toml::Value::Array(items) => {
             for item in items {
-                if let Some(dep_name) = item.get("name").and_then(toml::Value::as_str) {
-                    rev.entry(pep503(dep_name)).or_default().insert(importer.to_owned());
-                }
+                let dep_name = item.get("name").and_then(toml::Value::as_str).filter(|s| !s.is_empty())?;
+                rev.entry(pep503(dep_name)).or_default().insert(importer.to_owned());
             }
+            Some(())
         }
         toml::Value::Table(groups) => {
             for group_val in groups.values() {
-                collect_uv_lock_dep_names(group_val, importer, rev);
+                collect_uv_lock_dep_names(group_val, importer, rev)?;
             }
+            Some(())
         }
-        _ => {}
+        _ => None,
     }
 }
 
 fn slice_uv_lock(workspace: &str, before: &str, after: &str, packages: &[&Package]) -> Option<Vec<usize>> {
-    let (b_sigs, b_rev) = parse_uv_lock(before)?;
-    let (a_sigs, a_rev) = parse_uv_lock(after)?;
+    let b = parse_uv_lock(before)?;
+    let a = parse_uv_lock(after)?;
+    if b.meta != a.meta {
+        return None;
+    }
     let mut seeds: BTreeSet<String> = BTreeSet::new();
-    for k in b_sigs.keys().chain(a_sigs.keys()) {
-        if b_sigs.get(k) != a_sigs.get(k) {
+    for k in b.sigs.keys().chain(a.sigs.keys()) {
+        if b.sigs.get(k) != a.sigs.get(k) {
             seeds.insert(k.clone());
         }
     }
-    let reached = reverse_closure_names(seeds, &b_rev, &a_rev);
-    let indices = packages
+    let has_changes = !seeds.is_empty();
+    let reached = reverse_closure_names(seeds, &b.rev, &a.rev);
+    let ws_member_names: BTreeSet<String> = packages
+        .iter()
+        .filter(|p| p.workspace.as_deref() == Some(workspace))
+        .map(|p| pep503(&p.name))
+        .collect();
+    // If a virtual/editable workspace root not listed as a graph package is reached (e.g. root dev-dep
+    // `pytest`/`ruff` bump), fall back conservatively to all workspace members.
+    if reached
+        .iter()
+        .any(|name| (b.root_sources.contains(name) || a.root_sources.contains(name)) && !ws_member_names.contains(name))
+    {
+        return None;
+    }
+    let indices: Vec<usize> = packages
         .iter()
         .enumerate()
         .filter(|(_, p)| p.workspace.as_deref() == Some(workspace) && reached.contains(&pep503(&p.name)))
         .map(|(i, _)| i)
         .collect();
+    if has_changes && indices.is_empty() {
+        return None;
+    }
     Some(indices)
 }
 
@@ -2072,5 +2260,131 @@ checksum = "1111"
         let cargo_diff = [LockfileDiff { path: "Cargo.lock", before: Some(root_cargo_before), after: Some(&root_cargo_after) }];
         let cargo_sliced: Vec<String> = affected_sliced(&nested_g, Ecosystem::Cargo, &["Cargo.lock".to_owned()], &cargo_diff).into_iter().collect();
         assert_eq!(cargo_sliced, ["sub"], "root-bin must not be invalidated when only sub's Cargo.lock dep changed");
+
+        // Windows backslash path normalization in affected_sliced.
+        let win_diff = [LockfileDiff { path: "ui\\pnpm-lock.yaml", before: Some(nested_pnpm_before), after: Some(&nested_pnpm_after) }];
+        let win_all = affected_all(&nested_g, &["ui\\pnpm-lock.yaml".to_owned()], &win_diff);
+        assert_eq!(win_all.get(&Ecosystem::Npm), Some(&BTreeSet::from(["@ui/web".to_owned()])));
+    }
+
+    /// Blocker #3 soundness regressions: pnpm aliases & peerDependencies, pnpm v5 fallback,
+    /// pnpm `patchedDependencies` top-level metadata fallback, `uv.lock` virtual root dev-dep
+    /// fallback, Cargo `[metadata]` / malformed entry / unattributed seed fallbacks.
+    #[test]
+    fn ad3_lockfile_slicing_soundness_fallbacks_and_pnpm_aliases() {
+        let pnpm_g = graph(&[
+            ("package.json", "{\"name\": \"mono\", \"private\": true}"),
+            ("pnpm-workspace.yaml", "packages:\n  - 'packages/*'\n"),
+            ("packages/ui/package.json", "{\"name\": \"@acme/ui\"}"),
+            ("packages/utils/package.json", "{\"name\": \"@acme/utils\"}"),
+        ]);
+
+        // 1. pnpm alias (`wrap-ansi-cjs: wrap-ansi@7.0.0`) + `peerDependencies` inside snapshots:
+        let alias_before = r#"
+lockfileVersion: '9.0'
+importers:
+  .: {}
+  packages/ui:
+    dependencies:
+      wrap-ansi-cjs:
+        specifier: npm:wrap-ansi@^7.0.0
+        version: wrap-ansi@7.0.0
+  packages/utils: {}
+packages:
+  wrap-ansi@7.0.0:
+    resolution: {integrity: sha512-old}
+snapshots:
+  wrap-ansi@7.0.0:
+    peerDependencies:
+      color-core: 1.0.0
+  color-core@1.0.0: {}
+"#;
+        let alias_after = alias_before.replace("sha512-old", "sha512-new");
+        let alias_diff = [LockfileDiff { path: "pnpm-lock.yaml", before: Some(alias_before), after: Some(&alias_after) }];
+        let alias_hit: Vec<String> = affected_sliced(&pnpm_g, Ecosystem::Npm, &["pnpm-lock.yaml".to_owned()], &alias_diff).into_iter().collect();
+        assert_eq!(alias_hit, ["@acme/ui"], "bumping aliased target wrap-ansi must invalidate @acme/ui via wrap-ansi-cjs");
+
+        // 2. pnpm v5 (`lockfileVersion: 5.4`) MUST fall back conservatively to ALL workspace members!
+        let v5_before = "lockfileVersion: 5.4\nimporters:\n  packages/ui: {}\n  packages/utils: {}\npackages:\n  /react/18.2.0:\n    resolution: {integrity: sha512-a}\n";
+        let v5_after = v5_before.replace("sha512-a", "sha512-b");
+        let v5_diff = [LockfileDiff { path: "pnpm-lock.yaml", before: Some(v5_before), after: Some(&v5_after) }];
+        let v5_hit: Vec<String> = affected_sliced(&pnpm_g, Ecosystem::Npm, &["pnpm-lock.yaml".to_owned()], &v5_diff).into_iter().collect();
+        assert_eq!(v5_hit, ["@acme/ui", "@acme/utils"], "pnpm v5 lockfile must fall back conservatively");
+
+        // 3. pnpm top-level `patchedDependencies` / `overrides` change MUST fall back conservatively!
+        let patch_before = "lockfileVersion: '9.0'\npatchedDependencies:\n  react@18.2.0: patches/react-a.patch\nimporters:\n  .: {}\n  packages/ui: {}\n  packages/utils: {}\npackages: {}\n";
+        let patch_after = patch_before.replace("react-a.patch", "react-b.patch");
+        let patch_diff = [LockfileDiff { path: "pnpm-lock.yaml", before: Some(patch_before), after: Some(&patch_after) }];
+        let patch_hit: Vec<String> = affected_sliced(&pnpm_g, Ecosystem::Npm, &["pnpm-lock.yaml".to_owned()], &patch_diff).into_iter().collect();
+        assert_eq!(patch_hit, ["@acme/ui", "@acme/utils"], "patchedDependencies metadata edit must rebuild whole workspace");
+
+        // 4. uv.lock virtual root (`source = { virtual = "." }`, not in graph.packages) dev-dep bump (`pytest`)
+        //    MUST fall back conservatively to ALL workspace members!
+        let uv_g = graph(&[
+            ("pyproject.toml", "[tool.uv.workspace]\nmembers = [\"packages/*\"]\n"),
+            ("packages/train/pyproject.toml", "[project]\nname = \"ml-train\"\n"),
+            ("packages/utils/pyproject.toml", "[project]\nname = \"ml-utils\"\n"),
+        ]);
+        let uv_vroot_before = r#"
+version = 1
+
+[[package]]
+name = "workspace-root"
+version = "0.0.0"
+source = { virtual = "." }
+dev-dependencies = { dev = [{ name = "pytest" }] }
+
+[[package]]
+name = "ml-train"
+version = "0.1.0"
+source = { editable = "packages/train" }
+
+[[package]]
+name = "ml-utils"
+version = "0.1.0"
+source = { editable = "packages/utils" }
+
+[[package]]
+name = "pytest"
+version = "8.2.0"
+"#;
+        let uv_vroot_after = uv_vroot_before.replace("8.2.0", "8.3.0");
+        let uv_vroot_diff = [LockfileDiff { path: "uv.lock", before: Some(uv_vroot_before), after: Some(&uv_vroot_after) }];
+        let uv_vroot_hit: Vec<String> = affected_sliced(&uv_g, Ecosystem::Uv, &["uv.lock".to_owned()], &uv_vroot_diff).into_iter().collect();
+        assert_eq!(uv_vroot_hit, ["ml-train", "ml-utils"], "bumping virtual-root dev-dep pytest must rebuild all uv workspace members");
+
+        // 5. Cargo.lock `[metadata]` edit, malformed `[[package]]` entry, and unattributed package seed
+        //    MUST ALL fall back conservatively to every workspace member!
+        let cargo_g = graph(CARGO);
+        let all_cargo = ["api", "cli", "core", "gen", "testkit"];
+
+        let meta_before = "version = 4\n[metadata]\nchecksum = \"aaa\"\n[[package]]\nname = \"core\"\nversion = \"0.1.0\"\n";
+        let meta_after = meta_before.replace("aaa", "bbb");
+        let meta_diff = [LockfileDiff { path: "Cargo.lock", before: Some(meta_before), after: Some(&meta_after) }];
+        assert_eq!(
+            affected_sliced(&cargo_g, Ecosystem::Cargo, &["Cargo.lock".to_owned()], &meta_diff).into_iter().collect::<Vec<_>>(),
+            all_cargo,
+            "Cargo.lock [metadata] edit must fall back conservatively"
+        );
+
+        // Malformed entry (missing `name`) must NOT silently `continue`!
+        let mal_before = "version = 4\n[[package]]\nversion = \"0.1.0\"\n";
+        let mal_after = "version = 4\n[[package]]\nversion = \"0.2.0\"\n";
+        let mal_diff = [LockfileDiff { path: "Cargo.lock", before: Some(mal_before), after: Some(mal_after) }];
+        assert_eq!(
+            affected_sliced(&cargo_g, Ecosystem::Cargo, &["Cargo.lock".to_owned()], &mal_diff).into_iter().collect::<Vec<_>>(),
+            all_cargo,
+            "malformed Cargo.lock [[package]] must fall back conservatively"
+        );
+
+        // Unattributed changed package (present in lockfile, not linked to any workspace member) must fall back!
+        let orphan_before = "version = 4\n[[package]]\nname = \"orphan\"\nversion = \"1.0.0\"\n";
+        let orphan_after = "version = 4\n[[package]]\nname = \"orphan\"\nversion = \"1.0.1\"\n";
+        let orphan_diff = [LockfileDiff { path: "Cargo.lock", before: Some(orphan_before), after: Some(orphan_after) }];
+        assert_eq!(
+            affected_sliced(&cargo_g, Ecosystem::Cargo, &["Cargo.lock".to_owned()], &orphan_diff).into_iter().collect::<Vec<_>>(),
+            all_cargo,
+            "non-empty changed lockfile seeds attributing to 0 members must fall back conservatively"
+        );
     }
 }

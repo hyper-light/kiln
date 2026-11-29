@@ -256,9 +256,14 @@ fn detect_rust(ctx: &mut ScanContext<'_>, out: &mut Vec<Subproject>) {
         let tc_digest = compute_toolchain_digest("cargo", &pins);
         let lane = lane_id("rust", &dir);
 
+        let (build_cmd, test_cmd) = if !lockfiles.is_empty() {
+            ("cargo build --locked", "cargo test --locked")
+        } else {
+            ("cargo build", "cargo test")
+        };
         let commands = vec![
-            step("Build", "cargo build --locked", StepKind::Build),
-            step("Test", "cargo test --locked", StepKind::Test),
+            step("Build", build_cmd, StepKind::Build),
+            step("Test", test_cmd, StepKind::Test),
         ];
         let target_specs = build_target_specs(ctx.targets, |_| commands.clone());
 
@@ -534,7 +539,7 @@ fn js_commands(snapshot: &Snapshot, dir: &str, tool: ToolKind, pkg: Option<&Json
             }
         }
         _ => {
-            if has_lockfile || pkg.is_none() {
+            if has_lockfile {
                 "npm ci"
             } else {
                 "npm install"
@@ -1013,7 +1018,8 @@ fn detect_jvm(ctx: &mut ScanContext<'_>, out: &mut Vec<Subproject>) {
 }
 
 fn emit_gradle_subproject(ctx: &ScanContext<'_>, dir: &str, manifest_path: String, members: Vec<WorkspaceMember>, out: &mut Vec<Subproject>) {
-    let has_wrapper = ctx.snapshot.has_in_dir(dir, "gradlew") || ctx.snapshot.has_in_dir(dir, "gradlew.bat");
+    let has_unix_wrapper = ctx.snapshot.has_in_dir(dir, "gradlew");
+    let has_win_wrapper = ctx.snapshot.has_in_dir(dir, "gradlew.bat");
     let mut lockfiles = Vec::new();
     for lf in ["gradle.lockfile", "gradle/libs.versions.toml", "gradle/wrapper/gradle-wrapper.properties"] {
         let candidate = join_file(dir, lf);
@@ -1026,8 +1032,10 @@ fn emit_gradle_subproject(ctx: &ScanContext<'_>, dir: &str, manifest_path: Strin
     let lane = lane_id("gradle", dir);
 
     let target_specs = build_target_specs(ctx.targets, |t| {
-        let bin = if has_wrapper {
-            if t.is_windows() { "gradlew.bat" } else { "./gradlew" }
+        let bin = if t.is_windows() {
+            if has_win_wrapper { ".\\gradlew.bat" } else { "gradle" }
+        } else if has_unix_wrapper {
+            "./gradlew"
         } else {
             "gradle"
         };
@@ -1063,8 +1071,8 @@ fn emit_gradle_subproject(ctx: &ScanContext<'_>, dir: &str, manifest_path: Strin
     let input_globs = base_input_globs(dir, &manifest_path, &lockfiles, &pins);
     let cache_key = make_cache_key("gradle", dir, &tc_digest, &key_files);
     let mut reasons = vec![format!("detected Gradle manifest `{manifest_path}`")];
-    if has_wrapper {
-        reasons.push("uses Gradle wrapper (`./gradlew` / `gradlew.bat`)".to_owned());
+    if has_unix_wrapper || has_win_wrapper {
+        reasons.push("uses Gradle wrapper (`./gradlew` / `.\\gradlew.bat`) when present per target OS".to_owned());
     }
 
     out.push(Subproject {
@@ -1088,14 +1096,17 @@ fn emit_gradle_subproject(ctx: &ScanContext<'_>, dir: &str, manifest_path: Strin
 }
 
 fn emit_maven_subproject(ctx: &ScanContext<'_>, dir: &str, manifest_path: String, members: Vec<WorkspaceMember>, out: &mut Vec<Subproject>) {
-    let has_wrapper = ctx.snapshot.has_in_dir(dir, "mvnw") || ctx.snapshot.has_in_dir(dir, "mvnw.cmd");
+    let has_unix_wrapper = ctx.snapshot.has_in_dir(dir, "mvnw");
+    let has_win_wrapper = ctx.snapshot.has_in_dir(dir, "mvnw.cmd");
     let pins = pins_for_subproject(ctx.toolchains, dir, ToolKind::Maven.relevant_toolchain_names());
     let tc_digest = compute_toolchain_digest("maven", &pins);
     let lane = lane_id("maven", dir);
 
     let target_specs = build_target_specs(ctx.targets, |t| {
-        let bin = if has_wrapper {
-            if t.is_windows() { "mvnw.cmd" } else { "./mvnw" }
+        let bin = if t.is_windows() {
+            if has_win_wrapper { ".\\mvnw.cmd" } else { "mvn" }
+        } else if has_unix_wrapper {
+            "./mvnw"
         } else {
             "mvn"
         };
@@ -1128,8 +1139,8 @@ fn emit_maven_subproject(ctx: &ScanContext<'_>, dir: &str, manifest_path: String
     let input_globs = base_input_globs(dir, &manifest_path, &[], &pins);
     let cache_key = make_cache_key("maven", dir, &tc_digest, &key_files);
     let mut reasons = vec![format!("detected Maven manifest `{manifest_path}`")];
-    if has_wrapper {
-        reasons.push("uses Maven wrapper (`./mvnw` / `mvnw.cmd`)".to_owned());
+    if has_unix_wrapper || has_win_wrapper {
+        reasons.push("uses Maven wrapper (`./mvnw` / `.\\mvnw.cmd`) when present per target OS".to_owned());
     }
 
     out.push(Subproject {
@@ -1260,12 +1271,18 @@ fn detect_native(ctx: &mut ScanContext<'_>, out: &mut Vec<Subproject>) {
         let pins = pins_for_subproject(ctx.toolchains, dir, ToolKind::Meson.relevant_toolchain_names());
         let tc_digest = compute_toolchain_digest("meson", &pins);
         let lane = lane_id("meson", dir);
-        let cmds = vec![
-            step("Setup", "meson setup build", StepKind::Setup),
-            step("Compile", "meson compile -C build", StepKind::Build),
-            step("Test", "meson test -C build", StepKind::Test),
-        ];
-        let target_specs = build_target_specs(ctx.targets, |_| cmds.clone());
+        let target_specs = build_target_specs(ctx.targets, |t| {
+            let setup = if t.is_windows() {
+                "if (Test-Path build) { meson setup build --reconfigure } else { meson setup build }"
+            } else {
+                "if [ -d build ]; then meson setup build --reconfigure; else meson setup build; fi"
+            };
+            vec![
+                step("Setup", setup, StepKind::Setup),
+                step("Compile", "meson compile -C build", StepKind::Build),
+                step("Test", "meson test -C build", StepKind::Test),
+            ]
+        });
         let key_files = vec![path.clone()];
         let cow_volumes = vec![
             CowVolumeSpec {
@@ -1424,17 +1441,19 @@ fn emit_dotnet_subproject(ctx: &ScanContext<'_>, dir: &str, manifest_path: Strin
     let lane = lane_id("dotnet", dir);
 
     let target_file = path_base(&manifest_path);
-    let restore = if has_packages_lock {
-        format!("dotnet restore {target_file} --locked-mode")
-    } else {
-        format!("dotnet restore {target_file}")
-    };
-    let cmds = vec![
-        step("Restore", &restore, StepKind::Install),
-        step("Build", &format!("dotnet build {target_file} --no-restore -c Release"), StepKind::Build),
-        step("Test", &format!("dotnet test {target_file} --no-build -c Release"), StepKind::Test),
-    ];
-    let target_specs = build_target_specs(ctx.targets, |_| cmds.clone());
+    let target_specs = build_target_specs(ctx.targets, |t| {
+        let q_target = shell_quote(t, target_file);
+        let restore = if has_packages_lock {
+            format!("dotnet restore {q_target} --locked-mode")
+        } else {
+            format!("dotnet restore {q_target}")
+        };
+        vec![
+            step("Restore", &restore, StepKind::Install),
+            step("Build", &format!("dotnet build {q_target} --no-restore -c Release"), StepKind::Build),
+            step("Test", &format!("dotnet test {q_target} --no-build -c Release"), StepKind::Test),
+        ]
+    });
 
     let mut key_files = lockfiles.clone();
     key_files.push(manifest_path.clone());
@@ -1573,11 +1592,14 @@ fn detect_swift(ctx: &mut ScanContext<'_>, out: &mut Vec<Subproject>) {
         let scheme = proj_base.strip_suffix(".xcodeproj").unwrap_or(proj_base);
         // Xcode runs exclusively on Apple Silicon macOS (darwin/arm64); Intel macOS is explicitly unsupported (AD-3).
         let darwin_targets: Vec<TargetPlatform> = ctx.targets.iter().copied().filter(|t| t.is_darwin()).collect();
-        let cmds = vec![
-            step("Build", &format!("xcodebuild -project {proj_base} -scheme {scheme} build-for-testing"), StepKind::Build),
-            step("Test", &format!("xcodebuild -project {proj_base} -scheme {scheme} test"), StepKind::Test),
-        ];
-        let target_specs = build_target_specs(&darwin_targets, |_| cmds.clone());
+        let target_specs = build_target_specs(&darwin_targets, |t| {
+            let q_proj = shell_quote(t, proj_base);
+            let q_scheme = shell_quote(t, scheme);
+            vec![
+                step("Build", &format!("xcodebuild -project {q_proj} -scheme {q_scheme} -derivedDataPath DerivedData build-for-testing"), StepKind::Build),
+                step("Test", &format!("xcodebuild -project {q_proj} -scheme {q_scheme} -derivedDataPath DerivedData test"), StepKind::Test),
+            ]
+        });
         let key_files = vec![proj_path.clone()];
         let cow_volumes = vec![CowVolumeSpec {
             cache_id: "xcode-derived-data".to_owned(),
@@ -1637,8 +1659,10 @@ fn detect_docker(ctx: &mut ScanContext<'_>, out: &mut Vec<Subproject>) {
         let tc_digest = compute_toolchain_digest("docker", &pins);
         let lane = lane_id("docker", &dir);
         let linux_targets: Vec<TargetPlatform> = ctx.targets.iter().copied().filter(|t| t.is_linux()).collect();
-        let cmds = vec![step("Build container image", &format!("docker build -f {base} ."), StepKind::Image)];
-        let target_specs = build_target_specs(&linux_targets, |_| cmds.clone());
+        let target_specs = build_target_specs(&linux_targets, |t| {
+            let q_base = shell_quote(t, base);
+            vec![step("Build container image", &format!("docker build -f {q_base} ."), StepKind::Image)]
+        });
         let key_files = vec![p.clone()];
         let cow_volumes = vec![CowVolumeSpec {
             cache_id: "oci-layer-cache".to_owned(),
@@ -1672,10 +1696,55 @@ fn detect_docker(ctx: &mut ScanContext<'_>, out: &mut Vec<Subproject>) {
 }
 
 fn is_dockerfile_name(base: &str) -> bool {
+    if base == ".dockerignore" || base.ends_with(".dockerignore") {
+        return false;
+    }
     base == "Dockerfile" || base.starts_with("Dockerfile.") || base.ends_with(".Dockerfile")
 }
 
 // ------------------------------------------------------------------ Helpers
+
+fn is_shell_safe_bare(s: &str) -> bool {
+    !s.is_empty()
+        && !s.starts_with('-')
+        && s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'/' | b'+' | b'-'))
+}
+
+/// Quotes an untrusted filename or scheme argument for `target`'s shell (`sh` on Unix, `pwsh` on
+/// Windows) while breaking any `${{` sequence so `wf::validate` never interprets untrusted
+/// repository filenames as workflow expressions.
+pub(crate) fn shell_quote(target: TargetPlatform, arg: &str) -> String {
+    if is_shell_safe_bare(arg) {
+        return arg.to_owned();
+    }
+    if target.is_windows() {
+        shell_quote_pwsh(arg)
+    } else {
+        shell_quote_sh(arg)
+    }
+}
+
+fn shell_quote_sh(arg: &str) -> String {
+    if !arg.contains("${{") {
+        return format!("'{}'", arg.replace('\'', "'\\''"));
+    }
+    let parts: Vec<String> = arg
+        .split("${{")
+        .map(|part| format!("'{}'", part.replace('\'', "'\\''")))
+        .collect();
+    parts.join("'$''{{'")
+}
+
+fn shell_quote_pwsh(arg: &str) -> String {
+    if !arg.contains("${{") {
+        return format!("'{}'", arg.replace('\'', "''"));
+    }
+    let parts: Vec<String> = arg
+        .split("${{")
+        .map(|part| format!("'{}'", part.replace('\'', "''")))
+        .collect();
+    format!("({})", parts.join(" + '$' + '{{' + "))
+}
 
 fn step(name: &str, run: &str, kind: StepKind) -> StepCommand {
     StepCommand { name: name.to_owned(), run: run.to_owned(), kind }
@@ -1709,7 +1778,11 @@ fn make_cache_key(tool: &str, dir: &str, tc_digest: &str, key_files: &[String]) 
     if key_files.is_empty() {
         format!("{tool}-{scope}-{short_tc}")
     } else {
-        let quoted: Vec<String> = key_files.iter().map(|f| format!("'{f}'")).collect();
+        // Escape `'` as `''` per GHA/Kiln expression string rules to prevent expression breakout.
+        let quoted: Vec<String> = key_files
+            .iter()
+            .map(|f| format!("'{}'", f.replace('\'', "''")))
+            .collect();
         format!("{tool}-{scope}-{short_tc}-${{{{ hashFiles({}) }}}}", quoted.join(", "))
     }
 }
