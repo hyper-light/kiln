@@ -17,6 +17,11 @@ use super::model::{Known, Limit, account_id, window_words};
 /// as it was read ([`lands`]).
 pub const JOB: &str = "agy-limits";
 
+/// Maximum bytes accepted from a single Google userinfo/quota JSON response (raw or decoded):
+/// quota summaries and model lists are small JSON payloads (kilobytes), bounded at 4 MiB to guard
+/// against unbounded HTTP bodies and gzip/deflate decompression bombs.
+const MAX_QUOTA_BYTES: usize = 4 * 1024 * 1024;
+
 /// Each profile's reads in this process.
 static READS: LazyLock<Mutex<HashMap<String, Shared>>> = LazyLock::new(Default::default);
 
@@ -63,9 +68,16 @@ pub fn clear(core: &mut Core) {
 }
 
 /// Whether `job` is one of these reads', and if so whether its result is still the account's: its limits haven't gone
-/// since it was read (A30; AntigravityProvider.test.ts:800-824).
+/// since it was read (A30; AntigravityProvider.test.ts:800-824). Reads `READS` for `profile_dir` when supplied,
+/// else this machine's Antigravity profile.
+pub fn lands_in(profile_dir: Option<&str>, job: &str) -> Option<bool> {
+    let key = profile_dir.map_or_else(profile, str::to_owned);
+    lands_at(job, READS.lock().get(&key).map_or(0, |shared| shared.reads.dropped()))
+}
+
+/// [`lands_in`] for this machine's Antigravity profile.
 pub fn lands(job: &str) -> Option<bool> {
-    lands_at(job, READS.lock().get(&profile()).map_or(0, |shared| shared.reads.dropped()))
+    lands_in(None, job)
 }
 
 fn lands_at(job: &str, dropped: u64) -> Option<bool> {
@@ -84,11 +96,12 @@ pub async fn answer(method: &str, fresh: bool) -> (String, String) {
 }
 
 /// [`answer`], reading from `profile_dir` (for isolated microVM sessions) when supplied, else this
-/// machine's Antigravity profile.
+/// machine's Antigravity profile. Isolated reads never access the host OS keyring.
 pub async fn answer_in(profile_dir: Option<&str>, method: &str, fresh: bool) -> (String, String) {
+    let allow_host_keyring = profile_dir.is_none();
     let profile_path = profile_dir.map_or_else(profile, str::to_owned);
     let (found, dropped) = match Method::parse(method).and_then(Google::of) {
-        Some(google) => limits(&profile_path, google, fresh).await,
+        Some(google) => limits_in(&profile_path, google, fresh, allow_host_keyring).await,
         None => (Limits::failed(crate::util::now_ms()), 0),
     };
     (format!("{JOB}:{dropped}"), serde_json::to_string(&found).unwrap_or_default())
@@ -104,6 +117,10 @@ pub fn profile() -> String {
 /// new read's; without `fresh`, a good result kept will do. Each read is run by the session that
 /// began it, and one a sign-in or sign-out stopped is followed by another.
 pub async fn limits(profile: &str, google: Google, fresh: bool) -> Given {
+    limits_in(profile, google, fresh, true).await
+}
+
+async fn limits_in(profile: &str, google: Google, fresh: bool, allow_host_keyring: bool) -> Given {
     let answer = {
         let mut all = READS.lock();
         let shared = all.entry(profile.to_owned()).or_default();
@@ -115,7 +132,7 @@ pub async fn limits(profile: &str, google: Google, fresh: bool) -> Given {
         rx
     };
     loop {
-        let (reading, stop) = futures::future::abortable(read(profile, google));
+        let (reading, stop) = futures::future::abortable(read(profile, google, allow_host_keyring));
         let ticket = {
             let mut all = READS.lock();
             let Some(shared) = all.get_mut(profile) else { break };
@@ -157,7 +174,11 @@ pub fn interrupt(profile: &str) {
 }
 
 /// One read (LIM:350-484), each step as `kiln_ci::agy::quota::Read` says.
-async fn read(profile: &str, google: Google) -> Limits {
+async fn read(profile: &str, google: Google, allow_host_keyring: bool) -> Limits {
+    read_with(profile, google, allow_host_keyring, keyring).await
+}
+
+async fn read_with(profile: &str, google: Google, allow_host_keyring: bool, read_keyring: fn() -> anyhow::Result<Option<Vec<u8>>>) -> Limits {
     let now = crate::util::now_ms;
     let Some(arch) = arch() else { return Limits::failed(now()) };
     let user_agent = kiln_ci::agy::http::user_agent(env!("CARGO_PKG_VERSION"), os(), arch);
@@ -170,7 +191,8 @@ async fn read(profile: &str, google: Google) -> Limits {
                 Ok(Ok(text)) => read.file(text, now()),
                 _ => return Limits::failed(now()),
             },
-            Step::Keyring => match crate::rt::blocking(keyring).await {
+            Step::Keyring if !allow_host_keyring => read.keyring(None, now()),
+            Step::Keyring => match crate::rt::blocking(read_keyring).await {
                 Ok(Ok(secret)) => read.keyring(secret, now()),
                 _ => return Limits::failed(now()),
             },
@@ -199,23 +221,25 @@ async fn send(client: &crate::http::client::Client, call: &Call, user_agent: &st
             return None;
         }
         let coding = resp.header("content-encoding").map(str::to_owned);
-        let body = resp.bytes(usize::MAX).await.ok()?;
+        let body = resp.bytes(MAX_QUOTA_BYTES).await.ok()?;
         decoded(&body, coding.as_deref())
     };
     crate::rt::timeout(REQUEST_TIMEOUT, answered).await.ok().flatten()
 }
 
-/// The body as `fetch` hands it over, the `accept-encoding` A56 sends undone.
+/// The body as `fetch` hands it over, the `accept-encoding` A56 sends undone, capped at
+/// [`MAX_QUOTA_BYTES`] so gzip/deflate decompression bombs are rejected cleanly.
 fn decoded(body: &[u8], coding: Option<&str>) -> Option<Vec<u8>> {
     use std::io::Read as _;
+    let cap = (MAX_QUOTA_BYTES as u64).saturating_add(1);
     let mut out = Vec::new();
     let read = match coding.map(|c| c.trim().to_ascii_lowercase()).as_deref() {
-        None | Some("" | "identity") => return Some(body.to_vec()),
-        Some("gzip" | "x-gzip") => flate2::read::MultiGzDecoder::new(body).read_to_end(&mut out),
-        Some("deflate") => flate2::read::ZlibDecoder::new(body).read_to_end(&mut out),
+        None | Some("" | "identity") => return (body.len() <= MAX_QUOTA_BYTES).then(|| body.to_vec()),
+        Some("gzip" | "x-gzip") => flate2::read::MultiGzDecoder::new(body).take(cap).read_to_end(&mut out),
+        Some("deflate") => flate2::read::ZlibDecoder::new(body).take(cap).read_to_end(&mut out),
         Some(_) => return None,
     };
-    read.ok().map(|_| out)
+    read.ok().filter(|_| out.len() <= MAX_QUOTA_BYTES).map(|_| out)
 }
 
 /// The token file's text, or None where there's no file (A28).
@@ -466,6 +490,59 @@ mod tests {
         assert_eq!(secret_tool_output(Err(missing))?, None);
         let denied = std::io::Error::new(std::io::ErrorKind::PermissionDenied, "denied");
         assert!(secret_tool_output(Err(denied)).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn rt3_decoded_rejects_gzip_and_deflate_decompression_bombs() -> anyhow::Result<()> {
+        use std::io::Write as _;
+        let bomb_raw = vec![0u8; MAX_QUOTA_BYTES + 1];
+        let mut gzip = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        gzip.write_all(&bomb_raw)?;
+        let gz_bomb = gzip.finish()?;
+        assert!(gz_bomb.len() < 64 * 1024, "compressed bomb should be tiny: {}", gz_bomb.len());
+        assert_eq!(decoded(&gz_bomb, Some("gzip")), None, "gzip bomb past MAX_QUOTA_BYTES must be rejected");
+
+        let mut zlib = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
+        zlib.write_all(&bomb_raw)?;
+        let zlib_bomb = zlib.finish()?;
+        assert_eq!(decoded(&zlib_bomb, Some("deflate")), None, "deflate bomb past MAX_QUOTA_BYTES must be rejected");
+
+        assert_eq!(decoded(&bomb_raw, None), None, "identity payload past MAX_QUOTA_BYTES must be rejected");
+        Ok(())
+    }
+
+    #[test]
+    fn rt3_isolated_agy_quota_never_touches_host_keyring_or_host_reads_entry() -> anyhow::Result<()> {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        static KEYRING_CALLED: AtomicBool = AtomicBool::new(false);
+        fn trap_keyring() -> anyhow::Result<Option<Vec<u8>>> {
+            KEYRING_CALLED.store(true, Ordering::SeqCst);
+            anyhow::bail!("host keyring must never be called for isolated profiles")
+        }
+
+        let dir = tempfile::tempdir()?;
+        let iso_profile = dir.path().to_string_lossy().into_owned();
+        let iso_profile_run = iso_profile.clone();
+        let found = crate::rt::block_on(async move { Ok(read_with(&iso_profile_run, Google::Enterprise, false, trap_keyring).await) })?;
+        assert!(!KEYRING_CALLED.load(Ordering::SeqCst), "isolated enterprise read must never invoke host keyring");
+        assert!(
+            matches!(found, Limits::Unavailable { why: kiln_ci::agy::quota::Unavailable::SignedOut, .. }),
+            "isolated profile without token file must return SignedOut, got {found:?}"
+        );
+
+        // Interrupting an isolated profile must not alter host READS, and vice versa.
+        let host_profile = profile();
+        let host_before = READS.lock().get(&host_profile).map_or(0, |s| s.reads.dropped());
+        {
+            READS.lock().entry(iso_profile.clone()).or_default();
+        }
+        interrupt(&iso_profile);
+        let host_after = READS.lock().get(&host_profile).map_or(0, |s| s.reads.dropped());
+        assert_eq!(host_before, host_after, "interrupting isolated profile must not disturb host READS");
+        assert_eq!(lands_in(Some(&iso_profile), &format!("{JOB}:0")), Some(false), "isolated job before interrupt must not land");
+        assert_eq!(lands_in(Some(&iso_profile), &format!("{JOB}:1")), Some(true), "isolated job at current dropped count must land");
+        READS.lock().remove(&iso_profile);
         Ok(())
     }
 }

@@ -637,15 +637,29 @@ async fn unheld(hub: &crate::hub::Hub, runner: &str, ask: &Ask) -> Option<String
     (!holds_sign_in(hub, runner, name)).then(|| format!("{} holds no isolated agent granted sign-in {name}", hub.shown(runner)))
 }
 
-/// Whether runner `runner` currently hosts an isolated session whose own effective agentenv stack
-/// explicitly grants secret `secret_name` owned by `owner_dir` for an allowlisted provider API key (P0-2).
+/// Only live sessions may authorize secret/sign-in leases on their hosting runner; `Exited`,
+/// `Crashed`, and `Disconnected` sessions never retain lease authorization.
+fn is_live(status: crate::harness::model::Status) -> bool {
+    matches!(
+        status,
+        crate::harness::model::Status::Starting
+            | crate::harness::model::Status::Idle
+            | crate::harness::model::Status::Running
+            | crate::harness::model::Status::Waiting
+    )
+}
+
+/// Whether runner `runner` currently hosts a live isolated session whose own effective agentenv
+/// stack explicitly grants secret `secret_name` owned by `owner_dir` for an allowlisted provider
+/// API key (P0-2).
 async fn holds_api_key(hub: &crate::hub::Hub, runner: &str, owner_dir: &str, secret_name: &str) -> bool {
     let candidates: Vec<String> = hub
         .harness
         .list_shared()
         .into_iter()
         .filter(|s| {
-            s.isolation.as_ref().and_then(|i| i.person.as_deref()).and_then(|p| crate::harness::isolated::home::person_dir(p).ok()).as_deref() == Some(owner_dir)
+            is_live(s.status)
+                && s.isolation.as_ref().and_then(|i| i.person.as_deref()).and_then(|p| crate::harness::isolated::home::person_dir(p).ok()).as_deref() == Some(owner_dir)
                 && hub.harness.located_on(&s.id, runner)
         })
         .map(|s| s.id.clone())
@@ -680,10 +694,13 @@ async fn holds_api_key(hub: &crate::hub::Hub, runner: &str, owner_dir: &str, sec
     false
 }
 
-/// Whether runner `runner` holds an isolated agent granted sign-in `name`: one of its person's, of its provider's
-/// harness, as its launch names it (`Provider::sign_in`).
+/// Whether runner `runner` holds a live isolated agent granted sign-in `name`: one of its
+/// person's, of its provider's harness, as its launch names it (`Provider::sign_in`).
 fn holds_sign_in(hub: &crate::hub::Hub, runner: &str, name: &str) -> bool {
     hub.harness.list_shared().iter().any(|s| {
+        if !is_live(s.status) {
+            return false;
+        }
         let granted = s.isolation.as_ref().and_then(|i| i.person.as_deref()).zip(Provider::of_harness(&s.kind)).and_then(|(person, p)| p.sign_in(person));
         granted.as_deref() == Some(name) && hub.harness.located_on(&s.id, runner)
     })
@@ -1529,6 +1546,7 @@ mod tests {
             hub.put_agent(crate::hub::tests::live_runner("r1", "linux", "x86_64"));
             hub.put_agent(crate::hub::tests::live_runner("r2", "linux", "x86_64"));
             let owner = "user:u-ada";
+            crate::ci::secrets::set(&hub, &crate::ci::secrets::user_scope(owner), "MY_CLAUDE_KEY", "sk-test", owner).await.map_err(anyhow::Error::msg)?;
             let vars = serde_json::from_value(serde_json::json!([
                 {"name": "ANTHROPIC_API_KEY", "from": "secret", "secret": "MY_CLAUDE_KEY"}
             ]))?;
@@ -1549,6 +1567,58 @@ mod tests {
             anyhow::ensure!(unheld(&hub, "r1", &granted).await.is_none(), "exact granted secret on hosting runner must be allowed");
             anyhow::ensure!(unheld(&hub, "r1", &other_secret).await.is_some(), "other secret of same owner must be denied");
             anyhow::ensure!(unheld(&hub, "r2", &granted).await.is_some(), "runner not hosting the session must be denied");
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn rt3_ended_or_disconnected_sessions_do_not_retain_secret_or_sign_in_leases() -> anyhow::Result<()> {
+        use crate::harness::model::Status;
+        crate::rt::block_on(async {
+            let hub = crate::hub::tests::scratch_hub().await?;
+            hub.put_agent(crate::hub::tests::live_runner("r1", "linux", "x86_64"));
+            let owner = "user:u-ada";
+            crate::ci::secrets::set(&hub, &crate::ci::secrets::user_scope(owner), "MY_CLAUDE_KEY", "sk-test", owner).await.map_err(anyhow::Error::msg)?;
+            let vars = serde_json::from_value(serde_json::json!([
+                {"name": "ANTHROPIC_API_KEY", "from": "secret", "secret": "MY_CLAUDE_KEY"}
+            ]))?;
+            let env = crate::agentenvs::create(&hub, owner, crate::agentenvs::Draft { name: "api".into(), vars, ..Default::default() }).await?;
+            let mut iso = crate::harness::session::Isolation::microvm();
+            iso.person = Some(owner.to_owned());
+
+            for (i, status) in [Status::Exited, Status::Crashed, Status::Disconnected].into_iter().enumerate() {
+                let id = format!("s-dead-{i}");
+                let info = crate::harness::session::Info {
+                    id: id.clone(),
+                    kind: "claude".into(),
+                    target: "agent:r1".into(),
+                    status,
+                    isolation: Some(iso.clone()),
+                    ..Default::default()
+                };
+                hub.harness.ingest(&crate::harness::registry::Location::Machine("r1".into()), &id, crate::harness::core::Update::Open { info: Box::new(info), since: None }).await;
+                crate::agentenvs::set_stack(&hub, &id, &[crate::agentenvs::Link::named(&env.id)], owner).await?;
+            }
+            anyhow::ensure!(!holds_api_key(&hub, "r1", "user-u-ada", "MY_CLAUDE_KEY").await, "non-live sessions must not authorize API key leases");
+            anyhow::ensure!(!holds_sign_in(&hub, "r1", "claude/user-u-ada"), "non-live sessions must not authorize sign-in leases");
+            let api_ask = Ask::Lease { identity: "c".into(), reference: "secrets/user-u-ada/MY_CLAUDE_KEY".into() };
+            let sign_in_ask = Ask::Lease { identity: "c".into(), reference: "sign-ins/claude/user-u-ada/access".into() };
+            anyhow::ensure!(unheld(&hub, "r1", &api_ask).await.is_some());
+            anyhow::ensure!(unheld(&hub, "r1", &sign_in_ask).await.is_some());
+
+            // Once a live session opens, both leases are authorized.
+            let live = crate::harness::session::Info {
+                id: "s-live".into(),
+                kind: "claude".into(),
+                target: "agent:r1".into(),
+                status: Status::Running,
+                isolation: Some(iso),
+                ..Default::default()
+            };
+            hub.harness.ingest(&crate::harness::registry::Location::Machine("r1".into()), &live.id, crate::harness::core::Update::Open { info: Box::new(live.clone()), since: None }).await;
+            crate::agentenvs::set_stack(&hub, &live.id, &[crate::agentenvs::Link::named(&env.id)], owner).await?;
+            anyhow::ensure!(holds_api_key(&hub, "r1", "user-u-ada", "MY_CLAUDE_KEY").await);
+            anyhow::ensure!(holds_sign_in(&hub, "r1", "claude/user-u-ada"));
             Ok(())
         })
     }

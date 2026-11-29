@@ -1112,13 +1112,13 @@ fn script_for(windows: bool, id: &str, env: &str, program: &str, args: &str, sec
         }
         let cmd = format!("{program} {args}");
         if secret {
-            return format!("# {MARK}{id}\n{prefix}$s = Read-Host -AsSecureString; $p = [Runtime.InteropServices.Marshal]::PtrToStringAuto([Runtime.InteropServices.Marshal]::SecureStringToBSTR($s)); $p | {cmd}");
+            return format!("{MARK}{id}\n{prefix}$s = Read-Host -AsSecureString; $p = [Runtime.InteropServices.Marshal]::PtrToStringAuto([Runtime.InteropServices.Marshal]::SecureStringToBSTR($s)); $p | {cmd}");
         }
-        return format!("# {MARK}{id}\n{prefix}{cmd}");
+        return format!("{MARK}{id}\n{prefix}{cmd}");
     }
     let full = if env.is_empty() { program.to_owned() } else { format!("env {env} {program}") };
     if secret {
-        format!("sh -c '{MARK}{id}\nstty -echo 2>/dev/null\nread -r secret\nstty echo 2>/dev/null\necho \"$secret\" | {full} {args}'")
+        format!("sh -c '{MARK}{id}\nstty -echo 2>/dev/null\nread -r secret\nstty echo 2>/dev/null\n{{ printf \"%s\" \"$secret\"; echo; }} | {full} {args}'")
     } else {
         format!("sh -c '{MARK}{id}\nexec {full} {args}'")
     }
@@ -1433,7 +1433,7 @@ mod tests {
         assert!(crate::termsess::hidden(Some(&s)));
         let inner = s.strip_prefix("sh -c '").and_then(|r| r.strip_suffix('\'')).unwrap_or_default();
         assert!(!inner.is_empty() && !inner.contains('\'') && !inner.contains('\\'));
-        assert!(inner.contains("stty -echo") && inner.contains("read -r secret") && inner.ends_with("| codex login --with-api-key"));
+        assert!(inner.contains("stty -echo") && inner.contains("read -r secret") && inner.contains("printf \"%s\" \"$secret\"") && !inner.contains("echo \"$secret\"") && inner.ends_with("| codex login --with-api-key"));
         assert!(!script("01abc", "claude", "auth status --json", false).contains("stty"));
     }
 
@@ -1456,9 +1456,12 @@ mod tests {
         assert!(cursor.is_some() && term.is_some());
         if let (Some(c), Some(t)) = (cursor, term) {
             let win_cmd = script_for_cli(true, "01abc", c, t, "logout", false);
+            assert!(win_cmd.starts_with("# kiln-account 01abc\n") && !win_cmd.starts_with("# # "), "{win_cmd}");
+            assert!(crate::termsess::hidden(Some(&win_cmd)));
             assert!(win_cmd.contains("$env:NO_OPEN_BROWSER='1'; agent logout"), "{win_cmd}");
             assert!(!win_cmd.contains("env NO_OPEN_BROWSER"), "{win_cmd}");
             let win_secret = script_for_cli(true, "01abc", c, t, "login --api-key", true);
+            assert!(win_secret.starts_with("# kiln-account 01abc\n") && !win_secret.starts_with("# # "), "{win_secret}");
             assert!(win_secret.contains("$env:NO_OPEN_BROWSER='1'; $s = Read-Host") && win_secret.ends_with("$p | agent login --api-key"), "{win_secret}");
         }
         // Goose must not invoke interactive `configure` during non-interactive logout.

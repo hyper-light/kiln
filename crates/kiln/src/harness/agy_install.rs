@@ -26,6 +26,11 @@ use crate::ops::{Cx, Input, Op, Out, path, text};
 /// stops it at once (W7).
 const STOP_AFTER: Duration = Duration::from_secs(1);
 
+/// Maximum bytes accepted for Google's Antigravity release manifest JSON (raw or decompressed):
+/// release manifests are a few kilobytes of JSON, capped at 1 MiB to prevent unbounded reads and
+/// gzip/deflate decompression bombs.
+const MAX_MANIFEST_BYTES: usize = 1024 * 1024;
+
 /// Where a machine's managed install stands, as a person follows it (INST:221-231).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct State {
@@ -514,10 +519,10 @@ impl Installer {
     /// (INST:955-1002).
     async fn download(&self, release: &Release, to: &Path, trace: &Trace) -> Result<(), String> {
         let fetched = crate::rt::timeout(decide::DOWNLOAD_TIMEOUT, async {
-            let mut body = get(&release.url, &child(trace), self.os, self.arch).await.map_err(|_| decide::DOWNLOAD_FAILED.to_owned())?;
+            let mut body = get(&release.url, &child(trace), self.os, self.arch, decide::MAX_DOWNLOAD_BYTES).await.map_err(|_| decide::DOWNLOAD_FAILED.to_owned())?;
             let mut sink = Sink::create(to, decide::mode::WRITTEN).await.map_err(|_| decide::INSTALL_FAILED.to_owned())?;
             let (mut hash, mut got, mut said) = (Sha512::new(), 0u64, Instant::now());
-            while let Some(chunk) = body.next().await.map_err(|_| decide::DOWNLOAD_FAILED.to_owned())? {
+            while let Some(chunk) = body.next().await.map_err(|e| if e.downcast_ref::<TooLarge>().is_some() { decide::DOWNLOAD_TOO_LARGE.to_owned() } else { decide::DOWNLOAD_FAILED.to_owned() })? {
                 got = got.saturating_add(chunk.len() as u64);
                 if got > decide::MAX_DOWNLOAD_BYTES {
                     return Err(decide::DOWNLOAD_TOO_LARGE.to_owned());
@@ -682,9 +687,12 @@ impl Installer {
         let musl = self.os == Os::Linux && Path::new(decide::musl_loader(self.arch)).exists();
         let url = decide::manifest_url(self.os, self.arch, musl);
         let read = crate::rt::timeout(decide::MANIFEST_TIMEOUT, async {
-            let mut body = get(&url, &child(&child(root)), self.os, self.arch).await.ok()?;
+            let mut body = get(&url, &child(&child(root)), self.os, self.arch, MAX_MANIFEST_BYTES as u64).await.ok()?;
             let mut bytes = Vec::new();
             while let Some(chunk) = body.next().await.ok()? {
+                if bytes.len().saturating_add(chunk.len()) > MAX_MANIFEST_BYTES {
+                    return None;
+                }
                 bytes.extend(chunk);
             }
             decide::json_body(&bytes)
@@ -1104,10 +1112,22 @@ fn tls() -> anyhow::Result<&'static crate::http::tls::ClientTls> {
     TLS.get_or_init(|| crate::http::tls::ClientTls::new(crate::http::client::Roots::WebPki, None).ok()).as_ref().ok_or_else(|| anyhow::anyhow!("kiln's TLS client couldn't be made"))
 }
 
+/// Typed error returned when an HTTP response body (raw or decompressed) exceeds its configured cap.
+#[derive(Debug)]
+struct TooLarge;
+
+impl std::fmt::Display for TooLarge {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("response body exceeded maximum allowed bytes")
+    }
+}
+
+impl std::error::Error for TooLarge {}
+
 /// A GET to Google as upstream's `fetch` makes it (A56): A56's headers in Node's order with kiln's User-Agent, sent
 /// as they are (kiln's client would put its own `user-agent` first), over HTTP/1.1, redirects followed as `fetch`
 /// follows them, and any answer but a 2xx refused (INST:961, 1239). `trace` is the request's span.
-async fn get(url: &str, trace: &Trace, os: Os, arch: Arch) -> anyhow::Result<Fetched> {
+async fn get(url: &str, trace: &Trace, os: Os, arch: Arch, max_bytes: u64) -> anyhow::Result<Fetched> {
     let user_agent = google::user_agent(env!("CARGO_PKG_VERSION"), os, arch);
     let mut at = url.to_owned();
     for _ in 0..=decide::MAX_REDIRECTS {
@@ -1133,19 +1153,31 @@ async fn get(url: &str, trace: &Trace, os: Os, arch: Arch) -> anyhow::Result<Fet
         }
         anyhow::ensure!(resp.status().is_success(), "{at} answered {}", resp.status());
         let codings = decide::codings(resp.headers().get(http::header::CONTENT_ENCODING).and_then(|v| v.to_str().ok())).map_err(anyhow::Error::msg)?;
-        return Ok(Fetched { body: resp.into_body(), decoders: codings.into_iter().map(Decoder::of).collect(), ended: false });
+        return Ok(Fetched { body: resp.into_body(), decoders: codings.into_iter().map(|c| Decoder::of(c, max_bytes)).collect(), max_bytes, emitted: 0, ended: false });
     }
     anyhow::bail!("{url} redirected more than {} times", decide::MAX_REDIRECTS)
 }
 
-/// A response body as `fetch` hands it over: the codings `content-encoding` names taken off (A56).
+/// A response body as `fetch` hands it over: the codings `content-encoding` names taken off (A56),
+/// bounded to at most `max_bytes` raw or decompressed output bytes.
 struct Fetched {
     body: kiln_http::Incoming,
     decoders: Vec<Decoder>,
+    max_bytes: u64,
+    emitted: u64,
     ended: bool,
 }
 
 impl Fetched {
+    fn account(&mut self, len: usize) -> anyhow::Result<()> {
+        let next = self.emitted.saturating_add(u64::try_from(len).unwrap_or(u64::MAX));
+        if next > self.max_bytes {
+            return Err(anyhow::Error::new(TooLarge));
+        }
+        self.emitted = next;
+        Ok(())
+    }
+
     /// Its next bytes; none at its end.
     async fn next(&mut self) -> anyhow::Result<Option<Vec<u8>>> {
         loop {
@@ -1156,6 +1188,7 @@ impl Fetched {
                 Some(chunk) => {
                     let out = self.decoders.iter_mut().try_fold(chunk.to_vec(), |bytes, d| d.push(&bytes))?;
                     if !out.is_empty() {
+                        self.account(out.len())?;
                         return Ok(Some(out));
                     }
                 }
@@ -1167,52 +1200,98 @@ impl Fetched {
                         out.extend(d.finish()?);
                         tail = out;
                     }
-                    return Ok((!tail.is_empty()).then_some(tail));
+                    if !tail.is_empty() {
+                        self.account(tail.len())?;
+                        return Ok(Some(tail));
+                    }
+                    return Ok(None);
                 }
             }
         }
     }
 }
 
-/// One content coding taken off as the body streams.
+/// Sink for streaming decompression that refuses any write past `remaining` bytes.
+struct BoundedBuf {
+    buf: Vec<u8>,
+    remaining: u64,
+}
+
+impl BoundedBuf {
+    fn new(max_bytes: u64) -> Self {
+        Self { buf: Vec::new(), remaining: max_bytes }
+    }
+}
+
+impl std::io::Write for BoundedBuf {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        let n = u64::try_from(data.len()).unwrap_or(u64::MAX);
+        if n > self.remaining {
+            return Err(std::io::Error::new(ErrorKind::InvalidData, TooLarge));
+        }
+        self.remaining -= n;
+        self.buf.extend_from_slice(data);
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn map_decode_err(err: std::io::Error) -> anyhow::Error {
+    if err.get_ref().is_some_and(|inner| inner.is::<TooLarge>()) {
+        anyhow::Error::new(TooLarge)
+    } else {
+        err.into()
+    }
+}
+
+/// One content coding taken off as the body streams, bounded to `max_bytes` decompressed bytes.
 enum Decoder {
-    Gzip(flate2::write::MultiGzDecoder<Vec<u8>>),
-    Zlib(flate2::write::ZlibDecoder<Vec<u8>>),
-    Raw(flate2::write::DeflateDecoder<Vec<u8>>),
+    Gzip(flate2::write::MultiGzDecoder<BoundedBuf>),
+    Zlib(flate2::write::ZlibDecoder<BoundedBuf>),
+    Raw(flate2::write::DeflateDecoder<BoundedBuf>),
     /// `deflate`, until its first byte says which.
-    Deflate,
+    Deflate(u64),
 }
 
 impl Decoder {
-    fn of(coding: Coding) -> Decoder {
+    fn of(coding: Coding, max_bytes: u64) -> Decoder {
         match coding {
-            Coding::Gzip => Decoder::Gzip(flate2::write::MultiGzDecoder::new(Vec::new())),
-            Coding::Deflate => Decoder::Deflate,
+            Coding::Gzip => Decoder::Gzip(flate2::write::MultiGzDecoder::new(BoundedBuf::new(max_bytes))),
+            Coding::Deflate => Decoder::Deflate(max_bytes),
         }
     }
 
-    fn push(&mut self, input: &[u8]) -> std::io::Result<Vec<u8>> {
-        if matches!(self, Decoder::Deflate)
+    fn push(&mut self, input: &[u8]) -> anyhow::Result<Vec<u8>> {
+        if let Decoder::Deflate(max_bytes) = *self
             && let Some(first) = input.first()
         {
             // undici's InflateStream: zlib's wrapping where the first byte's low bits name deflate, else raw.
-            *self = if (first & 0x0F) == 0x08 { Decoder::Zlib(flate2::write::ZlibDecoder::new(Vec::new())) } else { Decoder::Raw(flate2::write::DeflateDecoder::new(Vec::new())) };
+            *self = if (first & 0x0F) == 0x08 {
+                Decoder::Zlib(flate2::write::ZlibDecoder::new(BoundedBuf::new(max_bytes)))
+            } else {
+                Decoder::Raw(flate2::write::DeflateDecoder::new(BoundedBuf::new(max_bytes)))
+            };
         }
-        match self {
-            Decoder::Gzip(d) => d.write_all(input).map(|()| std::mem::take(d.get_mut())),
-            Decoder::Zlib(d) => d.write_all(input).map(|()| std::mem::take(d.get_mut())),
-            Decoder::Raw(d) => d.write_all(input).map(|()| std::mem::take(d.get_mut())),
-            Decoder::Deflate => Ok(Vec::new()),
-        }
+        let res = match self {
+            Decoder::Gzip(d) => d.write_all(input).map(|()| std::mem::take(&mut d.get_mut().buf)),
+            Decoder::Zlib(d) => d.write_all(input).map(|()| std::mem::take(&mut d.get_mut().buf)),
+            Decoder::Raw(d) => d.write_all(input).map(|()| std::mem::take(&mut d.get_mut().buf)),
+            Decoder::Deflate(_) => Ok(Vec::new()),
+        };
+        res.map_err(map_decode_err)
     }
 
-    fn finish(self) -> std::io::Result<Vec<u8>> {
-        match self {
-            Decoder::Gzip(d) => d.finish(),
-            Decoder::Zlib(d) => d.finish(),
-            Decoder::Raw(d) => d.finish(),
-            Decoder::Deflate => Ok(Vec::new()),
-        }
+    fn finish(self) -> anyhow::Result<Vec<u8>> {
+        let res = match self {
+            Decoder::Gzip(d) => d.finish().map(|b| b.buf),
+            Decoder::Zlib(d) => d.finish().map(|b| b.buf),
+            Decoder::Raw(d) => d.finish().map(|b| b.buf),
+            Decoder::Deflate(_) => Ok(Vec::new()),
+        };
+        res.map_err(map_decode_err)
     }
 }
 
@@ -1318,5 +1397,36 @@ pub mod input {
         pub harness: String,
         /// The machine: its name (`local` for the server).
         pub target: String,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rt3_manifest_decoder_rejects_gzip_and_deflate_bombs_at_max_manifest_bytes() -> anyhow::Result<()> {
+        let small = br#"{"version":"1.5.14"}"#;
+        let mut gz_ok = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        gz_ok.write_all(small)?;
+        let mut dec = Decoder::of(Coding::Gzip, MAX_MANIFEST_BYTES as u64);
+        let mut out = dec.push(&gz_ok.finish()?)?;
+        out.extend(dec.finish()?);
+        assert_eq!(out.as_slice(), small);
+
+        // Compress MAX_MANIFEST_BYTES + 1 zero bytes: streaming decoder must abort with TooLarge.
+        let bomb_raw = vec![0u8; MAX_MANIFEST_BYTES + 1];
+        let mut gz_bomb = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        gz_bomb.write_all(&bomb_raw)?;
+        let mut dec = Decoder::of(Coding::Gzip, MAX_MANIFEST_BYTES as u64);
+        let err = dec.push(&gz_bomb.finish()?).and_then(|_| dec.finish()).err().ok_or_else(|| anyhow::anyhow!("gzip bomb must be rejected"))?;
+        assert!(err.downcast_ref::<TooLarge>().is_some(), "expected TooLarge, got {err:#}");
+
+        let mut zlib_bomb = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
+        zlib_bomb.write_all(&bomb_raw)?;
+        let mut dec = Decoder::of(Coding::Deflate, MAX_MANIFEST_BYTES as u64);
+        let err = dec.push(&zlib_bomb.finish()?).and_then(|_| dec.finish()).err().ok_or_else(|| anyhow::anyhow!("deflate bomb must be rejected"))?;
+        assert!(err.downcast_ref::<TooLarge>().is_some(), "expected TooLarge, got {err:#}");
+        Ok(())
     }
 }

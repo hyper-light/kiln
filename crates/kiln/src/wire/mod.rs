@@ -243,7 +243,8 @@ classes! {
         AgentMsg::HarnessMailTransfer { .. } => REFUSED,
         AgentMsg::Prebuilt { .. } => Class::State,
         AgentMsg::RunnerRole { .. } => Class::Handshake,
-        AgentMsg::HarnessForward { .. } | AgentMsg::HarnessRouteReceipt { .. } => Class::Answer,
+        AgentMsg::HarnessForward { .. } => Class::Answer,
+        AgentMsg::HarnessRouteReceipt { .. } => Class::Answer,
     }
 }
 
@@ -285,7 +286,7 @@ classes! {
         ServerMsg::JobRerunStep { .. } => REFUSED,
         ServerMsg::JobExec { .. } => REFUSED,
         ServerMsg::Convo { .. } => FEED,
-        ServerMsg::HarnessPackage { .. } | ServerMsg::ConvoTransferOwnership { .. } => REFUSED,
+        ServerMsg::HarnessPackage { .. } => REFUSED,
         ServerMsg::HarnessRelease { .. } => PARKED,
         ServerMsg::UpdateAvailable { .. } => Class::State,
         ServerMsg::Diagnose { .. } => Class::Ask,
@@ -339,6 +340,7 @@ classes! {
         ServerMsg::Volumes { .. } => Class::Ask,
         ServerMsg::UserEnv { .. } => Class::Ask,
         ServerMsg::RunnerRole { .. } => Class::Handshake,
+        ServerMsg::ConvoTransferOwnership { .. } => REFUSED,
         ServerMsg::HarnessInstall { .. } => Class::Ask,
         ServerMsg::HarnessAccount { .. } => Class::Ask,
     }
@@ -399,7 +401,8 @@ classes! {
         Command::Branch { .. } => REFUSED,
         Command::RemoveTask { .. } => REFUSED,
         Command::Override { .. } => REFUSED,
-        Command::Reset { .. } | Command::MoveIsolation { .. } => REFUSED,
+        Command::Reset { .. } => REFUSED,
+        Command::MoveIsolation { .. } => REFUSED,
     }
 }
 
@@ -513,6 +516,7 @@ pub const SOCKETS: &[SocketMsg] = &[
     msg(SESSION, Way::Down, "synced", Class::Stream),
     msg(SESSION, Way::Down, "earlier", Class::Stream),
     msg(SESSION, Way::Down, "closed", Class::Stream),
+    msg(SESSION, Way::Down, "archived", Class::Stream),
     msg(SESSION, Way::Down, "error", Class::Answer),
     msg(SESSION, Way::Down, "mail_flow", Class::Answer),
     msg(EVENTS, Way::Up, "unread", Class::Ack),

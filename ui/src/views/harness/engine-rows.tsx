@@ -201,8 +201,18 @@ function EngineUsage({ a }: { a: AgentInfo }) {
   const rows: { id: string; label: string; pct: number; used?: number; limit?: number; unit?: string; series: number[] }[] = now
     ? [
         { id: "cpu", label: "CPU", pct: now.cpu_pct, ...(d.vm ? { used: Math.round((now.cpu_pct / 100) * d.vm.vcpus * 100) / 100, limit: d.vm.vcpus, unit: "vCPU" } : {}), series: d.series.cpu },
-        { id: "memory", label: "Memory", pct: (now.memory.used / now.memory.total) * 100, used: gib(now.memory.used), limit: gib(now.memory.total), unit: "GiB", series: d.series.memory },
-        { id: "disk", label: "Disk", pct: (now.disk.used / now.disk.total) * 100, used: gib(now.disk.used), limit: gib(now.disk.total), unit: "GiB", series: d.series.disk },
+        {
+          id: "memory",
+          label: "Memory",
+          pct: now.memory.total > 0 ? (now.memory.used / now.memory.total) * 100 : 0,
+          used: gib(now.memory.used),
+          limit: gib(now.memory.total),
+          unit: "GiB",
+          series: d.series.memory,
+        },
+        ...(now.disk.total > 0
+          ? [{ id: "disk", label: "Disk", pct: (now.disk.used / now.disk.total) * 100, used: gib(now.disk.used), limit: gib(now.disk.total), unit: "GiB", series: d.series.disk }]
+          : []),
       ]
     : [];
   const net = d.series.net;

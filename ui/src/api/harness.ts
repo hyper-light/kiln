@@ -16,8 +16,6 @@ import type { TerminalSessionInfo } from "./types";
 import { stateAtOpen } from "./session-availability";
 import { heldCommand, heldFrom, publicationReceipt, useHeld, type Held, type PublicationReceipt } from "./held";
 import type {
-  Account,
-  AccountFlow,
   AgentInfo,
   Attachment,
   Command,
@@ -3067,17 +3065,3 @@ export function useSessionReady(store: SessionStore) {
   useSession(store, (s) => s.ready);
   React.use(store.ready());
 }
-
-/* ------------------------------------------------------------------ accounts */
-
-export const accountsApi = {
-  /** Every harness's account on a machine ("local" or "agent:<machine>"). */
-  list: (target: string) => call<Account[]>("GET", `/api/accounts?target=${encodeURIComponent(target)}`),
-  login: (target: string, kind: string, method: string) => call<AccountFlow>("POST", "/api/accounts/login", { target, kind, method }),
-  flow: (id: string) => call<AccountFlow>("GET", `/api/accounts/flows/${encodeURIComponent(id)}`),
-  /** What a flow asks for (the page's code, or an API key): in the body only, never in a URL. */
-  input: (id: string, text: string) => call<void>("POST", `/api/accounts/flows/${encodeURIComponent(id)}/input`, { text }),
-  cancel: (id: string) => call<void>("DELETE", `/api/accounts/flows/${encodeURIComponent(id)}`),
-  /** Signs out at once: the flow comes back finished, with the account as it is now. */
-  logout: (target: string, kind: string) => call<AccountFlow>("POST", "/api/accounts/logout", { target, kind }),
-};
