@@ -69,8 +69,11 @@ pub fn clear(core: &mut Core) {
 
 /// Whether `job` is one of these reads', and if so whether its result is still the account's: its limits haven't gone
 /// since it was read (A30; AntigravityProvider.test.ts:800-824). Reads `READS` for `profile_dir` when supplied,
-/// else this machine's Antigravity profile.
+/// else this machine's Antigravity profile. Empty `Some("")` profile paths are explicitly rejected.
 pub fn lands_in(profile_dir: Option<&str>, job: &str) -> Option<bool> {
+    if profile_dir.is_some_and(|p| p.trim().is_empty()) {
+        return job.strip_prefix(JOB).map(|_| false);
+    }
     let key = profile_dir.map_or_else(profile, str::to_owned);
     lands_at(job, READS.lock().get(&key).map_or(0, |shared| shared.reads.dropped()))
 }
@@ -96,8 +99,13 @@ pub async fn answer(method: &str, fresh: bool) -> (String, String) {
 }
 
 /// [`answer`], reading from `profile_dir` (for isolated microVM sessions) when supplied, else this
-/// machine's Antigravity profile. Isolated reads never access the host OS keyring.
+/// machine's Antigravity profile. Isolated reads never access the host OS keyring, and empty
+/// `Some("")` profile paths are rejected without touching host files or the host keyring.
 pub async fn answer_in(profile_dir: Option<&str>, method: &str, fresh: bool) -> (String, String) {
+    if profile_dir.is_some_and(|p| p.trim().is_empty()) {
+        let found = Limits::failed(crate::util::now_ms());
+        return (format!("{JOB}:0"), serde_json::to_string(&found).unwrap_or_default());
+    }
     let allow_host_keyring = profile_dir.is_none();
     let profile_path = profile_dir.map_or_else(profile, str::to_owned);
     let (found, dropped) = match Method::parse(method).and_then(Google::of) {
@@ -165,6 +173,9 @@ async fn limits_in(profile: &str, google: Google, fresh: bool, allow_host_keyrin
 /// 507-531, 573-591): the read under way stops and what's kept goes, so another account's limits
 /// never land. Sessions waiting get the next read's.
 pub fn interrupt(profile: &str) {
+    if profile.trim().is_empty() {
+        return;
+    }
     if let Some(shared) = READS.lock().get_mut(profile) {
         shared.reads.interrupt();
         if let Some(stop) = shared.stop.take() {
@@ -236,7 +247,19 @@ fn decoded(body: &[u8], coding: Option<&str>) -> Option<Vec<u8>> {
     let read = match coding.map(|c| c.trim().to_ascii_lowercase()).as_deref() {
         None | Some("" | "identity") => return (body.len() <= MAX_QUOTA_BYTES).then(|| body.to_vec()),
         Some("gzip" | "x-gzip") => flate2::read::MultiGzDecoder::new(body).take(cap).read_to_end(&mut out),
-        Some("deflate") => flate2::read::ZlibDecoder::new(body).take(cap).read_to_end(&mut out),
+        Some("deflate") => {
+            // Match `agy_install::Decoder` / undici InflateStream: try zlib-wrapped deflate first,
+            // falling back to raw RFC 1951 deflate if zlib header/checksum fails (never past cap).
+            let zlib = flate2::read::ZlibDecoder::new(body).take(cap).read_to_end(&mut out);
+            if zlib.is_ok() {
+                zlib
+            } else if out.len() > MAX_QUOTA_BYTES {
+                return None;
+            } else {
+                out.clear();
+                flate2::read::DeflateDecoder::new(body).take(cap).read_to_end(&mut out)
+            }
+        }
         Some(_) => return None,
     };
     read.ok().filter(|_| out.len() <= MAX_QUOTA_BYTES).map(|_| out)
@@ -543,6 +566,48 @@ mod tests {
         assert_eq!(lands_in(Some(&iso_profile), &format!("{JOB}:0")), Some(false), "isolated job before interrupt must not land");
         assert_eq!(lands_in(Some(&iso_profile), &format!("{JOB}:1")), Some(true), "isolated job at current dropped count must land");
         READS.lock().remove(&iso_profile);
+        Ok(())
+    }
+
+    #[test]
+    fn rt3_empty_profile_path_is_rejected_by_lands_in_and_answer_in() -> anyhow::Result<()> {
+        assert_ne!(
+            lands_in(Some(""), &format!("{JOB}:0")),
+            Some(true),
+            "empty profile path must never match host generation 0"
+        );
+        assert_ne!(
+            lands_in(Some("   "), &format!("{JOB}:0")),
+            Some(true),
+            "whitespace-only profile path must never match host generation 0"
+        );
+        assert_eq!(lands_in(Some(""), "agy-read:0"), None, "non-quota job remains None");
+
+        let (job, output) = crate::rt::block_on(async { Ok(answer_in(Some(""), "oauth-personal", true).await) })?;
+        assert!(job.starts_with(JOB), "job keeps quota prefix: {job}");
+        let parsed: Limits = serde_json::from_str(&output)?;
+        assert!(
+            matches!(parsed, Limits::Unavailable { .. }),
+            "empty profile path must return Unavailable without touching host profile or keyring, got {parsed:?}"
+        );
+        assert!(!READS.lock().contains_key(""), "empty profile path must never create a READS entry");
+        Ok(())
+    }
+
+    #[test]
+    fn rt3_decoded_supports_raw_deflate_and_rejects_raw_deflate_bomb() -> anyhow::Result<()> {
+        use std::io::Write as _;
+        let body = br#"{"buckets":[]}"#;
+        let mut raw = flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::default());
+        raw.write_all(body)?;
+        let raw_bytes = raw.finish()?;
+        assert_eq!(decoded(&raw_bytes, Some("deflate")).as_deref(), Some(body.as_slice()), "raw RFC 1951 deflate must decode");
+
+        let bomb_raw = vec![0u8; MAX_QUOTA_BYTES + 1];
+        let mut raw_bomb = flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::fast());
+        raw_bomb.write_all(&bomb_raw)?;
+        let raw_bomb_bytes = raw_bomb.finish()?;
+        assert_eq!(decoded(&raw_bomb_bytes, Some("deflate")), None, "raw deflate bomb past MAX_QUOTA_BYTES must be rejected");
         Ok(())
     }
 }

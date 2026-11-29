@@ -7616,7 +7616,7 @@ impl ShardOwner {
             {
                 self.dirty_sessions.insert(session.clone());
             }
-            if replica.machine().closed_at_index.is_some() { self.closed.insert(session.clone()); } else { self.closed.remove(session); }
+            if replica.machine().closed_at_index.is_some() || sg.retire_noticed.is_some() { self.closed.insert(session.clone()); } else { self.closed.remove(session); }
             // Answer any `open_leader` waiters once election + initial rows are durably flushed to WAL.
             let founding_barrier = replica.machine().founding_barrier;
             let voters = replica.configuration().voters.len();
@@ -12728,6 +12728,159 @@ mod tests {
             fleet.store("lc-b")?.kept(sess, 10)?.is_some_and(|k| k.events.len() == 2),
             "lc-a must resume proposing normally after leadership_only cancel"
         );
+        Ok(())
+    }
+
+    /// RT-Fix-R2 (#4): `drive_all()` must NOT strip a learner session from `self.closed` while
+    /// `sg.retire_noticed.is_some()` and `closed_at_index.is_none()` (uncommitted `Row::Closed`
+    /// plus authenticated `KRT1` arriving before commit advance), so `retire_closed_groups()`
+    /// immediately emits a `KRTQ` probe and the learner commits and retires cleanly.
+    #[test]
+    fn rt2_learner_drive_all_preserves_retire_noticed_and_sends_krtq_probe() -> anyhow::Result<()> {
+        let nodes = ["ln-a", "ln-b", "ln-c", "ln-d"];
+        let fleet = Fleet::new_with_policy(&nodes, Policy { auto_failover: false, faults: Some(1) })?;
+        let sess = "sess-rt2-learner-krtq";
+        let open = Row::Session {
+            session: sess.into(),
+            info: Some(format!(r#"{{"id":"{sess}","target":"agent:ln-a"}}"#)),
+            meta: None,
+            state: None,
+            changes: None,
+            epoch: Some(1),
+            open: true,
+            at: 1_000,
+        };
+        fleet.store("ln-a")?.put(vec![open.clone()]);
+        fleet.open("ln-a", sess, 1, vec![open, user_event(sess, 1, "hello")])?;
+        fleet.settle()?;
+
+        let leader_status = fleet.mgr("ln-a")?.status(sess).context("leader status after settle")?;
+        anyhow::ensure!(!leader_status.learners.is_empty(), "expected a 4th node enrolled as learner: {leader_status:?}");
+        let learner_id = *leader_status.learners.first().context("learner id")?;
+        let learner_name = nodes
+            .iter()
+            .copied()
+            .find(|n| node_id(n) == learner_id)
+            .context("learner name")?;
+        let learner_commit_before = fleet.mgr(learner_name)?.status(sess).context("learner status before close")?.applied;
+
+        // Propose `Row::Closed` on the leader and pump ONLY among the 3 voters so voters commit
+        // `Row::Closed` while the learner receives ONLY an uncommitted `MsgAppend(Row::Closed)`
+        // (commit held back below close index). Capture `genesis` from a voter follower's live
+        // `KRTQ` probe so we can deliver an authenticated `KRT1` (as if its companion commit
+        // `MsgHeartbeat` dropped over UDP) before commit advance.
+        fleet.mgr("ln-a")?.propose(sess, 1, vec![Row::Closed { session: sess.into(), at: 2_000 }])?;
+        let mut captured_append: Option<(String, Vec<u8>)> = None;
+        let mut genesis_digest: Option<[u8; 32]> = None;
+        let mut close_commit: Option<(u64, u64)> = None;
+        for _ in 0..128 {
+            for &n in &nodes {
+                if n != learner_name {
+                    flushed(fleet.mgr(n)?)?;
+                }
+            }
+            let mut moved = false;
+            for &from in &nodes {
+                if from == learner_name {
+                    continue;
+                }
+                let rx = fleet.mgr(from)?.outgoing();
+                while let Ok(msg) = rx.try_recv() {
+                    moved = true;
+                    if let Ok(m) = Message::decode(&msg.bytes)
+                        && m.msg_type == MessageType::MsgHeartbeatResponse
+                        && is_krtq_context(&m.context)
+                        && m.context.len() == 36
+                        && let Some(slice) = m.context.get(4..36)
+                        && let Ok(arr) = <[u8; 32]>::try_from(slice)
+                    {
+                        genesis_digest = Some(arr);
+                    }
+                    if msg.to_name == learner_name {
+                        if let Ok(mut m) = Message::decode(&msg.bytes)
+                            && m.msg_type == MessageType::MsgAppend
+                            && !m.entries.is_empty()
+                            && captured_append.is_none()
+                        {
+                            // Keep `Row::Closed` uncommitted on the learner (`commit` held before close index).
+                            m.commit = m.commit.min(learner_commit_before);
+                            captured_append = Some((from.to_owned(), m.encode_to_vec()));
+                        }
+                        continue;
+                    }
+                    if let Ok(dst) = fleet.mgr(&msg.to_name) {
+                        dst.step(from, &msg.session, &msg.bytes)?;
+                    }
+                }
+            }
+            if let Some(st) = fleet.mgr("ln-a")?.status(sess)
+                && st.closed
+            {
+                close_commit = Some((st.term, st.applied));
+            }
+            if captured_append.is_some() && genesis_digest.is_some() && close_commit.is_some() {
+                break;
+            }
+            if !moved {
+                thread::sleep(Duration::from_millis(5));
+            }
+        }
+        let (append_from, append_bytes) = captured_append.context("expected MsgAppend(Row::Closed) for learner")?;
+        let genesis = genesis_digest.context("expected genesis digest from voter KRTQ probe")?;
+        let (leader_term, committed_close_idx) = close_commit.context("expected leader to commit Row::Closed")?;
+        let mut krt1 = hyper_raft::proto::message(learner_id, MessageType::MsgHeartbeatResponse);
+        krt1.from = node_id("ln-a");
+        krt1.term = leader_term;
+        krt1.index = committed_close_idx;
+        krt1.commit = committed_close_idx;
+        krt1.context = krt1_context(Some(genesis));
+        let krt1_bytes = krt1.encode_to_vec();
+
+        // Drain any stale outgoing frames from the learner before delivering uncommitted append + KRT1.
+        let learner_mgr = fleet.mgr(learner_name)?;
+        while learner_mgr.outgoing().try_recv().is_ok() {}
+
+        // Step uncommitted `MsgAppend(Row::Closed)` + authenticated `KRT1`, then flush so the
+        // learner runs `drive_all()` immediately followed by `retire_closed_groups()`.
+        learner_mgr.step(&append_from, sess, &append_bytes)?;
+        learner_mgr.step("ln-a", sess, &krt1_bytes)?;
+        flushed(learner_mgr)?;
+
+        let learner_status = learner_mgr.status(sess).context("learner status must stay active while close is uncommitted")?;
+        anyhow::ensure!(!learner_status.closed, "learner must not yet have committed Row::Closed before commit advance");
+
+        let mut saw_krtq = false;
+        let mut learner_out = Vec::new();
+        while let Ok(msg) = learner_mgr.outgoing().try_recv() {
+            if let Ok(m) = Message::decode(&msg.bytes)
+                && m.msg_type == MessageType::MsgHeartbeatResponse
+                && is_krtq_context(&m.context)
+            {
+                saw_krtq = true;
+            }
+            learner_out.push(msg);
+        }
+        anyhow::ensure!(
+            saw_krtq,
+            "learner must emit KRTQ probe after drive_all() + retire_closed_groups() when retire_noticed is set before commit advance"
+        );
+
+        // Deliver the learner's KRTQ probe and settle: learner must commit Row::Closed and retire.
+        for msg in learner_out {
+            if let Ok(dst) = fleet.mgr(&msg.to_name) {
+                dst.step(learner_name, &msg.session, &msg.bytes)?;
+            }
+        }
+        let deadline = Instant::now() + HANG;
+        loop {
+            fleet.settle()?;
+            let _ = fleet.store(learner_name)?.sync();
+            if fleet.store(learner_name)?.is_closed_committed(sess)? && learner_mgr.status(sess).is_none() {
+                break;
+            }
+            anyhow::ensure!(Instant::now() < deadline, "learner must commit Row::Closed and retire after KRTQ probe");
+            thread::sleep(Duration::from_millis(15));
+        }
         Ok(())
     }
 }

@@ -1911,17 +1911,25 @@ async fn download_release(version: &str, target: &str, dir: &Path) -> anyhow::Re
     let target_chk = target.to_owned();
     let verified = crate::rt::blocking_in(crate::rt::SHARE_FS, move || -> anyhow::Result<Arrived> {
         use std::io::Read as _;
-        let (sha256, size) = hash_file(&p)?;
-        let mut head = vec![0u8; HEADER_INSPECT.min(usize::try_from(size).unwrap_or(HEADER_INSPECT))];
-        let n = std::fs::File::open(&p)?.read(&mut head)?;
-        head.truncate(n);
-        verify_executable_file(&target_chk, &p).map_err(anyhow::Error::msg)?;
-        Ok(Arrived { path: p, sha256, size, head })
+        let res = (|| -> anyhow::Result<Arrived> {
+            let (sha256, size) = hash_file(&p)?;
+            let mut head = vec![0u8; HEADER_INSPECT.min(usize::try_from(size).unwrap_or(HEADER_INSPECT))];
+            let n = std::fs::File::open(&p)?.read(&mut head)?;
+            head.truncate(n);
+            verify_executable_file(&target_chk, &p).map_err(anyhow::Error::msg)?;
+            Ok(Arrived { path: p.clone(), sha256, size, head })
+        })();
+        if res.is_err() {
+            let _ = std::fs::remove_file(&p);
+        }
+        res
     })
     .await??;
     if let Some(want) = expected_sha
         && !verified.sha256.eq_ignore_ascii_case(&want)
     {
+        let p = part.clone();
+        let _ = crate::rt::blocking_in(crate::rt::SHARE_FS, move || std::fs::remove_file(&p)).await;
         anyhow::bail!("release download sha256 mismatch: got {}, expected {want}", verified.sha256);
     }
     Ok(Some(verified))

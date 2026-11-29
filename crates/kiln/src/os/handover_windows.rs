@@ -40,12 +40,14 @@ struct Overlapped {
     h_event: *mut c_void,
 }
 
+#[allow(dead_code)]
 #[repr(C)]
 struct SidAndAttributes {
     sid: *mut c_void,
     attributes: u32,
 }
 
+#[allow(dead_code)]
 #[repr(C)]
 struct TokenUser {
     user: SidAndAttributes,
@@ -619,14 +621,10 @@ fn overlapped_read_line(handle: RawHandle, max_bytes: usize, deadline: Instant) 
     let mut out = Vec::new();
     let mut chunk = [0u8; 4096];
     loop {
-        if let Some(pos) = out.iter().position(|&b| b == b'\n') {
-            out.truncate(pos + 1);
-            break;
-        }
         if out.len() >= max_bytes {
             return Err(io::Error::new(io::ErrorKind::InvalidData, format!("control message exceeds {max_bytes} bytes")));
         }
-        let room = (max_bytes - out.len() + 1).min(chunk.len());
+        let room = (max_bytes - out.len()).min(chunk.len());
         let Some(dst) = chunk.get_mut(..room) else {
             return Err(io::Error::other("short chunk slice during control read"));
         };
@@ -641,10 +639,13 @@ fn overlapped_read_line(handle: RawHandle, max_bytes: usize, deadline: Instant) 
             out.extend_from_slice(got);
         }
         if let Some(pos) = out.iter().position(|&b| b == b'\n') {
+            if pos + 1 > max_bytes {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, format!("control message exceeds {max_bytes} bytes")));
+            }
             out.truncate(pos + 1);
             break;
         }
-        if out.len() > max_bytes {
+        if out.len() >= max_bytes {
             return Err(io::Error::new(io::ErrorKind::InvalidData, format!("control message exceeds {max_bytes} bytes")));
         }
     }

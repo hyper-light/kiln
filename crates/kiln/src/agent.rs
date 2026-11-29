@@ -558,6 +558,9 @@ enum Ev {
     /// rollback took back), handled as if the server had sent it here; optional `done` fires once
     /// processed so green can emit synchronous `Frame::ForwardAck`.
     Forwarded(Vec<u8>, Option<futures::channel::oneshot::Sender<()>>),
+    /// A server frame buffered in [`Moving::held`] during a blue/green handover and replayed
+    /// locally on blue after rollback, preserving its pending reliable-wire reply token.
+    Replayed(HeldWire),
     /// A test build's fault: the connection drops (W22-AC04).
     ChaosDrop,
     /// A gap in the server's commands it asked for is still there: it asks again.
@@ -583,6 +586,7 @@ fn in_kind(ev: &Ev) -> crate::route_latency::InKind {
     match ev {
         Ev::Net(Some(NetEvent::Frame { kind, lane, data, .. })) => crate::wire::fan::peek_server(*kind, *lane, data).1,
         Ev::Forwarded(data, _) | Ev::Deferred(_, _, data) => crate::wire::fan::peek_server(Kind::Control, LANE_CONTROL, data).1,
+        Ev::Replayed(held) => crate::wire::fan::peek_server(Kind::Control, LANE_CONTROL, &held.data).1,
         Ev::Routed(r) => match &r.ev {
             NetEvent::Frame { kind, lane, data, .. } => crate::wire::fan::peek_server(*kind, *lane, data).1,
             _ => InKind::Link,
@@ -926,6 +930,113 @@ type KeptHandles = [std::os::windows::io::OwnedHandle; 5];
 /// Number of OS handles accompanying a live `Handed` harness process.
 const NATIVE_HANDLE_COUNT: usize = if cfg!(windows) { 5 } else { 3 };
 
+/// A server frame buffered while a blue/green handover is in flight, paired with its pending
+/// reliable-wire reply token `(stream, seq)` so blue neither drops it with terminal
+/// `Refusal::Unknown` (HTTP 404) nor prematurely ACKs `Taken` before green confirms receipt.
+struct HeldWire {
+    data: Vec<u8>,
+    reply: Option<(String, crate::wire::channel::Seq)>,
+}
+
+type ForwardSender = crate::memory::queue::Sender<(Vec<u8>, Option<futures::channel::oneshot::Sender<bool>>)>;
+
+/// Buffers an in-flight server frame during blue/green handover along with its reliable-wire reply
+/// token (taking `answer_after` so blue neither refuses with terminal 404 nor prematurely ACKs).
+fn hold_wire_during_handover(
+    mv: &mut Moving,
+    data: Vec<u8>,
+    answer_after: &mut Option<(String, u64, Option<(crate::wire::channel::Refusal, String)>)>,
+) {
+    let reply = answer_after.take().map(|(stream, seq, _)| (stream, seq));
+    mv.held.push(HeldWire { data, reply });
+}
+
+/// Forwards one frame over an active blue/green forward channel `ftx`, wiring any reliable-wire
+/// reply token into `harness_operations` so blue ACKs `Taken` once green confirms `ForwardAck`
+/// (or when `ftx.try_send` succeeds for peers without `ForwardAck`), and refuses cleanly on error.
+fn forward_held_wire(
+    ftx: &ForwardSender,
+    wait_ack: bool,
+    held: HeldWire,
+    timeout_why: &'static str,
+    closed_why: &'static str,
+    harness_operations: &mut HarnessOperations,
+) {
+    let HeldWire { data, reply } = held;
+    match reply {
+        Some(reply) if wait_ack => {
+            let (ack_tx, ack_rx) = futures::channel::oneshot::channel();
+            if ftx.try_send((data, Some(ack_tx))).is_ok() {
+                harness_operations.push(async move {
+                    let acked = matches!(crate::rt::timeout(crate::bluegreen::FORWARD_ACK_TIMEOUT, ack_rx).await, Ok(Ok(true)));
+                    let result = if acked {
+                        Ok(())
+                    } else {
+                        Err((crate::wire::channel::Refusal::Unknown, timeout_why.to_owned()))
+                    };
+                    HarnessApplied::Command { reply: Some(reply), result }
+                }.boxed());
+            } else {
+                harness_operations.push(futures::future::ready(HarnessApplied::Command {
+                    reply: Some(reply),
+                    result: Err((crate::wire::channel::Refusal::Unknown, closed_why.to_owned())),
+                }).boxed());
+            }
+        }
+        Some(reply) => {
+            let result = if ftx.try_send((data, None)).is_ok() {
+                Ok(())
+            } else {
+                Err((crate::wire::channel::Refusal::Unknown, closed_why.to_owned()))
+            };
+            harness_operations.push(futures::future::ready(HarnessApplied::Command { reply: Some(reply), result }).boxed());
+        }
+        None => {
+            let _ = ftx.try_send((data, None));
+        }
+    }
+}
+
+/// Refuses every pending reliable-wire reply still buffered in `held` when rollback remains fenced
+/// or forwarding cannot start, so callers never hang awaiting an answer.
+fn refuse_held_wires(held: Vec<HeldWire>, why: &str, harness_operations: &mut HarnessOperations) {
+    for item in held {
+        if let Some(reply) = item.reply {
+            harness_operations.push(futures::future::ready(HarnessApplied::Command {
+                reply: Some(reply),
+                result: Err((crate::wire::channel::Refusal::Unknown, why.to_owned())),
+            }).boxed());
+        }
+    }
+}
+
+/// Replays buffered handover frames locally on blue after an authorized rollback, preserving each
+/// reliable-wire reply token; `HarnessClose` commands already applied by `roll_back` via
+/// `closed_during_handover` finalize cleanup and ACK `Taken` rather than returning 404.
+fn replay_held_on_rollback(
+    held_back: Vec<HeldWire>,
+    closed_during_handover: &std::collections::HashSet<String>,
+    mut close_session: impl FnMut(String) -> Option<(crate::wire::channel::Refusal, String)>,
+    taken: &mut std::collections::VecDeque<Ev>,
+    harness_operations: &mut HarnessOperations,
+) {
+    for item in held_back {
+        if let Ok(ServerMsg::HarnessClose { session }) = proto::read_server(&item.data)
+            && closed_during_handover.contains(&session)
+        {
+            let result = match close_session(session) {
+                None | Some((crate::wire::channel::Refusal::Unknown, _)) => Ok(()),
+                Some((code, why)) => Err((code, why)),
+            };
+            if let Some(reply) = item.reply {
+                harness_operations.push(futures::future::ready(HarnessApplied::Command { reply: Some(reply), result }).boxed());
+            }
+            continue;
+        }
+        taken.push_back(Ev::Replayed(item));
+    }
+}
+
 /// A blue/green upgrade under way on the runner being upgraded (`crate::bluegreen`).
 struct Moving {
     stopped_green: bool,
@@ -945,8 +1056,8 @@ struct Moving {
     /// rollback takes it back.
     items: Vec<Item>,
     /// Server frames about those that reached this runner meanwhile: for the new build once it's
-    /// promoted, else handled here.
-    held: Vec<Vec<u8>>,
+    /// promoted, else replayed here on rollback with their reliable-wire reply tokens intact.
+    held: Vec<HeldWire>,
     /// Sessions explicitly closed while handover was in flight (Bugbash #15 anti-resurrection).
     closed_during_handover: std::collections::HashSet<String>,
     /// Live process PIDs to stop ONLY after `sup.promote` commits (zero pre-promotion kills!).
@@ -1968,7 +2079,7 @@ pub(crate) fn drive_session_ownership(mgr: Arc<crate::convo::raft::Manager>, sto
                                     // into Raft now that this node owns leadership so every peer learns!
                                     let (mgr_c, cid, epoch) = (mgr.clone(), id.to_owned(), s.epoch);
                                     crate::rt::blocking(move || {
-                                        mgr_c.propose_sync(&cid, epoch, vec![crate::convo::rows::Row::Closed { session: cid.clone(), at: crate::util::now_unix() }])
+                                        mgr_c.propose_sync(&cid, epoch, vec![crate::convo::rows::Row::Closed { session: cid.clone(), at: crate::util::now_ms() }])
                                     })
                                     .await??;
                                     return Ok(());
@@ -3789,9 +3900,17 @@ async fn run_node_inner(o: Opts, shutdown: Shutdown, embedded: Option<Arc<crate:
                         // A verified green owns the journal now. Keep both control/FD records
                         // fenced; neither a lost socket nor failed supervisor promotion can
                         // authorize killing that owner or resuming blue's old snapshot.
+                        if let Some(mv) = moving.as_mut() {
+                            refuse_held_wires(std::mem::take(&mut mv.held), "native destination committed custody; source remains fenced", &mut harness_operations);
+                        }
                         own.msg(AgentMsg::UpgradeDone { job, ok: false, error: Some("the native destination committed custody; the failed promotion needs reconciliation and the source remains fenced".into()) }).await;
                     }
-                    Err(error) => own.msg(AgentMsg::UpgradeDone { job, ok: false, error: Some(format!("native ownership is uncertain; both retained owners stay fenced: {error}")) }).await,
+                    Err(error) => {
+                        if let Some(mv) = moving.as_mut() {
+                            refuse_held_wires(std::mem::take(&mut mv.held), "native ownership uncertain; source remains fenced", &mut harness_operations);
+                        }
+                        own.msg(AgentMsg::UpgradeDone { job, ok: false, error: Some(format!("native ownership is uncertain; both retained owners stay fenced: {error}")) }).await;
+                    }
                 }
             }
             Ev::Shutdown => {
@@ -4203,13 +4322,23 @@ async fn run_node_inner(o: Opts, shutdown: Shutdown, embedded: Option<Arc<crate:
                                 }
                                 if let Some((_, own, copy, _)) = giving {
                                     if let Some(st) = own {
-                                        let ship = start_feed(&st, harness.as_ref(), &uplink.0);
-                                        if connected {
-                                            ship.link(crate::convo::feed::Link::Up);
+                                        if let Some(mgr) = &convo_raft {
+                                            mgr.set_store(st.clone());
                                         }
-                                        (convo, shipper) = (Some(st), Some(ship));
+                                        let ship = if embedded.is_none() {
+                                            let ship = start_feed(&st, harness.as_ref(), &uplink.0);
+                                            if connected {
+                                                ship.link(crate::convo::feed::Link::Up);
+                                            }
+                                            Some(ship)
+                                        } else {
+                                            None
+                                        };
+                                        (convo, shipper) = (Some(st), ship);
                                     }
-                                    mirror_store = copy;
+                                    if let Some(copy) = copy {
+                                        mirror_store = Some(copy);
+                                    }
                                     mv.stores = None;
                                 }
                             }
@@ -4353,9 +4482,7 @@ async fn run_node_inner(o: Opts, shutdown: Shutdown, embedded: Option<Arc<crate:
                                     }
                                 };
                                 let (ftx, frx) = crate::memory::queue::unbounded::<(Vec<u8>, Option<futures::channel::oneshot::Sender<bool>>)>(&crate::memory::owners::CHANNELS);
-                                for d in std::mem::take(&mut mv.held) {
-                                    let _ = ftx.try_send((d, None));
-                                }
+                                let held = std::mem::take(&mut mv.held);
                                 let c = Arc::clone(&conn);
                                 let to = if mv.relays { crate::runner::custody::forwarding_to(&mv.instance) } else { None };
                                 let wait_ack = mv.forward_ack;
@@ -4419,8 +4546,20 @@ async fn run_node_inner(o: Opts, shutdown: Shutdown, embedded: Option<Arc<crate:
                                     }
                                 });
                                 if fwd.is_ok() {
+                                    for item in held {
+                                        forward_held_wire(
+                                            &ftx,
+                                            wait_ack,
+                                            item,
+                                            "forwarded command acknowledgement timed out",
+                                            "forward channel closed",
+                                            &mut harness_operations,
+                                        );
+                                    }
                                     forward = Some(ftx);
                                     forward_uses_ack = wait_ack;
+                                } else {
+                                    refuse_held_wires(held, "forward thread failed to start", &mut harness_operations);
                                 }
                                 for line in said {
                                     own.msg(AgentMsg::UpgradeLog { job: job.clone(), line }).await;
@@ -4501,20 +4640,27 @@ async fn run_node_inner(o: Opts, shutdown: Shutdown, embedded: Option<Arc<crate:
                                         }
                                     });
                                 } else {
+                                    refuse_held_wires(std::mem::take(&mut mv.held), "rollback kept this runner fenced", &mut harness_operations);
                                     own.msg(AgentMsg::UpgradeDone { job, ok: false, error: Some(format!("rollback kept this runner fenced after {why}: {reason}")) }).await;
                                 }
                                 continue;
                             }
                             let held_back = std::mem::take(&mut mv.held);
+                            let closed_during_handover = std::mem::take(&mut mv.closed_during_handover);
                             if let Some(st) = back {
                                 if let Some(mgr) = &convo_raft {
                                     mgr.set_store(st.clone());
                                 }
-                                let ship = start_feed(&st, harness.as_ref(), &uplink.0);
-                                if connected {
-                                    ship.link(crate::convo::feed::Link::Up);
-                                }
-                                (convo, shipper) = (Some(st), Some(ship));
+                                let ship = if embedded.is_none() {
+                                    let ship = start_feed(&st, harness.as_ref(), &uplink.0);
+                                    if connected {
+                                        ship.link(crate::convo::feed::Link::Up);
+                                    }
+                                    Some(ship)
+                                } else {
+                                    None
+                                };
+                                (convo, shipper) = (Some(st), ship);
                             }
                             if wal_ready && convo_held.is_some() && convo.is_some() && convo_raft.is_none() {
                                 let wal = own_dir.join("convo-raft");
@@ -4548,7 +4694,13 @@ async fn run_node_inner(o: Opts, shutdown: Shutdown, embedded: Option<Arc<crate:
                                 }
                             }
                             if let Err(e) = serve_sockets(reach.as_ref(), harness.as_ref(), &name, &sock, &o.state_dir) { rb_problems.push(format!("{e:#}")); }
-                            for data in held_back { taken.push_back(Ev::Forwarded(data, None)); }
+                            replay_held_on_rollback(
+                                held_back,
+                                &closed_during_handover,
+                                |session| loops::close(&shared, session),
+                                &mut taken,
+                                &mut harness_operations,
+                            );
                             if let Some(host) = &harness { host.hold(wal_ready && convo_raft.is_none()); }
                             if !rb_problems.is_empty() {
                                 let joined = rb_problems.join("; ");
@@ -5216,12 +5368,16 @@ async fn run_node_inner(o: Opts, shutdown: Shutdown, embedded: Option<Arc<crate:
                     redials.hold(until);
                 }
             }
-            ev @ (Ev::Net(Some(NetEvent::Frame { .. })) | Ev::Forwarded(_, _)) => {
+            ev @ (Ev::Net(Some(NetEvent::Frame { .. })) | Ev::Forwarded(_, _) | Ev::Replayed(_)) => {
                 let data = match ev {
                     Ev::Net(Some(NetEvent::Frame { data, .. })) => data,
                     Ev::Forwarded(data, done) => {
                         forward_ack_after = done;
                         data
+                    }
+                    Ev::Replayed(held) => {
+                        answer_after = held.reply.map(|(stream, seq)| (stream, seq, None));
+                        held.data
                     }
                     _ => continue,
                 };
@@ -5231,6 +5387,7 @@ async fn run_node_inner(o: Opts, shutdown: Shutdown, embedded: Option<Arc<crate:
                     // be read"), and notes it against this runner.
                     Err(e) => {
                         tracing::warn!(what = %e.what(), why = %e.why("ServerMsg"), "a frame from the server couldn't be read");
+                        refuse(&mut answer_after, e.code().refusal(), e.why("ServerMsg"));
                         if server_unread && let Some(folded) = told.tell(Instant::now(), crate::wire::unread::Wire::Server, e.code(), &e.what(), &e.why("ServerMsg")) {
                             own.msg(AgentMsg::Unread { wire: crate::wire::unread::Wire::Server, what: e.what(), code: e.code(), why: e.why("ServerMsg"), folded, session: None }).await;
                         }
@@ -5301,7 +5458,7 @@ async fn run_node_inner(o: Opts, shutdown: Shutdown, embedded: Option<Arc<crate:
                         let tombstone_res = crate::rt::blocking_in(crate::rt::SHARE_FS, move || {
                             let file_res = crate::bluegreen::record_closed_tombstone(&dir, &sid);
                             if let Some(st) = st_opt {
-                                st.put(vec![crate::convo::rows::Row::Closed { session: sid, at: crate::util::now_unix() }]);
+                                st.put(vec![crate::convo::rows::Row::Closed { session: sid, at: crate::util::now_ms() }]);
                                 if let Err(e) = st.sync() {
                                     tracing::warn!(error = %format!("{e:#}"), "failed to sync local SQLite close tombstone during handover");
                                 }
@@ -5318,28 +5475,18 @@ async fn run_node_inner(o: Opts, shutdown: Shutdown, embedded: Option<Arc<crate:
                         }
                         match (&forward, moving.as_mut()) {
                             (Some(f), _) => {
-                                let (ack_tx, ack_rx) = futures::channel::oneshot::channel();
-                                if f.try_send((data, Some(ack_tx))).is_ok() {
-                                    let reply = answer_after.take().map(|(stream, seq, _)| (stream, seq));
-                                    harness_operations.push(async move {
-                                        let acked = matches!(crate::rt::timeout(crate::bluegreen::FORWARD_ACK_TIMEOUT, ack_rx).await, Ok(Ok(true)));
-                                        let result = if acked {
-                                            Ok(())
-                                        } else {
-                                            Err((crate::wire::channel::Refusal::Unknown, "forwarded close acknowledgement timed out; close tombstone persisted".to_owned()))
-                                        };
-                                        HarnessApplied::Command { reply, result }
-                                    }.boxed());
-                                } else {
-                                    refuse(&mut answer_after, crate::wire::channel::Refusal::Unknown, "forward channel closed; close tombstone persisted");
-                                }
+                                let reply = answer_after.take().map(|(stream, seq, _)| (stream, seq));
+                                forward_held_wire(
+                                    f,
+                                    forward_uses_ack,
+                                    HeldWire { data, reply },
+                                    "forwarded close acknowledgement timed out; close tombstone persisted",
+                                    "forward channel closed; close tombstone persisted",
+                                    &mut harness_operations,
+                                );
                             }
                             (None, Some(mv)) => {
-                                // Buffered in `mv.held` until promotion: do NOT prematurely ACK
-                                // `Taken` on an unforwarded close; the server retries safely while
-                                // the durable machine close tombstone guarantees zero resurrection!
-                                mv.held.push(data);
-                                refuse(&mut answer_after, crate::wire::channel::Refusal::Unknown, "session handover in progress; close tombstone persisted and queued for successor");
+                                hold_wire_during_handover(mv, data, &mut answer_after);
                             }
                             (None, None) => {
                                 refuse(&mut answer_after, crate::wire::channel::Refusal::Unknown, "forwarded close had no live successor; close tombstone persisted");
@@ -5349,35 +5496,18 @@ async fn run_node_inner(o: Opts, shutdown: Shutdown, embedded: Option<Arc<crate:
                     }
                     match (&forward, moving.as_mut()) {
                         (Some(f), _) => {
-                            if answer_after.is_some() && forward_uses_ack {
-                                let (ack_tx, ack_rx) = futures::channel::oneshot::channel();
-                                if f.try_send((data, Some(ack_tx))).is_ok() {
-                                    let reply = answer_after.take().map(|(stream, seq, _)| (stream, seq));
-                                    harness_operations.push(async move {
-                                        let acked = matches!(crate::rt::timeout(crate::bluegreen::FORWARD_ACK_TIMEOUT, ack_rx).await, Ok(Ok(true)));
-                                        let result = if acked {
-                                            Ok(())
-                                        } else {
-                                            Err((crate::wire::channel::Refusal::Unknown, "forwarded command acknowledgement timed out".to_owned()))
-                                        };
-                                        HarnessApplied::Command { reply, result }
-                                    }.boxed());
-                                } else {
-                                    refuse(&mut answer_after, crate::wire::channel::Refusal::Unknown, "forward channel closed");
-                                }
-                            } else if f.try_send((data, None)).is_err() {
-                                refuse(&mut answer_after, crate::wire::channel::Refusal::Unknown, "forward channel closed");
-                            }
+                            let reply = answer_after.take().map(|(stream, seq, _)| (stream, seq));
+                            forward_held_wire(
+                                f,
+                                forward_uses_ack,
+                                HeldWire { data, reply },
+                                "forwarded command acknowledgement timed out",
+                                "forward channel closed",
+                                &mut harness_operations,
+                            );
                         }
                         (None, Some(mv)) => {
-                            if answer_after.is_some() {
-                                // Reliable wire command: never falsely ACK `Took` while handover is
-                                // still in flight; refuse transiently so the server retries cleanly
-                                // once green promotes.
-                                refuse(&mut answer_after, crate::wire::channel::Refusal::Unknown, "session handover in progress; command deferred");
-                            } else {
-                                mv.held.push(data);
-                            }
+                            hold_wire_during_handover(mv, data, &mut answer_after);
                         }
                         (None, None) => {
                             tracing::debug!(?what, "a frame about something handed over, with nowhere to go");
@@ -9756,7 +9886,7 @@ mod native_handover_tests {
             // Durable store committed close tombstone also blocks `Host::move_in` on rollback.
             let fresh_state = dir.path().join("fresh-state");
             std::fs::create_dir_all(&fresh_state)?;
-            store.put(vec![crate::convo::rows::Row::Closed { session: "bg-close-1".into(), at: crate::util::now_unix() }]);
+            store.put(vec![crate::convo::rows::Row::Closed { session: "bg-close-1".into(), at: crate::util::now_ms() }]);
             store.sync()?;
             assert!(host.is_closed_committed("bg-close-1"));
             host.move_in(saved.clone(), None).await?;
@@ -9941,6 +10071,132 @@ mod native_handover_tests {
             assert!(status.closed, "Raft group must record committed Row::Closed instead of silently dropping on !owned");
             assert!(!session.is_moving(), "active host session remains unfenced when not drained via leadership transfer");
             mgr.shutdown();
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn in_flight_reliable_commands_buffer_with_reply_token_and_drain_on_promote_or_replay_on_rollback() -> anyhow::Result<()> {
+        use crate::wire::channel::{Arrival, Frame as WireFrame, Receiver, Refusal};
+        crate::rt::block_on(async {
+            let mut mv = Moving {
+                stopped_green: false,
+                rollback_attempts: 0,
+                green: crate::bluegreen::Green { pid: 0 },
+                instance: "inst-green".into(),
+                build: "deadbeef1234".into(),
+                root: tracing::Span::none(),
+                healthy: None,
+                handing: true,
+                items: Vec::new(),
+                held: Vec::new(),
+                closed_during_handover: std::collections::HashSet::new(),
+                stop_after_promote: Vec::new(),
+                relays: false,
+                forward_ack: true,
+                stores: None,
+                raft_move: None,
+            };
+
+            let mut wire_in = Receiver::timed();
+            let stream = "s:sess-1";
+            assert!(matches!(wire_in.on_item(stream, 1, 0, Instant::now()), Arrival::Take(_)));
+            let mut answer_after: Option<(String, u64, Option<(Refusal, String)>)> = Some((stream.to_owned(), 1, None));
+            let cmd_bytes = proto::encode(&ServerMsg::HarnessCmd { session: "sess-1".into(), json: r#"{"type":"interrupt"}"#.into() })?;
+
+            // 1. Buffering during handover must retain the reply token and NEVER emit terminal Refusal::Unknown (404).
+            hold_wire_during_handover(&mut mv, cmd_bytes.clone(), &mut answer_after);
+            assert!(answer_after.is_none(), "answer_after must be taken into mv.held rather than refused or prematurely ACKed");
+            assert_eq!(wire_in.seen(stream), Some((0, 0)), "wire receiver must hold seq 1 in flight until green confirms");
+            assert_eq!(mv.held.len(), 1);
+            assert_eq!(mv.held.first().and_then(|h| h.reply.as_ref()), Some(&(stream.to_owned(), 1)));
+
+            // 2. On promotion with `wait_ack = true`, drain through `ftx` and ACK `Taken` only after green confirms `ForwardAck`.
+            let (ftx, frx) = crate::memory::queue::unbounded::<(Vec<u8>, Option<futures::channel::oneshot::Sender<bool>>)>(&crate::memory::owners::CHANNELS);
+            let mut ops: HarnessOperations = futures::stream::FuturesUnordered::new();
+            for item in std::mem::take(&mut mv.held) {
+                forward_held_wire(&ftx, true, item, "timeout", "closed", &mut ops);
+            }
+            let (forwarded_data, ack_tx) = frx.try_recv().map_err(|_| anyhow::anyhow!("expected buffered frame on forward queue"))?;
+            assert_eq!(forwarded_data, cmd_bytes);
+            let ack_tx = ack_tx.ok_or_else(|| anyhow::anyhow!("wait_ack=true must attach ForwardAck oneshot"))?;
+            assert!(next_harness_operation(&mut ops).now_or_never().is_none(), "must not ACK Taken before green confirms ForwardAck");
+            ack_tx.send(true).map_err(|_| anyhow::anyhow!("ack_rx dropped"))?;
+            let HarnessApplied::Command { reply, result } = next_harness_operation(&mut ops).await else {
+                anyhow::bail!("expected HarnessApplied::Command");
+            };
+            assert_eq!(reply, Some((stream.to_owned(), 1)));
+            assert!(result.is_ok(), "confirmed ForwardAck must produce Ok(()) for Taken ACK: {result:?}");
+            let WireFrame::Ack(has) = wire_in.took(stream, 1) else {
+                anyhow::bail!("expected Ack frame");
+            };
+            assert_eq!(has.upto, 1);
+            assert!(has.nacks.is_empty(), "promotion must not produce any terminal NACK");
+
+            // Failed/dropped ForwardAck with `wait_ack = true` must refuse cleanly rather than falsely ACKing.
+            forward_held_wire(&ftx, true, HeldWire { data: cmd_bytes.clone(), reply: Some(("s:fail".into(), 2)) }, "timeout", "closed", &mut ops);
+            let (_, fail_ack_tx) = frx.try_recv().map_err(|_| anyhow::anyhow!("expected second frame"))?;
+            drop(fail_ack_tx);
+            let HarnessApplied::Command { reply, result } = next_harness_operation(&mut ops).await else {
+                anyhow::bail!("expected HarnessApplied::Command");
+            };
+            assert_eq!(reply, Some(("s:fail".into(), 2)));
+            assert!(matches!(result, Err((Refusal::Unknown, _))));
+
+            // Legacy `!wait_ack`: ACKs Taken only while `ftx.try_send` succeeds, and refuses once disconnected.
+            forward_held_wire(&ftx, false, HeldWire { data: cmd_bytes.clone(), reply: Some(("s:legacy-ok".into(), 1)) }, "timeout", "closed", &mut ops);
+            let HarnessApplied::Command { reply, result } = next_harness_operation(&mut ops).await else {
+                anyhow::bail!("expected HarnessApplied::Command");
+            };
+            assert_eq!(reply, Some(("s:legacy-ok".into(), 1)));
+            assert!(result.is_ok());
+            drop(frx);
+            forward_held_wire(&ftx, false, HeldWire { data: cmd_bytes.clone(), reply: Some(("s:legacy-drop".into(), 1)) }, "timeout", "closed", &mut ops);
+            let HarnessApplied::Command { reply, result } = next_harness_operation(&mut ops).await else {
+                anyhow::bail!("expected HarnessApplied::Command");
+            };
+            assert_eq!(reply, Some(("s:legacy-drop".into(), 1)));
+            assert!(matches!(result, Err((Refusal::Unknown, _))));
+
+            // 3. On authorized rollback, replay non-close frames locally with reply tokens intact and
+            // ACK `HarnessClose` commands already finalized by `roll_back` via `closed_during_handover`.
+            let close_bytes = proto::encode(&ServerMsg::HarnessClose { session: "s-closed-rb".into() })?;
+            let mut a1 = Some(("s:sess-rb".to_owned(), 3, None));
+            let mut a2 = Some(("s:s-closed-rb".to_owned(), 1, None));
+            hold_wire_during_handover(&mut mv, cmd_bytes.clone(), &mut a1);
+            hold_wire_during_handover(&mut mv, close_bytes, &mut a2);
+            mv.closed_during_handover.insert("s-closed-rb".into());
+
+            let mut taken = std::collections::VecDeque::new();
+            let closed_set = std::mem::take(&mut mv.closed_during_handover);
+            replay_held_on_rollback(
+                std::mem::take(&mut mv.held),
+                &closed_set,
+                |s| Some((Refusal::Unknown, format!("no session {s} here"))),
+                &mut taken,
+                &mut ops,
+            );
+            assert_eq!(taken.len(), 1, "non-close command must be queued as Ev::Replayed on rollback");
+            match taken.pop_front() {
+                Some(Ev::Replayed(held)) => {
+                    assert_eq!(held.data, cmd_bytes);
+                    assert_eq!(held.reply, Some(("s:sess-rb".to_owned(), 3)));
+                }
+                _ => anyhow::bail!("expected Ev::Replayed preserving payload and reply token"),
+            }
+            let HarnessApplied::Command { reply, result } = next_harness_operation(&mut ops).await else {
+                anyhow::bail!("expected HarnessApplied::Command for rollback-closed HarnessClose");
+            };
+            assert_eq!(reply, Some(("s:s-closed-rb".to_owned(), 1)));
+            assert!(result.is_ok(), "HarnessClose finalized by roll_back must ACK Taken rather than 404: {result:?}");
+
+            // 4. On fenced rollback, buffered reliable commands are cleanly refused instead of hanging.
+            refuse_held_wires(vec![HeldWire { data: cmd_bytes, reply: Some(("s:fenced".into(), 9)) }], "fenced", &mut ops);
+            let HarnessApplied::Command { reply, result } = next_harness_operation(&mut ops).await else {
+                anyhow::bail!("expected HarnessApplied::Command for fenced rollback refusal");
+            };
+            assert_eq!(reply, Some(("s:fenced".into(), 9)));
+            assert!(matches!(result, Err((Refusal::Unknown, _))));
             Ok(())
         })
     }
