@@ -996,6 +996,7 @@ async fn refresh_placements(hub:&Hub,who:&str,all:&[Info],settings:&Settings,now
 // One permit, kept until the loop takes it, with no lock (goal 5, plan 01a1a59c2aae).
 static WAKE:LazyLock<crate::rt::Notify>=LazyLock::new(crate::rt::Notify::new);
 fn signal(){WAKE.notify();}
+pub(crate) fn notify_recorded(){signal();}
 // The observer holds &Hub; only the supervised service owns the Arc needed to emit
 // after asynchronous persistence. Coalesce private refreshes without cloning the event bus.
 static REQUEST_REFRESH:LazyLock<Mutex<HashSet<String>>>=LazyLock::new(||Mutex::new(HashSet::new()));

@@ -707,7 +707,7 @@ pub async fn cd_signed_off(pki: &std::sync::Arc<crate::pki::Pki>, s: statement::
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct SigningFileStamp {
     len: u64,
-    modified: Option<std::time::SystemTime>,
+    modified: std::time::SystemTime,
     #[cfg(unix)]
     dev: u64,
     #[cfg(unix)]
@@ -716,24 +716,45 @@ struct SigningFileStamp {
     ctime: i64,
     #[cfg(unix)]
     ctime_nsec: i64,
+    #[cfg(windows)]
+    creation_time: u64,
+    #[cfg(windows)]
+    file_id: (u64, u64),
 }
 
-fn signing_file_stamp(path: &std::path::Path) -> std::io::Result<SigningFileStamp> {
+fn signing_file_stamp(path: &std::path::Path) -> std::io::Result<Option<SigningFileStamp>> {
     let meta = std::fs::metadata(path)?;
+    // Bypass cache whenever the filesystem cannot provide a modification timestamp.
+    let Ok(modified) = meta.modified() else {
+        return Ok(None);
+    };
     #[cfg(unix)]
     let stamp = {
         use std::os::unix::fs::MetadataExt as _;
-        SigningFileStamp {
+        Some(SigningFileStamp {
             len: meta.len(),
-            modified: meta.modified().ok(),
+            modified,
             dev: meta.dev(),
             ino: meta.ino(),
             ctime: meta.ctime(),
             ctime_nsec: meta.ctime_nsec(),
+        })
+    };
+    #[cfg(windows)]
+    let stamp = {
+        use std::os::windows::fs::MetadataExt as _;
+        match crate::os::file_identity(path) {
+            Ok(file_id) => Some(SigningFileStamp {
+                len: meta.len(),
+                modified,
+                creation_time: meta.creation_time(),
+                file_id,
+            }),
+            Err(_) => None,
         }
     };
-    #[cfg(not(unix))]
-    let stamp = SigningFileStamp { len: meta.len(), modified: meta.modified().ok() };
+    #[cfg(all(not(unix), not(windows)))]
+    let stamp = Some(SigningFileStamp { len: meta.len(), modified });
     Ok(stamp)
 }
 
@@ -744,11 +765,17 @@ struct CachedSigningKey {
     cert_der: std::sync::Arc<Vec<u8>>,
 }
 
-/// Cached parsed signing key + DER certificate per `(pki_dir, kind)`, invalidated on file metadata
-/// change (mtime/size, plus inode/dev/ctime on Unix) so rotation takes effect immediately while
-/// avoiding per-custody PEM disk reads and ASN.1 key parsing.
+/// Cached parsed signing key + DER certificate per `(pki_dir, kind)`, invalidated explicitly on
+/// key/cert rotation ([`invalidate_signing_key_cache`]) and by cross-platform file identity/mtime
+/// stamps so rotation takes effect immediately while avoiding per-custody PEM reads and ASN.1 parsing.
 static SIGNING_KEY_CACHE: std::sync::LazyLock<parking_lot::Mutex<std::collections::HashMap<(std::path::PathBuf, String), CachedSigningKey>>> =
     std::sync::LazyLock::new(|| parking_lot::Mutex::new(std::collections::HashMap::new()));
+
+/// Drop all cached signing keys and certificates (called whenever `identities::own_identities`
+/// rotates or reissues a server/CD signing key or certificate).
+pub fn invalidate_signing_key_cache() {
+    SIGNING_KEY_CACHE.lock().clear();
+}
 
 #[cfg(test)]
 static SIGNING_KEY_CACHE_HITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -763,11 +790,11 @@ fn load_own_signing_key(pki: &crate::pki::Pki, kind: &str) -> anyhow::Result<(st
     let key_stamp = signing_file_stamp(&key_path).with_context(|| format!("kiln's {kind}'s {key_file}"))?;
     let cert_stamp = signing_file_stamp(&cert_path).with_context(|| format!("kiln's {kind}'s {cert_file}"))?;
     let cache_key = (dir.to_path_buf(), kind.to_owned());
-    {
+    if let (Some(ks), Some(cs)) = (key_stamp, cert_stamp) {
         let cache = SIGNING_KEY_CACHE.lock();
         if let Some(hit) = cache.get(&cache_key)
-            && hit.key_stamp == key_stamp
-            && hit.cert_stamp == cert_stamp
+            && hit.key_stamp == ks
+            && hit.cert_stamp == cs
         {
             #[cfg(test)]
             SIGNING_KEY_CACHE_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -778,10 +805,11 @@ fn load_own_signing_key(pki: &crate::pki::Pki, kind: &str) -> anyhow::Result<(st
     let cert_pem = std::fs::read_to_string(&cert_path).with_context(|| format!("kiln's {kind}'s {cert_file}"))?;
     let key = std::sync::Arc::new(rcgen::KeyPair::from_pem(&key_pem)?);
     let cert_der = std::sync::Arc::new(crate::pki::der_of(&cert_pem)?);
-    // Re-stat after read: if a rotation happened mid-read, don't cache mismatched stamps.
-    if let (Ok(after_key), Ok(after_cert)) = (signing_file_stamp(&key_path), signing_file_stamp(&cert_path))
-        && after_key == key_stamp
-        && after_cert == cert_stamp
+    // Re-stat after read: if stamps are missing or changed mid-read, never populate the cache.
+    if let (Some(ks), Some(cs)) = (key_stamp, cert_stamp)
+        && let (Ok(Some(after_key)), Ok(Some(after_cert))) = (signing_file_stamp(&key_path), signing_file_stamp(&cert_path))
+        && after_key == ks
+        && after_cert == cs
     {
         let mut cache = SIGNING_KEY_CACHE.lock();
         if cache.len() >= 16 && !cache.contains_key(&cache_key) {
@@ -789,7 +817,7 @@ fn load_own_signing_key(pki: &crate::pki::Pki, kind: &str) -> anyhow::Result<(st
         }
         cache.insert(
             cache_key,
-            CachedSigningKey { key_stamp, cert_stamp, key: std::sync::Arc::clone(&key), cert_der: std::sync::Arc::clone(&cert_der) },
+            CachedSigningKey { key_stamp: ks, cert_stamp: cs, key: std::sync::Arc::clone(&key), cert_der: std::sync::Arc::clone(&cert_der) },
         );
     }
     Ok((key, cert_der))
@@ -3621,12 +3649,6 @@ mod tests {
             std::fs::write(&tmp_cert, &rotated_cert)?;
             std::fs::rename(&tmp_key, pki.dir().join("server-signing.key"))?;
             std::fs::rename(&tmp_cert, pki.dir().join("server-signing.pem"))?;
-            #[cfg(windows)]
-            {
-                let bumped = std::time::SystemTime::now() + std::time::Duration::from_secs(2);
-                let _ = std::fs::File::options().write(true).open(pki.dir().join("server-signing.key")).and_then(|f| f.set_modified(bumped));
-                let _ = std::fs::File::options().write(true).open(pki.dir().join("server-signing.pem")).and_then(|f| f.set_modified(bumped));
-            }
 
             let third = server_signed(&pki, &stmt)?;
             assert_ne!(
@@ -3634,6 +3656,15 @@ mod tests {
                 third.pointer("/verificationMaterial/certificate/rawBytes"),
                 "rotated key/cert must immediately bypass stale cache entry"
             );
+
+            // Explicit invalidation (as invoked by `identities::own_identities`) must immediately
+            // drop cached entries so the next call re-reads from disk even with identical file metadata.
+            let hits_before_inv = SIGNING_KEY_CACHE_HITS.load(std::sync::atomic::Ordering::Relaxed);
+            invalidate_signing_key_cache();
+            let fourth = server_signed(&pki, &stmt)?;
+            let hits_after_inv = SIGNING_KEY_CACHE_HITS.load(std::sync::atomic::Ordering::Relaxed);
+            assert_eq!(hits_after_inv, hits_before_inv, "invalidate_signing_key_cache must force a fresh disk read");
+            assert_eq!(third.pointer("/verificationMaterial/certificate/rawBytes"), fourth.pointer("/verificationMaterial/certificate/rawBytes"));
             Ok(())
         })
     }

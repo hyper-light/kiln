@@ -2481,6 +2481,20 @@ async fn record_started_batch(
 
     let session_targets: Vec<(String, String)> = infos.iter().map(|i| (i.id.clone(), i.target.clone())).collect();
     let opener = by.opener.clone();
+    let effective_opener = match &opener {
+        Some(o) => Some(o.clone()),
+        None if !crate::authz::gate::has_users(hub).await => Some("owner".to_owned()),
+        None => None,
+    };
+    let skill_sessions: Vec<crate::skills::At> = infos
+        .iter()
+        .map(|i| crate::skills::At {
+            id: i.id.clone(),
+            machine: super::wait::machine(&i.target).to_owned(),
+            root: i.tree.clone().filter(|t| !t.is_empty()).unwrap_or_else(|| i.cwd.clone()),
+            opener: effective_opener.clone(),
+        })
+        .collect();
     let person_owned = person.map(str::to_owned);
     let parent_id = by.parent.as_ref().map(|p| p.id.clone());
     let definition = ask.definition.as_ref().map(|d| (d.id.clone(), d.version));
@@ -2490,6 +2504,7 @@ async fn record_started_batch(
         .store
         .call(move |c| {
             let tx = c.savepoint()?;
+            let mut attention_inserted = false;
             {
                 let mut kv = tx.prepare_cached("INSERT INTO kv (k, v) VALUES (?1, ?2) ON CONFLICT(k) DO UPDATE SET v = excluded.v")?;
                 let mut def_stmt = if definition.is_some() {
@@ -2529,8 +2544,11 @@ async fn record_started_batch(
                             dc.execute(rusqlite::params![sid, who, now_ms])?;
                         }
                         let inserted = use_stmt.execute(rusqlite::params![who, row, attention_kind, key, now_ms])? > 0;
-                        if inserted && !choice_key.is_empty() {
-                            choice_stmt.execute(rusqlite::params![who, choice_key, now_ms, row, candidates_json])?;
+                        if inserted {
+                            attention_inserted = true;
+                            if !choice_key.is_empty() {
+                                choice_stmt.execute(rusqlite::params![who, choice_key, now_ms, row, candidates_json])?;
+                            }
                         }
                     }
                 }
@@ -2541,29 +2559,30 @@ async fn record_started_batch(
                     rusqlite::params![now_unix, principal, on_behalf_of, detail],
                 )?;
             }
-            let mut needs_mine_skills_sync = false;
-            if let Some(o) = &opener
-                && !session_targets.is_empty()
-            {
+            let mut needs_skills_sync = false;
+            if !skill_sessions.is_empty() {
                 let mut q = tx.prepare_cached("SELECT body FROM skill_packages")?;
                 let bodies = q.query_map([], |r| r.get::<_, String>(0))?;
                 for body in bodies.flatten() {
                     if let Ok(pkg) = serde_json::from_str::<crate::skills::Installed>(&body)
                         && pkg.on
-                        && matches!(&pkg.scope, crate::skills::Scope::Mine { opener: pkg_opener } if pkg_opener == o)
+                        && skill_sessions.iter().any(|s| pkg.scope.applies(s))
                     {
-                        needs_mine_skills_sync = true;
+                        needs_skills_sync = true;
                         break;
                     }
                 }
             }
             tx.commit()?;
-            Ok(needs_mine_skills_sync)
+            Ok((needs_skills_sync, attention_inserted))
         })
         .await;
 
-    let needs_mine_skills_sync = match batch_result {
-        Ok(needs) => {
+    let needs_skills_sync = match batch_result {
+        Ok((needs, attention_inserted)) => {
+            if attention_inserted {
+                super::attention::notify_recorded();
+            }
             if has_def {
                 for i in infos {
                     hub.harness.limits.tell(&i.id);
@@ -2576,9 +2595,11 @@ async fn record_started_batch(
             false
         }
     };
-    // `Update::Open` already triggers async `skills::sync` for Repo/Agent scopes; only run sync
-    // here if an enabled `Scope::Mine` package matches `by.opener` (which depends on `opener_key`).
-    if needs_mine_skills_sync {
+    // Skip global `skills::sync` on the synchronous HTTP start path when zero enabled skill
+    // packages apply to any started session (including single-user `"owner"` Scope::Mine and
+    // Scope::Repo). When any skill DOES apply (e.g. Antigravity `standing(&folder)` or Claude
+    // `--plugin-dir`), run `skills::sync` cleanly so initial boot never misses applicable skills.
+    if needs_skills_sync {
         crate::api::boxed(|| crate::skills::sync(hub)).await;
     }
 }

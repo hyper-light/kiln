@@ -8,7 +8,7 @@
  * starts twice; Back puts its message and choices back in Mission control's composer.
  */
 import { create } from "zustand";
-import { clearStartPending, harnessApi, markStartPending, sessionStore, type AgentInfo, type Spec, type StartSlot } from "@/api/harness";
+import { clearStartPending, harnessApi, markStartPending, type AgentInfo, type Spec, type StartSlot } from "@/api/harness";
 import { toast } from "@/components/ui/toast";
 import { harnessSessionsRes } from "@/lib/data";
 import { errorMessage } from "@/lib/hooks";
@@ -221,13 +221,12 @@ function done(s: Start, started: AgentInfo[]) {
     s.ids.filter((id) => !started.some((a) => a.id === id)),
     "listed",
   );
-  // Clear pending-start gate and immediately open/wake WS for every confirmed session (0ms delay).
+  // Clear pending-start gate and immediately open/wake WS ONLY for stores already subscribed (0ms delay, zero store leaks).
   clearStartPending(s.ids, true);
   clearStartPending(
     started.map((a) => a.id),
     true,
   );
-  for (const id of s.ids) sessionStore(id).wake();
   invalidate("harness/agents");
   window.setTimeout(() => {
     useStarting.setState((st) => ({ starts: Object.fromEntries(Object.entries(st.starts).filter(([id, kept]) => !(s.ids.includes(id) && kept.state === "started"))) }));

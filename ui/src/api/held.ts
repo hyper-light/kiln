@@ -44,6 +44,7 @@ interface HeldState {
   hold(agent: string, message: Held): Promise<boolean>;
   holdMany(messages: { agent: string; message: Held }[]): Promise<boolean>;
   attempt(agent: string, id: string, stamp: string): Promise<boolean>;
+  clearWait(agent: string, id: string): Promise<boolean>;
   edit(agent: string, id: string, text: string): Promise<boolean>;
   uploaded(agent: string, id: string, files: Attachment[], owner?: string, originals?: OriginalFile[]): Promise<boolean>;
   without(agent: string, id: string, index: number): Promise<boolean>;
@@ -373,7 +374,8 @@ export const useHeld = create<HeldState>()((set, get) => {
           return Promise.resolve(false);
         }
         if (!exists && message.custody && message.custody !== "offered") return Promise.resolve(false);
-        const kept = exists ? { ...message, wait: exists.custody ? exists.wait : message.wait, originals: message.originals ?? exists.originals } : message;
+        const wait = exists ? ("wait" in original ? original.wait : exists.custody ? exists.wait : message.wait) : message.wait;
+        const kept = exists ? { ...message, wait, originals: message.originals ?? exists.originals } : message;
         next = keptAs(next, agent, exists ? previous.map((item) => (item === exists ? kept : item)) : [...previous, kept]);
         writes.push({ agent, message: kept });
       }
@@ -387,6 +389,19 @@ export const useHeld = create<HeldState>()((set, get) => {
       const original = rows.find((message) => message.owner === owner && message.id === id);
       if (!original || original.wait === stamp || original.custody === "failed") return Promise.resolve(false);
       const next = { ...original, wait: stamp };
+      return change(
+        agent,
+        rows.map((message) => (message === original ? next : message)),
+        [next],
+        [],
+      ).then(() => true);
+    },
+    clearWait: (agent, id) => {
+      const owner = mailScope();
+      const rows = get().held[agent] ?? [];
+      const original = rows.find((message) => message.owner === owner && message.id === id);
+      if (!original || original.wait === undefined) return Promise.resolve(true);
+      const next = { ...original, wait: undefined };
       return change(
         agent,
         rows.map((message) => (message === original ? next : message)),

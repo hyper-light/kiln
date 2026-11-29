@@ -50,6 +50,7 @@ pub async fn own_identities(store: &Store, pki: &crate::pki::Pki) -> anyhow::Res
             _ => {
                 let k = crate::pki::new_key_pem()?;
                 crate::util::write_secret(&key_path, k.as_bytes(), 0o600)?;
+                crate::custody::invalidate_signing_key_cache();
                 k
             }
         };
@@ -60,6 +61,7 @@ pub async fn own_identities(store: &Store, pki: &crate::pki::Pki) -> anyhow::Res
         let csr = crate::pki::make_csr_with_key("kiln-identity", &key)?;
         let pem = pki.issue_identity(&csr, &identity, &[], time::Duration::days(SERVER_DAYS))?;
         crate::util::write_secret(&cert_path, pem.as_bytes(), 0o644)?;
+        crate::custody::invalidate_signing_key_cache();
         revoke(store, Target::Certificates(uri.clone()), "superseded by a newer certificate", "kiln", crate::util::now_unix()).await?;
         record(store, kind, &uri, &pem).await?;
         tracing::info!(identity = %identity, "issued an identity");

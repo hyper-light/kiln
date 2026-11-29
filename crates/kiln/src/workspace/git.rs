@@ -934,10 +934,19 @@ fn head_fast(cwd: &Path) -> HeadFast {
     if std::env::var_os("GIT_DIR").is_some()
         || std::env::var_os("GIT_WORK_TREE").is_some()
         || std::env::var_os("GIT_COMMON_DIR").is_some()
+        || std::env::var_os("GIT_CEILING_DIRECTORIES").is_some()
     {
         return HeadFast::Fallback;
     }
-    let (own, common) = match discover_git_dirs(cwd) {
+    let abs: std::borrow::Cow<'_, Path> = if cwd.is_absolute() {
+        std::borrow::Cow::Borrowed(cwd)
+    } else {
+        match std::env::current_dir() {
+            Ok(cur) => std::borrow::Cow::Owned(cur.join(cwd)),
+            Err(_) => return HeadFast::Fallback,
+        }
+    };
+    let (own, common) = match discover_git_dirs(&abs) {
         Ok(Some(dirs)) => dirs,
         Ok(None) => return HeadFast::UnbornOrNotRepo,
         Err(()) => return HeadFast::Fallback,
@@ -2097,11 +2106,34 @@ mod tests {
         }
         Ok(())
     }
+}
+
+#[cfg(test)]
+mod head_fast_tests {
+    use super::*;
+
+    fn run_git(dir: &Path, args: &[&str]) -> anyhow::Result<()> {
+        let mut c = git(dir);
+        c.args(args);
+        let out = c.output()?;
+        anyhow::ensure!(
+            out.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        Ok(())
+    }
 
     #[test]
     fn start_latency_pure_rust_head_matches_git_across_repo_layouts() -> anyhow::Result<()> {
-        let d = repo()?;
+        let d = tempfile::tempdir()?;
         let top = d.path().to_path_buf();
+        run_git(&top, &["init", "-q"])?;
+        run_git(&top, &["config", "user.email", "t@e"])?;
+        run_git(&top, &["config", "user.name", "t"])?;
+        std::fs::write(top.join("a.txt"), "hello\n")?;
+        run_git(&top, &["add", "a.txt"])?;
+        run_git(&top, &["commit", "-q", "-m", "initial"])?;
         let nested = top.join("sub").join("deep");
         std::fs::create_dir_all(&nested)?;
 
@@ -2119,35 +2151,39 @@ mod tests {
         assert_eq!(head_fast(&top), HeadFast::Commit(expected.clone()));
         assert_eq!(head_fast(&nested), HeadFast::Commit(expected.clone()));
 
+        // Relative path resolution (`.` inside the kiln repo resolves cleanly).
+        assert_eq!(head_fast(Path::new(".")), git_head(Path::new("."))?.map_or(HeadFast::UnbornOrNotRepo, HeadFast::Commit));
+
         // Linked worktree (`.git` file + `commondir`) with its own branch commit.
-        sh(&top, "git worktree add -q -b wt-fast wt-dir")?;
+        run_git(&top, &["worktree", "add", "-q", "-b", "wt-fast", "wt-dir"])?;
         let wt = top.join("wt-dir");
         std::fs::write(wt.join("wt.txt"), "wt\n")?;
-        sh(&wt, "git add wt.txt && git commit -q -m wt-commit")?;
+        run_git(&wt, &["add", "wt.txt"])?;
+        run_git(&wt, &["commit", "-q", "-m", "wt-commit"])?;
         let wt_expected = git_head(&wt)?.ok_or_else(|| anyhow::anyhow!("expected worktree HEAD"))?;
         assert_ne!(wt_expected, expected);
         assert_eq!(head_fast(&wt), HeadFast::Commit(wt_expected));
         assert_eq!(head_fast(&top), HeadFast::Commit(expected.clone()));
 
         // Packed refs (remove loose ref via `git pack-refs --all --prune`).
-        sh(&top, "git pack-refs --all --prune")?;
+        run_git(&top, &["pack-refs", "--all", "--prune"])?;
         assert_eq!(head_fast(&top), HeadFast::Commit(expected.clone()));
 
         // Detached HEAD.
-        sh(&wt, "git checkout -q --detach HEAD")?;
+        run_git(&wt, &["checkout", "-q", "--detach", "HEAD"])?;
         let detached = git_head(&wt)?.ok_or_else(|| anyhow::anyhow!("expected detached HEAD"))?;
         assert_eq!(head_fast(&wt), HeadFast::Commit(detached));
 
         // Unborn repository (no commits yet) and non-repository directory.
         let unborn = tempfile::tempdir()?;
-        sh(unborn.path(), "git init -q")?;
+        run_git(unborn.path(), &["init", "-q"])?;
         assert_eq!(head_fast(unborn.path()), HeadFast::UnbornOrNotRepo);
         let plain = tempfile::tempdir()?;
         assert_eq!(head_fast(plain.path()), HeadFast::UnbornOrNotRepo);
 
         // Exotic reftable marker triggers safe fallback instead of wrong answer.
         let reftable = tempfile::tempdir()?;
-        sh(reftable.path(), "git init -q")?;
+        run_git(reftable.path(), &["init", "-q"])?;
         std::fs::create_dir_all(reftable.path().join(".git").join("reftable"))?;
         assert_eq!(head_fast(reftable.path()), HeadFast::Fallback);
 

@@ -277,10 +277,15 @@ fn pam_files() -> Vec<(String, Option<String>)> {
     out
 }
 
-/// How long a cached [`UserEnv`] snapshot stays fresh before [`refresh`] kicks off an asynchronous
-/// background refresh. Keeps session starts sub-millisecond across macOS, Linux, and Windows while
-/// still picking up machine environment updates in the background.
+/// Soft freshness window for [`UserEnv`]: within this window, [`refresh`] returns immediately
+/// without spawning subprocesses; past it (up to [`USER_ENV_MAX_STALE`]), [`refresh`] returns the
+/// cached snapshot immediately and triggers a single-flight asynchronous background refresh.
 const USER_ENV_TTL: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Hard staleness ceiling for [`UserEnv`]: if the cached snapshot is older than this ceiling (or
+/// was explicitly invalidated via [`invalidate`]), [`refresh`] awaits a single-flight live refresh
+/// rather than serving arbitrarily stale API keys or machine variables.
+const USER_ENV_MAX_STALE: std::time::Duration = std::time::Duration::from_secs(300);
 
 struct CachedUserEnv {
     env: UserEnv,
@@ -294,13 +299,17 @@ static SAID: parking_lot::Mutex<Option<Vec<(String, String)>>> = parking_lot::co
 static CACHE: parking_lot::Mutex<Option<CachedUserEnv>> = parking_lot::const_mutex(None);
 static CACHE_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static REFRESHING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Single-flight gate serializing live environment probes so concurrent cold/stale starts share
+/// one subprocess pass instead of thundering-herding `launchctl`/`systemctl`/login-shell forks.
+static REFRESH_GATE: crate::turn::Gate = crate::turn::Gate::one();
 
 fn store_cache(user: &UserEnv, expected_epoch: u64) {
+    let mut cache = CACHE.lock();
     if CACHE_EPOCH.load(std::sync::atomic::Ordering::Acquire) != expected_epoch {
         return;
     }
     *SAID.lock() = Some(user.vars.clone());
-    *CACHE.lock() = Some(CachedUserEnv { env: user.clone(), at: std::time::Instant::now(), epoch: expected_epoch });
+    *cache = Some(CachedUserEnv { env: user.clone(), at: std::time::Instant::now(), epoch: expected_epoch });
 }
 
 fn spawn_background_refresh() {
@@ -316,6 +325,7 @@ fn spawn_background_refresh() {
     }
     drop(crate::rt::spawn(async move {
         let _guard = ResetFlag;
+        let _turn = REFRESH_GATE.turn().await;
         let epoch = CACHE_EPOCH.load(Ordering::Acquire);
         let user = read().await;
         store_cache(&user, epoch);
@@ -323,28 +333,33 @@ fn spawn_background_refresh() {
 }
 
 /// Drop the cached [`UserEnv`] snapshot so the next [`refresh`] performs a live read.
-#[allow(dead_code)]
 pub fn invalidate() {
+    let mut cache = CACHE.lock();
     CACHE_EPOCH.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-    *CACHE.lock() = None;
+    *cache = None;
 }
 
-/// Force a live [`read`], updating both the cache and [`said`]. Used by [`answer`] and cold starts.
+/// Force a live [`read`], updating both the cache and [`said`]. Used by [`answer`] and explicit refreshes.
 pub async fn refresh_now() -> UserEnv {
+    let _turn = REFRESH_GATE.turn().await;
     let epoch = CACHE_EPOCH.load(std::sync::atomic::Ordering::Acquire);
     let user = read().await;
     store_cache(&user, epoch);
     user
 }
 
-/// [`read`], cached and refreshed asynchronously in the background after [`USER_ENV_TTL`]: returns
-/// the cached snapshot in <0.1 ms on session start (`crate::harness::session`), avoiding repeated
-/// `launchctl` / `systemctl` / PAM / registry / login-shell probes on every conversation start.
+/// [`read`], cached and refreshed asynchronously in the background after [`USER_ENV_TTL`] up to
+/// [`USER_ENV_MAX_STALE`]: returns the cached snapshot in <0.1 ms on session start
+/// (`crate::harness::session`), avoiding repeated `launchctl` / `systemctl` / PAM / registry /
+/// login-shell probes on every conversation start while enforcing a hard staleness ceiling.
 pub async fn refresh() -> UserEnv {
     let epoch = CACHE_EPOCH.load(std::sync::atomic::Ordering::Acquire);
     let hit = {
         let guard = CACHE.lock();
-        guard.as_ref().filter(|c| c.epoch == epoch).map(|c| (c.env.clone(), c.at.elapsed() >= USER_ENV_TTL))
+        guard.as_ref().filter(|c| c.epoch == epoch).and_then(|c| {
+            let age = c.at.elapsed();
+            (age < USER_ENV_MAX_STALE).then(|| (c.env.clone(), age >= USER_ENV_TTL))
+        })
     };
     if let Some((env, stale)) = hit {
         if stale {
@@ -352,7 +367,20 @@ pub async fn refresh() -> UserEnv {
         }
         return env;
     }
-    refresh_now().await
+    let _turn = REFRESH_GATE.turn().await;
+    let epoch = CACHE_EPOCH.load(std::sync::atomic::Ordering::Acquire);
+    {
+        let guard = CACHE.lock();
+        if let Some(c) = guard.as_ref()
+            && c.epoch == epoch
+            && c.at.elapsed() < USER_ENV_TTL
+        {
+            return c.env.clone();
+        }
+    }
+    let user = read().await;
+    store_cache(&user, epoch);
+    user
 }
 
 /// The user's environment as [`refresh`] read it last, without reading it again: before it ever did,

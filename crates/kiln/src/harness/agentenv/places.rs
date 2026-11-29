@@ -129,7 +129,9 @@ pub fn launchd_environment(print: &str) -> Vec<(String, Option<String>)> {
             flush(&mut out, &mut current);
             break;
         }
-        if let Some((name, value)) = line.strip_prefix("\t\t").and_then(|l| l.split_once(" => ")) {
+        if let Some(rest) = line.strip_prefix("\t\t")
+            && let Some((name, value)) = rest.split_once(" => ").or_else(|| rest.strip_suffix(" =>").map(|n| (n, "")))
+        {
             flush(&mut out, &mut current);
             if super::valid_name(name) {
                 current = Some((name.to_owned(), value.to_owned()));
@@ -486,6 +488,7 @@ mod tests {
             "\t\tSSH_AUTH_SOCK => /private/tmp/x/Listeners\n",
             "\t\tARROW_VAL => left => right\n",
             "\t\tEMPTY_VAR => \n",
+            "\t\tEMPTY_NO_SPACE =>\n",
             "\t\tMULTI => line1\n",
             "line2\n",
             "\t\tbad name => ignored\n",

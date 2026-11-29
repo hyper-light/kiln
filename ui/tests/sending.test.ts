@@ -13,7 +13,7 @@ class Socket {
   sent: string[] = [];
   onopen?: () => void;
   onmessage?: (ev: { data: string | ArrayBuffer }) => void;
-  onclose?: () => void;
+  onclose?: (ev?: { code?: number; reason?: string }) => void;
   constructor(url?: string) {
     this.url = url ?? "";
     Socket.all.push(this);
@@ -54,7 +54,7 @@ Object.assign(globalThis, {
 });
 const { setMailScope } = await import("../src/api/client.ts");
 setMailScope("sending-test-scope");
-const { SessionStore } = await import("../src/api/harness.ts");
+const { SessionStore, setMailOfferTimeoutForTest } = await import("../src/api/harness.ts");
 const { useHeld } = await import("../src/api/held.ts");
 type Store = InstanceType<typeof SessionStore>;
 const tick = () => new Promise<void>((resolve) => setImmediate(resolve));
@@ -232,8 +232,8 @@ await test("Retry sends a message refused for good again as a new message; Remov
     assert.equal(await store.resend("m10"), true, "the original can be saved while its socket is away");
     assert.equal(ws.sent.length, sent);
     assert.ok(
-      shown(store).some((message) => message[1] === "sending"),
-      "a saved retry waits locally for the owner",
+      shown(store).some((message) => message[1] === "waiting"),
+      "a saved retry waits honestly locally for the owner",
     );
   } finally {
     off();
@@ -337,27 +337,112 @@ await test("CP-T3.2: a message its inbox refuses as `reused` got there under its
   }
 });
 
-await test("sending-fix B.2: sendMail HTTP fallback transitions honestly to sent when HTTP 200 OK confirms acceptance (and never writes over an unopened WS)", async () => {
+await test("sending-fix B.2: sendMail HTTP fallback honors 200 accepted, 202 retained, 202 parked, 204 unconfirmed, and permanent 4xx honestly", async () => {
   const realFetch = globalThis.fetch;
   const httpCalls: { url: string; id: string }[] = [];
+  let mode: "accepted" | "retained" | "parked" | "204" | "404" | "503" = "accepted";
   globalThis.fetch = (async (url: string, init?: RequestInit) => {
     const body = init?.body ? (JSON.parse(String(init.body)) as { id?: string }) : {};
-    httpCalls.push({ url, id: body.id ?? "" });
-    return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    const mid = body.id ?? "";
+    httpCalls.push({ url, id: mid });
+    if (mode === "accepted") return new Response(JSON.stringify({ sent: true, message: mid, accepted: { seq: 1 } }), { status: 200 });
+    if (mode === "retained") {
+      return new Response(
+        JSON.stringify({
+          retained: true,
+          message: mid,
+          publication: { id: mid, revision: 1, generation: 0, disposition: "waiting", repeat: false },
+        }),
+        { status: 202 },
+      );
+    }
+    if (mode === "parked") return new Response(JSON.stringify({ parked: true }), { status: 202 });
+    if (mode === "204") return new Response(null, { status: 204 });
+    if (mode === "404") return new Response(JSON.stringify({ error: "no such agent session" }), { status: 404 });
+    return new Response(JSON.stringify({ error: "service unavailable" }), { status: 503 });
   }) as typeof fetch;
+
   const store = new SessionStore("http-fallback");
   const off = store.subscribe(() => {});
   try {
     const ws = Socket.all.at(-1)!;
     // Socket is TCP-open, but server has NOT sent `{"t":"open"}` yet (`this.opened === false`).
     ws.open();
-    assert.equal(await send(store, "m-http-1"), true);
+
+    // 1. HTTP 200 `{ sent: true, accepted }` -> honest "sent", clears asked & backup.
+    mode = "accepted";
+    assert.equal(await send(store, "m-http-200"), true);
     await tick();
     assert.equal(ws.sent.length, 0, 'offerMail/sendMail must NOT write over WS before {"t":"open"}');
-    assert.equal(httpCalls.length, 1, "must fall back to durable HTTP command endpoint");
-    assert.deepEqual(shown(store), [["m-http-1", "sent"]], "HTTP 200 OK acceptance must call took() and transition from sending -> sent");
-    assert.equal(store.get().asked.length, 0, "confirmed HTTP send must clear asked");
+    assert.equal(httpCalls.length, 1);
+    assert.deepEqual(shown(store), [["m-http-200", "sent"]]);
+    assert.equal(store.get().asked.length, 0);
+
+    // 2. HTTP 202 `{ retained: true, publication }` -> honest "retained" (NOT faked "sent").
+    mode = "retained";
+    assert.equal(await send(store, "m-http-ret"), true);
+    await tick();
+    assert.equal(store.get().outgoing.find((o) => o.id === "m-http-ret")?.state, "retained");
+
+    // 3. HTTP 202 `{ parked: true }` -> honest "waiting", keeps IndexedDB backup.
+    mode = "parked";
+    assert.equal(await send(store, "m-http-park"), true);
+    await tick();
+    await useHeld.getState().ready();
+    assert.equal(store.get().outgoing.find((o) => o.id === "m-http-park")?.state, "waiting");
+    assert.ok(
+      (useHeld.getState().held["http-fallback"] ?? []).some((m) => m.id === "m-http-park"),
+      "parked HTTP 202 must preserve IndexedDB backup",
+    );
+
+    // 4. HTTP 204 without machine acceptance -> honest "waiting", keeps IndexedDB backup (never fakes "sent").
+    mode = "204";
+    assert.equal(await send(store, "m-http-204"), true);
+    await tick();
+    await useHeld.getState().ready();
+    assert.equal(store.get().outgoing.find((o) => o.id === "m-http-204")?.state, "waiting");
+    assert.ok(
+      (useHeld.getState().held["http-fallback"] ?? []).some((m) => m.id === "m-http-204"),
+      "HTTP 204 without receipt must preserve IndexedDB backup",
+    );
+
+    // 5. HTTP 404 permanent refusal -> fails immediately instead of hanging in sending/waiting.
+    mode = "404";
+    assert.equal(await send(store, "m-http-404"), false);
+    await tick();
+    assert.equal(store.get().outgoing.find((o) => o.id === "m-http-404")?.state, "failed");
+
+    // 6. HTTP 503 transient failure without mailScope -> populates asked & transitions to "waiting",
+    //    and retries over WS once opened! (Use a fresh store after changing mailScope because
+    //    scope changes intentionally dispose stores from the prior auth epoch.)
+    setMailScope(null);
+    mode = "503";
+    const anonStore = new SessionStore("http-fallback-anon");
+    const anonOff = anonStore.subscribe(() => {});
+    try {
+      const anonWs = Socket.all.at(-1)!;
+      anonWs.open();
+      assert.equal(await send(anonStore, "m-http-503"), false);
+      await tick();
+      assert.equal(anonStore.get().outgoing.find((o) => o.id === "m-http-503")?.state, "waiting");
+      assert.ok(
+        anonStore.get().asked.some((a) => a.id === "m-http-503"),
+        "transient HTTP error must populate asked for WS retry even without mailScope",
+      );
+      anonWs.frame({ t: "open", info: { id: anonStore.id, status: "idle", epoch: 1 } });
+      anonWs.frame({ t: "state", state: idle });
+      anonWs.frame({ t: "synced" });
+      await tick();
+      assert.deepEqual(
+        anonWs.said().map((f) => [f.t, f.id]),
+        [["cmd", "m-http-503"]],
+        "transient HTTP error without mailScope must retry over WS once opened",
+      );
+    } finally {
+      anonOff();
+    }
   } finally {
+    setMailScope("sending-test-scope");
     globalThis.fetch = realFetch;
     off();
   }
@@ -420,5 +505,74 @@ await test("sending-fix B.1: ack pending and nack stale_epoch transition to wait
     ]);
   } finally {
     off();
+  }
+});
+
+await test("sending-fix: held.attempt() + later() clears wait stamp, WS 4403/4404 & closed fail retained/sending, and offer ack timeout retries", async () => {
+  // 1. `useHeld.attempt()` followed by `later()` MUST clear `wait` so subsequent `retryMail` is not blocked.
+  const storeWait = new SessionStore("clear-wait-test");
+  const offWait = storeWait.subscribe(() => {});
+  try {
+    const ws = attach(storeWait);
+    await tick();
+    await send(storeWait, "m-cw-1");
+    await useHeld.getState().attempt("clear-wait-test", "m-cw-1", "conn:0:1");
+    assert.equal((useHeld.getState().held["clear-wait-test"] ?? []).find((m) => m.id === "m-cw-1")?.wait, "conn:0:1");
+    ws.frame({ t: "nack", id: "m-cw-1", code: "unavailable", why: "try again", again: true });
+    await tick();
+    await useHeld.getState().ready();
+    assert.equal((useHeld.getState().held["clear-wait-test"] ?? []).find((m) => m.id === "m-cw-1")?.wait, undefined, "later() must clear prior wait stamp in useHeld");
+  } finally {
+    offWait();
+  }
+
+  // 2. WS 4403/4404 close fails sending/waiting/retained messages cleanly; `closed` also fails retained messages.
+  const store403 = new SessionStore("ws-4403-test");
+  const off403 = store403.subscribe(() => {});
+  try {
+    const ws = attach(store403);
+    await tick();
+    await send(store403, "m-403-1");
+    ws.onclose?.({ code: 4403, reason: "forbidden" });
+    await tick();
+    assert.deepEqual(shown(store403), [["m-403-1", "failed"]], "WS 4403 close must fail pending messages");
+  } finally {
+    off403();
+  }
+
+  const storeRetClosed = new SessionStore("retained-closed-test");
+  const offRet = storeRetClosed.subscribe(() => {});
+  try {
+    const ws = attach(storeRetClosed);
+    await tick();
+    await send(storeRetClosed, "m-ret-close");
+    ws.frame({ t: "ack", id: "m-ret-close", outcome: "pending", publication: { id: "m-ret-close", revision: 1, generation: 0, disposition: "waiting", repeat: false } });
+    await tick();
+    assert.deepEqual(shown(storeRetClosed), [["m-ret-close", "retained"]]);
+    ws.frame({ t: "closed" });
+    await tick();
+    assert.deepEqual(shown(storeRetClosed), [["m-ret-close", "failed"]], "closed session must transition retained messages cleanly to failed");
+  } finally {
+    offRet();
+  }
+
+  // 3. `mailInFlight` per-offer ack timeout clears `mailInFlight`, transitions honestly to "waiting", and retries under same id.
+  setMailOfferTimeoutForTest(40);
+  const storeTimeout = new SessionStore("offer-timeout-test");
+  const offTimeout = storeTimeout.subscribe(() => {});
+  try {
+    const ws = attach(storeTimeout);
+    await tick();
+    await send(storeTimeout, "m-to-1");
+    assert.equal(ws.said().filter((f) => f.id === "m-to-1").length, 1);
+    assert.deepEqual(shown(storeTimeout), [["m-to-1", "sending"]]);
+    await new Promise((r) => setTimeout(r, 80));
+    assert.deepEqual(shown(storeTimeout), [["m-to-1", "waiting"]], "stalled open WS without ack must time out offer and transition to waiting");
+    // Wait for first bounded retry (500ms) -> re-offers under the EXACT same id.
+    await new Promise((r) => setTimeout(r, 600));
+    assert.ok(ws.said().filter((f) => f.id === "m-to-1").length >= 2, "timed-out offer must retry automatically under exact same id");
+  } finally {
+    setMailOfferTimeoutForTest(15_000);
+    offTimeout();
   }
 });

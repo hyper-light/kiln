@@ -6048,77 +6048,175 @@ async fn send_snapshot_updates(sink: &Sink, s: &Session, stored: bool, updates: 
     }
 }
 
+/// Upper bound on stdout bytes buffered from an overlapped read-only child while Raft founding
+/// is still in flight; once reached, stdout polling pauses until founding commits so a noisy CLI
+/// cannot grow memory unboundedly.
+const PRE_PARTIAL_MAX: usize = 4 * 1024 * 1024;
+
+struct EarlyAdapterStart {
+    meta: super::model::Meta,
+    mode: String,
+    inventory: super::model::Inventory,
+    control_values: std::collections::BTreeMap<String, serde_json::Value>,
+    writes: Vec<String>,
+    write_images: Vec<super::core::PendingImage>,
+}
+
 struct Prelaunched {
     spec: Spec,
     adapter: super::kinds::Adapter,
     spawned: anyhow::Result<crate::proc::Duplex>,
     partial: Vec<u8>,
+    stderr_tail: Vec<u8>,
     out_open: bool,
-    adapter_started: bool,
+    err_open: bool,
+    early_start: Option<EarlyAdapterStart>,
+    user_vars: Vec<(String, String)>,
     run_dir: Option<super::agy_launch::RunDir>,
     launching: Instant,
 }
 
-/// Terminates an unprompted child process and removes any temporary run directory when startup is
-/// fenced or aborted before committed Raft ownership is established.
-async fn kill_unprompted_child(kind: &'static Kind, spawned: anyhow::Result<crate::proc::Duplex>, run_dir: Option<super::agy_launch::RunDir>) {
-    if let Ok(p) = spawned {
-        if let Some(pid) = p.host_pid() {
-            crate::proc::terminate_tree(i32::try_from(pid).unwrap_or(0), forced_grace(kind)).await;
+/// Fences and reaps an unprompted child process via `p.stop_fenced().await` (waiting on the exact
+/// owned process handle / job object / reaper) plus containment group teardown and run-dir cleanup
+/// whenever startup is fenced or aborted before committed Raft ownership is established.
+async fn kill_unprompted_child(session_id: &str, spawned: anyhow::Result<crate::proc::Duplex>, run_dir: Option<super::agy_launch::RunDir>) {
+    if let Ok(mut p) = spawned {
+        p.stdin.close();
+        p.stdout.close();
+        p.stderr.close();
+        if let Some(held) = p.boundary() {
+            held.kill();
+            held.wait_ended().await;
+        } else if let Err(e) = p.stop_fenced().await {
+            tracing::warn!(session = %session_id, error = %format!("{e:#}"), "fencing unprompted child process failed");
         }
         drop(p);
+    }
+    if let Some(g) = crate::os::contain::Group::existing(session_id) {
+        let _ = end_fenced_group(&g).await;
     }
     if let Some(dir) = run_dir {
         dir.remove().await;
     }
 }
 
-/// Sends ONLY read-only adapter initialization control frames (e.g. Claude/Codex/ACP `initialize`,
-/// Pi `get_state`) to a freshly spawned process before Raft founding commits. Strictly refuses to
-/// emit any `native_input` prompt/turn bytes or flush updates to the sink before ownership fences.
-async fn start_adapter_early(s: &Session, adapter: &mut super::kinds::Adapter, stdin: &crate::memory::queue::Sender<Vec<u8>>) {
-    let control_writes = {
-        let mut core = s.core.lock();
-        adapter.start(&mut core);
-        let (writes, write_images) = core.take_writes_with_images();
-        let mut held = Vec::new();
-        let mut held_images = Vec::new();
-        let mut control = Vec::new();
-        let mut held_map = std::collections::HashMap::new();
-        for (idx, wire) in writes.into_iter().enumerate() {
-            if super::admission::native_input(&wire) {
-                held_map.insert(idx, held.len());
-                held.push(wire);
-            } else {
-                control.push(wire);
-            }
+/// Spawns a local duplex child in the blocking pool guarded by a shared cancellation flag. If the
+/// caller cancels/fences before or during `spawn_duplex_in_pool` (or drops the receiver before
+/// delivery), the owner task immediately fences and reaps the child via `kill_unprompted_child` so
+/// zero orphan or split-brain processes can survive across Linux, macOS, and Windows.
+async fn spawn_duplex_cancellable(
+    session_id: String,
+    cmd: std::process::Command,
+    cancelled: Arc<std::sync::atomic::AtomicBool>,
+) -> anyhow::Result<crate::proc::Duplex> {
+    let (tx, rx) = futures::channel::oneshot::channel();
+    let flag = Arc::clone(&cancelled);
+    let task = async move {
+        if flag.load(std::sync::atomic::Ordering::Acquire) {
+            let _ = tx.send(Err(anyhow::anyhow!("session launch cancelled before spawn")));
+            return;
         }
-        for mut img in write_images {
-            if let Some(&new_idx) = held_map.get(&img.write_idx) {
-                img.write_idx = new_idx;
-                held_images.push(img);
-            }
+        let spawned = crate::proc::spawn_duplex_in_pool(cmd, crate::os::contain::Group::of(&session_id)).await;
+        if flag.load(std::sync::atomic::Ordering::Acquire) {
+            kill_unprompted_child(&session_id, spawned, None).await;
+            return;
         }
-        core.writes = held;
-        core.restore_write_images(held_images);
-        control
+        if let Err(unsent) = tx.send(spawned) {
+            kill_unprompted_child(&session_id, unsent, None).await;
+        }
     };
-    for w in control_writes {
+    if let Some(home) = crate::rt::shard_index() {
+        crate::rt::spawn_owner(home, task);
+    } else {
+        crate::rt::spawn(task);
+    }
+    match rx.await {
+        Ok(res) => res,
+        Err(_) => Err(anyhow::anyhow!("session launch cancelled")),
+    }
+}
+
+/// Replies negatively to any buffered control waiters when a session ends or fences before
+/// reaching the main loop so callers never hang waiting on dropped oneshots.
+fn cancel_deferred_ctls(ctls: impl IntoIterator<Item = Ctl>) {
+    for ctl in ctls {
+        match ctl {
+            Ctl::OwnedControl { reply, .. } | Ctl::ArchiveQuiet(reply) => {
+                let _ = reply.send(false);
+            }
+            Ctl::HandOver(reply) => {
+                let _ = reply.send(Ok(None));
+            }
+            Ctl::Hook(_, reply) => {
+                let _ = reply.send(serde_json::json!({}));
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Sends ONLY read-only adapter initialization control frames (e.g. Claude/Codex/ACP `initialize`,
+/// Pi `get_state`) to a freshly spawned process before Raft founding commits. Runs `adapter.start`
+/// against a detached scratch `Core` so `s.core` is NEVER mutated before `SnapshotOutcome::Ready`
+/// (eliminating races with `journal_session_update` and leaving `s.core` spotless if fenced).
+async fn start_adapter_early(s: &Session, adapter: &mut super::kinds::Adapter, stdin: &crate::memory::queue::Sender<Vec<u8>>) -> EarlyAdapterStart {
+    let mut scratch = Core::new();
+    {
+        let core = s.core.lock();
+        scratch.session_id.clone_from(&core.session_id);
+        scratch.harness.clone_from(&core.harness);
+        scratch.meta = core.meta.clone();
+        scratch.state = core.state.clone();
+    }
+    adapter.start(&mut scratch);
+    let (writes, write_images) = scratch.take_writes_with_images();
+    let mut held = Vec::new();
+    let mut held_images = Vec::new();
+    let mut control = Vec::new();
+    let mut held_map = std::collections::HashMap::new();
+    for (idx, wire) in writes.into_iter().enumerate() {
+        if super::admission::native_input(&wire) {
+            held_map.insert(idx, held.len());
+            held.push(wire);
+        } else {
+            control.push(wire);
+        }
+    }
+    for mut img in write_images {
+        if let Some(&new_idx) = held_map.get(&img.write_idx) {
+            img.write_idx = new_idx;
+            held_images.push(img);
+        }
+    }
+    for w in control {
         let mut line = w.into_bytes();
         line.push(b'\n');
         let _ = stdin.send(line).await;
     }
+    EarlyAdapterStart {
+        meta: scratch.meta,
+        mode: scratch.state.mode,
+        inventory: scratch.state.inventory,
+        control_values: scratch.state.control_values,
+        writes: held,
+        write_images: held_images,
+    }
 }
 
-/// Whether a brand-new local host session can safely overlap its read-only CLI spawn and
-/// `initialize` handshake concurrently with Raft founding (`open_leader_with_seed`).
-fn can_overlap_readonly_launch(s: &Session, handed: bool, frozen: bool, carried: &Option<Vec<serde_json::Value>>) -> bool {
-    if handed || frozen || carried.is_some() {
+/// Whether a brand-new local host session can safely overlap its strictly read-only CLI spawn and
+/// `initialize` handshake concurrently with Raft founding (`open_leader_with_seed`), with zero
+/// pre-founding disk or `s.core` side effects.
+fn can_overlap_readonly_launch(s: &Session, kind: &Kind, handed: bool, frozen: bool, carried: &Option<Vec<serde_json::Value>>) -> bool {
+    if handed || frozen || carried.is_some() || kind.id == "antigravity" {
         return false;
     }
     {
         let mut core = s.core.lock();
-        if core.state.arriving.is_some() || !core.has_room() {
+        if core.state.arriving.is_some()
+            || !core.has_room()
+            || !core.state.overrides.components.is_empty()
+            || core.events().next().is_some()
+        {
             return false;
         }
     }
@@ -6129,77 +6227,96 @@ fn can_overlap_readonly_launch(s: &Session, handed: bool, frozen: bool, carried:
         && sp.workspace.as_ref().is_none_or(|w| w.kind != "volume")
 }
 
-/// Read-only local host harness launch (`lay_components`, `agentenv::refresh`, `workspace::prepare`,
-/// `kind.prepare`, `agy_launch::ready`, `spawn_duplex_in_pool`). Emits zero prompts or turns.
+/// Strictly side-effect-free local host harness launch (`agentenv::refresh`, `launched`,
+/// `spawn_duplex_cancellable`). Never mutates `s.core`, `~/.gemini/config`, or component files
+/// before `SnapshotOutcome::Ready`, and emits zero prompts or turns.
 async fn launch_local_host_readonly(
     s: &Session,
     kind: &'static Kind,
     files: &Files,
     mut spec: Spec,
-) -> (Spec, super::kinds::Adapter, anyhow::Result<crate::proc::Duplex>, Option<super::agy_launch::RunDir>, Instant) {
+    cancelled: Arc<std::sync::atomic::AtomicBool>,
+) -> (Spec, super::kinds::Adapter, anyhow::Result<crate::proc::Duplex>, Vec<(String, String)>, Option<super::agy_launch::RunDir>, Instant) {
     spec.agentenv = s.agentenv.lock().clone();
     spec.dirs = super::overrides::dirs(&s.core.lock().state.overrides);
-    lay_components(s, files, kind, &mut spec).await;
     let launching = Instant::now();
     let host_homes = files.host.as_ref().and_then(std::sync::Weak::upgrade).and_then(|h| h.homes().map(std::path::Path::to_path_buf));
     let mut adapter = kind.adapter_in(&spec, host_homes.as_deref());
     let servers = super::kinds::acp_servers(&spec, &s.id);
     adapter.offer_mcp(servers);
-    if kind.id == "antigravity" {
-        adapter.offer_profile(Some(super::agy_launch::profile().dir));
-        let bridge = Arc::clone(&s.core.lock().skill_bridge);
-        let folder = crate::skills::place::root().join("sessions").join(&s.id);
-        if let Ok((text, standing)) = crate::rt::blocking(move || bridge.lock().standing(&folder)).await {
-            adapter.offer_system_prompt(Some(text), Some(standing));
+    let user = super::agentenv::refresh().await;
+    if cancelled.load(std::sync::atomic::Ordering::Acquire) {
+        return (spec, adapter, Err(anyhow::anyhow!("session launch cancelled")), user.vars, None, launching);
+    }
+    let mut run_dir = None;
+    let spawned = match launched(kind, &spec, &s.id, None, &mut run_dir) {
+        Ok(mut p) => {
+            p.env(super::survivors::MARK, &s.id);
+            let (sign, kiln) = (crate::runner::identity::enabled(), crate::runner::identity::kiln_git());
+            if sign || !kiln.is_empty() {
+                match crate::gitsign::installed() {
+                    Ok(program) => {
+                        let had = std::env::var("GIT_CONFIG_COUNT").ok().and_then(|n| n.parse().ok()).unwrap_or(0);
+                        for (k, v) in crate::gitsign::git_env(&program, sign.then_some(crate::gitsign::AGENT_KEY), &kiln, had) {
+                            p.env(k, v);
+                        }
+                    }
+                    Err(e) => tracing::warn!(session = %s.id, error = %format!("{e:#}"), "its git won't sign or push as the agent"),
+                }
+            }
+            crate::os::onto_work_cpus(&mut p);
+            spawn_duplex_cancellable(s.id.clone(), p, cancelled).await
+        }
+        Err(e) => Err(e),
+    };
+    (spec, adapter, spawned, user.vars, run_dir, launching)
+}
+
+fn update_staged_send(
+    carry: &mut [Command],
+    deferred_ctl: &mut std::collections::VecDeque<Ctl>,
+    id: &str,
+    text: &str,
+    attachments: Option<&Vec<super::model::Attachment>>,
+) {
+    for cmd in carry.iter_mut() {
+        if let Command::Send { id: cid, text: ctext, attachments: catts, task: None, .. } = cmd
+            && cid == id
+        {
+            ctext.clear();
+            ctext.push_str(text);
+            if let Some(a) = attachments {
+                catts.clone_from(a);
+            }
         }
     }
-    let user = super::agentenv::refresh().await;
-    if let Some(env) = &spec.agentenv {
-        unset_machine_vars(s, env, &user.vars);
-    }
-    let blocked = match crate::workspace::prepare(&mut spec, &s.id).await {
-        Ok(()) => None,
-        Err(e) => Some(format!("its workspace: {e:#}")),
-    };
-    if blocked.is_none() {
-        kind.prepare(&spec).await;
-    }
-    let agy = if blocked.is_none() && kind.id == "antigravity" {
-        Some(super::agy_launch::ready(&spec).await)
-    } else {
-        None
-    };
-    let mut run_dir = None;
-    let spawned = match blocked {
-        Some(why) => Err(anyhow::anyhow!(why)),
-        None => match launched(kind, &spec, &s.id, agy, &mut run_dir) {
-            Ok(mut p) => {
-                p.env(super::survivors::MARK, &s.id);
-                let (sign, kiln) = (crate::runner::identity::enabled(), crate::runner::identity::kiln_git());
-                if sign || !kiln.is_empty() {
-                    match crate::gitsign::installed() {
-                        Ok(program) => {
-                            let had = std::env::var("GIT_CONFIG_COUNT").ok().and_then(|n| n.parse().ok()).unwrap_or(0);
-                            for (k, v) in crate::gitsign::git_env(&program, sign.then_some(crate::gitsign::AGENT_KEY), &kiln, had) {
-                                p.env(k, v);
-                            }
-                        }
-                        Err(e) => tracing::warn!(session = %s.id, error = %format!("{e:#}"), "its git won't sign or push as the agent"),
-                    }
-                }
-                crate::os::onto_work_cpus(&mut p);
-                crate::proc::spawn_duplex_in_pool(p, crate::os::contain::Group::of(&s.id)).await
+    for ctl in deferred_ctl.iter_mut() {
+        if let Ctl::Cmd(boxed) = ctl
+            && let Command::Send { id: cid, text: ctext, attachments: catts, task: None, .. } = &mut **boxed
+            && cid == id
+        {
+            ctext.clear();
+            ctext.push_str(text);
+            if let Some(a) = attachments {
+                catts.clone_from(a);
             }
-            Err(e) => Err(e),
-        },
-    };
-    (spec, adapter, spawned, run_dir, launching)
+        }
+    }
+}
+
+fn remove_staged_send(carry: &mut Vec<Command>, deferred_ctl: &mut std::collections::VecDeque<Ctl>, id: &str) {
+    carry.retain(|cmd| !matches!(cmd, Command::Send { id: cid, task: None, .. } if cid == id));
+    deferred_ctl.retain(|ctl| {
+        !matches!(ctl, Ctl::Cmd(boxed) if matches!(&**boxed, Command::Send { id: cid, task: None, .. } if cid == id))
+    });
 }
 
 /// Drains a control message arriving during `Status::Starting` (once Raft founding is committed):
 /// stages `Command::Send { task: None, .. }` immediately into `core.state.queue` so accepted
-/// messages appear as `queued` while the harness CLI finishes booting, and keeps `QueueEdit`,
-/// `QueueRemove`, `QueueMove` synchronized with `carry`.
+/// messages appear as `queued` while the harness CLI finishes booting, preserves inbox leasing /
+/// edits / cancellations durably, and routes ALL driver-level commands (`PauseAt`, `SetMode`,
+/// `Reset`, `ForceStop`, `Agentenv`, `OwnedControl`, etc.) into `deferred_ctl` so the main loop
+/// dispatches them in exact arrival order through the full driver command handler.
 #[allow(clippy::too_many_arguments)]
 async fn stage_starting_ctl(
     s: &Session,
@@ -6207,6 +6324,7 @@ async fn stage_starting_ctl(
     files: &Files,
     ctl: Option<Ctl>,
     carry: &mut Vec<Command>,
+    deferred_ctl: &mut std::collections::VecDeque<Ctl>,
     staged_queue_ids: &mut std::collections::HashSet<String>,
     pending_move_isolation: &mut Option<MoveIsolation>,
 ) -> Option<Arrived> {
@@ -6227,20 +6345,27 @@ async fn stage_starting_ctl(
                 Ok(prepared) => {
                     if let Command::Send { id, text, attachments, overrides, reply_to, task: None, .. } = &prepared {
                         let mut core = s.core.lock();
-                        if !core.state.queue.iter().any(|q| q.id == *id) {
-                            core.state.queue.push(super::model::QueueItem {
-                                id: id.clone(),
-                                text: text.clone(),
-                                at: Core::now(),
-                                attachments: attachments.clone(),
-                                overrides: overrides.clone(),
-                                reply_to: reply_to.clone(),
-                            });
-                            core.touch_state();
-                            staged_queue_ids.insert(id.clone());
+                        if staged_queue_ids.contains(id) || core.state.queue.iter().any(|q| q.id == *id) {
+                            return None;
                         }
+                        core.state.queue.push(super::model::QueueItem {
+                            id: id.clone(),
+                            text: text.clone(),
+                            at: Core::now(),
+                            attachments: attachments.clone(),
+                            overrides: overrides.clone(),
+                            reply_to: reply_to.clone(),
+                        });
+                        core.touch_state();
+                        staged_queue_ids.insert(id.clone());
                     }
-                    carry.push(prepared);
+                    if deferred_ctl.is_empty() {
+                        carry.push(prepared);
+                    } else {
+                        // Preserve exact arrival order behind earlier driver-level commands (e.g.,
+                        // `SetMode`, `PauseAt`, `Reset`) while still showing the message as `queued`.
+                        deferred_ctl.push_back(Ctl::Cmd(Box::new(prepared)));
+                    }
                     flush(s, sink, None).await;
                 }
                 Err(error) => {
@@ -6249,59 +6374,106 @@ async fn stage_starting_ctl(
                 }
             },
             c @ Command::SkillRun { .. } => match prepare(files, c).await {
-                Ok(cmd) => carry.push(cmd),
+                Ok(cmd) => {
+                    if deferred_ctl.is_empty() {
+                        carry.push(cmd);
+                    } else {
+                        deferred_ctl.push_back(Ctl::Cmd(Box::new(cmd)));
+                    }
+                }
                 Err(error) => {
                     preparation_failed(s, error).await;
                     flush(s, sink, None).await;
                 }
             },
-            Command::QueueEdit { id, text, attachments } => {
-                let mut touched = false;
-                {
-                    let mut core = s.core.lock();
-                    if let Some(q) = core.state.queue.iter_mut().find(|q| q.id == id) {
-                        q.text.clone_from(&text);
-                        if let Some(a) = &attachments {
-                            q.attachments.clone_from(a);
-                        }
-                        core.touch_state();
-                        touched = true;
-                    }
+            c @ Command::QueueEdit { .. } => {
+                let edit_id = match &c {
+                    Command::QueueEdit { id, .. } => id.clone(),
+                    _ => String::new(),
+                };
+                if !staged_queue_ids.contains(&edit_id) {
+                    deferred_ctl.push_back(Ctl::Cmd(Box::new(c)));
+                    return None;
                 }
-                for cmd in carry.iter_mut() {
-                    if let Command::Send { id: cid, text: ctext, attachments: catts, task: None, .. } = cmd
-                        && *cid == id
-                    {
-                        ctext.clone_from(&text);
-                        if let Some(a) = &attachments {
-                            catts.clone_from(a);
+                // Run full `journal_edit` first so inbox-backed messages resize leases, materialize
+                // attachments, and persist `edit_pending` durably before mutating queue/carry.
+                let mut applied_staged = false;
+                let remaining = journal_edit(s, files, c, |core, cmd| {
+                    if let Command::QueueEdit { id, text, attachments } = cmd {
+                        if let Some(q) = core.state.queue.iter_mut().find(|q| q.id == id) {
+                            q.text.clone_from(&text);
+                            if let Some(a) = &attachments {
+                                q.attachments.clone_from(a);
+                            }
+                            core.touch_state();
+                        }
+                        update_staged_send(carry, deferred_ctl, &id, &text, attachments.as_ref());
+                        applied_staged = true;
+                    }
+                })
+                .await;
+                if let Some(cmd) = remaining {
+                    match prepare(files, cmd).await {
+                        Ok(Command::QueueEdit { id, text, attachments }) => {
+                            {
+                                let mut core = s.core.lock();
+                                if let Some(q) = core.state.queue.iter_mut().find(|q| q.id == id) {
+                                    q.text.clone_from(&text);
+                                    if let Some(a) = &attachments {
+                                        q.attachments.clone_from(a);
+                                    }
+                                    core.touch_state();
+                                }
+                            }
+                            update_staged_send(carry, deferred_ctl, &id, &text, attachments.as_ref());
+                            flush(s, sink, None).await;
+                        }
+                        Ok(other) => deferred_ctl.push_back(Ctl::Cmd(Box::new(other))),
+                        Err(error) => {
+                            preparation_failed(s, error).await;
+                            flush(s, sink, None).await;
                         }
                     }
-                }
-                if !touched {
-                    carry.push(Command::QueueEdit { id, text, attachments });
-                } else {
+                } else if applied_staged {
                     flush(s, sink, None).await;
                 }
             }
             Command::QueueRemove { id } => {
-                let removed = staged_queue_ids.remove(&id);
+                if !staged_queue_ids.contains(&id) {
+                    // Never drop or mutate pre-existing queued items before durable inbox disposal;
+                    // let the main loop run the full `journal_edit` + adapter cancellation path.
+                    deferred_ctl.push_back(Ctl::Cmd(Box::new(Command::QueueRemove { id })));
+                    return None;
+                }
+                let input_blocked = {
+                    let core = s.core.lock();
+                    core.input.is_some() && !core.input_ready()
+                };
+                if input_blocked {
+                    deferred_ctl.push_back(Ctl::Cmd(Box::new(Command::QueueRemove { id })));
+                    return None;
+                }
+                staged_queue_ids.remove(&id);
                 {
                     let mut core = s.core.lock();
                     let before = core.state.queue.len();
                     core.state.queue.retain(|q| q.id != id);
+                    core.input_cancelled(&id, super::admission::CancelReason::User);
                     if core.state.queue.len() != before {
                         core.touch_state();
                     }
                 }
-                if removed {
-                    carry.retain(|cmd| !matches!(cmd, Command::Send { id: cid, task: None, .. } if *cid == id));
-                    flush(s, sink, None).await;
-                } else {
-                    carry.push(Command::QueueRemove { id });
-                }
+                remove_staged_send(carry, deferred_ctl, &id);
+                flush(s, sink, None).await;
             }
             Command::QueueMove { id, index } => {
+                let all_staged = staged_queue_ids.contains(&id)
+                    && deferred_ctl.is_empty()
+                    && s.core.lock().state.queue.iter().all(|q| staged_queue_ids.contains(&q.id));
+                if !all_staged {
+                    deferred_ctl.push_back(Ctl::Cmd(Box::new(Command::QueueMove { id, index })));
+                    return None;
+                }
                 let mut moved = false;
                 let order: Vec<String> = {
                     let mut core = s.core.lock();
@@ -6336,10 +6508,15 @@ async fn stage_starting_ctl(
                     }
                     flush(s, sink, None).await;
                 } else {
-                    carry.push(Command::QueueMove { id, index });
+                    deferred_ctl.push_back(Ctl::Cmd(Box::new(Command::QueueMove { id, index })));
                 }
             }
-            other => carry.push(other),
+            // All driver-level commands (`PauseAt`, `AutoResume`, `SetMode`, `SetModel`, `Reset`,
+            // `ForceStop`, `Restart`, `Agentenv`, `Override`, `Pause`, `Perms`, `MaxSubagents`,
+            // `MoveOnLimit`, `LimitHold`, `Branch`, `Resume`, `OwnEdits`, `RemoveTask`, `Snapshot`,
+            // `Control`, `MoveTo`, `AtState`, `MailHandoff`, etc.) replay in order through the full
+            // main-loop dispatcher once the process starts.
+            other => deferred_ctl.push_back(Ctl::Cmd(Box::new(other))),
         },
         Some(Ctl::HandOver(reply)) => {
             let _ = reply.send(Ok(None));
@@ -6355,8 +6532,14 @@ async fn stage_starting_ctl(
             progress_promotion(s, files).await;
             flush(s, sink, None).await;
         }
-        Some(Ctl::OwnedControl { reply, .. }) => {
-            let _ = reply.send(false);
+        Some(Ctl::OwnedControl { manager, epoch, command, reply }) => {
+            if reply.is_canceled() || s.epoch() != epoch {
+                let _ = reply.send(false);
+            } else {
+                // Buffer valid-epoch `OwnedControl` while `Starting` instead of spuriously
+                // returning `StaleEpoch`; `owned_event` re-validates on main-loop replay.
+                deferred_ctl.push_back(Ctl::OwnedControl { manager, epoch, command, reply });
+            }
         }
         Some(Ctl::ArchiveQuiet(reply)) => {
             let _ = reply.send(false);
@@ -6437,8 +6620,12 @@ async fn drive(s: Arc<Session>, kind: &'static Kind, ctl_rx: crate::memory::queu
     }
     // A message that arrived while the process was down, sent once it is back.
     let mut carry: Vec<Command> = Vec::new();
+    // Driver-level commands and `Ctl::OwnedControl` buffered during `Status::Starting` so the
+    // main loop replays them in exact arrival order through the full command dispatcher.
+    let mut deferred_ctl: std::collections::VecDeque<Ctl> = std::collections::VecDeque::new();
     // IDs staged into `core.state.queue` while `Status::Starting` so accepted messages immediately
-    // appear as `queued` while the CLI boots; cleared right before `carry.drain(..)` so zero dupes occur.
+    // appear as `queued` while the CLI boots; cleared per-item right as each staged `Send` is
+    // handed to the adapter so zero duplicates occur.
     let mut staged_queue_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
     // Server-prepared isolation state for an outgoing move (or direct server delivery on arrival);
     // declared before `files_in` so MoveIsolation is never dropped into `carry` (P0-1).
@@ -6450,10 +6637,11 @@ async fn drive(s: Arc<Session>, kind: &'static Kind, ctl_rx: crate::memory::queu
     // has that, and the server's copy gets what it lacks as the session's stream starts.
     let stored = std::mem::take(&mut s.core.lock().stored);
     let initial_snapshot = s.snapshot();
-    if can_overlap_readonly_launch(&s, handed, frozen, &carried) {
+    if can_overlap_readonly_launch(&s, kind, handed, frozen, &carried) {
         let early_spec = s.spec.lock().clone();
+        let launch_cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let founding_fut = send_snapshot_updates(&sink, &s, stored, initial_snapshot).fuse();
-        let launch_fut = launch_local_host_readonly(&s, kind, &files, early_spec).fuse();
+        let launch_fut = launch_local_host_readonly(&s, kind, &files, early_spec, Arc::clone(&launch_cancel)).fuse();
         futures::pin_mut!(founding_fut, launch_fut);
         let mut founding_done: Option<SnapshotOutcome> = None;
         let mut early_done: Option<Prelaunched> = None;
@@ -6468,24 +6656,38 @@ async fn drive(s: Arc<Session>, kind: &'static Kind, ctl_rx: crate::memory::queu
             }
             enum BootEv {
                 Founded(SnapshotOutcome),
-                Launched(Box<(Spec, super::kinds::Adapter, anyhow::Result<crate::proc::Duplex>, Option<super::agy_launch::RunDir>, Instant)>),
+                Launched(Box<(Spec, super::kinds::Adapter, anyhow::Result<crate::proc::Duplex>, Vec<(String, String)>, Option<super::agy_launch::RunDir>, Instant)>),
                 Out(Option<Vec<u8>>),
+                Err(Option<Vec<u8>>),
                 Ctl(Option<Ctl>),
             }
             let ev = match early_done.as_mut() {
-                Some(pre) if pre.out_open && pre.spawned.is_ok() => {
-                    let stdout_ref = pre.spawned.as_ref().ok().map(|p| &p.stdout);
+                Some(pre) if pre.spawned.is_ok() && ((pre.out_open && pre.partial.len() < PRE_PARTIAL_MAX) || pre.err_open) => {
+                    let read_out = pre.out_open && pre.partial.len() < PRE_PARTIAL_MAX;
+                    let read_err = pre.err_open;
+                    let (stdout_ref, stderr_ref) = match pre.spawned.as_ref().ok() {
+                        Some(p) => (Some(&p.stdout), Some(&p.stderr)),
+                        None => (None, None),
+                    };
                     let out_fut = async {
                         match stdout_ref {
-                            Some(rx) => pipe(rx, true).await,
-                            None => futures::future::pending().await,
+                            Some(rx) if read_out => pipe(rx, true).await,
+                            _ => futures::future::pending().await,
                         }
                     }
                     .fuse();
-                    futures::pin_mut!(out_fut);
+                    let err_fut = async {
+                        match stderr_ref {
+                            Some(rx) if read_err => pipe(rx, true).await,
+                            _ => futures::future::pending().await,
+                        }
+                    }
+                    .fuse();
+                    futures::pin_mut!(out_fut, err_fut);
                     futures::select_biased! {
                         outcome = founding_fut => BootEv::Founded(outcome),
                         chunk = out_fut => BootEv::Out(chunk),
+                        chunk = err_fut => BootEv::Err(chunk),
                         ctl = ctl_rx.recv().fuse() => BootEv::Ctl(ctl.ok()),
                     }
                 }
@@ -6502,7 +6704,7 @@ async fn drive(s: Arc<Session>, kind: &'static Kind, ctl_rx: crate::memory::queu
                     founding_done = Some(outcome);
                     if outcome == SnapshotOutcome::Ready {
                         for ctl in pre_found_ctl.drain(..) {
-                            if let Some(end) = stage_starting_ctl(&s, &sink, &files, ctl, &mut carry, &mut staged_queue_ids, &mut pending_move_isolation).await {
+                            if let Some(end) = stage_starting_ctl(&s, &sink, &files, ctl, &mut carry, &mut deferred_ctl, &mut staged_queue_ids, &mut pending_move_isolation).await {
                                 early_end = Some(end);
                                 break;
                             }
@@ -6510,22 +6712,39 @@ async fn drive(s: Arc<Session>, kind: &'static Kind, ctl_rx: crate::memory::queu
                     }
                 }
                 BootEv::Launched(boxed) => {
-                    let (spec, mut adapter, mut spawned, run_dir, launching) = *boxed;
-                    let mut adapter_started = false;
+                    let (spec, mut adapter, mut spawned, user_vars, run_dir, launching) = *boxed;
                     // Strictly read-only `initialize` control handshake before founding commits:
-                    // zero prompts/turns/native_input ever leave before `SnapshotOutcome::Ready`.
-                    if founding_done.is_none()
+                    // runs on a detached scratch Core (zero mutation to `s.core`) and never sends
+                    // prompts/turns/native_input before `SnapshotOutcome::Ready`.
+                    let early_start = if founding_done.is_none()
                         && let Ok(p) = &mut spawned
                     {
-                        start_adapter_early(&s, &mut adapter, &p.stdin).await;
-                        adapter_started = true;
-                    }
-                    let out_open = spawned.is_ok();
-                    early_done = Some(Prelaunched { spec, adapter, spawned, partial: Vec::new(), out_open, adapter_started, run_dir, launching });
+                        Some(start_adapter_early(&s, &mut adapter, &p.stdin).await)
+                    } else {
+                        None
+                    };
+                    let ok = spawned.is_ok();
+                    early_done = Some(Prelaunched {
+                        spec,
+                        adapter,
+                        spawned,
+                        partial: Vec::new(),
+                        stderr_tail: Vec::new(),
+                        out_open: ok,
+                        err_open: ok,
+                        early_start,
+                        user_vars,
+                        run_dir,
+                        launching,
+                    });
                 }
                 BootEv::Out(Some(chunk)) => {
                     if let Some(pre) = early_done.as_mut() {
-                        pre.partial.extend_from_slice(&chunk);
+                        let room = PRE_PARTIAL_MAX.saturating_sub(pre.partial.len());
+                        let take = chunk.len().min(room);
+                        if let Some(slice) = chunk.get(..take) {
+                            pre.partial.extend_from_slice(slice);
+                        }
                     }
                 }
                 BootEv::Out(None) => {
@@ -6533,9 +6752,21 @@ async fn drive(s: Arc<Session>, kind: &'static Kind, ctl_rx: crate::memory::queu
                         pre.out_open = false;
                     }
                 }
+                BootEv::Err(Some(chunk)) => {
+                    if let Some(pre) = early_done.as_mut() {
+                        pre.stderr_tail.extend_from_slice(&chunk);
+                        let excess = pre.stderr_tail.len().saturating_sub(8192);
+                        pre.stderr_tail.drain(..excess);
+                    }
+                }
+                BootEv::Err(None) => {
+                    if let Some(pre) = early_done.as_mut() {
+                        pre.err_open = false;
+                    }
+                }
                 BootEv::Ctl(ctl) => {
                     if founding_done == Some(SnapshotOutcome::Ready) {
-                        if let Some(end) = stage_starting_ctl(&s, &sink, &files, ctl, &mut carry, &mut staged_queue_ids, &mut pending_move_isolation).await {
+                        if let Some(end) = stage_starting_ctl(&s, &sink, &files, ctl, &mut carry, &mut deferred_ctl, &mut staged_queue_ids, &mut pending_move_isolation).await {
                             early_end = Some(end);
                         }
                     } else {
@@ -6551,8 +6782,11 @@ async fn drive(s: Arc<Session>, kind: &'static Kind, ctl_rx: crate::memory::queu
             }
         }
         if let Some(Arrived::End { let_go, archived }) = early_end {
+            launch_cancel.store(true, std::sync::atomic::Ordering::Release);
+            cancel_deferred_ctls(pre_found_ctl.into_iter().flatten());
+            cancel_deferred_ctls(deferred_ctl.drain(..));
             if let Some(pre) = early_done.take() {
-                kill_unprompted_child(kind, pre.spawned, pre.run_dir).await;
+                kill_unprompted_child(&s.id, pre.spawned, pre.run_dir).await;
             }
             if let_go {
                 (files.release)(&s.id);
@@ -6565,12 +6799,24 @@ async fn drive(s: Arc<Session>, kind: &'static Kind, ctl_rx: crate::memory::queu
             return;
         }
         if founding_done != Some(SnapshotOutcome::Ready) || s.fencing.load(std::sync::atomic::Ordering::Acquire) {
+            launch_cancel.store(true, std::sync::atomic::Ordering::Release);
+            cancel_deferred_ctls(pre_found_ctl.into_iter().flatten());
+            cancel_deferred_ctls(deferred_ctl.drain(..));
             if let Some(pre) = early_done.take() {
-                kill_unprompted_child(kind, pre.spawned, pre.run_dir).await;
+                kill_unprompted_child(&s.id, pre.spawned, pre.run_dir).await;
             }
             on_change();
             return;
         }
+        // Founding committed cleanly: now run the deferred post-founding side effects
+        // (`unset_machine_vars`, component directory prune) that we kept strictly off the pre-founding path.
+        if let Some(pre) = early_done.as_ref()
+            && let Some(env) = &pre.spec.agentenv
+        {
+            unset_machine_vars(&s, env, &pre.user_vars);
+        }
+        let prune_dir = files.dir.clone();
+        let _ = crate::rt::blocking(move || super::components::prune(&prune_dir, None)).await;
         prelaunched = early_done;
     } else if send_snapshot_updates(&sink, &s, stored, initial_snapshot).await == SnapshotOutcome::Fenced {
         on_change();
@@ -6745,8 +6991,8 @@ async fn drive(s: Arc<Session>, kind: &'static Kind, ctl_rx: crate::memory::queu
             on_change();
         }
         s.core.lock().harness = Some(kind.name.to_owned());
-        let (spec, mut adapter, spawned, partial, initial_out_open, adapter_started, adopted, mut run_dir, launching, anew) = if let Some(pre) = prelaunched.take() {
-            (pre.spec, pre.adapter, pre.spawned, pre.partial, pre.out_open, pre.adapter_started, false, pre.run_dir, pre.launching, false)
+        let (spec, mut adapter, spawned, partial, initial_stderr_tail, initial_out_open, initial_err_open, early_start, adopted, mut run_dir, launching, anew) = if let Some(pre) = prelaunched.take() {
+            (pre.spec, pre.adapter, pre.spawned, pre.partial, pre.stderr_tail, pre.out_open, pre.err_open, pre.early_start, false, pre.run_dir, pre.launching, false)
         } else {
             let mut spec = if first { s.spec.lock().clone() } else { s.resume_spec() };
             // Its environment, for this start alone: this copy of its spec goes nowhere else.
@@ -6772,7 +7018,7 @@ async fn drive(s: Arc<Session>, kind: &'static Kind, ctl_rx: crate::memory::queu
                     Ok(p) => {
                         lay_components(&s, &files, kind, &mut spec).await;
                         tracing::info!(session = %s.id, pid = p.pid, "agent session went on with its process across the upgrade");
-                        (spec, a.adapter, Ok(p), a.partial, true, false, true, None, launching, anew)
+                        (spec, a.adapter, Ok(p), a.partial, Vec::new(), true, true, None, true, None, launching, anew)
                     }
                     Err(e) => {
                         // Its process can't be reached: stopped, and started again (its conversation
@@ -6788,6 +7034,8 @@ async fn drive(s: Arc<Session>, kind: &'static Kind, ctl_rx: crate::memory::queu
                 None => {
                     let reloads_now = std::mem::take(&mut reloads);
                     let swap_in = swap_from.take();
+                    let launch_cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                    let launch_cancel_inner = Arc::clone(&launch_cancel);
                     let launch_fut = async {
                         // The components a person swapped in: laid in its microVM, or its harness run from where kiln installed it.
                         lay_components(&s, &files, kind, &mut spec).await;
@@ -6925,11 +7173,15 @@ async fn drive(s: Arc<Session>, kind: &'static Kind, ctl_rx: crate::memory::queu
                                     // Off the cores of a server beside it, and so is everything it starts
                                     // (docs/priority.md, "Legs and agents keep off the server's cores").
                                     crate::os::onto_work_cpus(&mut p);
-                                    crate::proc::spawn_duplex_in_pool(p, crate::os::contain::Group::of(&s.id)).await
+                                    spawn_duplex_cancellable(s.id.clone(), p, Arc::clone(&launch_cancel_inner)).await
                                 }
                                 Err(e) => Err(e),
                             },
                         };
+                        if launch_cancel_inner.load(std::sync::atomic::Ordering::Acquire) {
+                            kill_unprompted_child(&s.id, spawned, run_dir).await;
+                            return (spec, adapter, Err(anyhow::anyhow!("session launch cancelled")), None);
+                        }
                         (spec, adapter, spawned, run_dir)
                     }
                     .fuse();
@@ -6940,7 +7192,9 @@ async fn drive(s: Arc<Session>, kind: &'static Kind, ctl_rx: crate::memory::queu
                         futures::select_biased! {
                             done = launch_fut => break done,
                             ctl = ctl_rx.recv().fuse() => {
-                                if let Some(Arrived::End { let_go, archived }) = stage_starting_ctl(&s, &sink, &files, ctl.ok(), &mut carry, &mut staged_queue_ids, &mut pending_move_isolation).await {
+                                if let Some(Arrived::End { let_go, archived }) = stage_starting_ctl(&s, &sink, &files, ctl.ok(), &mut carry, &mut deferred_ctl, &mut staged_queue_ids, &mut pending_move_isolation).await {
+                                    launch_cancel.store(true, std::sync::atomic::Ordering::Release);
+                                    cancel_deferred_ctls(deferred_ctl.drain(..));
                                     if let_go {
                                         (files.release)(&s.id);
                                     } else if archived {
@@ -6954,7 +7208,7 @@ async fn drive(s: Arc<Session>, kind: &'static Kind, ctl_rx: crate::memory::queu
                             }
                         }
                     };
-                    (spec, adapter, spawned, Vec::new(), true, false, false, run_dir, launching, anew)
+                    (spec, adapter, spawned, Vec::new(), Vec::new(), true, true, None, false, run_dir, launching, anew)
                 }
             }
         };
@@ -6969,6 +7223,7 @@ async fn drive(s: Arc<Session>, kind: &'static Kind, ctl_rx: crate::memory::queu
         match spawned {
             Err(e) => {
                 error = Some(format!("{e:#}"));
+                cancel_deferred_ctls(deferred_ctl.drain(..));
                 if let Some(dir) = run_dir.take() {
                     dir.remove().await;
                 }
@@ -6995,12 +7250,13 @@ async fn drive(s: Arc<Session>, kind: &'static Kind, ctl_rx: crate::memory::queu
                     // An older image may have left what the harness before a switch ran looking live.
                     core.settle_foreign();
                     adapter.upgraded(&mut core);
-                    if !staged_queue_ids.is_empty() {
-                        core.state.queue.retain(|q| !staged_queue_ids.contains(&q.id));
-                        staged_queue_ids.clear();
-                        core.touch_state();
-                    }
                     for c in carry.drain(..) {
+                        if let Command::Send { id, task: None, .. } = &c
+                            && staged_queue_ids.remove(id)
+                        {
+                            core.state.queue.retain(|q| q.id != *id);
+                            core.touch_state();
+                        }
                         match c {
                             Command::MoveIsolation { claim, agentfile, build_secrets, egress_ceiling } => {
                                 pending_move_isolation = Some(MoveIsolation { claim, agentfile, build_secrets, egress_ceiling });
@@ -7020,13 +7276,28 @@ async fn drive(s: Arc<Session>, kind: &'static Kind, ctl_rx: crate::memory::queu
                     core.state.exit = None;
                     core.set_status(Status::Starting);
                     core.touch_state();
-                    if !adapter_started {
-                        adapter.start(&mut core);
-                    }
-                    if !staged_queue_ids.is_empty() {
-                        core.state.queue.retain(|q| !staged_queue_ids.contains(&q.id));
-                        staged_queue_ids.clear();
+                    if let Some(early) = early_start {
+                        core.meta = early.meta;
+                        core.touch_meta();
+                        core.state.mode = early.mode;
+                        core.state.inventory = early.inventory;
+                        core.state.control_values = early.control_values;
+                        let (mut existing_writes, mut combined) = core.take_writes_with_images();
+                        let base_idx = existing_writes.len();
+                        existing_writes.extend(early.writes);
+                        core.writes = existing_writes;
+                        if !early.write_images.is_empty() {
+                            combined.extend(early.write_images.into_iter().map(|mut img| {
+                                img.write_idx = img.write_idx.saturating_add(base_idx);
+                                img
+                            }));
+                        }
+                        if !combined.is_empty() {
+                            core.restore_write_images(combined);
+                        }
                         core.touch_state();
+                    } else {
+                        adapter.start(&mut core);
                     }
                     let managed = s.host.as_ref().and_then(std::sync::Weak::upgrade).and_then(|h| h.inbox().cloned()).is_some_and(|i| !matches!(i.session_authority(), Ok(None)));
                     if !s.prompted.swap(true, std::sync::atomic::Ordering::Relaxed) && !managed && let Some(prompt) = spec.prompt.clone().filter(|p| !p.trim().is_empty()) {
@@ -7035,6 +7306,12 @@ async fn drive(s: Arc<Session>, kind: &'static Kind, ctl_rx: crate::memory::queu
                         adapter.command(&mut core, Command::Send { id, text: prompt, mode: Default::default(), attachments: Vec::new(), overrides: None, reply_to: None, task: None });
                     }
                     for c in carry.drain(..) {
+                        if let Command::Send { id, task: None, .. } = &c
+                            && staged_queue_ids.remove(id)
+                        {
+                            core.state.queue.retain(|q| q.id != *id);
+                            core.touch_state();
+                        }
                         match c {
                             Command::MoveIsolation { claim, agentfile, build_secrets, egress_ceiling } => {
                                 pending_move_isolation = Some(MoveIsolation { claim, agentfile, build_secrets, egress_ceiling });
@@ -7069,9 +7346,9 @@ async fn drive(s: Arc<Session>, kind: &'static Kind, ctl_rx: crate::memory::queu
                     jobs.previews.append(&mut more.previews);
                     jobs.changes.append(&mut more.changes);
                 }
-                let mut stderr_tail: Vec<u8> = Vec::new();
+                let mut stderr_tail: Vec<u8> = initial_stderr_tail;
                 let mut out_open = initial_out_open;
-                let mut err_open = true;
+                let mut err_open = initial_err_open;
                 let mut last_session = s.core.lock().state.harness_session.clone();
                 let mut last_queue = 0usize;
                 let mut last_pause = pause_marks(&s.core.lock().state);
@@ -7135,21 +7412,33 @@ async fn drive(s: Arc<Session>, kind: &'static Kind, ctl_rx: crate::memory::queu
                     }
                     // Antigravity's turn has limits of its own between ticks (agy-t3code A37-A41).
                     let wake = adapter.due().map_or(next_tick, |at| next_tick.min(Instant::now() + Duration::from_millis(u64::try_from(at.saturating_sub(Core::now())).unwrap_or(0))));
-                    let ev = futures::select_biased! {
-                        c = ctl_rx.recv().fuse() => Ev::Ctl(c.ok()),
-                        () = input_budget(&s).fuse() => Ev::InputBudget,
-                        () = promotion_journal(&s).fuse() => Ev::PromotionJournal,
-                        c = changes.select_next_some() => Ev::Change(c),
-                        o = pipe(&p.stdout, out_open).fuse() => Ev::Out(o),
-                        e = pipe(&p.stderr, err_open).fuse() => Ev::Err(e),
-                        d = pv_rx.recv().fuse() => Ev::Preview(d.ok()),
-                        f = fx_rx.recv().fuse() => Ev::Fx(f.ok()),
-                        x = (&mut p.exit).fuse() => Ev::Exit(x.ok().flatten()),
-                        l = linking => Ev::Linked(l),
-                        _ = crate::rt::sleep_until(wake).fuse() => Ev::Tick,
-                        () = held_room(&s.core).fuse() => Ev::Room,
-                        () = super::agy_account::stopped(account.as_ref().filter(|_| !account_stop)).fuse() => Ev::AccountStop,
-                        (gone, now) = super::agy_account::gone(account.is_some(), account_seen).fuse() => Ev::AccountGone(gone, now),
+                    let ev = if let Some(c) = deferred_ctl.pop_front() {
+                        if let Ctl::Cmd(boxed) = &c
+                            && let Command::Send { id, task: None, .. } = &**boxed
+                            && staged_queue_ids.remove(id)
+                        {
+                            let mut core = s.core.lock();
+                            core.state.queue.retain(|q| q.id != *id);
+                            core.touch_state();
+                        }
+                        Ev::Ctl(Some(c))
+                    } else {
+                        futures::select_biased! {
+                            c = ctl_rx.recv().fuse() => Ev::Ctl(c.ok()),
+                            () = input_budget(&s).fuse() => Ev::InputBudget,
+                            () = promotion_journal(&s).fuse() => Ev::PromotionJournal,
+                            c = changes.select_next_some() => Ev::Change(c),
+                            o = pipe(&p.stdout, out_open).fuse() => Ev::Out(o),
+                            e = pipe(&p.stderr, err_open).fuse() => Ev::Err(e),
+                            d = pv_rx.recv().fuse() => Ev::Preview(d.ok()),
+                            f = fx_rx.recv().fuse() => Ev::Fx(f.ok()),
+                            x = (&mut p.exit).fuse() => Ev::Exit(x.ok().flatten()),
+                            l = linking => Ev::Linked(l),
+                            _ = crate::rt::sleep_until(wake).fuse() => Ev::Tick,
+                            () = held_room(&s.core).fuse() => Ev::Room,
+                            () = super::agy_account::stopped(account.as_ref().filter(|_| !account_stop)).fuse() => Ev::AccountStop,
+                            (gone, now) = super::agy_account::gone(account.is_some(), account_seen).fuse() => Ev::AccountGone(gone, now),
+                        }
                     };
                     let Some((ev, control)) = owned_event(&s, ev) else { continue };
                     match ev {
@@ -10928,35 +11217,94 @@ mod move_note_tests {
             let spec = Spec { kind: "claude".into(), cwd: Some("/tmp".into()), ..Spec::default() };
             let (session, files) = test_session_fixture("start-stage-1", kind, spec);
             let mut carry = Vec::new();
+            let mut deferred = std::collections::VecDeque::new();
             let mut staged = std::collections::HashSet::new();
             let mut pending_mi = None;
 
-            // Send two messages during Status::Starting -> immediately staged into core.state.queue.
+            // Pre-existing queued item (not staged during this launch) MUST NOT be mutated or dropped
+            // by QueueRemove / QueueEdit during Starting; those commands must defer to the main loop.
+            session.core.lock().state.queue.push(crate::harness::model::QueueItem {
+                id: "pre-existing".into(),
+                text: "prior".into(),
+                at: 1,
+                attachments: Vec::new(),
+                overrides: None,
+                reply_to: None,
+            });
+            let rm_pre = Command::QueueRemove { id: "pre-existing".into() };
+            assert!(stage_starting_ctl(&session, &sink, &files, Some(Ctl::Cmd(Box::new(rm_pre))), &mut carry, &mut deferred, &mut staged, &mut pending_mi).await.is_none());
+            assert!(session.core.lock().state.queue.iter().any(|q| q.id == "pre-existing"), "pre-existing queue item must not be dropped before durable inbox disposal");
+            assert_eq!(deferred.len(), 1, "QueueRemove for pre-existing item must defer to main loop");
+            deferred.clear();
+            session.core.lock().state.queue.clear();
+
+            // Send two messages + duplicate Send with same id during Status::Starting.
             let send1 = Command::Send { id: "m1".into(), text: "first".into(), mode: Default::default(), attachments: Vec::new(), overrides: None, reply_to: None, task: None };
+            let send1_dup = Command::Send { id: "m1".into(), text: "first-dup".into(), mode: Default::default(), attachments: Vec::new(), overrides: None, reply_to: None, task: None };
             let send2 = Command::Send { id: "m2".into(), text: "second".into(), mode: Default::default(), attachments: Vec::new(), overrides: None, reply_to: None, task: None };
-            assert!(stage_starting_ctl(&session, &sink, &files, Some(Ctl::Cmd(Box::new(send1))), &mut carry, &mut staged, &mut pending_mi).await.is_none());
-            assert!(stage_starting_ctl(&session, &sink, &files, Some(Ctl::Cmd(Box::new(send2))), &mut carry, &mut staged, &mut pending_mi).await.is_none());
+            assert!(stage_starting_ctl(&session, &sink, &files, Some(Ctl::Cmd(Box::new(send1))), &mut carry, &mut deferred, &mut staged, &mut pending_mi).await.is_none());
+            assert!(stage_starting_ctl(&session, &sink, &files, Some(Ctl::Cmd(Box::new(send1_dup))), &mut carry, &mut deferred, &mut staged, &mut pending_mi).await.is_none());
+            assert!(stage_starting_ctl(&session, &sink, &files, Some(Ctl::Cmd(Box::new(send2))), &mut carry, &mut deferred, &mut staged, &mut pending_mi).await.is_none());
             {
                 let core = session.core.lock();
                 let ids: Vec<&str> = core.state.queue.iter().map(|q| q.id.as_str()).collect();
                 assert_eq!(ids, vec!["m1", "m2"]);
             }
-            assert_eq!(carry.len(), 2);
+            assert_eq!(carry.len(), 2, "duplicate Send id must be deduplicated from carry");
 
             // Edit m1, move m2 before m1, remove m1 -> both core.state.queue and carry stay in sync.
             let edit = Command::QueueEdit { id: "m1".into(), text: "first-edited".into(), attachments: None };
-            assert!(stage_starting_ctl(&session, &sink, &files, Some(Ctl::Cmd(Box::new(edit))), &mut carry, &mut staged, &mut pending_mi).await.is_none());
+            assert!(stage_starting_ctl(&session, &sink, &files, Some(Ctl::Cmd(Box::new(edit))), &mut carry, &mut deferred, &mut staged, &mut pending_mi).await.is_none());
             assert_eq!(session.core.lock().state.queue.first().map(|q| q.text.as_str()), Some("first-edited"));
 
             let mv = Command::QueueMove { id: "m2".into(), index: 0 };
-            assert!(stage_starting_ctl(&session, &sink, &files, Some(Ctl::Cmd(Box::new(mv))), &mut carry, &mut staged, &mut pending_mi).await.is_none());
+            assert!(stage_starting_ctl(&session, &sink, &files, Some(Ctl::Cmd(Box::new(mv))), &mut carry, &mut deferred, &mut staged, &mut pending_mi).await.is_none());
             assert_eq!(session.core.lock().state.queue.first().map(|q| q.id.as_str()), Some("m2"));
 
             let rm = Command::QueueRemove { id: "m1".into() };
-            assert!(stage_starting_ctl(&session, &sink, &files, Some(Ctl::Cmd(Box::new(rm))), &mut carry, &mut staged, &mut pending_mi).await.is_none());
+            assert!(stage_starting_ctl(&session, &sink, &files, Some(Ctl::Cmd(Box::new(rm))), &mut carry, &mut deferred, &mut staged, &mut pending_mi).await.is_none());
             assert_eq!(session.core.lock().state.queue.iter().map(|q| q.id.as_str()).collect::<Vec<_>>(), vec!["m2"]);
             assert_eq!(carry.len(), 1);
             assert!(rx.try_recv().is_ok(), "staged queue changes must flush state updates to sink");
+
+            // Driver-level commands (`PauseAt`, `SetMode`) MUST go to `deferred` (NOT `carry`),
+            // and subsequent `Send` preserves exact arrival order behind them while still staging in UI queue.
+            let pause_at = Command::PauseAt { percent: Some(80) };
+            let set_mode = Command::SetMode { mode: "plan".into() };
+            let send3 = Command::Send { id: "m3".into(), text: "after-mode".into(), mode: Default::default(), attachments: Vec::new(), overrides: None, reply_to: None, task: None };
+            assert!(stage_starting_ctl(&session, &sink, &files, Some(Ctl::Cmd(Box::new(pause_at))), &mut carry, &mut deferred, &mut staged, &mut pending_mi).await.is_none());
+            assert!(stage_starting_ctl(&session, &sink, &files, Some(Ctl::Cmd(Box::new(set_mode))), &mut carry, &mut deferred, &mut staged, &mut pending_mi).await.is_none());
+            assert!(stage_starting_ctl(&session, &sink, &files, Some(Ctl::Cmd(Box::new(send3))), &mut carry, &mut deferred, &mut staged, &mut pending_mi).await.is_none());
+            assert_eq!(carry.len(), 1, "PauseAt/SetMode and subsequent Send must not bypass driver dispatcher via carry");
+            assert_eq!(deferred.len(), 3, "PauseAt, SetMode, and post-SetMode Send must replay in exact arrival order");
+            assert!(session.core.lock().state.queue.iter().any(|q| q.id == "m3"), "post-SetMode Send must still appear queued immediately");
+
+            // Valid-epoch `Ctl::OwnedControl` MUST be buffered into `deferred` (NOT spuriously replied `false`),
+            // whereas stale-epoch `Ctl::OwnedControl` replies `false` immediately.
+            let epoch = session.epoch();
+            let (ok_tx, mut ok_rx) = futures::channel::oneshot::channel();
+            let ctl_ok = Ctl::OwnedControl {
+                manager: std::sync::Weak::new(),
+                epoch,
+                command: Box::new(Command::SetMode { mode: "code".into() }),
+                reply: ok_tx,
+            };
+            assert!(stage_starting_ctl(&session, &sink, &files, Some(ctl_ok), &mut carry, &mut deferred, &mut staged, &mut pending_mi).await.is_none());
+            assert!(ok_rx.try_recv()?.is_none(), "valid-epoch OwnedControl must stay buffered, not spuriously reject as StaleEpoch");
+            assert_eq!(deferred.len(), 4);
+
+            let (stale_tx, mut stale_rx) = futures::channel::oneshot::channel();
+            let ctl_stale = Ctl::OwnedControl {
+                manager: std::sync::Weak::new(),
+                epoch: epoch.saturating_add(1),
+                command: Box::new(Command::SetMode { mode: "code".into() }),
+                reply: stale_tx,
+            };
+            assert!(stage_starting_ctl(&session, &sink, &files, Some(ctl_stale), &mut carry, &mut deferred, &mut staged, &mut pending_mi).await.is_none());
+            assert_eq!(stale_rx.try_recv()?, Some(false), "mismatched-epoch OwnedControl must reject immediately");
+
+            cancel_deferred_ctls(deferred.drain(..));
+            assert_eq!(ok_rx.try_recv()?, Some(false), "cancel_deferred_ctls must answer buffered OwnedControl waiters cleanly on end/fence");
             Ok(())
         })
     }
@@ -10969,10 +11317,9 @@ mod move_note_tests {
             let (session, _files) = test_session_fixture("start-early-1", kind, spec.clone());
             let mut adapter = kind.adapter_in(&spec, None);
             let (stdin_tx, stdin_rx) = crate::memory::queue::unbounded(&crate::memory::owners::CHANNELS);
+            let meta_before = session.core.lock().meta.clone();
 
-            // Seed a synthetic user input write to prove `start_adapter_early` strictly holds native_input back.
-            session.core.lock().writes.push(r#"{"type":"user","message":{"role":"user","content":"blocked"}}"#.to_owned());
-            start_adapter_early(&session, &mut adapter, &stdin_tx).await;
+            let early = start_adapter_early(&session, &mut adapter, &stdin_tx).await;
 
             let mut sent = Vec::new();
             while let Ok(line) = stdin_rx.try_recv() {
@@ -10980,8 +11327,9 @@ mod move_note_tests {
             }
             assert!(!sent.is_empty(), "read-only initialize frame must be sent immediately");
             assert!(sent.iter().any(|l| l.contains("\"initialize\"")), "expected initialize handshake frame: {sent:?}");
-            assert!(sent.iter().all(|l| !l.contains("secret opening prompt") && !l.contains("blocked")), "prompts/native_input must NEVER be sent before founding commits: {sent:?}");
-            assert_eq!(session.core.lock().writes.len(), 1, "native_input write must remain held in core.writes");
+            assert!(sent.iter().all(|l| !l.contains("secret opening prompt")), "prompts/native_input must NEVER be sent before founding commits: {sent:?}");
+            assert_eq!(session.core.lock().meta.modes.len(), meta_before.modes.len(), "start_adapter_early must NOT mutate s.core before founding commits");
+            assert!(!early.meta.modes.is_empty(), "EarlyAdapterStart must capture adapter metadata for post-founding commit");
             Ok(())
         })
     }

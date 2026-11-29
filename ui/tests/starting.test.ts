@@ -20,6 +20,8 @@ const answers: (() => Response)[] = [];
 
 Object.assign(globalThis, {
   WebSocket: Socket,
+  requestAnimationFrame: (fn: () => void) => setImmediate(fn),
+  cancelAnimationFrame: clearImmediate,
   location: { protocol: "http:", host: "localhost", pathname: "/", href: "http://localhost/" },
   document: Object.assign(new EventTarget(), { hidden: false }),
   window: Object.assign(new EventTarget(), {
@@ -224,6 +226,40 @@ await test("start-latency: pending POST suppresses premature WS open and connect
     await settle();
     assert.equal(Socket.all.length, socketsBefore + 1, "WS must connect immediately (0ms delay) once POST resolves");
     assert.ok(Socket.all.at(-1)?.url.includes(sid));
+  } finally {
+    globalThis.fetch = realFetch;
+    off();
+  }
+});
+
+await test("start-latency: failed pending POST settles subscribed SessionStore ready() instead of stranding Suspense", async () => {
+  const sid = id("fail");
+  let releasePost!: (res: Response) => void;
+  const postPromise = new Promise<Response>((resolve) => {
+    releasePost = resolve;
+  });
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = (async (url: string, init?: RequestInit) => {
+    asked.push({ method: init?.method ?? "GET", url, body: init?.body ? JSON.parse(String(init.body)) : undefined });
+    if (init?.method === "POST") return postPromise;
+    return new Response(JSON.stringify({ error: "not found" }), { status: 404 });
+  }) as typeof fetch;
+  const store = sessionStore(sid);
+  const off = (() => {
+    start([sid]);
+    return store.subscribe(() => {});
+  })();
+  try {
+    let settled = false;
+    const readyP = store.ready().then(() => {
+      settled = true;
+    });
+    await settle();
+    assert.equal(settled, false, "ready() waits while POST is in flight");
+    releasePost(new Response(JSON.stringify({ error: "runner unavailable" }), { status: 409 }));
+    await readyP;
+    assert.equal(settled, true, "clearStartPending(ids, false) must settle subscribed store ready()");
+    assert.equal(store.get().conn, "gone");
   } finally {
     globalThis.fetch = realFetch;
     off();

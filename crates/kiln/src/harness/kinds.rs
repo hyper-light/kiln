@@ -606,6 +606,7 @@ async fn watch() {
         }
         // A startup file changed: the shell is asked again, and its PATH's folders watched anew.
         crate::reach::serve::login_stale();
+        super::agentenv::invalidate();
     }
 }
 
