@@ -132,23 +132,45 @@ impl VfsTrace {
         Self::default()
     }
 
-    /// Normalizes a VFS-observed path into canonical `/`-separated form without leading `./` or
-    /// duplicate slashes.
+    /// Normalizes a VFS-observed path into canonical `/`-separated form: translates Windows `\`
+    /// separators to `/`, drops `.` and empty segments, and lexically collapses `..` segments
+    /// without popping past an absolute root (`/` or Windows drive `C:/`).
     pub fn normalize_path(path: &str) -> String {
-        let trimmed = path.trim();
-        let leading_slash = trimmed.starts_with('/');
-        let mut parts: Vec<&str> = Vec::new();
-        for seg in trimmed.split('/') {
-            if seg.is_empty() || seg == "." {
-                continue;
+        let unified = path.trim().replace('\\', "/");
+        let (root, rest) = if let Some(rest) = unified.strip_prefix('/') {
+            ("/".to_owned(), rest)
+        } else {
+            let mut chars = unified.chars();
+            if let (Some(drive), Some(':')) = (chars.next(), chars.next())
+                && drive.is_ascii_alphabetic()
+            {
+                let rest = unified.get(2..).unwrap_or_default().trim_start_matches('/');
+                (format!("{drive}:/"), rest)
+            } else {
+                (String::new(), unified.as_str())
             }
-            parts.push(seg);
-        }
-        if parts.is_empty() {
-            return if leading_slash { "/".to_owned() } else { ".".to_owned() };
+        };
+        let mut parts: Vec<&str> = Vec::new();
+        for seg in rest.split('/') {
+            match seg {
+                "" | "." => {}
+                ".." => match parts.last() {
+                    Some(&last) if last != ".." => {
+                        parts.pop();
+                    }
+                    _ if !root.is_empty() => {}
+                    _ => parts.push(".."),
+                },
+                p => parts.push(p),
+            }
         }
         let joined = parts.join("/");
-        if leading_slash { format!("/{joined}") } else { joined }
+        match (root.is_empty(), joined.is_empty()) {
+            (true, true) => ".".to_owned(),
+            (true, false) => joined,
+            (false, true) => root,
+            (false, false) => format!("{root}{joined}"),
+        }
     }
 
     /// Records a pre-execution read observation. If the path was already created/written earlier
@@ -362,11 +384,12 @@ pub fn strong(weak: &Key, read: &PathSet) -> Key {
     e.finish()
 }
 
-/// A unit's Slates VFS strong key (AD-2, W24-R04): its weak key plus the exact observed read and
-/// write pathsets from Slates VFS tracing, eliminating `.gitignore` blindspots. Any mutation to an
-/// observed `.gitignore`d input or output changes this key deterministically.
-pub fn strong_vfs(weak: &Key, trace: &VfsTrace) -> Key {
-    let mut e = Enc::new("strong-vfs", "");
+/// Full post-execution Slates VFS witness fingerprint (AD-2): hashes `(weak, trace.reads,
+/// trace.writes)` for provenance/audit records. NOT a pre-execution cache lookup key — phase-2
+/// recording and lookup both key strictly over `(weak, reads)` via [`strong`] / [`strong_reads`],
+/// while `trace.writes` enters output identity and early cutoff via [`VfsTrace::writes_digest`].
+pub fn execution_fingerprint(weak: &Key, trace: &VfsTrace) -> Key {
+    let mut e = Enc::new("exec-vfs", "");
     e.0.update(weak.0);
     e.reads(1, &trace.reads);
     e.writes(2, &trace.writes);
@@ -374,7 +397,8 @@ pub fn strong_vfs(weak: &Key, trace: &VfsTrace) -> Key {
 }
 
 /// Phase-2 strong lookup key for a recorded [`VfsTrace`]: re-probes every observed read path
-/// (including `.gitignore`d files) against `now` and hashes `(weak, current_reads)` with [`strong`].
+/// (including `.gitignore`d files) against `now` and hashes `(weak, current_reads)` with [`strong`]
+/// — identical to phase-2 recording (`strong(weak, &trace.reads)`).
 pub fn strong_reads(weak: &Key, trace: &VfsTrace, now: &dyn Fn(&str) -> Read) -> Key {
     let reprobed = trace.reprobe_reads(now);
     strong(weak, &reprobed)
@@ -617,38 +641,27 @@ mod tests {
         // `.gitignore`d generated codegen file read by the step (invisible to `git status`).
         t1.record_read("target/codegen/.gitignored_schema.rs", Read::File("sha256:gen1".into()));
         t1.record_read(".env.local", Read::Absent);
-        // `.gitignore`d output written by the step.
-        t1.record_write("./dist/.gitignored_bundle.js", Write::File("sha256:out1".into()));
-        // Reading back its own freshly written output must not register as an external input read.
-        t1.record_read("dist/.gitignored_bundle.js", Read::File("sha256:out1".into()));
+        // `.gitignore`d output written by the step (using Windows backslash + `..` traversal).
+        t1.record_write("dist\\sub\\..\\.gitignored_bundle.js", Write::File("sha256:out1".into()));
+        // Reading back its own freshly written output via POSIX/relative spelling must not
+        // register as an external input read.
+        t1.record_read("./dist/.gitignored_bundle.js", Read::File("sha256:out1".into()));
         assert!(!t1.reads.contains_key("dist/.gitignored_bundle.js"));
+        assert!(t1.writes.contains_key("dist/.gitignored_bundle.js"));
         assert!(t1.reads.contains_key("src/lib.rs"));
 
-        let k1 = strong_vfs(&w, &t1);
-        assert_ne!(k1, w, "strong-vfs is its own domain");
-        assert_ne!(k1, strong(&w, &t1.reads), "strong-vfs separates reads+writes from reads-only");
-
-        // Mutating the `.gitignore`d input file invalidates the strong key (0 stale hits).
-        let mut t_in = t1.clone();
-        t_in.reads.insert("target/codegen/.gitignored_schema.rs".into(), Read::File("sha256:gen2".into()));
-        assert_ne!(k1, strong_vfs(&w, &t_in), "mutated .gitignore'd input must invalidate strong key");
-
-        // Creating a previously absent `.gitignore`d probe (`.env.local`) invalidates the strong key.
-        let mut t_env = t1.clone();
-        t_env.reads.insert(".env.local".into(), Read::File("sha256:secret-override".into()));
-        assert_ne!(k1, strong_vfs(&w, &t_env), "newly present .gitignore'd probe must invalidate strong key");
-
-        // Mutating a `.gitignore`d output changes both `strong_vfs` and `writes_digest`.
-        let mut t_out = t1.clone();
-        t_out.record_write("dist/.gitignored_bundle.js", Write::File("sha256:out2".into()));
-        assert_ne!(k1, strong_vfs(&w, &t_out), "mutated .gitignore'd output must invalidate strong key");
-        assert_ne!(t1.writes_digest(), t_out.writes_digest());
-
-        // Phase-2 lookup re-probes `.gitignore`d read paths against the live workspace state.
+        // Phase-2 recording strong key == Phase-2 lookup strong_reads on unchanged workspace.
+        let recorded = strong(&w, &t1.reads);
         let unchanged = |p: &str| t1.reads.get(p).cloned().unwrap_or(Read::Absent);
         assert!(t1.reads_still_match(&unchanged));
-        assert_eq!(strong_reads(&w, &t1, &unchanged), strong(&w, &t1.reads));
+        assert_eq!(strong_reads(&w, &t1, &unchanged), recorded, "two-phase VFS lookup must match recorded strong key");
 
+        // Post-execution witness fingerprint is strictly distinct from the lookup key.
+        let witness = execution_fingerprint(&w, &t1);
+        assert_ne!(witness, w, "execution fingerprint is its own domain");
+        assert_ne!(witness, recorded, "execution fingerprint is distinct from phase-2 lookup key");
+
+        // Mutating the `.gitignore`d input file invalidates the strong lookup key (0 stale hits).
         let mutated = |p: &str| {
             if p == "target/codegen/.gitignored_schema.rs" {
                 Read::File("sha256:gen2".into())
@@ -657,7 +670,33 @@ mod tests {
             }
         };
         assert!(!t1.reads_still_match(&mutated));
-        assert_ne!(strong_reads(&w, &t1, &mutated), strong_reads(&w, &t1, &unchanged));
+        assert_ne!(strong_reads(&w, &t1, &mutated), recorded, "mutated .gitignore'd input must invalidate strong key");
+
+        // Creating a previously absent `.gitignore`d probe (`.env.local`) invalidates the strong key.
+        let env_created = |p: &str| {
+            if p == ".env.local" {
+                Read::File("sha256:secret-override".into())
+            } else {
+                t1.reads.get(p).cloned().unwrap_or(Read::Absent)
+            }
+        };
+        assert_ne!(strong_reads(&w, &t1, &env_created), recorded, "newly present .gitignore'd probe must invalidate strong key");
+
+        // Mutating a `.gitignore`d output changes both `writes_digest` and `execution_fingerprint`,
+        // while keeping the input-only strong lookup key stable.
+        let mut t_out = t1.clone();
+        t_out.record_write("dist/.gitignored_bundle.js", Write::File("sha256:out2".into()));
+        assert_eq!(strong(&w, &t_out.reads), recorded);
+        assert_ne!(t1.writes_digest(), t_out.writes_digest());
+        assert_ne!(witness, execution_fingerprint(&w, &t_out));
+
+        // Windows backslash & `..` traversal normalization.
+        assert_eq!(VfsTrace::normalize_path("dist\\out"), "dist/out");
+        assert_eq!(VfsTrace::normalize_path("src\\.gen.rs"), "src/.gen.rs");
+        assert_eq!(VfsTrace::normalize_path("dist/sub/../a.js"), "dist/a.js");
+        assert_eq!(VfsTrace::normalize_path("/a/b/../../.."), "/");
+        assert_eq!(VfsTrace::normalize_path("C:\\work\\sub\\..\\a.rs"), "C:/work/a.rs");
+        assert_eq!(VfsTrace::normalize_path("../outside/file.rs"), "../outside/file.rs");
 
         // Sequential merge keeps earlier external reads and drops reads of earlier writes.
         let mut downstream = VfsTrace::new();
@@ -670,9 +709,10 @@ mod tests {
         assert!(merged.reads.contains_key("target/codegen/.extra_ignored"));
         assert!(merged.writes.contains_key("dist/final.tar"));
 
-        // JSON round-trip preserves exact strong key.
+        // JSON round-trip preserves exact strong key & execution fingerprint.
         let back: VfsTrace = serde_json::from_str(&serde_json::to_string(&t1)?)?;
-        assert_eq!(strong_vfs(&w, &back), k1);
+        assert_eq!(strong(&w, &back.reads), recorded);
+        assert_eq!(execution_fingerprint(&w, &back), witness);
         Ok(())
     }
 }

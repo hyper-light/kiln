@@ -1050,8 +1050,8 @@ mod cow_and_cutoff_tests {
         if let Op::Exec(e) = &op1 {
             let bindings = e.cow_bindings("acme/app", "ci#rust", "sha256:default-tc").map_err(|err| err.to_string())?;
             assert_eq!(bindings.len(), 2);
-            assert_eq!(bindings.first().map(|b| (b.policy, b.key.cache_id.as_str())), Some((CowPromotionPolicy::CasLww, "rust-target")));
-            assert_eq!(bindings.get(1).map(|b| (b.policy, b.key.cache_id.as_str())), Some((CowPromotionPolicy::AppendUnion, "cargo-home")));
+            assert_eq!(bindings.first().map(|b| (b.policy, b.key.cache_id())), Some((CowPromotionPolicy::CasLww, "rust-target")));
+            assert_eq!(bindings.get(1).map(|b| (b.policy, b.key.cache_id())), Some((CowPromotionPolicy::AppendUnion, "cargo-home")));
         }
 
         // Unsupported `darwin/amd64` exec is rejected when extracting CoW bindings.

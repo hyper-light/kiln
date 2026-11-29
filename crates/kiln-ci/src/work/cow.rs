@@ -34,12 +34,21 @@ use super::key::{Key, VERSION};
 pub const SUPPORTED_TARGETS: [(&str, &str); 5] = [("linux", "amd64"), ("linux", "arm64"), ("darwin", "arm64"), ("windows", "amd64"), ("windows", "arm64")];
 
 /// Default threshold below which a cache is materialized eagerly (64 MiB).
+///
+/// Provisional default (AD-2): below 64 MiB a single bulk fetch beats per-page FUSE/lazy-mount
+/// context-switch overhead; Wave 2 runners override this per profile once measured.
 pub const DEFAULT_EAGER_THRESHOLD_BYTES: u64 = 64 << 20;
 
 /// Default background sequential prefetch cap per leg (2 GiB).
+///
+/// Provisional default (AD-2): bounds background LAN/CAS prefetch amplification per concurrent leg
+/// while covering typical incremental compiler `target/` hot sets; tunable via [`PrefetchPolicy`].
 pub const DEFAULT_MAX_PREFETCH_BYTES: u64 = 2 << 30;
 
-/// Default maximum concurrent chunk fetches during hybrid prefetch.
+/// Default maximum concurrent chunk fetches during hybrid prefetch (8 streams).
+///
+/// Provisional default (AD-2): matches typical QUIC/HTTP2 concurrent stream pipelining without
+/// saturating runner memory or host I/O; tunable via [`PrefetchPolicy`].
 pub const DEFAULT_MAX_CONCURRENT_CHUNKS: usize = 8;
 
 /// Why a CoW cache operation was refused.
@@ -49,12 +58,16 @@ pub enum CowError {
     UnsupportedPlatform { os: String, arch: String },
     #[error("CoW cache key field `{0}` must not be empty")]
     EmptyField(&'static str),
+    #[error("CoW cache key field `{0}` must not have leading or trailing whitespace")]
+    UntrimmedField(&'static str),
     #[error("invalid CoW transaction transition from `{from}` on `{action}`")]
     InvalidTransition { from: &'static str, action: &'static str },
     #[error("domain `{actor}` cannot read CoW cache owned by `{owner}` (W24-R21, AD-2)")]
     ReadDenied { actor: String, owner: String },
     #[error("domain `{actor}` cannot write/promote into CoW cache owned by `{target}` (W24-R21, AD-2)")]
     UntrustedWrite { actor: String, target: String },
+    #[error("read-only CoW cache mount cannot promote writes back to head (AD-2)")]
+    ReadOnlyMount,
     #[error("append-union conflict at `{path}`: existing digest `{existing}` differs from incoming `{incoming}`")]
     AppendConflict { path: String, existing: String, incoming: String },
     #[error("CoW snapshot verification failed: {0}")]
@@ -80,21 +93,43 @@ pub fn normalize_target(os: &str, arch: &str) -> Result<(String, String), CowErr
     }
 }
 
+#[derive(Deserialize)]
+struct RawCowCacheKey {
+    repo: String,
+    lane: String,
+    os: String,
+    arch: String,
+    toolchain_digest: String,
+    cache_id: String,
+}
+
 /// Canonical identity of a transactional CoW cache head (AD-2): explicitly keys toolchain digest
 /// and OS/arch so cross-toolchain or cross-arch reuse/corruption is structurally impossible.
+///
+/// Fields are validated and normalized at construction ([`CowCacheKey::new`]) and deserialization
+/// (`#[serde(try_from = "RawCowCacheKey")]`), so unnormalized targets (e.g. `macos/aarch64`) or
+/// unsupported targets (`darwin/amd64`) can never be constructed or deserialized.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(try_from = "RawCowCacheKey")]
 pub struct CowCacheKey {
-    pub repo: String,
-    pub lane: String,
-    pub os: String,
-    pub arch: String,
-    pub toolchain_digest: String,
-    pub cache_id: String,
+    repo: String,
+    lane: String,
+    os: String,
+    arch: String,
+    toolchain_digest: String,
+    cache_id: String,
+}
+
+impl TryFrom<RawCowCacheKey> for CowCacheKey {
+    type Error = CowError;
+    fn try_from(r: RawCowCacheKey) -> Result<Self, Self::Error> {
+        CowCacheKey::new(r.repo, r.lane, &r.os, &r.arch, r.toolchain_digest, r.cache_id)
+    }
 }
 
 impl CowCacheKey {
     /// Builds and validates a [`CowCacheKey`], normalizing `(os, arch)` and rejecting unsupported
-    /// targets (including Intel macOS `darwin/amd64`) and empty fields.
+    /// targets (including Intel macOS `darwin/amd64`), empty fields, and untrimmed whitespace.
     pub fn new(
         repo: impl Into<String>,
         lane: impl Into<String>,
@@ -109,33 +144,66 @@ impl CowCacheKey {
         Ok(key)
     }
 
-    /// Validates all required fields and target platform support.
+    pub fn repo(&self) -> &str {
+        &self.repo
+    }
+
+    pub fn lane(&self) -> &str {
+        &self.lane
+    }
+
+    pub fn os(&self) -> &str {
+        &self.os
+    }
+
+    pub fn arch(&self) -> &str {
+        &self.arch
+    }
+
+    pub fn toolchain_digest(&self) -> &str {
+        &self.toolchain_digest
+    }
+
+    pub fn cache_id(&self) -> &str {
+        &self.cache_id
+    }
+
+    /// Validates all required fields (non-empty, trimmed) and canonical target platform support.
     pub fn validate(&self) -> Result<(), CowError> {
         for (name, val) in [("repo", &self.repo), ("lane", &self.lane), ("toolchain_digest", &self.toolchain_digest), ("cache_id", &self.cache_id)] {
             if val.trim().is_empty() {
                 return Err(CowError::EmptyField(name));
             }
+            if val != val.trim() {
+                return Err(CowError::UntrimmedField(name));
+            }
         }
-        let _ = normalize_target(&self.os, &self.arch)?;
+        let (os, arch) = normalize_target(&self.os, &self.arch)?;
+        if self.os != os || self.arch != arch {
+            return Err(CowError::UnsupportedPlatform { os: self.os.clone(), arch: self.arch.clone() });
+        }
         Ok(())
     }
 
     /// Canonical SHA-256 fingerprint over all tagged, length-prefixed fields under [`VERSION`].
+    /// Normalizes `(os, arch)` and trims fields as defense-in-depth so equivalent keys always hash
+    /// identically.
     pub fn digest(&self) -> Key {
         fn put(h: &mut Sha256, tag: u8, s: &str) {
             h.update([tag]);
             h.update((s.len() as u64).to_be_bytes());
             h.update(s.as_bytes());
         }
+        let (os, arch) = normalize_target(&self.os, &self.arch).unwrap_or_else(|_| (self.os.trim().to_ascii_lowercase(), self.arch.trim().to_ascii_lowercase()));
         let mut h = Sha256::new();
         put(&mut h, 0, VERSION);
         put(&mut h, 0, "cow-cache");
-        put(&mut h, 1, &self.repo);
-        put(&mut h, 2, &self.lane);
-        put(&mut h, 3, &self.os);
-        put(&mut h, 4, &self.arch);
-        put(&mut h, 5, &self.toolchain_digest);
-        put(&mut h, 6, &self.cache_id);
+        put(&mut h, 1, self.repo.trim());
+        put(&mut h, 2, self.lane.trim());
+        put(&mut h, 3, &os);
+        put(&mut h, 4, &arch);
+        put(&mut h, 5, self.toolchain_digest.trim());
+        put(&mut h, 6, self.cache_id.trim());
         Key(h.finalize().into())
     }
 }
@@ -144,8 +212,13 @@ impl CowCacheKey {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CowPromotionPolicy {
-    /// Atomic compare-and-swap last-writer-wins whole-snapshot swap: default for mutable compiler
-    /// trees (`target/`, `build/`) where blending files across concurrent runs would corrupt state.
+    /// Atomic whole-snapshot last-writer-wins head swap: default for mutable compiler trees
+    /// (`target/`, `build/`) where blending files across concurrent runs would corrupt state.
+    ///
+    /// When a concurrent exit-0 leg commits after `base_generation` advanced, `CasLww` does not
+    /// fail the promotion or merge trees: it atomically swaps the head pointer to the newer
+    /// complete verified snapshot and records the replaced head in `superseded_generation` (while
+    /// keeping the older snapshot's chunks pinned until its active leases finish).
     #[default]
     CasLww,
     /// Deterministic commutative append-only union merge over immutable `(path -> digest)` entries:
@@ -388,6 +461,7 @@ pub enum DiscardReason {
     Crash(String),
     NonZeroExit(i32),
     UntrustedLeg { actor: String, target: String },
+    ReadOnlyMount,
     VerificationFailed(String),
     AppendConflict { path: String, existing: String, incoming: String },
 }
@@ -466,7 +540,11 @@ pub struct CowTransaction {
     pub base_generation: u64,
     /// Head snapshot digest observed at fork time (`None` when forked cold).
     pub base_digest: Option<String>,
-    /// True when the leg reads from a higher trust domain via throwaway clone (writeback forbidden).
+    /// True when the mount itself was requested read-only (`MountKind::CowCache { readonly: true }`).
+    #[serde(default)]
+    pub readonly: bool,
+    /// True when the leg reads via a throwaway clone (untrusted cross-domain read or read-only
+    /// mount — writeback forbidden).
     pub throwaway: bool,
     pub state: TxState,
     pub leased_chunks: BTreeSet<String>,
@@ -484,12 +562,15 @@ impl CowTransaction {
 
     /// Whether this transaction is authorized to promote back to `owner_domain`.
     pub fn may_promote(&self) -> bool {
-        !self.throwaway && self.actor_domain.may_write(&self.owner_domain)
+        !self.throwaway && !self.readonly && self.actor_domain.may_write(&self.owner_domain)
     }
 
     /// Transitions `Forked -> Verified` on exit-0 trusted verified legs, or `Forked -> Discarded`
-    /// on crash, non-zero exit, untrusted leg, or verification failure. Returns `Ok(true)` when
-    /// ready for atomic promotion, `Ok(false)` when discarded.
+    /// on crash, non-zero exit, untrusted leg, read-only mount, or verification failure. Returns
+    /// `Ok(true)` when ready for atomic promotion, `Ok(false)` when discarded.
+    ///
+    /// Callers using [`CowStore`] should prefer [`CowStore::verify`] or [`CowStore::complete`] (or
+    /// follow a `false` return with [`CowStore::abort`]) so pinned chunk leases are released.
     pub fn verify(&mut self, exit: LegExit, verification: VerifyOutcome) -> Result<bool, CowError> {
         if !matches!(self.state, TxState::Forked) {
             return Err(CowError::InvalidTransition { from: self.state.name(), action: "verify" });
@@ -506,7 +587,12 @@ impl CowTransaction {
             LegExit::Exited(_) => {}
         }
         if !self.may_promote() {
-            self.state = TxState::Discarded(DiscardReason::UntrustedLeg { actor: self.actor_domain.label(), target: self.owner_domain.label() });
+            let reason = if !self.actor_domain.may_write(&self.owner_domain) {
+                DiscardReason::UntrustedLeg { actor: self.actor_domain.label(), target: self.owner_domain.label() }
+            } else {
+                DiscardReason::ReadOnlyMount
+            };
+            self.state = TxState::Discarded(reason);
             return Ok(false);
         }
         match verification {
@@ -569,14 +655,17 @@ impl CowStore {
     }
 
     /// Forks a new [`CowTransaction`] from the current promoted head of `(key, owner_domain)` (or
-    /// cold if none exists yet), enforcing trust read rules, planning hybrid prefetch, and pinning
-    /// all snapshot + prefetch chunk leases against mid-leg eviction.
+    /// cold if none exists yet), enforcing trust read rules and `readonly` mount semantics,
+    /// planning hybrid prefetch, and pinning all snapshot + prefetch chunk leases against mid-leg
+    /// eviction.
+    #[allow(clippy::too_many_arguments)]
     pub fn fork(
         &mut self,
         key: CowCacheKey,
         owner_domain: TrustDomain,
         actor_domain: TrustDomain,
         policy: CowPromotionPolicy,
+        readonly: bool,
         chunks: &[ChunkInfo],
         now_ms: i64,
     ) -> Result<CowTransaction, CowError> {
@@ -584,7 +673,7 @@ impl CowStore {
         if !actor_domain.may_read(&owner_domain) {
             return Err(CowError::ReadDenied { actor: actor_domain.label(), owner: owner_domain.label() });
         }
-        let throwaway = actor_domain.requires_throwaway_clone(&owner_domain) || !actor_domain.may_write(&owner_domain);
+        let throwaway = readonly || actor_domain.requires_throwaway_clone(&owner_domain) || !actor_domain.may_write(&owner_domain);
         let key_digest = key.digest();
         let (base_generation, base_digest, base_chunks) = match self.heads.get(&(key_digest, owner_domain.clone())) {
             Some(head) => (head.generation, Some(head.digest.clone()), head.chunks.clone()),
@@ -595,30 +684,59 @@ impl CowStore {
         leased_chunks.extend(prefetch.prefetch_order.iter().cloned());
         leased_chunks.extend(prefetch.lazy_chunks.iter().cloned());
 
-        self.seq = self.seq.saturating_add(1);
+        self.seq = self.seq.wrapping_add(1);
+        if self.seq == 0 {
+            self.seq = 1;
+        }
         let id = format!("cow-tx-{}", self.seq);
         self.leases.pin(&id, leased_chunks.iter().cloned(), now_ms);
 
-        Ok(CowTransaction { id, key, policy, owner_domain, actor_domain, base_generation, base_digest, throwaway, state: TxState::Forked, leased_chunks, prefetch })
+        Ok(CowTransaction { id, key, policy, owner_domain, actor_domain, base_generation, base_digest, readonly, throwaway, state: TxState::Forked, leased_chunks, prefetch })
+    }
+
+    /// Verifies `tx` and immediately releases its pinned chunk leases if verification discards it.
+    pub fn verify(&mut self, tx: &mut CowTransaction, exit: LegExit, verification: VerifyOutcome) -> Result<bool, CowError> {
+        let ready = tx.verify(exit, verification)?;
+        if !ready {
+            self.leases.release(&tx.id);
+        }
+        Ok(ready)
     }
 
     /// Atomically promotes a `Verified` transaction to the cache head according to `tx.policy` and
-    /// releases its chunk leases. Refuses unverified, discarded, already-promoted, or untrusted
-    /// transactions without mutating the head.
+    /// releases its chunk leases. Re-validates `tx.key` and `snapshot_digest` as defense-in-depth,
+    /// and refuses unverified, discarded, already-promoted, read-only, or untrusted transactions
+    /// without mutating the head.
     pub fn promote(&mut self, tx: &mut CowTransaction, new_chunks: BTreeSet<String>) -> Result<&CowSnapshot, CowError> {
+        if let Err(e) = tx.key.validate() {
+            self.leases.release(&tx.id);
+            return Err(e);
+        }
         let (snapshot_digest, added_entries) = match &tx.state {
             TxState::Verified { snapshot_digest, added_entries } => (snapshot_digest.clone(), added_entries.clone()),
             other => return Err(CowError::InvalidTransition { from: other.name(), action: "promote" }),
         };
+        if snapshot_digest.trim().is_empty() {
+            self.leases.release(&tx.id);
+            tx.state = TxState::Discarded(DiscardReason::VerificationFailed("empty snapshot digest".into()));
+            return Err(CowError::VerificationFailed("empty snapshot digest".into()));
+        }
         if !tx.may_promote() {
             self.leases.release(&tx.id);
-            tx.state = TxState::Discarded(DiscardReason::UntrustedLeg { actor: tx.actor_domain.label(), target: tx.owner_domain.label() });
-            return Err(CowError::UntrustedWrite { actor: tx.actor_domain.label(), target: tx.owner_domain.label() });
+            if !tx.actor_domain.may_write(&tx.owner_domain) {
+                tx.state = TxState::Discarded(DiscardReason::UntrustedLeg { actor: tx.actor_domain.label(), target: tx.owner_domain.label() });
+                return Err(CowError::UntrustedWrite { actor: tx.actor_domain.label(), target: tx.owner_domain.label() });
+            }
+            tx.state = TxState::Discarded(DiscardReason::ReadOnlyMount);
+            return Err(CowError::ReadOnlyMount);
         }
 
         let map_key = (tx.key.digest(), tx.owner_domain.clone());
         let existing = self.heads.get(&map_key).cloned();
-        let next_gen = existing.as_ref().map_or(1, |h| h.generation.saturating_add(1));
+        let next_gen = match &existing {
+            None => 1,
+            Some(h) => h.generation.checked_add(1).ok_or(CowError::InvalidTransition { from: "verified", action: "generation_overflow" })?,
+        };
         let superseded_generation = existing.as_ref().filter(|h| h.generation != tx.base_generation).map(|h| h.generation);
 
         let next_snapshot = match tx.policy {
@@ -648,20 +766,25 @@ impl CowStore {
         self.heads.get(&map_key).ok_or(CowError::InvalidTransition { from: "promoted", action: "read_head" })
     }
 
-    /// Aborts a transaction, discarding its dirty clone and releasing its chunk leases.
+    /// Aborts a transaction (or finishes cleanup for one already discarded via
+    /// [`CowTransaction::verify`]), always releasing its pinned chunk leases. Refuses only an
+    /// already `Promoted` transaction.
     pub fn abort(&mut self, tx: &mut CowTransaction, reason: DiscardReason) -> Result<(), CowError> {
-        tx.discard(reason)?;
+        if matches!(tx.state, TxState::Promoted { .. }) {
+            return Err(CowError::InvalidTransition { from: tx.state.name(), action: "abort" });
+        }
         self.leases.release(&tx.id);
+        if !matches!(tx.state, TxState::Discarded(_)) {
+            tx.discard(reason)?;
+        }
         Ok(())
     }
 
     /// Runs `verify` and then either `promote` (on trusted exit 0 + verified) or releases leases
     /// cleanly on discard.
     pub fn complete(&mut self, tx: &mut CowTransaction, exit: LegExit, verification: VerifyOutcome, new_chunks: BTreeSet<String>) -> Result<TxState, CowError> {
-        if tx.verify(exit, verification)? {
+        if self.verify(tx, exit, verification)? {
             let _ = self.promote(tx, new_chunks)?;
-        } else {
-            self.leases.release(&tx.id);
         }
         Ok(tx.state.clone())
     }
@@ -681,21 +804,64 @@ mod tests {
     fn ad2_cow_cache_key_targets_and_darwin_amd64_rejection() -> Result<(), CowError> {
         for (os, arch) in SUPPORTED_TARGETS {
             let k = key(os, arch, "sha256:rustc-1.91", "target")?;
-            assert_eq!((k.os.as_str(), k.arch.as_str()), (os, arch));
+            assert_eq!((k.os(), k.arch()), (os, arch));
         }
         // Aliases normalize to canonical targets.
         let mac = key("macos", "aarch64", "sha256:rustc-1.91", "target")?;
-        assert_eq!((mac.os.as_str(), mac.arch.as_str()), ("darwin", "arm64"));
+        assert_eq!((mac.os(), mac.arch()), ("darwin", "arm64"));
         let lin = key("Linux", "x86_64", "sha256:rustc-1.91", "target")?;
-        assert_eq!((lin.os.as_str(), lin.arch.as_str()), ("linux", "amd64"));
+        assert_eq!((lin.os(), lin.arch()), ("linux", "amd64"));
 
         // Intel macOS (`darwin/amd64` / `macos/x86_64`) is explicitly unsupported.
         for (os, arch) in [("darwin", "amd64"), ("macos", "x86_64"), ("darwin", "x64"), ("plan9", "amd64")] {
             assert!(matches!(key(os, arch, "sha256:rustc-1.91", "target"), Err(CowError::UnsupportedPlatform { .. })), "{os}/{arch}");
         }
-        // Empty fields are refused.
+        // Empty and untrimmed fields are refused.
         assert!(matches!(CowCacheKey::new("", "lane", "linux", "amd64", "tc", "id"), Err(CowError::EmptyField("repo"))));
         assert!(matches!(CowCacheKey::new("repo", "lane", "linux", "amd64", "", "id"), Err(CowError::EmptyField("toolchain_digest"))));
+        assert!(matches!(CowCacheKey::new(" acme/app", "lane", "linux", "amd64", "tc", "id"), Err(CowError::UntrimmedField("repo"))));
+        assert!(matches!(CowCacheKey::new("acme/app", "lane ", "linux", "amd64", "tc", "id"), Err(CowError::UntrimmedField("lane"))));
+        assert!(matches!(CowCacheKey::new("acme/app", "lane", "linux", "amd64", "tc", " target"), Err(CowError::UntrimmedField("cache_id"))));
+
+        // Deserializing alias `"macos"/"aarch64"` normalizes to `"darwin"/"arm64"` and matches
+        // the canonical key's digest byte-for-byte.
+        let deser_alias: CowCacheKey = serde_json::from_str(
+            r#"{"repo":"acme/app","lane":"ci.yaml#rust","os":"macos","arch":"aarch64","toolchain_digest":"sha256:rustc-1.91","cache_id":"target"}"#,
+        )
+        .map_err(|_| CowError::EmptyField("serde"))?;
+        let canonical_mac = key("darwin", "arm64", "sha256:rustc-1.91", "target")?;
+        assert_eq!(deser_alias, canonical_mac);
+        assert_eq!(deser_alias.digest(), canonical_mac.digest());
+
+        // Deserializing unsupported `darwin/amd64` or untrimmed fields is rejected at serde boundary.
+        let bad_darwin: Result<CowCacheKey, _> = serde_json::from_str(
+            r#"{"repo":"acme/app","lane":"ci.yaml#rust","os":"darwin","arch":"amd64","toolchain_digest":"sha256:rustc-1.91","cache_id":"target"}"#,
+        );
+        assert!(bad_darwin.is_err(), "darwin/amd64 must fail deserialization");
+        let bad_macos_x64: Result<CowCacheKey, _> = serde_json::from_str(
+            r#"{"repo":"acme/app","lane":"ci.yaml#rust","os":"macos","arch":"x86_64","toolchain_digest":"sha256:rustc-1.91","cache_id":"target"}"#,
+        );
+        assert!(bad_macos_x64.is_err(), "macos/x86_64 must fail deserialization");
+        let bad_tx: Result<CowTransaction, _> = serde_json::from_str(
+            r#"{"id":"tx-1","key":{"repo":"acme/app","lane":"ci","os":"darwin","arch":"amd64","toolchain_digest":"tc","cache_id":"target"},"policy":"cas_lww","owner_domain":{"trusted":"main"},"actor_domain":{"trusted":"main"},"base_generation":0,"base_digest":null,"readonly":false,"throwaway":false,"state":{"state":"verified","snapshot_digest":"sha256:bad","added_entries":{}},"leased_chunks":[],"prefetch":{"mode":"eager","prefetch_order":[],"lazy_chunks":[],"prefetch_bytes":0,"total_bytes":0,"max_concurrent_chunks":1}}"#,
+        );
+        assert!(bad_tx.is_err(), "CowTransaction with darwin/amd64 key must fail deserialization");
+
+        // Defense-in-depth: even an in-memory tampered tx with `darwin/amd64` or an empty
+        // `snapshot_digest` is refused by `CowStore::promote` without touching store heads.
+        let mut store = CowStore::new(PrefetchPolicy::default());
+        let main = TrustDomain::Trusted("main".into());
+        let mut tampered_platform = store.fork(canonical_mac.clone(), main.clone(), main.clone(), CowPromotionPolicy::CasLww, false, &[], 100)?;
+        assert!(store.verify(&mut tampered_platform, LegExit::Exited(0), VerifyOutcome::Ok { snapshot_digest: "sha256:ok".into(), added_entries: BTreeMap::new() })?);
+        tampered_platform.key.arch = "amd64".into();
+        assert!(matches!(store.promote(&mut tampered_platform, BTreeSet::new()), Err(CowError::UnsupportedPlatform { .. })));
+        assert!(store.head(&canonical_mac, &main).is_none());
+
+        let mut tampered_empty_digest = store.fork(canonical_mac.clone(), main.clone(), main.clone(), CowPromotionPolicy::CasLww, false, &[], 200)?;
+        tampered_empty_digest.state = TxState::Verified { snapshot_digest: "   ".into(), added_entries: BTreeMap::new() };
+        assert!(matches!(store.promote(&mut tampered_empty_digest, BTreeSet::new()), Err(CowError::VerificationFailed(_))));
+        assert!(matches!(tampered_empty_digest.state, TxState::Discarded(DiscardReason::VerificationFailed(_))));
+        assert!(store.head(&canonical_mac, &main).is_none());
 
         // Cross-toolchain / cross-arch / cross-cache-id keys never collide.
         let a = key("linux", "amd64", "sha256:rustc-1.91", "target")?;
@@ -717,13 +883,13 @@ mod tests {
         let k = key("linux", "amd64", "sha256:rustc-1.91", "target")?;
 
         // Initial exit-0 trusted run promotes generation 1.
-        let mut tx0 = store.fork(k.clone(), main.clone(), main.clone(), CowPromotionPolicy::CasLww, &[], 1_000)?;
+        let mut tx0 = store.fork(k.clone(), main.clone(), main.clone(), CowPromotionPolicy::CasLww, false, &[], 1_000)?;
         let st0 = store.complete(&mut tx0, LegExit::Exited(0), VerifyOutcome::Ok { snapshot_digest: "sha256:good-v1".into(), added_entries: BTreeMap::new() }, BTreeSet::from(["c1".into()]))?;
         assert!(matches!(st0, TxState::Promoted { generation: 1, .. }));
         let before = store.head(&k, &main).cloned();
 
         // Mid-run SIGKILL crash -> Discarded, head untouched, leases released.
-        let mut tx_crash = store.fork(k.clone(), main.clone(), main.clone(), CowPromotionPolicy::CasLww, &[], 2_000)?;
+        let mut tx_crash = store.fork(k.clone(), main.clone(), main.clone(), CowPromotionPolicy::CasLww, false, &[], 2_000)?;
         assert!(store.leases().is_pinned("c1", 2_000, LEASE_TTL_MS));
         let st_crash = store.complete(&mut tx_crash, LegExit::Crashed("SIGKILL".into()), VerifyOutcome::Ok { snapshot_digest: "sha256:corrupt".into(), added_entries: BTreeMap::new() }, BTreeSet::new())?;
         assert_eq!(st_crash, TxState::Discarded(DiscardReason::Crash("SIGKILL".into())));
@@ -731,21 +897,67 @@ mod tests {
         assert!(!store.leases().is_pinned("c1", 2_000, LEASE_TTL_MS), "crash releases leases");
 
         // Non-zero exit -> Discarded, head untouched.
-        let mut tx_fail = store.fork(k.clone(), main.clone(), main.clone(), CowPromotionPolicy::CasLww, &[], 3_000)?;
+        let mut tx_fail = store.fork(k.clone(), main.clone(), main.clone(), CowPromotionPolicy::CasLww, false, &[], 3_000)?;
         let st_fail = store.complete(&mut tx_fail, LegExit::Exited(101), VerifyOutcome::Ok { snapshot_digest: "sha256:broken".into(), added_entries: BTreeMap::new() }, BTreeSet::new())?;
         assert_eq!(st_fail, TxState::Discarded(DiscardReason::NonZeroExit(101)));
         assert_eq!(store.head(&k, &main), before.as_ref());
 
         // Exit 0 with verification failure -> Discarded, head untouched.
-        let mut tx_bad = store.fork(k.clone(), main.clone(), main.clone(), CowPromotionPolicy::CasLww, &[], 4_000)?;
+        let mut tx_bad = store.fork(k.clone(), main.clone(), main.clone(), CowPromotionPolicy::CasLww, false, &[], 4_000)?;
         let st_bad = store.complete(&mut tx_bad, LegExit::Exited(0), VerifyOutcome::Failed("truncated rlib".into()), BTreeSet::new())?;
         assert_eq!(st_bad, TxState::Discarded(DiscardReason::VerificationFailed("truncated rlib".into())));
         assert_eq!(store.head(&k, &main), before.as_ref());
 
-        // Illegal state transition: promoting a Forked or Discarded tx is refused.
-        let mut tx_raw = store.fork(k.clone(), main.clone(), main.clone(), CowPromotionPolicy::CasLww, &[], 5_000)?;
+        // Calling `tx.verify(...)` directly transitions to Discarded; calling `store.abort`
+        // afterwards MUST still succeed and release pinned chunk leases (no lease leak!).
+        let mut tx_direct = store.fork(k.clone(), main.clone(), main.clone(), CowPromotionPolicy::CasLww, false, &[], 4_500)?;
+        assert!(store.leases().is_pinned("c1", 4_500, LEASE_TTL_MS));
+        let ready = tx_direct.verify(LegExit::Exited(1), VerifyOutcome::Ok { snapshot_digest: "sha256:nope".into(), added_entries: BTreeMap::new() })?;
+        assert!(!ready);
+        assert_eq!(tx_direct.state, TxState::Discarded(DiscardReason::NonZeroExit(1)));
+        assert!(store.leases().is_pinned("c1", 4_500, LEASE_TTL_MS), "direct tx.verify doesn't own the store");
+        store.abort(&mut tx_direct, DiscardReason::NonZeroExit(1))?;
+        assert!(!store.leases().is_pinned("c1", 4_500, LEASE_TTL_MS), "abort releases leases even for an already-discarded tx");
+        assert_eq!(tx_direct.state, TxState::Discarded(DiscardReason::NonZeroExit(1)));
+
+        // Illegal state transition: promoting a Forked or Discarded tx is refused; aborting a Promoted tx is refused.
+        let mut tx_raw = store.fork(k.clone(), main.clone(), main.clone(), CowPromotionPolicy::CasLww, false, &[], 5_000)?;
         assert!(matches!(store.promote(&mut tx_raw, BTreeSet::new()), Err(CowError::InvalidTransition { from: "forked", action: "promote" })));
         assert!(matches!(store.promote(&mut tx_bad, BTreeSet::new()), Err(CowError::InvalidTransition { from: "discarded", action: "promote" })));
+        assert!(matches!(store.abort(&mut tx0, DiscardReason::NonZeroExit(1)), Err(CowError::InvalidTransition { from: "promoted", action: "abort" })));
+        store.abort(&mut tx_raw, DiscardReason::NonZeroExit(2))?;
+        Ok(())
+    }
+
+    /// AD-2 / CI-W1-C: `readonly: true` CoW mounts always fork as throwaway clones and discard
+    /// cleanly with [`DiscardReason::ReadOnlyMount`] (never mutating the head and always releasing
+    /// leases), even for a trusted same-branch actor.
+    #[test]
+    fn ad2_cow_readonly_mount_is_throwaway_and_never_promotes() -> Result<(), CowError> {
+        let mut store = CowStore::new(PrefetchPolicy::default());
+        let main = TrustDomain::Trusted("main".into());
+        let k = key("linux", "amd64", "sha256:rustc-1.91", "target")?;
+
+        let mut seed = store.fork(k.clone(), main.clone(), main.clone(), CowPromotionPolicy::CasLww, false, &[], 1_000)?;
+        store.complete(&mut seed, LegExit::Exited(0), VerifyOutcome::Ok { snapshot_digest: "sha256:head-v1".into(), added_entries: BTreeMap::new() }, BTreeSet::from(["c_head".into()]))?;
+        let before = store.head(&k, &main).cloned();
+
+        let mut ro = store.fork(k.clone(), main.clone(), main.clone(), CowPromotionPolicy::CasLww, true, &[], 2_000)?;
+        assert!(ro.readonly && ro.is_throwaway() && !ro.may_promote());
+        assert_eq!(ro.base_digest.as_deref(), Some("sha256:head-v1"));
+        assert!(store.leases().is_pinned("c_head", 2_000, LEASE_TTL_MS));
+
+        let st = store.complete(&mut ro, LegExit::Exited(0), VerifyOutcome::Ok { snapshot_digest: "sha256:ro-mutation".into(), added_entries: BTreeMap::new() }, BTreeSet::from(["c_new".into()]))?;
+        assert_eq!(st, TxState::Discarded(DiscardReason::ReadOnlyMount));
+        assert_eq!(store.head(&k, &main), before.as_ref());
+        assert!(!store.leases().is_pinned("c_head", 2_000, LEASE_TTL_MS));
+
+        // Defense-in-depth: even a tampered `Verified` read-only tx is rejected by `promote`.
+        let mut ro_tampered = store.fork(k.clone(), main.clone(), main.clone(), CowPromotionPolicy::CasLww, true, &[], 3_000)?;
+        ro_tampered.state = TxState::Verified { snapshot_digest: "sha256:sneaky".into(), added_entries: BTreeMap::new() };
+        assert!(matches!(store.promote(&mut ro_tampered, BTreeSet::new()), Err(CowError::ReadOnlyMount)));
+        assert_eq!(store.head(&k, &main), before.as_ref());
+        assert!(!store.leases().is_pinned("c_head", 3_000, LEASE_TTL_MS));
         Ok(())
     }
 
@@ -759,8 +971,8 @@ mod tests {
 
         // 1. Concurrent CAS-LWW on compiler `target/`.
         let target_key = key("linux", "amd64", "sha256:rustc-1.91", "target")?;
-        let mut a = store.fork(target_key.clone(), main.clone(), main.clone(), CowPromotionPolicy::CasLww, &[], 100)?;
-        let mut b = store.fork(target_key.clone(), main.clone(), main.clone(), CowPromotionPolicy::CasLww, &[], 105)?;
+        let mut a = store.fork(target_key.clone(), main.clone(), main.clone(), CowPromotionPolicy::CasLww, false, &[], 100)?;
+        let mut b = store.fork(target_key.clone(), main.clone(), main.clone(), CowPromotionPolicy::CasLww, false, &[], 105)?;
         assert_eq!((a.base_generation, b.base_generation), (0, 0));
 
         let st_a = store.complete(&mut a, LegExit::Exited(0), VerifyOutcome::Ok { snapshot_digest: "sha256:tree-a".into(), added_entries: BTreeMap::new() }, BTreeSet::from(["ca".into()]))?;
@@ -772,8 +984,8 @@ mod tests {
 
         // 2. Concurrent AppendUnion on `CARGO_HOME`: preserves BOTH legs' new crates commutatively.
         let pkg_key = key("linux", "amd64", "sha256:rustc-1.91", "cargo-home")?;
-        let mut u1 = store.fork(pkg_key.clone(), main.clone(), main.clone(), CowPromotionPolicy::AppendUnion, &[], 200)?;
-        let mut u2 = store.fork(pkg_key.clone(), main.clone(), main.clone(), CowPromotionPolicy::AppendUnion, &[], 205)?;
+        let mut u1 = store.fork(pkg_key.clone(), main.clone(), main.clone(), CowPromotionPolicy::AppendUnion, false, &[], 200)?;
+        let mut u2 = store.fork(pkg_key.clone(), main.clone(), main.clone(), CowPromotionPolicy::AppendUnion, false, &[], 205)?;
         let entries_1 = BTreeMap::from([("serde-1.0.crate".into(), "sha256:s1".into())]);
         let entries_2 = BTreeMap::from([("sha2-0.11.crate".into(), "sha256:h1".into())]);
         store.complete(&mut u1, LegExit::Exited(0), VerifyOutcome::Ok { snapshot_digest: "sha256:u1".into(), added_entries: entries_1.clone() }, BTreeSet::from(["c_serde".into()]))?;
@@ -784,14 +996,14 @@ mod tests {
 
         // Reverse commit order produces the exact same canonical union digest (commutative!).
         let mut store_ba = CowStore::new(PrefetchPolicy::default());
-        let mut r2 = store_ba.fork(pkg_key.clone(), main.clone(), main.clone(), CowPromotionPolicy::AppendUnion, &[], 200)?;
-        let mut r1 = store_ba.fork(pkg_key.clone(), main.clone(), main.clone(), CowPromotionPolicy::AppendUnion, &[], 205)?;
+        let mut r2 = store_ba.fork(pkg_key.clone(), main.clone(), main.clone(), CowPromotionPolicy::AppendUnion, false, &[], 200)?;
+        let mut r1 = store_ba.fork(pkg_key.clone(), main.clone(), main.clone(), CowPromotionPolicy::AppendUnion, false, &[], 205)?;
         store_ba.complete(&mut r2, LegExit::Exited(0), VerifyOutcome::Ok { snapshot_digest: "sha256:u2".into(), added_entries: entries_2 }, BTreeSet::from(["c_sha2".into()]))?;
         store_ba.complete(&mut r1, LegExit::Exited(0), VerifyOutcome::Ok { snapshot_digest: "sha256:u1".into(), added_entries: entries_1 }, BTreeSet::from(["c_serde".into()]))?;
         assert_eq!(store_ba.head(&pkg_key, &main).map(|h| h.digest.as_str()), Some(head_ab.digest.as_str()));
 
         // Conflicting digest for an existing append-only entry is refused and head stays intact.
-        let mut bad = store.fork(pkg_key.clone(), main.clone(), main.clone(), CowPromotionPolicy::AppendUnion, &[], 300)?;
+        let mut bad = store.fork(pkg_key.clone(), main.clone(), main.clone(), CowPromotionPolicy::AppendUnion, false, &[], 300)?;
         let err = store.complete(&mut bad, LegExit::Exited(0), VerifyOutcome::Ok { snapshot_digest: "sha256:poison".into(), added_entries: BTreeMap::from([("serde-1.0.crate".into(), "sha256:evil".into())]) }, BTreeSet::new());
         assert!(matches!(err, Err(CowError::AppendConflict { ref path, .. }) if path == "serde-1.0.crate"));
         assert_eq!(store.head(&pkg_key, &main), Some(&head_ab));
@@ -800,6 +1012,7 @@ mod tests {
 
     /// AD-2 / CI-W1-C: untrusted PR leg forks a throwaway clone from `trusted:main`, can read its
     /// snapshot, and is ALWAYS rejected/discarded on exit 0 (never writes back into trusted).
+    /// Untrusted legs can NEVER fork from `Protected` release/deploy caches.
     #[test]
     fn ad2_cow_untrusted_pr_reads_throwaway_and_never_writes_back() -> Result<(), CowError> {
         let mut store = CowStore::new(PrefetchPolicy::default());
@@ -807,12 +1020,12 @@ mod tests {
         let pr43 = TrustDomain::Untrusted("43".into());
         let k = key("darwin", "arm64", "sha256:rustc-1.91", "target")?;
 
-        let mut t = store.fork(k.clone(), main.clone(), main.clone(), CowPromotionPolicy::CasLww, &[], 1_000)?;
+        let mut t = store.fork(k.clone(), main.clone(), main.clone(), CowPromotionPolicy::CasLww, false, &[], 1_000)?;
         store.complete(&mut t, LegExit::Exited(0), VerifyOutcome::Ok { snapshot_digest: "sha256:trusted-head".into(), added_entries: BTreeMap::new() }, BTreeSet::from(["c_main".into()]))?;
         let trusted_head = store.head(&k, &main).cloned();
 
         // Untrusted PR forks from `trusted:main` -> throwaway clone.
-        let mut u = store.fork(k.clone(), main.clone(), pr43.clone(), CowPromotionPolicy::CasLww, &[], 2_000)?;
+        let mut u = store.fork(k.clone(), main.clone(), pr43.clone(), CowPromotionPolicy::CasLww, false, &[], 2_000)?;
         assert!(u.is_throwaway() && !u.may_promote());
         assert_eq!(u.base_digest.as_deref(), Some("sha256:trusted-head"));
         assert!(store.leases().is_pinned("c_main", 2_000, LEASE_TTL_MS), "base chunks stay pinned while PR leg runs");
@@ -824,7 +1037,9 @@ mod tests {
         assert!(!store.leases().is_pinned("c_main", 2_000, LEASE_TTL_MS));
 
         // Reverse direction: trusted leg cannot read untrusted PR's CoW cache at all.
-        assert!(matches!(store.fork(k, pr43, main, CowPromotionPolicy::CasLww, &[], 3_000), Err(CowError::ReadDenied { .. })));
+        assert!(matches!(store.fork(k.clone(), pr43.clone(), main, CowPromotionPolicy::CasLww, false, &[], 3_000), Err(CowError::ReadDenied { .. })));
+        // Protected release/deploy caches are strictly off-limits to untrusted PR legs.
+        assert!(matches!(store.fork(k, TrustDomain::Protected, pr43, CowPromotionPolicy::CasLww, false, &[], 3_500), Err(CowError::ReadDenied { .. })));
         Ok(())
     }
 
@@ -854,7 +1069,7 @@ mod tests {
         let mut store = CowStore::new(policy);
         let main = TrustDomain::Trusted("main".into());
         let k = key("windows", "arm64", "sha256:msvc-19", "target")?;
-        let mut tx = store.fork(k, main.clone(), main, CowPromotionPolicy::CasLww, &chunks, 1_000)?;
+        let mut tx = store.fork(k, main.clone(), main, CowPromotionPolicy::CasLww, false, &chunks, 1_000)?;
 
         let evict_entries = vec![
             EvictEntry { id: "chunk_hot1".into(), domain: "trusted".into(), bytes: 60, ms: 10, hits: 0, at: 1 },
@@ -876,7 +1091,7 @@ mod tests {
         assert_eq!(evicted_after, BTreeSet::from(["chunk_cold".to_owned()]));
 
         // A crashed runner whose lease expires past TTL also becomes evictable cleanly.
-        let _dead_tx = store.fork(key("windows", "arm64", "sha256:msvc-19", "target")?, TrustDomain::Trusted("main".into()), TrustDomain::Trusted("main".into()), CowPromotionPolicy::CasLww, &chunks, 20_000)?;
+        let _dead_tx = store.fork(key("windows", "arm64", "sha256:msvc-19", "target")?, TrustDomain::Trusted("main".into()), TrustDomain::Trusted("main".into()), CowPromotionPolicy::CasLww, false, &chunks, 20_000)?;
         assert!(store.leases().is_pinned("chunk_cold", 25_000, 10_000));
         assert!(!store.leases().is_pinned("chunk_cold", 35_000, 10_000));
         assert_eq!(store.leases_mut().expire(35_000, 10_000).len(), 1);

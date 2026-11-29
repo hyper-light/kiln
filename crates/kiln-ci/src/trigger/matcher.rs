@@ -26,19 +26,23 @@ pub fn matches(wf: &Workflow, e: &Event) -> Result<(), String> {
 }
 
 /// Whether `wf` runs for `e`, optionally allowing implicit manual dispatch (`workflow_dispatch`)
-/// on workflows that only declare push/PR/other triggers without mutating their GHA AST
+/// on non-Kiln workflows that only declare push/PR/other triggers without mutating their GHA AST
 /// (Bugbash #5).
 ///
 /// With `allow_implicit == false`, this is identical to [`matches`]. With
-/// `allow_implicit == true` and `e.name == "workflow_dispatch"`, a workflow lacking an explicit
-/// `workflow_dispatch` trigger still matches cleanly as long as it has jobs and is not a
-/// reusable-only (`workflow_call`-only) workflow.
+/// `allow_implicit == true` and `e.name == "workflow_dispatch"`, a non-Kiln workflow lacking an
+/// explicit `workflow_dispatch` trigger still matches cleanly as long as it declares at least one
+/// non-reusable trigger and has jobs. Kiln-dialect workflows (`.kiln/`) already allow manual
+/// dispatch by default unless they explicitly opt out via `on: { manual: false }` (W02-R06), so
+/// their opt-out is strictly honored.
 pub fn matches_manual(wf: &Workflow, e: &Event, allow_implicit: bool) -> Result<(), String> {
     let triggers: Vec<&Trigger> = wf.on.iter().filter(|t| t.event == e.name).collect();
     if triggers.is_empty() {
-        if allow_implicit && e.name == "workflow_dispatch" {
-            let reusable_only = !wf.on.is_empty() && wf.on.iter().all(|t| t.event == "workflow_call");
-            if reusable_only {
+        if allow_implicit && e.name == "workflow_dispatch" && wf.dialect != Some(Dialect::Kiln) {
+            if wf.on.is_empty() {
+                return Err("it has no triggers and doesn't run on `workflow_dispatch`".into());
+            }
+            if wf.on.iter().all(|t| t.event == "workflow_call") {
                 return Err("it is a reusable-only (`workflow_call`) workflow and doesn't run on `workflow_dispatch`".into());
             }
             if wf.jobs.is_empty() {
@@ -564,6 +568,20 @@ mod tests {
         // Reusable-only (`workflow_call`) workflow is NOT runnable standalone via manual dispatch.
         let reusable = wf("  workflow_call:", Dialect::Gha);
         assert!(matches_manual(&reusable, &dispatch, true).is_err_and(|e| e.contains("workflow_call")));
+
+        // Triggerless workflow (`on: []`) is NOT implicitly dispatched.
+        let mut triggerless = push_only.clone();
+        triggerless.on.clear();
+        assert!(matches_manual(&triggerless, &dispatch, true).is_err_and(|e| e.contains("no triggers")));
+
+        // `.kiln/` workflows honor explicit `on: { manual: false }` opt-out (W02-R06) even when
+        // `allow_implicit == true`, while `.kiln/` without `manual: false` matches directly.
+        let kiln_opt_out = wf("  manual: false\n  push: {}", Dialect::Kiln);
+        assert!(matches(&kiln_opt_out, &dispatch).is_err());
+        assert!(matches_manual(&kiln_opt_out, &dispatch, true).is_err_and(|e| e.contains("doesn't run on `workflow_dispatch`")));
+        let kiln_default = wf("  push: {}", Dialect::Kiln);
+        assert!(matches(&kiln_default, &dispatch).is_ok());
+        assert!(matches_manual(&kiln_default, &dispatch, true).is_ok());
 
         // Empty workflow with no jobs cannot be implicitly dispatched.
         let mut empty = push_only;

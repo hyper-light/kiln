@@ -236,7 +236,8 @@ impl Flight {
             let ahead = Self::queue_up(&mut slot.queue, who, now);
             return Answer::Wait { holder, domain: base, since, ahead, turn: false };
         }
-        // Check if a strictly readable higher-trust execution of `key` is already in flight.
+        // Check if a strictly readable higher-trust scoped execution of `key` is already in flight
+        // (symmetric with `ask`'s `s.is_none()` scan so unscoped and scoped slots stay disjoint).
         let above: Option<(String, Domain, Option<String>)> = self
             .slots
             .iter()
@@ -244,12 +245,12 @@ impl Flight {
                 if k != key || slot.lease.is_none() || (d == &base && s.as_deref() == Some(scope_label.as_str())) {
                     return false;
                 }
-                let writer = s.as_deref().and_then(|lbl| TrustDomain::parse(lbl).ok()).unwrap_or_else(|| match d {
-                    Domain::Protected => TrustDomain::Protected,
-                    Domain::Trusted => TrustDomain::Trusted(String::new()),
-                    Domain::Untrusted => TrustDomain::Untrusted(String::new()),
-                    Domain::Person(p) => TrustDomain::Person(p.clone()),
-                });
+                let Some(lbl) = s.as_deref() else {
+                    return false;
+                };
+                let Ok(writer) = TrustDomain::parse(lbl) else {
+                    return false;
+                };
                 trust.may_read_eclass(&writer)
             })
             .max_by_key(|((_, d, _), _)| d.clone() == Domain::Trusted)
@@ -322,17 +323,22 @@ impl Flight {
         self.end_and_wake(lease, now).map(|(gone, _)| gone)
     }
 
-    /// Event-driven release of `lease` (AD-2): drops the lease, prunes expired waiters, and
-    /// returns both the released [`Lease`] and the exact [`Wakeup`] describing every queued waiter
-    /// and cross-domain reader to notify immediately (eliminating polling loops).
+    /// Event-driven release of `lease` (AD-2): drops the lease, drains cross-domain readers so
+    /// idle slots reclaim immediately and departed readers are never spuriously re-woken, prunes
+    /// expired waiters, and returns both the released [`Lease`] and the exact [`Wakeup`] describing
+    /// every live queued waiter and cross-domain reader to notify immediately (eliminating polling
+    /// loops).
     pub fn end_and_wake(&mut self, lease: &str, now: i64) -> Option<(Lease, Wakeup)> {
         let key_slot = self.slots.iter().find(|(_, s)| s.lease.as_ref().is_some_and(|l| l.id == lease)).map(|(k, _)| k.clone())?;
-        let gone = self.slots.get_mut(&key_slot)?.lease.take()?;
-        self.expire(now);
-        let (queued, readers) = match self.slots.get(&key_slot) {
-            Some(slot) => (slot.queue.iter().map(|(h, _)| h.clone()).collect::<Vec<_>>(), slot.readers.iter().map(|(h, _)| h.clone()).collect::<Vec<_>>()),
-            None => (Vec::new(), Vec::new()),
+        let (gone, raw_readers) = {
+            let slot = self.slots.get_mut(&key_slot)?;
+            let gone = slot.lease.take()?;
+            let raw_readers = std::mem::take(&mut slot.readers);
+            (gone, raw_readers)
         };
+        self.expire(now);
+        let readers: Vec<Holder> = raw_readers.into_iter().filter(|(_, at)| now.saturating_sub(*at) <= WAITER_TTL_MS).map(|(h, _)| h).collect();
+        let queued: Vec<Holder> = self.slots.get(&key_slot).map(|slot| slot.queue.iter().map(|(h, _)| h.clone()).collect()).unwrap_or_default();
         let next_executor = queued.first().cloned();
         let wakeup = Wakeup { key: gone.key.clone(), domain: gone.domain.clone(), scope: gone.scope.clone(), next_executor, queued, readers };
         Some((gone, wakeup))
@@ -622,6 +628,72 @@ mod tests {
         assert!(lease_of(&g.ask_scoped("k", &pr42, &who("pr42-1", 0), 0)).is_some());
         assert!(lease_of(&g.ask_scoped("k", &pr43, &who("pr43-1", 0), 1)).is_some(), "distinct PRs stay isolated");
         assert!(lease_of(&g.ask_scoped("k", &main, &who("main-1", 0), 2)).is_some(), "trusted never waits on untrusted PR");
+        Ok(())
+    }
+
+    /// AD-2 / CI-W1-C regression (Rev-CI-W1-C #5): `end_and_wake` drains `slot.readers` before
+    /// `expire` so idle slots reclaim immediately and departed readers are never spuriously
+    /// re-woken on a subsequent lease release; expired readers are excluded from the wakeup.
+    #[test]
+    fn ad2_end_and_wake_drains_readers_and_reclaims_idle_slot() -> Result<(), String> {
+        let main = TrustDomain::trusted("main")?;
+        let pr43 = TrustDomain::untrusted("43")?;
+
+        // 1. Reader-only slot (no queued waiters): `end_and_wake` returns the live reader once
+        //    and immediately reclaims the idle slot.
+        let mut f = Flight::new();
+        let l1 = lease_of(&f.ask_scoped("k", &main, &who("main-1", 0), 0)).ok_or("main lease")?;
+        let _ = f.ask_scoped("k", &pr43, &who("pr43-old", 0), 0);
+        let _ = f.ask_scoped("k", &pr43, &who("pr43-live", 0), 50_000);
+        // Renew `main-1` so its lease stays valid at t = 100_000 while `pr43-old` expires (>90s).
+        assert!(f.renew(&l1, 60_000));
+        let (_, wake1) = f.end_and_wake(&l1, 100_000).ok_or("wake1")?;
+        assert_eq!(wake1.readers.iter().map(|h| h.leg.as_str()).collect::<Vec<_>>(), vec!["pr43-live"]);
+        assert!(f.slots.is_empty(), "idle slot with drained readers must reclaim immediately");
+
+        // 2. Slot with both a queued same-branch waiter and a reader: after the first lease ends,
+        //    the departed reader is NOT re-woken when the next queued executor finishes.
+        let mut g = Flight::new();
+        let m1 = lease_of(&g.ask_scoped("k", &main, &who("main-1", 0), 0)).ok_or("m1")?;
+        assert!(matches!(g.ask_scoped("k", &main, &who("main-2", 0), 1), Answer::Wait { .. }));
+        assert!(matches!(g.ask_scoped("k", &pr43, &who("pr43-1", 0), 2), Answer::Wait { .. }));
+        let (_, w1) = g.end_and_wake(&m1, 10).ok_or("w1")?;
+        assert_eq!(w1.readers.iter().map(|h| h.leg.as_str()).collect::<Vec<_>>(), vec!["pr43-1"]);
+        assert_eq!(w1.next_executor.as_ref().map(|h| h.leg.as_str()), Some("main-2"));
+
+        let m2 = lease_of(&g.ask_scoped("k", &main, &who("main-2", 0), 11)).ok_or("m2")?;
+        let (_, w2) = g.end_and_wake(&m2, 20).ok_or("w2")?;
+        assert!(w2.readers.is_empty(), "departed reader must not be spuriously re-woken");
+        assert!(g.slots.is_empty(), "slot reclaims once queue and readers are empty");
+        Ok(())
+    }
+
+    /// AD-2 / CI-W1-C regression (Rev-CI-W1-C #5): `ask_scoped` scans only scoped (`s.is_some()`)
+    /// slots, symmetric with `ask`'s `s.is_none()` scan, so a mixed unscoped `Person("ada")`
+    /// holder never mis-routes scoped `Person("ada")` callers into `readers` instead of FIFO queue.
+    #[test]
+    fn ad2_ask_scoped_ignores_unscoped_slots_for_mixed_person() -> Result<(), String> {
+        let mut f = Flight::new();
+        let unscoped_ada = Domain::Person("ada".into());
+        let scoped_ada = TrustDomain::Person("ada".into());
+
+        // Unscoped caller holds a lease on `Person("ada")`.
+        let u_lease = lease_of(&f.ask("k", &unscoped_ada, &who("unscoped-1", 0), 0)).ok_or("unscoped lease")?;
+
+        // First scoped `Person("ada")` caller gets its own scoped lease rather than falling into
+        // the unscoped slot's `readers`.
+        let s1 = f.ask_scoped("k", &scoped_ada, &who("scoped-1", 0), 1);
+        let s1_lease = lease_of(&s1).ok_or_else(|| format!("scoped caller must not wait on unscoped slot: {s1:?}"))?;
+
+        // Second scoped `Person("ada")` caller enters the scoped slot's FIFO queue (not readers).
+        let s2 = f.ask_scoped("k", &scoped_ada, &who("scoped-2", 0), 2);
+        assert!(matches!(&s2, Answer::Wait { holder, ahead: 0, .. } if holder.leg == "scoped-1"), "{s2:?}");
+
+        let (_, wake_u) = f.end_and_wake(&u_lease, 10).ok_or("unscoped wakeup")?;
+        assert!(wake_u.readers.is_empty(), "unscoped slot must have zero scoped readers");
+        let (_, wake_s) = f.end_and_wake(&s1_lease, 11).ok_or("scoped wakeup")?;
+        assert_eq!(wake_s.next_executor.as_ref().map(|h| h.leg.as_str()), Some("scoped-2"));
+        assert!(wake_s.readers.is_empty());
         Ok(())
     }
 }

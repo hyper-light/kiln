@@ -153,7 +153,10 @@ impl TrustDomain {
             // Untrusted PRs and persons never read each other's caches.
             (TrustDomain::Untrusted(_), TrustDomain::Untrusted(_)) => false,
             (TrustDomain::Person(_), TrustDomain::Person(_)) => false,
-            // Downward reads (Protected -> Trusted -> Untrusted/Person) are allowed via throwaway clone.
+            // Untrusted PRs may read Trusted caches via throwaway clone, but NEVER Protected
+            // release/deploy CoW caches (AD-2 security boundary).
+            (TrustDomain::Untrusted(_), TrustDomain::Protected) => false,
+            // Downward reads (Protected -> Trusted/Person, Trusted -> Untrusted/Person) are allowed via throwaway clone.
             _ => true,
         }
     }
@@ -758,11 +761,15 @@ impl EGraph {
             Why::Canonical { by_class, .. } => by_class.clone(),
             Why::Claim(_) => Vec::new(),
         };
-        if let Some(m) = self.members.get(&c.key)
-            && m.serves()
-            && let Some(output_digest) = m.class.output()
-        {
-            return Cutoff::Skip { canonical_key: c.key, output_digest: output_digest.to_owned(), matched_key: c.key, by_class };
+        if let Some(m) = self.members.get(&c.key) {
+            if !m.claimable() {
+                return Cutoff::Execute { canonical_key: c.key };
+            }
+            if m.serves()
+                && let Some(output_digest) = m.class.output()
+            {
+                return Cutoff::Skip { canonical_key: c.key, output_digest: output_digest.to_owned(), matched_key: c.key, by_class };
+            }
         }
         for (term_key, term_unit) in &self.terms {
             let Some(m) = self.members.get(term_key) else { continue };
@@ -780,14 +787,26 @@ impl EGraph {
     /// Applies a stochastic verification [`Verdict`] to `at` (AD-2, W24-R23, W24-R30): when the
     /// verdict quarantines, splits `at`'s class and its entire downstream lineage deterministically
     /// and marks `at` nondeterministic when the verdict says so (turning early cutoff off for it).
+    ///
+    /// Passes `None` to [`EGraph::split`] whenever `observed` is absent, matches `at`'s existing
+    /// class output (e.g., `Verdict::Outcome` where exit status differed with identical output
+    /// digests), or `verdict.nondeterministic()` is true — preventing `split`'s same-output
+    /// short-circuit from bypassing quarantine of claims and downstream lineage.
     pub fn apply_verdict(&mut self, at: &Key, observed: Option<&str>, verdict: &Verdict) -> Result<BTreeSet<Key>, Refused> {
         if !verdict.quarantines() {
             return Ok(BTreeSet::new());
         }
-        let quarantined = self.split(at, observed)?;
+        if let Some(o) = observed
+            && !digest_ok(o)
+        {
+            return Err(Refused::Digest(o.to_owned()));
+        }
+        let same_as_class = observed.is_some() && self.members.get(at).and_then(|m| m.class.output()) == observed;
+        let split_observed = if observed.is_none() || same_as_class || verdict.nondeterministic() { None } else { observed };
+        let quarantined = self.split(at, split_observed)?;
         if verdict.nondeterministic()
             && let Some(m) = self.members.get(at).cloned()
-            && !m.nondeterministic
+            && (!m.nondeterministic || m.produced.is_some() || !matches!(m.class, ClassId::Pending(k) if k == *at))
         {
             let mut updated = m;
             updated.quarantined = true;
@@ -1858,9 +1877,10 @@ mod tests {
         assert_eq!(main.base(), Domain::Trusted);
         assert_eq!(pr43.base(), Domain::Untrusted);
 
-        // Untrusted PR reads trusted branch via throwaway clone, NEVER writes back.
+        // Untrusted PR reads trusted branch via throwaway clone, NEVER writes back, and NEVER reads Protected.
         assert!(pr43.may_read(&main) && pr43.may_read_eclass(&main));
         assert!(pr43.requires_throwaway_clone(&main));
+        assert!(!pr43.may_read(&prot) && !pr43.requires_throwaway_clone(&prot), "untrusted PR must never read Protected release caches");
         assert!(!pr43.may_write(&main) && !pr43.may_write(&prot));
         assert!(!main.may_read(&pr43) && !main.may_read_eclass(&pr43));
 
@@ -1935,6 +1955,64 @@ mod tests {
         assert!(q.contains(&k_up2));
         assert!(g.member(&k_up2).is_some_and(|m| m.quarantined && m.nondeterministic));
         assert!(matches!(g.early_cutoff(&down_v2, &rules), Cutoff::Execute { .. }), "quarantined/nondeterministic upstream must never trigger early cutoff");
+        Ok(())
+    }
+
+    /// Regression (Rev-CI-W1-C P1/P3): `apply_verdict` never short-circuits when `observed` equals
+    /// the class's existing output digest (e.g., `Verdict::Outcome` or `Verdict::Nondeterministic`),
+    /// always dropping claims and quarantining both `at` and all downstream lineage; and
+    /// `early_cutoff` refuses to skip when the canonical key itself is quarantined.
+    #[test]
+    fn ad2_apply_verdict_same_observed_digest_quarantines_claims_and_lineage() -> Result<(), Refused> {
+        let rules = sound()?;
+        let main = TrustDomain::Trusted("main".into());
+
+        // Case 1: Verdict::Outcome with observed == Some(class_output).
+        let mut g1 = EGraph::for_domain(&main);
+        let a = g1.add_term(&main.label(), &Unit { trust: main.label(), ..unit("make", &[]) })?;
+        g1.record_domain(a, &main, &out(1))?;
+        let a_alias = g1.add_term(&main.label(), &Unit { trust: main.label(), ..unit("make\ntrue", &[]) })?;
+        let down = g1.add_term(&main.label(), &Unit { trust: main.label(), ..unit("test", &[("in", refer(&a))]) })?;
+        g1.record_domain(down, &main, &out(5))?;
+        assert!(g1.rebuild(&rules).is_empty());
+        assert!(g1.same(&a, &a_alias));
+
+        let outcome_verdict = Verdict::Outcome { kept: "success (exit 0)".into(), other: "failure (exit 1)".into() };
+        let q1 = g1.apply_verdict(&a, Some(&out(1)), &outcome_verdict)?;
+        assert_eq!(q1, BTreeSet::from([a, a_alias, down]), "must quarantine claimed peer + downstream lineage even when observed == class output");
+        assert!(!g1.same(&a, &a_alias), "claims dropped");
+        assert!(g1.member(&down).is_some_and(|m| m.quarantined));
+
+        // Case 2: Verdict::Nondeterministic with observed == Some(class_output).
+        let mut g2 = EGraph::for_domain(&main);
+        let b = g2.add_term(&main.label(), &Unit { trust: main.label(), ..unit("make", &[]) })?;
+        g2.record_domain(b, &main, &out(1))?;
+        let b_alias = g2.add_term(&main.label(), &Unit { trust: main.label(), ..unit("make\ntrue", &[]) })?;
+        let b_down = g2.add_term(&main.label(), &Unit { trust: main.label(), ..unit("test", &[("in", refer(&b))]) })?;
+        g2.record_domain(b_down, &main, &out(5))?;
+        assert!(g2.rebuild(&rules).is_empty());
+
+        let nd_verdict = Verdict::Nondeterministic { names: vec!["bin".into()] };
+        let q2 = g2.apply_verdict(&b, Some(&out(1)), &nd_verdict)?;
+        assert_eq!(q2, BTreeSet::from([b, b_alias, b_down]));
+        assert!(g2.member(&b).is_some_and(|m| m.quarantined && m.nondeterministic && m.produced.is_none()));
+        assert_eq!(g2.find(&b), Some(&ClassId::Pending(b)));
+        assert!(g2.member(&b_down).is_some_and(|m| m.quarantined));
+
+        // Case 3: early_cutoff returns Execute immediately when canonical key `c.key` itself is
+        // quarantined even if another term in `self.terms` shares that canonical key.
+        let mut g3 = EGraph::for_domain(&main);
+        let canon_u = Unit { trust: main.label(), ..unit("make", &[]) };
+        let padded_u = Unit { trust: main.label(), ..unit("make\ntrue", &[]) };
+        let k_canon = g3.add_term(&main.label(), &canon_u)?;
+        g3.record_domain(k_canon, &main, &out(1))?;
+        let k_padded = g3.add_term(&main.label(), &padded_u)?;
+        g3.record_domain(k_padded, &main, &out(1))?;
+        // Quarantine only `k_canon` (without claiming k_padded into it).
+        let _ = g3.split(&k_canon, None)?;
+        assert!(g3.member(&k_canon).is_some_and(|m| m.quarantined));
+        assert!(g3.member(&k_padded).is_some_and(|m| m.serves()));
+        assert!(matches!(g3.early_cutoff(&padded_u, &rules), Cutoff::Execute { canonical_key } if canonical_key == k_canon), "quarantined canonical key must block early cutoff");
         Ok(())
     }
 }

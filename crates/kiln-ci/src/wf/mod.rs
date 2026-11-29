@@ -86,8 +86,9 @@ pub fn file_kind(path: &str) -> Option<FileKind> {
 }
 
 impl FileKind {
-    /// A workflow of kiln's own: one that turns GitHub's off where they run only without kiln's
-    /// (W02-R02), a program's as much as a YAML file's (W29-R27).
+    /// A workflow of kiln's own: a `.kiln/*.yaml` file or code workflow (`.kiln/*.ts`/`.js`,
+    /// W29-R27). Under [`GithubWorkflows::On`] (and legacy [`GithubWorkflows::Auto`], AD-1 /
+    /// Bugbash #6), `.github/workflows/*.yml` continue running alongside `.kiln/` workflows.
     pub fn is_kiln_workflow(&self) -> bool {
         matches!(self, FileKind::KilnWorkflow | FileKind::CodeWorkflow)
     }
