@@ -471,7 +471,7 @@ function Agent({ id, store }: { id: string; store: SessionStore }) {
       head={
         <>
           <title>{info ? `${agentLabel(info)} · Agents · kiln` : "Agent · kiln"}</title>
-          <Head store={store} cwd={cwd} send={send} onUsage={showTools} onAgents={showAgents} onSettings={() => setSettings(true)} onFind={openFind} />
+          <Head store={store} cwd={cwd} send={send} everyone={everyone} onUsage={showTools} onAgents={showAgents} onSettings={() => setSettings(true)} onFind={openFind} />
         </>
       }
       work={work}
@@ -559,6 +559,7 @@ function Head({
   store,
   cwd,
   send,
+  everyone,
   onUsage,
   onAgents,
   onSettings,
@@ -567,6 +568,7 @@ function Head({
   store: SessionStore;
   cwd: string;
   send: (c: Command) => void;
+  everyone: readonly AgentInfo[];
   onUsage: () => void;
   onAgents: () => void;
   onSettings: () => void;
@@ -609,6 +611,7 @@ function Head({
         status={status}
         conn={conn}
         cwd={cwd}
+        everyone={everyone}
         actions={actions}
         send={send}
         onBackground={onUsage}

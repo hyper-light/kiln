@@ -99,7 +99,11 @@ async function registration() {
   return "serviceWorker" in navigator ? navigator.serviceWorker.getRegistration("/") : undefined;
 }
 
-/** Local ServiceWorker/PushManager IPC deadline (ms): healthy browser lookup completes in <50ms; a blocked SW on hard refresh must not hang Mission Control. */
+/**
+ * Local ServiceWorker/PushManager IPC deadline (ms): matches `SessionPrefetcher`'s 2 s non-critical
+ * UI probe budget (`lib/session-prefetch.ts`: `TIMEOUT_MS = 2000`) and stays strictly below `HOLD_MS`
+ * (5 s, `api/harness.ts`), giving healthy <50 ms browser IPC ample margin without stalling hard refresh.
+ */
 export const SW_LOOKUP_TIMEOUT_MS = 2_000;
 
 export async function readThisDevice(signal?: AbortSignal, timeoutMs = SW_LOOKUP_TIMEOUT_MS): Promise<ThisDevice> {

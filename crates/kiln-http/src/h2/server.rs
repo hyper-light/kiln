@@ -1138,7 +1138,9 @@ impl<I: AsyncRead + AsyncWrite + Unpin, S: Service<Body: Unpin>> Conn<I, S> {
                         }
                     }
                     Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-                    Poll::Pending if self.wire.wbuf.len() >= HIGH_WATER => return Poll::Pending,
+                    // Yield the shard immediately when `poll_flush` gave up its turn quantum (waker is already
+                    // scheduled) or while `wbuf` remains at/above `HIGH_WATER`.
+                    Poll::Pending if self.wire.wbuf.gave_up() || self.wire.wbuf.len() >= HIGH_WATER => return Poll::Pending,
                     Poll::Pending => {
                         if was_full {
                             busy = true;

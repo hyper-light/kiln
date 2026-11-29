@@ -68,7 +68,7 @@ import { agentsAnswered, answer, heldKey, resumeHeld, tried, tryKey, useAnswered
 import { PushOffer } from "./push-offer";
 import { isMarked, markNotices, useMarks } from "./notices";
 import { swipeAway, swipeRow } from "./swipe-away";
-import { ChangesProvider, RowChange, RowReview } from "./change-bar";
+import { ChangesProvider, Quiet, RowChange, RowReview } from "./change-bar";
 import { Shimmer } from "./signals";
 import { subagentsAtWork, throughSubagents } from "./tasks";
 import { Stands } from "./stands";
@@ -1620,12 +1620,16 @@ function Agents() {
               if (sort && sort !== snapshot.settings.sort) organize([{ action: "settings", settings: { sort } }], { arrival: true });
             }}
           />
-          <React.Suspense fallback={null}>
-            <Recover rows={all} />
-          </React.Suspense>
-          <React.Suspense fallback={null}>
-            <PushOffer />
-          </React.Suspense>
+          <Quiet>
+            <React.Suspense fallback={null}>
+              <Recover rows={all} />
+            </React.Suspense>
+          </Quiet>
+          <Quiet>
+            <React.Suspense fallback={null}>
+              <PushOffer />
+            </React.Suspense>
+          </Quiet>
         </>
       )}
 
@@ -1740,9 +1744,11 @@ function Agents() {
       {all.length > 0 && <SaidInConversations q={q} agents={searchAgents} />}
 
       {/* Once kiln's own agents are known, so its own sessions never show here for a moment. */}
-      <React.Suspense fallback={null}>
-        <Found all={everyone} />
-      </React.Suspense>
+      <Quiet>
+        <React.Suspense fallback={null}>
+          <Found all={everyone} />
+        </React.Suspense>
+      </Quiet>
 
       {ended.length > 0 && (
         <section className="ms-ended">

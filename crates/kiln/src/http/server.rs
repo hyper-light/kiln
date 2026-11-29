@@ -75,6 +75,12 @@ const NOTSENT_LOWAT: u32 = 128 << 10;
 /// ends a browser's TLS and passes its bytes on, passes HTTP/2 on this way.
 pub const H2_PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
 
+/// Initial accept peek buffer (bytes): covers the 24-byte HTTP/2 client preface plus initial
+/// SETTINGS frame (RFC 9113 §3.4), a typical TLS 1.2/1.3 ClientHello (RFC 8446 §4.1.2, 250-512 B),
+/// and common HTTP/1.1 request heads in a single `read(2)` syscall without holding a full 64 KiB
+/// scratch buffer per accepted socket.
+const OPENING_PEEK: usize = 512;
+
 /// What a new connection of kiln's listener speaks, from its first bytes.
 #[derive(Debug, PartialEq, Eq)]
 enum Opening {
@@ -108,8 +114,8 @@ pub async fn serve_accepted<H: Handler>(stream: hyper_rt::tcp::TcpStream, handle
     // requests upgrade to it: a handle to the socket's options and its TLS buffer's bound
     // (`crate::live`; HTTP/1.1 only, as WebSockets are).
     let control = crate::live::control_for(&stream);
-    let mut head = Vec::with_capacity(512);
-    let mut buf = [0u8; 512];
+    let mut head = Vec::with_capacity(OPENING_PEEK);
+    let mut buf = [0u8; OPENING_PEEK];
     let kind = loop {
         let want = buf.len().saturating_sub(head.len());
         let n = match crate::rt::timeout(FIRST_BYTE, stream.read(buf.get_mut(..want).unwrap_or_default())).await {

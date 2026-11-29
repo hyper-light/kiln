@@ -193,8 +193,8 @@ fn estimate(layout:&str,positions:&[usize],edges:&[Edge])->Option<Curve>{
             factor/=2.0;if factor<f64::EPSILON{break None;}
         };
         let(next_theta,next_mu,next_loss)=next?;theta=next_theta;mu=next_mu;
-        // Stop on flat loss or sub-accuracy parameter move; only a small score and step is a fit.
-        if current.loss-next_loss<=f64::EPSILON*(current.loss.abs()+total) || factor*step_norm<=accuracy*param_scale{
+        // Stop on flat loss; only a small score and step is a fit.
+        if current.loss-next_loss<=f64::EPSILON*(current.loss.abs()+total){
             let end=objective(&theta,&mu,&indices,edges)?;let covariance=crate::attention::inverse(&end.information)?;
             let step:Vec<_>=std::iter::once(0.0).chain(covariance.iter().map(|row|row.iter().zip(&end.gradient).map(|(a,b)|a*b).sum::<f64>())).collect();
             let nuisance:Vec<_>=edges.iter().zip(&end.nuisance).map(|(edge,(score,wa,wb))|Some((score-wa*step.get(*indices.get(&edge.a)?)?-wb*step.get(*indices.get(&edge.b)?)?)/(wa+wb))).collect::<Option<_>>()?;

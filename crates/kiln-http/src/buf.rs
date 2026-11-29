@@ -124,6 +124,11 @@ impl WriteBuf {
         (self.segs.iter().map(|s| s.bytes().len()).sum::<usize>() + self.tail.len()).saturating_sub(self.sent)
     }
 
+    /// Whether the last `poll_flush` yielded the shard's turn quantum (`Pending`, already woken for the next poll).
+    pub(crate) fn gave_up(&self) -> bool {
+        self.gave_up
+    }
+
     /// The run of bytes to append to.
     pub(crate) fn tail(&mut self) -> &mut Vec<u8> {
         if self.tail.capacity() == 0 {

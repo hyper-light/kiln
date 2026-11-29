@@ -902,11 +902,11 @@ fn settled(loss: f64, gradient: &[f64], step: &[f64], weight: f64) -> bool {
 /// ([`converged`]), its Hessian positive definite as it is, its likelihood not certainty. It ends there, or when a step
 /// improves the loss by no more than its floating-point resolution, a fit by the same test or none: a loss that
 /// flattens while its step doesn't vanish heads off to infinity (a kind whose weight goes to zero, a likelihood that
-/// separates), with no finite maximum yet; the next choices decide. No iteration budget: each step taken improves the
-/// loss by more than its resolution, and the loss is bounded below.
+/// separates), with no finite maximum yet; the next choices decide. Bounded to `4 * f64::MANTISSA_DIGITS` steps (212):
+/// each step taken improves the loss by more than its resolution, and ill-conditioned data that cannot settle within
+/// that bound yields no fit.
 fn fit_batch(layout: &Layout, start: &[f64], prior: Option<&Prior>, observations: &[Observation]) -> Option<(Vec<f64>, Vec<Vec<f64>>)> {
     let weight: f64 = observations.iter().map(|o| o.weight).sum();
-    let accuracy = f64::EPSILON.sqrt();
     let resolution = |loss: f64| f64::EPSILON * (loss.abs() + weight);
     // Derived from IEEE 754 f64::MANTISSA_DIGITS (53 -> 212): prevents ill-conditioned separation
     // or flat valleys from spinning when loss drops by tiny multiples of machine epsilon per step.
@@ -922,8 +922,6 @@ fn fit_batch(layout: &Layout, start: &[f64], prior: Option<&Prior>, observations
         if !descent.is_finite() || descent <= 0.0 {
             return None;
         }
-        let step_norm = norm(step.iter().copied());
-        let param_scale = 1.0 + norm(theta.iter().copied());
         let along = |factor: f64| -> Option<(Vec<f64>, f64)> {
             let next: Vec<f64> = theta.iter().zip(&step).map(|(t, s)| t - factor * s).collect();
             let proposed = objective(layout, &next, prior, observations)?;
@@ -956,7 +954,7 @@ fn fit_batch(layout: &Layout, start: &[f64], prior: Option<&Prior>, observations
                 (next, next_loss) = (further, proposed);
             }
         }
-        let flat = loss - next_loss <= resolution(loss) || factor * step_norm <= accuracy * param_scale;
+        let flat = loss - next_loss <= resolution(loss);
         theta = next;
         if flat {
             let (loss, likelihood, gradient, _, hessian) = objective_parts(layout, &theta, prior, observations, true)?;

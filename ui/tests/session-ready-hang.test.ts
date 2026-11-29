@@ -75,6 +75,34 @@ await test("hard-refresh: initial WS connect timeout settles ready() instead of 
   }
 });
 
+await test("hard-refresh: promoted speculative SessionStore arms HOLD_MS and settles ready() instead of hanging", async () => {
+  timers.clear();
+  const store = new SessionStore("hang-promoted");
+  const lease = store.prefetch(512 * 1024);
+  assert.ok(lease, "prefetch starts a speculative socket");
+  assert.equal(
+    [...timers.values()].some((t) => t.ms === 5000),
+    false,
+    "speculation alone does not arm HOLD_MS",
+  );
+  const waiting = store.ready();
+  const off = store.subscribe(() => {});
+  try {
+    const hold = [...timers.entries()].find(([, t]) => t.ms === 5000);
+    assert.ok(hold, "promote() arms HOLD_MS for an in-flight pre-open speculative socket");
+    timers.delete(hold[0]);
+    hold[1].fn();
+    await waiting;
+    flushFrames();
+    assert.equal(store.get().ready, true);
+    assert.equal(store.get().conn, "reconnecting");
+    assert.ok(store.get().error);
+  } finally {
+    off();
+    store.dispose();
+  }
+});
+
 await test("hard-refresh: interrupted history snapshot HOLD_MS timeout settles ready() instead of hanging", async () => {
   timers.clear();
   const store = new SessionStore("hang-history");

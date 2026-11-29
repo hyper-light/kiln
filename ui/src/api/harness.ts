@@ -1640,6 +1640,7 @@ export class SessionStore {
     if (!spec) return;
     this.speculation = null;
     spec.resolve(false);
+    if (this.wanted && !this.snap.ready && !this.opened && this.ws) this.armHold(this.ws);
     if (this.wanted && this.listeners.size === 0) this.leave();
   }
 
@@ -2076,6 +2077,17 @@ export class SessionStore {
     prune();
   }
 
+  private armHold(ws: WebSocket) {
+    if (this.initialWaitAt === 0) this.initialWaitAt = Date.now();
+    window.clearTimeout(this.hold);
+    this.hold = window.setTimeout(() => {
+      if (this.ws !== ws || this.opened || this.snap.ready || this.disposed) return;
+      this.settleInterrupted("Connecting to this agent timed out — reconnecting…");
+      this.probeInitialClose();
+      this.connect();
+    }, HOLD_MS);
+  }
+
   private connect() {
     window.clearTimeout(this.timer);
     this.timer = 0;
@@ -2114,15 +2126,7 @@ export class SessionStore {
     this.held = false;
     this.unpacking = 0;
     this.packedBytes = 0;
-    if (!this.snap.ready && !this.speculation) {
-      window.clearTimeout(this.hold);
-      this.hold = window.setTimeout(() => {
-        if (this.ws !== ws || this.opened || this.snap.ready || this.disposed) return;
-        this.settleInterrupted("Connecting to this agent timed out — reconnecting…");
-        this.probeInitialClose();
-        this.connect();
-      }, HOLD_MS);
-    }
+    if (!this.snap.ready && !this.speculation) this.armHold(ws);
     ws.onopen = () => {
       if (this.ws === ws) this.sendAgain(ws);
     };

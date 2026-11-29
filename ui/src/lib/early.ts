@@ -43,7 +43,6 @@ interface SharedRead {
   buffered: Promise<BufferedResponse> | null;
   readers: number;
   active: number;
-  settled: boolean;
 }
 
 function materialize(promise: Promise<Response>): Promise<BufferedResponse> {
@@ -114,8 +113,21 @@ function withSignal<T>(promise: Promise<T>, signal: AbortSignal | null | undefin
   });
 }
 
-/** What the document asked (lib/early-script.ts), by URL: emptied by the first change the page makes. */
+/** What the document asked (lib/early-script.ts), by URL: emptied by the first change the page makes or after `EARLY_MS`. */
 let early = new Map<string, EarlyEntry>();
+let earlyCleanup: ReturnType<typeof setTimeout> | number | null = null;
+
+function clearEarlyCleanup() {
+  if (earlyCleanup !== null && typeof window !== "undefined" && typeof window.clearTimeout === "function") {
+    window.clearTimeout(earlyCleanup as number);
+  }
+  earlyCleanup = null;
+}
+
+function deleteEarly(entries: Map<string, EarlyEntry>, url: string) {
+  entries.delete(url);
+  if (entries === early && early.size === 0) clearEarlyCleanup();
+}
 
 /**
  * The document's own answer for `url`, for a caller whose request isn't a plain read and so never
@@ -131,7 +143,7 @@ let early = new Map<string, EarlyEntry>();
 export function earlyAnswer(url: string): Promise<Response> | null {
   const entry = early.get(url);
   if (!entry) return null;
-  early.delete(url);
+  deleteEarly(early, url);
   if (entry.buffered) return entry.buffered.then(fromBuffered);
   entry.consumed = true;
   return entry.raw;
@@ -140,8 +152,16 @@ export function earlyAnswer(url: string): Promise<Response> | null {
 /** Puts this module's fetch in front of the page's (after lib/peer-base.ts's, which it calls): client.tsx imports this second, before anything reads. */
 function install() {
   const fetchHere = window.fetch.bind(window);
+  clearEarlyCleanup();
   early = new Map(Object.entries(window.__kilnEarly ?? {}).map(([url, raw]) => [url, { raw, buffered: null, consumed: false }]));
   delete window.__kilnEarly;
+  if (early.size > 0) {
+    const initial = early;
+    earlyCleanup = window.setTimeout(() => {
+      if (initial === early) earlyCleanup = null;
+      discardEarly(initial);
+    }, EARLY_MS);
+  }
   const taken = new Set<string>();
   const reading = new Map<string, SharedRead>();
   window.fetch = (input: RequestInfo | URL, init?: RequestInit) => {
@@ -149,6 +169,7 @@ function install() {
     if (url === null) {
       // A change: what was asked before it may be out of date now; cancel any unread early streams.
       if ((init?.method ?? "GET").toUpperCase() !== "GET") {
+        clearEarlyCleanup();
         discardEarly(early);
         early = new Map();
       }
@@ -160,7 +181,7 @@ function install() {
     const asked = early.get(url);
     if (asked && performance.now() < EARLY_MS) {
       if (url === "/api/me") {
-        early.delete(url);
+        deleteEarly(early, url);
         if (asked.buffered) return withSignal(asked.buffered.then(fromBuffered), signal);
         asked.consumed = true;
         return withSignal(asked.raw, signal, () => {
@@ -173,7 +194,7 @@ function install() {
         // without leaving an unread `Response.clone()` branch pinned, then drop after SHARED_MS.
         taken.add(url);
         const from = early;
-        window.setTimeout(() => from.delete(url), SHARED_MS);
+        window.setTimeout(() => deleteEarly(from, url), SHARED_MS);
       }
       asked.consumed = true;
       asked.buffered ??= materialize(asked.raw);
@@ -184,11 +205,10 @@ function install() {
     if (!entry) {
       const controller = new AbortController();
       const raw = fetchHere(url, { credentials: "same-origin", signal: controller.signal });
-      const created: SharedRead = { controller, raw, buffered: null, readers: 1, active: 1, settled: false };
+      const created: SharedRead = { controller, raw, buffered: null, readers: 1, active: 1 };
       entry = created;
       reading.set(url, created);
       const done = () => {
-        created.settled = true;
         if (reading.get(url) === created) reading.delete(url);
       };
       raw.then(done, done);
@@ -204,7 +224,7 @@ function install() {
       if (aborted) return;
       aborted = true;
       shared.active = Math.max(0, shared.active - 1);
-      if (shared.active === 0 && !shared.settled) {
+      if (shared.active === 0) {
         if (reading.get(url) === shared) reading.delete(url);
         shared.controller.abort(signal?.reason);
       }
@@ -212,9 +232,19 @@ function install() {
 
     const response = shared.raw.then((res) => {
       if (shared.buffered) return shared.buffered.then(fromBuffered);
-      if (aborted) {
-        void res.body?.cancel().catch(() => {});
+      if (aborted || signal?.aborted) {
+        shared.controller.abort(signal?.reason);
+        void res.body?.cancel(signal?.reason).catch(() => {});
         return Promise.reject(signal?.reason);
+      }
+      // Sole reader: keep forwarding caller aborts after headers arrive so mid-body cancellation
+      // aborts the underlying fetch stream instead of leaking an uncancellable body read.
+      if (signal && res.body !== null) {
+        const forward = () => {
+          shared.controller.abort(signal.reason);
+          if (!res.bodyUsed) void res.body?.cancel(signal.reason).catch(() => {});
+        };
+        signal.addEventListener("abort", forward, { once: true });
       }
       return res;
     });

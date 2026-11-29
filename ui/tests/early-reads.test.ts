@@ -109,6 +109,40 @@ test("aborting the sole reader aborts the underlying fetch signal without leavin
   const ok = await (win.fetch as typeof fetch)("/api/single-reader");
   assert.match(await ok.text(), /single-reader/);
   assert.equal(clones, 0, "single reader consumes the Response directly without cloning");
+  // Aborting a sole reader mid-body (after headers resolved) still aborts the underlying fetch signal.
+  const mid = new AbortController();
+  const res = await (win.fetch as typeof fetch)("/api/mid-body", { signal: mid.signal });
+  assert.equal(signals[2]?.aborted, false, "underlying signal stays active before mid-body abort");
+  mid.abort(new Error("aborted mid-body"));
+  assert.equal(signals[2]?.aborted, true, "sole reader mid-body abort forwards to underlying fetch signal");
+  void res.body?.cancel().catch(() => {});
+});
+
+test("unconsumed early entries are discarded and cancelled when the EARLY_MS cleanup timer fires", async () => {
+  let cancelled = false;
+  const scheduled: { fn: () => void; ms: number }[] = [];
+  const stream = new ReadableStream<Uint8Array>({
+    cancel() {
+      cancelled = true;
+    },
+  });
+  const win = {
+    fetch: () => Promise.resolve(new Response("fresh")),
+    setTimeout: (fn: () => void, ms: number) => {
+      scheduled.push({ fn, ms });
+      return scheduled.length;
+    },
+    clearTimeout: () => {},
+    __kilnEarly: { "/api/unread": Promise.resolve(new Response(stream)) },
+  };
+  Object.assign(globalThis, { window: win });
+  const mod = (await import(`../src/lib/early.ts?${Math.random()}`)) as typeof import("../src/lib/early.ts");
+  assert.equal(scheduled.length, 1, "schedules a single EARLY_MS cleanup timeout");
+  assert.equal(scheduled[0]!.ms, 60_000);
+  scheduled[0]!.fn();
+  await new Promise((r) => setImmediate(r));
+  assert.equal(cancelled, true, "cleanup cancels unconsumed early response stream");
+  assert.equal(mod.earlyAnswer("/api/unread"), null, "expired unconsumed entry is evicted");
 });
 
 test("the document asks every page's first reads and its own page's, under a peer's base; signed out, only who this is", async () => {

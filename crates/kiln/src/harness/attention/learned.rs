@@ -402,8 +402,21 @@ mod tests {
     fn mc_attention_canceling_arrive_or_refresh_preserves_learned_state() -> anyhow::Result<()> {
         crate::rt::block_on(async {
             use std::future::Future as _;
-            use std::task::{Context, Waker};
+            use std::sync::atomic::{AtomicBool, Ordering};
+            use std::task::{Context, Wake, Waker};
+            use std::time::Duration;
 
+            struct FlagWaker(AtomicBool);
+            impl Wake for FlagWaker {
+                fn wake(self: Arc<Self>) {
+                    self.0.store(true, Ordering::Release);
+                }
+                fn wake_by_ref(self: &Arc<Self>) {
+                    self.0.store(true, Ordering::Release);
+                }
+            }
+
+            // 1. Cancel `arrive` immediately after entering `crate::rt::blocking`.
             let state = shared(&[Use { agent: "a".into(), kind: UseKind::Message, at: 100 }, Use { agent: "b".into(), kind: UseKind::Message, at: 200 }]);
             state.lock().await.uses_read = 42;
             {
@@ -412,10 +425,78 @@ mod tests {
                 let _ = fut.as_mut().poll(&mut cx);
                 // Drop future immediately while the blocking task may still be in flight.
             }
-            let guard = state.lock().await;
-            anyhow::ensure!(guard.loaded, "loaded flag must survive canceled arrive");
-            anyhow::ensure!(guard.uses_read == 42, "watermarks must survive canceled arrive");
-            anyhow::ensure!(!guard.candidate("a", 500).traces.is_empty(), "use index must survive canceled arrive");
+            {
+                let guard = state.lock().await;
+                anyhow::ensure!(guard.loaded, "loaded flag must survive canceled arrive");
+                anyhow::ensure!(guard.uses_read == 42, "watermarks must survive canceled arrive");
+                anyhow::ensure!(!guard.candidate("a", 500).traces.is_empty(), "use index must survive canceled arrive");
+            }
+
+            // 2. Cancel `refresh` mid-`blocking` after `store.read` completes with fresh choices.
+            let hub = crate::hub::tests::scratch_hub().await?;
+            let person = "cancel-refresh-owner";
+            forget(person);
+            hub.store
+                .call(move |c| {
+                    for (agent, at) in [("a", 10), ("b", 20), ("c", 30)] {
+                        super::super::store::record(c, person, agent, "message", &format!("m{at}"), at)?;
+                    }
+                    c.execute(
+                        "INSERT INTO attention_choices(principal,key,at,chosen,candidates,source) VALUES(?1,'k1',40,'a',?2,'command')",
+                        params![person, serde_json::to_string(&["a", "b", "c"])?],
+                    )?;
+                    c.execute(
+                        "INSERT INTO attention_choices(principal,key,at,chosen,candidates,source) VALUES(?1,'k2',50,'b',?2,'command')",
+                        params![person, serde_json::to_string(&["a", "b", "c"])?],
+                    )?;
+                    Ok(())
+                })
+                .await?;
+            let refreshed = refresh(&hub, person).await?;
+            anyhow::ensure!(observed(&refreshed).await == 2);
+
+            // Add a new choice so the next `refresh` loads fresh rows and enters `crate::rt::blocking`.
+            hub.store
+                .call(move |c| {
+                    c.execute(
+                        "INSERT INTO attention_choices(principal,key,at,chosen,candidates,source) VALUES(?1,'k3',60,'c',?2,'command')",
+                        params![person, serde_json::to_string(&["a", "b", "c"])?],
+                    )?;
+                    Ok(())
+                })
+                .await?;
+
+            let flag = Arc::new(FlagWaker(AtomicBool::new(false)));
+            let waker = Waker::from(Arc::clone(&flag));
+            {
+                let mut fut = Box::pin(refresh(&hub, person));
+                // Poll 1: acquires owned guard, starts `hub.store.read(...)`.
+                let pending = {
+                    let mut cx = Context::from_waker(&waker);
+                    fut.as_mut().poll(&mut cx).is_pending()
+                };
+                if pending {
+                    for _ in 0..5_000 {
+                        if flag.0.swap(false, Ordering::AcqRel) {
+                            break;
+                        }
+                        crate::rt::sleep(Duration::from_millis(1)).await;
+                    }
+                    // Poll 2: `store.read` completes and `refresh` submits `guard.apply(...)` into `crate::rt::blocking`.
+                    let mut cx = Context::from_waker(&waker);
+                    let _ = fut.as_mut().poll(&mut cx);
+                }
+                // Drop `refresh` future immediately while the blocking task holds the owned guard.
+            }
+            {
+                let mut guard = refreshed.lock().await;
+                anyhow::ensure!(guard.loaded, "loaded flag must survive canceled refresh");
+                anyhow::ensure!(guard.uses_read > 0, "uses_read watermark must survive canceled refresh");
+                anyhow::ensure!(guard.choices_read > 0, "choices_read watermark must survive canceled refresh");
+                anyhow::ensure!(!guard.candidate("a", 500).traces.is_empty(), "use index must survive canceled refresh");
+                anyhow::ensure!(guard.report().observations >= 2, "learned observations must survive canceled refresh");
+            }
+            forget(person);
             Ok(())
         })
     }

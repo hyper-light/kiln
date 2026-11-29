@@ -27,8 +27,10 @@ import { formatThought } from "./signals";
 import { kilnAtWork, kilnDescendantsOf, withKilnSubagents } from "./tasks";
 import { turnSignal, type BorderState } from "./chat-state";
 import { turnAction, type TurnIcon } from "./turn-control";
-import { harnessSessionsRes, useLabels, useRes } from "@/lib/data";
+import { useLabels } from "@/lib/data";
 import "./console.css";
+
+const NO_AGENTS: readonly AgentInfo[] = [];
 
 const TURN_ICONS: Record<TurnIcon, typeof Pause> = { pause: Pause, play: Play, reconnect: RefreshCw };
 
@@ -82,6 +84,7 @@ export function AgentHeader({
   status,
   conn,
   cwd,
+  everyone = NO_AGENTS,
   actions,
   send,
   onSettings,
@@ -113,6 +116,8 @@ export function AgentHeader({
   status: Status;
   conn: string;
   cwd: string;
+  /** Compact family roster (parent, self, descendants) from `harnessFamilyRes(id)`; never suspends on all 10k sessions. */
+  everyone?: readonly AgentInfo[];
   actions: ReturnType<typeof useAgentActions>;
   send: (c: Command) => void;
   onSettings: () => void;
@@ -126,7 +131,6 @@ export function AgentHeader({
   const plan = state?.plan ?? info?.plan;
   const unavailable = status === "disconnected" || conn !== "open";
   // The subagents kiln started for its goals or plan steps at work, beside its harness's own.
-  const everyone = useRes(harnessSessionsRes).data;
   const descendants = info ? kilnDescendantsOf(everyone, info.id) : [];
   const kiln = kilnAtWork(descendants).length;
   // The roster carries fresh ownership updates; the session socket's initial Info can be older.

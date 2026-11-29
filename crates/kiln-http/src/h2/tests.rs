@@ -445,6 +445,16 @@ impl ControlledIo {
         self.state.borrow_mut().write_budget = budget;
     }
 
+    fn skip_preface(&self) -> bool {
+        let mut s = self.state.borrow_mut();
+        if s.written.starts_with(frame::PREFACE) {
+            s.written.drain(..frame::PREFACE.len());
+            true
+        } else {
+            false
+        }
+    }
+
     fn take_frames(&self) -> Vec<(frame::Head, Vec<u8>)> {
         let mut s = self.state.borrow_mut();
         let mut out = Vec::new();
@@ -582,5 +592,268 @@ fn high_water_drain_resumes_paused_bodies_and_queued_frames_immediately() -> Res
         assert_eq!(s3_data, b"tail-ok", "partial_first={partial_first}: queued stream 3 frame stalled in rbuf after HIGH_WATER drain");
         assert!(s3_done, "partial_first={partial_first}: stream 3 missing END_STREAM");
     }
+    Ok(())
+}
+
+/// Transport whose writes always succeed immediately (`Ready`) after burning `ns_per_byte` on the
+/// shard thread so `WriteBuf::poll_flush` learns the cost and yields via `gave_up`.
+struct QuotaIo {
+    read_buf: std::collections::VecDeque<u8>,
+    written: Vec<u8>,
+    ns_per_byte: u64,
+    s1_bytes: usize,
+    s1_done: bool,
+    s3_data: Vec<u8>,
+    s3_done: bool,
+    summary: std::sync::mpsc::Sender<(usize, bool, Vec<u8>, bool)>,
+    reported: bool,
+}
+
+impl QuotaIo {
+    fn new(initial_read: &[u8], ns_per_byte: u64, summary: std::sync::mpsc::Sender<(usize, bool, Vec<u8>, bool)>) -> Self {
+        Self {
+            read_buf: initial_read.iter().copied().collect(),
+            written: Vec::new(),
+            ns_per_byte,
+            s1_bytes: 0,
+            s1_done: false,
+            s3_data: Vec::new(),
+            s3_done: false,
+            summary,
+            reported: false,
+        }
+    }
+
+    fn drain_frames(&mut self) {
+        while let Some(h) = frame::head(&self.written) {
+            if self.written.len() < 9 + h.len {
+                break;
+            }
+            let payload = self.written.get(9..9 + h.len).unwrap_or_default();
+            if h.stream == 1 && h.kind == frame::DATA {
+                self.s1_bytes += payload.len();
+                if h.flags & frame::END_STREAM != 0 {
+                    self.s1_done = true;
+                }
+            } else if h.stream == 3 && h.kind == frame::DATA {
+                self.s3_data.extend_from_slice(payload);
+                if h.flags & frame::END_STREAM != 0 {
+                    self.s3_done = true;
+                }
+            }
+            self.written.drain(..9 + h.len);
+        }
+    }
+}
+
+impl futures_io::AsyncRead for QuotaIo {
+    fn poll_read(mut self: std::pin::Pin<&mut Self>, _cx: &mut std::task::Context<'_>, buf: &mut [u8]) -> std::task::Poll<std::io::Result<usize>> {
+        if !self.read_buf.is_empty() {
+            let n = buf.len().min(self.read_buf.len());
+            for slot in buf.iter_mut().take(n) {
+                if let Some(b) = self.read_buf.pop_front() {
+                    *slot = b;
+                }
+            }
+            return std::task::Poll::Ready(Ok(n));
+        }
+        if self.s1_done && self.s3_done {
+            if !self.reported {
+                self.reported = true;
+                let s3 = std::mem::take(&mut self.s3_data);
+                let _ = self.summary.send((self.s1_bytes, self.s1_done, s3, self.s3_done));
+            }
+            return std::task::Poll::Ready(Ok(0));
+        }
+        std::task::Poll::Pending
+    }
+}
+
+impl futures_io::AsyncWrite for QuotaIo {
+    fn poll_write(mut self: std::pin::Pin<&mut Self>, _cx: &mut std::task::Context<'_>, buf: &[u8]) -> std::task::Poll<std::io::Result<usize>> {
+        let until = std::time::Instant::now() + Duration::from_nanos(self.ns_per_byte.saturating_mul(u64::try_from(buf.len()).unwrap_or(u64::MAX)));
+        while std::time::Instant::now() < until {
+            std::hint::spin_loop();
+        }
+        self.written.extend_from_slice(buf);
+        self.drain_frames();
+        std::task::Poll::Ready(Ok(buf.len()))
+    }
+
+    fn poll_flush(self: std::pin::Pin<&mut Self>, _cx: &mut std::task::Context<'_>) -> std::task::Poll<std::io::Result<()>> {
+        std::task::Poll::Ready(Ok(()))
+    }
+
+    fn poll_close(self: std::pin::Pin<&mut Self>, _cx: &mut std::task::Context<'_>) -> std::task::Poll<std::io::Result<()>> {
+        std::task::Poll::Ready(Ok(()))
+    }
+}
+
+/// Regression: when `WriteBuf::poll_flush` exhausts the shard's turn quantum (`gave_up`), `poll_drive`
+/// must yield `Poll::Pending` immediately so sibling tasks on the shard run between turns (never
+/// looping in place to reset the quantum), and must still finish paused bodies and queued frames
+/// promptly on subsequent turns without stalling.
+#[test]
+fn high_water_poll_drive_yields_on_shard_quantum_and_completes_promptly() -> Result<(), String> {
+    use std::future::Future as _;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    let chunk_size = 64 << 10;
+    let total_chunks = 8; // 512 KiB > HIGH_WATER (256 KiB)
+    let expected_s1 = chunk_size * total_chunks;
+
+    let (polls, peer_ticks_during, summary) = crate::testing::block_on(async move {
+        // Teach this shard's write cost model with realistic slow writes (4 ns/byte -> ~62 KiB per 250 us quantum).
+        struct WarmIo;
+        impl futures_io::AsyncWrite for WarmIo {
+            fn poll_write(self: std::pin::Pin<&mut Self>, _cx: &mut std::task::Context<'_>, buf: &[u8]) -> std::task::Poll<std::io::Result<usize>> {
+                let until = std::time::Instant::now() + Duration::from_nanos(4u64.saturating_mul(u64::try_from(buf.len()).unwrap_or(u64::MAX)));
+                while std::time::Instant::now() < until {
+                    std::hint::spin_loop();
+                }
+                std::task::Poll::Ready(Ok(buf.len()))
+            }
+            fn poll_flush(self: std::pin::Pin<&mut Self>, _cx: &mut std::task::Context<'_>) -> std::task::Poll<std::io::Result<()>> {
+                std::task::Poll::Ready(Ok(()))
+            }
+            fn poll_close(self: std::pin::Pin<&mut Self>, _cx: &mut std::task::Context<'_>) -> std::task::Poll<std::io::Result<()>> {
+                std::task::Poll::Ready(Ok(()))
+            }
+        }
+        let mut warm_io = WarmIo;
+        let mut warm_buf = crate::buf::WriteBuf::default();
+        for _ in 0..8 {
+            warm_buf.push(Bytes::from(vec![1u8; 32 << 10]));
+            std::future::poll_fn(|cx| warm_buf.poll_flush(&mut warm_io, cx)).await.map_err(|e| e.to_string())?;
+            hyper_rt::futures::yield_now().await;
+        }
+
+        let mut client_bytes = frame::PREFACE.to_vec();
+        frame::put_settings(&mut client_bytes, &[(frame::INITIAL_WINDOW_SIZE, 2 << 20)]);
+        frame::put_window_update(&mut client_bytes, 0, 2 << 20);
+        headers(&mut client_bytes, 1, frame::END_HEADERS | frame::END_STREAM, &block("/chunked", &[]));
+        headers(&mut client_bytes, 3, frame::END_HEADERS | frame::END_STREAM, &block("/tail", &[]));
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let io = QuotaIo::new(&client_bytes, 4, tx);
+        let svc = service_fn(move |req: Request<Incoming>| async move {
+            match req.uri().path() {
+                "/chunked" => {
+                    let parts = (0..total_chunks).map(move |i| Ok::<_, std::io::Error>(http_body::Frame::data(Bytes::from(vec![b'a' + (i as u8); chunk_size]))));
+                    Response::new(StreamBody::new(futures::stream::iter(parts)).boxed_unsync())
+                }
+                _ => Response::new(full("tail-ok")),
+            }
+        });
+
+        let done = Arc::new(AtomicBool::new(false));
+        let peer_ticks = Arc::new(AtomicUsize::new(0));
+        let done_peer = Arc::clone(&done);
+        let ticks_peer = Arc::clone(&peer_ticks);
+        crate::testing::spawn(async move {
+            while !done_peer.load(Ordering::Acquire) {
+                ticks_peer.fetch_add(1, Ordering::AcqRel);
+                hyper_rt::futures::yield_now().await;
+            }
+        });
+
+        // Start on a clean shard turn after the sibling task is registered.
+        hyper_rt::futures::yield_now().await;
+        let mut serve_fut = std::pin::pin!(crate::server::http2::Builder::new().serve(io, svc));
+        let mut polls = 0usize;
+        let mut ticks_before_ready = 0usize;
+        std::future::poll_fn(|cx| {
+            polls += 1;
+            match serve_fut.as_mut().poll(cx) {
+                std::task::Poll::Ready(res) => {
+                    ticks_before_ready = peer_ticks.load(Ordering::Acquire);
+                    done.store(true, Ordering::Release);
+                    std::task::Poll::Ready(res)
+                }
+                std::task::Poll::Pending => std::task::Poll::Pending,
+            }
+        })
+        .await
+        .map_err(|e| e.to_string())?;
+        let summary = rx.recv().map_err(|e| e.to_string())?;
+        Ok::<_, String>((polls, ticks_before_ready, summary))
+    })??;
+
+    assert!(polls > 1, "poll_drive bypassed shard quantum preemption and finished 512 KiB in {polls} poll");
+    assert!(peer_ticks_during > 0, "sibling shard task never ran before H2 response completed (polls={polls})");
+    assert_eq!(summary.0, expected_s1, "stream 1 body incomplete after shard-quantum yields");
+    assert!(summary.1, "stream 1 missing END_STREAM");
+    assert_eq!(summary.2, b"tail-ok", "queued stream 3 stalled after shard-quantum yields");
+    assert!(summary.3, "stream 3 missing END_STREAM");
+    Ok(())
+}
+
+/// Regression: HTTP/2 client `pump()` must stop before exceeding `HIGH_WATER` and `poll_drive`
+/// must resume pumping when `wbuf` drains below `HIGH_WATER` without stalling.
+#[test]
+fn high_water_client_backpressure_and_drain_resumes_body() -> Result<(), String> {
+    use std::future::Future as _;
+    use std::task::{Context, Poll, Waker};
+
+    let chunk_size = 64 << 10;
+    let total_chunks = 6; // 384 KiB > HIGH_WATER (256 KiB)
+    let expected = chunk_size * total_chunks;
+
+    let mut server_bytes = Vec::new();
+    frame::put_settings(&mut server_bytes, &[(frame::INITIAL_WINDOW_SIZE, 2 << 20)]);
+    frame::put_window_update(&mut server_bytes, 0, 2 << 20);
+
+    let io = ControlledIo::new(&server_bytes);
+    let mut hs = std::pin::pin!(crate::client::http2::handshake(io.clone()));
+    let waker = Waker::noop();
+    let mut cx = Context::from_waker(waker);
+    let (mut send, conn) = match hs.as_mut().poll(&mut cx) {
+        Poll::Ready(Ok(pair)) => pair,
+        Poll::Ready(Err(e)) => return Err(e.to_string()),
+        Poll::Pending => return Err("handshake pending".into()),
+    };
+    let mut conn = std::pin::pin!(conn);
+
+    let parts = (0..total_chunks).map(move |i| Ok::<_, std::io::Error>(http_body::Frame::data(Bytes::from(vec![b'a' + (i as u8); chunk_size]))));
+    let req = Request::builder()
+        .method(http::Method::POST)
+        .uri("http://localhost/upload")
+        .body(StreamBody::new(futures::stream::iter(parts)).boxed_unsync())
+        .map_err(|e| e.to_string())?;
+    let _resp = send.send_request(req);
+
+    // Poll 1 with write_budget == 0: client buffers up to HIGH_WATER and yields Poll::Pending.
+    assert!(matches!(conn.as_mut().poll(&mut cx), Poll::Pending));
+    assert!(io.take_frames().is_empty(), "nothing written while write_budget is 0");
+
+    // Partial drain (128 KiB) drops wbuf below HIGH_WATER while still hitting Pending; then unblock completely.
+    io.set_write_budget(128 << 10);
+    assert!(matches!(conn.as_mut().poll(&mut cx), Poll::Pending));
+    assert!(io.skip_preface(), "client must send HTTP/2 preface first");
+    let mut sent_bytes = 0usize;
+    let mut sent_end = false;
+    for (h, p) in io.take_frames() {
+        if h.stream == 1 && h.kind == frame::DATA {
+            sent_bytes += p.len();
+            if h.flags & frame::END_STREAM != 0 {
+                sent_end = true;
+            }
+        }
+    }
+    assert!(sent_bytes > 0 && sent_bytes < expected, "partial drain should send part of the body: {sent_bytes}");
+
+    io.set_write_budget(usize::MAX);
+    assert!(matches!(conn.as_mut().poll(&mut cx), Poll::Pending));
+    for (h, p) in io.take_frames() {
+        if h.stream == 1 && h.kind == frame::DATA {
+            sent_bytes += p.len();
+            if h.flags & frame::END_STREAM != 0 {
+                sent_end = true;
+            }
+        }
+    }
+    assert_eq!(sent_bytes, expected, "client request body stalled after HIGH_WATER drain");
+    assert!(sent_end, "client request body missing END_STREAM");
     Ok(())
 }

@@ -123,6 +123,8 @@ where
 
 const STREAM_WINDOW: i64 = 1 << 20;
 const CONN_WINDOW: i64 = 16 << 20;
+/// The write buffer this full stops pumping request bodies until it drains (matches server `HIGH_WATER`).
+const HIGH_WATER: usize = 256 << 10;
 
 /// A request body going out.
 struct Out<B> {
@@ -282,6 +284,9 @@ where
             let mut out = self.streams.get_mut(&id).and_then(|s| s.out.take());
             if let Some(o) = &mut out {
                 loop {
+                    if self.wbuf.len() >= HIGH_WATER {
+                        break;
+                    }
                     if !o.held.is_empty() {
                         let held = std::mem::take(&mut o.held);
                         let end = o.ended && o.trailers.is_none();
@@ -291,6 +296,9 @@ where
                         }
                         if end {
                             o.body = None;
+                            break;
+                        }
+                        if self.wbuf.len() >= HIGH_WATER {
                             break;
                         }
                     }
@@ -324,9 +332,6 @@ where
                     }
                     if o.held.is_empty() && !o.ended {
                         continue;
-                    }
-                    if self.wbuf.len() >= 256 << 10 {
-                        break;
                     }
                 }
             }
@@ -628,7 +633,7 @@ where
             }
             self.pump(cx);
             if !self.wbuf.is_empty() {
-                let was_full = self.wbuf.len() >= 256 << 10;
+                let was_full = self.wbuf.len() >= HIGH_WATER;
                 match self.wbuf.poll_flush(&mut self.io, cx) {
                     Poll::Ready(Ok(())) => {
                         if was_full {
@@ -640,8 +645,11 @@ where
                         self.fail_all(&e);
                         return Poll::Ready(Err(e));
                     }
+                    // Yield the shard immediately when `poll_flush` gave up its turn quantum (waker is already
+                    // scheduled) or while `wbuf` remains at/above `HIGH_WATER`.
+                    Poll::Pending if self.wbuf.gave_up() || self.wbuf.len() >= HIGH_WATER => return Poll::Pending,
                     Poll::Pending => {
-                        if was_full && self.wbuf.len() < 256 << 10 {
+                        if was_full {
                             busy = true;
                         }
                     }

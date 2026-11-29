@@ -13,7 +13,7 @@ import { events, useServerEvents } from "@/api/events";
 import { isWaitingAgent, listAgentFamily, listAgents, listed, listWaiting } from "@/api/agents-list";
 import type { AgentInfo } from "@/api/wire";
 import type { Agent, AiSession, HostSample, LeanAgent, MetricsHistory, Overview, Repo, Run, ServerEvent, TerminalSessionInfo, UpdateJob, UpdatesOverview } from "@/api/types";
-import { loaded, preload, recent, useSuspenseResource, type ResourceOptions, type ResourceFetcher } from "./resource";
+import { change, loaded, preload, recent, useSuspenseResource, type ResourceOptions, type ResourceFetcher } from "./resource";
 
 /** What a key loads, and how. */
 export interface Res<T> {
@@ -136,26 +136,37 @@ export function useOverview() {
   return ov;
 }
 
-/** Coalesce bursty host telemetry samples into at most one React state update per second. */
+/**
+ * Coalesce staggered multi-runner host telemetry samples into at most one React state update per
+ * second: matches `resource.ts`'s `EVENT_GAP_MS` (1,000 ms event-driven UI cadence) and is 1/5th
+ * of the 5 s per-host sampling interval (`HISTORY_CAP`: 720 samples/hr at 5 s).
+ */
 const SAMPLE_BATCH_MS = 1_000;
 
-/** The machines `res` lists as their events change them: an `agent` event carries its machine whole, which `as` takes as one of the list's. */
-function useMachinesLive<A extends LeanAgent>(res: Res<A[]>, as: (whole: Agent) => A) {
-  const agents = useRes(res);
-  const pendingRef = React.useRef<{ map: Map<string, HostSample>; timer: number | null }>({ map: new Map(), timer: null });
-  useServerEvents(["agent", "sample"], (ev) => {
+const noopSnapshot = () => 0;
+const identity = <T>(value: T): T => value;
+
+/**
+ * Subscribe a batched `agent`/`sample` listener to a machine-list resource. Clears any queued
+ * stale sample when a newer full `agent` event arrives for that machine, writes through `change`
+ * so sign-out clearing never passes `undefined`, and cancels any pending timer on teardown.
+ */
+export function bindMachinesLive<A extends LeanAgent>(key: string, as: (whole: Agent) => A, apply: (fn: (prev: A[]) => A[]) => void = (fn) => change<A[]>(key, fn)): () => void {
+  let pending = new Map<string, HostSample>();
+  let timer: number | null = null;
+  const off = events.on(["agent", "sample"], (ev) => {
     if (ev.type === "agent") {
-      agents.setData((l) => upsert<A>(l, as(ev.agent), (a) => a.name, false));
+      pending.delete(ev.agent.name);
+      apply((l) => upsert<A>(l, as(ev.agent), (a) => a.name, false));
     } else if (ev.type === "sample" && ev.agent !== "server") {
-      const p = pendingRef.current;
-      p.map.set(ev.agent, ev.sample);
-      if (p.timer == null) {
-        p.timer = window.setTimeout(() => {
-          p.timer = null;
-          if (p.map.size === 0) return;
-          const batch = p.map;
-          p.map = new Map();
-          agents.setData((l) => {
+      pending.set(ev.agent, ev.sample);
+      if (timer === null) {
+        timer = window.setTimeout(() => {
+          timer = null;
+          if (pending.size === 0) return;
+          const batch = pending;
+          pending = new Map();
+          apply((l) => {
             let changed = false;
             const next = l.map((a) => {
               const s = batch.get(a.name);
@@ -169,34 +180,51 @@ function useMachinesLive<A extends LeanAgent>(res: Res<A[]>, as: (whole: Agent) 
       }
     }
   });
+  return () => {
+    off();
+    if (timer !== null) {
+      window.clearTimeout(timer);
+      timer = null;
+    }
+    pending.clear();
+  };
+}
+
+/** The machines `res` lists as their events change them: an `agent` event carries its machine whole, which `as` takes as one of the list's. */
+function useMachinesLive<A extends LeanAgent>(res: Res<A[]>, as: (whole: Agent) => A) {
+  const agents = useRes(res);
+  const subscribe = React.useCallback(() => bindMachinesLive(res.key, as), [res.key, as]);
+  React.useSyncExternalStore(subscribe, noopSnapshot, noopSnapshot);
   return agents;
 }
 
 /** Every machine that has joined (Kubernetes job pods included: callers leave them out), lean ([`agentsRes`]). */
-export const useAgentsLive = () => useMachinesLive(agentsRes, (whole) => whole);
+export const useAgentsLive = () => useMachinesLive(agentsRes, identity);
 
 /** Every machine that has joined, each with all its facts ([`agentsWholeRes`]): the Runners page. */
-export const useAgentsWholeLive = () => useMachinesLive(agentsWholeRes, (whole) => whole);
+export const useAgentsWholeLive = () => useMachinesLive(agentsWholeRes, identity);
 
 /** Samples kept per machine (the last hour at 5 s is 720). */
 const HISTORY_CAP = 800;
 
-/** Every machine's last hour of samples (the server's under "server"), growing as they arrive. */
-export function useMetricsHistory() {
-  const hist = useRes(historyRes);
-  const pendingRef = React.useRef<{ map: Map<string, HostSample[]>; timer: number | null }>({ map: new Map(), timer: null });
-  useServerEvents(["sample"], (ev) => {
-    const p = pendingRef.current;
-    const list = p.map.get(ev.agent);
+/**
+ * Subscribe a batched `sample` listener to `historyRes`, applying via `change` so sign-out
+ * clearing never throws or resurrects cleared state, and cancelling pending timers on teardown.
+ */
+export function bindMetricsHistory(apply: (fn: (prev: MetricsHistory) => MetricsHistory) => void = (fn) => change<MetricsHistory>(historyRes.key, fn)): () => void {
+  let pending = new Map<string, HostSample[]>();
+  let timer: number | null = null;
+  const off = events.on(["sample"], (ev) => {
+    const list = pending.get(ev.agent);
     if (list) list.push(ev.sample);
-    else p.map.set(ev.agent, [ev.sample]);
-    if (p.timer == null) {
-      p.timer = window.setTimeout(() => {
-        p.timer = null;
-        if (p.map.size === 0) return;
-        const batch = p.map;
-        p.map = new Map();
-        hist.setData((h) => {
+    else pending.set(ev.agent, [ev.sample]);
+    if (timer === null) {
+      timer = window.setTimeout(() => {
+        timer = null;
+        if (pending.size === 0) return;
+        const batch = pending;
+        pending = new Map();
+        apply((h) => {
           const next: MetricsHistory = { ...h };
           for (const [agent, samples] of batch) {
             next[agent] = [...(next[agent] ?? []), ...samples].slice(-HISTORY_CAP);
@@ -206,6 +234,21 @@ export function useMetricsHistory() {
       }, SAMPLE_BATCH_MS);
     }
   });
+  return () => {
+    off();
+    if (timer !== null) {
+      window.clearTimeout(timer);
+      timer = null;
+    }
+    pending.clear();
+  };
+}
+
+/** Every machine's last hour of samples (the server's under "server"), growing as they arrive. */
+export function useMetricsHistory() {
+  const hist = useRes(historyRes);
+  const subscribe = React.useCallback(() => bindMetricsHistory(), []);
+  React.useSyncExternalStore(subscribe, noopSnapshot, noopSnapshot);
   return hist;
 }
 

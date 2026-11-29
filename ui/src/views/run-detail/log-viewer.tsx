@@ -186,7 +186,7 @@ export default function LogViewer({
           }
           at += data.length;
           total += data.byteLength;
-          gotAny = true;
+          if (data.byteLength > 0) gotAny = true;
           if (parts.length === 1) {
             k.term.write(parts[0]!, () => grow(k));
           } else if (parts.length > 1) {
@@ -203,6 +203,9 @@ export default function LogViewer({
         const write = (data: Uint8Array | string) => {
           if (begun === undefined) return put(data);
           const bytes = typeof data === "string" ? enc.encode(data) : data;
+          // Mark received before `waiting` so an early `ws.onclose` before `jobLogTimes` settles
+          // never runs `fallback()` and duplicates the buffered log.
+          if (bytes.byteLength > 0) gotAny = true;
           if (!noted) waiting.push(bytes);
           else lines(bytes);
         };
