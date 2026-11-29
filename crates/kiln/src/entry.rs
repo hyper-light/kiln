@@ -33,7 +33,10 @@ struct Cli {
 enum Cmd {
     /// Run the server (UI, API, scheduler, GitOps, QUIC agent transport).
     Server,
-    /// Run an agent that executes jobs on this machine.
+    /// Run a unified peer node (full local-first HTTP/UI frontdoor, per-conversation Raft,
+    /// cluster Raft replica, P2P QUIC/UDP mesh, and local execution).
+    Node(AgentArgs),
+    /// Run an agent peer node that executes jobs and serves local-first conversations on this machine.
     Agent(AgentArgs),
     /// Keep a kiln process alive: restart on failure, reap zombies, survive as PID 1.
     Supervise {
@@ -642,16 +645,16 @@ pub fn main() -> ExitCode {
     // itself, the same way.
     let quiet = matches!(cli.cmd, Cmd::Workflow(_) | Cmd::Setup(_)) && cli.log == "info" && std::env::var_os("KILN_LOG").is_none();
     // Held to the end of `main`: the log's lines written before the process ends.
-    let _log = init_tracing(if quiet { "warn" } else { &cli.log }, cli.json, matches!(cli.cmd, Cmd::Server | Cmd::Up | Cmd::Agent(_) | Cmd::Join(_) | Cmd::Outpost(_)));
+    let _log = init_tracing(if quiet { "warn" } else { &cli.log }, cli.json, matches!(cli.cmd, Cmd::Server | Cmd::Up | Cmd::Node(_) | Cmd::Agent(_) | Cmd::Join(_) | Cmd::Outpost(_)));
     install_panic_hook();
     // Which allocator, and how it gives memory back (`kiln::os::alloc`): a server's and a runner's log say.
-    if matches!(cli.cmd, Cmd::Server | Cmd::Agent(_)) {
+    if matches!(cli.cmd, Cmd::Server | Cmd::Node(_) | Cmd::Agent(_)) {
         tracing::info!("{}", kiln::os::alloc::said());
     }
     // Everything runs on hyper-rt, hyper-raft's thread-per-core runtime, sized for the role.
     kiln::rt::configure(match &cli.cmd {
         Cmd::Server | Cmd::Up | Cmd::Workflow(_) => kiln::rt::Profile::server(),
-        Cmd::Agent(_) | Cmd::Join(_) | Cmd::Outpost(_) => kiln::rt::Profile::agent(),
+        Cmd::Node(_) | Cmd::Agent(_) | Cmd::Join(_) | Cmd::Outpost(_) => kiln::rt::Profile::agent(),
         _ => kiln::rt::Profile::tool(),
     });
     // The server's place on its machine (docs/priority.md), before the runtime starts: cores of its
@@ -692,7 +695,7 @@ pub fn main() -> ExitCode {
     }
     // A runner on a machine whose config gives the server cores of its own keeps the legs and agents
     // it starts off them (docs/priority.md, "Legs and agents keep off the server's cores").
-    if matches!(cli.cmd, Cmd::Agent(_) | Cmd::Join(_))
+    if matches!(cli.cmd, Cmd::Node(_) | Cmd::Agent(_) | Cmd::Join(_))
         && let Some(cores) = config::Config::load(&config_path).ok().and_then(|c| c.server.cores)
     {
         kiln::os::keep_work_off(&cores, &[], "this runner");
@@ -724,7 +727,7 @@ async fn real_main(cli: Cli) -> anyhow::Result<()> {
     #[cfg(feature = "chaos")]
     {
         let spec = match &cli.cmd {
-            Cmd::Agent(a) => a.chaos.clone(),
+            Cmd::Node(a) | Cmd::Agent(a) => a.chaos.clone(),
             _ => std::env::var("KILN_CHAOS").ok(),
         };
         if let Some(spec) = spec.filter(|s| !s.trim().is_empty()) {
@@ -744,7 +747,7 @@ async fn real_main(cli: Cli) -> anyhow::Result<()> {
             kiln::os::contain::release_ended_jobs();
             boxed(|| kiln::server::run(cfg, shutdown)).await
         }
-        Cmd::Agent(a) => {
+        Cmd::Node(a) | Cmd::Agent(a) => {
             // What the supervisor handed this process (its handover channel), before anything
             // here starts a process that could inherit it.
             kiln::os::supervise::claim_inherited();
@@ -905,7 +908,7 @@ async fn real_main(cli: Cli) -> anyhow::Result<()> {
         }
         Cmd::Supervise { detach, exe, args } => {
             let cfg = config::Config::load(&config_path).unwrap_or_default();
-            let state_dir = if args.first().is_some_and(|a| a == "agent") {
+            let state_dir = if args.first().is_some_and(|a| matches!(a.as_str(), "agent" | "node")) {
                 // The agent's own state directory, when it has one of its own.
                 kiln::upgrade::arg_value(&args, "--state-dir").map_or_else(|| config::default_data_dir().join("agent"), PathBuf::from)
             } else {

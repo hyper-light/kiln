@@ -3653,38 +3653,127 @@ async fn agents_whole(hub: &Arc<Hub>, caller: &crate::authz::Caller) -> anyhow::
     }
 }
 
-/// `GET /api/agents?lean=1` (W21-R02): the runners `caller` may read, each with only what a page that lists the
-/// runners and starts agents on them reads of its facts: whether it starts microVMs (`facts.virt`), and why not
-/// (`facts.isolation.why_not`). Its facts are
-/// seven tenths of the list (22.8 KB of the 32.8 KB of eleven runners: `kiln-lab bar`, 2026-11-14), and the rest of
-/// them only a page that shows a runner's hardware reads (the Runners page). Mission control asks so as it opens.
-/// Made of [`agents_read`]'s own answer, off the shard: the whole list is read and written again.
-async fn agents_lean_read(hub: &Arc<Hub>, caller: &crate::authz::Caller) -> Response {
-    let whole = match agents_whole(hub, caller).await {
-        Ok(made) => made.json,
-        Err(e) => return agents_unencoded(&e),
-    };
-    match crate::rt::compute(move || lean_agents(&whole)).await {
-        Ok(Ok(json)) => pre_encoded(json),
-        Ok(Err(e)) | Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, format!("the runners' list couldn't be made lean: {e:#}")).into_response(),
+#[derive(serde::Serialize)]
+struct LeanAgentIsolation<'a> {
+    why_not: &'a str,
+}
+
+#[derive(serde::Serialize)]
+struct LeanAgentFacts<'a> {
+    virt: &'a kiln_ci::facts::Virt,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    isolation: Option<LeanAgentIsolation<'a>>,
+}
+
+/// Direct typed projection of [`crate::hub::AgentLive`] for `GET /api/agents?lean=1` (W21-R02),
+/// omitting heavy `facts` fields without a `serde_json::Value` parse/strip/re-encode round-trip.
+#[derive(serde::Serialize)]
+struct LeanAgent<'a> {
+    name: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    label: Option<&'a str>,
+    labels: &'a [String],
+    slots: u32,
+    hostname: &'a str,
+    os: &'a str,
+    arch: &'a str,
+    version: &'a str,
+    ephemeral: bool,
+    connected: bool,
+    last_seen: i64,
+    enrolled_at: i64,
+    running: &'a [String],
+    busy: u32,
+    draining: bool,
+    sample: Option<&'a crate::metrics::HostSample>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    battery: Option<&'a crate::os::battery::Battery>,
+    #[serde(skip_serializing_if = "<[crate::proto::NetDrop]>::is_empty")]
+    dropped: &'a [crate::proto::NetDrop],
+    #[serde(skip_serializing_if = "<[crate::proto::NetDrop]>::is_empty")]
+    dropped_toward: &'a [crate::proto::NetDrop],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    refused: Option<&'a crate::wire::unread::Kept>,
+    terminal: bool,
+    outpost: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    facts: Option<LeanAgentFacts<'a>>,
+    #[serde(skip_serializing_if = "<[crate::instances::InstanceView]>::is_empty")]
+    instances: &'a [crate::instances::InstanceView],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    transport: Option<&'a crate::tunnel::Transport>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    link: Option<&'a crate::instances::RunnerLink>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    stale: bool,
+}
+
+impl<'a> LeanAgent<'a> {
+    fn from_live(a: &'a crate::hub::AgentLive) -> Self {
+        let facts = a.facts.as_deref().map(|f| LeanAgentFacts {
+            virt: &f.virt,
+            isolation: f.isolation.as_ref().and_then(|i| i.why_not.as_deref()).map(|why_not| LeanAgentIsolation { why_not }),
+        });
+        Self {
+            name: &a.name,
+            label: a.label.as_deref(),
+            labels: &a.labels,
+            slots: a.slots,
+            hostname: &a.hostname,
+            os: &a.os,
+            arch: &a.arch,
+            version: &a.version,
+            ephemeral: a.ephemeral,
+            connected: a.connected,
+            last_seen: a.last_seen,
+            enrolled_at: a.enrolled_at,
+            running: &a.running,
+            busy: a.busy,
+            draining: a.draining,
+            sample: a.sample.as_ref(),
+            battery: a.battery.as_ref(),
+            dropped: &a.dropped,
+            dropped_toward: &a.dropped_toward,
+            refused: a.refused.as_ref(),
+            terminal: a.terminal,
+            outpost: a.outpost,
+            facts,
+            instances: &a.instances,
+            transport: a.transport.as_ref(),
+            link: a.link.as_ref(),
+            stale: a.stale,
+        }
     }
 }
 
-/// The runners' list `whole` (`GET /api/agents`'s JSON), each runner's facts only their `virt`, and where it can't
-/// run microVMs, why (`isolation.why_not`), which Mission control's composer says beside its engine (none: no facts).
-fn lean_agents(whole: &[u8]) -> anyhow::Result<bytes::Bytes> {
-    let mut runners: Vec<serde_json::Map<String, serde_json::Value>> = serde_json::from_slice(whole)?;
-    for runner in &mut runners {
-        let Some(mut facts) = runner.remove("facts") else { continue };
-        let Some(virt) = facts.get_mut("virt").map(serde_json::Value::take) else { continue };
-        let mut lean = serde_json::Map::new();
-        lean.insert("virt".to_owned(), virt);
-        if let Some(why) = facts.pointer_mut("/isolation/why_not").map(serde_json::Value::take).filter(|w| !w.is_null()) {
-            lean.insert("isolation".to_owned(), json!({ "why_not": why }));
+fn encode_lean_agents(runners: &[crate::hub::AgentLive]) -> anyhow::Result<bytes::Bytes> {
+    let lean: Vec<LeanAgent<'_>> = runners.iter().map(LeanAgent::from_live).collect();
+    crate::reads::encode(&lean)
+}
+
+/// `GET /api/agents?lean=1` (W21-R02): the runners `caller` may read, each serialized directly via
+/// [`LeanAgent`] with only `facts.virt` and `facts.isolation.why_not` (zero intermediate `Value`
+/// parsing or extra cache).
+async fn agents_lean_read(hub: &Arc<Hub>, caller: &crate::authz::Caller) -> Response {
+    if caller.is_owner() {
+        hub.harness.views.start(hub);
+        if let Some(key) = agents_key(hub) {
+            let h = Arc::clone(hub);
+            match crate::rt::compute(move || encode_lean_agents(&agents_made(&h, &key))).await {
+                Ok(Ok(json)) => return pre_encoded(json),
+                Ok(Err(e)) => return err(StatusCode::INTERNAL_SERVER_ERROR, format!("the runners' list couldn't be made lean: {e:#}")).into_response(),
+                Err(e) => tracing::debug!(error = %format!("{e:#}"), "lean runners' list compute task failed; falling back to store"),
+            }
         }
-        runner.insert("facts".to_owned(), serde_json::Value::Object(lean));
     }
-    crate::reads::encode(&runners)
+    let encoded = match crate::doctor::runners_made_for(hub, caller, |runners| encode_lean_agents(&runners)).await {
+        Some(made) => made,
+        None => encode_lean_agents(&crate::doctor::runners_for(hub, caller).await),
+    };
+    match encoded {
+        Ok(json) => pre_encoded(json),
+        Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, format!("the runners' list couldn't be made lean: {e:#}")).into_response(),
+    }
 }
 
 /// The owner's `GET /api/agents` as `key` says it, made on the compute pool (each runner's record copied, the list
@@ -4641,27 +4730,89 @@ fn reach_runners(hub: &Hub, want: Option<&str>, lean: bool) -> R {
         Err(e) => return Err(err(StatusCode::BAD_REQUEST, format!("{e:#}"))),
     };
     if lean {
-        return Ok(srv::json(StatusCode::OK, &json!({ "runners": lean_runners(&runners) })));
+        let body = LeanReachRunners { runners: lean_runners(&runners) };
+        return Ok(srv::json(StatusCode::OK, &body));
     }
     let (ranked, passed) = crate::reach::directory::rank(&runners, &want, "");
     Ok(srv::json(StatusCode::OK, &json!({ "want": want.describe(), "runners": runners, "ranked": ranked, "passed": passed })))
 }
 
-/// What a runner is to reach without what only a ranking reads (W21-R02): its facts, its CPUs' layout and
-/// its features, which are four fifths of it (53 KB of eleven runners to 9: `kiln-lab bar`, 2026-11-14). For
-/// a page that lists the runners by name and what they're doing (`?lean=1`): Mission control's composer as
-/// it opens, an agent's move.
-fn lean_runners<T: serde::Serialize>(runners: &[T]) -> Vec<serde_json::Value> {
+fn is_zero_u32(v: &u32) -> bool {
+    *v == 0
+}
+
+#[derive(serde::Serialize)]
+struct LeanReachRunners<'a> {
+    runners: Vec<LeanReachRunner<'a>>,
+}
+
+/// Direct typed projection of [`crate::reach::directory::RunnerInfo`] for `GET /api/reach/runners?lean=1`
+/// (W21-R02): omits `facts`, `topo`, and `features` at compile time without `serde_json::Value` intermediates.
+#[derive(serde::Serialize)]
+struct LeanReachRunner<'a> {
+    name: &'a str,
+    hostname: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    label: Option<&'a str>,
+    #[serde(skip_serializing_if = "<[String]>::is_empty")]
+    was: &'a [String],
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    stale: bool,
+    os: &'a str,
+    arch: &'a str,
+    labels: &'a [String],
+    connected: bool,
+    reach: bool,
+    fingerprint: Option<&'a str>,
+    #[serde(skip_serializing_if = "<[String]>::is_empty")]
+    quic_addrs: &'a [String],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reach_version: Option<u32>,
+    cpus: u32,
+    #[serde(skip_serializing_if = "is_zero_u32")]
+    speed: u32,
+    cpu_pct: f32,
+    load1: f32,
+    mem_total: u64,
+    mem_used: u64,
+    slots: u32,
+    busy: u32,
+    draining: bool,
+    harnesses: &'a [String],
+    via: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sampled_at: Option<i64>,
+}
+
+fn lean_runners(runners: &[crate::reach::directory::RunnerInfo]) -> Vec<LeanReachRunner<'_>> {
     runners
         .iter()
-        .filter_map(|runner| serde_json::to_value(runner).ok())
-        .map(|mut runner| {
-            if let Some(fields) = runner.as_object_mut() {
-                for heavy in ["facts", "topo", "features"] {
-                    fields.remove(heavy);
-                }
-            }
-            runner
+        .map(|r| LeanReachRunner {
+            name: &r.name,
+            hostname: &r.hostname,
+            label: r.label.as_deref(),
+            was: &r.was,
+            stale: r.stale,
+            os: &r.os,
+            arch: &r.arch,
+            labels: &r.labels,
+            connected: r.connected,
+            reach: r.reach,
+            fingerprint: r.fingerprint.as_deref(),
+            quic_addrs: &r.quic_addrs,
+            reach_version: r.reach_version,
+            cpus: r.cpus,
+            speed: r.speed,
+            cpu_pct: r.cpu_pct,
+            load1: r.load1,
+            mem_total: r.mem_total,
+            mem_used: r.mem_used,
+            slots: r.slots,
+            busy: r.busy,
+            draining: r.draining,
+            harnesses: &r.harnesses,
+            via: &r.via,
+            sampled_at: r.sampled_at,
         })
         .collect()
 }
@@ -9258,23 +9409,39 @@ pub(crate) async fn test_post_json(hub: &Arc<Hub>, path: &str, body: &serde_json
 #[cfg(test)]
 mod tests {
     /// The lean runners' list (`?lean=1`) keeps each runner's `virt` and, where it can't run microVMs, why: what
-    /// Mission control's composer says beside the engine; none of its other facts.
+    /// Mission control's composer says beside the engine; none of its other facts, serialized directly via
+    /// [`LeanAgent`] with zero `serde_json::Value` intermediates.
     #[test]
     fn the_lean_runners_list_keeps_virt_and_why_a_runner_cant_run_microvms() -> anyhow::Result<()> {
-        let whole = serde_json::to_vec(&json!([
-            {"name": "a", "facts": {"virt": {"microvm": false}, "isolation": {"available": false, "why_not": "no /dev/kvm on this host"}, "cpus": 8}},
-            {"name": "b", "facts": {"virt": {"microvm": true}, "isolation": {"available": true, "why_not": null}, "cpus": 32}},
-            {"name": "c"},
-        ]))?;
-        let lean: serde_json::Value = serde_json::from_slice(&lean_agents(&whole)?)?;
-        assert_eq!(
-            lean,
-            json!([
-                {"name": "a", "facts": {"virt": {"microvm": false}, "isolation": {"why_not": "no /dev/kvm on this host"}}},
-                {"name": "b", "facts": {"virt": {"microvm": true}}},
-                {"name": "c"},
-            ])
-        );
+        let mut a = crate::hub::tests::live_runner("a", "linux", "x86_64");
+        let mut fa = kiln_ci::facts::RunnerFacts::default();
+        fa.virt.microvm = false;
+        fa.isolation = Some(kiln_ci::facts::Isolation { available: false, why_not: Some("no /dev/kvm on this host".into()), ..Default::default() });
+        fa.cpu.cores = 8;
+        a.facts = Some(Box::new(fa));
+
+        let mut b = crate::hub::tests::live_runner("b", "linux", "x86_64");
+        let mut fb = kiln_ci::facts::RunnerFacts::default();
+        fb.virt.microvm = true;
+        fb.isolation = Some(kiln_ci::facts::Isolation { available: true, why_not: None, ..Default::default() });
+        fb.cpu.cores = 32;
+        b.facts = Some(Box::new(fb));
+
+        let mut c = crate::hub::tests::live_runner("c", "linux", "x86_64");
+        c.facts = None;
+
+        let lean: Vec<serde_json::Value> = serde_json::from_slice(&encode_lean_agents(&[a, b, c])?)?;
+        assert_eq!(lean.len(), 3);
+        let facts_of = |name: &str| lean.iter().find(|r| r.get("name").and_then(serde_json::Value::as_str) == Some(name)).and_then(|r| r.get("facts")).cloned();
+        let fa_json = facts_of("a").ok_or_else(|| anyhow::anyhow!("a missing facts"))?;
+        assert_eq!(fa_json.pointer("/virt/microvm"), Some(&json!(false)));
+        assert_eq!(fa_json.pointer("/isolation/why_not"), Some(&json!("no /dev/kvm on this host")));
+        assert!(fa_json.get("cpu").is_none(), "heavy cpu facts must be omitted: {fa_json}");
+        let fb_json = facts_of("b").ok_or_else(|| anyhow::anyhow!("b missing facts"))?;
+        assert_eq!(fb_json.pointer("/virt/microvm"), Some(&json!(true)));
+        assert!(fb_json.get("isolation").is_none(), "absent why_not must omit isolation: {fb_json}");
+        assert!(fb_json.get("cpu").is_none(), "heavy cpu facts must be omitted: {fb_json}");
+        assert!(facts_of("c").is_none(), "runner without facts must omit facts");
         Ok(())
     }
 
@@ -9372,13 +9539,35 @@ mod tests {
         Ok(())
     }
 
-    /// W21-R02: a runner listed lean is itself without its facts, its CPUs' layout and its features.
+    /// W21-R02: a runner listed lean is itself without its facts, its CPUs' layout and its features,
+    /// serialized directly via `LeanReachRunner` without `serde_json::Value` round-trips.
     #[test]
-    fn w21_r02_a_lean_runner_is_itself_without_what_a_ranking_reads() {
-        let runner = json!({"name": "a", "label": "box", "connected": true, "reach": true, "cpus": 8, "harnesses": ["claude"], "facts": {"os": "linux"}, "topo": {"cores": []}, "features": ["x"]});
-        let lean = lean_runners(std::slice::from_ref(&runner));
-        assert_eq!(lean, vec![json!({"name": "a", "label": "box", "connected": true, "reach": true, "cpus": 8, "harnesses": ["claude"]})]);
-        assert_eq!(lean_runners::<serde_json::Value>(&[]), Vec::<serde_json::Value>::new());
+    fn w21_r02_a_lean_runner_is_itself_without_what_a_ranking_reads() -> anyhow::Result<()> {
+        let runner = crate::reach::directory::RunnerInfo {
+            name: "a".into(),
+            label: Some("box".into()),
+            os: "linux".into(),
+            arch: "x86_64".into(),
+            connected: true,
+            reach: true,
+            cpus: 8,
+            harnesses: vec!["claude".into()],
+            features: vec!["x".into()],
+            facts: Some(Box::new(kiln_ci::facts::RunnerFacts::default())),
+            topo: Some(Box::new(crate::reach::topo::Entry::default())),
+            ..Default::default()
+        };
+        let whole = serde_json::to_value(&runner)?;
+        let lean = serde_json::to_value(lean_runners(std::slice::from_ref(&runner)))?;
+        let mut expected = whole;
+        if let Some(fields) = expected.as_object_mut() {
+            for heavy in ["facts", "topo", "features"] {
+                fields.remove(heavy);
+            }
+        }
+        assert_eq!(lean, json!([expected]));
+        assert!(lean_runners(&[]).is_empty());
+        Ok(())
     }
 
     /// W21-R02: `GET /api/harness/sessions?lean=1` is the sessions' list without what a list doesn't read of each,

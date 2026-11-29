@@ -24,6 +24,59 @@ fn fail(code: StatusCode, msg: impl Into<String>) -> (StatusCode, String) {
     (code, msg.into())
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Pressure {
+    /// True while any active (non-passive) probed target on this runner is alarmed.
+    pub alarmed: bool,
+    /// Demand-to-budget pressure ratio in permille (`0` = calm, `1000` = at budget, `> 1000` = over budget).
+    pub pressure_pm: u32,
+    /// Learned CPU headroom budget in milli-CPUs when reported by the runner's headroom engine.
+    pub cpu_budget_milli: Option<u64>,
+}
+
+#[derive(serde::Deserialize, Default)]
+struct StatusPressure {
+    #[serde(default)]
+    active_alarmed: bool,
+    #[serde(default)]
+    budget_bps: Option<f64>,
+    #[serde(default)]
+    safe_bps: Option<f64>,
+    #[serde(default)]
+    wanted_bps: f64,
+    #[serde(default)]
+    delivered_bps: Option<f64>,
+    #[serde(default)]
+    cpu_budget: Option<f64>,
+    #[serde(default)]
+    cpu_safe: Option<f64>,
+    #[serde(default)]
+    wanted_cpu: f64,
+}
+
+impl Pressure {
+    fn parse(status_json: &str) -> Self {
+        let Ok(s) = serde_json::from_str::<StatusPressure>(status_json) else {
+            return Self::default();
+        };
+        let cpu_limit = s.cpu_budget.or(s.cpu_safe);
+        let write_demand = s.wanted_bps.max(s.delivered_bps.unwrap_or(0.0));
+        let write_limit = s.budget_bps.or(s.safe_bps);
+        let cpu_ratio = cpu_limit.filter(|b| b.is_finite() && *b > 0.0 && s.wanted_cpu.is_finite() && s.wanted_cpu > 0.0).map(|b| s.wanted_cpu / b);
+        let io_ratio = write_limit.filter(|b| b.is_finite() && *b > 0.0 && write_demand.is_finite() && write_demand > 0.0).map(|b| write_demand / b);
+        let ratio = cpu_ratio.into_iter().chain(io_ratio).fold(0.0_f64, f64::max);
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let pressure_pm = if ratio.is_finite() && ratio > 0.0 {
+            (ratio * 1_000.0).round().clamp(0.0, f64::from(u32::MAX)) as u32
+        } else {
+            0
+        };
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let cpu_budget_milli = s.cpu_budget.filter(|b| b.is_finite() && *b >= 0.0).map(|b| (b * 1_000.0).round().clamp(0.0, u64::MAX as f64) as u64);
+        Self { alarmed: s.active_alarmed, pressure_pm, cpu_budget_milli }
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 struct Entry {
     /// Set by an admin (else the defaults).
@@ -32,12 +85,15 @@ struct Entry {
     /// into a tree only where it's shown ([`view`]; goal 9, plan 01a1a87b2cec step 5).
     status: Option<String>,
     status_at: i64,
+    pressure: Pressure,
 }
 
 /// Every runner's headroom, as the server knows it.
 #[derive(Default)]
 pub struct Headrooms {
     inner: Mutex<HashMap<String, Entry>>,
+    /// Lock-free published pressure snapshot for hot-path scheduling & placement reads (`hot.toml`).
+    pressures: crate::rcu::Rcu<HashMap<String, Pressure>>,
 }
 
 impl Headrooms {
@@ -59,6 +115,16 @@ impl Headrooms {
         self.inner.lock().get(runner).and_then(|e| e.settings.clone()).unwrap_or_default()
     }
 
+    /// Lock-free read of a runner's latest headroom pressure (`hot.toml` compliant).
+    pub fn pressure(&self, runner: &str) -> Pressure {
+        self.pressures.load().get(runner).copied().unwrap_or_default()
+    }
+
+    /// Lock-free snapshot of all runners' latest headroom pressures (`hot.toml` compliant).
+    pub fn pressures(&self) -> arc_swap::Guard<std::sync::Arc<HashMap<String, Pressure>>> {
+        self.pressures.load()
+    }
+
     fn runners(&self) -> Vec<String> {
         let mut v: Vec<String> = self.inner.lock().keys().cloned().collect();
         v.sort();
@@ -68,6 +134,9 @@ impl Headrooms {
     /// Forget a runner (it was forgotten itself).
     pub async fn forget(&self, store: &crate::store::Store, runner: &str) {
         self.inner.lock().remove(runner);
+        self.pressures.update(|m| {
+            m.remove(runner);
+        });
         if let Err(e) = store.kv_delete(format!("{KEY_PREFIX}{runner}")).await {
             tracing::warn!(runner, error = %format!("{e:#}"), "headroom: settings not deleted");
         }
@@ -116,16 +185,25 @@ pub fn on_status(hub: &Hub, peer: PeerId, machine: &str, status: String) {
     if peers(hub, machine).0 != Some(peer) {
         return;
     }
-    let changed = {
+    let pressure = Pressure::parse(&status);
+    let (changed, pressure_changed) = {
         let mut g = hub.headrooms.inner.lock();
         let e = g.entry(machine.to_owned()).or_default();
         // Its text against the last one's: a runner writes the same status the same way (serde_json, its fields in
         // their order), so it says the same as the trees compared did.
         let changed = e.status.as_deref() != Some(status.as_str());
+        let pressure_changed = e.pressure != pressure;
         e.status = Some(status);
         e.status_at = crate::util::now_unix();
-        changed
+        e.pressure = pressure;
+        (changed, pressure_changed)
     };
+    if pressure_changed {
+        hub.headrooms.pressures.update(|m| {
+            m.insert(machine.to_owned(), pressure);
+        });
+        hub.on_headroom_pressure_changed(machine);
+    }
     if changed {
         hub.emit(&crate::wire::events::ServerEvent::Headroom { runner: machine.to_string() });
     }

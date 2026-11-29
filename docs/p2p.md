@@ -366,3 +366,36 @@ reads from it (`crates/kiln/src/store/learner.rs`, `crates/kiln/src/frontdoor/re
   as it reconnects, is told to let its replica go: its front door pipes to the server again. The
   learners the group has stay in it, and lag. A replica that didn't catch up within its 2 s leaves
   every read to the server for the next 30 s.
+
+### P3 / P4 & Unified PeerNode, as built
+
+- **Unified node (`kiln node` / symmetric peer):** Every node runs a single unified per-conversation
+  Raft manager (`convo::raft::global()`), directly attached to its P2P `PlaneSocket` (`hyper-datagram`
+  + `hyper-swim` membership gossip) and `hyper-transport` QUIC mesh (`crates/kiln/src/reach/heartbeat.rs`,
+  `crates/kiln/src/reach/quic.rs`, `crates/kiln/src/convo/raft.rs`). Co-hosted server peer nodes keep
+  least-privilege session-only Reach admission (`sessions_only: embedded.is_some()`), and `convo::feed`
+  advances cursors past Raft-managed rows without re-pumping their payloads while still delivering
+  monotonic `Row::Closed` tombstones.
+- **Cluster Raft P3 multi-voter & P4 quorum-confirmed singleton lease (`crates/kiln/src/store/group.rs`, `crates/kiln/src/sync/group.rs`):**
+  Production star-topology clusters on `AgentMsg::Cluster` remain 1-voter (`SERVER = 1`) with learner
+  replicas so restarts never lose quorum; P3 3-voter `ConfChangeV2` promotion (`sync::group::voter`)
+  is implemented and gated behind `Group::set_multi_voter(true)` for peer-to-peer cluster links.
+  P4 lease gates (`Group::holds_singleton_lease`, `Group::confirm_singleton_lease`,
+  `Group::singleton_epoch`) verify leadership against linearizable quorum `ReadIndex` confirmations
+  within the derived election span rather than an unverified local leader flag.
+- **Local-first front door & direct P2P conversation routing (`crates/kiln/src/frontdoor/replica.rs`, `crates/kiln/src/reads.rs`):**
+  Every peer's front door serves existing embedded UI assets (falling through on 404 for rolling
+  upgrades) and explicit client SPA routes locally while forwarding all server routes (`/metrics`,
+  `/install.*`, `/ca.*`, `/dl/*`, `/v/*`, `/v1/*`, `/git/*`, etc.) upstream. Owner `kiln_pat_…`
+  Bearer PATs verify against the replicated `tokens` table only after confirming bounded replica
+  freshness (`!stale()` and `learner.current`). Single-session reads and WebSockets on the confirmed
+  local owner serve locally-first (forwarding fleet-only controls upstream); fleet-wide list queries
+  proxy online and fall back locally offline (filtering monotonic `closed_sessions` tombstones),
+  while session messages route directly P2P over `hyper-quic` to the session's current Raft leader.
+- **Monotonic session tombstones & all-member Raft retirement (`crates/kiln/src/convo/{sql,turso,raft}.rs`):**
+  Closing a session writes an immutable tombstone into `closed_sessions` (`SESSION_CLOSE` upsert;
+  `SESSION_OPEN` deleted). `ConvoMachine::record_frontier` never clears `closed_at_index`, `Turso`
+  drops post-close live rows while preserving closed transcripts during snapshot installs and mirror
+  restores, all Raft members retire the closed WAL group once `closed_at_index` commits and replicates
+  with authenticated `KRT1` notices, and stale reconnect/inventory announcements are fenced with an
+  immediate `ServerMsg::HarnessClose`.

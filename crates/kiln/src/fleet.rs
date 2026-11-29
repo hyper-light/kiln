@@ -655,6 +655,8 @@ struct Candidate {
     full: Option<f64>,
     /// Its headroom by that sample, which the target use is held to; `None` before it has sampled.
     headroom: Option<kiln_ci::sched::state::Headroom>,
+    /// True when the runner's headroom engine reports active alarm or demand above budget.
+    pressured: bool,
 }
 
 /// Of `candidates`, the one to build kiln for `target`, and whether it cross-builds: a machine of
@@ -682,35 +684,50 @@ fn pick(target: &str, candidates: &[Candidate], within: impl Fn(&Candidate) -> b
         .map(|(c, cross)| (c.name.clone(), cross))
 }
 
-/// Who builds the newest kiln for `r` (whose platform is `target`): `r` itself when it can; else,
-/// for a platform whose builds serve all its machines, another connected machine that can build
-/// it (natively, else cross-built on Linux), when `r` can take a download (a runner too old to
-/// upgrade itself takes one only through a terminal); else why not.
+/// Collects connected fleet build candidates other than `exclude`, scored with both `HostSample`
+/// headroom and live `Hub.headrooms` pressure.
+fn build_candidates(hub: &Hub, exclude: &str) -> Vec<Candidate> {
+    hub.agents
+        .load()
+        .values()
+        .filter(|a| a.connected && !a.ephemeral && !a.outpost && !a.draining && a.terminal && a.name != exclude)
+        .filter_map(|a| {
+            let sample = a.sample.as_ref().map(|s| crate::ci::dispatch::sample_of(s, a.facts.as_deref()));
+            let full = sample.as_ref().and_then(|s| crate::reach::directory::fullness(s, &kiln_ci::sched::state::Resources::default()));
+            let headroom = sample.as_ref().filter(|s| s.cpus > 0 && s.mem_total > 0).map(kiln_ci::sched::state::Headroom::of);
+            let p = hub.headrooms.pressure(&a.name);
+            let pressured = p.alarmed || p.pressure_pm > 1_000;
+            Some(Candidate { name: a.name.clone(), os: a.os.clone(), target: crate::updates::target_for(&a.os, &a.arch), tools: a.facts.as_ref()?.tools.clone(), full, headroom, pressured })
+        })
+        .filter(|c| cant_build(hub, &c.name).is_none())
+        .collect()
+}
+
+/// Who builds the newest kiln for `r` (whose platform is `target`): `r` itself when it can and is
+/// not under headroom pressure; when `r` is under headroom pressure and `target` is shared, offload
+/// to a calmer peer (preferring same-OS + same-arch native builds) before falling back to `r`; else
+/// another connected machine that can build it when `r` can take a download; else why not.
 pub(crate) fn builder(hub: &Hub, r: &RunnerInfo, target: &str) -> Result<Builder, String> {
+    let target_use = crate::ci::dispatch::target_use(&hub.cfg.ci.scheduler);
+    let within = |c: &Candidate| !c.pressured && c.headroom.is_none_or(|h| h.within(&kiln_ci::sched::state::Resources::default(), target_use));
     let why = match builds_itself(hub, r) {
-        Ok(()) => return Ok(Builder { machine: r.name.clone(), itself: true, cross: false, why: String::new() }),
+        Ok(()) => {
+            let lp = hub.headrooms.pressure(&r.name);
+            let pressured = lp.alarmed || lp.pressure_pm > 1_000;
+            if pressured && shared(target) && (r.method == "native" || r.terminal) {
+                let calm: Vec<Candidate> = build_candidates(hub, &r.name).into_iter().filter(&within).collect();
+                if let Some((machine, cross)) = pick(target, &calm, within) {
+                    return Ok(Builder { machine, itself: false, cross, why: format!("{} is under headroom pressure; offloaded to a calmer peer", hub.shown(&r.name)) });
+                }
+            }
+            return Ok(Builder { machine: r.name.clone(), itself: true, cross: false, why: String::new() });
+        }
         Err(why) => why,
     };
     if !shared(target) || (r.method != "native" && !r.terminal) {
         return Err(why);
     }
-    let candidates: Vec<Candidate> = hub
-        .agents
-        .load()
-        .values()
-        .filter(|a| a.connected && !a.ephemeral && !a.outpost && !a.draining && a.terminal && a.name != r.name)
-        .filter_map(|a| {
-            let sample = a.sample.as_ref().map(|s| crate::ci::dispatch::sample_of(s, a.facts.as_deref()));
-            let full = sample.as_ref().and_then(|s| crate::reach::directory::fullness(s, &kiln_ci::sched::state::Resources::default()));
-            let headroom = sample.as_ref().filter(|s| s.cpus > 0 && s.mem_total > 0).map(kiln_ci::sched::state::Headroom::of);
-            Some(Candidate { name: a.name.clone(), os: a.os.clone(), target: crate::updates::target_for(&a.os, &a.arch), tools: a.facts.as_ref()?.tools.clone(), full, headroom })
-        })
-        .collect();
-    let candidates: Vec<Candidate> = candidates.into_iter().filter(|c| cant_build(hub, &c.name).is_none()).collect();
-    // Each held to the target use by its own headroom, as placement holds it (a derived target
-    // differs with a machine's CPUs: lb/constants' TargetUse).
-    let target_use = crate::ci::dispatch::target_use(&hub.cfg.ci.scheduler);
-    let within = |c: &Candidate| c.headroom.is_none_or(|h| h.within(&kiln_ci::sched::state::Resources::default(), target_use));
+    let candidates = build_candidates(hub, &r.name);
     match pick(target, &candidates, within) {
         Some((machine, cross)) => Ok(Builder { machine, itself: false, cross, why }),
         None => Err(format!("{why}, and no connected machine can build kiln for {target}")),
@@ -1553,7 +1570,7 @@ mod tests {
     }
 
     fn candidate(name: &str, os: &str, target: &str, tools: &[&str], full: f64) -> Candidate {
-        Candidate { name: name.into(), os: os.into(), target: Some(target.into()), tools: tools.iter().map(|t| ((*t).to_owned(), "1".to_owned())).collect(), full: Some(full), headroom: None }
+        Candidate { name: name.into(), os: os.into(), target: Some(target.into()), tools: tools.iter().map(|t| ((*t).to_owned(), "1".to_owned())).collect(), full: Some(full), headroom: None, pressured: false }
     }
 
     /// A Mac with no developer tools gets its build from a Mac that has them, natively, before a
@@ -1876,6 +1893,37 @@ mod tests {
                 crate::rt::sleep(std::time::Duration::from_millis(10)).await;
             }
             anyhow::bail!("{} was never written", path.display())
+        })
+    }
+
+    /// Headroom -> LB: a runner that can build itself on a shared platform (macOS/Windows) but is
+    /// under active headroom pressure offloads its build to a calmer same-OS + same-arch peer when
+    /// one is available; a Linux build remains self-built per `shared()`.
+    #[test]
+    fn headroom_pressured_self_builder_offloads_to_calmer_same_platform_peer() -> anyhow::Result<()> {
+        crate::rt::block_on(async {
+            let hub = crate::hub::tests::scratch_hub().await?;
+            crate::hub::tests::join_runner(&hub, 1, "box-hot", crate::proto::CAP_HEADROOM);
+            crate::hub::tests::join_runner(&hub, 2, "box-calm", crate::proto::CAP_HEADROOM);
+            for name in ["box-hot", "box-calm"] {
+                let mut a = crate::hub::tests::live_runner(name, "macos", "aarch64");
+                a.terminal = true;
+                let mut f = kiln_ci::facts::RunnerFacts::default();
+                for tool in native_tools("aarch64-apple-darwin") {
+                    f.tools.insert((*tool).to_owned(), "1".to_owned());
+                }
+                a.facts = Some(Box::new(f));
+                hub.put_agent(a);
+            }
+            let r = runner(&hub, "box-hot").await?;
+            let calm_plan = builder(&hub, &r, "aarch64-apple-darwin").map_err(|e| anyhow::anyhow!(e))?;
+            assert!(calm_plan.itself && calm_plan.machine == "box-hot", "calm runner builds itself: {calm_plan:?}");
+
+            crate::headroom::control::on_status(&hub, 1, "box-hot", r#"{"active_alarmed":true,"cpu_budget":1.0,"wanted_cpu":4.0}"#.into());
+            let offloaded = builder(&hub, &r, "aarch64-apple-darwin").map_err(|e| anyhow::anyhow!(e))?;
+            assert!(!offloaded.itself && !offloaded.cross && offloaded.machine == "box-calm", "pressured runner must offload to calmer matching peer: {offloaded:?}");
+            hub.shutdown.cancel();
+            Ok(())
         })
     }
 }

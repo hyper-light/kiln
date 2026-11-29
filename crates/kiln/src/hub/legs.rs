@@ -379,36 +379,42 @@ impl Legs {
     }
 
     /// Selects the healthiest connected same-OS + same-arch peer when `req.local_name` is under
-    /// headroom pressure, reading the LB kernel's lock-free room and `1/1024` (`SPEED_ONE`)
-    /// slowness views (zero locks, `hot.toml` compliant) and converting slowness into permille
-    /// before ranking candidates. `describe` returns `(name, os, arch, connected)` for each agent.
-    #[allow(dead_code)] // Wired by W2-A fleet redirect path.
+    /// headroom pressure, combining the LB kernel's measured room & slowness views with the
+    /// lock-free side-band headroom `pressures` overlay (never fabricating `FastWord` epochs or
+    /// clobbering measured `Pace.speed`/`disk`/`net`). `describe` returns `(name, os, arch, eligible)`.
     pub(crate) fn redirect_peer<A>(
         &self,
         req: &kiln_ci::place::redirect::RedirectRequest<'_>,
         agents: &HashMap<String, Arc<A>>,
+        pressures: &HashMap<String, crate::headroom::control::Pressure>,
         describe: impl Fn(&A) -> (&str, &str, &str, bool),
     ) -> Option<kiln_ci::place::redirect::Redirect> {
         let mut candidates = Vec::with_capacity(agents.len());
         for a in agents.values() {
-            let (name, os, arch, connected) = describe(a);
+            let (name, os, arch, eligible) = describe(a);
             let Some(&r) = self.ids.get(name) else { continue };
             let Some(view) = self.lb.view(lb::RunnerId(r)) else { continue };
             let slowness = self.lb.slowness_of(lb::RunnerId(r));
-            let pressure_pm = if slowness <= lb::SPEED_ONE {
+            let lb_pressure_pm = if slowness <= lb::SPEED_ONE {
                 0
             } else {
                 u32::try_from(u64::from(slowness).saturating_mul(1_000) / u64::from(lb::SPEED_ONE)).unwrap_or(u32::MAX)
+            };
+            let hp = pressures.get(name).copied().unwrap_or_default();
+            let free_cpu_milli = if hp.alarmed {
+                0
+            } else {
+                hp.cpu_budget_milli.map_or(view[0], |b| view[0].min(b))
             };
             candidates.push(kiln_ci::place::redirect::PeerCandidate {
                 name,
                 os,
                 arch,
-                free_cpu_milli: view[0],
+                free_cpu_milli,
                 free_mem_bytes: view[1],
-                pressure_pm,
-                alarmed: view[0] == 0 && slowness > lb::SPEED_ONE,
-                connected,
+                pressure_pm: lb_pressure_pm.max(hp.pressure_pm),
+                alarmed: hp.alarmed || (view[0] == 0 && slowness > lb::SPEED_ONE),
+                connected: eligible,
             });
         }
         kiln_ci::place::redirect::select_same_platform_redirect(req, &candidates)
@@ -588,7 +594,8 @@ mod tests {
             need_cpu_milli: 2_000,
             need_mem_bytes: 2 * gib,
         };
-        let pick = legs.redirect_peer(&req, &agents, |r| (r.0, r.1, r.2, r.3));
+        let empty_pressures = HashMap::new();
+        let pick = legs.redirect_peer(&req, &agents, &empty_pressures, |r| (r.0, r.1, r.2, r.3));
         anyhow::ensure!(
             pick.as_ref().map(|r| r.peer.as_str()) == Some("calm-measured"),
             "calm measured peer (slowness == 1024) must convert to 0‰ and beat 1010‰ local pressure: {pick:?}"
@@ -604,7 +611,7 @@ mod tests {
         .map(|(k, v)| (k.to_owned(), Arc::new(v)))
         .collect();
         let req0 = kiln_ci::place::redirect::RedirectRequest { need_cpu_milli: 0, local_alarmed: true, ..req };
-        let pick0 = legs.redirect_peer(&req0, &zero_only, |r| (r.0, r.1, r.2, r.3));
+        let pick0 = legs.redirect_peer(&req0, &zero_only, &empty_pressures, |r| (r.0, r.1, r.2, r.3));
         anyhow::ensure!(
             pick0.as_ref().map(|r| r.peer.as_str()) == Some("calm-busy-zero-cpu"),
             "calm measured peer at slowness == 1024 must not be flagged alarmed: {pick0:?}"

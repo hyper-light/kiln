@@ -4131,7 +4131,25 @@ impl Hub {
     /// Runner process `peer`'s update to its agent session `session` (`FromRunner::Harness`), on a frame of its own or a
     /// channel item ([`Hub::on_wire`]), its runner `runner` heard. `arrived`: as [`Hub::on_net_at`]'s.
     async fn on_session_update(self: &Arc<Self>, peer: PeerId, runner: &Arc<str>, session: String, update: Box<crate::harness::core::Update>, taken: Option<Duration>, arrived: &mut Option<Arrived>) {
-        if let crate::harness::core::Update::Open { info, .. } = &*update && !crate::harness::mail_transfer::allows_claim(self, peer, &session, Some(info.epoch)).await { return; }
+        if let crate::harness::core::Update::Open { info, .. } = &*update {
+            // Bugbash #15 (M6/B3): reject `Update::Open` for any session durably tombstoned in
+            // `closed_sessions` and immediately send `ServerMsg::HarnessClose` back so the stale
+            // runner permanently terminates its copy instead of resurrecting the conversation.
+            if let Some(store) = self.harness.convo.clone() {
+                let sid = session.clone();
+                if matches!(crate::rt::blocking_in(crate::rt::SHARE_STORE, move || store.is_closed_committed(&sid)).await, Ok(Ok(true))) {
+                    tracing::warn!(agent = %runner, %session, "refusing Update::Open for durably closed session; sending HarnessClose to self-heal stale runner");
+                    let (hub, agent_name, sid) = (Arc::clone(self), String::from(&**runner), session);
+                    crate::rt::spawn(async move {
+                        hub.command_peers(&agent_name, vec![peer], &ServerMsg::HarnessClose { session: sid }).await.log_when_answered(LOG_WITHIN);
+                    });
+                    return;
+                }
+            }
+            if !crate::harness::mail_transfer::allows_claim(self, peer, &session, Some(info.epoch)).await {
+                return;
+            }
+        }
         // The answer to a read the server made of the session's state itself (`crate::harness::fill`): its, not its viewers'.
         let Some(update) = self.harness.fills.answered(update) else { return };
         match *update {
@@ -4555,6 +4573,35 @@ impl Hub {
             FromRunner::Harness { session, update, taken } => self.on_session_update(peer, runner, session, update, taken, arrived).await,
             FromRunner::HarnessInventory(inv) => {
                 let mut inv = *inv;
+                // Bugbash #15 (M6/B3): strip any session durably tombstoned in `closed_sessions`
+                // before recording holders or inventory, and send `ServerMsg::HarnessClose` back
+                // so the stale runner self-heals immediately.
+                let mut tombstoned = Vec::new();
+                if let Some(store) = self.harness.convo.clone() && !inv.sessions.is_empty() {
+                    let ids = inv.sessions.clone();
+                    if let Ok(Ok(closed_ids)) = crate::rt::blocking_in(crate::rt::SHARE_STORE, move || {
+                        let mut out = Vec::new();
+                        for id in ids {
+                            if store.is_closed_committed(&id)? {
+                                out.push(id);
+                            }
+                        }
+                        anyhow::Ok(out)
+                    }).await
+                        && !closed_ids.is_empty()
+                    {
+                        let closed_set: std::collections::HashSet<&str> = closed_ids.iter().map(String::as_str).collect();
+                        inv.sessions.retain(|id| !closed_set.contains(id.as_str()));
+                        tombstoned = closed_ids;
+                    }
+                }
+                for id in tombstoned {
+                    tracing::warn!(%agent, session = %id, "refusing closed session in HarnessInventory; sending HarnessClose to self-heal stale runner");
+                    let (hub, agent_name) = (Arc::clone(self), agent.to_owned());
+                    crate::rt::spawn(async move {
+                        hub.command_peers(&agent_name, vec![peer], &ServerMsg::HarnessClose { session: id }).await.log_when_answered(LOG_WITHIN);
+                    });
+                }
                 let mut allowed = Vec::new();
                 // Each at the epoch it reports there (none from a runner from before): what lets the
                 // process that superseded a hand-over's keep the sessions it went on with, as their
@@ -4603,14 +4650,6 @@ impl Hub {
                 let own = inv.sessions.clone();
                 inv.sessions.extend(others);
                 self.harness.inventory(self, agent, me.as_deref(), &present, inv).await;
-                // A session a runner process was last known to hold that this server doesn't list (its
-                // restore at the start missed it): listed again now, crashed or offline, never left out.
-                let hub = Arc::clone(self);
-                crate::rt::spawn(async move {
-                    if let Err(e) = crate::harness::registry::Registry::restore_held(&hub).await {
-                        tracing::warn!(error = %format!("{e:#}"), "sessions runner processes were last known to hold couldn't be listed again: the next report tries again");
-                    }
-                });
                 // Those it holds that still read disconnected a little later: its link dropped and
                 // came back, and they've had nothing to say since. Their snapshots bring them back
                 // as they are. Not at once: after a server restart every session reads disconnected
@@ -5651,62 +5690,178 @@ impl Hub {
         self.cfg.server.public_url.clone()
     }
 
-    fn pick_agent(&self, job: &Job) -> Option<String> {
-        if let Some(a) = self.pick_fast(job) {
-            return Some(a);
-        }
-        let declined = HashMap::clone(&self.declined.load());
-        // A v1 job is written for what its runner can do, so a runner that hasn't said yet (it
-        // connected a moment ago) waits for its `Build`: one written before, its capabilities
-        // reading none, went to it out of step, read with no steps and passed without running
-        // (W05-R22). A pod never says, and its jobs are written for this build's own.
-        let built: std::collections::HashSet<String> = {
-            let names: Vec<String> = self.agents.load().values().map(|a| a.name.clone()).collect();
-            names.into_iter().filter(|n| self.runner_built(n)).collect()
-        };
+    /// Notify the CI dispatcher when a runner's side-band headroom pressure changes so
+    /// `ci::dispatch::runner_sample` re-evaluates its headroom overlay without fabricating
+    /// `FastWord` epochs or clobbering measured `Pace.speed`/`disk`/`net` in `Legs`.
+    pub(crate) fn on_headroom_pressure_changed(&self, runner: &str) {
         let g = self.agents.load();
-        let incoming = job.spec.as_ref().map_or(kiln_ci::sched::state::Incoming::Ordinary, |s| v1_incoming(s.exclusive, &s.resources));
-        let asked = job.spec.as_ref().map(|s| v1_asked(&s.resources)).unwrap_or_default();
-        let target = crate::ci::dispatch::target_use(&self.cfg.ci.scheduler);
-        let found = g
-            .values()
-            .filter(|a| a.connected && !a.draining && !a.exclusive)
-            .filter(|a| a.ephemeral || built.contains(&a.name))
-            .filter(|a| !a.running.contains(&job.id))
-            .filter(|a| {
-                declined
-                    .get(&(job.id.clone(), a.name.clone()))
-                    .is_none_or(|t| t.elapsed() >= DECLINE_BACKOFF)
-            })
-            .filter(|a| match &a.dedicated_job {
-                Some(d) => d == &job.id,
-                None => true,
-            })
-            .filter(|a| job.labels.iter().all(|l| carries(&a.labels, &a.os, &a.arch, &a.name, l)))
-            .filter(|a| meets(job, a))
-            // Where a person's retry asked it to run (docs/ci.md W05-R28).
-            .filter(|a| job.placement.as_ref().is_none_or(|p| p.allows(&a.name)))
-            .filter(|a| agent_room(a.slots, a.facts.as_deref(), &a.held, a.exclusive, a.running.len(), incoming))
-            // By the engine's own rule (W05): within the target use by its last sample, however old
-            // (a runner whose sample is stale is as full as it last said, never taken to fit), the
-            // most headroom left. No load or memory threshold sets a runner aside: one past the
-            // target waits for room like any other (a pod made for the job is its own).
-            .map(|a| V1Candidate { name: &a.name, slots: a.slots, headroom: if a.ephemeral || !self.cfg.ci.scheduler.headroom { None } else { known_headroom(a) }, full: fullness_of(a, &asked) });
-        v1_best(found, &asked, target).map(str::to_owned)
+        if g.get(runner).is_some_and(|a| a.connected && !a.ephemeral && !a.outpost) {
+            self.ci.send(crate::ci::dispatch::Msg::RunnerSample { agent: runner.to_owned() });
+        }
     }
 
-    /// The kernel's pick for an ordinary leg (docs/lb.md, "Adopted"; W05-R23): among the runners
-    /// that named `place.fast` and hint their kernel words, those this kind of leg may run on (as
-    /// [`Self::pick_agent`]'s rules have them), the one with the most room that covers what it
-    /// asks, its room taken from the kernel's view at once. `None`: the kernel can't place it now
-    /// (no member has room, or its pick fails what's this job's alone), and the engine's own pick
-    /// decides as before.
-    fn pick_fast(&self, job: &Job) -> Option<String> {
+    /// Select the healthiest connected **same-OS + same-arch** peer when `local_name` is under
+    /// headroom pressure (`alarmed` or `pressure_pm > 1000`). Lock-free over `Hub.agents` (`Rcu`)
+    /// + `Hub.headrooms.pressures()` (`Rcu`), honoring `scripts/locks/hot.toml`.
+    pub(crate) fn redirect_same_platform_peer(&self, local_name: &str, need_cpu_milli: u64, need_mem_bytes: u64) -> Option<kiln_ci::place::redirect::Redirect> {
+        let g = self.agents.load();
+        let pressures = self.headrooms.pressures();
+        self.redirect_same_platform_peer_in(&g, &pressures, local_name, need_cpu_milli, need_mem_bytes, |a| !a.ephemeral && !a.outpost && !a.draining && a.connected)
+    }
+
+    fn redirect_same_platform_peer_in(
+        &self,
+        g: &HashMap<String, Arc<AgentLive>>,
+        pressures: &HashMap<String, crate::headroom::control::Pressure>,
+        local_name: &str,
+        need_cpu_milli: u64,
+        need_mem_bytes: u64,
+        eligible: impl Fn(&AgentLive) -> bool,
+    ) -> Option<kiln_ci::place::redirect::Redirect> {
+        let local = g.get(local_name)?;
+        let lp = pressures.get(local_name).copied().unwrap_or_default();
+        let req = kiln_ci::place::redirect::RedirectRequest {
+            local_name,
+            local_os: &local.os,
+            local_arch: &local.arch,
+            local_pressure_pm: lp.pressure_pm,
+            local_alarmed: lp.alarmed,
+            need_cpu_milli,
+            need_mem_bytes,
+        };
+        if !req.local_alarmed && req.local_pressure_pm <= 1_000 {
+            return None;
+        }
+        let mut candidates = Vec::with_capacity(g.len());
+        for a in g.values() {
+            if !eligible(a) {
+                continue;
+            }
+            let p = pressures.get(&a.name).copied().unwrap_or_default();
+            let total_cpu = a.facts.as_ref().map_or_else(
+                || u64::from(a.slots.max(1)).saturating_mul(1_000),
+                |f| u64::from(if f.cpu.threads > 0 { f.cpu.threads } else { f.cpu.cores.max(a.slots.max(1)) }).saturating_mul(1_000),
+            );
+            let free_cpu_milli = a.sample.as_ref().map_or(total_cpu, |s| {
+                let pct = f64::from(s.cpu_pct).clamp(0.0, 100.0);
+                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                let avail = ((100.0 - pct) / 100.0 * (total_cpu as f64)).round().clamp(0.0, total_cpu as f64) as u64;
+                p.cpu_budget_milli.map_or(avail, |b| avail.min(b))
+            });
+            let free_mem_bytes = a.sample.as_ref().map_or_else(|| a.facts.as_ref().map_or(0, |f| f.mem.total), |s| s.mem_total.saturating_sub(s.mem_used));
+            candidates.push(kiln_ci::place::redirect::PeerCandidate {
+                name: &a.name,
+                os: &a.os,
+                arch: &a.arch,
+                free_cpu_milli,
+                free_mem_bytes,
+                pressure_pm: p.pressure_pm,
+                alarmed: p.alarmed,
+                connected: a.connected,
+            });
+        }
+        kiln_ci::place::redirect::select_same_platform_redirect(&req, &candidates)
+    }
+
+    fn job_fits_agent(&self, job: &Job, a: &AgentLive, declined: &HashMap<(String, String), Instant>, incoming: kiln_ci::sched::state::Incoming) -> bool {
+        !a.running.contains(&job.id)
+            && declined.get(&(job.id.clone(), a.name.clone())).is_none_or(|t| t.elapsed() >= DECLINE_BACKOFF)
+            && agent_room(a.slots, a.facts.as_deref(), &a.held, a.exclusive, a.running.len(), incoming)
+    }
+
+    fn pick_agent(&self, job: &Job) -> Option<String> {
+        let incoming = job.spec.as_ref().map_or(kiln_ci::sched::state::Incoming::Ordinary, |s| v1_incoming(s.exclusive, &s.resources));
+        let asked = job.spec.as_ref().map(|s| v1_asked(&s.resources)).unwrap_or_default();
+        let (picked, fast_run) = if let Some((name, run)) = self.pick_fast_candidate(job) {
+            (name, Some(run))
+        } else {
+            let declined = HashMap::clone(&self.declined.load());
+            // A v1 job is written for what its runner can do, so a runner that hasn't said yet (it
+            // connected a moment ago) waits for its `Build`: one written before, its capabilities
+            // reading none, went to it out of step, read with no steps and passed without running
+            // (W05-R22). A pod never says, and its jobs are written for this build's own.
+            let built: std::collections::HashSet<String> = {
+                let names: Vec<String> = self.agents.load().values().map(|a| a.name.clone()).collect();
+                names.into_iter().filter(|n| self.runner_built(n)).collect()
+            };
+            let g = self.agents.load();
+            let target = crate::ci::dispatch::target_use(&self.cfg.ci.scheduler);
+            let found = g
+                .values()
+                .filter(|a| a.connected && !a.draining && !a.exclusive)
+                .filter(|a| a.ephemeral || built.contains(&a.name))
+                .filter(|a| self.job_fits_agent(job, a, &declined, incoming))
+                .filter(|a| match &a.dedicated_job {
+                    Some(d) => d == &job.id,
+                    None => true,
+                })
+                .filter(|a| job.labels.iter().all(|l| carries(&a.labels, &a.os, &a.arch, &a.name, l)))
+                .filter(|a| meets(job, a))
+                // Where a person's retry asked it to run (docs/ci.md W05-R28).
+                .filter(|a| job.placement.as_ref().is_none_or(|p| p.allows(&a.name)))
+                // By the engine's own rule (W05): within the target use by its last sample, however old
+                // (a runner whose sample is stale is as full as it last said, never taken to fit), the
+                // most headroom left. No load or memory threshold sets a runner aside: one past the
+                // target waits for room like any other (a pod made for the job is its own).
+                .map(|a| V1Candidate { name: &a.name, slots: a.slots, headroom: if a.ephemeral || !self.cfg.ci.scheduler.headroom { None } else { known_headroom(a) }, full: fullness_of(a, &asked) });
+            (v1_best(found, &asked, target)?.to_owned(), None)
+        };
+        // Headroom -> LB same-OS/same-arch peer redirect: if the picked runner is under headroom
+        // pressure, redirect only to a calmer peer that satisfies FULL per-job eligibility
+        // (`fast_member` + `job_fits_agent`), and unwind any `legs` reservation on `picked` so
+        // zero room is ever leaked.
+        let g = self.agents.load();
+        let pressures = self.headrooms.pressures();
+        if let Some(a) = g.get(&picked) {
+            let lp = pressures.get(&picked).copied().unwrap_or_default();
+            if lp.alarmed || lp.pressure_pm > 1_000 {
+                let declined = self.declined.load();
+                let eligible = |cand: &AgentLive| self.fast_member(job, cand) && self.job_fits_agent(job, cand, &declined, incoming);
+                let req = kiln_ci::place::redirect::RedirectRequest {
+                    local_name: &picked,
+                    local_os: &a.os,
+                    local_arch: &a.arch,
+                    local_pressure_pm: lp.pressure_pm,
+                    local_alarmed: lp.alarmed,
+                    need_cpu_milli: asked.cpu.get(),
+                    need_mem_bytes: asked.mem,
+                };
+                let redir = self
+                    .legs
+                    .lock()
+                    .redirect_peer(&req, &g, &pressures, |cand| (cand.name.as_str(), cand.os.as_str(), cand.arch.as_str(), eligible(cand)))
+                    .or_else(|| self.redirect_same_platform_peer_in(&g, &pressures, &picked, asked.cpu.get(), asked.mem, eligible));
+                if let Some(redir) = redir {
+                    if let Some(run) = fast_run {
+                        self.legs.lock().unsent(run);
+                    }
+                    tracing::info!(job = %job.id, from = %picked, to = %redir.peer, why = %redir.why, "redirected job away from headroom-pressured runner");
+                    return Some(redir.peer);
+                }
+            }
+        }
+        if let Some(run) = fast_run {
+            self.legs.lock().sent(&job.id, run);
+        }
+        Some(picked)
+    }
+
+    /// The kernel's pick for an ordinary leg (docs/lb.md, "Adopted"; W05-R23), validated against
+    /// per-job eligibility (`job_fits_agent`) while returning its uncommitted `lb::Handle` so
+    /// [`Self::pick_agent`] commits (`sent`) or unwinds (`unsent`) it cleanly after pressure checks.
+    fn pick_fast_candidate(&self, job: &Job) -> Option<(String, kiln_ci::lb::Handle)> {
         let (key, need) = fast_kind(job)?;
         let g = self.agents.load();
         let agents: &HashMap<String, Arc<AgentLive>> = &g;
         let (name, run) = self.legs.lock().pick(key, need, agents, |a: &AgentLive| a.name.as_str(), |a: &AgentLive| self.fast_member(job, a))?;
-        self.fast_chosen(job, name, run)
+        let declined = self.declined.load();
+        let fits = g.get(&name).is_some_and(|a| self.job_fits_agent(job, a, &declined, kiln_ci::sched::state::Incoming::Ordinary));
+        if fits {
+            Some((name, run))
+        } else {
+            self.legs.lock().unsent(run);
+            None
+        }
     }
 
     /// Whether runner `a` is one a leg of `job`'s kind may run on, by [`Self::pick_agent`]'s rules
@@ -8837,6 +8992,79 @@ pub(crate) mod tests {
                 anyhow::ensure!(upgrade_job.target == name && upgrade_job.to_build.as_deref() == Some(bin.build.as_str()), "upgrade job must start for {name} runner");
             }
 
+            hub.shutdown.cancel();
+            Ok(())
+        })
+    }
+
+    /// Bugbash #15: Hub fences `Update::Open` and `FromRunner::HarnessInventory` for any session
+    /// durably tombstoned in `closed_sessions` and immediately sends `ServerMsg::HarnessClose` back.
+    #[test]
+    fn bugbash15_hub_fences_closed_session_open_and_inventory_with_harness_close() -> anyhow::Result<()> {
+        use crate::convo::rows::Row;
+        use crate::harness::core::Update;
+        use crate::wire::channel::Frame;
+        crate::rt::block_on(async {
+            let hub = scratch_hub_with(|cfg| cfg.terminal.enabled = true).await?;
+            let convo = hub.harness.convo.clone().ok_or_else(|| anyhow::anyhow!("convo store missing"))?;
+            convo.put(vec![
+                Row::Session {
+                    session: "sess-dead".into(),
+                    info: Some(r#"{"id":"sess-dead","target":"agent:box"}"#.into()),
+                    meta: None,
+                    state: None,
+                    changes: None,
+                    epoch: Some(1),
+                    open: true,
+                    at: 100,
+                },
+                Row::Closed { session: "sess-dead".into(), at: 200 },
+            ]);
+            convo.sync()?;
+            anyhow::ensure!(convo.is_closed_committed("sess-dead")?, "tombstone must be committed");
+
+            join_runner(&hub, 1, "box", proto::CAP_UNREAD | proto::CAP_WIRE);
+            let (mut fan, marks) = hub_loops(&hub);
+            let open = Update::Open {
+                info: Box::new(crate::harness::session::Info { id: "sess-dead".into(), kind: "claude".into(), ..Default::default() }),
+                since: None,
+            };
+            let open_bytes = proto::encode(&AgentMsg::Harness { session: "sess-dead".into(), json: serde_json::to_string(&open)? })?;
+            hand(&mut fan, 1, &AgentMsg::Wire(Frame::Item { stream: "s:sess-dead#a1".into(), seq: 1, low: 0, body: open_bytes }))?;
+            let inventory = crate::harness::host::Inventory { sessions: vec!["sess-dead".into()], ..Default::default() };
+            hand(&mut fan, 1, &AgentMsg::HarnessInventory { json: serde_json::to_string(&inventory)? })?;
+
+            crate::rt::timeout(Duration::from_secs(10), async {
+                while marks.taken(crate::wire::fan::CONTROL) < 2 {
+                    crate::rt::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .map_err(|_| anyhow::anyhow!("control loop did not process messages"))?;
+            hub.harness.applied("sess-dead").await;
+            anyhow::ensure!(hub.harness.info("sess-dead").is_none(), "durably closed session must NOT be resurrected into harness registry");
+            anyhow::ensure!(!hub.harness.located_on("sess-dead", "box"), "durably closed session must NOT be tracked as located on runner");
+            hub.shutdown.cancel();
+            Ok(())
+        })
+    }
+
+    /// Headroom -> LB feedback: alarmed headroom status feeds pressure and redirects to a calmer
+    /// same-OS + same-arch peer (never cross-OS).
+    #[test]
+    fn headroom_pressure_feeds_lb_and_redirects_same_platform_peer() -> anyhow::Result<()> {
+        crate::rt::block_on(async {
+            let hub = scratch_hub().await?;
+            join_runner(&hub, 1, "linux-hot", proto::CAP_HEADROOM);
+            hub.put_agent(live_runner("linux-calm", "linux", "x86_64"));
+            hub.put_agent(live_runner("mac-calm", "macos", "aarch64"));
+
+            assert!(hub.redirect_same_platform_peer("linux-hot", 1_000, 0).is_none(), "calm runner must not redirect");
+            crate::headroom::control::on_status(&hub, 1, "linux-hot", r#"{"active_alarmed":true,"cpu_budget":1.0,"wanted_cpu":4.0}"#.into());
+            let redir = hub
+                .redirect_same_platform_peer("linux-hot", 1_000, 0)
+                .ok_or_else(|| anyhow::anyhow!("alarmed runner must redirect to calmer same-platform peer"))?;
+            assert_eq!(redir.peer, "linux-calm", "redirect must pick calmer same-OS/same-arch peer, never mac-calm");
             hub.shutdown.cancel();
             Ok(())
         })

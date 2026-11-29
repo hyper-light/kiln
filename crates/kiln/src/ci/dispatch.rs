@@ -1676,8 +1676,9 @@ impl Dispatch {
                 Ok(())
             }
             Msg::RunnerPace { agent, pace } => {
-                let cmds = self.sched.handle(Input::RunnerPace { runner: agent, pace }, now_ms());
+                let cmds = self.sched.handle(Input::RunnerPace { runner: agent.clone(), pace }, now_ms());
                 self.commands(cmds).await;
+                self.runner_sample(&agent).await;
                 Ok(())
             }
             Msg::WorkState { agent, state } => {
@@ -1970,7 +1971,9 @@ impl Dispatch {
         Box::pin(self.commands(cmds)).await;
     }
 
-    /// A runner's latest sample, to the engine ([`sample_of`]).
+    /// A runner's latest sample, to the engine ([`sample_of`]), overlaid with its live headroom
+    /// engine alarm / learned CPU budget (`Hub.headrooms`) so the scheduler routes away from
+    /// runners experiencing local pressure immediately.
     async fn runner_sample(&mut self, agent: &str) {
         // With headroom off, runners are placed as before their samples (W05-R03).
         if !self.hub.cfg.ci.scheduler.headroom {
@@ -1980,7 +1983,21 @@ impl Dispatch {
             let g = self.hub.agents.load();
             g.get(agent).and_then(|a| a.sample.as_ref().map(|s| sample_of(s, a.facts.as_deref())))
         };
-        let Some(sample) = sample else { return };
+        let Some(mut sample) = sample else { return };
+        let pressure = self.hub.headrooms.pressure(agent);
+        if pressure.alarmed {
+            sample.busy = 1.0;
+        } else if pressure.pressure_pm > 1_000 {
+            let over = (1.0 - 1_000.0 / f64::from(pressure.pressure_pm)).clamp(0.0, 1.0);
+            sample.busy = sample.busy.max(over);
+        }
+        if let Some(budget_milli) = pressure.cpu_budget_milli
+            && budget_milli > 0
+            && sample.cpus > 0
+        {
+            let cap = u32::try_from((budget_milli / 1_000).max(1)).unwrap_or(u32::MAX);
+            sample.cpus = sample.cpus.min(cap);
+        }
         let cmds = self.sched.handle(Input::RunnerSample { runner: agent.to_owned(), sample }, now_ms());
         self.commands(cmds).await;
     }

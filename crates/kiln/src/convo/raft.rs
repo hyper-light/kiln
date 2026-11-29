@@ -1063,6 +1063,10 @@ struct SessionSlot {
     gid: u128,
 }
 
+fn default_true() -> bool {
+    true
+}
+
 /// A terminal image's durable consensus identity. It can reconstitute a compacted
 /// WAL slot so a member enrolled after closure can still catch up.
 #[derive(Clone, Serialize, Deserialize)]
@@ -1072,6 +1076,23 @@ struct TerminalGroup {
     term: u64,
     hard: Vec<u8>,
     members: Vec<u64>,
+    #[serde(default = "default_true")]
+    can_serve_late: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    genesis: Option<[u8; 32]>,
+}
+
+fn krt1_context(genesis: Option<[u8; 32]>) -> Vec<u8> {
+    let mut ctx = Vec::with_capacity(4 + usize::from(genesis.is_some()) * 32);
+    ctx.extend_from_slice(b"KRT1");
+    if let Some(d) = genesis {
+        ctx.extend_from_slice(&d);
+    }
+    ctx
+}
+
+fn is_krt1_context(ctx: &[u8]) -> bool {
+    ctx == b"KRT1" || (ctx.len() == 36 && ctx.starts_with(b"KRT1"))
 }
 
 /// Durable per-session state machine checkpoint kept beside `convo-raft-*.log` so restarts recover
@@ -1310,6 +1331,10 @@ pub struct GroupStatus {
     pub abandoned_move: Option<AbandonedMove>,
     #[serde(default)]
     pub founded: bool,
+    /// Bugbash #15: true once `Row::Closed` has been applied to this conversation's Raft state
+    /// machine (strictly monotonic; closed groups never accept new work or failover claims).
+    #[serde(default)]
+    pub closed: bool,
     pub session: String,
     pub node: String,
     pub node_id: u64,
@@ -1480,7 +1505,7 @@ struct ConvoMachine {
     /// leader rather than an unverified string inside an entry).
     leader_name: String,
     epoch: u64,
-    /// Raft applied index at which `Row::Closed` was applied (cleared if reopened via `Row::Session { open: true }`).
+    /// Raft applied index at which `Row::Closed` was applied (monotonic; never cleared).
     closed_at_index: Option<u64>,
     store: Option<Store>,
     applied: Point,
@@ -1944,7 +1969,9 @@ impl ConvoMachine {
 
     fn record_frontier(&mut self, row: &Row) {
         match row {
-            Row::Session { info, meta, state, changes, open, at, .. } => {
+            Row::Session { info, meta, state, changes, at, .. } => {
+                // Bugbash #15: monotonic close — never clear `closed_at` or `closed_at_index`
+                // on `Row::Session { open: true }` or any subsequent session row.
                 let s = self.applied_session.get_or_insert_with(AppliedSession::default);
                 if info.is_some() {
                     s.info.clone_from(info);
@@ -1959,21 +1986,24 @@ impl ConvoMachine {
                     s.changes.clone_from(changes);
                 }
                 s.updated_at = s.updated_at.max(*at);
-                if *open {
-                    s.closed_at = None;
-                    self.closed_at_index = None;
-                }
             }
             Row::Closed { at, .. } => {
                 let s = self.applied_session.get_or_insert_with(AppliedSession::default);
-                s.closed_at = Some(*at);
-                self.closed_at_index = Some(self.applied.index);
+                s.closed_at = Some(s.closed_at.map_or(*at, |prev| prev.min(*at)));
+                if self.closed_at_index.is_none() {
+                    self.closed_at_index = Some(self.applied.index);
+                }
             }
             _ => {}
         }
     }
 
     fn apply_rows(&mut self, mut entry: ConvoEntry, source_bytes: &[u8]) -> Result<bool, Fatal> {
+        // Bugbash #15: once `closed_at_index` is set, reject any subsequent non-close entry so
+        // post-close `Row::Session { open: true }`, failover claims, or replays cannot mutate or resurrect.
+        if self.closed_at_index.is_some() && !entry.rows.iter().all(|r| matches!(r, Row::Closed { .. })) {
+            return Ok(false);
+        }
         if ((!entry.seal_voters.is_empty() || entry.seal.is_some()) && entry.opening != Some(true)) || (!entry.genesis_members.is_empty() && entry.opening.is_none()) || entry.session != self.session || entry.leader.is_empty() || entry.epoch < self.epoch {
             return Ok(false);
         }
@@ -2891,7 +2921,7 @@ impl WalPool {
             .lock()
             .terminal
             .iter()
-            .filter(|(session, group)| shard_of(session, num_shards) == shard_idx && !group.members.contains(&member))
+            .filter(|(session, group)| group.can_serve_late && shard_of(session, num_shards) == shard_idx && !group.members.contains(&member))
             .map(|(session, _)| session.clone())
             .collect()
     }
@@ -3164,6 +3194,11 @@ struct SessionGroup {
     /// Set on groups reopened from WAL so we wait until committed WAL entries finish replaying
     /// before checking whether this node is still the sole voter and campaigning.
     needs_restart_campaign: bool,
+    /// Authenticated `KRT1` commit index received from a voting leader/member so followers retire
+    /// once `closed_at_index` commits and applies locally instead of campaigning forever.
+    retire_noticed: Option<u64>,
+    /// Peers that have already confirmed terminal retirement via `KRT1` (counted as caught up).
+    retired_peers: BTreeSet<u64>,
     compacted: u64,
     compacting: bool,
     writes_out: usize,
@@ -3852,6 +3887,7 @@ impl ShardOwner {
             }
         };
         let handed_over = replica.handed_over();
+        let reopened_closed = replica.machine().closed_at_index.is_some();
         let handle = match self.arenas.insert(session.to_owned(), replica) {
             Ok(h) => h,
             Err(e) => {
@@ -3859,6 +3895,9 @@ impl ShardOwner {
                 return Err(e);
             }
         };
+        if reopened_closed {
+            self.closed.insert(session.to_owned());
+        }
         self.repair_requests.remove(session);
         let recovered = self.recovering.remove(session).unwrap_or_default();
         self.dirty_sessions.insert(session.to_owned());
@@ -3910,6 +3949,8 @@ impl ShardOwner {
                 #[cfg(test)]
                 compact_waiters: recovered.compact_waiters,
                 needs_restart_campaign: true,
+                retire_noticed: None,
+                retired_peers: BTreeSet::new(),
                 compacted,
                 compacting: false,
                 writes_out: 0,
@@ -4158,7 +4199,30 @@ impl ShardOwner {
         let Ok(view) = replica.log().view() else { return };
         if view.last != at.index || view.hard_state.commit != at.index || view.health != hyper_durable::Health::Whole { return; }
         let conf = replica.configuration();
-        let record = TerminalGroup { session: session.to_owned(), index: at.index, term: at.term, hard: view.hard_state.encode_to_vec(), members: conf.voters.iter().chain(&conf.learners).copied().collect() };
+        let was_leader = replica.is_leader();
+        let term = replica.term();
+        let genesis = replica.machine().genesis.as_ref().map(|g| g.digest);
+        let close_commit = replica.machine().closed_at_index.unwrap_or(at.index).max(at.index);
+        let notify_peers: Vec<(u64, String)> = if was_leader {
+            conf.voters
+                .iter()
+                .chain(&conf.learners)
+                .copied()
+                .filter(|&id| id != self.my_id)
+                .filter_map(|id| self.peers.get(&id).map(|name| (id, name.clone())))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let record = TerminalGroup {
+            session: session.to_owned(),
+            index: at.index,
+            term: at.term,
+            hard: view.hard_state.encode_to_vec(),
+            members: conf.voters.iter().chain(&conf.learners).copied().collect(),
+            can_serve_late: was_leader || conf.voters.contains(&self.my_id),
+            genesis,
+        };
         let archive = self.archive_path(session);
         if let Err(e) = serde_json::to_vec(&record).map_err(std::io::Error::other).and_then(|bytes| save_atomic(&archive, &bytes)) {
             tracing::warn!(%session, %e, "saving terminal conversation archive failed");
@@ -4171,6 +4235,38 @@ impl ShardOwner {
                 return;
             }
         };
+        // Broadcast commit heartbeat + authenticated `KRT1` retirement notice (bound to term,
+        // commit index, and genesis digest) to every member before dropping the leader group so
+        // followers commit `Row::Closed` and retire cleanly instead of campaigning forever.
+        let krt1_ctx = krt1_context(genesis);
+        for (peer_id, peer_name) in notify_peers {
+            let mut hb = hyper_raft::proto::message(peer_id, MessageType::MsgHeartbeat);
+            hb.from = self.my_id;
+            hb.term = term;
+            hb.commit = at.index;
+            let _ = self.out_tx.try_send(Outgoing {
+                session: session.to_owned(),
+                to_id: peer_id,
+                to_name: peer_name.clone(),
+                bytes: hb.encode_to_vec(),
+                is_snapshot: false,
+                snapshot_last: false,
+            });
+            let mut notice = hyper_raft::proto::message(peer_id, MessageType::MsgHeartbeatResponse);
+            notice.from = self.my_id;
+            notice.term = term;
+            notice.index = at.index;
+            notice.commit = close_commit;
+            notice.context.clone_from(&krt1_ctx);
+            let _ = self.out_tx.try_send(Outgoing {
+                session: session.to_owned(),
+                to_id: peer_id,
+                to_name: peer_name,
+                bytes: notice.encode_to_vec(),
+                is_snapshot: false,
+                snapshot_last: false,
+            });
+        }
         self.unlink_group(session);
         let Some(old) = self.groups.remove(session) else { return };
         for (_, tx) in old.commit_waiters {
@@ -4201,8 +4297,11 @@ impl ShardOwner {
     fn retire_closed_groups(&mut self) {
         let mut to_retire = Vec::new();
         let mut to_archive = Vec::new();
-        for session in &std::mem::take(&mut self.closed) {
-            let Some(sg) = self.groups.get_mut(session) else { continue };
+        // Bugbash #15: retain deferred sessions instead of leaking them via `std::mem::take`!
+        let candidates = std::mem::take(&mut self.closed);
+        let mut deferred = BTreeSet::new();
+        for session in candidates {
+            let Some(sg) = self.groups.get_mut(&session) else { continue };
             let handle = sg.handle;
             let Some(replica) = self.arenas.get_mut(handle) else { continue };
             let Some(close_idx) = replica.machine().closed_at_index else {
@@ -4219,9 +4318,11 @@ impl ShardOwner {
                 || sg.pending_claim.is_some()
                 || !sg.open_waiters.is_empty()
             {
+                deferred.insert(session);
                 continue;
             }
             if replica.durable_commit() < close_idx || replica.applied().index < close_idx {
+                deferred.insert(session);
                 continue;
             }
             // Never remove the WAL while final rows still await SQLite commit: force a checkpoint
@@ -4230,29 +4331,39 @@ impl ShardOwner {
                 && let Err(cause) = replica.machine_mut().save_checkpoint()
             {
                 tracing::warn!(%session, %cause, "deferring closed-group retirement because SQLite checkpoint has not synced past close");
+                deferred.insert(session);
                 continue;
             }
-            if replica.is_leader() {
+            let ready_to_retire = if replica.is_leader() {
                 let conf = replica.configuration();
                 // Retire only when every configured peer has confirmed holding the
-                // close entry durably — never using an arbitrary wall-clock timeout to drop slow
-                // connected peers behind!
-                let all_reachable_caught_up = conf
-                    .voters
+                // close entry durably (or already retired via `KRT1`) — never using an
+                // arbitrary wall-clock timeout to drop slow connected peers behind!
+                conf.voters
                     .iter()
                     .chain(conf.learners.iter())
                     .copied()
                     .filter(|&id| id != self.my_id)
-                    .all(|id| replica.caught_up(id));
-                if all_reachable_caught_up {
-                    if replica.machine().recovery_image.as_ref().is_some_and(|image| image.index == replica.applied().index) {
-                        to_retire.push(session.clone());
-                    } else if sg.snapshot_free(replica) {
+                    .all(|id| replica.caught_up(id) || sg.retired_peers.contains(&id))
+            } else {
+                // Followers & learners retire once `closed_at_index` is durably committed and
+                // applied locally AND an authenticated voter/leader `KRT1` confirms >= `close_idx`.
+                sg.retire_noticed.is_some_and(|commit| commit >= close_idx)
+            };
+            if ready_to_retire {
+                if replica.machine().recovery_image.as_ref().is_some_and(|image| image.index == replica.applied().index) {
+                    to_retire.push(session);
+                } else {
+                    if sg.snapshot_free(replica) {
                         to_archive.push(session.clone());
                     }
+                    deferred.insert(session);
                 }
+            } else {
+                deferred.insert(session);
             }
         }
+        self.closed.extend(deferred);
         for s in to_archive { self.spawn_snapshot_build(&s, 0, false); }
         for s in to_retire {
             self.retire_group(&s);
@@ -4594,13 +4705,17 @@ impl ShardOwner {
             incoming_epoch = Some(incoming_epoch.map_or(ce.epoch, |epoch: u64| epoch.max(ce.epoch)));
         }
         let Some(store) = &self.store else { return false; };
+        // Bugbash #15: NEVER spawn a Raft group for an already-closed session on incoming RPCs.
+        if store.is_closed(session).unwrap_or(false) {
+            return false;
+        }
         let kept = match store.kept(session, 0) {
             Ok(Some(kept)) => kept,
             Ok(None) => return true,
             Err(_) => return false,
         };
         if kept.closed_at.is_some() {
-            return true;
+            return false;
         }
         let info_target = kept
             .info
@@ -5479,6 +5594,39 @@ impl ShardOwner {
             if self.recovering.contains_key(&session) { let _ = self.receive_repair(&session, &from_node, &msg); }
             return;
         }
+        // Authenticated `KRT1` terminal retirement notice from a group member:
+        // Requires sender in `configuration()`, `msg.term >= replica.term()`, matching `genesis`
+        // digest when present, and valid `msg.commit >= closed_at_index`.
+        if msg.msg_type == MessageType::MsgHeartbeatResponse && is_krt1_context(&msg.context) {
+            if let Some(sg) = self.groups.get_mut(&session)
+                && let Some(replica) = self.arenas.get(sg.handle)
+            {
+                let conf = replica.configuration();
+                let is_voter = conf.voters.contains(&expected_id);
+                let is_member = is_voter || conf.learners.contains(&expected_id);
+                let genesis_ok = match &replica.machine().genesis {
+                    Some(g) => msg.context.len() == 36 && msg.context.get(4..) == Some(g.digest.as_slice()),
+                    None => true,
+                };
+                if !is_member || msg.term < replica.term() || !genesis_ok || msg.commit == 0 {
+                    return;
+                }
+                let is_leader = replica.is_leader();
+                let close_idx = replica.machine().closed_at_index;
+                if is_leader {
+                    if close_idx.is_some_and(|idx| msg.commit >= idx) {
+                        sg.retired_peers.insert(expected_id);
+                    }
+                } else if is_voter && close_idx.is_none_or(|idx| msg.commit >= idx) {
+                    sg.retire_noticed = Some(sg.retire_noticed.map_or(msg.commit, |prev| prev.max(msg.commit)));
+                }
+                if close_idx.is_some() {
+                    self.closed.insert(session.clone());
+                }
+                self.scheduled.insert(session);
+            }
+            return;
+        }
         if self.executors.get(&expected_id) == Some(&false)
             && matches!(msg.msg_type, MessageType::MsgRequestVote | MessageType::MsgRequestPreVote) { return; }
         if msg.msg_type == MessageType::MsgTimeoutNow
@@ -5507,7 +5655,26 @@ impl ShardOwner {
                 return;
             }
             if !self.peer_may_initiate(&session, &from_node, &msg) {
-                tracing::warn!(%session, from = %from_node, msg_type = ?msg.msg_type, "refused unsolicited convo Raft group creation violating local custody");
+                // Reply with an authenticated `KRT1` retired notice ONLY when this node holds a
+                // durable `TerminalGroup` archive that lists `expected_id` as a member.
+                let terminal = self.wal_pool.terminal_get(&session);
+                if let Some(record) = terminal.as_ref().filter(|r| r.members.contains(&expected_id)) {
+                    let mut notice = hyper_raft::proto::message(expected_id, MessageType::MsgHeartbeatResponse);
+                    notice.from = self.my_id;
+                    notice.term = msg.term.max(record.term);
+                    notice.index = record.index;
+                    notice.commit = record.index;
+                    notice.context = krt1_context(record.genesis);
+                    let _ = self.out_tx.try_send(Outgoing {
+                        session: session.clone(),
+                        to_id: expected_id,
+                        to_name: from_node.clone(),
+                        bytes: notice.encode_to_vec(),
+                        is_snapshot: false,
+                        snapshot_last: false,
+                    });
+                }
+                tracing::warn!(%session, from = %from_node, msg_type = ?msg.msg_type, retired = terminal.is_some(), "refused unsolicited convo Raft group creation violating local custody");
                 return;
             }
             {
@@ -5786,6 +5953,7 @@ impl ShardOwner {
         }
         drop(names_guard);
         let handed_over = replica.handed_over();
+        let reopened_closed = replica.machine().closed_at_index.is_some();
         let handle = match self.arenas.insert(session.to_owned(), replica) {
             Ok(h) => h,
             Err(e) => {
@@ -5793,6 +5961,9 @@ impl ShardOwner {
                 return Err(e);
             }
         };
+        if reopened_closed {
+            self.closed.insert(session.to_owned());
+        }
         self.dirty_sessions.insert(session.to_owned());
         self.scheduled.insert(session.to_owned());
         self.groups.insert(
@@ -5842,6 +6013,8 @@ impl ShardOwner {
                 #[cfg(test)]
                 compact_waiters: Vec::new(),
                 needs_restart_campaign: false,
+                retire_noticed: None,
+                retired_peers: BTreeSet::new(),
                 compacted,
                 compacting: false,
                 writes_out: 0,
@@ -7105,6 +7278,7 @@ impl ShardOwner {
                             conflicting_start_request: None,
                             recovering: true,
                             founded: last.is_some_and(|s| s.founded),
+                            closed: last.is_some_and(|s| s.closed),
                             session: session.clone(),
                             node: self.me.clone(),
                             node_id: self.my_id,
@@ -7127,7 +7301,7 @@ impl ShardOwner {
                 let new_lead = st.is_leader;
                 let old = sh.statuses.get(&session);
                 if st.founded && !old.is_some_and(|s| s.founded) && let Some(holds) = sh.start_holds.upgrade() { holds.founded(&session); }
-                if old.is_none_or(|old| old.recovering != st.recovering || old.founded != st.founded || old.name_conflict != st.name_conflict || old.execution_held != st.execution_held || old.native_move_digest != st.native_move_digest || old.native_move_ready != st.native_move_ready || old.abandoned_move != st.abandoned_move || old.owner != st.owner || old.is_leader != st.is_leader || old.term != st.term || old.epoch != st.epoch || old.leader_id != st.leader_id) {
+                if old.is_none_or(|old| old.recovering != st.recovering || old.founded != st.founded || old.closed != st.closed || old.name_conflict != st.name_conflict || old.execution_held != st.execution_held || old.native_move_digest != st.native_move_digest || old.native_move_ready != st.native_move_ready || old.abandoned_move != st.abandoned_move || old.owner != st.owner || old.is_leader != st.is_leader || old.term != st.term || old.epoch != st.epoch || old.leader_id != st.leader_id) {
                     custody_changed = true;
                     sh.note_custody(&session);
                 }
@@ -7254,37 +7428,38 @@ impl Drop for Manager {
     }
 }
 
-static SERVER_GLOBAL: arc_swap::ArcSwapOption<Manager> = arc_swap::ArcSwapOption::const_empty();
-static RUNNER_GLOBAL: arc_swap::ArcSwapOption<Manager> = arc_swap::ArcSwapOption::const_empty();
+/// Single unified per-node conversation Raft manager (eliminates the legacy server vs runner
+/// dual-global split so every peer node runs one symmetric `convo::raft::Manager`).
+static NODE_GLOBAL: arc_swap::ArcSwapOption<Manager> = arc_swap::ArcSwapOption::const_empty();
 
-/// Publish the server's conversation Raft manager (separate from any in-process local runner).
-pub fn set_server_global(manager: Option<Arc<Manager>>) {
-    SERVER_GLOBAL.store(manager);
-}
-
-/// Active server conversation Raft manager, if started.
-pub fn server_global() -> Option<Arc<Manager>> {
-    SERVER_GLOBAL.load_full()
-}
-
-/// Publish this runner's conversation Raft manager (separate from any co-located server).
-pub fn set_runner_global(manager: Option<Arc<Manager>>) {
-    RUNNER_GLOBAL.store(manager);
-}
-
-/// Active runner conversation Raft manager, if started.
-pub fn runner_global() -> Option<Arc<Manager>> {
-    RUNNER_GLOBAL.load_full()
-}
-
-/// Backwards-compatible alias setting the runner global.
+/// Publish this peer node's unified conversation Raft manager.
 pub fn set_global(manager: Option<Arc<Manager>>) {
-    set_runner_global(manager);
+    NODE_GLOBAL.store(manager);
 }
 
-/// Active conversation Raft manager (runner global first, falling back to server global).
+/// Active conversation Raft manager for this peer node, if started.
 pub fn global() -> Option<Arc<Manager>> {
-    runner_global().or_else(server_global)
+    NODE_GLOBAL.load_full()
+}
+
+/// Unified peer-node delegate (kept for callers still referencing the legacy server-role name).
+pub fn set_server_global(manager: Option<Arc<Manager>>) {
+    set_global(manager);
+}
+
+/// Unified peer-node delegate (kept for callers still referencing the legacy server-role name).
+pub fn server_global() -> Option<Arc<Manager>> {
+    global()
+}
+
+/// Unified peer-node delegate (kept for callers still referencing the legacy runner-role name).
+pub fn set_runner_global(manager: Option<Arc<Manager>>) {
+    set_global(manager);
+}
+
+/// Unified peer-node delegate (kept for callers still referencing the legacy runner-role name).
+pub fn runner_global() -> Option<Arc<Manager>> {
+    global()
 }
 
 struct ClearFreezing<'a>(&'a parking_lot::RwLock<NameAdmission>);
@@ -8605,6 +8780,7 @@ fn group_status(session: &str, me: &str, my_id: u64, sg: &SessionGroup, replica:
         abandoned_move: machine.abandoned_move.as_ref().filter(|m| m.epoch == machine.epoch)
             .map(|m| AbandonedMove { epoch: m.epoch, target: m.target.clone(), digest: m.digest.clone() }),
         founded: machine.published(),
+        closed: machine.closed_at_index.is_some(),
         session: session.to_owned(),
         node: me.to_owned(),
         node_id: my_id,
@@ -11599,6 +11775,105 @@ mod tests {
         anyhow::ensure!(kept_fast.events.len() == 15, "fast shard must commit all 15 events cleanly: {}", kept_fast.events.len());
         anyhow::ensure!(kept_busy.events.len() == 61, "busy shard must commit all 61 events cleanly: {}", kept_busy.events.len());
         mgr.shutdown();
+        Ok(())
+    }
+
+    /// Bugbash #15: `ConvoMachine::record_frontier` never clears `closed_at` / `closed_at_index` on
+    /// stale `Row::Session { open: true }`, closing a session retires WAL groups on ALL members
+    /// (both leader AND follower), and `peer_may_initiate` refuses to spawn a Raft group for an
+    /// already-closed session.
+    #[test]
+    fn bugbash15_convo_raft_monotonic_close_all_member_retire_and_peer_reject() -> anyhow::Result<()> {
+        // 1. Direct state-machine monotonicity: open:true after Row::Closed never clears closed_at_index.
+        let mono_dir = tempfile::tempdir()?;
+        let (_mono_sdir, mono_store) = crate::convo::store::scratch()?;
+        let mut machine = ConvoMachine::open(
+            "sess-mono".into(),
+            Arc::new(parking_lot::RwLock::new(NameAdmission::default())),
+            1,
+            Some(("laptop-b".into(), ConfState { voters: vec![1], ..ConfState::default() })),
+            Some(mono_store),
+            mono_dir.path().join("state.json"),
+        )?;
+        let open_row = Row::Session {
+            session: "sess-mono".into(),
+            info: Some(r#"{"id":"sess-mono","target":"agent:laptop-b"}"#.into()),
+            meta: None,
+            state: None,
+            changes: None,
+            epoch: Some(1),
+            open: true,
+            at: 100,
+        };
+        machine.applied.index = 1;
+        machine.record_frontier(&open_row);
+        machine.applied.index = 2;
+        machine.record_frontier(&Row::Closed { session: "sess-mono".into(), at: 500 });
+        assert_eq!(machine.applied_session.as_ref().and_then(|s| s.closed_at), Some(500));
+        assert_eq!(machine.closed_at_index, Some(2));
+        let stale_open = Row::Session {
+            session: "sess-mono".into(),
+            info: Some(r#"{"id":"sess-mono","target":"agent:laptop-b"}"#.into()),
+            meta: None,
+            state: None,
+            changes: None,
+            epoch: Some(2),
+            open: true,
+            at: 900,
+        };
+        machine.applied.index = 3;
+        machine.record_frontier(&stale_open);
+        assert_eq!(machine.applied_session.as_ref().and_then(|s| s.closed_at), Some(500), "closed_at must remain strictly monotonic");
+        assert_eq!(machine.closed_at_index, Some(2), "closed_at_index must never be cleared");
+
+        // 2. End-to-end 2-node cluster: close retires BOTH leader and follower WAL groups and marks both stores closed.
+        let fleet = Fleet::new(&["laptop-a", "laptop-b"])?;
+        let sess = "sess-bb15-retire";
+        let open = Row::Session {
+            session: sess.into(),
+            info: Some(format!(r#"{{"id":"{sess}","target":"agent:laptop-b"}}"#)),
+            meta: None,
+            state: None,
+            changes: None,
+            epoch: Some(1),
+            open: true,
+            at: 1_000,
+        };
+        let ev1 = user_event(sess, 1, "hello before close");
+        fleet.store("laptop-b")?.put(vec![open.clone(), ev1.clone()]);
+        fleet.open("laptop-b", sess, 1, vec![open, ev1])?;
+        fleet.settle()?;
+
+        fleet.mgr("laptop-b")?.propose(sess, 1, vec![Row::Closed { session: sess.into(), at: 2_000 }])?;
+        let deadline = Instant::now() + HANG;
+        loop {
+            fleet.settle()?;
+            let _ = fleet.store("laptop-a")?.sync();
+            let _ = fleet.store("laptop-b")?.sync();
+            let a_closed = fleet.store("laptop-a")?.is_closed_committed(sess)?;
+            let b_closed = fleet.store("laptop-b")?.is_closed_committed(sess)?;
+            let a_retired = fleet.mgr("laptop-a")?.status(sess).is_none();
+            let b_retired = fleet.mgr("laptop-b")?.status(sess).is_none();
+            if a_closed && b_closed && a_retired && b_retired {
+                break;
+            }
+            anyhow::ensure!(
+                Instant::now() < deadline,
+                "both leader and follower must persist tombstone and retire closed group: a_closed={a_closed} b_closed={b_closed} a_retired={a_retired} b_retired={b_retired}"
+            );
+            thread::sleep(Duration::from_millis(15));
+        }
+        // 3. Stale peer RPC targeting the closed session must NOT re-spawn an active Raft group.
+        let bogus = Message {
+            msg_type: hyper_raft::proto::MessageType::MsgRequestPreVote,
+            to: node_id("laptop-a"),
+            from: node_id("laptop-b"),
+            term: 99,
+            ..Default::default()
+        };
+        fleet.mgr("laptop-a")?.step("laptop-b", sess, &bogus.encode_to_vec())?;
+        fleet.settle()?;
+        anyhow::ensure!(fleet.mgr("laptop-a")?.status(sess).is_none(), "peer_may_initiate must reject closed session and never respawn group");
         Ok(())
     }
 }

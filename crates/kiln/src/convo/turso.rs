@@ -65,6 +65,7 @@ pub struct Turso {
     inbox_replication: bool,
     local_owner: Option<String>,
     has_raft_schema: bool,
+    has_closed_table: bool,
     /// A mirror's copy is restoring this store (`copied` has sessions): what else writes a
     /// session it brought takes it over from the copy.
     copying: bool,
@@ -344,7 +345,7 @@ impl Turso {
         // It waited up to 15 s for a runner that hadn't let go yet, upgraded.
         let db = Database::open(io.clone(), name, OpenOptions::new(Arc::new(SqliteDialect)).db_opts(DatabaseOpts::new())).map_err(fail)?;
         let conn = db.connect(ConnectOpts::new()).map_err(fail)?;
-        let mut t = Self { io, _db: db, conn, path: path.to_path_buf(), id: String::new(), rev: 0, squeeze_below: 0, inbox_replication: false, local_owner: None, has_raft_schema: schema >= 7, copying: false, filling: false, compaction: None, touched: std::cell::RefCell::default(), _handoff: handoff };
+        let mut t = Self { io, _db: db, conn, path: path.to_path_buf(), id: String::new(), rev: 0, squeeze_below: 0, inbox_replication: false, local_owner: None, has_raft_schema: schema >= 7, has_closed_table: schema >= 15, copying: false, filling: false, compaction: None, touched: std::cell::RefCell::default(), _handoff: handoff };
         t.migrate(schema)?;
         if schema < 2 {
             return Ok(t);
@@ -363,6 +364,9 @@ impl Turso {
         }
         if schema >= 5 {
             rev = rev.max(t.one_int("SELECT MAX(rev) FROM inbox", &[])?.and_then(|n| u64::try_from(n).ok()).unwrap_or(0));
+        }
+        if schema >= 15 {
+            rev = rev.max(t.one_int("SELECT MAX(rev) FROM closed_sessions", &[])?.and_then(|n| u64::try_from(n).ok()).unwrap_or(0));
         }
         t.rev = rev;
         if schema >= 7 {
@@ -400,7 +404,8 @@ impl Turso {
             let first = t.rev + 1;
             for c in &batch.rows {
                 let session = c.row.session();
-                if t.has_raft_schema {
+                let is_close = matches!(c.row, Row::Closed { .. });
+                if t.has_raft_schema && !is_close {
                     let grouped = match raft_groups.get(session) {
                         Some(grouped) => *grouped,
                         None => {
@@ -415,6 +420,14 @@ impl Turso {
                         took.fenced += 1;
                         continue;
                     }
+                }
+                // Bugbash #15: monotonic close tombstone — drop post-close non-close rows on live
+                // feeds so stale feeds can never un-close or mutate an ended session. Mirror
+                // restores (`copy = true`) are checked below via `copied` so lost closed sessions
+                // restore their full historical rows while keeping `closed_at` non-NULL.
+                if !copy && !is_close && t.link().is_closed(session)? {
+                    took.fenced += 1;
+                    continue;
                 }
                 if copy {
                     let ours = match copied.get(session) {
@@ -460,12 +473,20 @@ impl Turso {
                 }
                 t.rev += 1;
                 let r = t.rev;
-                if t.write(&mut w, &c.row, r)? {
+                let wrote = if copy { t.write_historical(&mut w, &c.row, r)? } else { t.write(&mut w, &c.row, r)? };
+                if wrote {
                     took.applied += 1;
                 } else {
                     // As it is kept here already (sent again, from another of its machine's stores).
                     t.rev -= 1;
                     took.same += 1;
+                }
+            }
+            if copy {
+                for (session, ours) in &copied {
+                    if *ours {
+                        t.enforce_closed_at(session)?;
+                    }
                 }
             }
             // Where each session it brought runs: the machine of this feed (a former writer's
@@ -486,8 +507,11 @@ impl Turso {
         })
     }
 
-    /// Whether the store has anything of `session`: its row, an event, a line of its record.
+    /// Whether the store has anything of `session`: its row, a tombstone, an event, or a record line.
     fn known(&self, session: &str) -> anyhow::Result<bool> {
+        if self.has_closed_table && self.one_int(sql::CLOSED_SESSION_GET, &[txt(session)])?.is_some() {
+            return Ok(true);
+        }
         for q in [sql::KNOWN_SESSION, sql::KNOWN_EVENTS, sql::KNOWN_RECORDS] {
             if self.one_int(q, &[txt(session)])?.is_some() {
                 return Ok(true);
@@ -562,7 +586,7 @@ impl Turso {
 
     /// Its writer's connection ([`Link`]).
     fn link(&self) -> Link<'_> {
-        Link { io: &self.io, conn: &self.conn, busy: None }
+        Link { io: &self.io, conn: &self.conn, busy: None, has_closed_table: self.has_closed_table }
     }
 
     fn prepare(&self, sql: &str) -> anyhow::Result<Statement> {
@@ -628,6 +652,7 @@ struct Link<'a> {
     io: &'a Arc<dyn IO>,
     conn: &'a Arc<Connection>,
     busy: Option<Instant>,
+    has_closed_table: bool,
 }
 
 impl Link<'_> {
@@ -833,9 +858,39 @@ impl Link<'_> {
         Ok((rows, more))
     }
 
+    /// Bugbash #15: earliest recorded terminal close timestamp across `closed_sessions` and `sessions`.
+    fn closed_at_of(&self, session: &str) -> anyhow::Result<Option<i64>> {
+        let mut tomb: Option<i64> = None;
+        if self.has_closed_table {
+            let mut stmt = self.prepare(sql::CLOSED_SESSION_GET)?;
+            self.run(&mut stmt, &[txt(session)], |r| {
+                if tomb.is_none() {
+                    tomb = r.get::<i64>(0).ok();
+                }
+                Ok(())
+            })?;
+        }
+        if tomb.is_some() {
+            return Ok(tomb);
+        }
+        let mut stmt = self.prepare("SELECT closed_at FROM sessions WHERE id = ?1")?;
+        let mut at = None;
+        self.run(&mut stmt, &[txt(session)], |r| {
+            if at.is_none() {
+                at = r.get::<i64>(0).ok();
+            }
+            Ok(())
+        })?;
+        Ok(at)
+    }
+
+    fn is_closed(&self, session: &str) -> anyhow::Result<bool> {
+        Ok(self.closed_at_of(session)?.is_some())
+    }
+
     /// As [`super::store::Engine::unended`], on this link's connection (a reader's beside the writer).
     fn unended(&self, since: i64) -> anyhow::Result<Vec<Unended>> {
-        let mut stmt = self.prepare(sql::SESSIONS_UNENDED)?;
+        let mut stmt = self.prepare(if self.has_closed_table { sql::SESSIONS_UNENDED_TOMBSTONED } else { sql::SESSIONS_UNENDED })?;
         let mut out = Vec::new();
         self.run(&mut stmt, &[int(since)], |r| {
             if let (Ok(id), Ok(info)) = (r.get::<String>(0), r.get::<String>(1)) {
@@ -857,6 +912,9 @@ impl Link<'_> {
             Ok(())
         })?;
         let Some(mut k) = kept else { return Ok(None) };
+        if let Some(tomb) = self.closed_at_of(session)? {
+            k.closed_at = Some(k.closed_at.map_or(tomb, |at| at.min(tomb)));
+        }
         let mut events = self.event_rows(sql::EVENTS_NEWEST, &[Value::from_text(session.to_owned()), int(i64::try_from(last).unwrap_or(i64::MAX))])?;
         events.reverse();
         k.events = events;
@@ -885,12 +943,16 @@ impl Link<'_> {
             kept = Some(Kept { info: s(0), meta: s(1), state: s(2), changes: s(3), updated_at: r.get::<i64>(4).unwrap_or(0), closed_at: r.get::<i64>(5).ok(), events: Vec::new() });
             Ok(())
         })?;
+        let tomb = self.closed_at_of(session)?;
         let mut events = self.newest(session, None, last)?;
-        if kept.is_none() && events.is_empty() {
+        if kept.is_none() && events.is_empty() && tomb.is_none() {
             return Ok(None);
         }
         events.reverse();
         let mut k = kept.unwrap_or_default();
+        if let Some(tomb) = tomb {
+            k.closed_at = Some(k.closed_at.map_or(tomb, |at| at.min(tomb)));
+        }
         k.events = events;
         Ok(Some(k))
     }
@@ -1112,11 +1174,12 @@ impl Link<'_> {
 pub struct TursoRead {
     io: Arc<dyn IO>,
     conn: Arc<Connection>,
+    has_closed_table: bool,
 }
 
 impl TursoRead {
     fn link(&self) -> Link<'_> {
-        Link { io: &self.io, conn: &self.conn, busy: Some(Instant::now() + READ_BUSY) }
+        Link { io: &self.io, conn: &self.conn, busy: Some(Instant::now() + READ_BUSY), has_closed_table: self.has_closed_table }
     }
 }
 
@@ -1144,6 +1207,10 @@ impl Read for TursoRead {
 
     fn kept(&mut self, session: &str, last: usize) -> anyhow::Result<Option<Kept>> {
         self.link().kept(session, last)
+    }
+
+    fn is_closed(&mut self, session: &str) -> anyhow::Result<bool> {
+        self.link().is_closed(session)
     }
 
     fn ended(&mut self, after: (i64, &str), limit: usize) -> anyhow::Result<Vec<(String, i64)>> {
@@ -1193,8 +1260,8 @@ struct Writes {
     inbox: Option<Statement>,
     session: Option<Statement>,
     machine: Option<Statement>,
-    open: Option<Statement>,
     close: Option<Statement>,
+    closed_tomb: Option<Statement>,
     event: Option<Statement>,
     reset: Option<Statement>,
     dropped: Option<Statement>,
@@ -1433,10 +1500,11 @@ impl Turso {
             let body = r.get_value(0).to_blob().ok_or_else(|| anyhow::anyhow!("invalid committed row"))?;
             let row = serde_json::from_slice(body)?;
             let next = rev.checked_add(1).ok_or_else(|| anyhow::anyhow!("conversation revision exhausted"))?;
-            if self.write(&mut writes, &row, next)? { rev = next; }
+            if self.write_historical(&mut writes, &row, next)? { rev = next; }
             Ok(())
         })?;
         self.rev = rev;
+        self.enforce_closed_at(session)?;
         let mut done = self.prepare("UPDATE convo_raft_state SET verify_events=0 WHERE session=?1")?;
         self.run(&mut done, &[txt(session)], |_| Ok(()))
     }
@@ -1561,11 +1629,41 @@ impl Turso {
         Ok(Writes::default())
     }
 
+    /// One live row, as write number `rev`: drops post-close non-close rows monotonically.
+    fn write(&self, w: &mut Writes, row: &Row, rev: u64) -> anyhow::Result<bool> {
+        self.write_row(w, row, rev, false)
+    }
+
+    /// One historical row during snapshot install, pre-Raft history repair, or mirror copy restore:
+    /// populates historical transcript/metadata rows even for closed sessions without clearing
+    /// `closed_sessions` or resetting `sessions.closed_at` to NULL.
+    fn write_historical(&self, w: &mut Writes, row: &Row, rev: u64) -> anyhow::Result<bool> {
+        self.write_row(w, row, rev, true)
+    }
+
+    /// Ensure `sessions.closed_at` stays populated from `closed_sessions` after replaying a
+    /// snapshot, history repair, or mirror copy that recreated a closed session's header row.
+    fn enforce_closed_at(&self, session: &str) -> anyhow::Result<()> {
+        if !self.has_closed_table {
+            return Ok(());
+        }
+        if let Some(at) = self.one_int(sql::CLOSED_SESSION_GET, &[txt(session)])? {
+            let mut fix = self.prepare("UPDATE sessions SET closed_at = COALESCE(closed_at, ?2) WHERE id = ?1 AND closed_at IS NULL")?;
+            self.run(&mut fix, &[txt(session), int(at)], |_| Ok(()))?;
+        }
+        Ok(())
+    }
+
     /// One row, as write number `rev`: whether it wrote anything. An event or a record line that
     /// comes again as it is kept writes nothing, and the number goes unused.
-    fn write(&self, w: &mut Writes, row: &Row, rev: u64) -> anyhow::Result<bool> {
+    fn write_row(&self, w: &mut Writes, row: &Row, rev: u64, allow_closed_history: bool) -> anyhow::Result<bool> {
         let r = seq(rev);
         let none = |_: &TRow| Ok(());
+        // Bugbash #15: monotonic close tombstone — once a session is closed in `closed_sessions`
+        // (or `sessions.closed_at`), drop any post-close live non-close rows so it can never resurrect.
+        if !allow_closed_history && !matches!(row, Row::Closed { .. }) && self.link().is_closed(row.session())? {
+            return Ok(false);
+        }
         // While a copy restores this store, what else writes a session it brought (its own
         // machine's feed, come back) takes it over: the copy's later rows of it are left out.
         if self.copying && !self.filling {
@@ -1573,18 +1671,13 @@ impl Turso {
             self.run(gone, &[txt(row.session())], none)?;
         }
         match row {
-            Row::Session { session, info, meta, state, changes, epoch, open, at } => {
+            Row::Session { session, info, meta, state, changes, epoch, open: _, at } => {
                 let stmt = Writes::get(&mut w.session, self, sql::SESSION_UPSERT)?;
                 self.run(
                     stmt,
                     &[txt(session), text(info.as_deref()), text(meta.as_deref()), text(state.as_deref()), text(changes.as_deref()), int(*at), seq(epoch.unwrap_or(0)), r],
                     none,
                 )?;
-                if *open {
-                    let open_st = Writes::get(&mut w.open, self, sql::SESSION_OPEN)?;
-                    self.run(open_st, &[txt(session)], none)?;
-                    self.touch(session);
-                }
             }
             Row::Event(e) => {
                 let stmt = Writes::get(&mut w.event, self, sql::EVENT_UPSERT)?;
@@ -1617,7 +1710,13 @@ impl Turso {
             }
             Row::Closed { session, at } => {
                 let close_st = Writes::get(&mut w.close, self, sql::SESSION_CLOSE)?;
-                self.run(close_st, &[txt(session), int(*at), r], none)?;
+                self.run(close_st, &[txt(session), int(*at), r.clone()], none)?;
+                if self.has_closed_table {
+                    let epoch = self.epoch_of(session)?;
+                    let closed_by = self.local_owner.as_deref().unwrap_or("");
+                    let tomb_st = Writes::get(&mut w.closed_tomb, self, sql::CLOSED_SESSION_UPSERT)?;
+                    self.run(tomb_st, &[txt(session), int(*at), txt(closed_by), seq(epoch), r], none)?;
+                }
             }
             Row::Record(rec) => {
                 let rec_st = Writes::get(&mut w.record, self, sql::RECORD_UPSERT)?;
@@ -1655,13 +1754,16 @@ impl Turso {
         }
         let s = |r: &TRow, i: usize| r.get::<String>(i).ok();
         // Each kind's rows after `from`: (rev, session, the rows it makes, its epoch if it says).
+        let has_closed = self.has_closed_table;
         let pages = [
             self.feed_page(if viewer.is_some() { sql::VIEW_SESSIONS } else { sql::FEED_SESSIONS }, viewer, from, max_bytes, |r| {
                 let id = s(r, 0).unwrap_or_default();
                 let epoch = u(r, 7);
                 let closed = r.get::<i64>(6).ok();
                 let mut rows = vec![Row::Session { session: id.clone(), info: s(r, 1), meta: s(r, 2), state: s(r, 3), changes: s(r, 4), epoch: Some(epoch), open: closed.is_none(), at: r.get::<i64>(5).unwrap_or(0) }];
-                if let Some(at) = closed {
+                if !has_closed
+                    && let Some(at) = closed
+                {
                     rows.push(Row::Closed { session: id.clone(), at });
                 }
                 if let Some(machine) = s(r, 9) {
@@ -1669,6 +1771,16 @@ impl Turso {
                 }
                 Ok((u(r, 8), id, rows, Some(epoch)))
             })?,
+            if has_closed {
+                self.feed_page(if viewer.is_some() { sql::VIEW_CLOSED } else { sql::FEED_CLOSED }, viewer, from, max_bytes, |r| {
+                    let id = s(r, 0).unwrap_or_default();
+                    let at = r.get::<i64>(1).unwrap_or(0);
+                    let epoch = u(r, 2);
+                    Ok((u(r, 3), id.clone(), vec![Row::Closed { session: id, at }], Some(epoch)))
+                })?
+            } else {
+                (Vec::new(), false)
+            },
             self.feed_page(if viewer.is_some() { sql::VIEW_EVENTS } else { sql::FEED_EVENTS }, viewer, from, max_bytes, |r| {
                 let e = event_of(r)?;
                 Ok((u(r, 12), e.session.clone(), vec![Row::Event(Box::new(e))], None))
@@ -2413,7 +2525,11 @@ impl Engine for Turso {
                 // acknowledged row. Only the authoritative projection advances in that case.
                 if overlay && t.has_working_overlay(session,new_epoch,row)? { continue; }
                 let rev=t.rev.checked_add(1).ok_or_else(|| anyhow::anyhow!("conversation revision exhausted"))?;
-                if t.write(&mut writes,row,rev)? || changed_event { t.rev=rev; }
+                let wrote = if install { t.write_historical(&mut writes, row, rev)? } else { t.write(&mut writes, row, rev)? };
+                if wrote || changed_event { t.rev=rev; }
+            }
+            if install {
+                t.enforce_closed_at(session)?;
             }
             if install || new_epoch.is_some() { t.restore_outbox_overlay(session,new_epoch.unwrap_or(0),foreign,&mut writes)?; }
             let mut mark=t.prepare("INSERT INTO convo_raft_state(session,applied,term,complete,inbox_epoch,verify_events,owner,genesis) VALUES(?1,?2,?3,?4,?5,0,?6,?7) ON CONFLICT(session) DO UPDATE SET genesis=CASE WHEN excluded.complete=1 THEN excluded.genesis ELSE convo_raft_state.genesis END,owner=COALESCE(excluded.owner,convo_raft_state.owner),verify_events=CASE WHEN excluded.complete=1 THEN 0 ELSE convo_raft_state.verify_events END,applied=excluded.applied,term=excluded.term,complete=MAX(convo_raft_state.complete,excluded.complete),inbox_epoch=COALESCE(excluded.inbox_epoch,convo_raft_state.inbox_epoch)")?;
@@ -2544,13 +2660,16 @@ impl Engine for Turso {
             let mut w = t.writes()?;
             let mut last = None;
             for row in rows {
-                // A provider update is journaled separately by the owning session. Only its
-                // committed Raft entry may mutate the timeline used for restart and recovery.
-                if last.is_none_or(|(id,_)| id != row.session()) {
-                    let managed = t.has_raft_schema && t.one_int("SELECT 1 FROM convo_raft_state WHERE session=?1", &[txt(row.session())])?.is_some();
-                    last = Some((row.session(),managed));
+                // Bugbash #15 (M2): Row::Closed is a monotonic terminal tombstone and MUST apply
+                // authoritatively to `closed_sessions` and `sessions` even when `convo_raft_state`
+                // owns the session; only non-close speculative writes defer to Raft projection.
+                if !matches!(row, Row::Closed { .. }) {
+                    if last.is_none_or(|(id, _)| id != row.session()) {
+                        let managed = t.has_raft_schema && t.one_int("SELECT 1 FROM convo_raft_state WHERE session=?1", &[txt(row.session())])?.is_some();
+                        last = Some((row.session(), managed));
+                    }
+                    if last.is_some_and(|(_, managed)| managed) { continue; }
                 }
-                if last.is_some_and(|(_,managed)| managed) { continue; }
                 t.rev += 1;
                 if !t.write(&mut w, row, t.rev)? {
                     t.rev -= 1;
@@ -2746,45 +2865,19 @@ impl Engine for Turso {
     }
 
     fn unended(&mut self, since: i64) -> anyhow::Result<Vec<Unended>> {
-        let mut stmt = self.prepare(sql::SESSIONS_UNENDED)?;
-        let mut out = Vec::new();
-        self.run(&mut stmt, &[int(since)], |r| {
-            if let (Ok(id), Ok(info)) = (r.get::<String>(0), r.get::<String>(1)) {
-                out.push(Unended { id, info, meta: r.get::<String>(2).ok(), state: r.get::<String>(3).ok(), machine: r.get::<String>(4).ok() });
-            }
-            Ok(())
-        })?;
-        Ok(out)
+        self.link().unended(since)
     }
 
     fn ended(&mut self, after: (i64, &str), limit: usize) -> anyhow::Result<Vec<(String, i64)>> {
-        let mut stmt = self.prepare(sql::SESSIONS_ENDED_AFTER)?;
-        let mut out = Vec::new();
-        self.run(&mut stmt, &[int(after.0), txt(after.1), int(i64::try_from(limit).unwrap_or(i64::MAX))], |r| {
-            if let (Ok(id), Ok(at)) = (r.get::<String>(0), r.get::<i64>(1)) {
-                out.push((id, at));
-            }
-            Ok(())
-        })?;
-        Ok(out)
+        self.link().ended(after, limit)
     }
 
     fn kept(&mut self, session: &str, last: usize) -> anyhow::Result<Option<Kept>> {
-        let mut get = self.prepare(sql::SESSION_GET)?;
-        let mut kept: Option<Kept> = None;
-        self.run(&mut get, &[Value::from_text(session.to_owned())], |r| {
-            let s = |i: usize| r.get::<String>(i).ok();
-            kept = Some(Kept { info: s(0), meta: s(1), state: s(2), changes: s(3), updated_at: r.get::<i64>(4).unwrap_or(0), closed_at: r.get::<i64>(5).ok(), events: Vec::new() });
-            Ok(())
-        })?;
-        let mut events = self.link().newest(session, None, last)?;
-        if kept.is_none() && events.is_empty() {
-            return Ok(None);
-        }
-        events.reverse();
-        let mut k = kept.unwrap_or_default();
-        k.events = events;
-        Ok(Some(k))
+        self.link().kept(session, last)
+    }
+
+    fn is_closed(&mut self, session: &str) -> anyhow::Result<bool> {
+        self.link().is_closed(session)
     }
 
     fn events(&mut self, session: &str, before: Option<u64>, limit: usize) -> anyhow::Result<Vec<EventRow>> {
@@ -2835,10 +2928,11 @@ impl Engine for Turso {
             for row in rows {
                 t.rev += 1;
                 let r = t.rev;
-                if !t.write(&mut w, row, r)? {
+                if !t.write_historical(&mut w, row, r)? {
                     t.rev -= 1;
                 }
             }
+            t.enforce_closed_at(&session)?;
             Ok(())
         })
     }
@@ -2870,7 +2964,7 @@ impl Engine for Turso {
             return None;
         }
         match self._db.connect(ConnectOpts::new()) {
-            Ok(conn) => Some(Box::new(TursoRead { io: Arc::clone(&self.io), conn })),
+            Ok(conn) => Some(Box::new(TursoRead { io: Arc::clone(&self.io), conn, has_closed_table: self.has_closed_table })),
             Err(e) => {
                 tracing::warn!(error = %e, "conversation store: no reader beside its writer, so its reads wait for it");
                 None
@@ -4153,6 +4247,119 @@ mod tests {
         assert!(kept_a.iter().all(|l| l.first() == Some(&CODEC_BROTLI)));
         assert_eq!(kept_a, kept_b);
         assert_eq!(b.record("s1", "cc", 39, 1)?.first().map(|(n, l)| (*n, l.starts_with("{\"n\":39,"))), Some((39, true)));
+        Ok(())
+    }
+
+    /// Bugbash #15: `closed_sessions` is strictly monotonic (post-close `Row::Session { open: true }`,
+    /// events, and feeds are dropped), `Turso::apply` writes `Row::Closed` authoritatively even when
+    /// `convo_raft_state` owns the session (M2), and `changes` syncs `closed_sessions` tombstones.
+    #[test]
+    fn bugbash15_closed_sessions_tombstone_is_monotonic_and_authoritative_across_raft_and_feeds() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut a = Turso::open(&dir.path().join("a.db"))?;
+        let mut b = Turso::open(&dir.path().join("b.db"))?;
+
+        let open_s1 = Row::Session {
+            session: "s1".into(),
+            info: Some(r#"{"id":"s1","target":"agent:a"}"#.into()),
+            meta: None,
+            state: None,
+            changes: None,
+            epoch: Some(1),
+            open: true,
+            at: 100,
+        };
+        let ev1 = super::super::rows::of("s1", &said("m1", 1, "hello"), 101);
+        a.apply(std::slice::from_ref(&open_s1))?;
+        a.apply(&ev1)?;
+        assert!(!a.is_closed("s1")?);
+
+        // Close s1 durably.
+        a.apply(&[Row::Closed { session: "s1".into(), at: 500 }])?;
+        assert!(a.is_closed("s1")?, "closed_sessions must mark s1 closed");
+        assert!(a.unended(0)?.iter().all(|s| s.id != "s1"), "unended must exclude tombstoned s1");
+        assert_eq!(a.kept("s1", 10)?.and_then(|k| k.closed_at), Some(500));
+
+        // Attempt to resurrect s1 via Row::Session { open: true } + new event through BOTH apply and take.
+        let reopen_s1 = Row::Session {
+            session: "s1".into(),
+            info: Some(r#"{"id":"s1","target":"agent:a"}"#.into()),
+            meta: None,
+            state: None,
+            changes: None,
+            epoch: Some(2),
+            open: true,
+            at: 600,
+        };
+        let post_ev = super::super::rows::of("s1", &said("m2", 2, "zombie"), 601);
+        a.apply(std::slice::from_ref(&reopen_s1))?;
+        a.apply(&post_ev)?;
+        let mut stale_rows = vec![Change { rev: 1, epoch: 0, row: reopen_s1 }];
+        for (i, row) in post_ev.into_iter().enumerate() {
+            stale_rows.push(Change { rev: u64::try_from(i).unwrap_or(0) + 2, epoch: 0, row });
+        }
+        let upto = stale_rows.last().map_or(1, |c| c.rev);
+        a.take("stale-peer", None, 0, &Changes { rows: stale_rows, upto })?;
+        assert!(a.is_closed("s1")?, "tombstone must remain monotonic after stale open/event");
+        let kept = a.kept("s1", 10)?.ok_or_else(|| anyhow::anyhow!("s1 missing"))?;
+        assert_eq!(kept.closed_at, Some(500), "closed_at must stay monotonic");
+        assert!(kept.events.iter().all(|e| e.id != "m2"), "post-close event must be dropped");
+
+        // M2: Row::Closed must apply authoritatively even when convo_raft_state owns the session.
+        a.apply(&[Row::Session {
+            session: "s2".into(),
+            info: Some(r#"{"id":"s2","target":"agent:a"}"#.into()),
+            meta: None,
+            state: None,
+            changes: None,
+            epoch: Some(1),
+            open: true,
+            at: 200,
+        }])?;
+        a.begin_raft_projection("s2", 0)?;
+        a.apply(&[Row::Closed { session: "s2".into(), at: 700 }])?;
+        assert!(a.is_closed("s2")?, "M2: Row::Closed must persist into closed_sessions even for Raft-managed sessions");
+        assert_eq!(a.kept("s2", 10)?.and_then(|k| k.closed_at), Some(700));
+
+        // P1-1: Installing a committed snapshot on a closed session (even when Row::Closed arrives
+        // before Row::Session / Row::Event) preserves BOTH the closed tombstone AND full transcript!
+        let snap_rows = vec![
+            Row::Closed { session: "s3".into(), at: 800 },
+            Row::Session {
+                session: "s3".into(),
+                info: Some(r#"{"id":"s3","target":"agent:a"}"#.into()),
+                meta: None,
+                state: None,
+                changes: None,
+                epoch: Some(1),
+                open: true,
+                at: 750,
+            },
+            super::super::rows::of("s3", &said("m-s3", 1, "transcript preserved"), 760)
+                .into_iter()
+                .next()
+                .ok_or_else(|| anyhow::anyhow!("missing event"))?,
+        ];
+        a.begin_raft_projection("s3", 0)?;
+        a.write_raft_rows("s3", 5, 1, &snap_rows, ProjectionWrite::Install, Some(1))?;
+        assert!(a.is_closed("s3")?, "closed snapshot must preserve closed_sessions tombstone");
+        let s3 = a.kept("s3", 10)?.ok_or_else(|| anyhow::anyhow!("s3 missing after snapshot install"))?;
+        assert_eq!(s3.closed_at, Some(800), "closed snapshot must keep sessions.closed_at non-NULL");
+        assert_eq!(s3.events.len(), 1, "closed snapshot must preserve full transcript events");
+
+        // Sync tombstones to peer b via changes -> take.
+        let batch = a.changes(0, 1 << 20, false, true)?;
+        let closed_ids: Vec<&str> = batch
+            .rows
+            .iter()
+            .filter_map(|c| match &c.row {
+                Row::Closed { session, .. } => Some(session.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert!(closed_ids.contains(&"s1") && closed_ids.contains(&"s2"), "changes must emit closed_sessions tombstones: {closed_ids:?}");
+        b.take("a", None, 0, &batch)?;
+        assert!(b.is_closed("s1")? && b.is_closed("s2")?, "peer must hold synced tombstones");
         Ok(())
     }
 }

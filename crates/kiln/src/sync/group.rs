@@ -71,6 +71,20 @@ pub fn learner(member: u64, add: bool) -> ConfChangeV2 {
     }
 }
 
+/// P3 multi-voter configuration change: promotes a caught-up learner to a voting member
+/// (`promote = true`, `AddNode`) or demotes a voter back to learner (`promote = false`,
+/// `AddLearnerNode`) using `ConfChangeTransition::Auto` joint consensus.
+pub fn voter(member: u64, promote: bool) -> ConfChangeV2 {
+    ConfChangeV2 {
+        transition: ConfChangeTransition::Auto,
+        changes: vec![ConfChangeSingle {
+            change_type: if promote { ConfChangeType::AddNode } else { ConfChangeType::AddLearnerNode },
+            node_id: member,
+        }],
+        context: Vec::new(),
+    }
+}
+
 /// A step as a log entry holds it.
 pub fn entry(step: &Step) -> Vec<u8> {
     serde_json::to_vec(step).unwrap_or_default()
