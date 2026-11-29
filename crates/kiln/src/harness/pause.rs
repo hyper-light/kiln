@@ -491,8 +491,7 @@ pub fn let_through(core: &mut Core, c: Command) -> Option<Command> {
     // Behind what kiln's queue holds (held for a harness that has since ended, CP-T3.2, or
     // waiting for the turn under way), a message to go in turn waits too: never ahead of them.
     let behind = matches!(&c, Command::Send { mode: super::model::SendMode::Queue, task: None, .. }) && !core.state.queue.is_empty();
-    let is_person = matches!(&c, Command::Send { id, .. } if super::queued::persons(id));
-    if !matches!(c, Command::Send { .. }) || (!behind && !at_threshold(core) && (is_person || core.has_room())) {
+    if !matches!(c, Command::Send { .. }) || (!behind && !at_threshold(core) && core.has_room()) {
         return Some(c);
     }
     if let Command::Send { id, text, attachments, overrides, reply_to, task, .. } = c {
@@ -528,8 +527,7 @@ pub fn class_of(id: &str) -> crate::headroom::Class {
 }
 
 pub(super) fn open_for(core: &mut Core, class: crate::headroom::Class) -> bool {
-    let has_room = class == crate::headroom::Class::Runner || core.has_room();
-    !core.hold && !at_threshold(core) && has_room && crate::headroom::admit(&core.session_id, class)
+    !core.hold && !at_threshold(core) && core.has_room() && crate::headroom::admit(&core.session_id, class)
 }
 
 /// The job an `Effect::Checkpoint` comes back under (`run_done`), followed by the pause's start.

@@ -246,20 +246,8 @@ fn records_dir() -> PathBuf {
     RECORDS_DIR.get().cloned().unwrap_or_else(|| crate::os::state_home().join("kiln/headroom").join(RECORDS))
 }
 
-/// Records `keys` for a job frozen via `crate::runner::freeze` in an fsynced recovery record under
-/// `<dir>/paced/freeze-<pid>-<start>.json` before the freeze takes effect. If the runner crashes,
-/// `release_ended` on startup (or a peer runner's `watch_records`) automatically thaws every key.
-pub fn record_frozen_job(job: &str, keys: Vec<String>) {
-    let Some(me) = Proc::me() else { return };
+fn persist_frozen_jobs(me: Proc, all: BTreeSet<String>) {
     let path = records_dir().join(format!("freeze-{}-{}.json", me.pid, me.start));
-    let mut map = FROZEN_JOBS.lock();
-    if keys.is_empty() {
-        map.remove(job);
-    } else {
-        map.insert(job.to_owned(), keys);
-    }
-    let all: BTreeSet<String> = map.values().flatten().cloned().collect();
-    drop(map);
     if all.is_empty() {
         let _ = std::fs::remove_file(&path);
         return;
@@ -270,8 +258,45 @@ pub fn record_frozen_job(job: &str, keys: Vec<String>) {
         let _ = std::fs::create_dir_all(parent);
     }
     if let Err(e) = crate::util::write_secret(&path, &data, 0o600).and_then(|()| path.parent().map_or(Ok(()), crate::blobs::chunks::sync_dir)) {
-        tracing::warn!(error = %e, job, "headroom: couldn't persist job freeze recovery record");
+        tracing::warn!(error = %e, "headroom: couldn't persist job freeze recovery record");
     }
+}
+
+/// Records `keys` for a job frozen via `crate::runner::freeze` in an fsynced recovery record under
+/// `<dir>/paced/freeze-<pid>-<start>.json` before the freeze takes effect. If the runner crashes,
+/// `release_ended` on startup (or a peer runner's `watch_records`) automatically thaws every key.
+pub fn record_frozen_job(job: &str, keys: Vec<String>) {
+    let Some(me) = Proc::me() else { return };
+    let mut map = FROZEN_JOBS.lock();
+    if keys.is_empty() {
+        map.remove(job);
+    } else {
+        map.insert(job.to_owned(), keys);
+    }
+    let all: BTreeSet<String> = map.values().flatten().cloned().collect();
+    drop(map);
+    persist_frozen_jobs(me, all);
+}
+
+/// Merges additional crash-recovery `keys` into `job`'s fsynced frozen-job record BEFORE calling
+/// `NtSuspendProcess` on Windows, avoiding both crash windows and overwrites between concurrent
+/// step/group suspensions for the same job.
+#[cfg(windows)]
+pub fn add_frozen_job_keys(job: &str, keys: &[String]) {
+    if job.is_empty() || keys.is_empty() {
+        return;
+    }
+    let Some(me) = Proc::me() else { return };
+    let mut map = FROZEN_JOBS.lock();
+    let entry = map.entry(job.to_owned()).or_default();
+    for k in keys {
+        if !entry.contains(k) {
+            entry.push(k.clone());
+        }
+    }
+    let all: BTreeSet<String> = map.values().flatten().cloned().collect();
+    drop(map);
+    persist_frozen_jobs(me, all);
 }
 
 /// Encodes a Windows suspended PID key (`ntpid:<pid>:<start>`) for crash-safe `NtResumeProcess`
@@ -331,6 +356,11 @@ impl Pacer {
         self.soft_throttled.lock().contains(dir)
     }
 
+    /// Whether `dir` is currently held stopped by the pacer.
+    pub fn is_held(&self, dir: &Path) -> bool {
+        self.stopped.lock().get(dir).is_some_and(|s| s.since.is_some())
+    }
+
     /// Each paced group's share from now (percent; groups at 100 aren't listed). Only a change is
     /// told to the pacer's thread (the same shares don't wake it), or any shares while no guard
     /// could start: each is a try again, the engine's pace and not a clock's.
@@ -364,40 +394,39 @@ impl Drop for Pacer {
 /// second boundaries, NTP slews, or macOS/Windows sleep/resume).
 const START_SKEW_SECS: u64 = 2;
 
-/// A process, by its id, when it started, and its executable name: an id alone may be another
-/// process's by now, while wall-clock skew must never skip resuming a live kiln-stopped process.
+/// A process, by its id and when it started: an id alone may be another process's by now, while
+/// wall-clock skew (`START_SKEW_SECS`) and `execve()` executable name changes (`sh` -> `cargo` /
+/// `rustc`, `systemd-run` -> `kiln`) must never skip resuming a live kiln-stopped process.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-struct Proc {
-    pid: u32,
+pub(super) struct Proc {
+    pub(super) pid: u32,
     /// Seconds since the epoch, as the system has it.
-    start: u64,
+    pub(super) start: u64,
+    /// Optional legacy/diagnostic name kept for wire/record compatibility; never used for identity
+    /// matching because `execve()` changes a process's executable name while keeping `(pid, start)`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    name: Option<String>,
+    pub(super) name: Option<String>,
 }
 
 impl Proc {
-    fn me() -> Option<Self> {
+    pub(super) fn me() -> Option<Self> {
         Self::of(std::process::id())
     }
 
-    fn of(pid: u32) -> Option<Self> {
+    pub(super) fn of(pid: u32) -> Option<Self> {
         proc_info(pid).map(|(start, name)| Self { pid, start, name: (!name.is_empty()).then_some(name) })
     }
 
-    /// Whether `other` refers to the same process instance (tolerating [`START_SKEW_SECS`]).
-    fn same(&self, other: &Self) -> bool {
-        self.pid == other.pid
-            && self.start.abs_diff(other.start) <= START_SKEW_SECS
-            && match (&self.name, &other.name) {
-                (Some(a), Some(b)) => a == b,
-                _ => true,
-            }
+    /// Whether `other` refers to the same process instance (strictly on `(pid, start)` within
+    /// [`START_SKEW_SECS`], independent of executable name across `execve()`).
+    pub(super) fn same(&self, other: &Self) -> bool {
+        self.pid == other.pid && self.start.abs_diff(other.start) <= START_SKEW_SECS
     }
 
-    /// Whether it still runs (its id is still its own, tolerating wall-clock/NTP/sleep skew).
-    fn alive(&self) -> bool {
-        let Some((cur_start, cur_name)) = proc_info(self.pid) else { return false };
-        cur_start.abs_diff(self.start) <= START_SKEW_SECS && self.name.as_ref().is_none_or(|n| cur_name.is_empty() || n == &cur_name)
+    /// Whether it still runs (strictly on `(pid, start)` within [`START_SKEW_SECS`], tolerating
+    /// wall-clock/NTP/sleep skew and `execve()` name changes).
+    pub(super) fn alive(&self) -> bool {
+        proc_info(self.pid).is_some_and(|(cur_start, _)| cur_start.abs_diff(self.start) <= START_SKEW_SECS)
     }
 }
 
@@ -534,16 +563,26 @@ fn run(sh: &Shared<'_>, p: &Paced) {
         let mut unheard = false;
         let mut soonest: Option<u64> = None;
         for (dir, share) in &want {
-            // Prefer smooth kernel CPU throttling (`cpu.max` on Linux, Job Object hard cap on
-            // Windows) whenever `share > 0` instead of stopping/freezing the processes.
+            // Prefer smooth kernel CPU throttling (`cpu.max` / `nice` on Linux, Job Object hard
+            // cap on Windows) whenever `share > 0` instead of stopping/freezing the processes.
             if guarded && *share > 0 && *share < 100 {
-                if throttled.get(dir).is_some_and(|(s, _)| *s == *share) {
+                if throttled.get(dir).is_some_and(|(s, k)| *s == *share && imp::soft_throttle_valid(dir, k)) {
                     continue;
                 }
                 if let Some(key) = imp::soft_throttle_key(dir, *share, throttled.get(dir).map(|(_, k)| k.as_str())) {
                     let mine = listed.entry(dir.clone()).or_default();
+                    let old_key = throttled.get(dir).map(|(_, old)| old.clone());
                     if !mine.contains(&key) {
-                        if let Some((_, old)) = throttled.get(dir) { mine.remove(old); }
+                        if let Some(ref old) = old_key
+                            && old != &key
+                        {
+                            // Restore an earlier `cpumax2:` quota if migrating to `nice:` (e.g.
+                            // after a harness PID registers in this cgroup).
+                            if old.starts_with("cpumax2:") && !key.starts_with("cpumax2:") {
+                                imp::release(old);
+                            }
+                            mine.remove(old);
+                        }
                         mine.insert(key.clone());
                         if !tell(&mut guard, &listed, p) {
                             unheard = true;
@@ -592,7 +631,10 @@ fn run(sh: &Shared<'_>, p: &Paced) {
                     }
                 }
             } else if guarded && !held.contains_key(dir) {
-                let keys = imp::keys(dir);
+                // Automatic pacing ALWAYS passes `share >= 1` (`automatic_share` floors at
+                // `MIN_ACTIVE_SHARE`); `share == 0` is exclusively explicit human `headroom::pause`.
+                let explicit_pause = *share == 0;
+                let keys = imp::keys(dir, explicit_pause);
                 if keys.is_empty() {
                     if let Some(next) = phase.next_us {
                         due_at.insert(dir.clone(), next);
@@ -610,7 +652,7 @@ fn run(sh: &Shared<'_>, p: &Paced) {
                         break;
                     }
                 }
-                let stopped_now = imp::stop_keys(&keys);
+                let stopped_now = imp::stop_keys(&keys, explicit_pause);
                 if !stopped_now.is_empty() {
                     held.insert(dir.clone(), stopped_now);
                     let stopped_at = now_us();
@@ -852,6 +894,23 @@ fn guard_merge_keys(last: Vec<String>, durable: Option<Record>, me: Option<&Proc
     Some(keys)
 }
 
+/// On Windows, opens and retains an [`crate::os::contain::OwnedJobHandle`] for every active
+/// `winjob:` / `winjob-tools:` key while the pacer is still alive, dropping handles for keys no
+/// longer in `keys`. Retaining these handles prevents a pacer crash from deleting
+/// `\BaseNamedObjects\Local\kiln-tools-<session>` before the guard clears its hard CPU cap.
+#[cfg(windows)]
+fn sync_retained_jobs(keys: &[String], retained: &mut HashMap<String, crate::os::contain::OwnedJobHandle>) {
+    retained.retain(|k, _| keys.iter().any(|x| x == k));
+    for k in keys {
+        if (k.starts_with("winjob:") || k.starts_with("winjob-tools:"))
+            && !retained.contains_key(k)
+            && let Some(h) = crate::os::contain::open_named_job_handle(k)
+        {
+            retained.insert(k.clone(), h);
+        }
+    }
+}
+
 /// Drains remaining buffered [`Word::List`] messages after the pacer exited (`Word::PacerEnded`)
 /// without stalling if a leaked child still holds stdin open: returns immediately on
 /// `Word::InputEnded` (EOF) or after at most 50 ms of quiet pipe.
@@ -881,6 +940,8 @@ pub fn guard(record: &Path) -> std::process::ExitCode {
     let _ = writeln!(out, "{GUARD_READY}").and_then(|()| out.flush());
     let (tx, rx) = std::sync::mpsc::channel();
     let mut last: Vec<String> = Vec::new();
+    #[cfg(windows)]
+    let mut retained_jobs: HashMap<String, crate::os::contain::OwnedJobHandle> = HashMap::new();
     // Its pacer's end, as the kernel says it (LB05, G11: replaced a look every 2 s). Where it can't
     // say (a kernel without pidfds, a platform with no event for it), the input's end alone does.
     if let Some(pacer) = pacer_of(record) {
@@ -897,10 +958,16 @@ pub fn guard(record: &Path) -> std::process::ExitCode {
         Ok(_) => {
             while let Ok(w) = rx.recv() {
                 match w {
-                    Word::List(l) => last = l,
+                    Word::List(l) => {
+                        #[cfg(windows)]
+                        sync_retained_jobs(&l, &mut retained_jobs);
+                        last = l;
+                    }
                     Word::InputEnded => break,
                     Word::PacerEnded => {
                         drain_after_pacer_end(&rx, &mut last);
+                        #[cfg(windows)]
+                        sync_retained_jobs(&last, &mut retained_jobs);
                         break;
                     }
                 }
@@ -910,7 +977,13 @@ pub fn guard(record: &Path) -> std::process::ExitCode {
         Err(_) => {
             let (tx, rx) = std::sync::mpsc::channel();
             read_lists(&tx);
-            last = rx.try_iter().filter_map(|w| if let Word::List(l) = w { Some(l) } else { None }).last().unwrap_or_default();
+            for w in rx.try_iter() {
+                if let Word::List(l) = w {
+                    #[cfg(windows)]
+                    sync_retained_jobs(&l, &mut retained_jobs);
+                    last = l;
+                }
+            }
         }
     }
     // Merge EVERY key received on the pipe with EVERY key persisted in the fsynced recovery
@@ -921,6 +994,20 @@ pub fn guard(record: &Path) -> std::process::ExitCode {
     let Some(keys) = guard_merge_keys(last, durable, me.as_ref()) else {
         return std::process::ExitCode::SUCCESS;
     };
+    #[cfg(windows)]
+    {
+        for k in &keys {
+            if let Some(handle) = retained_jobs.remove(k) {
+                let _ = crate::os::contain::clear_job_handle_cpu_cap(&handle);
+            } else {
+                imp::release(k);
+            }
+        }
+        for (_, handle) in retained_jobs.drain() {
+            let _ = crate::os::contain::clear_job_handle_cpu_cap(&handle);
+        }
+    }
+    #[cfg(not(windows))]
     for k in &keys {
         imp::release(k);
     }
@@ -1258,11 +1345,12 @@ mod imp {
     }
 
     /// What stopping the group stops: the whole cgroup at once, by its folder; nothing if it's
-    /// held elsewhere, contains an interactive harness PID (harnesses are never hard-frozen), or
+    /// held elsewhere, contains an interactive harness PID during automatic pacing (harnesses are
+    /// NEVER frozen automatically; only explicit human `headroom::pause` sets `explicit_pause`), or
     /// was frozen by someone else outside kiln's own trees. If a kiln-owned cgroup is stale-frozen
     /// outside `ELSEWHERE`, thaw it instead of mistaking it for an external freeze.
-    pub fn keys(dir: &Path) -> Vec<String> {
-        if ELSEWHERE.lock().contains(dir) || contains_harness_pid(dir) {
+    pub fn keys(dir: &Path, explicit_pause: bool) -> Vec<String> {
+        if ELSEWHERE.lock().contains(dir) || (!explicit_pause && contains_harness_pid(dir)) {
             return Vec::new();
         }
         match fs::read_to_string(dir.join("cgroup.freeze")) {
@@ -1276,16 +1364,34 @@ mod imp {
     }
 
     /// Stops what `keys` name; says which it stopped.
-    pub fn stop_keys(keys: &[String]) -> Vec<String> {
+    pub fn stop_keys(keys: &[String], _explicit_pause: bool) -> Vec<String> {
         keys.iter().filter(|k| freeze(Path::new(k), true).is_ok()).cloned().collect()
     }
 
     use super::cpu_quota::CpuLimit;
 
-    /// Smooth throttle key for Linux: prefers `cpu.max`; when a real cgroup lacks `cpu.max`,
-    /// degrades to `nice:` priority lowering on non-harness PIDs rather than hard `cgroup.freeze`.
+    /// Whether an already-applied soft throttle key for `dir` remains valid at the same share:
+    /// `nice:` is re-applied on wake to catch newly spawned non-harness children, and `cpumax2:`
+    /// becomes invalid if an interactive harness PID registered inside `dir`.
+    pub fn soft_throttle_valid(dir: &Path, key: &str) -> bool {
+        if key.starts_with("nice:") {
+            false
+        } else if key.starts_with("cpumax2:") {
+            !contains_harness_pid(dir)
+        } else {
+            true
+        }
+    }
+
+    /// Smooth throttle key for Linux: NEVER writes automatic `cpu.max` onto a cgroup containing a
+    /// registered interactive harness PID (degrades to `nice:` on non-harness child PIDs only,
+    /// matching macOS/Windows `tools:<session>` isolation). Tool/job/escape cgroups prefer smooth
+    /// `cpu.max` quotas and degrade to `nice:` when `cpu.max` is absent.
     pub fn soft_throttle_key(dir: &Path, share: u8, previous: Option<&str>) -> Option<String> {
         if ELSEWHERE.lock().contains(dir) { return None; }
+        if contains_harness_pid(dir) {
+            return Some(format!("nice:{}", dir.display()));
+        }
         if let Some(k) = super::cpu_quota::key(dir, share, previous) {
             return Some(k);
         }
@@ -1517,10 +1623,10 @@ mod imp {
 
     /// The group's processes' counters, summed.
     pub fn counters(dir: &Path) -> (u64, u64, u64) {
-        super::processes(&pids(dir))
+        super::processes(&pids(dir, false))
     }
 
-    fn pids(dir: &Path) -> Vec<u32> {
+    fn pids(dir: &Path, include_harness: bool) -> Vec<u32> {
         let Some(d) = dir.to_str() else { return Vec::new() };
         if let Some(session) = d.strip_prefix(TOOLS) {
             let hpid = super::super::harness_pid(session);
@@ -1533,18 +1639,28 @@ mod imp {
         if session.starts_with(crate::os::RUN_GROUP) {
             return all.into_iter().filter(|p| !super::super::is_harness_pid(*p)).collect();
         }
+        if include_harness {
+            return all;
+        }
         let hpid = super::super::harness_pid(session);
         all.into_iter().filter(|p| Some(*p) != hpid && !super::super::is_harness_pid(*p)).collect()
     }
 
+    /// Re-apply Windows `winjob-tools:` assignment on wake so newly spawned child tool PIDs join
+    /// the nested tool Job Object.
+    pub fn soft_throttle_valid(_dir: &Path, key: &str) -> bool {
+        !key.starts_with("winjob-tools:")
+    }
+
     /// Smooth kernel CPU rate-cap key on Windows (nested tool Job Object `winjob-tools:<session>`
     /// so interactive harness PIDs are never capped, and `winjob:<run-*>` for reach commands);
-    /// none on macOS.
+    /// none on macOS. Ensures `Local\kiln-tools-<session>` exists BEFORE returning its key so
+    /// `kiln headroom-guard` can immediately open and retain a handle to it.
     #[cfg(windows)]
     pub fn soft_throttle_key(dir: &Path, _share: u8, _previous: Option<&str>) -> Option<String> {
         let d = dir.to_str()?;
         if let Some(session) = d.strip_prefix(TOOLS) {
-            return Some(format!("winjob-tools:{session}"));
+            return crate::os::contain::ensure_tools_job(session).then(|| format!("winjob-tools:{session}"));
         }
         let session = d.strip_prefix(SESSION)?;
         session.starts_with(crate::os::RUN_GROUP).then(|| format!("winjob:{session}"))
@@ -1562,7 +1678,7 @@ mod imp {
     pub fn apply_soft_throttle(dir: &Path, share_pct: u8, _key: &str) -> bool {
         let Some(d) = dir.to_str() else { return false };
         if let Some(session) = d.strip_prefix(TOOLS) {
-            let tool_pids = pids(dir);
+            let tool_pids = pids(dir, false);
             return crate::os::contain::set_tools_cpu_cap(session, &tool_pids, Some(share_pct));
         }
         let Some(session) = d.strip_prefix(SESSION) else { return false };
@@ -1577,18 +1693,21 @@ mod imp {
         false
     }
 
-    /// What stopping the session stops: each of its non-harness processes now, by id, start, and
-    /// executable name (an id may be another's by the time it's started again); interactive
-    /// harnesses are NEVER stopped.
-    pub fn keys(dir: &Path) -> Vec<String> {
-        pids(dir).into_iter().filter(|p| !super::super::is_harness_pid(*p) && !stopped_already(*p)).filter_map(super::Proc::of).map(|p| key(&p)).collect()
+    /// What stopping the group stops: each of its processes by `(pid, start)` (an id may be
+    /// another's by the time it's started again). Automatic pacing (`!explicit_pause`) strictly
+    /// excludes interactive harness PIDs; explicit human `headroom::pause` (`explicit_pause`)
+    /// pauses the requested session's processes honestly under guard protection.
+    pub fn keys(dir: &Path, explicit_pause: bool) -> Vec<String> {
+        pids(dir, explicit_pause)
+            .into_iter()
+            .filter(|p| (explicit_pause || !super::super::is_harness_pid(*p)) && !stopped_already(*p))
+            .filter_map(super::Proc::of)
+            .map(|p| key(&p))
+            .collect()
     }
 
     pub(super) fn key(p: &super::Proc) -> String {
-        match &p.name {
-            Some(name) if !name.is_empty() => format!("pid:{}:{}:{name}", p.pid, p.start),
-            _ => format!("pid:{}:{}", p.pid, p.start),
-        }
+        format!("pid:{}:{}", p.pid, p.start)
     }
 
     fn parse_proc_payload(rest: &str) -> Option<super::Proc> {
@@ -1620,9 +1739,12 @@ mod imp {
     }
 
     /// Stops what `keys` name: SIGSTOP on macOS, every thread suspended on Windows (strictly
-    /// excluding any registered interactive harness PID); says which it stopped.
-    pub fn stop_keys(keys: &[String]) -> Vec<String> {
-        let procs: Vec<(&String, u32)> = keys.iter().filter_map(|k| parse(k).filter(|p| !super::super::is_harness_pid(p.pid)).map(|p| (k, p.pid))).collect();
+    /// excluding any registered interactive harness PID during automatic pacing); says which it stopped.
+    pub fn stop_keys(keys: &[String], explicit_pause: bool) -> Vec<String> {
+        let procs: Vec<(&String, u32)> = keys
+            .iter()
+            .filter_map(|k| parse(k).filter(|p| explicit_pause || !super::super::is_harness_pid(p.pid)).map(|p| (k, p.pid)))
+            .collect();
         #[cfg(target_os = "macos")]
         let stopped: Vec<u32> = procs.iter().map(|(_, p)| *p).filter(|p| i32::try_from(*p).is_ok_and(|p| nix::sys::signal::kill(nix::unistd::Pid::from_raw(p), nix::sys::signal::Signal::SIGSTOP).is_ok())).collect();
         #[cfg(windows)]
@@ -1819,7 +1941,7 @@ mod portable_tests {
         write_if_asked()?;
         let w = Writer::start("a_stopped_process_does_nothing_and_works_again_once_released")?;
         let p = super::Proc::of(w.child.id()).ok_or_else(|| anyhow::anyhow!("the writer's start is unknown"))?;
-        let keys = super::imp::stop_keys(&[super::imp::key(&p)]);
+        let keys = super::imp::stop_keys(&[super::imp::key(&p)], false);
         anyhow::ensure!(keys.len() == 1, "{keys:?}");
         // What was under way when it stopped lands first.
         std::thread::sleep(Duration::from_millis(200));
@@ -1872,7 +1994,7 @@ mod portable_tests {
         anyhow::ensure!(within(Duration::from_secs(20), || g.ready()), "the guard never said it runs");
         let key = key.to_owned();
         anyhow::ensure!(g.tell(&std::collections::BTreeSet::from([&key])), "the guard didn't hear");
-        anyhow::ensure!(super::imp::stop_keys(std::slice::from_ref(&key)).len() == 1, "nothing stopped");
+        anyhow::ensure!(super::imp::stop_keys(std::slice::from_ref(&key), false).len() == 1, "nothing stopped");
         loop {
             std::thread::sleep(Duration::from_secs(60));
         }
@@ -1934,6 +2056,16 @@ mod duty_tests {
         assert!(skewed_me.alive(), "2s NTP/sleep skew must never skip resuming a live process");
         assert!(me.same(&skewed_me), "2s skew matches same guard process");
 
+        // Regression (Finding #3): a stopped child that called `execve()` (e.g. `sh` -> `cargo`
+        // / `rustc`) or Linux `systemd-run --scope` guard (`"systemd-run"` -> `"kiln"`) keeps
+        // `(pid, start)` while changing `name`; BOTH `Proc::same` and `Proc::alive` MUST match!
+        let execved = Proc { pid: me.pid, start: me.start.saturating_sub(START_SKEW_SECS), name: Some("sh-before-execve".into()) };
+        assert!(execved.alive(), "execve() name change must NEVER skip resuming a live process");
+        assert!(me.same(&execved), "execve() name change must still match same process identity");
+        let recycled = Proc { pid: me.pid, start: me.start.saturating_add(START_SKEW_SECS + 10), name: me.name.clone() };
+        assert!(!recycled.alive(), "reused PID with start time beyond skew must NOT match");
+        assert!(!me.same(&recycled), "reused PID with start time beyond skew must NOT match");
+
         // Record with non-cpumax2 keys AND skewed guard timestamp -> ALL keys merged & released.
         let rec = Record {
             owner: Some(Proc { pid: u32::MAX - 1, start: 1, name: Some("dead-kiln".into()) }),
@@ -1976,6 +2108,32 @@ mod tests {
         assert!(imp::desktop("app-org.kde.konsole-1234.scope"));
         assert!(!imp::desktop("run-p50766-i22306.scope"));
         assert!(!imp::desktop("amphora-gate-order-1793058099.service"));
+    }
+
+    #[test]
+    fn linux_harness_cgroup_exempts_cpu_max_and_automatic_freeze_while_honoring_explicit_pause() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let g = group(dir.path(), "agent-s1", false)?;
+        std::fs::write(g.join("cpu.max"), "max 100000")?;
+        std::fs::write(g.join("cpuset.cpus.effective"), "0-3")?;
+        let mut child = Command::new("sleep").arg("30").spawn()?;
+        let child_pid = child.id();
+        std::fs::write(g.join("cgroup.procs"), format!("{child_pid}\n"))?;
+        let sess = format!("linux-harness-test-{child_pid}");
+        super::super::set_harness_pid(&sess, Some(child_pid));
+        // Automatic pacing (`share > 0`): MUST use `nice:` (never `cpumax2:`) and MUST NOT freeze.
+        let key = imp::soft_throttle_key(&g, 25, None);
+        let auto_keys = imp::keys(&g, false);
+        let pause_keys = imp::keys(&g, true);
+        super::super::set_harness_pid(&sess, None);
+        let key_plain = imp::soft_throttle_key(&g, 25, None);
+        let _ = child.kill();
+        let _ = child.wait();
+        assert!(key.as_deref().is_some_and(|k| k.starts_with("nice:")), "harness cgroup must use nice:, not cpu.max: {key:?}");
+        assert!(auto_keys.is_empty(), "automatic pacing must never freeze a harness cgroup");
+        assert_eq!(pause_keys, vec![g.display().to_string()], "explicit human pause honors freeze");
+        assert!(key_plain.as_deref().is_some_and(|k| k.starts_with("cpumax2:")), "non-harness cgroup uses cpumax2: {key_plain:?}");
+        Ok(())
     }
 
     use super::portable_tests::{test_guard, within};

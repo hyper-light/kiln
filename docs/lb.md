@@ -277,14 +277,18 @@ probes it, a CI leg, a command or an agent session's start alike, each offer say
 none, as its words and its hint do, so the owner takes a runner free of strain where one offered
 and this one where none did.
 
-Local headroom ([headroom.md](headroom.md)) publishes a lock-free atomic `Pressure` snapshot on
-every step. `reach::place` (`Placer::measure_now`, `Placer::fast_word`, `Placer::hint_due`) and
-`sense::health` read that snapshot directly with zero locks on hot paths: when local headroom is
-actively pacing (`max_pressure_pm > 1000`) or alarmed, the runner immediately scales down its
-advertised free CPU room (or drops it to `0` on active alarm), propagates `pressure_pm` into
-`FastWord::slowness`, and emits an updated hint without waiting for OS PSI stalls. Same-OS and
-same-architecture peer redirection (`kiln_ci::place::redirect::select_same_platform_redirect`,
-`kiln_ci::sched::place::place_same_platform`, `hub::legs::Legs::redirect_peer`) steers new work
+Local headroom ([headroom.md](headroom.md)) publishes a lock-free even/odd seqlock `Pressure`
+snapshot on every step (excluding passive `agent messages` from `alarmed`) and wakes listeners via
+`headroom::pressure_changed()`. `reach::place` (`Placer::measure_now`, `Placer::fast_word`,
+`Placer::hint_due`) and `sense::health` read that snapshot directly with zero locks on hot paths:
+when local headroom is actively pacing (`max_pressure_pm > 1000`) or alarmed, the runner preserves
+real measured hardware capacity inside `Admission` (so single-node / sole-platform fleets never
+starve) while immediately scaling down its advertised free CPU room (or dropping it to `0` on active
+alarm), converting permille pressure (`> 1000`) into `1/1024` `SPEED_ONE` units (floored at
+`2 * SPEED_ONE` on active alarm) in `FastWord::slowness`, and emitting an updated hint without
+waiting for OS PSI stalls. Same-OS and same-architecture peer redirection
+(`kiln_ci::place::redirect::select_same_platform_redirect`, `kiln_ci::sched::place::place_same_platform`,
+`hub::legs::Legs::redirect_peer`) converts `1/1024` `slowness` back to permille and steers new work
 strictly to healthier connected peers of the exact same `(os, arch)` (normalized across
 `linux`/`macos`/`windows` and `amd64`/`arm64`), never crossing OS or CPU architecture boundaries.
 Under room tokens a cordon leaves no room to hold, so every token is cut to none and each owner

@@ -266,6 +266,10 @@ pub struct TargetStatus {
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Status {
     pub targets: Vec<TargetStatus>,
+    /// True only while at least one probed (non-passive) target is actively alarmed; passive
+    /// targets such as `agent messages` are excluded so a slow LLM/harness message never sets
+    /// runner-wide headroom alarm pressure.
+    pub active_alarmed: bool,
     pub budget_bps: Option<f64>,
     pub safe_bps: Option<f64>,
     pub unsafe_bps: Option<f64>,
@@ -1001,6 +1005,7 @@ impl Engine {
                     })
                 })
                 .collect(),
+            active_alarmed: self.active_alarmed(),
             budget_bps: budget,
             safe_bps: self.learned.knee.safe,
             unsafe_bps: self.learned.knee.unsafe_at,
@@ -2004,7 +2009,26 @@ mod tests {
             });
             anyhow::ensure!(p.status.cpu_budget.is_none(), "99% build + passive/sub-ms jitter cut CPU at step {i}: {:?}", p.events);
             anyhow::ensure!(p.status.budget_bps.is_none(), "NVMe build writeback cut disk at step {i}: {:?}", p.events);
+            anyhow::ensure!(!p.status.active_alarmed, "passive agent messages alarm must never set active_alarmed at step {i}");
+            if i == 50 {
+                let msg_alarm = p.status.targets.iter().find(|t| t.name == "agent messages").is_some_and(|t| t.alarm.is_some());
+                anyhow::ensure!(msg_alarm, "passive target should record its own alarm while leaving active_alarmed false");
+            }
         }
+        // An active probed target alarm (runner disk past tolerance) MUST set `active_alarmed`.
+        t += 1_000_000;
+        let p_disk = e.step(&Observation {
+            now_us: t,
+            answers: vec![("runner disk".into(), Answer::Took(2_000_000.0))],
+            delivered_bps: Some(300e6),
+            disks_idle_ms: Some(0.0),
+            mem_free: 32e9,
+            running: vec![Group { cpu_cores: 4.0, ..group("cargo", 150e6, 1.0) }],
+            cores: Some(16.0),
+            cpu_idle: Some(10.0),
+            ..Observation::default()
+        });
+        anyhow::ensure!(p_disk.status.active_alarmed, "probed disk harm must set active_alarmed");
         // Cold-start unknown promise must self-expire instead of leaking at `u64::MAX` forever.
         let mut cold = engine();
         let w = |id: &str| Waiting { id: id.into(), key: id.into(), class: Class::Tool, since_us: 1 };

@@ -66,33 +66,39 @@ pub fn same_platform(a_os: &str, a_arch: &str, b_os: &str, b_arch: &str) -> bool
     !ao.is_empty() && !aa.is_empty() && ao.eq_ignore_ascii_case(bo) && aa.eq_ignore_ascii_case(ba)
 }
 
+/// Local runner's platform, pressure, and work requirements for [`select_same_platform_redirect`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RedirectRequest<'a> {
+    pub local_name: &'a str,
+    pub local_os: &'a str,
+    pub local_arch: &'a str,
+    /// Local headroom pressure in permille (`0` = calm, `1000` = at budget, `> 1000` = over budget).
+    pub local_pressure_pm: u32,
+    /// True while any active (non-passive) local headroom target is alarmed.
+    pub local_alarmed: bool,
+    /// Required CPU headroom in milli-CPUs.
+    pub need_cpu_milli: u64,
+    /// Required free memory in bytes.
+    pub need_mem_bytes: u64,
+}
+
 /// Selects the healthiest connected same-OS + same-arch peer when the local runner is under
-/// headroom pressure (`local_alarmed || local_pressure_pm > 1_000`), returning `None` if local
-/// is calm or no strictly healthier matching peer fits `(need_cpu_milli, need_mem_bytes)`.
-#[allow(clippy::too_many_arguments)]
-pub fn select_same_platform_redirect(
-    local_name: &str,
-    local_os: &str,
-    local_arch: &str,
-    local_pressure_pm: u32,
-    local_alarmed: bool,
-    need_cpu_milli: u64,
-    need_mem_bytes: u64,
-    peers: &[PeerCandidate<'_>],
-) -> Option<Redirect> {
-    if !local_alarmed && local_pressure_pm <= 1_000 {
+/// headroom pressure (`req.local_alarmed || req.local_pressure_pm > 1_000`), returning `None` if
+/// local is calm or no strictly healthier matching peer fits `(req.need_cpu_milli, req.need_mem_bytes)`.
+pub fn select_same_platform_redirect(req: &RedirectRequest<'_>, peers: &[PeerCandidate<'_>]) -> Option<Redirect> {
+    if !req.local_alarmed && req.local_pressure_pm <= 1_000 {
         return None;
     }
     let best = peers
         .iter()
         .filter(|p| {
             p.connected
-                && p.name != local_name
+                && p.name != req.local_name
                 && !p.alarmed
-                && same_platform(local_os, local_arch, p.os, p.arch)
-                && p.free_cpu_milli >= need_cpu_milli
-                && p.free_mem_bytes >= need_mem_bytes
-                && (local_alarmed || p.pressure_pm < local_pressure_pm)
+                && same_platform(req.local_os, req.local_arch, p.os, p.arch)
+                && p.free_cpu_milli >= req.need_cpu_milli
+                && p.free_mem_bytes >= req.need_mem_bytes
+                && (req.local_alarmed || p.pressure_pm < req.local_pressure_pm)
         })
         .min_by_key(|p| {
             (
@@ -103,15 +109,15 @@ pub fn select_same_platform_redirect(
                 p.name,
             )
         })?;
-    let why = if local_alarmed {
+    let why = if req.local_alarmed {
         format!(
-            "local {local_os}/{local_arch} runner {local_name} is under headroom alarm; redirecting to calmer peer {} ({}/{} free CPU {}m, pressure {}‰)",
-            best.name, best.os, best.arch, best.free_cpu_milli, best.pressure_pm
+            "local {}/{} runner {} is under headroom alarm; redirecting to calmer peer {} ({}/{} free CPU {}m, pressure {}‰)",
+            req.local_os, req.local_arch, req.local_name, best.name, best.os, best.arch, best.free_cpu_milli, best.pressure_pm
         )
     } else {
         format!(
-            "local {local_os}/{local_arch} runner {local_name} is at {}‰ headroom pressure; redirecting to peer {} ({}‰, {}m CPU free)",
-            local_pressure_pm, best.name, best.pressure_pm, best.free_cpu_milli
+            "local {}/{} runner {} is at {}‰ headroom pressure; redirecting to peer {} ({}‰, {}m CPU free)",
+            req.local_os, req.local_arch, req.local_name, req.local_pressure_pm, best.name, best.pressure_pm, best.free_cpu_milli
         )
     };
     Some(Redirect { peer: best.name.to_owned(), why })
@@ -154,18 +160,28 @@ mod tests {
             peer("linux-a", "linux", "amd64", 8_000, 32 * gib, 150),
         ];
 
+        let req = |arch, pm, alarmed, cpu_m| RedirectRequest {
+            local_name: "local",
+            local_os: "linux",
+            local_arch: arch,
+            local_pressure_pm: pm,
+            local_alarmed: alarmed,
+            need_cpu_milli: cpu_m,
+            need_mem_bytes: 2 * gib,
+        };
+
         // Calm local runner -> no redirect.
-        assert_eq!(select_same_platform_redirect("local", "linux", "amd64", 800, false, 2_000, 2 * gib, &peers), None);
+        assert_eq!(select_same_platform_redirect(&req("amd64", 800, false, 2_000), &peers), None);
 
         // Pressured local runner -> redirects to `linux-a` (same OS+arch, lowest pressure).
-        let pick = select_same_platform_redirect("local", "linux", "x86_64", 1_600, false, 2_000, 2 * gib, &peers);
+        let pick = select_same_platform_redirect(&req("x86_64", 1_600, false, 2_000), &peers);
         assert_eq!(pick.as_ref().map(|r| r.peer.as_str()), Some("linux-a"));
 
         // If need exceeds `linux-a`'s free CPU (10 cores), redirects to `linux-b` (12 cores).
-        let big = select_same_platform_redirect("local", "linux", "amd64", 1_600, true, 10_000, 2 * gib, &peers);
+        let big = select_same_platform_redirect(&req("amd64", 1_600, true, 10_000), &peers);
         assert_eq!(big.as_ref().map(|r| r.peer.as_str()), Some("linux-b"));
 
         // If no same-platform peer fits (20 cores), returns None rather than crossing OS/arch.
-        assert_eq!(select_same_platform_redirect("local", "linux", "amd64", 1_600, true, 20_000, 2 * gib, &peers), None);
+        assert_eq!(select_same_platform_redirect(&req("amd64", 1_600, true, 20_000), &peers), None);
     }
 }

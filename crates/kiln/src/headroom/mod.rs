@@ -27,7 +27,7 @@ use serde::Serialize;
 pub use kiln_ci::headroom::Class;
 pub use settings::{Push, Settings};
 #[cfg(windows)]
-pub(crate) use pace::ntpid_key;
+pub(crate) use pace::{add_frozen_job_keys, ntpid_key};
 pub(crate) use pace::record_frozen_job;
 
 /// Lock-free snapshot of local headroom pressure & learned knees, updated on every `Engine::step`
@@ -62,6 +62,16 @@ impl Pressure {
     pub fn strained(self) -> bool {
         self.alarmed || self.max_pressure_pm() > 1_000
     }
+
+    fn same_values(self, other: Self) -> bool {
+        self.alarmed == other.alarmed
+            && self.write_pressure_pm == other.write_pressure_pm
+            && self.cpu_pressure_pm == other.cpu_pressure_pm
+            && self.budget_bps == other.budget_bps
+            && self.cpu_budget_milli == other.cpu_budget_milli
+            && self.safe_bps == other.safe_bps
+            && self.cpu_safe_milli == other.cpu_safe_milli
+    }
 }
 
 struct AtomicPressure {
@@ -72,6 +82,7 @@ struct AtomicPressure {
     cpu_budget_milli: AtomicU32,
     safe_bps: AtomicU64,
     cpu_safe_milli: AtomicU32,
+    /// Even/odd seqlock counter: odd while a writer is updating fields, even when quiescent.
     seq: AtomicU64,
 }
 
@@ -89,32 +100,55 @@ impl AtomicPressure {
         }
     }
 
+    /// Lock-free seqlock read: loops until two surrounding sequence loads match and are even,
+    /// guaranteeing callers never observe a torn snapshot across the 7 fields.
     fn load(&self) -> Pressure {
-        let seq = self.seq.load(Ordering::Acquire);
-        Pressure {
-            alarmed: self.alarmed.load(Ordering::Acquire),
-            write_pressure_pm: self.write_pressure_pm.load(Ordering::Acquire),
-            cpu_pressure_pm: self.cpu_pressure_pm.load(Ordering::Acquire),
-            budget_bps: self.budget_bps.load(Ordering::Acquire),
-            cpu_budget_milli: self.cpu_budget_milli.load(Ordering::Acquire),
-            safe_bps: self.safe_bps.load(Ordering::Acquire),
-            cpu_safe_milli: self.cpu_safe_milli.load(Ordering::Acquire),
-            seq,
+        loop {
+            let s1 = self.seq.load(Ordering::Acquire);
+            if s1 & 1 != 0 {
+                std::hint::spin_loop();
+                continue;
+            }
+            let p = Pressure {
+                alarmed: self.alarmed.load(Ordering::Relaxed),
+                write_pressure_pm: self.write_pressure_pm.load(Ordering::Relaxed),
+                cpu_pressure_pm: self.cpu_pressure_pm.load(Ordering::Relaxed),
+                budget_bps: self.budget_bps.load(Ordering::Relaxed),
+                cpu_budget_milli: self.cpu_budget_milli.load(Ordering::Relaxed),
+                safe_bps: self.safe_bps.load(Ordering::Relaxed),
+                cpu_safe_milli: self.cpu_safe_milli.load(Ordering::Relaxed),
+                seq: s1,
+            };
+            std::sync::atomic::fence(Ordering::Acquire);
+            let s2 = self.seq.load(Ordering::Relaxed);
+            if s1 == s2 {
+                return p;
+            }
+            std::hint::spin_loop();
         }
     }
 
-    fn store(&self, p: Pressure) {
-        let cur = self.load();
-        if cur.alarmed == p.alarmed
-            && cur.write_pressure_pm == p.write_pressure_pm
-            && cur.cpu_pressure_pm == p.cpu_pressure_pm
-            && cur.budget_bps == p.budget_bps
-            && cur.cpu_budget_milli == p.cpu_budget_milli
-            && cur.safe_bps == p.safe_bps
-            && cur.cpu_safe_milli == p.cpu_safe_milli
-        {
-            return;
+    /// Lock-free seqlock write: returns `Some((was_strained, now_strained))` when any value field
+    /// changed, or `None` if `p` matches the already-published snapshot.
+    fn store(&self, p: Pressure) -> Option<(bool, bool)> {
+        if self.load().same_values(p) {
+            return None;
         }
+        let mut s = self.seq.load(Ordering::Acquire);
+        loop {
+            if s & 1 != 0 {
+                std::hint::spin_loop();
+                s = self.seq.load(Ordering::Acquire);
+                continue;
+            }
+            match self.seq.compare_exchange_weak(s, s.wrapping_add(1), Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => break,
+                Err(actual) => s = actual,
+            }
+        }
+        let was_strained = self.alarmed.load(Ordering::Relaxed)
+            || self.write_pressure_pm.load(Ordering::Relaxed).max(self.cpu_pressure_pm.load(Ordering::Relaxed)) > 1_000;
+        std::sync::atomic::fence(Ordering::Release);
         self.alarmed.store(p.alarmed, Ordering::Release);
         self.write_pressure_pm.store(p.write_pressure_pm, Ordering::Release);
         self.cpu_pressure_pm.store(p.cpu_pressure_pm, Ordering::Release);
@@ -122,7 +156,8 @@ impl AtomicPressure {
         self.cpu_budget_milli.store(p.cpu_budget_milli, Ordering::Release);
         self.safe_bps.store(p.safe_bps, Ordering::Release);
         self.cpu_safe_milli.store(p.cpu_safe_milli, Ordering::Release);
-        self.seq.fetch_add(1, Ordering::AcqRel);
+        self.seq.store(s.wrapping_add(2), Ordering::Release);
+        Some((was_strained, p.strained()))
     }
 }
 
@@ -133,12 +168,26 @@ pub fn pressure() -> Pressure {
     PRESSURE.load()
 }
 
+/// Completes when local headroom pressure transitions between calm and strained (or changes while
+/// strained), allowing placement loops to wake immediately without polling.
+pub fn pressure_changed() -> impl std::future::Future<Output = ()> {
+    SHARED.pressure_changed.listen()
+}
+
+fn publish_pressure_into(cell: &AtomicPressure, notify: &crate::rt::Changed, p: Pressure) {
+    if let Some((was_strained, now_strained)) = cell.store(p)
+        && (was_strained != now_strained || now_strained)
+    {
+        notify.notify();
+    }
+}
+
 fn publish_pressure(p: Pressure) {
-    PRESSURE.store(p);
+    publish_pressure_into(&PRESSURE, &SHARED.pressure_changed, p);
 }
 
 fn pressure_from_status(s: &kiln_ci::headroom::Status) -> Pressure {
-    let alarmed = s.targets.iter().any(|t| t.alarm.is_some());
+    let alarmed = s.active_alarmed;
     let u64_pos = |v: Option<f64>| v.filter(|x| x.is_finite() && *x > 0.0).map_or(0, |x| x.round().min(u64::MAX as f64) as u64);
     let milli_pos = |v: Option<f64>| v.filter(|x| x.is_finite() && *x > 0.0).map_or(0, |x| (x * 1000.0).round().min(f64::from(u32::MAX)) as u32);
     let ratio_pm = |demand: f64, limit: Option<f64>| -> u32 {
@@ -190,6 +239,8 @@ struct Shared {
     /// Held sessions wait on this; the engine notifies it when one may start (`crate::rt::Changed`, no lock; goal 5,
     /// plan 01a1a59c2aae, its top goal: it was an event-listener `Event`, its list behind a `Mutex`).
     room: crate::rt::Changed,
+    /// Lock-free wakeup for placement/LB loops when local headroom pressure transitions calm <-> strained.
+    pressure_changed: crate::rt::Changed,
     kick: (Mutex<bool>, Condvar),
     pushed: Mutex<Option<Settings>>,
     latest: Mutex<Option<String>>,
@@ -199,9 +250,10 @@ struct Shared {
     /// Sessions known to be subagents (slowed after child tool calls/reach commands, before primary
     /// agent harnesses).
     subagents: Mutex<HashSet<String>>,
-    /// Each host-mode agent session's root harness PID so spawned child calls (`cargo`, `rustc`,
-    /// etc.) are paced first without touching the interactive harness itself.
-    harness_pids: Mutex<HashMap<String, u32>>,
+    /// Each host-mode agent session's root harness process `(pid, start)` so spawned child calls
+    /// (`cargo`, `rustc`, etc.) are paced first without touching the interactive harness itself,
+    /// and recycled OS PIDs can never inherit stale harness immunity.
+    harness_pids: Mutex<HashMap<String, pace::Proc>>,
     /// Reach command groups started directly by a person (never slowed).
     person_groups: Mutex<HashSet<String>>,
 }
@@ -212,6 +264,7 @@ static SHARED: LazyLock<Shared> = LazyLock::new(|| Shared {
     standby: AtomicBool::new(false),
     admit: Mutex::new(Admit::default()),
     room: crate::rt::Changed::new(),
+    pressure_changed: crate::rt::Changed::new(),
     kick: (Mutex::new(false), Condvar::new()),
     pushed: Mutex::new(None),
     latest: Mutex::new(None),
@@ -236,13 +289,15 @@ pub fn mark_subagent(session: &str, is_subagent: bool) {
     }
 }
 
-/// Records `session`'s host harness root PID so spawned child builds/tool calls are targeted first.
+/// Records `session`'s host harness root PID (captured with its OS start time) so spawned child
+/// builds/tool calls are targeted first and recycled PIDs can never inherit stale immunity.
 pub fn set_harness_pid(session: &str, pid: Option<u32>) {
     if session.is_empty() {
         return;
     }
+    let proc = pid.and_then(pace::Proc::of);
     let mut h = SHARED.harness_pids.lock();
-    match pid {
+    match proc {
         Some(p) => {
             h.insert(session.to_owned(), p);
         }
@@ -259,13 +314,67 @@ pub(super) fn clear_harness_pid(session: &str) {
     }
 }
 
+/// Removes stale `harness_pids` entries whose recorded `(pid, start)` is no longer alive so
+/// recycled PIDs can never inherit interactive harness immunity.
+fn prune_dead_harness_pids() {
+    let entries: Vec<(String, pace::Proc)> = SHARED.harness_pids.lock().iter().map(|(s, p)| (s.clone(), p.clone())).collect();
+    if entries.is_empty() {
+        return;
+    }
+    let dead: Vec<(String, pace::Proc)> = entries.into_iter().filter(|(_, p)| !p.alive()).collect();
+    if dead.is_empty() {
+        return;
+    }
+    let mut h = SHARED.harness_pids.lock();
+    for (s, p) in dead {
+        if h.get(&s).is_some_and(|cur| cur.same(&p)) {
+            h.remove(&s);
+        }
+    }
+}
+
 #[cfg(not(target_os = "linux"))]
 pub(super) fn harness_pid(session: &str) -> Option<u32> {
-    SHARED.harness_pids.lock().get(session).copied()
+    let proc = SHARED.harness_pids.lock().get(session).cloned()?;
+    if proc.alive() {
+        return Some(proc.pid);
+    }
+    let mut h = SHARED.harness_pids.lock();
+    if h.get(session).is_some_and(|cur| cur.same(&proc)) {
+        h.remove(session);
+    }
+    None
 }
 
 pub(super) fn is_harness_pid(pid: u32) -> bool {
-    SHARED.harness_pids.lock().values().any(|&p| p == pid)
+    let matches: Vec<(String, pace::Proc)> = SHARED
+        .harness_pids
+        .lock()
+        .iter()
+        .filter(|(_, p)| p.pid == pid)
+        .map(|(s, p)| (s.clone(), p.clone()))
+        .collect();
+    if matches.is_empty() {
+        return false;
+    }
+    let mut alive = false;
+    let mut stale = Vec::new();
+    for (s, p) in matches {
+        if p.alive() {
+            alive = true;
+        } else {
+            stale.push((s, p));
+        }
+    }
+    if !stale.is_empty() {
+        let mut h = SHARED.harness_pids.lock();
+        for (s, p) in stale {
+            if h.get(&s).is_some_and(|cur| cur.same(&p)) {
+                h.remove(&s);
+            }
+        }
+    }
+    alive
 }
 
 /// Marks a `reach` run group started directly by a person (never slowed by headroom).
@@ -372,10 +481,16 @@ pub fn paused_elsewhere(dir: &Path, paused: bool) {
 }
 
 /// The pacer's shares with each group a person paused ([`pause`]) held all the time: at 0 it never
-/// runs, and only while a guard runs that will start it again.
+/// runs, and only while a guard runs that will start it again. On macOS/Windows, where automatic
+/// pacing only enumerates `tools:<session>` child groups, also target `session:<session>` directly
+/// so an explicit human pause stops the session's processes even when zero child tools are active.
 fn with_paused(shares: &mut HashMap<PathBuf, f64>, groups: &[pace::Group], paused: &HashSet<String>) {
     for g in groups.iter().filter(|g| g.session.as_ref().is_some_and(|s| paused.contains(s))) {
         shares.insert(g.dir.clone(), 0.0);
+    }
+    #[cfg(not(target_os = "linux"))]
+    for s in paused {
+        shares.insert(PathBuf::from(format!("session:{s}")), 0.0);
     }
 }
 
@@ -855,6 +970,7 @@ fn run(ctx: Ctx, mut settings: Settings) {
         if measured_at.is_none_or(|m| m.elapsed() >= Duration::from_micros(probes.fastest_us()).max(pace::measured_over())) {
             let at = std::time::Instant::now();
             let last = measured_at.replace(at);
+            prune_dead_harness_pids();
             groups = pace::groups(settings.escapes);
             loads = meter.load(&groups);
             // `sysinfo::System::global_cpu_usage()` requires at least ~200 ms between refreshes
@@ -906,12 +1022,28 @@ fn run(ctx: Ctx, mut settings: Settings) {
             let waiting: Vec<Waiting> = a.waiting.iter().map(|(s, since)| Waiting { id: s.clone(), key: s.clone(), class: class_of_session(s), since_us: *since }).collect();
             (waiting, std::mem::take(&mut a.ended))
         };
-        // What a person paused is theirs, not the engine's: it neither counts nor learns from it.
+        // What a person paused is theirs, not the engine's: exclude it from accounting ONLY when
+        // the pacer is actually holding its processes stopped (never hide live un-frozen work).
         let paused = SHARED.paused.lock().clone();
+        let is_actually_paused = |g: &pace::Group| -> bool {
+            g.session.as_ref().is_some_and(|s| {
+                paused.contains(s)
+                    && (pacer.is_held(&g.dir) || {
+                        #[cfg(not(target_os = "linux"))]
+                        {
+                            pacer.is_held(Path::new(&format!("session:{s}")))
+                        }
+                        #[cfg(target_os = "linux")]
+                        {
+                            false
+                        }
+                    })
+            })
+        };
         let running: Vec<Group> = groups
             .iter()
             .zip(&loads)
-            .filter(|(g, _)| g.session.as_ref().is_none_or(|s| !paused.contains(s)))
+            .filter(|(g, _)| !is_actually_paused(g))
             .map(|(g, l)| Group {
                 id: id_of(g),
                 key: g.session.clone().unwrap_or_else(|| g.label.clone()),
@@ -1181,6 +1313,7 @@ pub(crate) mod tests {
                 alarm: Some(kiln_ci::headroom::detect::Alarm { since_us: 100, harm: true, quiet: false }),
                 regime_since_us: 0,
             }],
+            active_alarmed: true,
             budget_bps: Some(200_000_000.0),
             safe_bps: Some(150_000_000.0),
             unsafe_bps: Some(400_000_000.0),
@@ -1201,12 +1334,124 @@ pub(crate) mod tests {
         assert_eq!(p.cpu_budget_milli, 4_000);
         let cell = AtomicPressure::new();
         assert_eq!(cell.load().seq, 0);
-        cell.store(p);
+        assert_eq!(cell.store(p), Some((false, true)));
         let read = cell.load();
-        assert!(read.alarmed && read.write_pressure_pm == 1_500 && read.seq == 1);
+        assert!(read.alarmed && read.write_pressure_pm == 1_500 && read.seq == 2 && read.seq.is_multiple_of(2));
         // Unchanged store does not churn seq.
-        cell.store(p);
-        assert_eq!(cell.load().seq, 1);
+        assert_eq!(cell.store(p), None);
+        assert_eq!(cell.load().seq, 2);
+
+        // Regression (Finding #2): a passive `agent messages` target alarm (`active_alarmed: false`)
+        // MUST NOT set `Pressure::alarmed = true`.
+        let passive_only = kiln_ci::headroom::Status {
+            targets: vec![kiln_ci::headroom::TargetStatus {
+                name: messages::TARGET.into(),
+                tolerance_us: 1_000_000.0,
+                calm_us: Some(500.0),
+                level: 10.0,
+                threshold: 5.0,
+                alarm: Some(kiln_ci::headroom::detect::Alarm { since_us: 100, harm: true, quiet: false }),
+                regime_since_us: 0,
+            }],
+            active_alarmed: false,
+            budget_bps: None,
+            safe_bps: None,
+            unsafe_bps: None,
+            cpu_budget: None,
+            cpu_safe: None,
+            cpu_unsafe: None,
+            lag_us: None,
+            delivered_bps: None,
+            wanted_bps: 0.0,
+            wanted_cpu: 0.0,
+        };
+        let p_passive = pressure_from_status(&passive_only);
+        assert!(!p_passive.alarmed, "passive agent messages alarm must never set Pressure::alarmed");
+        assert!(!p_passive.strained());
+    }
+
+    #[test]
+    fn atomic_pressure_seqlock_never_tears_under_concurrent_writes() {
+        let cell = Arc::new(AtomicPressure::new());
+        let done = Arc::new(AtomicBool::new(false));
+        let a = Pressure {
+            alarmed: false,
+            write_pressure_pm: 500,
+            cpu_pressure_pm: 600,
+            budget_bps: 111_000_000,
+            cpu_budget_milli: 2_000,
+            safe_bps: 222_000_000,
+            cpu_safe_milli: 4_000,
+            seq: 0,
+        };
+        let b = Pressure {
+            alarmed: true,
+            write_pressure_pm: 2_500,
+            cpu_pressure_pm: 1_800,
+            budget_bps: 999_000_000,
+            cpu_budget_milli: 8_000,
+            safe_bps: 777_000_000,
+            cpu_safe_milli: 16_000,
+            seq: 0,
+        };
+        let _ = cell.store(a);
+        let reader_cell = Arc::clone(&cell);
+        let reader_done = Arc::clone(&done);
+        let reader = std::thread::spawn(move || {
+            let mut reads = 0u64;
+            while !reader_done.load(Ordering::Acquire) || reads < 10_000 {
+                let snap = reader_cell.load();
+                assert!(snap.seq.is_multiple_of(2), "seqlock must never return an odd sequence: {snap:?}");
+                assert!(
+                    snap.same_values(a) || snap.same_values(b),
+                    "observed torn Pressure snapshot across 7 fields: {snap:?}"
+                );
+                reads += 1;
+            }
+        });
+        for i in 0..5_000u32 {
+            let _ = cell.store(if i.is_multiple_of(2) { b } else { a });
+        }
+        done.store(true, Ordering::Release);
+        let _ = reader.join();
+    }
+
+    #[test]
+    fn pressure_changed_wakes_on_calm_to_strained_and_back() -> anyhow::Result<()> {
+        crate::rt::block_on(async {
+            let cell = AtomicPressure::new();
+            let changed = crate::rt::Changed::new();
+            let w1 = changed.listen();
+            publish_pressure_into(&cell, &changed, Pressure { alarmed: true, write_pressure_pm: 2_000, ..Pressure::default() });
+            w1.await;
+            let w2 = changed.listen();
+            publish_pressure_into(&cell, &changed, Pressure::default());
+            w2.await;
+            anyhow::Ok(())
+        })
+    }
+
+    #[test]
+    fn harness_pids_prunes_exited_and_recycled_pids() -> anyhow::Result<()> {
+        let my_pid = std::process::id();
+        let live_sess = format!("harness-live-{my_pid}");
+        set_harness_pid(&live_sess, Some(my_pid));
+        assert!(is_harness_pid(my_pid), "live harness pid is recognized");
+        set_harness_pid(&live_sess, None);
+        assert!(!is_harness_pid(my_pid));
+
+        // Simulate OS PID reuse: a stale record holding `my_pid` with a completely different start
+        // time (`start: 1`) MUST NOT grant harness immunity and MUST be pruned!
+        let stale_sess = format!("harness-recycled-{my_pid}");
+        SHARED.harness_pids.lock().insert(stale_sess.clone(), pace::Proc { pid: my_pid, start: 1, name: None });
+        assert!(!is_harness_pid(my_pid), "recycled PID with mismatched start time must not inherit harness immunity");
+        assert!(!SHARED.harness_pids.lock().contains_key(&stale_sess), "stale recycled PID entry must be pruned");
+
+        // Also test `prune_dead_harness_pids` sweeps dead entries directly.
+        SHARED.harness_pids.lock().insert(stale_sess.clone(), pace::Proc { pid: my_pid, start: 1, name: None });
+        prune_dead_harness_pids();
+        assert!(!SHARED.harness_pids.lock().contains_key(&stale_sess), "sweep must prune stale harness_pids");
+        Ok(())
     }
 
     #[test]

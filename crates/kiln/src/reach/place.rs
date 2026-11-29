@@ -464,9 +464,12 @@ pub struct Placer {
     sensor: Option<crate::sense::Sensor>,
     last: Option<crate::sense::Measure>,
     strained: Option<String>,
-    /// Last observed lock-free headroom pressure sequence (`crate::headroom::pressure().seq`),
+    /// Last headroom pressure sequence emitted in an offers hint (`crate::headroom::pressure().seq`),
     /// so headroom alarm/pacing changes immediately trigger reduced-room hints & LB redirects.
     last_headroom_seq: u64,
+    /// Last headroom pressure sequence observed by `measure_now`, so `measure_due()` triggers once
+    /// per pressure update without suppressing `hint_due()`'s `headroom_moved` check.
+    measured_headroom_seq: u64,
     /// When extreme strain was first continuously observed, and how many consecutive measures saw
     /// it: cordoning a runner requires sustained extreme strain (not a single spiky burst).
     strain_since: Option<i64>,
@@ -847,43 +850,29 @@ pub fn machine_of(r: &RunnerInfo) -> Machine {
 /// granular local headroom pacing without cordoning the runner.
 const STRAIN_SUSTAIN_MS: i64 = 10_000;
 
-/// Applies lock-free local headroom pressure (`crate::headroom::Pressure`) to a measured placement
-/// [`Sample`] using integer arithmetic only: caps free CPU to any active headroom CPU budget and
-/// scales down free CPU proportionally when demand exceeds the learned/active write or CPU knee.
-fn apply_headroom_pressure(sample: &mut Sample, p: crate::headroom::Pressure) {
-    let total_cpu = sample.size.cpu.get();
-    if total_cpu == 0 {
-        return;
-    }
-    let mut free_cpu = total_cpu.saturating_sub(sample.used.cpu.get());
-    if p.alarmed {
-        free_cpu = 0;
-    } else {
-        if p.cpu_budget_milli > 0 {
-            free_cpu = free_cpu.min(u64::from(p.cpu_budget_milli));
-        }
-        let pm = p.max_pressure_pm();
-        if pm > 1_000 {
-            free_cpu = free_cpu.saturating_mul(1_000) / u64::from(pm);
-        }
-    }
-    sample.used.cpu = Cpus::milli(total_cpu.saturating_sub(free_cpu));
-}
-
 /// Projects lock-free local headroom pressure into the runner's [`kiln_ci::place::msg::FastWord`]
-/// so LB owners immediately see reduced room and elevated `slowness` without waiting for OS PSI.
+/// so LB owners immediately see reduced room and elevated `slowness` (in `1/1024` [`kiln_ci::lb::SPEED_ONE`]
+/// units) without zeroing [`Admission::free_now`] or starving 1-node fleets.
 fn apply_headroom_to_fast_word(w: &mut kiln_ci::place::msg::FastWord, p: crate::headroom::Pressure) {
     if !p.strained() && p.cpu_budget_milli == 0 {
         return;
     }
     let pm = p.max_pressure_pm();
-    if pm > 0 {
-        w.slowness = w.slowness.max(pm);
+    let speed_one = kiln_ci::lb::SPEED_ONE;
+    let mut slow_q10 = if pm > 1_000 {
+        u32::try_from(u64::from(pm).saturating_mul(u64::from(speed_one)).div_ceil(1_000)).unwrap_or(u32::MAX)
+    } else {
+        0
+    };
+    if p.alarmed {
+        slow_q10 = slow_q10.max(speed_one.saturating_mul(2));
+    }
+    if slow_q10 > speed_one {
+        w.slowness = w.slowness.max(slow_q10);
     }
     if p.alarmed {
         w.room[0] = 0;
         w.whole = false;
-        w.slowness = w.slowness.max(2_000);
         return;
     }
     if p.cpu_budget_milli > 0 {
@@ -908,7 +897,7 @@ fn cordon_gate(raw: Option<String>, urgent: bool, now: i64, since: &mut Option<i
         return (None, false);
     };
     if urgent {
-        *since.get_or_insert(now) = *since.get_or_insert(now);
+        since.get_or_insert(now);
         *hits = hits.saturating_add(1);
         return (Some(why), false);
     }
@@ -1155,7 +1144,8 @@ impl Placer {
         let mut owner = Owner::seeded(me, epoch, rand::random());
         owner.configure(&settings);
         let init = Init { me: me.to_owned(), epoch, since: None, facts: facts.clone(), labels: labels.clone(), sample, records: Records::new(), settings };
-        Placer { me: me.to_owned(), epoch, owner, admission: Admission::new(init, now), specs: BTreeMap::new(), keeper: None, numbering: kiln_ci::place::holder::Numbering::new(epoch), started: BTreeMap::new(), machines: Vec::new(), facts, labels, away: std::collections::BTreeSet::new(), told_to: std::collections::BTreeSet::new(), hinted: None, waits: BTreeMap::new(), gone: Vec::new(), waits_moved: false, whole: true, sensor: None, last: None, strained: None, last_headroom_seq: crate::headroom::pressure().seq, strain_since: None, strain_hits: 0, follow_up_at: None, parked: Vec::new(), groups: std::collections::HashMap::new(), asked_keys: std::collections::HashMap::new(), aliases: std::collections::HashMap::new(), pace: kiln_ci::pace::Pace::default(), draining: false, unplugged: None, topo: None, links: BTreeMap::new(), records: None, unkept: BTreeMap::new(), to_deliver: Vec::new(), askers: BTreeMap::new(), restored: std::collections::BTreeSet::new(), known: std::collections::BTreeSet::new(), budget: super::budget::Budget::new(me, epoch), hand: handoff::Hand::default(), outlived: Vec::new() }
+        let hp_seq = crate::headroom::pressure().seq;
+        Placer { me: me.to_owned(), epoch, owner, admission: Admission::new(init, now), specs: BTreeMap::new(), keeper: None, numbering: kiln_ci::place::holder::Numbering::new(epoch), started: BTreeMap::new(), machines: Vec::new(), facts, labels, away: std::collections::BTreeSet::new(), told_to: std::collections::BTreeSet::new(), hinted: None, waits: BTreeMap::new(), gone: Vec::new(), waits_moved: false, whole: true, sensor: None, last: None, strained: None, last_headroom_seq: hp_seq, measured_headroom_seq: hp_seq, strain_since: None, strain_hits: 0, follow_up_at: None, parked: Vec::new(), groups: std::collections::HashMap::new(), asked_keys: std::collections::HashMap::new(), aliases: std::collections::HashMap::new(), pace: kiln_ci::pace::Pace::default(), draining: false, unplugged: None, topo: None, links: BTreeMap::new(), records: None, unkept: BTreeMap::new(), to_deliver: Vec::new(), askers: BTreeMap::new(), restored: std::collections::BTreeSet::new(), known: std::collections::BTreeSet::new(), budget: super::budget::Budget::new(me, epoch), hand: handoff::Hand::default(), outlived: Vec::new() }
     }
 
     /// It measures its machine itself on events, with `sensor` (AUDIT L1, L2; W05-R26).
@@ -1182,20 +1172,19 @@ impl Placer {
         sample.size.gpu = u32::try_from(self.facts.gpus.len()).unwrap_or(u32::MAX);
         // What each placed run here uses, from its own group, in the same moment.
         sample.runs = self.runs_used();
-        // Read lock-free local headroom pressure & learned knees directly (zero locks): reduces
-        // advertised free CPU immediately when headroom is pacing or alarmed.
+        // Keep `sample` as the machine's real measured resource usage so 1-node / sole-platform
+        // fleets can still admit and run work under headroom pressure; express headroom pressure to
+        // LB owners through `FastWord`, offers hints, and `cordon_gate` -> `Admission::strain`.
         let hp = crate::headroom::pressure();
-        self.last_headroom_seq = hp.seq;
-        apply_headroom_pressure(&mut sample, hp);
+        self.measured_headroom_seq = hp.seq;
         self.admission.measured(sample, now, said);
         let target = kiln_ci::sched::state::knee(m.cpus);
         // Over the window the decision is about (sense::window): since the load here last changed.
         let weighed = window.as_ref().unwrap_or(&m);
-        // Surface real local headroom pressure immediately (0 ms delay, replacing the disconnected
-        // 50% PSI + 10 s `extreme_strained` blindspot), falling back to OS-level `strained` for
-        // non-headroom PSI/swap/I/O saturation.
+        // Only critical OS memory emergencies bypass `cordon_gate`; headroom pressure immediately
+        // steers multi-node LB via `FastWord`/`Hint` and confirms sustained strain through the gate.
         let hp_why = crate::sense::health::headroom_pressure_reason(hp);
-        let urgent = hp_why.is_some() || weighed.memory_level == Some(crate::sense::MemoryLevel::Critical);
+        let urgent = weighed.memory_level == Some(crate::sense::MemoryLevel::Critical);
         let raw_strained = hp_why.or_else(|| crate::sense::health::strained(weighed, target));
         let (strained, confirming) = cordon_gate(raw_strained, urgent, now, &mut self.strain_since, &mut self.strain_hits);
         self.follow_up_at = if confirming || hp.strained() {
@@ -1298,9 +1287,9 @@ impl Placer {
         }
     }
 
-    /// Whether an event made a measure due ([`Self::settle`]).
+    /// Whether an event (or a headroom pressure change) made a measure due ([`Self::settle`]).
     pub fn measure_due(&self) -> bool {
-        self.sensor.as_ref().is_some_and(crate::sense::Sensor::due)
+        self.sensor.as_ref().is_some_and(|s| s.due() || crate::headroom::pressure().seq != self.measured_headroom_seq)
     }
 
     /// The measure an event made due, read once the input's words are out, so no decision waits
@@ -3183,9 +3172,9 @@ mod hex_gpu_port_tests {
         let pressured_json = p.hint_due_with(200, pacing).ok_or_else(|| anyhow::anyhow!("headroom pressure must immediately emit updated hint"))?;
         let pressured_hint: crate::offers::hint::Hint = serde_json::from_str(&pressured_json)?;
         assert!(pressured_hint.room[0] < calm_hint.room[0], "advertised free CPU must drop immediately under headroom pressure");
-        assert!(pressured_hint.fast.is_some_and(|w| w.slowness >= 2_000), "fast_word must propagate headroom pressure as slowness");
+        assert!(pressured_hint.fast.is_some_and(|w| w.slowness == 2_048), "2000‰ pressure converts to 2 * SPEED_ONE (2048) in 1/1024 units");
 
-        // Active headroom alarm immediately drops advertised CPU room to 0 for LB redirection.
+        // Active headroom alarm immediately drops advertised CPU room to 0 and sets slowness >= 2 * SPEED_ONE for LB redirection.
         let alarmed = crate::headroom::Pressure {
             alarmed: true,
             write_pressure_pm: 2_500,
@@ -3199,11 +3188,82 @@ mod hex_gpu_port_tests {
         let alarmed_json = p.hint_due_with(300, alarmed).ok_or_else(|| anyhow::anyhow!("headroom alarm must immediately emit redirect hint"))?;
         let alarmed_hint: crate::offers::hint::Hint = serde_json::from_str(&alarmed_json)?;
         assert_eq!(alarmed_hint.room[0], 0, "alarmed runner advertises zero CPU room to LB immediately");
-        assert!(alarmed_hint.fast.is_some_and(|w| w.room[0] == 0 && !w.whole));
-        // Sample scaling also zeros free CPU immediately on alarm.
-        let mut s2 = sample;
-        apply_headroom_pressure(&mut s2, alarmed);
-        assert_eq!(s2.used.cpu, s2.size.cpu);
+        assert!(alarmed_hint.fast.is_some_and(|w| w.room[0] == 0 && !w.whole && w.slowness == 2_560));
+
+        // Regression (Finding #2): a 1-node fleet under headroom alarm (even after `Admission::strain`
+        // cordons its advertised hints) MUST STILL admit `cpu > 0` work because `Admission`'s
+        // underlying sample preserves real measured hardware capacity!
+        let mut said = Vec::new();
+        p.admission.strain(Some("local headroom alarm active".into()), 350, &mut said);
+        let cpu_ask = Ask {
+            run: "sole-node-job".into(),
+            needs: kiln_ci::sched::needs::Needs { request: Resources { cpu: Cpus::whole(2), mem: g, disk: 0, gpu: 0 }, ..Default::default() },
+            ..Ask::default()
+        };
+        assert_eq!(
+            p.admission.quote(&cpu_ask, 350),
+            kiln_ci::place::runner::Quote::Now,
+            "1-node fleet under headroom alarm must still admit cpu > 0 work"
+        );
+        let mut offer_said = Vec::new();
+        p.admission.probe(Peer { name: "owner", epoch: 1 }, std::sync::Arc::new(cpu_ask), None, 350, &mut offer_said);
+        assert!(
+            offer_said.iter().any(|(_, m)| matches!(m, ToOwner::Offer { run, .. } if run == "sole-node-job")),
+            "1-node fleet must offer the cpu > 0 run instead of starving it: {offer_said:?}"
+        );
         Ok(())
+    }
+
+    #[test]
+    fn fast_word_slowness_uses_q10_speed_one_units_and_never_speeds_up_pressured_runners() {
+        let base_word = |measured: u32| kiln_ci::place::msg::FastWord {
+            epoch: 1,
+            measured,
+            room: [8_000, 32 << 30, 0, 0],
+            whole: true,
+            budget: [8_000, 32 << 30, 0, 0],
+            slowness: 0,
+            ..Default::default()
+        };
+        let mut owner = kiln_ci::lb::Owner::new(kiln_ci::lb::OwnerId(1));
+        let r = kiln_ci::lb::RunnerId(0);
+        let mut out = kiln_ci::lb::Out::default();
+
+        // Mild sub-1000‰ pressure with active CPU budget cap: MUST NOT write 500 into `slowness`
+        // (which would double the runner's LB multiplier!).
+        let mut w500 = base_word(1);
+        let p500 = crate::headroom::Pressure { alarmed: false, write_pressure_pm: 500, cpu_pressure_pm: 0, cpu_budget_milli: 4_000, ..Default::default() };
+        apply_headroom_to_fast_word(&mut w500, p500);
+        assert_eq!(w500.slowness, 0, "pm <= 1000 must leave slowness untouched");
+        assert_eq!(w500.room[0], 4_000, "cpu budget cap still applies to room");
+        owner.join(r, w500.budget, w500.word(), &mut out);
+        assert_eq!(owner.multiplier(r), kiln_ci::lb::SCALE, "scale_of must stay 1.0x (never speed up!)");
+
+        // Just over budget (1010‰): converts to ceil(1010 * 1024 / 1000) = 1035 (> SPEED_ONE = 1024),
+        // strictly lowering LB multiplier below SCALE!
+        let mut w1010 = base_word(2);
+        let p1010 = crate::headroom::Pressure { alarmed: false, write_pressure_pm: 1_010, ..Default::default() };
+        apply_headroom_to_fast_word(&mut w1010, p1010);
+        assert_eq!(w1010.slowness, 1_035);
+        let _ = owner.hear(kiln_ci::lb::ToOwner::Hint { runner: r, word: w1010.word() }, &mut out);
+        assert!(owner.multiplier(r) < kiln_ci::lb::SCALE, "1010‰ pressure must slow LB multiplier, got {}", owner.multiplier(r));
+
+        // 1500‰ pressure: converts to 1536 (1.5 * SPEED_ONE).
+        let mut w1500 = base_word(3);
+        let p1500 = crate::headroom::Pressure { alarmed: false, cpu_pressure_pm: 1_500, ..Default::default() };
+        apply_headroom_to_fast_word(&mut w1500, p1500);
+        assert_eq!(w1500.slowness, 1_536);
+        let _ = owner.hear(kiln_ci::lb::ToOwner::Hint { runner: r, word: w1500.word() }, &mut out);
+        assert!(owner.multiplier(r) < kiln_ci::lb::SCALE);
+
+        // Active alarm with pm == 0 floors at 2 * SPEED_ONE (2048), halving LB multiplier.
+        let mut walarm = base_word(4);
+        let palarm = crate::headroom::Pressure { alarmed: true, ..Default::default() };
+        apply_headroom_to_fast_word(&mut walarm, palarm);
+        assert_eq!(walarm.slowness, 2_048);
+        assert_eq!(walarm.room[0], 0);
+        assert!(!walarm.whole);
+        let _ = owner.hear(kiln_ci::lb::ToOwner::Hint { runner: r, word: walarm.word() }, &mut out);
+        assert_eq!(owner.multiplier(r), kiln_ci::lb::SCALE / 2);
     }
 }

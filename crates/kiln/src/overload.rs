@@ -897,18 +897,26 @@ fn answer(class: Class, delay_ns: u64, calm_ns: u64, pool: Option<usize>) -> Res
 }
 
 /// Endpoints that must never receive HTTP 503 overload shedding: all conversation creation,
-/// command, event, WebSocket, MCP conversation, runner tunnel, and binary download/update routes.
+/// command, event, WebSocket, live/events feed, conversation ops, MCP, runner tunnel/enrollment,
+/// and binary download/update routes (including when forwarded under `/.kiln-peer/<slug>/`).
 pub fn never_shed(path: &str) -> bool {
     let mut segs = path.split('/').filter(|s| !s.is_empty());
-    let s0 = segs.next().unwrap_or("");
-    let s1 = segs.next().unwrap_or("");
-    let s2 = segs.next().unwrap_or("");
+    let mut s0 = segs.next().unwrap_or("");
+    let mut s1 = segs.next().unwrap_or("");
+    let mut s2 = segs.next().unwrap_or("");
+    if s0 == ".kiln-peer" && !s1.is_empty() && s1 != "enter" {
+        s0 = s2;
+        s1 = segs.next().unwrap_or("");
+        s2 = segs.next().unwrap_or("");
+    }
     matches!(
         (s0, s1, s2),
-        ("api", "harness" | "convo" | "mcp" | "updates", _)
-            | ("api", "agents", "tunnel")
+        ("api", "harness" | "convo" | "mcp" | "updates" | "live" | "events", _)
+            | ("api", "agents", "" | "tunnel" | "enroll" | "instance" | "rekey")
             | ("dl", "kiln", _)
-    )
+    ) || (s0 == "api"
+        && s1 == "ops"
+        && (s2.starts_with("agents.") || s2.starts_with("harness.") || s2.starts_with("convo.")))
 }
 
 /// The answer for `req` when its shard sheds its class now (its class as its connection put it on it, else read from
@@ -1692,15 +1700,41 @@ mod tests {
             (Method::GET, "/api/harness/agents/wait"),
             (Method::GET, "/api/convo/raft"),
             (Method::POST, "/api/mcp"),
+            (Method::GET, "/api/live"),
+            (Method::POST, "/api/live/ticket"),
+            (Method::GET, "/api/live/sockets"),
+            (Method::GET, "/api/events"),
+            (Method::POST, "/api/ops/agents.start"),
+            (Method::POST, "/api/ops/agents.send"),
+            (Method::POST, "/api/ops/agents.wait"),
+            (Method::POST, "/api/ops/harness.list"),
+            (Method::POST, "/api/ops/convo.sync"),
+            (Method::GET, "/api/agents"),
             (Method::GET, "/api/agents/tunnel"),
+            (Method::POST, "/api/agents/enroll"),
+            (Method::POST, "/api/agents/instance"),
+            (Method::POST, "/api/agents/rekey"),
             (Method::GET, "/dl/kiln/linux-amd64/abc"),
             (Method::GET, "/api/updates/jobs/j1/source"),
+            (Method::POST, "/.kiln-peer/peer-a/api/harness/sessions"),
+            (Method::POST, "/.kiln-peer/peer-a/api/ops/agents.start"),
+            (Method::GET, "/.kiln-peer/peer-a/api/live"),
+            (Method::GET, "/.kiln-peer/peer-a/api/events"),
+            (Method::GET, "/.kiln-peer/peer-a/api/agents"),
         ];
         for (method, path) in &exempt {
             assert!(never_shed(path), "{method} {path} must be exempt from shedding");
         }
-        // Non-exempt API/telemetry routes remain eligible for shedding.
-        for path in ["/api/runs", "/api/sync/blobs/abc", "/v1/traces", "/api/jobs/j1/artifacts/upload"] {
+        // Non-exempt API/telemetry/peer routes remain eligible for shedding.
+        for path in [
+            "/api/runs",
+            "/api/sync/blobs/abc",
+            "/v1/traces",
+            "/api/jobs/j1/artifacts/upload",
+            "/api/ops/plans.run",
+            "/.kiln-peer/peer-a/api/runs",
+            "/.kiln-peer/enter",
+        ] {
             assert!(!never_shed(path), "{path} should remain sheddable");
         }
         // Verify the exact shedding decision pipeline at max overload (level 2): exempt routes

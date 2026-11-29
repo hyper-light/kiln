@@ -3064,8 +3064,9 @@ impl Owner {
         self.cold.get(r.0 as usize).map_or(0, |c| c.speed)
     }
 
-    /// Runner `r`'s advertised slowness/pressure in permille (`0` = unknown/calm, `> 1000` = slowed
-    /// or over local headroom budget), read lock-free from its newest word.
+    /// Runner `r`'s advertised slowness in `1/1024` units ([`SPEED_ONE`]: `0` = unmeasured/1.0x,
+    /// `1024` = calm measured 1.0x, `> 1024` = slowed or over local headroom budget), read lock-free
+    /// from its newest word.
     pub fn slowness_of(&self, r: RunnerId) -> u32 {
         self.cold.get(r.0 as usize).map_or(0, |c| c.slowness)
     }

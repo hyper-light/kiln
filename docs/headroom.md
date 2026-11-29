@@ -118,19 +118,24 @@ Automatic pacing NEVER escalates to a hard freeze (`Duty::phase` always returns 
 deadline and `pace::run` enforces a mandatory one-cycle watchdog auto-thaw for every `share > 0`
 group). Interactive harness PIDs, desktop apps (`app-…`, `dbus-…`, `xdg-…`), kiln's guards, and
 sibling kiln/MCP systemd units are NEVER frozen on any OS:
-- **Linux:** Prefers smooth `cpu.max` quotas; when `cpu.max` is absent in a delegated cgroup,
-  degrades to `nice` (`PRIO_MAX = 19`) on non-harness PIDs instead of `cgroup.freeze`. Startup and
-  guard recovery auto-thaw stale frozen kiln-owned cgroups (`kiln-agents/*`, dead `kiln-jobs-*`).
+- **Linux:** Prefers smooth `cpu.max` quotas for tool/job/escape cgroups; cgroups containing a
+  registered interactive harness PID (or lacking `cpu.max`) NEVER receive automatic `cpu.max` or
+  `cgroup.freeze`—they degrade to `nice` (`PRIO_MAX = 19`) on non-harness child PIDs only (matching
+  macOS/Windows `tools:<session>` isolation). Startup and guard recovery auto-thaw stale frozen
+  kiln-owned cgroups (`kiln-agents/*`, dead `kiln-jobs-*`).
 - **macOS (`arm64`):** Only child tool groups (`tools:<session>`, strictly excluding the harness
-  PID) and `run-*` commands are paced via short-cycle `SIGSTOP`/`SIGCONT`; `Proc::alive()` tolerates
-  ±2 s NTP/sleep start-time skew with executable-name matching so `SIGCONT` is never skipped;
+  PID) and `run-*` commands are paced via short-cycle `SIGSTOP`/`SIGCONT`; `Proc::alive()` and
+  `Proc::same()` match strictly on `(pid, start)` within ±2 s NTP/sleep start-time skew (never by
+  executable name, so `execve()` transitions like `sh` → `cargo`/`rustc` never skip `SIGCONT`);
   startup auto-resumes stopped kiln-owned PIDs; real disk write rates (`delivered_bps`) come from
   IOKit `IOBlockStorageDriver` `Statistics`.
 - **Windows (`amd64`/`arm64`):** Uses nested child-tool Job Objects (`Local\kiln-tools-<session>`)
   for `JOB_OBJECT_CPU_RATE_CONTROL_HARD_CAP` so interactive harness PIDs are never capped or
-  suspended; cross-process guard release opens `Local\kiln-agent-<session>` / `Local\kiln-tools-<session>`
-  via `OpenJobObjectW`; process-exit waiting uses `WaitForSingleObject`; real disk write rates and
-  busy times come from `IOCTL_DISK_PERFORMANCE`.
+  suspended; `kiln headroom-guard` immediately opens and retains RAII handles (`OwnedJobHandle`) to
+  active `Local\kiln-tools-<session>` / `Local\kiln-agent-<session>` Job Objects while the pacer
+  runs so caps are cleared through retained handles even after a pacer crash removes the kernel
+  name from `\BaseNamedObjects\Local\`; process-exit waiting uses `WaitForSingleObject`; real disk
+  write rates and busy times come from `IOCTL_DISK_PERFORMANCE`.
 
 **Failing safe.** Nothing stays stopped once what stopped it is gone, however it goes (killed,
 crashed, its unit restarted, replaced by a build without headroom). Every pacer has a guard, `kiln
@@ -144,11 +149,13 @@ release only if both the owner and a different live guard own the record (tolera
 skew), releases EVERY key, and ONLY THEN deletes the record.
 
 **Headroom → Load Balancer.** On every engine step, `crates/kiln/src/headroom` publishes a
-lock-free atomic `Pressure` snapshot (alarm state, write/CPU pressure permille, active budgets and
-learned knees). `sense::health` and `reach::place` read it directly with zero locks so a runner
-under real headroom pressure immediately advertises reduced room and elevated `slowness` in its
-`FastWord` and offers hint—triggering same-OS + same-arch peer redirection (`kiln_ci::place::redirect`)
-without waiting for OS PSI stalls.
+lock-free even/odd seqlock `Pressure` snapshot (active non-passive alarm state, write/CPU pressure
+permille, active budgets and learned knees) and wakes listeners via `pressure_changed()`.
+`sense::health` and `reach::place` read it directly with zero locks so a runner under real headroom
+pressure immediately advertises reduced room and elevated `slowness` (converted to `1/1024`
+`SPEED_ONE` units, floored at `2 * SPEED_ONE` on alarm) in its `FastWord` and offers hint—triggering
+same-OS + same-arch peer redirection (`kiln_ci::place::redirect`) without waiting for OS PSI stalls
+and without zeroing `Admission`'s real capacity so single-node fleets never starve.
 
 **A person's pause.** A session a person paused (`Command::Pause`, `docs/agents.md`, "What a
 person does with an agent's subagents") has its group held at share 0 on every pass, paced or not:
@@ -200,9 +207,9 @@ decides.
 | Number | Comes from |
 |---|---|
 | A target's calm latency | the exact mean of its log-latency in the current regime |
-| CUSUM's reference | half the distance from the calm mean to the tolerance (the shift that matters) |
+| CUSUM's reference | the larger of `ln(tolerance / e)` (the geometric mean of a linear backlog ramp to tolerance) and the log-midpoint between calm and tolerance, minus the calm mean (ignoring routine sub-tolerance spikes while still alarming before harm) |
 | Calm's noise (a target that comes first) | the exact standard deviation of calm's log-latency (its count, sum and sum of squares) |
-| Its reference past calm's noise | half calm's standard deviation above calm's mean: the shift that matters is one of calm's own spread, and half a shift is the reference for detecting it, as above (Page 1954; Lorden; Moustakides) |
+| Its reference past calm's noise | `max(spread / 2, ln((calm + tolerance / 100) / calm))`, capped at half the log-span to tolerance: half calm's standard deviation floored at one pacer step (`1 / SHARE_STEPS`) of tolerance so sub-millisecond quiet jitter never accumulates as trouble (Page 1954; Lorden; Moustakides) |
 | Its threshold | as the alarm threshold, on a record of its own, over the time that record covers (time calm and unpaced) |
 | Back within calm's noise (a cut held) | the mirror of that CUSUM, what samples fell short of its reference added up, passing the same threshold, from samples measured after the cut could show (its time plus the longest a cut took to show). At calm that takes threshold / reference samples: as long as a rise past calm's noise takes to alarm |
 | The alarm threshold | the higher of: the (allowed + 1)-th largest harmless excursion recorded, where allowed = budget x days recorded; and the height the record's own exponential tail (count and sum of its excursions, CUSUM's near-exponential excursions per Siegmund) puts at the budget's rate |
@@ -223,13 +230,13 @@ decides.
 | A cut, with the capacity known | to what drains what's queued within the tolerance: capacity x (1 - latency / tolerance) - what others write (Little: what's queued is the latency times the capacity) |
 | Calm to calibrate on | an excursion that ended with no alarm, with kiln quiet, or within the longest a cut takes to show (so it ended on its own); one kiln's cut may have ended isn't noise. For a target that comes first, also none with any share under 1 in force |
 | Calm to learn from (a target that comes first) | the samples measured with no share under 1 in force and no alarm that cut kiln's work; an excursion past calm's noise is learned as it comes and taken back out once it turns out not to be calm |
-| The lag | the longest a cut of kiln's took to show, of its writes or its CPU: to its first answer back within calm's noise, for a target that comes first |
+| The lag | the larger of writes' and CPU's cut-to-effect lag, each smoothed by RFC 6298 §2.3 EWMA (`α = 1/8`) rather than a lifetime maximum (to its first answer back within calm's noise, for a target that comes first) |
 | A probe still out | at least as slow as it has been out: it raises the alarm once that alone would take the CUSUM past its threshold |
-| How long a level must hold | the slowest target's expected detection time (for a target that comes first, of a rise past calm's noise too) plus the longest a cut took to show (the first probe after it that answered faster) |
-| A run's demand | its peak unslowed write rate, CPU cores and memory, and its duration (a session's turn, a build's unit), recorded when it ends; the mean per kind of work, with the mean over everything as the prior |
+| How long a level must hold | the slowest target's expected detection time (for a target that comes first, of a rise past calm's noise too) plus the decayed cut-to-effect lag (the first probe after it that answered faster) |
+| A run's demand | its peak unslowed write rate, CPU cores and memory, and its duration (a session's turn, a build's unit), recorded when it ends; exact mean for the first 8 runs then RFC 6298 §2.3 EWMA (`α = 1/8`) per kind of work, with the global EWMA as the prior |
 | Who starts | when its peak memory fits (writes and CPU are paced, not held for); in order of class, then response ratio ((wait + run) / run); every waiting item a reservation on the time profile of when running work is expected to free memory (conservative backfilling); with nothing learned, one at a time |
 | Each running group's share | each budget water-filled class by class, max-min fair within a class; a group runs at the smaller of its two shares, so work is slowed only for the resource that's short |
-| When shares change | only when the budget or the set of running work does, a group's demand first shows (a CI job's, before anything is learned of its kind), or a group running at full speed changes what it wants (LB05: a paced group's demand moves with its pacing, so it doesn't count) |
+| When shares change | when the budget, the set of running work, a group's class, a group's active/idle demand state (including a paced group dropping to idle on writes or CPU), or a full-speed group's demand changes (paced groups' non-zero demand uses precision-weighted smoothing `(1 - s) * prev + used`) |
 
 Representation limits are not tuning: estimates are exact counts, sums and extremes, so none has a
 resolution or a window.

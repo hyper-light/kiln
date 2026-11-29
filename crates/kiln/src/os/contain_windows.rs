@@ -707,6 +707,55 @@ fn open_named_job(wide_name: &[u16]) -> Option<Arc<Owned>> {
     Owned::new(unsafe { OpenJobObjectW(JOB_OBJECT_SET_ATTRIBUTES | JOB_OBJECT_QUERY, 0, wide_name.as_ptr()) }).map(Arc::new)
 }
 
+/// RAII handle to a named Windows Job Object retained by `kiln headroom-guard` while the pacer
+/// runs, keeping the kernel object open so its CPU rate cap can be cleared even after a pacer
+/// crash closes the pacer's own handle and removes the name from `\BaseNamedObjects\Local\`.
+pub(crate) struct OwnedJobHandle {
+    handle: Owned,
+    tools: bool,
+}
+
+/// Ensures the named nested tool Job Object (`Local\kiln-tools-<session>`) exists (uncapped)
+/// before `kiln headroom-guard` is told its key, so the guard can immediately open and retain an
+/// [`OwnedJobHandle`] while the pacer is still alive.
+pub(crate) fn ensure_tools_job(session: &str) -> bool {
+    let Some(wide_name) = tools_name_of(session) else { return false };
+    let mut map = tool_jobs().lock();
+    if map.contains_key(session) {
+        return true;
+    }
+    // SAFETY: NUL-terminated UTF-16 name; no KILL_ON_JOB_CLOSE so guard/pacer exit never kills tools.
+    let Some(created) = Owned::new(unsafe { CreateJobObjectW(std::ptr::null(), wide_name.as_ptr()) }) else { return false };
+    map.insert(session.to_owned(), Arc::new(created));
+    true
+}
+
+/// Opens a named Windows Job Object for a `winjob:<session>` or `winjob-tools:<session>` guard key.
+pub(crate) fn open_named_job_handle(key: &str) -> Option<OwnedJobHandle> {
+    let (wide_name, tools) = if let Some(session) = key.strip_prefix("winjob-tools:") {
+        (tools_name_of(session)?, true)
+    } else if let Some(session) = key.strip_prefix("winjob:") {
+        (name_of(session)?, false)
+    } else {
+        return None;
+    };
+    // SAFETY: NUL-terminated UTF-16 job object name with query+set attributes access.
+    let handle = Owned::new(unsafe { OpenJobObjectW(JOB_OBJECT_SET_ATTRIBUTES | JOB_OBJECT_QUERY, 0, wide_name.as_ptr()) })?;
+    Some(OwnedJobHandle { handle, tools })
+}
+
+/// Clears the hard CPU rate cap on a retained Windows Job Object handle before closing it.
+pub(crate) fn clear_job_handle_cpu_cap(job: &OwnedJobHandle) -> bool {
+    let rate = if job.tools {
+        CpuRate { control_flags: 0, value: 0 }
+    } else {
+        CpuRate { control_flags: JOB_OBJECT_CPU_RATE_CONTROL_ENABLE | JOB_OBJECT_CPU_RATE_CONTROL_WEIGHT_BASED, value: LEAST_WEIGHT }
+    };
+    let size = u32::try_from(std::mem::size_of::<CpuRate>()).unwrap_or(0);
+    // SAFETY: valid retained job handle and whole `JOBOBJECT_CPU_RATE_CONTROL_INFORMATION`.
+    unsafe { SetInformationJobObject(job.handle.0, JOB_OBJECT_CPU_RATE_CONTROL_INFORMATION, (&raw const rate).cast(), size) != 0 }
+}
+
 /// Smoothly throttles session `session`'s Windows Job Object via `JOB_OBJECT_CPU_RATE_CONTROL_HARD_CAP`
 /// (`pct = Some(1..=99)`, where Windows takes 1/100th percent units `100..=9900`) without
 /// suspending any thread; `pct = None` restores default weight-based scheduling (`LEAST_WEIGHT`).
