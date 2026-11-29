@@ -649,11 +649,15 @@ pub async fn runner(hub: &Arc<Hub>, caller: &Caller, name: &str) -> Result<Runne
     let agent = hub.agents.load().get(&machine).cloned().ok_or_else(|| (StatusCode::NOT_FOUND, format!("unknown runner {name:?}")))?;
     let arch = (!agent.arch.is_empty()).then_some(agent.arch.as_str());
     let target = format!("agent:{machine}");
-    let visible = lineage::seen(hub, caller, hub.harness.list()).await;
+    let all_sessions = hub.harness.list();
+    let active_vcpus: u32 = all_sessions
+        .iter()
+        .filter(|i| i.target == target && i.isolation.is_some() && vm_state_word(i) != "failed" && i.status != Status::Exited)
+        .fold(0u32, |acc, i| acc.saturating_add(vm_size_of(i.isolation.as_ref(), arch).0));
+    let visible = lineage::seen(hub, caller, all_sessions).await;
     let now_ms = crate::util::now_ms();
     let mut vms = Vec::new();
     let mut starts = StartCounts::default();
-    let mut active_vcpus: u32 = 0;
     let mut observed_images: std::collections::BTreeMap<String, RunnerImageRow> = std::collections::BTreeMap::new();
     for info in visible.into_iter().filter(|i| i.target == target && i.isolation.is_some()) {
         let s_info = start_info_of(&info).unwrap_or(StartInfo { kind: "cold", ms: 0 });
@@ -673,10 +677,6 @@ pub async fn runner(hub: &Arc<Hub>, caller: &Caller, name: &str) -> Result<Runne
             _ => info.id.clone(),
         };
         let state = vm_state_word(&info);
-        if state != "failed" && info.status != Status::Exited {
-            let (vm_vcpus, _) = vm_size_of(info.isolation.as_ref(), arch);
-            active_vcpus = active_vcpus.saturating_add(vm_vcpus);
-        }
         for st in &info.starts {
             if let Runs::Microvm { image: img_ref, .. } = &st.runs {
                 let (img_name, img_digest) = img_ref.split_once('@').map_or((img_ref.as_str(), ""), |(n, d)| (n, d));
@@ -858,6 +858,45 @@ mod tests {
             assert_eq!(stopped.engine, "microvm");
             assert_eq!(stopped.runner, "box1");
             assert_eq!(stopped.hex.as_ref().map(|h| h.box_id.as_str()), Some("vm-42"));
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn rt3_runner_vcpus_free_counts_all_tenants_live_microvms() -> anyhow::Result<()> {
+        crate::rt::block_on(async {
+            let hub = crate::hub::tests::scratch_hub().await?;
+            let mut agent = crate::hub::tests::live_runner("box1", "linux", "x86_64");
+            let mut facts = kiln_ci::facts::RunnerFacts::default();
+            facts.cpu.cores = 8;
+            facts.cpu.threads = 8;
+            facts.mem.total = 16 * 1024 * 1024 * 1024;
+            facts.mem.free = 12 * 1024 * 1024 * 1024;
+            agent.facts = Some(Box::new(facts));
+            hub.put_agent(agent);
+            let info = Info {
+                id: "s-owner-vm".into(),
+                kind: "claude".into(),
+                name: "Owner VM".into(),
+                target: "agent:box1".into(),
+                cwd: "/repo".into(),
+                status: Status::Running,
+                isolation: Some(Isolation { cpus: Some(kiln_ci::sched::state::Cpus::whole(3)), memory: Some(2048 * 1024 * 1024), ..Isolation::microvm() }),
+                ..Info::default()
+            };
+            hub.harness.ingest(&Location::Machine("box1".into()), "s-owner-vm", Update::Open { info: Box::new(info), since: None }).await;
+            let mut viewer = Caller::with(
+                crate::authz::gate::Kind::User,
+                "viewer-box1",
+                Some(crate::authz::Rights { grants: vec![crate::authz::Grant::parse("runners.read@runner:box1").map_err(anyhow::Error::msg)?], custom: HashMap::new() }),
+                None,
+            );
+            viewer.user = Some("u-viewer".into());
+            let res = runner(&hub, &viewer, "box1").await.map_err(|(_, m)| anyhow::anyhow!(m))?;
+            assert!(res.vms.is_empty(), "non-owner must not see other tenants' VM rows");
+            let room = res.room.ok_or_else(|| anyhow::anyhow!("missing room"))?;
+            assert_eq!(room.vcpus_total, 8);
+            assert_eq!(room.vcpus_free, 5, "vcpus_free must deduct all tenants' live microVMs");
             Ok(())
         })
     }

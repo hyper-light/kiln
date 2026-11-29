@@ -227,10 +227,27 @@ async fn keep(kept: &Kept) -> Result<(), Failure> {
     })
 }
 
-/// The ACP method session `spec` signs in with (A23): this machine's account's (including
-/// isolated microVM sessions, which mirror or persist the chosen Antigravity auth method). Blocking.
+/// The ACP method session `spec` signs in with (A23): for isolated microVM sessions, read
+/// strictly from that person's isolated volume state directory under `homes` (defaulting to
+/// `Kept::default()` when absent, NEVER falling back to this machine's host `kept()`); for
+/// bare-metal host sessions, this machine's account's. Blocking.
+pub fn method_of_in(spec: &Spec, homes: Option<&Path>) -> Option<String> {
+    if spec.container.is_some() {
+        return None;
+    }
+    if spec.isolation.is_some() {
+        let state_dir = homes
+            .and_then(|root| super::isolated::home::host_env_for(root, spec))
+            .and_then(|env| env.into_iter().rev().find(|(k, _)| k == "XDG_STATE_HOME").map(|(_, v)| PathBuf::from(v)));
+        let kept = state_dir.map_or_else(Kept::default, |dir| kept_in_state(&dir));
+        return Some(kept.method.id().to_owned());
+    }
+    Some(kept().method.id().to_owned())
+}
+
+/// [`method_of_in`] with no isolated `homes` root.
 pub fn method_of(spec: &Spec) -> Option<String> {
-    spec.container.is_none().then(|| kept().method.id().to_owned())
+    method_of_in(spec, None)
 }
 
 /// What agy's starts, sign-ins and sign-outs say of the account (A29, A30): known at once, and kept. The models and the
@@ -1091,3 +1108,37 @@ pub mod input {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod isolation_tests {
+    use super::*;
+    use crate::harness::session::Isolation;
+
+    #[test]
+    fn rt3_method_of_in_isolates_per_person_and_never_falls_back_to_host_kept() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let homes = dir.path().join("homes");
+        let u1_spec = Spec {
+            kind: "antigravity".into(),
+            isolation: Some(Isolation { person: Some("user:u1".into()), ..Isolation::microvm() }),
+            ..Spec::default()
+        };
+        let u2_spec = Spec {
+            kind: "antigravity".into(),
+            isolation: Some(Isolation { person: Some("user:u2".into()), ..Isolation::microvm() }),
+            ..Spec::default()
+        };
+        let u1_env = super::super::isolated::home::host_env_for(&homes, &u1_spec).ok_or_else(|| anyhow::anyhow!("u1 host_env_for"))?;
+        let u1_state = u1_env.iter().rev().find(|(k, _)| k == "XDG_STATE_HOME").map(|(_, v)| PathBuf::from(v)).ok_or_else(|| anyhow::anyhow!("u1 XDG_STATE_HOME"))?;
+        let u1_dir = u1_state.join("kiln").join("antigravity-account");
+        write_in(&u1_dir, KEPT, &Kept::new(Method::OauthBusiness, "", "proj-u1", "us-central1").text())?;
+
+        assert_eq!(method_of_in(&u1_spec, Some(&homes)).as_deref(), Some("oauth-business"));
+        assert_eq!(method_of_in(&u2_spec, Some(&homes)).as_deref(), Some("oauth-personal"), "u2 without sign-in.json must use default, never u1 or host");
+        assert_eq!(method_of_in(&u1_spec, None).as_deref(), Some("oauth-personal"), "isolated spec with no homes root must use default, never host kept()");
+
+        let container_spec = Spec { kind: "antigravity".into(), container: Some(crate::harness::session::InContainer { image: "img".into() }), ..Spec::default() };
+        assert_eq!(method_of_in(&container_spec, Some(&homes)), None);
+        Ok(())
+    }
+}

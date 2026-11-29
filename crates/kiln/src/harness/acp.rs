@@ -1382,7 +1382,11 @@ impl Acp {
             }
             Command::Control { id, .. } if id == "account" && self.account => {
                 if self.quota().is_some() {
-                    super::agy_quota::interrupt(&super::agy_quota::profile());
+                    if let Some(profile) = self.agy.profile.as_deref() {
+                        super::agy_quota::interrupt(profile);
+                    } else if self.local {
+                        super::agy_quota::interrupt(&super::agy_quota::profile());
+                    }
                 }
                 if core.state.status != Status::Exited || self.startup_refusal.is_some() || self.agy.refused {
                     self.refresh = true;
@@ -1447,7 +1451,11 @@ impl Acp {
             self.agy_looked(core, id, output);
         } else if job == AGY_GO_ON {
             self.agy_went_on(core, output);
-        } else if let Some(lands) = super::agy_quota::lands(job)
+        } else if let Some(lands) = if self.agy.profile.is_some() || self.local {
+            super::agy_quota::lands_in(self.agy.profile.as_deref(), job)
+        } else {
+            super::agy_quota::lands_in(Some(""), job)
+        }
             && let Some(method) = self.quota()
         {
             super::agy_quota::landed(core, method, if lands { output } else { "" });
@@ -7357,5 +7365,37 @@ mod tests {
 
     fn work_item(core: &mut Core) -> anyhow::Result<(String, AgyWork)> {
         work(core)
+    }
+
+    #[test]
+    fn rt3_isolated_acp_uses_its_own_agy_quota_profile_not_host() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let iso_profile = dir.path().join("iso-profile").to_string_lossy().into_owned();
+        let spec = super::super::session::Spec {
+            kind: "antigravity".into(),
+            isolation: Some(super::super::session::Isolation::microvm()),
+            ..Default::default()
+        };
+        let mut a = Acp::from_spec(&spec);
+        a.offer_profile(Some(iso_profile.clone()));
+        let mut core = Core::new();
+        // Seed an isolated READS entry via answer_in so interrupt increments its counter.
+        let iso_profile_run = iso_profile.clone();
+        let (job0, _) = crate::rt::block_on(async move { Ok(crate::harness::agy_quota::answer_in(Some(&iso_profile_run), "oauth-personal", true).await) })?;
+        assert_eq!(job0, format!("{}:0", crate::harness::agy_quota::JOB));
+        a.command(&mut core, Command::Control { id: "account".into(), value: None });
+        // The isolated job from before the account control must now be rejected by lands_in(Some(&iso_profile), ..).
+        assert_eq!(crate::harness::agy_quota::lands_in(Some(&iso_profile), &job0), Some(false));
+        assert_eq!(crate::harness::agy_quota::lands_in(Some(&iso_profile), &format!("{}:1", crate::harness::agy_quota::JOB)), Some(true));
+        // Feeding the stale isolated read into run_done must NOT populate limits.
+        let now = crate::util::now_ms();
+        let w = kiln_ci::agy::quota::Window { id: "gemini-5h".into(), label: "Gemini · 5-hour".into(), kind: kiln_ci::agy::quota::Kind::Session, used_percent: 12.0, resets_at: None, minutes: Some(300) };
+        let read = kiln_ci::agy::quota::Limits::Read { checked_at: now, windows: vec![w], account: "iso".into() };
+        a.run_done(&mut core, &job0, Some(0), &serde_json::to_string(&read)?);
+        assert!(core.state.limits.is_empty(), "stale read before isolated account interrupt must be discarded");
+        // Feeding a read at generation 1 lands cleanly.
+        a.run_done(&mut core, &format!("{}:1", crate::harness::agy_quota::JOB), Some(0), &serde_json::to_string(&read)?);
+        assert_eq!(core.state.limits.len(), 1, "fresh read at isolated generation must land");
+        Ok(())
     }
 }

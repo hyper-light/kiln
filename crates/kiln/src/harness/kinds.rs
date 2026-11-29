@@ -129,8 +129,8 @@ impl Kind {
             Protocol::ClaudeStreamJson => Adapter::Claude(Box::new(Claude::new(spec.allow_bypass).with_config_dir(claude_config_dir_in(spec, homes)).with_speed(spec.speed.clone()).with_seen(crate::sandbox::isolated::Seen::of(spec)))),
             Protocol::CodexAppServer => Adapter::Codex(Box::new(Codex::from_spec(spec))),
             Protocol::PiRpc => Adapter::Pi(Box::new(Pi::new(spec))),
-            // Signed in as its account on this machine does.
-            Protocol::Acp(_) if self.id == "antigravity" => Adapter::Acp(Box::new(Acp::from_spec(spec).with_sign_in(super::agy_account::method_of(spec)))),
+            // Signed in per isolated person home when isolated, or as this machine's account on bare metal.
+            Protocol::Acp(_) if self.id == "antigravity" => Adapter::Acp(Box::new(Acp::from_spec(spec).with_sign_in(super::agy_account::method_of_in(spec, homes)))),
             Protocol::Acp(_) | Protocol::Terminal => Adapter::Acp(Box::new(Acp::from_spec(spec))),
         }
     }
@@ -755,9 +755,10 @@ pub(crate) fn agy_helper_env(user: &[(String, String)], cwd: &str) -> Vec<(Strin
     base_env_over(&spec, user, cwd).into_iter().filter(|(k, _)| !kilns(std::ffi::OsStr::new(k))).collect()
 }
 
-/// Whether `name` is one of kiln's own variables (`KILN_*`).
+/// Whether `name` is one of kiln's own variables (`KILN_*`, ASCII case-insensitive so Windows
+/// mixed-case names like `kiln_admin_token` or `Kiln_Secret` are scrubbed as well).
 fn kilns(name: &std::ffi::OsStr) -> bool {
-    name.as_encoded_bytes().starts_with(b"KILN_")
+    name.as_encoded_bytes().get(..5).is_some_and(|p| p.eq_ignore_ascii_case(b"KILN_"))
 }
 
 /// Where Claude Code keeps its configuration for this session: for an isolated session, its
@@ -2475,5 +2476,33 @@ mod tests {
             assert!(base.is_empty() || args.windows(base.len()).any(|w| w == base.as_slice()), "{}'s command {command:?} lacks {}'s base {base:?}", b.name, kind.name);
         }
         Ok(())
+    }
+
+    #[test]
+    fn rt3_kilns_scrubbing_is_case_insensitive_for_windows_parity() {
+        for var in ["KILN_ADMIN_TOKEN", "kiln_admin_token", "Kiln_Secret", "kIlN_DATA_DIR"] {
+            assert!(kilns(std::ffi::OsStr::new(var)), "{var} must be treated as a kiln env var");
+        }
+        for keep in ["KILN", "MY_KILN_VAR", "PATH", "HOME", "ANTHROPIC_API_KEY"] {
+            assert!(!kilns(std::ffi::OsStr::new(keep)), "{keep} must not be scrubbed");
+        }
+        let user = vec![
+            ("kiln_admin_token".to_owned(), "secret-1".to_owned()),
+            ("Kiln_Secret".to_owned(), "secret-2".to_owned()),
+            ("KILN_DATA_DIR".to_owned(), "/var/lib/kiln".to_owned()),
+            ("USER_KEEP".to_owned(), "ok".to_owned()),
+        ];
+        let spec = Spec {
+            kind: "antigravity".into(),
+            env: vec![("kiln_extra".to_owned(), "secret-3".to_owned()), ("SPEC_KEEP".to_owned(), "yes".to_owned())],
+            ..Spec::default()
+        };
+        let env = base_env_over(&spec, &user, "/tmp");
+        assert!(!env.iter().any(|(k, _)| k.eq_ignore_ascii_case("kiln_admin_token") || k.eq_ignore_ascii_case("Kiln_Secret") || k.eq_ignore_ascii_case("KILN_DATA_DIR") || k.eq_ignore_ascii_case("kiln_extra")), "case-varied KILN_* vars leaked: {env:?}");
+        assert!(env.iter().any(|(k, v)| k == "USER_KEEP" && v == "ok"));
+        assert!(env.iter().any(|(k, v)| k == "SPEC_KEEP" && v == "yes"));
+        let helper = agy_helper_env(&user, "/tmp");
+        assert!(!helper.iter().any(|(k, _)| kilns(std::ffi::OsStr::new(k))), "agy_helper_env leaked KILN_* var: {helper:?}");
+        assert!(helper.iter().any(|(k, v)| k == "USER_KEEP" && v == "ok"));
     }
 }

@@ -204,24 +204,78 @@ pub fn place(path: &Path) -> Option<Place> {
 }
 
 /// For a linked git worktree at `path`, return `(git_dir, common_dir, work_tree)` when its common
-/// git directory lies outside its working tree (so a microVM can mount `common_dir` and pass
-/// `GIT_COMMON_DIR`/`GIT_DIR`/`GIT_WORK_TREE` without mutating host `.git` pointer files).
+/// git directory lies outside its working tree (so a microVM can mount `common_dir` and its
+/// writable worktree data directories without mutating host `.git` pointer files).
+///
+/// Strictly validates git's linked-worktree invariants before trusting any `.git` pointer file:
+/// `own` must be a real non-symlink directory under `<common>/worktrees/<name>`, both `own` and
+/// `common` must contain regular git metadata files (`commondir`, `gitdir`, `HEAD`, `objects/`),
+/// and `own/gitdir` must point reciprocally back to `<work_tree>/.git`.
 pub fn linked_worktree_dirs(path: &Path) -> Option<(PathBuf, PathBuf, PathBuf)> {
     let mut dir = path;
     while !dir.is_dir() {
         dir = dir.parent()?;
     }
-    let canonical = |p: PathBuf| std::fs::canonicalize(&p).unwrap_or(p);
+    let is_regular_file = |p: &Path| std::fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_file());
+    let is_real_dir = |p: &Path| std::fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_dir());
     loop {
         let dot = dir.join(".git");
         match std::fs::symlink_metadata(&dot) {
-            Ok(m) if m.is_dir() => return None,
-            Ok(m) if m.is_file() => {
+            Ok(m) if m.file_type().is_dir() || m.file_type().is_symlink() => return None,
+            Ok(m) if m.file_type().is_file() => {
                 let text = std::fs::read_to_string(&dot).ok()?;
                 let gitdir = normalize_gitdir_for_host(text.lines().find_map(|l| l.strip_prefix("gitdir:"))?);
-                let own = canonical(dir.join(gitdir));
-                let common = std::fs::read_to_string(own.join("commondir")).ok().map_or_else(|| own.clone(), |c| canonical(own.join(normalize_gitdir_for_host(&c))));
-                let top = canonical(dir.to_path_buf());
+                if gitdir.is_empty() {
+                    return None;
+                }
+                let own_raw = dir.join(gitdir);
+                if !is_real_dir(&own_raw) {
+                    return None;
+                }
+                let own = std::fs::canonicalize(&own_raw).ok()?;
+                let commondir_file = own.join("commondir");
+                let gitdir_file = own.join("gitdir");
+                let own_head = own.join("HEAD");
+                if !is_regular_file(&commondir_file) || !is_regular_file(&gitdir_file) || !is_regular_file(&own_head) {
+                    return None;
+                }
+                let common_raw = normalize_gitdir_for_host(&std::fs::read_to_string(&commondir_file).ok()?);
+                if common_raw.is_empty() {
+                    return None;
+                }
+                let common_path = own.join(common_raw);
+                if !is_real_dir(&common_path) {
+                    return None;
+                }
+                let common = std::fs::canonicalize(&common_path).ok()?;
+                let worktrees_dir = common.join("worktrees");
+                if !is_real_dir(&worktrees_dir) {
+                    return None;
+                }
+                let worktrees = std::fs::canonicalize(&worktrees_dir).ok()?;
+                if worktrees != worktrees_dir || own.parent() != Some(worktrees.as_path()) {
+                    return None;
+                }
+                if !is_regular_file(&common.join("HEAD")) || !is_real_dir(&common.join("objects")) {
+                    return None;
+                }
+                let back_raw = normalize_gitdir_for_host(&std::fs::read_to_string(&gitdir_file).ok()?);
+                if back_raw.is_empty() {
+                    return None;
+                }
+                let back_path = own.join(back_raw);
+                if !is_regular_file(&back_path) {
+                    return None;
+                }
+                let back = std::fs::canonicalize(&back_path).ok()?;
+                let expected_dot = std::fs::canonicalize(&dot).ok()?;
+                let top = std::fs::canonicalize(dir).ok()?;
+                if back != expected_dot || expected_dot.parent() != Some(top.as_path()) {
+                    return None;
+                }
+                if common.starts_with(&top) {
+                    return None;
+                }
                 return Some((own, common, top));
             }
             _ => dir = dir.parent()?,
@@ -1801,5 +1855,65 @@ mod tests {
             assert!(compare(&top, &Point::Agent { by: "toolu_z".into() }, &Point::Now, true, None, Some(&began), &versions).await.is_err());
             anyhow::Ok(())
         })
+    }
+
+    #[test]
+    fn rt3_linked_worktree_dirs_validates_reciprocal_worktrees_and_rejects_forged_pointers() -> anyhow::Result<()> {
+        let d = repo()?;
+        let top = d.path().to_path_buf();
+        sh(&top, "git worktree add -q -b rt3-wt wt-real")?;
+        let real_wt = top.join("wt-real");
+        let (own, common, work_tree) = linked_worktree_dirs(&real_wt).ok_or_else(|| anyhow::anyhow!("real git worktree must pass"))?;
+        assert_eq!(work_tree, std::fs::canonicalize(&real_wt)?);
+        assert_eq!(common, std::fs::canonicalize(top.join(".git"))?);
+        assert_eq!(own, std::fs::canonicalize(top.join(".git/worktrees/wt-real"))?);
+        assert_eq!(linked_worktree_dirs(&top), None, "main checkout is not a linked worktree");
+
+        // Relative paths in both `.git` and `own/gitdir` (git worktree.useRelativePaths=true).
+        std::fs::write(real_wt.join(".git"), "gitdir: ../.git/worktrees/wt-real\n")?;
+        std::fs::write(own.join("gitdir"), "../../../wt-real/.git\n")?;
+        assert_eq!(linked_worktree_dirs(&real_wt), Some((own.clone(), common.clone(), work_tree.clone())));
+
+        // Malicious `.git` pointing to arbitrary absolute or relative directories must return None.
+        let scratch = tempfile::tempdir()?;
+        let other = scratch.path().join("other");
+        let attacker = scratch.path().join("nested").join("attacker");
+        std::fs::create_dir_all(&other)?;
+        std::fs::create_dir_all(&attacker)?;
+        std::fs::write(attacker.join(".git"), format!("gitdir: {}\n", std::env::temp_dir().display()))?;
+        assert_eq!(linked_worktree_dirs(&attacker), None, "arbitrary temp dir pointer must be rejected");
+        std::fs::write(attacker.join(".git"), "gitdir: ../../other\n")?;
+        assert_eq!(linked_worktree_dirs(&attacker), None, "relative traversal pointer must be rejected");
+
+        // Forged `.git` pointing at a REAL worktree of another checkout fails reciprocal `own/gitdir` check.
+        std::fs::write(attacker.join(".git"), format!("gitdir: {}\n", own.display()))?;
+        assert_eq!(linked_worktree_dirs(&attacker), None, "stolen pointer without reciprocal back-pointer must be rejected");
+
+        // Fake worktree structure pointing `commondir` at a directory without HEAD/objects is rejected.
+        let fake_common = scratch.path().join("fake-common");
+        let fake_own = fake_common.join("worktrees").join("fake");
+        std::fs::create_dir_all(&fake_own)?;
+        std::fs::write(fake_own.join("commondir"), "../..\n")?;
+        std::fs::write(fake_own.join("HEAD"), "ref: refs/heads/main\n")?;
+        std::fs::write(fake_own.join("gitdir"), format!("{}\n", attacker.join(".git").display()))?;
+        std::fs::write(attacker.join(".git"), format!("gitdir: {}\n", fake_own.display()))?;
+        assert_eq!(linked_worktree_dirs(&attacker), None, "common dir missing HEAD and objects must be rejected");
+
+        // Symlinked `.git` or symlinked `own` must be rejected on Unix.
+        #[cfg(unix)]
+        {
+            let sym_dir = scratch.path().join("sym-wt");
+            std::fs::create_dir_all(&sym_dir)?;
+            std::os::unix::fs::symlink(real_wt.join(".git"), sym_dir.join(".git"))?;
+            assert_eq!(linked_worktree_dirs(&sym_dir), None, "symlinked .git must be rejected");
+
+            let sym_own_dir = scratch.path().join("sym-own-wt");
+            let sym_own = scratch.path().join("sym-own-target");
+            std::fs::create_dir_all(&sym_own_dir)?;
+            std::os::unix::fs::symlink(&own, &sym_own)?;
+            std::fs::write(sym_own_dir.join(".git"), format!("gitdir: {}\n", sym_own.display()))?;
+            assert_eq!(linked_worktree_dirs(&sym_own_dir), None, "symlinked gitdir target must be rejected");
+        }
+        Ok(())
     }
 }

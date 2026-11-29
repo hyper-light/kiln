@@ -652,6 +652,7 @@ impl<I: AsyncRead + AsyncWrite + Unpin, S: Service<Body: Unpin>> Conn<I, S> {
                     frame::put_ping(self.wire.wbuf.tail(), true, data);
                 } else {
                     self.ping_sent = None;
+                    self.keep_alive = None;
                 }
                 Ok(())
             }
@@ -1081,18 +1082,17 @@ impl<I: AsyncRead + AsyncWrite + Unpin, S: Service<Body: Unpin>> Conn<I, S> {
     /// Keep-alive: a ping for a quiet connection, and the end of one whose ping went unanswered.
     fn poll_keep_alive(&mut self, cx: &mut Context<'_>) -> Result<(), Error> {
         let Some(every) = self.wire.cfg.keep_alive_interval else { return Ok(()) };
-        if let Some(sent) = self.ping_sent
-            && sent.elapsed() > self.wire.cfg.keep_alive_timeout
-        {
-            return Err(Error::new(crate::Kind::TimedOut));
-        }
+        let timeout = self.wire.cfg.keep_alive_timeout;
         loop {
-            let timer = self.keep_alive.get_or_insert_with(|| Sleep::after(every));
+            let Some(wait) = keep_alive_wait(every, timeout, self.heard.elapsed(), self.ping_sent.map(|s| s.elapsed())) else {
+                return Err(Error::new(crate::Kind::TimedOut));
+            };
+            let timer = self.keep_alive.get_or_insert_with(|| Sleep::after(wait));
             if timer.poll_expired(cx).is_pending() {
                 return Ok(());
             }
             self.keep_alive = None;
-            if self.heard.elapsed() >= every && self.ping_sent.is_none() {
+            if self.ping_sent.is_none() && self.heard.elapsed() >= every {
                 frame::put_ping(self.wire.wbuf.tail(), false, *b"kilnping");
                 self.ping_sent = Some(Instant::now());
             }
@@ -1269,6 +1269,17 @@ where
     out
 }
 
+/// Remaining wait until the next keep-alive deadline: `None` when an unanswered PING has reached
+/// `timeout`; otherwise `timeout - ping_elapsed` while a PING is in flight, or `every - heard`
+/// while idle.
+fn keep_alive_wait(every: Duration, timeout: Duration, heard: Duration, ping_elapsed: Option<Duration>) -> Option<Duration> {
+    match ping_elapsed {
+        Some(elapsed) if elapsed >= timeout => None,
+        Some(elapsed) => Some(timeout.saturating_sub(elapsed)),
+        None => Some(every.saturating_sub(heard)),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1300,5 +1311,16 @@ mod tests {
         assert_eq!(req.as_ref().and_then(|r| r.headers().get(header::HOST)).map(HeaderValue::as_bytes), Some(&b"other.test"[..]), "its own kept");
         let req = finished(building(None), false);
         assert_eq!(req.as_ref().map(|r| r.headers().contains_key(header::HOST)), Some(false), "none unless the connection says so");
+    }
+
+    #[test]
+    fn rt3_keep_alive_uses_timeout_while_ping_in_flight() {
+        let every = Duration::from_secs(30);
+        let timeout = Duration::from_secs(20);
+        assert_eq!(keep_alive_wait(every, timeout, Duration::ZERO, Some(Duration::ZERO)), Some(timeout));
+        assert_eq!(keep_alive_wait(every, timeout, Duration::from_secs(5), Some(Duration::from_secs(12))), Some(Duration::from_secs(8)));
+        assert_eq!(keep_alive_wait(every, timeout, Duration::from_secs(5), Some(timeout)), None);
+        assert_eq!(keep_alive_wait(every, timeout, Duration::from_secs(10), None), Some(Duration::from_secs(20)));
+        assert_eq!(keep_alive_wait(every, timeout, every, None), Some(Duration::ZERO));
     }
 }

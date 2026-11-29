@@ -180,29 +180,16 @@ pub async fn launch(kind: &Kind, spec: &Spec, session: &str, vms: &Microvms, hom
         // inspected, and tested with cross-platform tools inside a Linux microVM.
         tracing::warn!(harness = kind.id, folder = %folder, warning = %why, "host-only build project opened in microVM (proceeding with warning)");
     }
-    // P1-5: if the project folder is a linked git worktree, mount its common git dir writable at
-    // the matching guest path so `.git` pointer discovery works naturally without hijacking other
-    // repos via global GIT_DIR/GIT_COMMON_DIR/GIT_WORK_TREE. Append `worktree.useRelativePaths=true`
-    // cleanly to any existing `GIT_CONFIG_COUNT`.
-    let folder_for_git = folder.clone();
-    if let Ok(Some((git_dir, common_dir, _work_tree))) = crate::rt::blocking(move || crate::workspace::git::linked_worktree_dirs(Path::new(&folder_for_git))).await
-        && let Ok(guest_common) = guest_path(&common_dir.to_string_lossy())
-    {
-        let common_host = common_dir.to_string_lossy().into_owned();
-        if !launch.shares.iter().any(|s| s.at == guest_common) {
-            launch.shares.push(Share { host: common_host, at: guest_common, writable: true, members: Vec::new() });
+    // P1-5 / RT3-1: only on direct host-mounted workspaces (NEVER when a Slates CoW volume is
+    // served in `launch.served`), attach a validated linked git worktree's common dir READ-ONLY so
+    // host `.git/hooks`, `.git/config`, and sibling worktrees can never be modified by the guest,
+    // overlaying only this worktree's own admin dir and verified real `objects`/`refs`/`logs`
+    // subdirectories writable for normal git commits.
+    if launch.served.is_empty() {
+        let folder_for_git = folder.clone();
+        if let Ok(Some((git_dir, common_dir, _work_tree))) = crate::rt::blocking(move || crate::workspace::git::linked_worktree_dirs(Path::new(&folder_for_git))).await {
+            attach_linked_worktree_shares(&mut launch, &git_dir, &common_dir);
         }
-        if !git_dir.starts_with(&common_dir)
-            && let Ok(guest_git) = guest_path(&git_dir.to_string_lossy())
-            && !launch.shares.iter().any(|s| s.at == guest_git)
-        {
-            launch.shares.push(Share { host: git_dir.to_string_lossy().into_owned(), at: guest_git, writable: true, members: Vec::new() });
-        }
-        let count: usize = launch.env.iter().rev().find(|(k, _)| k == "GIT_CONFIG_COUNT").and_then(|(_, v)| v.parse().ok()).unwrap_or(0);
-        launch.env.retain(|(k, _)| k != "GIT_CONFIG_COUNT");
-        launch.env.push(("GIT_CONFIG_COUNT".to_owned(), (count.saturating_add(1)).to_string()));
-        launch.env.push((format!("GIT_CONFIG_KEY_{count}"), "worktree.useRelativePaths".to_owned()));
-        launch.env.push((format!("GIT_CONFIG_VALUE_{count}"), "true".to_owned()));
     }
     // P0-2: inject broker-leased credentials by reference (Shards D242): mint fresh 256-bit
     // placeholders into `launch.env` before egress discovery (`reach_of`), never plaintext secrets.
@@ -269,7 +256,7 @@ pub async fn launch(kind: &Kind, spec: &Spec, session: &str, vms: &Microvms, hom
             for host in &grant.toward {
                 let reached = match &launch.egress {
                     Egress::Any => true,
-                    Egress::Only(hosts) => hosts.iter().any(|h| h.split(':').next().is_some_and(|name| name.eq_ignore_ascii_case(host))),
+                    Egress::Only(hosts) => hosts.iter().any(|h| egress_host(h).eq_ignore_ascii_case(egress_host(host))),
                 };
                 anyhow::ensure!(
                     reached,
@@ -382,6 +369,75 @@ pub async fn launch(kind: &Kind, spec: &Spec, session: &str, vms: &Microvms, hom
         reach.session_grouped(claim.clone(), group).await;
     }
     Ok(crate::proc::duplex_of_run(run, image, reach, kept_in, declared, Some(started)))
+}
+
+/// Strip a Windows `\\?\` verbatim prefix before a drive letter so canonicalized host paths pass
+/// Hex's `host_path` validation while staying unchanged on Unix and UNC paths.
+fn host_share_path(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        let mut chars = rest.chars();
+        if matches!((chars.next(), chars.next(), chars.next()), (Some(d), Some(':'), Some('\\' | '/')) if d.is_ascii_alphabetic()) {
+            return rest.to_owned();
+        }
+    }
+    raw.into_owned()
+}
+
+/// Attach a validated linked git worktree's shares to `launch` without ever exposing host
+/// `.git/hooks`, `.git/config`, or sibling worktrees writable, and never bypassing a Slates CoW
+/// `launch.served` volume.
+fn attach_linked_worktree_shares(launch: &mut Launch, git_dir: &Path, common_dir: &Path) {
+    if !launch.served.is_empty() {
+        return;
+    }
+    let common_host = host_share_path(common_dir);
+    let Ok(guest_common) = guest_path(&common_host) else {
+        return;
+    };
+    if !launch.shares.iter().any(|s| s.at == guest_common) {
+        launch.shares.push(Share { host: common_host, at: guest_common, writable: false, members: Vec::new() });
+    }
+    let mut push_writable_dir = |dir: &Path| {
+        if !std::fs::symlink_metadata(dir).is_ok_and(|m| m.file_type().is_dir()) {
+            return;
+        }
+        let host = host_share_path(dir);
+        if let Ok(at) = guest_path(&host)
+            && !launch.shares.iter().any(|s| s.at == at)
+        {
+            launch.shares.push(Share { host, at, writable: true, members: Vec::new() });
+        }
+    };
+    push_writable_dir(git_dir);
+    for sub in ["objects", "refs", "logs"] {
+        let dir = common_dir.join(sub);
+        if std::fs::canonicalize(&dir).ok().as_deref() == Some(dir.as_path()) {
+            push_writable_dir(&dir);
+        }
+    }
+    let count: usize = launch.env.iter().rev().find(|(k, _)| k == "GIT_CONFIG_COUNT").and_then(|(_, v)| v.parse().ok()).unwrap_or(0);
+    launch.env.retain(|(k, _)| k != "GIT_CONFIG_COUNT");
+    launch.env.push(("GIT_CONFIG_COUNT".to_owned(), (count.saturating_add(1)).to_string()));
+    launch.env.push((format!("GIT_CONFIG_KEY_{count}"), "worktree.useRelativePaths".to_owned()));
+    launch.env.push((format!("GIT_CONFIG_VALUE_{count}"), "true".to_owned()));
+}
+
+/// Extract the bare host (stripping optional `:port` and IPv6 `[...]` brackets) from an egress
+/// destination or credential target host so IPv6 literals like `[::1]:443` match cleanly.
+fn egress_host(entry: &str) -> &str {
+    if let Some(rest) = entry.strip_prefix('[') {
+        if let Some((addr, after)) = rest.split_once(']')
+            && (after.is_empty() || after.strip_prefix(':').is_some_and(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit())))
+        {
+            return addr;
+        }
+        return entry;
+    }
+    match entry.rsplit_once(':') {
+        Some((name, port)) if !name.contains(':') && !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) => name,
+        _ => entry,
+    }
 }
 
 /// Its agent's `given` volumes as its launch gives them to its harness `member` (P6.2): each by its name in its
@@ -1574,5 +1630,70 @@ mod tests {
         // One provider's image: its destinations are all its run's.
         assert_eq!(reach_of(builtin_of("claude")?, Some("user:u1"), None, Some(homes.path()), None, &[]), Reach::Whole { why: Whole::OneUse });
         Ok(())
+    }
+
+    #[test]
+    fn rt3_linked_worktree_shares_protects_common_dir_and_skips_served_volumes() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let repo = dir.path().join("repo");
+        std::fs::create_dir_all(&repo)?;
+        let run_git = |args: &[&str]| -> anyhow::Result<()> {
+            let status = std::process::Command::new("git").args(args).current_dir(&repo).status()?;
+            anyhow::ensure!(status.success(), "git {args:?} failed: {status}");
+            Ok(())
+        };
+        run_git(&["init", "-q", "-b", "main"])?;
+        run_git(&["config", "user.email", "test@example.com"])?;
+        run_git(&["config", "user.name", "Test"])?;
+        std::fs::write(repo.join("README.md"), "hi\n")?;
+        run_git(&["add", "README.md"])?;
+        run_git(&["commit", "-qm", "init"])?;
+        run_git(&["worktree", "add", "-q", "-b", "feat", "wt"])?;
+        let wt = repo.join("wt");
+        let (git_dir, common_dir, _) = crate::workspace::git::linked_worktree_dirs(&wt).ok_or_else(|| anyhow::anyhow!("expected real linked worktree"))?;
+
+        // 1. Slates CoW (`launch.served` non-empty) must NEVER mount host git dirs.
+        let wt_s = wt.to_string_lossy().into_owned();
+        let workspace = crate::workspace::Workspace {
+            kind: "volume".into(),
+            over: Some(wt_s.clone()),
+            made: Some(crate::workspace::slates::Made { volume: "0123456789abcdef0123456789abcdef".into(), name: "kiln-wt".into(), mount: String::new(), ..Default::default() }),
+            ..Default::default()
+        };
+        let served_spec = Spec { kind: "codex".into(), cwd: Some(wt_s.clone()), isolation: Some(microvm(None)), workspace: Some(workspace), ..Spec::default() };
+        let mut served_launch = launch_of(kind("codex")?, &served_spec, "harness-codex@sha256:00".into())?;
+        attach_linked_worktree_shares(&mut served_launch, &git_dir, &common_dir);
+        assert!(served_launch.shares.is_empty(), "served Slates launch must never mount host git dirs: {:?}", served_launch.shares);
+        assert!(!served_launch.env.iter().any(|(k, _)| k == "GIT_CONFIG_COUNT"));
+
+        // 2. Non-served host mount mounts common_dir READ-ONLY first, then only git_dir + objects/refs/logs writable.
+        let host_spec = Spec { kind: "codex".into(), cwd: Some(wt_s), isolation: Some(microvm(None)), ..Spec::default() };
+        let mut host_launch = launch_of(kind("codex")?, &host_spec, "harness-codex@sha256:00".into())?;
+        attach_linked_worktree_shares(&mut host_launch, &git_dir, &common_dir);
+        let guest_common = guest_path(&host_share_path(&common_dir)).map_err(anyhow::Error::msg)?;
+        let guest_git = guest_path(&host_share_path(&git_dir)).map_err(anyhow::Error::msg)?;
+        let guest_objects = guest_path(&host_share_path(&common_dir.join("objects"))).map_err(anyhow::Error::msg)?;
+        let guest_refs = guest_path(&host_share_path(&common_dir.join("refs"))).map_err(anyhow::Error::msg)?;
+        let common_idx = host_launch.shares.iter().position(|s| s.at == guest_common).ok_or_else(|| anyhow::anyhow!("missing common_dir share"))?;
+        assert!(!host_launch.shares.get(common_idx).map(|s| s.writable).unwrap_or(true), "common_dir must be read-only");
+        for rw_at in [&guest_git, &guest_objects, &guest_refs] {
+            let idx = host_launch.shares.iter().position(|s| &s.at == rw_at).ok_or_else(|| anyhow::anyhow!("missing writable share {rw_at}"))?;
+            assert!(idx > common_idx, "{rw_at} must be mounted after common_dir");
+            assert!(host_launch.shares.get(idx).map(|s| s.writable).unwrap_or(false), "{rw_at} must be writable");
+        }
+        assert!(!host_launch.shares.iter().any(|s| s.at.ends_with("/hooks") && s.writable), "hooks must never be writable");
+        Ok(())
+    }
+
+    #[test]
+    fn rt3_egress_host_handles_ipv6_brackets_and_ports() {
+        assert_eq!(egress_host("api.anthropic.com:443"), "api.anthropic.com");
+        assert_eq!(egress_host("api.anthropic.com"), "api.anthropic.com");
+        assert_eq!(egress_host("[::1]:443"), "::1");
+        assert_eq!(egress_host("[::1]"), "::1");
+        assert_eq!(egress_host("[2001:db8::1]:8443"), "2001:db8::1");
+        assert_eq!(egress_host("2001:db8::1"), "2001:db8::1");
+        assert_eq!(egress_host("[::1]:bad"), "[::1]:bad");
+        assert!(egress_host("[2001:db8::1]:443").eq_ignore_ascii_case(egress_host("2001:DB8::1")));
     }
 }

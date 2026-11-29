@@ -24,7 +24,7 @@ import { sandboxesRes, type SandboxBrief } from "@/api/microvms";
 import { FacetBox, type Chosen, type Facet } from "@/components/ui/facet-box";
 import { Loadable } from "@/components/ui/loading";
 import { FilterBar, SelectField } from "@/components/ui/misc";
-import { labelOf, useRes } from "@/lib/data";
+import { harnessFamilyRes, labelOf, useRes } from "@/lib/data";
 import { DefRow } from "./definitions";
 import { agentLabel } from "./derive";
 import { useEngineOf } from "./engine-of";
@@ -115,7 +115,8 @@ const vmWords = (v: Vm) => `${agentLabel(v.a)} ${labelOf(v.b.runner)} ${v.b.engi
 
 /** Its sandboxes, its own and its kiln subagents', found and sorted, a card each. */
 function Vms({ agentId }: { agentId: string }) {
-  const list = useAgentList();
+  const familyRes = React.useMemo(() => harnessFamilyRes(agentId), [agentId]);
+  const list = useRes(familyRes).data;
   const a = list.find((x) => x.id === agentId);
   return a ? <VmsOf a={a} list={list} /> : null;
 }
