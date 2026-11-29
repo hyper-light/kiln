@@ -126,6 +126,29 @@ pub fn read_stream(b: Arc<dyn Blobs>, key: String, etag: Option<String>, first: 
     rx
 }
 
+/// One chunk of a checked byte stream, carrying explicit I/O errors so HTTP responders fail the
+/// stream rather than truncating silently.
+#[derive(Debug)]
+pub struct StreamChunk(pub std::io::Result<Bytes>);
+
+impl crate::memory::queue::Weigh for StreamChunk {
+    fn weight(&self) -> usize {
+        match &self.0 {
+            Ok(b) => std::mem::size_of::<Self>().saturating_add(b.len()),
+            Err(_) => std::mem::size_of::<Self>(),
+        }
+    }
+}
+
+/// Like [`read_stream`], propagating every store refusal, ETag drift, blocking-pool failure,
+/// empty mid-range read, or whole-object checksum mismatch as an explicit `std::io::Error`
+/// instead of silently ending the stream short (W2-C Part 1).
+pub fn read_stream_checked(b: Arc<dyn Blobs>, key: String, etag: Option<String>, first: u64, last: u64) -> crate::memory::queue::Receiver<StreamChunk> {
+    let (tx, rx) = crate::memory::queue::places(&crate::memory::owners::CHANNELS, AHEAD);
+    crate::rt::spawn(read_into(b, key, etag, first, last, Ahead::CheckedQueue(tx)));
+    rx
+}
+
 /// [`read_stream`] on an async-channel, for what takes one: CD's providers, whose uploads, and the HTTP
 /// client's streamed bodies they go through, take its receiver (`crate::cd::artifacts::Files::open`). A
 /// deployment's work, not a request's, a websocket's or a runner's path.
@@ -141,6 +164,7 @@ const AHEAD: usize = 4;
 /// Where a read's pieces go ([`read_into`]), each waited for while its reader has no room.
 enum Ahead {
     Queue(crate::memory::queue::Sender<Bytes>),
+    CheckedQueue(crate::memory::queue::Sender<StreamChunk>),
     Channel(async_channel::Sender<Bytes>),
 }
 
@@ -149,7 +173,16 @@ impl Ahead {
     async fn send(&self, piece: Bytes) -> bool {
         match self {
             Self::Queue(tx) => tx.send(piece).await.is_ok(),
+            Self::CheckedQueue(tx) => tx.send(StreamChunk(Ok(piece))).await.is_ok(),
             Self::Channel(tx) => tx.send(piece).await.is_ok(),
+        }
+    }
+
+    /// Propagate a terminal I/O error to checked readers so HTTP bodies fail explicitly instead of
+    /// appearing as a clean EOF.
+    async fn fail(&self, err: std::io::Error) {
+        if let Self::CheckedQueue(tx) = self {
+            let _ = tx.send(StreamChunk(Err(err))).await;
         }
     }
 }
@@ -167,11 +200,13 @@ async fn read_into(b: Arc<dyn Blobs>, key: String, etag: Option<String>, first: 
             Ok(got) => got,
             Err(e) => {
                 tracing::warn!(target: "kiln.blobs", event = "get", key = %key, error = %e, "a read ends short");
+                to.fail(std::io::Error::other(format!("blob {key} read failed at {at}..={end}: {e}"))).await;
                 return;
             }
         };
         if etag.get_or_insert_with(|| meta.etag.clone()) != &meta.etag {
             tracing::warn!(target: "kiln.blobs", event = "get", key = %key, "the object changed while it was read; the read ends short");
+            to.fail(std::io::Error::other(format!("blob {key} changed mid-read (etag mismatch)"))).await;
             return;
         }
         if at == 0 && last.checked_add(1) == Some(meta.size) {
@@ -179,12 +214,14 @@ async fn read_into(b: Arc<dyn Blobs>, key: String, etag: Option<String>, first: 
         }
         let n = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
         if n == 0 {
+            tracing::warn!(target: "kiln.blobs", event = "get", key = %key, at, last, "blob returned zero bytes before end of range");
+            to.fail(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, format!("blob {key} ended short at byte {at} of {last}"))).await;
             return;
         }
         let bytes = Bytes::from(bytes);
         if let Some(h) = whole.take() {
             let piece = bytes.clone();
-            match crate::rt::blocking(move || {
+            match crate::rt::blocking_in(crate::rt::SHARE_FS, move || {
                 let mut h = h;
                 h.update(&piece);
                 h
@@ -192,7 +229,11 @@ async fn read_into(b: Arc<dyn Blobs>, key: String, etag: Option<String>, first: 
             .await
             {
                 Ok(h) => whole = Some(h),
-                Err(_) => return,
+                Err(e) => {
+                    tracing::warn!(target: "kiln.blobs", event = "get", key = %key, error = %format!("{e:#}"), "blocking hash worker failed mid-read");
+                    to.fail(std::io::Error::other(format!("blob {key} hash worker failed: {e:#}"))).await;
+                    return;
+                }
             }
         }
         if let Some(before) = held.replace(bytes)
@@ -202,11 +243,19 @@ async fn read_into(b: Arc<dyn Blobs>, key: String, etag: Option<String>, first: 
         }
         at = at.saturating_add(n);
     }
-    if let (Some(h), Some(e)) = (whole, etag.as_deref())
-        && hex::encode(h.finalize()) != e
-    {
-        tracing::warn!(target: "kiln.blobs", event = "get", key = %key, "damaged: the object's bytes don't hash to its etag; the read ends short");
-        return;
+    if let (Some(h), Some(e)) = (whole, etag.as_deref()) {
+        let got = match crate::rt::blocking_in(crate::rt::SHARE_FS, move || hex::encode(h.finalize())).await {
+            Ok(hex) => hex,
+            Err(err) => {
+                to.fail(std::io::Error::other(format!("blob {key} hash finalize failed: {err:#}"))).await;
+                return;
+            }
+        };
+        if got != e {
+            tracing::warn!(target: "kiln.blobs", event = "get", key = %key, "damaged: the object's bytes don't hash to its etag; the read ends short");
+            to.fail(std::io::Error::new(std::io::ErrorKind::InvalidData, format!("blob {key} checksum mismatch: got {got}, expected {e}"))).await;
+            return;
+        }
     }
     if let Some(last_piece) = held {
         let _ = to.send(last_piece).await;
@@ -362,6 +411,35 @@ mod tests {
             let refused = put_file(b.as_ref(), "big", &other, Some(&sha)).await;
             assert!(matches!(refused, Err(Refusal::BadChecksum { .. })), "{refused:?}");
             assert_eq!(b.head("big").await?.etag, sha, "what it held, it holds still");
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn read_stream_checked_propagates_errors_instead_of_silent_truncation() -> anyhow::Result<()> {
+        crate::rt::block_on(async {
+            let b: Arc<dyn Blobs> = Arc::new(SimBlobs::new(crate::rt::clock(), SimLimits { object: 1 << 30, ..SimLimits::default() }));
+            let payload = b"immutable-binary-payload".to_vec();
+            let sha = crate::util::sha256_hex(&payload);
+            b.put("bin", payload.clone(), Put::default()).await?;
+
+            // Happy path delivers exact bytes.
+            let rx = read_stream_checked(Arc::clone(&b), "bin".into(), Some(sha.clone()), 0, payload.len() as u64 - 1);
+            let mut got = Vec::new();
+            while let Ok(item) = rx.recv().await {
+                got.extend_from_slice(&item.0?);
+            }
+            assert_eq!(got, payload);
+
+            // ETag drift returns an explicit io::Error instead of a clean short EOF.
+            let rx = read_stream_checked(Arc::clone(&b), "bin".into(), Some("0".repeat(64)), 0, payload.len() as u64 - 1);
+            let first = rx.recv().await.map_err(|_| anyhow::anyhow!("stream closed without error"))?;
+            assert!(first.0.is_err(), "expected explicit error on ETag mismatch, got {first:?}");
+
+            // Missing object returns an explicit io::Error instead of empty EOF.
+            let rx = read_stream_checked(Arc::clone(&b), "missing".into(), None, 0, 10);
+            let first = rx.recv().await.map_err(|_| anyhow::anyhow!("stream closed without error"))?;
+            assert!(first.0.is_err(), "expected explicit error on missing key, got {first:?}");
             Ok(())
         })
     }

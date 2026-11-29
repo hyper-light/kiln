@@ -299,8 +299,16 @@ pub struct ActionBody {
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct SwapComponentBody {
+    #[serde(default)]
+    pub name: Option<String>,
     pub source: String,
     pub pin: String,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct RestoreComponentBody {
+    #[serde(default)]
+    pub name: Option<String>,
 }
 
 fn runner_name(info: &Info) -> String {
@@ -635,6 +643,9 @@ pub async fn restore_component(hub: &Arc<Hub>, caller: &Caller, id: &str, name: 
 /// `GET /api/microvm/runners/:name` -> `RunnerMicrovms`
 pub async fn runner(hub: &Arc<Hub>, caller: &Caller, name: &str) -> Result<RunnerMicrovms, Refused> {
     let machine = hub.machine_named(name).unwrap_or_else(|| name.to_owned());
+    if !caller.can("runners.read", &crate::authz::Scope::Runner { runner: machine.clone() }) {
+        return Err((StatusCode::FORBIDDEN, format!("missing runners.read on runner {machine}")));
+    }
     let agent = hub.agents.load().get(&machine).cloned().ok_or_else(|| (StatusCode::NOT_FOUND, format!("unknown runner {name:?}")))?;
     let arch = (!agent.arch.is_empty()).then_some(agent.arch.as_str());
     let target = format!("agent:{machine}");
@@ -824,6 +835,22 @@ mod tests {
             // DELETE /api/microvm/sessions/:id/components/:name -> 409 Conflict (matches swap)
             let restored = restore_component(&hub, &owner, "s-vm", "claude").await;
             assert!(matches!(restored, Err((StatusCode::CONFLICT, _))));
+
+            // GET /api/microvm/runners/:name denies callers without runners.read on box1
+            let other_runner = Caller::with(
+                crate::authz::gate::Kind::User,
+                "viewer-other",
+                Some(crate::authz::Rights { grants: vec![crate::authz::Grant::parse("runners.read@runner:box2").map_err(anyhow::Error::msg)?], custom: HashMap::new() }),
+                None,
+            );
+            assert!(matches!(runner(&hub, &other_runner, "box1").await, Err((StatusCode::FORBIDDEN, _))));
+            let box1_reader = Caller::with(
+                crate::authz::gate::Kind::User,
+                "viewer-box1",
+                Some(crate::authz::Rights { grants: vec![crate::authz::Grant::parse("runners.read@runner:box1").map_err(anyhow::Error::msg)?], custom: HashMap::new() }),
+                None,
+            );
+            assert!(runner(&hub, &box1_reader, "box1").await.is_ok());
 
             // POST /api/microvm/sessions/:id/stop preserves microVM metadata with state="ended"
             let stopped = action(&hub, &owner, "s-vm", "stop", ActionBody::default()).await.map_err(|(_, m)| anyhow::anyhow!(m))?;

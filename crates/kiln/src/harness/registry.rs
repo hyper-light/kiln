@@ -2813,8 +2813,8 @@ impl Registry {
         }
     }
 
-    /// [`Registry::list_away`], once: the store's unended sessions, then those runner processes were
-    /// last known to hold ([`Registry::restore_held`]). Read beside the writer (`Store::*_committed`),
+    /// [`Registry::list_away`], once: the store's unended sessions (`SESSIONS_UNENDED` in
+    /// `conversations.db` is the sole authority). Read beside the writer (`Store::*_committed`),
     /// never behind the runners' feeds queued on it.
     async fn list_away_once(hub: &Arc<Hub>) -> anyhow::Result<()> {
         let Some(st) = hub.harness.convo.clone() else { return Ok(()) };
@@ -2844,13 +2844,6 @@ impl Registry {
         })
         .await??;
         hub.harness.restore_away(hub, away).await;
-        Ok(())
-    }
-
-    /// Bugbash #15: removed in W2-A when hub.rs:4610 call is deleted.
-    /// `SESSIONS_UNENDED` in `conversations.db` is the sole authority for unended sessions;
-    /// `holders.json` must never resurrect closed conversations or clear `closed_at`.
-    pub async fn restore_held(_hub: &Arc<Hub>) -> anyhow::Result<()> {
         Ok(())
     }
 
@@ -7806,9 +7799,8 @@ mod tests {
         })
     }
 
-    /// Ada, 2026-11-13 (production 06:15Z): a session a runner process was last known to hold
     /// Bugbash #15 (M1a, M1e): closing an offline session clears `holders.json`, persists
-    /// `Row::Closed`, and NEVER resurrects on `list_away`, `restore_held`, or runner inventory.
+    /// `Row::Closed`, and NEVER resurrects on `list_away` or runner inventory.
     #[test]
     fn close_offline_session_does_not_resurrect_on_server_restart_or_inventory() -> anyhow::Result<()> {
         crate::rt::block_on(async {
@@ -7829,9 +7821,8 @@ mod tests {
             anyhow::ensure!(store.kept_committed("off-1", 0)?.is_some_and(|k| k.closed_at.is_some()), "durable closed_at written");
             anyhow::ensure!(store.unended_committed(0)?.iter().all(|u| u.id != "off-1"), "absent from unended");
 
-            // Simulate restart `list_away` + `restore_held` + another runner inventory: stays gone.
+            // Simulate restart `list_away` + another runner inventory: stays gone.
             Registry::list_away(&hub).await;
-            Registry::restore_held(&hub).await?;
             hub.put_agent(crate::hub::tests::live_runner("mac", "macos", "aarch64"));
             hub.harness.inventory(&hub, "mac", Some("inst-2"), &["inst-2".into()], Inventory::default()).await;
             anyhow::ensure!(hub.harness.info("off-1").is_none(), "never resurrected after restart/inventory");

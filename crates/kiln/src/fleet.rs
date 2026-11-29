@@ -50,10 +50,16 @@ const OFF_BRANCH_TTL: Duration = Duration::from_secs(10 * 60);
 /// How long a commit the mirror couldn't fetch (not pushed yet, or GitHub out of reach) is left
 /// before it is looked for again.
 const UNKNOWN_TTL: Duration = Duration::from_secs(2 * 60);
-/// Tries of one commit on one machine (a download or a build) before it is left to wait.
-const TRIES: u32 = 2;
-/// Between two tries.
-const RETRY: Duration = Duration::from_secs(30 * 60);
+/// Initial backoff between retry attempts of one commit on one machine (doubles exponentially
+/// per attempt up to `MAX_RETRY` instead of permanently abandoning after 2 tries).
+const RETRY: Duration = Duration::from_secs(5 * 60);
+/// Upper bound on exponential backoff between retries for a machine.
+const MAX_RETRY: Duration = Duration::from_secs(24 * 60 * 60);
+
+fn retry_backoff(attempts: u32) -> Duration {
+    let shift = attempts.saturating_sub(1).min(8);
+    RETRY.saturating_mul(1u32 << shift).min(MAX_RETRY)
+}
 /// A machine whose build found it lacks a tool to build kiln isn't asked to build again for this
 /// long.
 const CANT_BUILD_TTL: Duration = Duration::from_secs(24 * 60 * 60);
@@ -173,7 +179,12 @@ impl Fleet {
     /// [`UNKNOWN_TTL`]: the mirror's fetches say nothing here), a machine that couldn't build asked
     /// again ([`CANT_BUILD_TTL`]). Only those still to come; none while none is.
     pub fn due(&self, now: Instant) -> Option<Instant> {
-        let tries = self.tries.lock().values().filter(|t| t.n < TRIES).filter_map(|t| t.last.checked_add(RETRY)).collect::<Vec<_>>();
+        let tries = self
+            .tries
+            .lock()
+            .values()
+            .filter_map(|t| t.last.checked_add(if t.installed { RETRY } else { retry_backoff(t.n) }))
+            .collect::<Vec<_>>();
         let branches = self
             .on_branch
             .lock()
@@ -232,7 +243,7 @@ impl Fleet {
     }
 
     /// Whether `commit` may be tried on `machine` now; else why not, as the end of a sentence
-    /// about the machine.
+    /// about the machine. Uses exponential backoff up to `MAX_RETRY` instead of permanent abandonment.
     fn may_try(&self, machine: &str, commit: &str) -> Result<(), String> {
         let g = self.tries.lock();
         let Some(t) = g.get(&(machine.to_owned(), commit.to_owned())) else { return Ok(()) };
@@ -242,11 +253,9 @@ impl Fleet {
             return Err(format!("has {s} installed, and takes it once it is idle"));
         }
         let why = t.error.clone().unwrap_or_else(|| "the last try didn't finish".to_owned());
-        if t.n >= TRIES {
-            return Err(format!("couldn't reach {s} in {} tries: {why}", t.n));
-        }
-        if waited < RETRY {
-            return Err(format!("tries {s} again in {} min: {why}", (RETRY - waited).as_secs() / 60 + 1));
+        let backoff = retry_backoff(t.n);
+        if waited < backoff {
+            return Err(format!("tries {s} again in {} min (attempt {}): {why}", (backoff - waited).as_secs() / 60 + 1, t.n));
         }
         Ok(())
     }
@@ -1781,10 +1790,7 @@ mod tests {
 
     /// A Mac's build kept for its platform: what a runner waiting for it then downloads.
     async fn keep_mac_build(hub: &Arc<Hub>) -> anyhow::Result<Binary> {
-        let mut bytes = vec![0u8; 2 << 20];
-        if let Some(head) = bytes.get_mut(..4) {
-            head.copy_from_slice(&[0xcf, 0xfa, 0xed, 0xfe]);
-        }
+        let bytes = crate::updates::fake_executable_for("aarch64-apple-darwin", 0, usize::try_from(crate::updates::MIN_BINARY)?);
         let mut arriving = crate::updates::Arriving::new(&crate::updates::arriving_dir(hub))?;
         arriving.write(&bytes)?;
         crate::updates::keep_built(hub, "aarch64-apple-darwin", &arriving.done()?, "macbook", NEWEST).await
@@ -1831,18 +1837,21 @@ mod tests {
         })
     }
 
-    /// Goal 9: the fleet's loop is due at its own items' times and no other: a try with tries left, a branch lookup's
-    /// verdict running out, a machine that couldn't build asked again; each only while it's still to come.
+    /// Goal 9: the fleet's loop is due at its own items' times and no other: a try backing off
+    /// exponentially (never abandoned permanently), a branch lookup's verdict running out, a
+    /// machine that couldn't build asked again; each only while it's still to come.
     #[test]
     fn g9_the_fleets_due_time_is_its_items_own() {
         let f = Fleet::default();
         let now = Instant::now();
         assert_eq!(f.due(now), None, "nothing tried or looked up: nothing due");
         f.tried("m1", "c1");
-        let last = f.tries.lock().get(&("m1".to_owned(), "c1".to_owned())).map(|t| t.last);
-        assert_eq!(f.due(now), last.and_then(|l| l.checked_add(RETRY)), "a try with tries left: due RETRY after it");
+        let last1 = f.tries.lock().get(&("m1".to_owned(), "c1".to_owned())).map(|t| t.last);
+        assert_eq!(f.due(now), last1.and_then(|l| l.checked_add(RETRY)), "first try: due RETRY after it");
         f.tried("m1", "c1");
-        assert_eq!(f.due(now), None, "out of tries: nothing due");
+        let last2 = f.tries.lock().get(&("m1".to_owned(), "c1".to_owned())).map(|t| t.last);
+        assert_eq!(f.due(now), last2.and_then(|l| l.checked_add(retry_backoff(2))), "second try: due at doubled exponential backoff");
+        f.tries.lock().clear();
         let at = Instant::now();
         f.on_branch.lock().insert("c2".to_owned(), Branch::Off(at));
         assert_eq!(f.due(now), at.checked_add(OFF_BRANCH_TTL), "off the branch: due as that runs out");

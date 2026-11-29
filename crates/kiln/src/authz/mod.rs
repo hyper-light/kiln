@@ -735,8 +735,19 @@ pub static ROUTES: &[Rule] = &[
     // A runner upgraded now, or its policy (`crate::doctor`'s `updates.retry` and `updates.policy`).
     r("POST", "/api/updates/runners/*", "runners.manage", At::Runner(3)),
     r("PUT", "/api/updates/runners/*", "runners.manage", At::Runner(3)),
-    // Agents: the harness, AI sessions, plans, places, voice, model accounts.
+    // Agents: the harness, AI sessions, microVMs/sandboxes, plans, places, voice, model accounts.
     any("/api/harness/**", "agents.run", At::Server),
+    // MicroVM and sandbox inspection/control (`crate::sandbox::api`, matching `ui/src/api/microvms.ts`):
+    // session routes narrow by `harness::lineage` inside each handler; runner inspection requires
+    // `runners.read` scoped to the requested runner.
+    r("GET", "/api/microvm/sessions", "agents.run", At::Server),
+    r("GET", "/api/microvm/sessions/*", "agents.run", At::Server),
+    r("POST", "/api/microvm/sessions/*/components/swap", "agents.run", At::Server),
+    r("POST", "/api/microvm/sessions/*/components/restore", "agents.run", At::Server),
+    r("POST", "/api/microvm/sessions/*/components/*", "agents.run", At::Server),
+    r("DELETE", "/api/microvm/sessions/*/components/*", "agents.run", At::Server),
+    r("POST", "/api/microvm/sessions/*/*", "agents.run", At::Server),
+    r("GET", "/api/microvm/runners/*", "runners.read", At::Runner(3)),
     any("/api/ai-sessions", "agents.run", At::Server),
     any("/api/ai-sessions/**", "agents.run", At::Server),
     // Attached agents and their incidents (docs/ci.md W20-R08 to R10): the handlers narrow by
@@ -1010,9 +1021,18 @@ mod tests {
             (Method::GET, "/api/deploy/apps/web/environments/staging/actions", "runs.read"),
             (Method::POST, "/api/deploy/apps/web/environments/staging/actions", "environments.deploy"),
             (Method::POST, "/api/deploy/environments/staging/move", "environments.manage"),
+            (Method::GET, "/api/microvm/sessions", "agents.run"),
+            (Method::GET, "/api/microvm/sessions/s1", "agents.run"),
+            (Method::POST, "/api/microvm/sessions/s1/pause", "agents.run"),
+            (Method::POST, "/api/microvm/sessions/s1/components/swap", "agents.run"),
+            (Method::POST, "/api/microvm/sessions/s1/components/restore", "agents.run"),
+            (Method::POST, "/api/microvm/sessions/s1/components/claude", "agents.run"),
+            (Method::DELETE, "/api/microvm/sessions/s1/components/claude", "agents.run"),
+            (Method::GET, "/api/microvm/runners/box1", "runners.read"),
         ] {
             assert_eq!(super::rule(&m, &segs(p)).capability, cap, "{m} {p}");
         }
+        assert_eq!(super::rule(&Method::GET, &segs("/api/microvm/runners/box1")).at, At::Runner(3));
         assert!(CAPABILITIES.iter().all(|c| role("owner").unwrap_or_default().contains(c)));
     }
 

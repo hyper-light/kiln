@@ -424,8 +424,24 @@ pub fn is_zombie(pid: u32) -> bool {
     proc_stat(pid).is_some_and(|(state, _)| state == 'Z')
 }
 
-/// Whether `pid` has died and not been reaped yet (only Linux can tell cheaply).
-#[cfg(not(target_os = "linux"))]
+/// Whether `pid` has died and not been reaped yet (macOS: `proc_pidinfo(PROC_PIDTBSDINFO)`
+/// checks `pbi_status == SZOMB (5)` so dead un-reaped processes never permanently fence custody).
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
+pub fn is_zombie(pid: u32) -> bool {
+    use nix::libc;
+    const SZOMB: u32 = 5;
+    let Ok(p) = i32::try_from(pid) else { return false };
+    // SAFETY: all-zero `proc_bsdinfo` is valid for `proc_pidinfo` to populate.
+    let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+    let size = i32::try_from(std::mem::size_of::<libc::proc_bsdinfo>()).unwrap_or(0);
+    // SAFETY: valid buffer of exact size for `PROC_PIDTBSDINFO`.
+    let n = unsafe { libc::proc_pidinfo(p, libc::PROC_PIDTBSDINFO, 0, (&raw mut info).cast(), size) };
+    n == size && info.pbi_status == SZOMB
+}
+
+/// Whether `pid` has died and not been reaped yet (other Unix targets).
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 pub fn is_zombie(_pid: u32) -> bool {
     false
 }

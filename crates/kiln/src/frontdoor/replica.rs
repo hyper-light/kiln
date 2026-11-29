@@ -3209,9 +3209,11 @@ pub fn listen_node_http(addr: &str, upstream: Upstream, local: LocalNode, shutdo
     let bound = std_listener.local_addr()?;
     let door = Arc::new(Door::for_node(upstream, local)?);
     let stop = Shutdown::new();
+    let (guard, closed_flag, closed) = super::proxy::CloseGuard::pair();
     let (sd, parent) = (stop.clone(), shutdown);
     let open = Arc::new(AtomicUsize::new(0));
     crate::rt::spawn(async move {
+        let _guard = guard;
         let listener = match hyper_rt::tcp::TcpListener::from_owned(hyper_rt::tcp::OwnedStream::from(std_listener), 256) {
             Ok(l) => l,
             Err(e) => {
@@ -3246,7 +3248,7 @@ pub fn listen_node_http(addr: &str, upstream: Upstream, local: LocalNode, shutdo
             });
         }
     });
-    Ok(Some(Listening { stop, bound }))
+    Ok(Some(Listening { stop, closed_flag, closed, bound }))
 }
 
 fn target(uri: &http::Uri) -> String {

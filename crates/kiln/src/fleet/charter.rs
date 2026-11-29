@@ -520,9 +520,8 @@ pub(crate) fn local_inventory(dir: &std::path::Path, ca: &[u8], machine: &str) -
         return read();
     }
     let local = crate::frontdoor::replica::local_node().filter(|n| n.machine == machine);
-    let mgr = crate::convo::raft::runner_global()
+    let mgr = crate::convo::raft::global()
         .filter(|m| m.node_name() == machine)
-        .or_else(|| crate::convo::raft::server_global().filter(|m| m.node_name() == machine))
         .or_else(|| local.as_ref()?.convo_raft.clone())
         .context("cannot attest an unopened session manager")?;
     let mut names: BTreeSet<_> = mgr.historical_name_inventory()?.into_iter().collect();

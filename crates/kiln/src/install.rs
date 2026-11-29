@@ -218,12 +218,9 @@ pub(crate) fn say(msg: impl AsRef<str>) {
     }
 }
 
-/// Copy the running executable to `dest` atomically (no-op if it already is `dest`).
-pub(crate) fn place_binary(dest: &Path) -> anyhow::Result<()> {
-    let exe = std::env::current_exe()?;
-    if exe.canonicalize().ok() == dest.canonicalize().ok() {
-        return Ok(());
-    }
+/// Copy `src` to `dest` atomically with fail-fast pre-rename macOS code signing and
+/// cross-platform Windows rename-aside rollback (W2-C Part 1).
+pub(crate) fn atomic_replace_binary(src: &Path, dest: &Path, build_for_sign: Option<&str>) -> anyhow::Result<()> {
     let dir = dest.parent().map(Path::to_path_buf).unwrap_or_else(|| PathBuf::from("."));
     std::fs::create_dir_all(&dir)?;
     // Old binaries moved aside by an earlier upgrade (Windows), once nothing runs them any more.
@@ -236,19 +233,61 @@ pub(crate) fn place_binary(dest: &Path) -> anyhow::Result<()> {
         }
     }
     let tmp = dest.with_extension(format!("new.{}", std::process::id()));
-    std::fs::copy(&exe, &tmp).with_context(|| format!("copy to {}", tmp.display()))?;
+    std::fs::copy(src, &tmp).with_context(|| format!("copy {} to {}", src.display(), tmp.display()))?;
+    if let Ok(f) = std::fs::File::open(&tmp) {
+        let _ = f.sync_all();
+    }
     crate::os::make_executable(&tmp)?;
-    sign_placed(&tmp, dest);
-    if let Err(e) = std::fs::rename(&tmp, dest) {
-        // Windows cannot replace a running executable, but it can rename it out of the way.
+    // Sign the staged temp file BEFORE `rename_into_place` (with explicit `--identifier` so the
+    // Mach-O signature is valid for `dest` regardless of temp filename). On signing failure,
+    // remove `tmp` so `dest` is NEVER overwritten with an unsigned binary.
+    if let Some(build) = build_for_sign
+        && let Err(e) = crate::os::macsign::sign_as(&tmp, dest, build)
+    {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e).with_context(|| format!("sign {}", dest.display()));
+    }
+    rename_into_place(&tmp, dest)?;
+    Ok(())
+}
+
+/// Atomically move `tmp` over `dest`. On Windows where a running `.exe` cannot be overwritten
+/// directly, moves `dest` aside to `.old-<pid>` first and GUARANTEES rollback of `.old-<pid>`
+/// back to `dest` if moving `tmp` into place fails.
+pub(crate) fn rename_into_place(tmp: &Path, dest: &Path) -> anyhow::Result<()> {
+    rename_into_place_with(tmp, dest, |a, b| std::fs::rename(a, b))
+}
+
+fn rename_into_place_with<F>(tmp: &Path, dest: &Path, mut do_rename: F) -> anyhow::Result<()>
+where
+    F: FnMut(&Path, &Path) -> std::io::Result<()>,
+{
+    if let Err(first_err) = do_rename(tmp, dest) {
         let aside = dest.with_extension(format!("old-{}", std::process::id()));
-        if !dest.exists() || std::fs::rename(dest, &aside).is_err() {
-            let _ = std::fs::remove_file(&tmp);
-            return Err(e).with_context(|| format!("replace {}", dest.display()));
+        if !dest.exists() || do_rename(dest, &aside).is_err() {
+            let _ = std::fs::remove_file(tmp);
+            return Err(first_err).with_context(|| format!("replace {}", dest.display()));
         }
-        std::fs::rename(&tmp, dest).with_context(|| format!("replace {}", dest.display()))?;
+        if let Err(second_err) = do_rename(tmp, dest) {
+            // Roll back immediately so `dest` is never left deleted on disk.
+            if let Err(rb_err) = do_rename(&aside, dest) {
+                tracing::error!(dest = %dest.display(), aside = %aside.display(), error = %rb_err, "failed to restore previous binary after replace failure");
+            }
+            let _ = std::fs::remove_file(tmp);
+            return Err(second_err).with_context(|| format!("replace {} (previous binary restored)", dest.display()));
+        }
     }
     Ok(())
+}
+
+/// Copy the running executable to `dest` atomically (no-op if it already is `dest`).
+pub(crate) fn place_binary(dest: &Path) -> anyhow::Result<()> {
+    let exe = std::env::current_exe()?;
+    if exe.canonicalize().ok() == dest.canonicalize().ok() {
+        return Ok(());
+    }
+    let build = crate::updates::own_build_blocking();
+    atomic_replace_binary(&exe, dest, Some(&build))
 }
 
 /// The binary's folder on the user's PATH, so `kiln` works in every new terminal: on Windows in
@@ -1260,17 +1299,9 @@ fn ensure_launcher(unit: &str, bin: &Path) -> anyhow::Result<PathBuf> {
     let tmp = launcher.with_extension(format!("new.{}", std::process::id()));
     std::fs::copy(bin, &tmp).with_context(|| format!("copy {} to {}", bin.display(), tmp.display()))?;
     crate::os::make_executable(&tmp)?;
-    sign_placed(&tmp, &launcher);
-    std::fs::rename(&tmp, &launcher).with_context(|| format!("install {}", launcher.display()))?;
+    rename_into_place(&tmp, &launcher)?;
+    crate::os::macsign::sign_as(&launcher, &launcher, &crate::updates::own_build_blocking()).with_context(|| format!("sign {}", launcher.display()))?;
     Ok(launcher)
-}
-
-/// On a Mac with kiln's signing identity (`kiln signing setup`), the copy about to become `dest`
-/// signed with it, so macOS knows it as the program it let onto the local network before.
-fn sign_placed(tmp: &Path, dest: &Path) {
-    if let Err(e) = crate::os::macsign::sign_as(tmp, dest, &crate::updates::own_build_blocking()) {
-        say(format!("couldn't sign {} as kiln ({e:#}): macOS may ask again before it reaches the server", dest.display()));
-    }
 }
 
 /// A launchd job running `kiln supervise -- …` at load (login, or boot for a daemon), from the
@@ -2560,5 +2591,32 @@ mod tests {
         );
         let server = ["supervise", "--", "server"].map(str::to_owned);
         assert_eq!(install_command(&Install { unit: "kiln", args: &server, ..i }), "kiln install --on machine");
+    }
+
+    #[test]
+    fn rename_into_place_restores_previous_binary_on_second_rename_failure() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let dest = dir.path().join("kiln.exe");
+        let tmp = dir.path().join("kiln.new");
+        std::fs::write(&dest, b"previous-good-binary")?;
+        std::fs::write(&tmp, b"new-binary")?;
+
+        // Simulate Windows busy-exe: first rename(tmp -> dest) fails, rename(dest -> aside) succeeds,
+        // second rename(tmp -> dest) fails, so rollback MUST restore aside -> dest.
+        let mut calls = 0usize;
+        let res = rename_into_place_with(&tmp, &dest, |from, to| {
+            calls += 1;
+            match calls {
+                1 => Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "running exe locked")),
+                2 => std::fs::rename(from, to),
+                3 => Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "antivirus lock on tmp")),
+                4 => std::fs::rename(from, to),
+                _ => Err(std::io::Error::other(format!("unexpected rename call {calls}"))),
+            }
+        });
+        assert!(res.is_err(), "replace failure must propagate error");
+        assert_eq!(std::fs::read(&dest)?, b"previous-good-binary", "previous binary must be restored after rollback");
+        assert!(!tmp.exists(), "temp file must be cleaned up on failure");
+        Ok(())
     }
 }

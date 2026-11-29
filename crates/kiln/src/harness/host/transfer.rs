@@ -41,30 +41,63 @@ pub(crate) enum Effect {
 }
 
 impl Host {
+    #[allow(clippy::disallowed_methods)] // (b) bounded exponential retry on dropped transfer frames
     async fn native_phase(&self, manifest: &crate::harness::mail::TransferManifest, event: TransferUp, offering: bool, cancel: Option<&crate::rt::Shutdown>) -> Result<State, String> {
         use futures::FutureExt as _;
+        use std::time::{Duration, Instant};
         let inbox = self.inbox.as_ref().ok_or_else(|| "native handover records are unavailable".to_owned())?;
         let mut offering = offering;
         let mut event = event;
         if matches!(event, TransferUp::Abort { .. }) { self.native_aborting(manifest).await?; }
         let _ = crate::harness::handing::post_transfer(&event).await;
+        // Strictly below blue's handover socket read timeout (`bluegreen::HANDOVER_IO_TIMEOUT`) so
+        // server ownership decisions fail fast before the local handover channel times out.
+        let phase_budget = crate::bluegreen::HANDOVER_IO_TIMEOUT.saturating_sub(Duration::from_secs(15)).max(Duration::from_secs(5));
+        let deadline = Instant::now() + phase_budget;
+        let mut retry_delay = Duration::from_secs(1);
         loop {
             let changed = self.changed.listen();
             let (state, revision) = match inbox.transfer_observed(&manifest.session).await {
                 Ok((Some(state), revision)) if state.manifest == *manifest => (state, revision),
-                _ => { changed.await; continue; }
+                _ => {
+                    if Instant::now() >= deadline {
+                        return Err("native handover metadata timed out waiting for server ownership decision; source remains fenced".into());
+                    }
+                    let wait = retry_delay.min(deadline.saturating_duration_since(Instant::now()));
+                    futures::select_biased! {
+                        () = changed.fuse() => {}
+                        () = crate::rt::sleep(wait).fuse() => {
+                            let _ = crate::harness::handing::post_transfer(&event).await;
+                            retry_delay = (retry_delay * 2).min(Duration::from_secs(15));
+                        }
+                    }
+                    continue;
+                }
             };
             if matches!(state.phase, Phase::Committed | Phase::Aborted | Phase::Active) || (offering && state.phase == Phase::Offered) { return Ok(state); }
+            if Instant::now() >= deadline {
+                return Err("native handover timed out waiting for authoritative server ownership confirmation; source remains fenced".into());
+            }
             let cancellable = offering;
             let cancellation = async move { match cancel.filter(|_| cancellable) { Some(cancel) => cancel.cancelled().await, None => futures::future::pending().await } };
+            let wait = retry_delay.min(deadline.saturating_duration_since(Instant::now()));
             futures::select_biased! {
                 () = cancellation.fuse() => {
                     self.native_aborting(manifest).await?;
                     offering = false;
                     event = TransferUp::Abort { manifest: manifest.clone() };
                     let _ = crate::harness::handing::post_transfer(&event).await;
+                    retry_delay = Duration::from_secs(1);
                 },
-                result = inbox.transfer_changed(&manifest.session, revision).fuse() => if result.is_err() { changed.await; },
+                result = inbox.transfer_changed(&manifest.session, revision).fuse() => {
+                    if result.is_err() {
+                        let _ = crate::rt::timeout(wait, changed).await;
+                    }
+                }
+                () = crate::rt::sleep(wait).fuse() => {
+                    let _ = crate::harness::handing::post_transfer(&event).await;
+                    retry_delay = (retry_delay * 2).min(Duration::from_secs(15));
+                }
             }
         }
     }
@@ -170,9 +203,9 @@ impl Host {
                 if destination.is_some() {
                     let outcome = self.native_phase(&manifest, TransferUp::Abort { manifest: manifest.clone() }, false, None).await?;
                     if outcome.phase != Phase::Aborted {
-                        // A verified destination now owns the attempt. Returning an ordinary
-                        // failure would let the caller resume a second native writer.
-                        return futures::future::pending().await;
+                        // A verified destination now owns the attempt; keep the native fence in
+                        // place and return an explicit error instead of deadlocking the caller.
+                        return Err("native destination committed custody; source remains durably fenced".into());
                     }
                 } else { state.phase = Phase::Aborted; inbox.save_transfer(&state).await.map_err(|e| e.to_string())?; }
                 self.clear_native_fence(&manifest, Role::Source)?;
@@ -258,6 +291,13 @@ impl Host {
 
     pub(crate) async fn move_in_prepared(&self, prepared: NativeImport) -> anyhow::Result<()> {
         let NativeImport { mut saved, mut handed, input, _guard, _charge } = prepared;
+        if self.is_closed_committed(&saved.id) {
+            tracing::info!(session = %saved.id, "refusing move_in_prepared for session with durable close tombstone");
+            if let Some(h) = handed {
+                super::stop_process(h.process.pid);
+            }
+            return Ok(());
+        }
         let manifest = saved.mail.clone();
         if let Some(manifest) = &manifest {
             saved.epoch = manifest.destination_epoch;
@@ -391,9 +431,36 @@ impl Host {
                     effect = Effect::Progress { recover: true };
                 }
             }
-            // Refusal is not proof that an earlier offer/adopt could not have committed. The
-            // exact phase remains durable and fenced until authoritative Abort/Commit.
-            TransferDown::Refused { .. } => {},
+            // Refusal of a pre-offer source attempt (`Role::Source` in `Phase::Prepared`) means no
+            // destination ever received custody, so abort cleanly. Refusal of an un-committed
+            // destination `Adopt` (`Role::Destination` in `Prepared`/`Offered`/`Imported`) is also
+            // terminal so green fails fast instead of waiting out the handover read timeout.
+            // Refusal of a terminal `Abort` (`Role::Source` in `Phase::Aborting`) with a terminal
+            // non-transient refusal code wakes waiters immediately as aborted/refused.
+            TransferDown::Refused { attempt, code } => {
+                use crate::harness::mail::TransferRefusal;
+                let mut after = None;
+                while let Ok(Some((key, mut state))) = inbox.transfer_next(after).await {
+                    after = Some(key);
+                    if state.manifest.attempt != *attempt {
+                        continue;
+                    }
+                    let fail_fast = (state.role == Role::Source && state.phase == Phase::Prepared)
+                        || (state.role == Role::Destination && matches!(state.phase, Phase::Prepared | Phase::Offered | Phase::Imported))
+                        || (state.role == Role::Source
+                            && state.phase == Phase::Aborting
+                            && matches!(code, TransferRefusal::Stale | TransferRefusal::Reused | TransferRefusal::Unsupported));
+                    if fail_fast {
+                        tracing::warn!(session = %state.manifest.session, %attempt, role = ?state.role, phase = ?state.phase, ?code, "server refused native handover; failing fast to Aborted");
+                        state.phase = Phase::Aborted;
+                        if inbox.save_transfer(&state).await.is_ok() {
+                            effect = Effect::Progress { recover: false };
+                        }
+                        break;
+                    }
+                }
+                self.changed.notify();
+            }
         }
         crate::harness::handing::transfer_answer(answer);
         Ok(effect)

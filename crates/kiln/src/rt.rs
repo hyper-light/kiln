@@ -1285,6 +1285,13 @@ impl<T> Future for JoinHandle<T> {
     }
 }
 
+/// Box a spawned future in its own frame before wrapping it in `abortable` / `CatchUnwind` so debug
+/// builds never duplicate a large future state machine across stack frames on a 2 MiB shard stack.
+#[inline(never)]
+fn pin_send<F: Future + Send + 'static>(fut: F) -> Pin<Box<dyn Future<Output = F::Output> + Send>> {
+    Box::pin(fut)
+}
+
 /// Run `fut` as its own task: on the current shard when called from one, otherwise on the next
 /// shard round-robin. A panic ends only that task (hyper-rt catches it; the handle reports `Err`).
 /// The caller's place is the task's spawn site, which the watchdog names should it hold its shard.
@@ -1295,7 +1302,7 @@ where
     F::Output: Send + 'static,
 {
     let (tx, rx) = futures::channel::oneshot::channel();
-    let (fut, abort) = futures::future::abortable(fut);
+    let (fut, abort) = futures::future::abortable(pin_send(fut));
     let _ = spawn_boxed(Box::pin(async move {
         if let Ok(v) = fut.await {
             let _ = tx.send(v);
@@ -1343,7 +1350,7 @@ where
     F::Output: Send + 'static,
 {
     let (tx, rx) = futures::channel::oneshot::channel();
-    let (fut, abort) = futures::future::abortable(fut);
+    let (fut, abort) = futures::future::abortable(pin_send(fut));
     let slot = handoff(Box::pin(async move {
         if let Ok(v) = fut.await {
             let _ = tx.send(v);
@@ -1460,6 +1467,7 @@ where
     anyhow::ensure!(!on_shard(), "block_on called from inside the runtime");
     rt()?;
     let (tx, mut rx) = hyper_rt::sync::oneshot::<anyhow::Result<T>>().map_err(|e| anyhow::anyhow!("oneshot: {e}"))?;
+    let fut = pin_send(fut);
     let _ = spawn_boxed(Box::pin(async move {
         // A panic says what it was (a failed assertion, in a test), rather than leaving it lost on
         // the thread that ran it.

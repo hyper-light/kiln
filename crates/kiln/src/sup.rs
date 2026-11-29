@@ -4,6 +4,7 @@
 
 use std::future::Future;
 use std::panic::AssertUnwindSafe;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -11,6 +12,13 @@ use futures::FutureExt;
 use parking_lot::Mutex;
 use serde::Serialize;
 use crate::rt::{JoinHandle, Shutdown};
+
+type ChildFuture = Pin<Box<dyn Future<Output = anyhow::Result<()>> + Send>>;
+
+#[inline(never)]
+fn box_child<Fut: Future<Output = anyhow::Result<()>> + Send + 'static>(fut: Fut) -> ChildFuture {
+    Box::pin(fut)
+}
 
 pub const HEALTHY_AFTER: Duration = Duration::from_secs(60);
 const MIN_BACKOFF: Duration = Duration::from_millis(250);
@@ -88,50 +96,62 @@ where
 {
     let reg = reg.clone();
     let name = name.to_owned();
+    // Box each child future behind one non-generic supervision loop so debug builds never stack
+    // multiple copies of large subsystem futures across `sup::spawn` + `abortable` + `spawn_spread_joined`
+    // and overflow a 2 MiB hyper-rt shard stack.
+    let make: Box<dyn FnMut() -> ChildFuture + Send> = Box::new(move || box_child(make()));
     // A service the process keeps, placed round-robin over the shards rather than on the one that
     // starts it (goal 9, plan 01a1a87b2cec step 3).
-    crate::rt::spawn_spread_joined(async move {
-        let mut backoff = MIN_BACKOFF;
-        loop {
-            reg.update(&name, |c| {
-                c.state = "running";
-                c.since_unix = crate::util::now_unix();
-            });
-            let started = Instant::now();
-            let fut = AssertUnwindSafe(make()).catch_unwind();
-            let outcome = futures::select_biased! {
-                () = cancel.cancelled().fuse() => {
-                    reg.update(&name, |c| c.state = "stopped");
-                    return;
-                }
-                r = fut.fuse() => r,
-            };
-            let err = match outcome {
-                Ok(Ok(())) => {
-                    reg.update(&name, |c| c.state = "finished");
-                    tracing::info!(child = %name, "supervised task finished");
-                    return;
-                }
-                Ok(Err(e)) => format!("{e:#}"),
-                Err(p) => format!("panic: {}", panic_message(p.as_ref())),
-            };
-            if started.elapsed() >= HEALTHY_AFTER {
-                backoff = MIN_BACKOFF;
-            }
-            tracing::error!(child = %name, error = %err, retry_in = ?backoff, "supervised task failed; restarting");
-            reg.update(&name, |c| {
-                c.state = "restarting";
-                c.restarts += 1;
-                c.last_error = Some(err);
-            });
-            crate::metrics::global().supervisor_restarts.inc();
-            if !cancel.sleep(jitter(backoff)).await {
+    crate::rt::spawn_spread_joined(supervise_loop(reg, name, cancel, make))
+}
+
+#[allow(clippy::disallowed_methods)] // (b) a supervised task's restart, jittered doubling backoff
+async fn supervise_loop(
+    reg: Registry,
+    name: String,
+    cancel: Shutdown,
+    mut make: Box<dyn FnMut() -> ChildFuture + Send>,
+) {
+    let mut backoff = MIN_BACKOFF;
+    loop {
+        reg.update(&name, |c| {
+            c.state = "running";
+            c.since_unix = crate::util::now_unix();
+        });
+        let started = Instant::now();
+        let fut = AssertUnwindSafe(make()).catch_unwind();
+        let outcome = futures::select_biased! {
+            () = cancel.cancelled().fuse() => {
                 reg.update(&name, |c| c.state = "stopped");
                 return;
             }
-            backoff = (backoff * 2).min(MAX_BACKOFF);
+            r = fut.fuse() => r,
+        };
+        let err = match outcome {
+            Ok(Ok(())) => {
+                reg.update(&name, |c| c.state = "finished");
+                tracing::info!(child = %name, "supervised task finished");
+                return;
+            }
+            Ok(Err(e)) => format!("{e:#}"),
+            Err(p) => format!("panic: {}", panic_message(p.as_ref())),
+        };
+        if started.elapsed() >= HEALTHY_AFTER {
+            backoff = MIN_BACKOFF;
         }
-    })
+        tracing::error!(child = %name, error = %err, retry_in = ?backoff, "supervised task failed; restarting");
+        reg.update(&name, |c| {
+            c.state = "restarting";
+            c.restarts += 1;
+            c.last_error = Some(err);
+        });
+        crate::metrics::global().supervisor_restarts.inc();
+        if !cancel.sleep(jitter(backoff)).await {
+            reg.update(&name, |c| c.state = "stopped");
+            return;
+        }
+        backoff = (backoff * 2).min(MAX_BACKOFF);
+    }
 }
 
 /// Spawn a one-shot task whose panic is logged instead of silently lost, placed and named as [`spawn`]'s
@@ -141,17 +161,20 @@ pub fn spawn_guarded<Fut>(name: &'static str, fut: Fut) -> JoinHandle<()>
 where
     Fut: Future<Output = anyhow::Result<()>> + Send + 'static,
 {
+    let fut = box_child(fut);
     // Placed round-robin over the shards, as [`spawn`]'s are.
-    crate::rt::spawn_spread_joined(async move {
-        match AssertUnwindSafe(fut).catch_unwind().await {
-            Ok(Ok(())) => {}
-            Ok(Err(e)) => tracing::warn!(task = name, error = %format!("{e:#}"), "task failed"),
-            Err(p) => {
-                crate::metrics::global().panics_caught.inc();
-                tracing::error!(task = name, panic = %panic_message(p.as_ref()), "task panicked; contained");
-            }
+    crate::rt::spawn_spread_joined(guarded_run(name, fut))
+}
+
+async fn guarded_run(name: &'static str, fut: ChildFuture) {
+    match AssertUnwindSafe(fut).catch_unwind().await {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => tracing::warn!(task = name, error = %format!("{e:#}"), "task failed"),
+        Err(p) => {
+            crate::metrics::global().panics_caught.inc();
+            tracing::error!(task = name, panic = %panic_message(p.as_ref()), "task panicked; contained");
         }
-    })
+    }
 }
 
 /// Panics injected on purpose: kiln's code never panics (clippy denies every way to), so these are
@@ -256,5 +279,13 @@ mod tests {
             }
             anyhow::Ok(())
         })
+    }
+
+    #[test]
+    fn supervise_loop_boxes_child_futures_to_stay_small_on_shard_stacks() {
+        let make: Box<dyn FnMut() -> ChildFuture + Send> = Box::new(|| box_child(async { Ok(()) }));
+        let fut = supervise_loop(Registry::default(), "test".into(), Shutdown::new(), make);
+        let sz = std::mem::size_of_val(&fut);
+        assert!(sz <= 2048, "supervise_loop future grew to {sz} bytes (must box child futures to stay off shard stacks)");
     }
 }

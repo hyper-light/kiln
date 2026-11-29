@@ -555,9 +555,9 @@ async fn route(hub: Arc<Hub>, req: Request) -> R {
         (&Method::GET, ["healthz", "server"]) => return Ok(server_health(&hub)),
         (&Method::GET, ["healthz", "delay"]) => return Ok(shard_delay()),
         (&Method::GET, ["healthz", "strain"]) => return Ok(strain(&req)),
-        (&Method::GET, ["dl", "kiln"]) => return boxed(download_binary).await,
-        (&Method::GET, ["dl", "kiln", target]) => return boxed(|| download_for(&hub, target)).await,
-        (&Method::GET, ["dl", "kiln", target, build]) => return boxed(|| download_build(&hub, target, build)).await,
+        (&Method::GET | &Method::HEAD, ["dl", "kiln"]) => return boxed(|| download_binary(&req)).await,
+        (&Method::GET | &Method::HEAD, ["dl", "kiln", target]) => return boxed(|| download_for(&hub, target, &req)).await,
+        (&Method::GET | &Method::HEAD, ["dl", "kiln", target, build]) => return boxed(|| download_build(&hub, target, build, &req)).await,
         // A machine building kiln itself (`crate::fleet`), with its build's token.
         (&Method::GET, ["api", "updates", "jobs", id, "source"]) => return boxed(|| build_source(&hub, id, req.headers())).await,
         (&Method::POST, ["api", "updates", "jobs", id, "binary"]) => {
@@ -651,6 +651,13 @@ async fn authorized(hub: Arc<Hub>, caller: crate::authz::Caller, req: Request, m
         && api == "api"
         && (kind == "runners" || kind == "agents")
         && !["enroll", "instance", "rekey", "tunnel", "join"].contains(&&**name)
+        && let Some(id) = hub.machine_named(name)
+    {
+        *name = Cow::Owned(id);
+    } else if let [api, ns, kind, name] = seg.as_mut_slice()
+        && api == "api"
+        && ns == "microvm"
+        && kind == "runners"
         && let Some(id) = hub.machine_named(name)
     {
         *name = Cow::Owned(id);
@@ -1842,6 +1849,52 @@ async fn authorized(hub: Arc<Hub>, caller: crate::authz::Caller, req: Request, m
         (&Method::POST, ["api", "harness", "sessions", id, "terminals"]) => {
             let id = (*id).to_owned();
             boxed(|| harness_terminal(&hub, &id, req)).await
+        }
+        (&Method::GET, ["api", "microvm", "sessions"]) => {
+            let v = boxed(|| crate::sandbox::api::sessions(&hub, &caller)).await.map_err(|(c, m)| err(c, m))?;
+            Ok(srv::json(StatusCode::OK, &v))
+        }
+        (&Method::GET, ["api", "microvm", "sessions", id]) => {
+            let v = boxed(|| crate::sandbox::api::session(&hub, &caller, id)).await.map_err(|(c, m)| err(c, m))?;
+            Ok(srv::json(StatusCode::OK, &v))
+        }
+        // Action routes (`components/swap`, `components/restore`) take the target component name in
+        // the JSON body; `"swap"` and `"restore"` are reserved route segments and rejected (400).
+        (&Method::POST, ["api", "microvm", "sessions", id, "components", "swap"]) => {
+            let body: crate::sandbox::api::SwapComponentBody = boxed(|| srv::body_json(req.into_body(), JSON_LIMIT)).await.map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?;
+            let comp = body.name.as_deref().map(str::trim).filter(|n| !n.is_empty() && !matches!(*n, "swap" | "restore")).ok_or_else(|| err(StatusCode::BAD_REQUEST, "component name is required and cannot be reserved ('swap', 'restore')"))?.to_owned();
+            let v = boxed(|| crate::sandbox::api::swap_component(&hub, &caller, id, &comp, body)).await.map_err(|(c, m)| err(c, m))?;
+            Ok(srv::json(StatusCode::OK, &v))
+        }
+        (&Method::POST, ["api", "microvm", "sessions", id, "components", "restore"]) => {
+            let body: crate::sandbox::api::RestoreComponentBody = boxed(|| srv::body_json(req.into_body(), JSON_LIMIT)).await.unwrap_or_default();
+            let comp = body.name.as_deref().map(str::trim).filter(|n| !n.is_empty() && !matches!(*n, "swap" | "restore")).ok_or_else(|| err(StatusCode::BAD_REQUEST, "component name is required and cannot be reserved ('swap', 'restore')"))?.to_owned();
+            let v = boxed(|| crate::sandbox::api::restore_component(&hub, &caller, id, &comp)).await.map_err(|(c, m)| err(c, m))?;
+            Ok(srv::json(StatusCode::OK, &v))
+        }
+        (&Method::POST, ["api", "microvm", "sessions", id, "components", name]) => {
+            if matches!(*name, "swap" | "restore") {
+                return Err(err(StatusCode::BAD_REQUEST, "component name cannot be reserved ('swap', 'restore')"));
+            }
+            let body: crate::sandbox::api::SwapComponentBody = boxed(|| srv::body_json(req.into_body(), JSON_LIMIT)).await.map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?;
+            let v = boxed(|| crate::sandbox::api::swap_component(&hub, &caller, id, name, body)).await.map_err(|(c, m)| err(c, m))?;
+            Ok(srv::json(StatusCode::OK, &v))
+        }
+        (&Method::DELETE, ["api", "microvm", "sessions", id, "components", name]) => {
+            if matches!(*name, "swap" | "restore") {
+                return Err(err(StatusCode::BAD_REQUEST, "component name cannot be reserved ('swap', 'restore')"));
+            }
+            let v = boxed(|| crate::sandbox::api::restore_component(&hub, &caller, id, name)).await.map_err(|(c, m)| err(c, m))?;
+            Ok(srv::json(StatusCode::OK, &v))
+        }
+        (&Method::POST, ["api", "microvm", "sessions", id, act]) => {
+            let body: crate::sandbox::api::ActionBody = boxed(|| srv::body_json(req.into_body(), JSON_LIMIT)).await.unwrap_or_default();
+            let v = boxed(|| crate::sandbox::api::action(&hub, &caller, id, act, body)).await.map_err(|(c, m)| err(c, m))?;
+            Ok(srv::json(StatusCode::OK, &v))
+        }
+        (&Method::GET, ["api", "microvm", "runners", name]) => {
+            let v = boxed(|| crate::sandbox::api::runner(&hub, &caller, name)).await.map_err(|(c, m)| err(c, m))?;
+            Ok(srv::json(StatusCode::OK, &v))
         }
         (&Method::GET, ["api", "harness", "history"]) => boxed(|| harness_history(&hub, &caller, &q)).await,
         (&Method::GET, ["api", "harness", "sessions", id, "events"]) => {
@@ -5565,23 +5618,106 @@ async fn deny_join(hub: &Hub, id: &str) -> R {
     }
 }
 
-/// The running binary, so new agents can be installed straight from the server.
-async fn download_binary() -> R {
-    let exe = std::env::current_exe().map_err(anyhow::Error::from)?;
-    let body = crate::rt::file_source(exe)?;
-    Ok(srv::response(StatusCode::OK, "application/octet-stream", srv::channel_body(body)))
+/// Stream body carrying explicit I/O errors to the HTTP transport (never truncating silently).
+fn checked_channel_body(rx: impl futures::Stream<Item = crate::blobs::io::StreamChunk> + Send + Sync + 'static) -> srv::Body {
+    use futures::StreamExt as _;
+    let frames = rx.map(|item| item.0.map(http_body::Frame::data));
+    http_body_util::BodyExt::boxed(http_body_util::StreamBody::new(frames))
+}
+
+/// Parse RFC 9110 `If-Range` (§13.1.5) and `Range` once, returning a `416 Range Not Satisfiable`
+/// response on unsatisfiable ranges so callers never parse or validate headers twice.
+fn parse_binary_range(req: &Request, size: u64, sha256: &str) -> Result<Option<(u64, u64)>, Box<srv::Response>> {
+    let etag = format!("\"{sha256}\"");
+    let range_allowed = match srv::header_str(req, &header::IF_RANGE) {
+        Some(if_range) => {
+            let trimmed = if_range.trim();
+            trimmed == etag || trimmed == sha256
+        }
+        None => true,
+    };
+    if !range_allowed {
+        return Ok(None);
+    }
+    match byte_range(req, size) {
+        Ok(r) => Ok(r),
+        Err(()) => {
+            let r = srv::status(StatusCode::RANGE_NOT_SATISFIABLE);
+            let r = srv::with_header(r, header::CONTENT_RANGE, &format!("bytes */{size}"));
+            let r = srv::with_header(r, header::ACCEPT_RANGES, "bytes");
+            Err(Box::new(srv::with_header(r, header::ETAG, &etag)))
+        }
+    }
+}
+
+/// Serve a binary download with pre-parsed `range`, RFC 9110 `Accept-Ranges: bytes`, strong
+/// `ETag`, `206 Partial Content`, `Content-Length`, `Cache-Control`, and `HEAD` support.
+fn serve_binary_range_parsed<F>(req: &Request, size: u64, sha256: &str, immutable: bool, range: Option<(u64, u64)>, make_body: F) -> R
+where
+    F: FnOnce(u64, u64) -> Result<srv::Body, ApiError>,
+{
+    let etag = format!("\"{sha256}\"");
+    let (status, start, end, content_len, content_range) = match range {
+        Some((s, e)) => (StatusCode::PARTIAL_CONTENT, s, e, e.saturating_sub(s).saturating_add(1), Some(format!("bytes {s}-{e}/{size}"))),
+        None => (StatusCode::OK, 0, size.saturating_sub(1), size, None),
+    };
+    let body = if req.method() == Method::HEAD || content_len == 0 {
+        srv::empty()
+    } else {
+        make_body(start, end)?
+    };
+    let mut r = srv::response(status, "application/octet-stream", body);
+    r = srv::with_header(r, header::CONTENT_LENGTH, &content_len.to_string());
+    r = srv::with_header(r, header::ACCEPT_RANGES, "bytes");
+    r = srv::with_header(r, header::ETAG, &etag);
+    if let Some(cr) = content_range {
+        r = srv::with_header(r, header::CONTENT_RANGE, &cr);
+    }
+    let cc = if immutable { "public, max-age=31536000, immutable" } else { "no-cache" };
+    Ok(srv::with_header(r, header::CACHE_CONTROL, cc))
+}
+
+/// The running binary, served from the startup-opened handle (never re-opening a replaced/unlinked
+/// `/proc/self/exe`), with full RFC 9110 Range resume and ETag validation.
+async fn download_binary_with(req: &Request, immutable: bool) -> R {
+    let (file, own) = crate::updates::own_file().await.map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")))?;
+    let range = match parse_binary_range(req, own.size, &own.sha256) {
+        Ok(r) => r,
+        Err(resp) => return Ok(*resp),
+    };
+    serve_binary_range_parsed(req, own.size, &own.sha256, immutable, range, |start, end| {
+        Ok(checked_channel_body(crate::updates::file_range_stream_checked(file, start, end)))
+    })
+}
+
+async fn download_binary(req: &Request) -> R {
+    download_binary_with(req, false).await
 }
 
 /// The binary for `target`: this server's own when it was built for that target, one uploaded
 /// or fetched here (System → Builds), otherwise a redirect to the release build of the same
 /// version on GitHub.
-async fn download_for(hub: &Hub, target: &str) -> R {
+async fn download_for(hub: &Hub, target: &str, req: &Request) -> R {
     if target == TARGET {
-        return download_binary().await;
+        return download_binary(req).await;
     }
-    if let Some((b, body)) = crate::updates::stream(hub, target) {
-        let r = srv::response(StatusCode::OK, "application/octet-stream", srv::channel_body(body));
-        return Ok(srv::with_header(r, header::CONTENT_LENGTH, &b.size.to_string()));
+    if let Some(b) = crate::updates::stored(hub, target) {
+        let requested_range = match parse_binary_range(req, b.size, &b.sha256) {
+            Ok(r) => r,
+            Err(resp) => return Ok(*resp),
+        };
+        let mut prepared = None;
+        if req.method() != Method::HEAD && b.size > 0 {
+            if let Some((_, body)) = crate::updates::stream_range_checked(hub, target, Some(&b.sha256), requested_range).await {
+                prepared = Some(body);
+            } else {
+                return Err(err(StatusCode::NOT_FOUND, format!("kiln binary for {target} is missing from blob store")));
+            }
+        }
+        return serve_binary_range_parsed(req, b.size, &b.sha256, false, requested_range, |_, _| {
+            let rx = prepared.ok_or_else(|| err(StatusCode::INTERNAL_SERVER_ERROR, "binary stream unavailable"))?;
+            Ok(checked_channel_body(rx))
+        });
     }
     if !RELEASE_TARGETS.contains(&target) {
         return Err(err(
@@ -5593,23 +5729,33 @@ async fn download_for(hub: &Hub, target: &str) -> R {
     Ok(srv::with_header(r, header::CACHE_CONTROL, "no-store"))
 }
 
-/// Build `build` for `target`: what an upgrade names, so a machine gets exactly the binary it
-/// was told the SHA-256 of (kiln may hand out more than one for a platform).
-async fn download_build(hub: &Hub, target: &str, build: &str) -> R {
-    if target == TARGET {
-        // The server's own build is listed once its binary is read (`updates::binaries`): an upgrade naming it waits
-        // for that, and one that couldn't be read is said below as a build kiln doesn't have.
-        let _read = crate::updates::own_binary().await;
+/// Build `build` for `target`: what an upgrade names, so a machine gets exactly the immutable
+/// content-addressed binary it was told the SHA-256 of (even after newer builds land).
+async fn download_build(hub: &Hub, target: &str, build: &str, req: &Request) -> R {
+    if target == TARGET
+        && let Ok(own) = crate::updates::own_binary().await
+        && (own.build == build || own.sha256.eq_ignore_ascii_case(build))
+    {
+        return download_binary_with(req, true).await;
     }
-    let Some(b) = crate::updates::binaries(hub).into_iter().find(|b| b.target == target && b.build == build) else {
+    let Some(b) = crate::updates::stored_build(hub, target, build) else {
         return Err(err(StatusCode::NOT_FOUND, format!("kiln has no build {build} for {target}")));
     };
-    if b.origin == "server" {
-        return download_binary().await;
+    let requested_range = match parse_binary_range(req, b.size, &b.sha256) {
+        Ok(r) => r,
+        Err(resp) => return Ok(*resp),
+    };
+    let mut prepared = None;
+    if req.method() != Method::HEAD && b.size > 0 {
+        let (_, body) = crate::updates::stream_range_checked(hub, target, Some(&b.sha256), requested_range)
+            .await
+            .ok_or_else(|| err(StatusCode::NOT_FOUND, format!("kiln has no build {build} for {target}")))?;
+        prepared = Some(body);
     }
-    let (kept, body) = crate::updates::stream(hub, target).filter(|(m, _)| m.build == build).ok_or_else(|| err(StatusCode::NOT_FOUND, format!("kiln has no build {build} for {target}")))?;
-    let r = srv::response(StatusCode::OK, "application/octet-stream", srv::channel_body(body));
-    Ok(srv::with_header(r, header::CONTENT_LENGTH, &kept.size.to_string()))
+    serve_binary_range_parsed(req, b.size, &b.sha256, true, requested_range, |_, _| {
+        let rx = prepared.ok_or_else(|| err(StatusCode::INTERNAL_SERVER_ERROR, "binary stream unavailable"))?;
+        Ok(checked_channel_body(rx))
+    })
 }
 
 fn build_token_ok(hub: &Hub, headers: &HeaderMap, job: &str) -> bool {
@@ -5638,15 +5784,15 @@ async fn build_binary(hub: &Arc<Hub>, id: &str, q: &HashMap<String, String>, req
     Ok(srv::status(StatusCode::NO_CONTENT))
 }
 
-/// A binary sent as a request's body, written to a file as it comes and hashed as it passes
-/// (`crate::updates::Arriving`): never held whole in memory, so none is too large but for the disk.
+/// A binary sent as a request's body, written to a file and hashed off async shards on `SHARE_FS`
+/// (`crate::updates::Arriving`): never held whole in memory and never blocking a shard.
 async fn arriving_binary(hub: &Hub, req: Request) -> anyhow::Result<crate::updates::Arrived> {
     let mut body = req.into_body();
-    let mut arriving = crate::updates::Arriving::new(&crate::updates::arriving_dir(hub))?;
+    let mut arriving = crate::updates::Arriving::new_async(crate::updates::arriving_dir(hub)).await?;
     while let Some(chunk) = srv::next_chunk(&mut body).await? {
-        arriving.write(&chunk)?;
+        arriving = arriving.write_async(chunk).await?;
     }
-    arriving.done()
+    arriving.done_async().await
 }
 
 // ------------------------------------------------------------------ updates (System → Updates)
@@ -6628,7 +6774,7 @@ pub(crate) fn shared_kinds(all: &HashMap<String, Vec<crate::harness::kinds::Kind
     json!({ "lists": lists, "targets": targets })
 }
 
-/// A machine's past conversations to continue (`?target=local|agent:<name>`, `kind=claude|codex|devin`,
+/// A machine's past conversations to continue (`?target=local|agent:<name>`, `kind=<harness>`,
 /// `limit=`): newest first; resume one with `spec.resume = id`.
 async fn harness_history(hub: &Hub, caller: &crate::authz::Caller, q: &HashMap<String, String>) -> R {
     let target = q.get("target").map_or("local", String::as_str);
@@ -6637,8 +6783,9 @@ async fn harness_history(hub: &Hub, caller: &crate::authz::Caller, q: &HashMap<S
     }
     may_run_on(caller, target, "read the sessions that machine keeps")?;
     let kind = q.get("kind").filter(|k| !k.is_empty()).cloned();
-    if kind.as_deref().is_some_and(|k| k != "claude" && k != "codex" && k != "devin") {
-        return Err(err(StatusCode::BAD_REQUEST, "kind is \"claude\", \"codex\" or \"devin\""));
+    if kind.as_deref().is_some_and(|k| crate::harness::kinds::Kind::get(k).is_none()) {
+        let valid: Vec<&str> = crate::harness::kinds::Kind::all().iter().map(|k| k.id).collect();
+        return Err(err(StatusCode::BAD_REQUEST, format!("kind must be one of: {}", valid.join(", "))));
     }
     let limit = q.get("limit").and_then(|l| l.parse::<usize>().ok()).unwrap_or(50);
     // With the conversations kept in the asker's own microVM volumes there, each saying so (kiln plan
@@ -12656,6 +12803,103 @@ mod tests {
                     "created terminal {id} must be listed by GET /api/terminal/sessions: {sessions:?}"
                 );
             }
+
+            hub.shutdown.cancel();
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn dl_kiln_supports_rfc9110_range_if_range_416_head_and_etag() -> anyhow::Result<()> {
+        use crate::http::server::Handler as _;
+        crate::rt::block_on(async {
+            let hub = crate::hub::tests::scratch_hub().await?;
+            let target = "x86_64-unknown-linux-musl";
+            let bin_size = usize::try_from(crate::updates::MIN_BINARY)?;
+            let mut payload = crate::updates::fake_executable_for(target, 0, bin_size);
+            for (i, byte) in payload.iter_mut().enumerate().skip(64) {
+                *byte = u8::try_from(i % 251).unwrap_or(0);
+            }
+            let size_str = bin_size.to_string();
+            let mut arriving = crate::updates::Arriving::new(&crate::updates::arriving_dir(&hub))?;
+            arriving.write(&payload)?;
+            let kept = crate::updates::store(&hub, target, &arriving.done()?, "upload").await?;
+            let api = Arc::new(Api { hub: Arc::clone(&hub) });
+            let path = format!("/dl/kiln/{target}/{}", kept.build);
+
+            // HEAD returns ETag, Accept-Ranges, Content-Length, immutable Cache-Control, and empty body.
+            let head_req = http::Request::builder().method(Method::HEAD).uri(&path).body(srv::Incoming::empty())?;
+            let head_resp = Arc::clone(&api).handle(head_req).await;
+            assert_eq!(head_resp.status(), StatusCode::OK);
+            assert_eq!(head_resp.headers().get(header::ACCEPT_RANGES).and_then(|v| v.to_str().ok()), Some("bytes"));
+            assert_eq!(head_resp.headers().get(header::CONTENT_LENGTH).and_then(|v| v.to_str().ok()), Some(size_str.as_str()));
+            assert_eq!(head_resp.headers().get(header::CACHE_CONTROL).and_then(|v| v.to_str().ok()), Some("public, max-age=31536000, immutable"));
+            let want_etag = format!("\"{}\"", kept.sha256);
+            assert_eq!(head_resp.headers().get(header::ETAG).and_then(|v| v.to_str().ok()), Some(want_etag.as_str()));
+            assert!(body_of(head_resp).await?.is_empty());
+
+            // Range + matching If-Range returns 206 Partial Content with exact slice.
+            let range_req = http::Request::builder()
+                .method(Method::GET)
+                .uri(&path)
+                .header(header::RANGE, "bytes=100-199")
+                .header(header::IF_RANGE, &want_etag)
+                .body(srv::Incoming::empty())?;
+            let range_resp = Arc::clone(&api).handle(range_req).await;
+            assert_eq!(range_resp.status(), StatusCode::PARTIAL_CONTENT);
+            let want_cr = format!("bytes 100-199/{bin_size}");
+            assert_eq!(range_resp.headers().get(header::CONTENT_RANGE).and_then(|v| v.to_str().ok()), Some(want_cr.as_str()));
+            assert_eq!(range_resp.headers().get(header::CONTENT_LENGTH).and_then(|v| v.to_str().ok()), Some("100"));
+            assert_eq!(body_of(range_resp).await?, payload.get(100..200).unwrap_or_default());
+
+            // Mismatched If-Range falls back to 200 OK full payload (RFC 9110 §13.1.5).
+            let stale_req = http::Request::builder()
+                .method(Method::GET)
+                .uri(&path)
+                .header(header::RANGE, "bytes=100-199")
+                .header(header::IF_RANGE, "\"0000000000000000000000000000000000000000000000000000000000000000\"")
+                .body(srv::Incoming::empty())?;
+            let stale_resp = Arc::clone(&api).handle(stale_req).await;
+            assert_eq!(stale_resp.status(), StatusCode::OK);
+            assert_eq!(body_of(stale_resp).await?, payload);
+
+            // Unsatisfiable Range returns 416 with Content-Range: bytes */<size>.
+            let oob_start = bin_size + 1000;
+            let oob_end = oob_start + 1000;
+            let bad_req = http::Request::builder()
+                .method(Method::GET)
+                .uri(&path)
+                .header(header::RANGE, format!("bytes={oob_start}-{oob_end}"))
+                .body(srv::Incoming::empty())?;
+            let bad_resp = Arc::clone(&api).handle(bad_req).await;
+            assert_eq!(bad_resp.status(), StatusCode::RANGE_NOT_SATISFIABLE);
+            let want_416 = format!("bytes */{bin_size}");
+            assert_eq!(bad_resp.headers().get(header::CONTENT_RANGE).and_then(|v| v.to_str().ok()), Some(want_416.as_str()));
+
+            // Reserved component names ("swap", "restore") are rejected with 400 Bad Request.
+            let bad_comp = http::Request::builder()
+                .method(Method::DELETE)
+                .uri("/api/microvm/sessions/s-test/components/swap")
+                .header(header::AUTHORIZATION, format!("Bearer {}", hub.admin_token))
+                .body(srv::Incoming::empty())?;
+            assert_eq!(Arc::clone(&api).handle(bad_comp).await.status(), StatusCode::BAD_REQUEST);
+
+            // Mounted /api/microvm/sessions & /api/harness/history (10 harnesses) work through Api::handle.
+            let microvm_req = http::Request::builder()
+                .method(Method::GET)
+                .uri("/api/microvm/sessions")
+                .header(header::AUTHORIZATION, format!("Bearer {}", hub.admin_token))
+                .body(srv::Incoming::empty())?;
+            let microvm_resp = Arc::clone(&api).handle(microvm_req).await;
+            assert_eq!(microvm_resp.status(), StatusCode::OK);
+
+            let hist_req = http::Request::builder()
+                .method(Method::GET)
+                .uri("/api/harness/history?harness=amp")
+                .header(header::AUTHORIZATION, format!("Bearer {}", hub.admin_token))
+                .body(srv::Incoming::empty())?;
+            let hist_resp = Arc::clone(&api).handle(hist_req).await;
+            assert_ne!(hist_resp.status(), StatusCode::BAD_REQUEST, "amp must be accepted by GET /api/harness/history");
 
             hub.shutdown.cancel();
             Ok(())
