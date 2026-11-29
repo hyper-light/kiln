@@ -230,14 +230,19 @@ impl Relay {
 
     /// A chunk from a runner: kept when it's a decoder's configuration, sent on to each viewer.
     pub fn chunk(&self, machine: &str, id: &str, data: Vec<u8>) {
+        self.chunk_bytes(machine, id, Bytes::from(data));
+    }
+
+    /// Zero-copy chunk relay using shared [`Bytes`]: each viewer receives an O(1) ref-counted handle
+    /// without copying payload bytes.
+    pub fn chunk_bytes(&self, machine: &str, id: &str, data: Bytes) {
         let Some(live) = self.get(id).filter(|l| l.machine == machine) else { return };
-        let data = Bytes::from(data);
         match (data.first(), data.get(1)) {
             (Some(b'c'), Some(b'a')) => *live.audio.lock() = Some(data.clone()),
             (Some(b'c'), _) => *live.video.lock() = Some(data.clone()),
             _ => {}
         }
-        live.send(&ToViewer::Chunk(data));
+        live.send_chunk(data);
     }
 
     /// An event from a runner (its JSON, as `crate::wire::payload` read it), read as what a page is
@@ -533,6 +538,20 @@ impl Live {
             Err(async_channel::TrySendError::Closed(_)) => false,
         });
         let _ = slow;
+    }
+
+    /// Zero-copy chunk fan-out: moves `data` directly when a single viewer is attached, and uses
+    /// O(1) `Bytes::clone` refcount bumps for multiple viewers.
+    fn send_chunk(&self, data: Bytes) {
+        let mut viewers = self.viewers.lock();
+        if viewers.len() == 1 {
+            let keep = viewers.first().is_some_and(|(_, tx)| !matches!(tx.try_send(ToViewer::Chunk(data)), Err(async_channel::TrySendError::Closed(_))));
+            if !keep {
+                viewers.clear();
+            }
+            return;
+        }
+        viewers.retain(|(_, tx)| !matches!(tx.try_send(ToViewer::Chunk(data.clone())), Err(async_channel::TrySendError::Closed(_))));
     }
 
     /// What a viewer asks of the stream, to its runner.

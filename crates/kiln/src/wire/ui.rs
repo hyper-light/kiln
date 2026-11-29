@@ -768,16 +768,96 @@ impl StreamSaid {
     }
 }
 
-/// The server's WebRTC to a stream's viewer: whether it can, its answer to the viewer's offer (or
-/// why not), and its peer gone.
-#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+/// A STUN/TURN ICE server advertised to a stream viewer alongside `can: true`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WebrtcIceServer {
+    pub urls: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub username: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credential: Option<String>,
+}
+
+/// A Trickle ICE candidate (RFC 8838 / W3C `RTCIceCandidateInit`), deserializable from either an
+/// object (`{candidate, sdpMid?, sdpMLineIndex?}`) or a plain candidate string.
+#[derive(Debug, Clone, Default, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct WebrtcCandidate {
+    pub candidate: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sdp_mid: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sdp_m_line_index: Option<u16>,
+}
+
+impl<'de> Deserialize<'de> for WebrtcCandidate {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Wire {
+            Plain(String),
+            #[serde(rename_all = "camelCase")]
+            Init {
+                candidate: String,
+                #[serde(default)]
+                sdp_mid: Option<String>,
+                #[serde(default)]
+                sdp_m_line_index: Option<u16>,
+            },
+        }
+        match Wire::deserialize(deserializer)? {
+            Wire::Plain(candidate) => Ok(Self { candidate, sdp_mid: None, sdp_m_line_index: None }),
+            Wire::Init { candidate, sdp_mid, sdp_m_line_index } => Ok(Self { candidate, sdp_mid, sdp_m_line_index }),
+        }
+    }
+}
+
+/// The server's WebRTC to a stream's viewer: whether it can (with optional ICE servers), its
+/// answer to the viewer's offer, trickled candidates, or why it failed / went away.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[cfg_attr(test, derive(ts_rs::TS))]
-#[serde(rename_all = "snake_case")]
-pub enum WebrtcDown {
-    Can(bool),
-    Answer(String),
-    Error(String),
-    Gone(String),
+#[serde(rename_all = "camelCase")]
+pub struct WebrtcDown {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub can: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional, type = "Array<{ urls: Array<string>; username?: string; credential?: string }>"))]
+    pub ice_servers: Option<Vec<WebrtcIceServer>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub answer: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional, type = "{ candidate: string; sdpMid?: string; sdpMLineIndex?: number }"))]
+    pub candidate: Option<WebrtcCandidate>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub gone: Option<String>,
+}
+
+impl WebrtcDown {
+    pub fn can(can: bool, ice_servers: Vec<WebrtcIceServer>) -> Self {
+        Self { can: Some(can), ice_servers: (!ice_servers.is_empty()).then_some(ice_servers), ..Self::default() }
+    }
+
+    pub fn answer(sdp: String) -> Self {
+        Self { answer: Some(sdp), ..Self::default() }
+    }
+
+    pub fn candidate(candidate: WebrtcCandidate) -> Self {
+        Self { candidate: Some(candidate), ..Self::default() }
+    }
+
+    pub fn error(msg: String) -> Self {
+        Self { error: Some(msg), ..Self::default() }
+    }
+
+    pub fn gone(why: String) -> Self {
+        Self { gone: Some(why), ..Self::default() }
+    }
 }
 
 /// What comes up a live page's socket: what its person did, what they ask of the stream, and their
@@ -798,7 +878,8 @@ pub struct StreamUp {
     pub webrtc: Option<WebrtcUp>,
 }
 
-/// A viewer's side of WebRTC: its offer, whether its peer shows the stream, its peer closed.
+/// A viewer's side of WebRTC: its offer, trickled ICE candidate, whether its peer shows the stream,
+/// its peer closed.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[cfg_attr(test, derive(ts_rs::TS))]
 pub struct WebrtcUp {
@@ -811,6 +892,9 @@ pub struct WebrtcUp {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
     pub close: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional, type = "{ candidate: string; sdpMid?: string; sdpMLineIndex?: number }"))]
+    pub candidate: Option<WebrtcCandidate>,
 }
 
 /// What goes down a deployment's log socket (`/api/cd/apps/:app/resources/:key/logs/ws`): its pods'
@@ -999,6 +1083,56 @@ mod tests {
         let stamped = SessionDown { frame: SessionFrame::Stream { id: "e1".into(), text: "x".into() }, rev: Some(7) };
         assert_eq!(serde_json::from_str::<SessionDown>(&stamped.text())?, stamped);
         assert!(serde_json::from_str::<SessionDown>(r#"{"t":"hologram"}"#).is_err(), "a tag it doesn't have");
+        Ok(())
+    }
+
+    #[test]
+    fn webrtc_wire_preserves_legacy_json_and_accepts_ice_servers_and_trickle_candidates() -> anyhow::Result<()> {
+        // Legacy shapes remain byte-for-byte compatible.
+        assert_eq!(StreamDown::Webrtc { webrtc: WebrtcDown::can(true, Vec::new()) }.text(), r#"{"webrtc":{"can":true}}"#);
+        assert_eq!(StreamDown::Webrtc { webrtc: WebrtcDown::answer("v=0".into()) }.text(), r#"{"webrtc":{"answer":"v=0"}}"#);
+        assert_eq!(StreamDown::Webrtc { webrtc: WebrtcDown::error("no".into()) }.text(), r#"{"webrtc":{"error":"no"}}"#);
+        assert_eq!(StreamDown::Webrtc { webrtc: WebrtcDown::gone("bye".into()) }.text(), r#"{"webrtc":{"gone":"bye"}}"#);
+        // Optional iceServers advertised alongside can: true.
+        let with_ice = StreamDown::Webrtc {
+            webrtc: WebrtcDown::can(
+                true,
+                vec![WebrtcIceServer { urls: vec!["stun:stun.example:3478".into()], username: None, credential: None }],
+            ),
+        }
+        .text();
+        assert_eq!(with_ice, r#"{"webrtc":{"can":true,"iceServers":[{"urls":["stun:stun.example:3478"]}]}}"#);
+        // Trickle ICE candidates accepted in both RTCIceCandidateInit object form and plain string form.
+        let obj = stream_up(r#"{"webrtc":{"candidate":{"candidate":"candidate:1 1 udp 1 127.0.0.1 9 typ host","sdpMid":"0","sdpMLineIndex":0}}}"#);
+        assert_eq!(
+            obj,
+            Ok(Up::Frame(StreamUp {
+                webrtc: Some(WebrtcUp {
+                    candidate: Some(WebrtcCandidate {
+                        candidate: "candidate:1 1 udp 1 127.0.0.1 9 typ host".into(),
+                        sdp_mid: Some("0".into()),
+                        sdp_m_line_index: Some(0),
+                    }),
+                    ..WebrtcUp::default()
+                }),
+                ..StreamUp::default()
+            }))
+        );
+        let plain = stream_up(r#"{"webrtc":{"candidate":"candidate:1 1 udp 1 127.0.0.1 9 typ host"}}"#);
+        assert_eq!(
+            plain,
+            Ok(Up::Frame(StreamUp {
+                webrtc: Some(WebrtcUp {
+                    candidate: Some(WebrtcCandidate {
+                        candidate: "candidate:1 1 udp 1 127.0.0.1 9 typ host".into(),
+                        sdp_mid: None,
+                        sdp_m_line_index: None,
+                    }),
+                    ..WebrtcUp::default()
+                }),
+                ..StreamUp::default()
+            }))
+        );
         Ok(())
     }
 }

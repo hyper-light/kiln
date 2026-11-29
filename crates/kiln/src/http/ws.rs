@@ -61,6 +61,16 @@ pub fn accept_limited(
     handshake(req, limits(max_message), true)
 }
 
+/// [`accept_limited`], declining `permessage-deflate` (RFC 7692): for streams carrying already-compressed
+/// video/audio chunks (H.264/VP8/VP9/AV1/Opus), where zlib level-6 burns CPU for zero compression gain
+/// and exposes a CRIME side-channel. Reads [`COMMANDS_READ`] and writes [`SOCKET_WRITE`] at a time.
+pub fn accept_limited_plain(
+    req: Request,
+    max_message: usize,
+) -> Result<(Response, impl Future<Output = anyhow::Result<WebSocket>> + Send + 'static), Refused> {
+    handshake(req, limits(max_message).read_buffer_size(COMMANDS_READ).write_buffer_size(SOCKET_WRITE), false)
+}
+
 /// What a socket whose peer sends people's commands reads at a time: a TLS record's most (RFC 8446 §5.1, 2^14
 /// bytes of plaintext), what one read of a TLS connection hands over. tungstenite's default, 128 KiB, is made
 /// up front for every socket: 1.8 MB for the agent pages' sockets in the lab's realistic profile, whose
@@ -778,5 +788,25 @@ mod tests {
             anyhow::ensure!(read() == 3, "after a message it asked once more, then waited: {} reads", read());
             Ok(())
         })
+    }
+
+    #[test]
+    fn accept_limited_plain_declines_permessage_deflate_even_when_offered() -> anyhow::Result<()> {
+        let req = http::Request::builder()
+            .uri("/api/harness/sessions/s1/streams/v1/ws")
+            .header(header::CONNECTION, "Upgrade")
+            .header(header::UPGRADE, "websocket")
+            .header(header::SEC_WEBSOCKET_VERSION, "13")
+            .header(header::SEC_WEBSOCKET_KEY, "dGhlIHNhbXBsZSBub25jZQ==")
+            .header(header::SEC_WEBSOCKET_EXTENSIONS, "permessage-deflate; client_max_window_bits")
+            .body(kiln_http::Incoming::empty())?;
+        let (resp, _upgrade) = accept_limited_plain(req, 1 << 20).map_err(|r| anyhow::anyhow!("refused: {}", r.reason))?;
+        anyhow::ensure!(resp.status() == StatusCode::SWITCHING_PROTOCOLS, "status: {}", resp.status());
+        anyhow::ensure!(
+            resp.headers().get(header::SEC_WEBSOCKET_EXTENSIONS).is_none(),
+            "plain WS must decline permessage-deflate, got: {:?}",
+            resp.headers().get(header::SEC_WEBSOCKET_EXTENSIONS)
+        );
+        Ok(())
     }
 }
