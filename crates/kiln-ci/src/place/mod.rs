@@ -33,6 +33,7 @@ pub mod line;
 pub mod link;
 pub mod msg;
 pub mod owner;
+pub mod redirect;
 pub mod runner;
 
 #[cfg(test)]

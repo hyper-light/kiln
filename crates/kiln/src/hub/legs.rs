@@ -377,6 +377,42 @@ impl Legs {
         placement.hash(&mut h);
         h.finish()
     }
+
+    /// Selects the healthiest connected same-OS + same-arch peer when `req.local_name` is under
+    /// headroom pressure, reading the LB kernel's lock-free room and `1/1024` (`SPEED_ONE`)
+    /// slowness views (zero locks, `hot.toml` compliant) and converting slowness into permille
+    /// before ranking candidates. `describe` returns `(name, os, arch, connected)` for each agent.
+    #[allow(dead_code)] // Wired by W2-A fleet redirect path.
+    pub(crate) fn redirect_peer<A>(
+        &self,
+        req: &kiln_ci::place::redirect::RedirectRequest<'_>,
+        agents: &HashMap<String, Arc<A>>,
+        describe: impl Fn(&A) -> (&str, &str, &str, bool),
+    ) -> Option<kiln_ci::place::redirect::Redirect> {
+        let mut candidates = Vec::with_capacity(agents.len());
+        for a in agents.values() {
+            let (name, os, arch, connected) = describe(a);
+            let Some(&r) = self.ids.get(name) else { continue };
+            let Some(view) = self.lb.view(lb::RunnerId(r)) else { continue };
+            let slowness = self.lb.slowness_of(lb::RunnerId(r));
+            let pressure_pm = if slowness <= lb::SPEED_ONE {
+                0
+            } else {
+                u32::try_from(u64::from(slowness).saturating_mul(1_000) / u64::from(lb::SPEED_ONE)).unwrap_or(u32::MAX)
+            };
+            candidates.push(kiln_ci::place::redirect::PeerCandidate {
+                name,
+                os,
+                arch,
+                free_cpu_milli: view[0],
+                free_mem_bytes: view[1],
+                pressure_pm,
+                alarmed: view[0] == 0 && slowness > lb::SPEED_ONE,
+                connected,
+            });
+        }
+        kiln_ci::place::redirect::select_same_platform_redirect(req, &candidates)
+    }
 }
 
 #[cfg(test)]
@@ -511,6 +547,68 @@ mod tests {
         // b leaves the fleet.
         agents.remove("b");
         anyhow::ensure!(legs.pick(key, [1000, 0, 0, 0], &agents, |r| &r.name, |r| r.ok).is_none(), "picked a runner gone");
+        Ok(())
+    }
+
+    #[test]
+    fn redirect_peer_converts_q10_slowness_to_permille_and_picks_calm_measured_peers() -> anyhow::Result<()> {
+        let mut legs = Legs::default();
+        let gib = 1u64 << 30;
+        let agents: HashMap<String, Arc<(&str, &str, &str, bool)>> = [
+            ("local", ("local", "linux", "amd64", true)),
+            ("calm-measured", ("calm-measured", "linux", "amd64", true)),
+            ("calm-busy-zero-cpu", ("calm-busy-zero-cpu", "linux", "amd64", true)),
+            ("slowed", ("slowed", "linux", "amd64", true)),
+            ("alarmed-peer", ("alarmed-peer", "linux", "amd64", true)),
+            ("mac-idle", ("mac-idle", "macos", "arm64", true)),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_owned(), Arc::new(v)))
+        .collect();
+
+        // Calm measured peer reports slowness == SPEED_ONE (1024): MUST convert to 0‰ pressure
+        // (not 1024‰) and MUST be picked even when local is mildly pressured at 1010‰!
+        legs.hint("calm-measured", &FastWord { room: [8_000, 16 * gib, 0, 0], slowness: lb::SPEED_ONE, measured: 1, ..word(8) });
+        // Calm measured peer temporarily at 0 free CPU has slowness == 1024 (not alarmed; still won't fit 2000m CPU,
+        // and even for 0m CPU it stays eligible because slowness <= SPEED_ONE).
+        legs.hint("calm-busy-zero-cpu", &FastWord { room: [0, 16 * gib, 0, 0], slowness: lb::SPEED_ONE, measured: 1, ..word(0) });
+        // Pressured peer at 1.5x (1536 in 1/1024 units -> 1500‰).
+        legs.hint("slowed", &FastWord { room: [12_000, 32 * gib, 0, 0], slowness: lb::SPEED_ONE * 3 / 2, measured: 1, ..word(12) });
+        // Alarmed peer at 0 free CPU and 2x slowness (2048 in 1/1024 units).
+        legs.hint("alarmed-peer", &FastWord { room: [0, 32 * gib, 0, 0], slowness: lb::SPEED_ONE * 2, whole: false, measured: 1, ..word(0) });
+        // Wrong OS peer.
+        legs.hint("mac-idle", &FastWord { room: [16_000, 64 * gib, 0, 0], slowness: 0, ..word(16) });
+
+        let req = kiln_ci::place::redirect::RedirectRequest {
+            local_name: "local",
+            local_os: "linux",
+            local_arch: "amd64",
+            local_pressure_pm: 1_010,
+            local_alarmed: false,
+            need_cpu_milli: 2_000,
+            need_mem_bytes: 2 * gib,
+        };
+        let pick = legs.redirect_peer(&req, &agents, |r| (r.0, r.1, r.2, r.3));
+        anyhow::ensure!(
+            pick.as_ref().map(|r| r.peer.as_str()) == Some("calm-measured"),
+            "calm measured peer (slowness == 1024) must convert to 0‰ and beat 1010‰ local pressure: {pick:?}"
+        );
+
+        // A zero-CPU ask against ONLY `calm-busy-zero-cpu` and `alarmed-peer`: `calm-busy-zero-cpu`
+        // (slowness == 1024) must NOT be falsely flagged as alarmed, while `alarmed-peer` (2048) IS.
+        let zero_only: HashMap<String, Arc<(&str, &str, &str, bool)>> = [
+            ("calm-busy-zero-cpu", ("calm-busy-zero-cpu", "linux", "amd64", true)),
+            ("alarmed-peer", ("alarmed-peer", "linux", "amd64", true)),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_owned(), Arc::new(v)))
+        .collect();
+        let req0 = kiln_ci::place::redirect::RedirectRequest { need_cpu_milli: 0, local_alarmed: true, ..req };
+        let pick0 = legs.redirect_peer(&req0, &zero_only, |r| (r.0, r.1, r.2, r.3));
+        anyhow::ensure!(
+            pick0.as_ref().map(|r| r.peer.as_str()) == Some("calm-busy-zero-cpu"),
+            "calm measured peer at slowness == 1024 must not be flagged alarmed: {pick0:?}"
+        );
         Ok(())
     }
 }

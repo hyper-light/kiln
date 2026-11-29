@@ -334,11 +334,22 @@ impl Form {
                 continue;
             }
             let field = kind(id);
-            let header = text_of(property, "title").unwrap_or_else(|| format!("Question {}", questions.len() + 1));
+            let title = text_of(property, "title");
+            let description = text_of(property, "description");
+            let fallback_header = || format!("Question {}", questions.len() + 1);
+            // agy's `ask_question` puts each question in `title` without `description` and puts only a
+            // summary count in `message` (PROTO:187-208). Promote `title` to `question` when `description`
+            // is absent so every question keeps its real prompt text.
+            let (header, question) = match (title, description) {
+                (Some(t), None) => (fallback_header(), t),
+                (Some(t), Some(d)) => (t, d),
+                (None, Some(d)) => (fallback_header(), d),
+                (None, None) => (fallback_header(), message.to_owned()),
+            };
             questions.push(FormQuestion {
                 id: id.clone(),
                 header,
-                question: text_of(property, "description").unwrap_or_else(|| message.to_owned()),
+                question,
                 options: options.clone(),
                 custom: matches!(field, Some(Field::Text | Field::Number { .. })) || companions.contains_key(id) || (allow_other && matches!(field, Some(Field::Choice(_)))),
                 multi: matches!(field, Some(Field::Multi { .. })),
@@ -748,5 +759,29 @@ mod tests {
         let content = |n: Value, f: Value, b: Value| form.as_ref().and_then(|form| form.content(&[("n".to_owned(), n), ("f".to_owned(), f), ("b".to_owned(), b)].into_iter().collect()));
         assert_eq!(content(json!(" 0x10 "), json!("1.5e1"), json!("true")), Some([("n".to_owned(), json!(16)), ("f".to_owned(), json!(15)), ("b".to_owned(), json!(true))].into_iter().collect()));
         assert_eq!(content(json!("1.5"), json!("Infinity"), json!("yes")), Some(Map::new()), "answers that don't fit are dropped");
+    }
+
+    #[test]
+    fn agy_t3code_ask_question_promotes_title_when_description_absent() {
+        // PROTO:187-208: agy's ask_question puts each question in `title` with no `description`
+        // and only a summary count in `message`.
+        let schema = json!({
+            "type": "object",
+            "properties": {
+                "q0": {"type": "string", "title": "Which database should we use?", "oneOf": [{"const": "Postgres", "title": "Postgres"}]},
+                "q1": {"type": "string", "title": "Deploy to staging first?", "description": "Pick staging policy", "oneOf": [{"const": "Yes", "title": "Yes"}]},
+                "q2": {"type": "string"}
+            }
+        });
+        let form = Form::parse(&schema, "Answer 3 questions", false);
+        let got = form.as_ref().map(|f| f.questions.iter().map(|q| (q.header.as_str(), q.question.as_str())).collect::<Vec<_>>());
+        assert_eq!(
+            got,
+            Some(vec![
+                ("Question 1", "Which database should we use?"),
+                ("Deploy to staging first?", "Pick staging policy"),
+                ("Question 3", "Answer 3 questions"),
+            ])
+        );
     }
 }

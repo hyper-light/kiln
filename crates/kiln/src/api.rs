@@ -830,9 +830,6 @@ async fn authorized(hub: Arc<Hub>, caller: crate::authz::Caller, req: Request, m
         (&Method::PUT, ["api", "updates", "policy"]) => boxed(|| set_policies(&hub, req)).await,
         (&Method::PUT, ["api", "updates", "waits"]) => boxed(|| set_waits(&hub, req)).await,
         (&Method::DELETE, ["api", "updates", "waits"]) => boxed(|| reset_waits(&hub)).await,
-        (&Method::GET, ["api", "updates", "skew"]) => Ok(srv::json(StatusCode::OK, &boxed(|| skew_view(&hub)).await)),
-        (&Method::PUT, ["api", "updates", "skew"]) => boxed(|| set_skew(&hub, req)).await,
-        (&Method::DELETE, ["api", "updates", "skew"]) => boxed(|| reset_skew(&hub)).await,
         (&Method::POST, ["api", "updates", "server"]) => boxed(|| upgrade_server(&hub, req)).await,
         (&Method::POST, ["api", "updates", "binaries"]) => boxed(|| upload_binary(&hub, &q, req)).await,
         (&Method::DELETE, ["api", "updates", "binaries", target]) => boxed(|| delete_binary(&hub, target)).await,
@@ -5529,38 +5526,8 @@ async fn updates_overview(hub: &Arc<Hub>, force: bool) -> Response {
                 "config": crate::updates::Waits::of(&hub.cfg.updates),
                 "changed": crate::updates::waits_changed(hub).await,
             },
-            "skew": skew_view(hub).await,
         }),
     )
-}
-
-/// `GET /api/updates/skew`: the version-skew tolerances (`crate::skew`), kiln.toml's beside
-/// them, the commits each takes (the server's first), and where each connected runner stands.
-async fn skew_view(hub: &Hub) -> serde_json::Value {
-    let now = crate::skew::tolerance(hub).await;
-    let runners: Vec<serde_json::Value> =
-        hub.agents.load().values().filter(|a| a.connected && !a.ephemeral).map(|a| json!({ "name": a.name, "skew": a.skew })).collect();
-    json!({
-        "now": now,
-        "config": crate::skew::Tolerance::of(&hub.cfg.updates),
-        "changed": crate::skew::changed(hub).await,
-        "most": crate::skew::MOST,
-        "server": COMMIT,
-        "commits": crate::skew::window(hub, now).await,
-        "runners": runners,
-    })
-}
-
-/// `PUT /api/updates/skew` `{"full": 100, "upgrade": 1000}`: how many commits behind the server's a
-/// runner may be and do everything, or connect to be upgraded; every connected runner is weighed
-/// again (kiln.toml's `[updates]` says until then).
-async fn set_skew(hub: &Arc<Hub>, req: Request) -> R {
-    let t: crate::skew::Tolerance = srv::body_json(req.into_body(), JSON_LIMIT).await.map_err(|e| err(StatusCode::BAD_REQUEST, format!("{e:#}")))?;
-    t.check().map_err(|e| err(StatusCode::BAD_REQUEST, format!("{e:#}")))?;
-    crate::skew::set(hub, Some(t)).await.map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")))?;
-    hub.store.audit("admin".into(), "upgrade.skew".into(), format!("full within {} commits, upgrade within {}", t.full, t.upgrade)).await;
-    hub.emit(&crate::wire::events::ServerEvent::Updates);
-    Ok(srv::status(StatusCode::NO_CONTENT))
 }
 
 /// `GET /api/updates/jobs/{id}`: the upgrade, and, a runner's blue/green one, its replant's record
@@ -5576,14 +5543,6 @@ async fn update_job(hub: &Arc<Hub>, j: crate::updates::Job) -> R {
         }
     }
     Ok(srv::json(StatusCode::OK, &v))
-}
-
-/// `DELETE /api/updates/skew`: back to what kiln.toml says.
-async fn reset_skew(hub: &Arc<Hub>) -> R {
-    crate::skew::set(hub, None).await.map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")))?;
-    hub.store.audit("admin".into(), "upgrade.skew".into(), "as kiln.toml says".to_owned()).await;
-    hub.emit(&crate::wire::events::ServerEvent::Updates);
-    Ok(srv::status(StatusCode::NO_CONTENT))
 }
 
 /// The pipeline that builds kiln for every platform (`[updates]`), and its latest run.
@@ -6232,10 +6191,6 @@ async fn create_terminal(hub: &Arc<Hub>, req: Request) -> R {
             if !hub.agents.load().get(machine).is_some_and(|a| a.connected) {
                 return Err(err(StatusCode::CONFLICT, format!("{} is not connected", hub.shown(machine))));
             }
-            // Its kiln is to be upgraded: no new terminal (`crate::skew`).
-            if let Some(why) = hub.skew_holds(machine) {
-                return Err(err(StatusCode::CONFLICT, why));
-            }
             hub.store.audit("admin".into(), "terminal.open".into(), t.target.clone()).await;
             crate::termsess::open_agent(hub, machine.to_owned(), t.cmd, cols, rows)
         }
@@ -6366,11 +6321,6 @@ async fn terminal_attach(hub: Arc<Hub>, existing: Option<String>, target: String
             if let Some((job, machine)) = target.strip_prefix("leg:").and_then(|t| t.split_once('@')) {
                 crate::termsess::open_leg(&hub, machine.to_owned(), job, cols, rows)
             } else if let Some(machine) = target.strip_prefix("agent:") {
-                // Its kiln is to be upgraded: no new terminal (`crate::skew`).
-                if let Some(why) = hub.skew_holds(machine) {
-                    tx.send(ws::text(TerminalDown::Error { message: why.to_string() }.text())).await?;
-                    return Ok(());
-                }
                 crate::termsess::open_agent(&hub, machine.to_owned(), cmd, cols, rows)
             } else {
                 match crate::termsess::open_local(&hub, cmd, cols, rows) {
@@ -9220,6 +9170,89 @@ fn back(connected: u64, before: u64) -> f64 {
         return 1.0;
     }
     (connected.min(before) as f64 / before as f64 * 1000.0).round() / 1000.0
+}
+
+/// Test helper: sends an authenticated HTTP/1.1 `POST` with a JSON body through `Api::handle`
+/// over an in-memory duplex stream so `srv::Incoming` carries the real request body without
+/// binding or connecting OS sockets.
+#[cfg(test)]
+pub(crate) async fn test_post_json(hub: &Arc<Hub>, path: &str, body: &serde_json::Value) -> anyhow::Result<(StatusCode, Vec<u8>)> {
+    use futures::Stream as _;
+    use futures::channel::mpsc;
+    use futures::io::{AsyncRead, AsyncWrite};
+    use http_body_util::{BodyExt as _, Full};
+    use std::task::{Context, Poll};
+
+    struct Duplex {
+        rx: mpsc::UnboundedReceiver<Bytes>,
+        tx: mpsc::UnboundedSender<Bytes>,
+        buf: Bytes,
+    }
+    impl AsyncRead for Duplex {
+        fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, out: &mut [u8]) -> Poll<std::io::Result<usize>> {
+            if out.is_empty() {
+                return Poll::Ready(Ok(0));
+            }
+            if self.buf.is_empty() {
+                match Pin::new(&mut self.rx).poll_next(cx) {
+                    Poll::Ready(Some(chunk)) => self.buf = chunk,
+                    Poll::Ready(None) => return Poll::Ready(Ok(0)),
+                    Poll::Pending => return Poll::Pending,
+                }
+            }
+            let n = self.buf.len().min(out.len());
+            let head = self.buf.split_to(n);
+            if let Some(dst) = out.get_mut(..n) {
+                dst.copy_from_slice(&head);
+            }
+            Poll::Ready(Ok(n))
+        }
+    }
+    impl AsyncWrite for Duplex {
+        fn poll_write(self: Pin<&mut Self>, _cx: &mut Context<'_>, data: &[u8]) -> Poll<std::io::Result<usize>> {
+            if data.is_empty() {
+                return Poll::Ready(Ok(0));
+            }
+            match self.tx.unbounded_send(Bytes::copy_from_slice(data)) {
+                Ok(()) => Poll::Ready(Ok(data.len())),
+                Err(_) => Poll::Ready(Err(std::io::Error::new(std::io::ErrorKind::BrokenPipe, "closed"))),
+            }
+        }
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+        fn poll_close(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            self.tx.close_channel();
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    let (c_tx, s_rx) = mpsc::unbounded();
+    let (s_tx, c_rx) = mpsc::unbounded();
+    let server_io = Duplex { rx: s_rx, tx: s_tx, buf: Bytes::new() };
+    let client_io = Duplex { rx: c_rx, tx: c_tx, buf: Bytes::new() };
+
+    let api = Arc::new(Api { hub: Arc::clone(hub) });
+    let server = crate::rt::spawn(crate::http::server::serve_connection(server_io, api, None));
+    let (mut send, conn) = kiln_http::client::http1::handshake::<_, Full<Bytes>>(client_io).await?;
+    let client_conn = crate::rt::spawn(conn);
+    let payload = Bytes::from(serde_json::to_vec(body)?);
+    let req = http::Request::builder()
+        .method(Method::POST)
+        .uri(path)
+        .header(header::HOST, "127.0.0.1")
+        .header(header::AUTHORIZATION, "Bearer test-admin-token")
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(header::ACCEPT_ENCODING, "identity")
+        .header(header::CONNECTION, "close")
+        .body(Full::new(payload))?;
+    let resp = send.send_request(req).await?;
+    let status = resp.status();
+    let bytes = resp.into_body().collect().await?.to_bytes().to_vec();
+    drop(send);
+    let _ = client_conn.await;
+    let _ = server.await;
+    Ok((status, bytes))
 }
 
 #[cfg(test)]
@@ -12345,6 +12378,97 @@ mod tests {
             const FINISH: u64 = 2;
             let fixed = |costs: &Costs| costs.iter().find(|(p, _, _)| *p == "/healthz").map_or(u64::MAX, |(_, m, _)| m.blocks);
             anyhow::ensure!(fixed(&one) <= 16 + FINISH + 2 && fixed(&two) <= 13 + FINISH + 2, "the serve path's own: {} allocations over HTTP/1.1, {} over HTTP/2", fixed(&one), fixed(&two));
+            Ok(())
+        })
+    }
+
+    /// Retired `/api/updates/skew` endpoints and `"skew"` response keys are gone, and
+    /// `POST /api/terminal/sessions` opens terminals on runners reporting old commits (both former
+    /// `Skew::Upgrade` ~200 commits behind and former `Skew::Refused` >1000 commits behind).
+    #[test]
+    fn retired_skew_endpoints_are_gone_and_terminals_open_on_older_runners() -> anyhow::Result<()> {
+        use crate::http::server::Handler as _;
+        crate::rt::block_on(async {
+            let hub = crate::hub::tests::scratch_hub_with(|c| c.terminal.enabled = true).await?;
+            let history = crate::hub::tests::prepare_release_repo(&hub).await?;
+            crate::hub::tests::join_runner(&hub, 1, "old", 0);
+            crate::hub::tests::join_runner(&hub, 2, "ancient", 0);
+            let facts_for = |commit: &str, build: &str| kiln_ci::facts::RunnerFacts {
+                os: "linux".into(),
+                arch: "x86_64".into(),
+                cpu: kiln_ci::facts::Cpu { cores: 4, threads: 4, ..Default::default() },
+                kiln: Some(kiln_ci::facts::KilnFacts {
+                    commit: commit.to_owned(),
+                    build: build.to_owned(),
+                    version: "0.2.0".into(),
+                    target: "x86_64-unknown-linux-musl".into(),
+                    checkout: None,
+                }),
+                ..Default::default()
+            };
+            // Report old commits in both former skew bands: ~200 behind (former Skew::Upgrade gate
+            // in create_terminal) and >1000 behind (former Skew::Refused gate).
+            crate::hub::tests::hear(&hub, 1, crate::proto::LANE_CONTROL, &crate::proto::AgentMsg::Facts { json: serde_json::to_string(&facts_for(&history.upgrade_band, "old200build"))? }).await?;
+            crate::hub::tests::hear(&hub, 2, crate::proto::LANE_CONTROL, &crate::proto::AgentMsg::Facts { json: serde_json::to_string(&facts_for(&history.refused_band, "old1000build"))? }).await?;
+            // Yield briefly so an async skew_check task would have completed before W1-C.
+            hyper_rt::futures::yield_now().await;
+            crate::rt::sleep(Duration::from_millis(200)).await;
+
+            let api = Arc::new(Api { hub: Arc::clone(&hub) });
+            let req = |method: Method, path: &str| -> anyhow::Result<Request> {
+                Ok(http::Request::builder()
+                    .method(method)
+                    .uri(path)
+                    .header(header::AUTHORIZATION, "Bearer test-admin-token")
+                    .header(header::ACCEPT_ENCODING, "identity")
+                    .body(srv::Incoming::empty())?)
+            };
+
+            // GET /api/updates omits the retired "skew" key.
+            let r = Arc::clone(&api).handle(req(Method::GET, "/api/updates")?).await;
+            anyhow::ensure!(r.status() == StatusCode::OK, "GET /api/updates: {}", r.status());
+            let updates: serde_json::Value = serde_json::from_slice(&body_of(r).await?)?;
+            anyhow::ensure!(updates.get("skew").is_none(), "GET /api/updates must omit skew: {updates}");
+
+            // GET /api/agents omits the retired "skew" field on AgentLive.
+            let r = Arc::clone(&api).handle(req(Method::GET, "/api/agents")?).await;
+            anyhow::ensure!(r.status() == StatusCode::OK, "GET /api/agents: {}", r.status());
+            let agents: Vec<serde_json::Value> = serde_json::from_slice(&body_of(r).await?)?;
+            anyhow::ensure!(agents.iter().any(|a| a.get("name") == Some(&json!("old"))), "old runner must be listed: {agents:?}");
+            anyhow::ensure!(agents.iter().any(|a| a.get("name") == Some(&json!("ancient"))), "ancient runner must be listed: {agents:?}");
+            anyhow::ensure!(agents.iter().all(|a| a.get("skew").is_none()), "GET /api/agents must omit skew: {agents:?}");
+
+            // GET / PUT / DELETE /api/updates/skew are gone (404 Not Found).
+            for method in [Method::GET, Method::PUT, Method::DELETE] {
+                let r = Arc::clone(&api).handle(req(method.clone(), "/api/updates/skew")?).await;
+                anyhow::ensure!(r.status() == StatusCode::NOT_FOUND, "{method} /api/updates/skew expected 404, got {}", r.status());
+            }
+
+            // Exercise the real POST /api/terminal/sessions route through Api::handle -> create_terminal.
+            let mut created_ids = Vec::new();
+            for target in ["agent:old", "agent:ancient"] {
+                let (status, body) = test_post_json(&hub, "/api/terminal/sessions", &json!({ "target": target, "cols": 120, "rows": 40 })).await?;
+                anyhow::ensure!(
+                    status == StatusCode::CREATED,
+                    "POST /api/terminal/sessions for {target} expected 201 Created, got {status}: {}",
+                    String::from_utf8_lossy(&body)
+                );
+                let created: serde_json::Value = serde_json::from_slice(&body)?;
+                anyhow::ensure!(created.get("target") == Some(&json!(target)), "unexpected terminal target: {created}");
+                let id = created.get("id").and_then(serde_json::Value::as_str).ok_or_else(|| anyhow::anyhow!("missing session id: {created}"))?.to_owned();
+                created_ids.push(id);
+            }
+            let r = Arc::clone(&api).handle(req(Method::GET, "/api/terminal/sessions")?).await;
+            anyhow::ensure!(r.status() == StatusCode::OK, "GET /api/terminal/sessions: {}", r.status());
+            let sessions: Vec<serde_json::Value> = serde_json::from_slice(&body_of(r).await?)?;
+            for id in &created_ids {
+                anyhow::ensure!(
+                    sessions.iter().any(|s| s.get("id") == Some(&json!(id))),
+                    "created terminal {id} must be listed by GET /api/terminal/sessions: {sessions:?}"
+                );
+            }
+
+            hub.shutdown.cancel();
             Ok(())
         })
     }

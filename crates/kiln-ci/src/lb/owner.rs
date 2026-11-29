@@ -3064,6 +3064,13 @@ impl Owner {
         self.cold.get(r.0 as usize).map_or(0, |c| c.speed)
     }
 
+    /// Runner `r`'s advertised slowness in `1/1024` units ([`SPEED_ONE`]: `0` = unmeasured/1.0x,
+    /// `1024` = calm measured 1.0x, `> 1024` = slowed or over local headroom budget), read lock-free
+    /// from its newest word.
+    pub fn slowness_of(&self, r: RunnerId) -> u32 {
+        self.cold.get(r.0 as usize).map_or(0, |c| c.slowness)
+    }
+
     /// Runner `r`'s key multiplier as the kernel keeps it: [`SCALE`] times its per-core speed
     /// over its per-core slowness under contention, folded in as its word said them (each
     /// measured by its `Runner::measure`; [`SCALE`], the reference's, while neither is or it isn't

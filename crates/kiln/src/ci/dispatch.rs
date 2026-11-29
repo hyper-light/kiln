@@ -1965,7 +1965,7 @@ impl Dispatch {
         let Some(a) = self.hub.agents.load().get(agent).cloned() else { return };
         // Drained by its operator, it stays so whatever else changed (W05-R35); undrained, this is
         // its undrain.
-        let r = RunnerIn { id: agent.to_owned(), view: runner_view(&self.hub, &a), slots: work_slots(&a), capacity: self.capacity_of(&a), executor: self.hosted_executor(agent, a.ephemeral), draining: a.draining };
+        let r = RunnerIn { id: agent.to_owned(), view: runner_view(&self.hub, &a), slots: a.slots, capacity: self.capacity_of(&a), executor: self.hosted_executor(agent, a.ephemeral), draining: a.draining };
         let cmds = self.sched.handle(Input::RunnerChanged(Box::new(r)), now_ms());
         Box::pin(self.commands(cmds)).await;
     }
@@ -1999,7 +1999,7 @@ impl Dispatch {
         }
         // The hub keeps at least 1 for runners that take jobs; 0 (an outpost) takes no legs.
         // Back, it takes work again, unless its operator drained it (W05-R35).
-        let r = RunnerIn { id: agent.to_owned(), view, slots: work_slots(&a), capacity: self.capacity_of(&a), executor: self.hosted_executor(agent, a.ephemeral), draining: a.draining };
+        let r = RunnerIn { id: agent.to_owned(), view, slots: a.slots, capacity: self.capacity_of(&a), executor: self.hosted_executor(agent, a.ephemeral), draining: a.draining };
         let mut cmds = self.sched.handle(Input::RunnerUp(Box::new(r)), now_ms());
         cmds.extend(self.lose(gone, "the runner lost it").await);
         Box::pin(self.commands(cmds)).await;
@@ -4649,12 +4649,6 @@ fn graphql_of(api: &str) -> String {
     }
 }
 
-/// The slots a runner offers legs: none while its kiln is to be upgraded (`crate::skew`), as an
-/// outpost offers none.
-fn work_slots(a: &crate::hub::AgentLive) -> u32 {
-    if a.skew.takes_work() { a.slots } else { 0 }
-}
-
 /// `[ci.scheduler] target_use` as placement takes it (W05): a person's share within (0, 1]; else,
 /// unset or past 1 (a runner would be filled past all it has), derived for each runner
 /// (`kiln_ci::sched::state::TargetUse`).
@@ -4678,6 +4672,48 @@ pub(crate) fn sample_of(s: &crate::metrics::HostSample, facts: Option<&kiln_ci::
         io_full: work.and_then(|w| w.io_full),
         mem_full: work.and_then(|w| w.mem_full),
     }
+}
+
+/// Test probe for CI v2 dispatch (`runner_up` + `runner_facts`): feeds `agent`'s live record into
+/// a real [`Dispatch`] and verifies `RunnerIn.slots == expected_slots` (never zeroed) by checking
+/// route room and placing `expected_slots + 1` legs routed exclusively to `label`.
+#[cfg(test)]
+pub(crate) async fn probe_runner_slots_and_placement(hub: &Arc<Hub>, agent: &str, label: &str, expected_slots: u32) -> anyhow::Result<()> {
+    let mut d = tests::dispatcher(hub);
+    d.handle(Msg::RunnerUp { agent: agent.to_owned(), running: Vec::new() }).await;
+    d.handle(Msg::RunnerFacts { agent: agent.to_owned() }).await;
+
+    let route = LegRoute { labels: vec![label.to_owned()], caps: u64::from(CAP_CI2), ..LegRoute::default() };
+    let (_, runners) = d.sched.explain_route(&route);
+    let explained = runners.iter().find(|r| r.runner == agent).ok_or_else(|| anyhow::anyhow!("runner {agent} missing from CI v2 scheduler"))?;
+    anyhow::ensure!(
+        explained.connected && explained.eligible && explained.room,
+        "runner {agent} must be connected, eligible, and have room in CI v2 scheduler: {explained:?}"
+    );
+
+    let mut assigned = 0u32;
+    let total = expected_slots.saturating_add(1);
+    for i in 0..total {
+        let leg = LegIn {
+            id: format!("ci2-{agent}-{i}"),
+            run: format!("run-{agent}"),
+            repo: hub.cfg.updates.release_repo.clone(),
+            route: route.clone(),
+            ..LegIn::default()
+        };
+        let cmds = d.sched.handle(Input::LegQueued(Box::new(leg)), now_ms());
+        for cmd in cmds {
+            if let Command::Assign { runner, .. } = cmd {
+                anyhow::ensure!(runner == agent, "expected CI v2 placement on {agent}, got {runner}");
+                assigned = assigned.saturating_add(1);
+            }
+        }
+    }
+    anyhow::ensure!(
+        assigned == expected_slots,
+        "CI v2 scheduler must keep full RunnerIn.slots ({expected_slots}) for {agent}, placed {assigned}"
+    );
+    Ok(())
 }
 
 #[cfg(test)]
@@ -4865,7 +4901,7 @@ mod tests {
     }
 
     /// A dispatcher on `hub`, with no runs yet: what a test drives a grant's ends through.
-    fn dispatcher(hub: &std::sync::Arc<crate::hub::Hub>) -> super::Dispatch {
+    pub(super) fn dispatcher(hub: &std::sync::Arc<crate::hub::Hub>) -> super::Dispatch {
         super::Dispatch {
             hub: std::sync::Arc::clone(hub),
             sched: kiln_ci::sched::Scheduler::new(kiln_ci::sched::Config::default()),

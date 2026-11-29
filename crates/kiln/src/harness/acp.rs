@@ -387,6 +387,10 @@ struct Agy {
     /// request's id, its params and the turn's folder.
     reads: reads::Reads,
     file_reads: Vec<(Value, Value, String)>,
+    /// Active `Run update_steps` tool calls whose `rawInput.steps` synthesize ACP `plan` updates
+    /// (PROTO:606-633).
+    #[serde(default)]
+    update_steps: std::collections::BTreeSet<String>,
     /// Its process starts again before its next message (A40, A41), in a fresh session where its saved
     /// one can't go on.
     restart: bool,
@@ -537,8 +541,16 @@ impl AgyWork {
                 }
             }
             AgyWork::Records { profile, session, calls, outcome } => {
-                let failure = outcome.as_ref().and_then(|o| o.watch.after(os, &Disk, &SessionLog, &o.stop, (!o.silent).then(Core::now)));
-                json!({"failure": failure, "looked": records::look(os, &Disk, profile, session, calls)})
+                let checked = outcome
+                    .as_ref()
+                    .map(|o| o.watch.check(os, &Disk, &SessionLog, &o.stop, (!o.silent).then(Core::now), o.silent))
+                    .unwrap_or(outcome::Outcome::None);
+                let (completed, failure) = match checked {
+                    outcome::Outcome::Completed => (true, None),
+                    outcome::Outcome::Failed(f) => (false, Some(f)),
+                    outcome::Outcome::None => (false, None),
+                };
+                json!({"completed": completed, "failure": failure, "looked": records::look(os, &Disk, profile, session, calls)})
             }
         };
         answer.to_string()
@@ -655,14 +667,33 @@ impl outcome::Log for SessionLog {
     fn last_step(&self, path: &str, index: i64) -> Option<outcome::Step> {
         use rusqlite::types::Value as Sql;
         let db = Self::open(path).ok()??;
-        let (kind, payload) = db.query_row(outcome::LAST_STEP, [outcome::PAYLOAD_MAX, index], |r| Ok((r.get::<_, Sql>(0)?, r.get::<_, Sql>(1)?))).ok()?;
+        let has_status = Self::has(&db, outcome::HAS_STATUS, []).ok()?;
+        let (kind, status, payload) = if has_status {
+            db.query_row(outcome::LAST_STEP_WITH_STATUS, [outcome::PAYLOAD_MAX, index], |r| Ok((r.get::<_, Sql>(0)?, r.get::<_, Sql>(1)?, r.get::<_, Sql>(2)?))).ok()?
+        } else {
+            let (kind, payload) = db.query_row(outcome::LAST_STEP, [outcome::PAYLOAD_MAX, index], |r| Ok((r.get::<_, Sql>(0)?, r.get::<_, Sql>(1)?))).ok()?;
+            (kind, Sql::Null, payload)
+        };
         let Sql::Integer(kind) = kind else { return None };
+        let status = match status {
+            Sql::Integer(n) => Some(n),
+            _ => None,
+        };
         let payload = match payload {
             Sql::Blob(bytes) => Some(bytes),
             _ => None,
         };
         let reached_model = Self::has(&db, outcome::HAS_STEP, [index, outcome::MODEL_STEP]).ok()?;
-        Some(outcome::Step { kind, payload, reached_model })
+        Some(outcome::Step { kind, status, payload, reached_model })
+    }
+}
+
+/// Renders a recorded Antigravity failure for the session notice, including a validated Google
+/// verification URL when present (`VALIDATION_REQUIRED`, OUTCOME:251-262).
+fn agy_failure_words(f: &outcome::Failure) -> String {
+    match &f.verification_url {
+        Some(url) => format!("{} {url}", f.message),
+        None => f.message.clone(),
     }
 }
 
@@ -1154,7 +1185,7 @@ impl Acp {
             self.next(core);
         }
         if self.agy.settling.take_if(|s| s.silent_by.is_some_and(|by| by <= now)).is_some() {
-            self.agy_silent(core, None);
+            self.agy_silent(core, false, None);
         }
         let acts = self.agy.turn.tick(now);
         self.agy_acts(core, acts);
@@ -1274,7 +1305,7 @@ impl Acp {
         self.agy.turn.set_reads(self.agy.profile.is_some());
         core.state.approvals.clear();
         core.state.exit = Some(match agy.ended {
-            Some(words) => ExitInfo::now(None, Some(words)),
+            Some(words) => ExitInfo::now(None, (!words.is_empty()).then_some(words)),
             None => ExitInfo::now(code, error),
         });
         core.state.doing = None;
@@ -2283,7 +2314,7 @@ impl Acp {
     /// What goes to Antigravity before kiln's queue may (true where something did, or the queue waits): a
     /// steer that waited, a message a held turn takes (A37), its process started again (A40, A41), and what a
     /// person picked (A43).
-    fn agy_next(&mut self, core: &mut Core) -> bool {
+    fn agy_next(&mut self, core: &mut Core, pop_held: bool) -> bool {
         if !self.ready || self.session.is_none() || core.state.status == Status::Exited || self.cancelling || self.agy_reading() {
             return false;
         }
@@ -2291,7 +2322,7 @@ impl Acp {
             let steers = self.steering == Some(true) && !self.agy_takes_none();
             let waited = core.state.queue.iter().position(|q| self.agy.steers.contains(&q.id)).filter(|_| steers);
             // A held turn has no prompt: what waits for that goes into it, but for what must go alone.
-            let held = steers && self.agy.turn.is_held() && core.state.approvals.is_empty();
+            let held = pop_held && steers && self.agy.turn.is_held() && core.state.approvals.is_empty();
             let first = held && core.state.queue.first().is_some_and(|q| !wire::slash_command(&q.text, q.attachments.len()));
             let at = match waited {
                 Some(at) => at,
@@ -2346,11 +2377,11 @@ impl Acp {
     /// The next in kiln's queue is a `/logout`, a waiting message edited into one: it's refused before anything of agy's
     /// its turn would start with, its session's opening, its settings or its process's start again (A30). True where it
     /// was.
-    fn agy_next_refuses_logout(&mut self, core: &mut Core) -> bool {
+    fn agy_next_refuses_logout(&mut self, core: &mut Core, pop_held: bool) -> bool {
         let next = core.state.queue.first().filter(|q| account::is_logout(&q.text, q.attachments.len())).cloned();
         let Some(m) = next else { return false };
         self.agy_refuses_logout(core, &m);
-        self.next(core);
+        self.next_with(core, pop_held);
         true
     }
 
@@ -2557,8 +2588,9 @@ impl Acp {
         let Some(s) = self.agy.settling.take_if(|s| s.rpc.to_string() == rpc) else { return };
         let answer: Value = serde_json::from_str(output).unwrap_or(Value::Null);
         let failure: Option<outcome::Failure> = answered(&answer, "failure");
+        let completed = answered::<bool>(&answer, "completed").unwrap_or(false);
         if s.silent_by.is_some() {
-            self.agy_silent(core, failure);
+            self.agy_silent(core, completed, failure);
         } else {
             self.agy_prompt_ended(core, &s.stop, failure, answered(&answer, "looked"));
         }
@@ -2575,8 +2607,9 @@ impl Acp {
                 }
                 self.agy.restart = true;
                 self.agy.fresh |= f.broken;
+                let words = agy_failure_words(&f);
                 let why = f.code.unwrap_or_else(|| "error".to_owned());
-                self.agy_fails(core, f.class, f.message, f.reset_at, &why);
+                self.agy_fails(core, f.class, words, f.reset_at, &why);
             }
             // Ended without finishing: nothing holds it (ADAPTER:1209-1222, 9410-9434).
             None if matches!(stop, "error" | "max_tokens" | "max_turn_requests") => self.agy_over(core, stop),
@@ -2660,18 +2693,34 @@ impl Acp {
                 core.effects.push(Effect::AgyFiles { job: format!("{AGY_SETTLE}0"), work: AgyWork::Records { profile, session, calls: Vec::new(), outcome } });
                 self.agy.settling = Some(Settling { rpc: 0, watch, stop: "end_turn".to_owned(), silent_by: Some(in_secs(turn::CHECK_SECS)) });
             }
-            None => self.agy_silent(core, None),
+            None => self.agy_silent(core, false, None),
         }
     }
 
-    /// A silent prompt's turn fails, and its process ends with no `session/cancel`; its next message starts
-    /// agy again (A41; ADAPTER:8951-9018).
-    fn agy_silent(&mut self, core: &mut Core, failure: Option<outcome::Failure>) {
+    /// A silent prompt's turn ends, and its process stops with no `session/cancel`; its next message starts
+    /// agy again (A41; ADAPTER:10147-10164). If agy's log recorded a `DONE` `PLANNER_RESPONSE`, the turn
+    /// completes cleanly instead of failing as silent.
+    fn agy_silent(&mut self, core: &mut Core, completed: bool, failure: Option<outcome::Failure>) {
         self.agy.restart = true;
+        if completed && failure.is_none() {
+            let answer = json!({"result": {"stopReason": "end_turn"}});
+            for flight in self.agy.flights.drain_open() {
+                if let Some(id) = &flight.message {
+                    self.prompt_answered(core, id, &answer);
+                }
+            }
+            if let Some(late) = self.agy.flights.stop() {
+                self.agy_unsent(core, &late);
+            }
+            self.agy_stops(core, "", Rest::Message, false);
+            self.agy_over(core, "end_turn");
+            return;
+        }
         let (class, words, reset_at, why) = match failure {
             Some(f) => {
                 self.agy.fresh |= f.broken;
-                (f.class, f.message, f.reset_at, f.code.unwrap_or_else(|| "error".to_owned()))
+                let words = agy_failure_words(&f);
+                (f.class, words, f.reset_at, f.code.unwrap_or_else(|| "error".to_owned()))
             }
             None => (outcome::Class::Provider, turn::SILENT.to_owned(), None, "error".to_owned()),
         };
@@ -2707,6 +2756,7 @@ impl Acp {
         self.agy.settling = None;
         self.agy.going_on = None;
         self.agy.steers.clear();
+        self.agy.update_steps.clear();
         self.agy.cancel_by = None;
         self.agy.turn_mode = None;
         self.agy.maintenance = false;
@@ -2767,8 +2817,12 @@ impl Acp {
     }
 
     pub(crate) fn next(&mut self, core: &mut Core) {
+        self.next_with(core, true);
+    }
+
+    fn next_with(&mut self, core: &mut Core, pop_held: bool) {
         self.restore_waiting(core);
-        if self.agy() && self.agy_next_refuses_logout(core) {
+        if self.agy() && self.agy_next_refuses_logout(core, pop_held) {
             return;
         }
         if self.account_refresh(core) {
@@ -2777,7 +2831,7 @@ impl Acp {
         if self.next_change(core) {
             return;
         }
-        if self.agy() && self.agy_next(core) {
+        if self.agy() && self.agy_next(core, pop_held) {
             return;
         }
         if self.busy(core) || !self.ready || self.session.is_none() || core.state.status == Status::Exited {
@@ -2842,12 +2896,18 @@ impl Acp {
         if ask.agy.is_some() {
             self.agy_answer(core, &approval, ask, decision, choices.as_deref().unwrap_or_default());
             // ACP carries no words with a refusal: the feedback becomes the next prompt.
+            let mut feedback = false;
             if decision == Decision::Deny
                 && let Some(f) = message.filter(|m| !m.trim().is_empty())
             {
                 let m = QueueItem { id: crate::util::new_id(), text: f, at: Core::now(), attachments: Vec::new(), overrides: None, reply_to: None };
                 self.queue(core, m, true);
+                feedback = true;
             }
+            // After Allow/Always (or bare Deny), agy owes a reply (`reply_open = true`); let steers,
+            // account_refresh, and next_change proceed without popping an unrelated SendMode::Queue
+            // message ahead of the approved tool.
+            self.next_with(core, feedback);
             return;
         }
         let pick = |kinds: &[&str]| ask.options.iter().find(|(_, k)| kinds.contains(&k.as_str())).map(|(o, _)| o.clone());
@@ -3396,13 +3456,52 @@ impl Acp {
     }
 
     /// An update of Antigravity's session: its turn's first (A39, A41), then shown. A read kiln served a
-    /// subagent counts as completed (A48).
+    /// subagent counts as completed (A48), and `Run update_steps` tool calls synthesize ACP `plan` todos
+    /// (PROTO:606-633).
     fn agy_update(&mut self, core: &mut Core, update: &Value) {
         let repaired = self.agy.reads.repair(update);
         let update = repaired.as_ref().unwrap_or(update);
-        let acts = self.agy.turn.update(update, Core::now());
+        let Some(update) = self.agy_update_steps(update) else { return };
+        let acts = self.agy.turn.update(&update, Core::now());
         self.agy_acts(core, acts);
-        self.update(core, update);
+        self.update(core, &update);
+    }
+
+    /// Synthesizes an ACP `plan` update from agy's `Run update_steps` tool calls, dropping updates
+    /// for tracked `update_steps` calls that carry no `rawInput.steps` (PROTO:581-633).
+    fn agy_update_steps<'a>(&mut self, update: &'a Value) -> Option<std::borrow::Cow<'a, Value>> {
+        let kind = update.get("sessionUpdate").and_then(Value::as_str);
+        if !matches!(kind, Some("tool_call" | "tool_call_update")) {
+            return Some(std::borrow::Cow::Borrowed(update));
+        }
+        let Some(tool_id) = update.get("toolCallId").and_then(Value::as_str) else {
+            return Some(std::borrow::Cow::Borrowed(update));
+        };
+        let key = format!("{}\0{tool_id}", self.session.as_deref().unwrap_or(""));
+        if update.get("title").and_then(Value::as_str) == Some("Run update_steps") && update.get("kind").is_none_or(|k| k.is_null() || k.as_str() == Some("other")) {
+            self.agy.update_steps.insert(key.clone());
+        }
+        if !self.agy.update_steps.contains(&key) {
+            return Some(std::borrow::Cow::Borrowed(update));
+        }
+        if matches!(update.get("status").and_then(Value::as_str), Some("completed" | "failed")) {
+            self.agy.update_steps.remove(&key);
+        }
+        let steps = update.get("rawInput").and_then(|r| r.get("steps")).and_then(Value::as_array)?;
+        let entries: Vec<Value> = steps
+            .iter()
+            .filter_map(|step| {
+                let o = step.as_object()?;
+                let title = o.get("title")?.as_str()?;
+                let status = match o.get("status").and_then(Value::as_str) {
+                    Some("done") => "completed",
+                    Some(other) => other,
+                    None => "pending",
+                };
+                Some(json!({"content": title, "priority": "medium", "status": status}))
+            })
+            .collect();
+        Some(std::borrow::Cow::Owned(json!({"sessionUpdate": "plan", "entries": entries})))
     }
 
     /// The answers Antigravity's wire takes itself (A24, A33, A37, A42); the rest go on as every ACP
@@ -7079,5 +7178,172 @@ mod tests {
         reply(&mut a, &mut core, &prompt, json!({"stopReason": "end_turn"}));
         assert!(core.effects.iter().any(|e| matches!(e, Effect::Restart { resume_at: None })), "once its turn ends");
         Ok(())
+    }
+
+    #[test]
+    fn agy_t3code_update_steps_synthesizes_plan_todos_and_drops_empty_updates() -> anyhow::Result<()> {
+        let mut a = Acp::from_spec(&agy_spec());
+        let mut core = Core::new();
+        agy_opened(&mut a, &mut core)?;
+        feed(
+            &mut a,
+            &mut core,
+            &[
+                update(
+                    "s1",
+                    json!({
+                        "sessionUpdate": "tool_call",
+                        "toolCallId": "steps-1",
+                        "kind": "other",
+                        "title": "Run update_steps",
+                        "status": "in_progress",
+                        "rawInput": {"steps": [{"title": "Read code", "status": "done"}, {"title": "Patch bug", "status": "in_progress"}, {"title": "Run tests"}]}
+                    }),
+                ),
+                update("s1", json!({"sessionUpdate": "tool_call_update", "toolCallId": "steps-1", "status": "completed"})),
+            ],
+        );
+        let todos: Vec<(&str, &str)> = core.state.todos.iter().map(|t| (t.text.as_str(), t.status.as_str())).collect();
+        assert_eq!(todos, [("Read code", "completed"), ("Patch bug", "in_progress"), ("Run tests", "pending")]);
+        assert!(core.get("steps-1").is_none(), "update_steps tool call does not clutter timeline");
+        assert!(a.agy.update_steps.is_empty(), "completed update_steps call is cleared");
+
+        // An interrupted in-progress `update_steps` call is cleared when the turn closes (`agy_closes`).
+        let prompt = turn(&mut a, &mut core, "steps-interrupted")?;
+        feed(
+            &mut a,
+            &mut core,
+            &[update(
+                "s1",
+                json!({
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": "steps-2",
+                    "kind": "other",
+                    "title": "Run update_steps",
+                    "status": "in_progress",
+                    "rawInput": {"steps": [{"title": "Interrupted", "status": "in_progress"}]}
+                }),
+            )],
+        );
+        assert!(!a.agy.update_steps.is_empty(), "in-progress update_steps call is tracked");
+        reply(&mut a, &mut core, &prompt, json!({"stopReason": "cancelled"}));
+        assert!(a.agy.update_steps.is_empty(), "agy_closes clears interrupted update_steps keys");
+        Ok(())
+    }
+
+    #[test]
+    fn agy_t3code_ask_approval_calls_next_so_queued_prompt_and_refresh_proceed() -> anyhow::Result<()> {
+        let mut a = Acp::from_spec(&agy_spec());
+        let mut core = Core::new();
+        agy_opened(&mut a, &mut core)?;
+        // Idle session receives a permission ask; answering Deny with feedback queues the feedback
+        // message and `self.next(core)` immediately sends it as a steer into the wake's held turn.
+        feed(&mut a, &mut core, &[json!({"jsonrpc": "2.0", "id": 77, "method": "session/request_permission", "params": {"sessionId": "s1", "toolCall": {"toolCallId": "t77", "kind": "execute", "title": "Run"}, "options": [{"optionId": "y", "kind": "allow_once"}, {"optionId": "n", "kind": "reject_once"}]}})]);
+        let _ = written(&mut core);
+        core.effects.clear();
+        a.command(&mut core, approve("77", Decision::Deny, Some("Try another approach"), None));
+        let sent = written(&mut core);
+        assert!(sent.iter().any(|v| v.get("id") == Some(&json!(77))), "approval reply sent");
+        assert!(sent.iter().any(|v| v.get("method") == Some(&json!("session/prompt")) && v.pointer("/params/prompt/0/text") == Some(&json!("Try another approach"))), "queued feedback prompt sent immediately via self.next(core)");
+        Ok(())
+    }
+
+    #[test]
+    fn agy_t3code_ask_allow_keeps_queued_message_until_approved_tool_finishes() -> anyhow::Result<()> {
+        let mut a = Acp::from_spec(&agy_spec());
+        let mut core = Core::new();
+        agy_opened(&mut a, &mut core)?;
+        // Idle session wakes on a permission ask; user queues an unrelated message while deciding.
+        feed(&mut a, &mut core, &[json!({"jsonrpc": "2.0", "id": 78, "method": "session/request_permission", "params": {"sessionId": "s1", "toolCall": {"toolCallId": "t78", "kind": "execute", "title": "Run"}, "options": [{"optionId": "y", "kind": "allow_once"}, {"optionId": "n", "kind": "reject_once"}]}})]);
+        let _ = written(&mut core);
+        message(&mut a, &mut core, "later", SendMode::Queue);
+        assert!(written(&mut core).is_empty(), "queued message waits while approval is open");
+        assert_eq!(core.state.queue.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(), ["later"]);
+
+        // Approving with Allow sends only the approval reply and leaves the unrelated queued message
+        // in the queue so agy can execute the approved tool first.
+        a.command(&mut core, approve("78", Decision::Allow, None, None));
+        let sent = written(&mut core);
+        assert!(sent.iter().any(|v| v.get("id") == Some(&json!(78))), "approval reply sent");
+        assert!(!sent.iter().any(|v| v.get("method") == Some(&json!("session/prompt"))), "Allow must not pop an unrelated queued message ahead of the approved tool");
+        assert_eq!(core.state.queue.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(), ["later"]);
+
+        // Once agy completes its reply and the held turn settles, the queued message proceeds.
+        feed(&mut a, &mut core, &[update("s1", json!({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "Done."}})), update("s1", json!({"sessionUpdate": "usage_update", "used": 1, "size": 2}))]);
+        later(&mut a, &mut core, 3_000);
+        let next = request(&mut core, "session/prompt")?;
+        assert_eq!(next.pointer("/params/prompt/0/text"), Some(&json!("later")));
+        Ok(())
+    }
+
+    #[test]
+    fn agy_t3code_retired_planner_response_done_completes_cleanly_and_relative_read_works() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let conversations = dir.path().join("antigravity-acp/conversations");
+        let work = dir.path().join("work");
+        std::fs::create_dir_all(&conversations)?;
+        std::fs::create_dir_all(&work)?;
+        std::fs::write(work.join("rel.txt"), "hello relative")?;
+        let rel_read = AgyWork::Read { params: json!({"sessionId": "s1", "path": "rel.txt"}), cwd: work.to_string_lossy().into_owned() };
+        assert_eq!(serde_json::from_str::<Value>(&rel_read.run(dir.path()))?, json!({"result": {"content": "hello relative"}}));
+
+        // Database with `status` column records PLANNER_RESPONSE (15) with DONE (3).
+        let db = conversations.join("s1.db");
+        let conn = rusqlite::Connection::open(&db)?;
+        conn.execute("CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER, status INTEGER, step_payload BLOB)", [])?;
+        let profile = dir.path().to_string_lossy().into_owned();
+        let before: Value = serde_json::from_str(&AgyWork::Prompt { text: "hi".into(), attachments: Vec::new(), agent: wire::Agent::default(), record: Some((profile.clone(), "s1".into())) }.run(dir.path()))?;
+        conn.execute("INSERT INTO steps (step_type, status, step_payload) VALUES (?1, ?2, ?3)", rusqlite::params![15i64, 3i64, b"Done.".as_slice()])?;
+        drop(conn);
+        let outcome = Some(Outcome { watch: serde_json::from_value(before.get("watch").cloned().unwrap_or_default())?, stop: "end_turn".into(), silent: true });
+        let checked: Value = serde_json::from_str(&AgyWork::Records { profile: profile.clone(), session: "s1".into(), calls: Vec::new(), outcome }.run(dir.path()))?;
+        assert_eq!((checked.get("completed"), checked.get("failure")), (Some(&json!(true)), Some(&Value::Null)));
+
+        // Feed completed=true into a retired silent turn: settles active flight Delivery::Completed
+        // and finishes cleanly as done without SILENT error.
+        let mut a = Acp::from_spec(&agy_spec());
+        let mut core = Core::new();
+        a.offer_profile(Some(profile.clone()));
+        agy_opened(&mut a, &mut core)?;
+        message(&mut a, &mut core, "main", SendMode::Queue);
+        let (job, _) = work_item(&mut core)?;
+        a.run_done(&mut core, &job, Some(0), &json!({"blocks": [], "watch": {"log": null}}).to_string());
+        request(&mut core, "session/prompt")?;
+        assert_eq!(core.state.delivery.get("main"), Some(&Delivery::Started));
+        core.effects.clear();
+        for minute in 1..=15 {
+            later(&mut a, &mut core, minute * 60_000);
+        }
+        let (settle_job, _) = work_item(&mut core)?;
+        a.run_done(&mut core, &settle_job, Some(0), &checked.to_string());
+        assert_eq!(core.state.delivery.get("main"), Some(&Delivery::Completed));
+        assert_eq!((core.state.status, core.state.last_turn.as_ref().map(|t| t.how.as_str())), (Status::Idle, Some("done")));
+        assert!(!core.events().any(|e| matches!(&e.body, Body::Notice { text, .. } if text == turn::SILENT)), "no silent failure notice");
+        assert_eq!((stopped(&core), a.rests()), (Some(false), Some(Rest::Message)));
+
+        // Retired `/compact` completing with DONE PLANNER_RESPONSE also clears `core.state.compacting`.
+        let mut a = Acp::from_spec(&agy_spec());
+        let mut core = Core::new();
+        a.offer_profile(Some(profile));
+        agy_opened(&mut a, &mut core)?;
+        feed(&mut a, &mut core, &[update("s1", json!({"sessionUpdate": "available_commands_update", "availableCommands": [{"name": "compact", "description": "c"}]}))]);
+        message(&mut a, &mut core, "/compact", SendMode::Queue);
+        let (job, _) = work_item(&mut core)?;
+        a.run_done(&mut core, &job, Some(0), &json!({"blocks": [], "watch": {"log": null}}).to_string());
+        request(&mut core, "session/prompt")?;
+        assert!(core.state.compacting.is_some());
+        core.effects.clear();
+        for minute in 1..=15 {
+            later(&mut a, &mut core, minute * 60_000);
+        }
+        let (settle_job, _) = work_item(&mut core)?;
+        a.run_done(&mut core, &settle_job, Some(0), &checked.to_string());
+        assert_eq!(core.state.delivery.get("/compact"), Some(&Delivery::Completed));
+        assert!(core.state.compacting.is_none(), "retired /compact clears compacting state via prompt_answered");
+        Ok(())
+    }
+
+    fn work_item(core: &mut Core) -> anyhow::Result<(String, AgyWork)> {
+        work(core)
     }
 }

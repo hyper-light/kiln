@@ -57,10 +57,11 @@ fn digits(s: &str) -> bool {
     !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())
 }
 
-/// What agy's `reported` version rates (COMPAT:73-91; MAN:94-97).
+/// What agy's `reported` version rates (COMPAT:73-91; MAN:94-97; ACP:75-91 `OPEN_MODEL_ACCESS_RELEASE`).
+/// 1.5.1 is the first release offering every model to every ACP client; 1.5.0 only serves allowlisted editors.
 pub fn status(reported: &str) -> Status {
     match stable(reported) {
-        Some(v) if v < [1, 5, 0] => Status::Broken,
+        Some(v) if v < [1, 5, 1] => Status::Broken,
         Some(v) if v < [2, 0, 0] => Status::Supported,
         _ => Status::Unknown,
     }
@@ -794,15 +795,16 @@ mod tests {
         }
     }
 
-    /// Ported from providerCompatibility.test.ts:132-150 (MAN:89-98): below 1.5 broken, 1.5 up to 2 supported,
-    /// 1.5.12 recommended; and COMPAT:83-91's reading, a leading `v` and agy's old prefix dropped.
+    /// Ported from providerCompatibility.test.ts:132-150 (MAN:89-98; ACP:75-91): below 1.5.1 broken
+    /// (`OPEN_MODEL_ACCESS_RELEASE`), 1.5.1 up to 2 supported, 1.5.12 recommended; and COMPAT:83-91's reading,
+    /// a leading `v` and agy's old prefix dropped.
     #[test]
     fn agy_t3code_a12_versions_rate_as_upstreams_manifest_says() {
-        for v in ["1.1.1", "1.3.0", "1.4.1", "1.4.5", "1.4.9", "agy_acp_server_1.4.5", "1.4.5-beta"] {
+        for v in ["1.1.1", "1.3.0", "1.4.1", "1.4.5", "1.4.9", "1.5.0", "agy_acp_server_1.4.5", "agy_acp_server_1.5.0", "1.4.5-beta"] {
             assert_eq!(status(v), Status::Broken, "{v}");
             assert!(withdrawn(v), "{v}");
         }
-        for v in ["1.5.11", "1.5.0", "1.5.14", "v1.5.14", "1.99.99", "1.5.14-rc.1", "agy_acp_server_1.5.0"] {
+        for v in ["1.5.1", "1.5.11", "1.5.14", "v1.5.14", "1.99.99", "1.5.14-rc.1", "agy_acp_server_1.5.1"] {
             assert_eq!(status(v), Status::Supported, "{v}");
         }
         for v in ["2.0.0", "2.0.0-beta.1", "3.1.4", "", "1.5", "1.5.14+build", "1.5.14-", "V1.5.14", " 1.5.14", "1.5.14.1", "１.５.１４"] {
@@ -811,7 +813,7 @@ mod tests {
         }
     }
 
-    /// Ported from AntigravityDriver.test.ts:538-571: a start on a version below 1.5 is refused after `initialize`,
+    /// Ported from AntigravityDriver.test.ts:538-571: a start on a version below 1.5.1 is refused after `initialize`,
     /// naming the executable to update; kiln's own install where it is the managed one.
     #[test]
     fn agy_t3code_a12_a22_a_start_refuses_only_a_broken_version() {
@@ -820,10 +822,10 @@ mod tests {
             Some("Antigravity 1.4.5 does not work with this kiln release. Update the Antigravity executable at /opt/agy/bin/agy to >=1.5.12 <2, then retry.")
         );
         assert_eq!(
-            start_refusal("1.4.9", &Runtime::Managed).as_deref(),
-            Some("Antigravity 1.4.9 does not work with this kiln release. Update it with kiln's Antigravity install to >=1.5.12 <2, then retry.")
+            start_refusal("1.5.0", &Runtime::Managed).as_deref(),
+            Some("Antigravity 1.5.0 does not work with this kiln release. Update it with kiln's Antigravity install to >=1.5.12 <2, then retry.")
         );
-        for v in ["", "1.5.0", "1.5.7", "2.0.0", "nightly"] {
+        for v in ["", "1.5.1", "1.5.7", "2.0.0", "nightly"] {
             assert_eq!(start_refusal(v, &Runtime::Managed), None, "{v:?}");
         }
     }

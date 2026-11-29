@@ -896,9 +896,35 @@ fn answer(class: Class, delay_ns: u64, calm_ns: u64, pool: Option<usize>) -> Res
     srv::with_header(resp, header::HeaderName::from_static("x-kiln-shed"), class.as_str())
 }
 
+/// Endpoints that must never receive HTTP 503 overload shedding: all conversation creation,
+/// command, event, WebSocket, live/events feed, conversation ops, MCP, runner tunnel/enrollment,
+/// and binary download/update routes (including when forwarded under `/.kiln-peer/<slug>/`).
+pub fn never_shed(path: &str) -> bool {
+    let mut segs = path.split('/').filter(|s| !s.is_empty());
+    let mut s0 = segs.next().unwrap_or("");
+    let mut s1 = segs.next().unwrap_or("");
+    let mut s2 = segs.next().unwrap_or("");
+    if s0 == ".kiln-peer" && !s1.is_empty() && s1 != "enter" {
+        s0 = s2;
+        s1 = segs.next().unwrap_or("");
+        s2 = segs.next().unwrap_or("");
+    }
+    matches!(
+        (s0, s1, s2),
+        ("api", "harness" | "convo" | "mcp" | "updates" | "live" | "events", _)
+            | ("api", "agents", "" | "tunnel" | "enroll" | "instance" | "rekey")
+            | ("dl", "kiln", _)
+    ) || (s0 == "api"
+        && s1 == "ops"
+        && (s2.starts_with("agents.") || s2.starts_with("harness.") || s2.starts_with("convo.")))
+}
+
 /// The answer for `req` when its shard sheds its class now (its class as its connection put it on it, else read from
-/// it).
+/// it). Conversation, MCP, tunnel, and update/download routes are exempt and never shed with 503.
 pub fn shed_request(req: &Request) -> Option<Response> {
+    if never_shed(req.uri().path()) {
+        return None;
+    }
     let class = req.extensions().get::<srv::Arrival>().map_or_else(|| class_of(req.method(), req.uri().path(), req.headers()), |a| a.class);
     shed(class)
 }
@@ -1654,5 +1680,80 @@ mod tests {
         assert_eq!(r.status(), StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(r.headers().get(header::RETRY_AFTER).and_then(|v| v.to_str().ok()), Some("2"), "a pool's wait of 1.5 s: two");
         assert_eq!(r.headers().get("x-kiln-shed").and_then(|v| v.to_str().ok()), Some("normal"));
+    }
+
+    /// Conversation ingress (creation, commands, events, WS), MCP, runner tunnels, and binary
+    /// downloads/updates are never shed with HTTP 503 even when every shard and pool is at maximum
+    /// overload (level 2).
+    #[test]
+    fn conversation_mcp_tunnel_and_update_endpoints_are_never_shed_with_503() -> anyhow::Result<()> {
+        let token = [("authorization", "Bearer kiln_pat_x")];
+        let exempt = [
+            (Method::POST, "/api/harness/sessions"),
+            (Method::GET, "/api/harness/sessions"),
+            (Method::POST, "/api/harness/sessions/s1/command"),
+            (Method::GET, "/api/harness/sessions/s1/events"),
+            (Method::GET, "/api/harness/sessions/s1/ws"),
+            (Method::GET, "/api/harness/sessions/s1/streams/st1/ws"),
+            (Method::POST, "/api/harness/agents/a1/send"),
+            (Method::POST, "/api/harness/agents/a1/control"),
+            (Method::GET, "/api/harness/agents/wait"),
+            (Method::GET, "/api/convo/raft"),
+            (Method::POST, "/api/mcp"),
+            (Method::GET, "/api/live"),
+            (Method::POST, "/api/live/ticket"),
+            (Method::GET, "/api/live/sockets"),
+            (Method::GET, "/api/events"),
+            (Method::POST, "/api/ops/agents.start"),
+            (Method::POST, "/api/ops/agents.send"),
+            (Method::POST, "/api/ops/agents.wait"),
+            (Method::POST, "/api/ops/harness.list"),
+            (Method::POST, "/api/ops/convo.sync"),
+            (Method::GET, "/api/agents"),
+            (Method::GET, "/api/agents/tunnel"),
+            (Method::POST, "/api/agents/enroll"),
+            (Method::POST, "/api/agents/instance"),
+            (Method::POST, "/api/agents/rekey"),
+            (Method::GET, "/dl/kiln/linux-amd64/abc"),
+            (Method::GET, "/api/updates/jobs/j1/source"),
+            (Method::POST, "/.kiln-peer/peer-a/api/harness/sessions"),
+            (Method::POST, "/.kiln-peer/peer-a/api/ops/agents.start"),
+            (Method::GET, "/.kiln-peer/peer-a/api/live"),
+            (Method::GET, "/.kiln-peer/peer-a/api/events"),
+            (Method::GET, "/.kiln-peer/peer-a/api/agents"),
+        ];
+        for (method, path) in &exempt {
+            assert!(never_shed(path), "{method} {path} must be exempt from shedding");
+        }
+        // Non-exempt API/telemetry/peer routes remain eligible for shedding.
+        for path in [
+            "/api/runs",
+            "/api/sync/blobs/abc",
+            "/v1/traces",
+            "/api/jobs/j1/artifacts/upload",
+            "/api/ops/plans.run",
+            "/.kiln-peer/peer-a/api/runs",
+            "/.kiln-peer/enter",
+        ] {
+            assert!(!never_shed(path), "{path} should remain sheddable");
+        }
+        // Verify the exact shedding decision pipeline at max overload (level 2): exempt routes
+        // never shed even when their cooperative class is Normal or Background, while non-exempt
+        // API routes shed with 503.
+        let decision = |r: &Request| -> Option<StatusCode> {
+            if never_shed(r.uri().path()) {
+                return None;
+            }
+            let class = r.extensions().get::<srv::Arrival>().map_or_else(|| class_of(r.method(), r.uri().path(), r.headers()), |a| a.class);
+            sheds(2, class).then(|| answer(class, 30_000_000, 40_000, None).status())
+        };
+        for (method, path) in &exempt {
+            let r = request(method.clone(), path, &token)?;
+            assert_eq!(decision(&r), None, "{method} {path} must not shed at level 2");
+            assert!(shed_request(&r).is_none(), "{method} {path} shed_request must return None");
+        }
+        let api_req = request(Method::GET, "/api/runs", &token)?;
+        assert_eq!(decision(&api_req), Some(StatusCode::SERVICE_UNAVAILABLE), "non-exempt API route should still shed at level 2");
+        Ok(())
     }
 }

@@ -65,15 +65,30 @@ pub struct Learned {
     pub all: Seen,
 }
 
+/// Effective sample window for EWMA decay in [`Learned::record`] (RFC 6298 §2.3, α = 1/8):
+/// exact mean for the first 8 runs, then exponentially decays old spikes (e.g. a one-off `cargo
+/// build` peak memory) so stale history cannot pin a session forever.
+const EWMA_WINDOW: u64 = 8;
+
 impl Learned {
     /// One finished run of `key`: its peak write rate, peak memory and duration.
     pub fn record(&mut self, key: &str, d: Demand) {
         for s in [self.by_key.entry(key.to_owned()).or_default(), &mut self.all] {
-            s.runs += 1;
-            s.write_bps += d.write_bps;
-            s.mem_bytes += d.mem_bytes;
-            s.duration_us += d.duration_us;
-            s.cpu_cores += d.cpu_cores;
+            if s.runs < EWMA_WINDOW {
+                s.runs += 1;
+                s.write_bps += d.write_bps;
+                s.mem_bytes += d.mem_bytes;
+                s.duration_us += d.duration_us;
+                s.cpu_cores += d.cpu_cores;
+            } else {
+                // RFC 6298 §2.3 EWMA (α = 1/8) represented directly in the scaled sum (`runs == 8`).
+                let keep = (EWMA_WINDOW - 1) as f64 / EWMA_WINDOW as f64;
+                s.runs = EWMA_WINDOW;
+                s.write_bps = s.write_bps * keep + d.write_bps;
+                s.mem_bytes = s.mem_bytes * keep + d.mem_bytes;
+                s.duration_us = s.duration_us * keep + d.duration_us;
+                s.cpu_cores = s.cpu_cores * keep + d.cpu_cores;
+            }
         }
     }
 
@@ -274,12 +289,28 @@ pub fn decide(now_us: u64, room: &Room, promised: &[Promise], waiting: &[Waiting
                 };
                 out.push(Decision { id: w.id.clone(), start, at_us: Some(at), why });
             }
-            None => out.push(Decision {
-                id: w.id.clone(),
-                start: false,
-                at_us: None,
-                why: format!("needs more memory than this machine has free even empty: {}", mb(d.mem_bytes)),
-            }),
+            None => {
+                // Stale historical `peak_mem` (e.g. from an earlier `cargo build` in the same
+                // session) exceeds even the machine's unencumbered free memory: waiting can never
+                // make it fit. Never hold conversation turns (`Agent`/`Subagent`) indefinitely when
+                // the machine actually has free memory available.
+                let conversation = matches!(w.class, Class::Agent | Class::Subagent);
+                if conversation && room.mem_free > 0.0 {
+                    out.push(Decision {
+                        id: w.id.clone(),
+                        start: true,
+                        at_us: Some(now_us),
+                        why: format!("stale historical peak memory {} exceeds current free memory; admitting conversation turn rather than blocking indefinitely", mb(d.mem_bytes)),
+                    });
+                } else {
+                    out.push(Decision {
+                        id: w.id.clone(),
+                        start: false,
+                        at_us: None,
+                        why: format!("needs more memory than this machine has free even empty: {}", mb(d.mem_bytes)),
+                    });
+                }
+            }
         }
     }
     out
@@ -341,7 +372,7 @@ mod tests {
             for (i, (wr, m, dur, since)) in items.iter().enumerate() {
                 let key = format!("k{i}");
                 l.record(&key, Demand { write_bps: *wr, mem_bytes: *m, duration_us: *dur, cpu_cores: 0.0 });
-                q.push(w(&format!("w{i}"), &key, Class::Agent, *since));
+                q.push(w(&format!("w{i}"), &key, Class::Tool, *since));
             }
             let room = Room {
                 write_budget: Some(budget),
@@ -400,5 +431,23 @@ mod tests {
             }
             prop_assert!(q.is_empty(), "{} never started", q.len());
         }
+    }
+
+    #[test]
+    fn conversation_turns_are_never_held_indefinitely_on_stale_historical_peak_mem() {
+        let mut l = Learned::default();
+        // An earlier `cargo build` inside the session recorded a 32 GB peak_mem.
+        l.record("sess-1", Demand { write_bps: 100e6, mem_bytes: 32e9, duration_us: 60e6, cpu_cores: 8.0 });
+        // Now the machine has 12 GB free and nothing running will free 32 GB: a conversation turn
+        // must be admitted immediately instead of deadlocking forever on stale peak_mem.
+        let room = Room { write_budget: None, write_used: 0.0, mem_free: 12e9, frees: Vec::new(), cpu_budget: None, cpu_used: 0.0 };
+        let q = [w("sess-1", "sess-1", Class::Agent, 0), w("sub-1", "sess-1", Class::Subagent, 0)];
+        let d = decide(1_000_000, &room, &[], &q, &l);
+        assert!(d.iter().all(|x| x.start), "conversation turns blocked on stale peak_mem: {d:?}");
+        // Subsequent light turns decay the stale 32 GB spike via EWMA.
+        for _ in 0..24 {
+            l.record("sess-1", Demand { write_bps: 1e6, mem_bytes: 200e6, duration_us: 5e6, cpu_cores: 0.2 });
+        }
+        assert!(l.demand("sess-1").is_some_and(|x| x.mem_bytes < 2e9), "EWMA failed to decay stale peak_mem: {:?}", l.demand("sess-1"));
     }
 }

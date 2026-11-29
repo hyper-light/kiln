@@ -182,6 +182,7 @@ const MOST_LISTED: usize = 4096;
 #[link(name = "kernel32")]
 unsafe extern "system" {
     fn CreateJobObjectW(attributes: *const c_void, name: *const u16) -> Handle;
+    fn OpenJobObjectW(access: u32, inherit: i32, name: *const u16) -> Handle;
     fn SetInformationJobObject(job: Handle, class: i32, info: *const c_void, len: u32) -> i32;
     fn QueryInformationJobObject(job: Handle, class: i32, info: *mut c_void, len: u32, returned: *mut u32) -> i32;
     fn AssignProcessToJobObject(job: Handle, process: Handle) -> i32;
@@ -680,12 +681,93 @@ pub(crate) fn resume_all(pids: &[u32]) {
     each_thread(pids, ResumeThread);
 }
 
+/// `JOB_OBJECT_SET_ATTRIBUTES | JOB_OBJECT_QUERY`: access needed for cross-process guard release.
+const JOB_OBJECT_SET_ATTRIBUTES: u32 = 0x0002;
+const JOB_OBJECT_QUERY: u32 = 0x0004;
+/// `PROCESS_SET_QUOTA | PROCESS_TERMINATE`: access needed by `AssignProcessToJobObject`.
+const PROCESS_ASSIGN_JOB: u32 = 0x0101;
+
+/// Nested child job objects holding ONLY spawned child tool processes for each agent session
+/// (`Local\kiln-tools-<session>`), separate from the interactive harness PID so CPU rate caps
+/// throttle `cargo`/`rustc`/tools without throttling the interactive harness.
+fn tool_jobs() -> &'static Mutex<HashMap<String, Arc<Owned>>> {
+    static TOOLS: OnceLock<Mutex<HashMap<String, Arc<Owned>>>> = OnceLock::new();
+    TOOLS.get_or_init(Default::default)
+}
+
+fn tools_name_of(session: &str) -> Option<Vec<u16>> {
+    let ok = !session.is_empty() && session.len() <= 128 && session.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+    ok.then(|| format!("Local\\kiln-tools-{session}").encode_utf16().chain(std::iter::once(0)).collect())
+}
+
+/// Opens a named Windows Job Object across process boundaries (e.g. from `kiln headroom-guard`
+/// where the in-process `jobs()` map is empty).
+fn open_named_job(wide_name: &[u16]) -> Option<Arc<Owned>> {
+    // SAFETY: NUL-terminated UTF-16 job object name with query+set attributes access.
+    Owned::new(unsafe { OpenJobObjectW(JOB_OBJECT_SET_ATTRIBUTES | JOB_OBJECT_QUERY, 0, wide_name.as_ptr()) }).map(Arc::new)
+}
+
+/// RAII handle to a named Windows Job Object retained by `kiln headroom-guard` while the pacer
+/// runs, keeping the kernel object open so its CPU rate cap can be cleared even after a pacer
+/// crash closes the pacer's own handle and removes the name from `\BaseNamedObjects\Local\`.
+pub(crate) struct OwnedJobHandle {
+    handle: Owned,
+    tools: bool,
+}
+
+/// Ensures the named nested tool Job Object (`Local\kiln-tools-<session>`) exists (uncapped)
+/// before `kiln headroom-guard` is told its key, so the guard can immediately open and retain an
+/// [`OwnedJobHandle`] while the pacer is still alive.
+pub(crate) fn ensure_tools_job(session: &str) -> bool {
+    let Some(wide_name) = tools_name_of(session) else { return false };
+    let mut map = tool_jobs().lock();
+    if map.contains_key(session) {
+        return true;
+    }
+    // SAFETY: NUL-terminated UTF-16 name; no KILL_ON_JOB_CLOSE so guard/pacer exit never kills tools.
+    let Some(created) = Owned::new(unsafe { CreateJobObjectW(std::ptr::null(), wide_name.as_ptr()) }) else { return false };
+    map.insert(session.to_owned(), Arc::new(created));
+    true
+}
+
+/// Opens a named Windows Job Object for a `winjob:<session>` or `winjob-tools:<session>` guard key.
+pub(crate) fn open_named_job_handle(key: &str) -> Option<OwnedJobHandle> {
+    let (wide_name, tools) = if let Some(session) = key.strip_prefix("winjob-tools:") {
+        (tools_name_of(session)?, true)
+    } else if let Some(session) = key.strip_prefix("winjob:") {
+        (name_of(session)?, false)
+    } else {
+        return None;
+    };
+    // SAFETY: NUL-terminated UTF-16 job object name with query+set attributes access.
+    let handle = Owned::new(unsafe { OpenJobObjectW(JOB_OBJECT_SET_ATTRIBUTES | JOB_OBJECT_QUERY, 0, wide_name.as_ptr()) })?;
+    Some(OwnedJobHandle { handle, tools })
+}
+
+/// Clears the hard CPU rate cap on a retained Windows Job Object handle before closing it.
+pub(crate) fn clear_job_handle_cpu_cap(job: &OwnedJobHandle) -> bool {
+    let rate = if job.tools {
+        CpuRate { control_flags: 0, value: 0 }
+    } else {
+        CpuRate { control_flags: JOB_OBJECT_CPU_RATE_CONTROL_ENABLE | JOB_OBJECT_CPU_RATE_CONTROL_WEIGHT_BASED, value: LEAST_WEIGHT }
+    };
+    let size = u32::try_from(std::mem::size_of::<CpuRate>()).unwrap_or(0);
+    // SAFETY: valid retained job handle and whole `JOBOBJECT_CPU_RATE_CONTROL_INFORMATION`.
+    unsafe { SetInformationJobObject(job.handle.0, JOB_OBJECT_CPU_RATE_CONTROL_INFORMATION, (&raw const rate).cast(), size) != 0 }
+}
+
 /// Smoothly throttles session `session`'s Windows Job Object via `JOB_OBJECT_CPU_RATE_CONTROL_HARD_CAP`
 /// (`pct = Some(1..=99)`, where Windows takes 1/100th percent units `100..=9900`) without
 /// suspending any thread; `pct = None` restores default weight-based scheduling (`LEAST_WEIGHT`).
-/// Returns `true` when applied cleanly.
+/// Falls back to `OpenJobObjectW(Local\kiln-agent-<session>)` when not in the local `jobs()` map
+/// so `kiln headroom-guard` can always release caps cross-process after a pacer crash.
 pub(crate) fn set_cpu_cap(session: &str, pct: Option<u8>) -> bool {
-    let Some(job) = jobs().lock().get(session).cloned() else { return false };
+    let job = jobs()
+        .lock()
+        .get(session)
+        .cloned()
+        .or_else(|| name_of(session).and_then(|n| open_named_job(&n)));
+    let Some(job) = job else { return false };
     let rate = match pct {
         Some(p) => CpuRate { control_flags: JOB_OBJECT_CPU_RATE_CONTROL_ENABLE | JOB_OBJECT_CPU_RATE_CONTROL_HARD_CAP, value: (u32::from(p) * 100).clamp(100, 9900) },
         None => CpuRate { control_flags: JOB_OBJECT_CPU_RATE_CONTROL_ENABLE | JOB_OBJECT_CPU_RATE_CONTROL_WEIGHT_BASED, value: LEAST_WEIGHT },
@@ -693,6 +775,46 @@ pub(crate) fn set_cpu_cap(session: &str, pct: Option<u8>) -> bool {
     let size = u32::try_from(std::mem::size_of::<CpuRate>()).unwrap_or(0);
     // SAFETY: the job's handle, and a whole JOBOBJECT_CPU_RATE_CONTROL_INFORMATION of that size.
     unsafe { SetInformationJobObject(job.0, JOB_OBJECT_CPU_RATE_CONTROL_INFORMATION, (&raw const rate).cast(), size) != 0 }
+}
+
+/// Applies or clears a `JOB_OBJECT_CPU_RATE_CONTROL_HARD_CAP` on a dedicated nested tool job
+/// (`Local\kiln-tools-<session>`) containing ONLY `tool_pids` (excluding the interactive harness
+/// PID). On release (`pct == None`), opens the named job cross-process via `OpenJobObjectW` when
+/// called from `kiln headroom-guard` and clears the hard cap.
+pub(crate) fn set_tools_cpu_cap(session: &str, tool_pids: &[u32], pct: Option<u8>) -> bool {
+    let Some(wide_name) = tools_name_of(session) else { return false };
+    let job = if let Some(existing) = tool_jobs().lock().get(session).cloned() {
+        existing
+    } else if pct.is_some() {
+        // SAFETY: NUL-terminated UTF-16 name; no KILL_ON_JOB_CLOSE so guard/pacer exit never kills tools.
+        let Some(created) = Owned::new(unsafe { CreateJobObjectW(std::ptr::null(), wide_name.as_ptr()) }) else { return false };
+        let arc = Arc::new(created);
+        tool_jobs().lock().insert(session.to_owned(), Arc::clone(&arc));
+        arc
+    } else {
+        let Some(opened) = open_named_job(&wide_name) else { return false };
+        opened
+    };
+    if pct.is_some() {
+        for &pid in tool_pids {
+            // SAFETY: opening child tool process to assign it to the nested tool job.
+            if let Some(proc_h) = Owned::new(unsafe { OpenProcess(PROCESS_ASSIGN_JOB, 0, pid) }) {
+                // SAFETY: valid job handle and process handle.
+                let _ = unsafe { AssignProcessToJobObject(job.0, proc_h.0) };
+            }
+        }
+    }
+    let rate = match pct {
+        Some(p) => CpuRate { control_flags: JOB_OBJECT_CPU_RATE_CONTROL_ENABLE | JOB_OBJECT_CPU_RATE_CONTROL_HARD_CAP, value: (u32::from(p) * 100).clamp(100, 9900) },
+        None => CpuRate { control_flags: 0, value: 0 },
+    };
+    let size = u32::try_from(std::mem::size_of::<CpuRate>()).unwrap_or(0);
+    // SAFETY: valid job handle and JOBOBJECT_CPU_RATE_CONTROL_INFORMATION.
+    let ok = unsafe { SetInformationJobObject(job.0, JOB_OBJECT_CPU_RATE_CONTROL_INFORMATION, (&raw const rate).cast(), size) != 0 };
+    if pct.is_none() {
+        tool_jobs().lock().remove(session);
+    }
+    ok
 }
 
 /// The sessions with a job now.

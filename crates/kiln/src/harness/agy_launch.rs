@@ -36,6 +36,37 @@ pub fn profile() -> Profile {
     Profile::of(os(), &crate::os::state_home().join("kiln").to_string_lossy(), ACCOUNT)
 }
 
+/// On-disk temp root for validation profiles and helper scratch directories, under kiln's state
+/// folder rather than `/tmp` (a shared RAM disk on Linux where agy's PyInstaller unpacks ~1 GiB).
+pub(super) fn tmp_root() -> PathBuf {
+    crate::os::state_home().join("kiln").join("antigravity").join("tmp")
+}
+
+/// Last validated custom `Spec::program` passed to [`ready`], so account helpers (`sign-in`,
+/// `sign-out`, model refresh) honor the same configured executable path when none is passed explicitly.
+static LAST_PROGRAM: std::sync::LazyLock<parking_lot::Mutex<Option<String>>> = std::sync::LazyLock::new(parking_lot::Mutex::default);
+
+fn record_last_program(program: Option<&str>) {
+    if let Some(p) = program.map(str::trim).filter(|p| !p.is_empty()) {
+        *LAST_PROGRAM.lock() = Some(p.to_owned());
+    }
+}
+
+/// Blocking: validates path existence on disk; call only from `crate::rt::blocking`.
+fn last_program() -> Option<String> {
+    let p = LAST_PROGRAM.lock().clone()?;
+    // Guard against a deleted per-session temp override while still allowing bare PATH names.
+    if (p.contains('/') || p.contains('\\')) && !Path::new(&p).exists() {
+        return None;
+    }
+    Some(p)
+}
+
+enum Program {
+    Configured(Option<String>),
+    ConfiguredOrLast(Option<String>),
+}
+
 /// Antigravity made ready to start on this machine (A1-A9): found, its profile laid out and its
 /// BROWSER helper's preflight passed, with a run folder of its own.
 pub struct Ready {
@@ -145,18 +176,20 @@ pub async fn ready(spec: &Spec) -> anyhow::Result<Ready> {
     anyhow::ensure!(Path::new(&cwd).is_dir(), "{cwd} is not a directory on this machine");
     let base = super::kinds::base_env_over(spec, &super::agentenv::said(), &cwd);
     let kept = crate::rt::blocking(super::agy_account::kept).await?;
-    let mut ready = prepare(spec.program.clone(), base, cwd, kept, false).await?;
+    let mut ready = prepare(Program::Configured(spec.program.clone()), base, cwd, kept, false).await?;
+    record_last_program(spec.program.as_deref());
     ready.run.running = Some(running);
     Ok(ready)
 }
 
 /// [`Ready`] for one of the account's own processes (A26, A30, A46), which `running` is, signing in as `kept` says: a
 /// helper, or its Google sign-in with `login`, in its temp folder `cwd`. It starts from a session's environment with
-/// none of kiln's own variables (A5).
-pub async fn own(kept: Kept, login: bool, cwd: String, running: Running) -> anyhow::Result<Ready> {
+/// none of kiln's own variables (A5). Honors `configured` (`Spec::program`), falling back to the last session's
+/// custom `Spec::program` when none is passed explicitly.
+pub async fn own(configured: Option<String>, kept: Kept, login: bool, cwd: String, running: Running) -> anyhow::Result<Ready> {
     let user = super::agentenv::refresh().await;
     let base = super::kinds::agy_helper_env(&user.vars, &cwd);
-    let mut ready = prepare(None, base, cwd, kept, login).await?;
+    let mut ready = prepare(Program::ConfiguredOrLast(configured), base, cwd, kept, login).await?;
     ready.run.running = Some(running);
     Ok(ready)
 }
@@ -164,12 +197,16 @@ pub async fn own(kept: Kept, login: bool, cwd: String, running: Running) -> anyh
 /// What t3code's driver does before each launch (DRV:236-300): the sign-in checked, agy found, the
 /// profile laid out once its preflight passed (AUTHSUP:393-544), leftovers of earlier kilns retired
 /// once (A6), and a run folder made.
-async fn prepare(configured: Option<String>, base: Vec<(String, String)>, cwd: String, kept: Kept, login: bool) -> anyhow::Result<Ready> {
+async fn prepare(program: Program, base: Vec<(String, String)>, cwd: String, kept: Kept, login: bool) -> anyhow::Result<Ready> {
     let os = os();
     if let Some(why) = kept.auth().issue() {
         anyhow::bail!(why);
     }
     let (exe, held, ca_bundle, base) = crate::rt::blocking(move || -> anyhow::Result<_> {
+        let configured = match program {
+            Program::Configured(p) => p,
+            Program::ConfiguredOrLast(p) => p.filter(|s| !s.trim().is_empty()).or_else(last_program),
+        };
         let (exe, held) = find(configured.as_deref(), &base)?;
         let ca_bundle = plan::ca_bundle(os, &base, |p| Path::new(p).exists());
         Ok((exe, held, ca_bundle, base))
@@ -221,7 +258,9 @@ pub async fn helper_on(exe: &Path, dir: &Path) -> anyhow::Result<std::process::C
     let lossy = |s: std::ffi::OsString| s.to_string_lossy().into_owned();
     let base: Vec<(String, String)> = std::env::vars_os().map(|(k, v)| (lossy(k), lossy(v))).collect();
     let dir = dir.to_string_lossy().into_owned();
-    let profile = Profile { tmp_root: os.join(&dir, &["tmp"]), dir: dir.clone() };
+    // Use `dir` directly as `tmp_root` (matching INST:761 `tempDirectory: profileDirectory`): `dir`
+    // lives under `<state>/kiln/antigravity/tmp` (off Linux `/tmp`) and avoids adding path depth on Windows.
+    let profile = Profile { tmp_root: dir.clone(), dir: dir.clone() };
     let exe = exe.to_string_lossy().into_owned();
     let kept = Kept::default();
     let ca_bundle = plan::ca_bundle(os, &base, |p| Path::new(p).exists());
@@ -310,13 +349,32 @@ pub(super) fn temp_dir(parent: &Path, prefix: &str) -> std::io::Result<PathBuf> 
     Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, "every temp folder name tried was taken"))
 }
 
+/// Strips Windows verbatim/NT path prefixes (`\\?\UNC\`, `\\?\`, `\??\`) so `read_link` /
+/// `canonicalize` results compare equal to normal Windows paths.
+pub(super) fn strip_windows_verbatim(path: &str) -> String {
+    if let Some(rest) = path.strip_prefix(r"\\?\").or_else(|| path.strip_prefix(r"\??\")) {
+        if let Some((prefix, share)) = rest.split_at_checked(4)
+            && prefix.eq_ignore_ascii_case(r"UNC\")
+        {
+            return format!(r"\\{share}");
+        }
+        return rest.to_owned();
+    }
+    path.to_owned()
+}
+
 /// What is at a link's path, links not followed.
 fn at(path: &str) -> At {
     match std::fs::symlink_metadata(path) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => At::Nothing,
         Err(_) => At::Other,
         Ok(m) if m.file_type().is_symlink() => match std::fs::read_link(path) {
-            Ok(to) => At::Link(Path::new(path).parent().map_or_else(|| to.clone(), |dir| dir.join(&to)).to_string_lossy().into_owned()),
+            Ok(to) => {
+                let raw = to.to_string_lossy();
+                let normalized = strip_windows_verbatim(&raw);
+                let resolved = Path::new(path).parent().map_or_else(|| PathBuf::from(&normalized), |dir| dir.join(&normalized));
+                At::Link(strip_windows_verbatim(&resolved.to_string_lossy()))
+            }
             Err(_) => At::Other,
         },
         Ok(m) if m.is_dir() => At::Dir,
@@ -355,12 +413,15 @@ fn make_link(to: &str, at: &str, _kind: LinkKind) -> std::io::Result<()> {
 }
 
 /// Windows: the skill folders as junctions, which need no privilege a symbolic link does (W3), made as
-/// kiln places skills (`skills::place`).
+/// kiln places skills (`skills::place`), with `CREATE_NO_WINDOW` so no console window flashes.
 #[cfg(windows)]
 fn make_link(to: &str, at: &str, kind: LinkKind) -> std::io::Result<()> {
+    use std::os::windows::process::CommandExt as _;
+    /// Win32 `CREATE_NO_WINDOW` process creation flag (WinBase.h).
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     match kind {
         LinkKind::Junction => {
-            let out = std::process::Command::new("cmd").args(["/C", "mklink", "/J"]).arg(at).arg(to).output()?;
+            let out = std::process::Command::new("cmd").args(["/C", "mklink", "/J"]).arg(at).arg(to).creation_flags(CREATE_NO_WINDOW).output()?;
             if out.status.success() { Ok(()) } else { Err(std::io::Error::other(String::from_utf8_lossy(&out.stderr).into_owned())) }
         }
         LinkKind::Dir => std::os::windows::fs::symlink_dir(to, at),
@@ -581,7 +642,7 @@ async fn screen() -> anyhow::Result<std::process::ExitCode> {
     let base: Vec<(String, String)> = std::env::vars_os().map(|(k, v)| (lossy(k), lossy(v))).collect();
     let cwd = lossy(std::env::current_dir()?.into_os_string());
     let kept = crate::rt::blocking(super::agy_account::kept).await?;
-    let (mut agy, run) = prepare(None, base, cwd, kept, false).await?.screen();
+    let (mut agy, run) = prepare(Program::Configured(None), base, cwd, kept, false).await?.screen();
     let status = crate::rt::blocking(move || agy.status()).await;
     run.remove().await;
     let code = status??.code().and_then(|c| u8::try_from(c).ok()).unwrap_or(1);
@@ -631,6 +692,42 @@ mod tests {
         anyhow::ensure!(old.len() == 1 && old.iter().all(|o| o.join("run-dead00").is_dir()), "{old:?}");
         let old = retire(&root, &[]);
         anyhow::ensure!(!root.exists() && old.len() == 2 && old.iter().any(|o| o.join("runtime/run-live00").is_dir()), "{old:?}");
+        Ok(())
+    }
+
+    #[test]
+    fn windows_verbatim_prefixes_are_stripped_and_tmp_root_avoids_slash_tmp() {
+        assert_eq!(strip_windows_verbatim(r"\\?\C:\Users\ada\.gemini\config\skills"), r"C:\Users\ada\.gemini\config\skills");
+        assert_eq!(strip_windows_verbatim(r"\??\C:\Users\ada\.gemini\config\skills"), r"C:\Users\ada\.gemini\config\skills");
+        assert_eq!(strip_windows_verbatim(r"\\?\UNC\server\share\skills"), r"\\server\share\skills");
+        assert_eq!(strip_windows_verbatim(r"\\?\unc\server\share"), r"\\server\share");
+        assert_eq!(strip_windows_verbatim(r"\??\Unc\server\share\skills"), r"\\server\share\skills");
+        assert_eq!(strip_windows_verbatim(r"\\?\é"), "é");
+        assert_eq!(strip_windows_verbatim("/home/ada/.gemini/config/skills"), "/home/ada/.gemini/config/skills");
+        let root = tmp_root();
+        assert!(root.ends_with(Path::new("antigravity").join("tmp")), "{root:?}");
+    }
+
+    #[test]
+    fn last_program_keeps_valid_custom_path_across_none_and_drops_deleted_paths() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let bin = dir.path().join("agy-custom");
+        std::fs::write(&bin, b"")?;
+        let path = bin.to_string_lossy().into_owned();
+        let prev = LAST_PROGRAM.lock().take();
+        record_last_program(Some(&path));
+        assert_eq!(last_program().as_deref(), Some(path.as_str()));
+        // A later session with `Spec::program == None` or blank must not wipe the recorded custom path.
+        record_last_program(None);
+        record_last_program(Some("   "));
+        assert_eq!(last_program().as_deref(), Some(path.as_str()));
+        // Deleting a per-session temp path causes `last_program` to fall back to None.
+        std::fs::remove_file(&bin)?;
+        assert_eq!(last_program(), None);
+        // Bare PATH names remain accepted without a local filesystem existence check.
+        record_last_program(Some("agy-alt"));
+        assert_eq!(last_program().as_deref(), Some("agy-alt"));
+        *LAST_PROGRAM.lock() = prev;
         Ok(())
     }
 }

@@ -230,8 +230,16 @@ mod imp {
     use std::collections::HashSet;
     use std::path::Path;
 
-    pub fn await_end(_pid: u32, alive: impl Fn() -> bool) -> bool {
-        !alive()
+    pub fn await_end(pid: u32, alive: impl Fn() -> bool) -> bool {
+        #[cfg(windows)]
+        {
+            crate::os::await_pid_exit(pid, alive)
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = pid;
+            !alive()
+        }
     }
 
     pub struct Watch;

@@ -96,9 +96,18 @@ impl Peaks {
     }
 
     /// The threshold: no lower than the record allows (`allowed` of its excursions past it) nor
-    /// than its tail puts the budget's rate.
+    /// than its tail puts the budget's rate. With no excursion recorded, nothing vouches for any
+    /// level short of harm (matches `crate::protect::stall::Stall::threshold`).
     pub fn threshold(&self, allowed: usize, budget_per_day: f64, days: f64) -> f64 {
-        self.empirical(allowed).max(self.tail(budget_per_day, days))
+        if self.count == 0 {
+            return f64::INFINITY;
+        }
+        let t = self.empirical(allowed).max(self.tail(budget_per_day, days));
+        if t > 0.0 {
+            t
+        } else {
+            self.kept.last().copied().or(self.dropped_max).unwrap_or(f64::INFINITY)
+        }
     }
 
     /// How many excursions were recorded.
@@ -285,12 +294,23 @@ impl Detector {
     }
 
     /// For a target that comes first: CUSUM's reference past calm's noise, half calm's standard
-    /// deviation (the shift that matters is one of calm's own spread).
+    /// deviation (the shift that matters is one of calm's own spread), floored at one pacer step
+    /// (`1 / SHARE_STEPS`) of the tolerance above calm so negligible sub-millisecond jitter on a
+    /// quiet server never accumulates as trouble.
     fn past_reference(&self) -> Option<f64> {
         if !self.first {
             return None;
         }
-        self.spread().map(|s| s / 2.0)
+        let mean = self.mean()?;
+        let spread = self.spread()?;
+        let calm = mean.exp();
+        let tol = self.tolerance_us.max(1.0);
+        let tol_span = (tol.ln() - mean).max(0.0);
+        if tol_span <= 0.0 {
+            return None;
+        }
+        let tol_step = ((calm + tol / super::pace::SHARE_STEPS).ln() - mean).max(0.0);
+        Some((spread / 2.0).max(tol_step).min(tol_span / 2.0)).filter(|k| *k > 0.0)
     }
 
     fn past_days(&self) -> f64 {
@@ -311,8 +331,11 @@ impl Detector {
     pub fn settle_samples(&self, budget_per_day: f64) -> f64 {
         let toward = self.delay_samples(budget_per_day);
         match self.past_reference() {
-            Some(k) => toward.max((self.past_threshold(budget_per_day) / k).ceil()),
-            None => toward,
+            Some(k) if k > 0.0 => {
+                let hp = self.past_threshold(budget_per_day);
+                if hp.is_finite() { toward.max((hp / k).ceil()) } else { toward }
+            }
+            _ => toward,
         }
     }
 
@@ -359,9 +382,43 @@ impl Detector {
         self.mean().map(f64::exp)
     }
 
-    /// Half the shift from calm to the tolerance: CUSUM's reference for detecting it.
+    /// Tail/tolerance-derived CUSUM reference for a shift toward tolerance: the larger of the
+    /// geometric mean of a linear backlog ramp from zero to tolerance (`tolerance / e`, exact
+    /// integral `exp(1/T * ∫_0^T ln(x) dx)`) and the log-midpoint `sqrt(calm * tolerance)`. On a
+    /// sub-millisecond NVMe with a 1 s tolerance this anchors at ~368 ms instead of 22 ms, so
+    /// routine writeback spikes well below tolerance never accumulate as trouble while a genuine
+    /// backlog climb toward tolerance still alarms before harm.
     fn reference(&self) -> Option<f64> {
+        let m = self.mean()?;
+        let tol = self.tolerance_us.max(1.0);
+        let tol_ln = tol.ln();
+        if m >= tol_ln {
+            return Some(tol_ln - m);
+        }
+        let log_mid = (tol_ln + m) / 2.0;
+        let ramp = (tol / std::f64::consts::E).max(1.0).ln();
+        Some(ramp.max(log_mid) - m)
+    }
+
+    /// Downward shift reference (faster machine / new regime): half the log-span from calm to
+    /// tolerance, independent of the upward tolerance-ramp anchor.
+    fn down_reference(&self) -> Option<f64> {
         self.mean().map(|m| (self.tolerance_us.max(1.0).ln() - m) / 2.0)
+    }
+
+    /// Downward CUSUM threshold: calibrated on `down.peaks` when downward excursions exist, or
+    /// anchored to the upward calibrated threshold (at least `2 * down_k` so a single stray fast
+    /// sample never wipes calibration) once the upward regime is calibrated; infinite on cold start.
+    fn down_threshold(&self, budget_per_day: f64, down_k: f64) -> f64 {
+        if self.down.peaks.count() > 0 {
+            return self.down.peaks.threshold(self.allowed(budget_per_day), budget_per_day, self.days());
+        }
+        let up_h = self.threshold(budget_per_day);
+        if up_h.is_finite() {
+            up_h.max(down_k * 2.0)
+        } else {
+            f64::INFINITY
+        }
     }
 
     fn days(&self) -> f64 {
@@ -391,8 +448,12 @@ impl Detector {
     /// Samples a shift to the tolerance takes to alarm, on average (the CUSUM's drift past its
     /// reference is the reference itself): at least one.
     pub fn delay_samples(&self, budget_per_day: f64) -> f64 {
+        let h = self.threshold(budget_per_day);
+        if !h.is_finite() {
+            return 1.0;
+        }
         match self.reference() {
-            Some(k) if k > 0.0 => (self.threshold(budget_per_day) / k).ceil().max(1.0),
+            Some(k) if k > 0.0 => (h / k).ceil().max(1.0),
             _ => 1.0,
         }
     }
@@ -545,19 +606,27 @@ impl Detector {
                 // Harm is no calm: the excursion under way neither calibrates nor stays in calm.
                 self.not_calm();
             }
+            let h = self.threshold(budget_per_day);
+            // Keep `up.s` finite even on cold start (`h == INFINITY`) so calm samples can clear
+            // the harm alarm once latency recovers instead of sticking at infinity forever.
+            let floor = if h.is_finite() {
+                h
+            } else {
+                (self.tolerance_us.max(1.0).ln() - self.mean().unwrap_or(0.0)).max(f64::MIN_POSITIVE)
+            };
             if self.alarm.is_none() {
                 self.alarm = Some(Alarm { since_us: now_us, harm: true, quiet });
                 self.cut(now_us);
                 self.up.harm = true;
                 // Held up until it's well under again: the excursion counts from here.
-                self.up.s = self.up.s.max(self.threshold(budget_per_day)).max(f64::MIN_POSITIVE);
+                self.up.s = self.up.s.max(floor).max(f64::MIN_POSITIVE);
                 return Event::Alarm(format!("answered in {:.0} ms, its tolerance {:.0} ms", us / 1e3, self.tolerance_us / 1e3));
             }
             if let Some(a) = self.alarm.as_mut() {
                 a.harm = true;
             }
             self.up.harm = true;
-            self.up.s = self.up.s.max(self.threshold(budget_per_day));
+            self.up.s = self.up.s.max(floor);
             return Event::Same;
         }
         let (Some(mean), Some(k)) = (self.mean(), self.reference()) else {
@@ -580,8 +649,9 @@ impl Detector {
         if self.first && !calm && (self.up.s > 0.0 || x - mean - k > 0.0) {
             self.up.harm = true;
         }
+        let down_k = self.down_reference().unwrap_or(k).max(f64::MIN_POSITIVE);
         self.up.step(x - mean - k, keep);
-        self.down.step(mean - x - k, keep);
+        self.down.step(mean - x - down_k, keep);
         let past = self.past_reference().map(|kp| mean + kp);
         if let Some(r) = past {
             self.past_step(now_us, since, began, x, r, calm, budget_per_day);
@@ -591,7 +661,7 @@ impl Detector {
                 if !self.first || (past.is_none() && calm) {
                     self.learn(x);
                 }
-                if self.down.s > self.down.peaks.threshold(self.allowed(budget_per_day), budget_per_day, self.days()) {
+                if self.down.s > self.down_threshold(budget_per_day, down_k) {
                     self.restart(now_us);
                     return Event::Regime("its latency fell well below its calm: a new regime".into());
                 }
@@ -616,8 +686,10 @@ impl Detector {
                     return Event::Same;
                 }
                 // A target that comes first: back within calm's noise only once what fell short of
-                // the reference past it, since kiln's last cut could show, passes its threshold.
-                if past.is_some() && self.back <= self.past_threshold(budget_per_day) {
+                // the reference past it, since kiln's last cut could show, passes its threshold
+                // (or shows recovery when no prior excursion calibrated `past_threshold`).
+                let hp = self.past_threshold(budget_per_day);
+                if past.is_some() && ((hp.is_finite() && self.back <= hp) || (!hp.is_finite() && self.back <= 0.0)) {
                     return Event::Same;
                 }
                 self.alarm = None;
@@ -852,5 +924,48 @@ mod tests {
         // Five excursions of mean height 3 in a day, budget one a day: 3 x ln 5.
         assert!((p.tail(1.0, 1.0) - 3.0 * 5f64.ln()).abs() < 1e-12);
         assert_eq!(p.tail(10.0, 1.0), 0.0);
+        // Cold start: with zero excursions recorded, threshold is INFINITY (never 0.0).
+        assert_eq!(Peaks::default().threshold(0, 1.0, 1.0), f64::INFINITY);
+    }
+
+    #[test]
+    fn cold_start_cusum_never_alarms_or_wipes_on_first_blip_and_nvme_ignores_routine_build_writeback() {
+        // NVMe disk: 0.5 ms calm, 1000 ms tolerance.
+        let mut d = Detector::new(1_000_000.0, 0);
+        assert_eq!(d.threshold(1.0), f64::INFINITY);
+        let mut t = 0u64;
+        for _ in 0..60 {
+            t += 1_000_000;
+            assert_eq!(d.sample(t, 500.0, false, 1.0), Event::Same);
+        }
+        // Routine `cargo build` writeback pulses (25 ms..250 ms) on a 0.5 ms NVMe are well below
+        // the tolerance-derived reference (~368 ms) and must never alarm or push CUSUM up.
+        for ms in [25.0, 50.0, 80.0, 120.0, 200.0, 250.0] {
+            for _ in 0..10 {
+                t += 1_000_000;
+                assert_eq!(d.sample(t, ms * 1_000.0, false, 1.0), Event::Same, "routine {ms} ms NVMe writeback alarmed");
+                assert_eq!(d.level(), 0.0, "routine {ms} ms NVMe writeback accumulated CUSUM");
+            }
+        }
+        // Single cold-start fast sample must NEVER wipe calibration via down-CUSUM zero threshold.
+        t += 1_000_000;
+        assert_eq!(d.sample(t, 1.0, false, 1.0), Event::Same);
+        // Even a single sub-tolerance spike above the reference on cold start (0 recorded peaks)
+        // must NOT alarm immediately: only harm at tolerance alarms before calibration.
+        t += 1_000_000;
+        assert_eq!(d.sample(t, 500_000.0, false, 1.0), Event::Same);
+        assert!(d.alarm.is_none());
+        // Harm at tolerance still alarms immediately, and recovers cleanly once calm returns.
+        t += 1_000_000;
+        assert!(matches!(d.sample(t, 1_000_000.0, false, 1.0), Event::Alarm(_)));
+        let mut cleared = false;
+        for _ in 0..20 {
+            t += 1_000_000;
+            if matches!(d.sample(t, 500.0, false, 1.0), Event::Clear) {
+                cleared = true;
+                break;
+            }
+        }
+        assert!(cleared, "cold-start harm alarm failed to clear after calm returned");
     }
 }

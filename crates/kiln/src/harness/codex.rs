@@ -2190,11 +2190,13 @@ impl Codex {
             return;
         }
         // A pause (or a switch) holds what waits, and the stop point may start one here.
-        let class = if core.state.queue.first().is_some_and(|m| self.now.as_deref() == Some(&m.id)) {
-            crate::headroom::Class::Runner
-        } else {
-            crate::headroom::Class::Agent
-        };
+        let class = core.state.queue.first().map_or(crate::headroom::Class::Agent, |m| {
+            if self.now.as_deref() == Some(&m.id) {
+                crate::headroom::Class::Runner
+            } else {
+                super::pause::class_of(&m.id)
+            }
+        });
         if !super::pause::open_for(core, class) {
             return;
         }

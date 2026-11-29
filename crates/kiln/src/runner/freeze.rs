@@ -57,6 +57,8 @@ impl Cgroup {
 
 #[derive(Default)]
 struct State {
+    /// This job's identifier, used to register crash-safe thaw records with headroom.
+    job: String,
     /// Its cgroup, which its steps join (Linux).
     cgroup: Option<Cgroup>,
     /// The process groups its steps started: what's stopped where it has no cgroup. On Windows, its
@@ -98,7 +100,11 @@ pub fn begin(job: &str) -> Started {
     #[cfg(target_os = "linux")]
     crate::os::contain::prune_jobs(|name| JOBS.lock().contains_key(name));
     let j = Job::default();
-    j.0.lock().cgroup = Cgroup::of(job);
+    {
+        let mut st = j.0.lock();
+        st.job = job.to_owned();
+        st.cgroup = Cgroup::of(job);
+    }
     JOBS.lock().insert(job.to_owned(), Arc::new(j));
     Started(job.to_owned())
 }
@@ -147,6 +153,8 @@ impl Drop for Started {
             crate::headroom::paused_elsewhere(cg.dir(), false);
             cg.remove();
         }
+        drop(st);
+        crate::headroom::record_frozen_job(&self.0, Vec::new());
     }
 }
 
@@ -191,13 +199,13 @@ impl Job {
         #[cfg(windows)]
         {
             let tree = running.tree();
-            let held = {
+            let (job, held) = {
                 let mut st = self.0.lock();
                 st.trees.push(tree.clone());
-                st.hold_new.then(|| st.held.clone())
+                (st.job.clone(), st.hold_new.then(|| st.held.clone()))
             };
             if let Some(held) = held {
-                self.keep(suspend_more(&[tree], &[], &held));
+                self.keep(suspend_more(&job, &[tree], &[], &held));
             }
         }
     }
@@ -209,10 +217,21 @@ impl Job {
         let mut st = self.0.lock();
         if st.hold_new {
             st.held.extend(more);
+            let job = st.job.clone();
+            let keys: Vec<String> = st.held.iter().filter_map(|p| crate::headroom::ntpid_key(*p)).collect();
+            drop(st);
+            if !job.is_empty() {
+                crate::headroom::record_frozen_job(&job, keys);
+            }
         } else {
+            let job = st.job.clone();
+            let empty = st.held.is_empty();
             drop(st);
             for p in more {
                 crate::os::contain::hold(p, false);
+            }
+            if empty && !job.is_empty() {
+                crate::headroom::record_frozen_job(&job, Vec::new());
             }
         }
     }
@@ -225,18 +244,24 @@ impl Job {
             let mut st = self.0.lock();
             st.groups.push(pgid);
             if st.since.is_some() && st.cgroup.is_none() {
+                let job = st.job.clone();
+                let keys: Vec<String> = st.groups.iter().map(|g| format!("pgid:{g}")).collect();
+                drop(st);
+                if !job.is_empty() {
+                    crate::headroom::record_frozen_job(&job, keys);
+                }
                 let _ = signal_group(pgid, true);
             }
         }
         #[cfg(windows)]
         {
-            let held = {
+            let (job, held) = {
                 let mut st = self.0.lock();
                 st.groups.push(pgid);
-                st.hold_new.then(|| st.held.clone())
+                (st.job.clone(), st.hold_new.then(|| st.held.clone()))
             };
             if let Some(held) = held {
-                self.keep(suspend_more(&[], &[pgid], &held));
+                self.keep(suspend_more(&job, &[], &[pgid], &held));
             }
         }
     }
@@ -311,23 +336,45 @@ impl Job {
     /// Its processes stopped or let go on: its cgroup whole, or its steps' process groups.
     #[cfg(unix)]
     async fn processes(&self, cgroup: Option<Cgroup>, groups: &[i32], frozen: bool) -> Result<(), String> {
+        let job = self.0.lock().job.clone();
         if let Some(cg) = cgroup {
             // The resource guard leaves a paused job be: what pacing was doing can't thaw it.
             #[cfg(target_os = "linux")]
             let dir = cg.dir().to_path_buf();
             #[cfg(target_os = "linux")]
             if frozen {
+                if !job.is_empty() {
+                    crate::headroom::record_frozen_job(&job, vec![dir.display().to_string()]);
+                }
                 crate::headroom::paused_elsewhere(&dir, true);
             }
             let r = crate::rt::blocking(move || cg.freeze(frozen, CGROUP_WITHIN)).await.map_err(|e| format!("{e:#}")).and_then(|r| r);
             #[cfg(target_os = "linux")]
             if !frozen || r.is_err() {
                 crate::headroom::paused_elsewhere(&dir, false);
+                if !job.is_empty() {
+                    crate::headroom::record_frozen_job(&job, Vec::new());
+                }
             }
             return r;
         }
-        let failed: Vec<String> = groups.iter().filter_map(|g| signal_group(*g, frozen).err()).collect();
-        if failed.is_empty() { Ok(()) } else { Err(failed.join("; ")) }
+        if frozen && !job.is_empty() {
+            crate::headroom::record_frozen_job(&job, groups.iter().map(|g| format!("pgid:{g}")).collect());
+        }
+        match signal_groups_with(groups, frozen, signal_group) {
+            Ok(()) => {
+                if !frozen && !job.is_empty() {
+                    crate::headroom::record_frozen_job(&job, Vec::new());
+                }
+                Ok(())
+            }
+            Err((remaining, why)) => {
+                if !job.is_empty() {
+                    crate::headroom::record_frozen_job(&job, remaining.into_iter().map(|g| format!("pgid:{g}")).collect());
+                }
+                Err(why)
+            }
+        }
     }
 
     /// Its processes suspended where they are, or exactly those it suspended let go on: every one
@@ -335,6 +382,7 @@ impl Job {
     /// failure: the next step is suspended as it starts.
     #[cfg(windows)]
     async fn processes(&self, _cgroup: Option<Cgroup>, groups: &[i32], frozen: bool) -> Result<(), String> {
+        let job = self.0.lock().job.clone();
         if frozen {
             // From here a step that starts suspends itself; those already started are suspended here.
             let (trees, held) = {
@@ -343,8 +391,16 @@ impl Job {
                 (st.trees.clone(), st.held.clone())
             };
             let roots = groups.to_vec();
-            let more = crate::rt::blocking(move || suspend_more(&trees, &roots, &held)).await.map_err(|e| format!("{e:#}"))?;
-            self.0.lock().held.extend(more);
+            let job_bg = job.clone();
+            let more = crate::rt::blocking(move || suspend_more(&job_bg, &trees, &roots, &held)).await.map_err(|e| format!("{e:#}"))?;
+            let keys: Vec<String> = {
+                let mut st = self.0.lock();
+                st.held.extend(more);
+                st.held.iter().filter_map(|p| crate::headroom::ntpid_key(*p)).collect()
+            };
+            if !job.is_empty() {
+                crate::headroom::record_frozen_job(&job, keys);
+            }
         } else {
             let held = {
                 let mut st = self.0.lock();
@@ -358,15 +414,57 @@ impl Job {
             })
             .await
             .map_err(|e| format!("{e:#}"))?;
+            if !job.is_empty() {
+                crate::headroom::record_frozen_job(&job, Vec::new());
+            }
         }
         Ok(())
     }
 }
 
-/// The processes in `trees` and under `roots` that aren't among `held` yet, suspended, listed again
-/// until none is new (one could start another as the rest are being suspended): those it suspended.
+/// Stops or resumes `groups` with full rollback on partial freeze failure:
+/// - Freezing: if a later group fails, sends resume (`false`) to every group already stopped
+///   BEFORE returning `Err((Vec::new(), why))`, so no process group is left stranded stopped.
+/// - Thawing: returns any groups that failed to resume in `Err((still_frozen, why))` so the
+///   crash-recovery record retains them instead of clearing prematurely.
+#[cfg(unix)]
+fn signal_groups_with(groups: &[i32], frozen: bool, mut signal: impl FnMut(i32, bool) -> Result<(), String>) -> Result<(), (Vec<i32>, String)> {
+    if frozen {
+        let mut stopped = Vec::with_capacity(groups.len());
+        for &g in groups {
+            match signal(g, true) {
+                Ok(()) => stopped.push(g),
+                Err(why) => {
+                    for s in stopped {
+                        let _ = signal(s, false);
+                    }
+                    return Err((Vec::new(), why));
+                }
+            }
+        }
+        return Ok(());
+    }
+    let mut still_frozen = Vec::new();
+    let mut failed = Vec::new();
+    for &g in groups {
+        if let Err(e) = signal(g, false) {
+            still_frozen.push(g);
+            failed.push(e);
+        }
+    }
+    if failed.is_empty() {
+        Ok(())
+    } else {
+        Err((still_frozen, failed.join("; ")))
+    }
+}
+
+/// The processes in `trees` and under `roots` that aren't among `held` yet, persisted to the
+/// fsynced frozen-job recovery record BEFORE calling `NtSuspendProcess` (`hold(p, true)`), listed
+/// again until none is new (one could start another as the rest are being suspended): those it
+/// suspended.
 #[cfg(windows)]
-fn suspend_more(trees: &[crate::os::contain::Tree], roots: &[i32], held: &[u32]) -> Vec<u32> {
+fn suspend_more(job: &str, trees: &[crate::os::contain::Tree], roots: &[i32], held: &[u32]) -> Vec<u32> {
     let mut tried: Vec<u32> = held.to_vec();
     let mut more = Vec::new();
     // Each round reaches a process it hadn't: a fork bomb is let off after a while.
@@ -376,10 +474,17 @@ fn suspend_more(trees: &[crate::os::contain::Tree], roots: &[i32], held: &[u32])
         if new.is_empty() {
             break;
         }
-        for p in new {
+        // Persist EVERY newly discovered PID's `ntpid:` key to the fsynced frozen-job record
+        // BEFORE suspending any process in the batch so a mid-freeze crash can NEVER leave an
+        // unrecorded suspended process behind.
+        let batch: Vec<(u32, Option<String>)> = new.into_iter().map(|p| (p, crate::headroom::ntpid_key(p))).collect();
+        let batch_keys: Vec<String> = batch.iter().filter_map(|(_, k)| k.clone()).collect();
+        crate::headroom::add_frozen_job_keys(job, &batch_keys);
+        for (p, key) in batch {
             tried.push(p);
-            // One that ended meanwhile isn't reached, and has nothing left to stop.
-            if crate::os::contain::hold(p, true) {
+            // Only suspend processes whose `(pid, start)` recovery key was resolved and persisted
+            // above; one that ended meanwhile has `key == None` and nothing left to stop.
+            if key.is_some() && crate::os::contain::hold(p, true) {
                 more.push(p);
             }
         }
@@ -472,6 +577,25 @@ mod tests {
         for p in pids.iter().filter_map(|p| i32::try_from(*p).ok()) {
             let _ = nix::sys::signal::kill(nix::unistd::Pid::from_raw(p), nix::sys::signal::Signal::SIGKILL);
         }
+    }
+
+    #[test]
+    fn partial_unix_group_freeze_rolls_back_already_stopped_groups_and_partial_thaw_keeps_failed() {
+        let mut log = Vec::new();
+        let res = signal_groups_with(&[101, 202, 303], true, |g, stop| {
+            log.push((g, stop));
+            if stop && g == 202 { Err("process group 202: EPERM".into()) } else { Ok(()) }
+        });
+        assert_eq!(res, Err((Vec::new(), "process group 202: EPERM".into())));
+        // Group 101 was stopped, 202 failed -> 101 MUST be resumed (`false`) and 303 never touched.
+        assert_eq!(log, vec![(101, true), (202, true), (101, false)]);
+
+        // Partial thaw failure retains the un-thawed group so crash recovery keeps it.
+        let thaw = signal_groups_with(&[101, 202], false, |g, stop| {
+            assert!(!stop);
+            if g == 202 { Err("EPERM".into()) } else { Ok(()) }
+        });
+        assert_eq!(thaw, Err((vec![202], "EPERM".into())));
     }
 
     /// W26-R22: a job frozen where it runs uses no CPU while it is, the daemon it left included,

@@ -59,6 +59,12 @@ impl Flights {
         self.away.take().map(|(f, _)| f)
     }
 
+    /// Takes every prompt sent to agy that it hasn't answered, in send order.
+    pub fn drain_open(&mut self) -> Vec<Flight> {
+        self.newest = None;
+        std::mem::take(&mut self.open)
+    }
+
     /// The newest, where it isn't answered: it's with agy, or goes again.
     pub fn newest(&self) -> Option<&Flight> {
         let open = self.newest.and_then(|n| self.open.iter().find(|f| f.rpc == n));
@@ -117,5 +123,12 @@ mod tests {
         assert_eq!(busy.map(|b| f.away(b, 3_000)), Some(()));
         assert_eq!(f.stop().and_then(|f| f.message), Some("steer".into()));
         assert_eq!((f.due(i64::MAX), f.is_open()), (None, false));
+
+        // Draining open flights returns them in send order and clears newest/open.
+        f.sent(flight(7, "first"));
+        f.sent(flight(8, "second"));
+        let drained: Vec<Option<String>> = f.drain_open().into_iter().map(|fl| fl.message).collect();
+        assert_eq!(drained, [Some("first".into()), Some("second".into())]);
+        assert!(!f.is_open() && f.answered(7).is_none() && f.answered(8).is_none());
     }
 }

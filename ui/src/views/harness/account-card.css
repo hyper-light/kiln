@@ -748,15 +748,52 @@
   }
 }
 
-
-/* In its dialog: the dialog is its frame. */
-.ac-dialog {
-  padding: 14px 14px 18px;
+/* Inline page-flow frame for /login and /logout (no modal popup, per AGENTS.md). */
+.ac-inline {
+  flex: 0 1 auto;
+  max-height: min(60vh, 520px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: 10px 14px 14px;
+  border-top: 1px solid #1d1f24;
+  background: #0a0c0f;
 }
-.ac-dialog .ac {
-  padding-left: 0;
-  border-left: 0;
+.ac-inline .ac {
+  max-width: 720px;
 }
-.ac-dialog .ac::before {
-  display: none;
+.ac-gcp {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+.ac-gcp-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+.ac-tools {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 12px;
+  padding: 0 8px 8px var(--ac-text);
+  min-width: 0;
+}
+.ac-tools-meta {
+  color: #8f929b;
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  line-height: 16px;
+}
+.ac-tools-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+.ac-tools .ac-hint,
+.ac-tools .ac-quiet {
+  flex: 1 0 100%;
 }

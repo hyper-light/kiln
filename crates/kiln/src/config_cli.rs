@@ -127,6 +127,9 @@ fn when(key: &str) -> &'static str {
 /// Set (or, with `None`, take out) `key` in the file at `path`, keeping its comments and layout;
 /// refused unless kiln can read the result.
 fn edit(path: &Path, key: &str, value: Option<toml_edit::Value>) -> Result<()> {
+    if value.is_some() && matches!(key, "updates.skew_full" | "updates.skew_upgrade") {
+        bail!("{key} was retired: runner commit-behind skew gating was removed; use `kiln config unset {key}` to remove a legacy entry");
+    }
     let text = match std::fs::read_to_string(path) {
         Ok(t) => t,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound && value.is_some() => String::new(),
@@ -210,5 +213,37 @@ mod tests {
         redact(&mut v);
         assert_eq!(at(&v, "a.api_token").and_then(toml::Value::as_str), Some("<set>"));
         assert_eq!(at(&v, "a.name").and_then(toml::Value::as_str), Some("n"));
+    }
+
+    #[test]
+    fn retired_updates_skew_keys_refuse_set_and_allow_unset() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let missing = dir.path().join("absent.toml");
+        for key in ["updates.skew_full", "updates.skew_upgrade"] {
+            let err = edit(&missing, key, Some("100".parse()?)).err().ok_or_else(|| anyhow::anyhow!("{key} set unexpectedly succeeded"))?;
+            anyhow::ensure!(err.to_string().contains("retired"), "{key}: {err}");
+            anyhow::ensure!(!missing.exists(), "rejected set must not create config file for {key}");
+        }
+
+        let path = dir.path().join("kiln.toml");
+        let before = "# keep comments\n[updates]\naccept = false\nskew_full = 100\nskew_upgrade = 1000\n";
+        std::fs::write(&path, before)?;
+        for key in ["updates.skew_full", "updates.skew_upgrade"] {
+            let err = edit(&path, key, Some("200".parse()?)).err().ok_or_else(|| anyhow::anyhow!("{key} set unexpectedly succeeded"))?;
+            anyhow::ensure!(err.to_string().contains("retired"), "{key}: {err}");
+        }
+        anyhow::ensure!(std::fs::read_to_string(&path)? == before, "rejected set must leave file unchanged");
+
+        edit(&path, "updates.skew_full", None)?;
+        let mid = std::fs::read_to_string(&path)?;
+        anyhow::ensure!(!mid.contains("skew_full") && mid.contains("skew_upgrade") && mid.contains("# keep comments"), "unset skew_full: {mid}");
+
+        edit(&path, "updates.skew_upgrade", None)?;
+        let after = std::fs::read_to_string(&path)?;
+        anyhow::ensure!(!after.contains("skew_full") && !after.contains("skew_upgrade") && after.contains("accept = false"), "unset skew_upgrade: {after}");
+        let cfg = Config::load(&path)?;
+        anyhow::ensure!(!cfg.updates.accept && cfg.updates.skew_full.is_none() && cfg.updates.skew_upgrade.is_none(), "cleaned config must load without legacy skew keys");
+        anyhow::ensure!(edit(&path, "updates.skew_full", None).is_err(), "second unset must fail when key is already gone");
+        Ok(())
     }
 }

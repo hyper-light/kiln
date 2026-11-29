@@ -1467,7 +1467,7 @@ fn cluster_group(dir: &Path) -> anyhow::Result<()> {
             let mut n = 0u32;
             while writing.load(Ordering::SeqCst) {
                 n = n.wrapping_add(1);
-                let _ = http(port, "PUT", "/api/updates/skew", &admin, Some(&json!({ "full": 20 + n % 2, "upgrade": 40 })));
+                let _ = http(port, "PUT", "/api/updates/waits", &admin, Some(&json!({ "upgrade_minutes": 15 + n % 2, "wait_for_jobs_minutes": 360, "build_minutes": 60 })));
                 std::thread::sleep(Duration::from_secs(2));
             }
         })

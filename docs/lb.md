@@ -263,7 +263,7 @@ The policy over these is the shell's: whether a laptop on battery takes others' 
 run may wait for a warm runner (W24-R18's share of what it saves) are a person's settings; the
 kernel only orders and compares.
 
-## Thermals and battery
+## Thermals, battery, and local headroom pressure
 
 A machine that throttles (heat, a battery's power limit) measures a lower speed, and its owners
 hear it through `Runner::measure`: no rule of its own. On battery the shell may lower the runner's
@@ -276,6 +276,21 @@ machine, never holds it there): the runner's admission still offers what fits to
 probes it, a CI leg, a command or an agent session's start alike, each offer saying its room is
 none, as its words and its hint do, so the owner takes a runner free of strain where one offered
 and this one where none did.
+
+Local headroom ([headroom.md](headroom.md)) publishes a lock-free even/odd seqlock `Pressure`
+snapshot on every step (excluding passive `agent messages` from `alarmed`) and wakes listeners via
+`headroom::pressure_changed()`. `reach::place` (`Placer::measure_now`, `Placer::fast_word`,
+`Placer::hint_due`) and `sense::health` read that snapshot directly with zero locks on hot paths:
+when local headroom is actively pacing (`max_pressure_pm > 1000`) or alarmed, the runner preserves
+real measured hardware capacity inside `Admission` (so single-node / sole-platform fleets never
+starve) while immediately scaling down its advertised free CPU room (or dropping it to `0` on active
+alarm), converting permille pressure (`> 1000`) into `1/1024` `SPEED_ONE` units (floored at
+`2 * SPEED_ONE` on active alarm) in `FastWord::slowness`, and emitting an updated hint without
+waiting for OS PSI stalls. Same-OS and same-architecture peer redirection
+(`kiln_ci::place::redirect::select_same_platform_redirect`, `kiln_ci::sched::place::place_same_platform`,
+`hub::legs::Legs::redirect_peer`) converts `1/1024` `slowness` back to permille and steers new work
+strictly to healthier connected peers of the exact same `(os, arch)` (normalized across
+`linux`/`macos`/`windows` and `amd64`/`arm64`), never crossing OS or CPU architecture boundaries.
 Under room tokens a cordon leaves no room to hold, so every token is cut to none and each owner
 that held some is told; the room that comes back is no owner's run's, so the first watcher's.
 

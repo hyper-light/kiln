@@ -5,6 +5,7 @@
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 use super::files::Files;
 use super::records::managed;
@@ -16,10 +17,14 @@ use crate::agy::Os;
 pub const BUSY_TIMEOUT_MS: u64 = 100;
 /// The database has steps to read (OUTCOME:74-77).
 pub const HAS_STEPS: &str = "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'steps'";
+/// Whether the `steps` table has a `status` column (OUTCOME:122-124).
+pub const HAS_STATUS: &str = "SELECT 1 FROM pragma_table_info('steps') WHERE name = 'status'";
 /// The last step's index (OUTCOME:87).
 pub const LAST_INDEX: &str = "SELECT max(idx) AS idx FROM steps";
-/// The last step after an index: its type and [`PAYLOAD_MAX`] of its payload (OUTCOME:95-99).
+/// The last step after an index when `steps` lacks a `status` column (OUTCOME:125-131).
 pub const LAST_STEP: &str = "SELECT step_type AS type, substr(step_payload, 1, ?) AS payload FROM steps WHERE idx > ? ORDER BY idx DESC LIMIT 1";
+/// The last step after an index with its `status` column (OUTCOME:125-131).
+pub const LAST_STEP_WITH_STATUS: &str = "SELECT step_type AS type, status AS status, substr(step_payload, 1, ?) AS payload FROM steps WHERE idx > ? ORDER BY idx DESC LIMIT 1";
 /// Whether a step after an index is of a type (OUTCOME:101-104).
 pub const HAS_STEP: &str = "SELECT 1 FROM steps WHERE idx > ? AND step_type = ? LIMIT 1";
 
@@ -27,13 +32,19 @@ pub const HAS_STEP: &str = "SELECT 1 FROM steps WHERE idx > ? AND step_type = ? 
 const ERROR_STEP: i64 = 17;
 /// `CORTEX_STEP_TYPE_PLANNER_RESPONSE`: the model answered within the turn (OUTCOME:18-19).
 pub const MODEL_STEP: i64 = 15;
-/// The error's text leads its payload; a stack trace follows (OUTCOME:20-21).
+/// `CORTEX_STEP_STATUS_DONE`: step completed cleanly (OUTCOME:20-21).
+pub const DONE_STATUS: i64 = 3;
+/// The error's text leads its payload; a stack trace follows (OUTCOME:22-23).
 pub const PAYLOAD_MAX: i64 = 16_384;
+/// Maximum length of a Google account verification URL (`GoogleAccountVerificationUrl`, orchestrationV2.ts:1748).
+const VERIFICATION_URL_MAX: usize = 4_096;
 
 /// The last step of a turn.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Step {
     pub kind: i64,
+    /// `steps.status`, when the column is present and integer-valued (OUTCOME:139).
+    pub status: Option<i64>,
     /// The payload's first [`PAYLOAD_MAX`], where it's a blob.
     pub payload: Option<Vec<u8>>,
     /// A [`MODEL_STEP`] is among the turn's steps.
@@ -53,9 +64,21 @@ pub trait Log {
 pub enum Class {
     UsageLimit,
     Provider,
+    Permission,
 }
 
-/// A prompt's failure agy's answer doesn't say (OUTCOME:131-197).
+/// What checking a prompt's session log found (OUTCOME:325-369).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Outcome {
+    /// No recorded failure and no retired completion.
+    None,
+    /// A retired silent prompt had already finished with a `DONE` `PLANNER_RESPONSE` step.
+    Completed,
+    /// The session log (or typed `refusal`) recorded a failure.
+    Failed(Failure),
+}
+
+/// A prompt's failure agy's answer doesn't say (OUTCOME:207-285).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Failure {
     pub class: Class,
@@ -68,6 +91,9 @@ pub struct Failure {
     pub broken: bool,
     /// A transient failure: this goes as a steer once, and the turn goes on.
     pub resume_with: Option<String>,
+    /// Validated Google account verification URL (`VALIDATION_REQUIRED`, OUTCOME:251-262).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verification_url: Option<String>,
 }
 
 /// A session's log as it was before a prompt, which the prompt's outcome is read against.
@@ -101,9 +127,11 @@ impl Watch {
         Watch { log: Before::read(os, files, log, profile, session) }
     }
 
-    /// Once it answered: how it failed, or none. `stop` is its stop reason. `now` (Unix ms) anchors a reset given as a
-    /// delay; none for a prompt ended long after its error (A41), whose delay has no anchor (OUTCOME:249-274).
-    pub fn after(&self, os: Os, files: &dyn Files, log: &dyn Log, stop: &str, now: Option<i64>) -> Option<Failure> {
+    /// Once it answered, or was retired by the inactivity watchdog (`retired`): whether it failed,
+    /// completed cleanly despite the missing wire reply, or recorded neither (OUTCOME:325-369).
+    /// `now` (Unix ms) anchors a reset given as a delay; none for a retired prompt whose error may
+    /// have happened long before.
+    pub fn check(&self, os: Os, files: &dyn Files, log: &dyn Log, stop: &str, now: Option<i64>, retired: bool) -> Outcome {
         let step = self.log.as_ref().and_then(|before| {
             let (path, at) = managed(os, files, &before.root, &log_of(&format!("{}.db", before.session)), true)?;
             if before.identity.is_some_and(|id| id != at.identity) {
@@ -111,7 +139,22 @@ impl Watch {
             }
             log.last_step(&path, before.start)
         });
-        failure(stop, step.as_ref(), now)
+        if let Some(f) = failure(stop, step.as_ref(), now) {
+            return Outcome::Failed(f);
+        }
+        if retired && step.is_some_and(|s| s.kind == MODEL_STEP && s.status == Some(DONE_STATUS)) {
+            return Outcome::Completed;
+        }
+        Outcome::None
+    }
+
+    /// Once it answered: how it failed, or none. `stop` is its stop reason. `now` (Unix ms) anchors a reset given as a
+    /// delay; none for a prompt ended long after its error (A41), whose delay has no anchor (OUTCOME:249-274).
+    pub fn after(&self, os: Os, files: &dyn Files, log: &dyn Log, stop: &str, now: Option<i64>) -> Option<Failure> {
+        match self.check(os, files, log, stop, now, now.is_none()) {
+            Outcome::Failed(f) => Some(f),
+            Outcome::None | Outcome::Completed => None,
+        }
     }
 }
 
@@ -144,7 +187,16 @@ pub fn failure(stop: &str, step: Option<&Step>, now: Option<i64>) -> Option<Fail
     }
     let text = error.unwrap_or_default();
     let api = api_error(&text).or_else(|| status_error(&text));
-    let fails = |class, message: &str, code: Option<&str>, retryable, reset_at| Failure { class, message: message.to_owned(), code: code.map(str::to_owned), retryable, reset_at, broken: false, resume_with: None };
+    let fails = |class, message: &str, code: Option<&str>, retryable, reset_at| Failure {
+        class,
+        message: message.to_owned(),
+        code: code.map(str::to_owned),
+        retryable,
+        reset_at,
+        broken: false,
+        resume_with: None,
+        verification_url: None,
+    };
     if stop == "refusal" || after_word(&text, "reason:QUOTA_EXHAUSTED").any(|rest| !rest.starts_with(is_word)) {
         let code = api.as_ref().map_or("QUOTA_EXHAUSTED", |e| e.status);
         return Some(fails(Class::UsageLimit, "You have reached your Antigravity quota for this period.", Some(code), true, reset_at(&text, now)));
@@ -152,6 +204,12 @@ pub fn failure(stop: &str, step: Option<&Step>, now: Option<i64>) -> Option<Fail
     if invalid_signature(&text) {
         let words = "Antigravity's saved conversation can no longer be sent to the model. Your next message starts a fresh Antigravity session, given this conversation.";
         return Some(Failure { broken: true, ..fails(Class::Provider, words, Some("INVALID_THINKING_SIGNATURE"), true, None) });
+    }
+    if let Some(verification_url) = validation_required(&text) {
+        return Some(Failure {
+            verification_url,
+            ..fails(Class::Permission, "Verify your Google account, then retry this turn.", Some("VALIDATION_REQUIRED"), false, None)
+        });
     }
     let Some(api) = api else {
         return Some(fails(Class::Provider, "Antigravity stopped this turn because of an error.", None, false, None));
@@ -252,16 +310,110 @@ fn invalid_signature(text: &str) -> bool {
     })
 }
 
+/// Extracts the balanced `{ ... }` JSON object starting at byte offset `start` in `text`,
+/// respecting quoted strings and backslash escapes (OUTCOME:165-191).
+fn balanced_json_object(text: &str, start: usize) -> Option<&str> {
+    let slice = text.get(start..)?;
+    let mut depth: usize = 0;
+    let mut in_string = false;
+    let mut escaped = false;
+    for (rel, ch) in slice.char_indices() {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' => in_string = true,
+            '{' => depth = depth.saturating_add(1),
+            '}' => {
+                depth = depth.checked_sub(1)?;
+                if depth == 0 {
+                    return slice.get(..=rel);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Validates a Google account verification URL (`GoogleAccountVerificationUrl`, orchestrationV2.ts:1747-1752).
+fn google_verification_url(raw: &str) -> Option<String> {
+    let trimmed = trim(raw);
+    if trimmed.is_empty() || trimmed.len() > VERIFICATION_URL_MAX {
+        return None;
+    }
+    let query = trimmed
+        .strip_prefix("https://accounts.google.com/v3/signin/continue?")
+        .or_else(|| trimmed.strip_prefix("https://accounts.google.com/signin/continue?"))?;
+    if query.is_empty() || query.chars().any(|c| c.is_whitespace() || c.is_control() || c == '\\' || c == '#') {
+        return None;
+    }
+    Some(trimmed.to_owned())
+}
+
+/// Matches a Google Cloud Code `403 PERMISSION_DENIED` JSON body containing a `VALIDATION_REQUIRED`
+/// `ErrorInfo` for `cloudcode-pa.googleapis.com` (OUTCOME:31-53, 193-205, 251-262).
+/// Returns `Some(verification_url)` when matched (`verification_url` is `None` if absent or invalid).
+fn validation_required(text: &str) -> Option<Option<String>> {
+    for (start, _) in text.match_indices('{') {
+        let rest = text.get(start + 1..)?.trim_start_matches(is_space);
+        let Some(after_key) = rest.strip_prefix("\"error\"") else { continue };
+        if !after_key.trim_start_matches(is_space).starts_with(':') {
+            continue;
+        }
+        let Some(json) = balanced_json_object(text, start) else { continue };
+        let Ok(Value::Object(root)) = serde_json::from_str::<Value>(json) else { continue };
+        let Some(error) = root.get("error").and_then(Value::as_object) else { continue };
+        if error.get("code").and_then(Value::as_i64) != Some(403) {
+            continue;
+        }
+        if error.get("status").and_then(Value::as_str) != Some("PERMISSION_DENIED") {
+            continue;
+        }
+        let Some(details) = error.get("details").and_then(Value::as_array) else { continue };
+        for detail in details {
+            let Some(info) = detail.as_object() else { continue };
+            if info.get("@type").and_then(Value::as_str) != Some("type.googleapis.com/google.rpc.ErrorInfo") {
+                continue;
+            }
+            if info.get("domain").and_then(Value::as_str) != Some("cloudcode-pa.googleapis.com") {
+                continue;
+            }
+            if info.get("reason").and_then(Value::as_str) != Some("VALIDATION_REQUIRED") {
+                continue;
+            }
+            let url = info
+                .get("metadata")
+                .and_then(Value::as_object)
+                .and_then(|m| m.get("validation_url"))
+                .and_then(Value::as_str)
+                .and_then(google_verification_url);
+            return Some(url);
+        }
+    }
+    None
+}
+
 /// When the error says its limit resets, in Unix ms: a time, else a delay from `now`. A time that can't be read leaves
-/// the delay (OUTCOME:34-48, 112-123).
+/// the delay (OUTCOME:59-75, 145-157).
 fn reset_at(text: &str, now: Option<i64>) -> Option<i64> {
     let stamp = after_word(text, "quotaResetTimeStamp:").find_map(|rest| rest.get(..rest.find(|c| is_space(c) || c == ']').unwrap_or(rest.len())).filter(|s| !s.is_empty()));
     if let Some(at) = stamp.and_then(time) {
         return Some(at);
     }
-    let delay = after_word(text, "quotaResetDelay:").find_map(go_duration).or_else(|| after_word(text, "retryDelay:").find_map(go_duration))?;
+    let delay = after_word(text, "quotaResetDelay:")
+        .find_map(|s| go_duration(s, false))
+        .or_else(|| after_word(text, "retryDelay:").find_map(|s| go_duration(s, false)))
+        .or_else(|| after_word(text, "Resets in ").find_map(|s| go_duration(s, true)))?;
     let now = now?;
-    (delay > 0.0).then(|| now.saturating_add(delay as i64))
+    (delay.is_finite() && delay > 0.0 && delay < i64::MAX as f64).then(|| now.saturating_add(delay.ceil() as i64))
 }
 
 /// A time as Google writes one (RFC 3339, or its date alone), which JS's `Date` reads alike.
@@ -270,8 +422,12 @@ fn time(text: &str) -> Option<i64> {
     text.parse::<jiff::Timestamp>().ok().or_else(day).map(|t| t.as_millisecond())
 }
 
-/// A Go duration (`1h30m`, `42s`) at the head of `text`, in ms, a blank or a `]` right after it.
-fn go_duration(text: &str) -> Option<f64> {
+/// A Go duration (`1h30m`, `42s`) at the head of `text`, in ms.
+/// When `sentence` is false (`quotaResetDelay:` / `retryDelay:`), requires a blank or `]` right
+/// after (`(?=[\s\]])`). When `sentence` is true (`Resets in <duration>`), allows punctuation or
+/// end-of-text as long as the next character isn't a word character or `.` followed by a digit
+/// (`(?!\w|\.\d)`, OUTCOME:60-64).
+fn go_duration(text: &str, sentence: bool) -> Option<f64> {
     let units: BTreeMap<&str, f64> = [("ns", 1e-6), ("us", 1e-3), ("µs", 1e-3), ("μs", 1e-3), ("ms", 1.0), ("h", 3_600_000.0), ("m", 60_000.0), ("s", 1_000.0)].into_iter().collect();
     let mut rest = text;
     let mut total = None;
@@ -280,12 +436,24 @@ fn go_duration(text: &str) -> Option<f64> {
         let fraction = rest.get(whole..)?.strip_prefix('.').map_or(0, |f| f.bytes().take_while(u8::is_ascii_digit).count());
         let len = if fraction > 0 { whole + 1 + fraction } else { whole };
         let amount: f64 = rest.get(..len)?.parse().ok()?;
+        if !amount.is_finite() {
+            return None;
+        }
         let after = rest.get(len..)?;
         let (unit, ms) = units.iter().filter(|(u, _)| after.starts_with(**u)).max_by_key(|(u, _)| u.len())?;
-        total = Some(total.unwrap_or(0.0) + amount * ms);
+        let next = total.unwrap_or(0.0) + amount * ms;
+        if !next.is_finite() {
+            return None;
+        }
+        total = Some(next);
         rest = after.get(unit.len()..)?;
     }
-    total.filter(|_| rest.starts_with(|c: char| is_space(c) || c == ']'))
+    let valid_end = if sentence {
+        !rest.starts_with(is_word) && !rest.strip_prefix('.').is_some_and(|after| after.starts_with(|c: char| c.is_ascii_digit()))
+    } else {
+        rest.starts_with(|c: char| is_space(c) || c == ']')
+    };
+    total.filter(|_| valid_end)
 }
 
 #[cfg(test)]
@@ -347,7 +515,7 @@ mod tests {
     /// A session log as data, its steps by index, and how often each read was made.
     #[derive(Default)]
     struct Steps {
-        steps: RefCell<Vec<(i64, Vec<u8>)>>,
+        steps: RefCell<Vec<(i64, Option<i64>, Vec<u8>)>>,
         unreadable: bool,
         paths: RefCell<Vec<String>>,
     }
@@ -363,10 +531,10 @@ mod tests {
                 return None;
             }
             let steps = self.steps.borrow();
-            let after: Vec<&(i64, Vec<u8>)> = steps.iter().skip(usize::try_from(index + 1).ok()?).collect();
-            let (kind, bytes) = after.last()?;
+            let after: Vec<&(i64, Option<i64>, Vec<u8>)> = steps.iter().skip(usize::try_from(index + 1).ok()?).collect();
+            let (kind, status, bytes) = after.last()?;
             let most = usize::try_from(PAYLOAD_MAX).ok()?;
-            Some(Step { kind: *kind, payload: Some(bytes.iter().take(most).copied().collect()), reached_model: after.iter().any(|(k, _)| *k == MODEL_STEP) })
+            Some(Step { kind: *kind, status: *status, payload: Some(bytes.iter().take(most).copied().collect()), reached_model: after.iter().any(|(k, _, _)| *k == MODEL_STEP) })
         }
     }
 
@@ -385,12 +553,12 @@ mod tests {
     fn turn(log: &Steps, steps: &[(i64, Vec<u8>)], stop: &str, retired: bool) -> Option<Failure> {
         let fake = profile(true);
         let watch = Watch::before(Os::Linux, &fake, log, "/p", OWN);
-        log.steps.borrow_mut().extend(steps.iter().cloned());
+        log.steps.borrow_mut().extend(steps.iter().map(|(k, b)| (*k, None, b.clone())));
         watch.after(Os::Linux, &fake, log, stop, (!retired).then_some(0))
     }
 
     fn fails(class: Class, message: &str, code: &str, retryable: bool, reset_at: Option<i64>) -> Option<Failure> {
-        Some(Failure { class, message: message.into(), code: Some(code.into()), retryable, reset_at, broken: false, resume_with: None })
+        Some(Failure { class, message: message.into(), code: Some(code.into()), retryable, reset_at, broken: false, resume_with: None, verification_url: None })
     }
 
     #[test]
@@ -435,7 +603,7 @@ mod tests {
         linked.files.insert("/p/antigravity-acp/conversations/peer.db".into(), b"db".to_vec());
         linked.links.insert(DB.into(), "/p/antigravity-acp/conversations/peer.db".into());
         let watch = Watch::before(Os::Linux, &linked, &log, "/p", OWN);
-        log.steps.borrow_mut().push((ERROR_MESSAGE, quota()));
+        log.steps.borrow_mut().push((ERROR_MESSAGE, None, quota()));
         let after = |watch: &Watch, files: &Fake, log: &Steps, stop: &str| watch.after(Os::Linux, files, log, stop, Some(0)).map(|f| f.class);
         assert_eq!(after(&watch, &linked, &log, "end_turn"), None);
         assert_eq!(after(&watch, &linked, &log, "refusal"), Some(Class::UsageLimit));
@@ -455,7 +623,7 @@ mod tests {
         // OUTCOME:253-269.
         let log = Steps::default();
         let watch = Watch::before(Os::Linux, &profile(true), &log, "/p", OWN);
-        log.steps.borrow_mut().push((ERROR_MESSAGE, quota()));
+        log.steps.borrow_mut().push((ERROR_MESSAGE, None, quota()));
         let mut replaced = profile(true);
         replaced.moved.insert(DB.into(), (1, 99));
         assert_eq!(watch.after(Os::Linux, &replaced, &log, "end_turn", Some(0)), None, "another file in its place");
@@ -477,23 +645,99 @@ mod tests {
         let reset = |text: &str| reset_at(text, Some(1_000));
         assert_eq!(reset("[quotaResetDelay:1h2m3.5s]"), Some(1_000 + 3_600_000 + 120_000 + 3_500));
         assert_eq!(reset("[quotaResetDelay:5ms x]"), Some(1_005));
-        assert_eq!(reset("[quotaResetDelay:1.5µs x]"), Some(1_000));
+        assert_eq!(reset("[quotaResetDelay:1.5µs x]"), Some(1_001));
+        assert_eq!(reset("Resets in 500us"), Some(1_001), "sub-ms delay rounds up to at least now + 1");
+        assert_eq!(reset("Resets in 99999999999999999999h"), None, "finite delay overflowing i64::MAX is rejected");
+        let huge = format!("Resets in {}h", "9".repeat(320));
+        assert_eq!(reset(&huge), None, "infinite f64 delay is rejected");
         assert_eq!(reset("retryDelay:2s]"), Some(3_000));
         assert_eq!([reset("quotaResetDelay:5s"), reset("quotaResetDelay:0s]"), reset("xquotaResetDelay:5s]"), reset("quotaResetDelay:5d]")], [None; 4]);
         assert_eq!(reset("quotaResetTimeStamp:2026-11-09] quotaResetDelay:5s]"), Some(1_794_182_400_000));
         assert_eq!(reset_at("quotaResetDelay:5s]", None), None, "a delay with nothing to count from");
-        assert_eq!(failure("end_turn", Some(&Step { kind: ERROR_STEP, payload: None, reached_model: true }), None).map(|f| (f.message, f.code, f.retryable)), Some(("Antigravity stopped this turn because of an error.".into(), None, false)));
+        assert_eq!(reset("Rate limit exceeded. Resets in 4m42s."), Some(1_000 + 4 * 60_000 + 42_000));
+        assert_eq!(reset("Resets in 1h30m"), Some(1_000 + 5_400_000));
+        assert_eq!(reset("Resets in 5s.2"), None, "decimal after unit does not match (?!\\w|\\.\\d)");
+        assert_eq!(reset("Resets in 5sx"), None, "word char after unit does not match");
+        assert_eq!(failure("end_turn", Some(&Step { kind: ERROR_STEP, status: None, payload: None, reached_model: true }), None).map(|f| (f.message, f.code, f.retryable)), Some(("Antigravity stopped this turn because of an error.".into(), None, false)));
         // `\breason:QUOTA_EXHAUSTED\b`.
-        let quota_word = |text: &str| failure("end_turn", Some(&Step { kind: ERROR_STEP, payload: Some(text.as_bytes().to_vec()), reached_model: false }), None).map(|f| f.class);
+        let quota_word = |text: &str| failure("end_turn", Some(&Step { kind: ERROR_STEP, status: None, payload: Some(text.as_bytes().to_vec()), reached_model: false }), None).map(|f| f.class);
         assert_eq!(quota_word("reason:QUOTA_EXHAUSTED]"), Some(Class::UsageLimit));
         assert_eq!([quota_word("reason:QUOTA_EXHAUSTED_X"), quota_word("xreason:QUOTA_EXHAUSTED")], [Some(Class::Provider); 2]);
     }
 
     #[test]
+    fn agy_t3code_a40_validation_required_and_retired_completion() {
+        // AntigravityTurnOutcome.test.ts: VALIDATION_REQUIRED JSON parsing & URL validation.
+        let verify_body = |url: Option<&str>| {
+            let meta = match url {
+                Some(u) => serde_json::json!({"validation_url": u}),
+                None => serde_json::json!({}),
+            };
+            let body = serde_json::json!({
+                "error": {
+                    "code": 403,
+                    "message": "Verify your account to continue.",
+                    "status": "PERMISSION_DENIED",
+                    "details": [{
+                        "@type": "type.googleapis.com/google.rpc.ErrorInfo",
+                        "reason": "VALIDATION_REQUIRED",
+                        "domain": "cloudcode-pa.googleapis.com",
+                        "metadata": meta,
+                    }]
+                }
+            });
+            format!("PERMISSION_DENIED (code 403): Verify your account\n\n{body}")
+        };
+        let check_body = |text: String| failure("end_turn", Some(&Step { kind: ERROR_STEP, status: None, payload: Some(text.into_bytes()), reached_model: false }), Some(0));
+        let v3 = "https://accounts.google.com/v3/signin/continue?dsh=S123&continue=https%3A%2F%2Fcode.google.com";
+        let got = check_body(verify_body(Some(v3)));
+        assert_eq!(
+            got,
+            Some(Failure {
+                class: Class::Permission,
+                message: "Verify your Google account, then retry this turn.".into(),
+                code: Some("VALIDATION_REQUIRED".into()),
+                retryable: false,
+                reset_at: None,
+                broken: false,
+                resume_with: None,
+                verification_url: Some(v3.into()),
+            })
+        );
+        let legacy = "https://accounts.google.com/signin/continue?sarp=1";
+        assert_eq!(check_body(verify_body(Some(legacy))).and_then(|f| f.verification_url), Some(legacy.into()));
+        // Spoofed host, control char, or fragment drops the URL while still reporting VALIDATION_REQUIRED.
+        for bad in [
+            "https://accounts.google.com.example.invalid/v3/signin/continue?x=1",
+            "https://accounts.google.com/v3/signin/continue?x=\u{0007}",
+            "https://accounts.google.com/v3/signin/continue?x=1#frag",
+            "http://accounts.google.com/v3/signin/continue?x=1",
+        ] {
+            let f = check_body(verify_body(Some(bad)));
+            assert_eq!(f.as_ref().map(|f| (f.class, f.code.as_deref(), f.verification_url.as_deref())), Some((Class::Permission, Some("VALIDATION_REQUIRED"), None)), "{bad}");
+        }
+        assert_eq!(check_body(verify_body(None)).map(|f| (f.class, f.verification_url)), Some((Class::Permission, None)));
+
+        // Retired silent prompt with DONE PLANNER_RESPONSE reports Outcome::Completed.
+        let log = Steps::default();
+        let fake = profile(true);
+        let watch = Watch::before(Os::Linux, &fake, &log, "/p", OWN);
+        log.steps.borrow_mut().push((USER_INPUT, Some(DONE_STATUS), b"Hi".to_vec()));
+        log.steps.borrow_mut().push((PLANNER_RESPONSE, Some(DONE_STATUS), b"Done.".to_vec()));
+        assert_eq!(watch.check(Os::Linux, &fake, &log, "end_turn", None, true), Outcome::Completed);
+        assert_eq!(watch.check(Os::Linux, &fake, &log, "end_turn", Some(0), false), Outcome::None, "non-retired prompt returns None");
+        let watch2 = Watch::before(Os::Linux, &fake, &log, "/p", OWN);
+        log.steps.borrow_mut().push((PLANNER_RESPONSE, Some(2), b"Running...".to_vec()));
+        assert_eq!(watch2.check(Os::Linux, &fake, &log, "end_turn", None, true), Outcome::None, "non-DONE planner response is not completed");
+    }
+
+    #[test]
     fn agy_t3code_a65_the_reads_are_upstreams_queries_and_limits() {
         // OUTCOME:68-110, 20-21.
-        assert_eq!((BUSY_TIMEOUT_MS, PAYLOAD_MAX, MODEL_STEP), (100, 16_384, 15));
+        assert_eq!((BUSY_TIMEOUT_MS, PAYLOAD_MAX, MODEL_STEP, DONE_STATUS), (100, 16_384, 15, 3));
+        assert!(HAS_STATUS.contains("pragma_table_info('steps')") && HAS_STATUS.contains("status"));
         assert!(LAST_STEP.contains("substr(step_payload, 1, ?)") && LAST_STEP.ends_with("WHERE idx > ? ORDER BY idx DESC LIMIT 1"));
+        assert!(LAST_STEP_WITH_STATUS.contains("status AS status") && LAST_STEP_WITH_STATUS.ends_with("WHERE idx > ? ORDER BY idx DESC LIMIT 1"));
         assert!(HAS_STEP.ends_with("LIMIT 1"));
     }
 }

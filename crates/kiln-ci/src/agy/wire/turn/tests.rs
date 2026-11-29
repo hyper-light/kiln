@@ -638,3 +638,122 @@ fn agy_t3code_a39_a_turns_state_survives_a_hand_over() {
     let kept = serde_json::to_string(&s.turn).ok().and_then(|t| serde_json::from_str::<Turn>(&t).ok());
     assert_eq!(kept, Some(s.turn));
 }
+
+#[test]
+fn agy_t3code_swarm_add_tracks_native_subagents_and_ignores_non_add_or_mcp() {
+    // PROTO:783-1049: `swarm` `action == "add"` launches a tracked subagent; `status`/`kill`,
+    // `post_message`/`read_board`/`swarm_wait`, and MCP calls do not.
+    let mut s = Sim::new(true);
+    s.prompt();
+    s.send(&json!({"sessionUpdate": "tool_call", "toolCallId": "call_status", "kind": "other", "title": "Run swarm", "status": "completed", "rawInput": {"action": "status"}}));
+    s.send(&json!({"sessionUpdate": "tool_call", "toolCallId": "call_mcp", "kind": "other", "title": "Run swarm", "status": "completed", "rawInput": {"action": "add"}, "_meta": {"is_mcp_tool_call": true}}));
+    s.send(&json!({"sessionUpdate": "tool_call", "toolCallId": "call_board", "kind": "other", "title": "Run post_message", "status": "completed", "_meta": {"antigravity": {"swarm": {"tool": "post_message", "action": "add"}}}}));
+    assert!(s.turn.calls().is_empty(), "non-add, MCP, and board tools launch no subagent");
+
+    // Single worker `swarm` `add` migrates to `swarm:<conversation_id>` once rawOutput arrives.
+    s.send(&json!({"sessionUpdate": "tool_call", "toolCallId": "call_add_1", "kind": "other", "title": "Run swarm", "status": "in_progress", "rawInput": {"action": "ADD", "name": "worker"}}));
+    assert_eq!(s.turn.calls(), ["call_add_1"]);
+    s.send(&json!({"sessionUpdate": "tool_call_update", "toolCallId": "call_add_1", "status": "completed", "rawOutput": {"conversation_id": "worker-conv-1"}}));
+    assert_eq!(s.turn.calls(), ["swarm:worker-conv-1"]);
+
+    // `_meta.antigravity.swarm` without legacy title and without single conversation_id stays on toolCallId.
+    s.send(&json!({"sessionUpdate": "tool_call", "toolCallId": "call_add_batch", "kind": "other", "title": "Add 2 swarm workers", "status": "completed", "_meta": {"antigravity": {"swarm": {"tool": "swarm", "action": "add"}}}}));
+    assert_eq!(s.turn.calls(), ["call_add_batch", "swarm:worker-conv-1"]);
+
+    s.at_work = vec!["swarm:worker-conv-1".into()];
+    s.settle();
+    assert!(s.turn.is_held(), "swarm worker at work holds turn");
+    assert_eq!(s.turn.calls(), ["swarm:worker-conv-1"]);
+    s.at_work.clear();
+    s.send(&usage());
+    s.pass(3 * SECOND);
+    assert!(s.ended());
+}
+
+#[test]
+fn agy_t3code_swarm_partial_meta_and_input_updates_preserve_metadata_and_transition_failures() {
+    // (a) `_meta: {}` on follow-up `tool_call_update` preserves `_meta.antigravity.swarm`
+    // so `rawOutput.conversation_id` migrates `toolCallId` -> `swarm:w1`.
+    let mut s = Sim::new(true);
+    s.prompt();
+    s.send(&json!({
+        "sessionUpdate": "tool_call",
+        "toolCallId": "call_swarm_migrate",
+        "kind": "other",
+        "title": "Add worker",
+        "status": "in_progress",
+        "_meta": {"antigravity": {"swarm": {"tool": "swarm", "action": "add"}}}
+    }));
+    assert_eq!(s.turn.calls(), ["call_swarm_migrate"]);
+    s.send(&json!({
+        "sessionUpdate": "tool_call_update",
+        "toolCallId": "call_swarm_migrate",
+        "_meta": {},
+        "status": "completed",
+        "rawOutput": {"conversation_id": "w1"}
+    }));
+    assert_eq!(s.turn.calls(), ["swarm:w1"], "partial _meta: {{}} preserves swarm metadata for migration");
+
+    // Partial `rawInput` omitting `action` preserves `swarm_input_action`.
+    s.send(&json!({
+        "sessionUpdate": "tool_call",
+        "toolCallId": "call_swarm_input",
+        "kind": "other",
+        "title": "Run swarm",
+        "status": "in_progress",
+        "rawInput": {"action": "add", "name": "worker-2"}
+    }));
+    assert_eq!(s.turn.calls(), ["call_swarm_input", "swarm:w1"]);
+    s.send(&json!({
+        "sessionUpdate": "tool_call_update",
+        "toolCallId": "call_swarm_input",
+        "rawInput": {"name": "worker-2"},
+        "status": "completed",
+        "rawOutput": {"conversation_id": "w2"}
+    }));
+    assert_eq!(s.turn.calls(), ["swarm:w1", "swarm:w2"], "partial rawInput omitting action preserves swarm launch");
+
+    // (b) `_meta: {}` with `status: "failed"` transitions Child to Failed instead of leaking Child::Running.
+    let mut f = Sim::new(true);
+    f.prompt();
+    f.send(&json!({
+        "sessionUpdate": "tool_call",
+        "toolCallId": "call_swarm_fail",
+        "kind": "other",
+        "title": "Add worker",
+        "status": "in_progress",
+        "_meta": {"antigravity": {"swarm": {"tool": "swarm", "action": "add"}}}
+    }));
+    assert_eq!(f.turn.calls(), ["call_swarm_fail"]);
+    f.send(&json!({
+        "sessionUpdate": "tool_call_update",
+        "toolCallId": "call_swarm_fail",
+        "_meta": {},
+        "status": "failed"
+    }));
+    assert!(f.turn.calls().is_empty(), "failed swarm launch must not leak Child::Running");
+    assert_eq!(f.turn.children.get("call_swarm_fail"), Some(&Child::Failed));
+    f.at_work = vec!["call_swarm_fail".into()];
+    f.settle();
+    assert!(f.ended(), "failed child does not hold the turn open");
+
+    // Explicit `null` clears swarm metadata / input action.
+    let mut cleared = Sim::new(true);
+    cleared.prompt();
+    cleared.send(&json!({
+        "sessionUpdate": "tool_call",
+        "toolCallId": "call_cleared",
+        "kind": "other",
+        "title": "Add worker",
+        "status": "pending",
+        "_meta": {"antigravity": {"swarm": {"tool": "swarm", "action": "add"}}}
+    }));
+    cleared.send(&json!({
+        "sessionUpdate": "tool_call_update",
+        "toolCallId": "call_cleared",
+        "_meta": null,
+        "status": "completed",
+        "rawOutput": {"conversation_id": "w3"}
+    }));
+    assert!(!cleared.turn.children.contains_key("swarm:w3"), "explicit _meta: null clears swarm metadata");
+}

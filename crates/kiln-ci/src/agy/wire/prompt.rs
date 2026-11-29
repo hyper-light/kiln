@@ -120,14 +120,20 @@ pub fn blocks(os: Os, text: &str, attachments: &[Attachment<'_>], agent: &Agent,
         }
         let data = || base64::engine::general_purpose::STANDARD.encode(&bytes);
         match sort {
-            Sort::Image => blocks.push(json!({"type": "image", "data": data(), "mimeType": mime})),
+            Sort::Image => {
+                // Magic-byte sniffing overrides declared MIME when recognized (ACP:533-557;
+                // packages/shared/src/image.ts:53-66).
+                let sniffed = sniff_image_mime(&bytes).unwrap_or(mime.as_str());
+                blocks.push(json!({"type": "image", "data": data(), "mimeType": sniffed}));
+            }
             Sort::Audio => blocks.push(json!({"type": "audio", "data": data(), "mimeType": mime})),
             Sort::Pdf | Sort::Text => {
-                let (encoding, decoded) = decode(&bytes);
-                let text = decoded.ok_or_else(|| RpcError::invalid_params(format!("Attachment '{}' is not a {encoding} text file.", a.name)))?;
-                if text.contains('\0') {
-                    return Err(RpcError::invalid_params(format!("Attachment '{}' contains binary data.", a.name)));
-                }
+                // Non-UTF-8 or NUL-bearing text files fall back to their path-only reference in the
+                // message instead of rejecting the whole prompt (ACP:533-557).
+                let Some(text) = decode(&bytes).1.filter(|t| !t.contains('\0')) else {
+                    total = total.saturating_sub(read);
+                    continue;
+                };
                 // `TextResourceContents`' order (packages/effect-acp/src/_generated/schema.gen.ts:2418-2438).
                 blocks.push(json!({"type": "resource", "resource": {"text": text, "uri": uri, "mimeType": mime}}));
             }
@@ -137,6 +143,23 @@ pub fn blocks(os: Os, text: &str, attachments: &[Attachment<'_>], agent: &Agent,
         return Err(RpcError::invalid_params("A turn requires text or supported attachments."));
     }
     Ok(blocks)
+}
+
+/// Sniffs common raster image MIME types from magic bytes (packages/shared/src/image.ts:53-66).
+fn sniff_image_mime(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.starts_with(&[0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]) {
+        return Some("image/png");
+    }
+    if bytes.starts_with(&[0xff, 0xd8, 0xff]) {
+        return Some("image/jpeg");
+    }
+    if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        return Some("image/gif");
+    }
+    if bytes.get(..4) == Some(b"RIFF") && bytes.get(8..12) == Some(b"WEBP") {
+        return Some("image/webp");
+    }
+    None
 }
 
 /// A text file's encoding by its byte-order mark, and its text, strictly decoded without the mark (ACP:518-530).
@@ -295,17 +318,39 @@ mod tests {
     }
 
     #[test]
-    fn agy_t3code_a36_binary_text_and_missing_files_refuse_the_prompt() {
-        // ACP test :684-706.
-        for (bytes, words) in [(vec![0x80], "is not a UTF-8 text file"), (vec![0xff, 0xfe, 0x61], "is not a UTF-16LE text file"), (vec![0xfe, 0xff, 0x00, 0x00], "contains binary data"), (vec![0x61, 0, 0x62], "contains binary data")] {
+    fn agy_t3code_a36_binary_text_falls_back_to_path_only_and_missing_files_refuse() {
+        // ACP:533-557: non-UTF-8 / NUL-containing text attachments fall back to path-only and refund
+        // their byte budget so subsequent attachments still fit.
+        let mib: usize = 1024 * 1024;
+        for bytes in [vec![0x80], vec![0xff, 0xfe, 0x61], vec![0xfe, 0xff, 0x00, 0x00], vec![0x61, 0, 0x62]] {
             let fake = files_of([("/a/example.tsx", bytes)]);
             let got = run(&fake, &[file("example.tsx", "application/octet-stream", "/a/example.tsx")], ALL);
-            assert!(got.as_ref().err().is_some_and(|e| e.code == -32602 && e.message.contains(words)), "{words}: {got:?}");
+            assert_eq!(got, Ok(vec![]), "binary text attachment stays path-only");
         }
+        let binary_text: Vec<u8> = std::iter::once(0u8).chain(std::iter::repeat_n(0x80, 1023)).collect();
+        let fake = files_of([("/a/example.tsx", binary_text), ("/a/report.pdf", vec![0u8; 50 * mib])]);
+        let got = run(&fake, &[file("example.tsx", "text/plain", "/a/example.tsx"), file("report.pdf", "application/pdf", "/a/report.pdf")], ALL);
+        assert_eq!(got.map(|b| b.len()), Ok(1), "binary fallback refunds attachment byte budget");
         // :708-724: a missing upload refuses the prompt rather than sending the rest.
         let got = run(&Fake::default(), &[image("screen.png", "image/png", "/a/screen.png")], ALL);
         assert_eq!(got.err().map(|e| (e.code, e.message)), Some((-32602, "Could not read attachment 'screen.png'.".to_owned())));
         assert_eq!(run(&Fake::default(), &[file("x.zip", "application/zip", "/a/x.zip")], (false, false, false)).err().map(|e| e.code), Some(-32602), "a path-only one too");
+    }
+
+    #[test]
+    fn agy_t3code_a36_image_mime_is_sniffed_from_magic_bytes() {
+        // packages/shared/src/image.ts:53-66: magic bytes override a mismatched declared MIME.
+        let samples: [(&[u8], &str); 4] = [
+            (b"\x89PNG\r\n\x1a\nrest", "image/png"),
+            (b"\xff\xd8\xff\xe0jpeg", "image/jpeg"),
+            (b"GIF89a...", "image/gif"),
+            (b"RIFF1234WEBPvp8 ", "image/webp"),
+        ];
+        for (bytes, expected) in samples {
+            let fake = files_of([("/a/img.png", bytes.to_vec())]);
+            let got = run(&fake, &[image("img.png", "image/png", "/a/img.png")], ALL);
+            assert_eq!(got, Ok(vec![json!({"type": "image", "data": base64::engine::general_purpose::STANDARD.encode(bytes), "mimeType": expected})]), "{expected}");
+        }
     }
 
     #[test]
