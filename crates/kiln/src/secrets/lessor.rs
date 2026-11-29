@@ -1477,8 +1477,9 @@ mod tests {
 
             hub.lessors.set(Lessors::new(broker, clock)).map_err(|_| anyhow::anyhow!("its lessors were open already"))?;
             anyhow::ensure!(names(&hub), "it didn't name {} with its broker open", crate::proto::feature::LEASES);
+            let expected = crate::proto::feature::for_session_host(false, false).len();
             let others = hub.features().into_iter().filter(|n| n != crate::proto::feature::LEASES).count();
-            anyhow::ensure!(others + 1 == crate::proto::feature::ALL.len(), "it named {others} other features of {}", crate::proto::feature::ALL.len() - 1);
+            anyhow::ensure!(others + 1 == expected, "it named {others} other features of {}", expected - 1);
             let Answer::Captured { captured } = asked_of(&hub, "r1", capture()).await? else { anyhow::bail!("r1's isolated agent's sign-in wasn't captured") };
             anyhow::ensure!(captured.access == "sign-ins/claude/owner/access", "{captured:?}");
             let leased = asked_of(&hub, "r1", Ask::Lease { identity: "a1".repeat(32), reference: captured.access }).await?;

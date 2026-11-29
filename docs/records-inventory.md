@@ -67,6 +67,7 @@ dropped by a later migration, is listed too, and says so.
 | `changes` | `crates/kiln/src/store/migrations/20261026-1000_w26_change_identity.sql` |  |  |
 | `chat_link_codes` | `crates/kiln/src/store/migrations/20261022-2000_chat_releases.sql` |  |  |
 | `chat_links` | `crates/kiln/src/store/migrations/20261022-2000_chat_releases.sql` |  |  |
+| `children` | `crates/kiln/src/frontdoor/start_outbox_001.sql` |  |  |
 | `ci_action_policies` | `crates/kiln/src/store/migrations/20261018-0200_w07_action_policies.sql` |  |  |
 | `ci_action_tarballs` | `crates/kiln/src/store/migrations/20261019-1900_w07_action_tarballs.sql` |  |  |
 | `ci_annotations` | `crates/kiln/src/store/migrations/20261017-2100_w04_runs_v2.sql` |  |  |
@@ -140,10 +141,16 @@ dropped by a later migration, is listed too, and says so.
 | `ci_uses` | `crates/kiln/src/store/migrations/20261101-1000_w29_uses.sql` |  |  |
 | `ci_variables` | `crates/kiln/src/store/migrations/20261018-0030_w09_secrets.sql` |  |  |
 | `ci_workflows` | `crates/kiln/src/store/migrations/20261017-1200_w02_workflows.sql` |  |  |
+| `closed_sessions` | `crates/kiln/src/convo/sql.rs` |  |  |
 | `cluster_conf` | `crates/kiln/src/store/group.rs` |  |  |
 | `cluster_mark` | `crates/kiln/src/store/group.rs` | `crates/kiln/src/store/group.rs` |  |
 | `cluster_state` | `crates/kiln/src/store/group.rs` | `crates/kiln/src/store/group.rs` |  |
 | `confirms` | `crates/kiln/src/store/migrations/20261114-2200_confirms.sql` |  |  |
+| `convo_copy_dirty` | `crates/kiln/src/convo/turso.rs` | `crates/kiln/src/convo/turso.rs` |  |
+| `convo_local_owner_fence` | `crates/kiln/src/convo/sql.rs` |  |  |
+| `convo_name_origin` | `crates/kiln/src/convo/sql.rs` |  |  |
+| `convo_raft_cells` | `crates/kiln/src/convo/sql.rs` |  |  |
+| `convo_raft_state` | `crates/kiln/src/convo/sql.rs` |  |  |
 | `copied` | `crates/kiln/src/convo/sql.rs` |  |  |
 | `custody` | `crates/kiln/src/store/migrations/20261030-0100_w27_custody.sql` |  |  |
 | `custody_breaks` | `crates/kiln/src/store/migrations/20261030-0100_w27_custody.sql` |  |  |
@@ -188,6 +195,7 @@ dropped by a later migration, is listed too, and says so.
 | `host_verifications` | `crates/kiln/src/store/migrations/20261030-2330_w27_host_verifications.sql` |  |  |
 | `identities` | `crates/kiln/src/store/migrations/20261026-1800_w27_identities.sql` |  |  |
 | `inbox` | `crates/kiln/src/convo/sql.rs` |  |  |
+| `inbox_outbox` | `crates/kiln/src/convo/sql.rs` |  |  |
 | `jobs` | `crates/kiln/src/ci/logsearch.rs`, `crates/kiln/src/store.rs`, `crates/kiln/src/store/capture.rs` |  | yes |
 | `kiln_meta` | `crates/kiln/src/store/migrations.rs` |  |  |
 | `kv` | `crates/kiln/src/harness/told.rs`, `crates/kiln/src/store.rs` |  | yes |
@@ -208,10 +216,12 @@ dropped by a later migration, is listed too, and says so.
 | `notify_subscriptions` | `crates/kiln/src/store/migrations/20261019-2210_w19_subscriptions.sql` |  |  |
 | `oidc_keys` | `crates/kiln/src/store/migrations/20261018-0040_w10_oidc_keys.sql` |  |  |
 | `ok` | `crates/kiln/src/store/migrations.rs` |  | yes |
+| `operations` | `crates/kiln/src/frontdoor/start_outbox_001.sql` |  |  |
 | `other` | `crates/kiln/src/aisessions/devin.rs` |  | yes |
 | `pairs` | `crates/kiln/src/store/capture.rs` |  | yes |
 | `passkeys` | `crates/kiln/src/store/migrations/20261019-2300_w10_passkeys.sql` |  |  |
 | `peers` | `crates/kiln/src/convo/sql.rs` |  |  |
+| `permission_revision` | `crates/kiln/src/store/migrations/20261122-2100_w10_permission_revision.sql` |  |  |
 | `plan_reviews` | `crates/kiln/src/store/migrations/20261031-1200_plan_reviews.sql` |  |  |
 | `plan_run_steps` | `crates/kiln/src/store/migrations/20261019-0900_agentic_plan_agents.sql` |  |  |
 | `plan_runs` | `crates/kiln/src/store/migrations/20261017-1900_agents_plans.sql` |  |  |
@@ -271,6 +281,14 @@ dropped by a later migration, is listed too, and says so.
 | `secret_keys` | `crates/kiln/src/store/migrations/20261019-1600_secrets_store.sql` |  |  |
 | `secret_reads` | `crates/kiln/src/store/migrations/20261019-1600_secrets_store.sql` |  |  |
 | `secret_versions` | `crates/kiln/src/store/migrations/20261019-1600_secrets_store.sql` |  |  |
+| `session_grant_renewals` | `crates/kiln/src/store/migrations/20261122-2120_w10_session_grant_renewals.sql` |  |  |
+| `session_name_authority` | `crates/kiln/src/store/migrations/20261122-2130_w10_session_name_charter.sql` |  |  |
+| `session_name_bootstrap_inventory` | `crates/kiln/src/store/migrations/20261122-2130_w10_session_name_charter.sql` |  |  |
+| `session_name_legacy_holders` | `crates/kiln/src/store/migrations/20261122-2130_w10_session_name_charter.sql` |  |  |
+| `session_name_legacy_rows` | `crates/kiln/src/store/migrations/20261122-2130_w10_session_name_charter.sql` |  |  |
+| `session_name_plan` | `crates/kiln/src/store/migrations/20261122-2130_w10_session_name_charter.sql` |  |  |
+| `session_name_reservations` | `crates/kiln/src/store/migrations/20261122-2130_w10_session_name_charter.sql` |  |  |
+| `session_node_invites` | `crates/kiln/src/store/migrations/20261122-2110_w10_session_node_invites.sql` |  |  |
 | `sessions` | `crates/kiln/src/aisessions.rs`, `crates/kiln/src/aisessions/devin.rs`, `crates/kiln/src/convo/sql.rs` |  |  |
 | `ship_changes` | `crates/kiln/src/ship.rs`, `crates/kiln/src/store/migrations/20261025-0100_ship_changes.sql` | `crates/kiln/src/ship.rs` |  |
 | `ship_changes_away` | `crates/kiln/src/ship.rs` | `crates/kiln/src/ship.rs` | yes |
@@ -283,7 +301,9 @@ dropped by a later migration, is listed too, and says so.
 | `ssh_signers` | `crates/kiln/src/store/migrations/20261030-1700_w27_ssh_signers.sql` |  |  |
 | `sso_states` | `crates/kiln/src/store/migrations/20261019-0080_w23_sso.sql` |  |  |
 | `stacks` | `crates/kiln/src/store/migrations/20261019-0010_w14_diffs.sql` |  |  |
-| `steps` | `crates/kiln/src/ci/logsearch.rs`, `crates/kiln/src/store.rs` |  | yes |
+| `start_attempts` | `crates/kiln/src/frontdoor/start_outbox_002.sql` |  |  |
+| `starts` | `crates/kiln/src/frontdoor/start_outbox_001.sql` |  |  |
+| `steps` | `crates/kiln/src/ci/logsearch.rs`, `crates/kiln/src/harness/acp.rs`, `crates/kiln/src/store.rs` |  | yes |
 | `subjects` | `crates/kiln/src/store/capture.rs` |  | yes |
 | `t` | `crates/kiln/src/memory/owners.rs`, `crates/kiln/src/os/alloc.rs`, `crates/kiln/src/store/indexes.rs` |  | yes |
 | `test_cases` | `crates/kiln/src/store/migrations/20261018-1500_w16_test_results.sql` |  |  |
@@ -325,15 +345,13 @@ dropped by a later migration, is listed too, and says so.
 | `../../ui/tests/fixtures/columns.json` | `crates/kiln/src/wire/columns.rs` | yes |
 | `.claude-plugin/plugin.json` | `crates/kiln/src/skills/place.rs` | yes |
 | `.credentials.json` | `crates/kiln/src/harness/moving.rs` | yes |
-| `.gemini/antigravity-cli/settings.json` | `crates/kiln/src/harness/kinds.rs` | yes |
-| `.gemini/config/hooks.json` | `crates/kiln/src/harness/kinds.rs` | yes |
-| `.gemini/config/mcp_config.json` | `crates/kiln/src/harness/kinds.rs`, `crates/kiln/src/sandbox/isolated.rs` | yes |
+| `.handed-to.json` | `crates/kiln/src/convo/file_move.rs` |  |
+| `.handoff.json` | `crates/kiln/src/convo/file_move.rs` |  |
 | `.keep.json` | `crates/kiln/src/reach/keeper.rs` |  |
 | `.sigstore.json` | `crates/kiln/src/runner/runtime.rs` |  |
 | `/../../docs/work-ops.schema.json` | `crates/kiln-ci/src/work/ops/schema.rs` | yes |
 | `/home/claude/.claude/settings.json` | `crates/kiln/src/sandbox/isolated.rs` | yes |
 | `/home/h/x.json` | `crates/kiln/src/harness/session.rs` | yes |
-| `/home/me/.gemini/config/mcp_config.json` | `crates/kiln/src/sandbox/isolated.rs` | yes |
 | `/home/runner/work/_temp/_github_workflow/event.json` | `crates/kiln/src/runner/runtime.rs` | yes |
 | `/state/slates-fleet/fleet.json` | `crates/kiln/src/workspace/slates.rs` | yes |
 | `/vm.json` | `crates/kiln/src/runner/firecracker.rs` |  |
@@ -346,12 +364,11 @@ dropped by a later migration, is listed too, and says so.
 | `a.json` | `crates/kiln/src/ci/pushsig.rs`, `crates/kiln/src/harness/host.rs` | yes |
 | `agent-handover.json` | `crates/kiln/src/harness/host.rs`, `crates/kiln/src/harness/inbox/faults.rs` |  |
 | `agent-limit.json` | `crates/kiln/src/harness/limit.rs` |  |
-| `antigravity-cli/settings.json` | `crates/kiln/src/harness/kinds.rs` | yes |
 | `archives.json` | `crates/kiln/src/observe/rehydrate.rs` | yes |
-| `attachments/uploads/{id}.json` | `crates/kiln/src/harness/registry.rs` | yes |
 | `auth.json` | `crates/kiln/src/harness/moving.rs` | yes |
 | `b.json` | `crates/kiln/src/harness/host.rs` | yes |
 | `bar.json` | `crates/kiln-lab/src/bar.rs` |  |
+| `binaries/index-{target}.json` | `crates/kiln/src/updates.rs` | yes |
 | `binaries/kiln-{target}.json` | `crates/kiln/src/updates.rs` | yes |
 | `broken.json` | `crates/kiln/src/harness/isolated/home.rs` | yes |
 | `builds.json` | `crates/kiln/src/fleet.rs` |  |
@@ -360,53 +377,55 @@ dropped by a later migration, is listed too, and says so.
 | `clouds.json` | `crates/kiln/src/observe/cloud/mod.rs` |  |
 | `config.json` | `crates/kiln/src/runner/auth.rs`, `crates/kiln/src/runner/runtime.rs` |  |
 | `config.v2.json` | `crates/kiln/src/observe/collect/files.rs` |  |
-| `config/hooks.json` | `crates/kiln/src/harness/kinds.rs` | yes |
 | `context.json` | `crates/kiln/src/ci/pushsig.rs` |  |
-| `copies.json` | `crates/kiln/src/sync/runner.rs` |  |
+| `copies.json` | `crates/kiln/src/hub.rs`, `crates/kiln/src/sync/runner.rs` |  |
 | `d.json` | `crates/kiln/src/observe/collect/files.rs` | yes |
 | `deploy/api/task.json` | `crates/kiln-cd/src/apps.rs` | yes |
-| `epochs.json` | `crates/kiln/src/harness/registry.rs` | yes |
 | `estimates.json` | `crates/kiln/src/ci/cli.rs` |  |
 | `event.json` | `crates/kiln/src/runner/runtime.rs` |  |
 | `eventhubs-{name}.json` | `crates/kiln/src/observe/cloud/mod.rs` |  |
 | `extension/manifest.json` | `crates/kiln/src/browser/stream.rs` |  |
 | `files/s1.json` | `crates/kiln/src/harness/kept.rs` | yes |
 | `fixtures/shards-groups.json` | `crates/kiln/src/reach/place.rs` | yes |
+| `freeze-{}-{}.json` | `crates/kiln/src/headroom/pace.rs` |  |
 | `gone.json` | `crates/kiln/src/headroom/pace.rs` | yes |
 | `guard.json` | `crates/kiln/src/protect.rs` | yes |
+| `handover-receipt-{safe}.json` | `crates/kiln/src/bluegreen.rs` |  |
 | `handovers-decided.json` | `crates/kiln/src/harness/host.rs` |  |
 | `handovers-taken.json` | `crates/kiln/src/harness/host.rs`, `crates/kiln/src/harness/inbox/faults.rs` |  |
 | `harness-models.json` | `crates/kiln/src/harness/host.rs` | yes |
 | `harness-sessions.json` | `crates/kiln/src/harness/host.rs` | yes |
-| `harness.json` | `crates/kiln/src/agent.rs`, `crates/kiln/src/harness/host.rs`, `crates/kiln/src/harness/host/transfer/native.rs`, `crates/kiln/src/harness/inbox/faults.rs`, `crates/kiln/src/harness/isolated/home.rs`, `crates/kiln/src/harness/kinds.rs` |  |
+| `harness.json` | `crates/kiln/src/agent.rs`, `crates/kiln/src/fleet/charter.rs`, `crates/kiln/src/frontdoor/replica.rs`, `crates/kiln/src/harness/host.rs`, `crates/kiln/src/harness/host/transfer/native.rs`, `crates/kiln/src/harness/inbox/faults.rs`, `crates/kiln/src/harness/isolated/home.rs`, `crates/kiln/src/harness/kinds.rs` |  |
 | `harness/antigravity.d/osi.json` | `crates/kiln/src/sandbox/isolated.rs` | yes |
 | `harness/codex.d/osi.json` | `crates/kiln/src/sandbox/isolated.rs` | yes |
 | `hold.json` | `crates/kiln-lab/src/bar.rs` |  |
-| `holders.json` | `crates/kiln/src/harness/registry.rs` | yes |
+| `hooks.json` | `crates/kiln/src/harness/kinds.rs` | yes |
 | `hooks/hooks.json` | `crates/kiln/src/skills/place.rs` | yes |
 | `identity.json` | `crates/kiln/src/ci/dependency_sources.rs` | yes |
 | `incidents/9.json` | `crates/kiln/src/observe/incidents/mod.rs` | yes |
 | `incidents/{}.json` | `crates/kiln/src/observe/incidents/mod.rs` | yes |
+| `incoming.json` | `crates/kiln/src/convo/raft.rs` | yes |
 | `indexes.json` | `crates/kiln/src/observe/indexes/mod.rs` |  |
 | `instance.json` | `crates/kiln/src/agent.rs`, `crates/kiln/src/upgrade.rs` |  |
 | `integrations.json` | `crates/kiln/src/runner/runtime.rs` |  |
 | `jail.json` | `crates/kiln/src/runner/firecracker.rs`, `crates/kiln/src/runner/jail.rs` |  |
 | `job.json` | `crates/kiln-lab/src/browser/run.rs` |  |
 | `k.json` | `crates/kiln/src/observe/collect/files.rs` | yes |
-| `keep-off.json` | `crates/kiln/src/harness/registry.rs` | yes |
 | `kiln-mcp.json` | `crates/kiln/src/mcp/mod.rs` |  |
 | `kiln-{t}.json` | `crates/kiln/src/updates.rs` | yes |
 | `lane.json` | `crates/kiln/src/runner/warm.rs` |  |
+| `legacy-names-{name}.json` | `crates/kiln/src/fleet/charter.rs` | yes |
 | `live.json` | `crates/kiln/src/headroom/pace.rs` | yes |
-| `local.json` | `crates/kiln/src/harness/registry.rs` | yes |
+| `local.json` | `crates/kiln/src/fleet/charter.rs` | yes |
 | `manifest.json` | `crates/kiln/src/browser/stream.rs`, `crates/kiln/src/runner/rootfs.rs` |  |
+| `mcp_config.json` | `crates/kiln/src/harness/kinds.rs` | yes |
 | `member.json` | `crates/kiln/src/observe/owner.rs` |  |
 | `members.json` | `crates/kiln/src/observe/owner.rs` |  |
 | `metadata.from-lab-a.json` | `crates/kiln/src/harness/moving.rs` | yes |
 | `metadata.json` | `crates/kiln/src/harness/moving.rs` | yes |
-| `mirrors.json` | `crates/kiln/src/convo/mirror.rs`, `crates/kiln/src/harness/registry.rs` | yes |
+| `mirrors.json` | `crates/kiln/src/convo/mirror.rs` | yes |
 | `moved-git.json` | `crates/kiln/src/harness/moving.rs` |  |
-| `names.json` | `crates/kiln/src/harness/registry.rs` | yes |
+| `name-admission.json` | `crates/kiln/src/convo/raft.rs` | yes |
 | `next.json` | `crates/kiln/src/observe/incidents/mod.rs` |  |
 | `oauth_creds.json` | `crates/kiln/src/harness/moving.rs` | yes |
 | `openapi.json` | `crates/kiln/src/api.rs` |  |
@@ -417,14 +436,18 @@ dropped by a later migration, is listed too, and says so.
 | `paced.json` | `crates/kiln/src/headroom/pace.rs` |  |
 | `pacer.json` | `crates/kiln/src/headroom/pace.rs` | yes |
 | `package.json` | `crates/kiln/src/harness/host.rs`, `crates/kiln/src/harness/inbox/faults.rs` |  |
+| `pending-closes.json` | `crates/kiln/src/convo/raft.rs` | yes |
 | `pins.json` | `crates/kiln/src/reach/e2e.rs` |  |
-| `places.json` | `crates/kiln/src/observe/collect/files.rs` | yes |
+| `places.json` | `crates/kiln/src/hub.rs`, `crates/kiln/src/observe/collect/files.rs` | yes |
 | `plugin.json` | `crates/kiln/src/mcp/mod.rs` |  |
 | `profile-checks.json` | `crates/kiln-lab/src/browser/check.rs` |  |
 | `projects.json` | `crates/kiln/src/harness/moving.rs` | yes |
 | `provenance.sigstore.json` | `crates/kiln/src/runner/runtime.rs` |  |
+| `raft-move-{epoch}-{}.json` | `crates/kiln/src/harness/host.rs` | yes |
+| `raft-move-{new_epoch}-{digest}.json` | `crates/kiln/src/harness/host.rs` | yes |
 | `reads.json` | `crates/kiln/src/runner/rustc.rs` |  |
 | `record.json` | `crates/kiln-lab/src/browser/record.rs` |  |
+| `registrar.json` | `crates/kiln/src/fleet/charter_cache.rs` |  |
 | `rehydrations.json` | `crates/kiln/src/observe/rehydrate.rs` |  |
 | `replaces.json` | `crates/kiln/src/updates.rs`, `crates/kiln/src/upgrade.rs` |  |
 | `result.json` | `crates/kiln-lab/src/browser/run.rs` |  |
@@ -437,12 +460,18 @@ dropped by a later migration, is listed too, and says so.
 | `sbom.sigstore.json` | `crates/kiln/src/runner/runtime.rs` |  |
 | `sbom.spdx.json` | `crates/kiln/src/runner/runtime.rs` |  |
 | `scrapes.json` | `crates/kiln/src/observe/scrape.rs` |  |
+| `sealed.json` | `crates/kiln/src/fleet/charter_cache.rs` |  |
 | `search-meta.json` | `crates/kiln/src/ci/search.rs` |  |
 | `secrets.json` | `crates/kiln/src/harness/moving.rs` | yes |
 | `ses_1.json` | `crates/kiln/src/harness/moving.rs` | yes |
-| `sessions.json` | `crates/kiln/src/harness/session.rs` | yes |
+| `session-members.json` | `crates/kiln/src/agent.rs`, `crates/kiln/src/fleet/sessions.rs` | yes |
+| `session-policy.json` | `crates/kiln/src/fleet/sessions.rs` |  |
+| `sessions.json` | `crates/kiln/src/convo/raft.rs`, `crates/kiln/src/frontdoor/replica.rs`, `crates/kiln/src/harness/host.rs`, `crates/kiln/src/harness/session.rs` | yes |
 | `shaped-{}.json` | `crates/kiln/src/ci/bench.rs` |  |
 | `state-{member}.json` | `crates/kiln/src/sync/group.rs` | yes |
+| `state.json` | `crates/kiln/src/convo/raft.rs` | yes |
+| `supervise-auth.json` | `crates/kiln/src/supervise.rs` | yes |
+| `supervise-n1.json` | `crates/kiln/src/supervise.rs` | yes |
 | `supervise-x.json` | `crates/kiln/src/supervise.rs` | yes |
 | `supervise-{}.json` | `crates/kiln/src/supervise.rs` |  |
 | `target/ci-bench.json` | `crates/kiln/src/ci/bench.rs` |  |
@@ -472,5 +501,5 @@ dropped by a later migration, is listed too, and says so.
 | `{safe}.json` | `crates/kiln/src/mcp/mod.rs` |  |
 | `{}-gcp.json` | `crates/kiln/src/runner/auth.rs` |  |
 | `{}-{}.json` | `crates/kiln/src/headroom/pace.rs` |  |
-| `{}.json` | `crates/kiln/src/ci/pushsig.rs`, `crates/kiln/src/harness/kept.rs`, `crates/kiln/src/runner/firecracker.rs`, `crates/kiln/src/skills/place.rs` |  |
+| `{}.json` | `crates/kiln/src/ci/pushsig.rs`, `crates/kiln/src/harness/inbox/fencing.rs`, `crates/kiln/src/harness/kept.rs`, `crates/kiln/src/runner/firecracker.rs`, `crates/kiln/src/skills/place.rs` |  |
 | `{}/.gemini/config/mcp_config.json` | `crates/kiln/src/sandbox/isolated.rs` |  |
