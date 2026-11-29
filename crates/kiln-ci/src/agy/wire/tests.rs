@@ -112,13 +112,13 @@ fn agy_t3code_a37_steering_needs_1_5_0_read_from_the_versions_head() {
 }
 
 #[test]
-fn agy_t3code_a22_a_start_refuses_a_version_below_1_5_0_as_a12_reads_it() {
-    // MAN:89-98; providerCompatibility.ts:73-91.
+fn agy_t3code_a22_a_start_refuses_a_version_below_1_5_1_as_a12_reads_it() {
+    // MAN:89-98; ACP:75-91 (`OPEN_MODEL_ACCESS_RELEASE = 1.5.1`); providerCompatibility.ts:73-91.
     assert_eq!(refuses("1.4.9"), Some("Antigravity 1.4.9 does not work with kiln. Update Antigravity to >=1.5.12 <2, then retry.".into()));
-    for broken in ["v1.4.0", "agy_acp_server_1.3.0", "1.1.1-rc.1"] {
+    for broken in ["v1.4.0", "agy_acp_server_1.3.0", "1.1.1-rc.1", "1.5.0", "v1.5.0", "agy_acp_server_1.5.0"] {
         assert!(refuses(broken).is_some(), "{broken}");
     }
-    for fine in ["1.5.0", "1.5.14", "2.0.0", "1.4", "1.4.9+build", "1.4.9-", "unknown", ""] {
+    for fine in ["1.5.1", "1.5.14", "2.0.0", "1.4", "1.4.9+build", "1.4.9-", "unknown", ""] {
         assert_eq!(refuses(fine), None, "{fine}");
     }
 }

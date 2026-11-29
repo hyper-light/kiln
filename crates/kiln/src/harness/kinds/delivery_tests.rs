@@ -46,6 +46,11 @@ fn ready(kind: &Kind, adapter: &mut Adapter, core: &mut Core) -> anyhow::Result<
             };
             let opening = request(&opening, method)?;
             line(adapter, core, json!({"id": opening.get("id"), "result": result}));
+            // Antigravity sets its mode before taking prompts when session/new omits configOptions (agy-t3code A42-A44).
+            if kind.id == "antigravity" {
+                let set = request(&writes(core)?, "session/set_config_option")?;
+                line(adapter, core, json!({"id": set.get("id"), "result": {"configOptions": []}}));
+            }
             files_read(adapter, core);
         }
         // Pi says its session when asked (`get_state`): it takes prompts from then on.

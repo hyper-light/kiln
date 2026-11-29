@@ -7,6 +7,7 @@
 const SIGNED_OUT: Record<string, RegExp> = {
   claude: /please run \/login|invalid api key|oauth token has expired|not logged in|authentication_error/i,
   codex: /\b401\b|unauthorized|not logged in|login required|refresh token/i,
+  antigravity: /sign in to antigravity|\/login|authentication required|not signed in|not logged in|unauthenticated|validation_required|verify your google account/i,
 };
 
 /** Whether a harness's message says it needs signing in (only for harnesses kiln can sign in; an MCP server's own 401 is not the harness's account). */

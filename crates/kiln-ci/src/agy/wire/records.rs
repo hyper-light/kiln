@@ -2,7 +2,7 @@
 //! still at work. They're files under its profile, `antigravity-acp/brain/<conversation>/.system_generated/`, read
 //! within upstream's limits (CHILD:30-41, 500-822).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -159,10 +159,12 @@ fn last_step(os: Os, files: &dyn Files, root: &str, session: &str) -> Option<(St
     None
 }
 
-/// A message in a conversation's inbox: who sent it, and where a call of the sender's launched the conversation,
-/// that call (CHILD:500-523, 578-586).
+/// A message in a conversation's inbox: who sent it, the child conversation named in `sourceMetadata`
+/// (for `"system"` idle notices), and where a call of the sender's launched the conversation, that
+/// call (CHILD:500-523, 1249-1257, 1608-1614).
 struct Message {
     sender: String,
+    source_conversation_id: Option<String>,
     /// The calling conversation where it's named, the call's id and its name.
     call: Option<(Option<String>, String, String)>,
 }
@@ -172,26 +174,66 @@ impl Message {
         let o = v.as_object()?;
         let sender = o.get("sender")?.as_str()?.to_owned();
         text(o, "content")?;
+        let mut source_conversation_id = None;
         let mut call = None;
-        if let Some(source) = o.get("sourceMetadata")
-            && let Some(tool) = source.as_object()?.get("tool")
-        {
-            let tool = tool.as_object()?;
-            let from = text(tool, "conversationId")?.map(str::to_owned);
-            if let Some(c) = tool.get("toolCall") {
-                let c = c.as_object()?;
-                text(c, "argumentsJson")?;
-                call = Some((from, c.get("id")?.as_str()?.to_owned(), c.get("name")?.as_str()?.to_owned()));
+        if let Some(source) = o.get("sourceMetadata") {
+            let source = source.as_object()?;
+            source_conversation_id = text(source, "conversationId")?.map(str::to_owned);
+            if let Some(tool) = source.get("tool") {
+                let tool = tool.as_object()?;
+                let from = text(tool, "conversationId")?.map(str::to_owned);
+                if let Some(c) = tool.get("toolCall") {
+                    let c = c.as_object()?;
+                    text(c, "argumentsJson")?;
+                    call = Some((from, c.get("id")?.as_str()?.to_owned(), c.get("name")?.as_str()?.to_owned()));
+                }
             }
         }
-        Some(Message { sender, call })
+        Some(Message { sender, source_conversation_id, call })
     }
 
-    /// The id of the `invoke_subagent` call of `root`'s that launched the conversation it's in (CHILD:578-586).
+    /// The id of the `invoke_subagent` or `swarm` call of `root`'s that launched the conversation it's
+    /// in (CHILD:1249-1257).
     fn launch(&self, root: &str) -> Option<&str> {
         let (from, id, name) = self.call.as_ref()?;
-        (self.sender == root && from.as_deref().is_none_or(|f| f == root) && name == "invoke_subagent").then_some(id)
+        (self.sender == root && from.as_deref().is_none_or(|f| f == root) && (name == "invoke_subagent" || name == "swarm")).then_some(id)
     }
+}
+
+/// A non-coordinator member recorded in `.system_generated/swarm/members.json` (CHILD:1265-1317).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SwarmMember {
+    killed: bool,
+    parked: bool,
+}
+
+/// Swarm members indexed by `conversation_id`, skipping coordinators (CHILD:1291-1317).
+fn swarm_members(os: Os, files: &dyn Files, root: &str, session: &str) -> BTreeMap<String, SwarmMember> {
+    let mut by_conversation = BTreeMap::new();
+    let Some(roster) = json_at(os, files, root, &generated(session, &["swarm", "members.json"])) else {
+        return by_conversation;
+    };
+    let Some(members) = roster.get("members").and_then(Value::as_object) else {
+        return by_conversation;
+    };
+    for member in members.values() {
+        let Some(o) = member.as_object() else { continue };
+        let Some(Some(conv_id)) = text(o, "conversation_id") else { continue };
+        if !native_id(conv_id) {
+            continue;
+        }
+        let Some(role) = text(o, "role") else { continue };
+        if role.unwrap_or("worker") == "coordinator" {
+            continue;
+        }
+        let Some(desired_state) = text(o, "desired_state") else { continue };
+        let Some(phase) = text(o, "phase") else { continue };
+        let Some(wake_mode) = text(o, "wake_mode") else { continue };
+        let killed = desired_state == Some("KILLED") || phase == Some("KILLED");
+        let parked = matches!(wake_mode, Some("mentions" | "anything"));
+        by_conversation.insert(conv_id.to_owned(), SwarmMember { killed, parked });
+    }
+    by_conversation
 }
 
 /// A conversation's inbox; none where it's past its bound or has a message that can't be read, so that nothing is
@@ -207,8 +249,9 @@ fn inbox(os: Os, files: &dyn Files, root: &str, conversation: &str) -> Option<Ve
 }
 
 /// A67: the calls of `calls` whose children still work. agy 1.5's children outlive the call that launched them, and agy
-/// reports no end for them: one is done, or waits for guidance, once its message is in the session's inbox, or its
-/// record says it was killed. None where the records prove nothing (CHILD:560-576, 588-609, 779-822).
+/// reports no end for them: one is done, or waits for guidance, once its message or `"system"` idle notice is in the
+/// session's inbox, its swarm roster marks it killed/parked, or its subagent record says it was killed. None where the
+/// records prove nothing (CHILD:1588-1645).
 pub fn children_at_work(os: Os, files: &dyn Files, profile: &str, session: &str, calls: &[String]) -> Option<Vec<String>> {
     if !native_id(session) {
         return None;
@@ -220,15 +263,28 @@ pub fn children_at_work(os: Os, files: &dyn Files, profile: &str, session: &str,
     if children.len() > CHILDREN_MAX {
         return None;
     }
-    let reported: BTreeSet<String> = inbox(os, files, &root, session)?.into_iter().map(|m| m.sender).collect();
-    let mut at_work = Vec::new();
+    let reported: BTreeSet<String> = inbox(os, files, &root, session)?
+        .into_iter()
+        .filter_map(|m| if m.sender == "system" { m.source_conversation_id } else { Some(m.sender) })
+        .collect();
+    let swarm = swarm_members(os, files, &root, session);
+    let mut at_work = BTreeSet::new();
     for child in children.iter().filter(|c| !reported.contains(*c)) {
+        if swarm.get(child).is_some_and(|m| m.killed || m.parked) {
+            continue;
+        }
         if killed(os, files, &root, &folder, child).unwrap_or(false) {
             continue;
         }
-        at_work.extend(inbox(os, files, &root, child)?.iter().filter_map(|m| m.launch(session)).filter(|id| calls.iter().any(|c| c == id)).map(str::to_owned));
+        let direct = format!("swarm:{child}");
+        if calls.iter().any(|c| c == &direct) {
+            at_work.insert(direct);
+        }
+        for id in inbox(os, files, &root, child)?.iter().filter_map(|m| m.launch(session)).filter(|id| calls.iter().any(|c| c == id)) {
+            at_work.insert(id.to_owned());
+        }
     }
-    Some(at_work)
+    Some(at_work.into_iter().collect())
 }
 
 /// A subagent's record says it was killed; none where it has no record that can be read (CHILD:588-609, 805-807).
@@ -425,5 +481,45 @@ mod tests {
         let mut windows = Fake { os: Some(Os::Windows), ..Fake::default() };
         windows.files.insert(r"C:\p\antigravity-acp\brain\c\x.json".into(), b"{}".to_vec());
         assert_eq!(managed(Os::Windows, &windows, r"C:\p", &["antigravity-acp", "brain", "c", "x.json"], true).map(|(p, _)| p), Some(r"C:\p\antigravity-acp\brain\c\x.json".to_owned()));
+    }
+
+    #[test]
+    fn agy_t3code_swarm_members_direct_ids_and_system_idle_notices() {
+        // CHILD:1249-1317, 1594-1645: swarm launches, direct `swarm:<child>` matching,
+        // `members.json` killed/parked filtering, coordinator skipping, and system idle notices.
+        let mut fake = profile(&[
+            (&format!("{ROOT}/.system_generated/subagents/{CHILD}.json"), "{}".into()),
+            (&format!("{CHILD}/.system_generated/messages/launch.json"), launch(ROOT, "call_swarm", "swarm")),
+        ]);
+        assert_eq!(at_work(&fake, &["call_swarm"]), ["call_swarm"]);
+        assert_eq!(at_work(&fake, &[&format!("swarm:{CHILD}")]), [format!("swarm:{CHILD}")]);
+
+        // System idle notice names the child only in `sourceMetadata.conversationId`.
+        put(&mut fake, "messages/idle.json", &json!({"sender": "system", "content": "worker has gone idle", "sourceMetadata": {"conversationId": CHILD}}).to_string());
+        assert_eq!(at_work(&fake, &["call_swarm", &format!("swarm:{CHILD}")]), Vec::<String>::new(), "system idle notice clears child");
+
+        // Fresh child without system notice, controlled by `swarm/members.json`.
+        let mut swarm_fake = profile(&[
+            (&format!("{ROOT}/.system_generated/subagents/{CHILD}.json"), "{}".into()),
+            (&format!("{ROOT}/.system_generated/subagents/child-2.json"), "{}".into()),
+            (&format!("{ROOT}/.system_generated/subagents/child-3.json"), "{}".into()),
+            (&format!("{CHILD}/.system_generated/messages/launch.json"), launch(ROOT, "call_1", "swarm")),
+            ("child-2/.system_generated/messages/launch.json", launch(ROOT, "call_2", "swarm")),
+            ("child-3/.system_generated/messages/launch.json", launch(ROOT, "call_3", "swarm")),
+        ]);
+        put(
+            &mut swarm_fake,
+            "swarm/members.json",
+            &json!({
+                "members": {
+                    "w1": {"conversation_id": CHILD, "role": "worker", "desired_state": "RUNNING", "phase": "RUNNING", "wake_mode": "always"},
+                    "w2": {"conversation_id": "child-2", "role": "worker", "desired_state": "KILLED", "phase": "RUNNING", "wake_mode": "always"},
+                    "w3": {"conversation_id": "child-3", "role": "worker", "desired_state": "RUNNING", "phase": "IDLE", "wake_mode": "mentions"},
+                    "coord": {"conversation_id": ROOT, "role": "coordinator", "desired_state": "KILLED"}
+                }
+            })
+            .to_string(),
+        );
+        assert_eq!(at_work(&swarm_fake, &["call_1", "call_2", "call_3"]), ["call_1"], "killed and parked swarm workers no longer hold the turn");
     }
 }

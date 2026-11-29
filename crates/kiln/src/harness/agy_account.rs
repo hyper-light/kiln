@@ -431,14 +431,14 @@ async fn signing_in(sign_in: &SignIn<'_>, until: &Until) -> Result<Vec<Model>, E
             }
             Step::CodeLogin => {
                 let Some(place) = &place else { continue };
-                let mut own = Own::start(sign_in.kept, true, place).await.map_err(Ended::Failed)?;
+                let mut own = Own::start(sign_in.kept, true, None, place).await.map_err(Ended::Failed)?;
                 let done = code_login(&mut own, sign_in, until).await;
                 own.close(false).await;
                 done?;
             }
             Step::Helper { takes_links } => {
                 let Some(place) = &place else { continue };
-                let mut own = Own::start(sign_in.kept, false, place).await.map_err(Ended::Failed)?;
+                let mut own = Own::start(sign_in.kept, false, None, place).await.map_err(Ended::Failed)?;
                 change(|a| a.helper_started(sign_in.id, now_ms()));
                 let mut helper = Helper::new(Task::Catalog { cwd: own.at() }, sign_in.kept.method, VERSION, takes_links);
                 let (done, force) = drive(&mut own, &mut helper, until, Some(sign_in)).await;
@@ -568,7 +568,7 @@ async fn signing_out(until: &Until) -> Result<(), Failure> {
     until.hold(stop_all()).await.map_err(failure)?;
     let kept = rt::blocking(kept).await.unwrap_or_default();
     let place = STATE.lock().place(until.stop.clone());
-    let mut own = Own::start(&kept, false, &place).await?;
+    let mut own = Own::start(&kept, false, None, &place).await?;
     let mut helper = Helper::new(Task::Logout, kept.method, VERSION, false);
     let (done, force) = drive(&mut own, &mut helper, until, None).await;
     own.close(force).await;
@@ -582,19 +582,25 @@ async fn signing_out(until: &Until) -> Result<(), Failure> {
 /// The account's models read anew, in a helper's session (A46): for a person who asked (DRV:663-711), and once kiln
 /// has installed agy (PINST:139-185). One at a time, carried to its end whether or not its asker waits for it.
 pub async fn refresh() -> Result<(), String> {
+    refresh_with(None).await
+}
+
+/// [`refresh`] honoring an explicit `Spec::program` override when supplied (else falling back to the
+/// last session's custom `Spec::program`, managed runtime, or `PATH`).
+pub async fn refresh_with(program: Option<String>) -> Result<(), String> {
     static ONE: LazyLock<futures::lock::Mutex<()>> = LazyLock::new(Default::default);
-    let done = rt::spawn(async {
+    let done = rt::spawn(async move {
         let _one = ONE.lock().await;
-        refreshing().await.map_err(|why| helper::refresh_words(&why))
+        refreshing(program).await.map_err(|why| helper::refresh_words(&why))
     });
     done.await.unwrap_or_else(|_| Err(helper::refresh_words(&Failure::Late)))
 }
 
-async fn refreshing() -> Result<(), Failure> {
+async fn refreshing(program: Option<String>) -> Result<(), Failure> {
     let place = Running::enter().map_err(|why| Failure::Said(why.to_owned()))?;
     let until = Until::within(account::REFRESH_TIMEOUT, place.0.stop.clone());
     let kept = rt::blocking(kept).await.unwrap_or_default();
-    let mut own = Own::start(&kept, false, &place).await?;
+    let mut own = Own::start(&kept, false, program.as_deref(), &place).await?;
     let mut helper = Helper::new(Task::Catalog { cwd: own.at() }, kept.method, VERSION, false);
     let (done, force) = drive(&mut own, &mut helper, &until, None).await;
     own.lost(Errand::Refresh, &done);
@@ -652,12 +658,18 @@ enum Came {
 }
 
 impl Own {
-    /// Started, in a new temp folder (DRV:378-390, 424-454): `--login`, or its ACP server.
-    async fn start(kept: &Kept, login: bool, place: &Running) -> Result<Own, Failure> {
+    /// Started, in a new temp folder under `<state>/kiln/antigravity/tmp` (DRV:378-390, 424-454):
+    /// `--login`, or its ACP server.
+    async fn start(kept: &Kept, login: bool, program: Option<&str>, place: &Running) -> Result<Own, Failure> {
         let prefix = if login { account::LOGIN_CWD_PREFIX } else { account::SETUP_CWD_PREFIX };
-        let made = rt::blocking(move || agy_launch::temp_dir(&std::env::temp_dir(), prefix)).await;
+        let made = rt::blocking(move || -> std::io::Result<PathBuf> {
+            let root = agy_launch::tmp_root();
+            agy_launch::private_dirs(&root).map_err(std::io::Error::other)?;
+            agy_launch::temp_dir(&root, prefix)
+        })
+        .await;
         let cwd = made.ok().and_then(Result::ok).ok_or_else(|| Failure::Said(account::NO_WORKSPACE.to_owned()))?;
-        match Own::spawn(kept, login, &cwd, place).await {
+        match Own::spawn(kept, login, &cwd, program.map(str::to_owned), place).await {
             Ok((p, run)) => Ok(Own { p, run, cwd, since: place.0.since, session: None, out: Vec::new(), scanned: 0, out_open: true, err_open: true, exit: None }),
             Err(why) => {
                 let _ = rt::blocking(move || std::fs::remove_dir_all(cwd)).await;
@@ -666,8 +678,8 @@ impl Own {
         }
     }
 
-    async fn spawn(kept: &Kept, login: bool, cwd: &Path, place: &Running) -> Result<(Duplex, RunDir), Failure> {
-        let ready = agy_launch::own(kept.clone(), login, cwd.to_string_lossy().into_owned(), place.clone()).await.map_err(|e| Failure::Said(format!("{e:#}")))?;
+    async fn spawn(kept: &Kept, login: bool, cwd: &Path, program: Option<String>, place: &Running) -> Result<(Duplex, RunDir), Failure> {
+        let ready = agy_launch::own(program, kept.clone(), login, cwd.to_string_lossy().into_owned(), place.clone()).await.map_err(|e| Failure::Said(format!("{e:#}")))?;
         let (mut command, run) = ready.process();
         crate::os::onto_work_cpus(&mut command);
         match crate::proc::spawn_duplex_in_pool(command, None).await {
@@ -834,7 +846,8 @@ fn ownership(at: &str) -> rusqlite::Result<Vec<Vec<u8>>> {
 }
 
 fn real(path: &str) -> Option<String> {
-    std::fs::canonicalize(path).ok().map(|p| p.to_string_lossy().into_owned())
+    let real = std::fs::canonicalize(path).ok()?;
+    Some(agy_launch::strip_windows_verbatim(&real.to_string_lossy()))
 }
 
 fn entry(path: &str) -> Entry {

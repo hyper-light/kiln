@@ -138,11 +138,20 @@ interface Family {
   versions: Word[];
 }
 
-const familyName = (w: Word) => w.text.split(/\s+/)[0] || w.text;
+function familyName(w: Word): string {
+  const parts = w.text.split(/\s+/);
+  // Labels like "Claude Opus 4.6 (Thinking)" / "Claude Sonnet 4.6 (Thinking)" share the vendor
+  // prefix "Claude" but belong to separate model families ("Opus", "Sonnet", "Haiku", "Fable").
+  if (parts[0]?.toLowerCase() === "claude" && parts[1] && /^(opus|sonnet|haiku|fable)$/i.test(parts[1])) {
+    return `${parts[1].charAt(0).toUpperCase()}${parts[1].slice(1).toLowerCase()}`;
+  }
+  return parts[0] || w.text;
+}
 
-/** The version part of a model's name within its family: "5.5", "5.5 (1M)", or "Latest" for the family's alias. */
+/** The version part of a model's name within its family: "5.5", "5.5 (1M)", "4.6 (Thinking)", or "Latest" for the family's alias. */
 function versionText(w: Word, family: string): string {
-  const rest = w.text.slice(family.length).trim();
+  const text = w.text.toLowerCase().startsWith(`claude ${family.toLowerCase()}`) ? w.text.slice("claude ".length) : w.text;
+  const rest = text.slice(family.length).trim();
   return rest || "Latest";
 }
 

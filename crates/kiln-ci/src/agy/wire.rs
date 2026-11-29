@@ -164,15 +164,17 @@ impl Agent {
 /// `agy acp` 1.5.0 steers a running turn with the next prompt (ACP:76-77).
 const STEERING: (u64, u64, u64) = (1, 5, 0);
 
-/// Below this, upstream's manifest rates agy broken (MAN:95-96).
-const BROKEN_BELOW: (u64, u64, u64) = (1, 5, 0);
+/// Below this, agy only serves allowlisted editors; 1.5.1 (`OPEN_MODEL_ACCESS_RELEASE`) offers
+/// every model to every ACP client (ACP:75-91, DRV:317-342).
+const BROKEN_BELOW: (u64, u64, u64) = (1, 5, 1);
 
 /// Upstream's manifest's recommended range, the target its refusal names (MAN:93;
 /// packages/provider-core/src/server/compatibility.ts:20-22).
 const RECOMMENDED: &str = ">=1.5.12 <2";
 
-/// A22, A12: why a start refuses agy's version, once `initialize` answers (DRV:337-357): one A12 reads as below
-/// 1.5.0. A version A12 can't read is refused by nothing (apps/server/src/provider/providerCompatibility.ts:84-91).
+/// A22, A12: why a start refuses agy's version, once `initialize` answers (DRV:317-357): one A12 reads as below
+/// 1.5.1 (`OPEN_MODEL_ACCESS_RELEASE`). A version A12 can't read is refused by nothing
+/// (apps/server/src/provider/providerCompatibility.ts:84-91).
 pub fn refuses(version: &str) -> Option<String> {
     let unprefixed = version.strip_prefix('v').unwrap_or(version);
     let stable = manifest_version(unprefixed)?;

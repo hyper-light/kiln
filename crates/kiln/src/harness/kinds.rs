@@ -523,6 +523,12 @@ pub fn search_path() -> Option<std::ffi::OsString> {
 /// ([`note_models`]).
 static CHANGED: std::sync::LazyLock<crate::rt::Notify> = std::sync::LazyLock::new(crate::rt::Notify::new);
 
+/// Notifies inventory observers that a harness's availability or catalog may have changed
+/// (for example after a managed `agy` install succeeds while signed out).
+pub(super) fn notify_changed() {
+    CHANGED.notify();
+}
+
 /// Told when a folder of [`search_path`] changed, or the search path itself did (the login
 /// shell's PATH asked again and found otherwise): what the runner's facts find their tools on
 /// (`crate::runner::probe`, W13-R01).
@@ -1409,12 +1415,13 @@ pub(super) fn cursor_modes() -> Vec<super::model::ModeOption> {
 pub(super) const CURSOR_DEFAULT_MODE: &str = "agent";
 
 /// Antigravity's modes, as its ACP server offers them (agy 1.5's `agy acp` `session/new`: Default,
-/// Accept edits, Plan), and kiln's Bypass, as it has none of its own; known before a session says
-/// them.
+/// Accept edits, Auto, Plan), and kiln's Bypass, as it has none of its own; known before a session
+/// says them.
 pub(super) fn agy_modes() -> Vec<super::model::ModeOption> {
     let mut modes: Vec<super::model::ModeOption> = [
         ("default", "Default", "Ask before edits and commands, per your permission settings."),
         ("accept-edits", "Accept edits", "Approve file edits in the workspace without asking."),
+        ("auto", "Auto", "Approve routine edits and commands automatically; ask before risky actions."),
         ("plan", "Plan", "Plan carefully before executing a task."),
     ]
     .into_iter()

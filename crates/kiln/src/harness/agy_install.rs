@@ -571,13 +571,18 @@ impl Installer {
     }
 
     /// A new runtime checked as upstream checks it (A18; INST:744-817): started as a helper on a throwaway profile,
-    /// sent `initialize` alone and stopped, within 90 s.
+    /// sent `initialize` alone and stopped, within 90 s. Kept under `<state>/kiln/antigravity/tmp` (never `/tmp`,
+    /// which on Linux is a shared RAM disk while agy's PyInstaller unpacks ~1 GiB).
     async fn validate(&'static self, executable: &Path, version: &str) -> Result<(), String> {
-        let profile = crate::rt::blocking(|| tempfile::Builder::new().prefix(decide::VALIDATE_PREFIX).tempdir().map(tempfile::TempDir::keep))
-            .await
-            .ok()
-            .and_then(Result::ok)
-            .ok_or_else(|| decide::INSTALL_FAILED.to_owned())?;
+        let profile = crate::rt::blocking(|| -> std::io::Result<PathBuf> {
+            let root = super::agy_launch::tmp_root();
+            super::agy_launch::private_dirs(&root).map_err(std::io::Error::other)?;
+            tempfile::Builder::new().prefix(decide::VALIDATE_PREFIX).tempdir_in(&root).map(tempfile::TempDir::keep)
+        })
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .ok_or_else(|| decide::INSTALL_FAILED.to_owned())?;
         let checked = match super::kinds::agy_probe(executable, &profile).await {
             Ok(probe) => crate::rt::timeout(decide::VALIDATION_TIMEOUT, examine(probe, version)).await.unwrap_or_else(|_| Err(decide::VALIDATION_TIMED_OUT.to_owned())),
             Err(_) => Err(decide::start_failure("").to_owned()),
@@ -727,8 +732,10 @@ impl Installer {
                 Work::Reverify(version) => self.reverify(&version).await,
             };
             match done {
-                // The account's models on the release sessions now run (A46; PINST:139-185).
+                // Announce availability immediately (even while signed out, when refresh fails), then
+                // read the account's models on the release sessions now run (A46; PINST:139-185).
                 Ok(()) => {
+                    super::kinds::notify_changed();
                     if let Err(why) = super::agy_account::refresh().await {
                         tracing::info!(%why, "Antigravity's models weren't read after its install");
                     }

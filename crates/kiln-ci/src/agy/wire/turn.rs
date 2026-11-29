@@ -42,6 +42,12 @@ const SCHEDULES: [&str; 2] = ["Run schedule", "Running schedule"];
 /// agy's subagent calls (PROTO:549-556).
 const SUBAGENTS: [&str; 5] = ["Running start_subagent", "Run start_subagent?", "Running invoke_subagent", "Run invoke_subagent?", "Run invoke_subagent"];
 
+/// agy's legacy swarm tool titles (PROTO:792-805).
+const SWARM_TITLES: [&str; 3] = ["Running swarm", "Run swarm?", "Run swarm"];
+
+/// agy's native swarm tool names carried under `_meta.antigravity.swarm.tool` (PROTO:783-788).
+const SWARM_TOOLS: [&str; 4] = ["swarm", "post_message", "read_board", "swarm_wait"];
+
 /// The kinds whose calls upstream titles itself, so that agy's title no longer tells them
 /// (packages/shared/src/toolActivity.ts:283-340, 446-506).
 const RETITLED: [&str; 7] = ["execute", "read", "edit", "delete", "move", "search", "fetch"];
@@ -84,6 +90,21 @@ struct Tool {
     kind: Option<String>,
     schedule: bool,
     subagent: bool,
+    /// Legacy `"Run swarm"` / `"Running swarm"` / `"Run swarm?"` title (PROTO:792-795).
+    #[serde(default)]
+    swarm_title: bool,
+    /// `_meta.antigravity.swarm.tool` when present and recognized (PROTO:831-835).
+    #[serde(default)]
+    swarm_meta_tool: Option<String>,
+    /// `_meta.antigravity.swarm.action` when present (PROTO:863-866).
+    #[serde(default)]
+    swarm_meta_action: Option<String>,
+    /// `rawInput.action` for swarm action detection (PROTO:867-872).
+    #[serde(default)]
+    swarm_input_action: Option<String>,
+    /// Direct child conversation id reported in `rawOutput.conversation_id` (PROTO:1013-1018).
+    #[serde(default)]
+    swarm_child: Option<String>,
     /// Its `_meta` says it's an MCP tool's call.
     mcp: bool,
     input: Option<Input>,
@@ -119,34 +140,68 @@ impl Tool {
         self.schedule || self.awaited()
     }
 
+    /// Native subagent or `swarm` worker (`action == "add"`) launch (PROTO:1032-1049).
+    fn launches_subagent(&self) -> bool {
+        if self.mcp || !self.kind.as_deref().is_none_or(|k| k == "other") {
+            return false;
+        }
+        let swarm_tool = self.swarm_meta_tool.as_deref().or_else(|| self.swarm_title.then_some("swarm"));
+        if let Some(tool) = swarm_tool {
+            if tool != "swarm" {
+                return false;
+            }
+            let action = self.swarm_meta_action.as_deref().or(self.swarm_input_action.as_deref());
+            return action.is_some_and(|a| a.eq_ignore_ascii_case("add"));
+        }
+        self.subagent
+    }
+
     fn merge(&mut self, update: &Map<String, Value>) {
         let given = |key: &str| update.get(key).filter(|v| !v.is_null());
         let cleared = |key: &str| update.get(key).is_some_and(Value::is_null);
         let kind = given("kind").and_then(Value::as_str).map(trim).filter(|k| !k.is_empty());
         let title = given("title").and_then(Value::as_str).map(trim).filter(|t| !t.is_empty());
         if cleared("title") {
-            (self.schedule, self.subagent) = (false, false);
+            (self.schedule, self.subagent, self.swarm_title) = (false, false, false);
         }
         if kind.is_some_and(|k| RETITLED.contains(&k)) {
-            (self.schedule, self.subagent) = (false, false);
+            (self.schedule, self.subagent, self.swarm_title) = (false, false, false);
         } else if let Some(t) = title {
-            (self.schedule, self.subagent) = (SCHEDULES.contains(&t), SUBAGENTS.contains(&t));
+            (self.schedule, self.subagent, self.swarm_title) = (SCHEDULES.contains(&t), SUBAGENTS.contains(&t), SWARM_TITLES.contains(&t));
         }
         match update.get("_meta") {
-            Some(Value::Object(m)) => self.mcp = m.get("is_mcp_tool_call") == Some(&Value::Bool(true)),
-            Some(Value::Null) => self.mcp = false,
+            Some(Value::Object(m)) => {
+                self.mcp = m.get("is_mcp_tool_call") == Some(&Value::Bool(true));
+                let swarm = m.get("antigravity").and_then(Value::as_object).and_then(|a| a.get("swarm")).and_then(Value::as_object);
+                self.swarm_meta_tool = swarm.and_then(|s| s.get("tool")).and_then(Value::as_str).filter(|t| SWARM_TOOLS.contains(t)).map(str::to_owned);
+                self.swarm_meta_action = swarm.and_then(|s| s.get("action")).and_then(Value::as_str).map(trim).filter(|a| !a.is_empty()).map(str::to_owned);
+            }
+            Some(Value::Null) => {
+                self.mcp = false;
+                self.swarm_meta_tool = None;
+                self.swarm_meta_action = None;
+            }
             _ => {}
         }
         match update.get("rawInput") {
             Some(Value::Object(o)) if !o.is_empty() => {
                 self.input = Some(Input { daemon: o.get("IsDaemon") == Some(&Value::Bool(true)), command: native(o, &["CommandLine", "command_line", "commandLine", "command"]) });
                 self.command |= direct_command(o);
+                self.swarm_input_action = o.get("action").and_then(Value::as_str).map(trim).filter(|a| !a.is_empty()).map(str::to_owned);
             }
-            Some(Value::Null) => self.input = None,
+            Some(Value::Null) => {
+                self.input = None;
+                self.swarm_input_action = None;
+            }
             _ => {}
         }
         match update.get("rawOutput") {
-            Some(Value::Object(o)) => self.output_command = native(o, &["commandLine", "command_line"]),
+            Some(Value::Object(o)) => {
+                self.output_command = native(o, &["commandLine", "command_line"]);
+                if let Some(cid) = o.get("conversation_id").and_then(Value::as_str).map(trim).filter(|s| !s.is_empty()) {
+                    self.swarm_child = Some(cid.to_owned());
+                }
+            }
             Some(_) => self.output_command = false,
             None => {}
         }
@@ -575,14 +630,24 @@ impl Turn {
                 let Some(id) = update.get("toolCallId").and_then(Value::as_str).map(trim).filter(|id| !id.is_empty()) else { return };
                 let tool = self.tools.entry(id.to_owned()).or_default();
                 tool.merge(update);
-                let launches = tool.subagent && !tool.mcp && tool.kind.as_deref().is_none_or(|k| k == "other");
-                if launches {
+                if tool.launches_subagent() {
                     let said = match tool.status() {
                         Status::Failed => Child::Failed,
                         Status::Pending => Child::Pending,
                         Status::Running | Status::Completed => Child::Running,
                     };
-                    let child = self.children.entry(id.to_owned()).or_insert(said);
+                    let direct = tool.swarm_child.as_deref().map(|cid| format!("swarm:{cid}"));
+                    let key = if let Some(direct) = direct {
+                        // Once `rawOutput.conversation_id` arrives for a `swarm` `add`, migrate any
+                        // provisional `toolCallId` tracking entry to `swarm:<child_id>` (CHILD:1627).
+                        if let Some(prev) = self.children.remove(id) {
+                            self.children.entry(direct.clone()).or_insert(prev);
+                        }
+                        direct
+                    } else {
+                        id.to_owned()
+                    };
+                    let child = self.children.entry(key).or_insert(said);
                     // One that's done isn't at work again (ADAPTER:3716-3723).
                     if child.at_work() || !said.at_work() {
                         *child = said;

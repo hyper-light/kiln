@@ -237,9 +237,20 @@ fn keyring() -> anyhow::Result<Option<Vec<u8>>> {
 }
 
 /// The same from the Secret Service, where go-keyring keeps it under `service` and `username`.
+/// A missing `secret-tool` binary (`ErrorKind::NotFound`) is treated as an absent keyring rather
+/// than an error so headless Linux hosts without libsecret degrade cleanly.
 #[cfg(all(unix, not(target_os = "macos")))]
 fn keyring() -> anyhow::Result<Option<Vec<u8>>> {
-    let out = std::process::Command::new("secret-tool").args(["lookup", "service", "gemini", "username", "antigravity"]).output()?;
+    secret_tool_output(std::process::Command::new("secret-tool").args(["lookup", "service", "gemini", "username", "antigravity"]).output())
+}
+
+#[cfg(any(test, all(unix, not(target_os = "macos"))))]
+fn secret_tool_output(result: std::io::Result<std::process::Output>) -> anyhow::Result<Option<Vec<u8>>> {
+    let out = match result {
+        Ok(out) => out,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
     if out.status.success() {
         return Ok(Some(out.stdout));
     }
@@ -440,5 +451,14 @@ mod tests {
         assert!(core.effects.is_empty());
         assert!(ask(&mut core, Some(Method::OauthBusiness), true));
         assert_eq!(core.effects, [Effect::AgyLimits { method: "oauth-business".into(), fresh: true }]);
+    }
+
+    #[test]
+    fn linux_missing_secret_tool_is_treated_as_absent_keyring() -> anyhow::Result<()> {
+        let missing = std::io::Error::new(std::io::ErrorKind::NotFound, "secret-tool not found");
+        assert_eq!(secret_tool_output(Err(missing))?, None);
+        let denied = std::io::Error::new(std::io::ErrorKind::PermissionDenied, "denied");
+        assert!(secret_tool_output(Err(denied)).is_err());
+        Ok(())
     }
 }

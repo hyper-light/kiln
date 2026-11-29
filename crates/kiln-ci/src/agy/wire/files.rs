@@ -121,15 +121,17 @@ fn windows_root(path: &str) -> Option<(String, &str)> {
 /// The most of a file agy may read (CLIENTFILES:8).
 pub const READ_MAX: u64 = 8 * 1024 * 1024;
 
-/// A48: agy's `fs/read_text_file`, served from `roots`: the current turn's folder and kiln's attachments folder,
-/// whatever session the request names. The deepest part of the path that exists is resolved, so a link above
+/// A48: agy's `fs/read_text_file`, served from `roots`: the current turn's folder (`roots[0]`, the
+/// session's `cwd`) and kiln's attachments folder, whatever session the request names. Relative
+/// paths resolve against `roots[0]` (`cwd`) before canonicalization and containment checks
+/// (CLIENTFILES:31-38). The deepest part of the path that exists is resolved, so a link above
 /// missing folders can't lead out; a dangling or unreadable link counts as outside (CLIENTFILES:15-111;
-/// ADAPT:150-151, 275-283). A relative path is outside: ACP's paths are absolute. Params that aren't the request's get
-/// `-32603 "Internal error"`, as a request upstream can't decode does (packages/effect-acp/src/protocol.test.ts:840).
+/// ADAPT:150-151, 275-283). Params that aren't the request's get `-32603 "Internal error"`, as a
+/// request upstream can't decode does (packages/effect-acp/src/protocol.test.ts:840).
 pub fn read_text_file(os: Os, files: &dyn Files, roots: &[&str], params: &Value) -> Result<Value, RpcError> {
     let (path, line, limit) = decode(params).ok_or_else(|| RpcError::internal("Internal error"))?;
     let outside = || RpcError::invalid_params(format!("Path '{path}' is outside the session workspace."));
-    let mut candidate = Parts::of(os, path).ok_or_else(outside)?;
+    let mut candidate = resolve_candidate(os, roots.first().copied(), path).ok_or_else(outside)?;
     let mut missing: Vec<String> = Vec::new();
     let real = loop {
         if let Some(real) = files.real(&candidate.path(os)).and_then(|r| Parts::of(os, &r)) {
@@ -172,6 +174,39 @@ pub fn read_text_file(os: Os, files: &dyn Files, roots: &[&str], params: &Value)
     let end = limit.map_or(len, |limit| start.saturating_add(limit).min(len)).max(start);
     let take = |n: i64| usize::try_from(n).unwrap_or(0);
     Ok(json!({"content": lines.get(take(start)..take(end)).unwrap_or_default().join("\n")}))
+}
+
+/// Resolves `path` as an absolute path, or relative to `cwd` when `path` is relative
+/// (CLIENTFILES:31-38).
+fn resolve_candidate(os: Os, cwd: Option<&str>, path: &str) -> Option<Parts> {
+    if let Some(abs) = Parts::of(os, path) {
+        return Some(abs);
+    }
+    if path.is_empty() {
+        return None;
+    }
+    let base = cwd?;
+    if os == Os::Windows {
+        let mut chars = path.chars();
+        let first = chars.next()?;
+        let second = chars.next();
+        // Drive-relative (`D:foo`) or drive-root-relative (`\foo`) paths on Windows.
+        if first == '\\' || first == '/' {
+            let base_parts = Parts::of(os, base)?;
+            let rooted = format!("{}{}", base_parts.root, path.trim_start_matches(['\\', '/']));
+            return Parts::of(os, &rooted);
+        }
+        if first.is_ascii_alphabetic() && second == Some(':') {
+            let base_parts = Parts::of(os, base)?;
+            let base_drive = base_parts.root.chars().next()?;
+            if !first.eq_ignore_ascii_case(&base_drive) {
+                return None;
+            }
+            let joined = os.join(base, &[path.get(2..)?]);
+            return Parts::of(os, &joined);
+        }
+    }
+    Parts::of(os, &os.join(base, &[path]))
 }
 
 /// `ReadTextFileRequest`: a session, a path, and a line and a limit that are whole numbers from 0, or null
@@ -223,9 +258,20 @@ pub(crate) mod tests {
             Parts::of(self.os(), path).map(|p| p.path(self.os()))
         }
 
+        fn lookup<'a, V>(&'a self, map: &'a BTreeMap<String, V>, path: &str) -> Option<(&'a str, &'a V)> {
+            if self.os() == Os::Windows {
+                map.iter().find(|(k, _)| k.eq_ignore_ascii_case(path)).map(|(k, v)| (k.as_str(), v))
+            } else {
+                map.get_key_value(path).map(|(k, v)| (k.as_str(), v))
+            }
+        }
+
         fn is_folder(&self, path: &str) -> bool {
             let os = self.os();
-            self.folders.iter().any(|f| *f == path) || self.files.keys().chain(self.links.keys()).any(|k| Parts::of(os, k).and_then(|p| p.parent()).is_some_and(|(up, _)| up.path(os) == path || up.path(os).starts_with(&format!("{path}{}", os.sep()))))
+            let same = |a: &str, b: &str| if os == Os::Windows { a.eq_ignore_ascii_case(b) } else { a == b };
+            let starts = |a: &str, prefix: &str| if os == Os::Windows { a.to_lowercase().starts_with(&prefix.to_lowercase()) } else { a.starts_with(prefix) };
+            let prefix = format!("{path}{}", os.sep());
+            self.folders.iter().any(|f| same(f, path)) || self.files.keys().chain(self.links.keys()).any(|k| Parts::of(os, k).and_then(|p| p.parent()).is_some_and(|(up, _)| same(&up.path(os), path) || starts(&up.path(os), &prefix)))
         }
 
         /// The path with links resolved, part by part, as `realpath` does; none where a part is missing.
@@ -236,10 +282,12 @@ pub(crate) mod tests {
             for name in parts.names {
                 at.names.push(name);
                 let here = at.path(os);
-                if let Some(target) = self.links.get(&here) {
+                if let Some((_, target)) = self.lookup(&self.links, &here) {
                     let target = self.resolve(target, depth.checked_sub(1)?)?;
                     at = Parts::of(os, &target)?;
-                } else if !self.files.contains_key(&here) && !self.is_folder(&here) {
+                } else if let Some((actual, _)) = self.lookup(&self.files, &here) {
+                    at = Parts::of(os, actual)?;
+                } else if !self.is_folder(&here) {
                     return None;
                 }
             }
@@ -354,7 +402,11 @@ pub(crate) mod tests {
         assert_eq!(err(json!({"path": "/w/out/missing/deeper"})).map(|e| e.0), Some(-32602), "a link above missing folders");
         assert_eq!(err(json!({"path": "/w/dangling/x"})).map(|e| e.0), Some(-32602), "a dangling link counts as outside");
         assert_eq!(err(json!({"path": "/w/..hidden"})).map(|e| e.0), Some(-32602), "upstream's check reads `..hidden` as outside");
-        assert_eq!(err(json!({"path": "w/notes.txt"})).map(|e| e.0), Some(-32602));
+        assert_eq!(err(json!({"path": "../secret/key"})).map(|e| e.0), Some(-32602), "relative path escaping cwd is outside");
+        assert_eq!(err(json!({"path": "out/key"})).map(|e| e.0), Some(-32602), "relative symlink escaping cwd is outside");
+        assert_eq!(read(&fake, json!({"path": "notes.txt"})), Ok(json!({"content": "one\ntwo\nthree\nfour"})), "relative path resolves against cwd");
+        assert_eq!(read(&fake, json!({"path": "./sub/../notes.txt", "line": 2, "limit": 1})), Ok(json!({"content": "two"})), "normalized relative path inside cwd");
+        assert_eq!(err(json!({"path": "w/notes.txt"})).map(|e| e.0), Some(-32002), "missing relative path under cwd is not found");
         assert_eq!(err(json!({"path": "/w/sub/missing.txt"})), Some((-32002, "File '/w/sub/missing.txt' not found.".into())));
         assert_eq!(err(json!({"path": "/w/sub"})), Some((-32602, "File '/w/sub' is not a readable text file under 8388608 bytes.".into())));
         assert_eq!(err(json!({"path": "/w/bad.bin"})), Some((-32602, "File '/w/bad.bin' is not a UTF-8 text file.".into())));
@@ -374,6 +426,9 @@ pub(crate) mod tests {
         let read = |path: &str| read_text_file(Os::Windows, &fake, &[r"c:\work"], &json!({"sessionId": "s", "path": path}));
         assert_eq!(read(r"C:\Work\a.txt"), Ok(json!({"content": "hi"})));
         assert_eq!(read("C:/Work/sub/../a.txt"), Ok(json!({"content": "hi"})));
+        assert_eq!(read("a.txt"), Ok(json!({"content": "hi"})));
+        assert_eq!(read(r".\sub\..\a.txt"), Ok(json!({"content": "hi"})));
+        assert_eq!(read(r"..\other\a.txt").err().map(|e| e.code), Some(-32602), "relative escape on Windows is outside");
         assert_eq!(read(r"D:\other\b.txt").err().map(|e| e.code), Some(-32602), "another drive is outside");
         assert_eq!(Parts::of(Os::Windows, r"\\srv\share\x\..\y").map(|p| p.path(Os::Windows)), Some(r"\\srv\share\y".to_owned()));
     }

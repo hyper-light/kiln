@@ -65,7 +65,7 @@ fn agy_t3code_a2_a4_a5_agy_runs_acp_on_its_profile_without_the_ambient_google_va
             ("SSH_CONNECTION", "127.0.0.1 0 127.0.0.1 0"),
             ("GEMINI_HOME", "/t3/userdata/providers/antigravity/profile"),
             ("AGY_ACP_FORCE_FILE_STORAGE", "1"),
-            ("AGY_CLI_DISABLE_AUTO_UPDATE", "1"),
+            ("AGY_CLI_DISABLE_AUTO_UPDATE", "true"),
             ("BROWSER", "managed-browser-helper"),
             ("PYTHONUNBUFFERED", "1"),
             ("ELECTRON_RUN_AS_NODE", "1"),
@@ -729,7 +729,7 @@ fn agy_t3code_a19_a_microvms_agy_gets_its_profile_and_environment_without_this_m
             ("SSH_CONNECTION", LOOPBACK_SSH),
             ("GEMINI_HOME", profile.dir.as_str()),
             ("AGY_ACP_FORCE_FILE_STORAGE", "1"),
-            ("AGY_CLI_DISABLE_AUTO_UPDATE", "1"),
+            ("AGY_CLI_DISABLE_AUTO_UPDATE", "true"),
             ("PYTHONUNBUFFERED", "1"),
             ("ELECTRON_RUN_AS_NODE", "1"),
         ])

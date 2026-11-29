@@ -144,7 +144,9 @@ fn environment(l: &Launch<'_>, browser: Option<&str>, temp: Option<&str>) -> Vec
     }
     put("GEMINI_HOME", &l.profile.dir);
     put("AGY_ACP_FORCE_FILE_STORAGE", "1");
-    put("AGY_CLI_DISABLE_AUTO_UPDATE", "1");
+    // agy's troubleshooting docs specify `"true"`; the interactive CLI keeps self-updating with `"1"`
+    // (AUTHSUP:237-238).
+    put("AGY_CLI_DISABLE_AUTO_UPDATE", "true");
     if let Some(browser) = browser {
         put("BROWSER", browser);
     }

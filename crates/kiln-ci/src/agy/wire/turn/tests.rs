@@ -638,3 +638,34 @@ fn agy_t3code_a39_a_turns_state_survives_a_hand_over() {
     let kept = serde_json::to_string(&s.turn).ok().and_then(|t| serde_json::from_str::<Turn>(&t).ok());
     assert_eq!(kept, Some(s.turn));
 }
+
+#[test]
+fn agy_t3code_swarm_add_tracks_native_subagents_and_ignores_non_add_or_mcp() {
+    // PROTO:783-1049: `swarm` `action == "add"` launches a tracked subagent; `status`/`kill`,
+    // `post_message`/`read_board`/`swarm_wait`, and MCP calls do not.
+    let mut s = Sim::new(true);
+    s.prompt();
+    s.send(&json!({"sessionUpdate": "tool_call", "toolCallId": "call_status", "kind": "other", "title": "Run swarm", "status": "completed", "rawInput": {"action": "status"}}));
+    s.send(&json!({"sessionUpdate": "tool_call", "toolCallId": "call_mcp", "kind": "other", "title": "Run swarm", "status": "completed", "rawInput": {"action": "add"}, "_meta": {"is_mcp_tool_call": true}}));
+    s.send(&json!({"sessionUpdate": "tool_call", "toolCallId": "call_board", "kind": "other", "title": "Run post_message", "status": "completed", "_meta": {"antigravity": {"swarm": {"tool": "post_message", "action": "add"}}}}));
+    assert!(s.turn.calls().is_empty(), "non-add, MCP, and board tools launch no subagent");
+
+    // Single worker `swarm` `add` migrates to `swarm:<conversation_id>` once rawOutput arrives.
+    s.send(&json!({"sessionUpdate": "tool_call", "toolCallId": "call_add_1", "kind": "other", "title": "Run swarm", "status": "in_progress", "rawInput": {"action": "ADD", "name": "worker"}}));
+    assert_eq!(s.turn.calls(), ["call_add_1"]);
+    s.send(&json!({"sessionUpdate": "tool_call_update", "toolCallId": "call_add_1", "status": "completed", "rawOutput": {"conversation_id": "worker-conv-1"}}));
+    assert_eq!(s.turn.calls(), ["swarm:worker-conv-1"]);
+
+    // `_meta.antigravity.swarm` without legacy title and without single conversation_id stays on toolCallId.
+    s.send(&json!({"sessionUpdate": "tool_call", "toolCallId": "call_add_batch", "kind": "other", "title": "Add 2 swarm workers", "status": "completed", "_meta": {"antigravity": {"swarm": {"tool": "swarm", "action": "add"}}}}));
+    assert_eq!(s.turn.calls(), ["call_add_batch", "swarm:worker-conv-1"]);
+
+    s.at_work = vec!["swarm:worker-conv-1".into()];
+    s.settle();
+    assert!(s.turn.is_held(), "swarm worker at work holds turn");
+    assert_eq!(s.turn.calls(), ["swarm:worker-conv-1"]);
+    s.at_work.clear();
+    s.send(&usage());
+    s.pass(3 * SECOND);
+    assert!(s.ended());
+}
