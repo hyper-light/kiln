@@ -649,7 +649,7 @@ pub async fn install_alongside(unit: &str, server: Option<&str>, say: &(dyn Fn(S
     let state_dir = arg_value(&existing.args, "--state-dir").map_or_else(|| crate::config::default_data_dir().join("agent"), PathBuf::from);
     let exe = std::env::current_exe()?;
     let (sha256, _) = crate::updates::hash_file(&exe).with_context(|| format!("hash {}", exe.display()))?;
-    let build = crate::updates::build_id(&sha256);
+    let build = crate::os::macsign::build_of(&exe, &sha256).unwrap_or_else(|| crate::updates::build_id(&sha256));
     let current_server = arg_value(&existing.args, "--server").or_else(|| crate::join::stored(&state_dir, "server"));
     let server_changes = to.is_some_and(|u| current_server.as_deref() != Some(u));
     // Unified supervised upgrade path: when a live `kiln supervise` control endpoint exists for

@@ -210,9 +210,15 @@ pub fn handover_path(own_dir: &Path) -> PathBuf {
     crate::os::handover::handover_path(own_dir)
 }
 
+static COMPACT_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// Durable per-machine closed-session tombstone log shared by blue and green under `state_dir`.
 fn tombstone_log_path(state_dir: &Path) -> PathBuf {
     state_dir.join("closed-sessions.log")
+}
+
+fn tombstone_lock_path(state_dir: &Path) -> PathBuf {
+    state_dir.join("closed-sessions.lock")
 }
 
 /// Durably record that `session` was explicitly closed on this machine so neither blue/green
@@ -225,8 +231,8 @@ pub fn record_closed_tombstone(state_dir: &Path, session: &str) -> std::io::Resu
         return Ok(());
     }
     std::fs::create_dir_all(state_dir)?;
-    let lock_path = state_dir.join("closed-sessions.lock");
-    let lock = crate::os::with_mode(std::fs::OpenOptions::new().create(true).truncate(false).write(true), 0o600).open(&lock_path)?;
+    let lock_path = tombstone_lock_path(state_dir);
+    let lock = crate::os::with_mode(std::fs::OpenOptions::new().create(true).truncate(false).read(true).write(true), 0o600).open(&lock_path)?;
     lock.lock()?;
     let path = tombstone_log_path(state_dir);
     let now = crate::util::now_unix();
@@ -263,21 +269,71 @@ fn compact_tombstones_locked(path: &Path, now: i64) -> std::io::Result<()> {
         out.push_str(&ts.to_string());
         out.push('\n');
     }
-    let tmp = path.with_extension(format!("compact.{}", std::process::id()));
-    let mut f = crate::os::with_mode(std::fs::OpenOptions::new().create(true).truncate(true).write(true), 0o600).open(&tmp)?;
-    f.write_all(out.as_bytes())?;
-    f.sync_all()?;
+    let base_name = path.file_name().map(std::ffi::OsStr::to_os_string).unwrap_or_default();
+    let pid = std::process::id();
+    let (tmp, mut f) = {
+        let mut opened = None;
+        for _ in 0..8 {
+            let seq = COMPACT_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let nonce: u32 = rand::random();
+            let mut name = base_name.clone();
+            name.push(format!(".compact.{pid}.{seq}.{nonce:08x}"));
+            let candidate = path.with_file_name(name);
+            match crate::os::with_mode(std::fs::OpenOptions::new().create_new(true).write(true), 0o600).open(&candidate) {
+                Ok(file) => {
+                    opened = Some((candidate, file));
+                    break;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        opened.ok_or_else(|| std::io::Error::new(std::io::ErrorKind::AlreadyExists, "could not allocate unique compaction temp file"))?
+    };
+    let write_res = (|| -> std::io::Result<()> {
+        f.write_all(out.as_bytes())?;
+        f.sync_all()?;
+        Ok(())
+    })();
     drop(f);
-    std::fs::rename(&tmp, path)?;
+    if let Err(e) = write_res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    if let Err(rename_err) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        // On Windows an external scanner or AV handle can occasionally reject rename-over-existing
+        // with `ERROR_SHARING_VIOLATION` even while `closed-sessions.lock` is held exclusively:
+        // fall back to locked truncate-and-rewrite in place so compaction still succeeds cleanly.
+        #[cfg(windows)]
+        {
+            let _ = rename_err;
+            let mut dst = crate::os::with_mode(std::fs::OpenOptions::new().create(true).truncate(true).write(true), 0o600).open(path)?;
+            dst.write_all(out.as_bytes())?;
+            dst.sync_all()?;
+            return Ok(());
+        }
+        #[cfg(not(windows))]
+        return Err(rename_err);
+    }
     Ok(())
 }
 
 /// Whether `session` has a durable per-machine close tombstone under `state_dir`.
+/// Coordinates with writers/compaction via a shared lock on `closed-sessions.lock` so readers on
+/// Windows never collide with `compact_tombstones_locked`.
 pub fn is_closed_tombstone(state_dir: &Path, session: &str) -> bool {
     if session.is_empty() {
         return false;
     }
-    let Ok(text) = std::fs::read_to_string(tombstone_log_path(state_dir)) else {
+    let path = tombstone_log_path(state_dir);
+    if !path.exists() {
+        return false;
+    }
+    let _shared_lock = std::fs::File::open(tombstone_lock_path(state_dir)).ok().inspect(|lf| {
+        let _ = lf.lock_shared();
+    });
+    let Ok(text) = std::fs::read_to_string(&path) else {
         return false;
     };
     text.lines().any(|line| line.split_whitespace().next() == Some(session))
@@ -582,6 +638,31 @@ mod tests {
 
         clear_receipt(dir.path(), &receipt.job);
         assert!(pending_receipts(dir.path()).is_empty());
+
+        // Exercise compaction while concurrent readers query `is_closed_tombstone` (ensures zero
+        // `.compact.*` temp leaks and shared-lock coordination). Exceed `TOMBSTONE_COMPACT_BYTES` (64 KiB).
+        let log = tombstone_log_path(dir.path());
+        let big_pad: String = (0..5_000).map(|i| format!("old-sess-{i:04}\t1\n")).collect();
+        std::fs::write(&log, format!("{big_pad}sess-keep\t{}\n", crate::util::now_unix()))?;
+        std::thread::scope(|s| -> anyhow::Result<()> {
+            let p = dir.path();
+            let reader = s.spawn(move || {
+                for _ in 0..50 {
+                    let _ = is_closed_tombstone(p, "sess-keep");
+                }
+            });
+            record_closed_tombstone(p, "sess-after-compact")?;
+            reader.join().map_err(|_| anyhow::anyhow!("tombstone reader panicked"))?;
+            Ok(())
+        })?;
+        assert!(is_closed_tombstone(dir.path(), "sess-keep"));
+        assert!(is_closed_tombstone(dir.path(), "sess-after-compact"));
+        assert!(!is_closed_tombstone(dir.path(), "old-sess-0000"), "aged entries past retention must be compacted");
+        let leftovers: Vec<_> = std::fs::read_dir(dir.path())?
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains(".compact."))
+            .collect();
+        assert!(leftovers.is_empty(), "leftover compaction temp files: {leftovers:?}");
         Ok(())
     }
 

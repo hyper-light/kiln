@@ -65,7 +65,7 @@ pub(super) struct Shared {
     /// stream: the session loop takes it up before that stream's next item, so it takes none of them again (a resend of one
     /// whose answer was lost is answered again, never applied twice), and what the runner says it has never goes back.
     pub adopt: crate::rcu::Rcu<std::collections::HashMap<String, crate::wire::channel::Has>>,
-    /// Frames handed to the control loop while blue/green decides what goes on (Unix's alone).
+    /// Frames handed to the control loop while blue/green decides what goes on.
     pub deferral: Deferral,
 }
 
@@ -99,8 +99,6 @@ impl Deferral {
     }
 
     /// The control loop: from now on the session loops hand it their frames, none of them applying one when this returns.
-    // Blue/green is Unix's alone: elsewhere none begins.
-    #[cfg_attr(not(unix), allow(dead_code))]
     pub async fn begin(&self) {
         self.on.store(true, Ordering::SeqCst);
         loop {
@@ -115,15 +113,11 @@ impl Deferral {
 
     /// The control loop: nothing's handed over any more; each session loop goes on taking its frames itself once the
     /// control loop took what it handed.
-    // Blue/green is Unix's alone: elsewhere none begins.
-    #[cfg_attr(not(unix), allow(dead_code))]
     pub fn end(&self) {
         self.on.store(false, Ordering::SeqCst);
     }
 
     /// Whether a hand-over is under way.
-    // Blue/green is Unix's alone: elsewhere none begins.
-    #[cfg_attr(not(unix), allow(dead_code))]
     pub fn under_way(&self) -> bool {
         self.on.load(Ordering::SeqCst)
     }
