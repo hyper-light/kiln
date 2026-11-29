@@ -185,6 +185,17 @@ pub fn kept() -> Kept {
     kept_at(&kept_in(), &crate::os::home_dir().join(BEFORE))
 }
 
+/// How an isolated person's Antigravity signs in, read strictly from that person's isolated volume
+/// state directory (`<state_dir>/kiln/antigravity-account/sign-in.json`) — NEVER from the host
+/// machine's shared account store (P1-10). Blocking.
+pub(super) fn kept_in_state(state_dir: &Path) -> Kept {
+    let path = state_dir.join("kiln").join("antigravity-account").join(KEPT);
+    match std::fs::read_to_string(path).ok() {
+        Some(text) => Kept::read(Some(text.as_str())),
+        None => Kept::default(),
+    }
+}
+
 fn kept_at(dir: &Path, before: &Path) -> Kept {
     let read = |path: PathBuf| std::fs::read_to_string(path).ok();
     if let Some(text) = read(dir.join(KEPT)) {
@@ -216,10 +227,10 @@ async fn keep(kept: &Kept) -> Result<(), Failure> {
     })
 }
 
-/// The ACP method session `spec` signs in with (A23): this machine's account's; none of it for an isolated session,
-/// which has its person's own. Blocking.
+/// The ACP method session `spec` signs in with (A23): this machine's account's (including
+/// isolated microVM sessions, which mirror or persist the chosen Antigravity auth method). Blocking.
 pub fn method_of(spec: &Spec) -> Option<String> {
-    (spec.isolation.is_none() && spec.container.is_none()).then(|| kept().method.id().to_owned())
+    spec.container.is_none().then(|| kept().method.id().to_owned())
 }
 
 /// What agy's starts, sign-ins and sign-outs say of the account (A29, A30): known at once, and kept. The models and the

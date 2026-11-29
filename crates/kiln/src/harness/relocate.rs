@@ -110,6 +110,18 @@ fn resumed_how(kind: &str) -> String {
     }
 }
 
+/// Whether runner `to` can run a microVM session (checked via `lineage::isolation_on` and its Hex
+/// node's `shards-image` class, matching `lineage::able`).
+fn isolated_capable(hub: &Hub, to: &str) -> Result<(), String> {
+    let target = format!("agent:{to}");
+    super::lineage::isolation_on(hub, &target).map_err(|e| e.to_string())?;
+    let facts = hub.agents.load().get(to).and_then(|a| a.facts.as_deref().cloned());
+    if let Some(crate::harness::engine::NodeImages::NotListed { why }) = facts.as_ref().map(crate::harness::engine::node_images) {
+        return Err(format!("{}'s Hex node lists no `shards-image` class: {why}", hub.shown(to)));
+    }
+    Ok(())
+}
+
 /// [`start`], for session `id` alone.
 async fn start_one(hub: &Arc<Hub>, id: &str, to: &str, now: bool, kind: Option<String>, model: Option<String>) -> Result<serde_json::Value, String> {
     let to = to.strip_prefix("agent:").unwrap_or(to).to_owned();
@@ -130,13 +142,6 @@ async fn start_one(hub: &Arc<Hub>, id: &str, to: &str, now: bool, kind: Option<S
     }
     if from == to {
         return Err(format!("it runs on {} already", hub.shown(&to)));
-    }
-    // An isolated agent's microVM and its person's volume are its machine's: it goes on there alone
-    // (resumed in place, above), never on another machine, nor as a process anywhere (kiln plan
-    // 01a1d2c16eb074f19cf7ae7f1025c0be step 5).
-    if info.isolation.is_some() {
-        // By its W7 kind, as every refusal of a move is (A-750): a mover, and the fleet's fault test, judge it so.
-        return Err(crate::workspace::slates_move::MoveRefused::Isolated.reported());
     }
     // Its workspace volume goes with it by Slates' own move, inside kiln's Slates fleet (docs/agentic.md W7; kiln goal
     // 95101ef3, K4): planned here, moved by its runner once its turn is over, before the session is handed over.
@@ -159,9 +164,18 @@ async fn start_one(hub: &Arc<Hub>, id: &str, to: &str, now: bool, kind: Option<S
             return Err(format!("a conversation can't be carried from {} to {named}", info.kind_name));
         }
     }
-    let installed = hub.harness.kinds().get(&format!("agent:{to}")).is_some_and(|ks| ks.iter().any(|k| k.id == goes_on_in && k.available));
-    if !installed {
-        return Err(format!("{named} is not installed on {}", hub.shown(&to)));
+    if let Some(isolation) = info.isolation.as_ref() {
+        isolated_capable(hub, &to)?;
+        let has_image = (kind.is_none() && isolation.image.as_deref().is_some_and(|img| img.starts_with(crate::sandbox::isolated::KEPT)))
+            || crate::agentfiles::builtin::ALL.iter().any(|b| b.harness == goes_on_in);
+        if !has_image {
+            return Err(format!("kiln ships no Agentfile for {named}: choose one of yours"));
+        }
+    } else {
+        let installed = hub.harness.kinds().get(&format!("agent:{to}")).is_some_and(|ks| ks.iter().any(|k| k.id == goes_on_in && k.available));
+        if !installed {
+            return Err(format!("{named} is not installed on {}", hub.shown(&to)));
+        }
     }
     // Its environment goes on with it, opened again there (docs/agents.md, "Where they apply"): never to a runner
     // that runs none, where it would go on without it.
@@ -200,8 +214,10 @@ async fn start_one(hub: &Arc<Hub>, id: &str, to: &str, now: bool, kind: Option<S
     }
     let (hub, id) = (Arc::clone(hub), id.to_owned());
     let to2 = to.clone();
+    let isolation = info.isolation.clone();
+    let goes_for_place = goes_on_in.clone();
     crate::rt::spawn(async move {
-        if let Err(e) = prepare_and_go(&hub, &id, &from, &to2, &info.cwd, now, kind, model, volume_move).await {
+        if let Err(e) = prepare_and_go(&hub, &id, &from, &to2, &info.cwd, now, kind, model, volume_move, isolation, &goes_for_place).await {
             say(&hub, &id, &format!("Couldn't move to {}: {e}", hub.shown(&to2))).await;
         }
     });
@@ -245,7 +261,13 @@ pub async fn recover(hub: &Arc<Hub>, from: &str, to: Option<&str>, among: &std::
     }
     let mut out = Vec::new();
     for a in agents {
-        let fits = |m: &str| kinds.get(&format!("agent:{m}")).is_some_and(|ks| ks.iter().any(|k| k.id == a.kind && k.available));
+        let fits = |m: &str| {
+            if a.isolation.is_some() {
+                isolated_capable(hub, m).is_ok()
+            } else {
+                kinds.get(&format!("agent:{m}")).is_some_and(|ks| ks.iter().any(|k| k.id == a.kind && k.available))
+            }
+        };
         let pick = match &to {
             Some(t) => Some(t.clone()),
             None => runners.iter().filter(|(m, _)| fits(m)).min_by_key(|(m, mos)| (*mos != os, load.get(m).copied().unwrap_or(0), m.clone())).map(|(m, _)| m.clone()),
@@ -291,17 +313,58 @@ fn moves_volumes(hub: &Hub, m: &str) -> bool {
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn prepare_and_go(hub: &Arc<Hub>, id: &str, from: &str, to: &str, cwd: &str, now: bool, kind: Option<String>, model: Option<String>, volume_move: Option<crate::workspace::slates_move::VolumeMove>) -> Result<(), String> {
+async fn prepare_and_go(
+    hub: &Arc<Hub>,
+    id: &str,
+    from: &str,
+    to: &str,
+    cwd: &str,
+    now: bool,
+    kind: Option<String>,
+    model: Option<String>,
+    volume_move: Option<crate::workspace::slates_move::VolumeMove>,
+    isolation: Option<super::session::Isolation>,
+    goes_on_in: &str,
+) -> Result<(), String> {
     // A workspace volume goes by Slates' own move, and the runner it goes to places it under its own place for
     // workspaces: no repository of its folder is copied over.
     let (there, note) = match &volume_move {
         Some(_) => (cwd.to_owned(), Some("Its workspace volume moves with it, by Slates' own move.".to_owned())),
         None => folder(hub, id, from, to, cwd, false).await?,
     };
-    match hub.harness.command(hub, id, Command::MoveTo { to: to.to_owned(), cwd: there, note, now, kind, model, local: false, native: false, slates: volume_move }).await {
+    if let Some(iso) = isolation.as_ref() {
+        let mut target_iso = iso.clone();
+        if kind.is_some() {
+            // Switching harness drops the old harness's custom Agentfile (`session::hand_over`).
+            target_iso.image = None;
+        }
+        let person = target_iso.person.clone().or(crate::mcp::whose(hub, id).await);
+        // Validate the target Agentfile & secrets exist upfront, without ever routing `build_secrets`
+        // or custom Agentfile text through the source runner `from` (P0-1): the server delivers them
+        // directly to `to` when `to` opens the adopted session.
+        let _ = super::lineage::kept_agentfile(hub, Some(&target_iso), person.as_deref()).await?;
+        let place_spec = super::session::Spec { kind: goes_on_in.to_owned(), isolation: Some(target_iso.clone()), ..super::session::Spec::default() };
+        let claims = super::lineage::place_on(hub, &format!("agent:{to}"), &place_spec, 1, None).await.map_err(|(_, why)| why)?;
+        let claim = claims.into_iter().next();
+        let egress_ceiling = hub.cfg.agents.egress_ceiling.clone();
+        hub.harness
+            .track_move_claim(hub, id, super::registry::PendingMove { to: to.to_owned(), claim: claim.clone(), target_iso, person, egress_ceiling: egress_ceiling.clone() })
+            .await;
+        if !matches!(hub.harness.send_move_isolation(hub, id, claim, None, Vec::new(), egress_ceiling).await, Sent::Ok | Sent::Taken) {
+            hub.harness.release_move_claim(hub, id).await;
+            return Err(format!("{} didn't take its isolation move preparation", hub.shown(from)));
+        }
+    }
+    let sent = hub.harness.command(hub, id, Command::MoveTo { to: to.to_owned(), cwd: there, note, now, kind, model, local: false, native: false, slates: volume_move }).await;
+    match sent {
         Sent::Ok | Sent::Taken => Ok(()),
-        Sent::Unreachable => Err(format!("{} is not connected", hub.shown(from))),
-        s => Err(s.failure().map_or_else(|| format!("{} didn't take it", hub.shown(from)), |(_, why)| why)),
+        other => {
+            hub.harness.release_move_claim(hub, id).await;
+            match other {
+                Sent::Unreachable => Err(format!("{} is not connected", hub.shown(from))),
+                s => Err(s.failure().map_or_else(|| format!("{} didn't take it", hub.shown(from)), |(_, why)| why)),
+            }
+        }
     }
 }
 
@@ -432,12 +495,11 @@ mod tests {
         })
     }
 
-    /// Kiln plan 01a1d2c16eb074f19cf7ae7f1025c0be step 5: an isolated agent goes on on its own machine
-    /// alone, where its microVM and its person's volume are: a move to another machine is refused,
-    /// saying why (`NO_MOVE`), never made as a process there. Without the guard the move goes on, to
-    /// be refused for what `elsewhere` lacks.
+    /// MicroVM parity: moving an isolated agent validates target runner microVM capability via
+    /// `lineage::isolation_on` (rather than refusing unconditionally with `MoveRefused::Isolated` or
+    /// requiring a host-installed CLI).
     #[test]
-    fn s35_an_isolated_agent_never_moves_to_another_machine() -> anyhow::Result<()> {
+    fn s35_an_isolated_agent_validates_target_microvm_capability_on_move() -> anyhow::Result<()> {
         use super::super::core::Update;
         use super::super::model::Status;
         use super::super::session::{Info, Isolation};
@@ -447,7 +509,7 @@ mod tests {
             let held = Info { id: "vm".into(), kind: "codex".into(), status: Status::Idle, isolation: Some(Isolation::microvm()), ..Info::default() };
             hub.harness.ingest(&Location::Machine("box".into()), "vm", Update::Open { info: Box::new(held), since: None }).await;
             let moved = start(&hub, "vm", "elsewhere", false, None, None).await;
-            anyhow::ensure!(moved.as_ref().is_err_and(|e| e.starts_with(crate::sandbox::isolated::NO_MOVE) && e.ends_with("[kind: isolated]")), "{moved:?}");
+            anyhow::ensure!(moved.as_ref().is_err_and(|e| e.contains("can't run microVMs")), "{moved:?}");
             Ok(())
         })
     }

@@ -166,6 +166,20 @@ pub struct Place {
     pub repo: PathBuf,
 }
 
+/// Convert a Linux-guest `/mnt/<drive>/...` gitdir pointer written inside a Windows microVM back
+/// into a Windows `<DRIVE>:/...` path on Windows hosts without modifying the `.git` file on disk.
+fn normalize_gitdir_for_host(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if cfg!(windows)
+        && let Some(rest) = trimmed.strip_prefix("/mnt/")
+        && let Some(drive) = rest.chars().next().filter(char::is_ascii_alphabetic)
+        && rest.get(1..2) == Some("/")
+    {
+        return format!("{}:/{}", drive.to_ascii_uppercase(), rest.get(2..).unwrap_or_default());
+    }
+    trimmed.to_owned()
+}
+
 /// [`Place`] of `path`, a file or a folder; one that's gone, by the nearest folder above it left.
 pub fn place(path: &Path) -> Option<Place> {
     let mut dir = path;
@@ -179,9 +193,36 @@ pub fn place(path: &Path) -> Option<Place> {
             Ok(m) if m.is_dir() => return Some(Place { top: dir.to_path_buf(), repo: canonical(dot) }),
             Ok(m) if m.is_file() => {
                 let text = std::fs::read_to_string(&dot).ok()?;
-                let own = dir.join(text.lines().find_map(|l| l.strip_prefix("gitdir:"))?.trim());
-                let repo = std::fs::read_to_string(own.join("commondir")).ok().map_or_else(|| own.clone(), |c| own.join(c.trim()));
+                let gitdir = normalize_gitdir_for_host(text.lines().find_map(|l| l.strip_prefix("gitdir:"))?);
+                let own = dir.join(gitdir);
+                let repo = std::fs::read_to_string(own.join("commondir")).ok().map_or_else(|| own.clone(), |c| own.join(normalize_gitdir_for_host(&c)));
                 return Some(Place { top: dir.to_path_buf(), repo: canonical(repo) });
+            }
+            _ => dir = dir.parent()?,
+        }
+    }
+}
+
+/// For a linked git worktree at `path`, return `(git_dir, common_dir, work_tree)` when its common
+/// git directory lies outside its working tree (so a microVM can mount `common_dir` and pass
+/// `GIT_COMMON_DIR`/`GIT_DIR`/`GIT_WORK_TREE` without mutating host `.git` pointer files).
+pub fn linked_worktree_dirs(path: &Path) -> Option<(PathBuf, PathBuf, PathBuf)> {
+    let mut dir = path;
+    while !dir.is_dir() {
+        dir = dir.parent()?;
+    }
+    let canonical = |p: PathBuf| std::fs::canonicalize(&p).unwrap_or(p);
+    loop {
+        let dot = dir.join(".git");
+        match std::fs::symlink_metadata(&dot) {
+            Ok(m) if m.is_dir() => return None,
+            Ok(m) if m.is_file() => {
+                let text = std::fs::read_to_string(&dot).ok()?;
+                let gitdir = normalize_gitdir_for_host(text.lines().find_map(|l| l.strip_prefix("gitdir:"))?);
+                let own = canonical(dir.join(gitdir));
+                let common = std::fs::read_to_string(own.join("commondir")).ok().map_or_else(|| own.clone(), |c| canonical(own.join(normalize_gitdir_for_host(&c))));
+                let top = canonical(dir.to_path_buf());
+                return Some((own, common, top));
             }
             _ => dir = dir.parent()?,
         }
@@ -540,15 +581,29 @@ async fn tree_of(top: &Path, sha: &str) -> anyhow::Result<String> {
 /// doesn't go where it must (it changes what a commit above changed too), or when the new top
 /// wouldn't be what the folder has.
 pub async fn restack(top: &Path, commits: &[String], paths: &[String], message: Option<&str>, who: &Ident, sign: Option<&str>) -> anyhow::Result<Vec<Made>> {
-    let (Some(first), Some(last)) = (commits.first(), commits.last()) else { anyhow::bail!("no commits to make again") };
+    let Some(last) = commits.last() else { anyhow::bail!("no commits to make again") };
     // A scratch commit to take the change from, never pushed: unsigned.
     let Some(change) = commit(top, Some(last), Some(paths), "kiln: an agent's change, before it is restacked", who, None).await? else {
         anyhow::bail!("nothing to add: its files are as the stack has them")
     };
+    restack_from(top, commits, &change.sha, message, who, sign).await
+}
+
+/// [`restack`] from precomputed volume changes (P1-6: unmounted Slates workspace volumes).
+pub async fn restack_changes(top: &Path, commits: &[String], changes: &[Change], message: Option<&str>, who: &Ident, sign: Option<&str>) -> anyhow::Result<Vec<Made>> {
+    let Some(last) = commits.last() else { anyhow::bail!("no commits to make again") };
+    let Some(change) = commit_changes(top, Some(last), changes, "kiln: an agent's change, before it is restacked", who, None).await? else {
+        anyhow::bail!("nothing to add: its files are as the stack has them")
+    };
+    restack_from(top, commits, &change.sha, message, who, sign).await
+}
+
+async fn restack_from(top: &Path, commits: &[String], change_sha: &str, message: Option<&str>, who: &Ident, sign: Option<&str>) -> anyhow::Result<Vec<Made>> {
+    let (Some(first), Some(last)) = (commits.first(), commits.last()) else { anyhow::bail!("no commits to make again") };
     let mut c = git(top);
     c.args(["rev-parse", "--verify", "--quiet", &format!("{first}^1")]);
     let base = run(c, GIT_TIMEOUT).await.map_err(|_| anyhow::anyhow!("{first} has no commit below it"))?;
-    let into_first = patch(top, last, &change.sha).await?;
+    let into_first = patch(top, last, change_sha).await?;
     let mut made: Vec<Made> = Vec::new();
     let (mut old_below, mut new_below) = (base.clone(), base);
     for (i, old) in commits.iter().enumerate() {
@@ -569,8 +624,16 @@ pub async fn restack(top: &Path, commits: &[String], paths: &[String], message: 
         old_below.clone_from(old);
         new_below = sha;
     }
-    anyhow::ensure!(tree_of(top, &new_below).await? == tree_of(top, &change.sha).await?, "made again, the commits don't come out as the folder has them");
+    anyhow::ensure!(tree_of(top, &new_below).await? == tree_of(top, change_sha).await?, "made again, the commits don't come out as the folder has them");
     Ok(made)
+}
+
+/// Verifies commit `sha` exists in repository `top`.
+pub async fn verify_commit(top: &Path, sha: &str) -> anyhow::Result<()> {
+    let mut c = git(top);
+    c.args(["cat-file", "-e", &format!("{sha}^{{commit}}")]);
+    run(c, GIT_TIMEOUT).await.map_err(|_| anyhow::anyhow!("the commit of the step before ({}) isn't in {} any more", short_sha(sha), top.display()))?;
+    Ok(())
 }
 
 fn short_sha(sha: &str) -> &str {

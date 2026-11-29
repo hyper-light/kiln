@@ -648,10 +648,16 @@ function Notice({ e, repeats }: { e: Extract<HEvent, { kind: "notice" }>; repeat
   // A runner's words name machines by their ids ("Moved here from …"): said by the names people see.
   const labels = useLabels();
   const I = e.level === "error" ? CircleAlert : e.level === "warn" ? TriangleAlert : Info;
+  const branchedId = e.id.startsWith("branched:") ? e.id.slice("branched:".length) : null;
   return (
     <>
       <div className="hx-notice" data-level={e.level} data-ev={e.id}>
         <I size={12} /> <span>{withLabels(e.text, labels)}</span>
+        {branchedId && (
+          <Link to={`/agents/${encodeURIComponent(branchedId)}`} className="hx-notice-link">
+            Open it
+          </Link>
+        )}
         {repeats && repeats > 1 && (
           <span className="hx-notice-n" title={`Said ${repeats} times in a row`}>
             ×{repeats}

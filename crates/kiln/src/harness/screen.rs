@@ -138,7 +138,23 @@ pub async fn open(hub: &Arc<Hub>, agent: &str, o: Open) -> anyhow::Result<Beside
         What::Screen if kind.id == "antigravity" => vec![kiln.as_str(), super::agy_launch::SCREEN_ARG],
         What::Screen => kind.screen.to_vec(),
     };
-    let line = command_line(windows, &info.cwd, &program, start.as_deref(), &mark);
+    if info.isolation.is_some() && o.what == What::Screen {
+        anyhow::bail!(
+            "{}'s interactive screen (/screen) is not available inside an isolated microVM yet: Hex's exec_member does not expose an interactive PTY and host-side CLIs (including kiln agy-screen) must not run outside the microVM. Open a shell (/terminal) or continue in the conversation.",
+            kind.name
+        );
+    }
+    let vm_id = info.runs.as_ref().and_then(|r| match r {
+        super::session::Runs::Microvm { vm: Some(vm), .. } => Some(vm.as_str()),
+        _ => None,
+    });
+    let line = if info.isolation.is_some()
+        && let Some(vm) = vm_id
+    {
+        microvm_command_line(windows, vm, &info.kind, &info.cwd, &program, start.as_deref(), &mark)
+    } else {
+        command_line(windows, &info.cwd, &program, start.as_deref(), &mark)
+    };
     let (cols, rows) = (o.cols.unwrap_or(120).clamp(20, 400), o.rows.unwrap_or(32).clamp(6, 200));
     let session = match &machine {
         None => crate::termsess::open_local(hub, Some(line), cols, rows)?,
@@ -237,9 +253,9 @@ fn screen_of(t: &Info) -> Option<String> {
     (parts.next()? == "screen").then(|| agent.to_owned())
 }
 
-/// The terminal's command line: into the folder, then the shell (or the program, started on
-/// `start`), with the mark after it as a comment.
-fn command_line(windows: bool, cwd: &str, program: &[&str], start: Option<&str>, mark: &str) -> String {
+/// The terminal's command body without any trailing `# {mark}` comment, so callers wrapping it in
+/// compound statements never let a `#` comment swallow closing syntax (`; fi`, `}`).
+fn command_body(windows: bool, cwd: &str, program: &[&str], start: Option<&str>) -> String {
     if windows {
         let q = |s: &str| format!("'{}'", s.replace('\'', "''"));
         let cd = if cwd.is_empty() { String::new() } else { format!("Set-Location -LiteralPath {}; ", q(cwd)) };
@@ -256,17 +272,48 @@ fn command_line(windows: bool, cwd: &str, program: &[&str], start: Option<&str>,
             words.extend(start.map(q));
             format!("& {}", words.join(" "))
         };
-        return format!("{cd}{run} # {mark}");
+        return format!("{cd}{run}");
     }
     let q = |s: &str| format!("'{}'", s.replace('\'', r"'\''"));
     if program.is_empty() {
         let cd = if cwd.is_empty() { String::new() } else { format!("cd -- {} 2>/dev/null; ", q(cwd)) };
-        return format!("{cd}exec \"$SHELL\" -l # {mark}");
+        return format!("{cd}exec \"$SHELL\" -l");
     }
     let cd = if cwd.is_empty() { String::new() } else { format!("cd -- {} && ", q(cwd)) };
     let mut words: Vec<String> = program.iter().map(|w| q(w)).collect();
     words.extend(start.map(q));
-    format!("{cd}exec {} # {mark}", words.join(" "))
+    format!("{cd}exec {}", words.join(" "))
+}
+
+/// The terminal's command line: into the folder, then the shell (or the program, started on
+/// `start`), with the mark after it as a comment.
+fn command_line(windows: bool, cwd: &str, program: &[&str], start: Option<&str>, mark: &str) -> String {
+    format!("{} # {mark}", command_body(windows, cwd, program, start))
+}
+
+/// Command line for `/terminal` beside a live microVM session: opens the shell in the session's
+/// folder with `KILN_MICROVM_ID`, `KILN_MICROVM_HARNESS`, and `KILN_MICROVM_WORKDIR` exported and
+/// the mark appended once at the end (never invoking nonexistent `shards exec --member` or
+/// embedding `# {mark}` before closing shell syntax).
+fn microvm_command_line(windows: bool, vm: &str, harness: &str, cwd: &str, program: &[&str], start: Option<&str>, mark: &str) -> String {
+    let guest_cwd = crate::sandbox::isolated::guest_path(cwd).unwrap_or_else(|_| cwd.to_owned());
+    let body = command_body(windows, cwd, program, start);
+    if windows {
+        let q = |s: &str| format!("'{}'", s.replace('\'', "''"));
+        return format!(
+            "$env:KILN_MICROVM_ID={}; $env:KILN_MICROVM_HARNESS={}; $env:KILN_MICROVM_WORKDIR={}; {body} # {mark}",
+            q(vm),
+            q(harness),
+            q(&guest_cwd),
+        );
+    }
+    let q = |s: &str| format!("'{}'", s.replace('\'', r"'\''"));
+    format!(
+        "KILN_MICROVM_ID={} KILN_MICROVM_HARNESS={} KILN_MICROVM_WORKDIR={}; export KILN_MICROVM_ID KILN_MICROVM_HARNESS KILN_MICROVM_WORKDIR; {body} # {mark}",
+        q(vm),
+        q(harness),
+        q(&guest_cwd),
+    )
 }
 
 #[cfg(test)]
@@ -337,5 +384,32 @@ mod tests {
         // What the watcher reloads after: screens only.
         assert_eq!(screen_of(&t("exec 'claude' '/doctor' # kiln-agent:a1:screen:/doctor")).as_deref(), Some("a1"));
         assert_eq!(screen_of(&t("exec \"$SHELL\" -l # kiln-agent:a1:shell")), None);
+    }
+
+    /// P1-2: microVM terminal command lines on Linux, macOS, and Windows have valid shell syntax,
+    /// carry `# {mark}` exactly once at the very end (never before `; fi` or `}`), and never emit
+    /// the nonexistent `shards exec --member` command.
+    #[test]
+    fn microvm_command_lines_have_valid_shell_syntax_on_all_oses() -> anyhow::Result<()> {
+        let unix = microvm_command_line(false, "kiln-r1", "claude", "/home/ada/it's", &[], None, "kiln-agent:a1:shell");
+        assert!(!unix.contains("shards exec"), "{unix}");
+        assert_eq!(unix.matches(" # kiln-agent:a1:shell").count(), 1, "{unix}");
+        assert!(unix.ends_with(" # kiln-agent:a1:shell"), "{unix}");
+        let (before_mark, _) = unix.split_once(" # kiln-agent:a1:shell").ok_or_else(|| anyhow::anyhow!("missing mark"))?;
+        assert!(!before_mark.contains('#'), "comment before end of POSIX command: {unix}");
+        #[cfg(unix)]
+        {
+            let status = std::process::Command::new("sh").args(["-n", "-c", &unix]).status()?;
+            anyhow::ensure!(status.success(), "POSIX sh -n rejected generated command: {unix}");
+        }
+
+        let win = microvm_command_line(true, "kiln-r1", "claude", r"C:\Users\ada\it's", &[], None, "kiln-agent:a1:shell");
+        assert!(!win.contains("shards exec"), "{win}");
+        assert!(win.contains("$env:KILN_MICROVM_WORKDIR='/mnt/c/Users/ada/it''s'"), "{win}");
+        assert_eq!(win.matches(" # kiln-agent:a1:shell").count(), 1, "{win}");
+        assert!(win.ends_with(" # kiln-agent:a1:shell"), "{win}");
+        let (win_before, _) = win.split_once(" # kiln-agent:a1:shell").ok_or_else(|| anyhow::anyhow!("missing mark"))?;
+        assert!(!win_before.contains('#'), "comment before end of PowerShell command: {win}");
+        Ok(())
     }
 }

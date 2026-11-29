@@ -342,6 +342,64 @@ impl HexVms {
         crate::rt::blocking(move || runtime.usage(&id)).await.ok()?.ok()?.started_from
     }
 
+    /// Execute `args` inside live microVM `vm`'s harness member via Hex `exec_member`, returning
+    /// `(exit_code, combined_output)` bounded by `timeout` and `max_bytes`.
+    pub async fn exec(&self, vm: &str, args: Vec<String>, cwd: Option<String>, timeout: Duration, max_bytes: usize) -> Result<(Option<i32>, String), String> {
+        let Some(meter) = self.meter(vm) else {
+            return Err(format!("microVM {vm} is not running"));
+        };
+        let runtime = Arc::clone(&meter.0.runtime);
+        let id = meter.0.id.try_clone().map_err(|e| e.to_string())?;
+        let member = meter.0.member.clone();
+        crate::rt::blocking(move || -> Result<(Option<i32>, String), String> {
+            use std::io::Read as _;
+            let mut program = hex_api::Program::of(&[]);
+            program.args = args;
+            program.cwd = cwd;
+            let stdio = hex_api::Stdio { stdin: None, stdout: None, stderr: None, ask: hex_api::Ask { stdin: false, stdout: true, stderr: true } };
+            let mut proc = runtime.exec_member(&id, &member, program, stdio).map_err(|e| e.to_string())?;
+            let given = proc.streams().map_err(|e| e.to_string())?;
+            let read_pipe = |pipe: Option<_>, cap: usize, name: &'static str| -> Result<std::thread::JoinHandle<Vec<u8>>, String> {
+                std::thread::Builder::new()
+                    .name(name.into())
+                    .spawn(move || {
+                        let mut buf = Vec::new();
+                        if let Some(fd) = pipe {
+                            let file = std::fs::File::from(fd);
+                            let _ = file.take(u64::try_from(cap).unwrap_or(u64::MAX)).read_to_end(&mut buf);
+                        }
+                        buf
+                    })
+                    .map_err(|e| format!("spawning {name} reader thread: {e}"))
+            };
+            let out_t = read_pipe(given.stdout, max_bytes, "kiln-vm-exec-out")?;
+            let err_t = read_pipe(given.stderr, max_bytes, "kiln-vm-exec-err")?;
+            let exited = proc.wait_for(timeout).map_err(|e| e.to_string())?;
+            let code = match exited {
+                Some(hex_api::Exit::Code(c)) => Some(c),
+                Some(_) => None,
+                None => {
+                    let _ = proc.kill();
+                    None
+                }
+            };
+            let mut out = out_t.join().unwrap_or_default();
+            let err = err_t.join().unwrap_or_default();
+            if !err.is_empty() {
+                if !out.is_empty() && !out.ends_with(b"\n") {
+                    out.push(b'\n');
+                }
+                out.extend_from_slice(&err);
+            }
+            if out.len() > max_bytes {
+                out.truncate(max_bytes);
+            }
+            Ok((code, String::from_utf8_lossy(&out).into_owned()))
+        })
+        .await
+        .map_err(|e| format!("{e:#}"))?
+    }
+
     /// [`HexVms::launch_as`] in a box its namer names (the seam's launch, sized).
     pub async fn launch_sized(&self, launch: Launch, size: Option<(u32, u64)>, sign_ins: &[crate::secrets::signin::SignIn]) -> Result<Box<dyn Run>, Refusal> {
         let name = (self.names)().ok_or_else(|| Refusal::Unsupported(UNNAMED.into()))?;

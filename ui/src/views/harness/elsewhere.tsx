@@ -15,10 +15,11 @@ import { useAction } from "@/lib/action";
 import { shownName } from "@/lib/data";
 import { Link } from "@/lib/router";
 import { useSuspenseResource } from "@/lib/resource";
+import { microvmsOn } from "@/views/agentfiles/choose";
 import { useClock } from "./dom";
 import { askPlaces } from "./move";
 
-type Agent = Pick<AgentInfo, "id" | "name" | "target" | "kind" | "kind_name">;
+type Agent = Pick<AgentInfo, "id" | "name" | "target" | "kind" | "kind_name"> & Partial<Pick<AgentInfo, "isolation">>;
 
 /** A machine it can go on on, and the harnesses there it can go on in, its own first. */
 interface Place {
@@ -29,21 +30,27 @@ interface Place {
 
 /** Where `agent` can go on: the other harnesses here, the machines that take it over, and its machine's runner being too old to hand it over. */
 function usePlaces(agent: Agent) {
-  const { byTarget, runners } = useSuspenseResource("harness/move", askPlaces).data;
+  const { byTarget, runners, machines } = useSuspenseResource("harness/move", askPlaces).data;
+  const isolated = Boolean(agent.isolation);
   // Carried into another harness only out of one that's carried too.
-  const carries = (byTarget[agent.target] ?? []).find((k) => k.id === agent.kind)?.switch ?? false;
-  const goesIn = (k: KindInfo) => k.available && (k.id === agent.kind || (carries && Boolean(k.switch)));
-  const here = (byTarget[agent.target] ?? []).filter((k) => k.id !== agent.kind && goesIn(k));
+  const allTargetKinds = byTarget[agent.target] ?? [];
+  const carries = allTargetKinds.find((k) => k.id === agent.kind)?.switch ?? false;
+  const goesIn = (k: KindInfo) => (isolated || k.available) && (k.id === agent.kind || (carries && Boolean(k.switch)));
+  const here = allTargetKinds.filter((k) => k.id !== agent.kind && goesIn(k));
   const machine = agent.target.startsWith("agent:");
   const places: Place[] = machine
     ? runners
-        .filter((r) => r.connected && r.reach && r.fingerprint && `agent:${r.name}` !== agent.target)
-        .map((r) => ({
-          target: `agent:${r.name}`,
-          // The name people know it by (its label); `target` is its key.
-          name: shownName(r),
-          kinds: (byTarget[`agent:${r.name}`] ?? []).filter(goesIn).sort((a, b) => Number(b.id === agent.kind) - Number(a.id === agent.kind)),
-        }))
+        .filter((r) => r.connected && r.reach && r.fingerprint && `agent:${r.name}` !== agent.target && (!isolated || microvmsOn(`agent:${r.name}`, machines).can))
+        .map((r) => {
+          const target = `agent:${r.name}`;
+          const candidateKinds = byTarget[target]?.length ? byTarget[target] : isolated ? allTargetKinds : [];
+          return {
+            target,
+            // The name people know it by (its label); `target` is its key.
+            name: shownName(r),
+            kinds: candidateKinds.filter(goesIn).sort((a, b) => Number(b.id === agent.kind) - Number(a.id === agent.kind)),
+          };
+        })
         .filter((p) => p.kinds.length > 0)
     : [];
   const mine = runners.find((r) => `agent:${r.name}` === agent.target);

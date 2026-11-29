@@ -914,10 +914,10 @@ impl Acp {
         [a.turn.due(), a.flights.next_due(), a.cancel_by, a.stop_by, compact, silent, answer].into_iter().flatten().min()
     }
 
-    /// The sign-in its account's usage limits are read with: Antigravity's, on this machine, the
-    /// method it authenticates with (agy-t3code A52, A55; Google's own where kiln keeps none).
+    /// The sign-in its account's usage limits are read with: Antigravity's, on this machine or in
+    /// its microVM, the method it authenticates with (agy-t3code A52, A55; Google's own where kiln keeps none).
     fn quota(&self) -> Option<kiln_ci::agy::Method> {
-        if !self.agy() || !self.local {
+        if !self.agy() {
             return None;
         }
         kiln_ci::agy::Method::parse(self.sign_in.as_deref().unwrap_or(kiln_ci::agy::Method::OauthPersonal.id()))
@@ -986,11 +986,15 @@ impl Acp {
     }
 
     fn request(&mut self, core: &mut Core, kind: Pending, method: &str, params: Value) {
+        self.request_with_images(core, kind, method, params, Vec::new());
+    }
+
+    fn request_with_images(&mut self, core: &mut Core, kind: Pending, method: &str, params: Value, images: Vec<(String, String)>) {
         self.next_id += 1;
         self.pending.insert(self.next_id, kind);
         // Antigravity's has its keys in upstream's order (agy-t3code A60).
         let line = if self.agy() { wire::request(self.next_id, method, params) } else { json!({"jsonrpc": "2.0", "id": self.next_id, "method": method, "params": params}) };
-        core.write(&line);
+        core.write_with_images(&line, images);
     }
 
     /// A request of Antigravity's wire, with the time agy has to answer it where it has one (A61).
@@ -1394,7 +1398,7 @@ impl Acp {
                     self.change(core, id, value);
                 }
             }
-            Command::StopTask { .. } | Command::StopTasks | Command::Restart | Command::ForceStop | Command::Snapshot | Command::MoveTo { .. } | Command::Moving { .. } | Command::HandedOver { .. } | Command::OwnEdits { .. } | Command::RemoveTask { .. } | Command::Override { .. } | Command::Agentenv { .. } | Command::Reset { .. } => {}
+            Command::StopTask { .. } | Command::StopTasks | Command::Restart | Command::ForceStop | Command::Snapshot | Command::MoveTo { .. } | Command::Moving { .. } | Command::HandedOver { .. } | Command::OwnEdits { .. } | Command::RemoveTask { .. } | Command::Override { .. } | Command::Agentenv { .. } | Command::Reset { .. } | Command::MoveIsolation { .. } => {}
             // A pause's commands are the session's (`harness::pause`).
             Command::Resume | Command::AutoResume { .. } | Command::PauseAt { .. } | Command::MaxSubagents { .. } | Command::MoveOnLimit { .. } | Command::LimitHold { .. } | Command::Pause { task: None, .. } | Command::Perms { task: None, .. } | Command::Branch { .. } => {}
             Command::Pause { on, task: Some(task) } => self.pause_subagent(core, &task, on),
@@ -2783,14 +2787,22 @@ impl Acp {
         if !m.text.is_empty() {
             blocks.push(json!({"type": "text", "text": m.text}));
         }
+        let mut pending_images: Vec<(String, String)> = Vec::new();
         for a in &m.attachments {
             if a.is_image() && self.images && !a.data_base64.is_empty() {
                 blocks.push(json!({"type": "image", "mimeType": a.mime, "data": a.data_base64}));
+            } else if a.is_image()
+                && self.images
+                && let Some(p) = &a.path
+            {
+                let idx = blocks.len();
+                blocks.push(json!({"type": "image", "mimeType": a.mime, "data": ""}));
+                pending_images.push((format!("/params/prompt/{idx}/data"), p.clone()));
             } else if let Some(p) = &a.path {
                 blocks.push(json!({"type": "resource_link", "uri": format!("file://{p}"), "name": a.name, "mimeType": a.mime}));
             }
         }
-        self.request(core, Pending::Prompt(m.id.clone()), "session/prompt", json!({"sessionId": s, "prompt": blocks}));
+        self.request_with_images(core, Pending::Prompt(m.id.clone()), "session/prompt", json!({"sessionId": s, "prompt": blocks}), pending_images);
         if self.prompting.is_none() {
             self.prompting = Some(m.id.clone());
             core.state.turn_started = Some(Core::now());

@@ -265,10 +265,15 @@ mod tests {
         let (served, folder) = served_project(&spec, cwd, &harness).map_err(anyhow::Error::msg)?.ok_or_else(|| anyhow::anyhow!("its workspace's volume isn't served"))?;
         assert_eq!(served.at, "/mnt/c/Users/ada/proj", "its volume, where its microVM sees the folder it lies over");
         assert_eq!(folder, "/mnt/c/Users/ada/proj/crates/kiln", "its working folder, at the same place in it");
-        // A session working on a share, which its microVM sees nowhere: each of its paths said as it is.
+        // A session working on a valid Windows UNC share maps beneath `/mnt/unc/<server>/<share>/…`
+        // (matching `isolated::guest_path`); different shares remain unchanged.
         let on_share = Spec { kind: "codex".into(), cwd: Some(r"\\server\share\repo".into()), isolation: Some(Isolation::microvm()), ..Spec::default() };
         let seen = Seen::of(&on_share);
-        for (path, told) in [(r"\\?\UNC\SERVER\Share\repo\x", r"\\?\UNC\SERVER\Share\repo\x"), ("//server/share/repo", "//server/share/repo"), (r"\\server\other\repo", r"\\server\other\repo")] {
+        for (path, told) in [
+            (r"\\?\UNC\SERVER\Share\repo\x", "/mnt/unc/server/share/repo/x"),
+            ("//server/share/repo", "/mnt/unc/server/share/repo"),
+            (r"\\server\other\repo", r"\\server\other\repo"),
+        ] {
             assert_eq!(said(seen.as_ref(), path), told, "{path}");
         }
         Ok(())

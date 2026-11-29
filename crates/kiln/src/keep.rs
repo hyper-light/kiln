@@ -31,6 +31,9 @@ use arc_swap::ArcSwapOption;
 struct Place {
     newest: ArcSwapOption<Vec<u8>>,
     synced: bool,
+    /// Serializes disk writes for this file so `write_each` and `flush` never race on `<file>.part`,
+    /// and `flush` always waits for an in-flight write to complete before returning.
+    writing: crate::turn::Gate,
 }
 
 /// The writer's ends: each kept file's place, and the paths whose bytes wait, in the order they came. The paths'
@@ -67,7 +70,7 @@ fn keep(path: PathBuf, bytes: Vec<u8>, synced: bool) {
     });
     let place = match keeper.places.load().get(&path) {
         Some(p) => Arc::clone(p),
-        None => keeper.places.update(|m| Arc::clone(m.entry(path.clone()).or_insert_with(|| Arc::new(Place { newest: ArcSwapOption::empty(), synced })))),
+        None => keeper.places.update(|m| Arc::clone(m.entry(path.clone()).or_insert_with(|| Arc::new(Place { newest: ArcSwapOption::empty(), synced, writing: crate::turn::Gate::one() })))),
     };
     crate::memory::owners::KEEP_WAITING.add(bytes.len());
     match place.newest.swap(Some(Arc::new(bytes))) {
@@ -88,7 +91,10 @@ fn keep(path: PathBuf, bytes: Vec<u8>, synced: bool) {
 async fn write_each(rx: crate::memory::queue::Receiver<PathBuf>) {
     while let Ok(path) = rx.recv().await {
         let Some(keeper) = KEEPER.get() else { return };
-        let Some((bytes, synced)) = keeper.places.load().get(&path).and_then(|p| p.newest.swap(None).map(|b| (b, p.synced))) else { continue };
+        let Some(place) = keeper.places.load().get(&path).cloned() else { continue };
+        let _turn = place.writing.turn().await;
+        let Some(bytes) = place.newest.swap(None) else { continue };
+        let synced = place.synced;
         let shown = path.display().to_string();
         let len = bytes.len();
         let written = crate::rt::blocking(move || if synced { crate::sync::group::save_atomic(&path, &bytes).map_err(anyhow::Error::from) } else { write(&path, &bytes) }).await;
@@ -102,27 +108,29 @@ async fn write_each(rx: crate::memory::queue::Receiver<PathBuf>) {
 
 /// Flushes every pending kept file synchronously to disk (fsync + directory sync) on graceful
 /// shutdown so the newest metadata (`names.json`, `holders.json`, mirrors, etc.) is never lost.
+/// Waits for any in-flight `write_each` write per file before writing any remaining snapshot,
+/// eliminating both early-exit loss and concurrent `<file>.part` rename races.
 pub async fn flush() {
     let Some(keeper) = KEEPER.get() else { return };
-    let pending: Vec<(PathBuf, Arc<Vec<u8>>)> = keeper
+    let entries: Vec<(PathBuf, Arc<Place>)> = keeper
         .places
         .load()
         .iter()
-        .filter_map(|(path, place)| place.newest.swap(None).map(|bytes| (path.clone(), bytes)))
+        .map(|(path, place)| (path.clone(), Arc::clone(place)))
         .collect();
-    if pending.is_empty() {
-        return;
-    }
-    let _ = crate::rt::blocking(move || {
-        for (path, bytes) in pending {
-            let len = bytes.len();
-            if let Err(e) = crate::sync::group::save_atomic(&path, &bytes) {
-                tracing::warn!(path = %path.display(), error = %format!("{e:#}"), "couldn't flush a kept file on shutdown");
-            }
-            crate::memory::owners::KEEP_WAITING.sub(len);
+    for (path, place) in entries {
+        let _turn = place.writing.turn().await;
+        let Some(bytes) = place.newest.swap(None) else { continue };
+        let len = bytes.len();
+        let shown = path.display().to_string();
+        let written = crate::rt::blocking(move || crate::sync::group::save_atomic(&path, &bytes)).await;
+        match written {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => tracing::warn!(path = %shown, error = %format!("{e:#}"), "couldn't flush a kept file on shutdown"),
+            Err(e) => tracing::warn!(path = %shown, error = %format!("{e:#}"), "couldn't flush a kept file on shutdown"),
         }
-    })
-    .await;
+        crate::memory::owners::KEEP_WAITING.sub(len);
+    }
 }
 
 /// Tests: whether the file at `path` has a place with the writer (it was kept through it), and whether that
@@ -213,6 +221,27 @@ mod tests {
             let plain = dir.path().join("plain.json");
             later(plain.clone(), b"{}".to_vec());
             anyhow::ensure!(kept_through(&plain) == Some(false));
+            Ok(())
+        })
+    }
+
+    /// Bugbash #15 / P1-3: `flush()` serializes with any in-flight `write_each` task on the same
+    /// file and leaves the exact latest snapshot on disk with no leftover `.part` temp file.
+    #[test]
+    fn flush_waits_for_in_flight_write_and_leaves_latest_snapshot() -> anyhow::Result<()> {
+        crate::rt::block_on(async {
+            let dir = tempfile::tempdir()?;
+            let file = dir.path().join("flush-race.json");
+            for round in 0..40u32 {
+                let want = format!("{{\"round\":{round},\"final\":true}}").into_bytes();
+                later(file.clone(), format!("{{\"round\":{round},\"final\":false}}").into_bytes());
+                later(file.clone(), want.clone());
+                flush().await;
+                let on_disk = std::fs::read(&file)?;
+                anyhow::ensure!(on_disk == want, "round {round}: got {:?}, want {:?}", String::from_utf8_lossy(&on_disk), String::from_utf8_lossy(&want));
+            }
+            let left: Vec<String> = std::fs::read_dir(dir.path())?.filter_map(|e| e.ok().map(|e| e.file_name().to_string_lossy().into_owned())).collect();
+            anyhow::ensure!(left == ["flush-race.json"], "unexpected leftover files: {left:?}");
             Ok(())
         })
     }

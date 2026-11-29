@@ -743,12 +743,27 @@ pub async fn make(name: &str, over: &Path) -> anyhow::Result<Made> {
 
 /// A new workspace `name` laid over `over` with no mount (kiln goal 01a1ec34599974448f6b7663ddb07001): an isolated
 /// session's, whose microVM Slates serves the volume itself over Slates' own virtio-fs device (`crate::sandbox::served`),
-/// so nothing of it is on this machine's disk or in its mount table. Its `mount` is empty.
+/// so nothing of it is on this machine's disk or in its mount table. Its `mount` is empty. On a runner in kiln's Slates
+/// fleet it uses the same fleet-replicated captured base and `held_across_fleet` path as [`make`] so microVM workspaces
+/// move between runners as plain volumes.
 pub async fn make_unmounted(name: &str, over: &Path) -> anyhow::Result<Made> {
     ensure_up().await?;
-    let spec = VolumeSpec::overlay(name, over, volume_max());
-    let id = call_grouped("volume create", move |i| i.provision(&spec).map(|made| made.volume())).await?;
-    Ok(Made { volume: slates_api::volume_id_text(id), name: name.to_owned(), mount: String::new(), base: None })
+    let (id, base) = provision(name, over, in_fleet().await).await?;
+    let volume = slates_api::volume_id_text(id);
+    if base.is_some()
+        && let Err(failed) = held_across_fleet(id).await
+    {
+        match call("volume destroy", move |i| i.destroy(id)).await {
+            Ok(()) => {
+                if let Some(base) = &base {
+                    release_base(base, id).await;
+                }
+            }
+            Err(gone) => tracing::warn!(%volume, error = %format!("{gone:#}"), "an unmounted workspace that couldn't be shared across the fleet stayed"),
+        }
+        return Err(failed);
+    }
+    Ok(Made { volume, name: name.to_owned(), mount: String::new(), base })
 }
 
 /// A workspace's volume `name` over folder `over`, unmounted (K5): with `captured`, a clone of the folder's captured base

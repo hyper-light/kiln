@@ -239,7 +239,20 @@ impl Dirs {
     /// Session `spec`'s: a microVM's when it's held in one ([`Self::microvm`]), else this
     /// machine's.
     pub fn of(spec: &super::session::Spec) -> Option<Self> {
-        if spec.isolation.is_some() { Self::microvm(&spec.env) } else { Some(Self::here(&spec.env)) }
+        Self::of_in(spec, None)
+    }
+
+    /// [`Self::of`], resolving a microVM's per-person volume layout under `homes` (`<state>/homes`)
+    /// when `spec.env` does not already carry its host-side home paths.
+    pub fn of_in(spec: &super::session::Spec, homes: Option<&Path>) -> Option<Self> {
+        if spec.isolation.is_some() {
+            Self::microvm(&spec.env).or_else(|| {
+                let env = homes.and_then(|root| super::isolated::home::host_env_for(root, spec))?;
+                Self::microvm(&env)
+            })
+        } else {
+            Some(Self::here(&spec.env))
+        }
     }
 
     /// Those of a machine whose home is `home`, from `env` alone (a test's).
@@ -504,31 +517,42 @@ fn claude_memory_elsewhere(dirs: &Dirs, cwd: &str) -> Option<String> {
     claude_setting(dirs, cwd, "autoMemoryDirectory", false)
 }
 
-/// Claude Code's auto memory of the project `cwd` is in.
-fn claude_memory(dirs: &Dirs, cwd: &str) -> PathBuf {
-    let base = claude_project_base(Path::new(cwd));
-    super::handoff::claude_project_dir(&dirs.claude(), &base.to_string_lossy()).join("memory")
+/// Claude Code's auto memory of the project `host_cwd` is in, keyed by the guest path `guest_cwd`
+/// (with any discovered repo/worktree root mapped through `guest_path` when `dirs.linux`, P1-8).
+fn claude_memory(dirs: &Dirs, host_cwd: &str, guest_cwd: &str) -> PathBuf {
+    let base = claude_project_base(Path::new(host_cwd));
+    let key = if dirs.linux {
+        if base == Path::new(host_cwd) {
+            guest_cwd.to_owned()
+        } else {
+            let base_str = base.to_string_lossy().into_owned();
+            crate::sandbox::isolated::guest_path(&base_str).unwrap_or(base_str)
+        }
+    } else {
+        base.to_string_lossy().into_owned()
+    };
+    super::handoff::claude_project_dir(&dirs.claude(), &key).join("memory")
 }
 
-fn claude_files(dirs: &Dirs, session: Option<&str>, cwd: &str, transcript: &[String], out: &mut Vec<Found>, left: &mut Vec<String>) {
+fn claude_files(dirs: &Dirs, session: Option<&str>, host_cwd: &str, guest_cwd: &str, transcript: &[String], out: &mut Vec<Found>, left: &mut Vec<String>) {
     let config = dirs.claude();
     if let Some(s) = session {
         // Beside its transcript, wherever that is.
-        let beside = super::transcript::find(&config, s).and_then(|t| t.parent().map(|d| d.join(s))).unwrap_or_else(|| super::handoff::claude_project_dir(&config, cwd).join(s));
+        let beside = super::transcript::find(&config, s).and_then(|t| t.parent().map(|d| d.join(s))).unwrap_or_else(|| super::handoff::claude_project_dir(&config, guest_cwd).join(s));
         walk(&beside, Root::ClaudeSession, &|_| false, out);
         walk(&config.join("file-history").join(s), Root::ClaudeHistory, &|_| false, out);
         walk(&config.join("tasks").join(s), Root::ClaudeTasks, &|_| false, out);
         walk(&config.join("todos"), Root::ClaudeTodos, &|p| !todo_of(p, s), out);
         // Plans kept in the project (`plansDirectory`) go with it.
         let slugs = plan_slugs(transcript);
-        if !slugs.is_empty() && claude_setting(dirs, cwd, "plansDirectory", true).is_none() {
+        if !slugs.is_empty() && claude_setting(dirs, host_cwd, "plansDirectory", true).is_none() {
             walk(&config.join("plans"), Root::ClaudePlans, &|p| !plan_of(p, &slugs), out);
         }
     }
-    match claude_memory_elsewhere(dirs, cwd) {
+    match claude_memory_elsewhere(dirs, host_cwd) {
         Some(at) => left.push(format!("Claude Code's memory, which it keeps in {at} there")),
         // A team's memory is Claude Code's to bring from the team's own store.
-        None => walk(&claude_memory(dirs, cwd), Root::ClaudeMemory, &|p| p == "team" || p.starts_with("team/"), out),
+        None => walk(&claude_memory(dirs, host_cwd, guest_cwd), Root::ClaudeMemory, &|p| p == "team" || p.starts_with("team/"), out),
     }
 }
 
@@ -580,11 +604,15 @@ fn goal_of(o: &Objective) -> Option<Goal> {
 }
 
 /// The folder Gemini CLI keys a project by: its path, resolved, without a trailing separator (in
-/// lower case on Windows).
-fn gemini_key(cwd: &str) -> String {
+/// lower case on Windows host sessions, never for Linux microVM guests; P1-8).
+fn gemini_key_for(cwd: &str, linux: bool) -> String {
     let p = lexical(Path::new(cwd)).to_string_lossy().into_owned();
     let p = if p.len() > 1 { p.trim_end_matches(['/', '\\']).to_owned() } else { p };
-    if cfg!(windows) { p.to_lowercase() } else { p }
+    if cfg!(windows) && !linux { p.to_lowercase() } else { p }
+}
+
+fn gemini_key(cwd: &str) -> String {
+    gemini_key_for(cwd, false)
 }
 
 /// The folder a Gemini CLI project's marker (`<base>/<id>/.project_root`) names.
@@ -686,15 +714,27 @@ fn instructions(kind: &str, dirs: &Dirs) -> Option<String> {
 /// what a move carries. `transcript`: Claude Code's record of the session (the plans it names);
 /// `objective`: the goal it pursues as kiln saw it (Codex's, should its database not say).
 pub fn pack(kind: &str, dirs: &Dirs, session: Option<&str>, cwd: &str, transcript: &[String], objective: Option<&Objective>) -> Home {
-    pack_within(kind, dirs, session, cwd, transcript, objective, (MAX_FILE, MAX_TOTAL))
+    pack_for(kind, dirs, session, cwd, cwd, transcript, objective)
 }
 
-fn pack_within(kind: &str, dirs: &Dirs, session: Option<&str>, cwd: &str, transcript: &[String], objective: Option<&Objective>, (max_file, max_total): (u64, u64)) -> Home {
+/// [`pack`] with distinct host path `host_cwd` (for filesystem probes like `.git` / `.claude/settings*.json`)
+/// and harness guest path `guest_cwd` (for project key derivation inside Linux microVMs; P1-8).
+pub fn pack_for(kind: &str, dirs: &Dirs, session: Option<&str>, host_cwd: &str, guest_cwd: &str, transcript: &[String], objective: Option<&Objective>) -> Home {
+    pack_within_for(kind, dirs, session, host_cwd, guest_cwd, transcript, objective, (MAX_FILE, MAX_TOTAL))
+}
+
+#[cfg(test)]
+fn pack_within(kind: &str, dirs: &Dirs, session: Option<&str>, cwd: &str, transcript: &[String], objective: Option<&Objective>, limits: (u64, u64)) -> Home {
+    pack_within_for(kind, dirs, session, cwd, cwd, transcript, objective, limits)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn pack_within_for(kind: &str, dirs: &Dirs, session: Option<&str>, host_cwd: &str, guest_cwd: &str, transcript: &[String], objective: Option<&Objective>, (max_file, max_total): (u64, u64)) -> Home {
     let session = session.filter(|s| plain(s));
     let mut home = Home::default();
     let mut found = Vec::new();
     match kind {
-        "claude" => claude_files(dirs, session, cwd, transcript, &mut found, &mut home.left),
+        "claude" => claude_files(dirs, session, host_cwd, guest_cwd, transcript, &mut found, &mut home.left),
         "codex" => {
             let codex = dirs.codex();
             walk(&codex.join("memories"), Root::CodexMemories, &|p| p == "raw_memories.md", &mut found);
@@ -706,7 +746,7 @@ fn pack_within(kind: &str, dirs: &Dirs, session: Option<&str>, cwd: &str, transc
         }
         "gemini" => {
             let gemini = dirs.gemini();
-            if let Some(id) = gemini_known(&gemini, &gemini_key(cwd)) {
+            if let Some(id) = gemini_known(&gemini, &gemini_key_for(guest_cwd, dirs.linux)) {
                 walk(&gemini.join("tmp").join(id).join("memory"), Root::GeminiMemory, &|_| false, &mut found);
             }
         }
@@ -737,16 +777,16 @@ fn pack_within(kind: &str, dirs: &Dirs, session: Option<&str>, cwd: &str, transc
     home
 }
 
-/// Where `root`'s files go on this machine, for session `session` working in `cwd`; else why not.
-fn place(root: Root, dirs: &Dirs, session: Option<&str>, cwd: &str) -> Result<PathBuf, String> {
+/// Where `root`'s files go on this machine, for session `session` working in `host_cwd` (seen as `guest_cwd`); else why not.
+fn place(root: Root, dirs: &Dirs, session: Option<&str>, host_cwd: &str, guest_cwd: &str) -> Result<PathBuf, String> {
     let config = dirs.claude();
     let own = |dir: PathBuf| session.map(|s| dir.join(s)).ok_or_else(|| "it has no session of its own here".to_owned());
     match root {
-        Root::ClaudeMemory => match claude_memory_elsewhere(dirs, cwd) {
+        Root::ClaudeMemory => match claude_memory_elsewhere(dirs, host_cwd) {
             Some(at) => Err(format!("this machine keeps Claude Code's memory in {at}")),
-            None => Ok(claude_memory(dirs, cwd)),
+            None => Ok(claude_memory(dirs, host_cwd, guest_cwd)),
         },
-        Root::ClaudeSession => own(super::handoff::claude_project_dir(&config, cwd)),
+        Root::ClaudeSession => own(super::handoff::claude_project_dir(&config, guest_cwd)),
         Root::ClaudeHistory => own(config.join("file-history")),
         Root::ClaudeTasks => own(config.join("tasks")),
         Root::ClaudeTodos => Ok(config.join("todos")),
@@ -755,7 +795,7 @@ fn place(root: Root, dirs: &Dirs, session: Option<&str>, cwd: &str) -> Result<Pa
         Root::CodexNotes => Ok(dirs.codex().join("memories_extensions")),
         Root::GeminiMemory => {
             let gemini = dirs.gemini();
-            gemini_claim(&gemini, &gemini_key(cwd)).map(|id| gemini.join("tmp").join(id).join("memory")).ok_or_else(|| "Gemini CLI's projects here couldn't take it".to_owned())
+            gemini_claim(&gemini, &gemini_key_for(guest_cwd, dirs.linux)).map(|id| gemini.join("tmp").join(id).join("memory")).ok_or_else(|| "Gemini CLI's projects here couldn't take it".to_owned())
         }
         Root::AntigravityKnowledge => Ok(dirs.antigravity().1.join("knowledge")),
         Root::GooseMemory => Ok(dirs.goose().join("memory")),
@@ -1064,6 +1104,13 @@ fn gemini_chat_in(chats: &Path, session: &str) -> Option<PathBuf> {
 /// isn't on this machine, the session works in the home folder, and the project's memory stays
 /// where it was). What it did, in words, for the session's timeline.
 pub fn install(home: &Home, kind: &str, dirs: &Dirs, session: Option<&str>, cwd: &str, from: &str, folder: bool) -> Vec<String> {
+    install_for(home, kind, dirs, session, cwd, cwd, from, folder)
+}
+
+/// [`install`] with distinct host path `host_cwd` (for `.git` / `.claude/settings*.json` probes on
+/// the host) and guest path `guest_cwd` (for project key derivation inside Linux microVMs; P1-8).
+#[allow(clippy::too_many_arguments)]
+pub fn install_for(home: &Home, kind: &str, dirs: &Dirs, session: Option<&str>, host_cwd: &str, guest_cwd: &str, from: &str, folder: bool) -> Vec<String> {
     let session = session.filter(|s| plain(s));
     let mut places: HashMap<Root, Result<PathBuf, String>> = HashMap::new();
     let mut tally: BTreeMap<Root, Tally> = BTreeMap::new();
@@ -1086,7 +1133,7 @@ pub fn install(home: &Home, kind: &str, dirs: &Dirs, session: Option<&str>, cwd:
             continue;
         }
         let first = !places.contains_key(&f.root);
-        let dir = match places.entry(f.root).or_insert_with(|| place(f.root, dirs, session, cwd)) {
+        let dir = match places.entry(f.root).or_insert_with(|| place(f.root, dirs, session, host_cwd, guest_cwd)) {
             Ok(d) => d.clone(),
             // Said once for all of its files.
             Err(why) => {
@@ -1396,7 +1443,7 @@ mod tests {
         let cwd = cwd.to_string_lossy().into_owned();
         let env = vec![("CLAUDE_CONFIG_DIR".to_owned(), config.to_string_lossy().into_owned())];
         let dirs = Dirs::at(t.path(), &env);
-        let memory = claude_memory(&dirs, &cwd);
+        let memory = claude_memory(&dirs, &cwd, &cwd);
         put(&memory.join("MEMORY.md"), "- [A](a.md) — a\n")?;
         put(&memory.join("a.md"), &"a".repeat(100))?;
         put(&config.join("tasks").join("s1").join("1.json"), &"t".repeat(100))?;
@@ -1472,6 +1519,36 @@ mod tests {
         let dirs = Dirs::at(t.path(), &[("CODEX_HOME".into(), t.path().join("none").to_string_lossy().into_owned())]);
         let home = pack("codex", &dirs, Some("th1"), "/w", &[], Some(&seen));
         assert_eq!(home.goal, Some(Goal { objective: "ship it".into(), status: "paused".into(), token_budget: None }));
+        Ok(())
+    }
+
+    /// P1-8: `gemini_key_for` preserves case for Linux microVM guests even on Windows hosts, and
+    /// `pack_for` / `install_for` probe `.git` on `host_cwd` while keying Claude memory under `guest_cwd`.
+    #[test]
+    fn p1_8_microvm_home_uses_host_cwd_for_git_and_guest_cwd_for_keys() -> anyhow::Result<()> {
+        assert_eq!(gemini_key_for("/mnt/c/Src/MyApp/", true), "/mnt/c/Src/MyApp");
+        let t = tempfile::tempdir()?;
+        let repo = t.path().join("repo");
+        let sub = repo.join("sub");
+        std::fs::create_dir_all(repo.join(".git"))?;
+        std::fs::create_dir_all(&sub)?;
+        let vm_home = t.path().join("vm-home");
+        std::fs::create_dir_all(&vm_home)?;
+        let dirs = Dirs::microvm(&[("HOME".into(), vm_home.to_string_lossy().into_owned())]).ok_or_else(|| anyhow::anyhow!("microvm dirs"))?;
+        let repo_guest = crate::sandbox::isolated::guest_path(&repo.to_string_lossy()).map_err(anyhow::Error::msg)?;
+        let sub_guest = crate::sandbox::isolated::guest_path(&sub.to_string_lossy()).map_err(anyhow::Error::msg)?;
+        // Memory sits under the repo root's guest key, even when working in `sub`.
+        let mem = super::super::handoff::claude_project_dir(&dirs.claude(), &repo_guest).join("memory");
+        std::fs::create_dir_all(&mem)?;
+        std::fs::write(mem.join("MEMORY.md"), "remembered\n")?;
+        let packed = pack_for("claude", &dirs, None, &sub.to_string_lossy(), &sub_guest, &[], None);
+        assert_eq!(packed.files.len(), 1, "should discover .git on host_cwd and pack memory under repo guest key");
+        let dest_home = t.path().join("dest-home");
+        std::fs::create_dir_all(&dest_home)?;
+        let dest_dirs = Dirs::microvm(&[("HOME".into(), dest_home.to_string_lossy().into_owned())]).ok_or_else(|| anyhow::anyhow!("dest dirs"))?;
+        let _ = install_for(&packed, "claude", &dest_dirs, None, &sub.to_string_lossy(), &sub_guest, "box1", true);
+        let installed = super::super::handoff::claude_project_dir(&dest_dirs.claude(), &repo_guest).join("memory").join("MEMORY.md");
+        assert_eq!(std::fs::read_to_string(&installed)?, "remembered\n");
         Ok(())
     }
 }

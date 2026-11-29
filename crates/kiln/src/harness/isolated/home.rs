@@ -295,6 +295,13 @@ impl Layout {
             "claude" => dir("CLAUDE_CONFIG_DIR")?,
             "codex" => dir("CODEX_HOME")?,
             "devin" => format!("{}/devin/cli", dir("XDG_DATA_HOME")?),
+            "antigravity" => format!("{}/kiln/providers/antigravity", dir("XDG_STATE_HOME")?),
+            "cursor" => self.in_home(".cursor"),
+            "gemini" => format!("{}/.gemini", dir("GEMINI_CLI_HOME")?),
+            "goose" => format!("{}/goose", dir("XDG_DATA_HOME")?),
+            "pi" => self.in_home(".pi"),
+            "opencode" => format!("{}/opencode", dir("XDG_DATA_HOME")?),
+            "amp" => format!("{}/amp", dir("XDG_DATA_HOME")?),
             _ => return None,
         };
         self.volumes.iter().any(|v| beneath_or_at(&guest, v)).then_some(guest)
@@ -429,6 +436,19 @@ pub fn of_kilns(root: &Path, person: &str, harness: &str) -> Result<Option<Layou
     let Some(b) = crate::agentfiles::builtin::ALL.iter().find(|b| b.harness == harness) else { return Ok(None) };
     let (volumes, env) = of_builtin(b);
     Layout::new(root, person, harness, &volumes, &env).map(Some)
+}
+
+/// Host-side view of an isolated session's harness environment under `root` (`<state>/homes`),
+/// used when reading or installing transcripts, memories, or provider configs on the host
+/// (`moving::record`, `moving::install_in`, `homes::Dirs::of_in`, `session.rs`).
+pub fn host_env_for(root: &Path, spec: &crate::harness::session::Spec) -> Option<Vec<(String, String)>> {
+    let person = spec.isolation.as_ref()?.person.as_deref()?;
+    if let Ok(Some(layout)) = of_kilns(root, person, &spec.kind) {
+        return Some(layout.host_env());
+    }
+    let home = format!("/home/{}", spec.kind);
+    let volumes = [home.clone()];
+    Layout::new(root, person, &spec.kind, &volumes, &[("HOME".to_owned(), home)]).ok().map(|l| l.host_env())
 }
 
 #[cfg(test)]
@@ -593,7 +613,13 @@ mod tests {
         assert_eq!(kilns("claude")?.as_deref(), Some("/home/claude/.claude"));
         assert_eq!(kilns("codex")?.as_deref(), Some("/home/codex/.codex"));
         assert_eq!(kilns("devin")?.as_deref(), Some("/home/devin/.local/share/devin/cli"));
-        assert_eq!(kilns("goose")?, None, "no history reads Goose's");
+        assert_eq!(kilns("goose")?.as_deref(), Some("/home/goose/.local/share/goose"));
+        assert_eq!(kilns("antigravity")?.as_deref(), Some("/home/antigravity/.local/state/kiln/providers/antigravity"));
+        assert_eq!(kilns("cursor")?.as_deref(), Some("/home/cursor/.cursor"));
+        assert_eq!(kilns("gemini")?.as_deref(), Some("/home/gemini/.gemini"));
+        assert_eq!(kilns("pi")?.as_deref(), Some("/home/pi/.pi"));
+        assert_eq!(kilns("opencode")?.as_deref(), Some("/home/opencode/.local/share/opencode"));
+        assert_eq!(kilns("amp")?.as_deref(), Some("/home/amp/.local/share/amp"));
         let own = Layout::new(r, "owner", "claude", &vols(&["/data"]), &env(&[("HOME", "/tmp"), ("CLAUDE_CONFIG_DIR", "/data/claude")]))?;
         assert_eq!(own.kept_in().as_deref(), Some("/data/claude"));
         let scratch = Layout::new(r, "owner", "claude", &vols(&["/data"]), &env(&[("XDG_CONFIG_HOME", "/data/x")]))?;

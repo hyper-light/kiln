@@ -90,6 +90,18 @@ the machine's network) is replaced by an Agentfile image's members.
   never left to sign in itself there: Hex's microVMs, which grant a sign-in only as a box is made,
   refuse it until their swap call carries one (`sandbox::Microvms::swap`). Other harnesses sign in
   themselves: Shards has no profile of their CLIs' sign-ins.
+- **Runner-to-runner moves**: isolated agents move between microVM-capable runners over reach,
+  carrying their conversation, per-person harness home, target placement claim, custom Agentfile /
+  build secrets / egress ceiling, and (in a Slates fleet) their unmounted fleet-replicated Slates
+  workspace volume (`harness::relocate`, `harness::moving`, `workspace::slates::make_unmounted`).
+- **Credentials & sign-in**: Claude Code, Codex, and Goose OAuth sign-ins are captured outside the
+  microVM (`secrets::signin`, `secrets::lessor`), and `agentenv` secret variables are delivered as
+  run-scoped environment / broker-leased credentials across all 10 harnesses without persisting
+  values in `Spec`/`State` or images.
+- **Git worktrees, `gitsign`, and in-VM execution**: linked worktrees mount their common git dir
+  with `GIT_COMMON_DIR`/`GIT_DIR`/`GIT_WORK_TREE` and `extensions.relativeWorktrees=true` without
+  mutating host `.git` files; `gitsign` applies inside microVMs; CLI `Effect::Run`, `Effect::Kill`,
+  and loopback `Effect::Fetch` execute inside the live microVM via `HexVms::exec`.
 - **Its stdio are the member's streams.** The seam's run is the `Duplex` its session drives
   (`crate::proc::duplex_of_run`, `sandbox::held`): what the adapter writes reaches the member's stdin in
   order, the end of its stdin is the member's, what the member writes fills its stdout and stderr, and

@@ -80,8 +80,15 @@ fn limit(w: Window, account: &str) -> Limit {
 /// The read `Effect::AgyLimits` asks for, off the event loop: its result as [`landed`] takes it, and the job it comes
 /// back under.
 pub async fn answer(method: &str, fresh: bool) -> (String, String) {
+    answer_in(None, method, fresh).await
+}
+
+/// [`answer`], reading from `profile_dir` (for isolated microVM sessions) when supplied, else this
+/// machine's Antigravity profile.
+pub async fn answer_in(profile_dir: Option<&str>, method: &str, fresh: bool) -> (String, String) {
+    let profile_path = profile_dir.map_or_else(profile, str::to_owned);
     let (found, dropped) = match Method::parse(method).and_then(Google::of) {
-        Some(google) => limits(&profile(), google, fresh).await,
+        Some(google) => limits(&profile_path, google, fresh).await,
         None => (Limits::failed(crate::util::now_ms()), 0),
     };
     (format!("{JOB}:{dropped}"), serde_json::to_string(&found).unwrap_or_default())

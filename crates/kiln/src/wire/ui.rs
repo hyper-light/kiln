@@ -203,6 +203,8 @@ pub enum SessionFrame {
         has_more: bool,
         oversized: bool,
     },
+    /// Bugbash #15: the session was archived cleanly without permanently closing it.
+    Archived,
 }
 
 impl SessionFrame {
@@ -213,6 +215,7 @@ impl SessionFrame {
         match u {
             Update::Open { info, .. } => SessionFrame::Open { info: json(serde_json::to_value(info)), born: None, window: None },
             Update::Closed => SessionFrame::Closed,
+            Update::Archived => SessionFrame::Archived,
             Update::State { state } => SessionFrame::State { state: json(serde_json::to_value(state)) },
             Update::Meta { meta } => SessionFrame::Meta { meta: json(serde_json::to_value(meta)) },
             Update::Events { events } => SessionFrame::Events { events: events.iter().map(|e| json(serde_json::to_value(e))).collect() },
@@ -479,7 +482,15 @@ pub fn session_up(text: &str) -> Result<SessionUp, Unreadable> {
     let new = |id, refused| Unreadable { id, bare: false, refused };
     match o.get("t") {
         None if o.contains_key("target") => Err(Unreadable { id: None, bare: true, refused: Refused::malformed("command", "a directed command requires a request envelope") }),
-        None => tagged(Value::Object(o), "type", "command").map(SessionUp::Bare).map_err(|refused| Unreadable { id: None, bare: true, refused }),
+        None => tagged(Value::Object(o), "type", "command")
+            .and_then(|c| {
+                if matches!(c, Command::MoveIsolation { .. }) {
+                    Err(Refused::malformed("move_isolation", "move_isolation is server-internal"))
+                } else {
+                    Ok(SessionUp::Bare(c))
+                }
+            })
+            .map_err(|refused| Unreadable { id: None, bare: true, refused }),
         Some(Value::String(t)) if t == "cmd" => {
             let Some(id) = command_id(o.get("id")) else {
                 return Err(new(None, Refused::malformed("cmd", format!("a command's id is 1 to {} bytes with no control characters", crate::harness::ops::KEY_MAX))));
@@ -497,6 +508,7 @@ pub fn session_up(text: &str) -> Result<SessionUp, Unreadable> {
             }
             let target = outer.or(inner);
             match tagged(c, "type", "command") {
+                Ok(Command::MoveIsolation { .. }) => Err(new(Some(id), Refused::malformed("move_isolation", "move_isolation is server-internal"))),
                 Ok(c) => Ok(SessionUp::Under { t: Cmd::Cmd, id, c, target }),
                 Err(refused) => Err(new(Some(id), refused)),
             }

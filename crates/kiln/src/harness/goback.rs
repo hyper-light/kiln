@@ -71,6 +71,19 @@ pub fn notice(core: &mut Core, level: Level, text: impl Into<String>) {
     core.upsert(&format!("goback-{}", Core::now()), None, Body::Notice { level, text: text.into() });
 }
 
+/// How the id of the notice a branch's conversation leaves begins: the branch's own id follows,
+/// for its page to open (`branched`).
+pub const BRANCHED: &str = "branched:";
+
+/// A branch (Branch from here, Fork the conversation) named `name` started as session `started`,
+/// or didn't: the conversation it came from says which.
+pub fn branched(core: &mut Core, name: &str, started: Result<String, String>) {
+    match started {
+        Ok(id) => core.upsert(&format!("{BRANCHED}{id}"), None, Body::Notice { level: Level::Info, text: format!("Branched into “{name}”, an agent of its own.") }),
+        Err(e) => notice(core, Level::Warn, format!("Couldn't branch: {e}")),
+    }
+}
+
 /// The conversation in words, to seed a branch or a restarted session with its history: each
 /// prompt and answer in order. `upto` (a prompt's event) bounds it after that prompt's whole
 /// turn — everything up to the next prompt goes in.
@@ -305,5 +318,15 @@ mod tests {
         assert!(control(&mut core, "rewind", Some(&serde_json::json!({"event": "nope"}))));
         let n = core.events().filter(|e| matches!(e.body, Body::Notice { level: Level::Warn, .. })).count();
         assert_eq!(n, 1);
+    }
+
+    /// A branch says where it went, by its id (its page opens it), or why there's none.
+    #[test]
+    fn a_branch_says_where_it_went_or_why_not() {
+        let mut core = Core::new();
+        branched(&mut core, "Docs pass (branch)", Ok("01b2".into()));
+        assert!(matches!(core.get("branched:01b2").map(|e| &e.body), Some(Body::Notice { level: Level::Info, text }) if text == "Branched into “Docs pass (branch)”, an agent of its own."));
+        branched(&mut core, "Docs pass (branch)", Err("claude is not installed".into()));
+        assert!(core.events().any(|e| matches!(&e.body, Body::Notice { level: Level::Warn, text } if text == "Couldn't branch: claude is not installed")));
     }
 }

@@ -1102,6 +1102,7 @@ const SESSION_FRAMES = {
   nack: true,
   history: true,
   earlier: true,
+  archived: true,
 } satisfies Record<SessionDown["t"], true>;
 
 /** A snapshot on its way: gathered here and swapped in at once, so what's shown never empties. */
@@ -2469,6 +2470,7 @@ export class SessionStore {
         return;
       }
       case "closed":
+      case "archived":
         if (!this.opened) {
           this.unknown();
           return;

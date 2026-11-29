@@ -78,8 +78,10 @@ export function chosenFor(kept: Readonly<Record<string, string>>, choices: Agent
  * 01a1d2c16eb074f19cf7ae7f1025c0be step 5): the one kept for its harness there (as typed, or under `~`), else kiln's for its
  * harness. Never none, which would be a process; none known (a server from before Agentfiles), and the server takes kiln's.
  */
-export function resumedImage(listing: Listed, kept: Readonly<Record<string, string>>, kind: string, cwd: string): string | undefined {
+export function resumedImage(listing: Listed, kept: Readonly<Record<string, string>>, kind: string, cwd: string, ranImage?: string | null): string | undefined {
   const choices = choicesFor(listing, kind);
+  const ran = ranImage ? choices.find((c) => c.image === ranImage)?.image : undefined;
+  if (ran) return ran;
   const keptThere = [cwd, tildify(cwd)].map((folder) => chosenFor(kept, choices, kind, projectOf(folder, ""))).find((c): c is AgentfileChoice => c !== null);
   return (keptThere ?? choices.find((c) => c.whose === "kiln"))?.image;
 }

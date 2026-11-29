@@ -425,3 +425,26 @@ fn s17_an_isolated_pis_calls_show_its_files_in_its_folder() {
         .collect();
     assert_eq!(titles, ["src/a.rs"]);
 }
+
+/// P1-11: path-backed image attachments (empty `data_base64`, non-empty `path`) are deferred to
+/// `core.write_with_images` so the runner fills `/images/{i}/data` without sending empty base64.
+#[test]
+fn path_backed_images_use_pending_image_writes_for_prompt_and_steer() {
+    let (mut a, mut core) = started(&Spec::default());
+    let img1 = Attachment { name: "a.png".into(), mime: "image/png".into(), data_base64: String::new(), file_id: None, path: Some("/w/a.png".into()) };
+    a.command(&mut core, Command::Send { id: "m1".into(), text: "Inspect".into(), mode: SendMode::Queue, attachments: vec![img1], overrides: None, reply_to: None, task: None });
+    let (lines, images) = core.take_writes_with_images();
+    assert!(lines.iter().any(|l| serde_json::from_str::<Value>(l).ok().and_then(|v| v.get("type").and_then(Value::as_str).map(String::from)).as_deref() == Some("prompt")));
+    assert_eq!(images.len(), 1);
+    assert_eq!(images.first().map(|i| (i.pointer.as_str(), i.path.as_str())), Some(("/images/0/data", "/w/a.png")));
+
+    // While running, steer with a path-backed image also defers reading the file bytes.
+    feed(&mut a, &mut core, &[ok(&json!("m1"), "prompt", json!({"disposition": "started"})), json!({"type": "agent_start"})]);
+    let _ = core.take_writes_with_images();
+    let img2 = Attachment { name: "b.jpg".into(), mime: "image/jpeg".into(), data_base64: String::new(), file_id: None, path: Some("/w/b.jpg".into()) };
+    a.command(&mut core, Command::Send { id: "m2".into(), text: "Now this".into(), mode: SendMode::Steer, attachments: vec![img2], overrides: None, reply_to: None, task: None });
+    let (steer_lines, steer_images) = core.take_writes_with_images();
+    assert!(steer_lines.iter().any(|l| serde_json::from_str::<Value>(l).ok().and_then(|v| v.get("type").and_then(Value::as_str).map(String::from)).as_deref() == Some("steer")));
+    assert_eq!(steer_images.len(), 1);
+    assert_eq!(steer_images.first().map(|i| (i.pointer.as_str(), i.path.as_str())), Some(("/images/0/data", "/w/b.jpg")));
+}

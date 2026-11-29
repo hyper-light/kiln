@@ -858,24 +858,6 @@ pub fn born() -> u64 {
     *BORN.get_or_init(|| rand::random::<u64>() >> 11)
 }
 
-/// `value` kept in `dir`'s `file`, whole and synced (written beside it, fsynced, then renamed over
-/// it, and the parent directory synced).
-fn keep_json_in(dir: &std::path::Path, file: &str, value: &impl serde::Serialize) -> anyhow::Result<()> {
-    use std::io::Write as _;
-    let path = dir.join(file);
-    std::fs::create_dir_all(dir)?;
-    let tmp = path.with_extension("json.part");
-    let mut f = std::fs::File::create(&tmp)?;
-    f.write_all(&serde_json::to_vec(value)?)?;
-    f.sync_all()?;
-    drop(f);
-    std::fs::rename(&tmp, &path)?;
-    if let Ok(d) = std::fs::File::open(dir) {
-        let _ = d.sync_all();
-    }
-    Ok(())
-}
-
 /// A snapshot of a copy, or what a viewer lacks of it since a revision, not yet made into frames
 /// (`super::copies::View::parts`, `View::parts_since`): references to what an immutable view holds.
 pub struct Parts {
@@ -1985,6 +1967,18 @@ pub enum Restore {
 /// A mirror asked for its copy that hasn't begun sending it after this long isn't answering.
 const RESTORE_ANSWER_MS: i64 = 120_000;
 
+/// Server-tracked isolated move in flight (P0-1): holds the target placement claim so it can be
+/// released on any failure/cancel/close/reset, and delivers kept Agentfiles + build secrets directly
+/// from server to target on `Update::Open` without ever routing them through the source runner.
+#[derive(Clone)]
+pub(super) struct PendingMove {
+    pub to: String,
+    pub claim: Option<crate::reach::place::Claim>,
+    pub target_iso: super::session::Isolation,
+    pub person: Option<String>,
+    pub egress_ceiling: Vec<String>,
+}
+
 pub struct Registry {
     session_consensus: std::sync::OnceLock<std::sync::Weak<crate::convo::raft::Manager>>,
     /// Every session's copy, each owned by one shard: changed only by messages to that shard's
@@ -2039,10 +2033,12 @@ pub struct Registry {
     /// that says what it holds speaks for its own sessions, never for another's that is away
     /// ([`Registry::inventory`]). Shared with the writes of it, which go on the blocking pool.
     holders: Arc<Rcu<HashMap<String, String>>>,
-    /// A write of `holders.json` is on its way (it writes what's newest as it goes); and the one
-    /// writing it now (they share the file, and the one it's written beside first).
-    holders_saving: Arc<std::sync::atomic::AtomicBool>,
+    /// Serializes reads of `holders` with queueing them into `crate::keep::later` so concurrent
+    /// updates never enqueue out of order.
     holders_writing: Arc<Mutex<()>>,
+    /// In-flight isolated moves awaiting target `Update::Open` (P0-1): tracks target placement claims
+    /// and direct server-to-target Agentfile/build-secret delivery.
+    pending_move_claims: Rcu<HashMap<String, PendingMove>>,
     /// Each session's changeset to keep in the conversation store, the newest alone (shared with
     /// its copy, nothing written out yet), and whether its writer is at work
     /// ([`Registry::store_changes`]).
@@ -2395,8 +2391,8 @@ impl Registry {
             fills: super::fill::Fills::default(),
             mail_delivery: super::mail_delivery::Relay::default(),
             holders: Arc::new(Rcu::new(std::fs::read(dir.join("holders.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default())),
-            holders_saving: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             holders_writing: Arc::new(Mutex::new(())),
+            pending_move_claims: Rcu::default(),
             changes_to_store: Arc::default(),
             changes_storing: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             epochs: Rcu::new(std::fs::read(dir.join("epochs.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()),
@@ -2848,99 +2844,13 @@ impl Registry {
         })
         .await??;
         hub.harness.restore_away(hub, away).await;
-        Self::restore_held(hub).await
+        Ok(())
     }
 
-    /// Sessions a runner process was last known to hold (`holders.json`) that this server doesn't
-    /// list: a session is let go of there only as it truly ends (`Registry::close`), so each never
-    /// ended, whatever the store says of it (a build before 3ee57cb8a8f8 dropped ones no runner
-    /// reported, and the store reads them closed). Each read from the store (closed or not, beside
-    /// the writer), listed (crashed with its machine up, offline with it away), opened again in the
-    /// store, and said in the log; one the store has nothing of, said too, with why. As the server
-    /// starts, and again as a runner's report finds one missing (`Hub`'s inventory).
-    pub async fn restore_held(hub: &Arc<Hub>) -> anyhow::Result<()> {
-        let tried = Self::restore_held_once(hub).await;
-        // Not all of them listed (the store didn't answer in time): tried again at each of the store's commits, until
-        // every one is listed or said to be beyond it, whether or not a runner reports again (2026-11-13 08:41Z).
-        if Self::held_missing(hub) && !RESTORE_RETRYING.swap(true, std::sync::atomic::Ordering::AcqRel) {
-            if let Some(commits) = hub.harness.convo.as_ref().map(crate::convo::store::Store::watch) {
-                let hub = Arc::clone(hub);
-                crate::rt::spawn(async move {
-                    let mut tries = 1u64;
-                    while Self::held_missing(&hub) {
-                        commits.notified().await;
-                        tries = tries.saturating_add(1);
-                        if let Err(e) = Self::restore_held_once(&hub).await {
-                            tracing::warn!(error = %format!("{e:#}"), tries, "sessions runner processes were last known to hold still couldn't be listed again: tried again at the store's next commit");
-                        }
-                    }
-                    RESTORE_RETRYING.store(false, std::sync::atomic::Ordering::Release);
-                    tracing::info!(tries, "every session runner processes were last known to hold is listed, or said to be beyond the store");
-                });
-            } else {
-                RESTORE_RETRYING.store(false, std::sync::atomic::Ordering::Release);
-            }
-        }
-        tried
-    }
-
-    /// Whether a session holders.json names is neither listed nor said to be beyond the store.
-    fn held_missing(hub: &Hub) -> bool {
-        let said = NOT_RESTORED.load();
-        hub.harness.holders.load().keys().any(|id| !hub.harness.sessions.contains(id) && !said.contains(id))
-    }
-
-    /// [`Registry::restore_held`], once.
-    async fn restore_held_once(hub: &Arc<Hub>) -> anyhow::Result<()> {
-        let Some(st) = hub.harness.convo.clone() else { return Ok(()) };
-        let missing: Vec<String> = hub.harness.holders.load().keys().filter(|id| !hub.harness.sessions.contains(id)).cloned().collect();
-        if missing.is_empty() {
-            return Ok(());
-        }
-        let found = crate::rt::blocking(move || -> anyhow::Result<Vec<(String, Result<(crate::convo::store::Unended, Vec<crate::convo::rows::EventRow>), String>)>> {
-            let mut out = Vec::new();
-            for id in missing {
-                // Its row by its key and its newest events by an index's order alone (`Store::restorable_committed`):
-                // cheap whatever its size (a session's whole timeline read and sorted outlasted the store's wait,
-                // 2026-11-13 08:41Z). The rest of its timeline comes as a viewer pages back.
-                let got = match st.restorable_committed(&id, RESTORE_EVENTS)? {
-                    Some(k) => match k.info {
-                        Some(info) => Ok((crate::convo::store::Unended { id: id.clone(), info, meta: k.meta, state: k.state, machine: None }, cut(k.events, RESTORE_EVENTS))),
-                        None => Err("the conversation store keeps its events but not what it is".to_owned()),
-                    },
-                    None => Err("the conversation store has nothing of it".to_owned()),
-                };
-                out.push((id, got));
-            }
-            Ok(out)
-        })
-        .await??;
-        let mut away = Vec::new();
-        for (id, got) in found {
-            match got {
-                Ok(row) => away.push(row),
-                Err(why) => {
-                    if not_restored_first(&id) {
-                        tracing::warn!(session = %id, why = %why, "a session a runner process was last known to hold couldn't be listed again");
-                    }
-                }
-            }
-        }
-        let reopened: Vec<(String, String)> = away.iter().map(|(u, _)| (u.id.clone(), u.info.clone())).collect();
-        hub.harness.restore_away(hub, away).await;
-        for (id, info) in reopened {
-            let Some(status) = hub.harness.info(&id).map(|i| i.status) else {
-                // Its record doesn't say what it is or which machine it's on: it can't be listed, said once.
-                if not_restored_first(&id) {
-                    tracing::warn!(session = %id, "a session a runner process was last known to hold couldn't be listed again: its record doesn't say what it is or which machine it's on");
-                }
-                continue;
-            };
-            tracing::info!(session = %id, status = ?status, "a session a runner process was last known to hold, listed again");
-            if let (Some(store), Ok(info)) = (hub.harness.convo.as_ref(), serde_json::from_str::<Info>(&info)) {
-                store.send(&id, &Update::Open { info: Box::new(info), since: None });
-            }
-        }
+    /// Bugbash #15: removed in W2-A when hub.rs:4610 call is deleted.
+    /// `SESSIONS_UNENDED` in `conversations.db` is the sole authority for unended sessions;
+    /// `holders.json` must never resurrect closed conversations or clear `closed_at`.
+    pub async fn restore_held(_hub: &Arc<Hub>) -> anyhow::Result<()> {
         Ok(())
     }
 
@@ -3020,7 +2930,7 @@ impl Registry {
                 continue;
             }
             let lifecycle = match &said {
-                super::session::Local::Said(id, Update::Open { .. } | Update::Closed) | super::session::Local::Gone(id) => Some(id.clone()),
+                super::session::Local::Said(id, Update::Open { .. } | Update::Closed | Update::Archived) | super::session::Local::Gone(id) => Some(id.clone()),
                 _ => None,
             };
             hub.harness.take_local(said).await;
@@ -3383,12 +3293,6 @@ impl Registry {
     /// left of it when the owner's turn ran out (`over`, [`Registry::apply`]; goal 9), to take first next.
     #[allow(clippy::too_many_arguments)]
     pub fn take_from(&self, s: &mut Shard, hub: &Arc<Hub>, from: &Location, id: &str, u: Update, shipped: bool, over: &dyn Fn(u64) -> bool) -> Option<Ingest> {
-        // A runner process announcing a session without the environment kiln keeps it runs with is given it
-        // (`crate::agentenvs::resolve::opened`): one that took it over, or started again, holds none; a branch new
-        // here runs with its source's.
-        if let Update::Open { info, .. } = &u {
-            crate::agentenvs::resolve::opened(hub, from, id, info, s.get(id).is_none());
-        }
         let ingest = self.prepare(hub, from, id, u, shipped)?;
         self.apply(s, hub, ingest, over)
     }
@@ -3502,10 +3406,21 @@ impl Registry {
             }
             None => (None, None),
         };
-        // A session held closed (its close came before its announcement) gets no copy again (HARNESS-4);
-        // evaluate BEFORE writing to the conversation store so a stale Open never clears `closed_at`
-        // on disk and resurrects a closed session.
-        let held = s.closed_open(id, &from, &u);
+        // A session held closed (its close came before its announcement, or it was closed before a
+        // server restart) gets no copy again (HARNESS-4 / Bugbash #15 / P1-3); evaluate BEFORE
+        // writing to the conversation store so a stale Open never clears `closed_at` on disk and
+        // resurrects a closed session.
+        let durable_closed = matches!(u, Update::Open { .. })
+            && s.get(id).is_none()
+            && (s.is_tombstoned(id)
+                || self.convo.as_ref().is_some_and(|st| st.kept_committed(id, 0).ok().flatten().is_some_and(|k| k.closed_at.is_some())));
+        if durable_closed {
+            s.mark_tombstone(id);
+        }
+        let held = s.closed_open(id, &from, &u) || durable_closed;
+        if held && matches!(u, Update::Open { .. }) && let Location::Machine(machine) = &from {
+            hub.command_soon(machine, &ServerMsg::HarnessClose { session: id.to_owned() }).log_when_answered(crate::hub::LOG_WITHIN);
+        }
         // Its row's writing, timed: a state's and a meta's part of what writing them out takes (learned below). What's learned
         // here is timed on the CPU where the shard's thread says, as a turn's hold is (`super::copies::Timer`; goal 9, plan
         // 01a1a87b2cec step 3).
@@ -3541,6 +3456,7 @@ impl Registry {
         // What it has spent (its tokens, its cost) changed: its agent definition's limits are looked at again (below).
         let mut spent = false;
         let mut gone = false;
+        let mut archived = false;
         // The copy's events went another way than its viewers have them: they start over from it.
         let mut resync = false;
         // Finished messages' mentions of files, to keep once the copy is out.
@@ -3559,6 +3475,28 @@ impl Registry {
         if let Update::Open { info, since } = &u
             && !held
         {
+            // A runner process announcing a session without the environment kiln keeps it runs with is given it
+            // (`crate::agentenvs::resolve::opened`): only after confirming the session is not held closed.
+            crate::agentenvs::resolve::opened(hub, &from, id, info, s.get(id).is_none());
+            // P0-1: if an isolated move targeted this machine, consume the pending claim ownership
+            // and deliver kept Agentfiles + build secrets directly from server to target (never via source).
+            if let Location::Machine(machine) = &from
+                && self.pending_move_claims.load().get(id).is_some_and(|pm| pm.to == *machine)
+                && let Some(pm) = self.pending_move_claims.update(|m| m.remove(id))
+                && pm.target_iso.image.as_deref().is_some_and(|img| img.starts_with(crate::sandbox::isolated::KEPT))
+            {
+                let (hub_bg, sid, target_machine) = (Arc::clone(hub), id.to_owned(), machine.clone());
+                drop(crate::rt::spawn(async move {
+                    let (agentfile, build_secrets) = match super::lineage::kept_agentfile(&hub_bg, Some(&pm.target_iso), pm.person.as_deref()).await {
+                        Ok(kept) => (kept.text, kept.secrets),
+                        Err(why) => {
+                            tracing::warn!(session = %sid, machine = %target_machine, %why, "moved session's kept Agentfile could not be loaded on target");
+                            (None, Vec::new())
+                        }
+                    };
+                    let _ = hub_bg.harness.send_move_isolation_to(&hub_bg, &target_machine, &sid, None, agentfile, build_secrets, pm.egress_ceiling).await;
+                }));
+            }
             let old = s.get(id);
             opened_lifecycle = old.is_some_and(|m| m.info.status != info.status);
             // A runner that started again goes on from what this copy has of the same epoch:
@@ -3636,11 +3574,23 @@ impl Registry {
             if let Some(store) = store.filter(|_| matches!(u, Update::Events { .. })) {
                 store.send(id, &u);
             }
-            // A session this server does not know yet (it restarted): ask for all of it. One that ended (on its
-            // machine while this server was down) has its goals let go of.
+            // Bugbash #15 (M1b): late `Update::Closed` when no copy exists must still clear
+            // `holders.json`, write the durable `Row::Closed` tombstone, and clean up metadata.
             if matches!(u, Update::Closed) {
+                s.mark_tombstone(id);
+                self.release_move_claim_soon(hub, id);
+                self.forget_holders(&[id.to_owned()]);
+                if let Some(convo) = self.convo.as_ref() {
+                    convo.put(vec![crate::convo::rows::Row::Closed { session: id.to_owned(), at: crate::util::now_ms() }]);
+                }
+                super::archive::closed(hub, id);
+                super::attention::forget(id);
                 goals_ended(hub, id);
-            } else if let Location::Machine(machine) = &from {
+            } else if matches!(u, Update::Archived) {
+                self.release_move_claim_soon(hub, id);
+                self.forget_holders(&[id.to_owned()]);
+                super::attention::forget(id);
+            } else if !held && let Location::Machine(machine) = &from {
                 self.request_snapshot(hub, machine, id);
             }
             return None;
@@ -3740,6 +3690,10 @@ impl Registry {
                         tracing::warn!(session = %id, error = %format!("{e:#}"), "an ended agent's identities weren't revoked");
                     }
                 }));
+            }
+            Update::Archived => {
+                // Reversible archive: leaves active views without recording a terminal close.
+                archived = true;
             }
             Update::Reset { .. } => {
                 m.clear_events();
@@ -3847,6 +3801,13 @@ impl Registry {
                 }
             }
             Update::Events { events } => {
+                // P0-1: if the source runner reported a failed/refused move (`move_failed` ->
+                // `refuse_move` emits a `move-pending*` Warn notice), release any reserved target claim.
+                if self.pending_move_claims.load().contains_key(id)
+                    && events.iter().any(|e| e.id.starts_with("move-pending") && matches!(e.body, super::model::Body::Notice { level: super::model::Level::Warn, .. }))
+                {
+                    self.release_move_claim_soon(hub, id);
+                }
                 for e in events {
                     // One the copy has in a compact chunk: that chunk is read back off the shard before it's changed, and this
                     // event and those after it are the rest, its owner's next (as when its turn is spent, below).
@@ -3978,7 +3939,7 @@ impl Registry {
             Update::Events { events } if took_written => super::copies::let_go(events),
             _ => {}
         }
-        if gone {
+        if gone || archived {
             s.remove(id);
         }
         if let (Some((account, window, until)), Some((_, targets))) = (hold_for.as_ref(), hold.as_mut()) {
@@ -4023,24 +3984,31 @@ impl Registry {
             crate::goals::stir();
         }
         if gone {
-            // Copies swapped in only for what they had of it.
+            // P3-1: only delete custom session names on terminal close (`gone`), NOT on reversible
+            // archive (`archived`), so `agents.restore` preserves the person's chosen name.
             if self.names.load().contains_key(id) {
                 save_names = self.names.update(|n| n.remove(id)).is_some() || save_names;
             }
-            if self.changes_to_store.load().contains_key(id) {
-                self.changes_to_store.update(|c| c.remove(id));
-            }
+        }
+        if (gone || archived) && self.changes_to_store.load().contains_key(id) {
+            self.changes_to_store.update(|c| c.remove(id));
         }
         if save_names {
             self.save_names();
         }
-        if gone {
+        if gone || archived {
+            if gone {
+                s.mark_tombstone(id);
+            }
+            self.release_move_claim_soon(hub, id);
             self.keeper.forget(id);
             self.visuals.forget(id);
             self.forget_holders(&[id.to_owned()]);
             self.opened.forget(id);
             self.asked.forget(id);
-            super::archive::closed(hub, id);
+            if gone {
+                super::archive::closed(hub, id);
+            }
             super::attention::forget(id);
             hub.emit(&crate::wire::events::ServerEvent::HarnessClosed { id: id.to_string() });
         } else if changed && let Some(m) = s.get_mut(id) {
@@ -4226,33 +4194,15 @@ impl Registry {
         }
     }
 
-    /// Keeps `holders.json`, on the blocking pool and as it is when the write goes: those that
-    /// change while one is on its way go with it, or with the next (one a change starts once that
-    /// one began). A runner coming back with every session it holds writes it once, never on the
-    /// loop that takes its messages.
+    /// Keeps `holders.json` via `crate::keep::later` so `crate::keep::flush()` drains it
+    /// synchronously on graceful shutdown (Bugbash #15 M1c). `holders_writing` serializes reading
+    /// the latest snapshot and handing it to `keep::later` so concurrent updates stay ordered.
     fn save_holders(&self) {
-        use std::sync::atomic::Ordering;
-        // The change just swapped into the holders' copy, then the flag: past the fence a write on
-        // its way either reads the change or is seen to have let go (the fence in `write` below).
-        std::sync::atomic::fence(Ordering::SeqCst);
-        if self.holders_saving.swap(true, Ordering::AcqRel) {
-            return;
+        let _one = self.holders_writing.lock();
+        let now = self.holders.get();
+        if let Err(e) = self.keep_json("holders.json", &*now) {
+            tracing::warn!(error = %format!("{e:#}"), "couldn't keep which runner process holds each agent session");
         }
-        let (holders, saving, writing, dir) = (Arc::clone(&self.holders), Arc::clone(&self.holders_saving), Arc::clone(&self.holders_writing), self.dir.clone());
-        let write = move || {
-            // One at a time, each taking what's newest once it's its turn.
-            let _one = writing.lock();
-            // Let go first: a change after the copy below starts another write (after this one).
-            saving.store(false, Ordering::Release);
-            std::sync::atomic::fence(Ordering::SeqCst);
-            let now = holders.get();
-            if let Err(e) = keep_json_in(&dir, "holders.json", &*now) {
-                tracing::warn!(error = %format!("{e:#}"), "couldn't keep which runner process holds each agent session");
-            }
-        };
-        drop(crate::rt::spawn(async move {
-            let _ = crate::rt::blocking(write).await;
-        }));
     }
 
     /// Keeps session `id`'s changeset `files` in the conversation store as it is when its turn comes:
@@ -4677,9 +4627,14 @@ impl Registry {
         // with it (`workspace::prepare`, `kinds::launch`), so nothing of it names the person's folder (I11); and so does
         // a conversation taken up (`resume`), its harness's record of it moved to where the harness looks from the
         // mount's folder (`harness::homes::rehome`, I12).
-        if spec.isolation.is_none() && spec.workspace.as_ref().is_none_or(|w| w.made.is_none()) {
+        if spec.workspace.as_ref().is_none_or(|w| w.made.is_none()) {
             let live = self.live_at(&loc.target());
-            if let Some(shared) = spec.cwd.as_deref().and_then(|cwd| crate::workspace::sharing(cwd, &live)) {
+            let shared = if spec.isolation.is_some() {
+                spec.cwd.as_deref().and_then(|cwd| crate::workspace::sharing_parent(cwd, spec.parent.as_deref(), &live))
+            } else {
+                spec.cwd.as_deref().and_then(|cwd| crate::workspace::sharing(cwd, &live))
+            };
+            if let Some(shared) = shared {
                 spec.workspace = Some(shared);
             }
         }
@@ -5822,6 +5777,80 @@ impl Registry {
         self.resolve(hub, id, c, pending).await
     }
 
+    /// Tracks an in-flight isolated move's target claim and Agentfile delivery metadata (P0-1).
+    /// Any previously tracked claim for `id` is immediately released so superseded moves never leak.
+    pub(super) async fn track_move_claim(&self, hub: &Hub, id: &str, pending: PendingMove) {
+        let prev = self.pending_move_claims.update(|m| m.insert(id.to_owned(), pending.clone()));
+        if let Some(c) = prev.and_then(|p| p.claim) {
+            super::lineage::let_go_claims(hub, &[c]).await;
+        }
+    }
+
+    /// Releases any pending target placement claim for session `id` (P0-1).
+    pub(super) async fn release_move_claim(&self, hub: &Hub, id: &str) {
+        if !self.pending_move_claims.load().contains_key(id) {
+            return;
+        }
+        if let Some(c) = self.pending_move_claims.update(|m| m.remove(id)).and_then(|p| p.claim) {
+            super::lineage::let_go_claims(hub, &[c]).await;
+        }
+    }
+
+    /// Non-blocking wrapper around [`Registry::release_move_claim`] for shard callbacks.
+    fn release_move_claim_soon(&self, hub: &Arc<Hub>, id: &str) {
+        if !self.pending_move_claims.load().contains_key(id) {
+            return;
+        }
+        if let Some(c) = self.pending_move_claims.update(|m| m.remove(id)).and_then(|p| p.claim) {
+            let hub = Arc::clone(hub);
+            drop(crate::rt::spawn(async move {
+                super::lineage::let_go_claims(&hub, &[c]).await;
+            }));
+        }
+    }
+
+    /// Server-internal delivery of `Command::MoveIsolation` to session `id`'s current runner (P0-1).
+    /// Never allowed from clients (`Registry::dispatch_relayed` and `wire/ui.rs` both reject it).
+    pub(super) async fn send_move_isolation(
+        &self,
+        hub: &Hub,
+        id: &str,
+        claim: Option<crate::reach::place::Claim>,
+        agentfile: Option<String>,
+        build_secrets: Vec<crate::secrets::mine::BuildSecret>,
+        egress_ceiling: Vec<String>,
+    ) -> Sent {
+        let Some(loc) = self.location(id) else { return Sent::NoSession };
+        match loc {
+            Location::Local => {
+                let c = Command::MoveIsolation { claim, agentfile, build_secrets, egress_ceiling };
+                if self.local.command_at(id, c, Some(self.epoch_of(id))) { Sent::Taken } else { Sent::NoSession }
+            }
+            Location::Machine(machine) => self.send_move_isolation_to(hub, &machine, id, claim, agentfile, build_secrets, egress_ceiling).await,
+        }
+    }
+
+    /// Server-internal delivery of `Command::MoveIsolation` directly to a specific runner `machine` (P0-1).
+    #[allow(clippy::too_many_arguments)]
+    async fn send_move_isolation_to(
+        &self,
+        hub: &Hub,
+        machine: &str,
+        id: &str,
+        claim: Option<crate::reach::place::Claim>,
+        agentfile: Option<String>,
+        build_secrets: Vec<crate::secrets::mine::BuildSecret>,
+        egress_ceiling: Vec<String>,
+    ) -> Sent {
+        let c = Command::MoveIsolation { claim, agentfile, build_secrets, egress_ceiling };
+        let json = match serde_json::to_string(&c) {
+            Ok(json) => json,
+            Err(e) => return Sent::Rejected { code: crate::wire::channel::Refusal::Malformed, why: format!("its isolation move couldn't be written: {e}") },
+        };
+        let p = hub.command_start(machine, &ServerMsg::HarnessCmd { session: id.to_owned(), json }).await;
+        Sent::of(p.answer_or_parked(crate::hub::COMMAND_WITHIN).await)
+    }
+
     /// kiln's own `Command::Agentenv` to session `id` (docs/agents.md, "Environments"): its environment, its secrets'
     /// values opened (none: its machine's user's), in place of the one it has, its harness started again on it unless
     /// `restart` is false. Never a client's ([`Registry::dispatch`] refuses one): sent here, on the session's own
@@ -5904,6 +5933,7 @@ impl Registry {
         if let Some((_, why)) = sent.failure() {
             return Err(format!("its runner didn't take the reset: {why}"));
         }
+        self.release_move_claim(hub, id).await;
         let handed = super::mail::cancel_for(&hub.store, id.to_owned(), line, true).await.map_err(|e| format!("it was reset, but what kiln had handed it couldn't be cancelled: {e}"))?;
         ended = ended.saturating_add(handed.len());
         super::mail_delivery::cancelled(hub, id, handed).await;
@@ -5935,6 +5965,11 @@ impl Registry {
         // then sends it by [`Registry::reset`]. One sent as a command is refused, from whichever client.
         if matches!(&c, Command::Reset { .. }) {
             return Pending::Now(Sent::Rejected { code: crate::wire::channel::Refusal::Refused, why: "a reset is kiln's to do: use agents.reset (POST /api/harness/agents/:id/reset)".into() });
+        }
+        // P0-1: isolation move preparation carries server-issued placement claims, custom Agentfiles,
+        // and build secrets; never accepted from any client (sent via `send_move_isolation` alone).
+        if matches!(&c, Command::MoveIsolation { .. }) {
+            return Pending::Now(Sent::Rejected { code: crate::wire::channel::Refusal::Refused, why: "isolation move preparation is server-internal".into() });
         }
         // A harness started again starts with its environment opened again, its newest version and its secrets read
         // again (docs/agents.md, "Where they apply"): given to it first, on its own command stream, then the restart
@@ -6228,7 +6263,7 @@ impl Registry {
         let loc = self.location(id);
         let ok = match &loc {
             None => false,
-            Some(Location::Local) => match self.local.end(id) {
+            Some(Location::Local) => match self.local.end_wait(id).await {
                 super::host::Ended::Closed => true,
                 super::host::Ended::NotHere => false,
                 // Its archive or restore is under way (attention plan 01a199e1b177752e84dad5dc990e6a15): it goes on,
@@ -6255,15 +6290,16 @@ impl Registry {
                 matches!(answer, Answer::Taken | Answer::Sent | Answer::Parked)
             }
         };
-        // A machine that is gone cannot confirm: forget it here; it is dropped there on reconnect.
-        // Ended in the store too, or it would be listed as away again after a restart.
-        if loc.is_some() && (!ok || matches!(loc, Some(Location::Local))) {
-            // Its viewers are told, and its feed's topic goes with the last of them. One of the server's own machine,
-            // closed here, still says its last as its task ends: until then it's held closed, so what it said before and
-            // is still on its way makes no copy of it again (HARNESS-4).
-            let (sid, held) = (id.to_owned(), ok && matches!(loc, Some(Location::Local)));
+        // Bugbash #15 (M1a, M1d): unconditionally record the terminal close tombstone, forget
+        // `holders.json`, hold closed against racing `Update::Open`, and remove from active views
+        // regardless of whether the remote runner was connected, parked, offline, or local.
+        if loc.is_some() {
+            self.release_move_claim(hub, id).await;
+            self.forget_holders(&[id.to_owned()]);
+            let (sid, held) = (id.to_owned(), ok);
             self.sessions
                 .on(id, move |s| {
+                    s.mark_tombstone(&sid);
                     if held {
                         s.close(&sid);
                     } else {
@@ -6382,22 +6418,6 @@ fn cut(mut events: Vec<crate::convo::rows::EventRow>, keep: usize) -> Vec<crate:
         events.retain(|e| e.seq >= from);
     }
     events
-}
-
-/// The newest events a session is listed again with (`Registry::restore_held`): as many as an away session's copy
-/// keeps that hasn't changed in a day (`Registry::list_away`); a viewer pages back for the rest.
-const RESTORE_EVENTS: usize = 200;
-
-/// A retry of `Registry::restore_held` is under way: one at a time.
-static RESTORE_RETRYING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-/// Held sessions said in the log already as not listed again (`Registry::restore_held`): once each,
-/// not at every runner's report. A copy swapped in whole (goal 5, plan 01a1a59c2aae): every runner's inventory reads it.
-static NOT_RESTORED: std::sync::LazyLock<crate::rcu::Rcu<std::collections::HashSet<String>>> = std::sync::LazyLock::new(crate::rcu::Rcu::default);
-
-/// `id` said not restored: whether it's the first time ([`NOT_RESTORED`]).
-fn not_restored_first(id: &str) -> bool {
-    !NOT_RESTORED.load().contains(id) && NOT_RESTORED.update(|s| s.insert(id.to_owned()))
 }
 
 /// Whether runner process `holder` is one `me` came after: `me` a kiln id (UUIDv7, ordered by when
@@ -7787,60 +7807,88 @@ mod tests {
     }
 
     /// Ada, 2026-11-13 (production 06:15Z): a session a runner process was last known to hold
-    /// (`holders.json`) that the store reads closed (a build before 3ee57cb8a8f8 dropped it as no
-    /// runner reported it) never truly ended: listed again as the server starts, crashed with its
-    /// machine up, offline with it away, and open again in the store.
+    /// Bugbash #15 (M1a, M1e): closing an offline session clears `holders.json`, persists
+    /// `Row::Closed`, and NEVER resurrects on `list_away`, `restore_held`, or runner inventory.
     #[test]
-    fn crashed_state_a_held_session_the_store_reads_closed_is_listed_again_as_the_server_starts() -> anyhow::Result<()> {
+    fn close_offline_session_does_not_resurrect_on_server_restart_or_inventory() -> anyhow::Result<()> {
         crate::rt::block_on(async {
             let hub = crate::hub::tests::scratch_hub().await?;
             let store = hub.harness.convo.clone().ok_or_else(|| anyhow::anyhow!("no conversation store"))?;
-            for (id, machine) in [("release", "mac"), ("amphora", "away-box")] {
-                let info = Info { id: id.into(), kind: "claude".into(), target: format!("agent:{machine}"), status: Status::Idle, ..Info::default() };
-                store.send(id, &Update::Open { info: Box::new(info), since: None });
-                store.send(id, &Update::Closed);
-                hub.harness.held_by(id, "main");
-            }
+            let info = Info { id: "off-1".into(), kind: "claude".into(), target: "agent:away-box".into(), status: Status::Idle, ..Info::default() };
+            hub.harness.ingest(&Location::Machine("away-box".into()), "off-1", Update::Open { info: Box::new(info.clone()), since: None }).await;
+            hub.harness.held_by("off-1", "main");
             store.sync()?;
-            anyhow::ensure!(store.unended(0)?.iter().all(|u| u.id != "release" && u.id != "amphora"), "read closed");
-            hub.put_agent(crate::hub::tests::live_runner("mac", "macos", "aarch64"));
+            anyhow::ensure!(hub.harness.holder("off-1").as_deref() == Some("main"), "holder recorded");
+
+            // Runner is offline: `Registry::close` must remove copy, clear holders, and tombstone store.
+            anyhow::ensure!(hub.harness.close(&hub, "off-1").await, "offline close returns true");
+            crate::keep::flush().await;
+            store.sync()?;
+            anyhow::ensure!(hub.harness.info("off-1").is_none(), "removed from active sessions");
+            anyhow::ensure!(hub.harness.holder("off-1").is_none(), "holder cleared on offline close");
+            anyhow::ensure!(store.kept_committed("off-1", 0)?.is_some_and(|k| k.closed_at.is_some()), "durable closed_at written");
+            anyhow::ensure!(store.unended_committed(0)?.iter().all(|u| u.id != "off-1"), "absent from unended");
+
+            // Simulate restart `list_away` + `restore_held` + another runner inventory: stays gone.
             Registry::list_away(&hub).await;
-            let status = |id: &str| hub.harness.info(id).map(|i| i.status);
-            anyhow::ensure!(status("release") == Some(Status::Crashed), "its machine up: {:?}", status("release"));
-            anyhow::ensure!(status("amphora") == Some(Status::Disconnected), "its machine away: {:?}", status("amphora"));
-            store.sync()?;
-            let open: Vec<String> = store.unended(0)?.into_iter().map(|u| u.id).collect();
-            anyhow::ensure!(open.contains(&"release".to_owned()) && open.contains(&"amphora".to_owned()), "open again in the store: {open:?}");
+            Registry::restore_held(&hub).await?;
+            hub.put_agent(crate::hub::tests::live_runner("mac", "macos", "aarch64"));
+            hub.harness.inventory(&hub, "mac", Some("inst-2"), &["inst-2".into()], Inventory::default()).await;
+            anyhow::ensure!(hub.harness.info("off-1").is_none(), "never resurrected after restart/inventory");
             Ok(())
         })
     }
 
-    /// Production, 2026-11-13 07:14Z: the restore at the start can miss (the store didn't answer
-    /// in time); a runner's report lists again each session a runner was last held by that the
-    /// server doesn't list (`Registry::restore_held`, as `Hub`'s inventory calls it): crashed with
-    /// its machine up, with why, open again in the store, and Resume isn't refused.
+    /// Bugbash #15 (M1b, M1c, M1d, M6): late `Update::Closed` clears `holders.json` and writes
+    /// `Row::Closed` even when no copy exists; `keep::flush()` persists `holders.json`; a racing
+    /// `Update::Open` for a closed session is rejected instead of resurrecting it.
     #[test]
-    fn crashed_state_a_held_session_missed_at_the_start_is_listed_again_on_a_report() -> anyhow::Result<()> {
+    fn close_parked_and_late_update_closed_do_not_resurrect() -> anyhow::Result<()> {
         crate::rt::block_on(async {
             let hub = crate::hub::tests::scratch_hub().await?;
             let store = hub.harness.convo.clone().ok_or_else(|| anyhow::anyhow!("no conversation store"))?;
-            let info = Info { id: "missed".into(), kind: "claude".into(), target: "agent:mac".into(), status: Status::Idle, ..Info::default() };
-            store.send("missed", &Update::Open { info: Box::new(info), since: None });
-            store.send("missed", &Update::Closed);
-            hub.harness.held_by("missed", "main");
+            let info = Info { id: "late-1".into(), kind: "claude".into(), target: "agent:mac".into(), status: Status::Idle, ..Info::default() };
+            store.send("late-1", &Update::Open { info: Box::new(info.clone()), since: None });
+            hub.harness.held_by("late-1", "main");
+            crate::keep::flush().await;
+            anyhow::ensure!(hub.harness.holder("late-1").as_deref() == Some("main"));
+
+            // Late `Update::Closed` arrives when `Registry::sessions` has no copy (e.g. right after restart).
+            hub.harness.ingest(&Location::Machine("mac".into()), "late-1", Update::Closed).await;
+            crate::keep::flush().await;
             store.sync()?;
-            hub.put_agent(crate::hub::tests::live_runner("mac", "macos", "aarch64"));
-            anyhow::ensure!(hub.harness.info("missed").is_none(), "not listed yet");
-            Registry::restore_held(&hub).await?;
-            let i = hub.harness.info("missed").ok_or_else(|| anyhow::anyhow!("still missing"))?;
-            anyhow::ensure!(i.status == Status::Crashed && i.exit.as_ref().and_then(|e| e.error.as_deref()).is_some(), "{:?} {:?}", i.status, i.exit);
+            anyhow::ensure!(hub.harness.holder("late-1").is_none(), "late Update::Closed cleared holder");
+            anyhow::ensure!(store.kept_committed("late-1", 0)?.is_some_and(|k| k.closed_at.is_some()), "late Update::Closed wrote closed_at");
+
+            // Stale runner re-announcing `Update::Open` for the closed session must NOT resurrect it.
+            hub.harness.ingest(&Location::Machine("mac".into()), "late-1", Update::Open { info: Box::new(info), since: None }).await;
+            anyhow::ensure!(hub.harness.info("late-1").is_none(), "stale Update::Open rejected for closed session");
+            Ok(())
+        })
+    }
+
+    /// Bugbash #15 blast-radius guard: `Update::Archived` removes a session from active views and
+    /// clears `holders.json` WITHOUT writing `Row::Closed`, so `agents.restore` still works cleanly.
+    #[test]
+    fn archive_and_restore_still_work_without_closed_tombstone() -> anyhow::Result<()> {
+        crate::rt::block_on(async {
+            let hub = crate::hub::tests::scratch_hub().await?;
+            let store = hub.harness.convo.clone().ok_or_else(|| anyhow::anyhow!("no conversation store"))?;
+            let info = Info { id: "arch-1".into(), kind: "claude".into(), target: "agent:mac".into(), status: Status::Idle, ..Info::default() };
+            hub.harness.ingest(&Location::Machine("mac".into()), "arch-1", Update::Open { info: Box::new(info.clone()), since: None }).await;
+            hub.harness.held_by("arch-1", "main");
             store.sync()?;
-            anyhow::ensure!(store.unended_committed(0)?.iter().any(|u| u.id == "missed"), "open again in the store");
-            let resumed = super::super::relocate::resume(&hub, "missed").await;
-            anyhow::ensure!(!resumed.as_ref().is_err_and(|e| e.contains("only a crashed agent") || e.contains("no such agent")), "{resumed:?}");
-            // Nothing more to list: a second report lists nothing twice.
-            Registry::restore_held(&hub).await?;
-            anyhow::ensure!(hub.harness.ids().iter().filter(|id| *id == "missed").count() == 1);
+
+            // Reversible archive emits `Update::Archived`.
+            hub.harness.ingest(&Location::Machine("mac".into()), "arch-1", Update::Archived).await;
+            store.sync()?;
+            anyhow::ensure!(hub.harness.info("arch-1").is_none(), "archived session leaves active list");
+            anyhow::ensure!(hub.harness.holder("arch-1").is_none(), "archived session clears holder");
+            anyhow::ensure!(store.kept_committed("arch-1", 0)?.is_some_and(|k| k.closed_at.is_none()), "archive keeps closed_at null");
+
+            // Explicit restore re-opens the same session id cleanly.
+            hub.harness.ingest(&Location::Machine("mac".into()), "arch-1", Update::Open { info: Box::new(info), since: None }).await;
+            anyhow::ensure!(hub.harness.info("arch-1").is_some(), "restored archived session returns to active list");
             Ok(())
         })
     }
@@ -10230,6 +10278,86 @@ mod tests {
             let before=crate::metrics::sends().stale_target.get();
             anyhow::ensure!(hub.harness.routed_target(&hub,"at-server",Some("agent:wrong"))==Some(Location::Local));
             anyhow::ensure!(crate::metrics::sends().stale_target.get()>before);
+            Ok(())
+        })
+    }
+
+    /// P1-3 (Bugbash #15): closing a session while its runner is offline writes a durable close
+    /// tombstone; after a FULL server restart (new Hub/Registry over the same `conversations.db`),
+    /// a reconnecting runner's `Update::Open` is rejected and fenced with `ServerMsg::HarnessClose`.
+    #[test]
+    fn p1_3_closed_while_offline_stays_closed_after_server_restart() -> anyhow::Result<()> {
+        crate::rt::block_on(async {
+            let dir = tempfile::tempdir()?;
+            let data_dir = dir.path().to_path_buf();
+            let db_path = data_dir.join("kiln.db");
+            let info = Info { id: "s-offline-close".into(), kind: "claude".into(), name: "Offline".into(), target: "agent:box-off".into(), ..Info::default() };
+            {
+                let d = data_dir.clone();
+                let hub = crate::hub::tests::scratch_hub_persistent(db_path.clone(), move |cfg| cfg.server.data_dir = d).await?;
+                hub.put_agent(crate::hub::tests::live_runner("box-off", "linux", "x86_64"));
+                hub.harness.ingest(&Location::Machine("box-off".into()), &info.id, Update::Open { info: Box::new(info.clone()), since: None }).await;
+                anyhow::ensure!(hub.harness.info(&info.id).is_some(), "opened before close");
+                // Mark runner offline, then close the session on the server.
+                hub.agents.update(|a| {
+                    if let Some(r) = a.get_mut("box-off") {
+                        Arc::make_mut(r).connected = false;
+                    }
+                });
+                anyhow::ensure!(hub.harness.close(&hub, &info.id).await, "close returns true");
+                anyhow::ensure!(hub.harness.info(&info.id).is_none(), "removed from live views");
+                if let Some(convo) = &hub.harness.convo {
+                    convo.sync()?;
+                }
+            }
+            // Simulate a full server restart: fresh Hub & Registry with empty in-memory shard tombstones.
+            let d = data_dir.clone();
+            let restarted = crate::hub::tests::scratch_hub_persistent(db_path, move |cfg| cfg.server.data_dir = d).await?;
+            crate::hub::tests::join_runner(&restarted, 1, "box-off", crate::proto::CAP_WIRE);
+            anyhow::ensure!(restarted.cmds.ask(|c| c.connected(1)).await.is_some(), "cmds actor alive");
+            anyhow::ensure!(restarted.cmds.ask(|c| c.waiting()).await == Some(0), "no command queued before reconnect");
+            // Reconnecting runner announces the closed session: must be rejected and fenced with HarnessClose.
+            restarted.harness.ingest(&Location::Machine("box-off".into()), &info.id, Update::Open { info: Box::new(info.clone()), since: None }).await;
+            anyhow::ensure!(restarted.harness.info(&info.id).is_none(), "closed session must not resurrect after server restart");
+            anyhow::ensure!(
+                restarted.harness.convo.as_ref().and_then(|s| s.kept_committed(&info.id, 0).ok().flatten()).and_then(|k| k.closed_at).is_some(),
+                "durable closed_at must remain set after rejected Open"
+            );
+            anyhow::ensure!(
+                restarted.cmds.ask(|c| c.waiting()).await.unwrap_or(0) > 0,
+                "reconnecting runner must be fenced with a queued ServerMsg::HarnessClose"
+            );
+            Ok(())
+        })
+    }
+
+    /// P0-1 & P3-1: clients cannot dispatch `Command::MoveIsolation`, and archiving a session
+    /// preserves its custom name while closing deletes it.
+    #[test]
+    fn p0_1_move_isolation_rejected_from_clients_and_p3_1_archive_preserves_name() -> anyhow::Result<()> {
+        crate::rt::block_on(async {
+            let hub = crate::hub::tests::scratch_hub_with(|c| c.conversations.off = true).await?;
+            let info = Info { id: "s-named".into(), kind: "claude".into(), name: "Default".into(), target: "agent:box1".into(), ..Info::default() };
+            hub.harness.ingest(&Location::Machine("box1".into()), &info.id, Update::Open { info: Box::new(info.clone()), since: None }).await;
+            let sent = hub
+                .harness
+                .command(
+                    &hub,
+                    &info.id,
+                    Command::MoveIsolation { claim: None, agentfile: Some("FROM scratch".into()), build_secrets: Vec::new(), egress_ceiling: Vec::new() },
+                )
+                .await;
+            anyhow::ensure!(matches!(sent, Sent::Rejected { .. }), "client MoveIsolation must be rejected: {sent:?}");
+            // Rename session, archive it, confirm custom name persists; then close it, confirm removed.
+            hub.harness.names.update(|n| {
+                n.insert(info.id.clone(), "My Custom Name".to_owned());
+            });
+            hub.harness.ingest(&Location::Machine("box1".into()), &info.id, Update::Archived).await;
+            anyhow::ensure!(hub.harness.names.load().get(&info.id).map(String::as_str) == Some("My Custom Name"), "archive must preserve custom name");
+            hub.harness.ingest(&Location::Machine("box1".into()), &info.id, Update::Open { info: Box::new(info.clone()), since: None }).await;
+            anyhow::ensure!(hub.harness.info(&info.id).map(|i| i.name) == Some("My Custom Name".to_owned()));
+            hub.harness.ingest(&Location::Machine("box1".into()), &info.id, Update::Closed).await;
+            anyhow::ensure!(!hub.harness.names.load().contains_key(&info.id), "close must remove custom name");
             Ok(())
         })
     }

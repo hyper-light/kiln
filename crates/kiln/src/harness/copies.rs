@@ -3273,6 +3273,9 @@ pub struct Shard {
     /// own sessions say, and a close comes here directly: under load the announcement came after the close, and listed it
     /// again, closed (HARNESS-4).
     closed: std::collections::HashSet<String>,
+    /// Terminal close tombstones owned by this shard (Bugbash #15 / P1-3): blocks late or reconnecting
+    /// `Update::Open` frames without O(N) global RCU set cloning, backed durably by the conversation store.
+    tombstones: std::collections::HashSet<String>,
     boards: Arc<[ArcSwap<Board>]>,
     bus: Arc<dyn kiln_seams::Bus>,
     /// A session came or went since its board was last published.
@@ -3969,11 +3972,11 @@ impl Shard {
     }
 
     /// Whether `u`, from `from`, is the announcement of session `id` held closed here ([`Shard::close`]), which makes no
-    /// copy of it again (HARNESS-4). Its end, the last it says (`Update::Closed`), lets go of the hold.
-    pub(super) fn closed_open(&mut self, id: &str, from: &Location, u: &Update) -> bool {
+    /// copy of it again (HARNESS-4 / Bugbash #15). Its end, the last it says (`Update::Closed`), lets go of the hold.
+    pub(super) fn closed_open(&mut self, id: &str, _from: &Location, u: &Update) -> bool {
         match u {
-            Update::Open { .. } => *from == Location::Local && self.closed.contains(id),
-            Update::Closed => {
+            Update::Open { .. } => self.closed.contains(id),
+            Update::Closed | Update::Archived => {
                 self.closed.remove(id);
                 false
             }
@@ -3985,6 +3988,16 @@ impl Shard {
     /// hold of its close goes with it, whether or not it said `Closed` (it went on elsewhere first, or its task panicked).
     pub(super) fn task_gone(&mut self, id: &str) {
         self.closed.remove(id);
+    }
+
+    /// Records a terminal close tombstone for `id` on this shard (Bugbash #15 / P1-3).
+    pub(super) fn mark_tombstone(&mut self, id: &str) {
+        self.tombstones.insert(id.to_owned());
+    }
+
+    /// Whether `id` has a terminal close tombstone recorded on this shard.
+    pub(super) fn is_tombstoned(&self, id: &str) -> bool {
+        self.tombstones.contains(id)
     }
 
     /// Whether session `id` is held closed here ([`Shard::close`]), for the tests that read it.
@@ -4445,6 +4458,7 @@ impl Copies {
                 inbox: tx.downgrade(),
                 mirrors: crate::util::FastMap::default(),
                 closed: std::collections::HashSet::new(),
+                tombstones: std::collections::HashSet::new(),
                 boards: Arc::clone(&boards),
                 bus: Arc::clone(&bus),
                 board_changed: false,

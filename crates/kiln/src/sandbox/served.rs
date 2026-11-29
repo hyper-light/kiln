@@ -39,14 +39,15 @@ impl hex_api::serve::Servers for SlatesVolumes {
     }
 }
 
-/// The resync channel's end a Shards device takes (module docs): Slates' own on Unix, none on Windows.
+/// The resync channel's end a Shards device takes: Unix's alone (Shards D288 refuses `resync`
+/// unconditionally on Windows).
 #[cfg(unix)]
 fn resync_end(resync: Option<slates_api::StreamEnd>) -> Option<hex_api::serve::Stream> {
     resync
 }
 
-/// The resync channel's end a Shards device takes (module docs): Slates' own on Unix, none on Windows.
-#[cfg(windows)]
-fn resync_end(_resync: Option<slates_api::StreamEnd>) -> Option<hex_api::serve::Stream> {
+#[cfg(not(unix))]
+fn resync_end(resync: Option<slates_api::StreamEnd>) -> Option<hex_api::serve::Stream> {
+    drop(resync);
     None
 }

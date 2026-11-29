@@ -82,7 +82,7 @@ pub const KINDS: &[&str] = &["folder", "volume"];
 /// volume's owner stays the agent that made it, whoever works there in turn.
 pub fn sharing(cwd: &str, live: &[(String, Workspace)]) -> Option<Workspace> {
     live.iter().find_map(|(id, w)| {
-        let made = w.made.as_ref()?;
+        let made = w.made.as_ref().filter(|m| !m.mount.is_empty())?;
         within(cwd, &made.mount).then(|| Workspace {
             kind: "volume".to_owned(),
             over: w.over.clone(),
@@ -90,6 +90,26 @@ pub fn sharing(cwd: &str, live: &[(String, Workspace)]) -> Option<Workspace> {
             made: Some(made.clone()),
             owner: Some(w.owner.clone().unwrap_or_else(|| id.clone())),
         })
+    })
+}
+
+/// [`sharing`] extended for child/subagent sessions whose parent runs in an unmounted served
+/// Slates volume (a microVM): when `cwd` is inside the parent's `over` root, the child shares the
+/// parent's volume rather than colliding with unrelated sessions over the same repository.
+pub fn sharing_parent(cwd: &str, parent: Option<&str>, live: &[(String, Workspace)]) -> Option<Workspace> {
+    if let Some(shared) = sharing(cwd, live) {
+        return Some(shared);
+    }
+    let parent_id = parent?;
+    let (id, w) = live.iter().find(|(id, _)| id == parent_id)?;
+    let made = w.made.as_ref().filter(|m| m.mount.is_empty() && !m.volume.is_empty())?;
+    let over = w.over.as_deref()?;
+    within(cwd, over).then(|| Workspace {
+        kind: "volume".to_owned(),
+        over: w.over.clone(),
+        sub: beneath(cwd, over),
+        made: Some(made.clone()),
+        owner: Some(w.owner.clone().unwrap_or_else(|| id.clone())),
     })
 }
 
@@ -350,7 +370,10 @@ pub async fn prepare(spec: &mut crate::harness::session::Spec, id: &str) -> anyh
 /// on the runner it came from (Slates judges a moved captured clone against its capture, its A-503). Whether it has a
 /// workspace volume to mount here as it starts ([`prepare`]), so its folder is never taken for one this machine lacks.
 pub fn arrived_here(spec: &mut crate::harness::session::Spec) -> bool {
-    let Some(m) = spec.workspace.as_ref().filter(|w| w.kind == "volume").and_then(|w| w.made.clone()).filter(|m| !m.mount.is_empty()) else { return false };
+    let Some(m) = spec.workspace.as_ref().filter(|w| w.kind == "volume").and_then(|w| w.made.clone()).filter(|m| !m.volume.is_empty()) else { return false };
+    if m.mount.is_empty() {
+        return true;
+    }
     match slates::placed_here(&m) {
         Ok(arrived) => follow_to(spec, arrived),
         Err(e) => {
@@ -410,7 +433,12 @@ async fn in_its_folder(spec: &mut crate::harness::session::Spec, w: &Workspace, 
 /// it has a workspace volume to mount here.
 fn follow_to(spec: &mut crate::harness::session::Spec, arrived: slates::Made) -> bool {
     let Some(w) = spec.workspace.as_mut().filter(|w| w.kind == "volume") else { return false };
-    let Some(was) = w.made.as_ref().filter(|m| !m.mount.is_empty()).map(|m| m.mount.clone()) else { return false };
+    let Some(was_made) = w.made.as_ref().filter(|m| !m.volume.is_empty()) else { return false };
+    if was_made.mount.is_empty() {
+        w.made = Some(arrived);
+        return true;
+    }
+    let was = was_made.mount.clone();
     let sub = w.sub.clone();
     let now = arrived.mount.clone();
     w.made = Some(arrived);
@@ -731,8 +759,10 @@ async fn answer(cwd: &Path, ws: Option<&Workspace>, ask: Ask, sign: Option<&str>
                 // volume itself (kiln goal 01a1ec34599974448f6b7663ddb07001; Slates' A-287), every one, as a workspace of
                 // its own's change takes them.
                 Some((m, over)) => {
-                    anyhow::ensure!(c.paths.is_none(), "a workspace with no mount commits every change it holds, never chosen files");
-                    let changes = review::changes(m, over).await?;
+                    let mut changes = review::changes(m, over).await?;
+                    if let Some(chosen) = c.paths.as_deref() {
+                        filter_changes(&mut changes, chosen);
+                    }
                     git::commit_changes(top, facts.head.as_deref(), &changes, &c.message, &who, sign).await?
                 }
                 None => git::commit(top, facts.head.as_deref(), c.paths.as_deref(), &c.message, &who, sign).await?,
@@ -744,24 +774,61 @@ async fn answer(cwd: &Path, ws: Option<&Workspace>, ask: Ask, sign: Option<&str>
             Ok(json!({"made": made, "said": said}))
         }
         Ask::Stack(s) => {
-            let Some(made) = git::commit_on(cwd, s.on.as_deref(), &s.paths, &s.message, &s.fallback, sign).await? else {
+            let facts = git::facts(cwd).await?;
+            let top = Path::new(&facts.top);
+            let made = match unmounted(ws) {
+                Some((m, over)) => {
+                    let who = git::identity(top, &s.fallback).await;
+                    if let Some(p) = s.on.as_deref() {
+                        git::verify_commit(top, p).await?;
+                    }
+                    let mut changes = review::changes(m, over).await?;
+                    if !s.paths.is_empty() {
+                        filter_changes(&mut changes, &s.paths);
+                    }
+                    git::commit_changes(top, s.on.as_deref().or(facts.head.as_deref()), &changes, &s.message, &who, sign).await?
+                }
+                None => git::commit_on(cwd, s.on.as_deref(), &s.paths, &s.message, &s.fallback, sign).await?,
+            };
+            let Some(made) = made else {
                 return Ok(json!({"nothing": true}));
             };
-            let facts = git::facts(cwd).await?;
             let pushes: Vec<Push> = s.pushes.into_iter().map(|p| Push { sha: if p.sha.is_empty() { made.sha.clone() } else { p.sha }, ..p }).collect();
-            let (pushed, said, error) = push_all(Path::new(&facts.top), s.to.as_deref(), &pushes).await;
+            let (pushed, said, error) = push_all(top, s.to.as_deref(), &pushes).await;
             Ok(json!({"made": made, "pushed": pushed, "said": said, "push_error": error}))
         }
         Ask::Restack(r) => {
             let facts = git::facts(cwd).await?;
             let top = Path::new(&facts.top);
             let who = git::identity(top, &r.fallback).await;
-            let made = git::restack(top, &r.commits, &r.paths, r.message.as_deref(), &who, sign).await?;
+            let made = match unmounted(ws) {
+                Some((m, over)) => {
+                    let mut changes = review::changes(m, over).await?;
+                    if !r.paths.is_empty() {
+                        filter_changes(&mut changes, &r.paths);
+                    }
+                    git::restack_changes(top, &r.commits, &changes, r.message.as_deref(), &who, sign).await?
+                }
+                None => git::restack(top, &r.commits, &r.paths, r.message.as_deref(), &who, sign).await?,
+            };
             let pushes: Vec<Push> = made.iter().zip(&r.refs).filter_map(|(m, to)| to.clone().map(|to_ref| Push { sha: m.sha.clone(), to_ref, bearer: r.bearer.clone() })).collect();
             let (pushed, said, error) = push_all(top, r.to.as_deref(), &pushes).await;
             Ok(json!({"made": made, "pushed": pushed, "said": said, "push_error": error}))
         }
     }
+}
+
+/// Whether `ws` is an unmounted Slates workspace volume (served to a microVM with no host working tree).
+pub fn is_unmounted(ws: Option<&Workspace>) -> bool {
+    unmounted(ws).is_some()
+}
+
+fn filter_changes(changes: &mut Vec<git::Change>, chosen: &[String]) {
+    let chosen: std::collections::HashSet<&str> = chosen.iter().map(String::as_str).collect();
+    changes.retain(|ch| match ch {
+        git::Change::File { path, .. } | git::Change::Link { path, .. } | git::Change::Gone { path } | git::Change::GoneUnder { path } => chosen.contains(path.as_str()),
+        git::Change::Moved { from, to } => chosen.contains(from.as_str()) || chosen.contains(to.as_str()),
+    });
 }
 
 /// Pushes `pushes` to `to` in order, up to the first that fails: how many went, what was said,

@@ -22,6 +22,12 @@ export interface Prefill {
   mode?: string;
   model?: string;
   effort?: string;
+  /** MicroVM isolation carried across Duplicate (its Agentfile image, if any). */
+  isolation?: { image?: string };
+  /** Workspace kind carried across Duplicate (`folder` or `volume`). */
+  workspace?: "folder" | "volume";
+  /** Agent environment id carried across Duplicate. */
+  agentenv?: string;
   /** When it was handed over: the composer takes each once. */
   at: number;
 }

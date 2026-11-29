@@ -158,6 +158,11 @@ fn placeholder() -> Result<String, Refused> {
     Ok(format!("{MARKER}{}", hex::encode(bytes)))
 }
 
+/// Mints a fresh 256-bit placeholder token for credential-by-reference injection (D242 / RFC 6750 §2.1).
+pub fn mint_placeholder() -> Result<String, Refused> {
+    placeholder()
+}
+
 /// Whether `s` has the form [`placeholder`] mints: its marker, then [`RANDOM`] bytes in lowercase hex.
 pub fn is_placeholder(s: &str) -> bool {
     s.strip_prefix(MARKER).is_some_and(|h| h.len() == RANDOM.saturating_mul(2) && h.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)))
@@ -370,6 +375,25 @@ impl Broker {
         match self.secrets.put(name, value.clone(), Stage::Current).await {
             Ok(_) => Ok(()),
             Err(Refusal::NotFound(_)) => self.secrets.create(name, value).await.map(|_| ()).map_err(Refused::from),
+            Err(Refusal::Deleted { .. }) => {
+                self.secrets.restore(name).await?;
+                self.secrets.put(name, value, Stage::Current).await.map(|_| ()).map_err(Refused::from)
+            }
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    /// Syncs a user-scoped provider API key into the broker's secret store under `reference` so
+    /// Shards' credential injector can lease it by name without exposing plaintext to microVMs (P0-2).
+    pub async fn sync_credential(&self, reference: &str, value: SecretValue) -> Result<(), Refused> {
+        self.keep(reference, value).await
+    }
+
+    /// Marks a synced user-scoped credential deleted in the broker's secret store so subsequent
+    /// lease attempts are refused immediately (P0-2).
+    pub async fn delete_credential(&self, reference: &str) -> Result<(), Refused> {
+        match self.secrets.delete(reference, kiln_seams::secrets::WINDOW_MIN).await {
+            Ok(_) | Err(Refusal::NotFound(_)) | Err(Refusal::Deleted { .. }) => Ok(()),
             Err(e) => Err(e.into()),
         }
     }

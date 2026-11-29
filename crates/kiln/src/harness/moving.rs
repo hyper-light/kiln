@@ -375,9 +375,20 @@ fn holds_all_of(lines: &[String], had: &str) -> bool {
 /// Put the harness's record where the harness here looks for it (blocking: writes files).
 /// Returns the history a new thread starts with, for a harness that takes one.
 pub fn install(pkg: &Package, cwd: &str) -> Result<Option<Vec<Value>>, String> {
+    install_in(pkg, cwd, None)
+}
+
+/// [`install`], resolving a microVM's per-person home under `homes` (`<state>/homes`) and keying
+/// project folders by the guest path (so Windows hosts preserve `/mnt/<drive>/...` hashing).
+pub fn install_in(pkg: &Package, cwd: &str, homes: Option<&std::path::Path>) -> Result<Option<Vec<Value>>, String> {
     match &pkg.carry {
         Carry::ClaudeLines { session, lines } => {
-            let config = super::transcript::config_dir(&pkg.spec.env);
+            let isolated_env = if pkg.spec.isolation.is_some() && !pkg.spec.env.iter().any(|(k, _)| k == "CLAUDE_CONFIG_DIR" || k == "HOME") {
+                homes.and_then(|root| super::isolated::home::host_env_for(root, &pkg.spec))
+            } else {
+                None
+            };
+            let config = super::transcript::config_dir(isolated_env.as_deref().unwrap_or(&pkg.spec.env));
             // A record of the session here already is the one it left moving away (it comes back):
             // the one coming holds all of it and what came since, and takes its place. One with
             // turns of its own (resumed here meanwhile, or a crashed one resumed in place after it
@@ -395,7 +406,12 @@ pub fn install(pkg: &Package, cwd: &str) -> Result<Option<Vec<Value>>, String> {
                     body = here.join("\n");
                 }
             }
-            let dir = super::handoff::claude_project_dir(&config, cwd);
+            let harness_cwd = if pkg.spec.isolation.is_some() {
+                crate::sandbox::isolated::guest_path(cwd).unwrap_or_else(|_| cwd.to_owned())
+            } else {
+                cwd.to_owned()
+            };
+            let dir = super::handoff::claude_project_dir(&config, &harness_cwd);
             std::fs::create_dir_all(&dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
             let path = dir.join(format!("{session}.jsonl"));
             let part = dir.join(format!(".{session}.jsonl.part"));
@@ -432,22 +448,39 @@ pub fn install(pkg: &Package, cwd: &str) -> Result<Option<Vec<Value>>, String> {
 /// record is in ([`install`]): the session's own files take the place of what it left here only
 /// once its record did.
 pub fn install_home(pkg: &Package, cwd: &str, folder: bool) -> Vec<String> {
-    match super::homes::Dirs::of(&pkg.spec) {
-        Some(dirs) => install_home_in(pkg, &dirs, cwd, folder),
+    install_home_in_root(pkg, cwd, folder, None)
+}
+
+/// [`install_home`], resolving a microVM's per-person home under `homes` (`<state>/homes`) and
+/// keying project folders by guest path (preserving `/mnt/<drive>/...` on Windows).
+pub fn install_home_in_root(pkg: &Package, cwd: &str, folder: bool, homes: Option<&std::path::Path>) -> Vec<String> {
+    let harness_cwd = if pkg.spec.isolation.is_some() {
+        crate::sandbox::isolated::guest_path(cwd).unwrap_or_else(|_| cwd.to_owned())
+    } else {
+        cwd.to_owned()
+    };
+    match super::homes::Dirs::of_in(&pkg.spec, homes) {
+        Some(dirs) => install_home_in_for(pkg, &dirs, cwd, &harness_cwd, folder),
         // In a microVM of its own with no volume of its person's named here: nothing goes in this
         // machine's own homes instead.
         None => vec!["What its harness kept for it stays on the machine it left: this machine names no volume of its person's for it.".to_owned()],
     }
 }
 
-/// [`install_home`], into the harnesses' homes `dirs` names.
+#[cfg(test)]
 fn install_home_in(pkg: &Package, dirs: &super::homes::Dirs, cwd: &str, folder: bool) -> Vec<String> {
+    install_home_in_for(pkg, dirs, cwd, cwd, folder)
+}
+
+/// [`install_home`], into the harnesses' homes `dirs` names, passing both host path `host_cwd` (for
+/// `.git` / `.claude/settings*.json` probes) and guest path `guest_cwd` (for project key derivation).
+fn install_home_in_for(pkg: &Package, dirs: &super::homes::Dirs, host_cwd: &str, guest_cwd: &str, folder: bool) -> Vec<String> {
     let Some(home) = &pkg.home else { return Vec::new() };
     let session = match &pkg.carry {
         Carry::ClaudeLines { session, .. } | Carry::Native { session, .. } => Some(session.as_str()),
         Carry::Seed { .. } | Carry::Nothing | Carry::Words { .. } => pkg.spec.resume.as_deref(),
     };
-    super::homes::install(home, &pkg.spec.kind, dirs, session, cwd, &pkg.from, folder)
+    super::homes::install_for(home, &pkg.spec.kind, dirs, session, host_cwd, guest_cwd, &pkg.from, folder)
 }
 
 /// The item a seed carries the conversation in words as ([`Carry::Words`]).

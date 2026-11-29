@@ -146,7 +146,7 @@ impl SessionFeed {
                 }
             }
             SessionFrame::Reset { from } => self.drop_events(*from, &mut out),
-            SessionFrame::Closed => return (out, true),
+            SessionFrame::Closed | SessionFrame::Archived => return (out, true),
             // `synced` is the protocol's `Ready`; a command's answers (`ack`, `nack`, `error`),
             // a reply to one viewer's ask and an inbox's word to its sender go to their asker as
             // `Answer`s, never to every viewer.

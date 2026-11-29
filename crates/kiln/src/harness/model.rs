@@ -2547,6 +2547,23 @@ pub enum Command {
         #[cfg_attr(test, ts(optional))]
         why: Option<String>,
     },
+    /// Target isolation state prepared by the server immediately before moving an isolated session
+    /// to another runner: fresh target placement claim, custom Agentfile text, build secrets, and
+    /// egress ceiling. Server-only: refused from browser clients.
+    MoveIsolation {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(test, ts(skip))]
+        claim: Option<crate::reach::place::Claim>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(test, ts(skip))]
+        agentfile: Option<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        #[cfg_attr(test, ts(skip))]
+        build_secrets: Vec<crate::secrets::mine::BuildSecret>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        #[cfg_attr(test, ts(skip))]
+        egress_ceiling: Vec<String>,
+    },
 }
 
 impl Command {
@@ -2604,6 +2621,7 @@ impl Command {
             Command::Override { .. } => "override",
             Command::Agentenv { .. } => "agentenv",
             Command::Reset { .. } => "reset",
+            Command::MoveIsolation { .. } => "move_isolation",
         }
     }
 
@@ -2661,7 +2679,8 @@ impl Command {
             | Command::Admit { .. }
             | Command::MailAck { .. }
             | Command::MailPeers { .. }
-            | Command::MailHandoff { .. } => false,
+            | Command::MailHandoff { .. }
+            | Command::MoveIsolation { .. } => false,
         }
     }
 }

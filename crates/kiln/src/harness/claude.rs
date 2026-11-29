@@ -955,7 +955,7 @@ impl Claude {
             }
             // Restarts and snapshots are the session's (it owns the process and the sink).
             // The session itself does these (a move is not the harness's business).
-            Command::Restart | Command::ForceStop | Command::Snapshot | Command::MoveTo { .. } | Command::Moving { .. } | Command::HandedOver { .. } | Command::OwnEdits { .. } | Command::RemoveTask { .. } | Command::Override { .. } | Command::Agentenv { .. } | Command::Reset { .. } => {}
+            Command::Restart | Command::ForceStop | Command::Snapshot | Command::MoveTo { .. } | Command::Moving { .. } | Command::HandedOver { .. } | Command::OwnEdits { .. } | Command::RemoveTask { .. } | Command::Override { .. } | Command::Agentenv { .. } | Command::Reset { .. } | Command::MoveIsolation { .. } => {}
             Command::McpEnable { name, enabled } => {
                 let what = format!("{} {name}", if enabled { "Enable" } else { "Disable" });
                 self.request(core, Pending::McpChange(what), json!({"subtype": "mcp_toggle", "serverName": name, "enabled": enabled}));
@@ -1682,19 +1682,28 @@ impl Claude {
             Some(c) => format!("{c}\n\n{text}"),
             None => text,
         };
-        // Images as image blocks; other files by path (the agent reads them with its tools).
+        // Images as image blocks (inline if present in memory, else encoded from `path` in
+        // `session::flush` off-shard); other files by path (the agent reads them with its tools).
+        let mut pending_images: Vec<(String, String)> = Vec::new();
         let content = if attachments.is_empty() {
             json!(text)
         } else {
-            let mut blocks: Vec<Value> = attachments
-                .iter()
-                .filter(|a| a.is_image() && !a.data_base64.is_empty())
-                .map(|a| json!({"type": "image", "source": {"type": "base64", "media_type": a.mime, "data": a.data_base64}}))
-                .collect();
+            let mut blocks: Vec<Value> = Vec::new();
+            for a in &attachments {
+                if a.is_image() && !a.data_base64.is_empty() {
+                    blocks.push(json!({"type": "image", "source": {"type": "base64", "media_type": a.mime, "data": a.data_base64}}));
+                } else if a.is_image()
+                    && let Some(p) = &a.path
+                {
+                    let idx = blocks.len();
+                    blocks.push(json!({"type": "image", "source": {"type": "base64", "media_type": a.mime, "data": ""}}));
+                    pending_images.push((format!("/message/content/{idx}/source/data"), p.clone()));
+                }
+            }
             let mut words = text.clone();
             let listed: Vec<String> = attachments
                 .iter()
-                .filter(|a| !(a.is_image() && !a.data_base64.is_empty()))
+                .filter(|a| !(a.is_image() && (!a.data_base64.is_empty() || a.path.is_some())))
                 .filter_map(|a| a.path.as_ref().map(|p| format!("- {} ({}): {p}", a.name, a.mime)))
                 .collect();
             if !listed.is_empty() {
@@ -1720,7 +1729,7 @@ impl Claude {
         {
             o.insert("priority".into(), json!("now"));
         }
-        core.write(&msg);
+        core.write_with_images(&msg, pending_images);
         if core.state.goal.is_empty() {
             core.state.goal = clip_middle(&text, 600).0;
         }

@@ -218,8 +218,24 @@ fn opened_for_a_session_its_secrets_are_read_marked_and_audited_by_name() -> any
         let rows: Vec<(String, String)> = hub.store.read(|c| Ok(c.prepare("SELECT action, detail FROM audit2 ORDER BY id")?.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<Vec<_>, _>>()?)).await?;
         anyhow::ensure!(rows.iter().any(|(a, d)| a == "secret.use" && d.contains("ANTHROPIC_KEY") && d.contains(&env.id)), "{rows:?}");
         anyhow::ensure!(rows.iter().all(|(_, d)| !d.contains(FAKE)), "no value audited");
-        let vm = resolve::open(&hub, &env, true, "user:u-ada", "a test").await;
-        anyhow::ensure!(matches!(&vm, Err(Refusal::SecretInMicrovm(v)) if v == &["ANTHROPIC_API_KEY".to_owned()]), "{vm:?}");
+        // P0-2: without an active run-lease broker, microVM secret injection is refused (never plaintext).
+        let no_broker = resolve::open(&hub, &env, true, "user:u-ada", "a test").await;
+        anyhow::ensure!(matches!(&no_broker, Err(Refusal::SecretInMicrovm(v)) if v == &["ANTHROPIC_API_KEY".to_owned()]), "{no_broker:?}");
+        // With an active broker, allowlisted provider API keys resolve to Set::Credential (no plaintext).
+        crate::secrets::lessor::open(&hub).await?;
+        let vm = resolve::open(&hub, &env, true, "user:u-ada", "a test").await?;
+        anyhow::ensure!(
+            vm.vars.iter().any(|(k, s)| k == "ANTHROPIC_API_KEY" && matches!(s, Set::Credential { reference, toward } if reference == "secrets/user-u-ada/ANTHROPIC_KEY" && toward == &["api.anthropic.com".to_owned()])),
+            "expected credential grant without plaintext: {:?}",
+            vm.vars
+        );
+        anyhow::ensure!(vm.vars.iter().all(|(_, s)| !matches!(s, Set::Secret(_))), "microVM must never carry Set::Secret: {:?}", vm.vars);
+        anyhow::ensure!(!format!("{vm:?}").contains(FAKE), "{vm:?}");
+        // A secret variable with no provider host allowlist is still refused in a microVM.
+        let custom_vars = serde_json::from_value(json!([{"name": "CUSTOM_TOKEN", "from": "secret", "secret": "ANTHROPIC_KEY"}]))?;
+        let custom_env = create(&hub, "user:u-ada", Draft { name: "custom".into(), vars: custom_vars, ..Draft::default() }).await?;
+        let custom_vm = resolve::open(&hub, &custom_env, true, "user:u-ada", "a test").await;
+        anyhow::ensure!(matches!(&custom_vm, Err(Refusal::SecretInMicrovm(v)) if v == &["CUSTOM_TOKEN".to_owned()]), "{custom_vm:?}");
         crate::ci::secrets::delete(&hub, &scope, "ANTHROPIC_KEY").await?;
         let gone = resolve::open(&hub, &env, false, "user:u-ada", "a test").await;
         anyhow::ensure!(matches!(&gone, Err(Refusal::SecretMissing(v)) if v == &["ANTHROPIC_KEY".to_owned()]), "{gone:?}");
@@ -247,9 +263,8 @@ fn a_start_runs_with_its_persons_environment_or_is_refused() -> anyhow::Result<(
         let bos = create(&hub, "user:u-bo", Draft { name: "bo".into(), ..Draft::default() }).await?;
         let why = start(&hub, &by, ask(&bos.id)).await.err().map(|(_, w)| w).unwrap_or_default();
         anyhow::ensure!(why.starts_with("agentenv_unknown: "), "{why}");
-        // In a microVM its secret is refused, naming the variable (a start's check of each target it's placed on).
-        let why = resolve::runs_there(&hub, &env, "local", true).map_err(|r| r.said()).err().unwrap_or_default();
-        anyhow::ensure!(why.starts_with("agentenv_secret_in_microvm: ") && why.contains("ANTHROPIC_API_KEY") && !why.contains(FAKE), "{why}");
+        // P0-2: without an active run-lease broker, runs_there refuses secret variables in a microVM.
+        anyhow::ensure!(matches!(resolve::runs_there(&hub, &env, "local", true), Err(Refusal::SecretInMicrovm(v)) if v == ["ANTHROPIC_API_KEY"]));
         // A runner that runs none.
         hub.put_agent(crate::hub::tests::live_runner("old-box", "linux", "x86_64"));
         let old = Ask { on: Some("old-box".into()), ..ask(&env.id) };
@@ -310,8 +325,12 @@ fn a_stack_opens_as_one_environment_the_top_winning() -> anyhow::Result<()> {
         let both = [plain.clone(), secret.clone()];
         let opened = resolve::open_stack(&hub, &both, false, "user:u-ada", "a test").await?.ok_or_else(|| anyhow::anyhow!("none"))?;
         anyhow::ensure!(opened.id == format!("{}+{}", plain.id, secret.id) && opened.name == "plain + secret" && opened.vars.len() == 5, "{opened:?}");
-        let vm = resolve::open_stack(&hub, &both, true, "user:u-ada", "a test").await;
-        anyhow::ensure!(matches!(&vm, Err(Refusal::SecretInMicrovm(v)) if v == &["ANTHROPIC_API_KEY".to_owned()]), "{vm:?}");
+        // P0-2: without broker open, microVM refuses secret stacks; with broker open, emits Set::Credential.
+        let vm_no_broker = resolve::open_stack(&hub, &both, true, "user:u-ada", "a test").await;
+        anyhow::ensure!(matches!(&vm_no_broker, Err(Refusal::SecretInMicrovm(v)) if v == &["ANTHROPIC_API_KEY".to_owned()]), "{vm_no_broker:?}");
+        crate::secrets::lessor::open(&hub).await?;
+        let vm = resolve::open_stack(&hub, &both, true, "user:u-ada", "a test").await?.ok_or_else(|| anyhow::anyhow!("none"))?;
+        anyhow::ensure!(vm.id == opened.id && vm.vars.len() == 5 && vm.vars.iter().all(|(_, s)| !matches!(s, Set::Secret(_))), "{vm:?}");
         Ok(())
     })
 }

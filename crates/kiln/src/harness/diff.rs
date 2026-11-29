@@ -305,6 +305,23 @@ pub fn read_now(abs: &str) -> Option<Result<String, ()>> {
     })
 }
 
+/// [`read_now`] aware of an unmounted Slates workspace (a microVM's served volume): when `abs`
+/// lies inside the workspace's `over` root, reads the file directly from Slates at volume head
+/// (`workspace::review::read_unmounted_file`), returning `None` for deleted files inside the volume
+/// (never falling through to host disk!) and falling back to host disk only when `abs` lies outside.
+pub fn read_in_workspace(workspace: Option<&crate::workspace::Workspace>, abs: &str) -> Option<Result<String, ()>> {
+    if let Some(w) = workspace
+        && let (Some(made), Some(over)) = (w.made.as_ref().filter(|m| m.mount.is_empty() && !m.volume.is_empty()), w.over.as_deref())
+    {
+        match crate::workspace::review::read_unmounted_file(made, over, abs, MAX_FILE) {
+            crate::workspace::review::UnmountedRead::Outside => {}
+            crate::workspace::review::UnmountedRead::Missing => return None,
+            crate::workspace::review::UnmountedRead::File(res) => return Some(res),
+        }
+    }
+    read_now(abs)
+}
+
 /// How a file was before `hunks` were applied to it, given how it is now.
 fn reversed(now: Option<&Result<String, ()>>, hunks: &[Hunk]) -> super::core::Baseline {
     use super::core::Baseline;
@@ -341,8 +358,8 @@ pub struct Found {
 /// git names it. Its other files keep the path the harness gave. And whose it is
 /// (`super::whose`): `folders` are those the session has worked in, `roots` the machine's.
 /// Blocking.
-pub fn placed_change(job: &super::core::ChangeJob, home: &str, folders: &[String], roots: &super::whose::Roots) -> Found {
-    let now = read_now(&job.abs);
+pub fn placed_change(job: &super::core::ChangeJob, home: &str, folders: &[String], roots: &super::whose::Roots, workspace: Option<&crate::workspace::Workspace>) -> Found {
+    let now = read_in_workspace(workspace, &job.abs);
     let turn = job.turn.as_ref().map(|(n, hunks)| (*n, reversed(now.as_ref(), hunks)));
     let (mut change, baseline) = change_from(job, now);
     if let Some(c) = change.as_mut() {
@@ -681,7 +698,7 @@ mod tests {
         std::fs::write(&f, "one\nTWO\nthree\n")?;
         let patch = parse_unified("--- a/a.txt\n+++ b/a.txt\n@@ -1,3 +1,3 @@\n one\n-two\n+TWO\n three\n");
         let job = ChangeJob { abs, rel: "a.txt".into(), baseline: Baseline::Text("one\ntwo\nthree\n".into()), turn: Some((1, patch)) };
-        let found = placed_change(&job, "", &[], &super::super::whose::Roots::here(&[]));
+        let found = placed_change(&job, "", &[], &super::super::whose::Roots::here(&[]), None);
         assert_eq!(found.turn, Some((1, Baseline::Text("one\ntwo\nthree\n".into()))));
         assert_eq!(found.change.map(|c| (c.added, c.removed)), Some((1, 1)));
         Ok(())

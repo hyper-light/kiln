@@ -53,6 +53,74 @@ impl std::fmt::Display for Fault {
 
 impl std::error::Error for Fault {}
 
+/// Result of reading a host path against an unmounted Slates workspace volume (P1-6).
+#[derive(Debug, PartialEq, Eq)]
+pub enum UnmountedRead {
+    /// `abs` lies outside `over`, or `m` is mounted / has no volume: caller may fall back to host disk.
+    Outside,
+    /// `abs` lies inside `over`, and the file is absent (or not a regular file) at volume head.
+    Missing,
+    /// `abs` lies inside `over`, and reading it produced UTF-8 text or a size/binary/I/O error.
+    File(Result<String, ()>),
+}
+
+/// Read a file at host path `abs` from unmounted Slates volume `m` (laid over `over`) at its head,
+/// returning [`UnmountedRead::Outside`] when `abs` lies outside `over` or `m` is mounted/empty;
+/// [`UnmountedRead::Missing`] when absent inside the volume (never falling through to host disk!);
+/// [`UnmountedRead::File`] with UTF-8 text or `Err(())` when larger than `max_bytes` (checked via
+/// `list_dir` metadata BEFORE reading bytes into memory) or non-UTF8. Blocking.
+pub fn read_unmounted_file(m: &Made, over: &str, abs: &str, max_bytes: u64) -> UnmountedRead {
+    if !m.mount.is_empty() || m.volume.is_empty() {
+        return UnmountedRead::Outside;
+    }
+    let rel = if cfg!(windows) {
+        let Some(parts) = crate::sandbox::windows_path::beneath(abs, over) else { return UnmountedRead::Outside };
+        parts.join("/")
+    } else {
+        let Ok(stripped) = Path::new(abs).strip_prefix(over) else { return UnmountedRead::Outside };
+        stripped.to_string_lossy().replace('\\', "/")
+    };
+    let rel = rel.trim_start_matches('/');
+    if rel.is_empty() {
+        return UnmountedRead::Outside;
+    }
+    let Ok(volume) = super::slates::volume_id(&m.volume) else {
+        return UnmountedRead::File(Err(()));
+    };
+    let instance_name = super::slates::instance();
+    let Ok(mut inst) = Instance::attach(&instance_name) else {
+        return UnmountedRead::File(Err(()));
+    };
+    let (parent_dir, file_name) = match rel.rsplit_once('/') {
+        Some((dir, name)) => (format!("/{dir}"), name),
+        None => ("/".to_owned(), rel),
+    };
+    // Check directory metadata BEFORE calling `inst.read` so missing files return `Missing`
+    // (clean deletion diff, never reading host disk) and oversized files never allocate into RAM.
+    match inst.client().list_dir(volume, &parent_dir, ReadAt::Head) {
+        Ok(entries) => match entries.iter().find(|e| e.name == file_name) {
+            None => return UnmountedRead::Missing,
+            Some(entry) if entry.kind != slates_ipc::protocol::EntryKind::File => return UnmountedRead::Missing,
+            Some(entry) if entry.size > max_bytes => return UnmountedRead::File(Err(())),
+            Some(_) => {}
+        },
+        Err(e) if e.to_string() == format!("refused: {:?}", slates_ipc::protocol::Refusal::NotFound) => return UnmountedRead::Missing,
+        Err(_) => return UnmountedRead::File(Err(())),
+    }
+    let entry_path = format!("/{rel}");
+    match inst.read(volume, &entry_path, ReadAt::Head) {
+        Ok(bytes) => {
+            if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > max_bytes {
+                UnmountedRead::File(Err(()))
+            } else {
+                UnmountedRead::File(String::from_utf8(bytes).map_err(|_| ()))
+            }
+        }
+        Err(Error::NotFound(_)) => UnmountedRead::Missing,
+        Err(_) => UnmountedRead::File(Err(())),
+    }
+}
+
 /// The changes workspace `m` holds over `over`, the repository's top, as git would commit them in the volume's own
 /// working tree (`git add -A`): files written (each read at the volume's head and checked against its entry), links,
 /// removals, directories moved whole or cleared; none git ignores among what it doesn't track. Empty where nothing

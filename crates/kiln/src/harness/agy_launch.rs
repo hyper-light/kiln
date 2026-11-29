@@ -564,28 +564,74 @@ fn seen(path: &str) -> Option<Seen> {
 }
 
 /// Antigravity in a microVM of its own (A19): its profile in its person's volume, at the path its
-/// image's home has there, laid out private with its settings from here, and the flags and
-/// environment that need nothing of this machine's (`kiln_ci::agy::launch::microvm`).
+/// image's home has there, laid out private with its chosen sign-in settings (preserving existing
+/// enterprise/API-key auth rather than overwriting with personal OAuth), a POSIX browser-capture
+/// helper script so OAuth URLs emit `__KILN_ANTIGRAVITY_AUTH_URL__` inside the guest across all
+/// host platforms, and the flags and environment from `kiln_ci::agy::launch::microvm`.
 pub async fn in_microvm(layout: &super::isolated::home::Layout, args: &mut Vec<String>, env: &mut Vec<(String, String)>) {
-    let profile = Profile::of(Os::Linux, &format!("{}/.local/state/kiln", layout.guest_home().trim_end_matches('/')), ACCOUNT);
-    let (flags, agy_env) = plan::microvm(&profile, env, Auth::PERSONAL);
+    let guest_state = format!("{}/.local/state", layout.guest_home().trim_end_matches('/'));
+    let profile = Profile::of(Os::Linux, &format!("{guest_state}/kiln"), ACCOUNT);
     // Outside its volumes is its microVM's scratch, which kiln never makes.
     let in_volume = |guest: &str| layout.host_of(guest).filter(|at| layout.mounts().iter().any(|m| at.starts_with(&m.host)));
+    // P1-10: read Antigravity sign-in auth strictly from THIS person's isolated volume state dir,
+    // NEVER from the host machine's `agy_account::kept()` (prevents cross-user credential leakage).
+    let person_state = in_volume(&guest_state);
+    let kept = match person_state {
+        Some(state_dir) => crate::rt::blocking(move || super::agy_account::kept_in_state(&state_dir)).await.ok(),
+        None => None,
+    };
+    let kept_auth = kept.as_ref().map_or(Auth::PERSONAL, |k| k.auth());
+    let (flags, mut agy_env) = plan::microvm(&profile, env, kept_auth);
     let app_data = profile.app_data(Os::Linux);
     let dirs: Vec<PathBuf> = [profile.dir.as_str(), app_data.as_str()].into_iter().filter_map(in_volume).collect();
     let settings = in_volume(&format!("{app_data}/settings.json"));
-    let laid = crate::rt::blocking(move || -> anyhow::Result<()> {
+    let browser_guest = format!("{}/kiln-agy-browser.sh", profile.dir);
+    let browser_host = in_volume(&browser_guest);
+    let desired_settings = plan::settings(&kept_auth);
+    let is_personal = kept_auth == Auth::PERSONAL;
+    let laid = crate::rt::blocking(move || -> anyhow::Result<bool> {
         for dir in &dirs {
             private_dirs(dir)?;
         }
         if let Some(at) = settings {
-            std::fs::write(at, plan::settings(&Auth::PERSONAL))?;
+            let keep_existing = std::fs::read_to_string(&at).ok().is_some_and(|existing| !existing.trim().is_empty() && is_personal);
+            if !keep_existing {
+                std::fs::write(&at, &desired_settings)?;
+            }
         }
-        Ok(())
+        let wrote_browser = if let Some(script) = browser_host {
+            // POSIX sh browser helper inside the Linux guest: prints kiln's auth URL marker line
+            // to stderr without invoking a real browser, matching `browser_main` across host OSes.
+            let body = "#!/bin/sh\nurl=\"${1:-}\"\nesc=$(printf '%s' \"$url\" | sed 's/\\\\/\\\\\\\\/g; s/\"/\\\\\"/g')\nprintf '__KILN_ANTIGRAVITY_AUTH_URL__\"%s\"\\n' \"$esc\" >&2\nexit 0\n";
+            std::fs::write(&script, body)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                let _ = std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700));
+            }
+            true
+        } else {
+            false
+        };
+        Ok(wrote_browser)
     })
     .await;
-    if let Err(e) = laid.and_then(|r| r) {
-        tracing::warn!(error = %format!("{e:#}"), "Antigravity's profile in its person's volume couldn't be laid out");
+    match laid.and_then(|r| r) {
+        Ok(true) => {
+            // P1-10: invoke via `/bin/sh` with POSIX shlex quoting (matching `kiln_ci::agy::launch::browser`)
+            // so Windows hosts (which cannot set Unix +x mode bits on shared files) still execute the helper.
+            let browser_cmd = ["/bin/sh", browser_guest.as_str(), "%s"]
+                .iter()
+                .map(|w| format!("'{}'", w.replace('\'', "'\"'\"'")))
+                .collect::<Vec<_>>()
+                .join(" ");
+            agy_env.retain(|(k, _)| k != "BROWSER");
+            agy_env.push(("BROWSER".to_owned(), browser_cmd));
+        }
+        Ok(false) => {}
+        Err(e) => {
+            tracing::warn!(error = %format!("{e:#}"), "Antigravity's profile in its person's volume couldn't be laid out");
+        }
     }
     args.extend(flags);
     *env = agy_env;
@@ -593,6 +639,11 @@ pub async fn in_microvm(layout: &super::isolated::home::Layout, args: &mut Vec<S
 
 /// Stops agy as t3code's spawner does (A59, W7): `kiln_ci::agy::launch::stopping` says how.
 pub async fn stop(p: &mut crate::proc::Duplex, why: Stop, within: Duration) {
+    if p.host_pid().is_none() {
+        p.terminate(within);
+        let _ = crate::rt::timeout(within, &mut p.exit).await;
+        return;
+    }
     match plan::stopping(os(), why) {
         Stopping::Group { kill_after: Some(after), .. } => p.terminate(after),
         Stopping::Group { kill_after: None, wait } => {
@@ -729,5 +780,33 @@ mod tests {
         assert_eq!(last_program().as_deref(), Some("agy-alt"));
         *LAST_PROGRAM.lock() = prev;
         Ok(())
+    }
+
+    /// P1-10: `in_microvm` reads Antigravity auth strictly from the person's isolated volume state
+    /// directory (never leaking host auth) and invokes the browser helper via `/bin/sh` so Windows
+    /// hosts without Unix `+x` bits still run it inside the Linux guest.
+    #[test]
+    fn p1_10_microvm_uses_per_person_auth_and_sh_browser_wrapper() -> anyhow::Result<()> {
+        crate::rt::block_on(async {
+            let dir = tempfile::tempdir()?;
+            let homes = dir.path().join("homes");
+            let layout = crate::harness::isolated::home::Layout::new(
+                &homes,
+                "user:u-ada",
+                "antigravity",
+                &["/home/agy".to_owned()],
+                &[("HOME".to_owned(), "/home/agy".to_owned())],
+            )
+            .map_err(anyhow::Error::msg)?;
+            let _ = layout.prepare()?;
+            let mut args = Vec::new();
+            let mut env = Vec::new();
+            in_microvm(&layout, &mut args, &mut env).await;
+            let browser = env.iter().find(|(k, _)| k == "BROWSER").map(|(_, v)| v.as_str()).unwrap_or_default();
+            assert!(browser.starts_with("'/bin/sh' '") && browser.contains("kiln-agy-browser.sh") && browser.ends_with("'%s'"), "{browser}");
+            // Must not have injected any host GEMINI_API_KEY for a fresh isolated person volume.
+            assert!(!env.iter().any(|(k, _)| k == "GEMINI_API_KEY"), "fresh isolated person must not inherit host API key: {env:?}");
+            Ok(())
+        })
     }
 }

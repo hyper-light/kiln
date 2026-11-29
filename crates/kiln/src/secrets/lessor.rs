@@ -213,6 +213,16 @@ impl Lessors {
         Lessors { broker, clock }
     }
 
+    /// Syncs a user-scoped API-key secret into the broker store for credential-by-reference microVM injection (P0-2).
+    pub async fn sync_credential(&self, reference: &str, value: SecretValue) -> Result<(), Refused> {
+        self.broker.sync_credential(reference, value).await
+    }
+
+    /// Marks a synced user-scoped API-key secret deleted in the broker store (P0-2).
+    pub async fn delete_credential(&self, reference: &str) -> Result<(), Refused> {
+        self.broker.delete_credential(reference).await
+    }
+
     /// Lessors over the same broker, on the same clock.
     fn shared(&self) -> Lessors {
         Lessors { broker: Arc::clone(&self.broker), clock: Arc::clone(&self.clock) }
@@ -593,7 +603,7 @@ async fn answered(broker: Arc<Broker>, clock: Arc<dyn Clock>, ask: Ask) -> Answe
 /// words wiped as they're let go of ([`Words`]; sent by `crate::hub::Hub::send_wiped`). Denied, typed, where the runner
 /// may not ask it ([`unheld`]); unavailable where the broker isn't open.
 pub async fn answer(hub: &crate::hub::Hub, runner: &str, ask: Ask) -> Words {
-    let said = match (unheld(hub, runner, &ask), hub.lessors.get()) {
+    let said = match (unheld(hub, runner, &ask).await, hub.lessors.get()) {
         (Some(why), _) => Answer::Refused { said: Said::Denied { why } },
         (None, None) => Answer::Refused { said: Said::Unavailable { why: "its server's run-lease broker isn't open".into() } },
         (None, Some(lessors)) => answered(Arc::clone(&lessors.broker), Arc::clone(&lessors.clock), ask).await,
@@ -602,22 +612,72 @@ pub async fn answer(hub: &crate::hub::Hub, runner: &str, ask: Ask) -> Words {
 }
 
 /// Why runner `runner`'s run may not ask `ask`, where it may not: a runner kiln doesn't know, or a job's, which holds no
-/// isolated agent; a lease of anything but a sign-in's access token (the one credential kiln grants a run); and a
-/// lease, a capture or a refresh of a sign-in no isolated agent on that runner is granted ([`holds_sign_in`]). A
-/// give-back and a run's end are its identity's, which only its run knows.
-fn unheld(hub: &crate::hub::Hub, runner: &str, ask: &Ask) -> Option<String> {
+/// isolated agent; a lease of anything but a sign-in's access token or an API-key secret explicitly granted to an
+/// isolated session hosted on `runner` (`holds_sign_in` / `holds_api_key`, P0-2); and a lease, a capture or a refresh
+/// of a sign-in no isolated agent on that runner is granted. A give-back and a run's end are its identity's, which only
+/// its run knows.
+async fn unheld(hub: &crate::hub::Hub, runner: &str, ask: &Ask) -> Option<String> {
     if hub.agents.load().get(runner).is_none_or(|a| a.ephemeral) {
         return Some("a job's runner holds no isolated agent to lease for".into());
     }
     let name = match ask {
-        Ask::Lease { reference, .. } => match reference.strip_prefix("sign-ins/").and_then(|r| r.strip_suffix("/access")) {
-            Some(name) => name,
-            None => return Some(format!("{reference:?} is no sign-in's access token, the one credential a runner's run is leased")),
-        },
+        Ask::Lease { reference, .. } => {
+            if let Some(name) = reference.strip_prefix("sign-ins/").and_then(|r| r.strip_suffix("/access")) {
+                name
+            } else if let Some((owner_dir, secret_name)) = super::signin::parse_api_key_reference(reference) {
+                let holds = holds_api_key(hub, runner, owner_dir, secret_name).await;
+                return (!holds).then(|| format!("{} holds no isolated agent granted secret {owner_dir}/{secret_name}", hub.shown(runner)));
+            } else {
+                return Some(format!("{reference:?} is no sign-in's access token or granted API-key secret that a runner's run may lease"));
+            }
+        }
         Ask::Capture { sign_in, .. } | Ask::Refresh { sign_in } => sign_in.as_str(),
         Ask::Given { .. } | Ask::Ended { .. } => return None,
     };
     (!holds_sign_in(hub, runner, name)).then(|| format!("{} holds no isolated agent granted sign-in {name}", hub.shown(runner)))
+}
+
+/// Whether runner `runner` currently hosts an isolated session whose own effective agentenv stack
+/// explicitly grants secret `secret_name` owned by `owner_dir` for an allowlisted provider API key (P0-2).
+async fn holds_api_key(hub: &crate::hub::Hub, runner: &str, owner_dir: &str, secret_name: &str) -> bool {
+    let candidates: Vec<String> = hub
+        .harness
+        .list_shared()
+        .into_iter()
+        .filter(|s| {
+            s.isolation.as_ref().and_then(|i| i.person.as_deref()).and_then(|p| crate::harness::isolated::home::person_dir(p).ok()).as_deref() == Some(owner_dir)
+                && hub.harness.located_on(&s.id, runner)
+        })
+        .map(|s| s.id.clone())
+        .collect();
+    for session_id in candidates {
+        let Ok(stack) = crate::agentenvs::of_session(hub, &session_id).await else {
+            continue;
+        };
+        // Evaluate bottom-to-top (stack is top-first) so a higher environment's Unset/override
+        // revokes a lower environment's secret grant for the same variable name.
+        let mut effective: Vec<(String, Option<(String, String)>)> = Vec::new();
+        for (env, _) in stack.iter().rev() {
+            let env_owner = crate::harness::isolated::home::person_dir(&env.owner).ok();
+            for v in &env.vars {
+                effective.retain(|(k, _)| k != &v.name);
+                let grant = if v.from == crate::harness::agentenv::From::Secret
+                    && super::signin::api_key_hosts(&v.name).is_some()
+                    && let Some(owner) = env_owner.as_deref()
+                    && let Some(sec) = v.secret.as_deref().and_then(|s| kiln_ci::secrets::check_name(s).ok())
+                {
+                    Some((owner.to_owned(), sec))
+                } else {
+                    None
+                };
+                effective.push((v.name.clone(), grant));
+            }
+        }
+        if effective.iter().any(|(_, g)| g.as_ref().is_some_and(|(o, s)| o == owner_dir && s == secret_name)) {
+            return true;
+        }
+    }
+    false
 }
 
 /// Whether runner `runner` holds an isolated agent granted sign-in `name`: one of its person's, of its provider's
@@ -1458,5 +1518,38 @@ mod tests {
         anyhow::ensure!(asked.len() == 5 && asked.iter().all(|j| super::asked(j)), "its server was asked {asked:?}");
         anyhow::ensure!(asked.iter().all(|j| !j.contains("at-remote") && !j.contains("rt-remote")) && asked.iter().any(|j| j.contains(&hex::encode("rt-remote"))), "its tokens crossed other than as hex: {asked:?}");
         Ok(())
+    }
+
+    /// P0-2: `unheld` scopes `secrets/<owner_dir>/<SECRET>` strictly to exact secret names granted
+    /// by an isolated session hosted on that runner (never owner-wide wildcard access).
+    #[test]
+    fn p0_2_unheld_scopes_api_key_leases_to_exact_session_grants() -> anyhow::Result<()> {
+        crate::rt::block_on(async {
+            let hub = crate::hub::tests::scratch_hub().await?;
+            hub.put_agent(crate::hub::tests::live_runner("r1", "linux", "x86_64"));
+            hub.put_agent(crate::hub::tests::live_runner("r2", "linux", "x86_64"));
+            let owner = "user:u-ada";
+            let vars = serde_json::from_value(serde_json::json!([
+                {"name": "ANTHROPIC_API_KEY", "from": "secret", "secret": "MY_CLAUDE_KEY"}
+            ]))?;
+            let env = crate::agentenvs::create(&hub, owner, crate::agentenvs::Draft { name: "api".into(), vars, ..Default::default() }).await?;
+            let mut iso = crate::harness::session::Isolation::microvm();
+            iso.person = Some(owner.to_owned());
+            let info = crate::harness::session::Info {
+                id: "s-iso".into(),
+                kind: "claude".into(),
+                target: "agent:r1".into(),
+                isolation: Some(iso),
+                ..Default::default()
+            };
+            hub.harness.ingest(&crate::harness::registry::Location::Machine("r1".into()), &info.id, crate::harness::core::Update::Open { info: Box::new(info.clone()), since: None }).await;
+            crate::agentenvs::set_stack(&hub, &info.id, &[crate::agentenvs::Link::named(&env.id)], owner).await?;
+            let granted = Ask::Lease { identity: "c".into(), reference: "secrets/user-u-ada/MY_CLAUDE_KEY".into() };
+            let other_secret = Ask::Lease { identity: "c".into(), reference: "secrets/user-u-ada/UNRELATED_KEY".into() };
+            anyhow::ensure!(unheld(&hub, "r1", &granted).await.is_none(), "exact granted secret on hosting runner must be allowed");
+            anyhow::ensure!(unheld(&hub, "r1", &other_secret).await.is_some(), "other secret of same owner must be denied");
+            anyhow::ensure!(unheld(&hub, "r2", &granted).await.is_some(), "runner not hosting the session must be denied");
+            Ok(())
+        })
     }
 }

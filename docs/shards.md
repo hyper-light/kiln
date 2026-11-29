@@ -88,6 +88,21 @@ resolved. A text Shards refuses is refused in Shards' words, at its line; its wa
 refuse nothing. No server needs a `shards` on its `PATH` for it, and none reports `checked: false` but where
 the check itself never ended.
 
+## MicroVM parity & `/api/microvm/*`
+
+kiln achieves feature parity for isolated Shards microVM sessions across Linux, macOS, and Windows:
+- **Session moves & Slates volumes**: `workspace::slates::make_unmounted` provisions fleet-replicated
+  captured clones when in a Slates fleet, enabling runner-to-runner moves of isolated sessions with
+  their unmounted served volumes, transcripts, and per-person homes (`harness::relocate`,
+  `harness::moving`, `workspace::arrived_here`).
+- **In-VM execution & HTTP inspection**: `sandbox::hexvm::HexVms::exec` drives Hex's
+  `Runtime::exec_member` for in-VM CLI/loopback/kill commands; `sandbox::api` implements the
+  `/api/microvm/*` JSON handlers (`sessions`, `session`, `action`, `swap_component`,
+  `restore_component`, `runner`) matching `ui/src/api/microvms.ts`.
+- **Cross-platform paths & resync**: Windows drive paths (`C:\...` -> `/mnt/c/...`), UNC paths
+  (`\\server\share\...` -> `/mnt/unc/server/share/...`), linked git worktrees, and Windows Slates
+  resync handles (`sandbox::served`) work without mutating host files.
+
 ## Tests and what is owed
 
 - `cargo test -p kiln --lib agentfiles::check shards::` and `agentfiles::builtin`: the in-process check

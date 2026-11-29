@@ -6,7 +6,8 @@
 import * as React from "react";
 import { api } from "@/api/client";
 import { harnessApi, type AgentInfo, type KindInfo } from "@/api/harness";
-import type { ReachRunner } from "@/api/types";
+import type { LeanAgent, ReachRunner } from "@/api/types";
+import { microvmsOn } from "@/views/agentfiles/choose";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogClose, DialogContent } from "@/components/ui/dialog";
 import { Loadable } from "@/components/ui/loading";
@@ -20,6 +21,7 @@ import { useShown } from "./dom";
 export interface Places {
   byTarget: Record<string, KindInfo[]>;
   runners: ReachRunner[];
+  machines: LeanAgent[];
 }
 
 export const askPlaces = (signal: AbortSignal): Promise<Places> =>
@@ -29,9 +31,10 @@ export const askPlaces = (signal: AbortSignal): Promise<Places> =>
       (r) => r.runners,
       (): ReachRunner[] => [],
     ),
-  ]).then(([byTarget, runners]) => ({ byTarget, runners }));
+    api.agents(signal).catch((): LeanAgent[] => []),
+  ]).then(([byTarget, runners, machines]) => ({ byTarget, runners, machines }));
 
-type Agent = Pick<AgentInfo, "id" | "name" | "kind" | "kind_name" | "target" | "status">;
+type Agent = Pick<AgentInfo, "id" | "name" | "kind" | "kind_name" | "target" | "status"> & Partial<Pick<AgentInfo, "isolation">>;
 
 export const movable = (a: Pick<AgentInfo, "target" | "status" | "harness_session">) => a.target.startsWith("agent:") || (a.status === "exited" && !a.harness_session);
 
@@ -39,11 +42,16 @@ export const movable = (a: Pick<AgentInfo, "target" | "status" | "harness_sessio
 export const inWords = (ns: string[]) => (ns.length < 2 ? ns.join("") : `${ns.slice(0, -1).join(", ")} and ${ns[ns.length - 1]}`);
 
 function Choices({ agent, picked, onPick }: { agent: Agent; picked: string; onPick: (t: string) => void }) {
-  const { byTarget, runners } = useSuspenseResource("harness/move", askPlaces).data;
+  const { byTarget, runners, machines } = useSuspenseResource("harness/move", askPlaces).data;
   // A runner without a reach identity runs a kiln from before agents could move.
   const here = runners.find((r) => `agent:${r.name}` === agent.target);
   if (here && !here.fingerprint) return <p className="mv-none">{shownName(here)} runs an older kiln that can't hand agents over: upgrade it in System → Updates.</p>;
-  const others = runners.filter((r) => r.connected && `agent:${r.name}` !== agent.target && (byTarget[`agent:${r.name}`] ?? []).some((k) => k.id === agent.kind && k.available));
+  const isolated = Boolean(agent.isolation);
+  const others = runners.filter((r) => {
+    if (!r.connected || `agent:${r.name}` === agent.target) return false;
+    if (isolated) return microvmsOn(`agent:${r.name}`, machines).can;
+    return (byTarget[`agent:${r.name}`] ?? []).some((k) => k.id === agent.kind && k.available);
+  });
   const fit = others.filter((r) => r.reach);
   const older = others.filter((r) => !r.fingerprint).map(shownName);
   const closed = others.filter((r) => r.fingerprint && !r.reach).map(shownName);
@@ -53,7 +61,7 @@ function Choices({ agent, picked, onPick }: { agent: Agent; picked: string; onPi
   ]
     .filter(Boolean)
     .join(" ");
-  if (fit.length === 0) return <p className="mv-none">{why || `No other connected machine has ${agent.kind_name} installed.`}</p>;
+  if (fit.length === 0) return <p className="mv-none">{why || (isolated ? "No other connected machine can run microVMs." : `No other connected machine has ${agent.kind_name} installed.`)}</p>;
   return (
     <>
       <div className="mv-list" role="radiogroup" aria-label="Machines">

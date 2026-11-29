@@ -399,7 +399,7 @@ classes! {
         Command::Branch { .. } => REFUSED,
         Command::RemoveTask { .. } => REFUSED,
         Command::Override { .. } => REFUSED,
-        Command::Reset { .. } => REFUSED,
+        Command::Reset { .. } | Command::MoveIsolation { .. } => REFUSED,
     }
 }
 
@@ -419,6 +419,7 @@ classes! {
         Update::Reset { .. } => Class::Stream,
         Update::ChangesPatch { .. } => Class::Stream,
         Update::MailFlow { .. } => Class::Answer,
+        Update::Archived => Class::Stream,
     }
 }
 

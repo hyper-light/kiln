@@ -265,10 +265,14 @@ async fn set(cx: Cx, v: Value) -> Out {
 }
 
 async fn delete(cx: Cx, v: Value) -> Out {
-    let scope = store::user_scope(&by_a_person(&cx)?);
+    let who = by_a_person(&cx)?;
+    let scope = store::user_scope(&who);
     let name = crate::ops::text(&v, "name")?;
     if !store::delete(&cx.hub, &scope, &name).await.map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")))? {
         return Err((StatusCode::NOT_FOUND, format!("you have no secret {}", name.to_ascii_uppercase())));
+    }
+    if let (Some(lessors), Some(reference)) = (cx.hub.lessors.get(), super::signin::api_key_reference(&who, &name)) {
+        let _ = lessors.delete_credential(&reference).await;
     }
     Ok(json!({ "deleted": true }))
 }

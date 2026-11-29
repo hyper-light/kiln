@@ -221,7 +221,7 @@ pub fn view(file: &Path, cwd: &str, started: Option<i64>) -> Option<serde_json::
     let roots = super::whose::Roots::here(&[]);
     let folders = [cwd.to_owned()];
     for job in std::mem::take(&mut core.change_jobs) {
-        let found = super::diff::placed_change(&job, cwd, &folders, &roots);
+        let found = super::diff::placed_change(&job, cwd, &folders, &roots, None);
         core.found(&job.abs, found);
     }
     let events: Vec<&super::model::Event> = core.events().collect();

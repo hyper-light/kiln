@@ -50,7 +50,8 @@ export interface OrganizeItem {
  * `after.reset`: its menu offers Reset (the agent's page), done as it's chosen.
  */
 export function useAgentActions(
-  a: Pick<AgentInfo, "id" | "name" | "status" | "kind" | "kind_name" | "target" | "cwd" | "harness_session" | "left_behind" | "reach" | "keep_off" | "mode" | "model">,
+  a: Pick<AgentInfo, "id" | "name" | "status" | "kind" | "kind_name" | "target" | "cwd" | "harness_session" | "left_behind" | "reach" | "keep_off" | "mode" | "model"> &
+    Partial<Pick<AgentInfo, "isolation" | "workspace" | "agentenv">>,
   after?: { onGone?: () => void; onFailed?: (why: string) => void; reset?: boolean },
 ) {
   const navigate = useNavigate();
@@ -176,7 +177,18 @@ export function useAgentActions(
       // Mission control's composer, filled in as it runs: its harness, machine, folder, permissions and model (new-agent-draft.ts).
       {
         label: "Duplicate",
-        onSelect: () => startFrom(navigate, { from: `Like ${agentLabel(a)}`, kind: a.kind, target: a.target, cwd: a.cwd || undefined, mode: a.mode || undefined, model: a.model || undefined }),
+        onSelect: () =>
+          startFrom(navigate, {
+            from: `Like ${agentLabel(a)}`,
+            kind: a.kind,
+            target: a.target,
+            cwd: a.cwd || undefined,
+            mode: a.mode || undefined,
+            model: a.model || undefined,
+            isolation: a.isolation ? { image: a.isolation.image ?? undefined } : undefined,
+            workspace: a.workspace?.kind === "volume" ? "volume" : a.workspace?.kind === "folder" ? "folder" : undefined,
+            agentenv: a.agentenv?.id || undefined,
+          }),
       },
       // Agents the kiln server itself runs stay there once they've started; an ended one goes nowhere.
       { label: "Move to…", onSelect: () => setAct("move"), hidden: !live || !movable(a) },

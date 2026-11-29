@@ -1198,6 +1198,7 @@ From wherever a session runs to the server, inside `Harness`, and on to its view
 | `MailFlow` | answer | Current owner capacity and correlated admission, consumption, waiting or terminal receipt. | Named mail-flow peers; each event is fenced by publication token and source epoch. |
 | `Reset` | stream | The timeline starts over (a snapshot follows). | As `Harness`. |
 | `ChangesPatch` | stream | What changed in its changeset since the last one the server's copy took: the files set (each in place of the one with its key, or after the rest) and those gone. Only to a server that says `CAP_CHANGES_PATCH`, so a file an agent touches doesn't send every file's diff again; a snapshot has the whole changeset, its first frame whole and the rest as patches when it doesn't fit one. | As `Harness`. The server stores the whole changeset it makes. |
+| `Archived` | stream | The session was archived cleanly without permanently ending it: removes it from active views without recording a terminal `Row::Closed` tombstone, so `agents.restore` can reopen the same session id. | As `Harness` (Bugbash #15). |
 
 ## The UI's sockets
 

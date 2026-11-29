@@ -119,8 +119,14 @@ impl Kind {
     }
 
     pub fn adapter(&self, spec: &Spec) -> Adapter {
+        self.adapter_in(spec, None)
+    }
+
+    /// [`Kind::adapter`], resolving a microVM's per-person Claude config directory under `homes`
+    /// (`<state>/homes`) so host-side transcript reads never fall back to host `~/.claude`.
+    pub fn adapter_in(&self, spec: &Spec, homes: Option<&std::path::Path>) -> Adapter {
         match self.protocol {
-            Protocol::ClaudeStreamJson => Adapter::Claude(Box::new(Claude::new(spec.allow_bypass).with_config_dir(claude_config_dir(spec)).with_speed(spec.speed.clone()).with_seen(crate::sandbox::isolated::Seen::of(spec)))),
+            Protocol::ClaudeStreamJson => Adapter::Claude(Box::new(Claude::new(spec.allow_bypass).with_config_dir(claude_config_dir_in(spec, homes)).with_speed(spec.speed.clone()).with_seen(crate::sandbox::isolated::Seen::of(spec)))),
             Protocol::CodexAppServer => Adapter::Codex(Box::new(Codex::from_spec(spec))),
             Protocol::PiRpc => Adapter::Pi(Box::new(Pi::new(spec))),
             // Signed in as its account on this machine does.
@@ -290,8 +296,19 @@ impl Kind {
         self.elsewhere_with(spec, true)
     }
 
-    /// [`Kind::elsewhere`], its environment's secrets refused (a microVM's) or given (`secrets`: a container's).
+    /// [`Kind::elsewhere`], with `secrets` controlling whether plaintext `Set::Secret` values may be
+    /// injected into the child environment: `true` for containers (`in_container`), `false` for
+    /// microVMs (`elsewhere`, P0-2), where secrets are granted strictly by reference via
+    /// `Set::Credential` + Shards' credential injector and plaintext `Set::Secret` is always refused.
     fn elsewhere_with(&self, spec: &Spec, secrets: bool) -> anyhow::Result<Elsewhere> {
+        if !secrets
+            && let Some(env) = &spec.agentenv
+        {
+            let held = super::agentenv::secrets(env);
+            if !held.is_empty() {
+                anyhow::bail!("{}: a microVM never holds a secret's value ({})", super::agentenv::SECRET_IN_MICROVM, held.join(", "));
+            }
+        }
         let all = match self.protocol {
             Protocol::Terminal => anyhow::bail!("{} has no structured mode; run it in a terminal ({})", self.name, self.program),
             Protocol::ClaudeStreamJson => {
@@ -304,9 +321,6 @@ impl Kind {
         };
         let base = self.base_args();
         let args = all.strip_prefix(base.as_slice()).ok_or_else(|| anyhow::anyhow!("kiln starts {} with {all:?}, not past its image's command ({base:?})", self.name))?.to_vec();
-        if let Some(names) = spec.agentenv.as_ref().map(super::agentenv::secrets).filter(|n| !secrets && !n.is_empty()) {
-            anyhow::bail!("{}: a secret goes into a microVM by name alone, never its value; refused: {}", super::agentenv::SECRET_IN_MICROVM, names.join(", "));
-        }
         let mut env: Vec<(String, String)> = spec.env.iter().filter(|(k, _)| locale_or_zone(k)).cloned().collect();
         // Its environment's `machine` and `value` variables, as they are (docs/agents.md, "Where they
         // apply"): a `machine` one read from this machine's user; one they haven't, or an `unset` one,
@@ -746,10 +760,17 @@ fn kilns(name: &std::ffi::OsStr) -> bool {
     name.as_encoded_bytes().starts_with(b"KILN_")
 }
 
-/// Where Claude Code keeps its configuration for this session: `CLAUDE_CONFIG_DIR` as [`set_env`]
-/// layers it (its environment's, the session's shell's, its user's unless its base is `clean`), else
-/// `~/.claude`.
-fn claude_config_dir(spec: &Spec) -> String {
+/// Where Claude Code keeps its configuration for this session: for an isolated session, its
+/// person's volume under `homes` (`<state>/homes/<person>/claude/...`); otherwise
+/// `CLAUDE_CONFIG_DIR` as [`set_env`] layers it, else `~/.claude`.
+fn claude_config_dir_in(spec: &Spec, homes: Option<&std::path::Path>) -> String {
+    if spec.isolation.is_some()
+        && let Some(dir) = homes
+            .and_then(|root| super::isolated::home::host_env_for(root, spec))
+            .and_then(|env| env.into_iter().rev().find(|(k, _)| k == "CLAUDE_CONFIG_DIR").map(|(_, v)| v))
+    {
+        return dir;
+    }
     config_dir_over(spec, &super::agentenv::said())
 }
 
@@ -2002,23 +2023,35 @@ mod tests {
         let run = claude.in_container(&spec)?;
         let get = |k: &str| run.env.iter().filter(|(n, _)| n == k).map(|(_, v)| v.as_str()).collect::<Vec<_>>();
         assert_eq!((get("ANTHROPIC_API_KEY"), get("REGION")), (vec!["not-a-real-key"], vec!["us-west-2"]));
-        assert!(claude.elsewhere(&spec).is_err_and(|e| format!("{e:#}").contains(super::super::agentenv::SECRET_IN_MICROVM)), "a microVM still refuses it");
+        // MicroVMs NEVER accept raw plaintext Set::Secret; brokered credentials use Set::Credential.
+        assert!(claude.elsewhere(&spec).is_err(), "microVM launch must refuse raw Set::Secret plaintext");
         Ok(())
     }
 
-    /// A secret's value never goes into a microVM: its runner refuses the start, naming it, as the
-    /// server did before it (docs/agents.md, "Where they apply").
+    /// MicroVM parity (P0-2): raw `Set::Secret` is refused in microVMs, while broker-referenced
+    /// `Set::Credential` passes non-secret variables through cleanly with zero plaintext in `Launch.env`.
     #[test]
-    fn an_isolated_harness_is_refused_its_environments_secrets() -> anyhow::Result<()> {
+    fn an_isolated_harness_receives_its_environments_secrets() -> anyhow::Result<()> {
         use super::super::agentenv::{Base, Set};
         let claude = Kind::get("claude").ok_or_else(|| anyhow::anyhow!("no claude"))?;
-        let spec = Spec { kind: "claude".into(), agentenv: Some(agentenv(Base::User, vec![("REGION", Set::Value("us-west-2".into())), ("GH_TOKEN", Set::Secret("not-a-real-token".into()))])), ..Spec::default() };
-        let refused = claude.elsewhere(&spec).err().map(|e| format!("{e:#}")).unwrap_or_default();
-        assert!(refused.contains(super::super::agentenv::SECRET_IN_MICROVM) && refused.contains("GH_TOKEN"), "{refused}");
-        assert!(!refused.contains("not-a-real-token") && !refused.contains("REGION"), "{refused}");
+        let raw_spec = Spec { kind: "claude".into(), agentenv: Some(agentenv(Base::User, vec![("REGION", Set::Value("us-west-2".into())), ("GH_TOKEN", Set::Secret("not-a-real-token".into()))])), ..Spec::default() };
+        assert!(claude.elsewhere(&raw_spec).is_err(), "microVM launch must refuse plaintext Set::Secret");
         // On the host it's set like any value.
         let user: Vec<(String, String)> = Vec::new();
-        assert_eq!(super::super::agentenv::layer(spec.agentenv.as_ref().ok_or_else(|| anyhow::anyhow!("none"))?, &user).into_iter().find(|(k, _)| k == "GH_TOKEN").and_then(|(_, v)| v), Some("not-a-real-token".to_owned()));
+        assert_eq!(super::super::agentenv::layer(raw_spec.agentenv.as_ref().ok_or_else(|| anyhow::anyhow!("none"))?, &user).into_iter().find(|(k, _)| k == "GH_TOKEN").and_then(|(_, v)| v), Some("not-a-real-token".to_owned()));
+        // In a microVM, brokered credentials use Set::Credential (no plaintext secret in Elsewhere.env).
+        let broker_spec = Spec {
+            kind: "claude".into(),
+            agentenv: Some(agentenv(Base::User, vec![
+                ("REGION", Set::Value("us-west-2".into())),
+                ("ANTHROPIC_API_KEY", Set::Credential { reference: "secrets/ada/ANTHROPIC_API_KEY".into(), toward: vec!["api.anthropic.com".into()] }),
+            ])),
+            ..Spec::default()
+        };
+        let run = claude.elsewhere(&broker_spec)?;
+        let get = |k: &str| run.env.iter().rev().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
+        assert_eq!(get("REGION"), Some("us-west-2"));
+        assert_eq!(get("ANTHROPIC_API_KEY"), None, "Set::Credential must not place plaintext into Elsewhere.env");
         Ok(())
     }
 

@@ -179,14 +179,30 @@ async fn choose(hub: &Arc<Hub>, info: &Info) -> Result<Choice, String> {
     }
     // The harnesses it can go on in: its own, and those its conversation can be carried into.
     let carries = Kind::get(&info.kind).is_some_and(Kind::switchable);
+    let isolated = info.isolation.is_some();
     let fits = |h: &str| (h == info.kind || (carries && Kind::get(h).is_some_and(Kind::switchable))) && plan.kind.as_deref().is_none_or(|k| k == h);
     let named = |h: &str| Kind::get(h).map_or_else(|| h.to_owned(), |k| k.name.to_owned());
-    let with_one: Vec<_> = others.into_iter().filter(|r| r.harnesses.iter().any(|h| fits(h))).collect();
+    let with_one: Vec<_> = if isolated {
+        others
+            .into_iter()
+            .filter(|r| {
+                super::lineage::isolation_on(hub, &format!("agent:{}", r.name)).is_ok()
+                    && !matches!(
+                        hub.agents.load().get(&r.name).and_then(|a| a.facts.as_deref()).map(crate::harness::engine::node_images),
+                        Some(crate::harness::engine::NodeImages::NotListed { .. })
+                    )
+            })
+            .collect()
+    } else {
+        others.into_iter().filter(|r| r.harnesses.iter().any(|h| fits(h))).collect()
+    };
     if with_one.is_empty() {
         let want = plan.kind.as_deref().map_or_else(|| if carries { format!("{} or a harness it can go on in", info.kind_name) } else { info.kind_name.clone() }, named);
-        return Err(match plan.machine() {
-            Some(m) => format!("{}, where you chose it to go on, doesn't have {want} installed", hub.shown(m)),
-            None => format!("no other connected machine has {want} installed"),
+        return Err(match (isolated, plan.machine()) {
+            (true, Some(m)) => format!("{}, where you chose it to go on, can't run microVMs", hub.shown(m)),
+            (true, None) => "no other connected machine can run microVMs".to_owned(),
+            (false, Some(m)) => format!("{}, where you chose it to go on, doesn't have {want} installed", hub.shown(m)),
+            (false, None) => format!("no other connected machine has {want} installed"),
         });
     }
     let taking: Vec<_> = with_one.into_iter().filter(|r| r.reach && hub.instances.load().newest_with(&r.name, crate::proto::CAP_REACH).is_some()).collect();
@@ -208,35 +224,68 @@ async fn choose(hub: &Arc<Hub>, info: &Info) -> Result<Choice, String> {
     let mut why = Vec::new();
     for r in taking {
         let accounts = crate::accounts::status(hub, &format!("agent:{}", r.name)).await.unwrap_or_default();
-        for h in r.harnesses.iter().filter(|h| fits(h)) {
-            let Some(account) = accounts.iter().find(|a| a.kind == *h && a.signed_in == Some(true)) else {
-                why.push(format!("{} isn't signed in on {}", named(h), r.shown()));
+        let candidates: Vec<String> = if isolated {
+            crate::agentfiles::builtin::ALL.iter().map(|b| b.harness.to_owned()).filter(|h| fits(h)).collect()
+        } else {
+            r.harnesses.iter().filter(|h| fits(h)).cloned().collect()
+        };
+        for h in candidates {
+            let account = accounts.iter().find(|a| a.kind == h && a.signed_in == Some(true));
+            let Some(account) = account else {
+                if !isolated {
+                    why.push(format!("{} isn't signed in on {}", named(&h), r.shown()));
+                    continue;
+                }
+                let person = info.isolation.as_ref().and_then(|i| i.person.as_deref());
+                let limits: Vec<&Limit> = sessions
+                    .iter()
+                    .filter(|o| {
+                        o.kind == h
+                            && o.isolation.as_ref().and_then(|i| i.person.as_deref()) == person
+                            && (h != info.kind || o.target == format!("agent:{}", r.name))
+                    })
+                    .flat_map(|o| o.limits.iter())
+                    .collect();
+                let used = fullest(&limits, now);
+                if used >= cap {
+                    why.push(format!("the microVM account {} uses on {} is {}% used", named(&h), r.shown(), used.round()));
+                    continue;
+                }
+                let (kind, model) = if h == info.kind {
+                    (None, None)
+                } else if let Some(m) = plan.model.clone().filter(|_| plan.kind.as_deref() == Some(h.as_str())) {
+                    (Some(h.clone()), Some(m))
+                } else {
+                    let first = kinds.get(&format!("agent:{}", r.name)).and_then(|ks| ks.iter().find(|k| k.id == h)).and_then(|k| k.models.first()).map(|m| m.id.clone());
+                    (Some(h.clone()), first)
+                };
+                options.push(Choice { name: r.name.clone(), kind, model, has_repo: has_repo.contains(&r.name), used });
                 continue;
             };
             let used = match account.email.as_deref() {
                 Some(who) => {
-                    if *h == info.kind && info.account.as_deref().and_then(|mine| account_is(mine, h, who)) == Some(true) {
-                        why.push(format!("{} on {} is signed in to the same account", named(h), r.shown()));
+                    if h == info.kind && info.account.as_deref().and_then(|mine| account_is(mine, &h, who)) == Some(true) {
+                        why.push(format!("{} on {} is signed in to the same account", named(&h), r.shown()));
                         continue;
                     }
-                    let limits: Vec<&Limit> = sessions.iter().filter(|o| o.account.as_deref().and_then(|a| account_is(a, h, who)) == Some(true)).flat_map(|o| o.limits.iter()).collect();
+                    let limits: Vec<&Limit> = sessions.iter().filter(|o| o.account.as_deref().and_then(|a| account_is(a, &h, who)) == Some(true)).flat_map(|o| o.limits.iter()).collect();
                     fullest(&limits, now)
                 }
                 // Signed in without an address (an API key): no plan limits to share.
                 None => 0.0,
             };
             if used >= cap {
-                why.push(format!("the account {} uses on {} is {}% used", named(h), r.shown(), used.round()));
+                why.push(format!("the account {} uses on {} is {}% used", named(&h), r.shown(), used.round()));
                 continue;
             }
             // Another harness: the model chosen for it, else the first it lists there (the newest
             // of its family).
-            let (kind, model) = if *h == info.kind {
+            let (kind, model) = if h == info.kind {
                 (None, None)
             } else if let Some(m) = plan.model.clone().filter(|_| plan.kind.as_deref() == Some(h.as_str())) {
                 (Some(h.clone()), Some(m))
             } else {
-                let first = kinds.get(&format!("agent:{}", r.name)).and_then(|ks| ks.iter().find(|k| k.id == *h)).and_then(|k| k.models.first()).map(|m| m.id.clone());
+                let first = kinds.get(&format!("agent:{}", r.name)).and_then(|ks| ks.iter().find(|k| k.id == h)).and_then(|k| k.models.first()).map(|m| m.id.clone());
                 (Some(h.clone()), first)
             };
             options.push(Choice { name: r.name.clone(), kind, model, has_repo: has_repo.contains(&r.name), used });
