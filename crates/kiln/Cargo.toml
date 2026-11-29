@@ -57,6 +57,8 @@ foldhash = "0.2.0"
 # is pinned exactly: crates.io has unrelated crates under some of them (`quiver`, `hyper-rt`), and
 # a newer compatible version there would be chosen over the patch.
 hyper-transport = "=0.1.0"
+hyper-datagram = "=0.1.0"
+hyper-swim = "=0.1.0"
 hyper-rt = "=0.1.0"
 hyper-rt-transport = "=0.1.0"
 hyper-quic = { version = "=0.1.0", default-features = false }

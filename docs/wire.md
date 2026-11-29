@@ -756,14 +756,22 @@ run out, and two lines can't take the same one by accident as they could a bit.
   asked to reset none.
   `p2p-mail`: peer-to-peer routed harness messages forwarded directly between runners (`reach::wire::Ask::HarnessSend`,
   `Say::HarnessSaid`, and direct `hyper-quic` runner-to-runner streams) without enqueueing locally on a non-owning node.
+  `p2p-fleet-mail`: the destination checks fleet-authorized user messages arriving over peer-to-peer Reach (`CP-T3.2`).
   `convo-raft`: per-session conversation Raft replication (`convo::raft`, `reach::wire::Ask::ConvoRaft`, `Say::ConvoRaft`,
-  and `convo::feed::Msg::Raft`), led initially by the node where each session starts and runs and replicated across the fleet. The selected host founds the group.
+  and `convo::feed::Msg::Raft`), led initially by the node where each session starts and runs and replicated across connected nodes in the fleet. The selected host founds the group.
   `convo-raft-v2`: versioned conversation log entries and snapshots.
+  `convo-raft-v3`: compact binary postcard conversation WAL entries (`KCE3`) and raw binary multi-part chunks (`KCP3`), eliminating JSON+base64 payload overhead while decoding legacy JSON entries cleanly on replay and rolling peers.
+  `p2p-datagram-v1`: dedicated AES-256-GCM UDP control plane (`hyper-datagram::Plane` + `PlaneSocket`, RFC 9221 §5 separation from QUIC bulk CWND) keyed via the peer QUIC TLS exporter (`EXPORTER-hyper-datagram-v1`), packing `hyper-liveness` heartbeats, `hyper-swim` peer-address gossip hints, and per-conversation Raft control/small-append messages across all conversations into one 41B-overhead datagram per peer per flush.
+  `p2p-transport-v1`: prioritized persistent-lane peer-to-peer QUIC transport (`hyper-transport::Endpoint` + `hyper-rt-transport::Driver`, ALPN `kiln-p2p-transport/1`) with `Control`, `SessionRpc`, `RaftData`, and `SnapshotBulk` lanes, `Event::LaneRoom` backpressure, and bidirectional `ExchangeId` RPCs for `HarnessSend`. Older peers lacking `p2p-transport-v1` fall back to `LANE_REACH` relay cleanly during rolling upgrades.
   `convo-executor`: the member can run a session.
-  `convo-liveness`: the member has opened its authenticated, kernel-timestamped heartbeat socket.
-  Each datagram signs the sending and receiving node IDs, the receiver's run counter, and the heartbeat.
-  A peer first learns the sender's run from a signed datagram. Only a heartbeat addressed to its current
-  run can change its detector's judgment, so delayed packets cannot carry evidence across a receiver restart.
+  `convo-name-charter`: the member can durably witness a fleet session-name claim under a signed charter (`CP-T3.2`).
+  `session-start-receipts`: destination-confirmed session starts over direct or relayed Reach, with per-slot receipts.
+  `convo-liveness`: the member has opened its authenticated, kernel-timestamped UDP `PlaneSocket`
+  (`hyper-datagram::Plane`) keyed via the mutual-TLS-1.3 SPKI-pinned QUIC connection exporter
+  (`EXPORTER-hyper-datagram-v1`). Each `PlaneHello` exchanges the peer's `run` incarnation, UDP port,
+  and monotonic epoch; each AES-256-GCM datagram carries `DG_TAG_LIVENESS` with the receiver's `to_run`
+  fence and `hyper_liveness::Heartbeat`. Only a heartbeat addressed to the receiver's current `run` can
+  change its detector's judgment, so delayed packets cannot carry evidence across a receiver restart.
   Eligible session voters advertise both execution and liveness. Older members can still receive replicated sessions.
   `convo-raft-move`: the member can stage provider state and transfer session leadership.
   `harness.install`: the runner installs the harnesses kiln installs itself (Antigravity's agy CLI, from Google's
@@ -1489,3 +1497,45 @@ Written so are the sessions' list read lean (`GET /api/harness/sessions?lean=1`:
 lean (docs/agents.md, "The snapshot, lean"). A reader tells a list as columns from the list itself
 by its shape (`rows` and `cols`), so a page takes either: a server from before them answers the
 list.
+
+## Dual-plane P2P consensus transport and `convo-raft-v3`
+
+Per-conversation Raft replication (`crate::convo::raft`) and direct peer-to-peer session RPCs
+(`crate::reach::quic`, `crate::convo::transport`) run over two coordinated planes negotiated via
+named features (`Announce.features`):
+
+- **QUIC Data & RPC Plane (`p2p-transport-v1`, ALPN `kiln-p2p-transport/1`):** runs on
+  `hyper-transport::Endpoint` + `hyper-rt-transport::Driver` with mutual TLS 1.3 pinned by SPKI
+  fingerprint and four strict-priority classes:
+  - `LANE_CONTROL` (`0`, `Control`): carries `PlaneHello { conn_tag, plane_port, min_epoch, run, plane_addrs }`
+    immediately on `Event::Connected`, cryptographically bound to the live TLS handshake via
+    RFC 5705 exporter `EXPORTER-kiln-plane-bind-v1`.
+  - Bidirectional `ExchangeId` (`SessionRpc`): carries `HarnessSend` / `P2pSendReply` RPCs with
+    progress-charged stall detection (`Progress`).
+  - `LANE_RAFT_DATA` (`2`, `RaftData`): carries ordered multi-KiB `MsgAppend` frames (and fallback
+    control RPCs while a peer's UDP plane is unkeyed or lacks `p2p-datagram-v1`), driven by
+    `Event::LaneRoom` backpressure.
+  - `LANE_SNAPSHOT_BULK` (`3`, `SnapshotBulk`): lowest-priority lane carrying `KRC1` chunked
+    snapshots and `MsgSnapshot` transfers so bulk snapshots never starve elections, heartbeats, or
+    interactive session RPCs.
+- **UDP Control Plane (`p2p-datagram-v1`, RFC 9221 §5 separation):** a dedicated batched UDP
+  `PlaneSocket` (`hyper-datagram::Plane`) keyed from the peer's QUIC TLS exporter
+  (`EXPORTER-hyper-datagram-v1`) under the agreed monotonic epoch `max(local_min, peer_min)`.
+  Each 41B-overhead AES-256-GCM datagram packs length-prefixed tagged messages across all active
+  conversations per peer per flush:
+  - tag `1` (`DG_TAG_LIVENESS`): `[1, to_run_be(8), hyper_liveness::Heartbeat..]` — replaces
+    222B per-beat ECDSA-P384 signing with 52B worst-case (11B incremental when packed) AEAD
+    heartbeats stamped with kernel receive timestamps (`Arrival::at_ns`).
+  - tag `2` (`DG_TAG_SWIM`): `[2, swim_len_le(2), hyper_swim::SwimMessage::Sync.., addr_hints..]` —
+    piggybacks SWIM membership updates (with self-refutation) and observed peer UDP addresses.
+  - tag `3` (`DG_TAG_CONVO_RAFT`): `[3, session_len_le(2), session_utf8.., raft_wire..]` — packs
+    coalesced Raft control RPCs (`Vote`, `PreVote`, `Heartbeat`, `TimeoutNow`, `AppendResponse`,
+    empty `Append`) and small `DataAppend` frames fitting `path_max_datagram`.
+- **Compact binary WAL entries (`convo-raft-v3`):** when every member of a conversation's Raft
+  group advertises `convo-raft-v3`, `ConvoEntry` payloads encode as `[b"KCE3", postcard(BinConvoEntry)..]`
+  and oversized entries chunk as raw binary `[b"KCP3", chunk_id_be(8), part_be(4), total_be(4), raw..]`,
+  eliminating JSON field overhead and 33% base64 chunk inflation. Replicas decode `KCE3`, `KCP3`,
+  legacy JSON `ConvoEntry`, and legacy base64 `WirePart` seamlessly on replay and mixed-version fleets.
+- **Rolling upgrade fallback:** peers lacking `p2p-transport-v1` fall back immediately to relayed
+  `LANE_REACH` links (`Ask::ConvoRaft`, `Say::ConvoRaft`, `Ask::HarnessSend`), and mixed-version
+  groups lacking `convo-raft-v3` fall back to legacy JSON/v2 entries without breaking live quorum.

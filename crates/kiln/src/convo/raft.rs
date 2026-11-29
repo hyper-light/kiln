@@ -36,16 +36,15 @@ use base64::Engine as _;
 use hyper_block::buf::Alignment;
 use hyper_block::file::{CachingRequest, DeviceFile};
 use hyper_durable::{ENTRY_OVERHEAD, EntryRef, Fatal, GroupStore, LogStore as _, Output, Point, Replica, ReplicaError, Settings, StateMachine, Bytes};
-use hyper_log::{Config as LogConfig, Facts, Log, LogError};
+use hyper_log::{Config as LogConfig, Facts, Log, LogError, LogOpener};
 use hyper_raft::proto::{ConfChangeSingle, ConfChangeTransition, ConfChangeType, ConfChangeV2, ConfState, EntryType, Message, MessageType};
 use hyper_raft::wire::Record as _;
+use kiln_seams::Spawn as _;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use sha2::Digest as _;
 
-use super::rows::{InboxRow, Row};
-#[cfg(test)]
-use super::rows::RecordRow;
+use super::rows::{EventRow, InboxRow, RecordRow, Row};
 use super::store::Store;
 use crate::sync::disk::{BLOCK as WAL_BLOCK, CACHE_BYTES as WAL_CACHE_BYTES, CADENCE_BYTES, CADENCE_ENTRIES, DISK as SHARD_DISK_BYTES, GROUPS as SYNC_GROUPS, UNCOMMITTED_BYTES, UNCOMMITTED_ENTRIES};
 use crate::sync::group::{APPEND as APPEND_MAX, Conf, MESSAGE as MESSAGE_MAX, PUMP_MAX as DRIVE_STEPS_MAX, SERVER as SERVER_ID_VAL, save_atomic};
@@ -55,14 +54,22 @@ use crate::sync::wire::{Joiner as WireJoiner, PART as WIRE_PART_MAX};
 pub const SERVER_ID: u64 = SERVER_ID_VAL;
 /// Largest single WAL entry payload (`sync::group::MESSAGE`, matching kiln's frame ceiling).
 const LARGEST_ENTRY: usize = MESSAGE_MAX;
-/// Safe upper bound on one Raft entry's serialized JSON bytes (leaves `ENTRY_OVERHEAD` + one WAL
+/// Safe upper bound on one Raft entry's serialized bytes (leaves `ENTRY_OVERHEAD` + one WAL
 /// transfer block `sync::disk::BLOCK` for Raft/hyper-log framing inside one segment frame).
 const ENTRY_DATA_MAX: usize = LARGEST_ENTRY - ENTRY_OVERHEAD - WAL_BLOCK;
 /// Exact maximum serialized byte length of the `WireEntry::Part` JSON envelope excluding `chunk_b64`:
 /// `{"chunk_id":18446744073709551615,"part":4294967295,"total":4294967295,"chunk_b64":""}` = 85 bytes.
 const CHUNK_ENVELOPE_MAX: usize = 85;
-/// Maximum raw JSON bytes per `WireEntry::Part` chunk (exact RFC 4648 base64 3:4 inverse).
+/// Maximum raw bytes per legacy JSON `WirePart` chunk (exact RFC 4648 base64 3:4 inverse).
 const CHUNK_RAW_MAX: usize = ((ENTRY_DATA_MAX - CHUNK_ENVELOPE_MAX) / 4) * 3;
+/// Compact binary `convo-raft-v3` WAL entry magic prefix: `[b"KCE3", postcard(BinConvoEntry)..]`.
+const ENTRY_V3_MAGIC: [u8; 4] = *b"KCE3";
+/// Compact binary `convo-raft-v3` multi-part chunk magic prefix:
+/// `[b"KCP3", chunk_id_be(8), part_be(4), total_be(4), raw_bytes..]`.
+const CHUNK_V3_MAGIC: [u8; 4] = *b"KCP3";
+const CHUNK_V3_HDR: usize = 4 + size_of::<u64>() + size_of::<u32>() + size_of::<u32>();
+/// Maximum raw entry bytes per `KCP3` binary chunk (zero base64 inflation).
+const CHUNK_V3_RAW_MAX: usize = ENTRY_DATA_MAX - CHUNK_V3_HDR;
 /// A test's bound on its own waits, so a regression fails rather than hangs the suite: no
 /// behaviour under test. The manager's own waits are told, never timed.
 #[cfg(test)]
@@ -139,13 +146,15 @@ type ApplyReceipt = (CommitTag, bool, u64);
 
 /// Replication and failover policy for a node's conversation Raft [`Manager`].
 ///
-/// Per `AGENTS.md` ("Opt-in automation"), automatic multi-voter failover is **off by default**
-/// (`auto_failover: false`): sessions replicate to connected peers as non-voting learners so
-/// a user receipt waits for another durable copy when a replica was present at founding.
-/// A real singleton can acknowledge its own durable write. Enable explicitly with `KILN_CONVO_FAILOVER=1` (or [`Manager::open_with_policy`])
-/// to promote caught-up peers to a 3-voter quorum with automatic election and ownership takeover.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+/// Automatic multi-voter failover is **on by default** (`auto_failover: true`): on fleets with
+/// `>= 2f + 1` (default 3) eligible executor peers, sessions promote caught-up peers to a
+/// fault-tolerant odd voter quorum (`Policy::voters()`) with automatic election and ownership
+/// takeover; 1-node fleets stay 1 voter and 2-node fleets stay 1 voter + 1 learner so a single
+/// offline peer never stalls the sole survivor. Disable explicitly with `KILN_CONVO_FAILOVER=0`
+/// (or `Policy { auto_failover: false, .. }`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Policy {
+    #[serde(default = "default_auto_failover")]
     pub auto_failover: bool,
     /// The failures f a session's group survives under automatic failover: it promotes 2f + 1
     /// voters ([`Policy::voters`]), as a ZooKeeper ensemble is sized. Configured (`faults` in
@@ -155,11 +164,21 @@ pub struct Policy {
     pub faults: Option<u32>,
 }
 
+const fn default_auto_failover() -> bool {
+    true
+}
+
+impl Default for Policy {
+    fn default() -> Self {
+        Self { auto_failover: true, faults: None }
+    }
+}
+
 impl Policy {
     pub fn from_env() -> Self {
         let auto_failover = std::env::var("KILN_CONVO_FAILOVER")
             .ok()
-            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"));
+            .is_none_or(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "no" | "off"));
         let faults = std::env::var("KILN_CONVO_FAULTS").ok().and_then(|v| v.trim().parse().ok());
         Self { auto_failover, faults }
     }
@@ -377,6 +396,23 @@ fn group_id(session: &str) -> u128 {
     u128::from_be_bytes(bytes).max(1)
 }
 
+/// Deterministic shard worker index for `session` across `shards` (`>= 1`) worker threads, using
+/// 64-bit FNV-1a over UTF-8 bytes so routing is O(session.len()), allocation-free, and uniform.
+fn shard_of(session: &str, shards: usize) -> usize {
+    const FNV_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
+    const FNV_PRIME: u64 = 0x0100_0000_01b3;
+    let count = shards.max(1);
+    if count == 1 {
+        return 0;
+    }
+    let mut hash = FNV_OFFSET_BASIS;
+    for &b in session.as_bytes() {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(FNV_PRIME);
+    }
+    usize::try_from(hash % u64::try_from(count).unwrap_or(1)).unwrap_or(0)
+}
+
 fn shard_log_id(shard: u32) -> u128 {
     LOG_ID_BASE ^ u128::from(shard)
 }
@@ -456,6 +492,415 @@ pub struct ConvoEntry {
     pub claim_from: Option<u64>,
 }
 
+/// Externally-tagged postcard mirror of [`Policy`] (no `skip_serializing_if`, which non-self-describing
+/// binary codecs cannot reconstruct).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+struct BinPolicy {
+    auto_failover: bool,
+    faults: Option<u32>,
+}
+
+impl From<Policy> for BinPolicy {
+    fn from(p: Policy) -> Self {
+        Self { auto_failover: p.auto_failover, faults: p.faults }
+    }
+}
+
+impl From<BinPolicy> for Policy {
+    fn from(p: BinPolicy) -> Self {
+        Self { auto_failover: p.auto_failover, faults: p.faults }
+    }
+}
+
+#[derive(Serialize)]
+struct BinMoveIntentRef<'a> {
+    leadership_only: bool,
+    cancel: bool,
+    ready: bool,
+    epoch: u64,
+    target: &'a str,
+    digest: &'a str,
+}
+
+#[derive(Deserialize)]
+struct BinMoveIntent {
+    leadership_only: bool,
+    cancel: bool,
+    ready: bool,
+    epoch: u64,
+    target: String,
+    digest: String,
+}
+
+impl<'a> From<&'a MoveIntent> for BinMoveIntentRef<'a> {
+    fn from(m: &'a MoveIntent) -> Self {
+        Self { leadership_only: m.leadership_only, cancel: m.cancel, ready: m.ready, epoch: m.epoch, target: &m.target, digest: &m.digest }
+    }
+}
+
+impl From<BinMoveIntent> for MoveIntent {
+    fn from(m: BinMoveIntent) -> Self {
+        Self { leadership_only: m.leadership_only, cancel: m.cancel, ready: m.ready, epoch: m.epoch, target: m.target, digest: m.digest }
+    }
+}
+
+#[derive(Serialize)]
+struct BinEventRowRef<'a> {
+    session: &'a str,
+    id: &'a str,
+    seq: u64,
+    at: i64,
+    parent: Option<&'a str>,
+    by: Option<&'a str>,
+    kind: &'a str,
+    level: Option<&'a str>,
+    tool: Option<&'a str>,
+    status: Option<&'a str>,
+    text: &'a str,
+    body: &'a str,
+}
+
+#[derive(Deserialize)]
+struct BinEventRow {
+    session: String,
+    id: String,
+    seq: u64,
+    at: i64,
+    parent: Option<String>,
+    by: Option<String>,
+    kind: String,
+    level: Option<String>,
+    tool: Option<String>,
+    status: Option<String>,
+    text: String,
+    body: String,
+}
+
+impl<'a> From<&'a EventRow> for BinEventRowRef<'a> {
+    fn from(e: &'a EventRow) -> Self {
+        Self {
+            session: &e.session,
+            id: &e.id,
+            seq: e.seq,
+            at: e.at,
+            parent: e.parent.as_deref(),
+            by: e.by.as_deref(),
+            kind: &e.kind,
+            level: e.level.as_deref(),
+            tool: e.tool.as_deref(),
+            status: e.status.as_deref(),
+            text: &e.text,
+            body: &e.body,
+        }
+    }
+}
+
+impl From<BinEventRow> for EventRow {
+    fn from(e: BinEventRow) -> Self {
+        Self {
+            session: e.session,
+            id: e.id,
+            seq: e.seq,
+            at: e.at,
+            parent: e.parent,
+            by: e.by,
+            kind: e.kind,
+            level: e.level,
+            tool: e.tool,
+            status: e.status,
+            text: e.text,
+            body: e.body,
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct BinRecordRowRef<'a> {
+    session: &'a str,
+    source: &'a str,
+    n: u64,
+    end: u64,
+    line: &'a str,
+    kept: Option<&'a [u8]>,
+}
+
+#[derive(Deserialize)]
+struct BinRecordRow {
+    session: String,
+    source: String,
+    n: u64,
+    end: u64,
+    line: String,
+    kept: Option<Vec<u8>>,
+}
+
+#[derive(Serialize)]
+struct BinInboxRowRef<'a> {
+    session: &'a str,
+    family: &'a str,
+    key: &'a [u8],
+    value: Option<&'a [u8]>,
+}
+
+#[derive(Deserialize)]
+struct BinInboxRow {
+    session: String,
+    family: String,
+    key: Vec<u8>,
+    value: Option<Vec<u8>>,
+}
+
+/// Externally-tagged postcard mirror of [`Row`] storing raw bytes for `RecordRow::kept` and
+/// `InboxRow::{key, value}` (zero base64 inflation, append-only variant indices).
+#[derive(Serialize)]
+enum BinRowRef<'a> {
+    Session {
+        session: &'a str,
+        info: Option<&'a str>,
+        meta: Option<&'a str>,
+        state: Option<&'a str>,
+        changes: Option<&'a str>,
+        epoch: Option<u64>,
+        open: bool,
+        at: i64,
+    },
+    Event(BinEventRowRef<'a>),
+    Reset { session: &'a str, from: Option<u64>, at: i64 },
+    Closed { session: &'a str, at: i64 },
+    Record(BinRecordRowRef<'a>),
+    RecordReset { session: &'a str, source: &'a str, at: i64 },
+    Machine { session: &'a str, machine: &'a str },
+    Inbox(BinInboxRowRef<'a>),
+}
+
+#[derive(Deserialize)]
+enum BinRow {
+    Session {
+        session: String,
+        info: Option<String>,
+        meta: Option<String>,
+        state: Option<String>,
+        changes: Option<String>,
+        epoch: Option<u64>,
+        open: bool,
+        at: i64,
+    },
+    Event(Box<BinEventRow>),
+    Reset { session: String, from: Option<u64>, at: i64 },
+    Closed { session: String, at: i64 },
+    Record(Box<BinRecordRow>),
+    RecordReset { session: String, source: String, at: i64 },
+    Machine { session: String, machine: String },
+    Inbox(Box<BinInboxRow>),
+}
+
+impl<'a> From<&'a Row> for BinRowRef<'a> {
+    fn from(row: &'a Row) -> Self {
+        match row {
+            Row::Session { session, info, meta, state, changes, epoch, open, at } => Self::Session {
+                session,
+                info: info.as_deref(),
+                meta: meta.as_deref(),
+                state: state.as_deref(),
+                changes: changes.as_deref(),
+                epoch: *epoch,
+                open: *open,
+                at: *at,
+            },
+            Row::Event(e) => Self::Event(BinEventRowRef::from(e.as_ref())),
+            Row::Reset { session, from, at } => Self::Reset { session, from: *from, at: *at },
+            Row::Closed { session, at } => Self::Closed { session, at: *at },
+            Row::Record(r) => Self::Record(BinRecordRowRef {
+                session: &r.session,
+                source: &r.source,
+                n: r.n,
+                end: r.end,
+                line: &r.line,
+                kept: r.kept.as_deref(),
+            }),
+            Row::RecordReset { session, source, at } => Self::RecordReset { session, source, at: *at },
+            Row::Machine { session, machine } => Self::Machine { session, machine },
+            Row::Inbox(i) => Self::Inbox(BinInboxRowRef {
+                session: &i.session,
+                family: &i.family,
+                key: &i.key,
+                value: i.value.as_deref(),
+            }),
+        }
+    }
+}
+
+impl From<BinRow> for Row {
+    fn from(row: BinRow) -> Self {
+        match row {
+            BinRow::Session { session, info, meta, state, changes, epoch, open, at } => Self::Session { session, info, meta, state, changes, epoch, open, at },
+            BinRow::Event(e) => Self::Event(Box::new((*e).into())),
+            BinRow::Reset { session, from, at } => Self::Reset { session, from, at },
+            BinRow::Closed { session, at } => Self::Closed { session, at },
+            BinRow::Record(r) => Self::Record(Box::new(RecordRow {
+                session: r.session,
+                source: r.source,
+                n: r.n,
+                end: r.end,
+                line: r.line,
+                kept: r.kept,
+            })),
+            BinRow::RecordReset { session, source, at } => Self::RecordReset { session, source, at },
+            BinRow::Machine { session, machine } => Self::Machine { session, machine },
+            BinRow::Inbox(i) => Self::Inbox(Box::new(InboxRow {
+                session: i.session,
+                family: i.family,
+                key: i.key,
+                value: i.value,
+            })),
+        }
+    }
+}
+
+/// Externally-tagged postcard mirror of [`ConvoEntry`] serialized behind [`ENTRY_V3_MAGIC`] (`KCE3`).
+#[derive(Serialize)]
+struct BinConvoEntryRef<'a> {
+    process_loss: Option<&'a super::custody::Certificate>,
+    owner_run: Option<u64>,
+    reaffirm: bool,
+    seal_voters: &'a [u64],
+    genesis_charter: Option<[u8; 32]>,
+    genesis_members: &'a [u64],
+    seal: Option<[u8; 32]>,
+    opening: Option<bool>,
+    native_move: Option<BinMoveIntentRef<'a>>,
+    session: &'a str,
+    leader: &'a str,
+    epoch: u64,
+    rows: Vec<BinRowRef<'a>>,
+    policy: Option<BinPolicy>,
+    claim_from: Option<u64>,
+}
+
+#[derive(Deserialize)]
+struct BinConvoEntry {
+    process_loss: Option<Box<super::custody::Certificate>>,
+    owner_run: Option<u64>,
+    reaffirm: bool,
+    seal_voters: Vec<u64>,
+    genesis_charter: Option<[u8; 32]>,
+    genesis_members: Vec<u64>,
+    seal: Option<[u8; 32]>,
+    opening: Option<bool>,
+    native_move: Option<BinMoveIntent>,
+    session: String,
+    leader: String,
+    epoch: u64,
+    rows: Vec<BinRow>,
+    policy: Option<BinPolicy>,
+    claim_from: Option<u64>,
+}
+
+impl<'a> From<&'a ConvoEntry> for BinConvoEntryRef<'a> {
+    fn from(ce: &'a ConvoEntry) -> Self {
+        Self {
+            process_loss: ce.process_loss.as_deref(),
+            owner_run: ce.owner_run,
+            reaffirm: ce.reaffirm,
+            seal_voters: &ce.seal_voters,
+            genesis_charter: ce.genesis_charter,
+            genesis_members: &ce.genesis_members,
+            seal: ce.seal,
+            opening: ce.opening,
+            native_move: ce.native_move.as_ref().map(BinMoveIntentRef::from),
+            session: &ce.session,
+            leader: &ce.leader,
+            epoch: ce.epoch,
+            rows: ce.rows.iter().map(BinRowRef::from).collect(),
+            policy: ce.policy.map(BinPolicy::from),
+            claim_from: ce.claim_from,
+        }
+    }
+}
+
+impl From<BinConvoEntry> for ConvoEntry {
+    fn from(ce: BinConvoEntry) -> Self {
+        Self {
+            process_loss: ce.process_loss,
+            owner_run: ce.owner_run,
+            reaffirm: ce.reaffirm,
+            seal_voters: ce.seal_voters,
+            genesis_charter: ce.genesis_charter,
+            genesis_members: ce.genesis_members,
+            seal: ce.seal,
+            opening: ce.opening,
+            native_move: ce.native_move.map(MoveIntent::from),
+            session: ce.session,
+            leader: ce.leader,
+            epoch: ce.epoch,
+            rows: ce.rows.into_iter().map(Row::from).collect(),
+            policy: ce.policy.map(Policy::from),
+            claim_from: ce.claim_from,
+        }
+    }
+}
+
+fn is_v3_entry(bytes: &[u8]) -> bool {
+    bytes.starts_with(&ENTRY_V3_MAGIC) || bytes.starts_with(&CHUNK_V3_MAGIC)
+}
+
+fn measure_convo_entry_v3(entry: &ConvoEntry) -> anyhow::Result<usize> {
+    let bin = BinConvoEntryRef::from(entry);
+    let body = postcard::experimental::serialized_size(&bin).map_err(|e| anyhow::anyhow!("measuring KCE3 entry size: {e}"))?;
+    ENTRY_V3_MAGIC.len().checked_add(body).context("KCE3 entry size overflow")
+}
+
+fn encode_convo_entry_v3(entry: &ConvoEntry) -> anyhow::Result<Vec<u8>> {
+    let bin = BinConvoEntryRef::from(entry);
+    let body = postcard::experimental::serialized_size(&bin).map_err(|e| anyhow::anyhow!("measuring KCE3 entry size: {e}"))?;
+    let total = ENTRY_V3_MAGIC.len().checked_add(body).context("KCE3 entry size overflow")?;
+    let mut out = Vec::new();
+    out.try_reserve_exact(total)?;
+    out.extend_from_slice(&ENTRY_V3_MAGIC);
+    postcard::to_extend(&bin, out).map_err(|e| anyhow::anyhow!("encoding KCE3 entry: {e}"))
+}
+
+fn encode_convo_entry(entry: &ConvoEntry, v3: bool) -> anyhow::Result<Vec<u8>> {
+    if v3 {
+        encode_convo_entry_v3(entry)
+    } else {
+        serde_json::to_vec(entry).map_err(Into::into)
+    }
+}
+
+fn decode_convo_entry(bytes: &[u8]) -> anyhow::Result<ConvoEntry> {
+    if let Some(body) = bytes.strip_prefix(&ENTRY_V3_MAGIC) {
+        let (bin, rest) = postcard::take_from_bytes::<BinConvoEntry>(body).map_err(|e| anyhow::anyhow!("decoding KCE3 entry: {e}"))?;
+        anyhow::ensure!(rest.is_empty(), "trailing bytes in KCE3 entry");
+        return Ok(bin.into());
+    }
+    serde_json::from_slice::<ConvoEntry>(bytes).map_err(Into::into)
+}
+
+fn decode_kcp3_part(bytes: &[u8]) -> Option<(u64, u32, u32, &[u8])> {
+    let rest = bytes.strip_prefix(&CHUNK_V3_MAGIC)?;
+    let (id_b, rest) = rest.split_first_chunk::<8>()?;
+    let (part_b, rest) = rest.split_first_chunk::<4>()?;
+    let (total_b, payload) = rest.split_first_chunk::<4>()?;
+    Some((u64::from_be_bytes(*id_b), u32::from_be_bytes(*part_b), u32::from_be_bytes(*total_b), payload))
+}
+
+fn decode_entry_basis(bytes: &[u8]) -> anyhow::Result<(Vec<u64>, Option<[u8; 32]>)> {
+    if let Some(body) = bytes.strip_prefix(&ENTRY_V3_MAGIC) {
+        let (bin, rest) = postcard::take_from_bytes::<BinConvoEntry>(body).map_err(|e| anyhow::anyhow!("decoding KCE3 founding basis: {e}"))?;
+        anyhow::ensure!(rest.is_empty(), "trailing bytes in KCE3 founding basis");
+        return Ok((bin.genesis_members, bin.genesis_charter));
+    }
+    #[derive(Deserialize)]
+    struct Basis {
+        genesis_members: Vec<u64>,
+        #[serde(default)]
+        genesis_charter: Option<[u8; 32]>,
+    }
+    let basis: Basis = serde_json::from_slice(bytes)?;
+    Ok((basis.genesis_members, basis.genesis_charter))
+}
+
 /// The enrollment authority signs one immutable witness set. The small local pin and
 /// freeze move with this node's WAL. Enrollment owns the signed, potentially large history.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -487,6 +932,7 @@ struct NameCharter {
 #[derive(Default)]
 struct NameAdmission {
     required: bool,
+    freezing: bool,
     pin: NamePin,
     active: Option<Arc<NameCharter>>,
     historical: Option<Arc<BTreeSet<String>>>,
@@ -664,6 +1110,8 @@ struct SavedConvo {
     recovery_image: Option<SavedImage>,
     #[serde(default)]
     chunked_through: u64,
+    #[serde(default)]
+    v3_through: u64,
     #[serde(default)]
     founded: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1024,6 +1472,7 @@ struct ConvoMachine {
     recovery_image: Option<SavedImage>,
     recovery_rows: Option<Vec<Row>>,
     chunked_through: u64,
+    v3_through: u64,
     founded: bool,
     policy: Option<Policy>,
     session: String,
@@ -1101,6 +1550,11 @@ impl ConvoMachine {
         self.save_checkpoint()
     }
     fn open(session: String, names: Arc<parking_lot::RwLock<NameAdmission>>, local_id: u64, opening:Option<(String,ConfState)>, store: Option<Store>, state_file: PathBuf) -> anyhow::Result<Self> {
+        let names_required = names.read().required;
+        Self::open_with_required(session, names, names_required, local_id, opening, store, state_file)
+    }
+
+    fn open_with_required(session: String, names: Arc<parking_lot::RwLock<NameAdmission>>, names_required: bool, local_id: u64, opening:Option<(String,ConfState)>, store: Option<Store>, state_file: PathBuf) -> anyhow::Result<Self> {
         if state_file.exists() {
             let raw = std::fs::read(&state_file).with_context(|| format!("reading {}", state_file.display()))?;
             let saved: SavedConvo = serde_json::from_slice(&raw).with_context(|| format!("decoding {}", state_file.display()))?;
@@ -1124,6 +1578,7 @@ impl ConvoMachine {
                 recovery_image: saved.recovery_image,
                 recovery_rows: None,
                 chunked_through: saved.chunked_through,
+                v3_through: saved.v3_through,
                 founded: saved.founded.unwrap_or(saved.applied_bytes != 0 && saved.in_flight_parts.is_empty()),
                 policy: saved.policy,
                 session,
@@ -1148,8 +1603,8 @@ impl ConvoMachine {
         store.as_ref().context("conversation store unavailable")?.begin_raft_projection(&session, 0)?;
         let mut machine = Self {
             electorate_origin:Arc::new((0,Conf::from(&initial_conf))),
-            local_id, name_vote: None, verified_genesis: None, legacy_authorized: !names.read().required,
-            names: names.clone(),
+            local_id, name_vote: None, verified_genesis: None, legacy_authorized: !names_required,
+            names,
             genesis: None,
             founding_barrier: FoundingBarrier::Local,
             founding_index: None,
@@ -1160,6 +1615,7 @@ impl ConvoMachine {
             recovery_image: None,
             recovery_rows: None,
             chunked_through: 0,
+            v3_through: 0,
             founded: false,
             policy: None,
             session,
@@ -1224,6 +1680,7 @@ impl ConvoMachine {
         self.applied_session = None;
         self.closed_at_index = None;
         self.chunked_through = if self.in_flight_parts.is_empty() { 0 } else { at.index };
+        self.v3_through = if self.in_flight_parts.values().any(|p| p.bytes.starts_with(&ENTRY_V3_MAGIC)) { at.index } else { 0 };
         self.owner_term = img.owner_term;
         self.epoch = img.epoch;
         self.founded = true;
@@ -1464,6 +1921,7 @@ impl ConvoMachine {
             owner_run:self.owner_run, owner_term: self.owner_term,
             recovery_image: self.recovery_image.clone(),
             chunked_through: self.chunked_through,
+            v3_through: self.v3_through,
             founded: Some(self.founded),
             policy: self.policy,
             session: self.session.clone(),
@@ -1583,17 +2041,19 @@ impl ConvoMachine {
         if self.founded && entry.opening == Some(false) { return Ok(false); }
         let takeover = self.founded && self.epoch < entry.epoch;
         if let Some(intent) = entry.native_move {
-            if !self.founded || self.owner_term != self.applied.term || self.epoch != entry.epoch || !entry.rows.is_empty() || !(valid_digest(&intent.digest) && !intent.leadership_only || intent.leadership_only && intent.digest.is_empty() && !intent.ready && !intent.cancel) { return Ok(false); }
+            if !self.founded || self.owner_term != self.applied.term || self.epoch != entry.epoch || !entry.rows.is_empty() || !(valid_digest(&intent.digest) && !intent.leadership_only || intent.leadership_only && intent.digest.is_empty() && !intent.ready) { return Ok(false); }
             if intent.cancel {
-                if intent.ready || self.epoch != intent.epoch || self.native_move.as_ref().is_some_and(|m| m.digest != intent.digest || m.target != intent.target) { return Ok(false); }
+                if intent.ready || self.epoch != intent.epoch || self.native_move.as_ref().is_some_and(|m| m.digest != intent.digest || m.target != intent.target || m.leadership_only != intent.leadership_only) { return Ok(false); }
                 self.native_move = None;
-                self.abandoned_move = Some(intent);
+                if !intent.leadership_only {
+                    self.abandoned_move = Some(intent);
+                }
                 return Ok(true);
             }
             if intent.ready {
                 if intent.epoch.checked_add(1) != Some(self.epoch) || intent.target != self.leader_name || !self.native_move.as_ref().is_some_and(|m| m.target == intent.target && m.epoch == intent.epoch && m.digest == intent.digest) { return Ok(false); }
             } else if self.epoch != intent.epoch || intent.target.is_empty()
-                || self.native_move.as_ref().is_some_and(|prior| !prior.ready && (prior.digest != intent.digest || prior.target != intent.target || prior.epoch != intent.epoch)) {
+                || self.native_move.as_ref().is_some_and(|prior| !prior.ready && (prior.digest != intent.digest || prior.target != intent.target || prior.epoch != intent.epoch || prior.leadership_only != intent.leadership_only)) {
                 return Ok(false);
             }
             if self.abandoned_move.as_ref().is_some_and(|a| !intent.ready && a.target == intent.target && a.digest == intent.digest) { self.abandoned_move = None; }
@@ -1673,17 +2133,80 @@ impl StateMachine for ConvoMachine {
         }
         let commit_tag = CommitTag::from_entry(entry.context, entry.term);
         self.applied_bytes = self.applied_bytes.saturating_add(u64::try_from(entry.data.len()).unwrap_or(0));
-        // Decode the common whole entry directly without a second heap allocation.
+        // Compact binary `convo-raft-v3` whole entry (`KCE3`).
+        if entry.data.starts_with(&ENTRY_V3_MAGIC) {
+            self.v3_through = entry.index;
+            match decode_convo_entry(entry.data) {
+                Ok(whole) => {
+                    let accepted = self.apply_rows(whole, entry.data)?;
+                    if let Some(tag) = commit_tag {
+                        answers.push((tag, accepted, entry.index));
+                    }
+                    return Ok(());
+                }
+                Err(e) => {
+                    crate::metrics::convo_raft().corrupt_entries.inc();
+                    tracing::error!(session = %self.session, index = entry.index, term = entry.term, error = %e, "committed KCE3 conversation Raft entry failed to decode");
+                    return Err(Fatal("committed KCE3 conversation Raft entry failed to decode"));
+                }
+            }
+        }
+        // Compact binary `convo-raft-v3` raw multi-part chunk (`KCP3`).
+        if entry.data.starts_with(&CHUNK_V3_MAGIC) {
+            self.chunked_through = entry.index;
+            self.v3_through = entry.index;
+            let Some((chunk_id, part, total, payload)) = decode_kcp3_part(entry.data) else {
+                crate::metrics::convo_raft().corrupt_entries.inc();
+                tracing::error!(session = %self.session, index = entry.index, "truncated KCP3 conversation Raft chunk header");
+                return Err(Fatal("truncated KCP3 conversation Raft chunk header"));
+            };
+            if total == 0 || part >= total {
+                crate::metrics::convo_raft().corrupt_entries.inc();
+                tracing::error!(session = %self.session, index = entry.index, chunk_id, part, total, "invalid KCP3 conversation Raft chunk header");
+                return Err(Fatal("invalid KCP3 conversation Raft chunk header"));
+            }
+            let state = self.in_flight_parts.entry(chunk_id).or_insert_with(|| InFlightPart { term: entry.term, next_part: 0, total, bytes: Arc::default() });
+            if state.next_part != part || state.total != total {
+                crate::metrics::convo_raft().corrupt_entries.inc();
+                tracing::error!(session = %self.session, index = entry.index, chunk_id, expected = state.next_part, got = part, total, "out-of-order KCP3 conversation Raft chunk");
+                return Err(Fatal("out-of-order KCP3 conversation Raft chunk"));
+            }
+            let bytes = Arc::make_mut(&mut state.bytes);
+            bytes.try_reserve(payload.len()).map_err(|_| Fatal("cannot reserve KCP3 conversation command bytes"))?;
+            bytes.extend_from_slice(payload);
+            state.next_part = state.next_part.saturating_add(1);
+            if state.next_part == state.total {
+                let completed = self.in_flight_parts.remove(&chunk_id).unwrap_or_default();
+                match decode_convo_entry(&completed.bytes) {
+                    Ok(ce) => {
+                        let accepted = self.apply_rows(ce, &completed.bytes)?;
+                        if let Some(tag) = commit_tag {
+                            answers.push((tag, accepted, entry.index));
+                        }
+                    }
+                    Err(e) => {
+                        crate::metrics::convo_raft().corrupt_entries.inc();
+                        tracing::error!(session = %self.session, index = entry.index, chunk_id, error = %e, "reassembled KCP3 conversation Raft chunk failed to decode");
+                        return Err(Fatal("reassembled KCP3 conversation Raft chunk failed to decode"));
+                    }
+                }
+            }
+            return Ok(());
+        }
+        // Legacy JSON whole entry (rolling-upgrade & replay compatibility).
         // A legacy fragment may place chunk_id after other fields.
         if !entry.data.starts_with(br#"{"chunk_id":"#)
-            && let Ok(whole)=serde_json::from_slice::<ConvoEntry>(entry.data) {
-            let accepted=self.apply_rows(whole,entry.data)?;
-            if let Some(tag)=commit_tag {answers.push((tag,accepted,entry.index));}
+            && let Ok(whole) = serde_json::from_slice::<ConvoEntry>(entry.data)
+        {
+            let accepted = self.apply_rows(whole, entry.data)?;
+            if let Some(tag) = commit_tag {
+                answers.push((tag, accepted, entry.index));
+            }
             return Ok(());
         }
         match serde_json::from_slice::<WirePart<'_>>(entry.data) {
             Ok(WirePart { chunk_id, part, total, chunk_b64 }) => {
-                self.chunked_through=entry.index;
+                self.chunked_through = entry.index;
                 if total == 0 || part >= total {
                     crate::metrics::convo_raft().corrupt_entries.inc();
                     tracing::error!(session = %self.session, index = entry.index, chunk_id, part, total, "invalid conversation Raft chunk header");
@@ -1709,7 +2232,7 @@ impl StateMachine for ConvoMachine {
                 state.next_part = state.next_part.saturating_add(1);
                 if state.next_part == state.total {
                     let completed = self.in_flight_parts.remove(&chunk_id).unwrap_or_default();
-                    match serde_json::from_slice::<ConvoEntry>(&completed.bytes) {
+                    match decode_convo_entry(&completed.bytes) {
                         Ok(ce) => {
                             let accepted = self.apply_rows(ce, &completed.bytes)?;
                             if let Some(tag) = commit_tag {
@@ -1819,6 +2342,7 @@ struct ChunkCursor {
     id: u64,
     part: u32,
     total: u32,
+    v3: bool,
 }
 
 impl PendingProposal {
@@ -1831,6 +2355,22 @@ impl PendingProposal {
         Self { whole: bytes, chunks: None, raw_no_chunk: true, commit_tag: None, reserved_bytes: 0 }
     }
 
+    fn is_v3(&self) -> bool {
+        !self.raw_no_chunk && self.whole.starts_with(&ENTRY_V3_MAGIC)
+    }
+
+    /// Re-encode a queued `KCE3` entry into legacy JSON when a non-v3 peer joined the group before
+    /// the proposal entered Raft.
+    fn downgrade_to_json(&mut self) -> anyhow::Result<()> {
+        if !self.is_v3() {
+            return Ok(());
+        }
+        let ce = decode_convo_entry(&self.whole)?;
+        self.whole = serde_json::to_vec(&ce)?;
+        self.chunks = None;
+        Ok(())
+    }
+
     fn needs_chunking(&self) -> bool {
         !self.raw_no_chunk && self.whole.len() > ENTRY_DATA_MAX
     }
@@ -1841,29 +2381,51 @@ impl PendingProposal {
 
     /// Return the next WAL-sized frame to propose in `term` (generating a fresh `chunk_id` if this
     /// oversized entry hasn't been chunked for `term` yet), plus the `commit_tag` ONLY on the final frame.
-    fn next_frame(&mut self, term: u64) -> anyhow::Result<(Vec<u8>, Option<CommitTag>)> {
+    /// Uses raw binary `KCP3` chunks when `use_v3_chunks` is true, or legacy base64 JSON `WirePart`
+    /// chunks for mixed v2/v3 groups.
+    fn next_frame(&mut self, term: u64, use_v3_chunks: bool) -> anyhow::Result<(Vec<u8>, Option<CommitTag>)> {
         if !self.needs_chunking() {
             return Ok((self.whole.clone(), self.commit_tag));
         }
-        if self.chunks.as_ref().is_none_or(|cursor| cursor.term != term) {
-            let total = u32::try_from(self.whole.len().div_ceil(CHUNK_RAW_MAX))?;
-            self.chunks = Some(ChunkCursor { term, id: NEXT_CHUNK_ID.fetch_add(1, Ordering::Relaxed), part: 0, total });
+        if self.chunks.as_ref().is_none_or(|cursor| cursor.term != term || cursor.v3 != use_v3_chunks) {
+            let stride = if use_v3_chunks { CHUNK_V3_RAW_MAX } else { CHUNK_RAW_MAX };
+            let total = u32::try_from(self.whole.len().div_ceil(stride))?;
+            self.chunks = Some(ChunkCursor {
+                term,
+                id: NEXT_CHUNK_ID.fetch_add(1, Ordering::Relaxed),
+                part: 0,
+                total,
+                v3: use_v3_chunks,
+            });
         }
         let cursor = self.chunks.as_ref().context("missing WAL chunk cursor")?;
-        let start = usize::try_from(cursor.part)?.checked_mul(CHUNK_RAW_MAX).context("WAL chunk offset overflow")?;
-        let slice = self.whole.get(start..start.saturating_add(CHUNK_RAW_MAX).min(self.whole.len())).context("invalid WAL chunk offset")?;
-        #[derive(Serialize)]
-        struct Chunk<'a> {
-            chunk_id: u64,
-            part: u32,
-            total: u32,
-            #[serde(serialize_with = "b64_bytes::serialize")]
-            chunk_b64: &'a [u8],
-        }
-        let frame = Chunk { chunk_id: cursor.id, part: cursor.part, total: cursor.total, chunk_b64: slice };
-        let mut bytes = Vec::new();
-        bytes.try_reserve_exact(base64::encoded_len(slice.len(), true).context("chunk size overflow")?.saturating_add(CHUNK_ENVELOPE_MAX))?;
-        serde_json::to_writer(&mut bytes, &frame)?;
+        let stride = if cursor.v3 { CHUNK_V3_RAW_MAX } else { CHUNK_RAW_MAX };
+        let start = usize::try_from(cursor.part)?.checked_mul(stride).context("WAL chunk offset overflow")?;
+        let slice = self.whole.get(start..start.saturating_add(stride).min(self.whole.len())).context("invalid WAL chunk offset")?;
+        let bytes = if cursor.v3 {
+            let mut out = Vec::new();
+            out.try_reserve_exact(CHUNK_V3_HDR.saturating_add(slice.len()))?;
+            out.extend_from_slice(&CHUNK_V3_MAGIC);
+            out.extend_from_slice(&cursor.id.to_be_bytes());
+            out.extend_from_slice(&cursor.part.to_be_bytes());
+            out.extend_from_slice(&cursor.total.to_be_bytes());
+            out.extend_from_slice(slice);
+            out
+        } else {
+            #[derive(Serialize)]
+            struct Chunk<'a> {
+                chunk_id: u64,
+                part: u32,
+                total: u32,
+                #[serde(serialize_with = "b64_bytes::serialize")]
+                chunk_b64: &'a [u8],
+            }
+            let frame = Chunk { chunk_id: cursor.id, part: cursor.part, total: cursor.total, chunk_b64: slice };
+            let mut out = Vec::new();
+            out.try_reserve_exact(base64::encoded_len(slice.len(), true).context("chunk size overflow")?.saturating_add(CHUNK_ENVELOPE_MAX))?;
+            serde_json::to_writer(&mut out, &frame)?;
+            out
+        };
         anyhow::ensure!(bytes.len() <= ENTRY_DATA_MAX, "encoded WAL chunk exceeds entry bound");
         Ok((bytes, (cursor.part + 1 == cursor.total).then_some(self.commit_tag).flatten()))
     }
@@ -1956,41 +2518,484 @@ fn conf_change(member: u64, change_type: ConfChangeType) -> ConfChangeV2 {
     ConfChangeV2 { transition: ConfChangeTransition::Auto, changes: vec![ConfChangeSingle { change_type, node_id: member }], context: Vec::new() }
 }
 
-/// Waker passed to `hyper-durable` / `hyper-log` so WAL flush completions immediately wake the owner thread.
-struct Wakeup {
-    session: String,
+/// Generational arena handle addressing one replica inside a shard's [`ShardArenas`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct ArenaHandle {
+    bank: u32,
+    handle: hyper_durable::Handle,
+}
+
+/// Waker passed to `hyper-durable::Owner` / `hyper-log` so WAL flush completions immediately wake
+/// the owning shard thread with the exact `(bank, slot)` ready to drive.
+struct ArenaWake {
+    bank: u32,
+    slot: u32,
     tx: Sender<Input>,
     pending: AtomicBool,
 }
 
-impl Wakeup {
-    fn new(session: &str, tx: &Sender<Input>) -> Arc<Self> {
-        Arc::new(Self { session: session.to_owned(), tx: tx.clone(), pending: AtomicBool::new(false) })
+impl ArenaWake {
+    fn new(bank: u32, slot: u32, tx: &Sender<Input>) -> Arc<Self> {
+        Arc::new(Self { bank, slot, tx: tx.clone(), pending: AtomicBool::new(false) })
     }
 }
 
-impl Wake for Wakeup {
+impl Wake for ArenaWake {
     fn wake(self: Arc<Self>) { self.wake_by_ref(); }
     fn wake_by_ref(self: &Arc<Self>) {
         if !self.pending.swap(true, Ordering::AcqRel) {
-            let _ = self.tx.send(Input::Wake(self.session.clone()));
+            let _ = self.tx.send(Input::ArenaWake(self.bank, self.slot));
         }
+    }
+}
+
+struct ArenaBank {
+    owner: hyper_durable::Owner<ConvoStore, ConvoMachine, Bytes>,
+    wake_states: Vec<Arc<ArenaWake>>,
+    wakers: Vec<Waker>,
+    sessions: Vec<Option<String>>,
+}
+
+impl ArenaBank {
+    fn new(bank: u32, cap: usize, tx: &Sender<Input>) -> Self {
+        let mut wake_states = Vec::with_capacity(cap);
+        let mut owner_wakers = Vec::with_capacity(cap);
+        let mut wakers = Vec::with_capacity(cap);
+        for i in 0..cap {
+            let slot = u32::try_from(i).unwrap_or(u32::MAX);
+            let wake = ArenaWake::new(bank, slot, tx);
+            let waker = Waker::from(Arc::clone(&wake));
+            owner_wakers.push(waker.clone());
+            wakers.push(waker);
+            wake_states.push(wake);
+        }
+        Self {
+            owner: hyper_durable::Owner::new(owner_wakers),
+            wake_states,
+            wakers,
+            sessions: vec![None; cap],
+        }
+    }
+}
+
+/// Sharded collection of `hyper_durable::Owner` DRR arenas growing geometrically from
+/// [`crate::sync::disk::GROUPS`] up to [`SHARD_GROUPS`] per bank so idle nodes reserve minimal
+/// memory while busy shards scale to arbitrary active sessions with O(1) handle lookup.
+struct ShardArenas {
+    banks: Vec<ArenaBank>,
+    tx: Sender<Input>,
+    cursor: usize,
+}
+
+impl ShardArenas {
+    fn new(tx: Sender<Input>) -> Self {
+        Self { banks: Vec::new(), tx, cursor: 0 }
+    }
+
+    fn bank_capacity(index: usize) -> usize {
+        crate::sync::disk::GROUPS
+            .saturating_mul(1usize << index.min(5))
+            .clamp(1, SHARD_GROUPS)
+    }
+
+    fn insert(&mut self, session: String, mut replica: SessionReplica) -> anyhow::Result<ArenaHandle> {
+        for (idx, bank) in self.banks.iter_mut().enumerate() {
+            match bank.owner.insert(replica) {
+                Ok(handle) => {
+                    if let Some(slot) = bank.sessions.get_mut(handle.slot()) {
+                        *slot = Some(session);
+                    }
+                    let bank_id = u32::try_from(idx).context("arena bank index overflow")?;
+                    return Ok(ArenaHandle { bank: bank_id, handle });
+                }
+                Err(hyper_durable::Full(returned)) => {
+                    replica = *returned;
+                }
+            }
+        }
+        let idx = self.banks.len();
+        let bank_id = u32::try_from(idx).context("arena bank index overflow")?;
+        let mut bank = ArenaBank::new(bank_id, Self::bank_capacity(idx), &self.tx);
+        let handle = bank
+            .owner
+            .insert(replica)
+            .map_err(|_| anyhow::anyhow!("fresh DRR arena bank refused replica insertion"))?;
+        if let Some(slot) = bank.sessions.get_mut(handle.slot()) {
+            *slot = Some(session);
+        }
+        self.banks.push(bank);
+        Ok(ArenaHandle { bank: bank_id, handle })
+    }
+
+    fn remove(&mut self, handle: ArenaHandle) -> Option<SessionReplica> {
+        let bank = self.banks.get_mut(usize::try_from(handle.bank).ok()?)?;
+        let replica = bank.owner.remove(handle.handle)?;
+        if let Some(slot) = bank.sessions.get_mut(handle.handle.slot()) {
+            *slot = None;
+        }
+        Some(replica)
+    }
+
+    fn get(&self, handle: ArenaHandle) -> Option<&SessionReplica> {
+        let bank = self.banks.get(usize::try_from(handle.bank).ok()?)?;
+        bank.owner.get(handle.handle)
+    }
+
+    fn get_mut(&mut self, handle: ArenaHandle) -> Option<&mut SessionReplica> {
+        let bank = self.banks.get_mut(usize::try_from(handle.bank).ok()?)?;
+        bank.owner.get_mut(handle.handle)
+    }
+
+    fn waker(&self, handle: ArenaHandle) -> Option<&Waker> {
+        let bank = self.banks.get(usize::try_from(handle.bank).ok()?)?;
+        bank.wakers.get(handle.handle.slot())
+    }
+
+    fn schedule(&mut self, handle: ArenaHandle) {
+        if let Some(bank) = usize::try_from(handle.bank).ok().and_then(|i| self.banks.get_mut(i)) {
+            bank.owner.schedule(handle.handle);
+        }
+    }
+
+    fn clear_wake_pending(&self, bank_id: u32, slot: u32) -> Option<&str> {
+        let bank = self.banks.get(usize::try_from(bank_id).ok()?)?;
+        let idx = usize::try_from(slot).ok()?;
+        if let Some(wake) = bank.wake_states.get(idx) {
+            wake.pending.store(false, Ordering::Release);
+        }
+        bank.sessions.get(idx).and_then(Option::as_deref)
+    }
+
+    fn woken(&mut self, bank_id: u32, slot: u32) {
+        if let (Some(bank), Ok(idx)) = (
+            usize::try_from(bank_id).ok().and_then(|i| self.banks.get_mut(i)),
+            usize::try_from(slot),
+        ) {
+            bank.owner.woken(idx);
+        }
+    }
+
+    fn has_work(&self) -> bool {
+        self.banks.iter().any(|b| b.owner.has_work())
+    }
+
+    /// Drive one fair DRR quantum (`hyper_durable::Owner::turn`) across all non-empty banks in
+    /// round-robin bank order.
+    fn turn(
+        &mut self,
+        now: u64,
+        out: &mut Output<ApplyReceipt>,
+        mut each: impl FnMut(String, Result<hyper_durable::Driven, ReplicaError>, &mut Output<ApplyReceipt>),
+    ) -> usize {
+        let n = self.banks.len();
+        if n == 0 {
+            return 0;
+        }
+        let start = self.cursor % n;
+        self.cursor = (start + 1) % n;
+        let mut total = 0usize;
+        for offset in 0..n {
+            let idx = (start + offset) % n;
+            let Some(bank) = self.banks.get_mut(idx) else { continue };
+            if !bank.owner.has_work() {
+                continue;
+            }
+            let sessions = &bank.sessions;
+            total = total.saturating_add(bank.owner.turn(now, out, |handle, outcome, output| {
+                if let Some(session) = sessions.get(handle.slot()).and_then(Option::as_deref) {
+                    each(session.to_owned(), outcome, output);
+                }
+            }));
+        }
+        total
+    }
+}
+
+struct WalShardEntry {
+    log: ConvoLog,
+    opener: LogOpener<DeviceFile>,
+    claimed: usize,
+}
+
+struct WalPoolState {
+    shards: BTreeMap<u32, WalShardEntry>,
+    session_slots: BTreeMap<String, SessionSlot>,
+    terminal: BTreeMap<String, TerminalGroup>,
+}
+
+/// Cold-path WAL shard pool shared across conversation Raft shard worker threads.
+/// Never locked on hot `Step`/`Propose`/`Drive` paths: only touched on group open, reopen,
+/// retirement, terminal restore, and namespace inventory/freeze.
+struct WalPool {
+    dir: PathBuf,
+    shard_groups: usize,
+    state: Mutex<WalPoolState>,
+}
+
+impl WalPool {
+    fn open(dir: PathBuf, shard_groups: usize) -> anyhow::Result<(Arc<Self>, BTreeMap<String, SessionSlot>)> {
+        std::fs::create_dir_all(dir.join("state")).with_context(|| format!("creating {}", dir.join("state").display()))?;
+        let archive_dir = dir.join("archive");
+        std::fs::create_dir_all(&archive_dir)?;
+        std::fs::create_dir_all(dir.join("incoming"))?;
+        crate::blobs::chunks::sync_dir(&dir)?;
+        let index_path = dir.join("sessions.json");
+        let persisted_slots: BTreeMap<String, SessionSlot> = match std::fs::read(&index_path) {
+            Ok(b) => serde_json::from_slice(&b).with_context(|| format!("decoding conversation Raft index {}", index_path.display()))?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => BTreeMap::new(),
+            Err(e) => return Err(anyhow::Error::from(e).context(format!("reading {}", index_path.display()))),
+        };
+        let mut terminal = BTreeMap::new();
+        for entry in std::fs::read_dir(&archive_dir)? {
+            let path = entry?.path();
+            if path.extension().is_none_or(|e| e != "json") { continue; }
+            let record = std::fs::read(&path).and_then(|bytes| serde_json::from_slice::<TerminalGroup>(&bytes).map_err(std::io::Error::other));
+            match record {
+                Ok(record) if path.file_stem().and_then(|s| s.to_str()) == Some(&format!("{:032x}", group_id(&record.session))) => {
+                    if !persisted_slots.contains_key(&record.session) { terminal.insert(record.session.clone(), record); }
+                }
+                _ => tracing::warn!(path = %path.display(), "terminal conversation record cannot be verified; its session remains fenced"),
+            }
+        }
+        let mut needed_shards: BTreeSet<u32> = BTreeSet::new();
+        for slot in persisted_slots.values() {
+            needed_shards.insert(slot.shard);
+        }
+        let mut shards = BTreeMap::new();
+        for shard in needed_shards {
+            let log = open_wal_shard(&dir, shard, shard_groups)?;
+            let opener = log.opener();
+            shards.insert(shard, WalShardEntry { log, opener, claimed: 0 });
+        }
+        let pool = Arc::new(Self {
+            dir,
+            shard_groups,
+            state: Mutex::new(WalPoolState {
+                shards,
+                session_slots: persisted_slots.clone(),
+                terminal,
+            }),
+        });
+        Ok((pool, persisted_slots))
+    }
+
+    fn state_path(&self, gid: u128) -> PathBuf {
+        self.dir.join("state").join(format!("{gid:032x}.json"))
+    }
+
+    fn archive_path(&self, session: &str) -> PathBuf {
+        self.dir.join("archive").join(format!("{:032x}.json", group_id(session)))
+    }
+
+    fn save_sessions_index_locked(&self, slots: &BTreeMap<String, SessionSlot>) -> anyhow::Result<()> {
+        let path = self.dir.join("sessions.json");
+        let bytes = serde_json::to_vec(slots).context("encoding conversation Raft sessions index")?;
+        save_atomic(&path, &bytes).with_context(|| format!("saving {}", path.display()))
+    }
+
+    fn claim_new_group(&self, session: &str) -> anyhow::Result<(SessionSlot, ConvoStore)> {
+        let gid = group_id(session);
+        let mut st = self.state.lock();
+        let shard_ids: Vec<u32> = st.shards.keys().copied().collect();
+        for shard_id in shard_ids {
+            let Some(ws) = st.shards.get_mut(&shard_id) else { continue };
+            if ws.claimed >= self.shard_groups {
+                continue;
+            }
+            match GroupStore::claim(&ws.log, gid) {
+                Ok(gs) => {
+                    ws.claimed = ws.claimed.saturating_add(1);
+                    return Ok((SessionSlot { shard: shard_id, gid }, gs));
+                }
+                Err(hyper_durable::ClaimError::Log(LogError::TooManyGroups(_))) => {
+                    ws.claimed = self.shard_groups;
+                    continue;
+                }
+                Err(e) => return Err(anyhow::anyhow!("claiming WAL group {gid} on shard {shard_id} for {session}: {e:?}")),
+            }
+        }
+        let next_shard = st.shards.keys().next_back().map_or(0, |last| last.saturating_add(1));
+        let log = open_wal_shard(&self.dir, next_shard, self.shard_groups)?;
+        let opener = log.opener();
+        let gs = GroupStore::claim(&log, gid).map_err(|e| anyhow::anyhow!("claiming WAL group {gid} on new shard {next_shard} for {session}: {e:?}"))?;
+        st.shards.insert(next_shard, WalShardEntry { log, opener, claimed: 1 });
+        Ok((SessionSlot { shard: next_shard, gid }, gs))
+    }
+
+    fn claim_existing(&self, session: &str, slot: SessionSlot) -> anyhow::Result<ConvoStore> {
+        let mut st = self.state.lock();
+        let ws = st.shards.get_mut(&slot.shard).ok_or_else(|| anyhow::anyhow!("missing WAL shard {} for {session}", slot.shard))?;
+        let gs = GroupStore::claim(&ws.log, slot.gid)
+            .map_err(|e| anyhow::anyhow!("claiming WAL group {} on shard {} for {session}: {e:?}", slot.gid, slot.shard))?;
+        ws.claimed = ws.claimed.saturating_add(1);
+        st.session_slots.insert(session.to_owned(), slot);
+        Ok(gs)
+    }
+
+    fn opener_for_shard(&self, wal_shard: u32) -> Option<LogOpener<DeviceFile>> {
+        self.state.lock().shards.get(&wal_shard).map(|ws| ws.opener.clone())
+    }
+
+    fn release_claim(&self, wal_shard: u32) {
+        if let Some(ws) = self.state.lock().shards.get_mut(&wal_shard) {
+            ws.claimed = ws.claimed.saturating_sub(1);
+        }
+    }
+
+    fn record_slot(&self, session: &str, slot: SessionSlot) -> anyhow::Result<()> {
+        let mut st = self.state.lock();
+        let prev = st.session_slots.insert(session.to_owned(), slot);
+        if let Err(e) = self.save_sessions_index_locked(&st.session_slots) {
+            match prev {
+                Some(old) => { st.session_slots.insert(session.to_owned(), old); }
+                None => { st.session_slots.remove(session); }
+            }
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    fn commit_retirement(&self, session: &str, slot: SessionSlot, record: TerminalGroup) -> anyhow::Result<Option<LogOpener<DeviceFile>>> {
+        let mut st = self.state.lock();
+        st.session_slots.remove(session);
+        if let Err(e) = self.save_sessions_index_locked(&st.session_slots) {
+            st.session_slots.insert(session.to_owned(), slot);
+            return Err(e);
+        }
+        st.terminal.insert(session.to_owned(), record);
+        Ok(st.shards.get(&slot.shard).map(|ws| ws.opener.clone()))
+    }
+
+    fn slot_of(&self, session: &str) -> Option<SessionSlot> {
+        self.state.lock().session_slots.get(session).copied()
+    }
+
+    fn has_slot(&self, session: &str) -> bool {
+        self.state.lock().session_slots.contains_key(session)
+    }
+
+    fn has_terminal(&self, session: &str) -> bool {
+        self.state.lock().terminal.contains_key(session)
+    }
+
+    fn terminal_get(&self, session: &str) -> Option<TerminalGroup> {
+        self.state.lock().terminal.get(session).cloned()
+    }
+
+    fn terminal_remove(&self, session: &str) {
+        self.state.lock().terminal.remove(session);
+    }
+
+    fn terminal_missing_member_for_shard(&self, member: u64, shard_idx: usize, num_shards: usize) -> Vec<String> {
+        self.state
+            .lock()
+            .terminal
+            .iter()
+            .filter(|(session, group)| shard_of(session, num_shards) == shard_idx && !group.members.contains(&member))
+            .map(|(session, _)| session.clone())
+            .collect()
+    }
+
+    fn sessions_on_wal_shard(&self, wal_shard: u32, shard_idx: usize, num_shards: usize) -> Vec<String> {
+        self.state
+            .lock()
+            .session_slots
+            .iter()
+            .filter(|(s, slot)| slot.shard == wal_shard && shard_of(s, num_shards) == shard_idx)
+            .map(|(s, _)| s.clone())
+            .collect()
+    }
+
+    fn all_slots(&self) -> BTreeMap<String, SessionSlot> {
+        self.state.lock().session_slots.clone()
+    }
+
+    fn inventory(&self) -> Vec<String> {
+        let st = self.state.lock();
+        st.session_slots.keys().chain(st.terminal.keys()).cloned().collect()
+    }
+
+    #[cfg(test)]
+    fn wal_shard_count(&self) -> usize {
+        self.state.lock().shards.len()
+    }
+
+    fn close_all(&self) {
+        self.state.lock().shards.clear();
+    }
+}
+
+struct SnapshotBudgetState {
+    in_flight: usize,
+    bytes: usize,
+}
+
+/// Process-wide snapshot worker and memory budget shared across all Raft shards so simultaneous
+/// compactions or snapshot transfers across shards cannot exceed available parallelism or room.
+struct SnapshotBudget {
+    max_workers: usize,
+    state: Mutex<SnapshotBudgetState>,
+}
+
+impl SnapshotBudget {
+    fn new() -> Self {
+        Self {
+            max_workers: thread::available_parallelism().map(usize::from).unwrap_or(1),
+            state: Mutex::new(SnapshotBudgetState { in_flight: 0, bytes: 0 }),
+        }
+    }
+
+    fn try_acquire(&self, charge: usize, force: bool) -> bool {
+        let mut st = self.state.lock();
+        if !force && st.in_flight >= self.max_workers {
+            return false;
+        }
+        if !force && st.in_flight != 0 && charge.saturating_add(st.bytes) > crate::memory::room::share() {
+            return false;
+        }
+        st.in_flight = st.in_flight.saturating_add(1);
+        st.bytes = st.bytes.saturating_add(charge);
+        true
+    }
+
+    fn release(&self, charge: usize) {
+        let mut st = self.state.lock();
+        st.in_flight = st.in_flight.saturating_sub(1);
+        st.bytes = st.bytes.saturating_sub(charge);
     }
 }
 
 struct OutputWake(Sender<Input>);
 impl Wake for OutputWake { fn wake(self: Arc<Self>) { let _ = self.0.send(Input::OutputReady); } }
 
+enum TransferTarget {
+    Named(String),
+    Id(u64),
+    BestVoter,
+}
+
+#[derive(Debug)]
+struct TransferAccepted {
+    target_id: u64,
+    target_name: String,
+    from_epoch: u64,
+    from_term: u64,
+    timeout: Duration,
+}
+
 enum Input {
     OutputReady,
     NodeEvidence,
-    Names(NameChange, Sender<anyhow::Result<Vec<String>>>),
-    Wake(String),
+    ArenaWake(u32, u32),
+    ResumeWalShard(u32),
+    NamesUpdated(Sender<()>),
+    CollectUnfounded(Sender<Vec<(String, Option<FrozenOrigin>)>>),
     Shutdown,
     SetStore(Store),
     RegisterPeers(Vec<String>),
-    RegisterMembers(Vec<(String, bool, bool)>),
+    RegisterMembers(Vec<(String, bool, Option<bool>, bool)>),
     SetPeerV2(String, bool),
+    SetPeerV3(u64, bool),
     SetPeerExecutor(String, bool),
     PeerUnreachable(String),
     ReportSnapshot {
@@ -2015,10 +3020,15 @@ enum Input {
     },
     Transfer {
         digest: Option<String>,
-        epoch: u64,
+        epoch: Option<u64>,
         session: String,
-        target_node: String,
-        reply: Sender<bool>,
+        target: TransferTarget,
+        reply: futures::channel::oneshot::Sender<anyhow::Result<TransferAccepted>>,
+    },
+    CancelTransfer {
+        session: String,
+        target_id: u64,
+        from_epoch: u64,
     },
     Step {
         from_node: String,
@@ -2026,11 +3036,11 @@ enum Input {
         bytes: Vec<u8>,
     },
     IncomingSnapshot { from: String, session: String, peer_version: u64, charge: usize, message: Option<Box<Message>> },
-    SnapshotStaged { session: String, peer: u64, charge: usize, generation: std::sync::Weak<Wakeup>, result: Result<SnapshotSend, String> },
-    SnapshotPinned { session: String, generation: std::sync::Weak<Wakeup> },
+    SnapshotStaged { session: String, peer: u64, charge: usize, generation: ArenaHandle, result: Result<SnapshotSend, String> },
+    SnapshotPinned { session: String, generation: ArenaHandle },
     SnapshotReady {
         charge: usize,
-        generation: std::sync::Weak<Wakeup>,
+        generation: ArenaHandle,
         session: String,
         at: Point,
         conf: ConfState,
@@ -2038,7 +3048,7 @@ enum Input {
         result: Result<Vec<u8>, String>,
     },
     #[cfg(test)]
-    ProcessRefusal(String,u64,Sender<bool>),
+    ProcessRefusal(String, u64, Sender<bool>),
     #[cfg(test)]
     NextTimer(Sender<Option<u64>>),
     #[cfg(test)]
@@ -2077,11 +3087,27 @@ impl Drop for OpenWaiter {
     fn drop(&mut self) { release_admission(&self.admission, size_of::<Self>()); }
 }
 
+#[derive(Clone, Copy)]
+struct ObservedBefore {
+    applied: u64,
+    term: u64,
+    leader: u64,
+    epoch: u64,
+    owned_before: bool,
+    voters_len: usize,
+    learners_len: usize,
+}
+
 struct SessionGroup {
+    handle: ArenaHandle,
     membership: super::liveness::Membership,
     // Process failure and storage handover are deliberately independent.
     indexed_membership: u64,
     local_disk_slow: bool,
+    handed_over: u64,
+    more: bool,
+    deferred_wake: bool,
+    before_drive: Option<ObservedBefore>,
     process_round: Option<Box<super::custody::Round>>,
     process_watch: Option<Box<super::custody::Watch>>,
     reaffirm_term: Option<u64>,
@@ -2093,18 +3119,16 @@ struct SessionGroup {
     genesis_witnesses: BTreeSet<u64>,
     sealing_term: Option<u64>,
     founding_epoch: Option<u64>,
-    publication_term:Option<u64>,
+    publication_term: Option<u64>,
     blocked_proof: usize,
-    sent_proof: Option<(u64,u64,u64,bool)>,
+    sent_proof: Option<(u64, u64, u64, bool)>,
     peer_commit: (u64, u64),
     founding_voter_commits: BTreeMap<u64, (u64, u64)>,
     applied_waiters: VecDeque<(CommitTag, u64, usize)>,
     bookkeeping_term: u64,
-    // A sent v2 suffix can still be in WAL flight before machine.chunked_through advances.
+    // A sent v2/v3 suffix can still be in WAL flight before machine.{chunked,v3}_through advances.
     v2_suffix: bool,
-    wakeup: Arc<Wakeup>,
-    waker: Waker,
-    replica: SessionReplica,
+    v3_suffix: bool,
     wanted_learners: BTreeSet<u64>,
     /// In-flight membership change: `(member_id, promoting_to_voter, started_at)`.
     changing: Option<(u64, bool, Instant)>,
@@ -2119,7 +3143,7 @@ struct SessionGroup {
     /// awaiting true Raft quorum commit + apply BEFORE `FailoverEvent::Claimed` is emitted.
     pending_claim: Option<(CommitTag, u64, u64, String)>,
     open_waiters: Vec<OpenWaiter>,
-    /// True while a background `"kiln-convo-snap"` thread is building this group's snapshot image.
+    /// True while a background `SHARE_FS` snapshot job is building this group's snapshot image.
     snapshot_building: bool,
     snapshot_pinning: bool,
     snapshot_failures: u32,
@@ -2132,9 +3156,6 @@ struct SessionGroup {
     /// Whether this node was the Raft leader on the previous drive pass (drives automatic failover
     /// `Claimed` and returning-leader `LostLeadership` transitions).
     was_leader: bool,
-    /// Writes of this group's that became durable (`Driven::flushed`), for tests.
-    #[cfg(test)]
-    durable_writes: u64,
     /// Applied index when last reopened from a fence; once `applied > reopened_at_index`, reopen
     /// backoff resets cleanly.
     reopened_at_index: Option<u64>,
@@ -2148,13 +3169,16 @@ struct SessionGroup {
     writes_out: usize,
 }
 
-/// Fast lock-protected read snapshot refreshed by the owner thread after each drive pass, so
+/// Fast lock-protected read snapshot refreshed by each shard thread after its drive pass, so
 /// HTTP/routing reads (`leader_of`, `status`, `all_status`, `summary`) never block on disk I/O.
 #[derive(Default)]
 struct Shared {
-    start_holds:std::sync::Weak<crate::frontdoor::start_outbox::Outbox>,
+    start_holds: std::sync::Weak<crate::frontdoor::start_outbox::Outbox>,
     needs_roster: bool,
     enrolled: BTreeSet<u64>,
+    v3_peers: BTreeSet<u64>,
+    wanted_learners: HashMap<String, BTreeSet<u64>>,
+    active_transfers: HashSet<String>,
     custody: Option<CustodyChanges>,
     store: Option<Store>,
     statuses: BTreeMap<String, GroupStatus>,
@@ -2236,16 +3260,18 @@ impl SessionGroup {
     /// CP-T3.2. The next execution epoch starts only when this exact claim is applied.
     fn propose_claim(
         &mut self,
+        replica: &SessionReplica,
         session: &str,
         me: &str,
         member: u64,
         process_loss: Option<super::custody::Certificate>,
+        use_v3: bool,
     ) -> bool {
-        let machine = self.replica.machine();
+        let machine = replica.machine();
         let Some(next) = machine.epoch.checked_add(1) else {
             return false;
         };
-        let term = self.replica.term();
+        let term = replica.term();
         if let Some((_, epoch, pending_term, _)) = self.pending_claim.as_ref() {
             return *epoch == next && *pending_term == term;
         }
@@ -2274,7 +3300,7 @@ impl SessionGroup {
             claim_from: Some(machine.epoch),
             native_move: None,
         };
-        let Ok(bytes) = serde_json::to_vec(&entry) else {
+        let Ok(bytes) = encode_convo_entry(&entry, use_v3) else {
             return false;
         };
         let tag = CommitTag::new(member, term);
@@ -2285,22 +3311,44 @@ impl SessionGroup {
         true
     }
 
-    fn ownership_command(&mut self, session: &str, owner: &str, reaffirm: bool, native_move: Option<MoveIntent>) -> anyhow::Result<()> {
-        let entry = ConvoEntry { process_loss:None, owner_run:None, reaffirm, seal_voters: Vec::new(), genesis_charter: None, genesis_members: Vec::new(), seal: None,
-            opening: None, session: session.to_owned(), leader: owner.to_owned(), epoch: self.replica.machine().epoch,
-            rows: Vec::new(), policy: None, claim_from: None, native_move };
-        self.pending_proposals.push_front(PendingProposal::from_entry(serde_json::to_vec(&entry)?));
+    fn ownership_command(
+        &mut self,
+        replica: &SessionReplica,
+        session: &str,
+        owner: &str,
+        reaffirm: bool,
+        native_move: Option<MoveIntent>,
+        use_v3: bool,
+    ) -> anyhow::Result<()> {
+        let entry = ConvoEntry {
+            process_loss: None,
+            owner_run: None,
+            reaffirm,
+            seal_voters: Vec::new(),
+            genesis_charter: None,
+            genesis_members: Vec::new(),
+            seal: None,
+            opening: None,
+            session: session.to_owned(),
+            leader: owner.to_owned(),
+            epoch: replica.machine().epoch,
+            rows: Vec::new(),
+            policy: None,
+            claim_from: None,
+            native_move,
+        };
+        self.pending_proposals.push_front(PendingProposal::from_entry(encode_convo_entry(&entry, use_v3)?));
         Ok(())
     }
 
-    fn process_verdict(&self, owner: u64) -> Option<(u64, bool)> {
+    fn process_verdict(&self, replica: &SessionReplica, owner: u64) -> Option<(u64, bool)> {
         self.membership
             .shared
             .with(|l| {
                 let seen = l.observed_run(owner)?;
                 // A later authenticated boot is positive proof the committed execution
                 // incarnation ended. Unmarked legacy epochs require a common observed run.
-                let run = self.replica.machine().owner_run.unwrap_or(seen);
+                let run = replica.machine().owner_run.unwrap_or(seen);
                 Some((
                     run,
                     seen > run
@@ -2312,9 +3360,9 @@ impl SessionGroup {
             .flatten()
     }
 
-    fn matches_process_query(&self, q: super::custody::Query) -> bool {
-        let machine = self.replica.machine();
-        self.replica.term() == q.term
+    fn matches_process_query(&self, replica: &SessionReplica, q: super::custody::Query) -> bool {
+        let machine = replica.machine();
+        replica.term() == q.term
             && machine.published()
             && machine.epoch == q.epoch
             && node_id(&machine.leader_name) == q.owner
@@ -2327,6 +3375,7 @@ impl SessionGroup {
     /// process's custody. A negative answer parks until the underlying verdict changes.
     fn answer_process_watch(
         &mut self,
+        replica: &SessionReplica,
         session: &str,
         peers: &BTreeMap<u64, String>,
         out: &crate::memory::queue::Sender<Outgoing>,
@@ -2336,21 +3385,21 @@ impl SessionGroup {
         };
         let leader = watch.leader;
         let q = watch.query;
-        if self.replica.leader() != leader
+        if replica.leader() != leader
             || self
                 .membership
                 .shared
                 .with(|l| l.observed_run(leader))
                 .flatten()
                 != Some(q.leader_run)
-            || !self.matches_process_query(q)
-            || !super::custody::voters(self.replica.configuration()).any(|v| v == self.replica.id())
+            || !self.matches_process_query(replica, q)
+            || !super::custody::voters(replica.configuration()).any(|v| v == replica.id())
         {
             self.process_watch = None;
             return;
         }
         let lost =
-            self.replica.id() != q.owner && self.process_verdict(q.owner) == Some((q.run, true));
+            replica.id() != q.owner && self.process_verdict(replica, q.owner) == Some((q.run, true));
         let Some(watch) = self.process_watch.as_mut() else {
             return;
         };
@@ -2362,7 +3411,7 @@ impl SessionGroup {
             let Some(run) = self
                 .membership
                 .shared
-                .with(|l| l.observed_run(self.replica.id()))
+                .with(|l| l.observed_run(replica.id()))
                 .flatten()
             else {
                 return;
@@ -2370,7 +3419,7 @@ impl SessionGroup {
             let blocked = send_process_evidence(
                 out,
                 session,
-                self.replica.id(),
+                replica.id(),
                 leader,
                 name,
                 q.term,
@@ -2392,6 +3441,7 @@ impl SessionGroup {
 
     fn corroborated_loss(
         &mut self,
+        replica: &SessionReplica,
         session: &str,
         owner: u64,
         run: u64,
@@ -2403,11 +3453,11 @@ impl SessionGroup {
             self.process_round = None;
             return false;
         };
-        let local = self.replica.id();
-        let term = self.replica.term();
-        let epoch = self.replica.machine().epoch;
-        let origin = self.replica.machine().genesis.as_ref().map(|g| g.digest);
-        let conf = self.replica.configuration();
+        let local = replica.id();
+        let term = replica.term();
+        let epoch = replica.machine().epoch;
+        let origin = replica.machine().genesis.as_ref().map(|g| g.digest);
+        let conf = replica.configuration();
         let now = self.membership.shared.now_ns();
         let Some(leader_run) = self
             .membership
@@ -2475,7 +3525,7 @@ impl SessionGroup {
         let Some(round) = &mut self.process_round else {
             return false;
         };
-        let conf = self.replica.configuration();
+        let conf = replica.configuration();
         if round.confirmed(conf, local, now) {
             return true;
         }
@@ -2506,23 +3556,23 @@ impl SessionGroup {
         false
     }
 
-    fn has_process_quorum(&self, local:u64) -> bool {
-        let c = self.replica.configuration();
+    fn has_process_quorum(&self, replica: &SessionReplica, local: u64) -> bool {
+        let c = replica.configuration();
         self.membership.shared.with(|l| {
-            let majority = |voters:&[u64]| voters.is_empty() || voters.iter().filter(|&&v|
-                v == local || matches!(l.trust(v),Some(hyper_timing::Trust::Trusted{..}))).count() > voters.len()/2;
+            let majority = |voters: &[u64]| voters.is_empty() || voters.iter().filter(|&&v|
+                v == local || matches!(l.trust(v), Some(hyper_timing::Trust::Trusted { .. }))).count() > voters.len() / 2;
             majority(&c.voters) && majority(&c.voters_outgoing)
         }) == Some(true)
     }
 
-    fn conflicting_names(&self) -> bool {
-        let m = self.replica.machine();
+    fn conflicting_names(&self, replica: &SessionReplica) -> bool {
+        let m = replica.machine();
         m.founding_index.is_some() && m.genesis.as_ref().is_some_and(|g|
-            self.rejected_witnesses.len() > g.members.len().saturating_sub(g.members.len()/2 + 1))
+            self.rejected_witnesses.len() > g.members.len().saturating_sub(g.members.len() / 2 + 1))
     }
 
-    fn genesis_quorum(&self, member: u64) -> bool {
-        let machine = self.replica.machine();
+    fn genesis_quorum(&self, replica: &SessionReplica, member: u64) -> bool {
+        let machine = replica.machine();
         let Some(g) = machine.genesis.as_ref().filter(|_| machine.founding_index.is_some()) else { return true };
         if !machine.may_publish(g) { return false; }
         let own = usize::from(g.members.binary_search(&member).is_ok() && machine.name_vote == Some(g.digest) && machine.durable.index >= g.index);
@@ -2530,48 +3580,55 @@ impl SessionGroup {
     }
 
     /// Whether a snapshot may be built: none failed, or the log grew by a compaction's cadence since.
-    fn snapshot_free(&self) -> bool {
-        self.snapshot_held.is_none_or(|(index, bytes)| self.replica.applied().index.saturating_sub(index) >= CADENCE_ENTRIES / 2
-            || self.replica.compactable_bytes().saturating_sub(bytes) >= CADENCE_BYTES / 2)
+    fn snapshot_free(&self, replica: &SessionReplica) -> bool {
+        self.snapshot_held.is_none_or(|(index, bytes)| replica.applied().index.saturating_sub(index) >= CADENCE_ENTRIES / 2
+            || replica.compactable_bytes().saturating_sub(bytes) >= CADENCE_BYTES / 2)
     }
 
     /// Whether a caller waits on this group's open or commit.
     fn waits(&self) -> bool { !self.open_waiters.is_empty() || !self.applied_waiters.is_empty() }
 
-    fn receipt_frontier(&self) -> u64 {
-        let conf = self.replica.configuration();
-        if self.replica.machine().founding_barrier == FoundingBarrier::VotingFleet { return 0; }
-        if self.replica.machine().founding_barrier == FoundingBarrier::Local && (conf.voters.len() > 1 || (conf.learners.is_empty() && self.wanted_learners.is_empty())) {
-            return self.replica.durable_commit();
+    fn receipt_frontier(&self, replica: &SessionReplica) -> u64 {
+        let conf = replica.configuration();
+        if replica.machine().founding_barrier == FoundingBarrier::VotingFleet { return 0; }
+        if replica.machine().founding_barrier == FoundingBarrier::Local && (conf.voters.len() > 1 || (conf.learners.is_empty() && self.wanted_learners.is_empty())) {
+            return replica.durable_commit();
         }
-        if self.peer_commit.0 == self.replica.term() { self.replica.durable_commit().min(self.peer_commit.1) } else { 0 }
+        if self.peer_commit.0 == replica.term() { replica.durable_commit().min(self.peer_commit.1) } else { 0 }
     }
 }
 
-struct WalShard {
-    log: ConvoLog,
-    claimed: usize,
+struct DrivenItem {
+    session: String,
+    outcome: Result<hyper_durable::Driven, ReplicaError>,
+    messages: Vec<Message>,
+    answers: Vec<ApplyReceipt>,
 }
 
-struct Owner {
+struct ShardOwner {
+    shard_idx: usize,
+    num_shards: usize,
     liveness: Arc<crate::liveness::Shared>,
     _subscription: crate::liveness::Subscription,
     evidence: Arc<Mutex<super::liveness::Inbox>>,
     evidence_buf: Vec<crate::liveness::Event>,
     by_peer: HashMap<u64, BTreeSet<String>>,
-    deadlines: BTreeSet<(Instant,String)>,
+    deadlines: BTreeSet<(Instant, String)>,
     names: Arc<parking_lot::RwLock<NameAdmission>>,
     me: String,
     my_id: u64,
-    dir: PathBuf,
-    shard_groups: usize,
-    shards: BTreeMap<u32, WalShard>,
+    wal_pool: Arc<WalPool>,
+    snapshot_budget: Arc<SnapshotBudget>,
+    local_snapshots_in_flight: usize,
     store: Option<Store>,
     peers: BTreeMap<u64, String>,
     announced: BTreeSet<u64>,
     /// Peers verified to advertise `proto::feature::CONVO_RAFT_V2` (`KRC1` chunked wire snapshots
-    /// and `WireEntry::Part` oversized entries). Peers absent from this set stay on v1 framing.
+    /// and `WireEntry::Part` oversized entries).
     v2_peers: BTreeSet<u64>,
+    /// Peers verified to advertise `proto::feature::CONVO_RAFT_V3` (`KCE3` binary postcard log
+    /// entries and `KCP3` raw binary chunk framing).
+    v3_peers: BTreeSet<u64>,
     // Explicit false differs from disconnected or never negotiated. Only a live
     // capability withdrawal can demote a voter in the committed configuration.
     executors: BTreeMap<u64, bool>,
@@ -2587,14 +3644,9 @@ struct Owner {
     reopen_held: HashSet<String>,
     recovering: HashMap<String, RecoveryWork>,
     repair_requests: HashMap<String, (u64, u64, Instant)>,
-    /// Active off-thread snapshot workers and concurrency ceiling (prevents thread explosion on restart).
-    snapshots_in_flight: usize,
-    snapshot_bytes: usize,
-    max_snapshot_workers: usize,
-    session_slots: BTreeMap<String, SessionSlot>,
-    terminal: BTreeMap<String, TerminalGroup>,
     terminal_pending: BTreeSet<String>,
     terminal_retry: BTreeMap<String, (u32, Instant)>,
+    arenas: ShardArenas,
     groups: HashMap<String, SessionGroup>,
     /// Sessions whose `GroupStatus` changed since the last `publish_shared` (O(dirty) lock hold).
     dirty_sessions: HashSet<String>,
@@ -2608,33 +3660,38 @@ struct Owner {
     commit_answers: Vec<(Sender<anyhow::Result<()>>, anyhow::Result<()>)>,
     output_place: Arc<crate::memory::queue::Place>,
     output_waker: Waker,
-    waiting_output: BTreeMap<String,usize>,
+    waiting_output: BTreeMap<String, usize>,
     snapshot_sends: VecDeque<SnapshotSend>,
     snapshot_acks: HashMap<(String, u64), (u64, u64, Instant)>,
     wire_generation: HashMap<u64, u64>,
     wire_joiner: WireJoiner,
     next_wire_id: u64,
     #[cfg(test)]
-    wire_chunks_sent: u64,
+    wire_chunks_delta: u64,
+    #[cfg(test)]
+    durable_writes_delta: u64,
     out_tx: crate::memory::queue::Sender<Outgoing>,
     failover_tx: crate::memory::queue::Sender<FailoverEvent>,
     shared: Arc<Mutex<Shared>>,
     tx: Sender<Input>,
+    all_shard_txs: Vec<Sender<Input>>,
+    woken_slots: Vec<(u32, u32)>,
     scheduled: HashSet<String>,
     closed: HashSet<String>,
-    // Release the process lock after every replica, log, and snapshot file.
-    _wal_lock: std::fs::File,
 }
 
-impl Owner {
+impl ShardOwner {
     #[allow(clippy::too_many_arguments)]
     fn open(
+        shard_idx: usize,
+        num_shards: usize,
+        persisted_slots: Vec<(String, SessionSlot)>,
+        wal_pool: Arc<WalPool>,
+        snapshot_budget: Arc<SnapshotBudget>,
         names: Arc<parking_lot::RwLock<NameAdmission>>,
         liveness: Arc<crate::liveness::Shared>,
         me: String,
         my_id: u64,
-        dir: PathBuf,
-        shard_groups: usize,
         local_exec: bool,
         store: Option<Store>,
         out_tx: crate::memory::queue::Sender<Outgoing>,
@@ -2642,73 +3699,42 @@ impl Owner {
         admission: Arc<Mutex<AdmissionState>>,
         shared: Arc<Mutex<Shared>>,
         tx: Sender<Input>,
+        all_shard_txs: Vec<Sender<Input>>,
     ) -> anyhow::Result<Self> {
-        let parent = dir.parent().context("WAL directory has no parent")?;
-        std::fs::create_dir_all(parent)?;
-        let handover = wal_lock(&dir.with_extension("move-lock"))?;
-        std::fs::create_dir_all(&dir)?;
-        let owner_lock = wal_lock(&dir.join(".wal-owner.lock"))?;
-        drop(handover);
-        match std::fs::read(dir.join("name-admission.json")) {
-            Ok(raw) => { let mut n = names.write(); n.pin = serde_json::from_slice(&raw)?; n.required = true; }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e.into()),
-        }
-        std::fs::create_dir_all(dir.join("state")).with_context(|| format!("creating {}", dir.join("state").display()))?;
-        let index_path = dir.join("sessions.json");
-        let persisted_slots: BTreeMap<String, SessionSlot> = match std::fs::read(&index_path) {
-            Ok(b) => serde_json::from_slice(&b).with_context(|| format!("decoding conversation Raft index {}", index_path.display()))?,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => BTreeMap::new(),
-            Err(e) => return Err(anyhow::Error::from(e).context(format!("reading {}", index_path.display()))),
-        };
-        let archive_dir = dir.join("archive");
-        std::fs::create_dir_all(&archive_dir)?;
-        crate::blobs::chunks::sync_dir(&dir)?;
-        let mut terminal = BTreeMap::new();
-        for entry in std::fs::read_dir(&archive_dir)? {
-            let path = entry?.path();
-            if path.extension().is_none_or(|e| e != "json") { continue; }
-            let record = std::fs::read(&path).and_then(|bytes| serde_json::from_slice::<TerminalGroup>(&bytes).map_err(std::io::Error::other));
-            match record {
-                Ok(record) if path.file_stem().and_then(|s| s.to_str()) == Some(&format!("{:032x}", group_id(&record.session))) => {
-                    if !persisted_slots.contains_key(&record.session) { terminal.insert(record.session.clone(), record); }
-                }
-                _ => tracing::warn!(path = %path.display(), "terminal conversation record cannot be verified; its session remains fenced"),
-            }
-        }
-        // Always open shard 0 plus any additional shards referenced by persisted sessions.
-        let mut needed_shards: BTreeSet<u32> = BTreeSet::from([0]);
-        for slot in persisted_slots.values() {
-            needed_shards.insert(slot.shard);
-        }
-        let mut shards = BTreeMap::new();
-        for shard in needed_shards {
-            let log = open_wal_shard(&dir, shard, shard_groups)?;
-            shards.insert(shard, WalShard { log, claimed: 0 });
-        }
         let mut peers = BTreeMap::new();
         peers.insert(my_id, me.clone());
         let node_tx = tx.clone();
-        let evidence: Arc<Mutex<super::liveness::Inbox>>=Arc::default();
-        let pending=evidence.clone();
+        let evidence: Arc<Mutex<super::liveness::Inbox>> = Arc::default();
+        let pending = evidence.clone();
         let subscription = liveness.subscribe(Arc::new(move |ev| {
             if pending.lock().push(ev) { let _ = node_tx.send(Input::NodeEvidence); }
         }));
         let output_waker = Waker::from(Arc::new(OutputWake(tx.clone())));
+        let incoming_dir = wal_pool.dir.join("incoming");
+        let arenas = ShardArenas::new(tx.clone());
         let mut owner = Self {
-            output_waker, output_place: crate::memory::queue::Place::new(), waiting_output: BTreeMap::new(),
-            liveness, _subscription: subscription, evidence, evidence_buf:Vec::new(), by_peer: HashMap::new(), deadlines: BTreeSet::new(),
+            shard_idx,
+            num_shards,
+            output_waker,
+            output_place: crate::memory::queue::Place::new(),
+            waiting_output: BTreeMap::new(),
+            liveness,
+            _subscription: subscription,
+            evidence,
+            evidence_buf: Vec::new(),
+            by_peer: HashMap::new(),
+            deadlines: BTreeSet::new(),
             names,
-            _wal_lock: owner_lock,
             me,
             my_id,
-            dir: dir.clone(),
-            shard_groups,
-            shards,
+            wal_pool,
+            snapshot_budget,
+            local_snapshots_in_flight: 0,
             store,
             peers,
             announced: BTreeSet::new(),
             v2_peers: BTreeSet::from([my_id]),
+            v3_peers: BTreeSet::from([my_id]),
             executors: BTreeMap::from([(my_id, local_exec)]),
             local_exec,
             unreachable_peers: BTreeSet::new(),
@@ -2716,15 +3742,9 @@ impl Owner {
             reopen_held: HashSet::new(),
             recovering: HashMap::new(),
             repair_requests: HashMap::new(),
-            snapshots_in_flight: 0,
-            snapshot_bytes: 0,
-            max_snapshot_workers: thread::available_parallelism().map(usize::from).unwrap_or(1),
-            // Seed `session_slots` with every persisted slot BEFORE reopening so a transient reopen
-            // error on one session NEVER erases it from `sessions.json` and orphans its intact WAL!
-            session_slots: persisted_slots.clone(),
-            terminal,
             terminal_pending: BTreeSet::new(),
             terminal_retry: BTreeMap::new(),
+            arenas,
             groups: HashMap::new(),
             dirty_sessions: HashSet::new(),
             removed_sessions: Vec::new(),
@@ -2736,18 +3756,22 @@ impl Owner {
             snapshot_sends: VecDeque::new(),
             snapshot_acks: HashMap::new(),
             wire_generation: HashMap::new(),
-            wire_joiner: WireJoiner::staged_untimed(dir.join("incoming")),
+            wire_joiner: WireJoiner::staged_untimed(incoming_dir),
             next_wire_id: crate::util::new_v7().as_u64_pair().1,
             #[cfg(test)]
-            wire_chunks_sent: 0,
+            wire_chunks_delta: 0,
+            #[cfg(test)]
+            durable_writes_delta: 0,
             out_tx,
             failover_tx,
             shared,
             tx,
+            all_shard_txs,
+            woken_slots: Vec::new(),
             scheduled: HashSet::new(),
             closed: HashSet::new(),
         };
-        // Reopen every conversation Raft group persisted in `convo-raft-*.log` so crash/restart
+        // Reopen every conversation Raft group assigned to this shard so crash/restart
         // recovers all committed WAL entries and resumes leadership automatically.
         for (session, slot) in persisted_slots {
             if let Err(e) = owner.reopen_persisted(&session, slot) {
@@ -2764,91 +3788,112 @@ impl Owner {
     }
 
     fn state_path(&self, gid: u128) -> PathBuf {
-        self.dir.join("state").join(format!("{gid:032x}.json"))
+        self.wal_pool.state_path(gid)
     }
 
-    fn save_sessions_index(&self) -> anyhow::Result<()> {
-        let path = self.dir.join("sessions.json");
-        let bytes = serde_json::to_vec(&self.session_slots).context("encoding conversation Raft sessions index")?;
-        save_atomic(&path, &bytes).with_context(|| format!("saving {}", path.display()))
+    fn archive_path(&self, session: &str) -> PathBuf {
+        self.wal_pool.archive_path(session)
     }
 
-    fn claim_new_group(&mut self, session: &str) -> anyhow::Result<(SessionSlot, ConvoStore)> {
-        let gid = group_id(session);
-        let shard_ids: Vec<u32> = self.shards.keys().copied().collect();
-        for shard_id in shard_ids {
-            let Some(ws) = self.shards.get_mut(&shard_id) else { continue };
-            if ws.claimed >= self.shard_groups {
-                continue;
-            }
-            match GroupStore::claim(&ws.log, gid) {
-                Ok(gs) => {
-                    ws.claimed = ws.claimed.saturating_add(1);
-                    return Ok((SessionSlot { shard: shard_id, gid }, gs));
-                }
-                Err(hyper_durable::ClaimError::Log(LogError::TooManyGroups(_))) => {
-                    ws.claimed = self.shard_groups;
-                    continue;
-                }
-                Err(e) => return Err(anyhow::anyhow!("claiming WAL group {gid} on shard {shard_id} for {session}: {e:?}")),
-            }
-        }
-        let next_shard = self.shards.keys().next_back().copied().unwrap_or(0).saturating_add(1);
-        let log = open_wal_shard(&self.dir, next_shard, self.shard_groups)?;
-        let gs = GroupStore::claim(&log, gid).map_err(|e| anyhow::anyhow!("claiming WAL group {gid} on new shard {next_shard} for {session}: {e:?}"))?;
-        self.shards.insert(next_shard, WalShard { log, claimed: 1 });
-        Ok((SessionSlot { shard: next_shard, gid }, gs))
+    fn group_all_v3(&self, sg: &SessionGroup, replica: &SessionReplica) -> bool {
+        let conf = replica.configuration();
+        conf.voters
+            .iter()
+            .chain(conf.learners.iter())
+            .chain(&conf.voters_outgoing)
+            .chain(&conf.learners_next)
+            .all(|id| *id == self.my_id || self.v3_peers.contains(id))
+            && sg
+                .wanted_learners
+                .iter()
+                .filter(|id| !self.unreachable_peers.contains(id))
+                .all(|id| *id == self.my_id || self.v3_peers.contains(id))
     }
 
     fn reopen_persisted(&mut self, session: &str, slot: SessionSlot) -> anyhow::Result<()> {
         let state_file = self.state_path(slot.gid);
-        let ws = self.shards.get_mut(&slot.shard).ok_or_else(|| anyhow::anyhow!("missing WAL shard {} for {session}", slot.shard))?;
-        let mut group_store = GroupStore::claim(&ws.log, slot.gid).map_err(|e| anyhow::anyhow!("claiming WAL group {} on shard {} for {session}: {e:?}", slot.gid, slot.shard))?;
-        let depth = group_store.depth();
-        let mut machine = ConvoMachine::open(session.to_owned(), self.names.clone(), self.my_id,None,self.store.clone(),state_file)?;
-        let journal = machine.state_file.with_extension("peer-repair");
-        let repair = if journal.try_exists()? {
-            let repair = Message::decode(&std::fs::read(&journal)?).map_err(|e| anyhow::anyhow!("invalid session repair journal: {e:?}"))?;
-            machine.repair_from(&mut group_store, &repair, self.my_id, &journal, false)?;
-            Some(repair)
-        } else { None };
-        machine.recover_projection(&group_store)?;
+        let mut group_store = self.wal_pool.claim_existing(session, slot)?;
+        let opened = (|| -> anyhow::Result<(SessionReplica, bool, bool, u64)> {
+            let depth = group_store.depth();
+            let mut machine = ConvoMachine::open(session.to_owned(), self.names.clone(), self.my_id, None, self.store.clone(), state_file)?;
+            let journal = machine.state_file.with_extension("peer-repair");
+            let repair = if journal.try_exists()? {
+                let repair = Message::decode(&std::fs::read(&journal)?).map_err(|e| anyhow::anyhow!("invalid session repair journal: {e:?}"))?;
+                machine.repair_from(&mut group_store, &repair, self.my_id, &journal, false)?;
+                Some(repair)
+            } else { None };
+            machine.recover_projection(&group_store)?;
+            let (base, last) = group_store.bounds().map_err(|e| anyhow::anyhow!("conversation WAL bounds: {e:?}"))?;
+            let mut v2_suffix = machine.chunked_through > base.index;
+            let mut v3_suffix = machine.v3_through > base.index;
+            if (!v2_suffix || !v3_suffix) && last > machine.applied.index {
+                group_store.visit(machine.applied.index.saturating_add(1), last.checked_add(1).context("WAL index overflow")?, APPEND_MAX, &mut |entry| {
+                    if entry.data.starts_with(br#"{"chunk_id":"#) { v2_suffix = true; }
+                    if is_v3_entry(entry.data) { v3_suffix = true; }
+                    v2_suffix && v3_suffix
+                }).map_err(|e| anyhow::anyhow!("reading unapplied WAL suffix: {e:?}"))?;
+            }
+            let mut replica = Replica::open(&raft_settings(self.my_id, depth)?, group_store, machine, Bytes::new(u64::try_from(crate::memory::room::share()).unwrap_or(u64::MAX)))
+                .map_err(|e| anyhow::anyhow!("reopening Raft group for {session}: {e:?}"))?;
+            if let Some(mut snapshot) = repair {
+                // The journal restored the WAL. The reopened follower still needs the
+                // authenticated leader frame to recognize it and acknowledge that WAL.
+                snapshot.context.clear();
+                replica.step(snapshot).context("acknowledging restored session snapshot")?;
+            }
+            let compacted = replica.log().bounds().map_or(0, |(b, _)| b.index);
+            Ok((replica, v2_suffix, v3_suffix, compacted))
+        })();
+        let (replica, v2_suffix, v3_suffix, compacted) = match opened {
+            Ok(v) => v,
+            Err(e) => {
+                self.wal_pool.release_claim(slot.shard);
+                return Err(e);
+            }
+        };
+        let handed_over = replica.handed_over();
+        let handle = match self.arenas.insert(session.to_owned(), replica) {
+            Ok(h) => h,
+            Err(e) => {
+                self.wal_pool.release_claim(slot.shard);
+                return Err(e);
+            }
+        };
         self.repair_requests.remove(session);
-        let (base, last) = group_store.bounds().map_err(|e| anyhow::anyhow!("conversation WAL bounds: {e:?}"))?;
-        let mut v2_suffix = machine.chunked_through > base.index;
-        if !v2_suffix && last > machine.applied.index {
-            group_store.visit(machine.applied.index.saturating_add(1), last.checked_add(1).context("WAL index overflow")?, APPEND_MAX, &mut |entry| {
-                v2_suffix = entry.data.starts_with(br#"{"chunk_id":"#);
-                v2_suffix
-            }).map_err(|e| anyhow::anyhow!("reading unapplied WAL suffix: {e:?}"))?;
-        }
-        let mut replica = Replica::open(&raft_settings(self.my_id, depth)?, group_store, machine, Bytes::new(u64::try_from(crate::memory::room::share()).unwrap_or(u64::MAX)))
-            .map_err(|e| anyhow::anyhow!("reopening Raft group for {session}: {e:?}"))?;
-        if let Some(mut snapshot) = repair {
-            // The journal restored the WAL. The reopened follower still needs the
-            // authenticated leader frame to recognize it and acknowledge that WAL.
-            snapshot.context.clear();
-            replica.step(snapshot).context("acknowledging restored session snapshot")?;
-        }
-        ws.claimed = ws.claimed.saturating_add(1);
-        let compacted = replica.log().bounds().map_or(0, |(base, _)| base.index);
         let recovered = self.recovering.remove(session).unwrap_or_default();
-        self.session_slots.insert(session.to_owned(), slot);
         self.dirty_sessions.insert(session.to_owned());
         self.scheduled.insert(session.to_owned());
-        let wakeup = Wakeup::new(session, &self.tx);
         self.groups.insert(
             session.to_owned(),
             SessionGroup {
+                handle,
                 membership: super::liveness::Membership::new(self.liveness.clone(), slot.gid, None, self.local_exec),
-                indexed_membership:0, local_disk_slow: false, process_round:None, process_watch:None, reaffirm_term: None, abandon_term: None, held_owner: None, lost_owner: None, deadline: None,
-                rejected_witnesses: BTreeSet::new(), genesis_witnesses: BTreeSet::new(), sealing_term: None, founding_epoch: recovered.founding_epoch,
-                publication_term:None, blocked_proof: 0, sent_proof: None, peer_commit: (0, 0), founding_voter_commits: BTreeMap::new(), applied_waiters: VecDeque::new(),
+                indexed_membership: 0,
+                local_disk_slow: false,
+                handed_over,
+                more: false,
+                deferred_wake: false,
+                before_drive: None,
+                process_round: None,
+                process_watch: None,
+                reaffirm_term: None,
+                abandon_term: None,
+                held_owner: None,
+                lost_owner: None,
+                deadline: None,
+                rejected_witnesses: BTreeSet::new(),
+                genesis_witnesses: BTreeSet::new(),
+                sealing_term: None,
+                founding_epoch: recovered.founding_epoch,
+                publication_term: None,
+                blocked_proof: 0,
+                sent_proof: None,
+                peer_commit: (0, 0),
+                founding_voter_commits: BTreeMap::new(),
+                applied_waiters: VecDeque::new(),
                 bookkeeping_term: 0,
                 v2_suffix,
-                waker: Waker::from(Arc::clone(&wakeup)),
-                wakeup,
-                replica,
+                v3_suffix,
                 wanted_learners: recovered.wanted_learners,
                 changing: None,
                 pending_proposals: recovered.pending,
@@ -2863,8 +3908,6 @@ impl Owner {
                 was_leader: false,
                 reopened_at_index: Some(compacted),
                 #[cfg(test)]
-                durable_writes: 0,
-                #[cfg(test)]
                 compact_waiters: recovered.compact_waiters,
                 needs_restart_campaign: true,
                 compacted,
@@ -2872,7 +3915,7 @@ impl Owner {
                 writes_out: 0,
             },
         );
-        self.link_group(session,true)?;
+        self.link_group(session, true)?;
         Ok(())
     }
 
@@ -2882,15 +3925,18 @@ impl Owner {
     /// `chunk_id` in the new term (preventing collision with term-change orphan chunk purging).
     fn reopen_fenced(&mut self, session: &str) {
         self.dirty_sessions.insert(session.to_owned());
-        let Some(&slot) = self.session_slots.get(session) else { return };
+        let Some(slot) = self.wal_pool.slot_of(session) else { return };
         self.unlink_group(session);
         // Fenced again before it committed cleanly since its last reopen: that reopen failed too.
         let mut again = false;
         if let Some(mut old) = self.groups.remove(session) {
             again = self.reopen_attempts.contains_key(session);
+            let old_replica = self.arenas.remove(old.handle);
             if old.was_leader {
-                let _ = self.failover_tx.try_send(FailoverEvent::LostLeadership { session: session.to_owned(), new_epoch: old.replica.machine().epoch, new_leader: String::new(), term: old.replica.term() });
+                let (new_epoch, term) = old_replica.as_ref().map_or((0, 0), |r| (r.machine().epoch, r.term()));
+                let _ = self.failover_tx.try_send(FailoverEvent::LostLeadership { session: session.to_owned(), new_epoch, new_leader: String::new(), term });
             }
+            drop(old_replica);
             for p in &mut old.pending_proposals { p.reset_chunks(); }
             for (tag, _, charge) in old.applied_waiters {
                 release_admission(&self.admission, charge);
@@ -2907,7 +3953,7 @@ impl Owner {
                 compact_waiters: old.compact_waiters,
             });
             self.dirty_sessions.insert(session.to_owned());
-            if let Some(shard) = self.shards.get_mut(&slot.shard) { shard.claimed = shard.claimed.saturating_sub(1); }
+            self.wal_pool.release_claim(slot.shard);
         }
         if !self.recovering.contains_key(session) || self.reopen_held.contains(session) { return; }
         let attempts = self.reopen_attempts.get(session).map_or(0, |n| *n).saturating_add(1);
@@ -2918,7 +3964,7 @@ impl Owner {
             Err(err) => {
                 self.reopen_held.insert(session.to_owned());
                 self.answer_recovery_waiters(session);
-                if let Err(e)=self.probe_saved_voters(session,slot) {tracing::debug!(%session,%e,"session repair discovery deferred");}
+                if let Err(e) = self.probe_saved_voters(session, slot) { tracing::debug!(%session, %e, "session repair discovery deferred"); }
                 tracing::warn!(%session, error = %err, attempts, "conversation WAL reopen failed; it waits for a repair, a peer's return, a caller, its disk or a new store");
             }
         }
@@ -2941,114 +3987,142 @@ impl Owner {
         }
     }
 
-    /// Spawn an off-thread snapshot build for `session` so the shared owner thread never blocks on
-    /// SQLite reads or JSON encoding while other sessions are heartbeating/committing, bounded by
-    /// `max_snapshot_workers` so simultaneous compactions after a restart never explode OS threads.
+    /// Submit a snapshot build for `session` onto the shared `SHARE_FS` blocking pool so shard
+    /// worker threads never block on SQLite reads or encoding while other sessions heartbeat/commit,
+    /// bounded globally by [`SnapshotBudget`].
     fn spawn_snapshot_build(&mut self, session: &str, keep: u64, force: bool) {
-        if !force && self.snapshots_in_flight >= self.max_snapshot_workers {
-            return;
-        }
         let Some(sg) = self.groups.get_mut(session) else { return };
-        if sg.snapshot_building { return; }
+        if sg.snapshot_building || sg.more { return; }
+        let handle = sg.handle;
+        let Some(replica) = self.arenas.get(handle) else { return };
         // SQLite rows and their encoded image coexist. Use this group's measured encoded state
         // size and process headroom; one oversized group can still progress on its own.
-        let charge = usize::try_from(sg.replica.machine().applied_bytes).unwrap_or(usize::MAX).saturating_mul(2);
-        if !force && self.snapshots_in_flight != 0 && charge.saturating_add(self.snapshot_bytes) > crate::memory::room::share() { return; }
-        self.snapshot_bytes = self.snapshot_bytes.saturating_add(charge);
+        let charge = usize::try_from(replica.machine().applied_bytes).unwrap_or(usize::MAX).saturating_mul(2);
+        if !self.snapshot_budget.try_acquire(charge, force) { return; }
         sg.snapshot_building = true;
         sg.snapshot_pinning = true;
-        self.snapshots_in_flight = self.snapshots_in_flight.saturating_add(1);
-        let generation = Arc::downgrade(&sg.wakeup);
-        let spec = match sg.replica.machine().snapshot_spec() {
+        self.local_snapshots_in_flight = self.local_snapshots_in_flight.saturating_add(1);
+        let generation = handle;
+        let spec = match replica.machine().snapshot_spec() {
             Ok(spec) => spec,
             Err(err) => {
-                let at = sg.replica.applied();
-                let conf = sg.replica.configuration().clone();
+                let at = replica.applied();
+                let conf = replica.configuration().clone();
                 self.on_snapshot_ready(session, generation, at, conf, keep, charge, Err(format!("pinning snapshot: {err:#}")));
                 return;
             }
         };
         let tx = self.tx.clone();
         let name = session.to_owned();
-        if let Err(e) = thread::Builder::new().name("kiln-convo-snap".into()).spawn(move || {
+        let task = Box::pin(async move {
             let at = spec.at;
             let conf = spec.conf.clone();
-            let pinned = spec.store.pin_raft_snapshot(&spec.session, spec.at.index).map_err(|e| format!("pinning snapshot: {e:#}"));
-            if tx.send(Input::SnapshotPinned { session: name.clone(), generation: generation.clone() }).is_err() { return; }
-            let result = pinned.and_then(|rows| build_snapshot_bytes(spec, rows));
+            let tx_pin = tx.clone();
+            let name_pin = name.clone();
+            let result = match crate::rt::blocking_in(crate::rt::SHARE_FS, move || {
+                let pinned = spec.store.pin_raft_snapshot(&spec.session, spec.at.index).map_err(|e| format!("pinning snapshot: {e:#}"));
+                if tx_pin.send(Input::SnapshotPinned { session: name_pin, generation }).is_err() {
+                    return Err("conversation Raft shard stopped before snapshot pin".to_owned());
+                }
+                pinned.and_then(|rows| build_snapshot_bytes(spec, rows))
+            }).await {
+                Ok(res) => res,
+                Err(e) => {
+                    let _ = tx.send(Input::SnapshotPinned { session: name.clone(), generation });
+                    Err(format!("snapshot blocking pool refused job: {e:#}"))
+                }
+            };
             let _ = tx.send(Input::SnapshotReady { session: name, generation, at, conf, keep, charge, result });
-        }) {
-            self.snapshot_bytes = self.snapshot_bytes.saturating_sub(charge);
-            self.snapshots_in_flight = self.snapshots_in_flight.saturating_sub(1);
-            tracing::error!(%session, error = %e, "spawning off-thread snapshot builder failed");
+        });
+        if let Err(e) = crate::rt::RtSpawn.spawn_boxed(task) {
+            self.snapshot_budget.release(charge);
+            self.local_snapshots_in_flight = self.local_snapshots_in_flight.saturating_sub(1);
+            tracing::error!(%session, error = %e, "submitting SHARE_FS snapshot build failed");
             if let Some(sg) = self.groups.get_mut(session) {
                 sg.snapshot_building = false;
                 sg.snapshot_pinning = false;
                 sg.snapshot_failures = sg.snapshot_failures.saturating_add(1);
-                sg.snapshot_held = Some((sg.replica.applied().index, sg.replica.compactable_bytes()));
+                if let Some(replica) = self.arenas.get(sg.handle) {
+                    sg.snapshot_held = Some((replica.applied().index, replica.compactable_bytes()));
+                }
+                #[cfg(test)]
+                for tx in sg.compact_waiters.drain(..) {
+                    let _ = tx.send(Err(anyhow::anyhow!("snapshot task refused: {e}")));
+                }
             }
         }
     }
 
     fn stage_snapshot(&mut self, job: SnapshotJob) {
-        let Some(sg) = self.groups.get_mut(&job.session) else { return };
+        let Some(sg) = self.groups.get(&job.session) else { return };
+        let handle = sg.handle;
         let charge = job.message.encoded_len().saturating_mul(2);
         let peer = job.message.to;
-        if self.snapshots_in_flight >= self.max_snapshot_workers || (self.snapshots_in_flight != 0 && self.snapshot_bytes.saturating_add(charge) > crate::memory::room::share()) {
-            let _ = sg.replica.report_snapshot(peer, false);
+        if !self.snapshot_budget.try_acquire(charge, false) {
+            if let Some(replica) = self.arenas.get_mut(handle) {
+                let _ = replica.report_snapshot(peer, false);
+            }
             return;
         }
+        self.local_snapshots_in_flight = self.local_snapshots_in_flight.saturating_add(1);
         let session = job.session.clone();
-        let generation = Arc::downgrade(&sg.wakeup);
+        let generation = handle;
         let tx = self.tx.clone();
         // The wire codec requires a contiguous envelope. Keep its allocation, checksum and
-        // spool I/O off the thread responsible for other sessions' heartbeats.
-        let started = thread::Builder::new().name("kiln-convo-wire".into()).spawn(move || {
-            let result = job.stage().map_err(|e| format!("{e:#}"));
+        // spool I/O on the shared SHARE_FS blocking pool off the shard worker thread.
+        let task = Box::pin(async move {
+            let result = match crate::rt::blocking_in(crate::rt::SHARE_FS, move || {
+                job.stage().map_err(|e| format!("{e:#}"))
+            }).await {
+                Ok(res) => res,
+                Err(e) => Err(format!("snapshot wire blocking pool: {e:#}")),
+            };
             let _ = tx.send(Input::SnapshotStaged { session, peer, generation, charge, result });
         });
-        match started {
-            Ok(_) => {
-                self.snapshot_bytes = self.snapshot_bytes.saturating_add(charge);
-                self.snapshots_in_flight += 1;
+        if let Err(e) = crate::rt::RtSpawn.spawn_boxed(task) {
+            self.snapshot_budget.release(charge);
+            self.local_snapshots_in_flight = self.local_snapshots_in_flight.saturating_sub(1);
+            tracing::warn!(%e, "submitting SHARE_FS snapshot wire job failed");
+            if let Some(replica) = self.arenas.get_mut(handle) {
+                let _ = replica.report_snapshot(peer, false);
             }
-            Err(e) => { tracing::warn!(%e, "starting snapshot wire worker failed"); let _ = sg.replica.report_snapshot(peer, false); }
         }
     }
 
-    /// Free room on shard `shard` by resuming every stalled group on that shard after a compaction
-    /// or group retirement frees log segments.
-    fn resume_shard(&mut self, shard: u32) {
-        let sessions: Vec<String> = self
-            .session_slots
-            .iter()
-            .filter(|(_, slot)| slot.shard == shard)
-            .map(|(s, _)| s.clone())
-            .collect();
+    /// Free room on WAL shard `wal_shard` by resuming every stalled group on this worker shard
+    /// backed by that WAL shard after a compaction or group retirement frees log segments.
+    fn resume_wal_shard_local(&mut self, wal_shard: u32) {
+        let sessions = self.wal_pool.sessions_on_wal_shard(wal_shard, self.shard_idx, self.num_shards);
         for s in sessions {
-            if let Some(sg) = self.groups.get_mut(&s)
-                && sg.replica.is_stalled()
+            if let Some(sg) = self.groups.get(&s)
+                && let Some(replica) = self.arenas.get_mut(sg.handle)
+                && replica.is_stalled()
             {
-                sg.replica.resume();
+                replica.resume();
                 self.scheduled.insert(s);
             }
         }
     }
 
-    fn archive_path(&self, session: &str) -> PathBuf {
-        self.dir.join("archive").join(format!("{:032x}.json", group_id(session)))
+    fn broadcast_resume_wal_shard(&mut self, wal_shard: u32) {
+        self.resume_wal_shard_local(wal_shard);
+        for (idx, tx) in self.all_shard_txs.iter().enumerate() {
+            if idx != self.shard_idx {
+                let _ = tx.send(Input::ResumeWalShard(wal_shard));
+            }
+        }
     }
 
     fn restore_terminal(&mut self, session: &str) -> anyhow::Result<()> {
-        if self.session_slots.contains_key(session) { self.terminal_retry.remove(session); return Ok(()); }
-        let record = self.terminal.get(session).cloned().context("missing terminal record")?;
+        if self.wal_pool.has_slot(session) { self.terminal_retry.remove(session); return Ok(()); }
+        let record = self.wal_pool.terminal_get(session).context("missing terminal record")?;
         let checkpoint_path = self.state_path(group_id(session));
         let saved: SavedConvo = serde_json::from_slice(&std::fs::read(&checkpoint_path)?)?;
         let anchor = saved.recovery_image.context("terminal session lacks recovery image")?;
         anyhow::ensure!(saved.session == session && saved.closed_at_index.is_some() && (saved.index, saved.term) == (record.index, record.term) && (anchor.index, anchor.term) == (record.index, record.term), "terminal checkpoint does not match archive");
         let hard = hyper_raft::proto::HardState::decode(&record.hard).map_err(|e| anyhow::anyhow!("decoding terminal Raft hard state: {e:?}"))?;
         anyhow::ensure!(hard.commit == record.index && hard.term >= record.term, "invalid terminal hard state");
-        let (slot, mut log) = self.claim_new_group(session)?;
+        let (slot, mut log) = self.wal_pool.claim_new_group(session)?;
         let restored = (|| -> anyhow::Result<()> {
             let view = log.view()?;
             let at = Point { index: record.index, term: record.term };
@@ -3060,17 +4134,16 @@ impl Owner {
             Ok(())
         })();
         drop(log);
-        if let Some(ws) = self.shards.get_mut(&slot.shard) { ws.claimed = ws.claimed.saturating_sub(1); }
+        self.wal_pool.release_claim(slot.shard);
         restored?;
-        self.session_slots.insert(session.to_owned(), slot);
-        if let Err(e) = self.save_sessions_index() { self.session_slots.remove(session); return Err(e); }
+        self.wal_pool.record_slot(session, slot)?;
         self.recovering.entry(session.to_owned()).or_default().wanted_learners.extend(self.peers.keys().copied().filter(|id| !record.members.contains(id)));
         if let Err(e) = self.reopen_persisted(session, slot) {
             self.reopen_attempts.insert(session.to_owned(), 1);
             self.reopen_held.insert(session.to_owned());
             return Err(e);
         }
-        self.terminal.remove(session);
+        self.wal_pool.terminal_remove(session);
         self.terminal_retry.remove(session);
         Ok(())
     }
@@ -3078,44 +4151,51 @@ impl Owner {
     /// Retire a closed conversation Raft group once every member holds the close entry durably:
     /// preserves its terminal image, checkpoint and vote before freeing the active WAL slot.
     fn retire_group(&mut self, session: &str) {
-        let Some(&slot) = self.session_slots.get(session) else { return };
+        let Some(slot) = self.wal_pool.slot_of(session) else { return };
         let Some(group) = self.groups.get(session) else { return };
-        let at = group.replica.applied();
-        let Ok(view) = group.replica.log().view() else { return };
+        let Some(replica) = self.arenas.get(group.handle) else { return };
+        let at = replica.applied();
+        let Ok(view) = replica.log().view() else { return };
         if view.last != at.index || view.hard_state.commit != at.index || view.health != hyper_durable::Health::Whole { return; }
-        let conf = group.replica.configuration();
+        let conf = replica.configuration();
         let record = TerminalGroup { session: session.to_owned(), index: at.index, term: at.term, hard: view.hard_state.encode_to_vec(), members: conf.voters.iter().chain(&conf.learners).copied().collect() };
         let archive = self.archive_path(session);
         if let Err(e) = serde_json::to_vec(&record).map_err(std::io::Error::other).and_then(|bytes| save_atomic(&archive, &bytes)) {
             tracing::warn!(%session, %e, "saving terminal conversation archive failed");
             return;
         }
-        self.session_slots.remove(session);
-        if let Err(e) = self.save_sessions_index() {
-            self.session_slots.insert(session.to_owned(), slot);
-            tracing::warn!(%session, %e, "saving terminal WAL slot release failed");
-            return;
-        }
-        self.terminal.insert(session.to_owned(), record);
+        let opener = match self.wal_pool.commit_retirement(session, slot, record) {
+            Ok(opener) => opener,
+            Err(e) => {
+                tracing::warn!(%session, %e, "saving terminal WAL slot release failed");
+                return;
+            }
+        };
         self.unlink_group(session);
         let Some(old) = self.groups.remove(session) else { return };
         for (_, tx) in old.commit_waiters {
             let _ = tx.send(Err(anyhow::anyhow!("session Raft group {session} retired before commit")));
         }
-        drop(old.replica);
-        if let Some(ws) = self.shards.get_mut(&slot.shard) {
-            if let Err(e) = GroupStore::remove(&ws.log, slot.gid) {
-                tracing::warn!(%session, shard = slot.shard, gid = slot.gid, error = ?e, "removing retired conversation WAL group failed");
-            }
-            ws.claimed = ws.claimed.saturating_sub(1);
+        let old_replica = self.arenas.remove(old.handle);
+        drop(old_replica);
+        if let Some(opener) = opener
+            && let Err(e) = GroupStore::remove(&opener, slot.gid)
+        {
+            tracing::warn!(%session, shard = slot.shard, gid = slot.gid, error = ?e, "removing retired conversation WAL group failed");
         }
-        self.transfers.remove(session);
+        self.wal_pool.release_claim(slot.shard);
+        if self.transfers.remove(session).is_some() {
+            let mut sh = self.shared.lock();
+            sh.active_transfers.remove(session);
+            sh.changed.notify();
+        }
         self.closed.remove(session);
-        self.reopen_attempts.remove(session); self.reopen_held.remove(session);
+        self.reopen_attempts.remove(session);
+        self.reopen_held.remove(session);
         self.dirty_sessions.remove(session);
         self.removed_sessions.push(session.to_owned());
         crate::metrics::convo_raft().retired_groups.inc();
-        self.resume_shard(slot.shard);
+        self.broadcast_resume_wal_shard(slot.shard);
     }
 
     fn retire_closed_groups(&mut self) {
@@ -3123,14 +4203,16 @@ impl Owner {
         let mut to_archive = Vec::new();
         for session in &std::mem::take(&mut self.closed) {
             let Some(sg) = self.groups.get_mut(session) else { continue };
-            let Some(close_idx) = sg.replica.machine().closed_at_index else {
+            let handle = sg.handle;
+            let Some(replica) = self.arenas.get_mut(handle) else { continue };
+            let Some(close_idx) = replica.machine().closed_at_index else {
                 continue;
             };
-            if sg.replica.fenced().is_some()
-                || !sg.replica.machine().in_flight_parts.is_empty()
+            if replica.fenced().is_some()
+                || !replica.machine().in_flight_parts.is_empty()
                 || sg.writes_out > 0
                 || sg.snapshot_building || sg.compacting || sg.changing.is_some() || !sg.wanted_learners.is_empty()
-                || !sg.replica.configuration().voters_outgoing.is_empty()
+                || !replica.configuration().voters_outgoing.is_empty()
                 || !sg.pending_proposals.is_empty()
                 || !sg.credits.is_empty()
                 || !sg.commit_waiters.is_empty()
@@ -3139,19 +4221,19 @@ impl Owner {
             {
                 continue;
             }
-            if sg.replica.durable_commit() < close_idx || sg.replica.applied().index < close_idx {
+            if replica.durable_commit() < close_idx || replica.applied().index < close_idx {
                 continue;
             }
             // Never remove the WAL while final rows still await SQLite commit: force a checkpoint
             // sync past `close_idx` first and abort retirement if SQLite failed/lost a batch!
-            if sg.replica.machine().durable.index < close_idx
-                && let Err(cause) = sg.replica.machine_mut().save_checkpoint()
+            if replica.machine().durable.index < close_idx
+                && let Err(cause) = replica.machine_mut().save_checkpoint()
             {
                 tracing::warn!(%session, %cause, "deferring closed-group retirement because SQLite checkpoint has not synced past close");
                 continue;
             }
-            if sg.replica.is_leader() {
-                let conf = sg.replica.configuration();
+            if replica.is_leader() {
+                let conf = replica.configuration();
                 // Retire only when every configured peer has confirmed holding the
                 // close entry durably — never using an arbitrary wall-clock timeout to drop slow
                 // connected peers behind!
@@ -3161,11 +4243,11 @@ impl Owner {
                     .chain(conf.learners.iter())
                     .copied()
                     .filter(|&id| id != self.my_id)
-                    .all(|id| sg.replica.caught_up(id));
+                    .all(|id| replica.caught_up(id));
                 if all_reachable_caught_up {
-                    if sg.replica.machine().recovery_image.as_ref().is_some_and(|image| image.index == sg.replica.applied().index) {
+                    if replica.machine().recovery_image.as_ref().is_some_and(|image| image.index == replica.applied().index) {
                         to_retire.push(session.clone());
-                    } else if sg.snapshot_free() {
+                    } else if sg.snapshot_free(replica) {
                         to_archive.push(session.clone());
                     }
                 }
@@ -3213,43 +4295,192 @@ impl Owner {
         }
     }
 
-    /// Flush queued proposals and in-flight WAL writes cleanly before closing `convo-raft-*.log`
-    /// on shutdown/hand-over so already-queued proposals persist durably instead of disappearing.
-    fn drain_before_shutdown(&mut self, rx: &Receiver<Input>) {
-        // First absorb any proposals/opens that were already queued in `rx` before `Input::Shutdown`.
-        while let Ok(input) = rx.try_recv() {
-            match input {
-                Input::Propose { .. } | Input::OpenLeader { .. } | Input::SnapshotPinned { .. } | Input::SnapshotReady { .. } | Input::Step { .. } => {
-                    let _ = self.handle(input);
+    /// Derive the shutdown drain time bound strictly from measured RFC 6298 path RTOs, local disk
+    /// flush mean, and measured election windows (never an arbitrary magic constant).
+    fn shutdown_drain_bound(&self) -> Duration {
+        let flush_bound = self
+            .liveness
+            .with(|l| l.flush_mean().map(|m| m.saturating_mul(2)))
+            .flatten()
+            .unwrap_or(RTO_UNMEASURED);
+        let mut max_rto = flush_bound;
+        let mut max_election: Option<Duration> = None;
+        for (session, sg) in &self.groups {
+            let Some(replica) = self.arenas.get(sg.handle) else { continue };
+            let active_work = sg.writes_out > 0
+                || (replica.is_leader() && !sg.pending_proposals.is_empty())
+                || self.transfers.contains_key(session);
+            if !active_work {
+                continue;
+            }
+            if let Some(e) = sg.membership.election() {
+                max_election = Some(max_election.map_or(e, |cur| cur.max(e)));
+            }
+            for peer in replica.peers() {
+                if !self.unreachable_peers.contains(&peer) {
+                    max_rto = max_rto.max(self.path_rto(peer));
                 }
-                i @ Input::Wake(_) => { self.handle(i); }
-                _ => {}
+            }
+            if let Some((target_id, _)) = self.transfers.get(session)
+                && !self.unreachable_peers.contains(target_id)
+            {
+                max_rto = max_rto.max(self.path_rto(*target_id));
             }
         }
-        // Driven by events alone: each WAL write's completion wakes its group (`Input::Wake`), and the drain ends once
-        // nothing is out, or once the node's own disk is judged slow: the liveness detector's verdict on the writes the
-        // groups report out (`convo::liveness`, `report_io`), which comes as evidence (`Event::LocalDisk`).
+        if !self.transfers.is_empty() {
+            // 4 transfer protocol rounds (MoveIntent + TimeoutNow + Vote + Claim) plus one election window.
+            max_election.unwrap_or(max_rto).saturating_add(max_rto.saturating_mul(4))
+        } else {
+            // One flush + replication RTT + one RFC 6298 retransmit.
+            max_rto.saturating_mul(2)
+        }
+    }
+
+    fn reject_shutdown_input(&mut self, input: Input) {
+        match input {
+            Input::Propose { bytes, reply, .. } => {
+                release_admission(&self.admission, bytes);
+                crate::metrics::convo_raft().dropped_proposals.inc();
+                if let Some(r) = reply {
+                    let _ = r.send(Err(anyhow::anyhow!("conversation Raft is shutting down")));
+                }
+            }
+            Input::OpenLeader { bytes, reply, .. } => {
+                release_admission(&self.admission, bytes);
+                crate::metrics::convo_raft().dropped_proposals.inc();
+                if let Some(r) = reply {
+                    let _ = r.send(Err(anyhow::anyhow!("conversation Raft is shutting down")));
+                }
+            }
+            Input::FlushWait(reply) => {
+                let _ = reply.send(false);
+            }
+            Input::NamesUpdated(reply) => {
+                let _ = reply.send(());
+            }
+            Input::CollectUnfounded(reply) => {
+                let _ = reply.send(Vec::new());
+            }
+            _ => {}
+        }
+    }
+
+    /// Flush already-queued proposals, in-flight WAL writes, and graceful leadership transfers
+    /// before closing this shard's replicas. Rejects late new proposals once shutdown begins,
+    /// bounds waiting by RFC 6298 path RTO + election window, and breaks immediately on peer
+    /// disconnect, closed transport (`out_tx.is_closed()`), or `unconfirmable` quorum loss.
+    fn drain_before_shutdown(&mut self, rx: &Receiver<Input>) {
+        // Absorb any already-buffered transfer/wake/completion messages, rejecting late proposals.
+        while let Ok(input) = rx.try_recv() {
+            match input {
+                Input::Propose { .. } | Input::OpenLeader { .. } => self.reject_shutdown_input(input),
+                Input::Shutdown => {}
+                other => {
+                    let _ = self.handle(other);
+                }
+            }
+        }
+        let mut deadline = Instant::now() + self.shutdown_drain_bound();
         loop {
             self.drive_all();
             self.publish_shared();
             self.notify_flush_waiters();
-            let pending = self.groups.values().any(|sg| sg.writes_out > 0 || (sg.replica.is_leader() && !sg.pending_proposals.is_empty()));
-            if !pending || self.liveness.with(|l| l.own_disk_slow()) == Some(true) {
+            if self.liveness.with(|l| l.own_disk_slow()) == Some(true) {
                 break;
             }
-            match rx.recv() {
-                Ok(i @ (Input::Wake(_) | Input::SnapshotPinned { .. } | Input::NodeEvidence)) => { self.handle(i); }
-                Ok(Input::SnapshotReady { session, generation, at, conf, keep, charge, result }) => {
-                    self.scheduled.insert(session.clone());
-                    self.on_snapshot_ready(&session, generation, at, conf, keep, charge, result);
+            let out_closed = self.out_tx.is_closed();
+            let mut has_progressable_work = false;
+            for (session, sg) in &self.groups {
+                let Some(replica) = self.arenas.get(sg.handle) else { continue };
+                if replica.fenced().is_some() {
+                    continue;
                 }
-                Ok(i @ (Input::Propose { .. } | Input::OpenLeader { .. } | Input::Step { .. })) => {
-                    let _ = self.handle(i);
+                if sg.writes_out > 0 {
+                    has_progressable_work = true;
+                    break;
                 }
-                Ok(_) => {}
-                Err(_) => break,
+                if !replica.is_leader() {
+                    continue;
+                }
+                let conf = replica.configuration();
+                let multi_node = conf.voters.len() > 1 || !conf.learners.is_empty();
+                let blocked = unconfirmable(sg, replica, self.my_id, &self.peers, &self.executors, &self.unreachable_peers).is_some();
+                let stalled_idle = replica.is_stalled() && !sg.compacting && !sg.snapshot_building;
+                if !sg.pending_proposals.is_empty() && (!multi_node || !out_closed) && !blocked && !stalled_idle {
+                    has_progressable_work = true;
+                    break;
+                }
+                if let Some((target_id, _)) = self.transfers.get(session)
+                    && !out_closed
+                    && !self.unreachable_peers.contains(target_id)
+                    && self.executors.get(target_id) == Some(&true)
+                    && !sg.membership.refuses_lead(*target_id)
+                    && !blocked
+                    && !stalled_idle
+                {
+                    has_progressable_work = true;
+                    break;
+                }
+            }
+            if !has_progressable_work {
+                break;
+            }
+            let now = Instant::now();
+            let Some(remaining) = deadline.checked_duration_since(now) else {
+                break;
+            };
+            if remaining.is_zero() {
+                break;
+            }
+            // Wait only on real future timers (never `Instant::now()` from `arenas.has_work()` right
+            // after `drive_all()` already ran) so shutdown drain never busy-spins on `Duration::ZERO`.
+            let timer_wait = self
+                .deadlines
+                .first()
+                .map(|d| d.0)
+                .into_iter()
+                .chain(self.terminal_retry.values().map(|(_, at)| *at))
+                .chain(self.snapshot_acks.values().map(|(_, _, due)| *due))
+                .min()
+                .map(|at| at.saturating_duration_since(now));
+            if timer_wait == Some(Duration::ZERO) {
+                self.on_deadline();
+                if let Ok(input) = rx.try_recv() {
+                    match input {
+                        Input::Propose { .. } | Input::OpenLeader { .. } => self.reject_shutdown_input(input),
+                        Input::Shutdown => {}
+                        other => {
+                            let is_transfer = matches!(other, Input::Transfer { .. });
+                            let _ = self.handle(other);
+                            if is_transfer {
+                                deadline = deadline.max(Instant::now() + self.shutdown_drain_bound());
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
+            let wait = timer_wait.map_or(remaining, |w| w.min(remaining));
+            match rx.recv_timeout(wait) {
+                Ok(i @ (Input::Propose { .. } | Input::OpenLeader { .. })) => self.reject_shutdown_input(i),
+                Ok(Input::Shutdown) => {}
+                Ok(input) => {
+                    let is_transfer = matches!(input, Input::Transfer { .. });
+                    let _ = self.handle(input);
+                    if is_transfer {
+                        deadline = deadline.max(Instant::now() + self.shutdown_drain_bound());
+                    }
+                }
+                Err(RecvTimeoutError::Timeout) => {
+                    self.on_deadline();
+                    if Instant::now() >= deadline {
+                        break;
+                    }
+                }
+                Err(RecvTimeoutError::Disconnected) => break,
             }
         }
+        // Fail any remaining waiters cleanly and release all admission credits before exiting.
         for (session, sg) in &mut self.groups {
             if !sg.pending_proposals.is_empty() {
                 let n = u64::try_from(sg.pending_proposals.len()).unwrap_or(u64::MAX);
@@ -3261,9 +4492,33 @@ impl Owner {
             for (_, tx) in sg.commit_waiters.drain() {
                 let _ = tx.send(Err(anyhow::anyhow!("conversation Raft shut down before commit for {session}")));
             }
-            release_admission(&self.admission, sg.applied_waiters.drain(..).map(|(_,_,bytes)| bytes).sum());
-            release_admission(&self.admission, sg.credits.drain().map(|(_,bytes)| bytes).sum());
+            for waiter in sg.open_waiters.drain(..) {
+                let _ = waiter.reply.send(Err(anyhow::anyhow!("conversation Raft shut down before opening {session}")));
+            }
+            release_admission(&self.admission, sg.applied_waiters.drain(..).map(|(_, _, bytes)| bytes).sum());
+            release_admission(&self.admission, sg.credits.drain().map(|(_, bytes)| bytes).sum());
             sg.pending_claim = None;
+        }
+        for (session, mut work) in self.recovering.drain() {
+            release_admission(&self.admission, work.pending.drain(..).map(|p| p.reserved_bytes).sum());
+            release_admission(&self.admission, work.credits.drain().map(|(_, bytes)| bytes).sum());
+            for (_, tx) in work.commit_waiters.drain() {
+                let _ = tx.send(Err(anyhow::anyhow!("conversation Raft shut down during recovery for {session}")));
+            }
+            for waiter in work.open_waiters.drain(..) {
+                let _ = waiter.reply.send(Err(anyhow::anyhow!("conversation Raft shut down during recovery for {session}")));
+            }
+        }
+        for (tx, answer) in self.open_answers.drain(..) { let _ = tx.send(answer); }
+        for (tx, answer) in self.commit_answers.drain(..) { let _ = tx.send(answer); }
+        for tx in self.flush_waiters.drain(..) { let _ = tx.send(false); }
+        if !self.transfers.is_empty() {
+            let mut sh = self.shared.lock();
+            for session in self.transfers.keys() {
+                sh.active_transfers.remove(session);
+            }
+            sh.changed.notify();
+            self.transfers.clear();
         }
     }
 
@@ -3286,23 +4541,38 @@ impl Owner {
         // inbox values entirely. Their single full decode belongs to committed apply.
         #[derive(Deserialize)]
         struct Scope<'a> {
-            #[serde(borrow)] session: std::borrow::Cow<'a,str>,
-            #[serde(borrow)] leader: std::borrow::Cow<'a,str>,
+            #[serde(borrow)] session: std::borrow::Cow<'a, str>,
+            #[serde(borrow)] leader: std::borrow::Cow<'a, str>,
             #[serde(default)] epoch: u64,
             #[serde(borrow)] rows: Vec<RowScope<'a>>,
         }
         #[derive(Deserialize)]
         struct RowScope<'a> {
-            #[serde(borrow)] r: std::borrow::Cow<'a,str>,
-            #[serde(borrow)] session: std::borrow::Cow<'a,str>,
-            #[serde(borrow, default)] info: Option<std::borrow::Cow<'a,str>>,
+            #[serde(borrow)] r: std::borrow::Cow<'a, str>,
+            #[serde(borrow)] session: std::borrow::Cow<'a, str>,
+            #[serde(borrow, default)] info: Option<std::borrow::Cow<'a, str>>,
             #[serde(default)] epoch: Option<u64>,
-            #[serde(borrow, default)] family: Option<std::borrow::Cow<'a,str>>,
-            #[serde(borrow, default)] key: Option<std::borrow::Cow<'a,str>>,
+            #[serde(borrow, default)] family: Option<std::borrow::Cow<'a, str>>,
+            #[serde(borrow, default)] key: Option<std::borrow::Cow<'a, str>>,
         }
         let mut incoming_epoch = None;
         for entry in &msg.entries {
             if entry.entry_type != EntryType::EntryNormal || entry.data.is_empty() { continue; }
+            if entry.data.starts_with(&CHUNK_V3_MAGIC) {
+                if decode_kcp3_part(&entry.data).is_none_or(|(_, part, total, _)| total == 0 || part >= total) {
+                    return false;
+                }
+                continue;
+            }
+            if entry.data.starts_with(&ENTRY_V3_MAGIC) {
+                let Ok(ce) = decode_convo_entry(&entry.data) else { return false; };
+                if ce.session != session || ce.leader.is_empty() || (entry.term == msg.term && ce.leader != from_node) { return false; }
+                for row in &ce.rows {
+                    if !valid_row(row, session, &ce.leader, ce.epoch) { return false; }
+                }
+                incoming_epoch = Some(incoming_epoch.map_or(ce.epoch, |epoch: u64| epoch.max(ce.epoch)));
+                continue;
+            }
             let Ok(ce) = serde_json::from_slice::<Scope<'_>>(&entry.data) else {
                 if !serde_json::from_slice::<WirePart<'_>>(&entry.data).is_ok_and(|p| p.total > 0 && p.part < p.total) { return false; }
                 continue;
@@ -3362,57 +4632,69 @@ impl Owner {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn on_snapshot_ready(&mut self, session: &str, generation: std::sync::Weak<Wakeup>, at: Point, conf: ConfState, keep: u64, charge: usize, result: Result<Vec<u8>, String>) {
-        self.snapshot_bytes = self.snapshot_bytes.saturating_sub(charge);
-        self.snapshots_in_flight = self.snapshots_in_flight.saturating_sub(1);
+    fn on_snapshot_ready(&mut self, session: &str, generation: ArenaHandle, at: Point, conf: ConfState, keep: u64, charge: usize, result: Result<Vec<u8>, String>) {
+        self.snapshot_budget.release(charge);
+        self.local_snapshots_in_flight = self.local_snapshots_in_flight.saturating_sub(1);
         let now = self.now_ns();
         let mut fenced = false;
         let mut compacted_ok = false;
         let mut compact_res: anyhow::Result<()> = Ok(());
-        if let Some(sg) = self.groups.get_mut(session) && generation.ptr_eq(&Arc::downgrade(&sg.wakeup)) {
+        if let Some(sg) = self.groups.get_mut(session) && sg.handle == generation {
+            let handle = sg.handle;
             sg.snapshot_building = false;
             sg.snapshot_pinning = false;
-            match result {
-                Ok(bytes) => {
-                    crate::metrics::convo_raft().snapshots_built.inc();
-                    sg.replica.machine_mut().prepared_image = Some((at, conf, bytes));
-                    // Never advance log start past `at.index` even if new entries applied while
-                    // the background thread read Store (`snapshot_index >= log_start` invariant).
-                    let effective_keep = sg.replica.applied().index.saturating_sub(at.index).max(keep);
-                    match sg.replica.compact(effective_keep, now, &sg.waker) {
-                        Ok(true) => {
-                            sg.compacting = true;
-                            sg.snapshot_failures = 0;
-                            sg.snapshot_held = None;
-                            compacted_ok = true;
-                        }
-                        Ok(false) => {
-                            // Compaction was skipped (already at start or moving): discard unused
-                            // prepared image so a later compact builds fresh instead of reusing stale bytes.
-                            sg.replica.machine_mut().prepared_image = None;
-                            sg.snapshot_failures = 0;
-                            sg.snapshot_held = None;
-                        }
-                        Err(ReplicaError::Fenced(cause)) => {
-                            sg.replica.machine_mut().prepared_image = None;
-                            tracing::error!(%session, %cause, "conversation Raft replica fenced during compact");
-                            fenced = true;
-                            compact_res = Err(anyhow::anyhow!("fenced during compact: {cause}"));
-                        }
-                        Err(e) => {
-                            sg.replica.machine_mut().prepared_image = None;
-                            sg.snapshot_failures = sg.snapshot_failures.saturating_add(1);
-                            sg.snapshot_held = Some((sg.replica.applied().index, sg.replica.compactable_bytes()));
-                            tracing::warn!(%session, error = %e, failures = sg.snapshot_failures, "conversation Raft compact deferred with backoff");
-                            compact_res = Err(anyhow::anyhow!("compact deferred: {e}"));
+            if sg.deferred_wake {
+                sg.deferred_wake = false;
+                self.scheduled.insert(session.to_owned());
+            }
+            let waker = self.arenas.waker(handle).cloned();
+            if let Some(replica) = self.arenas.get_mut(handle) {
+                match result {
+                    Ok(bytes) => {
+                        crate::metrics::convo_raft().snapshots_built.inc();
+                        replica.machine_mut().prepared_image = Some((at, conf, bytes));
+                        // Never advance log start past `at.index` even if new entries applied while
+                        // the background pool read Store (`snapshot_index >= log_start` invariant).
+                        let effective_keep = replica.applied().index.saturating_sub(at.index).max(keep);
+                        let compact_outcome = match waker.as_ref() {
+                            Some(w) => replica.compact(effective_keep, now, w),
+                            None => Err(ReplicaError::Marked),
+                        };
+                        match compact_outcome {
+                            Ok(true) => {
+                                sg.compacting = true;
+                                sg.snapshot_failures = 0;
+                                sg.snapshot_held = None;
+                                compacted_ok = true;
+                            }
+                            Ok(false) => {
+                                // Compaction was skipped (already at start or moving): discard unused
+                                // prepared image so a later compact builds fresh instead of reusing stale bytes.
+                                replica.machine_mut().prepared_image = None;
+                                sg.snapshot_failures = 0;
+                                sg.snapshot_held = None;
+                            }
+                            Err(ReplicaError::Fenced(cause)) => {
+                                replica.machine_mut().prepared_image = None;
+                                tracing::error!(%session, %cause, "conversation Raft replica fenced during compact");
+                                fenced = true;
+                                compact_res = Err(anyhow::anyhow!("fenced during compact: {cause}"));
+                            }
+                            Err(e) => {
+                                replica.machine_mut().prepared_image = None;
+                                sg.snapshot_failures = sg.snapshot_failures.saturating_add(1);
+                                sg.snapshot_held = Some((replica.applied().index, replica.compactable_bytes()));
+                                tracing::warn!(%session, error = %e, failures = sg.snapshot_failures, "conversation Raft compact deferred with backoff");
+                                compact_res = Err(anyhow::anyhow!("compact deferred: {e}"));
+                            }
                         }
                     }
-                }
-                Err(why) => {
-                    sg.snapshot_failures = sg.snapshot_failures.saturating_add(1);
-                    sg.snapshot_held = Some((sg.replica.applied().index, sg.replica.compactable_bytes()));
-                    tracing::warn!(%session, %why, failures = sg.snapshot_failures, "off-thread conversation Raft snapshot deferred with backoff");
-                    compact_res = Err(anyhow::anyhow!(why));
+                    Err(why) => {
+                        sg.snapshot_failures = sg.snapshot_failures.saturating_add(1);
+                        sg.snapshot_held = Some((replica.applied().index, replica.compactable_bytes()));
+                        tracing::warn!(%session, %why, failures = sg.snapshot_failures, "off-thread conversation Raft snapshot deferred with backoff");
+                        compact_res = Err(anyhow::anyhow!(why));
+                    }
                 }
             }
             #[cfg(test)]
@@ -3426,92 +4708,73 @@ impl Owner {
             let _ = compact_res;
         }
         if compacted_ok
-            && let Some(&slot) = self.session_slots.get(session)
+            && let Some(slot) = self.wal_pool.slot_of(session)
         {
-            self.resume_shard(slot.shard);
+            self.broadcast_resume_wal_shard(slot.shard);
         }
         if fenced {
             self.reopen_fenced(session);
         }
     }
 
-    fn change_names(&mut self, change: NameChange) -> anyhow::Result<Vec<String>> {
-        let inventory = || self.session_slots.keys().chain(self.terminal.keys()).cloned().collect();
-        if matches!(change, NameChange::Inventory) {
-            anyhow::ensure!(self.names.read().pin.registrar.is_some(), "bind the authenticated name registrar before exporting historical names");
-            return Ok(inventory());
-        }
-        let mut n = self.names.write();
-        let mut pin = n.pin.clone();
-        let mut charter = None;
-        let mut historical = None;
-        let freeze = matches!(change, NameChange::Freeze);
-        match change {
-            NameChange::Registrar(name) => {
-                anyhow::ensure!(!name.is_empty() && pin.registrar.as_ref().is_none_or(|known| *known == name), "another fleet name registrar is already pinned");
-                pin.registrar = Some(name);
+    fn resolve_transfer_target(&self, sg: &SessionGroup, replica: &SessionReplica, target: &TransferTarget) -> anyhow::Result<(u64, String, bool)> {
+        match target {
+            TransferTarget::Named(name) => {
+                let id = node_id(name);
+                let local = *name == self.me;
+                let eligible = if local {
+                    self.local_exec
+                } else {
+                    self.peers.get(&id) == Some(name)
+                        && !self.unreachable_peers.contains(&id)
+                        && self.executors.get(&id) == Some(&true)
+                };
+                anyhow::ensure!(eligible, "transfer target {name} is not an eligible reachable executor");
+                Ok((id, name.clone(), local))
             }
-            NameChange::Historical { incomplete, reserved } => {
-                pin.needs_inventory = true;
-                historical = Some((!incomplete).then_some(reserved));
+            TransferTarget::Id(id) => {
+                anyhow::ensure!(*id != self.my_id, "target peer {id} is already the leader");
+                let name = self.peers.get(id).cloned().ok_or_else(|| anyhow::anyhow!("unknown transfer target peer {id}"))?;
+                let liveness_ok = !sg.membership.has_detector() || sg.membership.can_receive_lead(*id);
+                anyhow::ensure!(
+                    !self.unreachable_peers.contains(id)
+                        && self.executors.get(id) == Some(&true)
+                        && !sg.membership.refuses_lead(*id)
+                        && liveness_ok,
+                    "target peer {name} ({id}) is not an eligible reachable trusted executor"
+                );
+                Ok((*id, name, false))
             }
-            NameChange::Freeze => {
-                anyhow::ensure!(!pin.needs_inventory || n.historical.is_some(), "all holders must supply their pre-upgrade names before the registrar delegates");
-                anyhow::ensure!(pin.registrar.as_deref() == Some(&self.me), "only the original name registrar may freeze its namespace");
-                if !pin.frozen {
-                    for (session, slot) in &self.session_slots {
-                        // Re-read the durable checkpoint for fenced slots. If unavailable, the
-                        // owner must restore it before delegating this namespace.
-                        let active = self.groups.get(session).filter(|sg| sg.replica.fenced().is_none());
-                        let origin = if let Some(sg) = active {
-                            let m = sg.replica.machine();
-                            (!m.founded || m.founding_index.is_some()).then(|| FrozenOrigin {
-                                selected: m.leader_name.clone(), digest: m.genesis.as_ref().map(|g| g.digest),
-                            })
-                        } else {
-                            let saved: SavedConvo = serde_json::from_slice(&std::fs::read(self.state_path(slot.gid))?)
-                                .with_context(|| format!("restore the original WAL checkpoint for {session} before delegating names"))?;
-                            anyhow::ensure!(saved.session == *session, "the frozen slot for {session} belongs to another history");
-                            (!saved.founded.unwrap_or(saved.index > 0) || saved.founding_index.is_some()).then(|| FrozenOrigin {
-                                selected: saved.leader_name, digest: saved.genesis.map(|g| g.digest),
-                            })
-                        };
-                        if let Some(origin) = origin {
-                            anyhow::ensure!(!origin.selected.is_empty(), "recover the original selected node for {session} before delegating names");
-                            pin.pending.insert(session.clone(), origin);
-                        }
-                    }
-                    pin.frozen = true;
-                }
-            }
-            NameChange::Inventory => return Ok(inventory()),
-            NameChange::Require(digest) => {
-                anyhow::ensure!(pin.registrar.as_deref() != Some(&self.me) || pin.frozen, "the original registrar must capture its unfinished slots before binding its charter");
-                anyhow::ensure!(pin.registrar.is_some() && pin.charter.is_none_or(|old| old == digest), "the fleet charter lacks a positive handoff from its pinned authority");
-                pin.frozen = true;
-                pin.charter = Some(digest);
-            }
-            NameChange::Install(next) => {
-                anyhow::ensure!(pin.registrar.is_some() && pin.charter.is_none_or(|old| old == next.digest), "the original registrar and immutable charter must match");
-                anyhow::ensure!(pin.registrar.as_deref() != Some(&self.me) || pin.frozen, "registrar has not durably frozen its earlier namespace");
-                if let Some(old) = &n.active {
-                    anyhow::ensure!(old.digest == next.digest && old.voters == next.voters && old.reserved == next.reserved, "conflicting certified namespace charter");
-                }
-                pin.charter = Some(next.digest);
-                pin.frozen = true;
-                charter = Some(next);
+            TransferTarget::BestVoter => {
+                let conf = replica.configuration();
+                let has_detector = sg.membership.has_detector();
+                let mut candidates = BTreeSet::new();
+                candidates.extend(conf.voters.iter().copied());
+                candidates.extend(conf.learners.iter().copied());
+                candidates.extend(self.peers.keys().copied());
+                let best = candidates
+                    .into_iter()
+                    .filter(|id| {
+                        *id != self.my_id
+                            && self.peers.contains_key(id)
+                            && !self.unreachable_peers.contains(id)
+                            && self.executors.get(id) == Some(&true)
+                            && !sg.membership.refuses_lead(*id)
+                            && (!has_detector || sg.membership.can_receive_lead(*id))
+                    })
+                    .min_by_key(|id| {
+                        (
+                            !conf.voters.contains(id),
+                            !replica.caught_up(*id),
+                            self.path_rto(*id),
+                            *id,
+                        )
+                    })
+                    .ok_or_else(|| anyhow::anyhow!("no eligible peer available to take leadership"))?;
+                let name = self.peers.get(&best).cloned().ok_or_else(|| anyhow::anyhow!("selected transfer peer {best} disappeared"))?;
+                Ok((best, name, false))
             }
         }
-        if pin != n.pin { save_atomic(&self.dir.join("name-admission.json"), &serde_json::to_vec(&pin)?)?; }
-        n.pin = pin;
-        n.required = true;
-        if let Some(charter) = charter { n.active = Some(charter); }
-        if let Some(historical) = historical { n.historical = historical; }
-        drop(n);
-        self.scheduled.extend(self.groups.keys().cloned());
-        self.dirty_sessions.extend(self.groups.keys().cloned());
-        if freeze { return Ok(inventory()); }
-        Ok(Vec::new())
     }
 
     /// Returns `false` when `Input::Shutdown` requests a clean stop.
@@ -3521,11 +4784,18 @@ impl Owner {
                 self.scheduled.insert(session.clone());
                 // A caller asking for the session is an event that could change a failed reopen,
                 // or a failed snapshot that leaves its log stalled.
-                if let Some(sg) = self.groups.get_mut(session) && sg.replica.is_stalled() { sg.snapshot_held = None; }
+                if let Some(sg) = self.groups.get_mut(session)
+                    && self.arenas.get(sg.handle).is_some_and(Replica::is_stalled)
+                {
+                    sg.snapshot_held = None;
+                }
                 if self.reopen_held.remove(session) { let session = session.clone(); self.reopen_fenced(&session); }
             }
-            Input::Step { session, .. } |
-            Input::ReportSnapshot { session, .. } | Input::Transfer { session, .. } | Input::SnapshotReady { session, .. } => {
+            Input::Step { session, .. }
+            | Input::ReportSnapshot { session, .. }
+            | Input::Transfer { session, .. }
+            | Input::CancelTransfer { session, .. }
+            | Input::SnapshotReady { session, .. } => {
                 self.scheduled.insert(session.clone());
             }
             #[cfg(test)]
@@ -3533,13 +4803,33 @@ impl Owner {
             _ => {}
         }
         match input {
-            Input::Wake(session) => {
-                if let Some(sg) = self.groups.get(&session) {
-                    sg.wakeup.pending.store(false, Ordering::Release);
-                    self.scheduled.insert(session);
+            Input::ArenaWake(bank, slot) => {
+                if self.arenas.clear_wake_pending(bank, slot).is_some() {
+                    self.woken_slots.push((bank, slot));
                 }
             }
-            Input::Names(change, reply) => { let _ = reply.send(self.change_names(change)); }
+            Input::ResumeWalShard(wal_shard) => {
+                self.resume_wal_shard_local(wal_shard);
+            }
+            Input::NamesUpdated(reply) => {
+                self.scheduled.extend(self.groups.keys().cloned());
+                self.dirty_sessions.extend(self.groups.keys().cloned());
+                let _ = reply.send(());
+            }
+            Input::CollectUnfounded(reply) => {
+                let mut origins = Vec::with_capacity(self.groups.len());
+                for (session, sg) in &self.groups {
+                    let Some(replica) = self.arenas.get(sg.handle) else { continue };
+                    if replica.fenced().is_some() { continue; }
+                    let m = replica.machine();
+                    let origin = (!m.founded || m.founding_index.is_some()).then(|| FrozenOrigin {
+                        selected: m.leader_name.clone(),
+                        digest: m.genesis.as_ref().map(|g| g.digest),
+                    });
+                    origins.push((session.clone(), origin));
+                }
+                let _ = reply.send(origins);
+            }
             Input::Shutdown => return false,
             Input::SetStore(store) => {
                 if self.store.as_ref().is_some_and(|old| std::ptr::eq(old.id(), store.id())) { return true; }
@@ -3556,7 +4846,7 @@ impl Owner {
             Input::RegisterMembers(members) => {
                 let mut names = Vec::with_capacity(members.len());
                 let mut features_changed = false;
-                for (name, v2, executor) in members {
+                for (name, v2, v3, executor) in members {
                     if name.is_empty() || name == self.me { continue; }
                     let id = node_id(&name);
                     if v2 {
@@ -3567,6 +4857,13 @@ impl Owner {
                         *self.wire_generation.entry(id).or_default() += 1;
                         self.snapshot_sends.retain(|send| send.to_id != id || send.total == 1);
                     }
+                    if let Some(has_v3) = v3 {
+                        features_changed |= if has_v3 {
+                            self.v3_peers.insert(id)
+                        } else {
+                            self.v3_peers.remove(&id)
+                        };
+                    }
                     features_changed |= self.executors.insert(id, executor) != Some(executor);
                     names.push(name);
                 }
@@ -3575,24 +4872,38 @@ impl Owner {
             }
             Input::RegisterPeers(names) => {
                 let mut arrivals = Vec::new();
+                let mut returned_ids = Vec::new();
                 for name in names {
                     if name.is_empty() || name == self.me { continue; }
                     let id = node_id(&name);
                     let new = self.announced.insert(id);
                     let returned = self.unreachable_peers.remove(&id);
                     if new {
-                        self.terminal_pending.extend(self.terminal.iter().filter(|(_, group)| !group.members.contains(&id)).map(|(session, _)| session.clone()));
+                        self.terminal_pending.extend(self.wal_pool.terminal_missing_member_for_shard(id, self.shard_idx, self.num_shards));
                     }
+                    if returned { returned_ids.push(id); }
                     if new || returned { arrivals.push(id); self.peers.insert(id, name); }
                 }
                 if !arrivals.is_empty() {
                     self.release_reopens();
                     for (session, sg) in &mut self.groups {
-                        if let Some(w)=&mut sg.process_watch && arrivals.contains(&w.leader) {w.answered=None; self.scheduled.insert(session.clone());}
-                        if let Some(r)=&mut sg.process_round && arrivals.iter().any(|id|r.asked.contains(id)) {r.retry=Some(self.liveness.now_ns()); self.scheduled.insert(session.clone());}
-                        if sg.replica.is_leader() && sg.replica.peers().any(|p|arrivals.contains(&p)) { let _=sg.replica.beat(); }
-                        let conf = sg.replica.configuration();
-                        if sg.replica.is_leader() || conf.voters.as_slice() == [self.my_id] || sg.replica.machine().closed_at_index.is_some() {
+                        let Some(replica) = self.arenas.get_mut(sg.handle) else { continue };
+                        if let Some(w) = &mut sg.process_watch && arrivals.contains(&w.leader) { w.answered = None; self.scheduled.insert(session.clone()); }
+                        if let Some(r) = &mut sg.process_round && arrivals.iter().any(|id| r.asked.contains(id)) { r.retry = Some(self.liveness.now_ns()); self.scheduled.insert(session.clone()); }
+                        if replica.is_leader() {
+                            // Unpause any Probe whose MsgAppend was suppressed by `emit_raft_messages`
+                            // while this peer was in `unreachable_peers`, then beat immediately.
+                            for &pid in &returned_ids {
+                                if replica.peers().any(|p| p == pid) {
+                                    let _ = replica.report_unreachable(pid);
+                                }
+                            }
+                            if replica.peers().any(|p| arrivals.contains(&p)) {
+                                let _ = replica.beat();
+                            }
+                        }
+                        let conf = replica.configuration();
+                        if replica.is_leader() || conf.voters.as_slice() == [self.my_id] || replica.machine().closed_at_index.is_some() {
                             sg.wanted_learners.extend(arrivals.iter().copied().filter(|id| !conf.learners.contains(id) && !conf.voters.contains(id)));
                             self.scheduled.insert(session.clone());
                         }
@@ -3611,6 +4922,13 @@ impl Owner {
                     self.scheduled.extend(self.groups.keys().cloned());
                 }
             }
+            Input::SetPeerV3(peer, supported) => {
+                if peer == self.my_id { return true; }
+                let changed = if supported { self.v3_peers.insert(peer) } else { self.v3_peers.remove(&peer) };
+                if changed {
+                    self.scheduled.extend(self.groups.keys().cloned());
+                }
+            }
             Input::SetPeerExecutor(peer_name, supported) => {
                 let peer = node_id(&peer_name);
                 if peer != self.my_id && self.executors.insert(peer, supported) != Some(supported) { self.scheduled.extend(self.groups.keys().cloned()); }
@@ -3621,11 +4939,14 @@ impl Owner {
                 self.wire_joiner.forget_prefix(&format!("{pid}:"));
                 *self.wire_generation.entry(pid).or_default() += 1;
                 self.v2_peers.remove(&pid);
+                if pid != self.my_id { self.v3_peers.remove(&pid); }
                 self.snapshot_sends.retain(|send| send.to_id != pid);
                 self.snapshots_lost_to(pid);
                 for id in self.by_peer.get(&pid).into_iter().flatten() {
-                    if let Some(sg)=self.groups.get_mut(id) {
-                        let _=sg.replica.report_unreachable(pid);
+                    if let Some(sg) = self.groups.get(id)
+                        && let Some(replica) = self.arenas.get_mut(sg.handle)
+                    {
+                        let _ = replica.report_unreachable(pid);
                         self.scheduled.insert(id.clone());
                     }
                 }
@@ -3638,8 +4959,9 @@ impl Owner {
                     self.snapshot_sends.retain(|send| send.session != session || send.to_id != pid);
                     self.snapshot_acks.remove(&(session.clone(), pid));
                 }
-                if let Some(sg) = self.groups.get_mut(&session)
-                    && let Err(ReplicaError::Fenced(_)) = sg.replica.report_snapshot(pid, arrived)
+                if let Some(sg) = self.groups.get(&session)
+                    && let Some(replica) = self.arenas.get_mut(sg.handle)
+                    && let Err(ReplicaError::Fenced(_)) = replica.report_snapshot(pid, arrived)
                 {
                     self.reopen_fenced(&session);
                 }
@@ -3661,9 +4983,11 @@ impl Owner {
                 // `OpenLeader` (`start_leader`/`open_leader`) creates a leader group, so a retired
                 // or foreign session can never split-brain into an unintended singleton leader.
                 let my_id = self.my_id;
-                let err = if let Some(sg) = self.groups.get_mut(&session) {
-                    let current_epoch = sg.replica.machine().epoch;
-                    let authorized = !sg.local_disk_slow && sg.replica.machine().published() && sg.replica.is_leader() && sg.replica.machine().owner_term == sg.replica.term() && sg.pending_claim.is_none() && sg.replica.machine().leader_name == self.me;
+                let err = if let Some(sg) = self.groups.get_mut(&session)
+                    && let Some(replica) = self.arenas.get(sg.handle)
+                {
+                    let current_epoch = replica.machine().epoch;
+                    let authorized = !sg.local_disk_slow && replica.machine().published() && replica.is_leader() && replica.machine().owner_term == replica.term() && sg.pending_claim.is_none() && replica.machine().leader_name == self.me;
                     if epoch != current_epoch {
                         release_admission(&self.admission, bytes);
                         crate::metrics::convo_raft().dropped_proposals.inc();
@@ -3672,14 +4996,14 @@ impl Owner {
                     } else if !authorized {
                         release_admission(&self.admission, bytes);
                         crate::metrics::convo_raft().dropped_proposals.inc();
-                        tracing::warn!(%session, node = %self.me, leader = sg.replica.leader(), entries = encoded.len(), "refused conversation Raft proposal on non-leader replica");
+                        tracing::warn!(%session, node = %self.me, leader = replica.leader(), entries = encoded.len(), "refused conversation Raft proposal on non-leader replica");
                         Some(anyhow::anyhow!("node {} is not leader/voter for session {session}", self.me))
                     } else {
                         // Attach a commit-confirmation tag when `reply` is present (`propose_sync`)
                         // so the caller waits until true WAL + Raft quorum commit + apply rather
                         // than returning on in-memory queue admission!
                         if let Some(r) = reply {
-                            let tag = CommitTag::new(my_id, sg.replica.term());
+                            let tag = CommitTag::new(my_id, replica.term());
                             if let Some(last) = encoded.last_mut() {
                                 last.commit_tag = Some(tag);
                             }
@@ -3707,39 +5031,108 @@ impl Owner {
                     let _ = r.send(Err(e));
                 }
             }
-            Input::Transfer { session, target_node, epoch, digest, reply } => {
-                let target_id = node_id(&target_node);
-                let local = target_node == self.me;
-                let eligible = if local { self.local_exec } else {
-                    self.peers.get(&target_id) == Some(&target_node) && !self.unreachable_peers.contains(&target_id) && self.executors.get(&target_id) == Some(&true)
-                };
-                let accepted = if eligible && let Some(sg) = self.groups.get_mut(&session) {
-                    let machine = sg.replica.machine();
-                    let manifest = digest.as_ref().is_none_or(|digest| machine.native_move.as_ref().is_some_and(|m| m.epoch == epoch && m.target == target_node && m.digest == *digest));
-                    let owns = !sg.local_disk_slow && manifest && machine.epoch == epoch && sg.replica.is_leader() && machine.published() && machine.owner_term == sg.replica.term() && machine.leader_name == self.me;
-                    if owns && local && digest.is_some() {
+            Input::Transfer { session, target, epoch, digest, reply } => {
+                let res = (|| -> anyhow::Result<TransferAccepted> {
+                    let sg = self.groups.get(&session).ok_or_else(|| anyhow::anyhow!("session Raft group {session} does not exist"))?;
+                    let handle = sg.handle;
+                    let replica = self.arenas.get(handle).ok_or_else(|| anyhow::anyhow!("session Raft replica {session} is unavailable"))?;
+                    let (target_id, target_name, local) = self.resolve_transfer_target(sg, replica, &target)?;
+                    let machine = replica.machine();
+                    let effective_epoch = epoch.unwrap_or(machine.epoch);
+                    let manifest = digest.as_ref().is_none_or(|d| machine.native_move.as_ref().is_some_and(|m| m.epoch == effective_epoch && m.target == target_name && m.digest == *d));
+                    let owns = !sg.local_disk_slow && manifest && machine.epoch == effective_epoch && replica.is_leader() && machine.published() && machine.owner_term == replica.term() && machine.leader_name == self.me;
+                    anyhow::ensure!(owns, "node {} does not hold active leadership for session {session} at epoch {effective_epoch}", self.me);
+                    let from_term = replica.term();
+                    let is_voter = replica.configuration().voters.contains(&target_id);
+                    let use_v3 = self.group_all_v3(sg, replica);
+                    let rto = self.path_rto(target_id);
+                    let flush_bound = self
+                        .liveness
+                        .with(|l| l.flush_mean().map(|m| m.saturating_mul(2)))
+                        .flatten()
+                        .unwrap_or(RTO_UNMEASURED);
+                    let round_bound = rto.saturating_add(flush_bound);
+                    let election = sg.membership.election().unwrap_or(round_bound);
+                    // 4 durable protocol rounds (MoveIntent + TimeoutNow + Vote + Claim), plus 4
+                    // rounds (AddLearner + replicate + joint enter + joint leave) when target is
+                    // not yet a voter; each round pays both network RTO and local/peer WAL flush.
+                    let protocol_rounds = 4u32 + if is_voter { 0 } else { 4 };
+                    let timeout = election.saturating_add(round_bound.saturating_mul(protocol_rounds));
+                    let accepted = TransferAccepted { target_id, target_name: target_name.clone(), from_epoch: effective_epoch, from_term, timeout };
+                    if local && digest.is_some() {
                         // An in-place recovery retains its elected node but replaces its execution epoch.
-                        sg.propose_claim(&session, &self.me, self.my_id,None)
-                    } else {
-                        if owns && !local {
-                            if let Some(prior) = self.transfers.get(&session) {
-                                let _ = reply.send(prior == &(target_id,digest));
-                                return true;
-                            }
-                            if digest.is_none() && !machine.native_move.as_ref().is_some_and(|m|m.leadership_only && m.epoch==epoch && m.target==target_node) {
-                                let intent = MoveIntent { leadership_only: true, cancel: false, ready: false, epoch, target: target_node, digest: String::new() };
-                                if machine.native_move.is_some() || sg.ownership_command(&session, &self.me, false, Some(intent)).is_err() {
-                                    let _ = reply.send(false);
-                                    return true;
-                                }
-                            }
-                            sg.wanted_learners.insert(target_id);
-                            self.transfers.insert(session, (target_id, digest));
-                        }
-                        owns
+                        let sg_mut = self.groups.get_mut(&session).ok_or_else(|| anyhow::anyhow!("session {session} vanished"))?;
+                        let replica = self.arenas.get(handle).ok_or_else(|| anyhow::anyhow!("replica {session} vanished"))?;
+                        anyhow::ensure!(sg_mut.propose_claim(replica, &session, &self.me, self.my_id, None, use_v3), "failed to propose in-place recovery claim for {session}");
+                        return Ok(accepted);
                     }
-                } else { false };
-                let _ = reply.send(accepted);
+                    anyhow::ensure!(!local, "cannot transfer leadership of session {session} to self");
+                    if let Some(prior) = self.transfers.get(&session) {
+                        anyhow::ensure!(prior == &(target_id, digest), "another leadership transfer is already in progress for session {session}");
+                        self.shared.lock().active_transfers.insert(session.clone());
+                        return Ok(accepted);
+                    }
+                    let need_intent = digest.is_none() && !machine.native_move.as_ref().is_some_and(|m| m.leadership_only && m.epoch == effective_epoch && m.target == target_name);
+                    if need_intent {
+                        anyhow::ensure!(machine.native_move.is_none(), "another native move is already in progress for session {session}");
+                        let intent = MoveIntent { leadership_only: true, cancel: false, ready: false, epoch: effective_epoch, target: target_name, digest: String::new() };
+                        let sg_mut = self.groups.get_mut(&session).ok_or_else(|| anyhow::anyhow!("session {session} vanished"))?;
+                        let replica = self.arenas.get(handle).ok_or_else(|| anyhow::anyhow!("replica {session} vanished"))?;
+                        sg_mut.ownership_command(replica, &session, &self.me, false, Some(intent), use_v3)?;
+                    }
+                    if let Some(sg_mut) = self.groups.get_mut(&session) {
+                        sg_mut.wanted_learners.insert(target_id);
+                        sg_mut.abandon_term = None;
+                    }
+                    self.transfers.insert(session.clone(), (target_id, digest));
+                    self.shared.lock().active_transfers.insert(session.clone());
+                    self.dirty_sessions.insert(session);
+                    Ok(accepted)
+                })();
+                let _ = reply.send(res);
+            }
+            Input::CancelTransfer { session, target_id, from_epoch } => {
+                if self.transfers.get(&session).is_some_and(|(t, d)| *t == target_id && d.is_none()) {
+                    self.transfers.remove(&session);
+                    let mut sh = self.shared.lock();
+                    sh.active_transfers.remove(&session);
+                    sh.changed.notify();
+                }
+                let cancel_cmd = self.groups.get(&session).and_then(|sg| {
+                    let replica = self.arenas.get(sg.handle)?;
+                    let machine = replica.machine();
+                    let intent = machine.native_move.as_ref().filter(|m| {
+                        m.leadership_only
+                            && !m.cancel
+                            && !m.ready
+                            && m.epoch == from_epoch
+                            && machine.epoch == from_epoch
+                            && node_id(&m.target) == target_id
+                    })?;
+                    let owns = !sg.local_disk_slow
+                        && replica.is_leader()
+                        && machine.owner_term == replica.term()
+                        && machine.leader_name == self.me
+                        && sg.pending_claim.is_none();
+                    owns.then(|| (sg.handle, replica.term(), self.group_all_v3(sg, replica), intent.target.clone()))
+                });
+                if let Some((handle, term, use_v3, target_name)) = cancel_cmd
+                    && let Some(sg_mut) = self.groups.get_mut(&session)
+                    && let Some(replica) = self.arenas.get(handle)
+                {
+                    let cancel = MoveIntent {
+                        leadership_only: true,
+                        cancel: true,
+                        ready: false,
+                        epoch: from_epoch,
+                        target: target_name,
+                        digest: String::new(),
+                    };
+                    if sg_mut.ownership_command(replica, &session, &self.me, false, Some(cancel), use_v3).is_ok() {
+                        sg_mut.abandon_term = Some(term);
+                        self.dirty_sessions.insert(session);
+                    }
+                }
             }
             Input::Step { from_node, session, bytes } => {
                 {
@@ -3757,15 +5150,20 @@ impl Owner {
                     let key = format!("{peer}:{session}");
                     if let Some(complete) = self.wire_joiner.add_frame(&key, id, part, parts, bytes, WIRE_CHUNK_HDR) {
                         let charge = complete.encoded_bytes().saturating_mul(2);
-                        if self.snapshots_in_flight >= self.max_snapshot_workers || (self.snapshots_in_flight != 0 && self.snapshot_bytes.saturating_add(charge) > crate::memory::room::share()) { return true; }
+                        if !self.snapshot_budget.try_acquire(charge, false) { return true; }
+                        self.local_snapshots_in_flight = self.local_snapshots_in_flight.saturating_add(1);
                         let peer_version = self.wire_generation.get(&peer).copied().unwrap_or(0);
                         let tx = self.tx.clone();
-                        match thread::Builder::new().name("kiln-convo-read-wire".into()).spawn(move || {
-                            let message = complete.finish().and_then(|bytes| Message::decode(&bytes).ok()).map(Box::new);
+                        let task = Box::pin(async move {
+                            let message = crate::rt::blocking_in(crate::rt::SHARE_FS, move || {
+                                complete.finish().and_then(|bytes| Message::decode(&bytes).ok()).map(Box::new)
+                            }).await.ok().flatten();
                             let _ = tx.send(Input::IncomingSnapshot { from: from_node, session, peer_version, charge, message });
-                        }) {
-                            Ok(_) => { self.snapshots_in_flight += 1; self.snapshot_bytes = self.snapshot_bytes.saturating_add(charge); }
-                            Err(e) => tracing::warn!(%e, "starting incoming snapshot reader failed"),
+                        });
+                        if let Err(e) = crate::rt::RtSpawn.spawn_boxed(task) {
+                            self.snapshot_budget.release(charge);
+                            self.local_snapshots_in_flight = self.local_snapshots_in_flight.saturating_sub(1);
+                            tracing::warn!(%e, "submitting SHARE_FS incoming snapshot reader failed");
                         }
                     }
                 } else if let Ok(message) = Message::decode(&bytes) {
@@ -3773,8 +5171,8 @@ impl Owner {
                 }
             }
             Input::IncomingSnapshot { from, session, peer_version, charge, message } => {
-                self.snapshots_in_flight = self.snapshots_in_flight.saturating_sub(1);
-                self.snapshot_bytes = self.snapshot_bytes.saturating_sub(charge);
+                self.snapshot_budget.release(charge);
+                self.local_snapshots_in_flight = self.local_snapshots_in_flight.saturating_sub(1);
                 let peer = node_id(&from);
                 if self.wire_generation.get(&peer).copied().unwrap_or(0) == peer_version && self.v2_peers.contains(&peer) && let Some(msg) = message {
                     self.scheduled.insert(session.clone());
@@ -3782,26 +5180,29 @@ impl Owner {
                 }
             }
             Input::SnapshotStaged { session, peer, generation, charge, result } => {
-                self.snapshots_in_flight = self.snapshots_in_flight.saturating_sub(1);
-                self.snapshot_bytes = self.snapshot_bytes.saturating_sub(charge);
-                if let Some(sg) = self.groups.get_mut(&session) && generation.ptr_eq(&Arc::downgrade(&sg.wakeup)) {
+                self.snapshot_budget.release(charge);
+                self.local_snapshots_in_flight = self.local_snapshots_in_flight.saturating_sub(1);
+                if let Some(sg) = self.groups.get(&session) && sg.handle == generation
+                    && let Some(replica) = self.arenas.get_mut(sg.handle)
+                {
                     match result {
-                        Ok(send) if sg.replica.is_leader() && sg.replica.term() == send.term && !self.unreachable_peers.contains(&peer) && (send.total == 1 || self.v2_peers.contains(&peer)) => {
+                        Ok(send) if replica.is_leader() && replica.term() == send.term && !self.unreachable_peers.contains(&peer) && (send.total == 1 || self.v2_peers.contains(&peer)) => {
                             self.snapshot_sends.retain(|prior| prior.session != session || prior.to_id != peer);
                             self.snapshot_sends.push_back(send);
                         }
-                        Ok(_) => { let _ = sg.replica.report_snapshot(peer, false); }
+                        Ok(_) => { let _ = replica.report_snapshot(peer, false); }
                         Err(error) => {
                             tracing::warn!(%session, %peer, %error, "staging snapshot transfer failed");
-                            let _ = sg.replica.report_snapshot(peer, false);
+                            let _ = replica.report_snapshot(peer, false);
                             self.scheduled.insert(session);
                         }
                     }
                 }
             }
             Input::SnapshotPinned { session, generation } => {
-                if let Some(sg) = self.groups.get_mut(&session) && generation.ptr_eq(&Arc::downgrade(&sg.wakeup)) {
+                if let Some(sg) = self.groups.get_mut(&session) && sg.handle == generation {
                     sg.snapshot_pinning = false;
+                    sg.deferred_wake = false;
                     self.scheduled.insert(session);
                 }
             }
@@ -3809,27 +5210,35 @@ impl Owner {
                 self.on_snapshot_ready(&session, generation, at, conf, keep, charge, result);
             }
             #[cfg(test)]
-            Input::ProcessRefusal(session,peer,tx) => {
-                let refused=self.groups.get(&session).and_then(|sg|sg.process_round.as_ref()).and_then(|r|r.answers.get(&peer)).is_some_and(|v| !v.lost);
-                let _=tx.send(refused);
+            Input::ProcessRefusal(session, peer, tx) => {
+                let refused = self.groups.get(&session).and_then(|sg| sg.process_round.as_ref()).and_then(|r| r.answers.get(&peer)).is_some_and(|v| !v.lost);
+                let _ = tx.send(refused);
             }
             #[cfg(test)]
             Input::NextTimer(reply) => {
-                let _=reply.send(self.groups.values().flat_map(|g|[g.replica.deadline(),g.process_round.as_ref().and_then(|r|r.retry)]).flatten().min());
+                let next = self.groups.values().flat_map(|g| {
+                    let replica_deadline = self.arenas.get(g.handle).and_then(Replica::deadline);
+                    [replica_deadline, g.process_round.as_ref().and_then(|r| r.retry)]
+                }).flatten().min();
+                let _ = reply.send(next);
             }
             #[cfg(test)]
             Input::DriveDue => {
                 self.on_deadline();
                 let now = self.now_ns();
-                self.scheduled.extend(self.groups.iter().filter(|(_,g)|
-                    [g.replica.deadline(),g.process_round.as_ref().and_then(|r|r.retry)].into_iter().flatten().any(|at|at<=now)).map(|(id,_)|id.clone()));
+                for (id, g) in &self.groups {
+                    let replica_deadline = self.arenas.get(g.handle).and_then(Replica::deadline);
+                    if [replica_deadline, g.process_round.as_ref().and_then(|r| r.retry)].into_iter().flatten().any(|at| at <= now) {
+                        self.scheduled.insert(id.clone());
+                    }
+                }
             }
             Input::OutputReady => self.scheduled.extend(std::mem::take(&mut self.waiting_output).into_keys()),
             Input::NodeEvidence => {
-                let mut events=std::mem::take(&mut self.evidence_buf);
+                let mut events = std::mem::take(&mut self.evidence_buf);
                 self.evidence.lock().take(&mut events);
                 for ev in events.drain(..) { self.node_evidence(ev); }
-                self.evidence_buf=events;
+                self.evidence_buf = events;
             }
             Input::FlushWait(reply) => {
                 self.flush_waiters.push(reply);
@@ -3857,9 +5266,9 @@ impl Owner {
             }
             #[cfg(test)]
             Input::FailNextPersist { session, reply } => {
-                let res = match self.groups.get_mut(&session) {
-                    Some(sg) => {
-                        sg.replica.machine().fail_next_persist.store(true, Ordering::Release);
+                let res = match self.groups.get(&session).and_then(|sg| self.arenas.get(sg.handle)) {
+                    Some(replica) => {
+                        replica.machine().fail_next_persist.store(true, Ordering::Release);
                         Ok(())
                     }
                     None => Err(anyhow::anyhow!("missing group {session}")),
@@ -3869,11 +5278,10 @@ impl Owner {
             #[cfg(test)]
             Input::SnapshotState { session, reply } => {
                 let st = self.groups.get(&session).map_or((0, false, 0), |sg| {
-                    (
-                        sg.snapshot_failures,
-                        !sg.snapshot_free(),
-                        sg.replica.machine().in_flight_parts.len(),
-                    )
+                    let (held, parts) = self.arenas.get(sg.handle).map_or((false, 0), |replica| {
+                        (!sg.snapshot_free(replica), replica.machine().in_flight_parts.len())
+                    });
+                    (sg.snapshot_failures, held, parts)
                 });
                 let _ = reply.send(st);
             }
@@ -3919,17 +5327,17 @@ impl Owner {
     }
 
     fn receive_repair(&mut self, session: &str, from: &str, msg: &Message) -> anyhow::Result<()> {
-        let &slot = self.session_slots.get(session).context("missing durable repair slot")?;
+        let slot = self.wal_pool.slot_of(session).context("missing durable repair slot")?;
         if !(matches!(msg.msg_type, MessageType::MsgAppend | MessageType::MsgHeartbeat | MessageType::MsgSnapshot)
-            || msg.msg_type==MessageType::MsgHeartbeatResponse && msg.context==b"KGP2") { return Ok(()); }
+            || msg.msg_type == MessageType::MsgHeartbeatResponse && msg.context == b"KGP2") { return Ok(()); }
         let requesting = msg.msg_type != MessageType::MsgSnapshot;
         if requesting && self.repair_outstanding(session, msg.from, msg.term) { return Ok(()); }
         let state = self.state_path(slot.gid);
         let saved: SavedConvo = serde_json::from_slice(&std::fs::read(&state)?)?;
         let conf = ConfState::from(&saved.conf);
         anyhow::ensure!(saved.session == session && (conf.voters.contains(&msg.from) || conf.voters_outgoing.contains(&msg.from)), "peer is not a saved session voter");
-        let shard = self.shards.get(&slot.shard).context("repair WAL is unavailable")?;
-        let mut log = GroupStore::claim(&shard.log, slot.gid).map_err(|e| anyhow::anyhow!("claiming repair WAL: {e:?}"))?;
+        let opener = self.wal_pool.opener_for_shard(slot.shard).context("repair WAL is unavailable")?;
+        let mut log = GroupStore::claim(&opener, slot.gid).map_err(|e| anyhow::anyhow!("claiming repair WAL: {e:?}"))?;
         let view = log.view()?;
         anyhow::ensure!(msg.term >= view.hard_state.term, "stale repair sender term");
         if requesting {
@@ -3946,10 +5354,11 @@ impl Owner {
             }
         } else {
             let journal = state.with_extension("peer-repair");
-            let mut machine = ConvoMachine::open(session.to_owned(), self.names.clone(), self.my_id,None,self.store.clone(),state)?;
+            let mut machine = ConvoMachine::open(session.to_owned(), self.names.clone(), self.my_id, None, self.store.clone(), state)?;
             machine.repair_from(&mut log, msg, self.my_id, &journal, true)?;
             drop(log);
-            self.reopen_attempts.remove(session); self.reopen_held.remove(session);
+            self.reopen_attempts.remove(session);
+            self.reopen_held.remove(session);
             self.reopen_fenced(session);
         }
         Ok(())
@@ -3961,13 +5370,14 @@ impl Owner {
     fn reconcile_genesis(&mut self, session: &str, from: &str, msg: &Message) -> anyhow::Result<()> {
         let outstanding = self.repair_outstanding(session, msg.from, msg.term);
         let sg = self.groups.get_mut(session).context("missing provisional group")?;
-        let machine = sg.replica.machine();
+        let replica = self.arenas.get(sg.handle).context("missing provisional replica")?;
+        let machine = replica.machine();
         if machine.founding_index.is_none() || machine.genesis.is_none()
-            || !msg.context.starts_with(b"KGS1") || msg.term < sg.replica.term() { return Ok(()); }
+            || !msg.context.starts_with(b"KGS1") || msg.term < replica.term() { return Ok(()); }
         match msg.msg_type {
             MessageType::MsgAppend | MessageType::MsgHeartbeat | MessageType::MsgHeartbeatResponse => {
                 if outstanding { return Ok(()); }
-                let log = sg.replica.log();
+                let log = replica.log();
                 let view = log.view()?;
                 let mut request = hyper_raft::proto::message(msg.from, MessageType::MsgAppendResponse);
                 request.from = self.my_id;
@@ -3982,7 +5392,7 @@ impl Owner {
                 }
             }
             MessageType::MsgSnapshot => {
-                machine.check_repair(sg.replica.log(), msg, self.my_id)?;
+                machine.check_repair(replica.log(), msg, self.my_id)?;
                 save_atomic(&machine.state_file.with_extension("peer-repair"), &msg.encode_to_vec())?;
                 for waiter in sg.open_waiters.drain(..) {
                     let _ = waiter.reply.send(Err(anyhow::anyhow!("session {session} was founded by {from}; read its committed session status")));
@@ -3991,7 +5401,8 @@ impl Owner {
                 release_admission(&self.admission, sg.pending_proposals.drain(..).map(|p| p.reserved_bytes).sum());
                 release_admission(&self.admission, sg.credits.drain().map(|(_, charge)| charge).sum());
                 sg.founding_epoch = None;
-                self.reopen_attempts.remove(session); self.reopen_held.remove(session);
+                self.reopen_attempts.remove(session);
+                self.reopen_held.remove(session);
                 self.reopen_fenced(session);
             }
             _ => {}
@@ -4008,58 +5419,73 @@ impl Owner {
             return;
         }
         if msg.context.starts_with(super::custody::MARKER) {
-            use super::custody::{Wire,Watch,voters};
-            if msg.msg_type!=MessageType::MsgHeartbeatResponse {return;}
-            let Some(sg)=self.groups.get_mut(&session) else {return};
-            let Some(frame)=Wire::read(&msg.context) else {return};
-            let q=match frame {Wire::Check(q)|Wire::Answer{query:q,..}=>q};
-            if msg.term!=q.term || !sg.matches_process_query(q) || !voters(sg.replica.configuration()).any(|v|v==expected_id) {return;}
+            use super::custody::{Wire, Watch, voters};
+            if msg.msg_type != MessageType::MsgHeartbeatResponse { return; }
+            let Some(sg) = self.groups.get_mut(&session) else { return };
+            let Some(replica) = self.arenas.get(sg.handle) else { return };
+            let Some(frame) = Wire::read(&msg.context) else { return };
+            let q = match frame { Wire::Check(q) | Wire::Answer { query: q, .. } => q };
+            if msg.term != q.term || !sg.matches_process_query(replica, q) || !voters(replica.configuration()).any(|v| v == expected_id) { return; }
             match frame {
-                Wire::Check(_) if sg.replica.leader()==expected_id && sg.membership.shared.with(|l|l.observed_run(expected_id)).flatten()==Some(q.leader_run) && voters(sg.replica.configuration()).any(|v|v==self.my_id) => {
-                    if let Some(w)=&mut sg.process_watch && w.leader==expected_id && w.query.term==q.term {
-                        if w.query.nonce>q.nonce {return;}
-                        if w.query==q {w.answered=None;} else {**w=Watch{leader:expected_id,query:q,answered:None,serial:0};}
-                    } else { sg.process_watch=Some(Box::new(Watch{leader:expected_id,query:q,answered:None,serial:0})); }
+                Wire::Check(_) if replica.leader() == expected_id && sg.membership.shared.with(|l| l.observed_run(expected_id)).flatten() == Some(q.leader_run) && voters(replica.configuration()).any(|v| v == self.my_id) => {
+                    if let Some(w) = &mut sg.process_watch && w.leader == expected_id && w.query.term == q.term {
+                        if w.query.nonce > q.nonce { return; }
+                        if w.query == q { w.answered = None; } else { **w = Watch { leader: expected_id, query: q, answered: None, serial: 0 }; }
+                    } else { sg.process_watch = Some(Box::new(Watch { leader: expected_id, query: q, answered: None, serial: 0 })); }
                 }
-                Wire::Answer{witness_run,serial,lost,..} if sg.replica.is_leader() && expected_id!=q.owner => {
-                    if sg.membership.shared.with(|l|l.observed_run(expected_id)).flatten()!=Some(witness_run) {return;}
-                    let conf=sg.replica.configuration();
-                    let Some(r)=&mut sg.process_round else {return};
-                    if r.query!=q || !r.asked.contains(&expected_id) || r.voters!=conf.voters || r.outgoing!=conf.voters_outgoing {return;}
-                    r.answer(conf,expected_id,witness_run,serial,lost,sg.membership.shared.now_ns());
+                Wire::Answer { witness_run, serial, lost, .. } if replica.is_leader() && expected_id != q.owner => {
+                    if sg.membership.shared.with(|l| l.observed_run(expected_id)).flatten() != Some(witness_run) { return; }
+                    let conf = replica.configuration();
+                    let Some(r) = &mut sg.process_round else { return };
+                    if r.query != q || !r.asked.contains(&expected_id) || r.voters != conf.voters || r.outgoing != conf.voters_outgoing { return; }
+                    r.answer(conf, expected_id, witness_run, serial, lost, sg.membership.shared.now_ns());
                 }
-                _=>return,
+                _ => return,
             }
             self.scheduled.insert(session);
             return;
         }
-        if msg.msg_type==MessageType::MsgHeartbeatResponse && msg.term==0 && msg.context==b"KGI1" {
-            if let Some(sg)=self.groups.get(&session) && sg.replica.is_leader() && sg.replica.machine().published()
-                && sg.replica.peers().any(|p|p==expected_id) && let Some(g)=sg.replica.machine().genesis.as_ref() {
-                let mut m=hyper_raft::proto::message(expected_id,MessageType::MsgHeartbeatResponse);
-                m.from=self.my_id; m.term=sg.replica.term(); m.context=b"KGS1".to_vec(); m.context.extend_from_slice(&g.digest);
-                let _=self.out_tx.try_send(Outgoing{session,to_id:expected_id,to_name:from_node,bytes:m.encode_to_vec(),is_snapshot:false,snapshot_last:false});
+        if msg.msg_type == MessageType::MsgHeartbeatResponse && msg.term == 0 && msg.context == b"KGI1" {
+            if let Some(sg) = self.groups.get(&session)
+                && let Some(replica) = self.arenas.get(sg.handle)
+                && replica.is_leader() && replica.machine().published()
+                && replica.peers().any(|p| p == expected_id) && let Some(g) = replica.machine().genesis.as_ref()
+            {
+                let mut m = hyper_raft::proto::message(expected_id, MessageType::MsgHeartbeatResponse);
+                m.from = self.my_id;
+                m.term = replica.term();
+                m.context = b"KGS1".to_vec();
+                m.context.extend_from_slice(&g.digest);
+                let _ = self.out_tx.try_send(Outgoing { session, to_id: expected_id, to_name: from_node, bytes: m.encode_to_vec(), is_snapshot: false, snapshot_last: false });
             }
             return;
         }
-        if msg.msg_type==MessageType::MsgHeartbeatResponse && msg.term==0 && msg.context==b"KGP1" {
-            if let Some(sg)=self.groups.get(&session) && sg.replica.is_leader() && sg.replica.peers().any(|p|p==expected_id) {
+        if msg.msg_type == MessageType::MsgHeartbeatResponse && msg.term == 0 && msg.context == b"KGP1" {
+            if let Some(sg) = self.groups.get(&session)
+                && let Some(replica) = self.arenas.get(sg.handle)
+                && replica.is_leader() && replica.peers().any(|p| p == expected_id)
+            {
                 // An application repair answer only names the actual term. Neither
                 // discovery frame enters a Raft core or generates group-wide traffic.
-                let mut answer=hyper_raft::proto::message(expected_id,MessageType::MsgHeartbeatResponse);
-                answer.from=self.my_id; answer.term=sg.replica.term(); answer.context=b"KGP2".to_vec();
-                let _=self.out_tx.try_send(Outgoing{session,to_id:expected_id,to_name:from_node,bytes:answer.encode_to_vec(),is_snapshot:false,snapshot_last:false});
+                let mut answer = hyper_raft::proto::message(expected_id, MessageType::MsgHeartbeatResponse);
+                answer.from = self.my_id;
+                answer.term = replica.term();
+                answer.context = b"KGP2".to_vec();
+                let _ = self.out_tx.try_send(Outgoing { session, to_id: expected_id, to_name: from_node, bytes: answer.encode_to_vec(), is_snapshot: false, snapshot_last: false });
             }
             return;
         }
-        if msg.msg_type==MessageType::MsgHeartbeatResponse && msg.context==b"KGP2" {
-            if self.recovering.contains_key(&session) {let _=self.receive_repair(&session,&from_node,&msg);}
+        if msg.msg_type == MessageType::MsgHeartbeatResponse && msg.context == b"KGP2" {
+            if self.recovering.contains_key(&session) { let _ = self.receive_repair(&session, &from_node, &msg); }
             return;
         }
         if self.executors.get(&expected_id) == Some(&false)
             && matches!(msg.msg_type, MessageType::MsgRequestVote | MessageType::MsgRequestPreVote) { return; }
-        if msg.msg_type == MessageType::MsgTimeoutNow && self.groups.get(&session).is_none_or(|g|
-            g.replica.configuration().voters.as_slice() != [self.my_id] && !g.membership.timed()) { return; }
+        if msg.msg_type == MessageType::MsgTimeoutNow
+            && self.groups.get(&session).is_none_or(|g| {
+                self.arenas.get(g.handle).is_none_or(|r| r.configuration().voters.as_slice() != [self.my_id] && !g.membership.timed())
+            })
+        { return; }
         if !self.local_exec && matches!(msg.msg_type, MessageType::MsgTimeoutNow | MessageType::MsgRequestVoteResponse | MessageType::MsgRequestPreVoteResponse) { return; }
         if msg.msg_type == MessageType::MsgAppendResponse && !msg.held && !msg.reject {
             let key = (session.clone(), expected_id);
@@ -4073,6 +5499,9 @@ impl Owner {
             self.handle(Input::RegisterPeers(vec![from_node.clone()]));
         }
         if !self.groups.contains_key(&session) {
+            if self.admission.lock().closing {
+                return;
+            }
             if self.recovering.contains_key(&session) {
                 if let Err(e) = self.receive_repair(&session, &from_node, &msg) { tracing::debug!(%session, %e, "session replica still needs a verified repair image"); }
                 return;
@@ -4081,55 +5510,72 @@ impl Owner {
                 tracing::warn!(%session, from = %from_node, msg_type = ?msg.msg_type, "refused unsolicited convo Raft group creation violating local custody");
                 return;
             }
+            {
+                let n = self.names.read();
+                if n.freezing || (n.required && n.pin.frozen && n.active.is_none() && n.pin.registrar.as_deref() == Some(&self.me) && !n.pin.pending.contains_key(&session)) {
+                    tracing::debug!(%session, from = %from_node, "deferring peer convo Raft group creation while name registrar is freezing/frozen");
+                    return;
+                }
+            }
             let conf = ConfState { voters: vec![expected_id], learners: vec![self.my_id], ..ConfState::default() };
             if let Err(e) = self.create_group(&session, conf, from_node.clone(), None) {
                 tracing::error!(%session, from = %from_node, error = %format!("{e:#}"), "opening follower WAL group failed");
                 return;
             }
         }
-        if msg.context.len() == 36 && msg.context.starts_with(b"KGS1") && self.groups.get(&session).is_some_and(|sg| sg.replica.machine().genesis.as_ref().is_some_and(|g| msg.context.get(4..) != Some(g.digest.as_slice()))) {
+        if msg.context.len() == 36
+            && msg.context.starts_with(b"KGS1")
+            && self.groups.get(&session).is_some_and(|sg| {
+                self.arenas.get(sg.handle).is_some_and(|r| r.machine().genesis.as_ref().is_some_and(|g| msg.context.get(4..) != Some(g.digest.as_slice())))
+            })
+        {
             if let Err(e) = self.reconcile_genesis(&session, &from_node, &msg) { tracing::debug!(%session, %e, "waiting for a certified session genesis"); }
             return;
         }
         let mut fenced = false;
         let mut stalled = false;
-        if let Some(sg) = self.groups.get_mut(&session) {
-            let machine = sg.replica.machine();
+        if let Some(sg) = self.groups.get_mut(&session)
+            && let Some(replica) = self.arenas.get_mut(sg.handle)
+        {
+            let machine = replica.machine();
             if msg.context.len() == 36 && msg.context.starts_with(b"KGX2") {
-                if let Some(g) = &machine.genesis && machine.founding_index.is_some() && sg.replica.is_leader()
-                    && msg.msg_type == MessageType::MsgHeartbeatResponse && msg.term == sg.replica.term()
+                if let Some(g) = &machine.genesis && machine.founding_index.is_some() && replica.is_leader()
+                    && msg.msg_type == MessageType::MsgHeartbeatResponse && msg.term == replica.term()
                     && msg.context.get(4..) == Some(g.digest.as_slice()) && g.members.binary_search(&expected_id).is_ok()
-                    && sg.rejected_witnesses.insert(expected_id) && sg.conflicting_names() {
-                        self.dirty_sessions.insert(session.clone());
-                        // The refusal can have been sent before its winning name was
-                        // sealed. Ask the voters which refused for the published root.
-                        for &peer in &sg.rejected_witnesses {
-                            if let Some(name)=self.peers.get(&peer) {
-                                let mut q=hyper_raft::proto::message(peer,MessageType::MsgHeartbeatResponse);
-                                q.from=self.my_id; q.context=b"KGI1".to_vec();
-                                let _=self.out_tx.try_send(Outgoing{session:session.clone(),to_id:peer,to_name:name.clone(),bytes:q.encode_to_vec(),is_snapshot:false,snapshot_last:false});
-                            }
+                    && sg.rejected_witnesses.insert(expected_id) && sg.conflicting_names(replica)
+                {
+                    self.dirty_sessions.insert(session.clone());
+                    // The refusal can have been sent before its winning name was
+                    // sealed. Ask the voters which refused for the published root.
+                    for &peer in &sg.rejected_witnesses {
+                        if let Some(name) = self.peers.get(&peer) {
+                            let mut q = hyper_raft::proto::message(peer, MessageType::MsgHeartbeatResponse);
+                            q.from = self.my_id;
+                            q.context = b"KGI1".to_vec();
+                            let _ = self.out_tx.try_send(Outgoing { session: session.clone(), to_id: peer, to_name: name.clone(), bytes: q.encode_to_vec(), is_snapshot: false, snapshot_last: false });
                         }
+                    }
                 }
                 return;
             }
             // A one-time voter can positively refuse an impossible candidate. Keep this
             // response outside Raft progress: it reports only the separate namespace vote.
             if msg.context.len() == 36 && msg.context.starts_with(b"KGR1") && matches!(msg.msg_type, MessageType::MsgHeartbeat | MessageType::MsgAppend)
-                && machine.name_vote.is_some_and(|ours| msg.context.get(4..) != Some(ours.as_slice())) {
+                && machine.name_vote.is_some_and(|ours| msg.context.get(4..) != Some(ours.as_slice()))
+            {
                 // The winner's original publication beat can be lost while a rival
                 // is partitioned. Answer its actual request with the sealed digest as
                 // well as the refusal. Only a certified snapshot can replace its WAL.
                 if let Some(g) = machine.genesis.as_ref()
-                    && machine.published() && sg.replica.is_leader() && sg.replica.peers().any(|p| p == expected_id)
+                    && machine.published() && replica.is_leader() && replica.peers().any(|p| p == expected_id)
                 {
                     let mut published = hyper_raft::proto::message(msg.from, MessageType::MsgHeartbeatResponse);
                     published.from = self.my_id;
-                    published.term = sg.replica.term();
+                    published.term = replica.term();
                     published.context = Vec::with_capacity(4 + g.digest.len());
                     published.context.extend_from_slice(b"KGS1");
                     published.context.extend_from_slice(&g.digest);
-                    let _ = self.out_tx.try_send(Outgoing { session:session.clone(), to_id:expected_id, to_name:from_node.clone(), bytes:published.encode_to_vec(), is_snapshot:false, snapshot_last:false });
+                    let _ = self.out_tx.try_send(Outgoing { session: session.clone(), to_id: expected_id, to_name: from_node.clone(), bytes: published.encode_to_vec(), is_snapshot: false, snapshot_last: false });
                 }
                 let mut refusal = hyper_raft::proto::message(msg.from, MessageType::MsgHeartbeatResponse);
                 refusal.from = self.my_id;
@@ -4143,14 +5589,15 @@ impl Owner {
             // Request and durable witness use different markers. An older peer echoing a
             // heartbeat challenge cannot accidentally vote for a genesis it has never applied.
             if msg.context.len() == 36 && (msg.context.starts_with(b"KGR1") || msg.context.starts_with(b"KGW2") || msg.context.starts_with(b"KGA2") || msg.context.starts_with(b"KGW1") || msg.context.starts_with(b"KGS1")) {
-                if sg.replica.machine().founded && sg.replica.machine().genesis.is_none() { return; }
-                if let Some(g) = &sg.replica.machine().genesis {
+                if replica.machine().founded && replica.machine().genesis.is_none() { return; }
+                if let Some(g) = &replica.machine().genesis {
                     if msg.context.get(4..) != Some(g.digest.as_slice()) { return; }
-                    let witness = msg.context.starts_with(b"KGW2") || (!sg.replica.machine().names.read().required && msg.context.starts_with(b"KGW1"));
+                    let witness = msg.context.starts_with(b"KGW2") || (!replica.machine().names.read().required && msg.context.starts_with(b"KGW1"));
                     attested = witness || msg.context.starts_with(b"KGA2");
-                    if witness && !msg.reject && msg.commit >= g.index && msg.term == sg.replica.term()
+                    if witness && !msg.reject && msg.commit >= g.index && msg.term == replica.term()
                         && matches!(msg.msg_type, MessageType::MsgAppendResponse | MessageType::MsgHeartbeatResponse)
-                        && sg.replica.machine().founding_index.is_some() && g.members.binary_search(&expected_id).is_ok() {
+                        && replica.machine().founding_index.is_some() && g.members.binary_search(&expected_id).is_ok()
+                    {
                         sg.genesis_witnesses.insert(expected_id);
                     }
                 }
@@ -4158,25 +5605,26 @@ impl Owner {
             }
             // A new leader may never have compacted. Its storage returns
             // SnapshotTemporarilyUnavailable until an exact image is prepared.
-            let conf = sg.replica.configuration();
+            let conf = replica.configuration();
             if msg.msg_type == MessageType::MsgAppendResponse && msg.reject && msg.request_snapshot > 0
-                && sg.replica.is_leader() && msg.term == sg.replica.term() && sg.replica.applied().index >= msg.request_snapshot
+                && replica.is_leader() && msg.term == replica.term() && replica.applied().index >= msg.request_snapshot
                 && (conf.learners.contains(&expected_id) || conf.voters.contains(&expected_id))
-                && sg.replica.machine().recovery_image.as_ref().is_none_or(|img| img.index < msg.request_snapshot)
-                && sg.snapshot_free() {
+                && replica.machine().recovery_image.as_ref().is_none_or(|img| img.index < msg.request_snapshot)
+                && sg.snapshot_free(replica)
+            {
                 stalled = true;
             }
-            let before_role = (sg.replica.term(), sg.replica.leader(), sg.replica.is_leader());
+            let before_role = (replica.term(), replica.leader(), replica.is_leader());
             // The core's commit field is the follower's WAL-durable frontier. Even if its
             // separate match index is only a held promise, the durable commit is exact.
-            let peer_commit = (attested && sg.replica.is_leader() && sg.replica.term() == msg.term && !msg.reject
+            let peer_commit = (attested && replica.is_leader() && replica.term() == msg.term && !msg.reject
                 && matches!(msg.msg_type, MessageType::MsgAppendResponse | MessageType::MsgHeartbeatResponse)
-                && (sg.replica.configuration().learners.contains(&expected_id) || sg.replica.configuration().voters.contains(&expected_id)))
+                && (replica.configuration().learners.contains(&expected_id) || replica.configuration().voters.contains(&expected_id)))
                 .then_some((msg.term, msg.commit));
-            match sg.replica.step(msg) {
+            match replica.step(msg) {
                 Ok(()) => if let Some(frontier) = peer_commit {
                     sg.peer_commit = sg.peer_commit.max(frontier);
-                    if sg.replica.machine().founding_barrier == FoundingBarrier::VotingFleet && sg.replica.configuration().voters.contains(&expected_id) {
+                    if replica.machine().founding_barrier == FoundingBarrier::VotingFleet && replica.configuration().voters.contains(&expected_id) {
                         let commit = sg.founding_voter_commits.entry(expected_id).or_default();
                         *commit = (*commit).max(frontier);
                     }
@@ -4193,7 +5641,7 @@ impl Owner {
                     tracing::debug!(%session, from = %from_node, "convo Raft step refused: {e:?}");
                 }
             }
-            if before_role != (sg.replica.term(), sg.replica.leader(), sg.replica.is_leader()) {
+            if before_role != (replica.term(), replica.leader(), replica.is_leader()) {
                 self.dirty_sessions.insert(session.clone());
             }
             // Do NOT overwrite `machine().leader_name` here before `drive_all`: if this
@@ -4219,38 +5667,43 @@ impl Owner {
         let existing = self.groups.contains_key(session);
         let result = (|| -> anyhow::Result<()> {
             anyhow::ensure!(self.local_exec, "this node has no session host");
-            if !self.groups.get(session).is_some_and(|sg| sg.replica.machine().founded || sg.founding_epoch.is_some()) {
+            let already_founded = self.groups.get(session).is_some_and(|sg| {
+                sg.founding_epoch.is_some() || self.arenas.get(sg.handle).is_some_and(|r| r.machine().founded)
+            });
+            if !already_founded {
                 // The namespace can freeze while encoding a large opening operation.
                 // Reject its obsolete basis before creating a slot or applying any rows.
-                #[derive(Deserialize)]
-                struct Basis { genesis_members: Vec<u64>, #[serde(default)] genesis_charter: Option<[u8;32]> }
                 let first = encoded.first().context("founding proposal has no data")?;
                 let n = self.names.read();
                 if n.required {
-                    let basis: Basis = serde_json::from_slice(&first.whole)?;
+                    anyhow::ensure!(!n.freezing || existing, "session name is freezing; retry");
+                    let (genesis_members, genesis_charter) = decode_entry_basis(&first.whole)?;
                     let historic = n.active.as_ref().is_some_and(|c| c.reserved.contains(session));
                     if let Some(c) = &n.active && !historic {
-                        anyhow::ensure!(basis.genesis_charter == Some(c.digest) && basis.genesis_members == c.voters, "the name charter changed while creating {session}; retry");
+                        anyhow::ensure!(genesis_charter == Some(c.digest) && genesis_members == c.voters, "the name charter changed while creating {session}; retry");
                     } else {
                         let registrar = n.pin.registrar.as_ref().context("authenticated name registrar unavailable")?;
-                        anyhow::ensure!(basis.genesis_charter.is_none() && basis.genesis_members.as_slice() == [node_id(registrar)], "the name authority changed while creating {session}; retry against its original WAL");
+                        anyhow::ensure!(genesis_charter.is_none() && genesis_members.as_slice() == [node_id(registrar)], "the name authority changed while creating {session}; retry against its original WAL");
                         anyhow::ensure!(!n.pin.frozen || existing, "session name is frozen; recover its original WAL and selected node");
                         if !n.pin.frozen && registrar == &self.me {
                             anyhow::ensure!(n.registrar_can_grant(session), "session name awaits verified pre-upgrade history; reconnect its original holder or recover its WAL");
                         }
                         if n.pin.frozen && registrar == &self.me {
                             let pending = n.pin.pending.get(session).context("historic session has no unfinished founding reservation; restore its original WAL")?;
-                            anyhow::ensure!(pending.selected == self.me && pending.digest.is_none_or(|d| d == <[u8;32]>::from(sha2::Sha256::digest(&first.whole))), "recover the exact original founding operation for {session}");
+                            anyhow::ensure!(pending.selected == self.me && pending.digest.is_none_or(|d| d == <[u8; 32]>::from(sha2::Sha256::digest(&first.whole))), "recover the exact original founding operation for {session}");
                         }
                     }
                 }
             }
             if !existing {
                 if encoded.iter().any(PendingProposal::needs_chunking) {
-                    anyhow::ensure!(self.peers.keys().all(|id| *id == self.my_id || self.unreachable_peers.contains(id) || self.v2_peers.contains(id)), "a connected fleet member cannot receive the founding history for {session}");
+                    anyhow::ensure!(
+                        self.peers.keys().all(|id| *id == self.my_id || self.unreachable_peers.contains(id) || self.v2_peers.contains(id) || self.v3_peers.contains(id)),
+                        "a connected fleet member cannot receive the founding history for {session}"
+                    );
                 }
-                anyhow::ensure!(!self.terminal.contains_key(session), "session {session} is already closed");
-                anyhow::ensure!(!self.store.as_ref().context("conversation store unavailable")?.raft_projection_frontier(session)?.is_some_and(|(index,_)| index != 0), "session {session} has prior committed history but no active WAL slot");
+                anyhow::ensure!(!self.wal_pool.has_terminal(session), "session {session} is already closed");
+                anyhow::ensure!(!self.store.as_ref().context("conversation store unavailable")?.raft_projection_frontier(session)?.is_some_and(|(index, _)| index != 0), "session {session} has prior committed history but no active WAL slot");
                 let conf = ConfState { voters: vec![self.my_id], ..ConfState::default() };
                 let mut connected = self.peers.keys().filter(|id| **id != self.my_id);
                 let eligible = connected.clone().filter(|id| self.executors.get(id) == Some(&true)).count();
@@ -4260,13 +5713,14 @@ impl Owner {
                 self.create_group(session, conf, self.me.clone(), Some(barrier))?;
             }
             let sg = self.groups.get(session).context("missing session group after open")?;
+            let replica = self.arenas.get(sg.handle).context("missing session replica after open")?;
             anyhow::ensure!(!sg.local_disk_slow, "selected node cannot confirm custody while its WAL is stalled");
             if existing {
-                anyhow::ensure!(!sg.conflicting_names(), "conflicting starts for session {session} have incompatible durable name votes; inspect the session status or use another id");
-                anyhow::ensure!(sg.replica.machine().leader_name == self.me && (
-                    (!sg.replica.machine().founded && sg.replica.configuration().voters.as_slice() == [self.my_id] && sg.founding_epoch.is_none_or(|claimed| claimed == epoch)) ||
-                    (sg.replica.is_leader() && sg.replica.machine().owner_term == sg.replica.term() && sg.replica.machine().founded && sg.replica.machine().epoch == epoch && sg.pending_claim.is_none())
-                ), "session {session} already records selected node {}; inspect its committed session status", sg.replica.machine().leader_name);
+                anyhow::ensure!(!sg.conflicting_names(replica), "conflicting starts for session {session} have incompatible durable name votes; inspect the session status or use another id");
+                anyhow::ensure!(replica.machine().leader_name == self.me && (
+                    (!replica.machine().founded && replica.configuration().voters.as_slice() == [self.my_id] && sg.founding_epoch.is_none_or(|claimed| claimed == epoch)) ||
+                    (replica.is_leader() && replica.machine().owner_term == replica.term() && replica.machine().founded && replica.machine().epoch == epoch && sg.pending_claim.is_none())
+                ), "session {session} already records selected node {}; inspect its committed session status", replica.machine().leader_name);
             }
             Ok(())
         })();
@@ -4276,7 +5730,8 @@ impl Owner {
             return Err(err);
         }
         let sg = self.groups.get_mut(session).context("session lost during open")?;
-        if sg.replica.machine().founded || sg.founding_epoch.is_some() {
+        let founded = self.arenas.get(sg.handle).is_some_and(|r| r.machine().founded);
+        if founded || sg.founding_epoch.is_some() {
             release_admission(&self.admission, bytes);
         } else {
             sg.founding_epoch = Some(epoch);
@@ -4287,46 +5742,90 @@ impl Owner {
     }
 
     fn create_group(&mut self, session: &str, conf: ConfState, default_leader: String, founding: Option<FoundingBarrier>) -> anyhow::Result<()> {
+        // Hold `names.read()` across slot creation and `record_slot` (strict lock order
+        // `name_op_lock -> names -> wal_pool.state`, never calling `names.read()` again inside!)
+        // so `NameChange::Freeze`'s `names.write()` serializes atomically with every in-flight
+        // group creation across all shards.
+        let names_guard = self.names.read();
+        anyhow::ensure!(!names_guard.freezing, "session name is freezing; retry");
+        let names_required = names_guard.required;
         anyhow::ensure!(!self.archive_path(session).try_exists()?, "session {session} is already closed or its archive needs recovery");
-        anyhow::ensure!(!self.session_slots.contains_key(session), "session {session} already has a durable WAL slot awaiting recovery");
-        let (slot, group_store) = self.claim_new_group(session)?;
-        let depth = group_store.depth();
-        let state_file = self.state_path(slot.gid);
-        let mut machine = ConvoMachine::open(session.to_owned(), self.names.clone(), self.my_id,Some((default_leader,conf)),self.store.clone(),state_file)?;
-        if let Some(barrier) = founding && machine.founding_barrier != barrier {
-            machine.founding_barrier = barrier;
-            machine.save_checkpoint().map_err(|e| anyhow::anyhow!("{e}"))?;
-        }
-        let mut replica = Replica::open(&raft_settings(self.my_id, depth)?, group_store, machine, Bytes::new(u64::try_from(crate::memory::room::share()).unwrap_or(u64::MAX)))
-            .map_err(|e| anyhow::anyhow!("opening WAL Raft group for {session}: {e:?}"))?;
-        let compacted = replica.log().bounds().map_or(0, |(base, _)| base.index);
-        let wanted_learners = if founding.is_some() {
-            anyhow::ensure!(self.local_exec && replica.configuration().voters.as_slice()==[self.my_id], "selected founder must be its group's executable sole voter");
-            replica.campaign()?;
-            self.peers.keys().copied().filter(|id| *id != self.my_id).collect()
-        } else {
-            BTreeSet::new()
+        anyhow::ensure!(!self.wal_pool.has_slot(session), "session {session} already has a durable WAL slot awaiting recovery");
+        let (slot, group_store) = self.wal_pool.claim_new_group(session)?;
+        let built = (|| -> anyhow::Result<(SessionReplica, u64, BTreeSet<u64>)> {
+            let depth = group_store.depth();
+            let state_file = self.state_path(slot.gid);
+            let mut machine = ConvoMachine::open_with_required(session.to_owned(), self.names.clone(), names_required, self.my_id, Some((default_leader, conf)), self.store.clone(), state_file)?;
+            if let Some(barrier) = founding && machine.founding_barrier != barrier {
+                machine.founding_barrier = barrier;
+                machine.save_checkpoint().map_err(|e| anyhow::anyhow!("{e}"))?;
+            }
+            let mut replica = Replica::open(&raft_settings(self.my_id, depth)?, group_store, machine, Bytes::new(u64::try_from(crate::memory::room::share()).unwrap_or(u64::MAX)))
+                .map_err(|e| anyhow::anyhow!("opening WAL Raft group for {session}: {e:?}"))?;
+            let compacted = replica.log().bounds().map_or(0, |(base, _)| base.index);
+            let wanted_learners = if founding.is_some() {
+                anyhow::ensure!(self.local_exec && replica.configuration().voters.as_slice() == [self.my_id], "selected founder must be its group's executable sole voter");
+                replica.campaign()?;
+                self.peers.keys().copied().filter(|id| *id != self.my_id).collect()
+            } else {
+                BTreeSet::new()
+            };
+            Ok((replica, compacted, wanted_learners))
+        })();
+        let (replica, compacted, wanted_learners) = match built {
+            Ok(v) => v,
+            Err(e) => {
+                self.wal_pool.release_claim(slot.shard);
+                return Err(e);
+            }
         };
-        self.session_slots.insert(session.to_owned(), slot);
-        if let Err(e) = self.save_sessions_index() {
-            self.session_slots.remove(session);
+        if let Err(e) = self.wal_pool.record_slot(session, slot) {
+            drop(replica);
+            self.wal_pool.release_claim(slot.shard);
             return Err(e);
         }
+        drop(names_guard);
+        let handed_over = replica.handed_over();
+        let handle = match self.arenas.insert(session.to_owned(), replica) {
+            Ok(h) => h,
+            Err(e) => {
+                self.wal_pool.release_claim(slot.shard);
+                return Err(e);
+            }
+        };
         self.dirty_sessions.insert(session.to_owned());
         self.scheduled.insert(session.to_owned());
-        let wakeup = Wakeup::new(session, &self.tx);
         self.groups.insert(
             session.to_owned(),
             SessionGroup {
+                handle,
                 membership: super::liveness::Membership::new(self.liveness.clone(), slot.gid, None, self.local_exec),
-                indexed_membership:0, local_disk_slow: false, process_round:None, process_watch:None, reaffirm_term: None, abandon_term: None, held_owner: None, lost_owner: None, deadline: None,
-                rejected_witnesses: BTreeSet::new(), genesis_witnesses: BTreeSet::new(), sealing_term: None, founding_epoch: None,
-                publication_term:None, blocked_proof: 0, sent_proof: None, peer_commit: (0, 0), founding_voter_commits: BTreeMap::new(), applied_waiters: VecDeque::new(),
+                indexed_membership: 0,
+                local_disk_slow: false,
+                handed_over,
+                more: false,
+                deferred_wake: false,
+                before_drive: None,
+                process_round: None,
+                process_watch: None,
+                reaffirm_term: None,
+                abandon_term: None,
+                held_owner: None,
+                lost_owner: None,
+                deadline: None,
+                rejected_witnesses: BTreeSet::new(),
+                genesis_witnesses: BTreeSet::new(),
+                sealing_term: None,
+                founding_epoch: None,
+                publication_term: None,
+                blocked_proof: 0,
+                sent_proof: None,
+                peer_commit: (0, 0),
+                founding_voter_commits: BTreeMap::new(),
+                applied_waiters: VecDeque::new(),
                 bookkeeping_term: 0,
                 v2_suffix: false,
-                waker: Waker::from(Arc::clone(&wakeup)),
-                wakeup,
-                replica,
+                v3_suffix: false,
                 wanted_learners,
                 changing: None,
                 pending_proposals: VecDeque::new(),
@@ -4341,8 +5840,6 @@ impl Owner {
                 was_leader: false,
                 reopened_at_index: None,
                 #[cfg(test)]
-                durable_writes: 0,
-                #[cfg(test)]
                 compact_waiters: Vec::new(),
                 needs_restart_campaign: false,
                 compacted,
@@ -4350,29 +5847,32 @@ impl Owner {
                 writes_out: 0,
             },
         );
-        self.link_group(session,true)?;
+        self.link_group(session, true)?;
         Ok(())
     }
 
     fn next_deadline(&self) -> Option<Instant> {
-        if !self.terminal_pending.is_empty() || !self.scheduled.is_empty() { return Some(Instant::now()); }
-        self.deadlines.first().map(|d|d.0).into_iter()
-            .chain(self.terminal_retry.values().map(|(_,at)|*at))
-            .chain(self.snapshot_acks.values().map(|(_,_,due)|*due)).min()
+        if !self.terminal_pending.is_empty() || !self.scheduled.is_empty() || !self.woken_slots.is_empty() || self.arenas.has_work() {
+            return Some(Instant::now());
+        }
+        self.deadlines.first().map(|d| d.0).into_iter()
+            .chain(self.terminal_retry.values().map(|(_, at)| *at))
+            .chain(self.snapshot_acks.values().map(|(_, _, due)| *due)).min()
     }
 
     fn on_deadline(&mut self) {
         let now = Instant::now();
         while self.deadlines.first().is_some_and(|d| d.0 <= now) {
-            let Some((at,id)) = self.deadlines.pop_first() else { break; };
+            let Some((at, id)) = self.deadlines.pop_first() else { break; };
             if let Some(sg) = self.groups.get_mut(&id) && sg.deadline == Some(at) { sg.deadline = None; self.scheduled.insert(id); }
         }
-        self.terminal_pending.extend(self.terminal_retry.iter().filter(|(_,(_,at))| now >= *at).map(|(s,_)|s.clone()));
-        self.snapshot_acks.retain(|(session,peer),(_,term,due)| {
-            let Some(sg) = self.groups.get_mut(session) else { return false; };
-            if sg.replica.term() != *term || !sg.replica.is_leader() { return false; }
+        self.terminal_pending.extend(self.terminal_retry.iter().filter(|(_, (_, at))| now >= *at).map(|(s, _)| s.clone()));
+        self.snapshot_acks.retain(|(session, peer), (_, term, due)| {
+            let Some(sg) = self.groups.get(session) else { return false; };
+            let Some(replica) = self.arenas.get_mut(sg.handle) else { return false; };
+            if replica.term() != *term || !replica.is_leader() { return false; }
             if now < *due { return true; }
-            let _ = sg.replica.report_snapshot(*peer,false);
+            let _ = replica.report_snapshot(*peer, false);
             self.scheduled.insert(session.clone());
             false
         });
@@ -4380,45 +5880,47 @@ impl Owner {
 
     fn next_group_wake(&mut self, session: &str) {
         let Some(sg) = self.groups.get_mut(session) else { return };
+        let Some(replica) = self.arenas.get(sg.handle) else { return };
         let now = Instant::now();
         let clock = self.liveness.now_ns();
-        let due = (!sg.snapshot_pinning && sg.replica.fenced().is_none()).then(||sg.replica.deadline()).flatten().and_then(|at| now.checked_add(Duration::from_nanos(at.saturating_sub(clock))))
+        let due = (!sg.snapshot_pinning && replica.fenced().is_none()).then(|| replica.deadline()).flatten().and_then(|at| now.checked_add(Duration::from_nanos(at.saturating_sub(clock))))
             .into_iter()
-            .chain(sg.process_round.as_ref().filter(|_|!sg.snapshot_pinning && sg.replica.fenced().is_none()).and_then(|r|r.retry).and_then(|t|now.checked_add(Duration::from_nanos(t.saturating_sub(clock)))))
-            .chain(sg.changing.and_then(|(_,_,at)|at.checked_add(sg.membership.election()?)).filter(|t|*t > now)).min();
+            .chain(sg.process_round.as_ref().filter(|_| !sg.snapshot_pinning && replica.fenced().is_none()).and_then(|r| r.retry).and_then(|t| now.checked_add(Duration::from_nanos(t.saturating_sub(clock)))))
+            .chain(sg.changing.and_then(|(_, _, at)| at.checked_add(sg.membership.election()?)).filter(|t| *t > now)).min();
         if due == sg.deadline { return; }
-        if let Some(old) = sg.deadline.take() { self.deadlines.remove(&(old,session.to_owned())); }
-        if let Some(at) = due { self.deadlines.insert((at,session.to_owned())); sg.deadline=Some(at); }
+        if let Some(old) = sg.deadline.take() { self.deadlines.remove(&(old, session.to_owned())); }
+        if let Some(at) = due { self.deadlines.insert((at, session.to_owned())); sg.deadline = Some(at); }
     }
 
-    fn link_group(&mut self, session:&str, force:bool) -> anyhow::Result<()> {
+    fn link_group(&mut self, session: &str, force: bool) -> anyhow::Result<()> {
         let Some(sg) = self.groups.get_mut(session) else { return Ok(()); };
-        sg.membership.reconcile(&mut sg.replica,force)?;
+        let Some(replica) = self.arenas.get_mut(sg.handle) else { return Ok(()); };
+        sg.membership.reconcile(replica, force)?;
         if force {
-            sg.local_disk_slow = self.liveness.with(|l|l.own_disk_slow()) == Some(true);
-            let owner = node_id(&sg.replica.machine().leader_name);
+            sg.local_disk_slow = self.liveness.with(|l| l.own_disk_slow()) == Some(true);
+            let owner = node_id(&replica.machine().leader_name);
             if owner != self.my_id {
-                let process_lost = self.liveness.with(|l|l.stopped(owner) || l.trust(owner)==Some(hyper_timing::Trust::Suspected))==Some(true);
-                sg.lost_owner=process_lost.then_some(owner);
-                if process_lost { sg.held_owner=None; }
-                else if sg.replica.disk_is_slow(owner) { sg.held_owner=Some(owner); }
+                let process_lost = self.liveness.with(|l| l.stopped(owner) || l.trust(owner) == Some(hyper_timing::Trust::Suspected)) == Some(true);
+                sg.lost_owner = process_lost.then_some(owner);
+                if process_lost { sg.held_owner = None; }
+                else if replica.disk_is_slow(owner) { sg.held_owner = Some(owner); }
             }
         }
         if sg.indexed_membership != sg.membership.revision {
             sg.indexed_membership = sg.membership.revision;
             self.by_peer.retain(|peer, ids| {
-                if !sg.membership.peers.iter().any(|p|p.1==*peer) { ids.remove(session); }
+                if !sg.membership.peers.iter().any(|p| p.1 == *peer) { ids.remove(session); }
                 !ids.is_empty()
             });
-            for &(_,id) in &sg.membership.peers { self.by_peer.entry(id).or_default().insert(session.to_owned()); }
+            for &(_, id) in &sg.membership.peers { self.by_peer.entry(id).or_default().insert(session.to_owned()); }
         }
         Ok(())
     }
 
-    fn unlink_group(&mut self,session:&str) {
+    fn unlink_group(&mut self, session: &str) {
         if let Some(sg) = self.groups.get(session) {
-            if let Some(at) = sg.deadline { self.deadlines.remove(&(at,session.to_owned())); }
-            for &(_,peer) in &sg.membership.peers {
+            if let Some(at) = sg.deadline { self.deadlines.remove(&(at, session.to_owned())); }
+            for &(_, peer) in &sg.membership.peers {
                 if let Some(set) = self.by_peer.get_mut(&peer) { set.remove(session); if set.is_empty() { self.by_peer.remove(&peer); } }
             }
         }
@@ -4430,8 +5932,10 @@ impl Owner {
         let lost: Vec<String> = self.snapshot_acks.keys().filter(|(_, to)| *to == peer).map(|(session, _)| session.clone()).collect();
         for session in lost {
             self.snapshot_acks.remove(&(session.clone(), peer));
-            if let Some(sg) = self.groups.get_mut(&session) {
-                if let Err(ReplicaError::Fenced(_)) = sg.replica.report_snapshot(peer, false) {
+            if let Some(sg) = self.groups.get(&session)
+                && let Some(replica) = self.arenas.get_mut(sg.handle)
+            {
+                if let Err(ReplicaError::Fenced(_)) = replica.report_snapshot(peer, false) {
                     self.reopen_fenced(&session);
                     continue;
                 }
@@ -4489,9 +5993,10 @@ impl Owner {
         if let Event::Timing(peer) = event {
             for id in self.by_peer.get(&peer).into_iter().flatten() {
                 let Some(sg) = self.groups.get_mut(id) else { continue };
+                let Some(replica) = self.arenas.get_mut(sg.handle) else { continue };
                 let previous = sg.membership.election();
-                if let Err(e) = sg.membership.measure(&mut sg.replica) {
-                    tracing::debug!(session=%id,%e,"waiting for measured session timing");
+                if let Err(e) = sg.membership.measure(replica) {
+                    tracing::debug!(session = %id, %e, "waiting for measured session timing");
                 }
                 // The first measurement can release an unarmed election or retry.
                 // Recalibration leaves ordinary idle groups parked.
@@ -4514,17 +6019,18 @@ impl Owner {
             if matches!(event, Event::Ready)
                 && let Err(e) = self.link_group(&id, true)
             {
-                tracing::warn!(session=%id,%e,"unable to attach session to node liveness");
+                tracing::warn!(session = %id, %e, "unable to attach session to node liveness");
                 continue;
             }
             let Some(sg) = self.groups.get_mut(&id) else { continue };
-            let owner = node_id(&sg.replica.machine().leader_name);
+            let Some(replica) = self.arenas.get_mut(sg.handle) else { continue };
+            let owner = node_id(&replica.machine().leader_name);
             match event {
                 Event::Change(c) => {
-                    if matches!(c,hyper_liveness::Change::Stopped{..}|hyper_liveness::Change::Restarted{..}|hyper_liveness::Change::Suspected(_))
-                        && sg.process_round.as_ref().is_some_and(|r|r.answers.contains_key(&c.peer())) {sg.process_round=None;}
-                    if let Err(e) = sg.membership.belief(&mut sg.replica, c) {
-                        tracing::warn!(session=%id,%e,"session refused detector verdict");
+                    if matches!(c, hyper_liveness::Change::Stopped { .. } | hyper_liveness::Change::Restarted { .. } | hyper_liveness::Change::Suspected(_))
+                        && sg.process_round.as_ref().is_some_and(|r| r.answers.contains_key(&c.peer())) { sg.process_round = None; }
+                    if let Err(e) = sg.membership.belief(replica, c) {
+                        tracing::warn!(session = %id, %e, "session refused detector verdict");
                     }
                     if c.peer() == owner {
                         match c {
@@ -4545,15 +6051,15 @@ impl Owner {
                     sg.local_disk_slow = self.liveness.with(|l| l.own_disk_slow()) == Some(true);
                     if sg.local_disk_slow
                         && owner == self.my_id
-                        && sg.replica.is_leader()
-                        && sg.replica.machine().owner_term == sg.replica.term()
+                        && replica.is_leader()
+                        && replica.machine().owner_term == replica.term()
                     {
                         sg.held_owner = Some(owner);
                     }
                 }
                 Event::Ready => {}
             }
-            if sg.held_owner == Some(owner) && owner == self.my_id && !sg.replica.is_leader() && !sg.has_process_quorum(self.my_id) {
+            if sg.held_owner == Some(owner) && owner == self.my_id && !replica.is_leader() && !sg.has_process_quorum(replica, self.my_id) {
                 sg.held_owner = None;
             }
             self.dirty_sessions.insert(id.clone());
@@ -4562,6 +6068,157 @@ impl Owner {
     }
 
     fn now_ns(&self) -> u64 { self.liveness.now_ns() }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_drr_turns(
+        &mut self,
+        now: u64,
+        output: &mut Output<ApplyReceipt>,
+        turn_items: &mut Vec<DrivenItem>,
+        touched: &mut HashSet<String>,
+        fenced_sessions: &mut Vec<String>,
+        snapshot_requests: &mut Vec<(String, u64)>,
+        failovers: &mut Vec<FailoverEvent>,
+        snap_bundles: &mut Vec<SnapshotJob>,
+        failed_snapshots: &mut Vec<(String, u64)>,
+    ) {
+        for _ in 0..DRIVE_STEPS_MAX {
+            if !self.arenas.has_work() {
+                break;
+            }
+            turn_items.clear();
+            self.arenas.turn(now, output, |session, outcome, out| {
+                turn_items.push(DrivenItem {
+                    session,
+                    outcome,
+                    messages: std::mem::take(&mut out.messages),
+                    answers: std::mem::take(&mut out.answers),
+                });
+            });
+            for mut item in turn_items.drain(..) {
+                touched.insert(item.session.clone());
+                let Some(sg) = self.groups.get_mut(&item.session) else { continue };
+                let handle = sg.handle;
+                let Some(replica) = self.arenas.get_mut(handle) else { continue };
+                match item.outcome {
+                    Ok(driven) => {
+                        sg.more = driven.more;
+                        #[cfg(test)]
+                        if driven.flushed.is_some() {
+                            self.durable_writes_delta = self.durable_writes_delta.wrapping_add(1);
+                        }
+                        let prior = replica.machine();
+                        if replica.handed_over() != sg.handed_over
+                            && replica.is_leader()
+                            && prior.owner_term == replica.term()
+                            && node_id(&prior.leader_name) == replica.id()
+                        {
+                            // Per-log disk patience can expire before the node's next poll. Remember
+                            // the incumbent before publishing the new log leader on an arriving vote.
+                            sg.held_owner = Some(replica.id());
+                        }
+                        sg.handed_over = replica.handed_over();
+                        sg.membership.io(&driven);
+                        if let Err(error) = sg.membership.reconcile(replica, false) {
+                            tracing::warn!(session = %item.session, %error, "applying session detector membership failed");
+                        }
+                        sg.writes_out = driven.out;
+                        let _chunks = emit_raft_messages(
+                            &item.session,
+                            replica,
+                            item.messages,
+                            &self.peers,
+                            &self.unreachable_peers,
+                            &self.v2_peers,
+                            &self.v3_peers,
+                            self.local_exec,
+                            &self.out_tx,
+                            snap_bundles,
+                            failed_snapshots,
+                            &mut self.next_wire_id,
+                        );
+                        #[cfg(test)]
+                        {
+                            self.wire_chunks_delta = self.wire_chunks_delta.saturating_add(_chunks);
+                        }
+                        settle_committed_tags(&item.session, sg, replica, &mut item.answers, failovers, &self.admission);
+                        // In quiet groups there may be no core response after the vote record or the
+                        // commit itself is flushed. Send the proof once when it becomes available.
+                        let machine = replica.machine();
+                        let leader = replica.leader();
+                        let durable = replica.durable_commit();
+                        if leader != 0
+                            && !replica.is_leader()
+                            && (machine.founding_index.is_some() || replica.configuration().voters.len() == 1)
+                            && let Some(g) = machine.genesis.as_ref()
+                            && durable >= g.index
+                            && machine.durable.index >= g.index
+                            && machine.may_publish(g)
+                            && let Some(to) = self.peers.get(&leader)
+                        {
+                            let witness = machine.name_vote == Some(g.digest);
+                            let point = (leader, replica.term(), durable, witness);
+                            if sg.sent_proof != Some(point) {
+                                let mut ack = hyper_raft::proto::message(leader, MessageType::MsgHeartbeatResponse);
+                                ack.from = replica.id();
+                                ack.term = replica.term();
+                                ack.commit = durable;
+                                ack.context = Vec::with_capacity(36);
+                                ack.context.extend_from_slice(if witness { b"KGW2" } else { b"KGA2" });
+                                ack.context.extend_from_slice(&g.digest);
+                                match self.out_tx.try_send(Outgoing {
+                                    session: item.session.clone(),
+                                    to_id: leader,
+                                    to_name: to.clone(),
+                                    bytes: ack.encode_to_vec(),
+                                    is_snapshot: false,
+                                    snapshot_last: false,
+                                }) {
+                                    Ok(()) => sg.sent_proof = Some(point),
+                                    Err(e) => {
+                                        use crate::memory::queue::Weigh;
+                                        sg.blocked_proof = e.into_inner().weight();
+                                    }
+                                }
+                            }
+                        }
+                        // The final append can leave before the seal applies. Announce its digest
+                        // once per leader term so a rival provisional founder can request its image.
+                        if replica.is_leader() && replica.machine().published() && sg.publication_term != Some(replica.term()) {
+                            sg.publication_term = Some(replica.term());
+                            match replica.beat() {
+                                Ok(()) => self.arenas.schedule(handle),
+                                Err(ReplicaError::Fenced(cause)) => {
+                                    tracing::error!(session = %item.session, %cause, "conversation Raft replica fenced on publication beat");
+                                    fenced_sessions.push(item.session);
+                                }
+                                Err(_) => {}
+                            }
+                        }
+                    }
+                    Err(ReplicaError::Fenced(cause)) => {
+                        sg.more = false;
+                        settle_committed_tags(&item.session, sg, replica, &mut item.answers, failovers, &self.admission);
+                        tracing::error!(session = %item.session, %cause, "conversation Raft replica fenced during drive; scheduling reopen");
+                        fenced_sessions.push(item.session);
+                    }
+                    Err(ReplicaError::Stalled) => {
+                        sg.more = false;
+                        settle_committed_tags(&item.session, sg, replica, &mut item.answers, failovers, &self.admission);
+                        crate::metrics::convo_raft().stalled_events.inc();
+                        if !sg.snapshot_building && sg.snapshot_free(replica) {
+                            snapshot_requests.push((item.session, 0));
+                        }
+                    }
+                    Err(e) => {
+                        sg.more = false;
+                        settle_committed_tags(&item.session, sg, replica, &mut item.answers, failovers, &self.admission);
+                        tracing::warn!(session = %item.session, error = %e, "conversation Raft drive stopped");
+                    }
+                }
+            }
+        }
+    }
 
     fn drive_all(&mut self) {
         let now = self.now_ns();
@@ -4573,121 +6230,173 @@ impl Owner {
         let mut snapshot_requests: Vec<(String, u64)> = Vec::new();
         let mut failovers: Vec<FailoverEvent> = Vec::new();
         let mut output: Output<ApplyReceipt> = Output::default();
-        let mut committed_tags: Vec<ApplyReceipt> = Vec::new();
-        let mut next_wire_id = self.next_wire_id;
-        #[cfg(test)]
-        let mut chunks_sent = 0u64;
+        let mut turn_items: Vec<DrivenItem> = Vec::new();
+        let mut touched: HashSet<String> = HashSet::new();
+
+        // Snapshot observed baselines for any replica already queued from a previous `more` turn.
+        for (session, sg) in &mut self.groups {
+            if sg.more && sg.before_drive.is_none()
+                && let Some(replica) = self.arenas.get(sg.handle)
+            {
+                let conf = replica.configuration();
+                sg.before_drive = Some(ObservedBefore {
+                    applied: replica.applied().index,
+                    term: replica.term(),
+                    leader: replica.leader(),
+                    epoch: replica.machine().epoch,
+                    owned_before: replica.machine().founded && replica.machine().leader_name == self.me,
+                    voters_len: conf.voters.len(),
+                    learners_len: conf.learners.len(),
+                });
+                sg.blocked_proof = 0;
+                touched.insert(session.clone());
+            }
+        }
+
+        // Enqueue woken WAL slots into `ShardArenas` while pausing groups whose snapshot pin is in flight.
+        for (bank, slot) in std::mem::take(&mut self.woken_slots) {
+            let Some(session) = self.arenas.clear_wake_pending(bank, slot).map(str::to_owned) else { continue };
+            let Some(sg) = self.groups.get_mut(&session) else { continue };
+            if sg.snapshot_pinning {
+                sg.deferred_wake = true;
+                continue;
+            }
+            let handle = sg.handle;
+            let Some(replica) = self.arenas.get_mut(handle) else { continue };
+            if replica.fenced().is_some() || replica.machine_mut().record_name_vote().is_err() {
+                fenced_sessions.push(session);
+                continue;
+            }
+            if sg.before_drive.is_none() {
+                let conf = replica.configuration();
+                sg.before_drive = Some(ObservedBefore {
+                    applied: replica.applied().index,
+                    term: replica.term(),
+                    leader: replica.leader(),
+                    epoch: replica.machine().epoch,
+                    owned_before: replica.machine().founded && replica.machine().leader_name == self.me,
+                    voters_len: conf.voters.len(),
+                    learners_len: conf.learners.len(),
+                });
+            }
+            sg.blocked_proof = 0;
+            touched.insert(session);
+            self.arenas.woken(bank, slot);
+        }
 
         let mut scheduled = std::mem::take(&mut self.scheduled);
         for session in &scheduled {
             let Some(sg) = self.groups.get_mut(session) else { continue };
             sg.blocked_proof = 0;
             // Pause this group's applies only until the read transaction has pinned its view.
-            if sg.snapshot_pinning { continue; }
+            if sg.snapshot_pinning {
+                sg.deferred_wake = true;
+                continue;
+            }
+            let handle = sg.handle;
+            let Some(replica) = self.arenas.get_mut(handle) else { continue };
             // A fenced replica is reopened, or held after a failed reopen (`reopen_fenced`).
-            if sg.replica.fenced().is_some() {
+            if replica.fenced().is_some() || replica.machine_mut().record_name_vote().is_err() {
                 fenced_sessions.push(session.clone());
                 continue;
             }
-            if sg.replica.machine_mut().record_name_vote().is_err() {
-                fenced_sessions.push(session.clone());
-                continue;
+            if sg.before_drive.is_none() {
+                let conf = replica.configuration();
+                sg.before_drive = Some(ObservedBefore {
+                    applied: replica.applied().index,
+                    term: replica.term(),
+                    leader: replica.leader(),
+                    epoch: replica.machine().epoch,
+                    owned_before: replica.machine().founded && replica.machine().leader_name == self.me,
+                    voters_len: conf.voters.len(),
+                    learners_len: conf.learners.len(),
+                });
             }
-            let before_applied = sg.replica.applied().index;
-            let before_term = sg.replica.term();
-            let before_leader = sg.replica.leader();
-            let before_epoch = sg.replica.machine().epoch;
-            let owned_before = sg.replica.machine().founded && sg.replica.machine().leader_name == self.me;
-            let before_voters_len = sg.replica.configuration().voters.len();
-            let before_learners_len = sg.replica.configuration().learners.len();
+            touched.insert(session.clone());
+            self.arenas.schedule(handle);
+        }
 
-            committed_tags.clear();
-            let mut hit_fenced = false;
-            match drive_one(
-                session,
-                sg,
-                now,
-                &self.peers,
-                &self.v2_peers,
-                self.local_exec,
-                &mut output,
-                &mut committed_tags,
-                &self.out_tx,
-                &mut snap_bundles,
-                &mut failed_snapshots,
-                &mut next_wire_id,
-            ) {
-                Ok(_c) => {
-                    #[cfg(test)]
-                    {
-                        chunks_sent = chunks_sent.saturating_add(_c);
-                    }
-                }
-                Err(ReplicaError::Fenced(cause)) => {
-                    tracing::error!(%session, %cause, "conversation Raft replica fenced during drive; scheduling reopen");
-                    hit_fenced = true;
-                }
-                Err(ReplicaError::Stalled) => {
-                    crate::metrics::convo_raft().stalled_events.inc();
-                    if !sg.snapshot_building && sg.snapshot_free() {
-                        snapshot_requests.push((session.clone(), 0));
-                    }
-                }
-                Err(e) => {
-                    tracing::warn!(%session, error = %e, "conversation Raft drive stopped");
-                }
+        // Phase 1: Fair DRR turns via `hyper_durable::Owner::turn`.
+        self.run_drr_turns(
+            now,
+            &mut output,
+            &mut turn_items,
+            &mut touched,
+            &mut fenced_sessions,
+            &mut snapshot_requests,
+            &mut failovers,
+            &mut snap_bundles,
+            &mut failed_snapshots,
+        );
+
+        let fenced_set: HashSet<String> = fenced_sessions.iter().cloned().collect();
+        let mut follow_up_handles: Vec<ArenaHandle> = Vec::new();
+        let touched_list: Vec<String> = touched.iter().cloned().collect();
+
+        // Phase 2: Post-turn state transitions, proposals, membership reconciliation, failover & transfers.
+        for session in &touched_list {
+            if fenced_set.contains(session) {
+                continue;
             }
-            settle_committed_tags(session, sg, &mut committed_tags, &mut failovers, &self.admission);
-            if hit_fenced {
+            let Some(sg_ref) = self.groups.get(session) else { continue };
+            if sg_ref.snapshot_pinning {
+                continue;
+            }
+            let handle = sg_ref.handle;
+            let Some(replica_ref) = self.arenas.get(handle) else { continue };
+            if replica_ref.fenced().is_some() {
                 fenced_sessions.push(session.clone());
                 continue;
             }
+            let all_v3_initial = self.group_all_v3(sg_ref, replica_ref);
+            let Some(sg) = self.groups.get_mut(session) else { continue };
+            let Some(replica) = self.arenas.get_mut(handle) else { continue };
+            let before = sg.before_drive.unwrap_or_else(|| {
+                let conf = replica.configuration();
+                ObservedBefore {
+                    applied: replica.applied().index,
+                    term: replica.term(),
+                    leader: replica.leader(),
+                    epoch: replica.machine().epoch,
+                    owned_before: replica.machine().founded && replica.machine().leader_name == self.me,
+                    voters_len: conf.voters.len(),
+                    learners_len: conf.learners.len(),
+                }
+            });
+
             // Clear reopen backoff once a reopened replica commits new entries cleanly.
-            if sg.reopened_at_index.is_some_and(|idx| sg.replica.applied().index > idx) {
+            if sg.reopened_at_index.is_some_and(|idx| replica.applied().index > idx) {
                 sg.reopened_at_index = None;
                 cleared_backoff.push(session.clone());
             }
+            let mut mutated = false;
             // Only campaign a reopened group AFTER committed WAL entries finish replaying so
             // any committed leadership transfer / conf change in `convo-raft-*.log` is honored.
             if sg.needs_restart_campaign && sg.writes_out == 0 {
                 sg.needs_restart_campaign = false;
-                if self.local_exec && !sg.replica.is_leader() && (sg.replica.configuration().voters.as_slice() == [self.my_id] || (sg.membership.timed() && sg.replica.machine().closed_at_index.is_some() && !sg.wanted_learners.is_empty() && sg.replica.configuration().voters.contains(&self.my_id))) {
-                    let _ = sg.replica.campaign();
-                    if let Err(ReplicaError::Fenced(_)) = drive_one(
-                        session,
-                        sg,
-                        now,
-                        &self.peers,
-                        &self.v2_peers,
-                        self.local_exec,
-                        &mut output,
-                        &mut committed_tags,
-                        &self.out_tx,
-                        &mut snap_bundles,
-                        &mut failed_snapshots,
-                        &mut next_wire_id,
-                    ) {
-                        fenced_sessions.push(session.clone());
-                        continue;
-                    }
-                    settle_committed_tags(session, sg, &mut committed_tags, &mut failovers, &self.admission);
+                if self.local_exec
+                    && !replica.is_leader()
+                    && (replica.configuration().voters.as_slice() == [self.my_id]
+                        || (sg.membership.timed()
+                            && replica.machine().closed_at_index.is_some()
+                            && !sg.wanted_learners.is_empty()
+                            && replica.configuration().voters.contains(&self.my_id)))
+                {
+                    let _ = replica.campaign();
+                    mutated = true;
                 }
             }
-            // Automatic failover ownership takeover (commit-before-claim!) & stale-leader fencing:
-            // - If this node just WON a Raft election for a live session previously led by another
-            //   node, enqueue a tagged claim proposal for `new_epoch = epoch + 1` and record
-            //   `sg.pending_claim`. DO NOT advance `machine.epoch` or emit `FailoverEvent::Claimed`
-            //   until that claim entry actually commits through Raft quorum and applies!
-            // - If this node previously led and has now stepped down (to another leader OR via
-            //   `check_quorum` while partitioned), discard pending proposals, fail pending commit
-            //   waiters, clear any uncommitted `pending_claim`, and emit `LostLeadership`.
-            let lid = sg.replica.leader();
-            let term = sg.replica.term();
-            if sg.replica.machine().owner_term == term && sg.replica.machine().epoch != before_epoch { sg.held_owner = None; sg.lost_owner = None; }
+            // Automatic failover ownership takeover (commit-before-claim!) & stale-leader fencing.
+            let lid = replica.leader();
+            let term = replica.term();
+            if replica.machine().owner_term == term && replica.machine().epoch != before.epoch {
+                sg.held_owner = None;
+                sg.lost_owner = None;
+            }
             if sg.bookkeeping_term != term {
                 sg.bookkeeping_term = term;
                 sg.credits.retain(|tag, bytes| {
-                    if tag.term == term { return true }
+                    if tag.term == term { return true; }
                     release_admission(&self.admission, *bytes);
                     false
                 });
@@ -4702,101 +6411,147 @@ impl Owner {
                     false
                 });
             }
-            sg.answer_process_watch(session,&self.peers,&self.out_tx);
-            if sg.process_round.as_ref().is_some_and(|r|sg.local_disk_slow || !sg.replica.is_leader() || !sg.matches_process_query(r.query) || sg.replica.machine().closed_at_index.is_some() || sg.replica.machine().owner_term==sg.replica.term() || sg.pending_claim.is_some()) {
-                sg.process_round=None;
+            sg.answer_process_watch(replica, session, &self.peers, &self.out_tx);
+            if sg.process_round.as_ref().is_some_and(|r| {
+                sg.local_disk_slow
+                    || !replica.is_leader()
+                    || !sg.matches_process_query(replica, r.query)
+                    || replica.machine().closed_at_index.is_some()
+                    || replica.machine().owner_term == replica.term()
+                    || sg.pending_claim.is_some()
+            }) {
+                sg.process_round = None;
             }
-            let mut leadership_output=false;
-            if sg.replica.is_leader() {
+            if replica.is_leader() {
                 sg.was_leader = true;
-                if sg.local_disk_slow { leadership_output|=sg.membership.yield_stalled_log(&mut sg.replica, |peer| self.executors.get(&peer) == Some(&true)).unwrap_or(false); }
-                if !sg.local_disk_slow && sg.pending_claim.is_none() && sg.replica.machine().owner_term != sg.replica.term() && sg.replica.machine().founded && sg.replica.machine().closed_at_index.is_none() {
-                    let machine = sg.replica.machine();
+                if sg.local_disk_slow {
+                    mutated |= sg.membership.yield_stalled_log(replica, |peer| self.executors.get(&peer) == Some(&true)).unwrap_or(false);
+                }
+                if !sg.local_disk_slow
+                    && sg.pending_claim.is_none()
+                    && replica.machine().owner_term != replica.term()
+                    && replica.machine().founded
+                    && replica.machine().closed_at_index.is_none()
+                {
+                    let machine = replica.machine();
                     let owner = node_id(&machine.leader_name);
                     let requested = machine.native_move.as_ref().is_some_and(|m| !m.ready && !m.cancel && m.epoch == machine.epoch && m.target == self.me);
-                    let disk = sg.replica.disk_is_slow(owner);
+                    let disk = replica.disk_is_slow(owner);
                     let remembered_loss = sg.lost_owner == Some(owner);
-                    let automatic=machine.published() && machine.policy.unwrap_or_default().auto_failover;
-                    let observed=sg.process_verdict(owner);
-                    let lost=observed.is_some_and(|(_,lost)|lost);
-                    let confirmed=if !requested && owner!=self.my_id && automatic && let Some((run,true))=observed {
-                        sg.corroborated_loss(session,owner,run,&self.peers,&self.out_tx)
-                    } else {sg.process_round=None;false};
+                    let automatic = machine.published() && machine.policy.unwrap_or_default().auto_failover;
+                    let observed = sg.process_verdict(replica, owner);
+                    let lost = observed.is_some_and(|(_, lost)| lost);
+                    let confirmed = if !requested && owner != self.my_id && automatic && let Some((run, true)) = observed {
+                        sg.corroborated_loss(replica, session, owner, run, &self.peers, &self.out_tx)
+                    } else {
+                        sg.process_round = None;
+                        false
+                    };
                     if requested || confirmed {
                         sg.wanted_learners.extend(self.peers.keys().copied().filter(|id| *id != self.my_id));
-                        let proof=sg.process_round.as_ref().filter(|_|confirmed).map(|r|r.certificate(self.my_id));
-                        if sg.propose_claim(session, &self.me, self.my_id,proof) {
+                        let proof = sg.process_round.as_ref().filter(|_| confirmed).map(|r| r.certificate(self.my_id));
+                        if sg.propose_claim(replica, session, &self.me, self.my_id, proof, all_v3_initial) {
                             tracing::info!(%session, new_leader = %self.me, previous_owner = owner, term, requested, remembered_loss, ?observed, disk_slow = disk, "proposed transfer of session execution");
                         }
                     } else if owner == self.my_id {
                         // Once quorum loss or restart fenced the old provider, a fresh
                         // execution epoch is required even when the same node wins again.
                         if sg.held_owner != Some(owner) || lost || remembered_loss {
-                            sg.propose_claim(session,&self.me,self.my_id,None);
-                        } else if sg.reaffirm_term != Some(term) && sg.ownership_command(session,&self.me,true,None).is_ok() {
+                            sg.propose_claim(replica, session, &self.me, self.my_id, None, all_v3_initial);
+                        } else if sg.reaffirm_term != Some(term) && sg.ownership_command(replica, session, &self.me, true, None, all_v3_initial).is_ok() {
                             sg.reaffirm_term = Some(term);
                         }
                     } else if !lost {
                         sg.held_owner = Some(owner);
-                        if !disk && self.executors.get(&owner)==Some(&true) && sg.membership.can_receive_lead(owner) && sg.replica.applied().term == term && sg.replica.caught_up(owner) && sg.replica.configuration().voters.contains(&owner) {
-                            leadership_output=sg.replica.transfer(owner).is_ok();
+                        if !disk
+                            && self.executors.get(&owner) == Some(&true)
+                            && sg.membership.can_receive_lead(owner)
+                            && replica.applied().term == term
+                            && replica.caught_up(owner)
+                            && replica.configuration().voters.contains(&owner)
+                        {
+                            mutated |= replica.transfer(owner).is_ok();
                         }
                     }
                 }
-            } else {
+            } else if sg.was_leader && lid != self.my_id {
                 // Step down detection covers BOTH seeing a new leader (`lid != my_id`) AND losing
                 // quorum while partitioned (`check_quorum` steps the isolated leader down to follower
                 // with `lid == 0` so its harness is fenced immediately instead of accepting work!).
-                if sg.was_leader && lid != self.my_id {
-                    sg.was_leader = false;
-                    sg.changing = None;
-                    if !sg.replica.machine().founded { sg.founding_epoch = None; }
-                    sg.pending_claim = None;
-                    let new_leader = if lid != 0 {
-                        self.peers.get(&lid).cloned().unwrap_or_else(|| sg.replica.machine().leader_name.clone())
-                    } else {
-                        String::new()
-                    };
-                    let new_epoch = sg.replica.machine().epoch;
-                    if !sg.pending_proposals.is_empty() {
-                        let dropped = u64::try_from(sg.pending_proposals.len()).unwrap_or(u64::MAX);
-                        let released: usize = sg.pending_proposals.drain(..).map(|p| p.reserved_bytes).sum();
-                        release_admission(&self.admission, released);
-                        crate::metrics::convo_raft().dropped_proposals.add(dropped);
-                    }
-                    release_admission(&self.admission, sg.credits.drain().map(|(_, bytes)| bytes).sum());
-                    for (_, tx) in sg.commit_waiters.drain() {
-                        let _ = tx.send(Err(anyhow::anyhow!("lost Raft leadership before commit for {session}")));
-                    }
-                    tracing::info!(%session, %new_leader, new_epoch, term = sg.replica.term(), "stepped down from conversation Raft leadership; fencing stale local ownership");
-                    failovers.push(FailoverEvent::LostLeadership {
-                        session: session.clone(),
-                        new_epoch,
-                        new_leader,
-                        term: sg.replica.term(),
-                    });
-                }
-            }
-            if sg.replica.is_leader() {
-                let mut mutated=leadership_output;
-                let term = sg.replica.term();
-                let all_members_v2 = {
-                    let conf = sg.replica.configuration();
-                    conf.voters
-                        .iter()
-                        .chain(conf.learners.iter()).chain(&conf.voters_outgoing).chain(&conf.learners_next)
-                        .all(|id| *id == self.my_id || self.v2_peers.contains(id))
+                sg.was_leader = false;
+                sg.changing = None;
+                if !replica.machine().founded { sg.founding_epoch = None; }
+                sg.pending_claim = None;
+                let new_leader = if lid != 0 {
+                    self.peers.get(&lid).cloned().unwrap_or_else(|| replica.machine().leader_name.clone())
+                } else {
+                    String::new()
                 };
-                // Handle every hyper-durable ReplicaError variant per `docs/durable.md`:
-                // `Refused`, `Stalled`, `Budget`, and `Marked` are transient (keep rows queued!);
-                // `Stalled` immediately kicks off compaction to free WAL room; `Fenced` reopens
-                // the replica from durable state without discarding queued proposals.
+                let new_epoch = replica.machine().epoch;
+                if !sg.pending_proposals.is_empty() {
+                    let dropped = u64::try_from(sg.pending_proposals.len()).unwrap_or(u64::MAX);
+                    let released: usize = sg.pending_proposals.drain(..).map(|p| p.reserved_bytes).sum();
+                    release_admission(&self.admission, released);
+                    crate::metrics::convo_raft().dropped_proposals.add(dropped);
+                }
+                release_admission(&self.admission, sg.credits.drain().map(|(_, bytes)| bytes).sum());
+                for (_, tx) in sg.commit_waiters.drain() {
+                    let _ = tx.send(Err(anyhow::anyhow!("lost Raft leadership before commit for {session}")));
+                }
+                tracing::info!(%session, %new_leader, new_epoch, term = replica.term(), "stepped down from conversation Raft leadership; fencing stale local ownership");
+                failovers.push(FailoverEvent::LostLeadership {
+                    session: session.clone(),
+                    new_epoch,
+                    new_leader,
+                    term: replica.term(),
+                });
+            }
+
+            let mut hit_fenced = false;
+            if replica.is_leader() {
+                let term = replica.term();
+                let conf = replica.configuration();
+                let all_members_v2 = conf
+                    .voters
+                    .iter()
+                    .chain(conf.learners.iter())
+                    .chain(&conf.voters_outgoing)
+                    .chain(&conf.learners_next)
+                    .all(|id| *id == self.my_id || self.v2_peers.contains(id));
+                let all_members_v3 = conf
+                    .voters
+                    .iter()
+                    .chain(conf.learners.iter())
+                    .chain(&conf.voters_outgoing)
+                    .chain(&conf.learners_next)
+                    .all(|id| *id == self.my_id || self.v3_peers.contains(id))
+                    && sg
+                        .wanted_learners
+                        .iter()
+                        .filter(|id| !self.unreachable_peers.contains(id))
+                        .all(|id| *id == self.my_id || self.v3_peers.contains(id));
+
                 while let Some(item) = sg.pending_proposals.front_mut() {
                     if item.reserved_bytes != 0 && item.commit_tag.is_none() {
                         item.commit_tag = Some(CommitTag::new(self.my_id, term));
                     }
-                    if item.needs_chunking() && !all_members_v2 {
-                        tracing::warn!(%session, "refusing WireEntry::Part oversized row because a member does not advertise convo-raft-v2");
+                    if item.is_v3() && !all_members_v3
+                        && let Err(e) = item.downgrade_to_json()
+                    {
+                        tracing::error!(%session, error = %format!("{e:#}"), "downgrading KCE3 proposal to legacy JSON failed");
+                        if let Some(popped) = sg.pending_proposals.pop_front() {
+                            release_admission(&self.admission, popped.reserved_bytes);
+                            if let Some(tag) = popped.commit_tag
+                                && let Some(tx) = sg.commit_waiters.remove(&tag)
+                            {
+                                let _ = tx.send(Err(e));
+                            }
+                        }
+                        crate::metrics::convo_raft().dropped_proposals.inc();
+                        continue;
+                    }
+                    if item.needs_chunking() && !(all_members_v3 || all_members_v2) {
+                        tracing::warn!(%session, "refusing oversized chunked row because a member does not advertise convo-raft-v2 or convo-raft-v3");
                         if let Some(popped) = sg.pending_proposals.pop_front() {
                             release_admission(&self.admission, popped.reserved_bytes);
                             if let Some(tag) = popped.commit_tag
@@ -4808,7 +6563,8 @@ impl Owner {
                         crate::metrics::convo_raft().dropped_proposals.inc();
                         continue;
                     }
-                    let (frame, frame_tag) = match item.next_frame(term) {
+                    let use_v3_chunks = all_members_v3;
+                    let (frame, frame_tag) = match item.next_frame(term, use_v3_chunks) {
                         Ok(frame) => frame,
                         Err(e) => {
                             tracing::error!(%session, error = %format!("{e:#}"), "encoding queued Raft proposal chunk failed");
@@ -4824,12 +6580,16 @@ impl Owner {
                             continue;
                         }
                     };
+                    let frame_is_v3 = is_v3_entry(&frame);
+                    let frame_is_v2_chunk = !use_v3_chunks && item.needs_chunking();
                     let ctx = frame_tag.map_or_else(Vec::new, CommitTag::context);
-                    match sg.replica.propose(ctx, frame) {
+                    match replica.propose(ctx, frame) {
                         Ok(()) => {
-                            sg.v2_suffix |= item.needs_chunking();
+                            sg.v2_suffix |= frame_is_v2_chunk;
+                            sg.v3_suffix |= frame_is_v3;
                             if item.advance() && let Some(popped) = sg.pending_proposals.pop_front()
-                                && let Some(tag) = popped.commit_tag && popped.reserved_bytes != 0 {
+                                && let Some(tag) = popped.commit_tag && popped.reserved_bytes != 0
+                            {
                                 sg.credits.insert(tag, popped.reserved_bytes);
                             }
                             mutated = true;
@@ -4837,7 +6597,7 @@ impl Owner {
                         Err(ReplicaError::Refused(_) | ReplicaError::Budget(_) | ReplicaError::Marked) => break,
                         Err(ReplicaError::Stalled) => {
                             crate::metrics::convo_raft().stalled_events.inc();
-                            if !sg.snapshot_building && sg.snapshot_free() {
+                            if !sg.snapshot_building && sg.snapshot_free(replica) {
                                 snapshot_requests.push((session.clone(), 0));
                             }
                             break;
@@ -4853,21 +6613,51 @@ impl Owner {
                     fenced_sessions.push(session.clone());
                     continue;
                 }
-                let failover = sg.replica.machine().policy.unwrap_or_default().auto_failover && sg.genesis_quorum(self.my_id);
-                let (proposed_change, learner_joined) = reconcile_learners(sg, &self.unreachable_peers, &self.v2_peers, &self.executors, failover);
+                let failover = replica.machine().policy.unwrap_or_default().auto_failover && sg.genesis_quorum(replica, self.my_id);
+                let (proposed_change, learner_joined) = reconcile_learners(sg, replica, &self.unreachable_peers, &self.v2_peers, &self.v3_peers, &self.executors, failover);
                 if proposed_change {
                     mutated = true;
                 }
                 if learner_joined {
-                    let _ = sg.replica.beat();
+                    let _ = replica.beat();
                     mutated = true;
                 }
-                // CP-T3.2. The old leader gives up a hand-over once an event shows its target can't
-                // take the lead, by the test that admitted the hand-over (`Input::Transfer`) and the
-                // detector's verdict, and commits that it did, so every member and whoever waits on
-                // it learns. While the target stays eligible, the attempt is made again.
-                let machine = sg.replica.machine();
-                let pending = machine.native_move.clone().filter(|m| !m.leadership_only && !m.cancel && !m.ready && m.epoch == machine.epoch && m.target != self.me);
+                // If any reachable member (enrolled voter/learner/outgoing OR wanted learner) does
+                // not speak v3 while an uncompacted v3 suffix exists in the WAL, compact down to a
+                // compatible JSON snapshot so an enrolled peer rolled back to v2 catches up cleanly
+                // instead of stalling at `emit_raft_messages`.
+                let needs_v3 = sg.v3_suffix || replica.machine().v3_through > sg.compacted;
+                let has_reachable_non_v3 = {
+                    let conf = replica.configuration();
+                    conf.voters
+                        .iter()
+                        .chain(conf.learners.iter())
+                        .chain(&conf.voters_outgoing)
+                        .chain(&conf.learners_next)
+                        .chain(sg.wanted_learners.iter())
+                        .any(|m| *m != self.my_id && !self.unreachable_peers.contains(m) && !self.v3_peers.contains(m))
+                };
+                if needs_v3
+                    && !sg.compacting
+                    && !sg.snapshot_building
+                    && sg.snapshot_free(replica)
+                    && replica.machine().in_flight_parts.is_empty()
+                    && replica.applied().index > sg.compacted
+                    && sg.pending_proposals.is_empty()
+                    && sg.writes_out == 0
+                    && has_reachable_non_v3
+                {
+                    snapshot_requests.push((session.clone(), 0));
+                }
+
+                // CP-T3.2. The old leader gives up a hand-over (native move OR leadership-only
+                // transfer) once an event shows its target can't take the lead, and commits that
+                // it did so every member and waiter learns and `machine.native_move` never wedges.
+                let machine = replica.machine();
+                if machine.native_move.is_none() {
+                    sg.abandon_term = None;
+                }
+                let pending = machine.native_move.clone().filter(|m| !m.cancel && !m.ready && m.epoch == machine.epoch && m.target != self.me);
                 if let Some(m) = pending
                     && machine.leader_name == self.me && machine.owner_term == term && sg.abandon_term != Some(term) && sg.pending_claim.is_none() && !sg.local_disk_slow
                 {
@@ -4878,178 +6668,278 @@ impl Owner {
                         else if sg.membership.refuses_lead(target) { Some("the detector suspects it, saw it stop, or finds its disk slow") }
                         else { None };
                     if let Some(why) = why {
-                        let given_up = MoveIntent { leadership_only: false, cancel: true, ready: false, epoch: m.epoch, target: m.target.clone(), digest: m.digest };
-                        if sg.ownership_command(session, &self.me, false, Some(given_up)).is_ok() {
+                        let given_up = MoveIntent { leadership_only: m.leadership_only, cancel: true, ready: false, epoch: m.epoch, target: m.target.clone(), digest: m.digest };
+                        if sg.ownership_command(replica, session, &self.me, false, Some(given_up), all_members_v3).is_ok() {
                             sg.abandon_term = Some(term);
                             mutated = true;
-                            tracing::info!(%session, target = %m.target, why, "gave up the session's hand-over");
+                            if m.leadership_only {
+                                finished_transfers.push(session.clone());
+                            }
+                            tracing::info!(%session, target = %m.target, why, leadership_only = m.leadership_only, "gave up the session's hand-over");
                         }
                     }
                 }
                 // The committed move survives a source restart or a timeout-now that
                 // arrived before the destination could measure its first election.
                 if !self.transfers.contains_key(session)
-                    && let Some(intent) = sg.replica.machine().native_move.as_ref()
-                    && intent.epoch == sg.replica.machine().epoch && !intent.cancel && !intent.ready
-                    && intent.target != self.me && sg.replica.machine().leader_name == self.me
+                    && sg.abandon_term != Some(term)
+                    && let Some(intent) = replica.machine().native_move.as_ref()
+                    && intent.epoch == replica.machine().epoch && !intent.cancel && !intent.ready
+                    && intent.target != self.me && replica.machine().leader_name == self.me
                 {
                     let target = node_id(&intent.target);
-                    if self.peers.get(&target) == Some(&intent.target) && self.executors.get(&target)==Some(&true) {
+                    if self.peers.get(&target) == Some(&intent.target)
+                        && !self.unreachable_peers.contains(&target)
+                        && self.executors.get(&target) == Some(&true)
+                        && !sg.membership.refuses_lead(target)
+                    {
                         sg.wanted_learners.insert(target);
-                        self.transfers.insert(session.clone(),(target, (!intent.leadership_only).then(||intent.digest.clone())));
+                        self.transfers.insert(session.clone(), (target, (!intent.leadership_only).then(|| intent.digest.clone())));
+                        self.shared.lock().active_transfers.insert(session.clone());
                     }
                 }
                 let transferring = self.transfers.get(session).and_then(|(node, digest)| {
-                    if digest.as_ref().is_some_and(|d| sg.replica.machine().native_move.as_ref().is_none_or(|m| &m.digest != d)) {
+                    let stale_digest = digest.as_ref().is_some_and(|d| replica.machine().native_move.as_ref().is_none_or(|m| &m.digest != d));
+                    let target_ineligible = digest.is_none()
+                        && (self.unreachable_peers.contains(node)
+                            || self.executors.get(node) != Some(&true)
+                            || sg.membership.refuses_lead(*node));
+                    if stale_digest || target_ineligible {
                         finished_transfers.push(session.clone());
                         None
-                    } else if digest.is_some() || sg.replica.machine().native_move.as_ref().is_some_and(|m|
-                        m.leadership_only && m.epoch == sg.replica.machine().epoch && node_id(&m.target) == *node) { Some(*node) } else { None }
+                    } else if digest.is_some()
+                        || replica.machine().native_move.as_ref().is_some_and(|m| {
+                            m.leadership_only && m.epoch == replica.machine().epoch && node_id(&m.target) == *node
+                        })
+                    {
+                        Some(*node)
+                    } else {
+                        None
+                    }
                 });
                 if let Some(target_id) = transferring
                     && !self.unreachable_peers.contains(&target_id)
-                    && self.executors.get(&target_id)==Some(&true)
-                    && sg.membership.can_receive_lead(target_id)
-                    && sg.replica.caught_up(target_id)
+                    && self.executors.get(&target_id) == Some(&true)
+                    && (!sg.membership.has_detector() || sg.membership.can_receive_lead(target_id))
+                    && replica.caught_up(target_id)
                 {
-                    if sg.replica.configuration().voters.contains(&target_id) {
+                    if replica.configuration().voters.contains(&target_id) {
                         // Raft suppresses duplicates while this transfer is in flight.
                         // Its measured deadline reopens the attempt on a lost packet.
-                        if sg.replica.transfer(target_id).is_ok() { mutated = true; }
-                    } else if sg.changing.is_none() && sg.replica.configuration().learners.contains(&target_id)
-                        && sg.replica.change(Vec::new(), &conf_change(target_id, ConfChangeType::AddNode)).is_ok()
+                        if replica.transfer(target_id).is_ok() { mutated = true; }
+                    } else if sg.changing.is_none()
+                        && replica.configuration().learners.contains(&target_id)
+                        && replica.change(Vec::new(), &conf_change(target_id, ConfChangeType::AddNode)).is_ok()
                     {
                         sg.changing = Some((target_id, true, Instant::now()));
                         mutated = true;
                     }
                 }
-                if mutated {
-                    match drive_one(
-                        session,
-                        sg,
-                        now,
-                        &self.peers,
-                        &self.v2_peers,
-                        self.local_exec,
-                        &mut output,
-                        &mut committed_tags,
-                        &self.out_tx,
-                        &mut snap_bundles,
-                        &mut failed_snapshots,
-                        &mut next_wire_id,
-                    ) {
-                        Ok(_c) => {
-                            #[cfg(test)]
-                            {
-                                chunks_sent = chunks_sent.saturating_add(_c);
-                            }
-                            settle_committed_tags(session, sg, &mut committed_tags, &mut failovers, &self.admission);
-                        }
-                        Err(ReplicaError::Fenced(_)) => {
-                            fenced_sessions.push(session.clone());
-                            continue;
-                        }
-                        Err(_) => {}
-                    }
-                }
             }
+            if mutated {
+                follow_up_handles.push(handle);
+            }
+        }
+
+        // Phase 3: Immediately drive any replicas mutated during Phase 2 so proposals, conf changes,
+        // campaigns, and transfers flush to WAL and emit wire messages in the same pass.
+        if !follow_up_handles.is_empty() {
+            for handle in follow_up_handles {
+                self.arenas.schedule(handle);
+            }
+            self.run_drr_turns(
+                now,
+                &mut output,
+                &mut turn_items,
+                &mut touched,
+                &mut fenced_sessions,
+                &mut snapshot_requests,
+                &mut failovers,
+                &mut snap_bundles,
+                &mut failed_snapshots,
+            );
+        }
+
+        let fenced_set: HashSet<String> = fenced_sessions.iter().cloned().collect();
+        let all_touched: Vec<String> = touched.iter().cloned().collect();
+
+        // Phase 4: Compaction checks, founding barriers, publication seals, waiter answers, and dirty tracking.
+        for session in &all_touched {
+            if fenced_set.contains(session) {
+                continue;
+            }
+            let Some(sg_ref) = self.groups.get(session) else { continue };
+            let handle = sg_ref.handle;
+            let Some(replica_ref) = self.arenas.get(handle) else { continue };
+            if replica_ref.fenced().is_some() {
+                fenced_sessions.push(session.clone());
+                continue;
+            }
+            let all_members_v3 = self.group_all_v3(sg_ref, replica_ref);
+            let Some(sg) = self.groups.get_mut(session) else { continue };
+            let Some(replica) = self.arenas.get_mut(handle) else { continue };
+            let before = sg.before_drive.take().unwrap_or_else(|| {
+                let conf = replica.configuration();
+                ObservedBefore {
+                    applied: replica.applied().index,
+                    term: replica.term(),
+                    leader: replica.leader(),
+                    epoch: replica.machine().epoch,
+                    owned_before: replica.machine().founded && replica.machine().leader_name == self.me,
+                    voters_len: conf.voters.len(),
+                    learners_len: conf.learners.len(),
+                }
+            });
+
             if sg.compacting && sg.writes_out == 0 {
-                if let Ok((base, last)) = sg.replica.log().bounds() {
+                let mut v2_cleared = false;
+                let mut v3_cleared = false;
+                if let Ok((base, last)) = replica.log().bounds() {
                     sg.compacted = base.index;
-                    if sg.credits.is_empty() && sg.replica.applied().index >= last && sg.replica.machine().chunked_through <= base.index {
-                        sg.v2_suffix = false;
+                    if sg.credits.is_empty() && replica.applied().index >= last {
+                        if sg.v2_suffix && replica.machine().chunked_through <= base.index {
+                            sg.v2_suffix = false;
+                            v2_cleared = true;
+                        }
+                        if sg.v3_suffix && replica.machine().v3_through <= base.index {
+                            sg.v3_suffix = false;
+                            v3_cleared = true;
+                        }
                     }
                 }
                 sg.compacting = false;
+                if (v2_cleared || v3_cleared) && replica.is_leader() {
+                    // Unpause reachable legacy peers whose append probes were dropped before
+                    // compaction cleared the incompatible v2/v3 log suffix so they immediately
+                    // receive the compacted snapshot.
+                    let legacy_peers: Vec<u64> = replica
+                        .peers()
+                        .filter(|p| {
+                            *p != self.my_id
+                                && !self.unreachable_peers.contains(p)
+                                && ((v2_cleared && !self.v2_peers.contains(p)) || (v3_cleared && !self.v3_peers.contains(p)))
+                        })
+                        .collect();
+                    if !legacy_peers.is_empty() {
+                        for pid in legacy_peers {
+                            let _ = replica.report_unreachable(pid);
+                        }
+                        let _ = replica.beat();
+                        self.scheduled.insert(session.clone());
+                    }
+                }
             }
             // Schedule off-thread snapshot + compaction when WAL retention reaches `sync::disk::due`
-            // AND compacting with `keep` will genuinely advance `sg.compacted` (eliminating
-            // no-progress snapshot loops on small/fresh sessions).
-            if !sg.compacting && !sg.snapshot_building
-                && sg.snapshot_free()
-                && sg.replica.machine().in_flight_parts.is_empty()
-                && crate::sync::disk::due(&sg.replica, sg.compacted)
-                && sg.replica.applied().index > sg.compacted
-                && (sg.replica.is_stalled() || (sg.pending_proposals.is_empty() && sg.writes_out == 0))
+            // AND compacting with `keep` will genuinely advance `sg.compacted`.
+            if !sg.compacting
+                && !sg.snapshot_building
+                && sg.snapshot_free(replica)
+                && replica.machine().in_flight_parts.is_empty()
+                && crate::sync::disk::due(replica, sg.compacted)
+                && replica.applied().index > sg.compacted
+                && (replica.is_stalled() || (sg.pending_proposals.is_empty() && sg.writes_out == 0))
             {
-                let keep = crate::sync::disk::keep(&sg.replica, sg.compacted);
-                let can_advance = sg.replica.is_stalled() || sg.replica.applied().index.saturating_sub(keep) > sg.compacted;
+                let keep = crate::sync::disk::keep(replica, sg.compacted);
+                let can_advance = replica.is_stalled() || replica.applied().index.saturating_sub(keep) > sg.compacted;
                 if can_advance {
                     snapshot_requests.push((session.clone(), keep));
                 }
             }
-            let lid = sg.replica.leader();
-            if self.transfers.get(session).is_some_and(|(t,_)| lid == *t || !sg.replica.is_leader()) {
+            let lid = replica.leader();
+            if self.transfers.get(session).is_some_and(|(t, _)| lid == *t || !replica.is_leader()) {
                 finished_transfers.push(session.clone());
             }
-            if owned_before && sg.replica.machine().leader_name != self.me && sg.replica.machine().epoch > before_epoch {
+            if before.owned_before && replica.machine().leader_name != self.me && replica.machine().epoch > before.epoch {
                 failovers.push(FailoverEvent::LostLeadership {
-                    session: session.clone(), new_epoch: sg.replica.machine().epoch,
-                    new_leader: sg.replica.machine().leader_name.clone(), term: sg.replica.term(),
+                    session: session.clone(),
+                    new_epoch: replica.machine().epoch,
+                    new_leader: replica.machine().leader_name.clone(),
+                    term: replica.term(),
                 });
             }
             // Mark session dirty for incremental `publish_shared()` only if observable status changed.
-            let conf = sg.replica.configuration();
-            if sg.replica.applied().index != before_applied
-                || sg.replica.term() != before_term
-                || lid != before_leader
-                || sg.replica.machine().epoch != before_epoch
-                || conf.voters.len() != before_voters_len
-                || conf.learners.len() != before_learners_len
+            let conf = replica.configuration();
+            if replica.applied().index != before.applied
+                || replica.term() != before.term
+                || lid != before.leader
+                || replica.machine().epoch != before.epoch
+                || conf.voters.len() != before.voters_len
+                || conf.learners.len() != before.learners_len
             {
                 self.dirty_sessions.insert(session.clone());
             }
-            if sg.replica.machine().closed_at_index.is_some() { self.closed.insert(session.clone()); } else { self.closed.remove(session); }
+            if replica.machine().closed_at_index.is_some() { self.closed.insert(session.clone()); } else { self.closed.remove(session); }
             // Answer any `open_leader` waiters once election + initial rows are durably flushed to WAL.
-            let founding_barrier = sg.replica.machine().founding_barrier;
-            let voters = sg.replica.configuration().voters.len();
+            let founding_barrier = replica.machine().founding_barrier;
+            let voters = replica.configuration().voters.len();
             let formed = match founding_barrier {
-                FoundingBarrier::VotingFleet => voters >= sg.replica.machine().policy.unwrap_or_default().voters(),
+                FoundingBarrier::VotingFleet => voters >= replica.machine().policy.unwrap_or_default().voters(),
                 FoundingBarrier::RemoteCopy => voters > 1,
                 FoundingBarrier::Local => false,
             };
-            // The final configuration is applied locally after leaving joint consensus. A
-            // chartered incoming majority must confirm its durable commit through that point.
-            // An offline third voter can catch up when it returns.
-            let known = formed && sg.replica.configuration().voters_outgoing.is_empty() && (sg.replica.configuration_known() || {
-                let through = sg.replica.applied().index;
-                let term = sg.replica.term();
-                sg.replica.is_leader() && sg.replica.machine().genesis.as_ref().is_some_and(|g| g.charter.is_some())
-                    && sg.replica.configuration().voters.iter().filter(|member| {
-                        if **member == self.my_id { sg.replica.durable_commit() >= through }
+            // The final configuration is applied locally after leaving joint consensus. An
+            // enrolled incoming majority must confirm its durable commit through that point;
+            // an offline/partitioned third voter can catch up when it returns.
+            let known = formed && replica.configuration().voters_outgoing.is_empty() && (replica.configuration_known() || {
+                let through = replica.applied().index;
+                let term = replica.term();
+                replica.is_leader() && replica.machine().genesis.as_ref().is_some_and(|g| !g.members.is_empty())
+                    && replica.configuration().voters.iter().filter(|member| {
+                        if **member == self.my_id { replica.durable_commit() >= through }
                         else { sg.founding_voter_commits.get(*member).is_some_and(|(t, index)| *t == term && *index >= through) }
                     }).count() > voters / 2
             });
             if known {
-                sg.replica.machine_mut().founding_barrier = FoundingBarrier::Local;
-                if sg.replica.machine_mut().save_checkpoint().is_err() {
-                    sg.replica.machine_mut().founding_barrier = founding_barrier;
+                replica.machine_mut().founding_barrier = FoundingBarrier::Local;
+                if replica.machine_mut().save_checkpoint().is_err() {
+                    replica.machine_mut().founding_barrier = founding_barrier;
                     fenced_sessions.push(session.clone());
                     continue;
                 }
                 sg.founding_voter_commits.clear();
             }
-            let replicated = sg.receipt_frontier();
-            let machine = sg.replica.machine();
-            if sg.genesis_quorum(self.my_id) && sg.replica.is_leader() && machine.owner_term == sg.replica.term() && machine.leader_name == self.me
-                && machine.founding_index.is_some_and(|at| at <= replicated) && sg.sealing_term != Some(sg.replica.term()) {
+            let replicated = sg.receipt_frontier(replica);
+            let machine = replica.machine();
+            if sg.genesis_quorum(replica, self.my_id)
+                && replica.is_leader()
+                && machine.owner_term == replica.term()
+                && machine.leader_name == self.me
+                && machine.founding_index.is_some_and(|at| at <= replicated)
+                && sg.sealing_term != Some(replica.term())
+            {
                 let mut witnesses = sg.genesis_witnesses.clone();
                 if machine.genesis.as_ref().is_some_and(|g| machine.name_vote == Some(g.digest) && g.members.binary_search(&self.my_id).is_ok()) { witnesses.insert(self.my_id); }
-                let publication = ConvoEntry { process_loss:None, owner_run:None, reaffirm: false, seal_voters: machine.genesis.as_ref().filter(|g| g.charter.is_some()).map(|g| g.members.clone()).unwrap_or_default(), genesis_charter: machine.genesis.as_ref().and_then(|g| g.charter), genesis_members: witnesses.into_iter().collect(), seal: machine.genesis.as_ref().map(|g| g.digest), opening: Some(true), session: session.clone(), leader: self.me.clone(), epoch: machine.epoch, rows: Vec::new(), policy: None, claim_from: None, native_move: None };
-                if let Ok(encoded) = serde_json::to_vec(&publication) {
+                let publication = ConvoEntry {
+                    process_loss: None,
+                    owner_run: None,
+                    reaffirm: false,
+                    seal_voters: machine.genesis.as_ref().filter(|g| g.charter.is_some()).map(|g| g.members.clone()).unwrap_or_default(),
+                    genesis_charter: machine.genesis.as_ref().and_then(|g| g.charter),
+                    genesis_members: witnesses.into_iter().collect(),
+                    seal: machine.genesis.as_ref().map(|g| g.digest),
+                    opening: Some(true),
+                    session: session.clone(),
+                    leader: self.me.clone(),
+                    epoch: machine.epoch,
+                    rows: Vec::new(),
+                    policy: None,
+                    claim_from: None,
+                    native_move: None,
+                };
+                if let Ok(encoded) = encode_convo_entry(&publication, all_members_v3) {
                     let mut proof = PendingProposal::from_entry(encoded);
-                    proof.commit_tag = Some(CommitTag::new(self.my_id, sg.replica.term()));
+                    proof.commit_tag = Some(CommitTag::new(self.my_id, replica.term()));
                     sg.pending_proposals.push_front(proof);
-                    sg.sealing_term = Some(sg.replica.term());
-                    sg.waker.wake_by_ref();
+                    sg.sealing_term = Some(replica.term());
+                    self.scheduled.insert(session.clone());
                 }
             }
             let published = machine.published();
             // Applies arrive in log-index order. A delayed cross-machine receipt retains its
             // original admission credit; a partition cannot build an uncharged waiter list.
-            let blocked = unconfirmable(sg, self.my_id, &self.peers, &self.executors, &self.unreachable_peers);
-            while let Some(&(tag,index,charge)) = sg.applied_waiters.front() {
-                let current = sg.replica.is_leader() && tag.term == sg.replica.term();
+            let blocked = unconfirmable(sg, replica, self.my_id, &self.peers, &self.executors, &self.unreachable_peers);
+            while let Some(&(tag, index, charge)) = sg.applied_waiters.front() {
+                let current = replica.is_leader() && tag.term == replica.term();
                 let success = published && current && index <= replicated;
                 if !success && current && sg.commit_waiters.contains_key(&tag) && blocked.is_none() { break; }
                 sg.applied_waiters.pop_front();
@@ -5059,11 +6949,20 @@ impl Owner {
                 }
             }
             if !sg.open_waiters.is_empty() {
-                let ready = !sg.local_disk_slow && published && replicated >= sg.replica.applied().index && sg.replica.is_leader() && sg.replica.machine().owner_term == sg.replica.term() && sg.replica.machine().founded && sg.replica.machine().leader_name == self.me && sg.pending_claim.is_none() && sg.pending_proposals.is_empty() && sg.writes_out == 0;
-                let conflict = sg.conflicting_names();
-                let taken = sg.replica.machine().founded && sg.replica.machine().leader_name != self.me;
+                let ready = !sg.local_disk_slow
+                    && published
+                    && replicated >= replica.applied().index
+                    && replica.is_leader()
+                    && replica.machine().owner_term == replica.term()
+                    && replica.machine().founded
+                    && replica.machine().leader_name == self.me
+                    && sg.pending_claim.is_none()
+                    && sg.pending_proposals.is_empty()
+                    && sg.writes_out == 0;
+                let conflict = sg.conflicting_names(replica);
+                let taken = replica.machine().founded && replica.machine().leader_name != self.me;
                 if ready || conflict || taken || blocked.is_some() {
-                    let st = group_status(session, &self.me, self.my_id, sg, &self.peers);
+                    let st = group_status(session, &self.me, self.my_id, sg, replica, &self.peers);
                     for waiter in sg.open_waiters.drain(..) {
                         let historical = !published && machine.genesis.as_ref().is_some_and(|g| g.charter.is_none()) && machine.names.read().active.as_ref().is_some_and(|c| c.reserved.contains(session));
                         let answer = if ready { Ok(st.clone()) } else if conflict {
@@ -5071,16 +6970,18 @@ impl Owner {
                         } else if historical {
                             Err(anyhow::anyhow!("reserved session {session} has no completed proof; reconnect the original registrar and selected node, or restore their original WAL checkpoints"))
                         } else if taken {
-                            Err(anyhow::anyhow!("{} took ownership of session {session} first", sg.replica.machine().leader_name))
-                        } else { Err(anyhow::anyhow!("session ownership can't be confirmed: {} (leader {}, term {}, applied {}, epoch {}, founded {})", blocked.unwrap_or_default(), st.leader_id, st.term, st.applied, st.epoch, sg.replica.machine().founded)) };
+                            Err(anyhow::anyhow!("{} took ownership of session {session} first", replica.machine().leader_name))
+                        } else {
+                            Err(anyhow::anyhow!("session ownership can't be confirmed: {} (leader {}, term {}, applied {}, epoch {}, founded {})", blocked.unwrap_or_default(), st.leader_id, st.term, st.applied, st.epoch, replica.machine().founded))
+                        };
                         self.open_answers.push((waiter.reply.clone(), answer));
                     }
                 }
             }
         }
-        for id in &scheduled {
-            if let Some(weight) = self.groups.get(id).map(|g|g.blocked_proof).filter(|n|*n>0) { self.waiting_output.insert(id.clone(),weight); }
-            if let Err(e)=self.link_group(id,false) { tracing::warn!(session=%id,%e,"session liveness membership deferred"); }
+        for id in &all_touched {
+            if let Some(weight) = self.groups.get(id).map(|g| g.blocked_proof).filter(|n| *n > 0) { self.waiting_output.insert(id.clone(), weight); }
+            if let Err(e) = self.link_group(id, false) { tracing::warn!(session = %id, %e, "session liveness membership deferred"); }
             self.next_group_wake(id);
         }
         scheduled.clear();
@@ -5088,20 +6989,21 @@ impl Owner {
             scheduled.extend(self.scheduled.drain());
             self.scheduled = scheduled;
         }
-        self.next_wire_id = next_wire_id;
-        #[cfg(test)]
-        {
-            self.wire_chunks_sent = self.wire_chunks_sent.saturating_add(chunks_sent);
-        }
         for s in cleared_backoff {
             self.reopen_attempts.remove(&s);
         }
-        for s in finished_transfers {
-            self.transfers.remove(&s);
+        if !finished_transfers.is_empty() {
+            let mut sh = self.shared.lock();
+            for s in finished_transfers {
+                self.transfers.remove(&s);
+                sh.active_transfers.remove(&s);
+            }
+            sh.changed.notify();
         }
         for (session, to_id) in failed_snapshots {
-            if let Some(sg) = self.groups.get_mut(&session)
-                && let Err(ReplicaError::Fenced(_)) = sg.replica.report_snapshot(to_id, false)
+            if let Some(sg) = self.groups.get(&session)
+                && let Some(replica) = self.arenas.get_mut(sg.handle)
+                && let Err(ReplicaError::Fenced(_)) = replica.report_snapshot(to_id, false)
             {
                 fenced_sessions.push(session);
             }
@@ -5119,14 +7021,16 @@ impl Owner {
         // Emit frames round-robin under the transport queue's byte credit. No whole-image fit
         // requirement. A durable append response from the receiver completes the Raft transfer.
         while let Some(mut send) = self.snapshot_sends.pop_front() {
-            let Some(sg) = self.groups.get_mut(&send.session) else { continue };
-            if !sg.replica.is_leader() || sg.replica.term() != send.term { continue; }
+            let Some(sg) = self.groups.get(&send.session) else { continue };
+            let handle = sg.handle;
+            let Some(replica) = self.arenas.get_mut(handle) else { continue };
+            if !replica.is_leader() || replica.term() != send.term { continue; }
             if !send.has_credit(&self.out_tx) { self.snapshot_sends.push_front(send); break; }
             let frame = match send.frame() {
                 Ok(frame) => frame,
                 Err(e) => {
                     tracing::warn!(session = %send.session, peer = send.to_id, %e, "reading staged conversation snapshot failed");
-                    let _ = sg.replica.report_snapshot(send.to_id, false);
+                    let _ = replica.report_snapshot(send.to_id, false);
                     continue;
                 }
             };
@@ -5146,21 +7050,26 @@ impl Owner {
             }
         }
         if (!self.snapshot_sends.is_empty() || !self.waiting_output.is_empty()) && !self.out_tx.is_closed() {
-            self.out_tx.room().on_release(&self.output_place,&self.output_waker);
+            self.out_tx.room().on_release(&self.output_place, &self.output_waker);
             let held = self.out_tx.held();
-            if self.snapshot_sends.front().is_some_and(|send|send.has_credit(&self.out_tx))
-                || self.waiting_output.values().any(|n|held==0 || held.saturating_add(*n)<=self.out_tx.bound()) { self.output_waker.wake_by_ref(); }
+            if self.snapshot_sends.front().is_some_and(|send| send.has_credit(&self.out_tx))
+                || self.waiting_output.values().any(|n| held == 0 || held.saturating_add(*n) <= self.out_tx.bound())
+            {
+                self.output_waker.wake_by_ref();
+            }
         }
     }
 
     fn publish_shared(&mut self) {
         if self.dirty_sessions.is_empty() && self.removed_sessions.is_empty() {
             #[cfg(test)]
-            {
+            if self.wire_chunks_delta != 0 || self.durable_writes_delta != 0 {
                 let mut sh = self.shared.lock();
-                sh.shard_count = self.shards.len();
-                sh.wire_chunks_sent = self.wire_chunks_sent;
-                sh.durable_writes = self.groups.values().map(|g| g.durable_writes).fold(0, u64::wrapping_add);
+                sh.shard_count = self.wal_pool.wal_shard_count();
+                sh.wire_chunks_sent = sh.wire_chunks_sent.saturating_add(self.wire_chunks_delta);
+                sh.durable_writes = sh.durable_writes.wrapping_add(self.durable_writes_delta);
+                self.wire_chunks_delta = 0;
+                self.durable_writes_delta = 0;
             }
             return;
         }
@@ -5168,24 +7077,56 @@ impl Owner {
         let mut custody_changed = !self.removed_sessions.is_empty();
         for s in self.removed_sessions.drain(..) {
             sh.note_custody(&s);
+            sh.wanted_learners.remove(&s);
             if sh.statuses.remove(&s).is_some_and(|old| old.is_leader) {
                 sh.leading_count = sh.leading_count.saturating_sub(1);
             }
         }
         for session in self.dirty_sessions.drain() {
-            let status = self.groups.get(&session).map(|sg| group_status(&session, &self.me, self.my_id, sg, &self.peers)).or_else(|| {
-                self.recovering.contains_key(&session).then(|| {
-                    let last = sh.statuses.get(&session);
-                    GroupStatus { execution_held: false, name_conflict: false, conflicting_start_request: None, recovering: true, founded: last.is_some_and(|s| s.founded), session: session.clone(), node: self.me.clone(), node_id: self.my_id,
-                        native_move_ready: false, native_move_digest: None, abandoned_move: None, is_leader: false, owner: None, leader_id: 0, leader_name: None,
-                        term: last.map_or(0, |s| s.term), epoch: last.map_or(0, |s| s.epoch), applied: last.map_or(0, |s| s.applied),
-                        voters: Vec::new(), learners: Vec::new() }
-                })
-            });
+            if let Some(sg) = self.groups.get(&session) {
+                if sg.wanted_learners.is_empty() {
+                    sh.wanted_learners.remove(&session);
+                } else {
+                    sh.wanted_learners.insert(session.clone(), sg.wanted_learners.clone());
+                }
+            } else {
+                sh.wanted_learners.remove(&session);
+            }
+            let status = self
+                .groups
+                .get(&session)
+                .and_then(|sg| self.arenas.get(sg.handle).map(|replica| group_status(&session, &self.me, self.my_id, sg, replica, &self.peers)))
+                .or_else(|| {
+                    self.recovering.contains_key(&session).then(|| {
+                        let last = sh.statuses.get(&session);
+                        GroupStatus {
+                            execution_held: false,
+                            name_conflict: false,
+                            conflicting_start_request: None,
+                            recovering: true,
+                            founded: last.is_some_and(|s| s.founded),
+                            session: session.clone(),
+                            node: self.me.clone(),
+                            node_id: self.my_id,
+                            native_move_ready: false,
+                            native_move_digest: None,
+                            abandoned_move: None,
+                            is_leader: false,
+                            owner: None,
+                            leader_id: 0,
+                            leader_name: None,
+                            term: last.map_or(0, |s| s.term),
+                            epoch: last.map_or(0, |s| s.epoch),
+                            applied: last.map_or(0, |s| s.applied),
+                            voters: Vec::new(),
+                            learners: Vec::new(),
+                        }
+                    })
+                });
             if let Some(st) = status {
                 let new_lead = st.is_leader;
                 let old = sh.statuses.get(&session);
-                if st.founded && !old.is_some_and(|s|s.founded) && let Some(holds)=sh.start_holds.upgrade(){holds.founded(&session);}
+                if st.founded && !old.is_some_and(|s| s.founded) && let Some(holds) = sh.start_holds.upgrade() { holds.founded(&session); }
                 if old.is_none_or(|old| old.recovering != st.recovering || old.founded != st.founded || old.name_conflict != st.name_conflict || old.execution_held != st.execution_held || old.native_move_digest != st.native_move_digest || old.native_move_ready != st.native_move_ready || old.abandoned_move != st.abandoned_move || old.owner != st.owner || old.is_leader != st.is_leader || old.term != st.term || old.epoch != st.epoch || old.leader_id != st.leader_id) {
                     custody_changed = true;
                     sh.note_custody(&session);
@@ -5204,9 +7145,11 @@ impl Owner {
         }
         #[cfg(test)]
         {
-            sh.shard_count = self.shards.len();
-            sh.wire_chunks_sent = self.wire_chunks_sent;
-            sh.durable_writes = self.groups.values().map(|g| g.durable_writes).fold(0, u64::wrapping_add);
+            sh.shard_count = self.wal_pool.wal_shard_count();
+            sh.wire_chunks_sent = sh.wire_chunks_sent.saturating_add(self.wire_chunks_delta);
+            sh.durable_writes = sh.durable_writes.wrapping_add(self.durable_writes_delta);
+            self.wire_chunks_delta = 0;
+            self.durable_writes_delta = 0;
         }
         if custody_changed { sh.changed.notify(); }
         let m = crate::metrics::convo_raft();
@@ -5221,8 +7164,13 @@ impl Owner {
         if self.flush_waiters.is_empty() {
             return;
         }
-        let idle = self.snapshots_in_flight == 0 && self.terminal_pending.is_empty() && self.groups.values().all(|sg| !sg.needs_restart_campaign && !sg.snapshot_building && !sg.compacting && sg.writes_out == 0 && sg.pending_proposals.is_empty());
-        let unhealthy = !self.recovering.is_empty() || self.groups.values().any(|sg| sg.replica.fenced().is_some());
+        let idle = self.local_snapshots_in_flight == 0
+            && self.terminal_pending.is_empty()
+            && self.scheduled.is_empty()
+            && self.woken_slots.is_empty()
+            && !self.arenas.has_work()
+            && self.groups.values().all(|sg| !sg.needs_restart_campaign && !sg.snapshot_building && !sg.compacting && sg.writes_out == 0 && sg.pending_proposals.is_empty());
+        let unhealthy = !self.recovering.is_empty() || self.groups.values().any(|sg| self.arenas.get(sg.handle).is_none_or(|r| r.fenced().is_some()));
         if idle || unhealthy {
             for tx in self.flush_waiters.drain(..) {
                 let _ = tx.send(idle && !unhealthy);
@@ -5272,18 +7220,29 @@ fn build_failover_claim_rows(session: &str, new_leader: &str, new_epoch: u64, pr
     ]
 }
 
-/// Manages all per-session/conversation `hyper-raft` groups on this node, backed by mandatory
-/// durable sharded `hyper-log` WAL files (`<dir>/convo-raft-NNN.log`).
+/// Manages all per-session/conversation `hyper-raft` groups on this node across
+/// `N = usize::from(crate::rt::profile().shards).max(1)` DRR shard worker threads, backed by
+/// mandatory durable sharded `hyper-log` WAL files (`<dir>/convo-raft-NNN.log`).
 pub struct Manager {
     live: Arc<crate::liveness::Shared>,
     names: Arc<parking_lot::RwLock<NameAdmission>>,
+    name_op_lock: Mutex<()>,
     executable: bool,
     me: String,
     my_id: u64,
     policy: Policy,
-    tx: Sender<Input>,
+    dir: PathBuf,
+    wal_pool: Arc<WalPool>,
+    shards: Vec<Sender<Input>>,
     admission: Arc<Mutex<AdmissionState>>,
-    thread: Mutex<Option<JoinHandle<()>>>,
+    /// Serializes concurrent `Manager::shutdown()` callers so a second caller never closes
+    /// `wal_pool` or releases `.wal-owner.lock` before all shard threads have joined.
+    /// Never acquired by shard worker threads.
+    shutdown_lock: Mutex<()>,
+    threads: Mutex<Vec<JoinHandle<()>>>,
+    // Released ONLY after every shard worker thread has joined and `wal_pool.close_all()`
+    // has closed every `convo-raft-*.log` file descriptor.
+    wal_lock: Mutex<Option<std::fs::File>>,
     shared: Arc<Mutex<Shared>>,
     out_rx: crate::memory::queue::Receiver<Outgoing>,
     failover_rx: crate::memory::queue::Receiver<FailoverEvent>,
@@ -5328,41 +7287,86 @@ pub fn global() -> Option<Arc<Manager>> {
     runner_global().or_else(server_global)
 }
 
+struct ClearFreezing<'a>(&'a parking_lot::RwLock<NameAdmission>);
+impl Drop for ClearFreezing<'_> {
+    fn drop(&mut self) {
+        self.0.write().freezing = false;
+    }
+}
+
 impl Manager {
     /// Open (or create) a WAL-backed conversation Raft manager for node `me` in `dir`
     /// (`<dir>/convo-raft-NNN.log`), backed by its local conversation `store`, with default policy
-    /// (learner replication on, automatic multi-voter failover off).
+    /// (automatic multi-voter failover enabled on fleets with `>= 3` eligible executors).
     pub fn open(me: impl Into<String>, dir: &Path, store: Option<Store>) -> anyhow::Result<Arc<Self>> {
         Self::open_with_policy(me, dir, store, Policy::default())
+    }
+
+    fn default_worker_shards() -> usize {
+        #[cfg(test)]
+        {
+            2
+        }
+        #[cfg(not(test))]
+        {
+            usize::from(crate::rt::profile().shards).max(1)
+        }
     }
 
     /// Open (or create) a WAL-backed conversation Raft manager with an explicit replication and
     /// failover [`Policy`].
     pub fn open_with_policy(me: impl Into<String>, dir: &Path, store: Option<Store>, policy: Policy) -> anyhow::Result<Arc<Self>> {
-        Self::open_with_options(me, dir, store, SHARD_GROUPS, policy, true, !cfg!(test))
+        Self::open_with_options(me, dir, store, SHARD_GROUPS, policy, true, !cfg!(test), Self::default_worker_shards())
     }
 
     pub fn open_for_host(me: impl Into<String>, dir: &Path, store: Option<Store>, policy: Policy, executable: bool) -> anyhow::Result<Arc<Self>> {
-        Self::open_with_options(me, dir, store, SHARD_GROUPS, policy, executable, true)
+        Self::open_with_options(me, dir, store, SHARD_GROUPS, policy, executable, true, Self::default_worker_shards())
     }
 
     #[cfg(test)]
     fn open_with_shard_groups(me: impl Into<String>, dir: &Path, store: Option<Store>, shard_groups: usize) -> anyhow::Result<Arc<Self>> {
-        Self::open_with_options(me, dir, store, shard_groups, Policy::default(), true, false)
+        Self::open_with_options(me, dir, store, shard_groups, Policy::default(), true, false, Self::default_worker_shards())
     }
 
-    fn open_with_options(me: impl Into<String>, dir: &Path, store: Option<Store>, shard_groups: usize, policy: Policy, executable: bool, require_names: bool) -> anyhow::Result<Arc<Self>> {
+    #[cfg(test)]
+    fn open_with_worker_shards(me: impl Into<String>, dir: &Path, store: Option<Store>, worker_shards: usize) -> anyhow::Result<Arc<Self>> {
+        Self::open_with_options(me, dir, store, SHARD_GROUPS, Policy::default(), true, false, worker_shards.max(1))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn open_with_options(me: impl Into<String>, dir: &Path, store: Option<Store>, shard_groups: usize, policy: Policy, executable: bool, require_names: bool, num_shards: usize) -> anyhow::Result<Arc<Self>> {
         anyhow::ensure!(store.is_some(), "conversation Raft requires an open conversation store");
         let me = me.into();
         let my_id = node_id(&me);
         let dir = dir.to_path_buf();
+        let num_shards = num_shards.max(1);
+
+        let parent = dir.parent().context("WAL directory has no parent")?;
+        std::fs::create_dir_all(parent)?;
+        let handover = wal_lock(&dir.with_extension("move-lock"))?;
+        std::fs::create_dir_all(&dir)?;
+        let owner_lock = wal_lock(&dir.join(".wal-owner.lock"))?;
+        drop(handover);
+
+        let names = Arc::new(parking_lot::RwLock::new(NameAdmission { required: require_names, ..Default::default() }));
+        match std::fs::read(dir.join("name-admission.json")) {
+            Ok(raw) => {
+                let mut n = names.write();
+                n.pin = serde_json::from_slice(&raw)?;
+                n.required = true;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+
+        let (wal_pool, persisted_slots) = WalPool::open(dir.clone(), shard_groups)?;
+        let snapshot_budget = Arc::new(SnapshotBudget::new());
+
         let (out_tx, out_rx) = crate::memory::queue::bounded(&crate::memory::owners::CHANNELS, crate::memory::room::share());
         crate::memory::room::server().follow_input(out_tx.room());
         let (failover_tx, failover_rx) = crate::memory::queue::unbounded(&crate::memory::owners::CHANNELS);
         let admission = Arc::new(Mutex::new(AdmissionState::default()));
-        let (tx, rx) = mpsc::channel::<Input>();
-        let names = Arc::new(parking_lot::RwLock::new(NameAdmission { required: require_names, ..Default::default() }));
-        let owner_names = names.clone();
+
         #[cfg(not(test))]
         let live = crate::liveness::Shared::get(my_id);
         #[cfg(test)]
@@ -5375,27 +7379,151 @@ impl Manager {
             stream.initialize_for_test(hyper_liveness::Settings { local: my_id, run: 1, max_peers: crate::sync::group::MEMBERS, history: hyper_timing::Exposure::new(), resolution: Duration::from_nanos(1) })?;
             stream
         };
-        let manager_live = live.clone();
-        let shared = Arc::new(Mutex::new(Shared { store: store.clone(), ..Shared::default() }));
-        let (ready_tx, ready_rx) = mpsc::channel::<anyhow::Result<()>>();
-        let (me_t, tx_t, sh_t, adm_t) = (me.clone(), tx.clone(), Arc::clone(&shared), Arc::clone(&admission));
-        let handle = thread::Builder::new()
-            .name("kiln-convo-raft".into())
-            .spawn(move || match Owner::open(owner_names, live, me_t, my_id, dir, shard_groups, executable, store, out_tx, failover_tx, adm_t, sh_t, tx_t) {
-                Ok(owner) => {
-                    let _ = ready_tx.send(Ok(()));
-                    owner.run(rx);
+
+        let shared = Arc::new(Mutex::new(Shared {
+            store: store.clone(),
+            v3_peers: BTreeSet::from([my_id]),
+            ..Shared::default()
+        }));
+
+        let mut per_shard_slots: Vec<Vec<(String, SessionSlot)>> = vec![Vec::new(); num_shards];
+        for (session, slot) in persisted_slots {
+            let idx = shard_of(&session, num_shards);
+            if let Some(bucket) = per_shard_slots.get_mut(idx) {
+                bucket.push((session, slot));
+            }
+        }
+
+        let mut shards = Vec::with_capacity(num_shards);
+        let mut rxs = Vec::with_capacity(num_shards);
+        for _ in 0..num_shards {
+            let (tx, rx) = mpsc::channel::<Input>();
+            shards.push(tx);
+            rxs.push(rx);
+        }
+
+        let mut handles = Vec::with_capacity(num_shards);
+        let mut ready_rxs = Vec::with_capacity(num_shards);
+        let mut spawn_err: Option<anyhow::Error> = None;
+
+        for (shard_idx, (rx, shard_slots)) in rxs.into_iter().zip(per_shard_slots).enumerate() {
+            let (ready_tx, ready_rx) = mpsc::channel::<anyhow::Result<()>>();
+            let Some(tx) = shards.get(shard_idx).cloned() else { continue };
+            let all_shard_txs = shards.clone();
+            let (wal_t, snap_t, names_t, live_t, me_t, store_t, out_t, fail_t, adm_t, sh_t) = (
+                Arc::clone(&wal_pool),
+                Arc::clone(&snapshot_budget),
+                Arc::clone(&names),
+                Arc::clone(&live),
+                me.clone(),
+                store.clone(),
+                out_tx.clone(),
+                failover_tx.clone(),
+                Arc::clone(&admission),
+                Arc::clone(&shared),
+            );
+            match thread::Builder::new()
+                .name(format!("kiln-convo-raft-{shard_idx}"))
+                .spawn(move || {
+                    match ShardOwner::open(
+                        shard_idx,
+                        num_shards,
+                        shard_slots,
+                        wal_t,
+                        snap_t,
+                        names_t,
+                        live_t,
+                        me_t,
+                        my_id,
+                        executable,
+                        store_t,
+                        out_t,
+                        fail_t,
+                        adm_t,
+                        sh_t,
+                        tx,
+                        all_shard_txs,
+                    ) {
+                        Ok(owner) => {
+                            let _ = ready_tx.send(Ok(()));
+                            owner.run(rx);
+                        }
+                        Err(e) => {
+                            let _ = ready_tx.send(Err(e));
+                        }
+                    }
+                }) {
+                Ok(handle) => {
+                    handles.push(handle);
+                    ready_rxs.push(ready_rx);
                 }
                 Err(e) => {
-                    let _ = ready_tx.send(Err(e));
+                    spawn_err = Some(anyhow::Error::from(e).context(format!("spawning kiln-convo-raft-{shard_idx} shard thread")));
+                    break;
                 }
-            })
-            .context("spawning kiln-convo-raft WAL thread")?;
-        ready_rx.recv().map_err(|_| anyhow::anyhow!("kiln-convo-raft WAL thread exited during open"))??;
-        Ok(Arc::new(Self { live: manager_live, names, executable, me, my_id, policy, tx, admission, thread: Mutex::new(Some(handle)), shared, out_rx, failover_rx }))
+            }
+        }
+
+        let mut open_err = spawn_err;
+        for (idx, ready_rx) in ready_rxs.into_iter().enumerate() {
+            match ready_rx.recv() {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => { if open_err.is_none() { open_err = Some(e); } }
+                Err(_) => {
+                    if open_err.is_none() {
+                        open_err = Some(anyhow::anyhow!("kiln-convo-raft-{idx} shard thread exited during open"));
+                    }
+                }
+            }
+        }
+        if let Some(err) = open_err {
+            for tx in &shards {
+                let _ = tx.send(Input::Shutdown);
+            }
+            for handle in handles {
+                let _ = handle.join();
+            }
+            wal_pool.close_all();
+            drop(owner_lock);
+            return Err(err);
+        }
+
+        Ok(Arc::new(Self {
+            live,
+            names,
+            name_op_lock: Mutex::new(()),
+            executable,
+            me,
+            my_id,
+            policy,
+            dir,
+            wal_pool,
+            shards,
+            admission,
+            shutdown_lock: Mutex::new(()),
+            threads: Mutex::new(handles),
+            wal_lock: Mutex::new(Some(owner_lock)),
+            shared,
+            out_rx,
+            failover_rx,
+        }))
     }
 
-    /// Whether opt-in automatic multi-voter failover (`KILN_CONVO_FAILOVER=1`) is enabled.
+    fn shard_tx(&self, session: &str) -> anyhow::Result<&Sender<Input>> {
+        let idx = shard_of(session, self.shards.len());
+        self.shards
+            .get(idx)
+            .or_else(|| self.shards.first())
+            .ok_or_else(|| anyhow::anyhow!("conversation Raft has no active shards"))
+    }
+
+    fn broadcast(&self, mut make: impl FnMut() -> Input) {
+        for tx in &self.shards {
+            let _ = tx.send(make());
+        }
+    }
+
+    /// Whether automatic multi-voter failover is enabled for new sessions opened on this node.
     pub fn auto_failover(&self) -> bool {
         self.policy.auto_failover
     }
@@ -5407,32 +7535,94 @@ impl Manager {
     }
 
     pub fn set_peer_executor(&self, peer_name: &str, supported: bool) {
-        let _ = self.tx.send(Input::SetPeerExecutor(peer_name.to_owned(), supported));
+        self.broadcast(|| Input::SetPeerExecutor(peer_name.to_owned(), supported));
     }
 
     pub fn set_peer_v2(&self, peer_name: &str, supported: bool) {
         if !peer_name.is_empty() {
-            let _ = self.tx.send(Input::SetPeerV2(peer_name.to_owned(), supported));
+            self.broadcast(|| Input::SetPeerV2(peer_name.to_owned(), supported));
         }
     }
 
-    /// Cleanly stop the `kiln-convo-raft` WAL owner thread (closing admission first, draining
-    /// already-queued proposals durably to WAL, then closing every `convo-raft-*.log` file).
-    /// Idempotent; also called automatically on [`Drop`].
+    /// Record whether peer `peer_id` advertises `proto::feature::CONVO_RAFT_V3` (`KCE3` binary
+    /// postcard log entries and `KCP3` raw binary chunk framing). Groups use v3 encoding whenever
+    /// all active members speak v3 and fall back cleanly to legacy JSON for mixed-version groups.
+    pub fn set_peer_v3(&self, peer_id: u64, v3: bool) {
+        if peer_id == 0 || (peer_id == self.my_id && !v3) {
+            return;
+        }
+        {
+            let mut sh = self.shared.lock();
+            if v3 {
+                sh.v3_peers.insert(peer_id);
+            } else {
+                sh.v3_peers.remove(&peer_id);
+            }
+        }
+        self.broadcast(|| Input::SetPeerV3(peer_id, v3));
+    }
+
+    fn session_uses_v3(&self, session: &str, founding: bool) -> bool {
+        if founding {
+            let n = self.names.read();
+            if n.pin.frozen && n.pin.pending.contains_key(session) {
+                // Preserved pre-freeze founding digest was computed over JSON; keep JSON encoding
+                // so `ensure_leader_group` matches `pending.digest` verbatim.
+                return false;
+            }
+        }
+        let sh = self.shared.lock();
+        let wanted_v3 = sh
+            .wanted_learners
+            .get(session)
+            .is_none_or(|w| w.iter().all(|id| *id == self.my_id || sh.v3_peers.contains(id)));
+        if founding {
+            let enrolled_v3 = sh.enrolled.iter().all(|id| *id == self.my_id || sh.v3_peers.contains(id));
+            let existing_v3 = sh.statuses.get(session).is_none_or(|st| {
+                st.voters
+                    .iter()
+                    .chain(&st.learners)
+                    .all(|id| *id == self.my_id || sh.v3_peers.contains(id))
+            });
+            enrolled_v3 && existing_v3 && wanted_v3
+        } else {
+            wanted_v3
+                && sh.statuses.get(session).is_some_and(|st| {
+                    st.voters
+                        .iter()
+                        .chain(&st.learners)
+                        .all(|id| *id == self.my_id || sh.v3_peers.contains(id))
+                })
+        }
+    }
+
+    /// Cleanly stop all `kiln-convo-raft-*` shard worker threads (closing admission first,
+    /// draining already-queued proposals and transfers under an RTO-bounded deadline, joining
+    /// every shard thread, closing all `convo-raft-*.log` files, and ONLY THEN releasing
+    /// `.wal-owner.lock`). Idempotent and serialized across concurrent callers; also called on [`Drop`].
     pub fn shutdown(&self) {
+        let _shutdown_guard = self.shutdown_lock.lock();
         {
             let mut admission = self.admission.lock();
             if !admission.closing {
                 admission.closing = true;
-                let _ = self.tx.send(Input::Shutdown);
+                for tx in &self.shards {
+                    let _ = tx.send(Input::Shutdown);
+                }
             }
         }
-        if let Some(handle) = self.thread.lock().take() {
+        let handles = std::mem::take(&mut *self.threads.lock());
+        for handle in handles {
             let _ = handle.join();
         }
+        // Close every `ConvoLog` file handle BEFORE releasing `.wal-owner.lock`.
+        self.wal_pool.close_all();
+        let _ = self.wal_lock.lock().take();
     }
 
-    pub(crate) fn observe_start_holds(&self,holds:&Arc<crate::frontdoor::start_outbox::Outbox>){self.shared.lock().start_holds=Arc::downgrade(holds);}
+    pub(crate) fn observe_start_holds(&self, holds: &Arc<crate::frontdoor::start_outbox::Outbox>) {
+        self.shared.lock().start_holds = Arc::downgrade(holds);
+    }
 
     /// Listen before reading status so a concurrent custody change wakes every subscriber.
     pub fn changed(&self) -> Arc<crate::rt::Changed> { self.shared.lock().changed.clone() }
@@ -5468,7 +7658,7 @@ impl Manager {
 
     /// Attach or replace the backing conversation store (e.g. after deferred handover store open).
     pub fn set_store(&self, store: Store) {
-        let _ = self.tx.send(Input::SetStore(store));
+        self.broadcast(|| Input::SetStore(store.clone()));
     }
 
     /// Outgoing Raft frames ready to be delivered to peer nodes (over direct `hyper-quic` or relayed reach).
@@ -5481,10 +7671,118 @@ impl Manager {
     /// Joined nodes cannot silently bootstrap an independent fleet during an offline first start.
     pub fn can_execute(&self) -> bool { self.executable }
 
+    fn notify_shards_names_updated(&self) -> anyhow::Result<()> {
+        let mut rxs = Vec::with_capacity(self.shards.len());
+        for tx in &self.shards {
+            let (ack_tx, ack_rx) = mpsc::channel();
+            tx.send(Input::NamesUpdated(ack_tx)).map_err(|_| anyhow::anyhow!("session WAL stopped"))?;
+            rxs.push(ack_rx);
+        }
+        for rx in rxs {
+            rx.recv().context("session WAL stopped during namespace handoff")?;
+        }
+        Ok(())
+    }
+
     fn change_names(&self, change: NameChange) -> anyhow::Result<Vec<String>> {
-        let (tx, rx) = mpsc::channel();
-        self.tx.send(Input::Names(change, tx)).map_err(|_| anyhow::anyhow!("session WAL stopped"))?;
-        rx.recv().context("session WAL stopped during namespace handoff")?
+        let _op_guard = self.name_op_lock.lock();
+        if matches!(change, NameChange::Inventory) {
+            anyhow::ensure!(self.names.read().pin.registrar.is_some(), "bind the authenticated name registrar before exporting historical names");
+            return Ok(self.wal_pool.inventory());
+        }
+        if matches!(change, NameChange::Freeze) {
+            let mut pin = {
+                let mut n = self.names.write();
+                anyhow::ensure!(!n.pin.needs_inventory || n.historical.is_some(), "all holders must supply their pre-upgrade names before the registrar delegates");
+                anyhow::ensure!(n.pin.registrar.as_deref() == Some(&self.me), "only the original name registrar may freeze its namespace");
+                if n.pin.frozen {
+                    return Ok(self.wal_pool.inventory());
+                }
+                n.freezing = true;
+                n.pin.clone()
+            };
+            let _clear_freezing = ClearFreezing(&self.names);
+            let mut rxs = Vec::with_capacity(self.shards.len());
+            for tx in &self.shards {
+                let (reply_tx, reply_rx) = mpsc::channel();
+                tx.send(Input::CollectUnfounded(reply_tx)).map_err(|_| anyhow::anyhow!("session WAL stopped"))?;
+                rxs.push(reply_rx);
+            }
+            let mut active_origins: HashMap<String, Option<FrozenOrigin>> = HashMap::new();
+            for rx in rxs {
+                for (session, origin) in rx.recv().context("session WAL stopped during namespace freeze")? {
+                    active_origins.insert(session, origin);
+                }
+            }
+            for (session, slot) in self.wal_pool.all_slots() {
+                let origin = if let Some(found) = active_origins.get(&session) {
+                    found.clone()
+                } else {
+                    let saved: SavedConvo = serde_json::from_slice(&std::fs::read(self.wal_pool.state_path(slot.gid))?)
+                        .with_context(|| format!("restore the original WAL checkpoint for {session} before delegating names"))?;
+                    anyhow::ensure!(saved.session == session, "the frozen slot for {session} belongs to another history");
+                    (!saved.founded.unwrap_or(saved.index > 0) || saved.founding_index.is_some()).then(|| FrozenOrigin {
+                        selected: saved.leader_name,
+                        digest: saved.genesis.map(|g| g.digest),
+                    })
+                };
+                if let Some(origin) = origin {
+                    anyhow::ensure!(!origin.selected.is_empty(), "recover the original selected node for {session} before delegating names");
+                    pin.pending.insert(session, origin);
+                }
+            }
+            pin.frozen = true;
+            save_atomic(&self.dir.join("name-admission.json"), &serde_json::to_vec(&pin)?)?;
+            {
+                let mut n = self.names.write();
+                n.pin = pin;
+                n.required = true;
+                n.freezing = false;
+            }
+            drop(_clear_freezing);
+            self.notify_shards_names_updated()?;
+            return Ok(self.wal_pool.inventory());
+        }
+
+        let mut n = self.names.write();
+        let mut pin = n.pin.clone();
+        let mut charter = None;
+        let mut historical = None;
+        match change {
+            NameChange::Registrar(name) => {
+                anyhow::ensure!(!name.is_empty() && pin.registrar.as_ref().is_none_or(|known| *known == name), "another fleet name registrar is already pinned");
+                pin.registrar = Some(name);
+            }
+            NameChange::Historical { incomplete, reserved } => {
+                pin.needs_inventory = true;
+                historical = Some((!incomplete).then_some(reserved));
+            }
+            NameChange::Require(digest) => {
+                anyhow::ensure!(pin.registrar.as_deref() != Some(&self.me) || pin.frozen, "the original registrar must capture its unfinished slots before binding its charter");
+                anyhow::ensure!(pin.registrar.is_some() && pin.charter.is_none_or(|old| old == digest), "the fleet charter lacks a positive handoff from its pinned authority");
+                pin.frozen = true;
+                pin.charter = Some(digest);
+            }
+            NameChange::Install(next) => {
+                anyhow::ensure!(pin.registrar.is_some() && pin.charter.is_none_or(|old| old == next.digest), "the original registrar and immutable charter must match");
+                anyhow::ensure!(pin.registrar.as_deref() != Some(&self.me) || pin.frozen, "registrar has not durably frozen its earlier namespace");
+                if let Some(old) = &n.active {
+                    anyhow::ensure!(old.digest == next.digest && old.voters == next.voters && old.reserved == next.reserved, "conflicting certified namespace charter");
+                }
+                pin.charter = Some(next.digest);
+                pin.frozen = true;
+                charter = Some(next);
+            }
+            NameChange::Inventory | NameChange::Freeze => return Ok(self.wal_pool.inventory()),
+        }
+        if pin != n.pin { save_atomic(&self.dir.join("name-admission.json"), &serde_json::to_vec(&pin)?)?; }
+        n.pin = pin;
+        n.required = true;
+        if let Some(charter) = charter { n.active = Some(charter); }
+        if let Some(historical) = historical { n.historical = historical; }
+        drop(n);
+        self.notify_shards_names_updated()?;
+        Ok(Vec::new())
     }
 
     pub fn set_name_registrar(&self, name: &str) -> anyhow::Result<()> {
@@ -5502,14 +7800,14 @@ impl Manager {
 
     pub fn freeze_name_registrar(&self) -> anyhow::Result<Vec<String>> { self.change_names(NameChange::Freeze) }
 
-    pub fn require_name_charter(&self, digest: [u8;32]) -> anyhow::Result<()> {
+    pub fn require_name_charter(&self, digest: [u8; 32]) -> anyhow::Result<()> {
         if self.names.read().pin.charter == Some(digest) { return Ok(()); }
         self.change_names(NameChange::Require(digest)).map(drop)
     }
 
-    pub fn name_charter_digest(&self) -> Option<[u8;32]> { self.names.read().active.as_ref().map(|c| c.digest) }
+    pub fn name_charter_digest(&self) -> Option<[u8; 32]> { self.names.read().active.as_ref().map(|c| c.digest) }
 
-    pub fn install_name_charter(&self, digest: [u8;32], voters: Vec<String>, reserved: impl Into<Arc<BTreeSet<String>>>) -> anyhow::Result<()> {
+    pub fn install_name_charter(&self, digest: [u8; 32], voters: Vec<String>, reserved: impl Into<Arc<BTreeSet<String>>>) -> anyhow::Result<()> {
         let mut ids: Vec<_> = voters.iter().map(|n| node_id(n)).collect();
         ids.sort_unstable();
         ids.dedup();
@@ -5534,7 +7832,39 @@ impl Manager {
     pub fn register_members(&self, members: Vec<(String, bool, bool)>) {
         if !members.is_empty() {
             self.note_enrolled(members.iter().map(|(name, _, _)| name.as_str()));
-            let _ = self.tx.send(Input::RegisterMembers(members));
+            let payload: Vec<(String, bool, Option<bool>, bool)> = members
+                .into_iter()
+                .map(|(name, v2, executor)| (name, v2, None, executor))
+                .collect();
+            self.broadcast(|| Input::RegisterMembers(payload.clone()));
+        }
+    }
+
+    /// Atomically register connected peers together with their `v2`, `v3`, and `executor` flags so
+    /// reconnecting v3 peers never pass through an intermediate non-v3 window that triggers a
+    /// fleet-wide snapshot compaction storm.
+    pub fn register_members_v3(&self, members: Vec<(String, bool, bool, bool)>) {
+        if !members.is_empty() {
+            {
+                let mut sh = self.shared.lock();
+                for (name, _, v3, _) in &members {
+                    if name.is_empty() { continue; }
+                    let id = node_id(name);
+                    sh.enrolled.insert(id);
+                    if id != self.my_id {
+                        if *v3 {
+                            sh.v3_peers.insert(id);
+                        } else {
+                            sh.v3_peers.remove(&id);
+                        }
+                    }
+                }
+            }
+            let payload: Vec<(String, bool, Option<bool>, bool)> = members
+                .into_iter()
+                .map(|(name, v2, v3, executor)| (name, v2, Some(v3), executor))
+                .collect();
+            self.broadcast(|| Input::RegisterMembers(payload.clone()));
         }
     }
 
@@ -5545,23 +7875,29 @@ impl Manager {
     {
         let names: Vec<String> = peer_names.into_iter().map(Into::into).collect();
         self.note_enrolled(names.iter().map(String::as_str));
-        let _ = self.tx.send(Input::RegisterPeers(names));
+        self.broadcast(|| Input::RegisterPeers(names.clone()));
     }
 
     /// Mark a peer temporarily unreachable in every active Raft group.
     pub fn peer_unreachable(&self, peer_name: &str) {
-        let _ = self.tx.send(Input::PeerUnreachable(peer_name.to_owned()));
+        let pid = node_id(peer_name);
+        if pid != self.my_id {
+            self.shared.lock().v3_peers.remove(&pid);
+        }
+        self.broadcast(|| Input::PeerUnreachable(peer_name.to_owned()));
     }
 
     /// Report whether a snapshot frame bundle for `session` to `peer_name` was accepted by transport.
     pub fn report_snapshot(&self, session: &str, peer_name: &str, arrived: bool) {
         // hyper-raft leaves Snapshot on the follower's durable append response at its install index.
         if arrived { return; }
-        let _ = self.tx.send(Input::ReportSnapshot {
-            session: session.to_owned(),
-            peer_name: peer_name.to_owned(),
-            arrived,
-        });
+        if let Ok(tx) = self.shard_tx(session) {
+            let _ = tx.send(Input::ReportSnapshot {
+                session: session.to_owned(),
+                peer_name: peer_name.to_owned(),
+                arrived,
+            });
+        }
     }
 
     /// Count serialized bytes without retaining them. Reserve the command and its frame scratch
@@ -5580,7 +7916,7 @@ impl Manager {
                     (vec![node_id(registrar)], None)
                 } else { (charter.voters.clone(), Some(charter.digest)) }
             } else if n.required {
-                anyhow::ensure!(!n.pin.frozen || exists, "fleet name charter is frozen pending verified handoff");
+                anyhow::ensure!((!n.pin.frozen && !n.freezing) || exists, "fleet name charter is frozen pending verified handoff");
                 let registrar = n.pin.registrar.as_ref().context("authenticated fleet name registrar is unavailable")?;
                 (vec![node_id(registrar)], None)
             } else {
@@ -5590,23 +7926,30 @@ impl Manager {
                 (members.into_iter().collect(), None)
             }
         } else { (Vec::new(), None) };
-        let owner_run=if founding {self.live.with(|l|l.observed_run(self.my_id)).flatten()} else {None};
-        let entry = ConvoEntry { process_loss:None, owner_run, reaffirm: false, seal_voters: Vec::new(), genesis_charter, genesis_members, seal: None, opening: founding.then_some(false), session: session.to_owned(), leader: self.me.clone(), epoch, rows, policy: founding.then_some(self.policy), claim_from: None, native_move };
-        let raw = crate::memory::queue::json_bytes(&entry);
+        let use_v3 = self.session_uses_v3(session, founding);
+        let owner_run = if founding { self.live.with(|l| l.observed_run(self.my_id)).flatten() } else { None };
+        let entry = ConvoEntry { process_loss: None, owner_run, reaffirm: false, seal_voters: Vec::new(), genesis_charter, genesis_members, seal: None, opening: founding.then_some(false), session: session.to_owned(), leader: self.me.clone(), epoch, rows, policy: founding.then_some(self.policy), claim_from: None, native_move };
+        let raw = if use_v3 { measure_convo_entry_v3(&entry)? } else { crate::memory::queue::json_bytes(&entry) };
         let scratch = if raw > ENTRY_DATA_MAX { ENTRY_DATA_MAX.saturating_mul(2) } else { raw };
         let overhead = size_of::<PendingProposal>() + size_of::<(CommitTag, u64, Instant, usize)>() + size_of::<Sender<anyhow::Result<()>>>();
         let charge = raw.checked_add(scratch).and_then(|n| n.checked_add(overhead)).context("proposal size overflow")?;
         reserve_admission(&self.admission, charge).map_err(anyhow::Error::msg)?;
         let result = (|| -> anyhow::Result<()> {
-            let mut bytes = Vec::new();
-            bytes.try_reserve_exact(raw)?;
-            serde_json::to_writer(&mut bytes, &entry)?;
+            let bytes = if use_v3 {
+                encode_convo_entry_v3(&entry)?
+            } else {
+                let mut bytes = Vec::new();
+                bytes.try_reserve_exact(raw)?;
+                serde_json::to_writer(&mut bytes, &entry)?;
+                bytes
+            };
             let mut proposal = PendingProposal::from_entry(bytes);
             proposal.reserved_bytes = charge;
             let message = input(vec![proposal], charge);
+            let tx = self.shard_tx(session)?;
             let admission = self.admission.lock();
             anyhow::ensure!(!admission.closing, "conversation Raft WAL manager is shutting down");
-            self.tx.send(message).map_err(|_| anyhow::anyhow!("conversation Raft WAL manager stopped"))?;
+            tx.send(message).map_err(|_| anyhow::anyhow!("conversation Raft WAL manager stopped"))?;
             Ok(())
         })();
         if result.is_err() {
@@ -5708,23 +8051,132 @@ impl Manager {
         rx.recv().context("native move has not committed")?
     }
 
-    /// Initiate Raft leadership transfer for `session` to `target_node` (e.g. when a session moves
-    /// from `laptop-b` to `laptop-c`). Promotes `target_node` to voter first if it is currently a
-    /// learner or absent, then transfers Raft leadership once committed to WAL.
-    pub fn transfer_leadership(&self, session: &str, target_node: &str) -> bool {
-        self.status(session).is_some_and(|s| self.transfer_at(session, target_node, s.epoch))
+    /// Transfer Raft leadership of `session` to peer `to` (or to the best caught-up eligible voter
+    /// when `to` is `None`). Promotes a learner target to voter if needed, triggers Raft leadership
+    /// transfer (`Input::Transfer`), and waits event-driven with a derived RFC 6298 RTO + election
+    /// timeout for leadership to step down / hand off. On timeout, error, or caller cancellation,
+    /// commits a `leadership_only` cancel `MoveIntent` so `machine.native_move` never stays wedged.
+    pub async fn transfer_leadership(&self, session: &str, to: Option<u64>) -> anyhow::Result<()> {
+        struct CancelGuard {
+            tx: Sender<Input>,
+            session: String,
+            target_id: u64,
+            from_epoch: u64,
+            armed: bool,
+        }
+        impl Drop for CancelGuard {
+            fn drop(&mut self) {
+                if self.armed {
+                    let _ = self.tx.send(Input::CancelTransfer {
+                        session: std::mem::take(&mut self.session),
+                        target_id: self.target_id,
+                        from_epoch: self.from_epoch,
+                    });
+                }
+            }
+        }
+
+        let (reply_tx, reply_rx) = futures::channel::oneshot::channel();
+        let target = match to {
+            Some(id) => TransferTarget::Id(id),
+            None => TransferTarget::BestVoter,
+        };
+        let tx = self.shard_tx(session)?.clone();
+        tx.send(Input::Transfer {
+            session: session.to_owned(),
+            target,
+            epoch: None,
+            digest: None,
+            reply: reply_tx,
+        })
+        .map_err(|_| anyhow::anyhow!("conversation Raft shard stopped before transferring {session}"))?;
+        let accepted = reply_rx
+            .await
+            .map_err(|_| anyhow::anyhow!("conversation Raft shard closed before accepting transfer for {session}"))??;
+        let mut cancel_guard = CancelGuard {
+            tx,
+            session: session.to_owned(),
+            target_id: accepted.target_id,
+            from_epoch: accepted.from_epoch,
+            armed: true,
+        };
+        let explicit_target = to.is_some();
+        let changed = self.changed();
+        let wait = async {
+            loop {
+                let notice = changed.listen();
+                let st = self
+                    .status(session)
+                    .ok_or_else(|| anyhow::anyhow!("session Raft group {session} disappeared during leadership transfer"))?;
+                if !st.is_leader {
+                    if st.leader_id == accepted.target_id && (st.term > accepted.from_term || st.epoch > accepted.from_epoch) {
+                        return Ok(());
+                    }
+                    if st.leader_id != 0 && st.leader_id != accepted.target_id {
+                        if explicit_target {
+                            anyhow::bail!(
+                                "leadership transfer for {session} to {} lost to different leader {}",
+                                accepted.target_name,
+                                st.leader_id
+                            );
+                        }
+                        if st.term > accepted.from_term || st.epoch > accepted.from_epoch {
+                            return Ok(());
+                        }
+                    }
+                    // When `st.leader_id == 0` (stepped down mid-election or lost quorum), keep
+                    // watching until the new leader elects or the derived timeout fires.
+                }
+                if st.is_leader && st.term > accepted.from_term {
+                    anyhow::bail!(
+                        "leadership transfer for {session} to {} did not complete before term advanced",
+                        accepted.target_name
+                    );
+                }
+                if st.is_leader && !self.shared.lock().active_transfers.contains(session) {
+                    anyhow::bail!(
+                        "leadership transfer for {session} to {} was aborted because target became ineligible",
+                        accepted.target_name
+                    );
+                }
+                notice.await;
+            }
+        };
+        match crate::rt::timeout(accepted.timeout, wait).await {
+            Ok(Ok(())) => {
+                cancel_guard.armed = false;
+                Ok(())
+            }
+            Ok(Err(e)) => Err(e),
+            Err(_) => anyhow::bail!(
+                "leadership transfer for {session} to {} timed out after {:?}",
+                accepted.target_name,
+                accepted.timeout
+            ),
+        }
     }
 
+    #[cfg(test)]
     fn transfer_at(&self, session: &str, target_node: &str, epoch: u64) -> bool {
         self.request_transfer(session, target_node, epoch, None)
     }
 
     fn request_transfer(&self, session: &str, target_node: &str, epoch: u64, digest: Option<String>) -> bool {
-        let (reply_tx, reply_rx) = mpsc::channel();
-        if self.tx.send(Input::Transfer { epoch, digest, session: session.to_owned(), target_node: target_node.to_owned(), reply: reply_tx }).is_err() {
+        let Ok(tx) = self.shard_tx(session) else { return false; };
+        let (reply_tx, reply_rx) = futures::channel::oneshot::channel();
+        if tx
+            .send(Input::Transfer {
+                epoch: Some(epoch),
+                digest,
+                session: session.to_owned(),
+                target: TransferTarget::Named(target_node.to_owned()),
+                reply: reply_tx,
+            })
+            .is_err()
+        {
             return false;
         }
-        reply_rx.recv().unwrap_or(false)
+        futures::executor::block_on(reply_rx).ok().and_then(Result::ok).is_some()
     }
 
     pub async fn begin_move(self: &Arc<Self>, session: &str, target: &str, epoch: u64, digest: &str) -> anyhow::Result<()> {
@@ -5762,9 +8214,14 @@ impl Manager {
     pub fn step_owned(&self, from_node: &str, session: &str, bytes: Vec<u8>) -> anyhow::Result<()> {
         anyhow::ensure!(!from_node.is_empty() && super::inbox::session_ok(session.as_bytes()).is_some() && bytes.len() <= WIRE_PART_MAX, "invalid conversation Raft frame");
         let charge = bytes.capacity().saturating_add(from_node.len()).saturating_add(session.len()).saturating_add(size_of::<Input>());
+        let tx = self.shard_tx(session)?;
         let mut admission = self.admission.lock();
-        anyhow::ensure!(!admission.closing && admission.incoming.saturating_add(charge) <= crate::memory::room::share(), "conversation Raft receiver is unavailable or full");
-        self.tx.send(Input::Step { from_node: from_node.to_owned(), session: session.to_owned(), bytes }).map_err(|_| anyhow::anyhow!("conversation Raft WAL manager stopped"))?;
+        // Allow incoming Raft replies (`AppendResponse`, `RequestVote`, etc.) while shard threads
+        // are draining during shutdown so in-flight commits and leadership transfers can complete;
+        // once shard threads exit and drop `rx`, `tx.send` fails cleanly, and `step_message` refuses
+        // creating new groups while `closing` is set.
+        anyhow::ensure!(admission.incoming.saturating_add(charge) <= crate::memory::room::share(), "conversation Raft receiver is unavailable or full");
+        tx.send(Input::Step { from_node: from_node.to_owned(), session: session.to_owned(), bytes }).map_err(|_| anyhow::anyhow!("conversation Raft WAL manager stopped"))?;
         admission.incoming += charge;
         Ok(())
     }
@@ -5772,16 +8229,46 @@ impl Manager {
     /// Test harness only. Drive work whose actual deadline has arrived on the injected clock.
     #[cfg(test)]
     pub fn drive_due(&self) {
-        let _ = self.tx.send(Input::DriveDue);
+        self.broadcast(|| Input::DriveDue);
     }
 
-    /// Wait until all currently submitted WAL writes and off-thread snapshots on this node finish.
-    pub fn flush(&self, timeout: Duration) -> bool {
-        let (tx, rx) = mpsc::channel();
-        if self.tx.send(Input::FlushWait(tx)).is_err() {
-            return false;
+    #[cfg(test)]
+    fn next_timer(&self, timeout: Duration) -> anyhow::Result<Option<u64>> {
+        let deadline = Instant::now() + timeout;
+        let mut rxs = Vec::with_capacity(self.shards.len());
+        for tx in &self.shards {
+            let (ask, answer) = mpsc::channel();
+            tx.send(Input::NextTimer(ask)).map_err(|_| anyhow::anyhow!("Raft timer shard stopped"))?;
+            rxs.push(answer);
         }
-        rx.recv_timeout(timeout).unwrap_or(false)
+        let mut next: Option<u64> = None;
+        for rx in rxs {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if let Some(t) = rx.recv_timeout(rem)? {
+                next = Some(next.map_or(t, |old| old.min(t)));
+            }
+        }
+        Ok(next)
+    }
+
+    /// Wait until all currently submitted WAL writes and off-thread snapshots across all shards finish.
+    pub fn flush(&self, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        let mut rxs = Vec::with_capacity(self.shards.len());
+        for tx in &self.shards {
+            let (reply_tx, reply_rx) = mpsc::channel();
+            if tx.send(Input::FlushWait(reply_tx)).is_err() {
+                return false;
+            }
+            rxs.push(reply_rx);
+        }
+        for rx in rxs {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if !rx.recv_timeout(rem).unwrap_or(false) {
+                return false;
+            }
+        }
+        true
     }
 
     /// Known Raft leader node name for `session`, derived strictly from active groups (never stale).
@@ -5824,7 +8311,7 @@ impl Manager {
     #[cfg(test)]
     fn force_compact(&self, session: &str, keep: u64) -> anyhow::Result<()> {
         let (tx, rx) = mpsc::channel();
-        self.tx
+        self.shard_tx(session)?
             .send(Input::ForceCompact { session: session.to_owned(), keep, reply: tx })
             .map_err(|_| anyhow::anyhow!("manager stopped"))?;
         rx.recv().map_err(|_| anyhow::anyhow!("force_compact: manager stopped"))?
@@ -5833,7 +8320,7 @@ impl Manager {
     #[cfg(test)]
     fn inject_raw_proposal(&self, session: &str, raw: Vec<u8>) -> anyhow::Result<()> {
         let (tx, rx) = mpsc::channel();
-        self.tx
+        self.shard_tx(session)?
             .send(Input::InjectRawProposal { session: session.to_owned(), raw, reply: tx })
             .map_err(|_| anyhow::anyhow!("manager stopped"))?;
         rx.recv().map_err(|_| anyhow::anyhow!("inject_raw_proposal: manager stopped"))?
@@ -5842,7 +8329,7 @@ impl Manager {
     #[cfg(test)]
     fn fail_next_persist(&self, session: &str) -> anyhow::Result<()> {
         let (tx, rx) = mpsc::channel();
-        self.tx
+        self.shard_tx(session)?
             .send(Input::FailNextPersist { session: session.to_owned(), reply: tx })
             .map_err(|_| anyhow::anyhow!("manager stopped"))?;
         rx.recv().map_err(|_| anyhow::anyhow!("fail_next_persist: manager stopped"))?
@@ -5859,7 +8346,7 @@ impl Manager {
     #[cfg(test)]
     fn snapshot_state(&self, session: &str) -> anyhow::Result<(u32, bool, usize)> {
         let (tx, rx) = mpsc::channel();
-        self.tx
+        self.shard_tx(session)?
             .send(Input::SnapshotState { session: session.to_owned(), reply: tx })
             .map_err(|_| anyhow::anyhow!("manager stopped"))?;
         rx.recv().map_err(|_| anyhow::anyhow!("snapshot_state: manager stopped"))
@@ -5868,27 +8355,27 @@ impl Manager {
 
 /// Why an open or commit at this group can no longer be confirmed by the members it needs, by
 /// the detector's verdicts and the fleet's reports so far; `None` while it still can be. Each
-/// verdict that changes it drives the group again (`Owner::node_evidence`), so no waiter is
+/// verdict that changes it drives the group again (`ShardOwner::node_evidence`), so no waiter is
 /// timed.
-fn unconfirmable(sg: &SessionGroup, me: u64, peers: &BTreeMap<u64, String>, executors: &BTreeMap<u64, bool>, unreachable: &BTreeSet<u64>) -> Option<&'static str> {
+fn unconfirmable(sg: &SessionGroup, replica: &SessionReplica, me: u64, peers: &BTreeMap<u64, String>, executors: &BTreeMap<u64, bool>, unreachable: &BTreeSet<u64>) -> Option<&'static str> {
     if sg.local_disk_slow { return Some("this node's WAL is judged slow"); }
     let able = |p: &u64| *p != me && !unreachable.contains(p) && !sg.membership.lost(*p);
-    let conf = sg.replica.configuration();
-    let machine = sg.replica.machine();
+    let conf = replica.configuration();
+    let machine = replica.machine();
     if conf.voters.len() > 1 && conf.voters.iter().filter(|v| **v == me || able(v)).count() <= conf.voters.len() / 2 {
         return Some("too few of its voters remain for a quorum");
     }
     let copies = || conf.voters.iter().chain(&conf.learners).chain(&sg.wanted_learners).any(able);
     match machine.founding_barrier {
-        // As `reconcile_learners` promotes: reachable executors, and in a chartered founding the
-        // charter's executors even when unreachable, so long as a majority can answer. Judged
-        // once the founding entry has applied, which carries the session's policy and charter.
+        // As `reconcile_learners` promotes: reachable executors, and in a founding group with
+        // enrolled `g.members` even when one member is temporarily partitioned/unreachable, so
+        // long as a majority can answer.
         FoundingBarrier::VotingFleet if machine.founded => {
             let target = machine.policy.unwrap_or_default().voters();
             let live = peers.keys().chain(&conf.voters).chain(&conf.learners).filter(|p| able(p) && executors.get(*p) == Some(&true)).collect::<BTreeSet<_>>();
-            let charter = machine.genesis.as_ref().filter(|g| g.charter.is_some() && machine.founding_index.is_some())
+            let enrolled = machine.genesis.as_ref().filter(|g| !g.members.is_empty() && machine.founding_index.is_some())
                 .map_or(0, |g| g.members.iter().filter(|m| **m != me && !live.contains(m) && executors.get(*m) == Some(&true)).count());
-            if live.len().saturating_add(charter).saturating_add(1) < target || live.len().saturating_add(1) <= target / 2 {
+            if live.len().saturating_add(enrolled).saturating_add(1) < target || live.len().saturating_add(1) <= target / 2 {
                 return Some("too few executors remain to form its voters");
             }
         }
@@ -5903,7 +8390,7 @@ fn unconfirmable(sg: &SessionGroup, me: u64, peers: &BTreeMap<u64, String>, exec
     None
 }
 
-fn settle_committed_tags(session: &str, sg: &mut SessionGroup, committed_tags: &mut Vec<ApplyReceipt>, failovers: &mut Vec<FailoverEvent>, admission: &Mutex<AdmissionState>) {
+fn settle_committed_tags(session: &str, sg: &mut SessionGroup, replica: &SessionReplica, committed_tags: &mut Vec<ApplyReceipt>, failovers: &mut Vec<FailoverEvent>, admission: &Mutex<AdmissionState>) {
     for (tag, accepted, index) in committed_tags.drain(..) {
         let charge = sg.credits.remove(&tag).unwrap_or(0);
         if accepted && sg.commit_waiters.contains_key(&tag) {
@@ -5916,7 +8403,7 @@ fn settle_committed_tags(session: &str, sg: &mut SessionGroup, committed_tags: &
         }
         if sg.pending_claim.as_ref().is_some_and(|(ct, ..)| *ct == tag)
             && let Some((_, new_epoch, term, prev_leader)) = sg.pending_claim.take()
-            && accepted && term == sg.replica.term() && sg.replica.is_leader()
+            && accepted && term == replica.term() && replica.is_leader()
         {
             tracing::info!(%session, previous_leader = %prev_leader, new_epoch, term, "committed automatic conversation Raft failover ownership claim");
             failovers.push(FailoverEvent::Claimed {
@@ -5932,17 +8419,25 @@ fn settle_committed_tags(session: &str, sg: &mut SessionGroup, committed_tags: &
 /// Reconcile Raft group membership in two safe phases:
 /// 1. Add newly discovered fleet peers as learners (`AddLearnerNode`) so they catch up without
 ///    disrupting commit quorum.
-/// 2. ONLY when opt-in `auto_failover` is enabled (`KILN_CONVO_FAILOVER=1` or `Policy { auto_failover: true }`),
-///    promote the caught-up executors in one joint change. A new chartered group can include
-///    a temporarily offline voter when a majority of its new configuration already has the log.
-///    (Two-node fleets stay 1 voter + 1 learner so 1 offline peer never stalls the sole survivor.)
+/// 2. When `auto_failover` is enabled (on by default), promote caught-up executors in one joint
+///    change to `2f + 1` voters (3 on `>= 3` eligible peers; 1 voter on 1- or 2-node fleets so a
+///    single offline peer never stalls a 2-node fleet). Enrolled founding members (`g.members`)
+///    can be included even while temporarily partitioned when a majority already holds the log.
 ///
 /// Returns `(proposed_conf_change, member_just_committed)`.
-fn reconcile_learners(sg: &mut SessionGroup, unreachable_peers: &BTreeSet<u64>, v2_peers: &BTreeSet<u64>, executors: &BTreeMap<u64, bool>, auto_failover: bool) -> (bool, bool) {
-    if !sg.replica.is_leader() {
+fn reconcile_learners(
+    sg: &mut SessionGroup,
+    replica: &mut SessionReplica,
+    unreachable_peers: &BTreeSet<u64>,
+    v2_peers: &BTreeSet<u64>,
+    v3_peers: &BTreeSet<u64>,
+    executors: &BTreeMap<u64, bool>,
+    auto_failover: bool,
+) -> (bool, bool) {
+    if !replica.is_leader() {
         return (false, false);
     }
-    let conf = sg.replica.configuration();
+    let conf = replica.configuration();
     let mut joined = false;
     if let Some((member, promoting, at)) = sg.changing {
         let done = if promoting {
@@ -5950,7 +8445,7 @@ fn reconcile_learners(sg: &mut SessionGroup, unreachable_peers: &BTreeSet<u64>, 
         } else {
             conf.learners.contains(&member) || conf.learners_next.contains(&member)
         };
-        if !done && sg.membership.election().is_none_or(|span|at.elapsed() < span) {
+        if !done && sg.membership.election().is_none_or(|span| at.elapsed() < span) {
             return (false, false);
         }
         joined = done;
@@ -5958,51 +8453,58 @@ fn reconcile_learners(sg: &mut SessionGroup, unreachable_peers: &BTreeSet<u64>, 
     }
     if conf.voters_outgoing.is_empty() && conf.voters.len() > 1 && let Some(member) = conf.voters.iter().copied().find(|m| executors.get(m) == Some(&false)) {
         let mut changes = vec![ConfChangeSingle { change_type: ConfChangeType::AddLearnerNode, node_id: member }];
-        if let Some(replacement) = conf.learners.iter().copied().find(|m| executors.get(m) == Some(&true) && !unreachable_peers.contains(m) && sg.replica.caught_up(*m)) {
+        if let Some(replacement) = conf.learners.iter().copied().find(|m| executors.get(m) == Some(&true) && !unreachable_peers.contains(m) && replica.caught_up(*m)) {
             changes.push(ConfChangeSingle { change_type: ConfChangeType::AddNode, node_id: replacement });
         }
         let reconfigure = ConfChangeV2 { transition: ConfChangeTransition::Implicit, changes, context: Vec::new() };
-        if sg.replica.change(Vec::new(), &reconfigure).is_ok() {
+        if replica.change(Vec::new(), &reconfigure).is_ok() {
             sg.changing = Some((member, false, Instant::now()));
             return (true, joined);
         }
         return (false, joined);
     }
     // Phase 1: add any missing peers as learners first.
-    let needs_v2 = sg.v2_suffix || sg.replica.machine().chunked_through > sg.compacted || sg.pending_proposals.iter().any(PendingProposal::needs_chunking);
+    let needs_v2 = sg.v2_suffix || replica.machine().chunked_through > sg.compacted || sg.pending_proposals.iter().any(PendingProposal::needs_chunking);
+    let needs_v3 = sg.v3_suffix || replica.machine().v3_through > sg.compacted;
     sg.wanted_learners.retain(|m| !conf.learners.contains(m) && !conf.voters.contains(m));
-    let next_learner = sg.wanted_learners.iter().copied().find(|m| (!needs_v2 || v2_peers.contains(m)) && !unreachable_peers.contains(m));
+    let next_learner = sg.wanted_learners.iter().copied().find(|m| {
+        (!needs_v2 || v2_peers.contains(m))
+            && (!needs_v3 || v3_peers.contains(m))
+            && !unreachable_peers.contains(m)
+    });
     if let Some(member) = next_learner {
-        if sg.replica.change(Vec::new(), &conf_change(member, ConfChangeType::AddLearnerNode)).is_ok() {
+        if replica.change(Vec::new(), &conf_change(member, ConfChangeType::AddLearnerNode)).is_ok() {
             sg.changing = Some((member, false, Instant::now()));
             return (true, joined);
         }
         return (false, joined);
     }
-    // Phase 2 (opt-in): promote caught-up reachable learners to voters to establish a fault-tolerant
-    // odd quorum, the session policy's 2f + 1 (`Policy::voters`), so leader failure automatically
-    // triggers Raft failover.
-    let target = sg.replica.machine().policy.unwrap_or_default().voters();
+    // Phase 2: promote caught-up reachable learners to voters to establish a fault-tolerant
+    // odd quorum (`2f + 1`, `Policy::voters`), so leader failure automatically triggers failover.
+    let target = replica.machine().policy.unwrap_or_default().voters();
     if auto_failover && conf.voters_outgoing.is_empty() && conf.voters.len() < target {
         let needed = target - conf.voters.len();
-        // A fleet smaller than the target may wait here for its last voters for its whole
-        // lifetime. Allocate the wire change only when there are enough voters to propose it.
-        let ready = |m: &u64| executors.get(m) == Some(&true) && !unreachable_peers.contains(m) && sg.replica.caught_up(*m);
+        let ready = |m: &u64| executors.get(m) == Some(&true) && !unreachable_peers.contains(m) && replica.caught_up(*m);
         let learners = || conf.learners.iter().copied().filter(|m| ready(m)).take(needed);
-        let machine = sg.replica.machine();
-        // The caller has already checked the charter quorum's durable founding witnesses.
+        let machine = replica.machine();
+        // The caller has already checked the founding quorum's durable witnesses.
         // Raft must also be able to commit under the incoming session voter configuration.
-        let current = conf.voters.iter().filter(|v| **v == sg.replica.leader() || (!unreachable_peers.contains(v) && sg.replica.caught_up(**v))).count();
-        let charter = || machine.genesis.as_ref()
-            .filter(|g| g.charter.is_some() && machine.founding_index.is_some() && current + learners().count() > target / 2)
+        let current = conf.voters.iter().filter(|v| **v == replica.leader() || (!unreachable_peers.contains(v) && replica.caught_up(**v))).count();
+        let enrolled = || machine.genesis.as_ref()
+            .filter(|g| !g.members.is_empty() && machine.founding_index.is_some() && current + learners().count() > target / 2)
             .into_iter().flat_map(|g| g.members.iter().copied())
-            .filter(|v| !conf.voters.contains(v) && !learners().any(|c| c == *v)
-                && executors.get(v) == Some(&true) && (unreachable_peers.contains(v) || v2_peers.contains(v)));
-        let candidates = || learners().chain(charter()).take(needed);
+            .filter(|v| {
+                !conf.voters.contains(v)
+                    && !learners().any(|c| c == *v)
+                    && executors.get(v) == Some(&true)
+                    && (!needs_v2 || unreachable_peers.contains(v) || v2_peers.contains(v))
+                    && (!needs_v3 || unreachable_peers.contains(v) || v3_peers.contains(v))
+            });
+        let candidates = || learners().chain(enrolled()).take(needed);
         if candidates().count() == needed && let Some(first) = candidates().next() {
             let changes = candidates().map(|node_id| ConfChangeSingle { change_type: ConfChangeType::AddNode, node_id }).collect();
             let change = ConfChangeV2 { transition: ConfChangeTransition::Auto, changes, context: Vec::new() };
-            if sg.replica.change(Vec::new(), &change).is_ok() {
+            if replica.change(Vec::new(), &change).is_ok() {
                 sg.changing = Some((first, true, Instant::now()));
                 return (true, joined);
             }
@@ -6012,139 +8514,91 @@ fn reconcile_learners(sg: &mut SessionGroup, unreachable_peers: &BTreeSet<u64>, 
 }
 
 #[allow(clippy::too_many_arguments)]
-fn drive_one(
+fn emit_raft_messages(
     session: &str,
-    sg: &mut SessionGroup,
-    now: u64,
+    replica: &SessionReplica,
+    messages: Vec<Message>,
     peers: &BTreeMap<u64, String>,
+    unreachable_peers: &BTreeSet<u64>,
     v2_peers: &BTreeSet<u64>,
+    v3_peers: &BTreeSet<u64>,
     local_exec: bool,
-    output: &mut Output<ApplyReceipt>,
-    committed_tags: &mut Vec<ApplyReceipt>,
     out: &crate::memory::queue::Sender<Outgoing>,
     snap_bundles: &mut Vec<SnapshotJob>,
     failed_snapshots: &mut Vec<(String, u64)>,
     next_wire_id: &mut u64,
-) -> Result<u64, ReplicaError> {
+) -> u64 {
     let mut chunk_frames = 0u64;
-    for _ in 0..DRIVE_STEPS_MAX {
-        output.clear();
-        let previous_handover=sg.replica.handed_over();
-        let driven = sg.replica.drive(now, &sg.waker, output)?;
-        #[cfg(test)]
-        if driven.flushed.is_some() { sg.durable_writes = sg.durable_writes.wrapping_add(1); }
-        let prior=sg.replica.machine();
-        if sg.replica.handed_over()!=previous_handover && sg.replica.is_leader() && prior.owner_term==sg.replica.term()
-            && node_id(&prior.leader_name)==sg.replica.id() {
-            // Per-log disk patience can expire before the node's next poll. Remember
-            // the incumbent before publishing the new log leader on an arriving vote.
-            sg.held_owner=Some(sg.replica.id());
+    for mut m in messages {
+        let machine = replica.machine();
+        if m.context.is_empty() && let Some(g) = &machine.genesis {
+            let durable = machine.may_publish(g) && !m.reject && machine.durable.index >= g.index && m.commit >= g.index && matches!(m.msg_type, MessageType::MsgAppendResponse | MessageType::MsgHeartbeatResponse);
+            let witness = durable && machine.name_vote == Some(g.digest);
+            m.context.reserve_exact(36);
+            m.context.extend_from_slice(if witness { b"KGW2" } else if durable { b"KGA2" } else if machine.published() { b"KGS1" } else { b"KGR1" });
+            m.context.extend_from_slice(&g.digest);
         }
-        sg.membership.io(&driven);
-        if let Err(error) = sg.membership.reconcile(&mut sg.replica,false) { tracing::warn!(%session,%error,"applying session detector membership failed"); }
-        sg.writes_out = driven.out;
-        committed_tags.append(&mut output.answers);
-        for mut m in output.messages.drain(..) {
-            let machine = sg.replica.machine();
-            if m.context.is_empty() && let Some(g) = &machine.genesis {
-                let durable = machine.may_publish(g) && !m.reject && machine.durable.index >= g.index && m.commit >= g.index && matches!(m.msg_type, MessageType::MsgAppendResponse | MessageType::MsgHeartbeatResponse);
-                let witness = durable && machine.name_vote == Some(g.digest);
-                m.context.reserve_exact(36);
-                m.context.extend_from_slice(if witness { b"KGW2" } else if durable { b"KGA2" } else if machine.published() { b"KGS1" } else { b"KGR1" });
-                m.context.extend_from_slice(&g.digest);
-            }
-            // A former executor keeps voting until its demotion commits; it cannot solicit
-            // votes for itself while no local session host can take custody.
-            if !local_exec && matches!(m.msg_type, MessageType::MsgRequestVote | MessageType::MsgRequestPreVote) { continue; }
-            let to_id = m.to;
-            let is_snap = m.msg_type == MessageType::MsgSnapshot;
-            if let Some(to_name) = peers.get(&to_id) {
-                // A reconnected member may have downgraded since this log suffix was written.
-                if !v2_peers.contains(&to_id) && m.entries.iter().any(|e| e.data.starts_with(br#"{"chunk_id":"#)) { continue; }
-                let bytes = m.encoded_len();
-                let chunked = bytes > WIRE_PART_MAX;
-                if chunked && !v2_peers.contains(&to_id) {
-                    if is_snap { failed_snapshots.push((session.to_owned(), to_id)); }
-                    continue;
-                }
-                let id = *next_wire_id;
-                *next_wire_id = next_wire_id.wrapping_add(1).max(1);
-                if is_snap {
-                    let parts = if chunked { bytes.div_ceil(WIRE_PART_MAX - WIRE_CHUNK_HDR) } else { 1 };
-                    let Ok(total) = u32::try_from(parts) else {
-                        failed_snapshots.push((session.to_owned(), to_id));
-                        continue;
-                    };
-                    if chunked { chunk_frames = chunk_frames.saturating_add(u64::from(total)); }
-                    snap_bundles.push(SnapshotJob { message: m, session: session.to_owned(), to_name: to_name.clone(), path: sg.replica.machine().state_file.clone(), id, total });
-                } else {
-                    let encoded = m.encode_to_vec();
-                    for bytes in encode_wire_frames(id, encoded) {
-                        let _ = out.try_send(Outgoing { session: session.to_owned(), to_id, to_name: to_name.clone(), bytes, is_snapshot: false, snapshot_last: false });
-                    }
-                }
-            }
-        }
-        // In quiet groups there may be no core response after the vote record or the
-        // commit itself is flushed. Send the proof once when it becomes available.
-        let machine = sg.replica.machine();
-        let leader = sg.replica.leader();
-        let durable = sg.replica.durable_commit();
-        if leader != 0 && !sg.replica.is_leader()
-            && (machine.founding_index.is_some() || sg.replica.configuration().voters.len() == 1)
-            && let Some(g) = machine.genesis.as_ref()
-            && durable >= g.index && machine.durable.index >= g.index && machine.may_publish(g)
-            && let Some(to) = peers.get(&leader) {
-            let witness = machine.name_vote == Some(g.digest);
-            let point = (leader,sg.replica.term(),durable,witness);
-            if sg.sent_proof != Some(point) {
-                let mut ack = hyper_raft::proto::message(leader,MessageType::MsgHeartbeatResponse);
-                ack.from = sg.replica.id();
-                ack.term = sg.replica.term();
-                ack.commit = durable;
-                ack.context = Vec::with_capacity(36);
-                ack.context.extend_from_slice(if witness { b"KGW2" } else { b"KGA2" });
-                ack.context.extend_from_slice(&g.digest);
-                match out.try_send(Outgoing { session: session.to_owned(), to_id: leader, to_name: to.clone(), bytes: ack.encode_to_vec(),
-                    is_snapshot:false, snapshot_last:false }) {
-                    Ok(()) => sg.sent_proof = Some(point),
-                    Err(e) => { use crate::memory::queue::Weigh; sg.blocked_proof = e.into_inner().weight(); }
-                }
-            }
-        }
-        // The final append can leave before the seal applies. Announce its digest
-        // once per leader term so a rival provisional founder can request its image.
-        if sg.replica.is_leader() && sg.replica.machine().published() && sg.publication_term!=Some(sg.replica.term()) {
-            sg.publication_term=Some(sg.replica.term());
-            sg.replica.beat()?;
+        // A former executor keeps voting until its demotion commits; it cannot solicit
+        // votes for itself while no local session host can take custody.
+        if !local_exec && matches!(m.msg_type, MessageType::MsgRequestVote | MessageType::MsgRequestPreVote) { continue; }
+        let to_id = m.to;
+        let is_snap = m.msg_type == MessageType::MsgSnapshot;
+        if unreachable_peers.contains(&to_id) {
+            if is_snap { failed_snapshots.push((session.to_owned(), to_id)); }
             continue;
         }
-        if !driven.more {
-            break;
+        if let Some(to_name) = peers.get(&to_id) {
+            // A reconnected member may have downgraded since this log suffix was written.
+            if !v2_peers.contains(&to_id) && m.entries.iter().any(|e| e.data.starts_with(br#"{"chunk_id":"#)) { continue; }
+            if !v3_peers.contains(&to_id) && m.entries.iter().any(|e| is_v3_entry(&e.data)) { continue; }
+            let bytes = m.encoded_len();
+            let chunked = bytes > WIRE_PART_MAX;
+            if chunked && !v2_peers.contains(&to_id) {
+                if is_snap { failed_snapshots.push((session.to_owned(), to_id)); }
+                continue;
+            }
+            let id = *next_wire_id;
+            *next_wire_id = next_wire_id.wrapping_add(1).max(1);
+            if is_snap {
+                let parts = if chunked { bytes.div_ceil(WIRE_PART_MAX - WIRE_CHUNK_HDR) } else { 1 };
+                let Ok(total) = u32::try_from(parts) else {
+                    failed_snapshots.push((session.to_owned(), to_id));
+                    continue;
+                };
+                if chunked { chunk_frames = chunk_frames.saturating_add(u64::from(total)); }
+                snap_bundles.push(SnapshotJob { message: m, session: session.to_owned(), to_name: to_name.clone(), path: replica.machine().state_file.clone(), id, total });
+            } else {
+                let encoded = m.encode_to_vec();
+                for bytes in encode_wire_frames(id, encoded) {
+                    let _ = out.try_send(Outgoing { session: session.to_owned(), to_id, to_name: to_name.clone(), bytes, is_snapshot: false, snapshot_last: false });
+                }
+            }
         }
     }
-    Ok(chunk_frames)
+    chunk_frames
 }
 
-fn group_status(session: &str, me: &str, my_id: u64, sg: &SessionGroup, peers: &BTreeMap<u64, String>) -> GroupStatus {
-    let conf = sg.replica.configuration();
-    let recovering = sg.replica.fenced().is_some();
-    let leader_id = if recovering { 0 } else { sg.replica.leader() };
+fn group_status(session: &str, me: &str, my_id: u64, sg: &SessionGroup, replica: &SessionReplica, peers: &BTreeMap<u64, String>) -> GroupStatus {
+    let conf = replica.configuration();
+    let recovering = replica.fenced().is_some();
+    let leader_id = if recovering { 0 } else { replica.leader() };
     let leader_name = peers.get(&leader_id).cloned();
-    let machine = sg.replica.machine();
+    let machine = replica.machine();
     let native = machine.native_move.as_ref().filter(|m| m.epoch.checked_add(1) == Some(machine.epoch) && m.target == machine.leader_name && valid_digest(&m.digest));
-    let name_conflict = sg.conflicting_names();
+    let name_conflict = sg.conflicting_names(replica);
     #[derive(Deserialize)]
     struct OriginalStart { start_request: Option<String> }
     let conflicting_start_request = name_conflict.then(|| machine.applied_session.as_ref()?.info.as_ref())
         .flatten().and_then(|info| serde_json::from_str::<OriginalStart>(info).ok()?.start_request);
     let current_owner = node_id(&machine.leader_name);
-    let owner_disk_slow = sg.replica.disk_is_slow(current_owner) || current_owner == my_id && sg.local_disk_slow;
-    let execution_held = !recovering && machine.published() && (leader_id != 0 || sg.held_owner == Some(my_id) && sg.has_process_quorum(my_id))
-        && (leader_id != current_owner || machine.owner_term != sg.replica.term() || owner_disk_slow)
+    let owner_disk_slow = replica.disk_is_slow(current_owner) || current_owner == my_id && sg.local_disk_slow;
+    let execution_held = !recovering && machine.published() && (leader_id != 0 || sg.held_owner == Some(my_id) && sg.has_process_quorum(replica, my_id))
+        && (leader_id != current_owner || machine.owner_term != replica.term() || owner_disk_slow)
         && sg.held_owner == Some(node_id(&machine.leader_name)) && sg.lost_owner != sg.held_owner && sg.pending_claim.is_none();
     GroupStatus {
-        execution_held, name_conflict, conflicting_start_request,
+        execution_held,
+        name_conflict,
+        conflicting_start_request,
         recovering,
         native_move_digest: native.map(|m| m.digest.clone()),
         native_move_ready: native.is_some_and(|m| m.ready),
@@ -6154,14 +8608,14 @@ fn group_status(session: &str, me: &str, my_id: u64, sg: &SessionGroup, peers: &
         session: session.to_owned(),
         node: me.to_owned(),
         node_id: my_id,
-        is_leader: !recovering && sg.replica.is_leader(),
-        owner: (execution_held || (!recovering && !owner_disk_slow && machine.published() && machine.owner_term == sg.replica.term()
+        is_leader: !recovering && replica.is_leader(),
+        owner: (execution_held || (!recovering && !owner_disk_slow && machine.published() && machine.owner_term == replica.term()
             && leader_id == node_id(&machine.leader_name) && sg.pending_claim.is_none())).then(|| machine.leader_name.clone()),
         leader_id,
         leader_name,
-        term: sg.replica.term(),
-        applied: sg.replica.applied().index,
-        epoch: sg.replica.machine().epoch,
+        term: replica.term(),
+        applied: replica.applied().index,
+        epoch: replica.machine().epoch,
         voters: conf.voters.clone(),
         learners: conf.learners.clone(),
     }
@@ -6310,6 +8764,7 @@ mod tests {
                 mgr.register_peers(all.iter().cloned());
                 for p in &all {
                     mgr.mark_peer_v2(p);
+                    mgr.set_peer_v3(node_id(p), true);
                     mgr.set_peer_executor(p, true);
                 }
                 nodes.insert(name.clone(), (mgr, store, store_dir, wal_dir));
@@ -6327,6 +8782,7 @@ mod tests {
                 m.register_peers(all.iter().cloned());
                 for p in &all {
                     m.mark_peer_v2(p);
+                    m.set_peer_v3(node_id(p), true);
                     m.set_peer_executor(p, true);
                 }
             }
@@ -6435,9 +8891,7 @@ mod tests {
             let online=||self.nodes.iter().filter(|(n,_)| !offline.contains(&n.as_str())).map(|(_,g)|&g.0);
             let mut next=None;
             for m in online() {
-                let (ask,answer)=mpsc::channel();
-                m.tx.send(Input::NextTimer(ask)).map_err(|_|anyhow::anyhow!("Raft timer owner stopped"))?;
-                if let Some(t)=answer.recv_timeout(HANG)? {next=Some(next.map_or(t,|old:u64|old.min(t)));}
+                if let Some(t) = m.next_timer(HANG)? { next = Some(next.map_or(t, |old: u64| old.min(t))); }
             }
             if let Some(at)=next {self.links_to(at)?;}
             for m in online() {
@@ -7074,8 +9528,8 @@ mod tests {
         let until=Instant::now() + HANG;
         loop {
             fleet.settle()?;
-            let (tx,rx)=mpsc::channel();
-            a.tx.send(Input::ProcessRefusal(session.into(),c.my_id,tx)).map_err(|_|anyhow::anyhow!("A stopped"))?;
+            let (tx, rx) = mpsc::channel();
+            a.shard_tx(session)?.send(Input::ProcessRefusal(session.into(), c.my_id, tx)).map_err(|_| anyhow::anyhow!("A stopped"))?;
             if rx.recv_timeout(HANG)? {break;}
             anyhow::ensure!(Instant::now()<until,"C did not attest its continuing trust of B: A {:?}, B {:?}, C {:?}",a.status(session),b.status(session),c.status(session));
         }
@@ -7162,15 +9616,24 @@ mod tests {
         fleet.settle()?;
         // Measured links: the leader beats, so its followers learn each commit.
         fleet.detector_partition(&[], false)?;
+        fleet.settle()?;
         let digest = "a".repeat(64);
         let intent = MoveIntent { leadership_only: false, cancel: false, ready: false, epoch: 1, target: "b".into(), digest: digest.clone() };
         fleet.mgr("a")?.peer_unreachable("b");
-        fleet.while_pumping(|| fleet.mgr("a")?.commit_move_intent(session, 1, intent))?;
+        thread::scope(|scope| -> anyhow::Result<()> {
+            let job = scope.spawn(|| fleet.mgr("a")?.commit_move_intent(session, 1, intent));
+            let until = Instant::now() + HANG;
+            while !job.is_finished() && Instant::now() < until {
+                fleet.settle_except(&["b"])?;
+            }
+            anyhow::ensure!(job.is_finished(), "commit_move_intent must complete while b is unreachable");
+            job.join().map_err(|_| anyhow::anyhow!("commit_move_intent stopped"))?
+        })?;
         let source = fleet.mgr("a")?.clone();
         let expected = digest.clone();
         let waiting = thread::spawn(move || crate::rt::block_on(async move { source.wait_moved(session, "b", 1, &expected).await }));
         let until = Instant::now() + HANG;
-        while !waiting.is_finished() && Instant::now() < until { fleet.settle()?; }
+        while !waiting.is_finished() && Instant::now() < until { fleet.settle_except(&["b"])?; }
         anyhow::ensure!(waiting.is_finished(), "the source's wait must end on its committed word");
         let told = waiting.join().map_err(|_| anyhow::anyhow!("source move waiter stopped"))?;
         anyhow::ensure!(told.as_ref().is_err_and(|e| format!("{e:#}").contains("gave the hand-over up")), "the wait must say the hand-over was given up: {told:?}");
@@ -7220,8 +9683,12 @@ mod tests {
         fleet.settle()?;
         anyhow::ensure!(fleet.mgr("laptop-a")?.leader_of("sess-move").as_deref() == Some("laptop-b"));
 
-        fleet.detector_partition(&[],false)?;
-        anyhow::ensure!(fleet.mgr("laptop-b")?.transfer_leadership("sess-move", "laptop-c"));
+        fleet.detector_partition(&[], false)?;
+        let target_c = node_id("laptop-c");
+        fleet.while_pumping(|| {
+            let mgr = fleet.mgr("laptop-b")?.clone();
+            crate::rt::block_on(async move { mgr.transfer_leadership("sess-move", Some(target_c)).await })
+        })?;
         fleet.settle()?;
 
         let c_status = fleet.mgr("laptop-c")?.status("sess-move").ok_or_else(|| anyhow::anyhow!("laptop-c missing group"))?;
@@ -7255,7 +9722,7 @@ mod tests {
             anyhow::ensure!(wal_path.exists() && std::fs::metadata(&wal_path)?.len() > 0, "convo-raft-000.log must exist on disk");
             let applied = st2.applied;
             mgr.shutdown();
-            anyhow::ensure!(mgr.thread.lock().is_none(), "owner thread must be joined and closed before restart");
+            anyhow::ensure!(mgr.threads.lock().is_empty() && mgr.wal_lock.lock().is_none(), "all shard worker threads must be joined and WAL lock released before restart");
             applied
         };
 
@@ -8603,6 +11070,535 @@ mod tests {
                 );
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn convo_raft_v3_binary_codec_chunking_and_mixed_version_fallback() -> anyhow::Result<()> {
+        let sess = "sess-v3-codec";
+        let all_rows = vec![
+            Row::Session {
+                session: sess.into(),
+                info: Some(r#"{"id":"sess-v3-codec","target":"agent:node-a"}"#.into()),
+                meta: Some(r#"{"title":"v3"}"#.into()),
+                state: Some(r#"{"epoch":1}"#.into()),
+                changes: Some("[]".into()),
+                epoch: Some(1),
+                open: true,
+                at: 1001,
+            },
+            Row::Event(Box::new(EventRow {
+                session: sess.into(),
+                id: "ev-1".into(),
+                seq: 1,
+                at: 1002,
+                parent: Some("p-0".into()),
+                by: Some("user".into()),
+                kind: "user".into(),
+                level: Some("info".into()),
+                tool: Some("Bash".into()),
+                status: Some("done".into()),
+                text: "binary postcard entry".into(),
+                body: r#"{"k":1}"#.into(),
+            })),
+            Row::Reset { session: sess.into(), from: Some(2), at: 1003 },
+            Row::Closed { session: sess.into(), at: 1004 },
+            Row::Record(Box::new(RecordRow {
+                session: sess.into(),
+                source: "rollout.jsonl".into(),
+                n: 5,
+                end: 128,
+                line: "{\"type\":\"log\"}".into(),
+                kept: Some(vec![0x01, 0x02, 0xff]),
+            })),
+            Row::RecordReset { session: sess.into(), source: "rollout.jsonl".into(), at: 1006 },
+            Row::Inbox(Box::new(crate::convo::rows::InboxRow {
+                session: sess.into(),
+                family: "turn".into(),
+                key: vec![0x00, 0xff, 0x80, 0xfe, b'k'],
+                value: Some(vec![0xde, 0xad, 0xbe, 0xef]),
+            })),
+            Row::Machine { session: sess.into(), machine: "node-a".into() },
+        ];
+        let entry = ConvoEntry {
+            process_loss: None,
+            owner_run: Some(42),
+            reaffirm: false,
+            seal_voters: vec![1, 2, 3],
+            genesis_charter: Some([7u8; 32]),
+            genesis_members: vec![1, 2],
+            seal: Some([9u8; 32]),
+            opening: Some(false),
+            session: sess.into(),
+            leader: "node-a".into(),
+            epoch: 1,
+            rows: all_rows,
+            policy: Some(Policy { auto_failover: true, faults: Some(2) }),
+            claim_from: Some(0),
+            native_move: Some(MoveIntent {
+                leadership_only: false,
+                cancel: false,
+                ready: false,
+                epoch: 1,
+                target: "node-b".into(),
+                digest: "a".repeat(64),
+            }),
+        };
+
+        // 1. KCE3 round-trip and legacy JSON decode compatibility.
+        let v3_bytes = encode_convo_entry_v3(&entry)?;
+        let json_bytes = serde_json::to_vec(&entry)?;
+        anyhow::ensure!(v3_bytes.starts_with(&ENTRY_V3_MAGIC), "v3 entry must carry KCE3 magic");
+        anyhow::ensure!(v3_bytes.len() == measure_convo_entry_v3(&entry)?, "measured v3 length must match encoded bytes");
+        anyhow::ensure!(v3_bytes.len() < json_bytes.len(), "KCE3 binary encoding ({}) should be more compact than JSON ({})", v3_bytes.len(), json_bytes.len());
+        let decoded_v3 = decode_convo_entry(&v3_bytes)?;
+        let decoded_json = decode_convo_entry(&json_bytes)?;
+        anyhow::ensure!(serde_json::to_vec(&decoded_v3)? == serde_json::to_vec(&entry)?, "KCE3 round-trip must preserve all fields identically");
+        anyhow::ensure!(serde_json::to_vec(&decoded_json)? == serde_json::to_vec(&entry)?, "legacy JSON decode must remain compatible");
+
+        // 2. KCE3 + KCP3 wire emission across an all-v3 2-node fleet.
+        let (_sd_a, store_a) = crate::convo::store::scratch()?;
+        let (_sd_b, store_b) = crate::convo::store::scratch()?;
+        let wal_a = tempfile::tempdir()?;
+        let wal_b = tempfile::tempdir()?;
+        let mgr_a = Manager::open("v3-a", wal_a.path(), Some(store_a.clone()))?;
+        let mgr_b = Manager::open("v3-b", wal_b.path(), Some(store_b.clone()))?;
+        for (mgr, peer) in [(&mgr_a, "v3-b"), (&mgr_b, "v3-a")] {
+            mgr.register_peers([peer]);
+            mgr.mark_peer_v2(peer);
+            mgr.set_peer_v3(node_id(peer), true);
+            mgr.set_peer_executor(peer, true);
+        }
+        let mut saw_kce3 = false;
+        let mut saw_kcp3 = false;
+        let pump_pair = |a: &Arc<Manager>, b: &Arc<Manager>, seen_kce3: &mut bool, seen_kcp3: &mut bool| -> anyhow::Result<()> {
+            flushed(a)?;
+            flushed(b)?;
+            while let Ok(m) = a.outgoing().try_recv() {
+                if let Ok(proto) = Message::decode(&m.bytes) {
+                    for e in &proto.entries {
+                        if e.data.starts_with(&ENTRY_V3_MAGIC) { *seen_kce3 = true; }
+                        if e.data.starts_with(&CHUNK_V3_MAGIC) { *seen_kcp3 = true; }
+                    }
+                }
+                b.step("v3-a", &m.session, &m.bytes)?;
+            }
+            while let Ok(m) = b.outgoing().try_recv() {
+                a.step("v3-b", &m.session, &m.bytes)?;
+            }
+            a.drive_due();
+            b.drive_due();
+            Ok(())
+        };
+        let open_a = mgr_a.clone();
+        let opening = thread::spawn(move || open_a.open_leader("sess-v3-wire", 1, vec![user_event("sess-v3-wire", 1, "hello-v3")]));
+        let deadline = Instant::now() + HANG;
+        while !opening.is_finished() && Instant::now() < deadline {
+            pump_pair(&mgr_a, &mgr_b, &mut saw_kce3, &mut saw_kcp3)?;
+        }
+        opening.join().map_err(|_| anyhow::anyhow!("v3 open thread stopped"))??;
+        anyhow::ensure!(saw_kce3, "all-v3 group must emit KCE3 binary log entries on the wire");
+
+        let huge_text = "V".repeat(1_200_000);
+        let prop_a = mgr_a.clone();
+        let huge_for_prop = huge_text.clone();
+        let proposing = thread::spawn(move || prop_a.propose_sync("sess-v3-wire", 1, vec![user_event("sess-v3-wire", 2, &huge_for_prop)]));
+        let deadline = Instant::now() + HANG;
+        while !proposing.is_finished() && Instant::now() < deadline {
+            pump_pair(&mgr_a, &mgr_b, &mut saw_kce3, &mut saw_kcp3)?;
+        }
+        proposing.join().map_err(|_| anyhow::anyhow!("v3 oversized propose thread stopped"))??;
+        anyhow::ensure!(saw_kcp3, "all-v3 group must emit KCP3 raw binary chunk frames for oversized entries");
+        store_b.sync()?;
+        let kept_b = store_b.kept("sess-v3-wire", 10)?.context("v3 follower missing replicated session")?;
+        anyhow::ensure!(kept_b.events.iter().any(|e| e.seq == 2 && e.text == huge_text), "KCP3 reassembly must match oversized row byte-for-byte");
+
+        // 3. Mixed-version rolling-upgrade fallback: v2-only peer (no v3) never receives KCE3/KCP3.
+        let (_sd_m1, store_m1) = crate::convo::store::scratch()?;
+        let (_sd_m2, store_m2) = crate::convo::store::scratch()?;
+        let wal_m1 = tempfile::tempdir()?;
+        let wal_m2 = tempfile::tempdir()?;
+        let mgr_m1 = Manager::open("mix-v3", wal_m1.path(), Some(store_m1.clone()))?;
+        let mgr_m2 = Manager::open("mix-v2", wal_m2.path(), Some(store_m2.clone()))?;
+        mgr_m1.register_peers(["mix-v2"]);
+        mgr_m1.mark_peer_v2("mix-v2");
+        mgr_m1.set_peer_v3(node_id("mix-v2"), false);
+        mgr_m1.set_peer_executor("mix-v2", true);
+        mgr_m2.register_peers(["mix-v3"]);
+        mgr_m2.mark_peer_v2("mix-v3");
+        mgr_m2.set_peer_executor("mix-v3", true);
+        let open_m1 = mgr_m1.clone();
+        let opening_mix = thread::spawn(move || open_m1.open_leader("sess-mixed", 1, vec![user_event("sess-mixed", 1, "compat-json")]));
+        let deadline = Instant::now() + HANG;
+        while !opening_mix.is_finished() && Instant::now() < deadline {
+            flushed(&mgr_m1)?;
+            flushed(&mgr_m2)?;
+            while let Ok(m) = mgr_m1.outgoing().try_recv() {
+                if let Ok(proto) = Message::decode(&m.bytes) {
+                    for e in &proto.entries {
+                        anyhow::ensure!(!is_v3_entry(&e.data), "must NEVER emit KCE3/KCP3 to non-v3 peer");
+                    }
+                }
+                mgr_m2.step("mix-v3", &m.session, &m.bytes)?;
+            }
+            while let Ok(m) = mgr_m2.outgoing().try_recv() {
+                mgr_m1.step("mix-v2", &m.session, &m.bytes)?;
+            }
+            mgr_m1.drive_due();
+            mgr_m2.drive_due();
+        }
+        opening_mix.join().map_err(|_| anyhow::anyhow!("mixed open thread stopped"))??;
+        let big_compat = "C".repeat(1_200_000);
+        let prop_m1 = mgr_m1.clone();
+        let big_for_mix = big_compat.clone();
+        let prop_mix = thread::spawn(move || prop_m1.propose_sync("sess-mixed", 1, vec![user_event("sess-mixed", 2, &big_for_mix)]));
+        let deadline = Instant::now() + HANG;
+        let mut saw_legacy_part = false;
+        while !prop_mix.is_finished() && Instant::now() < deadline {
+            flushed(&mgr_m1)?;
+            flushed(&mgr_m2)?;
+            while let Ok(m) = mgr_m1.outgoing().try_recv() {
+                if let Ok(proto) = Message::decode(&m.bytes) {
+                    for e in &proto.entries {
+                        anyhow::ensure!(!is_v3_entry(&e.data), "must NEVER emit KCE3/KCP3 chunk to non-v3 peer");
+                        if e.data.starts_with(br#"{"chunk_id":"#) { saw_legacy_part = true; }
+                    }
+                }
+                mgr_m2.step("mix-v3", &m.session, &m.bytes)?;
+            }
+            while let Ok(m) = mgr_m2.outgoing().try_recv() {
+                mgr_m1.step("mix-v2", &m.session, &m.bytes)?;
+            }
+            mgr_m1.drive_due();
+            mgr_m2.drive_due();
+        }
+        prop_mix.join().map_err(|_| anyhow::anyhow!("mixed oversized propose stopped"))??;
+        anyhow::ensure!(saw_legacy_part, "mixed v3/v2 group must fall back to legacy JSON WirePart chunking");
+        store_m2.sync()?;
+        let kept_m2 = store_m2.kept("sess-mixed", 10)?.context("v2 peer missing replicated session")?;
+        anyhow::ensure!(kept_m2.events.iter().any(|e| e.seq == 2 && e.text == big_compat), "v2 peer must apply fallback chunked entry");
+        Ok(())
+    }
+
+    #[test]
+    fn default_policy_enables_automatic_multi_voter_failover() -> anyhow::Result<()> {
+        anyhow::ensure!(Policy::default().auto_failover, "Policy::default().auto_failover must default to true");
+        // 1-node fleet stays a single voter and operates cleanly.
+        let solo = Fleet::new(&["solo-node"])?;
+        let solo_st = solo.open("solo-node", "sess-solo", 1, vec![user_event("sess-solo", 1, "solo")])?;
+        anyhow::ensure!(solo_st.is_leader && solo_st.voters == [node_id("solo-node")], "1-node fleet must keep 1 voter: {solo_st:?}");
+
+        // 3-node fleet with default Policy auto-promotes to 3 voters and fails over on leader crash.
+        let fleet = Fleet::new(&["auto-a", "auto-b", "auto-c"])?;
+        let sess = "sess-default-failover";
+        let opened = fleet.open("auto-a", sess, 1, vec![user_event(sess, 1, "before-crash")])?;
+        fleet.settle()?;
+        anyhow::ensure!(opened.is_leader && opened.voters.len() == 3, "default policy on 3-node fleet must establish 3 voters: {opened:?}");
+
+        let rx_b = fleet.mgr("auto-b")?.failover_events();
+        let rx_c = fleet.mgr("auto-c")?.failover_events();
+        fleet.elect_survivor(&["auto-a"], sess)?;
+        let new_leader = ["auto-b", "auto-c"]
+            .into_iter()
+            .find(|n| fleet.mgr(n).ok().and_then(|m| m.owned_epoch(sess)) == Some(2))
+            .context("surviving quorum must elect a new owner at epoch 2 under Policy::default()")?;
+        let claimed = rx_b.try_recv().ok().into_iter().chain(rx_c.try_recv().ok()).any(|ev| matches!(ev, FailoverEvent::Claimed { ref session, new_epoch: 2, .. } if session == sess));
+        anyhow::ensure!(claimed, "surviving leader must emit FailoverEvent::Claimed on default multi-voter failover");
+
+        fleet.while_pumping(|| fleet.mgr(new_leader)?.propose_sync(sess, 2, vec![user_event(sess, 2, "after-failover")]))?;
+        fleet.settle_except(&["auto-a"])?;
+        let other = if new_leader == "auto-b" { "auto-c" } else { "auto-b" };
+        fleet.store(other)?.sync()?;
+        let kept = fleet.store(other)?.kept(sess, 10)?.context("surviving follower missing session")?;
+        anyhow::ensure!(kept.events.iter().map(|e| e.text.as_str()).eq(["before-crash", "after-failover"]), "events={:?}", kept.events);
+        Ok(())
+    }
+
+    #[test]
+    fn transfer_leadership_async_explicit_auto_and_errors() -> anyhow::Result<()> {
+        let fleet = Fleet::new(&["tr-a", "tr-b", "tr-c"])?;
+        let sess = "sess-async-transfer";
+        fleet.open("tr-a", sess, 1, vec![user_event(sess, 1, "start")])?;
+        fleet.settle()?;
+        fleet.detector_partition(&[], false)?;
+
+        // 1. Explicit target transfer `a -> b`.
+        let id_b = node_id("tr-b");
+        fleet.while_pumping(|| {
+            let mgr = fleet.mgr("tr-a")?.clone();
+            crate::rt::block_on(async move { mgr.transfer_leadership(sess, Some(id_b)).await })
+        })?;
+        fleet.settle()?;
+        anyhow::ensure!(fleet.mgr("tr-b")?.status(sess).is_some_and(|s| s.is_leader && s.epoch == 2), "tr-b must lead at epoch 2 after explicit transfer");
+
+        // 2. Auto-pick best caught-up voter (`to = None`) from `b`.
+        fleet.while_pumping(|| {
+            let mgr = fleet.mgr("tr-b")?.clone();
+            crate::rt::block_on(async move { mgr.transfer_leadership(sess, None).await })
+        })?;
+        fleet.settle()?;
+        anyhow::ensure!(!fleet.mgr("tr-b")?.status(sess).is_some_and(|s| s.is_leader), "tr-b must step down after None auto-transfer");
+        let winner = ["tr-a", "tr-c"]
+            .into_iter()
+            .find(|n| fleet.mgr(n).ok().and_then(|m| m.status(sess)).is_some_and(|s| s.is_leader && s.epoch == 3))
+            .context("an eligible voter (tr-a or tr-c) must become leader at epoch 3")?;
+
+        // 3. Error cases: unknown peer id & solo node with no eligible peer.
+        let mgr_w = fleet.mgr(winner)?.clone();
+        let bad_target = crate::rt::block_on(async move { mgr_w.transfer_leadership(sess, Some(node_id("ghost-node"))).await });
+        anyhow::ensure!(bad_target.is_err(), "transfer to unknown peer must return an error");
+
+        let solo = Fleet::new(&["tr-solo"])?;
+        solo.open("tr-solo", "sess-solo-tr", 1, vec![user_event("sess-solo-tr", 1, "only")])?;
+        let mgr_s = solo.mgr("tr-solo")?.clone();
+        let solo_res = crate::rt::block_on(async move { mgr_s.transfer_leadership("sess-solo-tr", None).await });
+        anyhow::ensure!(solo_res.is_err(), "transfer on solo node with no eligible peers must return an error");
+        Ok(())
+    }
+
+    #[test]
+    fn drain_before_shutdown_is_rto_bounded_honors_transfer_rejects_late_propose_and_releases_wal_lock_last() -> anyhow::Result<()> {
+        // Part A: stalled/disconnected peer does not hang shutdown, late proposals are rejected,
+        // and `.wal-owner.lock` is released only after all shard threads join.
+        let (_sd_a, store_a) = crate::convo::store::scratch()?;
+        let (_sd_b, store_b) = crate::convo::store::scratch()?;
+        let wal_a = tempfile::tempdir()?;
+        let wal_b = tempfile::tempdir()?;
+        let mgr_a = Manager::open("sd-a", wal_a.path(), Some(store_a.clone()))?;
+        let mgr_b = Manager::open("sd-b", wal_b.path(), Some(store_b.clone()))?;
+        for (m, p) in [(&mgr_a, "sd-b"), (&mgr_b, "sd-a")] {
+            m.register_peers([p]);
+            m.mark_peer_v2(p);
+            m.set_peer_v3(node_id(p), true);
+            m.set_peer_executor(p, true);
+        }
+        let opener = mgr_a.clone();
+        let open_h = thread::spawn(move || opener.open_leader("sess-sd", 1, vec![user_event("sess-sd", 1, "init")]));
+        let deadline = Instant::now() + HANG;
+        while !open_h.is_finished() && Instant::now() < deadline {
+            flushed(&mgr_a)?;
+            flushed(&mgr_b)?;
+            while let Ok(m) = mgr_a.outgoing().try_recv() { mgr_b.step("sd-a", &m.session, &m.bytes)?; }
+            while let Ok(m) = mgr_b.outgoing().try_recv() { mgr_a.step("sd-b", &m.session, &m.bytes)?; }
+            mgr_a.drive_due();
+            mgr_b.drive_due();
+        }
+        open_h.join().map_err(|_| anyhow::anyhow!("open stopped"))??;
+
+        // Mark peer unreachable and queue a proposal right before shutdown so drain must break promptly.
+        mgr_a.peer_unreachable("sd-b");
+        let _ = mgr_a.propose("sess-sd", 1, vec![user_event("sess-sd", 2, "unconfirmable-during-shutdown")]);
+        let stop_started = Instant::now();
+        mgr_a.shutdown();
+        anyhow::ensure!(stop_started.elapsed() < HANG, "shutdown with disconnected peer must complete promptly, took {:?}", stop_started.elapsed());
+        anyhow::ensure!(mgr_a.threads.lock().is_empty() && mgr_a.wal_lock.lock().is_none(), "all shard threads must join before releasing .wal-owner.lock");
+
+        // Late proposal after shutdown MUST be rejected cleanly.
+        let late = mgr_a.propose("sess-sd", 1, vec![user_event("sess-sd", 3, "late")]);
+        anyhow::ensure!(late.is_err(), "late proposal after shutdown must be rejected: {late:?}");
+
+        // Immediate reopen acquires `.wal-owner.lock` cleanly without EWOULDBLOCK.
+        let (_sd_a2, store_a2) = crate::convo::store::scratch()?;
+        let reopened = Manager::open("sd-a", wal_a.path(), Some(store_a2))?;
+        anyhow::ensure!(reopened.status("sess-sd").is_some(), "reopened manager must recover session after clean lock handoff");
+        reopened.shutdown();
+        mgr_b.shutdown();
+
+        // Part B: Input::Transfer sent right as shutdown begins is honored during drain.
+        let fleet = Fleet::new(&["dr-a", "dr-b", "dr-c"])?;
+        let sess = "sess-drain-transfer";
+        fleet.open("dr-a", sess, 1, vec![user_event(sess, 1, "before-drain")])?;
+        fleet.settle()?;
+        fleet.detector_partition(&[], false)?;
+
+        let mgr_dr_a = fleet.mgr("dr-a")?.clone();
+        let target_c = node_id("dr-c");
+        let (reply_tx, mut reply_rx) = futures::channel::oneshot::channel();
+        // Queue Input::Transfer followed immediately by Input::Shutdown on dr-a so
+        // `drain_before_shutdown` deterministically drains the active transfer before exit!
+        mgr_dr_a.shard_tx(sess)?.send(Input::Transfer {
+            session: sess.into(),
+            target: TransferTarget::Id(target_c),
+            epoch: None,
+            digest: None,
+            reply: reply_tx,
+        }).map_err(|_| anyhow::anyhow!("dr-a shard closed before transfer"))?;
+        {
+            let mut adm = mgr_dr_a.admission.lock();
+            adm.closing = true;
+            for tx in &mgr_dr_a.shards {
+                let _ = tx.send(Input::Shutdown);
+            }
+        }
+
+        // Pump messages across dr-a, dr-b, dr-c while dr-a drains its shutdown transfer.
+        let mut accepted: Option<anyhow::Result<TransferAccepted>> = None;
+        let deadline = Instant::now() + HANG;
+        while !fleet.mgr("dr-c")?.status(sess).is_some_and(|s| s.is_leader) && Instant::now() < deadline {
+            if accepted.is_none()
+                && let Ok(Some(res)) = reply_rx.try_recv()
+            {
+                anyhow::ensure!(res.is_ok(), "drain_before_shutdown refused Input::Transfer: {res:?}");
+                accepted = Some(res);
+            }
+            for name in ["dr-a", "dr-b", "dr-c"] {
+                let m = fleet.mgr(name)?;
+                while let Ok(msg) = m.outgoing().try_recv() {
+                    if let Ok(dest) = fleet.mgr(&msg.to_name) {
+                        let _ = dest.step(name, &msg.session, &msg.bytes);
+                    }
+                }
+                m.drive_due();
+            }
+            thread::sleep(TEST_POLL);
+        }
+        let accepted = match accepted {
+            Some(res) => res,
+            None => futures::executor::block_on(reply_rx).map_err(|_| anyhow::anyhow!("drain transfer reply dropped"))?,
+        };
+        anyhow::ensure!(accepted.is_ok(), "drain_before_shutdown must honor Input::Transfer: {accepted:?}");
+        anyhow::ensure!(fleet.mgr("dr-c")?.status(sess).is_some_and(|s| s.is_leader), "dr-c must receive leadership during dr-a shutdown drain");
+        mgr_dr_a.shutdown();
+        Ok(())
+    }
+
+    #[test]
+    fn w1e_enrolled_v3_member_rolled_back_to_v2_triggers_compaction_and_catches_up() -> anyhow::Result<()> {
+        let fleet = Fleet::new(&["rb-a", "rb-b", "rb-c"])?;
+        let sess = "sess-v3-rollback";
+        fleet.open("rb-a", sess, 1, vec![user_event(sess, 1, "initial-v3")])?;
+        fleet.settle()?;
+        fleet.while_pumping(|| fleet.mgr("rb-a")?.propose_sync(sess, 1, vec![user_event(sess, 2, "v3-entry-2")]))?;
+        fleet.settle()?;
+
+        // Simulate enrolled member rb-c disconnecting and reconnecting rolled back to v2 (no v3).
+        fleet.mgr("rb-a")?.peer_unreachable("rb-c");
+        fleet.while_pumping(|| {
+            fleet.mgr("rb-a")?.propose(sess, 1, vec![user_event(sess, 3, "while-c-down")])?;
+            Ok(())
+        })?;
+        fleet.settle_except(&["rb-c"])?;
+        // rb-c reconnects atomically advertising v2=true, v3=false, executor=true.
+        fleet.mgr("rb-a")?.register_members_v3(vec![("rb-c".into(), true, false, true)]);
+        fleet.settle()?;
+        fleet.while_pumping(|| fleet.mgr("rb-a")?.propose_sync(sess, 1, vec![user_event(sess, 4, "after-rollback-json")]))?;
+        fleet.settle()?;
+
+        fleet.store("rb-c")?.sync()?;
+        let kept = fleet.store("rb-c")?.kept(sess, 16)?.context("rb-c missing session after v2 rollback")?;
+        anyhow::ensure!(
+            kept.events.iter().any(|e| e.text == "after-rollback-json"),
+            "rolled-back v2 member must catch up via snapshot compaction: {:?}",
+            kept.events
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn w1e_cancelled_leadership_transfer_clears_native_move_and_allows_subsequent_transfer() -> anyhow::Result<()> {
+        let fleet = Fleet::new(&["ct-a", "ct-b", "ct-c"])?;
+        let sess = "sess-cancel-transfer";
+        fleet.open("ct-a", sess, 1, vec![user_event(sess, 1, "init")])?;
+        fleet.settle()?;
+        fleet.detector_partition(&[], false)?;
+        fleet.settle()?;
+
+        // Start a leadership transfer to ct-b, then make ct-b unreachable so ct-a abandons it
+        // and commits `MoveIntent { leadership_only: true, cancel: true }`.
+        let mgr_a = fleet.mgr("ct-a")?.clone();
+        let id_b = node_id("ct-b");
+        let id_c = node_id("ct-c");
+        let transfer_res = thread::scope(|scope| -> anyhow::Result<anyhow::Result<()>> {
+            let mgr_task = mgr_a.clone();
+            let task = scope.spawn(move || crate::rt::block_on(async move { mgr_task.transfer_leadership(sess, Some(id_b)).await }));
+            // Wait briefly for Transfer to be accepted, then mark ct-b unreachable.
+            let deadline = Instant::now() + HANG;
+            while !mgr_a.shared.lock().active_transfers.contains(sess) && !task.is_finished() && Instant::now() < deadline {
+                fleet.settle_except(&["ct-b"])?;
+            }
+            mgr_a.peer_unreachable("ct-b");
+            while !task.is_finished() && Instant::now() < deadline {
+                fleet.settle_except(&["ct-b"])?;
+            }
+            task.join().map_err(|_| anyhow::anyhow!("transfer task panicked"))
+        })?;
+        anyhow::ensure!(transfer_res.is_err(), "transfer to unreachable target must abort cleanly");
+        fleet.settle_except(&["ct-b"])?;
+
+        // Now transfer leadership to ct-c — must succeed without being wedged by stale `native_move`!
+        let second = thread::scope(|scope| -> anyhow::Result<anyhow::Result<()>> {
+            let mgr_task = mgr_a.clone();
+            let task = scope.spawn(move || crate::rt::block_on(async move { mgr_task.transfer_leadership(sess, Some(id_c)).await }));
+            let deadline = Instant::now() + HANG;
+            while !task.is_finished() && Instant::now() < deadline {
+                fleet.settle_except(&["ct-b"])?;
+            }
+            task.join().map_err(|_| anyhow::anyhow!("second transfer task panicked"))
+        })?;
+        anyhow::ensure!(second.is_ok(), "subsequent transfer after cancelled leadership transfer must succeed: {second:?}");
+        fleet.settle_except(&["ct-b"])?;
+        anyhow::ensure!(fleet.mgr("ct-c")?.status(sess).is_some_and(|s| s.is_leader), "ct-c must hold leadership");
+        Ok(())
+    }
+
+    #[test]
+    fn w1e_concurrent_shutdown_serializes_thread_join_before_wal_lock_release() -> anyhow::Result<()> {
+        let (_sd, store) = crate::convo::store::scratch()?;
+        let wal = tempfile::tempdir()?;
+        let mgr = Manager::open("conc-sd", wal.path(), Some(store))?;
+        mgr.open_leader("sess-conc-sd", 1, vec![user_event("sess-conc-sd", 1, "ok")])?;
+        let m1 = mgr.clone();
+        let m2 = mgr.clone();
+        thread::scope(|scope| {
+            let h1 = scope.spawn(move || m1.shutdown());
+            let h2 = scope.spawn(move || m2.shutdown());
+            let _ = h1.join();
+            let _ = h2.join();
+        });
+        anyhow::ensure!(mgr.threads.lock().is_empty() && mgr.wal_lock.lock().is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn multi_shard_concurrency_isolates_busy_shard_from_other_shards() -> anyhow::Result<()> {
+        let num_shards = 4usize;
+        let (_sd, store) = crate::convo::store::scratch()?;
+        let wal = tempfile::tempdir()?;
+        let mgr = Manager::open_with_worker_shards("sharded-node", wal.path(), Some(store.clone()), num_shards)?;
+        anyhow::ensure!(mgr.shards.len() == num_shards, "expected {num_shards} shard worker threads");
+
+        let busy_sess = "sess-shard-busy-0";
+        let busy_shard = shard_of(busy_sess, num_shards);
+        let fast_sess = (0..128)
+            .map(|i| format!("sess-shard-fast-{i}"))
+            .find(|s| shard_of(s, num_shards) != busy_shard)
+            .context("failed to find session on a distinct shard")?;
+        anyhow::ensure!(shard_of(&fast_sess, num_shards) != busy_shard);
+
+        mgr.open_leader(busy_sess, 1, vec![user_event(busy_sess, 1, "busy-open")])?;
+        mgr.open_leader(&fast_sess, 1, vec![user_event(&fast_sess, 1, "fast-open")])?;
+
+        // Flood busy_sess on shard A concurrently while committing on fast_sess on shard B.
+        let flood_mgr = mgr.clone();
+        let flood = thread::spawn(move || -> anyhow::Result<()> {
+            let big = "B".repeat(32 * 1024);
+            for seq in 2..=60u64 {
+                flood_mgr.propose(busy_sess, 1, vec![user_event(busy_sess, seq, &big)])?;
+            }
+            flood_mgr.propose_sync(busy_sess, 1, vec![user_event(busy_sess, 61, "busy-tail")])
+        });
+
+        for seq in 2..=15u64 {
+            mgr.propose_sync(&fast_sess, 1, vec![user_event(&fast_sess, seq, &format!("fast-{seq}"))])?;
+        }
+        flood.join().map_err(|_| anyhow::anyhow!("busy shard flood thread stopped"))??;
+
+        store.sync()?;
+        let kept_fast = store.kept(&fast_sess, 32)?.context("fast shard session missing")?;
+        let kept_busy = store.kept(busy_sess, 100)?.context("busy shard session missing")?;
+        anyhow::ensure!(kept_fast.events.len() == 15, "fast shard must commit all 15 events cleanly: {}", kept_fast.events.len());
+        anyhow::ensure!(kept_busy.events.len() == 61, "busy shard must commit all 61 events cleanly: {}", kept_busy.events.len());
+        mgr.shutdown();
         Ok(())
     }
 }

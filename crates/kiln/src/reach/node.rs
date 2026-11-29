@@ -174,7 +174,7 @@ impl Config {
         use crate::proto::feature as f;
         let mut features = f::for_session_host(self.session_executor, detector);
         if self.sessions_only {
-            features.retain(|name| matches!(name.as_str(), f::LINK_FEATURES | f::SESSION_STARTS | f::P2P_MAIL | f::AUTHORITY_MAIL | f::CONVO_RAFT | f::CONVO_RAFT_V2 | f::CONVO_EXECUTOR | f::CONVO_NAME_CHARTER | f::CONVO_LIVENESS));
+            features.retain(|name| matches!(name.as_str(), f::LINK_FEATURES | f::SESSION_STARTS | f::P2P_MAIL | f::AUTHORITY_MAIL | f::CONVO_RAFT | f::CONVO_RAFT_V2 | f::CONVO_RAFT_V3 | f::P2P_DATAGRAM_V1 | f::P2P_TRANSPORT_V1 | f::CONVO_EXECUTOR | f::CONVO_NAME_CHARTER | f::CONVO_LIVENESS));
             features.push(f::SESSION_LINK_ONLY.to_owned());
         }
         features
@@ -2218,8 +2218,10 @@ impl Node {
                 }
             }
             let eligible = |r: &RunnerInfo| !r.stale && crate::proto::feature::speaks(&r.features, crate::proto::feature::CONVO_RAFT) && !r.labels.iter().any(|l| l == crate::proto::OUTPOST_LABEL);
-            mgr.register_members(runners.iter().filter(|r| r.connected && r.name != self.cfg.name && eligible(r)).map(|r| (
-                r.name.clone(), crate::proto::feature::speaks(&r.features,crate::proto::feature::CONVO_RAFT_V2),
+            mgr.register_members_v3(runners.iter().filter(|r| r.connected && r.name != self.cfg.name && eligible(r)).map(|r| (
+                r.name.clone(),
+                crate::proto::feature::speaks(&r.features, crate::proto::feature::CONVO_RAFT_V2),
+                crate::proto::feature::speaks(&r.features, crate::proto::feature::CONVO_RAFT_V3),
                 crate::proto::feature::can_elect(&r.features),
             )).collect());
             mgr.note_enrolled(runners.iter().filter(|r| !r.connected && eligible(r)).map(|r| r.name.as_str()));
@@ -2228,11 +2230,13 @@ impl Node {
             for name in old.iter().filter(|n| *n != &self.cfg.name && !known.contains(n.as_str())) {
                 if complete { mgr.forget_member(name); } else { mgr.peer_unreachable(name); }
                 mgr.set_peer_v2(name,false);
+                mgr.set_peer_v3(crate::convo::raft::node_id(name), false);
                 mgr.set_peer_executor(name,false);
             }
             for r in runners.iter().filter(|r| r.name != self.cfg.name) {
                 if (r.connected || r.stale) && !eligible(r) {
                     mgr.set_peer_v2(&r.name,false);
+                    mgr.set_peer_v3(crate::convo::raft::node_id(&r.name), false);
                     mgr.set_peer_executor(&r.name,false);
                 }
                 if !r.connected || !eligible(r) { mgr.peer_unreachable(&r.name); }
@@ -2262,8 +2266,16 @@ impl Node {
         let Some((_, runners)) = self.directory.as_ref() else { return };
         let mut prior = self.routes.members();
         let mut next = BTreeMap::new();
+        let mut peer_caps = HashMap::new();
         for r in runners {
             if r.name == self.cfg.name || r.stale { continue; }
+            peer_caps.insert(
+                r.name.clone(),
+                crate::convo::transport::PeerCaps {
+                    transport_v1: crate::proto::feature::speaks(&r.features, crate::proto::feature::P2P_TRANSPORT_V1),
+                    datagram_v1: crate::proto::feature::speaks(&r.features, crate::proto::feature::P2P_DATAGRAM_V1),
+                },
+            );
             if !r.connected {
                 // An offline machine stays in the authoritative directory. A removed or stale
                 // machine loses its pin here even if its former address still responds.
@@ -2298,7 +2310,10 @@ impl Node {
             if let Some(quic)=&self.quic{quic.update_peers(Vec::new());}
             return;
         }
-        if let Some(quic)=&self.quic{quic.update_peers(self.routes.entries());}
+        if let Some(quic) = &self.quic {
+            quic.update_peer_caps(peer_caps);
+            quic.update_peers(self.routes.entries());
+        }
     }
 
     /// The key a runner must present: its pin, else the directory's. An error when the two
