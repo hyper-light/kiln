@@ -4073,6 +4073,11 @@ impl Node {
                 }
                 let p = self.peers.entry(peer.clone()).or_insert_with(Peer::new);
                 p.last_used = now;
+                if matches!(p.state, PeerState::Retry { .. }) {
+                    // Reset retry backoff so a pending 5s backoff cannot outlive the 4s DIAL_TIMEOUT
+                    // deadline of a freshly parked relay fallback send.
+                    p.state = PeerState::Idle;
+                }
                 p.parked_harness.push_back(ParkedHarnessSend { session, epoch, json, reply, room, deadline });
                 self.ensure_link(&peer).await;
             }

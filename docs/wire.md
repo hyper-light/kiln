@@ -767,8 +767,9 @@ run out, and two lines can't take the same one by accident as they could a bit.
   `convo-executor`: the member can run a session.
   `convo-name-charter`: the member can durably witness a fleet session-name claim under a signed charter (`CP-T3.2`).
   `session-start-receipts`: destination-confirmed session starts over direct or relayed Reach, with per-slot receipts.
-  `convo-liveness`: the member has opened its authenticated, kernel-timestamped UDP `PlaneSocket`
-  (`hyper-datagram::Plane`) keyed via the mutual-TLS-1.3 SPKI-pinned QUIC connection exporter
+  `convo-liveness`: the member has opened its authenticated UDP `PlaneSocket` (`hyper-datagram::Plane`),
+  using kernel receive timestamps when available (Linux/macOS real UDP sockets) and monotonic software
+  timestamps otherwise (Windows and virtual/simulated sockets), keyed via the mutual-TLS-1.3 SPKI-pinned QUIC connection exporter
   (`EXPORTER-hyper-datagram-v1`). Each `PlaneHello` exchanges the peer's `run` incarnation, UDP port,
   and monotonic epoch; each AES-256-GCM datagram carries `DG_TAG_LIVENESS` with the receiver's `to_run`
   fence and `hyper_liveness::Heartbeat`. Only a heartbeat addressed to the receiver's current `run` can

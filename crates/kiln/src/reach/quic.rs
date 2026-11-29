@@ -527,6 +527,8 @@ struct PeerQuicInner {
     starts: Arc<std::sync::OnceLock<std::sync::Weak<crate::frontdoor::start_outbox::Outbox>>>,
     failed_until: Arc<Mutex<HashMap<String, Instant>>>,
     plane_sent_datagrams: Arc<AtomicU64>,
+    #[cfg(test)]
+    driver_turns: Arc<AtomicU64>,
 }
 
 impl PeerQuic {
@@ -562,6 +564,8 @@ impl PeerQuic {
         let failed_until: Arc<Mutex<HashMap<String, Instant>>> = Arc::default();
         let stopping = Arc::new(AtomicBool::new(false));
         let plane_sent_datagrams = Arc::new(AtomicU64::new(0));
+        #[cfg(test)]
+        let driver_turns = Arc::new(AtomicU64::new(0));
         let incoming = Arc::new(crate::memory::queue::Room::new(
             &crate::memory::owners::CHANNELS,
             frame_budget(),
@@ -584,6 +588,8 @@ impl PeerQuic {
         let starts_t = Arc::clone(&starts);
         let failed_t = Arc::clone(&failed_until);
         let plane_sent_t = Arc::clone(&plane_sent_datagrams);
+        #[cfg(test)]
+        let driver_turns_t = Arc::clone(&driver_turns);
         let cmd_tx = tx.clone();
 
         std::thread::Builder::new()
@@ -610,6 +616,8 @@ impl PeerQuic {
                         failed_t,
                         incoming,
                         plane_sent_t,
+                        #[cfg(test)]
+                        driver_turns_t,
                         rx,
                         cmd_tx,
                         harness_send,
@@ -653,7 +661,14 @@ impl PeerQuic {
             starts,
             failed_until,
             plane_sent_datagrams,
+            #[cfg(test)]
+            driver_turns,
         })))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn driver_turns(&self) -> u64 {
+        self.0.driver_turns.load(Ordering::Relaxed)
     }
 
     pub(crate) fn has_liveness(&self) -> bool {
@@ -1027,20 +1042,32 @@ fn per_addr_dial_timeout(addr_count: usize, total: Duration) -> Duration {
     Duration::from_millis(u64::try_from(slice_ms).unwrap_or(400)).min(total)
 }
 
-/// Resolve the monotonic receive timestamp in nanoseconds for a datagram arriving on `PlaneSocket`.
-/// On platforms with kernel timestamps (`SO_TIMESTAMPNS` on Linux), uses the kernel `arrival_at_ns`.
-/// On Windows/macOS where `kernel_stamps` is false (or `arrival_at_ns == 0`), substitutes the
-/// monotonic runtime `now_ns` clamped against `last_rx_ns` so `heartbeat::Plane` remains active
-/// across all platforms without 90s dead-peer stalls.
-fn resolve_rx_stamp(kernel_stamps: bool, arrival_at_ns: u64, now_ns: u64, last_rx_ns: &mut u64) -> u64 {
-    if kernel_stamps && arrival_at_ns != 0 {
-        *last_rx_ns = (*last_rx_ns).max(arrival_at_ns);
-        arrival_at_ns
+/// Resolve the monotonic receive timestamp in nanoseconds (on the host monotonic
+/// `hyper_rt::machine::clock::shard_clock_ns()` domain shared with `liveness::Shared::now_ns()`)
+/// for a datagram arriving on `PlaneSocket`.
+///
+/// When `kernel_stamps` is true (Linux / macOS real UDP sockets with kernel receive timestamps)
+/// and `arrival_at_ns != 0`, lifts the shard-relative kernel stamp onto `shard_clock_ns` via
+/// `offset = shard_clock_ns.saturating_sub(shard_now_ns)` so the exact kernel arrival age is
+/// preserved in the same clock domain as `liveness::Shared::now_ns()`. Otherwise (Windows or
+/// virtual/simulated sockets without kernel stamps), substitutes monotonic `shard_clock_ns`
+/// clamped against `last_rx_ns`.
+fn resolve_rx_stamp(
+    kernel_stamps: bool,
+    arrival_at_ns: u64,
+    shard_now_ns: u64,
+    shard_clock_ns: u64,
+    last_rx_ns: &mut u64,
+) -> u64 {
+    let raw = if kernel_stamps && arrival_at_ns != 0 {
+        let offset = shard_clock_ns.saturating_sub(shard_now_ns);
+        arrival_at_ns.saturating_add(offset)
     } else {
-        let sw = now_ns.max(*last_rx_ns);
-        *last_rx_ns = sw;
-        sw
-    }
+        shard_clock_ns
+    };
+    let stamped = raw.max(*last_rx_ns);
+    *last_rx_ns = stamped;
+    stamped
 }
 
 struct LiveConn {
@@ -1159,6 +1186,8 @@ struct P2pDriver {
     failed_until: Arc<Mutex<HashMap<String, Instant>>>,
     incoming: Arc<crate::memory::queue::Room>,
     plane_sent_datagrams: Arc<AtomicU64>,
+    #[cfg(test)]
+    driver_turns: Arc<AtomicU64>,
     cmd_rx: crate::memory::queue::Receiver<Cmd>,
     cmd_tx: crate::memory::queue::Sender<Cmd>,
     wake: Arc<crate::rt::Notify>,
@@ -1187,6 +1216,8 @@ fn init_driver(
     failed_until: Arc<Mutex<HashMap<String, Instant>>>,
     incoming: Arc<crate::memory::queue::Room>,
     plane_sent_datagrams: Arc<AtomicU64>,
+    #[cfg(test)]
+    driver_turns: Arc<AtomicU64>,
     cmd_rx: crate::memory::queue::Receiver<Cmd>,
     cmd_tx: crate::memory::queue::Sender<Cmd>,
     harness_send: Option<crate::memory::queue::Sender<HarnessSendAsk>>,
@@ -1266,9 +1297,10 @@ fn init_driver(
     )
     .map_err(|e| anyhow::anyhow!("create hyper-datagram Plane: {e:?}"))?;
 
-    // Open `heartbeat::Plane` on all platforms (Linux, macOS, Windows): platforms without kernel
-    // SO_TIMESTAMPNS stamps substitute monotonic runtime `now_ns` software timestamps in `next_wake`
-    // so dead-peer detection stays responsive instead of stalling for 90s.
+    // Open `heartbeat::Plane` on all platforms (Linux, macOS, Windows): uses kernel receive
+    // timestamps when available (Linux/macOS real UDP sockets) lifted onto `shard_clock_ns()`,
+    // and monotonic `shard_clock_ns()` software timestamps otherwise (Windows / virtual sockets)
+    // so dead-peer detection stays responsive without stalling for 90s.
     let liveness = state_dir
         .map(|dir| super::heartbeat::Plane::open(dir, local_name, &wake))
         .transpose()?;
@@ -1296,6 +1328,8 @@ fn init_driver(
         failed_until,
         incoming,
         plane_sent_datagrams,
+        #[cfg(test)]
+        driver_turns,
         cmd_rx,
         cmd_tx,
         wake,
@@ -1318,12 +1352,16 @@ enum StepWake {
 }
 
 impl P2pDriver {
+    /// Unified host monotonic clock matching `crate::liveness::Shared::now_ns()` so
+    /// `heartbeat::Plane::drive` deadlines never diverge from `self.shared.now_ns()`.
     fn now_ns(&self) -> u64 {
-        hyper_rt::registry::with_current(|ctx| ctx.now_ns()).unwrap_or(0)
+        hyper_rt::machine::clock::shard_clock_ns()
     }
 
     async fn run(&mut self) {
         loop {
+            #[cfg(test)]
+            self.driver_turns.fetch_add(1, Ordering::Relaxed);
             if self.stopping.load(Ordering::Acquire) {
                 let now_ns = self.now_ns();
                 if let Some(lp) = &mut self.liveness {
@@ -1347,7 +1385,12 @@ impl P2pDriver {
 
             let woke = self.next_wake(now).await;
             match woke {
-                StepWake::Stopped => break,
+                StepWake::Stopped => {
+                    if self.stopping.load(Ordering::Acquire) {
+                        continue;
+                    }
+                    break;
+                }
                 StepWake::Transport(first) => {
                     let now = shard_instant();
                     self.handle_transport_event(first, now);
@@ -1376,8 +1419,9 @@ impl P2pDriver {
             let mut ev_fut = pin!(driver.event());
             let mut plane_fut = pin!(plane_socket.receive(plane, fence, |arrival, result| {
                 if let Ok(opened) = result {
-                    let now_ns = hyper_rt::registry::with_current(|ctx| ctx.now_ns()).unwrap_or(0);
-                    let stamp = resolve_rx_stamp(kernel_stamps, arrival.at_ns, now_ns, last_rx_ns);
+                    let shard_now_ns = hyper_rt::registry::with_current(|ctx| ctx.now_ns()).unwrap_or(0);
+                    let host_clock_ns = hyper_rt::machine::clock::shard_clock_ns();
+                    let stamp = resolve_rx_stamp(kernel_stamps, arrival.at_ns, shard_now_ns, host_clock_ns, last_rx_ns);
                     for msg in opened.messages() {
                         arrived.push((opened.sender, arrival.from, stamp, msg.to_vec()));
                     }
@@ -2837,15 +2881,24 @@ mod tests {
         anyhow::ensure!(per_addr_dial_timeout(10, DIAL_TIMEOUT) >= Duration::from_millis(400));
 
         let mut last = 0u64;
-        // kernel_stamps == false -> substitutes monotonic now_ns even if arrival_at_ns is 0 or jittered.
-        let s1 = resolve_rx_stamp(false, 0, 1_000, &mut last);
-        let s2 = resolve_rx_stamp(false, 999_999, 900, &mut last);
-        let s3 = resolve_rx_stamp(false, 0, 2_500, &mut last);
-        anyhow::ensure!(s1 == 1_000 && s2 == 1_000 && s3 == 2_500, "software rx timestamps must be monotonic: {:?}", (s1, s2, s3));
-        // kernel_stamps == true with non-zero arrival uses kernel stamp; with 0 falls back to monotonic now_ns.
-        let s4 = resolve_rx_stamp(true, 4_000, 3_000, &mut last);
-        let s5 = resolve_rx_stamp(true, 0, 4_500, &mut last);
-        anyhow::ensure!(s4 == 4_000 && s5 == 4_500, "kernel stamp fallback mismatch: {:?}", (s4, s5));
+        // kernel_stamps == false -> substitutes monotonic host shard_clock_ns even if arrival_at_ns is 0 or jittered.
+        let s1 = resolve_rx_stamp(false, 0, 500, 1_000_000, &mut last);
+        let s2 = resolve_rx_stamp(false, 999_999, 600, 999_500, &mut last);
+        let s3 = resolve_rx_stamp(false, 0, 700, 1_002_500, &mut last);
+        anyhow::ensure!(
+            s1 == 1_000_000 && s2 == 1_000_000 && s3 == 1_002_500,
+            "software rx timestamps must be monotonic on host shard_clock_ns: {:?}",
+            (s1, s2, s3)
+        );
+        // kernel_stamps == true with non-zero arrival lifts shard-relative arrival_at_ns onto host
+        // shard_clock_ns preserving kernel arrival age; arrival_at_ns == 0 falls back to host shard_clock_ns.
+        let s4 = resolve_rx_stamp(true, 4_000, 5_000, 2_005_000, &mut last);
+        let s5 = resolve_rx_stamp(true, 0, 6_000, 2_006_000, &mut last);
+        anyhow::ensure!(
+            s4 == 2_004_000 && s5 == 2_006_000,
+            "kernel stamp must lift onto host shard_clock_ns preserving arrival age: {:?}",
+            (s4, s5)
+        );
 
         crate::rt::block_on(async {
             let dir = tempfile::tempdir()?;
@@ -2905,6 +2958,129 @@ mod tests {
             );
             let _ = responder.await;
             drop(blackhole);
+            Ok(())
+        })
+    }
+
+    /// Cross-Runner-Route-Fix (Blocker #1 regression): `P2pDriver::now_ns()` and `resolve_rx_stamp`
+    /// operate on the same host monotonic clock domain (`shard_clock_ns()`) as `liveness::Shared`,
+    /// so attaching a live peer to `Liveness` produces bounded driver wakes (no 100% CPU busy-spin)
+    /// and transitions cleanly to `Change::Trusted` over the UDP datagram plane.
+    #[test]
+    fn cross_route_11b_liveness_unified_clock_domain_no_busyspin_and_live_trust() -> anyhow::Result<()> {
+        crate::rt::block_on(async {
+            let dir = tempfile::tempdir()?;
+            let name_a = format!("live-clock-a-{}", crate::util::new_id());
+            let name_b = format!("live-clock-b-{}", crate::util::new_id());
+            let id_a = Identity::load_or_create(&dir.path().join("a"), &name_a)?;
+            let id_b = Identity::load_or_create(&dir.path().join("b"), &name_b)?;
+
+            let quic_a = PeerQuic::start_on_node(
+                "127.0.0.1:0".parse()?,
+                &id_a,
+                None,
+                None,
+                Some(&dir.path().join("state-a")),
+            )?;
+            let quic_b = PeerQuic::start_on_node(
+                "127.0.0.1:0".parse()?,
+                &id_b,
+                None,
+                None,
+                Some(&dir.path().join("state-b")),
+            )?;
+            anyhow::ensure!(quic_a.has_liveness() && quic_b.has_liveness());
+
+            let shared_a = crate::liveness::Shared::get(node_id(&name_a));
+            let shared_b = crate::liveness::Shared::get(node_id(&name_b));
+            let peer_b_id = node_id(&name_b);
+            let peer_a_id = node_id(&name_a);
+
+            let (stopped_tx, stopped_rx) = async_channel::bounded::<u64>(4);
+            let _sub_a = shared_a.subscribe(Arc::new(move |ev| {
+                if let crate::liveness::Event::Change(hyper_liveness::Change::Stopped { peer, .. }) = ev {
+                    let _ = stopped_tx.try_send(peer);
+                }
+            }));
+
+            quic_a.update_peers(vec![PeerEntry {
+                name: name_b.clone(),
+                fingerprint: id_b.fingerprint.clone(),
+                addrs: vec![quic_b.local_addr()],
+            }]);
+            quic_b.update_peers(vec![PeerEntry {
+                name: name_a.clone(),
+                fingerprint: id_a.fingerprint.clone(),
+                addrs: vec![quic_a.local_addr()],
+            }]);
+
+            // Warm QUIC + PlaneHello exchange so both peers know each other's UDP PlaneSocket port & run.
+            quic_a.warm_peer(&name_b);
+            crate::rt::timeout(DIAL_TIMEOUT, async {
+                while !quic_a.is_plane_ready(&name_b) || !quic_b.is_plane_ready(&name_a) {
+                    crate::rt::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .context("timed out waiting for PlaneHello ready")?;
+
+            // Attach peers to both detectors on the unified host monotonic clock domain (`shard_clock_ns()`),
+            // and feed initial disk-flush + election evidence so `hyper-liveness` configures its margin
+            // and transitions from `Trust::Unconfigured` to live `Trust::Trusted`.
+            shared_a.with(|l| l.attach(peer_b_id)).ok_or_else(|| anyhow::anyhow!("missing liveness A"))??;
+            shared_b.with(|l| l.attach(peer_a_id)).ok_or_else(|| anyhow::anyhow!("missing liveness B"))??;
+            let t0 = shared_a.now_ns();
+            shared_a.report_io(1, Some((t0.saturating_sub(1_000_000), t0)), None);
+            shared_a.set_group_election(1, peer_b_id, Some(Duration::from_millis(200)));
+            let t1 = shared_b.now_ns();
+            shared_b.report_io(1, Some((t1.saturating_sub(1_000_000), t1)), None);
+            shared_b.set_group_election(1, peer_a_id, Some(Duration::from_millis(200)));
+            shared_a.changed();
+            shared_b.changed();
+
+            // Live heartbeats MUST flow over the UDP datagram plane, measure RTT samples, and reach
+            // `Trust::Trusted` on the unified `shard_clock_ns()` clock domain.
+            crate::rt::timeout(Duration::from_secs(5), async {
+                loop {
+                    let live = shared_a.with(|l| {
+                        matches!(l.trust(peer_b_id), Some(hyper_timing::Trust::Trusted { .. }))
+                            && l.round_trip(peer_b_id).is_some_and(|r| r.samples() > 0)
+                    });
+                    if live == Some(true) {
+                        return anyhow::Ok(());
+                    }
+                    crate::rt::sleep(Duration::from_millis(15)).await;
+                }
+            })
+            .await
+            .context("timed out waiting for live Trust::Trusted + RTT samples")??;
+
+            // Measure steady-state driver loop iterations over 250ms: with unified clocks,
+            // `heartbeat::Plane::drive` sleeps cleanly between heartbeat intervals instead of spinning.
+            let before_a = quic_a.driver_turns();
+            let before_b = quic_b.driver_turns();
+            crate::rt::sleep(Duration::from_millis(250)).await;
+            let delta_a = quic_a.driver_turns().saturating_sub(before_a);
+            let delta_b = quic_b.driver_turns().saturating_sub(before_b);
+            anyhow::ensure!(
+                delta_a < 250 && delta_b < 250,
+                "kiln-p2p-net driver busy-spun on liveness clock mismatch: delta_a={delta_a} delta_b={delta_b}"
+            );
+
+            // Stopping `quic_b` flushes a `Stopped` heartbeat over the UDP plane and transitions
+            // `shared_a` via `Change::Stopped` (and `Trust::Suspected`).
+            drop(quic_b);
+            let stopped_peer = crate::rt::timeout(Duration::from_secs(5), async {
+                loop {
+                    let peer = stopped_rx.recv().await?;
+                    if peer == peer_b_id {
+                        return anyhow::Ok(peer);
+                    }
+                }
+            })
+            .await
+            .context("timed out waiting for Change::Stopped after dropping peer B")??;
+            anyhow::ensure!(stopped_peer == peer_b_id);
             Ok(())
         })
     }

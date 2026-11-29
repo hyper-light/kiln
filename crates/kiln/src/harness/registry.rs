@@ -5298,6 +5298,17 @@ impl Registry {
         self.command_from_to(hub, id, sender, None, c).await
     }
 
+    /// Anti-resurrection guard shared across all central-server message entrypoints: when
+    /// `routable_to` returns `None`, a closed session MUST return terminal [`Sent::NoSession`],
+    /// never retryable [`Self::unknown_message_owner`].
+    fn unroutable_message_sent(&self, id: &str) -> Sent {
+        if self.is_closed_session_server(id) {
+            Sent::NoSession
+        } else {
+            Self::unknown_message_owner(id)
+        }
+    }
+
     /// [`Registry::command_from`], honoring an optional UI-supplied `target_hint` runner id
     /// (`X-Kiln-Target` / `SessionUp::Under.target`) so messages route straight to the owning
     /// runner without enqueueing in the central server's mail table.
@@ -5307,7 +5318,9 @@ impl Registry {
         if let Some(to) = self.routable_to(hub, id, &c, target_hint) {
             return self.send_routed(hub, id, to, c, sender, sender, None, None).await;
         }
-        if super::session::is_message(&c) {return Self::unknown_message_owner(id);}
+        if super::session::is_message(&c) {
+            return self.unroutable_message_sent(id);
+        }
         self.command(hub, id, c).await
     }
 
@@ -5327,7 +5340,9 @@ impl Registry {
         if let Some(to) = self.routable_to(hub, id, &command, target) {
             return self.send_routed(hub, id, to, command, &owner, &sender, status, provenance).await;
         }
-        if super::session::is_message(&command) {return Self::unknown_message_owner(id);}
+        if super::session::is_message(&command) {
+            return self.unroutable_message_sent(id);
+        }
         match self.publish_command(hub, id, command, provenance, owner, sender, status).await {
             Ok(receipt) => Sent::Published(receipt),
             Err(error) => Sent::PublicationRefused(error),
@@ -5341,7 +5356,9 @@ impl Registry {
         if let Some(to) = self.routable(hub, id, &command) {
             return self.send_routed(hub, id, to, command, "server", "server", Some(status), None).await;
         }
-        if super::session::is_message(&command) {return Self::unknown_message_owner(id);}
+        if super::session::is_message(&command) {
+            return self.unroutable_message_sent(id);
+        }
         match self.publish_command(hub, id, command, None, "server".into(), "server".into(), Some(status)).await {
             Ok(receipt) => Sent::Published(receipt),
             Err(error) => Sent::PublicationRefused(error),
@@ -5584,6 +5601,7 @@ impl Registry {
             Ok(manager) => manager,
             Err(e) => return Err(Sent::Refused(inbox::Refusal::Unavailable { session: id.to_owned(), why: e.to_string() })),
         };
+        let original = c.clone();
         let c = self.route_attachments_on(hub, id, &to, c, LANE_TERM).await?;
         use crate::reach::wire::P2pSendReply;
         let committed = epoch_override.or_else(|| {
@@ -5668,7 +5686,7 @@ impl Registry {
             id: session,
             message,
             to,
-            command: c,
+            command: original,
             route,
             relayed: relayed.cloned(),
             committed,
@@ -5942,11 +5960,7 @@ impl Registry {
             return;
         }
         if super::session::is_message(&c) {
-            let sent = if self.is_closed_session_server(id) {
-                Sent::NoSession
-            } else {
-                Self::unknown_message_owner(id)
-            };
+            let sent = self.unroutable_message_sent(id);
             self.asked.answered(id,scope,cmd,&sent,Instant::now());
             return;
         }
@@ -6279,11 +6293,7 @@ impl Registry {
             return self.route(hub, id, to, c, route, relayed).await;
         }
         if super::session::is_message(&c) {
-            return Pending::Now(if self.is_closed_session_server(id) {
-                Sent::NoSession
-            } else {
-                Self::unknown_message_owner(id)
-            });
+            return Pending::Now(self.unroutable_message_sent(id));
         }
         let Some(loc) = self.location(id) else { return Pending::Now(Sent::NoSession) };
         // Kiln's own (`goals::keep`), kept here: its harness has nothing to do with it.
@@ -10914,6 +10924,170 @@ mod tests {
             );
             let sent_closed = hub.harness.pending_sent(&hub, "s-redir", pending_closed).await;
             anyhow::ensure!(matches!(sent_closed, Sent::NoSession), "Redirect closed=true must return terminal NoSession: {sent_closed:?}");
+            Ok(())
+        })
+    }
+
+    /// Cross-Runner-Route-Fix (Blocker #3 regression): closed sessions return terminal
+    /// `Sent::NoSession` (not retryable 503 `Unavailable`) across ALL central-server message
+    /// entrypoints (`command_from_to`, `command_sent`, `command_status`).
+    #[test]
+    fn cross_route_10b_closed_session_returns_terminal_no_session_across_command_entry_points() -> anyhow::Result<()> {
+        crate::rt::block_on(async {
+            let dir = tempfile::tempdir()?;
+            let data_dir = dir.path().to_path_buf();
+            let d = data_dir.clone();
+            let hub = crate::hub::tests::scratch_hub_persistent(data_dir.join("kiln.db"), move |cfg| cfg.server.data_dir = d).await?;
+            let session = "sess-closed-server-1";
+            hub.harness
+                .ingest(
+                    &Location::Machine("box-closed".into()),
+                    session,
+                    Update::Open { info: Box::new(Info { id: session.into(), kind: "claude".into(), target: "agent:box-closed".into(), ..Info::default() }), since: None },
+                )
+                .await;
+            anyhow::ensure!(hub.harness.close(&hub, session).await, "session must close cleanly");
+            anyhow::ensure!(hub.harness.is_closed_session_server(session), "closed tombstone must be visible on server");
+
+            let mk = |mid: &str| Command::Send {
+                id: mid.into(),
+                text: "must not resurrect".into(),
+                mode: crate::harness::model::SendMode::Queue,
+                attachments: Vec::new(),
+                overrides: None,
+                reply_to: None,
+                task: None,
+            };
+
+            let r1 = hub.harness.command_from_to(&hub, session, "admin", None, mk("m-cft")).await;
+            anyhow::ensure!(matches!(r1, Sent::NoSession), "command_from_to on closed session must return Sent::NoSession: {r1:?}");
+
+            let r2 = hub.harness.command_sent(&hub, session, None, mk("m-csent"), None, "admin".into(), "admin".into(), None).await;
+            anyhow::ensure!(matches!(r2, Sent::NoSession), "command_sent on closed session must return Sent::NoSession: {r2:?}");
+
+            let status_key = crate::harness::mail::StatusKey { task: None, key: "child:test".into() };
+            let r3 = hub.harness.command_status(&hub, session, mk("m-cstat"), status_key).await;
+            anyhow::ensure!(matches!(r3, Sent::NoSession), "command_status on closed session must return Sent::NoSession: {r3:?}");
+            Ok(())
+        })
+    }
+
+    /// Cross-Runner-Route-Fix (Blocker #4 regression): `route_once` stores the ORIGINAL un-rewritten
+    /// `Command` in `RoutedAttempt` before `route_attachments_on` clears `data_base64` / rewrites
+    /// `file_id`, so redirecting a message with an inline attachment from `box-b` to `box-c`
+    /// streams the complete original attachment to `box-c` too instead of failing hop 2.
+    #[test]
+    fn cross_route_10c_redirect_preserves_original_attachment_across_hops() -> anyhow::Result<()> {
+        use std::time::Duration;
+        use base64::Engine as _;
+        use crate::harness::inbox::Answer;
+        use crate::reach::wire::P2pSendReply;
+        crate::rt::block_on(async {
+            let hub = crate::hub::tests::scratch_hub().await?;
+            let caps = crate::proto::CAP_WIRE | crate::proto::CAP_INBOX;
+            for (peer, name) in [(11, "att-b"), (12, "att-c")] {
+                crate::hub::tests::join_runner(&hub, peer, name, caps);
+                hub.instances.update(|i| {
+                    i.set_features(
+                        peer,
+                        vec![crate::proto::feature::ROUTE_RECEIPT.to_owned(), crate::proto::feature::P2P_REDIRECT.to_owned()],
+                    );
+                });
+            }
+            hub.harness
+                .ingest(
+                    &Location::Machine("att-b".into()),
+                    "s-att",
+                    Update::Open { info: Box::new(Info { id: "s-att".into(), kind: "claude".into(), epoch: 1, ..Default::default() }), since: None },
+                )
+                .await;
+
+            let raw_bytes = b"hello-attachment-across-redirect-hops";
+            let cmd = Command::Send {
+                id: "m-att-1".into(),
+                text: "see attached".into(),
+                mode: crate::harness::model::SendMode::Queue,
+                attachments: vec![crate::harness::model::Attachment {
+                    name: "note.txt".into(),
+                    mime: "text/plain".into(),
+                    data_base64: base64::engine::general_purpose::STANDARD.encode(raw_bytes),
+                    file_id: None,
+                    path: None,
+                }],
+                overrides: None,
+                reply_to: None,
+                task: None,
+            };
+
+            let request_for = |hub: &Hub, machine: &str, msg_id: &str| -> anyhow::Result<String> {
+                let sends = hub.harness.routed_sends.lock();
+                sends
+                    .iter()
+                    .rev()
+                    .find_map(|(m, msg)| {
+                        let ServerMsg::HarnessSend { json, .. } = msg else { return None };
+                        if m != machine { return None; }
+                        let v: Value = serde_json::from_str(json).ok()?;
+                        (v.get("id").and_then(Value::as_str) == Some(msg_id))
+                            .then(|| v.get("receipt_request").and_then(Value::as_str).map(str::to_owned))
+                            .flatten()
+                    })
+                    .ok_or_else(|| anyhow::anyhow!("missing routed send for {machine} {msg_id}"))
+            };
+
+            let pending = hub.harness.dispatch(&hub, "s-att", cmd).await;
+            let req_b = request_for(&hub, "att-b", "m-att-1")?;
+            hub.harness.routed_receipt(
+                "att-b",
+                "s-att",
+                &req_b,
+                &serde_json::to_string(&P2pSendReply::Redirect { owner: Some("att-c".into()), epoch: Some(2), closed: false })?,
+            );
+
+            let settle_fut = hub.harness.pending_sent(&hub, "s-att", pending);
+            let answer_c = async {
+                loop {
+                    if let Ok(req_c) = request_for(&hub, "att-c", "m-att-1") {
+                        hub.harness.routed_receipt(
+                            "att-c",
+                            "s-att",
+                            &req_c,
+                            &serde_json::to_string(&P2pSendReply::Accepted {
+                                answer: Answer { session: "s-att".into(), message: "m-att-1".into(), epoch: 2, at: 42, seq: 1, repeat: false },
+                            })?,
+                        );
+                        return anyhow::Ok(());
+                    }
+                    hyper_rt::futures::yield_now().await;
+                }
+            };
+            let (sent, res_c) = crate::rt::timeout(Duration::from_secs(5), futures::future::join(settle_fut, answer_c)).await?;
+            res_c?;
+            anyhow::ensure!(
+                matches!(sent, Sent::Accepted(ref a) if a.message == "m-att-1" && a.epoch == 2),
+                "redirected message with inline attachment must succeed on hop 2: {sent:?}"
+            );
+
+            // Both hop 1 (`att-b`) and hop 2 (`att-c`) MUST have successfully passed
+            // `route_attachments_on` from the original `data_base64` and emitted the exact derived
+            // `file_id` on their `ServerMsg::HarnessSend` payload (without `PublicationRefused`).
+            let sha256 = crate::util::sha256_hex(raw_bytes);
+            let expected_fid = crate::util::derive_id(&["harness-attachment-v1", "s-att", "m-att-1", "0", &sha256]);
+            let sends = hub.harness.routed_sends.lock();
+            let has_att = |machine: &str| {
+                sends.iter().any(|(m, msg)| {
+                    let ServerMsg::HarnessSend { json, .. } = msg else { return false };
+                    if m != machine { return false; }
+                    serde_json::from_str::<Value>(json).ok().is_some_and(|v| {
+                        v.pointer("/attachments/0/file_id").and_then(Value::as_str) == Some(expected_fid.as_str())
+                            && v.pointer("/attachments/0/name").and_then(Value::as_str) == Some("note.txt")
+                            && v.pointer("/attachments/0/data_base64").and_then(Value::as_str).unwrap_or_default().is_empty()
+                    })
+                })
+            };
+            let got_b = has_att("att-b");
+            let got_c = has_att("att-c");
+            anyhow::ensure!(got_b && got_c, "both hop 1 and hop 2 must route the preserved attachment with derived file_id {expected_fid}: got_b={got_b} got_c={got_c}");
             Ok(())
         })
     }
