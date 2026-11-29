@@ -880,13 +880,18 @@ nothing against the provider's rate limit; counted requests past the budget are 
   without provider-specific UI branching.
 - **Passed by:** the simulator, every clause; production provider adapters run the same suite
   against isolated HTTP fixtures.
-- **Bounds:** names to 256 bytes; values and sealed payloads to 64 KiB; 100 items a page (limit 0
-  refused `Invalid`, limits above 100 clamped); artifact chunks to 1 MiB (never buffering a multi-GiB
+- **Bounds:** names to 256 bytes; values to 64 KiB; sealed secret payloads to 65,600 bytes (a full
+  48 KiB LibSodium `crypto_box_seal` ciphertext in base64); 100 items a page (limit 0 refused
+  `Invalid`, limits above 100 clamped); artifact chunks to 1 MiB (never buffering a multi-GiB
   archive in RAM); job logs to 64 MiB (truncated cleanly on a UTF-8 line boundary). The simulator
   defaults to 5000 requests an hour and holds at most 256 repositories, 256 workflows, 10,000 runs,
-  1000 jobs a run, 1000 artifacts, 64 MiB of artifact bytes across repositories, 1000 caches, 256
-  environments (and 256 pending deployments a run), 1000 secrets and 1000 variables a scope, 1000
-  repository dispatches, and 256 queued faults; overflow is refused `Full`.
+  1000 jobs a run, 64 MiB of job log bytes across repositories, 1000 artifacts, 64 MiB of artifact
+  bytes across repositories, 1000 caches, 256 environments (and 256 pending deployments a run),
+  1000 secrets and 1000 variables a scope, 1000 repository dispatches, and 256 queued faults;
+  overflow is refused `Full`. Pending deployment listings and reviews accept an optional signed-in
+  `actor` so adapters can select that person's OAuth/PAT token without per-caller provider
+  instances; `get_job_logs` accepts an optional `run_id` alongside `job_id` for providers that
+  scope logs by run.
 
 Methods: `list_workflows`, `set_workflow_enabled`, `workflow_dispatch`, `repository_dispatch`, `list_runs`, `get_run`, `list_jobs`, `get_job_logs`, `cancel_run`, `rerun`, `list_artifacts`, `download_artifact`, `delete_artifact`, `list_caches`, `cache_usage`, `delete_cache`, `list_pending_deployments`, `review_pending_deployment`, `list_environments`, `get_environment`, `get_secrets_public_key`, `list_secrets`, `upsert_secret`, `delete_secret`, `list_variables`, `upsert_variable`, `delete_variable`.
 

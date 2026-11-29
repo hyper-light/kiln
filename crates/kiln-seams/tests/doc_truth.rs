@@ -276,7 +276,8 @@ fn seams() -> Vec<Seam> {
             cases: said(&ci_provider::cases::<ci_provider::SimCiProviderFixture>()),
             bounds: vec![
                 format!("names to {} bytes", ci_provider::NAME_MAX),
-                format!("values and sealed payloads to {}", size(ci_provider::VALUE_MAX as u64)),
+                format!("values to {}", size(ci_provider::VALUE_MAX as u64)),
+                format!("sealed secret payloads to {} bytes", count(ci_provider::SEALED_MAX as u64)),
                 format!("{} items a page", count(ci_provider::PAGE_MAX as u64)),
                 format!("artifact chunks to {}", size(ci_provider::CHUNK_MAX as u64)),
                 format!("job logs to {}", size(ci_provider::LOG_MAX as u64)),
@@ -285,6 +286,7 @@ fn seams() -> Vec<Seam> {
                 format!("{} workflows", count(ci_provider::SIM_WORKFLOWS as u64)),
                 format!("{} runs", count(ci_provider::SIM_RUNS as u64)),
                 format!("{} jobs a run", count(ci_provider::SIM_JOBS as u64)),
+                format!("{} of job log bytes", size(ci_provider::SIM_LOG_BYTES as u64)),
                 format!("{} artifacts", count(ci_provider::SIM_ARTIFACTS as u64)),
                 format!("{} of artifact bytes", size(ci_provider::SIM_ARTIFACT_BYTES as u64)),
                 format!("{} caches", count(ci_provider::SIM_CACHES as u64)),

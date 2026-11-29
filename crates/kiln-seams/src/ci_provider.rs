@@ -38,9 +38,11 @@ const B64: base64::engine::GeneralPurpose = base64::engine::general_purpose::STA
 
 /// Maximum byte length of names, paths, branch refs, keys, and identifiers.
 pub const NAME_MAX: usize = 256;
-/// Maximum byte length of variable values, sealed secret payloads, review comments, and dispatch
-/// payloads.
+/// Maximum byte length of variable values, review comments, and dispatch payloads.
 pub const VALUE_MAX: usize = 65_536;
+/// Maximum byte length of a base64-encoded pre-sealed secret payload (fits a full 48 KiB
+/// LibSodium `crypto_box_seal` ciphertext: `(49_152 + 48) * 4 / 3 = 65,600` bytes).
+pub const SEALED_MAX: usize = 65_600;
 /// Maximum items returned on a single page (matches GitHub REST API `per_page=100`).
 pub const PAGE_MAX: usize = 100;
 /// Maximum bytes returned by a single [`ArtifactStream::next_chunk`] call (1 MiB), preventing
@@ -58,6 +60,8 @@ pub const SIM_WORKFLOWS: usize = 256;
 pub const SIM_RUNS: usize = 10_000;
 /// Maximum jobs per workflow run held by [`SimCiProvider`].
 pub const SIM_JOBS: usize = 1000;
+/// Maximum total raw job log bytes held across all repositories in [`SimCiProvider`].
+pub const SIM_LOG_BYTES: usize = 64 << 20;
 /// Maximum artifacts per repository held by [`SimCiProvider`].
 pub const SIM_ARTIFACTS: usize = 1000;
 /// Maximum total artifact payload bytes held across all repositories in [`SimCiProvider`].
@@ -437,6 +441,11 @@ pub struct DeploymentReview {
     pub environment_ids: Vec<String>,
     pub decision: DeploymentDecision,
     pub comment: String,
+    /// Optional signed-in actor (e.g. user login) on whose behalf the review is submitted so
+    /// adapters can select that person's OAuth/PAT credential without minting a per-caller
+    /// provider instance.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actor: Option<String>,
 }
 
 /// Confirmation of one reviewed pending deployment.
@@ -603,8 +612,10 @@ pub trait CiProvider: Send + Sync + 'static {
     fn get_run<'a>(&'a self, repo: &'a str, run_id: &'a str, if_none_match: IfNoneMatch) -> BoxFuture<'a, Result<Conditional<Run>, Refusal>>;
     /// Lists jobs of a run (optionally for a specific attempt), carrying `job_key`, `external_id`, and steps.
     fn list_jobs<'a>(&'a self, repo: &'a str, run_id: &'a str, attempt: Option<u32>, page: PageQuery, if_none_match: IfNoneMatch) -> BoxFuture<'a, Result<Conditional<Page<Job>>, Refusal>>;
-    /// Reads parsed per-step log slices with ISO timestamps and running step status for a job.
-    fn get_job_logs<'a>(&'a self, repo: &'a str, job_id: &'a str, step: Option<u32>) -> BoxFuture<'a, Result<JobLogs, Refusal>>;
+    /// Reads parsed per-step log slices with ISO timestamps and running step status for a job
+    /// (`run_id` is optional for providers like GitHub Actions and passed by providers like
+    /// Bitbucket Pipelines that scope job logs by run/pipeline id).
+    fn get_job_logs<'a>(&'a self, repo: &'a str, run_id: Option<&'a str>, job_id: &'a str, step: Option<u32>) -> BoxFuture<'a, Result<JobLogs, Refusal>>;
     /// Cancels a run (`force = false` graceful cancel; `force = true` force-cancel).
     fn cancel_run<'a>(&'a self, repo: &'a str, run_id: &'a str, force: bool) -> BoxFuture<'a, Result<CancelOutcome, Refusal>>;
     /// Reruns all jobs, failed jobs, or one job by external id, optionally enabling debug logging.
@@ -621,8 +632,9 @@ pub trait CiProvider: Send + Sync + 'static {
     fn cache_usage<'a>(&'a self, repo: &'a str, if_none_match: IfNoneMatch) -> BoxFuture<'a, Result<Conditional<CacheUsage>, Refusal>>;
     /// Deletes a cache entry by provider external id.
     fn delete_cache<'a>(&'a self, repo: &'a str, cache_id: &'a str) -> BoxFuture<'a, Result<(), Refusal>>;
-    /// Lists deployment gates currently waiting for approval on a run.
-    fn list_pending_deployments<'a>(&'a self, repo: &'a str, run_id: &'a str) -> BoxFuture<'a, Result<Vec<PendingDeployment>, Refusal>>;
+    /// Lists deployment gates currently waiting for approval on a run (optionally scoped to
+    /// `actor` so `current_user_can_approve` reflects that signed-in reviewer's permissions).
+    fn list_pending_deployments<'a>(&'a self, repo: &'a str, run_id: &'a str, actor: Option<&'a str>) -> BoxFuture<'a, Result<Vec<PendingDeployment>, Refusal>>;
     /// Approves or rejects pending deployment gates by environment id with a comment.
     fn review_pending_deployment<'a>(&'a self, repo: &'a str, run_id: &'a str, review: DeploymentReview) -> BoxFuture<'a, Result<Vec<ReviewedDeployment>, Refusal>>;
     /// Lists normalized environments for `/board`, paged and conditional by ETag.
@@ -685,8 +697,8 @@ pub fn check_sealed_secret(secret: &SealedSecret) -> Result<(), Refusal> {
     if secret.encrypted_value_b64.is_empty() {
         return Err(Refusal::Invalid { what: "encrypted_value_b64", why: "must not be empty".into() });
     }
-    if secret.encrypted_value_b64.len() > VALUE_MAX {
-        return Err(Refusal::TooLarge { what: "sealed secret", limit: VALUE_MAX as u64 });
+    if secret.encrypted_value_b64.len() > SEALED_MAX {
+        return Err(Refusal::TooLarge { what: "sealed secret", limit: SEALED_MAX as u64 });
     }
     let decoded = B64.decode(&secret.encrypted_value_b64).map_err(|_| Refusal::Invalid { what: "encrypted_value_b64", why: "must be valid standard base64 ciphertext".into() })?;
     if decoded.is_empty() {
@@ -739,40 +751,52 @@ fn parse_job_logs_with_limit(job: &Job, raw: &str, max_bytes: usize) -> JobLogs 
         })
         .collect();
 
+    let synthetic = steps.is_empty();
+    let mut synthetic_open = false;
     let mut current: Option<usize> = (!steps.is_empty()).then_some(0);
+    let mut matched_step: Option<usize> = None;
     let mut nested_groups: usize = 0;
 
     for raw_line in body.lines() {
+        let raw_line = raw_line.strip_prefix('\u{feff}').unwrap_or(raw_line);
         let raw_line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
         let (timestamp, timestamp_ms, text) = split_iso_timestamp(raw_line);
 
         if let Some(title) = text.strip_prefix("##[group]") {
             let trimmed = title.trim();
-            if let Some(idx) = match_step_index(&steps, trimmed) {
+            if synthetic {
+                if !synthetic_open {
+                    let next_num = u32::try_from(steps.len()).unwrap_or(u32::MAX).saturating_add(1);
+                    steps.push(StepLog {
+                        step_number: next_num,
+                        step_name: trimmed.to_owned(),
+                        status: job.status,
+                        conclusion: job.conclusion,
+                        started_at: job.started_at,
+                        finished_at: job.finished_at,
+                        lines: Vec::new(),
+                    });
+                    current = steps.len().checked_sub(1);
+                    synthetic_open = true;
+                    nested_groups = 0;
+                    continue;
+                }
+                nested_groups = nested_groups.saturating_add(1);
+            } else if let Some(idx) = match_step_index(&steps, matched_step, trimmed) {
                 current = Some(idx);
+                matched_step = Some(idx);
                 nested_groups = 0;
                 continue;
+            } else {
+                nested_groups = nested_groups.saturating_add(1);
             }
-            if steps.is_empty() || (current.is_none() && nested_groups == 0) {
-                let next_num = u32::try_from(steps.len()).unwrap_or(u32::MAX).saturating_add(1);
-                steps.push(StepLog {
-                    step_number: next_num,
-                    step_name: trimmed.to_owned(),
-                    status: job.status,
-                    conclusion: job.conclusion,
-                    started_at: job.started_at,
-                    finished_at: job.finished_at,
-                    lines: Vec::new(),
-                });
-                current = steps.len().checked_sub(1);
-                nested_groups = 0;
-                continue;
-            }
-            nested_groups = nested_groups.saturating_add(1);
         } else if text.trim() == "##[endgroup]" {
             if nested_groups > 0 {
                 nested_groups = nested_groups.saturating_sub(1);
             } else {
+                if synthetic {
+                    synthetic_open = false;
+                }
                 continue;
             }
         }
@@ -811,9 +835,14 @@ fn parse_job_logs_with_limit(job: &Job, raw: &str, max_bytes: usize) -> JobLogs 
     }
 }
 
-fn match_step_index(steps: &[StepLog], group_title: &str) -> Option<usize> {
+fn match_step_index(steps: &[StepLog], last_matched: Option<usize>, group_title: &str) -> Option<usize> {
     let bare = group_title.strip_prefix("Run ").unwrap_or(group_title);
-    steps.iter().position(|s| s.step_name.eq_ignore_ascii_case(group_title) || s.step_name.eq_ignore_ascii_case(bare))
+    let matches_name = |s: &StepLog| s.step_name.eq_ignore_ascii_case(group_title) || s.step_name.eq_ignore_ascii_case(bare);
+    let start = last_matched.map_or(0, |i| i.saturating_add(1)).min(steps.len());
+    if let Some(rel) = steps.get(start..).and_then(|tail| tail.iter().position(matches_name)) {
+        return Some(start.saturating_add(rel));
+    }
+    steps.get(..start).and_then(|head| head.iter().position(matches_name))
 }
 
 fn split_iso_timestamp(line: &str) -> (Option<String>, Option<i64>, &str) {
@@ -899,7 +928,7 @@ struct SimRun {
     run: Run,
     jobs_by_attempt: BTreeMap<u32, Vec<Job>>,
     pending: Vec<PendingDeployment>,
-    reviewed_env_ids: BTreeSet<String>,
+    reviewed_env_ids: VecDeque<String>,
     stuck_cancelling: bool,
     last_rerun_scope: Option<RerunScope>,
 }
@@ -974,11 +1003,28 @@ impl SimRepo {
         if self.workflows.contains_key(selector) {
             return Some(selector.to_owned());
         }
-        let file = selector.rsplit('/').next().unwrap_or(selector);
-        self.workflows
-            .values()
-            .find(|w| w.path == selector || w.path.rsplit('/').next().is_some_and(|p| p == file))
-            .map(|w| w.external_id.clone())
+        if let Some(w) = self.workflows.values().find(|w| w.path == selector) {
+            return Some(w.external_id.clone());
+        }
+        if !selector.contains('/') {
+            return self.workflows.values().find(|w| w.path.rsplit('/').next() == Some(selector)).map(|w| w.external_id.clone());
+        }
+        None
+    }
+
+    fn find_job_in_run(&self, run_id: &str, job_id: &str) -> Result<&Job, Refusal> {
+        let sr = self.runs.get(run_id).ok_or_else(|| Refusal::NotFound { what: format!("run {run_id}") })?;
+        if let Some(jobs) = sr.jobs_by_attempt.get(&sr.run.attempt)
+            && let Some(job) = jobs.iter().find(|j| j.external_id == job_id)
+        {
+            return Ok(job);
+        }
+        for jobs in sr.jobs_by_attempt.values().rev() {
+            if let Some(job) = jobs.iter().find(|j| j.external_id == job_id) {
+                return Ok(job);
+            }
+        }
+        Err(Refusal::NotFound { what: format!("job {job_id} in run {run_id}") })
     }
 
     fn find_job(&self, job_id: &str) -> Option<&Job> {
@@ -1041,6 +1087,7 @@ fn check_env_name(name: &str) -> Result<(), Refusal> {
 struct SimState {
     repos: BTreeMap<String, SimRepo>,
     total_artifact_bytes: usize,
+    total_log_bytes: usize,
     now_ms: u64,
     rate_limit: u32,
     window_ms: u64,
@@ -1059,6 +1106,7 @@ impl SimState {
         Self {
             repos: BTreeMap::new(),
             total_artifact_bytes: 0,
+            total_log_bytes: 0,
             now_ms: EPOCH_MS,
             rate_limit: GITHUB_HOURLY,
             window_ms: HOUR_MS,
@@ -1327,7 +1375,7 @@ impl SimCiProvider {
     }
 
     /// Inserts or replaces a run and its current attempt's jobs in `repo`.
-    pub fn put_run(&self, repo: &str, run: Run, jobs: Vec<Job>) -> Result<(), Refusal> {
+    pub fn put_run(&self, repo: &str, mut run: Run, jobs: Vec<Job>) -> Result<(), Refusal> {
         check_repo(repo)?;
         if jobs.len() > SIM_JOBS {
             return Err(Refusal::Full { what: "jobs", limit: SIM_JOBS });
@@ -1345,12 +1393,13 @@ impl SimCiProvider {
         if run.number >= r.next_run_number {
             r.next_run_number = run.number.saturating_add(1);
         }
-        let attempt = run.attempt.max(1);
+        run.attempt = run.attempt.max(1);
+        let attempt = run.attempt;
         let mut jobs_by_attempt = BTreeMap::new();
         jobs_by_attempt.insert(attempt, jobs);
         r.runs.insert(
             run.external_id.clone(),
-            SimRun { run, jobs_by_attempt, pending: Vec::new(), reviewed_env_ids: BTreeSet::new(), stuck_cancelling: false, last_rerun_scope: None },
+            SimRun { run, jobs_by_attempt, pending: Vec::new(), reviewed_env_ids: VecDeque::new(), stuck_cancelling: false, last_rerun_scope: None },
         );
         r.runs_version = r.runs_version.saturating_add(1);
         r.jobs_version = r.jobs_version.saturating_add(1);
@@ -1413,6 +1462,11 @@ impl SimCiProvider {
             return Err(Refusal::TooLarge { what: "job log", limit: LOG_MAX as u64 });
         }
         let mut s = self.inner.lock();
+        let existing_bytes = s.repos.get(repo).and_then(|r| r.job_logs.get(job_id)).map_or(0, String::len);
+        let next_total = s.total_log_bytes.saturating_sub(existing_bytes).saturating_add(raw_log.len());
+        if next_total > SIM_LOG_BYTES {
+            return Err(Refusal::Full { what: "job log bytes", limit: SIM_LOG_BYTES });
+        }
         let r = s.repo_mut(repo)?;
         if r.find_job(job_id).is_none() {
             return Err(Refusal::NotFound { what: format!("job {job_id}") });
@@ -1421,6 +1475,7 @@ impl SimCiProvider {
             return Err(Refusal::Full { what: "job logs", limit: SIM_RUNS });
         }
         r.job_logs.insert(job_id.to_owned(), raw_log);
+        s.total_log_bytes = next_total;
         Ok(())
     }
 
@@ -1460,6 +1515,7 @@ impl SimCiProvider {
     /// Inserts or replaces a normalized environment in `repo`.
     pub fn put_environment(&self, repo: &str, env: Environment) -> Result<(), Refusal> {
         check_repo(repo)?;
+        check_env_name(&env.name)?;
         let mut s = self.inner.lock();
         let r = s.repo_mut(repo)?;
         if !r.environments.contains_key(&env.name) && r.environments.len() >= SIM_ENVIRONMENTS {
@@ -1483,10 +1539,11 @@ impl SimCiProvider {
         let mut s = self.inner.lock();
         let r = s.repo_mut(repo)?;
         let sr = r.runs.get_mut(run_id).ok_or_else(|| Refusal::NotFound { what: format!("run {run_id}") })?;
-        if sr.pending.len() >= SIM_ENVIRONMENTS {
+        let exists = sr.pending.iter().any(|p| p.environment_id == pending.environment_id);
+        if !exists && sr.pending.len() >= SIM_ENVIRONMENTS {
             return Err(Refusal::Full { what: "pending deployments", limit: SIM_ENVIRONMENTS });
         }
-        sr.reviewed_env_ids.remove(&pending.environment_id);
+        sr.reviewed_env_ids.retain(|id| id != &pending.environment_id);
         sr.pending.retain(|p| p.environment_id != pending.environment_id);
         sr.pending.push(pending);
         Ok(())
@@ -1614,11 +1671,21 @@ impl CiProvider for SimCiProvider {
             if r.runs.len() >= SIM_RUNS {
                 return Err(Refusal::Full { what: "runs", limit: SIM_RUNS });
             }
-            r.next_run_id = r.next_run_id.saturating_add(1);
-            while r.runs.contains_key(&r.next_run_id.to_string()) {
-                r.next_run_id = r.next_run_id.saturating_add(1);
+            let mut candidate = r.next_run_id;
+            let mut allocated = None;
+            for _ in 0..=SIM_RUNS {
+                candidate = candidate.wrapping_add(1);
+                if candidate == 0 {
+                    candidate = 1;
+                }
+                let key = candidate.to_string();
+                if !r.runs.contains_key(&key) {
+                    r.next_run_id = candidate;
+                    allocated = Some(key);
+                    break;
+                }
             }
-            let external_id = r.next_run_id.to_string();
+            let external_id = allocated.ok_or(Refusal::Full { what: "runs", limit: SIM_RUNS })?;
             let number = r.next_run_number;
             r.next_run_number = r.next_run_number.saturating_add(1);
             let branch = dispatch.git_ref.strip_prefix("refs/heads/").unwrap_or(&dispatch.git_ref).to_owned();
@@ -1651,7 +1718,7 @@ impl CiProvider for SimCiProvider {
             jobs_by_attempt.insert(1, Vec::new());
             r.runs.insert(
                 external_id.clone(),
-                SimRun { run, jobs_by_attempt, pending: Vec::new(), reviewed_env_ids: BTreeSet::new(), stuck_cancelling: false, last_rerun_scope: None },
+                SimRun { run, jobs_by_attempt, pending: Vec::new(), reviewed_env_ids: VecDeque::new(), stuck_cancelling: false, last_rerun_scope: None },
             );
             r.runs_version = r.runs_version.saturating_add(1);
             Ok(DispatchedRun { external_id, url, html_url })
@@ -1717,8 +1784,7 @@ impl CiProvider for SimCiProvider {
                 .map(|sr| &sr.run)
                 .filter(|run| {
                     filter.workflow.as_deref().is_none_or(|wf| {
-                        let file = wf.rsplit('/').next().unwrap_or(wf);
-                        run.workflow_id == wf || run.workflow_path == wf || run.workflow_path.rsplit('/').next().is_some_and(|p| p == file)
+                        run.workflow_id == wf || run.workflow_path == wf || (!wf.contains('/') && run.workflow_path.rsplit('/').next() == Some(wf))
                     }) && filter.branch.as_deref().is_none_or(|b| run.branch == b)
                         && filter.event.as_deref().is_none_or(|e| run.event == e)
                         && filter.status.is_none_or(|st| run.status == st)
@@ -1795,7 +1861,7 @@ impl CiProvider for SimCiProvider {
         ready(out)
     }
 
-    fn get_job_logs<'a>(&'a self, repo: &'a str, job_id: &'a str, step: Option<u32>) -> BoxFuture<'a, Result<JobLogs, Refusal>> {
+    fn get_job_logs<'a>(&'a self, repo: &'a str, run_id: Option<&'a str>, job_id: &'a str, step: Option<u32>) -> BoxFuture<'a, Result<JobLogs, Refusal>> {
         let out = (|| {
             check_repo(repo)?;
             let mut s = self.inner.lock();
@@ -1805,7 +1871,10 @@ impl CiProvider for SimCiProvider {
             s.check_scope("actions:read")?;
             s.charge()?;
             let r = s.repo(repo)?;
-            let job = r.find_job(job_id).ok_or_else(|| Refusal::NotFound { what: format!("job {job_id}") })?.clone();
+            let job = match run_id {
+                Some(rid) => r.find_job_in_run(rid, job_id)?.clone(),
+                None => r.find_job(job_id).ok_or_else(|| Refusal::NotFound { what: format!("job {job_id}") })?.clone(),
+            };
             let raw = r.job_logs.get(job_id).map_or("", String::as_str);
             let mut parsed = parse_job_logs(&job, raw);
             if let Some(step_num) = step {
@@ -1872,6 +1941,11 @@ impl CiProvider for SimCiProvider {
     fn rerun<'a>(&'a self, repo: &'a str, run_id: &'a str, req: RerunRequest) -> BoxFuture<'a, Result<RerunOutcome, Refusal>> {
         let out = (|| {
             check_repo(repo)?;
+            if let RerunScope::Job { external_id } = &req.scope
+                && (external_id.trim().is_empty() || external_id.len() > NAME_MAX)
+            {
+                return Err(Refusal::Invalid { what: "job external_id", why: format!("must be 1 to {NAME_MAX} non-blank bytes") });
+            }
             let mut s = self.inner.lock();
             if let Some(fault) = s.take_fault(FaultOp::Rerun) {
                 return Err(fault.into_refusal());
@@ -1879,78 +1953,85 @@ impl CiProvider for SimCiProvider {
             s.check_scope("actions:write")?;
             s.charge()?;
             let now = s.now_secs();
-            let r = s.repo_mut(repo)?;
-            let sr = r.runs.get_mut(run_id).ok_or_else(|| Refusal::NotFound { what: format!("run {run_id}") })?;
-            if !sr.run.status.is_terminal() {
-                if sr.run.attempt > 1 && sr.last_rerun_scope.as_ref() == Some(&req.scope) {
-                    return Ok(RerunOutcome { run_id: run_id.to_owned(), attempt: sr.run.attempt, already_in_progress: true });
-                }
-                return Err(Refusal::Conflict { why: format!("run {run_id} is currently {:?}", sr.run.status) });
-            }
-            let prev_attempt = sr.run.attempt;
-            let prev_jobs = sr.jobs_by_attempt.get(&prev_attempt).cloned().unwrap_or_default();
-            let next_attempt = prev_attempt.saturating_add(1);
-            let mut next_jobs = prev_jobs;
-            let mut reset_ids = Vec::new();
-            match &req.scope {
-                RerunScope::All => {
-                    for job in &mut next_jobs {
-                        reset_job(job, next_attempt);
-                        reset_ids.push(job.external_id.clone());
+            let (next_attempt, removed_log_bytes) = {
+                let r = s.repo_mut(repo)?;
+                let sr = r.runs.get_mut(run_id).ok_or_else(|| Refusal::NotFound { what: format!("run {run_id}") })?;
+                if !sr.run.status.is_terminal() {
+                    if sr.run.attempt > 1 && sr.last_rerun_scope.as_ref() == Some(&req.scope) {
+                        return Ok(RerunOutcome { run_id: run_id.to_owned(), attempt: sr.run.attempt, already_in_progress: true });
                     }
+                    return Err(Refusal::Conflict { why: format!("run {run_id} is currently {:?}", sr.run.status) });
                 }
-                RerunScope::Failed => {
-                    let mut any = false;
-                    for job in &mut next_jobs {
-                        job.run_attempt = next_attempt;
-                        if !matches!(job.conclusion, Some(Conclusion::Success | Conclusion::Skipped)) {
+                let prev_attempt = sr.run.attempt;
+                let next_attempt = prev_attempt.checked_add(1).ok_or_else(|| Refusal::Full { what: "run attempts", limit: usize::try_from(u32::MAX).unwrap_or(usize::MAX) })?;
+                let prev_jobs = sr.jobs_by_attempt.get(&prev_attempt).cloned().unwrap_or_default();
+                let mut next_jobs = prev_jobs;
+                let mut reset_ids = Vec::new();
+                match &req.scope {
+                    RerunScope::All => {
+                        for job in &mut next_jobs {
                             reset_job(job, next_attempt);
                             reset_ids.push(job.external_id.clone());
-                            any = true;
                         }
                     }
-                    if !any {
-                        return Err(Refusal::Conflict { why: format!("run {run_id} has no failed jobs to rerun") });
-                    }
-                }
-                RerunScope::Job { external_id } => {
-                    if external_id.trim().is_empty() || external_id.len() > NAME_MAX {
-                        return Err(Refusal::Invalid { what: "job external_id", why: format!("must be 1 to {NAME_MAX} non-blank bytes") });
-                    }
-                    let mut found = false;
-                    for job in &mut next_jobs {
-                        job.run_attempt = next_attempt;
-                        if job.external_id == *external_id {
-                            reset_job(job, next_attempt);
-                            reset_ids.push(job.external_id.clone());
-                            found = true;
+                    RerunScope::Failed => {
+                        let mut any = false;
+                        for job in &mut next_jobs {
+                            job.run_attempt = next_attempt;
+                            if !matches!(job.conclusion, Some(Conclusion::Success | Conclusion::Skipped)) {
+                                reset_job(job, next_attempt);
+                                reset_ids.push(job.external_id.clone());
+                                any = true;
+                            }
+                        }
+                        if !any {
+                            return Err(Refusal::Conflict { why: format!("run {run_id} has no failed jobs to rerun") });
                         }
                     }
-                    if !found {
-                        return Err(Refusal::NotFound { what: format!("job {external_id} in run {run_id}") });
+                    RerunScope::Job { external_id } => {
+                        let mut found = false;
+                        for job in &mut next_jobs {
+                            job.run_attempt = next_attempt;
+                            if job.external_id == *external_id {
+                                reset_job(job, next_attempt);
+                                reset_ids.push(job.external_id.clone());
+                                found = true;
+                            }
+                        }
+                        if !found {
+                            return Err(Refusal::NotFound { what: format!("job {external_id} in run {run_id}") });
+                        }
                     }
                 }
-            }
-            sr.run.attempt = next_attempt;
-            sr.run.status = RunStatus::Queued;
-            sr.run.conclusion = None;
-            sr.run.started_at = None;
-            sr.run.finished_at = None;
-            sr.run.updated_at = now;
-            sr.run.debug_logging = req.enable_debug_logging;
-            sr.last_rerun_scope = Some(req.scope);
-            // Keep historical attempts strictly bounded within SIM_JOBS per run.
-            while sr.jobs_by_attempt.values().fold(0usize, |acc, v| acc.saturating_add(v.len())).saturating_add(next_jobs.len()) > SIM_JOBS {
-                if sr.jobs_by_attempt.pop_first().is_none() {
-                    break;
+                sr.run.attempt = next_attempt;
+                sr.run.status = RunStatus::Queued;
+                sr.run.conclusion = None;
+                sr.run.started_at = None;
+                sr.run.finished_at = None;
+                sr.run.updated_at = now;
+                sr.run.debug_logging = req.enable_debug_logging;
+                sr.last_rerun_scope = Some(req.scope);
+                sr.reviewed_env_ids.clear();
+                // Keep historical attempts strictly bounded (both entry count for 0-job runs and total jobs).
+                while sr.jobs_by_attempt.len() >= SIM_JOBS
+                    || sr.jobs_by_attempt.values().fold(0usize, |acc, v| acc.saturating_add(v.len())).saturating_add(next_jobs.len()) > SIM_JOBS
+                {
+                    if sr.jobs_by_attempt.pop_first().is_none() {
+                        break;
+                    }
                 }
-            }
-            sr.jobs_by_attempt.insert(next_attempt, next_jobs);
-            for jid in reset_ids {
-                r.job_logs.remove(&jid);
-            }
-            r.runs_version = r.runs_version.saturating_add(1);
-            r.jobs_version = r.jobs_version.saturating_add(1);
+                sr.jobs_by_attempt.insert(next_attempt, next_jobs);
+                let mut reclaimed = 0usize;
+                for jid in reset_ids {
+                    if let Some(old) = r.job_logs.remove(&jid) {
+                        reclaimed = reclaimed.saturating_add(old.len());
+                    }
+                }
+                r.runs_version = r.runs_version.saturating_add(1);
+                r.jobs_version = r.jobs_version.saturating_add(1);
+                (next_attempt, reclaimed)
+            };
+            s.total_log_bytes = s.total_log_bytes.saturating_sub(removed_log_bytes);
             Ok(RerunOutcome { run_id: run_id.to_owned(), attempt: next_attempt, already_in_progress: false })
         })();
         ready(out)
@@ -2110,9 +2191,14 @@ impl CiProvider for SimCiProvider {
         ready(out)
     }
 
-    fn list_pending_deployments<'a>(&'a self, repo: &'a str, run_id: &'a str) -> BoxFuture<'a, Result<Vec<PendingDeployment>, Refusal>> {
+    fn list_pending_deployments<'a>(&'a self, repo: &'a str, run_id: &'a str, actor: Option<&'a str>) -> BoxFuture<'a, Result<Vec<PendingDeployment>, Refusal>> {
         let out = (|| {
             check_repo(repo)?;
+            if let Some(a) = actor
+                && (a.trim().is_empty() || a.len() > NAME_MAX)
+            {
+                return Err(Refusal::Invalid { what: "actor", why: format!("must be 1 to {NAME_MAX} non-blank bytes") });
+            }
             let mut s = self.inner.lock();
             if let Some(fault) = s.take_fault(FaultOp::ListPendingDeployments) {
                 return Err(fault.into_refusal());
@@ -2121,7 +2207,18 @@ impl CiProvider for SimCiProvider {
             s.charge()?;
             let r = s.repo(repo)?;
             let sr = r.runs.get(run_id).ok_or_else(|| Refusal::NotFound { what: format!("run {run_id}") })?;
-            Ok(sr.pending.clone())
+            let out = sr
+                .pending
+                .iter()
+                .map(|p| {
+                    let mut gate = p.clone();
+                    if let Some(who) = actor {
+                        gate.current_user_can_approve = gate_can_approve(&gate, Some(who));
+                    }
+                    gate
+                })
+                .collect();
+            Ok(out)
         })();
         ready(out)
     }
@@ -2141,6 +2238,11 @@ impl CiProvider for SimCiProvider {
             if review.comment.len() > VALUE_MAX {
                 return Err(Refusal::TooLarge { what: "review comment", limit: VALUE_MAX as u64 });
             }
+            if let Some(a) = review.actor.as_deref()
+                && (a.trim().is_empty() || a.len() > NAME_MAX)
+            {
+                return Err(Refusal::Invalid { what: "actor", why: format!("must be 1 to {NAME_MAX} non-blank bytes") });
+            }
             let mut s = self.inner.lock();
             if let Some(fault) = s.take_fault(FaultOp::ReviewPendingDeployment) {
                 return Err(fault.into_refusal());
@@ -2150,13 +2252,16 @@ impl CiProvider for SimCiProvider {
             let now = s.now_secs();
             let r = s.repo_mut(repo)?;
             let sr = r.runs.get_mut(run_id).ok_or_else(|| Refusal::NotFound { what: format!("run {run_id}") })?;
+            if sr.run.status.is_terminal() {
+                return Err(Refusal::Conflict { why: format!("run {run_id} is already completed ({:?})", sr.run.conclusion) });
+            }
             let mut targets = Vec::new();
             for env_id in &review.environment_ids {
-                if sr.reviewed_env_ids.contains(env_id) {
+                if sr.reviewed_env_ids.iter().any(|id| id == env_id) {
                     return Err(Refusal::Conflict { why: format!("environment {env_id} was already reviewed for run {run_id}") });
                 }
                 let gate = sr.pending.iter().find(|p| p.environment_id == *env_id).ok_or_else(|| Refusal::NotFound { what: format!("pending deployment for environment {env_id}") })?;
-                if !gate.current_user_can_approve {
+                if !gate_can_approve(gate, review.actor.as_deref()) {
                     return Err(Refusal::PermissionDenied { scope: "deployments:write".into() });
                 }
                 targets.push((gate.environment_id.clone(), gate.environment_name.clone()));
@@ -2164,10 +2269,16 @@ impl CiProvider for SimCiProvider {
             let mut reviewed = Vec::new();
             for (env_id, env_name) in targets {
                 sr.pending.retain(|p| p.environment_id != env_id);
-                sr.reviewed_env_ids.insert(env_id.clone());
+                if !sr.reviewed_env_ids.iter().any(|id| id == &env_id) {
+                    while sr.reviewed_env_ids.len() >= SIM_ENVIRONMENTS {
+                        sr.reviewed_env_ids.pop_front();
+                    }
+                    sr.reviewed_env_ids.push_back(env_id.clone());
+                }
                 reviewed.push(ReviewedDeployment { environment_id: env_id, environment_name: env_name, decision: review.decision });
             }
             if review.decision == DeploymentDecision::Rejected {
+                sr.pending.clear();
                 sr.run.status = RunStatus::Completed;
                 sr.run.conclusion = Some(Conclusion::Failure);
                 sr.run.finished_at = Some(now);
@@ -2421,6 +2532,19 @@ impl CiProvider for SimCiProvider {
     }
 }
 
+fn gate_can_approve(gate: &PendingDeployment, actor: Option<&str>) -> bool {
+    match actor {
+        None => gate.current_user_can_approve,
+        Some(who) => {
+            if gate.reviewers.is_empty() {
+                gate.current_user_can_approve
+            } else {
+                gate.reviewers.iter().any(|r| r.eq_ignore_ascii_case(who))
+            }
+        }
+    }
+}
+
 fn reset_job(job: &mut Job, next_attempt: u32) {
     job.run_attempt = next_attempt;
     job.status = RunStatus::Queued;
@@ -2599,7 +2723,11 @@ fn c1<F: CiProviderFixture>(f: &F) -> BoxFuture<'_, Result<(), Failure>> {
             .into_fresh()
             .ok_or("second page answered NotModified")?;
         same("page 2 len", p2.items.len(), 1)?;
-        same("exhausted cursor", p2.next_cursor, None)
+        same("exhausted cursor", p2.next_cursor, None)?;
+        let seen: Vec<&str> = p1.items.iter().chain(&p2.items).map(|w| w.external_id.as_str()).collect();
+        let unique: BTreeSet<&str> = seen.iter().copied().collect();
+        same("no duplicate workflows across pages", unique.len(), seen.len())?;
+        same("full seeded workflow union", unique, BTreeSet::from(["wf-1", "wf-2", "wf-3"]))
     })
 }
 
@@ -2789,7 +2917,7 @@ fn c8<F: CiProviderFixture>(f: &F) -> BoxFuture<'_, Result<(), Failure>> {
                    2026-11-29T12:00:02.000Z ##[group]Run Test\n\
                    2026-11-29T12:00:02.500Z running 12 tests...\n";
         fine("set_job_raw_log", f.sim().set_job_raw_log(f.repo(), "9001", raw.to_owned()))?;
-        let all = fine("get_job_logs all", f.provider().get_job_logs(f.repo(), "9001", None).await)?;
+        let all = fine("get_job_logs all", f.provider().get_job_logs(f.repo(), Some("r1"), "9001", None).await)?;
         same("in_progress", all.in_progress, true)?;
         same("step slices count", all.steps.len(), 2)?;
         let s1 = all.steps.first().ok_or("missing step 1")?;
@@ -2798,10 +2926,14 @@ fn c8<F: CiProviderFixture>(f: &F) -> BoxFuture<'_, Result<(), Failure>> {
         ensure(s1.lines.first().and_then(|l| l.timestamp_ms).is_some(), || "missing parsed timestamp_ms".into())?;
         same("step 2 live status", s2.status, RunStatus::Running)?;
         same("step 2 line", s2.lines.first().map(|l| l.text.as_str()), Some("running 12 tests..."))?;
-        let only2 = fine("get_job_logs step 2", f.provider().get_job_logs(f.repo(), "9001", Some(2)).await)?;
+        let only2 = fine("get_job_logs step 2", f.provider().get_job_logs(f.repo(), None, "9001", Some(2)).await)?;
         same("filtered steps len", only2.steps.len(), 1)?;
         same("filtered step number", only2.steps.first().map(|s| s.step_number), Some(2))?;
-        match refused("missing step", f.provider().get_job_logs(f.repo(), "9001", Some(99)).await)? {
+        match refused("wrong run_id", f.provider().get_job_logs(f.repo(), Some("r-other"), "9001", None).await)? {
+            Refusal::NotFound { .. } => {}
+            other => return Err(format!("wrong run_id: got {other:?}, want NotFound")),
+        }
+        match refused("missing step", f.provider().get_job_logs(f.repo(), Some("r1"), "9001", Some(99)).await)? {
             Refusal::NotFound { .. } => Ok(()),
             other => Err(format!("missing step: got {other:?}, want NotFound")),
         }
@@ -2890,7 +3022,8 @@ fn c10<F: CiProviderFixture>(f: &F) -> BoxFuture<'_, Result<(), Failure>> {
 fn c11<F: CiProviderFixture>(f: &F) -> BoxFuture<'_, Result<(), Failure>> {
     Box::pin(async move {
         seed_run(f, "r1", 1, "wf-1", ".github/workflows/ci.yml", "main", "push", RunStatus::Completed, Some(Conclusion::Success), vec![])?;
-        let payload: Vec<u8> = (0u32..2500).map(|i| u8::try_from(i.checked_rem(251).unwrap_or(0)).unwrap_or(0)).collect();
+        let total = CHUNK_MAX.saturating_add(123);
+        let payload: Vec<u8> = (0..total).map(|i| u8::try_from(i.checked_rem(251).unwrap_or(0)).unwrap_or(0)).collect();
         fine(
             "put active artifact",
             f.sim().put_artifact(
@@ -2946,14 +3079,14 @@ fn c11<F: CiProviderFixture>(f: &F) -> BoxFuture<'_, Result<(), Failure>> {
             Refusal::Invalid { .. } => {}
             other => return Err(format!("zero chunk: got {other:?}, want Invalid")),
         }
-        let mut got = Vec::new();
+        let mut got = Vec::with_capacity(payload.len());
         let mut chunks = 0usize;
-        while let Some(chunk) = fine("next_chunk", stream.next_chunk(1024).await)? {
-            ensure(!chunk.is_empty() && chunk.len() <= 1024 && chunk.len() <= CHUNK_MAX, || format!("bad chunk size {}", chunk.len()))?;
+        while let Some(chunk) = fine("next_chunk", stream.next_chunk(CHUNK_MAX.saturating_mul(2)).await)? {
+            ensure(!chunk.is_empty() && chunk.len() <= CHUNK_MAX, || format!("chunk size {} must be in 1..={CHUNK_MAX}", chunk.len()))?;
             got.extend_from_slice(&chunk);
             chunks = chunks.saturating_add(1);
         }
-        ensure(chunks >= 3, || format!("expected multi-chunk stream, got {chunks} chunks"))?;
+        ensure(chunks >= 2, || format!("expected clamped multi-chunk stream for payload > CHUNK_MAX, got {chunks} chunks"))?;
         same("reassembled bytes", got, payload)?;
         same("idempotent EOF", fine("eof again", stream.next_chunk(1024).await)?, None)?;
 
@@ -3053,13 +3186,15 @@ fn c13<F: CiProviderFixture>(f: &F) -> BoxFuture<'_, Result<(), Failure>> {
             ),
         )?;
 
-        let pending = fine("list_pending_deployments", f.provider().list_pending_deployments(f.repo(), "r1").await)?;
+        let pending = fine("list_pending_deployments", f.provider().list_pending_deployments(f.repo(), "r1", None).await)?;
         same("pending len", pending.len(), 2)?;
+        let as_ops = fine("list_pending_deployments as ops", f.provider().list_pending_deployments(f.repo(), "r1", Some("ops")).await)?;
+        same("ops can approve prod", as_ops.iter().find(|p| p.environment_id == "env-2").map(|p| p.current_user_can_approve), Some(true))?;
 
         match refused(
             "empty environment_ids",
             f.provider()
-                .review_pending_deployment(f.repo(), "r1", DeploymentReview { environment_ids: vec![], decision: DeploymentDecision::Approved, comment: "ok".to_owned() })
+                .review_pending_deployment(f.repo(), "r1", DeploymentReview { environment_ids: vec![], decision: DeploymentDecision::Approved, comment: "ok".to_owned(), actor: None })
                 .await,
         )? {
             Refusal::Invalid { .. } => {}
@@ -3069,7 +3204,7 @@ fn c13<F: CiProviderFixture>(f: &F) -> BoxFuture<'_, Result<(), Failure>> {
         match refused(
             "review without permission",
             f.provider()
-                .review_pending_deployment(f.repo(), "r1", DeploymentReview { environment_ids: vec!["env-2".to_owned()], decision: DeploymentDecision::Approved, comment: "ship".to_owned() })
+                .review_pending_deployment(f.repo(), "r1", DeploymentReview { environment_ids: vec!["env-2".to_owned()], decision: DeploymentDecision::Approved, comment: "ship".to_owned(), actor: None })
                 .await,
         )? {
             Refusal::PermissionDenied { .. } => {}
@@ -3079,23 +3214,23 @@ fn c13<F: CiProviderFixture>(f: &F) -> BoxFuture<'_, Result<(), Failure>> {
         let reviewed = fine(
             "approve staging",
             f.provider()
-                .review_pending_deployment(f.repo(), "r1", DeploymentReview { environment_ids: vec!["env-1".to_owned()], decision: DeploymentDecision::Approved, comment: "LGTM".to_owned() })
+                .review_pending_deployment(f.repo(), "r1", DeploymentReview { environment_ids: vec!["env-1".to_owned()], decision: DeploymentDecision::Approved, comment: "LGTM".to_owned(), actor: Some("ada".to_owned()) })
                 .await,
         )?;
         same("reviewed staging", reviewed, vec![ReviewedDeployment { environment_id: "env-1".to_owned(), environment_name: "staging".to_owned(), decision: DeploymentDecision::Approved }])?;
-        let remaining = fine("pending after approve", f.provider().list_pending_deployments(f.repo(), "r1").await)?;
+        let remaining = fine("pending after approve", f.provider().list_pending_deployments(f.repo(), "r1", None).await)?;
         same("remaining pending", remaining.iter().map(|p| p.environment_id.as_str()).collect::<Vec<_>>(), vec!["env-2"])?;
         match refused(
             "double review staging",
             f.provider()
-                .review_pending_deployment(f.repo(), "r1", DeploymentReview { environment_ids: vec!["env-1".to_owned()], decision: DeploymentDecision::Rejected, comment: "late".to_owned() })
+                .review_pending_deployment(f.repo(), "r1", DeploymentReview { environment_ids: vec!["env-1".to_owned()], decision: DeploymentDecision::Rejected, comment: "late".to_owned(), actor: None })
                 .await,
         )? {
             Refusal::Conflict { .. } => {}
             other => return Err(format!("double review: got {other:?}, want Conflict")),
         }
 
-        // Rejecting a pending deployment transitions the waiting run to Completed(Failure).
+        // Rejecting a pending deployment transitions the waiting run to Completed(Failure) and clears remaining pending gates.
         seed_run(f, "r2", 2, "wf-1", ".github/workflows/deploy.yml", "main", "push", RunStatus::Waiting, None, vec![])?;
         fine(
             "put pending r2",
@@ -3112,15 +3247,40 @@ fn c13<F: CiProviderFixture>(f: &F) -> BoxFuture<'_, Result<(), Failure>> {
                 },
             ),
         )?;
+        fine(
+            "put pending r2 sibling",
+            f.sim().put_pending_deployment(
+                f.repo(),
+                "r2",
+                PendingDeployment {
+                    environment_id: "env-4".to_owned(),
+                    environment_name: "prod".to_owned(),
+                    wait_timer_minutes: 0,
+                    wait_timer_started_at: None,
+                    current_user_can_approve: true,
+                    reviewers: vec!["ada".to_owned()],
+                },
+            ),
+        )?;
         let rejected = fine(
             "reject canary",
             f.provider()
-                .review_pending_deployment(f.repo(), "r2", DeploymentReview { environment_ids: vec!["env-3".to_owned()], decision: DeploymentDecision::Rejected, comment: "hold release".to_owned() })
+                .review_pending_deployment(f.repo(), "r2", DeploymentReview { environment_ids: vec!["env-3".to_owned()], decision: DeploymentDecision::Rejected, comment: "hold release".to_owned(), actor: Some("ada".to_owned()) })
                 .await,
         )?;
         same("rejected canary", rejected, vec![ReviewedDeployment { environment_id: "env-3".to_owned(), environment_name: "canary".to_owned(), decision: DeploymentDecision::Rejected }])?;
         let (r2, _) = fine("get rejected run", f.provider().get_run(f.repo(), "r2", IfNoneMatch::NONE).await)?.into_fresh().ok_or("expected r2")?;
-        same("rejected run completed failed", (r2.status, r2.conclusion), (RunStatus::Completed, Some(Conclusion::Failure)))
+        same("rejected run completed failed", (r2.status, r2.conclusion), (RunStatus::Completed, Some(Conclusion::Failure)))?;
+        same("pending cleared on rejection", fine("pending after reject", f.provider().list_pending_deployments(f.repo(), "r2", None).await)?.len(), 0)?;
+        match refused(
+            "review terminal run",
+            f.provider()
+                .review_pending_deployment(f.repo(), "r2", DeploymentReview { environment_ids: vec!["env-4".to_owned()], decision: DeploymentDecision::Approved, comment: "too late".to_owned(), actor: None })
+                .await,
+        )? {
+            Refusal::Conflict { .. } => Ok(()),
+            other => Err(format!("review terminal run: got {other:?}, want Conflict")),
+        }
     })
 }
 
@@ -3142,6 +3302,10 @@ fn c14<F: CiProviderFixture>(f: &F) -> BoxFuture<'_, Result<(), Failure>> {
             .ok_or("expected env page 2")?;
         same("page 2 count", p2.items.len(), 1)?;
         same("env cursor exhausted", p2.next_cursor, None)?;
+        let seen_envs: Vec<&str> = p1.items.iter().chain(&p2.items).map(|e| e.name.as_str()).collect();
+        let unique_envs: BTreeSet<&str> = seen_envs.iter().copied().collect();
+        same("no duplicate envs across pages", unique_envs.len(), seen_envs.len())?;
+        same("full seeded env union", unique_envs, BTreeSet::from(["production", "staging"]))?;
 
         let (staging, s_etag) = fine("get_environment", f.provider().get_environment(f.repo(), "staging", IfNoneMatch::NONE).await)?
             .into_fresh()
@@ -3519,12 +3683,19 @@ mod tests {
     /// deleted workflow conflict, and `exhaust_rate_limit` recovery.
     #[test]
     fn ci_w1_a_edge_cases_truncation_quota_collisions_and_rate_exhaustion() -> Result<(), String> {
-        // Multi-byte UTF-8 truncation at line boundary without panicking.
+        // Multi-byte UTF-8 truncation at mid-codepoint boundary (inside 🚀) both with and without '\n'.
         let job = sample_job("r1", "j1", "build", RunStatus::Completed, Some(Conclusion::Success), vec![]);
         let raw = "2026-11-29T12:00:01Z line one\n2026-11-29T12:00:02Z café 🚀 line two\n";
-        let cut = parse_job_logs_with_limit(&job, raw, 35);
+        assert!(!raw.is_char_boundary(59), "byte 59 must fall mid-codepoint inside 🚀");
+        let cut = parse_job_logs_with_limit(&job, raw, 59);
         assert!(cut.truncated);
         assert_eq!(cut.steps.first().map(|s| s.lines.len()), Some(1));
+
+        let single = "2026-11-29T12:00:02Z café 🚀 line two";
+        assert!(!single.is_char_boundary(29), "byte 29 must fall mid-codepoint inside 🚀");
+        let cut_single = parse_job_logs_with_limit(&job, single, 29);
+        assert!(cut_single.truncated);
+        assert_eq!(cut_single.steps.first().and_then(|s| s.lines.first()).map(|l| l.text.as_str()), Some("café "));
 
         // Artifact byte quota enforced & reclaimed upon delete_artifact.
         let sim = SimCiProvider::new();
@@ -3595,10 +3766,21 @@ mod tests {
             futures::executor::block_on(sim.review_pending_deployment(
                 "acme/app",
                 "1001",
-                DeploymentReview { environment_ids: vec!["env-1".into(), "env-1".into()], decision: DeploymentDecision::Approved, comment: String::new() },
+                DeploymentReview { environment_ids: vec!["env-1".into(), "env-1".into()], decision: DeploymentDecision::Approved, comment: String::new(), actor: None },
             )),
             Err(Refusal::Invalid { what: "environment_ids", .. })
         ));
+
+        // Invalid RerunScope::Job external_id rejected before charging rate limit.
+        let before = sim.counted_requests();
+        assert!(matches!(
+            futures::executor::block_on(sim.rerun("acme/app", "1001", RerunRequest { scope: RerunScope::Job { external_id: " ".into() }, enable_debug_logging: false })),
+            Err(Refusal::Invalid { what: "job external_id", .. })
+        ));
+        assert_eq!(sim.counted_requests(), before);
+
+        // Invalid environment name refused by put_environment.
+        assert!(matches!(sim.put_environment("acme/app", sample_env("bad", " ", vec![], 0, None)), Err(Refusal::Invalid { what: "environment name", .. })));
 
         // exhaust_rate_limit surfaces exact retry_after_ms and recovers after advance_ms.
         sim.exhaust_rate_limit(7500);
@@ -3608,6 +3790,356 @@ mod tests {
         ));
         sim.advance_ms(7500);
         assert!(futures::executor::block_on(sim.cache_usage("acme/app", IfNoneMatch::NONE)).is_ok());
+        Ok(())
+    }
+
+    /// CI-W1-A: simulator bounds for 0-job rerun history, `u32::MAX` attempt overflow,
+    /// `reviewed_env_ids` FIFO cap + rerun reset, `put_pending_deployment` replace-at-capacity,
+    /// `SIM_LOG_BYTES` quota reclamation, and `SEALED_MAX` 48 KiB LibSodium secret payloads.
+    #[test]
+    fn ci_w1_a_bounds_zero_job_reruns_reviewed_envs_pending_replace_logs_and_sealed_max() -> Result<(), String> {
+        let sim = SimCiProvider::new();
+        sim.add_repo("acme/app").map_err(|e| e.to_string())?;
+        sim.set_rate_limit(u32::MAX, HOUR_MS);
+        sim.put_workflow(
+            "acme/app",
+            Workflow { external_id: "wf-1".into(), name: "CI".into(), path: ".github/workflows/ci.yml".into(), state: WorkflowState::Active, html_url: String::new(), created_at: 0, updated_at: 0 },
+        )
+        .map_err(|e| e.to_string())?;
+
+        // 1. 0-job workflow_dispatch rerun past SIM_JOBS evicts oldest attempts cleanly.
+        let disp = futures::executor::block_on(sim.workflow_dispatch("acme/app", WorkflowDispatch { workflow: "wf-1".into(), git_ref: "main".into(), inputs: BTreeMap::new() })).map_err(|e| e.to_string())?;
+        for _ in 0..(SIM_JOBS + 5) {
+            sim.set_run_status("acme/app", &disp.external_id, RunStatus::Completed, Some(Conclusion::Success)).map_err(|e| e.to_string())?;
+            futures::executor::block_on(sim.rerun("acme/app", &disp.external_id, RerunRequest { scope: RerunScope::All, enable_debug_logging: false })).map_err(|e| e.to_string())?;
+        }
+        assert!(matches!(
+            futures::executor::block_on(sim.list_jobs("acme/app", &disp.external_id, Some(1), PageQuery::default(), IfNoneMatch::NONE)),
+            Err(Refusal::NotFound { .. })
+        ));
+        let latest_attempt = u32::try_from(SIM_JOBS + 6).unwrap_or(u32::MAX);
+        assert!(futures::executor::block_on(sim.list_jobs("acme/app", &disp.external_id, Some(latest_attempt), PageQuery::default(), IfNoneMatch::NONE)).is_ok());
+
+        // Attempt overflow at u32::MAX is refused instead of silently overwriting.
+        let maxed = Run {
+            external_id: "max-attempt".into(),
+            number: 99,
+            attempt: u32::MAX,
+            workflow_id: "wf-1".into(),
+            workflow_name: "CI".into(),
+            workflow_path: ".github/workflows/ci.yml".into(),
+            display_title: None,
+            event: "push".into(),
+            branch: "main".into(),
+            sha: "c".repeat(40),
+            actor: "ada".into(),
+            status: RunStatus::Completed,
+            conclusion: Some(Conclusion::Failure),
+            html_url: String::new(),
+            created_at: 0,
+            started_at: None,
+            finished_at: Some(1),
+            updated_at: 1,
+            debug_logging: false,
+        };
+        sim.put_run("acme/app", maxed, vec![]).map_err(|e| e.to_string())?;
+        assert!(matches!(
+            futures::executor::block_on(sim.rerun("acme/app", "max-attempt", RerunRequest { scope: RerunScope::All, enable_debug_logging: false })),
+            Err(Refusal::Full { what: "run attempts", .. })
+        ));
+
+        // 2. put_pending_deployment at capacity refuses new env but allows in-place replace;
+        //    reviewed_env_ids stays bounded at SIM_ENVIRONMENTS and clears on rerun.
+        let pend_run = Run {
+            external_id: "pend-cap".into(),
+            number: 100,
+            attempt: 1,
+            workflow_id: "wf-1".into(),
+            workflow_name: "CI".into(),
+            workflow_path: ".github/workflows/ci.yml".into(),
+            display_title: None,
+            event: "push".into(),
+            branch: "main".into(),
+            sha: "d".repeat(40),
+            actor: "ada".into(),
+            status: RunStatus::Waiting,
+            conclusion: None,
+            html_url: String::new(),
+            created_at: 0,
+            started_at: None,
+            finished_at: None,
+            updated_at: 0,
+            debug_logging: false,
+        };
+        sim.put_run("acme/app", pend_run, vec![]).map_err(|e| e.to_string())?;
+        for i in 0..SIM_ENVIRONMENTS {
+            sim.put_pending_deployment(
+                "acme/app",
+                "pend-cap",
+                PendingDeployment { environment_id: format!("e-{i}"), environment_name: format!("env-{i}"), wait_timer_minutes: 0, wait_timer_started_at: None, current_user_can_approve: true, reviewers: vec![] },
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        assert!(matches!(
+            sim.put_pending_deployment(
+                "acme/app",
+                "pend-cap",
+                PendingDeployment { environment_id: "e-overflow".into(), environment_name: "overflow".into(), wait_timer_minutes: 0, wait_timer_started_at: None, current_user_can_approve: true, reviewers: vec![] },
+            ),
+            Err(Refusal::Full { what: "pending deployments", limit: SIM_ENVIRONMENTS })
+        ));
+        // Replacing existing e-0 while at capacity succeeds cleanly.
+        sim.put_pending_deployment(
+            "acme/app",
+            "pend-cap",
+            PendingDeployment { environment_id: "e-0".into(), environment_name: "env-0-updated".into(), wait_timer_minutes: 5, wait_timer_started_at: None, current_user_can_approve: true, reviewers: vec![] },
+        )
+        .map_err(|e| e.to_string())?;
+        // Approve all SIM_ENVIRONMENTS gates plus 5 more to exercise FIFO eviction of reviewed_env_ids.
+        for i in 0..SIM_ENVIRONMENTS {
+            sim.set_run_status("acme/app", "pend-cap", RunStatus::Waiting, None).map_err(|e| e.to_string())?;
+            futures::executor::block_on(sim.review_pending_deployment(
+                "acme/app",
+                "pend-cap",
+                DeploymentReview { environment_ids: vec![format!("e-{i}")], decision: DeploymentDecision::Approved, comment: String::new(), actor: None },
+            ))
+            .map_err(|e| e.to_string())?;
+        }
+        for i in SIM_ENVIRONMENTS..(SIM_ENVIRONMENTS + 5) {
+            sim.set_run_status("acme/app", "pend-cap", RunStatus::Waiting, None).map_err(|e| e.to_string())?;
+            sim.put_pending_deployment(
+                "acme/app",
+                "pend-cap",
+                PendingDeployment { environment_id: format!("e-{i}"), environment_name: format!("env-{i}"), wait_timer_minutes: 0, wait_timer_started_at: None, current_user_can_approve: true, reviewers: vec![] },
+            )
+            .map_err(|e| e.to_string())?;
+            futures::executor::block_on(sim.review_pending_deployment(
+                "acme/app",
+                "pend-cap",
+                DeploymentReview { environment_ids: vec![format!("e-{i}")], decision: DeploymentDecision::Approved, comment: String::new(), actor: None },
+            ))
+            .map_err(|e| e.to_string())?;
+        }
+        // e-0 was evicted from reviewed_env_ids so reviewing it again is NotFound (not stale Conflict),
+        // while the most recent e-(SIM_ENVIRONMENTS+4) is still tracked as Conflict until rerun clears it.
+        sim.set_run_status("acme/app", "pend-cap", RunStatus::Waiting, None).map_err(|e| e.to_string())?;
+        assert!(matches!(
+            futures::executor::block_on(sim.review_pending_deployment(
+                "acme/app",
+                "pend-cap",
+                DeploymentReview { environment_ids: vec!["e-0".into()], decision: DeploymentDecision::Approved, comment: String::new(), actor: None },
+            )),
+            Err(Refusal::NotFound { .. })
+        ));
+        let newest_env = format!("e-{}", SIM_ENVIRONMENTS + 4);
+        assert!(matches!(
+            futures::executor::block_on(sim.review_pending_deployment(
+                "acme/app",
+                "pend-cap",
+                DeploymentReview { environment_ids: vec![newest_env.clone()], decision: DeploymentDecision::Approved, comment: String::new(), actor: None },
+            )),
+            Err(Refusal::Conflict { .. })
+        ));
+        sim.set_run_status("acme/app", "pend-cap", RunStatus::Completed, Some(Conclusion::Success)).map_err(|e| e.to_string())?;
+        futures::executor::block_on(sim.rerun("acme/app", "pend-cap", RerunRequest { scope: RerunScope::All, enable_debug_logging: false })).map_err(|e| e.to_string())?;
+        assert!(matches!(
+            futures::executor::block_on(sim.review_pending_deployment(
+                "acme/app",
+                "pend-cap",
+                DeploymentReview { environment_ids: vec![newest_env], decision: DeploymentDecision::Approved, comment: String::new(), actor: None },
+            )),
+            Err(Refusal::NotFound { .. })
+        ));
+
+        // 3. SEALED_MAX accommodates a full 48 KiB LibSodium sealed secret (49,200 raw -> 65,600 b64) and rejects 65,601.
+        let key = futures::executor::block_on(sim.get_secrets_public_key("acme/app", ConfigScope::Repository)).map_err(|e| e.to_string())?;
+        let full_sealed_b64 = B64.encode(vec![0x5Au8; 49_200]);
+        assert_eq!(full_sealed_b64.len(), SEALED_MAX);
+        futures::executor::block_on(sim.upsert_secret("acme/app", ConfigScope::Repository, SealedSecret { name: "MAX_SECRET".into(), key_id: key.key_id.clone(), encrypted_value_b64: full_sealed_b64 }))
+            .map_err(|e| e.to_string())?;
+        let over_b64 = B64.encode(vec![0x5Au8; 49_203]);
+        assert!(over_b64.len() > SEALED_MAX);
+        assert!(matches!(
+            futures::executor::block_on(sim.upsert_secret("acme/app", ConfigScope::Repository, SealedSecret { name: "OVER_SECRET".into(), key_id: key.key_id, encrypted_value_b64: over_b64 })),
+            Err(Refusal::TooLarge { what: "sealed secret", limit }) if limit == SEALED_MAX as u64
+        ));
+
+        // 4. SIM_LOG_BYTES total byte cap enforced and reclaimed when rerun resets the job.
+        let j1 = sample_job("log-run", "log-j1", "a", RunStatus::Completed, Some(Conclusion::Failure), vec![]);
+        let j2 = sample_job("log-run", "log-j2", "b", RunStatus::Completed, Some(Conclusion::Success), vec![]);
+        let log_run = Run {
+            external_id: "log-run".into(),
+            number: 101,
+            attempt: 1,
+            workflow_id: "wf-1".into(),
+            workflow_name: "CI".into(),
+            workflow_path: ".github/workflows/ci.yml".into(),
+            display_title: None,
+            event: "push".into(),
+            branch: "main".into(),
+            sha: "e".repeat(40),
+            actor: "ada".into(),
+            status: RunStatus::Completed,
+            conclusion: Some(Conclusion::Failure),
+            html_url: String::new(),
+            created_at: 0,
+            started_at: None,
+            finished_at: Some(1),
+            updated_at: 1,
+            debug_logging: false,
+        };
+        sim.put_run("acme/app", log_run, vec![j1, j2]).map_err(|e| e.to_string())?;
+        sim.set_job_raw_log("acme/app", "log-j1", "a".repeat(SIM_LOG_BYTES)).map_err(|e| e.to_string())?;
+        assert!(matches!(sim.set_job_raw_log("acme/app", "log-j2", "x".into()), Err(Refusal::Full { what: "job log bytes", limit: SIM_LOG_BYTES })));
+        futures::executor::block_on(sim.rerun("acme/app", "log-run", RerunRequest { scope: RerunScope::Failed, enable_debug_logging: false })).map_err(|e| e.to_string())?;
+        sim.set_job_raw_log("acme/app", "log-j2", "reclaimed".into()).map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    /// CI-W1-A regressions: `u64::MAX` run ID wrap without infinite loop, `put_run` `attempt: 0`
+    /// normalization, `parse_job_logs` multi-group empty steps + duplicate step names + mid-file BOM,
+    /// and exact workflow path targeting without cross-directory basename misrouting.
+    #[test]
+    fn ci_w1_a_regressions_u64_max_attempt_zero_log_slicing_and_workflow_paths() -> Result<(), String> {
+        let sim = SimCiProvider::new();
+        sim.add_repo("acme/app").map_err(|e| e.to_string())?;
+        sim.put_workflow(
+            "acme/app",
+            Workflow { external_id: "wf-gha".into(), name: "GHA CI".into(), path: ".github/workflows/ci.yml".into(), state: WorkflowState::Active, html_url: String::new(), created_at: 0, updated_at: 0 },
+        )
+        .map_err(|e| e.to_string())?;
+        sim.put_workflow(
+            "acme/app",
+            Workflow { external_id: "wf-kiln".into(), name: "Kiln CI".into(), path: ".kiln/ci.yml".into(), state: WorkflowState::Active, html_url: String::new(), created_at: 0, updated_at: 0 },
+        )
+        .map_err(|e| e.to_string())?;
+
+        // 1. u64::MAX seeded run ID wraps cleanly on workflow_dispatch without spinning.
+        let max_run = Run {
+            external_id: u64::MAX.to_string(),
+            number: 1,
+            attempt: 1,
+            workflow_id: "wf-gha".into(),
+            workflow_name: "GHA CI".into(),
+            workflow_path: ".github/workflows/ci.yml".into(),
+            display_title: None,
+            event: "push".into(),
+            branch: "main".into(),
+            sha: "1".repeat(40),
+            actor: "ada".into(),
+            status: RunStatus::Completed,
+            conclusion: Some(Conclusion::Success),
+            html_url: String::new(),
+            created_at: 0,
+            started_at: None,
+            finished_at: Some(1),
+            updated_at: 1,
+            debug_logging: false,
+        };
+        sim.put_run("acme/app", max_run, vec![]).map_err(|e| e.to_string())?;
+        let dispatched = futures::executor::block_on(sim.workflow_dispatch("acme/app", WorkflowDispatch { workflow: ".github/workflows/ci.yml".into(), git_ref: "main".into(), inputs: BTreeMap::new() }))
+            .map_err(|e| e.to_string())?;
+        assert_eq!(dispatched.external_id, "1");
+
+        // 2. put_run with attempt == 0 normalizes run.attempt to 1 for list_jobs/set_job_status/cancel/rerun.
+        let zero_job = sample_job("att-zero", "jz-1", "build", RunStatus::Running, None, vec![]);
+        let zero_run = Run {
+            external_id: "att-zero".into(),
+            number: 2,
+            attempt: 0,
+            workflow_id: "wf-kiln".into(),
+            workflow_name: "Kiln CI".into(),
+            workflow_path: ".kiln/ci.yml".into(),
+            display_title: None,
+            event: "push".into(),
+            branch: "main".into(),
+            sha: "2".repeat(40),
+            actor: "ada".into(),
+            status: RunStatus::Running,
+            conclusion: None,
+            html_url: String::new(),
+            created_at: 0,
+            started_at: None,
+            finished_at: None,
+            updated_at: 0,
+            debug_logging: false,
+        };
+        sim.put_run("acme/app", zero_run, vec![zero_job]).map_err(|e| e.to_string())?;
+        let (got_run, _) = futures::executor::block_on(sim.get_run("acme/app", "att-zero", IfNoneMatch::NONE)).map_err(|e| e.to_string())?.into_fresh().ok_or("expected run")?;
+        assert_eq!(got_run.attempt, 1);
+        let (got_jobs, _) = futures::executor::block_on(sim.list_jobs("acme/app", "att-zero", None, PageQuery::default(), IfNoneMatch::NONE)).map_err(|e| e.to_string())?.into_fresh().ok_or("expected jobs")?;
+        assert_eq!(got_jobs.items.len(), 1);
+        sim.set_job_status("acme/app", "att-zero", "jz-1", RunStatus::Running, None, vec![]).map_err(|e| e.to_string())?;
+        assert_eq!(futures::executor::block_on(sim.cancel_run("acme/app", "att-zero", false)).map_err(|e| e.to_string())?, CancelOutcome::Accepted);
+        let reran = futures::executor::block_on(sim.rerun("acme/app", "att-zero", RerunRequest { scope: RerunScope::All, enable_debug_logging: false })).map_err(|e| e.to_string())?;
+        assert_eq!(reran.attempt, 2);
+
+        // 3. Exact workflow path targeting vs wrong directory path & list_runs filtering.
+        futures::executor::block_on(sim.set_workflow_enabled("acme/app", ".kiln/ci.yml", false)).map_err(|e| e.to_string())?;
+        let (wfs, _) = futures::executor::block_on(sim.list_workflows("acme/app", PageQuery::default(), IfNoneMatch::NONE)).map_err(|e| e.to_string())?.into_fresh().ok_or("expected wfs")?;
+        assert_eq!(wfs.items.iter().find(|w| w.external_id == "wf-kiln").map(|w| w.state), Some(WorkflowState::DisabledManually));
+        assert_eq!(wfs.items.iter().find(|w| w.external_id == "wf-gha").map(|w| w.state), Some(WorkflowState::Active));
+        assert!(matches!(futures::executor::block_on(sim.set_workflow_enabled("acme/app", "wrong/dir/ci.yml", false)), Err(Refusal::NotFound { .. })));
+
+        let (kiln_runs, _) = futures::executor::block_on(sim.list_runs("acme/app", RunFilter { workflow: Some(".kiln/ci.yml".into()), ..RunFilter::default() }, PageQuery::default(), IfNoneMatch::NONE))
+            .map_err(|e| e.to_string())?
+            .into_fresh()
+            .ok_or("expected kiln runs")?;
+        assert_eq!(kiln_runs.items.iter().map(|r| r.external_id.as_str()).collect::<Vec<_>>(), vec!["att-zero"]);
+        let (wrong_runs, _) = futures::executor::block_on(sim.list_runs("acme/app", RunFilter { workflow: Some("wrong/dir/ci.yml".into()), ..RunFilter::default() }, PageQuery::default(), IfNoneMatch::NONE))
+            .map_err(|e| e.to_string())?
+            .into_fresh()
+            .ok_or("expected wrong runs")?;
+        assert!(wrong_runs.items.is_empty());
+
+        // 4. parse_job_logs: multi-group empty-step slicing, nested group inside synthetic step, and mid-file BOM.
+        let empty_job = sample_job("r-log", "j-empty", "empty", RunStatus::Completed, Some(Conclusion::Success), vec![]);
+        let multi_raw = "2026-11-29T12:00:01Z ##[group]Setup\n\
+                         2026-11-29T12:00:01Z ##[group]env\n\
+                         2026-11-29T12:00:01Z KEY=val\n\
+                         2026-11-29T12:00:01Z ##[endgroup]\n\
+                         2026-11-29T12:00:02Z ##[endgroup]\n\
+                         \u{feff}2026-11-29T12:00:03Z ##[group]Build\n\
+                         \u{feff}2026-11-29T12:00:03.500Z compiled ok\n\
+                         2026-11-29T12:00:04Z ##[endgroup]\n\
+                         2026-11-29T12:00:05Z ##[group]Cleanup\n\
+                         2026-11-29T12:00:05Z done\n\
+                         2026-11-29T12:00:06Z ##[endgroup]\n";
+        let synth = parse_job_logs(&empty_job, multi_raw);
+        assert_eq!(synth.steps.iter().map(|s| (s.step_number, s.step_name.as_str())).collect::<Vec<_>>(), vec![(1, "Setup"), (2, "Build"), (3, "Cleanup")]);
+        assert_eq!(synth.steps.first().map(|s| s.lines.len()), Some(3));
+        assert_eq!(
+            synth.steps.get(1).and_then(|s| s.lines.first()).map(|l| (l.timestamp.as_deref(), l.text.as_str())),
+            Some((Some("2026-11-29T12:00:03.500Z"), "compiled ok"))
+        );
+        assert_eq!(synth.steps.get(2).and_then(|s| s.lines.first()).map(|l| l.text.as_str()), Some("done"));
+
+        // 5. parse_job_logs: duplicate step names map sequentially to their respective step slots.
+        let dup_job = sample_job(
+            "r-dup",
+            "j-dup",
+            "dup",
+            RunStatus::Completed,
+            Some(Conclusion::Success),
+            vec![
+                Step { number: 1, name: "Test".into(), status: RunStatus::Completed, conclusion: Some(Conclusion::Success), started_at: Some(1), finished_at: Some(2) },
+                Step { number: 2, name: "Build".into(), status: RunStatus::Completed, conclusion: Some(Conclusion::Success), started_at: Some(2), finished_at: Some(3) },
+                Step { number: 3, name: "Test".into(), status: RunStatus::Completed, conclusion: Some(Conclusion::Success), started_at: Some(3), finished_at: Some(4) },
+            ],
+        );
+        let dup_raw = "2026-11-29T12:00:01Z ##[group]Test\n\
+                       2026-11-29T12:00:01Z unit tests\n\
+                       2026-11-29T12:00:02Z ##[endgroup]\n\
+                       2026-11-29T12:00:02Z ##[group]Build\n\
+                       2026-11-29T12:00:02Z built\n\
+                       2026-11-29T12:00:03Z ##[endgroup]\n\
+                       2026-11-29T12:00:03Z ##[group]Test\n\
+                       2026-11-29T12:00:03Z integration tests\n\
+                       2026-11-29T12:00:04Z ##[endgroup]\n";
+        let dup_logs = parse_job_logs(&dup_job, dup_raw);
+        assert_eq!(dup_logs.steps.first().and_then(|s| s.lines.first()).map(|l| l.text.as_str()), Some("unit tests"));
+        assert_eq!(dup_logs.steps.get(1).and_then(|s| s.lines.first()).map(|l| l.text.as_str()), Some("built"));
+        assert_eq!(dup_logs.steps.get(2).and_then(|s| s.lines.first()).map(|l| l.text.as_str()), Some("integration tests"));
         Ok(())
     }
 }
