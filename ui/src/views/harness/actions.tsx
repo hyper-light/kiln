@@ -15,6 +15,7 @@ import { sendingProps, useAction } from "@/lib/action";
 import { harnessSessionsRes, useRes } from "@/lib/data";
 import { errorMessage } from "@/lib/hooks";
 import { change, invalidate } from "@/lib/resource";
+import { tapClicks } from "@/lib/tap";
 import { copyText } from "@/views/terminal/clipboard";
 import { useNavigate } from "@/lib/router";
 import { agentLabel } from "./derive";
@@ -200,6 +201,7 @@ export function useAgentActions(
             sideOffset={6}
             align="end"
             collisionPadding={12}
+            {...tapClicks}
             // Never taller than the room it has (a phone's row mid-screen): what doesn't fit scrolls within it.
             style={{ maxHeight: "var(--radix-dropdown-menu-content-available-height)", overflowY: "auto" }}
             onCloseAutoFocus={(e) => {

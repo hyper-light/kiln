@@ -234,12 +234,17 @@ async function runtime(manifest, platform) {
   return packed;
 }
 
-/** The UI server's own files and public entry-hint manifest: what ui/server/main.ts runs. */
+/** The UI server's own files, import map, and public entry-hint manifest: what ui/server/main.ts runs. */
 function app() {
   const server = join(UI, "dist", "server");
   if (!existsSync(join(server, "server.js"))) throw new Error("dist/server is missing: build the UI first (vite build)");
-  const hints = { path: "dist/client/_entry-preloads.json", mode: 0o644, data: readFileSync(join(UI, "dist", "client", "_entry-preloads.json")) };
-  return brotli(tar([...walk(join(UI, "server"), "server"), ...walk(server, "dist/server"), hints]));
+  const importMap = join(UI, "dist", "client", "_importmap.json");
+  if (!existsSync(importMap)) throw new Error("dist/client/_importmap.json is missing: run scripts/stable-names.mjs first");
+  const extra = [
+    { path: "dist/client/_entry-preloads.json", mode: 0o644, data: readFileSync(join(UI, "dist", "client", "_entry-preloads.json")) },
+    { path: "dist/client/_importmap.json", mode: 0o644, data: readFileSync(importMap) },
+  ];
+  return brotli(tar([...walk(join(UI, "server"), "server"), ...walk(server, "dist/server"), ...extra]));
 }
 
 async function main() {

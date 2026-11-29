@@ -417,3 +417,170 @@ fn a_client_that_goes_away_ends_its_requests() -> Result<(), String> {
         Err("the handler outlived its client".into())
     })?
 }
+
+/// Deterministic in-memory transport for exercising `HIGH_WATER` backpressure without wall-clock sleeps.
+#[derive(Clone)]
+struct ControlledIo {
+    state: std::rc::Rc<std::cell::RefCell<ControlledState>>,
+}
+
+struct ControlledState {
+    read_buf: std::collections::VecDeque<u8>,
+    written: Vec<u8>,
+    write_budget: usize,
+}
+
+impl ControlledIo {
+    fn new(initial_read: &[u8]) -> Self {
+        Self {
+            state: std::rc::Rc::new(std::cell::RefCell::new(ControlledState {
+                read_buf: initial_read.iter().copied().collect(),
+                written: Vec::new(),
+                write_budget: 0,
+            })),
+        }
+    }
+
+    fn set_write_budget(&self, budget: usize) {
+        self.state.borrow_mut().write_budget = budget;
+    }
+
+    fn take_frames(&self) -> Vec<(frame::Head, Vec<u8>)> {
+        let mut s = self.state.borrow_mut();
+        let mut out = Vec::new();
+        while let Some(h) = frame::head(&s.written) {
+            if s.written.len() < 9 + h.len {
+                break;
+            }
+            let payload = s.written.get(9..9 + h.len).unwrap_or_default().to_vec();
+            s.written.drain(..9 + h.len);
+            out.push((h, payload));
+        }
+        out
+    }
+}
+
+impl futures_io::AsyncRead for ControlledIo {
+    fn poll_read(self: std::pin::Pin<&mut Self>, _cx: &mut std::task::Context<'_>, buf: &mut [u8]) -> std::task::Poll<std::io::Result<usize>> {
+        let mut s = self.state.borrow_mut();
+        if s.read_buf.is_empty() {
+            return std::task::Poll::Pending;
+        }
+        let n = buf.len().min(s.read_buf.len());
+        for slot in buf.iter_mut().take(n) {
+            if let Some(b) = s.read_buf.pop_front() {
+                *slot = b;
+            }
+        }
+        std::task::Poll::Ready(Ok(n))
+    }
+}
+
+impl futures_io::AsyncWrite for ControlledIo {
+    fn poll_write(self: std::pin::Pin<&mut Self>, _cx: &mut std::task::Context<'_>, buf: &[u8]) -> std::task::Poll<std::io::Result<usize>> {
+        let mut s = self.state.borrow_mut();
+        if s.write_budget == 0 {
+            return std::task::Poll::Pending;
+        }
+        let n = buf.len().min(s.write_budget);
+        s.written.extend_from_slice(buf.get(..n).unwrap_or_default());
+        s.write_budget -= n;
+        std::task::Poll::Ready(Ok(n))
+    }
+
+    fn poll_flush(self: std::pin::Pin<&mut Self>, _cx: &mut std::task::Context<'_>) -> std::task::Poll<std::io::Result<()>> {
+        std::task::Poll::Ready(Ok(()))
+    }
+
+    fn poll_close(self: std::pin::Pin<&mut Self>, _cx: &mut std::task::Context<'_>) -> std::task::Poll<std::io::Result<()>> {
+        std::task::Poll::Ready(Ok(()))
+    }
+}
+
+/// Regression: draining `wbuf` from `>= HIGH_WATER` (full or partial below `HIGH_WATER`) must
+/// immediately resume pumping paused response bodies and reading remaining `rbuf` frames instead
+/// of returning `Poll::Pending` until keep-alive fires.
+#[test]
+fn high_water_drain_resumes_paused_bodies_and_queued_frames_immediately() -> Result<(), String> {
+    use std::future::Future as _;
+    use std::task::{Context, Poll, Waker};
+
+    let chunk_size = 64 << 10;
+    let total_chunks = 6; // 384 KiB > HIGH_WATER (256 KiB)
+    let expected_s1 = chunk_size * total_chunks;
+
+    for partial_first in [false, true] {
+        let mut client_bytes = frame::PREFACE.to_vec();
+        // Give the server plenty of stream & connection send window so HIGH_WATER (not flow control) pauses output.
+        frame::put_settings(&mut client_bytes, &[(frame::INITIAL_WINDOW_SIZE, 2 << 20)]);
+        frame::put_window_update(&mut client_bytes, 0, 2 << 20);
+        // Stream 1 yields >256 KiB across multiple frames; Stream 3 sits behind it in the same read buffer.
+        headers(&mut client_bytes, 1, frame::END_HEADERS | frame::END_STREAM, &block("/chunked", &[]));
+        headers(&mut client_bytes, 3, frame::END_HEADERS | frame::END_STREAM, &block("/tail", &[]));
+
+        let io = ControlledIo::new(&client_bytes);
+        let svc = service_fn(move |req: Request<Incoming>| async move {
+            match req.uri().path() {
+                "/chunked" => {
+                    let parts = (0..total_chunks).map(move |i| Ok::<_, std::io::Error>(http_body::Frame::data(Bytes::from(vec![b'a' + (i as u8); chunk_size]))));
+                    Response::new(StreamBody::new(futures::stream::iter(parts)).boxed_unsync())
+                }
+                _ => Response::new(full("tail-ok")),
+            }
+        });
+        let mut fut = std::pin::pin!(crate::server::http2::Builder::new().serve(io.clone(), svc));
+        let waker = Waker::noop();
+        let mut cx = Context::from_waker(waker);
+
+        // Pass 1: write_budget == 0 forces wbuf >= HIGH_WATER and poll_flush -> Poll::Pending.
+        assert!(matches!(fut.as_mut().poll(&mut cx), Poll::Pending));
+        assert!(io.take_frames().is_empty(), "nothing written while write_budget is 0");
+
+        let mut s1_bytes = 0usize;
+        let mut s1_done = false;
+        let mut s3_data = Vec::new();
+        let mut s3_done = false;
+
+        if partial_first {
+            // Drain enough bytes (128 KiB) to drop wbuf from >=256 KiB below HIGH_WATER while still returning Poll::Pending.
+            io.set_write_budget(128 << 10);
+            assert!(matches!(fut.as_mut().poll(&mut cx), Poll::Pending));
+            for (h, p) in io.take_frames() {
+                if h.stream == 1 && h.kind == frame::DATA {
+                    s1_bytes += p.len();
+                    if h.flags & frame::END_STREAM != 0 {
+                        s1_done = true;
+                    }
+                } else if h.stream == 3 && h.kind == frame::DATA {
+                    s3_data.extend_from_slice(&p);
+                    if h.flags & frame::END_STREAM != 0 {
+                        s3_done = true;
+                    }
+                }
+            }
+        }
+
+        // Unblock writes completely: a SINGLE poll must flush the paused body AND process Stream 3
+        // without waiting for another client read or keep-alive timer.
+        io.set_write_budget(usize::MAX);
+        assert!(matches!(fut.as_mut().poll(&mut cx), Poll::Pending));
+        for (h, p) in io.take_frames() {
+            if h.stream == 1 && h.kind == frame::DATA {
+                s1_bytes += p.len();
+                if h.flags & frame::END_STREAM != 0 {
+                    s1_done = true;
+                }
+            } else if h.stream == 3 && h.kind == frame::DATA {
+                s3_data.extend_from_slice(&p);
+                if h.flags & frame::END_STREAM != 0 {
+                    s3_done = true;
+                }
+            }
+        }
+        assert_eq!(s1_bytes, expected_s1, "partial_first={partial_first}: stream 1 body stalled after HIGH_WATER drain");
+        assert!(s1_done, "partial_first={partial_first}: stream 1 missing END_STREAM");
+        assert_eq!(s3_data, b"tail-ok", "partial_first={partial_first}: queued stream 3 frame stalled in rbuf after HIGH_WATER drain");
+        assert!(s3_done, "partial_first={partial_first}: stream 3 missing END_STREAM");
+    }
+    Ok(())
+}

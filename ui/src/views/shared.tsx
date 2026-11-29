@@ -5,6 +5,7 @@ import type { Child, HostSample, LeanAgent, Run } from "@/api/types";
 import { StatusDot, Chips } from "@/components/ui/status";
 import { Meter, Sparkline } from "@/components/ui/misc";
 import { formatBytes, formatDuration, firstLine, relativeTime, shortSha, spanSeconds, formatPct } from "@/lib/format";
+import { useClock } from "@/views/harness/dom";
 import { useNow } from "@/lib/hooks";
 import { cn } from "@/lib/utils";
 
@@ -25,11 +26,15 @@ export function childStatus(c: Child): string {
   }
 }
 
-/** Live-ticking duration for a run/job/step. */
-export function LiveDuration({ start, end, className }: { start: number | null; end: number | null; className?: string }) {
+function TickingDuration({ start, className }: { start: number; className?: string }) {
   const now = useNow();
-  const live = start !== null && end === null;
-  return <span className={cn("tabular-nums", live && "text-[#d8d0f2]", className)}>{formatDuration(spanSeconds(start, end, now))}</span>;
+  return <span className={cn("tabular-nums text-[#d8d0f2]", className)}>{formatDuration(spanSeconds(start, null, now))}</span>;
+}
+
+/** Live-ticking duration for a run/job/step (finished items never subscribe to the 1s clock). */
+export function LiveDuration({ start, end, className }: { start: number | null; end: number | null; className?: string }) {
+  if (start !== null && end === null) return <TickingDuration start={start} className={className} />;
+  return <span className={cn("tabular-nums", className)}>{formatDuration(spanSeconds(start, end, 0))}</span>;
 }
 
 /** How long the server has been up, counted from `since` (unix ms) by the shared clock: only this text re-renders. */
@@ -39,7 +44,9 @@ export function Uptime({ since }: { since: number }) {
 }
 
 export function RelTime({ ts, className }: { ts: number | null | undefined; className?: string }) {
-  const now = useNow();
+  const ageS = ts ? Math.abs(Date.now() / 1000 - ts) : 3_600;
+  const every = ageS < 60 ? 1_000 : ageS < 3_600 ? 30_000 : 300_000;
+  const now = useClock(every);
   return (
     <time className={className} dateTime={ts ? new Date(ts * 1000).toISOString() : undefined} title={ts ? new Date(ts * 1000).toLocaleString() : undefined}>
       {relativeTime(ts, now)}

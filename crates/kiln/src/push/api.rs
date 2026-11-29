@@ -70,19 +70,19 @@ pub async fn route(hub: &Arc<Hub>, caller: &Caller, method: &Method, rest: &[&st
             let why = unavailable(hub).await;
             let key = if why.is_none() { Service::keys(hub).await.ok().map(|k| k.public.clone()) } else { None };
             let p = who.clone();
-            let muted = hub.store.call(move |c| store::muted(c, &p)).await.map_err(store_err)?;
+            let muted = hub.store.read(move |c| store::muted(c, &p)).await.map_err(store_err)?;
             let reached = if hub.cfg.push.enabled { Some(Service::reached(hub)) } else { None };
             Ok(srv::json(StatusCode::OK, &json!({ "enabled": hub.cfg.push.enabled, "available": why.is_none(), "why": why, "public_key": key, "kinds": store::kinds_json(), "muted": muted, "reached": reached })))
         }
         (&Method::GET, ["subscriptions"]) => {
-            let devices = hub.store.call(move |c| store::list(c, &who)).await.map_err(store_err)?;
+            let devices = hub.store.read(move |c| store::list(c, &who)).await.map_err(store_err)?;
             Ok(srv::json(StatusCode::OK, &json!({ "devices": devices })))
         }
         // What you did with notices (`notice_marks`): every device, browser and kiln address
         // shows what you put away, acted on or saw as gone.
         (&Method::GET, ["notices"]) => {
             let p = who.clone();
-            let marks = hub.store.call(move |c| store::marks(c, &p)).await.map_err(store_err)?;
+            let marks = hub.store.read(move |c| store::marks(c, &p)).await.map_err(store_err)?;
             Ok(srv::json(StatusCode::OK, &json!({ "you": who, "marks": marks })))
         }
         (&Method::POST, ["notices"]) => {
@@ -106,7 +106,7 @@ pub async fn route(hub: &Arc<Hub>, caller: &Caller, method: &Method, rest: &[&st
             // name and kinds go on.
             let (p, old) = (who.clone(), n.replaces.clone());
             let before = match old {
-                Some(e) => hub.store.call(move |c| store::by_endpoint(c, &p, &e)).await.map_err(store_err)?,
+                Some(e) => hub.store.read(move |c| store::by_endpoint(c, &p, &e)).await.map_err(store_err)?,
                 None => None,
             };
             if let Some(b) = &before {
@@ -154,7 +154,7 @@ pub async fn route(hub: &Arc<Hub>, caller: &Caller, method: &Method, rest: &[&st
             }
             let body: Value = srv::body_json(req.into_body(), 4 << 10).await.unwrap_or(Value::Null);
             let one = body.get("id").and_then(Value::as_str).map(str::to_owned);
-            let devices = hub.store.call(move |c| store::list(c, &who)).await.map_err(store_err)?;
+            let devices = hub.store.read(move |c| store::list(c, &who)).await.map_err(store_err)?;
             let devices: Vec<store::Device> = devices.into_iter().filter(|d| one.as_ref().is_none_or(|id| &d.id == id)).collect();
             if devices.is_empty() {
                 return Err((StatusCode::NOT_FOUND, "no device of yours gets notifications yet: turn them on in Settings first".into()));

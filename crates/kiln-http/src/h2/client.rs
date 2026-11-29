@@ -628,14 +628,23 @@ where
             }
             self.pump(cx);
             if !self.wbuf.is_empty() {
+                let was_full = self.wbuf.len() >= 256 << 10;
                 match self.wbuf.poll_flush(&mut self.io, cx) {
-                    Poll::Ready(Ok(())) => {}
+                    Poll::Ready(Ok(())) => {
+                        if was_full {
+                            busy = true;
+                        }
+                    }
                     Poll::Ready(Err(e)) => {
                         let e = Error::io(e);
                         self.fail_all(&e);
                         return Poll::Ready(Err(e));
                     }
-                    Poll::Pending => {}
+                    Poll::Pending => {
+                        if was_full && self.wbuf.len() < 256 << 10 {
+                            busy = true;
+                        }
+                    }
                 }
             }
             let finished = self.streams.is_empty() && self.queued.is_empty();

@@ -409,4 +409,18 @@ mod tests {
             assert!(!rest.is_empty(), "{n}: needs a workstream and topic");
         }
     }
+
+    #[test]
+    fn mission_perf_indexes_migration_is_deferred_and_applies_cleanly() -> anyhow::Result<()> {
+        let mut c = Connection::open_in_memory()?;
+        c.execute_batch(crate::store::SCHEMA)?;
+        let (_, left) = apply_list(&mut c, MIGRATIONS)?;
+        let deferred: Vec<&str> = left.iter().map(|l| l.migration.as_str()).collect();
+        assert!(deferred.contains(&"20261121-1600_perf_10k_indexes"), "perf_10k_indexes must stay deferred: {deferred:?}");
+        assert!(deferred.contains(&"20261128-0100_mission_perf_indexes"), "mission_perf_indexes must be deferred: {deferred:?}");
+        for index in left.iter().flat_map(|l| &l.indexes) {
+            c.execute_batch(&index.sql)?;
+        }
+        Ok(())
+    }
 }

@@ -368,16 +368,8 @@ fn criteria_in(c: &Connection, experiment: &str) -> rusqlite::Result<Vec<Criteri
     Ok(out)
 }
 
-/// `h` whole: its variants (each with how many of its draws' sessions started, and whether it's what its definition
-/// runs now) and its criteria.
-fn whole_in(c: &Connection, h: Head) -> rusqlite::Result<Experiment> {
-    let rows = variants_in(c, &h.id)?;
-    let mut started: BTreeMap<String, u64> = BTreeMap::new();
-    let mut st = c.prepare_cached("SELECT variant_id, COUNT(*) FROM agent_def_experiment_draws WHERE experiment_id = ?1 AND session_id IS NOT NULL GROUP BY variant_id")?;
-    for row in st.query_map(params![h.id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))? {
-        let (v, n) = row?;
-        started.insert(v, u64::try_from(n).unwrap_or_default());
-    }
+/// Assembles a complete [`Experiment`] from its head and pre-loaded children.
+fn assemble(h: Head, rows: Vec<Row>, started: BTreeMap<String, u64>, criteria: Vec<Criterion>) -> Experiment {
     let current = h.promoted.clone().or_else(|| rows.first().map(|v| v.id.clone()));
     let variants = rows
         .into_iter()
@@ -396,8 +388,7 @@ fn whole_in(c: &Connection, h: Head) -> rusqlite::Result<Experiment> {
             trend: None,
         })
         .collect();
-    let criteria = criteria_in(c, &h.id)?;
-    Ok(Experiment {
+    Experiment {
         id: h.id,
         agentdef: h.agentdef,
         name: h.name,
@@ -411,7 +402,75 @@ fn whole_in(c: &Connection, h: Head) -> rusqlite::Result<Experiment> {
         by: h.by,
         criteria,
         variants,
-    })
+    }
+}
+
+/// `h` whole: its variants (each with how many of its draws' sessions started, and whether it's what its definition
+/// runs now) and its criteria.
+fn whole_in(c: &Connection, h: Head) -> rusqlite::Result<Experiment> {
+    let rows = variants_in(c, &h.id)?;
+    let mut started: BTreeMap<String, u64> = BTreeMap::new();
+    let mut st = c.prepare_cached("SELECT variant_id, COUNT(*) FROM agent_def_experiment_draws WHERE experiment_id = ?1 AND session_id IS NOT NULL GROUP BY variant_id")?;
+    for row in st.query_map(params![h.id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))? {
+        let (v, n) = row?;
+        started.insert(v, u64::try_from(n).unwrap_or_default());
+    }
+    let criteria = criteria_in(c, &h.id)?;
+    Ok(assemble(h, rows, started, criteria))
+}
+
+/// Loads variants, draw counts, and criteria for every experiment in `heads` using three batched SQL queries
+/// instead of 3N per-experiment queries.
+fn whole_batch_in(c: &Connection, heads: Vec<Head>) -> anyhow::Result<Vec<Experiment>> {
+    if heads.is_empty() {
+        return Ok(Vec::new());
+    }
+    let ids: Vec<&str> = heads.iter().map(|h| h.id.as_str()).collect();
+    let ids_json = serde_json::to_string(&ids)?;
+
+    let mut variants_by_exp: std::collections::HashMap<String, Vec<Row>> = std::collections::HashMap::with_capacity(heads.len());
+    {
+        let mut st = c.prepare_cached(&format!(
+            "SELECT {VARIANT}, experiment_id FROM agent_def_experiment_variants WHERE experiment_id IN (SELECT value FROM json_each(?1)) ORDER BY experiment_id, position, id"
+        ))?;
+        for row in st.query_map(params![&ids_json], |r| Ok((r.get::<_, String>(8)?, variant(r)?)))? {
+            let (exp_id, v) = row?;
+            variants_by_exp.entry(exp_id).or_default().push(v);
+        }
+    }
+
+    let mut started_by_exp: std::collections::HashMap<String, BTreeMap<String, u64>> = std::collections::HashMap::with_capacity(heads.len());
+    {
+        let mut st = c.prepare_cached(
+            "SELECT experiment_id, variant_id, COUNT(*) FROM agent_def_experiment_draws WHERE experiment_id IN (SELECT value FROM json_each(?1)) AND session_id IS NOT NULL GROUP BY experiment_id, variant_id",
+        )?;
+        for row in st.query_map(params![&ids_json], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?)))? {
+            let (exp_id, variant_id, n) = row?;
+            started_by_exp.entry(exp_id).or_default().insert(variant_id, u64::try_from(n).unwrap_or_default());
+        }
+    }
+
+    let mut criteria_by_exp: std::collections::HashMap<String, Vec<Criterion>> = std::collections::HashMap::with_capacity(heads.len());
+    {
+        let mut st = c.prepare_cached(
+            "SELECT experiment_id, id, name, query, op, bound FROM agent_def_experiment_criteria WHERE experiment_id IN (SELECT value FROM json_each(?1)) ORDER BY experiment_id, position, id",
+        )?;
+        for row in st.query_map(params![&ids_json], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?, r.get::<_, String>(4)?, r.get::<_, f64>(5)?)))? {
+            let (exp_id, id, name, query, op, bound) = row?;
+            if let Some(op) = Comparison::of(&op) {
+                criteria_by_exp.entry(exp_id).or_default().push(Criterion { id, name, query, op, bound, values: None });
+            }
+        }
+    }
+
+    let mut out = Vec::with_capacity(heads.len());
+    for h in heads {
+        let rows = variants_by_exp.remove(&h.id).unwrap_or_default();
+        let started = started_by_exp.remove(&h.id).unwrap_or_default();
+        let criteria = criteria_by_exp.remove(&h.id).unwrap_or_default();
+        out.push(assemble(h, rows, started, criteria));
+    }
+    Ok(out)
 }
 
 /// Experiment `id` of definition `def`, its head.
@@ -585,11 +644,7 @@ pub async fn list(hub: &Hub, who: &Who, def: Option<&str>, everyone: bool) -> R<
                 Some(k) => st.query_map(params![k], head)?.collect::<Result<Vec<_>, _>>()?,
                 None => st.query_map([], head)?.collect::<Result<Vec<_>, _>>()?,
             };
-            let mut out = Vec::with_capacity(heads.len());
-            for h in heads {
-                out.push(whole_in(c, h)?);
-            }
-            Ok(out)
+            whole_batch_in(c, heads)
         })
         .await?;
     let mut grouped: BTreeMap<String, Vec<Experiment>> = BTreeMap::new();

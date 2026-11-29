@@ -58,25 +58,28 @@ pub async fn record(hub: &Hub, session: &str, d: &Definition, person: Option<&st
     }
 }
 
-/// A definition's name and the version it's at now (kiln's own: 0); none for one that's gone.
-async fn now_of(hub: &Hub, id: &str) -> R<Option<(String, i64)>> {
-    if let Some(b) = builtin::get(id) {
-        return Ok(Some((b.name, 0)));
-    }
-    let i = id.to_owned();
-    let row: Option<(String, i64)> = hub.store.read(move |c| Ok(c.query_row("SELECT name, version FROM agent_defs WHERE id = ?1", params![i], |r| Ok((r.get(0)?, r.get(1)?))).optional()?)).await?;
-    Ok(row)
-}
-
 /// The definition session `session` started from, as `agents.get` says it: its id, the version it started from, the
 /// definition's name and the version it's at now (`current`; a session behind it is one whose `version` is less),
 /// both none once it's gone. None for a session that started from none.
 pub async fn of(hub: &Hub, session: &str) -> R<Option<Value>> {
     let s = session.to_owned();
-    let row: Option<(String, i64)> = hub.store.read(move |c| Ok(c.query_row("SELECT agent_def_id, version FROM agent_def_sessions WHERE session_id = ?1", params![s], |r| Ok((r.get(0)?, r.get(1)?))).optional()?)).await?;
-    let Some((id, version)) = row else { return Ok(None) };
-    let now = now_of(hub, &id).await?;
-    Ok(Some(json!({"id": id, "version": version, "name": now.as_ref().map(|n| &n.0), "current": now.as_ref().map(|n| n.1)})))
+    let row: Option<(String, i64, Option<String>, Option<i64>)> = hub
+        .store
+        .read(move |c| {
+            Ok(c.query_row(
+                "SELECT s.agent_def_id, s.version, d.name, d.version FROM agent_def_sessions s LEFT JOIN agent_defs d ON d.id = s.agent_def_id WHERE s.session_id = ?1",
+                params![s],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .optional()?)
+        })
+        .await?;
+    let Some((id, version, db_name, db_current)) = row else { return Ok(None) };
+    let (name, current) = match builtin::get(&id) {
+        Some(b) => (Some(b.name), Some(0)),
+        None => (db_name, db_current),
+    };
+    Ok(Some(json!({"id": id, "version": version, "name": name, "current": current})))
 }
 
 /// One session started from a definition, as `agentdefs.sessions` lists it.
@@ -118,7 +121,7 @@ fn kind_of(runs: &Runs) -> &'static str {
 
 /// What the starts of `infos` took, by how each started ([`kind_of`]): how many there were, how many were timed
 /// (each session's first: from its open on its machine to its harness running), and the median of those times.
-fn starts(infos: &[Info]) -> Value {
+fn starts(infos: &[std::sync::Arc<Info>]) -> Value {
     let mut kinds: std::collections::BTreeMap<&'static str, (u64, Vec<u64>)> = std::collections::BTreeMap::new();
     let mut n: u64 = 0;
     for info in infos {
@@ -261,7 +264,7 @@ fn listed_of(hub: &Hub, rows: Vec<Row>) -> R<Value> {
     let mut listed = Vec::with_capacity(rows.len());
     let mut infos = Vec::new();
     for (session, version, target, at, ended, experiment, variant) in rows {
-        match hub.harness.info(&session) {
+        match hub.harness.info_shared(&session) {
             Some(info) => {
                 listed.push(Listed {
                     id: session,

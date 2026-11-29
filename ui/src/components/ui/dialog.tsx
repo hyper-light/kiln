@@ -4,6 +4,7 @@ import { X } from "lucide-react";
 import { sendingProps } from "@/lib/action";
 import { toast } from "./toast";
 import { errorMessage } from "@/lib/hooks";
+import { tapClicks } from "@/lib/tap";
 import { cn } from "@/lib/utils";
 
 export const Dialog = D.Root;
@@ -34,6 +35,8 @@ export function DialogContent({
       <D.Overlay className="overlay" />
       <D.Content
         className={cn(variant === "drawer" ? "drawer" : "dialog", className)}
+        // Its buttons answer a tap at once, even while the page under it streams (tap.ts).
+        {...tapClicks}
         onOpenAutoFocus={onOpenAutoFocus}
         onCloseAutoFocus={onCloseAutoFocus}
         aria-describedby={description ? undefined : undefined}

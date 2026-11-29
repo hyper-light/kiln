@@ -906,14 +906,24 @@ fn settled(loss: f64, gradient: &[f64], step: &[f64], weight: f64) -> bool {
 /// loss by more than its resolution, and the loss is bounded below.
 fn fit_batch(layout: &Layout, start: &[f64], prior: Option<&Prior>, observations: &[Observation]) -> Option<(Vec<f64>, Vec<Vec<f64>>)> {
     let weight: f64 = observations.iter().map(|o| o.weight).sum();
+    let accuracy = f64::EPSILON.sqrt();
     let resolution = |loss: f64| f64::EPSILON * (loss.abs() + weight);
+    // Derived from IEEE 754 f64::MANTISSA_DIGITS (53 -> 212): prevents ill-conditioned separation
+    // or flat valleys from spinning when loss drops by tiny multiples of machine epsilon per step.
+    let max_steps = usize::try_from(f64::MANTISSA_DIGITS).unwrap_or(53).saturating_mul(4);
     let mut theta = start.to_vec();
-    loop {
+    for _ in 0..max_steps {
         let (loss, likelihood, gradient, _, hessian) = objective_parts(layout, &theta, prior, observations, true)?;
         let step = modified_newton(&hessian, &gradient)?;
         if converged(loss, &gradient, &step, &theta, weight) {
             return (cholesky(&hessian).is_some() && likelihood > resolution(likelihood)).then_some((theta, hessian));
         }
+        let descent: f64 = gradient.iter().zip(&step).map(|(g, s)| g * s).sum();
+        if !descent.is_finite() || descent <= 0.0 {
+            return None;
+        }
+        let step_norm = norm(step.iter().copied());
+        let param_scale = 1.0 + norm(theta.iter().copied());
         let along = |factor: f64| -> Option<(Vec<f64>, f64)> {
             let next: Vec<f64> = theta.iter().zip(&step).map(|(t, s)| t - factor * s).collect();
             let proposed = objective(layout, &next, prior, observations)?;
@@ -938,14 +948,15 @@ fn fit_batch(layout: &Layout, start: &[f64], prior: Option<&Prior>, observations
         // least power of two along the step, so a loss falling away toward a boundary is followed there in a few
         // evaluations rather than a step at a time.
         if factor == 1.0 {
-            while let Some((further, proposed)) = along(factor * 2.0)
+            while (factor * 2.0).is_finite()
+                && let Some((further, proposed)) = along(factor * 2.0)
                 && next_loss - proposed > resolution(next_loss)
             {
                 factor *= 2.0;
                 (next, next_loss) = (further, proposed);
             }
         }
-        let flat = loss - next_loss <= resolution(loss);
+        let flat = loss - next_loss <= resolution(loss) || factor * step_norm <= accuracy * param_scale;
         theta = next;
         if flat {
             let (loss, likelihood, gradient, _, hessian) = objective_parts(layout, &theta, prior, observations, true)?;
@@ -953,6 +964,7 @@ fn fit_batch(layout: &Layout, start: &[f64], prior: Option<&Prior>, observations
             return (converged(loss, &gradient, &step, &theta, weight) && cholesky(&hessian).is_some() && likelihood > resolution(likelihood)).then_some((theta, hessian));
         }
     }
+    None
 }
 
 /// A family's prequential record: the choices it scored before learning from them, how many it gave no chance, and the

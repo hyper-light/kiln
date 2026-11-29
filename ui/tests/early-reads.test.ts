@@ -63,18 +63,52 @@ test("anything but a plain read goes straight through", async () => {
   assert.equal(await p.read("/api/me"), "early");
 });
 
-test("the sign-in check is handed the document's own answer, and a plain read of it still has one; a change takes it back", async () => {
-  const p = await page({ "/api/me": "who" });
+test("the sign-in check consumes and deletes /api/me; a change also clears unconsumed early answers", async () => {
+  const p = await page({ "/api/me": "who", "/api/peers/open": "[]" });
   const asked = p.earlyAnswer("/api/me");
   assert.ok(asked, "the document asked it");
   assert.equal(await (await asked).text(), "who");
-  // Its own copy: the first render's plain read of the same URL is answered too, with no request.
-  assert.equal(await p.read("/api/me"), "who");
+  assert.equal(p.earlyAnswer("/api/me"), null, "consumed /api/me is deleted so it is never re-served stale or pinned");
+  // A subsequent plain read of /api/me goes to the server rather than returning a pinned clone.
+  assert.match(await p.read("/api/me"), /"url":"\/api\/me"/);
   assert.equal(p.earlyAnswer("/api/agents"), null, "what the document didn't ask has none");
-  assert.equal(p.calls.length, 0);
-  // A change the page makes empties what the document asked: who this is may have changed with it.
+  assert.equal(p.calls.length, 1);
+  // A change the page makes empties remaining early answers.
   await p.win.fetch("/api/auth/logout", { method: "POST" });
-  assert.equal(p.earlyAnswer("/api/me"), null);
+  assert.equal(p.earlyAnswer("/api/peers/open"), null);
+});
+
+test("aborting the sole reader aborts the underlying fetch signal without leaving cloned streams pinned", async () => {
+  const signals: (AbortSignal | null | undefined)[] = [];
+  let clones = 0;
+  const fetch = (url: string, init?: RequestInit) => {
+    signals.push(init?.signal);
+    const res = new Response(JSON.stringify({ url }));
+    const origClone = res.clone.bind(res);
+    res.clone = () => {
+      clones += 1;
+      return origClone();
+    };
+    return new Promise<Response>((resolve, reject) => {
+      init?.signal?.addEventListener("abort", () => reject(init.signal?.reason), { once: true });
+      queueMicrotask(() => {
+        if (!init?.signal?.aborted) resolve(res);
+      });
+    });
+  };
+  const win = { fetch, setTimeout: () => 0, __kilnEarly: {} };
+  Object.assign(globalThis, { window: win });
+  await import(`../src/lib/early.ts?${Math.random()}`);
+  // Sole reader abort propagates to the real fetch signal.
+  const ac = new AbortController();
+  const pending = (win.fetch as typeof fetch)("/api/abort-me", { signal: ac.signal });
+  ac.abort(new Error("cancelled"));
+  await assert.rejects(pending);
+  assert.equal(signals[0]?.aborted, true, "sole reader abort cancels the underlying fetch");
+  // Normal single-reader fetch never calls Response.clone().
+  const ok = await (win.fetch as typeof fetch)("/api/single-reader");
+  assert.match(await ok.text(), /single-reader/);
+  assert.equal(clones, 0, "single reader consumes the Response directly without cloning");
 });
 
 test("the document asks every page's first reads and its own page's, under a peer's base; signed out, only who this is", async () => {

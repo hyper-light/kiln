@@ -7,7 +7,7 @@ import { KINDS_READ } from "./launch-reads";
 import { call, listAgents } from "./agents-list";
 import * as React from "react";
 import { ownAgentAction } from "@/lib/own-agent-action";
-import { ApiError, identifiedMailScope, mailScope, onAuthChange, onMailScopeChange, request } from "@/api/client";
+import { ApiError, identifiedMailScope, mailScope, onAuthChange, onMailScopeChange, request, setAuthed } from "@/api/client";
 import { apiPath } from "@/lib/peer-base";
 import { events } from "@/api/events";
 import { readFrame, unread } from "./frames";
@@ -1198,6 +1198,10 @@ export class SessionStore {
   private misses = 0;
   private missingSince = 0;
   private attempt = 0;
+  /** When the current initial-load connection attempt sequence began (0 once ready). */
+  private initialWaitAt = 0;
+  /** Deduplicates auth/status probes when an initial WS handshake closes before `open`. */
+  private probingAuth = false;
   private timer = 0;
   private quiet = 0;
   private hold = 0;
@@ -1680,6 +1684,20 @@ export class SessionStore {
   wake = () => this.kick("wake");
 
   /**
+   * Connect again now, at a person's word (the head's reconnect control): a fresh socket even over
+   * one still connecting or that looks open, its backoff from the start, and looked for again even
+   * once taken as ended. What the server knows of it now comes with that socket's snapshot.
+   */
+  reconnect = () => {
+    if (!this.wanted || this.disposed) return;
+    this.ended = false;
+    this.misses = 0;
+    this.attempt = 0;
+    if (this.snap.ready) this.patch({ conn: "reconnecting", error: null });
+    this.connect();
+  };
+
+  /**
    * Send a command; false when the session isn't connected. It goes under an id ({@link commandId}),
    * taken once however often it's sent: kept until its answer comes, it's sent again on each socket
    * after this one, and shown as waiting meanwhile, or refused once it is (`Snapshot.asked`). A
@@ -2045,6 +2063,7 @@ export class SessionStore {
     if (reader) void reader.cancel().catch(() => {});
     // A snapshot half in is dropped: the next connection sends it again.
     this.incoming = null;
+    this.initialWaitAt = 0;
     cancelAnimationFrame(this.raf);
     this.raf = 0;
     this.flush();
@@ -2070,6 +2089,7 @@ export class SessionStore {
     this.opened = false;
     this.frames = 0;
     this.incoming = null;
+    if (!this.snap.ready && !this.speculation && this.initialWaitAt === 0) this.initialWaitAt = Date.now();
     let ws: WebSocket;
     // The socket its page's navigation opened already (session-socket.ts), when it asks for what this would.
     let early: EarlySocket | undefined;
@@ -2081,6 +2101,9 @@ export class SessionStore {
       early = takeSessionSocket(this.id, url);
       ws = early?.ws ?? new WebSocket(url);
     } catch {
+      if (!this.snap.ready && !this.speculation && (this.attempt >= 1 || Date.now() - this.initialWaitAt >= HOLD_MS)) {
+        this.settleInterrupted("Could not open session connection — reconnecting…");
+      }
       this.retry();
       return;
     }
@@ -2091,6 +2114,15 @@ export class SessionStore {
     this.held = false;
     this.unpacking = 0;
     this.packedBytes = 0;
+    if (!this.snap.ready && !this.speculation) {
+      window.clearTimeout(this.hold);
+      this.hold = window.setTimeout(() => {
+        if (this.ws !== ws || this.opened || this.snap.ready || this.disposed) return;
+        this.settleInterrupted("Connecting to this agent timed out — reconnecting…");
+        this.probeInitialClose();
+        this.connect();
+      }, HOLD_MS);
+    }
     ws.onopen = () => {
       if (this.ws === ws) this.sendAgain(ws);
     };
@@ -2137,10 +2169,10 @@ export class SessionStore {
           }
         });
     };
-    ws.onclose = () => {
+    ws.onclose = (ev?: CloseEvent) => {
       if (this.ws !== ws) return;
       this.ws = null;
-      this.lost();
+      this.lost(ev);
     };
     // Taken open: what it said meanwhile, in order, as it would have come.
     if (early) {
@@ -2197,8 +2229,57 @@ export class SessionStore {
     if (!this.incoming && typeof rev === "number" && rev > this.rev) this.rev = rev;
   }
 
+  /** Unblock Suspense with an explicit reconnecting state and error instead of hanging on <AgentLoading />. */
+  private settleInterrupted(error: string) {
+    if (!this.snap.ready) {
+      this.patch({ conn: "reconnecting", error, ready: true });
+      this.settle();
+    } else {
+      this.patch({ conn: "reconnecting", error });
+    }
+  }
+
+  /**
+   * Browsers hide HTTP 401/503 upgrade rejection status codes behind generic CloseEvent 1006.
+   * Probe `/api/me` once when an initial handshake closes before `open` so auth expiry triggers
+   * immediate sign-in redirect and 503/network outages surface a reconnect banner right away.
+   */
+  private probeInitialClose() {
+    if (this.probingAuth || this.disposed || this.speculation || typeof window === "undefined" || typeof window.fetch !== "function") return;
+    this.probingAuth = true;
+    const epoch = this.epoch;
+    void Promise.resolve()
+      .then(() => window.fetch(apiPath("/api/me"), { credentials: "same-origin", cache: "no-store" }))
+      .then(async (res) => {
+        if (this.disposed || this.epoch !== epoch) return;
+        if (res.status === 401) {
+          setAuthed(false);
+          this.dispose();
+          return;
+        }
+        if (res.status >= 500) {
+          this.settleInterrupted(`Server unavailable (HTTP ${res.status}) — reconnecting…`);
+          return;
+        }
+        if (res.ok) {
+          const me = (await res.json().catch(() => null)) as { authenticated?: boolean } | null;
+          if (me && me.authenticated === false) {
+            setAuthed(false);
+            this.dispose();
+          }
+        }
+      })
+      .catch(() => {
+        if (this.disposed || this.epoch !== epoch || this.snap.ready) return;
+        this.settleInterrupted("Could not reach the server — reconnecting…");
+      })
+      .finally(() => {
+        this.probingAuth = false;
+      });
+  }
+
   /** The socket closed: try again (rarely once it has ended, in case it was only away). */
-  private lost() {
+  private lost(ev?: { code?: number; reason?: string }) {
     if (!this.wanted) return;
     if (this.speculation) {
       this.dispose();
@@ -2213,6 +2294,32 @@ export class SessionStore {
     if (this.ended) {
       this.retry(ENDED_RETRY_MS);
       return;
+    }
+    if (!this.snap.ready) {
+      const code = ev?.code;
+      if (code === 4401) {
+        setAuthed(false);
+        this.dispose();
+        return;
+      }
+      if (code === 4403 || code === 4404) {
+        this.ended = true;
+        this.patch({
+          conn: "gone",
+          ready: true,
+          error: ev?.reason || (code === 4403 ? "You do not have access to this agent." : "This agent was not found."),
+        });
+        this.settle();
+        return;
+      }
+      if (code === 1008 || code === 1011 || code === 4503) {
+        this.settleInterrupted(ev?.reason || (code === 4503 ? "Server temporarily unavailable (503) — reconnecting…" : "Connection closed by server — reconnecting…"));
+      } else {
+        if (!this.opened) this.probeInitialClose();
+        if (this.attempt >= 1 || (this.initialWaitAt > 0 && Date.now() - this.initialWaitAt >= HOLD_MS)) {
+          this.settleInterrupted(this.opened ? "The conversation snapshot was interrupted — reconnecting…" : "Connection interrupted — reconnecting…");
+        }
+      }
     }
     if (this.snap.conn === "open") this.patch({ conn: "reconnecting" });
     // One that brought its snapshot whole and held as long as the first wait is was a connection, and what was lost is
@@ -2426,7 +2533,7 @@ export class SessionStore {
     if (info) this.patch({ info: share(this.snap.info, info), state });
     this.hold = window.setTimeout(() => {
       if (this.incoming?.history) {
-        this.patch({ error: "The conversation snapshot was interrupted; reconnecting." });
+        this.settleInterrupted("The conversation snapshot was interrupted; reconnecting.");
         this.connect();
       } else this.commit();
     }, HOLD_MS);
@@ -2490,6 +2597,7 @@ export class SessionStore {
     // A socket that brought its snapshot whole held: its backoff starts over. One that dies before
     // (or a server that keeps dropping it) waits longer each time, a snapshot each for the server.
     this.attempt = 0;
+    this.initialWaitAt = 0;
     this.held = true;
     window.clearTimeout(this.quiet);
     window.clearTimeout(this.hold);

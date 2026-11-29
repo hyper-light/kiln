@@ -7,7 +7,7 @@
  */
 import * as React from "react";
 import { Link, useNavigate } from "@/lib/router";
-import { ArrowLeft, Flag, MoreHorizontal, Pause, Power, RotateCcw, Search, SquareTerminal } from "lucide-react";
+import { ArrowLeft, Flag, MoreHorizontal, Pause, Play, Power, RefreshCw, Search, SquareTerminal } from "lucide-react";
 import { FORCE_STOP_AFTER_MS, harnessApi, type AgentInfo, type Command, type KindInfo, type Meta, type State, type Status } from "@/api/harness";
 import type { RefusedMessages } from "@/api/types";
 import { DefCrumb } from "./definition-panel";
@@ -26,15 +26,20 @@ import { NameField, type useAgentActions } from "./actions";
 import { formatThought } from "./signals";
 import { kilnAtWork, kilnDescendantsOf, withKilnSubagents } from "./tasks";
 import { turnSignal, type BorderState } from "./chat-state";
+import { turnAction, type TurnIcon } from "./turn-control";
 import { harnessSessionsRes, useLabels, useRes } from "@/lib/data";
 import "./console.css";
 
-/** State lives on the existing button's border. Its shape, icon and hit area never animate. */
-function TurnControl({ tone, label, action, onClick, restart = false }: { tone: BorderState; label: string; action?: string; onClick?: () => void; restart?: boolean }) {
+const TURN_ICONS: Record<TurnIcon, typeof Pause> = { pause: Pause, play: Play, reconnect: RefreshCw };
+
+/** State lives on the existing button's border. Its shape and hit area never animate. Its icon is
+ *  what a press does (`turnAction`). */
+function TurnControl({ tone, label, action, onClick, icon = "pause" }: { tone: BorderState; label: string; action?: string; onClick?: () => void; icon?: TurnIcon }) {
+  const Icon = TURN_ICONS[icon];
   return (
     <>
-      <RoundButton className="ag-turn-control" data-state={tone} label={action ? `${label} · ${action}` : label} disabled={!onClick} onClick={onClick}>
-        {restart ? <RotateCcw size={15} aria-hidden="true" /> : <Pause size={15} aria-hidden="true" />}
+      <RoundButton className="ag-turn-control" data-state={tone} data-icon={icon} label={action ? `${label} · ${action}` : label} disabled={!onClick} onClick={onClick}>
+        <Icon size={15} aria-hidden="true" />
       </RoundButton>
       <span className="sr-only" role="status">
         {label}
@@ -85,9 +90,12 @@ export function AgentHeader({
   stopAt,
   onStop,
   onForceStop,
+  onReconnect,
   lastTurnFrom,
   onDefinition,
 }: {
+  /** Connect to it again now, while it's offline. */
+  onReconnect: () => void;
   /** Open what it was started from (the Tools tab's Definition). */
   onDefinition?: () => void;
   /** When the last turn began (`lastTurnFrom`), for the stopped clock between turns. */
@@ -130,7 +138,17 @@ export function AgentHeader({
   const canRestart = status === "exited" && features.includes("resume");
   // Crashed (its harness gone while its machine is up): resumed in place, under its id.
   const canResume = status === "crashed" && info != null;
-  const onResume = canResume ? () => void harnessApi.resume(info.id).catch(() => undefined) : undefined;
+  // Offline, the control reconnects: a stop still goes over HTTP, from ⋯.
+  const turn = turnAction({ unavailable, paused: Boolean(state?.pause ?? info?.pause), canStop, canRestart, canResume, running });
+  const doTurn = {
+    reconnect: onReconnect,
+    resume: () => send({ type: "resume" }),
+    stop: onStop,
+    restart: () => send({ type: "restart" }),
+    resumeCrashed: () => {
+      if (info) void harnessApi.resume(info.id).catch(() => undefined);
+    },
+  };
   const left = state?.left_behind ?? info?.left_behind ?? 0;
   const openShell = info?.shell ? () => navigate(`/terminal?session=${encodeURIComponent(info.shell ?? "")}`) : null;
   // Settings always: kiln's own (usage limits) are there whatever the harness offers.
@@ -281,12 +299,7 @@ export function AgentHeader({
           {canStop && stopAt != null ? (
             <StoppingControl stopAt={stopAt} onForce={onForceStop} unavailable={unavailable} />
           ) : (
-            <TurnControl
-              {...signal}
-              action={canStop ? "Stop the current turn" : canRestart ? "Restart" : canResume ? "Resume" : undefined}
-              onClick={canStop ? onStop : canRestart ? () => send({ type: "restart" }) : onResume}
-              restart={canRestart || canResume}
-            />
+            <TurnControl {...signal} icon={turn.icon} action={turn.action} onClick={turn.does ? doTurn[turn.does] : undefined} />
           )}
           {onFind && (
             <RoundButton label="Find in the conversation (Ctrl F)" onClick={onFind}>

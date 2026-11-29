@@ -89,10 +89,10 @@ fn new_choices(c: &Connection, person: &str, after: i64) -> anyhow::Result<Vec<(
 /// where it lands, but isn't scored (see [`Ensemble::learn_late_choice`]).
 pub async fn refresh(hub: &Hub, person: &str) -> anyhow::Result<Shared> {
     let shared = state(person);
-    let mut guard = shared.lock().await;
+    let mut guard = Arc::clone(&shared).lock_owned().await;
     if !guard.loaded {
         let p = person.to_owned();
-        if let Some(saved) = hub.store.call(move |c| load(c, &p)).await? {
+        if let Some(saved) = hub.store.read(move |c| load(c, &p)).await? {
             guard.ensemble = saved.ensemble;
             guard.choices_read = saved.choices_read;
             guard.last_choice = saved.last_choice;
@@ -104,31 +104,31 @@ pub async fn refresh(hub: &Hub, person: &str) -> anyhow::Result<Shared> {
         let p = person.to_owned();
         let fresh = hub
             .store
-            .call(move |c| Ok(Fresh { uses: new_uses(c, &p, uses_after)?, choices: new_choices(c, &p, choices_after)?, visits: super::examination::finished_since(c, &p, visits_after.as_ref())? }))
+            .read(move |c| Ok(Fresh { uses: new_uses(c, &p, uses_after)?, choices: new_choices(c, &p, choices_after)?, visits: super::examination::finished_since(c, &p, visits_after.as_ref())? }))
             .await?;
         if fresh.uses.is_empty() && fresh.choices.is_empty() && fresh.visits.is_empty() {
             drop(guard);
             return Ok(shared);
         }
         let learned_any = !fresh.choices.is_empty();
-        let taken = std::mem::take(&mut *guard);
         let now = crate::util::now_ms();
-        let (learned, saved) = crate::rt::blocking(move || {
-            let mut learned = taken;
-            learned.apply(fresh, now);
+        // Move the owned lock guard into the blocking pool rather than swapping out `*guard` via
+        // `std::mem::take`: if this request future is canceled mid-fit, the blocking task still
+        // finishes updating `Learned` in place and releases the lock intact instead of wiping state.
+        let (guard, saved) = crate::rt::blocking(move || {
+            guard.apply(fresh, now);
             let saved = learned_any
-                .then(|| serde_json::to_string(&Saved { ensemble: learned.ensemble.clone(), choices_read: learned.choices_read, last_choice: learned.last_choice }).ok())
+                .then(|| serde_json::to_string(&Saved { ensemble: guard.ensemble.clone(), choices_read: guard.choices_read, last_choice: guard.last_choice }).ok())
                 .flatten();
-            (learned, saved)
+            (guard, saved)
         })
         .await?;
-        *guard = learned;
         if let Some(saved) = saved {
             let p = person.to_owned();
             hub.store.call(move |c| save(c, &p, &saved)).await?;
         }
+        drop(guard);
     }
-    drop(guard);
     Ok(shared)
 }
 
@@ -205,26 +205,22 @@ pub struct Arrival {
 }
 
 pub async fn arrive(shared: Shared, candidates: Vec<String>, learned: bool, now: i64) -> anyhow::Result<Arrival> {
-    let mut guard = shared.lock().await;
-    let taken = std::mem::take(&mut *guard);
-    let (state, arrival) = crate::rt::blocking(move || {
-        let mut state = taken;
-        let report = state.report();
-        let examination = state.examination();
-        let family = if learned { state.ensemble.learned() } else { None };
-        let draw = |f: Family, z: Vec<f64>| state.ensemble.draw(f, &z).ok().flatten();
+    let mut guard = shared.lock_owned().await;
+    crate::rt::blocking(move || {
+        let report = guard.report();
+        let examination = guard.examination();
+        let family = if learned { guard.ensemble.learned() } else { None };
+        let draw = |f: Family, z: Vec<f64>| guard.ensemble.draw(f, &z).ok().flatten();
         let (model_a, model_b) = match family {
-            Some(f) => (draw(f, normals(state.ensemble.dimension(f))), draw(f, normals(state.ensemble.dimension(f)))),
+            Some(f) => (draw(f, normals(guard.ensemble.dimension(f))), draw(f, normals(guard.ensemble.dimension(f)))),
             None => (None, None),
         };
-        let read: Vec<Candidate> = candidates.iter().map(|id| state.candidate(id, now)).collect();
+        let read: Vec<Candidate> = candidates.iter().map(|id| guard.candidate(id, now)).collect();
         let ranks_a = rank_candidates(model_a.as_ref(), &read, now);
         let ranks_b = rank_candidates(model_b.as_ref(), &read, now);
-        (state, Arrival { report, examination, model_a, model_b, ranks_a, ranks_b })
+        Arrival { report, examination, model_a, model_b, ranks_a, ranks_b }
     })
-    .await?;
-    *guard = state;
-    Ok(arrival)
+    .await
 }
 
 /// The visit's order after the person's own actions since it began: the rows they acted on, scored again with the
@@ -269,7 +265,7 @@ pub async fn replay(hub: &Hub, shared: Shared, person: &str, at: i64, now_rows: 
     let p = person.to_owned();
     let last: Option<(i64, String, String)> = hub
         .store
-        .call(move |c| {
+        .read(move |c| {
             use rusqlite::OptionalExtension as _;
             Ok(c.query_row("SELECT at,chosen,candidates FROM attention_choices WHERE principal=?1 AND at<=?2 AND COALESCE(evidence,'pick')='pick' ORDER BY at DESC,rowid DESC LIMIT 1", params![p, at], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).optional()?)
         })
@@ -397,6 +393,29 @@ mod tests {
             forget("owner");
             let restarted = refresh(&hub, "owner").await?;
             anyhow::ensure!(observed(&restarted).await == 4, "the saved ensemble, not learned again from nothing");
+            Ok(())
+        })
+    }
+
+    /// Canceling `arrive` or `refresh` mid-blocking must never wipe `Learned` state.
+    #[test]
+    fn mc_attention_canceling_arrive_or_refresh_preserves_learned_state() -> anyhow::Result<()> {
+        crate::rt::block_on(async {
+            use std::future::Future as _;
+            use std::task::{Context, Waker};
+
+            let state = shared(&[Use { agent: "a".into(), kind: UseKind::Message, at: 100 }, Use { agent: "b".into(), kind: UseKind::Message, at: 200 }]);
+            state.lock().await.uses_read = 42;
+            {
+                let mut fut = Box::pin(arrive(Arc::clone(&state), vec!["a".into(), "b".into()], true, 500));
+                let mut cx = Context::from_waker(Waker::noop());
+                let _ = fut.as_mut().poll(&mut cx);
+                // Drop future immediately while the blocking task may still be in flight.
+            }
+            let guard = state.lock().await;
+            anyhow::ensure!(guard.loaded, "loaded flag must survive canceled arrive");
+            anyhow::ensure!(guard.uses_read == 42, "watermarks must survive canceled arrive");
+            anyhow::ensure!(!guard.candidate("a", 500).traces.is_empty(), "use index must survive canceled arrive");
             Ok(())
         })
     }

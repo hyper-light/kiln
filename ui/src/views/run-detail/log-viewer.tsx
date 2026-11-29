@@ -130,7 +130,7 @@ export default function LogViewer({
           total += typeof data === "string" ? data.length : data.byteLength;
           gotAny = true;
           k.term.write(data, () => grow(k));
-          setBytes(total);
+          if (!bare) setBytes(total);
         };
         // Timed: each line opens with its time, dim, in a gutter of one width. A piece kiln noted
         // has its time; one it hadn't yet (newer than its note) has now's. Until kiln's note is
@@ -139,23 +139,29 @@ export default function LogViewer({
         const waiting: Uint8Array[] = [];
         let at = 0;
         let fresh = true;
+        let timeIdx = 0;
+        const enc = new TextEncoder();
         const gutter = (offset: number) => {
           if (begun === undefined) return "";
           let ms = Date.now();
           if (noted && offset < noted.size) {
-            let found: number | null = null;
-            for (const [o, t] of noted.times) if (o <= offset) found = t;
-            if (found === null) return " ".repeat(9);
-            ms = found;
+            const ts = noted.times;
+            while (timeIdx + 1 < ts.length && ts[timeIdx + 1]![0] <= offset) timeIdx++;
+            if (ts.length === 0 || ts[timeIdx]![0] > offset) return " ".repeat(9);
+            ms = ts[timeIdx]![1];
           }
           return `\x1b[38;2;109;112;120m${formatDuration(ms / 1000 - begun).padStart(7)}\x1b[39m  `;
         };
         const lines = (data: Uint8Array) => {
+          const parts: Uint8Array[] = [];
+          let outLen = 0;
           let i = 0;
           while (i < data.length) {
             // The gutter isn't the log's: drawn, not counted.
             if (fresh) {
-              k.term.write(gutter(at + i));
+              const g = enc.encode(gutter(at + i));
+              parts.push(g);
+              outLen += g.length;
               fresh = false;
             }
             // A line ends at a newline; a carriage return alone (a progress line drawn again)
@@ -172,15 +178,31 @@ export default function LogViewer({
                 break;
               }
             }
-            put(data.subarray(i, end));
+            const slice = data.subarray(i, end);
+            parts.push(slice);
+            outLen += slice.length;
             if (end < data.length || data[end - 1] === 0x0a || data[end - 1] === 0x0d) fresh = true;
             i = end;
           }
           at += data.length;
+          total += data.byteLength;
+          gotAny = true;
+          if (parts.length === 1) {
+            k.term.write(parts[0]!, () => grow(k));
+          } else if (parts.length > 1) {
+            const joined = new Uint8Array(outLen);
+            let off = 0;
+            for (const p of parts) {
+              joined.set(p, off);
+              off += p.length;
+            }
+            k.term.write(joined, () => grow(k));
+          }
+          if (!bare) setBytes(total);
         };
         const write = (data: Uint8Array | string) => {
           if (begun === undefined) return put(data);
-          const bytes = typeof data === "string" ? new TextEncoder().encode(data) : data;
+          const bytes = typeof data === "string" ? enc.encode(data) : data;
           if (!noted) waiting.push(bytes);
           else lines(bytes);
         };

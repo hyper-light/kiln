@@ -146,7 +146,9 @@ function Agent({ id, store }: { id: string; store: SessionStore }) {
   // Code in its conversation can be asked about (components/code/about.tsx): by a helper of its, or, with subagents off, it.
   const busy = useSession(store, (s) => s.state?.turn_started != null);
   const about = React.useMemo(() => ({ id, name: info?.name, subagents: info?.max_subagents !== 0, busy, store }), [id, info?.name, info?.max_subagents, busy, store]);
-  const gone = useSession(store, (s) => s.conn === "gone");
+  const conn = useSession(store, (s) => s.conn);
+  const error = useSession(store, (s) => s.error);
+  const gone = conn === "gone";
   const cwd = useSession(store, (s) => s.state?.cwd || s.info?.cwd || "");
   const accepts = useSession(store, (s) => acceptsOf(s.meta));
   const [params, setParams] = useSearchParams();
@@ -360,6 +362,20 @@ function Agent({ id, store }: { id: string; store: SessionStore }) {
 
   const work = (
     <>
+      {(error || (conn === "reconnecting" && !info)) && (
+        <div className="hx-notice mx-4 mt-2 flex flex-wrap items-center justify-between gap-2" data-level={error ? "error" : "warn"} role="alert">
+          <span>{error ?? "Connection interrupted — reconnecting…"}</span>
+          {!gone ? (
+            <Button size="xs" variant="secondary" onClick={store.reconnect}>
+              Reconnect
+            </Button>
+          ) : (
+            <Link to="/agents" className="text-link">
+              Back to all agents
+            </Link>
+          )}
+        </div>
+      )}
       {findOpen && (
         <FindBar
           q={findQ}
@@ -602,6 +618,7 @@ function Head({
         stopAt={stopAt}
         onStop={() => store.stop()}
         onForceStop={() => store.stop(true)}
+        onReconnect={store.reconnect}
         lastTurnFrom={lastFrom}
       />
       {actions.dialogs}

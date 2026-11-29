@@ -19,10 +19,24 @@ import { Tip } from "@/components/ui/tooltip";
 import { sendingProps, useAction } from "@/lib/action";
 import { pad2, shortSha } from "@/lib/format";
 import { fitTheWindow } from "./window-fit";
+import { getNoneWaiting, getWaiting, subscribeWaiting } from "@/views/harness/waiting";
 
 const TerminalWorkspace = React.lazy(() => import("@/views/terminal/workspace"));
 /** What waits on you, answered from any page (Mission control and the asking agent's page show it themselves). */
 const RequestToasts = React.lazy(() => import("@/views/harness/approval-toasts"));
+
+/** Keeps approval-toasts (and its agents-ui/plans chunks) unloaded unless an agent is actually waiting. */
+function WaitingToasts() {
+  const waiting = React.useSyncExternalStore(subscribeWaiting, getWaiting, getNoneWaiting);
+  if (waiting.length === 0) return null;
+  return (
+    <ErrorBoundary label="Requests waiting on you couldn't show">
+      <React.Suspense fallback={null}>
+        <RequestToasts />
+      </React.Suspense>
+    </ErrorBoundary>
+  );
+}
 
 export const NAV: { to: string; label: string; end?: boolean; also?: readonly string[] }[] = [
   { to: "/", label: "Overview", end: true },
@@ -224,11 +238,7 @@ export function AppShell({ me }: { me: Me | null }) {
         </div>
         <ClusterFrames />
       </main>
-      <ErrorBoundary label="Requests waiting on you couldn't show">
-        <React.Suspense fallback={null}>
-          <RequestToasts />
-        </React.Suspense>
-      </ErrorBoundary>
+      <WaitingToasts />
 
       {!fullHeight && !away && (
         <footer className="site-footer">

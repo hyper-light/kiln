@@ -215,6 +215,8 @@ pub async fn record_response(hub:&Hub,caller:&Caller,id:&str,key:&str,response:H
 /// family), and why kiln archived it by itself (none when a person did). Its status is its row's, not kept here.
 #[derive(Debug,Clone,Serialize,Deserialize)]
 struct Archived {info:Info,state:Option<State>,#[serde(skip)]status:Option<String>,group:String,reason:Option<String>}
+/// Lean archived row without the full conversation `State` blob, used by snapshots and restore.
+struct ArchivedBrief {info:Info,status:Option<String>,group:String,reason:Option<String>}
 #[derive(Debug,Clone,Deserialize)]
 struct Action{
     action:String,
@@ -244,6 +246,101 @@ async fn archive_rows(hub:&Hub,caller:&Caller)->Result<Vec<(String,Archived)>,Fa
     rows.into_iter().filter(|(_,owner,_,_)|visible_archive(caller,owner)).map(|(id,_,j,status)|serde_json::from_str::<Archived>(&j).map(|mut a|{a.status=Some(status);(id,a)}).map_err(failed)).collect()
 }
 
+/// Archived metadata without reading or deserializing `$.state` blobs from SQLite.
+async fn archive_briefs(hub:&Hub,caller:&Caller)->Result<Vec<(String,ArchivedBrief)>,Fail>{
+    type Row=(String,String,Option<String>,Option<String>,Option<String>,String);
+    let rows:Vec<Row>=hub.store.read(|c|{
+        let mut q=c.prepare("SELECT agent,principal,json_extract(value,'$.info'),json_extract(value,'$.group'),json_extract(value,'$.reason'),status FROM attention_archive ORDER BY at DESC,agent")?;
+        Ok(q.query_map([],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?)))?.collect::<Result<_,_>>()?)
+    }).await.map_err(failed)?;
+    rows.into_iter()
+        .filter(|(_,owner,_,_,_,_)|visible_archive(caller,owner))
+        .map(|(id,_,info_json,group,reason,status)|{
+            let info:Info=serde_json::from_str(info_json.as_deref().unwrap_or_default()).map_err(failed)?;
+            Ok((id,ArchivedBrief{info,status:Some(status),group:group.unwrap_or_default(),reason}))
+        })
+        .collect()
+}
+
+/// Only the visible archived agent IDs, skipping `value` entirely.
+async fn archive_ids(hub:&Hub,caller:&Caller)->Result<Vec<String>,Fail>{
+    let rows:Vec<(String,String)>=hub.store.read(|c|{
+        let mut q=c.prepare("SELECT agent,principal FROM attention_archive")?;
+        Ok(q.query_map([],|r|Ok((r.get(0)?,r.get(1)?)))?.collect::<Result<_,_>>()?)
+    }).await.map_err(failed)?;
+    Ok(rows.into_iter().filter(|(_,owner)|visible_archive(caller,owner)).map(|(id,_)|id).collect())
+}
+
+/// Visits created by `GET /api/harness/attention?mode=arrival` whose `save_visit` write is still
+/// running asynchronously on the SQLite writer thread. Entries are removed on commit or drop.
+type PendingKey=(usize,String,String);
+struct PendingVisit{
+    seq:u64,
+    hub:std::sync::Weak<crate::config::Config>,
+    visit:examination::Visit,
+    done:futures::future::Shared<futures::channel::oneshot::Receiver<()>>,
+}
+static PENDING_SEQ:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(1);
+static PENDING_VISITS:LazyLock<Mutex<HashMap<PendingKey,PendingVisit>>>=LazyLock::new(||Mutex::new(HashMap::new()));
+
+fn pending_key(hub:&Hub,person:&str,key:&str)->PendingKey{
+    (Arc::as_ptr(&hub.cfg) as usize,person.to_owned(),key.to_owned())
+}
+
+fn pending_visit(hub:&Hub,person:&str,key:&str)->Option<examination::Visit>{
+    let pk=pending_key(hub,person,key);
+    let guard=PENDING_VISITS.lock();
+    guard.get(&pk).filter(|p|p.hub.upgrade().is_some_and(|cfg|Arc::ptr_eq(&cfg,&hub.cfg))).map(|p|p.visit.clone())
+}
+
+async fn await_pending_visit(hub:&Hub,person:&str,key:&str){
+    let pk=pending_key(hub,person,key);
+    let done={
+        let guard=PENDING_VISITS.lock();
+        guard.get(&pk).filter(|p|p.hub.upgrade().is_some_and(|cfg|Arc::ptr_eq(&cfg,&hub.cfg))).map(|p|p.done.clone())
+    };
+    if let Some(done)=done{
+        let _=done.await;
+    }
+}
+
+struct PendingVisitGuard{
+    key:PendingKey,
+    seq:u64,
+    tx:Option<futures::channel::oneshot::Sender<()>>,
+}
+impl Drop for PendingVisitGuard{
+    fn drop(&mut self){
+        let mut guard=PENDING_VISITS.lock();
+        if guard.get(&self.key).is_some_and(|p|p.seq==self.seq){
+            guard.remove(&self.key);
+        }
+        drop(guard);
+        if let Some(tx)=self.tx.take(){
+            let _=tx.send(());
+        }
+    }
+}
+
+fn spawn_save_visit(hub:&Hub,person:&str,visit:&examination::Visit){
+    use futures::FutureExt as _;
+    let pk=pending_key(hub,person,&visit.key);
+    let seq=PENDING_SEQ.fetch_add(1,std::sync::atomic::Ordering::Relaxed);
+    let weak=Arc::downgrade(&hub.cfg);
+    let (tx,rx)=futures::channel::oneshot::channel();
+    let done=rx.shared();
+    PENDING_VISITS.lock().insert(pk.clone(),PendingVisit{seq,hub:weak,visit:visit.clone(),done});
+    let db=hub.store.clone();
+    let p=person.to_owned();
+    let visit_for_db=visit.clone();
+    drop(crate::rt::spawn(async move{
+        let _cleanup=PendingVisitGuard{key:pk,seq,tx:Some(tx)};
+        if let Err(e)=db.call(move|c|examination::save_visit(c,&p,&visit_for_db)).await{
+            tracing::warn!(error=%format!("{e:#}"),"attention visit wasn't persisted");
+        }
+    }));
+}
+
 /// A snapshot is a visit boundary: the UI keeps this ordering until the next visit or own action.
 #[derive(Clone)]
 enum SnapshotMode{Arrival(String),Refresh(Option<String>)}
@@ -255,12 +352,15 @@ async fn snapshot_mode(hub:&Arc<Hub>,caller:&Caller,mode:SnapshotMode)->Result<V
     let who=person(caller).ok_or((StatusCode::FORBIDDEN,"attention belongs to a person".into()))?;
     let now=crate::util::now_ms();let observed_revision=crate::util::new_id();
     let all=super::lineage::seen(hub,caller,hub.harness.list()).await;
-    backfill(hub,caller,&all).await.map_err(failed)?;
+    let p_settings=who.clone();
+    let ((),saved,settings)=futures::future::try_join3(
+        async{backfill(hub,caller,&all).await.map_err(failed)},
+        archive_briefs(hub,caller),
+        async{hub.store.read(move|c|store::settings(c,&p_settings)).await.map_err(failed)},
+    ).await?;
     let visible:HashSet<String>=all.iter().map(|a|a.id.clone()).collect();
     let candidates=row_candidates(&all);
-    let saved=archive_rows(hub,caller).await?;
     let mut accessible=visible.clone();accessible.extend(saved.iter().map(|(id,_)|id.clone()));
-    let p=who.clone();let settings=hub.store.read(move|c|store::settings(c,&p)).await.map_err(failed)?;
     let mut placements=refresh_placements(hub,&who,&all,&settings,now).await.map_err(failed)?;
     placements.retain(|id,_|visible.contains(id));
     let archive_ids:HashSet<String>=saved.iter().map(|(id,_)|id.clone()).collect();
@@ -268,14 +368,20 @@ async fn snapshot_mode(hub:&Arc<Hub>,caller:&Caller,mode:SnapshotMode)->Result<V
     let key=match &mode{SnapshotMode::Arrival(key)=>Some(key.clone()),SnapshotMode::Refresh(key)=>key.clone()};
     let operation=visit_lock(&who);
     let _held=if matches!(&mode,SnapshotMode::Arrival(_)){Some(operation.lock().await)}else{None};
-    let cached=if let Some(key)=&key{let(p,key)=(who.clone(),key.clone());hub.store.read(move|c|examination::visit(c,&p,&key)).await.map_err(failed)?}else{None};
+    let cached=if let Some(key)=&key{
+        match pending_visit(hub,&who,key){
+            Some(v)=>Some(v),
+            None=>{let(p,key)=(who.clone(),key.clone());hub.store.read(move|c|examination::visit(c,&p,&key)).await.map_err(failed)?}
+        }
+    }else{None};
     let shared=learned::refresh(hub,&who).await.map_err(failed)?;
     let visit=if cached.is_some() || matches!(&mode,SnapshotMode::Refresh(_)){cached}else{
         let key=key.clone().unwrap_or_else(crate::util::new_id);
         let arrival=learned::arrive(std::sync::Arc::clone(&shared),candidates.clone(),settings.sort=="learned",now).await.map_err(failed)?;
         let model_order=arrival.model_a.is_some();
         let visit=examination::Visit{key,at:now,order_a:arrival.ranks_a.iter().map(|r|r.agent.clone()).collect(),order_b:arrival.ranks_b.iter().map(|r|r.agent.clone()).collect(),arm:u8::from(rand::random::<bool>()),ranks_a:arrival.ranks_a,ranks_b:arrival.ranks_b,report:serde_json::to_value(arrival.report).unwrap_or(Value::Null),examination:arrival.examination,model_order,model_a:arrival.model_a,model_b:arrival.model_b};
-        let p=who.clone();Some(hub.store.call(move|c|examination::save_visit(c,&p,&visit)).await.map_err(failed)?)
+        spawn_save_visit(hub,&who,&visit);
+        Some(visit)
     };
     // Within a visit only the person's own actions move rows: the ones they acted on, scored again by its own draw.
     let mut ranks=match &visit{
@@ -428,7 +534,7 @@ pub async fn placed(cx:crate::ops::Cx,verb:&str,mut v:Value)->crate::ops::Out{
 /// Each agent's uses the caller may see, theirs and its own turns (kind, time, and for a turn which end), oldest first (step 1).
 async fn uses_of(hub:&Hub,caller:&Caller,who:String)->Result<Value,Fail>{
     let mut visible:HashSet<String>=super::lineage::seen(hub,caller,hub.harness.list()).await.into_iter().map(|a|a.id).collect();
-    visible.extend(archive_rows(hub,caller).await?.into_iter().map(|(id,_)|id));
+    visible.extend(archive_ids(hub,caller).await?);
     let p=who.clone();let mut uses=hub.store.read(move|c|store::use_rows(c,&p)).await.map_err(failed)?;uses.retain(|u|visible.contains(&u.agent));
     Ok(json!({"you":who,"uses":uses}))
 }
@@ -440,6 +546,7 @@ async fn act(hub:&Arc<Hub>,caller:&Caller,who:String,action:Action,now:i64)->Res
     if matches!(action.action.as_str(),"render"|"close"){
         let exposure=action.exposure.as_deref().ok_or((StatusCode::BAD_REQUEST,"exposure is required".into()))?.to_owned();
         let revision=action.frame_revision.ok_or((StatusCode::BAD_REQUEST,"frame_revision is required".into()))?;
+        await_pending_visit(hub,&who,&exposure).await;
         let p=who.clone();
         let accepted=if action.action=="close"{hub.store.call(move|c|examination::close(c,&p,&exposure,revision,now)).await.map_err(failed)?}else{
             let allowed:HashSet<String>=super::lineage::seen(hub,caller,hub.harness.list()).await.into_iter().map(|i|i.id).collect();
@@ -482,6 +589,9 @@ async fn act(hub:&Arc<Hub>,caller:&Caller,who:String,action:Action,now:i64)->Res
                 let shared=learned::refresh(hub,&who).await.map_err(failed)?;
                 let mut state=shared.lock().await;state.examination()
             }else{Default::default()};
+            if is_visit && let Some(exp)=exposure.as_deref(){
+                await_pending_visit(hub,&who,exp).await;
+            }
             hub.store.call(move|c|{
                 if is_visit{
                     store::record(c,&p,&row,"open",&use_key,now)?;
@@ -548,13 +658,13 @@ fn archive_unlock(id:&str,lock:ArchiveLock){
     if locks.get(id).is_some_and(|held|Arc::strong_count(held)==1){locks.remove(id);}
 }
 
-async fn archive_target(hub:&Hub,caller:&Caller,saved:&Archived,what:&str)->Result<(),Fail>{
-    if hub.harness.info(&saved.info.id).is_some(){super::lineage::may_steer(hub,caller,&saved.info.id).await?;}
-    else{super::lineage::may_run_on(caller,&saved.info.target,what)?;}
-    if let Some(machine)=saved.info.target.strip_prefix("agent:"){
-        let caps=hub.instances.load().wide_caps_for(machine,&crate::instances::Owned::Agent(saved.info.id.clone()));
-        if caps&crate::proto::CAP_HARNESS_ARCHIVE==0{return Err((StatusCode::CONFLICT,format!("{}'s runner does not support retaining archived sessions yet",saved.info.name)));}
-        if !hub.agents.load().get(machine).is_some_and(|a|a.connected){return Err((StatusCode::CONFLICT,format!("{}'s runner must be connected to confirm this operation",saved.info.name)));}
+async fn archive_target(hub:&Hub,caller:&Caller,info:&Info,what:&str)->Result<(),Fail>{
+    if hub.harness.info(&info.id).is_some(){super::lineage::may_steer(hub,caller,&info.id).await?;}
+    else{super::lineage::may_run_on(caller,&info.target,what)?;}
+    if let Some(machine)=info.target.strip_prefix("agent:"){
+        let caps=hub.instances.load().wide_caps_for(machine,&crate::instances::Owned::Agent(info.id.clone()));
+        if caps&crate::proto::CAP_HARNESS_ARCHIVE==0{return Err((StatusCode::CONFLICT,format!("{}'s runner does not support retaining archived sessions yet",info.name)));}
+        if !hub.agents.load().get(machine).is_some_and(|a|a.connected){return Err((StatusCode::CONFLICT,format!("{}'s runner must be connected to confirm this operation",info.name)));}
     }
     Ok(())
 }
@@ -607,25 +717,26 @@ async fn archive_locked(hub:&Arc<Hub>,caller:&Caller,root:&str,saved:BTreeMap<St
         children.retain(|id|!saved.contains_key(id));children.reverse();children.push(root.to_owned());children
     };
     let mut prepared=Vec::new();
+    let mut targets=Vec::new();
     for id in &ids{
         let data=if let Some(data)=saved.get(id){data.clone()}else{
             let info=all.iter().find(|info|&info.id==id).cloned().ok_or((StatusCode::NOT_FOUND,format!("no agent {id} to archive")))?;
             Archived{info,state:hub.harness.state(id),status:None,group:root.to_owned(),reason:reason.map(str::to_owned)}
         };
-        archive_target(hub,caller,&data,"archive an agent").await?;
+        archive_target(hub,caller,&data.info,"archive an agent").await?;
         let owner=crate::mcp::whose(hub,id).await.ok_or((StatusCode::FORBIDDEN,"an agent in this archive has no known owner".into()))?;
         prepared.push((id.clone(),owner,serde_json::to_string(&data).map_err(failed)?));
+        targets.push((id.clone(),data.info));
     }
     if let Some(expected)=&automatic{
         let fresh=hub.harness.list();let root_info=fresh.iter().find(|i|i.id==root);
         if !root_info.is_some_and(|i|quiet_row(i,&fresh)) || family_ids(root,&fresh)!=expected.members{return Err((StatusCode::CONFLICT,"automatic archive cancelled: current work changed".into()));}
     }
-    let (key,members)=(root.to_owned(),prepared.clone());let now=crate::util::now_ms();let expected=automatic.clone();
+    let (key,members)=(root.to_owned(),prepared);let now=crate::util::now_ms();let expected=automatic.clone();
     hub.store.call(move|c|store::begin_archive_checked(c,&key,&members,now,|tx|if let Some(expected)=&expected{admit_auto(tx,&key,expected,now)}else{Ok(())})).await.map_err(|e|(StatusCode::CONFLICT,e.to_string()))?;
     let mut confirmed=0usize;
-    for(id,_,payload)in prepared{
-        let data:Archived=serde_json::from_str(&payload).map_err(failed)?;
-        if let Err(failure)=archive_command(hub,&data,ArchiveOperation::Archive{only_if_quiet:automatic.is_some()}).await{
+    for(id,info)in targets{
+        if let Err(failure)=archive_command(hub,&info,ArchiveOperation::Archive{only_if_quiet:automatic.is_some()}).await{
             if automatic.is_some() && new_intent && confirmed==0 && failure.declined{
                 let key=root.to_owned();hub.store.call(move|c|store::finish_restore(c,&key)).await.map_err(failed)?;
                 return Err((failure.code,"automatic archive cancelled: fresh work was not stopped".into()));
@@ -640,13 +751,13 @@ async fn archive_locked(hub:&Arc<Hub>,caller:&Caller,root:&str,saved:BTreeMap<St
 }
 
 async fn restore(hub:&Arc<Hub>,caller:&Caller,id:&str,from_copy:bool)->Result<(),Fail>{
-    let rows:BTreeMap<String,Archived>=archive_rows(hub,caller).await?.into_iter().collect();
+    let rows:BTreeMap<String,ArchivedBrief>=archive_briefs(hub,caller).await?.into_iter().collect();
     let data=rows.get(id).ok_or((StatusCode::NOT_FOUND,"no archived agent".into()))?;
     let root=data.group.clone();
     let operation=archive_lock(&root);
     let result=async{
         let _held=operation.lock().await;
-        let rows=archive_rows(hub,caller).await?.into_iter().collect();
+        let rows=archive_briefs(hub,caller).await?.into_iter().collect();
         restore_locked(hub,caller,&root,rows,from_copy).await
     }.await;
     archive_unlock(&root,operation);
@@ -654,18 +765,18 @@ async fn restore(hub:&Arc<Hub>,caller:&Caller,id:&str,from_copy:bool)->Result<()
     result
 }
 
-async fn restore_locked(hub:&Arc<Hub>,caller:&Caller,root:&str,saved:BTreeMap<String,Archived>,from_copy:bool)->Result<(),Fail>{
+async fn restore_locked(hub:&Arc<Hub>,caller:&Caller,root:&str,saved:BTreeMap<String,ArchivedBrief>,from_copy:bool)->Result<(),Fail>{
     let mut ids=archive_group(hub,root).await?.ok_or((StatusCode::NOT_FOUND,"no archived group".into()))?.0;
     ids.reverse();
     for id in &ids{
         let data=saved.get(id).ok_or((StatusCode::NOT_FOUND,"archive member is not accessible".into()))?;
-        archive_target(hub,caller,data,"restore an agent").await?;
+        archive_target(hub,caller,&data.info,"restore an agent").await?;
     }
     let key=root.to_owned();hub.store.call(move|c|{let tx=c.savepoint()?;tx.execute("UPDATE attention_archive_groups SET status='restoring' WHERE root=?1",[&key])?;if let Some((ids,_))=store::archive_members(&tx,&key)?{for id in ids{tx.execute("UPDATE attention_archive SET status='restoring' WHERE agent=?1",[id])?;}}tx.commit()?;Ok(())}).await.map_err(failed)?;
     for id in ids{
         let data=saved.get(&id).ok_or((StatusCode::NOT_FOUND,"archive member disappeared".into()))?;
         let operation=if from_copy{ArchiveOperation::RestoreCopy}else{ArchiveOperation::Restore};
-        if let Err(failure)=archive_command(hub,data,operation).await{
+        if let Err(failure)=archive_command(hub,&data.info,operation).await{
             let retry=if from_copy{"retry Continue from saved conversation"}else{"retry Restore or choose Continue from saved conversation"};
             return Err((failure.code,format!("Restore of {root} is pending: {}. Its complete group is kept; {retry}.",failure.why)));
         }
@@ -686,10 +797,10 @@ fn archive_message(id:&str,operation:ArchiveOperation)->crate::proto::ServerMsg{
 }
 
 struct ArchiveFailure{code:StatusCode,why:String,declined:bool}
-async fn archive_command(hub:&Hub,data:&Archived,operation:ArchiveOperation)->Result<(),ArchiveFailure>{
-    let id=&data.info.id;let quiet=matches!(operation,ArchiveOperation::Archive{only_if_quiet:true});
+async fn archive_command(hub:&Hub,info:&Info,operation:ArchiveOperation)->Result<(),ArchiveFailure>{
+    let id=&info.id;let quiet=matches!(operation,ArchiveOperation::Archive{only_if_quiet:true});
     let error=|why|ArchiveFailure{code:StatusCode::CONFLICT,why,declined:false};
-    if let Some(machine)=data.info.target.strip_prefix("agent:"){
+    if let Some(machine)=info.target.strip_prefix("agent:"){
         match hub.command(machine,&archive_message(id,operation),crate::hub::COMMAND_WITHIN).await{
             crate::wire::commands::Answer::Taken=>Ok(()),
             crate::wire::commands::Answer::Refused{code,why}=>Err(ArchiveFailure{code:StatusCode::CONFLICT,why,declined:quiet && code==crate::wire::channel::Refusal::Refused}),
@@ -886,47 +997,60 @@ async fn maintain(hub:&Arc<Hub>)->anyhow::Result<Option<i64>>{
     Ok(next)
 }
 
+fn seen_marks(c:&rusqlite::Connection,principal:&str)->anyhow::Result<Vec<(String,i64)>>{
+    let mut st=c.prepare("SELECT key,at FROM notice_marks WHERE principal=?1 AND how='seen' AND key LIKE 'seen:%'")?;
+    let rows=st.query_map([principal],|r|Ok((r.get::<_,String>(0)?,r.get::<_,i64>(1)?)))?.collect::<Result<Vec<_>,_>>()?;
+    Ok(rows)
+}
+
 /// Only unambiguous authenticated human audit rows are backfilled; message text is never guessed.
 async fn backfill(hub:&Hub,caller:&Caller,agents:&[Info])->anyhow::Result<()>{
     let Some(who)=person(caller) else{return Ok(())};
     let audit=if who=="owner"{"admin".to_owned()}else{caller.name.clone()};
     if audit.starts_with("agent:") || audit.starts_with("job:") || audit.starts_with("peer:"){return Ok(());}
     let ids:HashSet<String>=agents.iter().map(|a|a.id.clone()).collect();
-    // Fast read-only check: skip acquiring the SQLite writer lock when backfill already ran and
-    // no seen-mark advances any placement watermark.
+    // Fast read-only check: load all placements once instead of N+1 per-agent queries.
     let (who_r,ids_r)=(who.clone(),ids.clone());
     let needs_write=hub.store.read(move|c|{
         let imported:bool=c.query_row("SELECT EXISTS(SELECT 1 FROM attention_meta WHERE key=?1)",[format!("backfilled:{who_r}")],|r|r.get(0))?;
         if !imported{return Ok(true);}
-        let marks=crate::push::store::marks(c,&who_r)?;
-        for m in marks{
-            if m.how!="seen"{continue;}
-            let Some(id)=m.key.strip_prefix("seen:") else{continue;};if !ids_r.contains(id){continue;}
-            let before=store::placement(c,&who_r,id)?;
-            if before.updated_seen.is_none_or(|t|t<m.at){return Ok(true);}
+        let marks:Vec<(String,i64)>=seen_marks(c,&who_r)?.into_iter().filter_map(|(k,at)|k.strip_prefix("seen:").filter(|id|ids_r.contains(*id)).map(|id|(id.to_owned(),at))).collect();
+        if marks.is_empty(){return Ok(false);}
+        let placements=store::placements(c,&who_r)?;
+        for (id,at) in marks{
+            let before=placements.get(&id);
+            if before.and_then(|p|p.updated_seen).is_none_or(|t|t<at){return Ok(true);}
         }
         Ok(false)
     }).await?;
     if !needs_write{return Ok(());}
     hub.store.call(move|c|{
         let imported:bool=c.query_row("SELECT EXISTS(SELECT 1 FROM attention_meta WHERE key=?1)",[format!("backfilled:{who}")],|r|r.get(0))?;
-        let mut q=c.prepare("SELECT id,ts,detail FROM audit2 WHERE action='agent.command' AND principal=?1 AND on_behalf_of IS NULL AND id <= (SELECT value FROM attention_meta WHERE key='audit_fence') AND NOT ?2 ORDER BY id")?;
-        let rows:Vec<(i64,i64,String)>=q.query_map(params![audit,imported],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?.collect::<Result<_,_>>()?;
-        for(key,at,detail)in rows{
-            let Some((id,command))=detail.split_once(": ") else{continue;};
-            if id.len()!=32 || !id.chars().all(|c|c.is_ascii_hexdigit()){continue;}
-            let kind=match command.trim(){"send"|"skill_run"=>"message","approve"|"resume"=>"answer","interrupt"|"restart"|"set_mode"|"set_model"|"control"=>"command",_=>continue};
-            if let Some(at)=at.checked_mul(1000){store::record(c,&who,id,kind,&format!("audit:{key}"),at)?;}
+        if !imported{
+            let mut q=c.prepare("SELECT id,ts,detail FROM audit2 WHERE action='agent.command' AND principal=?1 AND on_behalf_of IS NULL AND id <= (SELECT value FROM attention_meta WHERE key='audit_fence') ORDER BY id")?;
+            let rows:Vec<(i64,i64,String)>=q.query_map(params![audit],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?.collect::<Result<_,_>>()?;
+            for(key,at,detail)in rows{
+                let Some((id,command))=detail.split_once(": ") else{continue;};
+                if id.len()!=32 || !id.chars().all(|c|c.is_ascii_hexdigit()){continue;}
+                let kind=match command.trim(){"send"|"skill_run"=>"message","approve"|"resume"=>"answer","interrupt"|"restart"|"set_mode"|"set_model"|"control"=>"command",_=>continue};
+                if let Some(at)=at.checked_mul(1000){store::record(c,&who,id,kind,&format!("audit:{key}"),at)?;}
+            }
+            c.execute("INSERT OR IGNORE INTO attention_meta(key,value) VALUES(?1,1)",[format!("backfilled:{who}")])?;
         }
-        c.execute("INSERT OR IGNORE INTO attention_meta(key,value) VALUES(?1,1)",[format!("backfilled:{who}")])?;
         // Notice watermarks may seed Updated, but placement persists beyond their thirty-day TTL.
-        let marks=crate::push::store::marks(c,&who)?;
-        for m in marks{
-            if m.how!="seen"{continue;}
-            let Some(id)=m.key.strip_prefix("seen:") else{continue;};if !ids.contains(id){continue;}
-            let before=store::placement(c,&who,id)?;
-            if before.updated_seen.is_none_or(|t|t<m.at){let after=Placement{updated_seen:Some(m.at),..before.clone()};store::put(c,&who,id,&before,&after,false)?;}
-        }Ok(())
+        let marks:Vec<(String,i64)>=seen_marks(c,&who)?.into_iter().filter_map(|(k,at)|k.strip_prefix("seen:").filter(|id|ids.contains(*id)).map(|id|(id.to_owned(),at))).collect();
+        if !marks.is_empty(){
+            let mut placements=store::placements(c,&who)?;
+            for (id,at) in marks{
+                let before=placements.get(&id).cloned().unwrap_or_default();
+                if before.updated_seen.is_none_or(|t|t<at){
+                    let after=Placement{updated_seen:Some(at),..before.clone()};
+                    let saved=store::put(c,&who,&id,&before,&after,false)?;
+                    placements.insert(id,saved);
+                }
+            }
+        }
+        Ok(())
     }).await
 }
 
@@ -1064,6 +1188,7 @@ mod tests{
             assert_eq!(first.get("pair"),refresh.get("pair"));assert_eq!(first.get("model"),refresh.get("model"));
             let retry=snapshot_mode(&hub,&Caller::owner(),SnapshotMode::Arrival("stable-visit".into())).await.map_err(|(_,why)|anyhow::anyhow!(why))?;
             assert_eq!(first.get("pair"),retry.get("pair"));
+            await_pending_visit(&hub,"owner","stable-visit").await;
             let count:i64=hub.store.call(|c|Ok(c.query_row("SELECT COUNT(*) FROM attention_visits",[],|r|r.get(0))?)).await?;assert_eq!(count,1);
             let _=snapshot_mode(&hub,&Caller::owner(),SnapshotMode::Refresh(Some("missing".into()))).await.map_err(|(_,why)|anyhow::anyhow!(why))?;
             let count:i64=hub.store.call(|c|Ok(c.query_row("SELECT COUNT(*) FROM attention_visits",[],|r|r.get(0))?)).await?;assert_eq!(count,1);Ok(())

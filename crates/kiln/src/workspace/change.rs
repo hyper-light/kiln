@@ -555,7 +555,7 @@ pub async fn fresh(hub: &Hub, mut r: Record) -> Record {
                 let host = r.provider.clone();
                 let state: Option<String> = hub
                     .store
-                    .call(move |c| {
+                    .read(move |c| {
                         use rusqlite::OptionalExtension as _;
                         Ok(c.query_row("SELECT p.state FROM host_pulls p JOIN repos x ON x.id = p.repo_id WHERE x.name = ?1 AND p.host = ?2 AND p.number = ?3", rusqlite::params![repo, host, n], |row| row.get(0)).optional()?)
                     })
@@ -570,6 +570,12 @@ pub async fn fresh(hub: &Hub, mut r: Record) -> Record {
         _ => {}
     }
     r
+}
+
+/// Refreshes a batch of records concurrently (W26-R18): runs independent lookups in parallel on read connections
+/// instead of sequentially hitting the single writer thread.
+pub async fn fresh_all(hub: &Hub, records: Vec<Record>) -> Vec<Record> {
+    futures::future::join_all(records.into_iter().map(|r| fresh(hub, r))).await
 }
 
 fn lineage_short(id: &str) -> &str {

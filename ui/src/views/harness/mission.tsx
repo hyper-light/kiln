@@ -37,7 +37,7 @@ import { Loadable } from "@/components/ui/loading";
 import { PageIntro, SelectField, Skeleton } from "@/components/ui/misc";
 import { toast } from "@/components/ui/toast";
 import { pushDevicesRes, pushStateRes, thisDeviceRes } from "@/api/push";
-import { agentsRes, labelOf, useAgentsLive, useLabels, useRes, type Res } from "@/lib/data";
+import { agentsRes, labelOf, useAgentsLive, useLabels, type Res } from "@/lib/data";
 import { relativeTime } from "@/lib/format";
 import { errorMessage, useLocalStorage, useMediaQuery, useNow } from "@/lib/hooks";
 import { useAction } from "@/lib/action";
@@ -61,7 +61,7 @@ import { agentenvChoicesRes } from "@/api/agentenvs";
 import { MISSION_DRAFT } from "./new-agent-draft";
 import { useDrafts } from "./state";
 import { preloadAgents, useAgentList, useAgents } from "./use-agents";
-import { lastWordsOf, useLastWords, useSaid } from "@/api/last-words";
+import { useLastWords, useSaid } from "@/api/last-words";
 import { firstRows } from "./first-rows";
 import { both, touchSelect, type TouchSelect } from "./touch-select";
 import { agentsAnswered, answer, heldKey, resumeHeld, tried, tryKey, useAnswered } from "./answered";
@@ -783,22 +783,10 @@ function StandsNow() {
 
 const ask = <T,>(r: Res<T>) => preload(r.key, r.fetch, r.opts);
 
-/**
- * What shows over the rows, read with them so the page comes whole: More options and the
- * composer's notes (the machines' answer), a machine gone or low (the runners), and the
- * notifications offer. It draws nothing: once the rows show, nothing over them moves as these come.
- */
-function OverTheRows() {
-  useRes(machinesRes);
-  useRes(agentsRes);
-  useRes(pushStateRes);
-  useRes(thisDeviceRes);
-  useRes(pushDevicesRes);
-  return null;
-}
-
 export default function Mission() {
-  // All of it asked for at once: each read would otherwise wait for the one before it.
+  // All of it asked for at once in parallel; only sessions + attention gate the primary <Loadable>,
+  // while non-critical panels (push, machines/composer options, sandboxes, found sessions) resolve
+  // inside their own isolated <Suspense> sub-boundaries so Mission Control paints rows immediately.
   preloadAgents();
   preloadAttention(undefined, firstRows());
   ask(changesRes);
@@ -816,7 +804,6 @@ export default function Mission() {
       <title>Agents · kiln</title>
       <PageIntro index={5} label="Agents" title="Mission control." compact />
       <Loadable label="Loading agents" fallback={<PageLoading />}>
-        <OverTheRows />
         <StandsNow />
         <ChangesProvider>
           <Agents />
@@ -1246,12 +1233,9 @@ function Agents() {
   const archivedShown = view.facets.state?.includes("archived") ?? false;
   const acted = React.useMemo(() => new Set(snapshot.acted), [snapshot.acted]);
   const { live, ended } = useShownList(everyRow, q, view, held, snapshot.pair?.key ?? "", acted);
-  // The rows the list opens on are drawn with their lines (W21-R02): what they last said comes with the snapshot
-  // (`said`), and where the list is shown some other way (another sort, a filter kept) it's asked for before they
-  // are. Once, for this arrival: a row that comes to the page later asks for its own (api/last-words.ts).
-  useSuspenseResource(`harness/last-words/${attention.key}`, () =>
-    lastWordsOf(live.slice(0, firstRows()).flatMap((r) => (r.asking || (r.stand !== "finished" && r.stand !== "archived") ? [] : [r.a]))).then(() => true),
-  );
+  // Last words for the first visible rows come with the attention snapshot (`said`) when sorted by
+  // priority; for other sorts/filters, mounted rows batch their own non-blocking `useLastWords`
+  // lookup in one microtask without re-suspending the list.
   // What's made of every row shown is made as the rows change, not at each render (W26-R15).
   const order = React.useMemo(() => live.map((r) => `${r.a.id}:${r.stand}`).join(), [live]);
   const selectable = React.useMemo(() => [...live, ...ended].filter((r) => r.stand !== "archived"), [live, ended]);

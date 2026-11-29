@@ -365,18 +365,27 @@ pub(super) async fn git_hosts(hub: &Hub) -> Vec<Value> {
 /// environments board, in one answer.
 pub(super) async fn board(d: &Deploy) -> Result<Value, Fail> {
     let st = &*d.records;
-    let environments = store::environments(st).await.map_err(internal)?;
-    let apps = store::apps(st).await.map_err(internal)?;
-    let mut cells = Vec::new();
-    for reg in store::registrations(st, None, None).await.map_err(internal)? {
-        let running = match reg.running {
-            Some(id) => store::release(st, id).await.map_err(internal)?,
-            None => None,
+    let (environments, apps, regs, waiting) = futures::future::try_join4(
+        store::environments(st),
+        store::apps(st),
+        store::registrations(st, None, None),
+        store::releases(st, store::ReleaseQuery { state: Some(State::WaitingApproval), limit: 200, ..store::ReleaseQuery::default() }),
+    )
+    .await
+    .map_err(internal)?;
+    let cells = futures::future::try_join_all(regs.into_iter().map(|reg| async move {
+        let running_fut = async {
+            match reg.running {
+                Some(id) => store::release(st, id).await,
+                None => Ok(None),
+            }
         };
-        let in_flight = store::in_flight(st, &reg.app, &reg.environment).await.map_err(internal)?;
-        cells.push(json!({ "registration": reg, "running": running, "in_flight": in_flight }));
-    }
-    let waiting = store::releases(st, store::ReleaseQuery { state: Some(State::WaitingApproval), limit: 200, ..store::ReleaseQuery::default() }).await.map_err(internal)?;
+        let in_flight_fut = store::in_flight(st, &reg.app, &reg.environment);
+        let (running, in_flight) = futures::future::try_join(running_fut, in_flight_fut).await?;
+        Ok::<_, anyhow::Error>(json!({ "registration": reg, "running": running, "in_flight": in_flight }))
+    }))
+    .await
+    .map_err(internal)?;
     Ok(json!({ "environments": environments, "apps": apps, "cells": cells, "waiting_approval": waiting }))
 }
 
@@ -384,8 +393,13 @@ pub(super) async fn board(d: &Deploy) -> Result<Value, Fail> {
 /// and whether it runs now.
 pub(super) async fn versions(d: &Deploy, app: &str, env: &str) -> Result<Vec<Value>, Fail> {
     let st = &*d.records;
-    let reg = store::registration(st, app, env).await.map_err(internal)?.ok_or((StatusCode::NOT_FOUND, format!("{app} isn't registered in {env}")))?;
-    let list = store::releases(st, store::ReleaseQuery { app: Some(app.into()), environment: Some(env.into()), limit: 1000, ..store::ReleaseQuery::default() }).await.map_err(internal)?;
+    let (reg, list) = futures::future::try_join(
+        store::registration(st, app, env),
+        store::releases(st, store::ReleaseQuery { app: Some(app.into()), environment: Some(env.into()), limit: 1000, ..store::ReleaseQuery::default() }),
+    )
+    .await
+    .map_err(internal)?;
+    let reg = reg.ok_or((StatusCode::NOT_FOUND, format!("{app} isn't registered in {env}")))?;
     let running = reg.running.and_then(|id| list.iter().find(|r| r.id == id)).and_then(|r| r.version.clone());
     let mut seen: Vec<(String, Vec<&super::model::Release>)> = Vec::new();
     for r in list.iter().filter(|r| matches!(r.state, State::Succeeded | State::Superseded | State::RolledBack)) {
@@ -413,25 +427,35 @@ pub(super) async fn versions(d: &Deploy, app: &str, env: &str) -> Result<Vec<Val
 
 /// An app, with each environment it's registered in and what runs there.
 pub(super) async fn app_json(d: &Deploy, name: &str) -> Result<Value, Fail> {
-    let a = store::app(&*d.records, name).await.map_err(internal)?.ok_or((StatusCode::NOT_FOUND, format!("no app {name}")))?;
-    let regs = store::registrations(&*d.records, Some(name), None).await.map_err(internal)?;
-    let mut envs = Vec::new();
-    for reg in regs {
+    let st = &*d.records;
+    let (a, regs) = futures::future::try_join(store::app(st, name), store::registrations(st, Some(name), None)).await.map_err(internal)?;
+    let a = a.ok_or((StatusCode::NOT_FOUND, format!("no app {name}")))?;
+    let envs = futures::future::try_join_all(regs.into_iter().map(|reg| async move {
         let running = match reg.running {
-            Some(id) => store::release(&*d.records, id).await.map_err(internal)?,
+            Some(id) => store::release(st, id).await?,
             None => None,
         };
-        envs.push(json!({ "registration": reg, "running": running }));
-    }
+        Ok::<_, anyhow::Error>(json!({ "registration": reg, "running": running }))
+    }))
+    .await
+    .map_err(internal)?;
     Ok(json!({ "app": a, "environments": envs }))
 }
 
 /// A registration: what runs, what's in flight, the latest releases, and what its provider says now.
 pub(super) async fn registration_json(d: &Deploy, app: &str, env: &str) -> Result<Value, Fail> {
-    let a = store::app(&*d.records, app).await.map_err(internal)?.ok_or((StatusCode::NOT_FOUND, format!("no app {app}")))?;
-    let environment = store::environment(&*d.records, env).await.map_err(internal)?.ok_or((StatusCode::NOT_FOUND, format!("no environment {env}")))?;
-    let reg = store::registration(&*d.records, app, env).await.map_err(internal)?.ok_or((StatusCode::NOT_FOUND, format!("{app} isn't registered in {env}")))?;
-    let recent = store::releases(&*d.records, store::ReleaseQuery { app: Some(app.into()), environment: Some(env.into()), state: None, version: None, limit: 20 }).await.map_err(internal)?;
+    let st = &*d.records;
+    let (a, environment, reg, recent) = futures::future::try_join4(
+        store::app(st, app),
+        store::environment(st, env),
+        store::registration(st, app, env),
+        store::releases(st, store::ReleaseQuery { app: Some(app.into()), environment: Some(env.into()), state: None, version: None, limit: 20 }),
+    )
+    .await
+    .map_err(internal)?;
+    let a = a.ok_or((StatusCode::NOT_FOUND, format!("no app {app}")))?;
+    let environment = environment.ok_or((StatusCode::NOT_FOUND, format!("no environment {env}")))?;
+    let reg = reg.ok_or((StatusCode::NOT_FOUND, format!("{app} isn't registered in {env}")))?;
     let in_flight = recent.iter().find(|r| r.state.in_flight()).cloned();
     let running = recent.iter().find(|r| Some(r.id) == reg.running).cloned();
     let provider = match environment.provider.strip_prefix("argocd/") {
@@ -458,8 +482,9 @@ pub(super) async fn registration_json(d: &Deploy, app: &str, env: &str) -> Resul
 
 /// An app's secrets in an environment (§3.5) belong to an app and an environment that are there.
 async fn secret_scope(d: &Deploy, app: &str, env: &str) -> Result<Scope, Fail> {
-    store::app(&*d.records, app).await.map_err(internal)?.ok_or((StatusCode::NOT_FOUND, format!("no app {app}")))?;
-    store::environment(&*d.records, env).await.map_err(internal)?.ok_or((StatusCode::NOT_FOUND, format!("no environment {env}")))?;
+    let (a, e) = futures::future::try_join(store::app(&*d.records, app), store::environment(&*d.records, env)).await.map_err(internal)?;
+    a.ok_or((StatusCode::NOT_FOUND, format!("no app {app}")))?;
+    e.ok_or((StatusCode::NOT_FOUND, format!("no environment {env}")))?;
     Ok(Scope::of(app, env))
 }
 

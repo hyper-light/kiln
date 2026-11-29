@@ -590,7 +590,7 @@ export function DiffStat({ add, del, className }: { add: number; del: number; cl
 }
 
 /** One file's change: a header (path, size of the change) and its hunks. */
-export function FileDiffView({
+export const FileDiffView = React.memo(function FileDiffView({
   diff,
   label,
   defaultOpen = true,
@@ -723,4 +723,4 @@ export function FileDiffView({
       )}
     </div>
   );
-}
+});

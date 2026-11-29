@@ -16,7 +16,6 @@ pub struct Visit{
     #[serde(default)]pub model_b:Option<kiln_ci::attention::Model>,
 }
 impl Visit{
-    pub fn shown(&self)->&[String]{if self.arm==0{&self.order_a}else{&self.order_b}}
     pub fn ranks(&self)->&[Ranked]{if self.arm==0{&self.ranks_a}else{&self.ranks_b}}
     pub fn drawn(&self)->Option<&kiln_ci::attention::Model>{if self.arm==0{self.model_a.as_ref()}else{self.model_b.as_ref()}}
 }
@@ -103,38 +102,67 @@ fn reconcile(c:&Connection,person:&str,key:&str)->anyhow::Result<()>{
     Ok(())
 }
 
+/// Only the fields of a stored `Visit` needed to build an `Exposure`, skipping `ranks_*`,
+/// `report`, `examination`, and `model_*` blobs during history scans.
+#[derive(Deserialize)]
+struct VisitMeta{
+    key:String,at:i64,order_a:Vec<String>,order_b:Vec<String>,arm:u8,model_order:bool,
+}
+impl VisitMeta{
+    fn shown(&self)->&[String]{if self.arm==0{&self.order_a}else{&self.order_b}}
+}
+
+fn build_exposure(meta:VisitMeta,closed:Option<i64>,chosen:Option<String>,choice_at:Option<i64>,position:Option<i64>,source:Option<String>,rendered:Option<(String,bool)>)->anyhow::Result<Exposure>{
+    let mut exposure=Exposure{id:meta.key.clone(),at:meta.at,closed_at:None,context:String::new(),shown:meta.shown().to_vec(),order_a:meta.order_a,order_b:meta.order_b,arm:meta.arm,choice:None,model_order:false};
+    let Some(closed)=closed else{return Ok(exposure);};
+    match rendered{
+        Some((json,true))=>{
+            let frame:Frame=serde_json::from_str(&json)?;
+            exposure.context=frame.context;exposure.order_a=frame.order_a;exposure.order_b=frame.order_b;exposure.shown=frame.shown;
+            exposure.model_order=meta.model_order && frame.model_order;
+            exposure.closed_at=Some(closed);
+            if !chosen.as_ref().is_none_or(|agent|position.and_then(|p|usize::try_from(p).ok()).and_then(|p|exposure.shown.get(p))==Some(agent)){exposure.model_order=false;}
+            if source.as_deref()==Some("list"){exposure.choice=chosen.zip(choice_at).map(|(agent,at)|Selection{agent,at});}
+        }
+        Some((_,false))=>{exposure.closed_at=Some(closed);}
+        None=>{}
+    }
+    Ok(exposure)
+}
+
 /// The person's visits that are finished, after `after` (by when each began): each one before their newest, whose
 /// evidence can't change any more (a pick may still supersede the newest's close). A visit never closed is censored and
 /// passed over; a closed one comes back as its exposure.
 pub fn finished_since(c:&Connection,person:&str,after:Option<&(i64,String)>)->anyhow::Result<Vec<(i64,String,Exposure)>>{
     let(at,key)=after.cloned().unwrap_or((i64::MIN,String::new()));
-    let mut q=c.prepare("SELECT at,key,value FROM attention_visits WHERE principal=?1 AND (at,key)>(?2,?3) AND at<(SELECT MAX(at) FROM attention_visits WHERE principal=?1) ORDER BY at,key")?;
-    let visits:Vec<(i64,String,String)>=q.query_map(params![person,at,key],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?.collect::<Result<_,_>>()?;
-    let mut out=Vec::new();
-    for(at,key,value)in visits{
-        let visit:Visit=serde_json::from_str(&value)?;
-        let exposure=exposure_of(c,person,&visit)?;
+    let mut q=c.prepare(
+        "SELECT v.at,v.key,v.value,f.closed_at,f.chosen,f.choice_at,f.position,f.source,r.value,r.valid \
+         FROM attention_visits v \
+         LEFT JOIN attention_visit_feedback f ON f.principal=v.principal AND f.exposure=v.key \
+         LEFT JOIN attention_rendered r ON r.principal=v.principal AND r.exposure=v.key AND r.revision=f.final_revision \
+         WHERE v.principal=?1 AND (v.at,v.key)>(?2,?3) AND v.at<(SELECT MAX(at) FROM attention_visits WHERE principal=?1) \
+         ORDER BY v.at,v.key"
+    )?;
+    type JoinRow=(i64,String,String,Option<i64>,Option<String>,Option<i64>,Option<i64>,Option<String>,Option<String>,Option<bool>);
+    let rows:Vec<JoinRow>=q.query_map(params![person,at,key],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?,r.get(6)?,r.get(7)?,r.get(8)?,r.get(9)?)))?.collect::<Result<_,_>>()?;
+    let mut out=Vec::with_capacity(rows.len());
+    for(at,key,value,closed,chosen,choice_at,position,source,r_value,r_valid)in rows{
+        let meta:VisitMeta=serde_json::from_str(&value)?;
+        let rendered=r_value.map(|v|(v,r_valid.unwrap_or(false)));
+        let exposure=build_exposure(meta,closed,chosen,choice_at,position,source,rendered)?;
         out.push((at,key,exposure));
     }
     Ok(out)
 }
 
+#[cfg(test)]
 fn exposure_of(c:&Connection,person:&str,visit:&Visit)->anyhow::Result<Exposure>{
-    let state=feedback(c,person,&visit.key)?;
-    let revision=state.as_ref().map(|s|s.0).or(c.query_row("SELECT MAX(revision) FROM attention_rendered WHERE principal=?1 AND exposure=?2",params![person,visit.key],|r|r.get::<_,Option<i64>>(0))?);
-    let rendered=revision.map(|revision|frame(c,person,&visit.key,revision)).transpose()?.flatten();
-    let mut exposure=Exposure{id:visit.key.clone(),at:visit.at,closed_at:None,context:String::new(),order_a:visit.order_a.clone(),order_b:visit.order_b.clone(),shown:visit.shown().to_vec(),arm:visit.arm,choice:None,model_order:false};
-    if let(Some(frame),Some((_,closed,chosen,choice_at,position,_,source,_)))=(rendered,state){
-        exposure.context=frame.context;exposure.order_a=frame.order_a;exposure.order_b=frame.order_b;exposure.shown=frame.shown;
-        exposure.model_order=visit.model_order && frame.model_order;
-        exposure.closed_at=Some(closed);
-        if !chosen.as_ref().is_none_or(|agent|position.and_then(|p|usize::try_from(p).ok()).and_then(|p|exposure.shown.get(p))==Some(agent)){exposure.model_order=false;}
-        if source.as_deref()==Some("list"){exposure.choice=chosen.zip(choice_at).map(|(agent,at)|Selection{agent,at});}
-    }else if let Some((revision,closed,_,_,_,_,_,_))=feedback(c,person,&visit.key)?{
-        let present:bool=c.query_row("SELECT EXISTS(SELECT 1 FROM attention_rendered WHERE principal=?1 AND exposure=?2 AND revision=?3)",params![person,visit.key,revision],|r|r.get(0))?;
-        if present{exposure.closed_at=Some(closed);}
-    }
-    Ok(exposure)
+    let meta=VisitMeta{key:visit.key.clone(),at:visit.at,order_a:visit.order_a.clone(),order_b:visit.order_b.clone(),arm:visit.arm,model_order:visit.model_order};
+    let Some((revision,closed,chosen,choice_at,position,_,source,_))=feedback(c,person,&visit.key)? else{
+        return build_exposure(meta,None,None,None,None,None,None);
+    };
+    let rendered:Option<(String,bool)>=c.query_row("SELECT value,valid FROM attention_rendered WHERE principal=?1 AND exposure=?2 AND revision=?3",params![person,visit.key,revision],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
+    build_exposure(meta,Some(closed),chosen,choice_at,position,source,rendered)
 }
 
 #[cfg(test)]

@@ -108,10 +108,10 @@ pub async fn serve_accepted<H: Handler>(stream: hyper_rt::tcp::TcpStream, handle
     // requests upgrade to it: a handle to the socket's options and its TLS buffer's bound
     // (`crate::live`; HTTP/1.1 only, as WebSockets are).
     let control = crate::live::control_for(&stream);
-    let mut head = Vec::with_capacity(H2_PREFACE.len());
-    let mut buf = [0u8; 32];
+    let mut head = Vec::with_capacity(512);
+    let mut buf = [0u8; 512];
     let kind = loop {
-        let want = if head.is_empty() { 1 } else { H2_PREFACE.len().saturating_sub(head.len()) };
+        let want = buf.len().saturating_sub(head.len());
         let n = match crate::rt::timeout(FIRST_BYTE, stream.read(buf.get_mut(..want).unwrap_or_default())).await {
             Ok(Ok(n)) if n > 0 => n,
             _ => return,

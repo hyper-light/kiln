@@ -713,6 +713,8 @@ function useHoldCopy(md: () => string | undefined) {
     props: {
       onPointerDown: (e: React.PointerEvent) => {
         if (e.pointerType === "mouse" && e.button !== 0) return;
+        // A press in its menu (a portal, whose events still bubble here) isn't a press on it.
+        if (!e.currentTarget.contains(e.target as Node)) return;
         if (e.target instanceof Element && e.target.closest("button, a, input, textarea, select, [contenteditable='true'], .hx-msg-menu")) return;
         const x = e.clientX;
         const y = e.clientY;
@@ -857,6 +859,9 @@ function useUnsendSwipe(can: boolean, onUnsend: () => void) {
     props: {
       onPointerDown: (e: React.PointerEvent) => {
         if (!can || (e.pointerType === "mouse" && e.button !== 0)) return;
+        // A press in its menu (a portal, whose events still bubble here): capturing it would take
+        // the press from the menu, and none of its items would ever be chosen.
+        if (!e.currentTarget.contains(e.target as Node)) return;
         if (e.target instanceof Element && e.target.closest("button, a, input, textarea, select")) return;
         drag.current = { x: e.clientX, y: e.clientY, dx: 0 };
         e.currentTarget.setPointerCapture?.(e.pointerId);

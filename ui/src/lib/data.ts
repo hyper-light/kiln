@@ -6,6 +6,7 @@
  *
  * A section that reads several of them `warm`s them all first, so they load at once.
  */
+import * as React from "react";
 import { create } from "zustand";
 import { api } from "@/api/client";
 import { events, useServerEvents } from "@/api/events";
@@ -135,12 +136,38 @@ export function useOverview() {
   return ov;
 }
 
+/** Coalesce bursty host telemetry samples into at most one React state update per second. */
+const SAMPLE_BATCH_MS = 1_000;
+
 /** The machines `res` lists as their events change them: an `agent` event carries its machine whole, which `as` takes as one of the list's. */
 function useMachinesLive<A extends LeanAgent>(res: Res<A[]>, as: (whole: Agent) => A) {
   const agents = useRes(res);
+  const pendingRef = React.useRef<{ map: Map<string, HostSample>; timer: number | null }>({ map: new Map(), timer: null });
   useServerEvents(["agent", "sample"], (ev) => {
-    if (ev.type === "agent") agents.setData((l) => upsert<A>(l, as(ev.agent), (a) => a.name, false));
-    else if (ev.type === "sample" && ev.agent !== "server") agents.setData((l) => (l.some((a) => a.name === ev.agent) ? l.map((a) => (a.name === ev.agent ? { ...a, sample: ev.sample } : a)) : l));
+    if (ev.type === "agent") {
+      agents.setData((l) => upsert<A>(l, as(ev.agent), (a) => a.name, false));
+    } else if (ev.type === "sample" && ev.agent !== "server") {
+      const p = pendingRef.current;
+      p.map.set(ev.agent, ev.sample);
+      if (p.timer == null) {
+        p.timer = window.setTimeout(() => {
+          p.timer = null;
+          if (p.map.size === 0) return;
+          const batch = p.map;
+          p.map = new Map();
+          agents.setData((l) => {
+            let changed = false;
+            const next = l.map((a) => {
+              const s = batch.get(a.name);
+              if (!s) return a;
+              changed = true;
+              return { ...a, sample: s };
+            });
+            return changed ? next : l;
+          });
+        }, SAMPLE_BATCH_MS);
+      }
+    }
   });
   return agents;
 }
@@ -157,8 +184,27 @@ const HISTORY_CAP = 800;
 /** Every machine's last hour of samples (the server's under "server"), growing as they arrive. */
 export function useMetricsHistory() {
   const hist = useRes(historyRes);
+  const pendingRef = React.useRef<{ map: Map<string, HostSample[]>; timer: number | null }>({ map: new Map(), timer: null });
   useServerEvents(["sample"], (ev) => {
-    hist.setData((h) => ({ ...h, [ev.agent]: [...(h[ev.agent] ?? []), ev.sample].slice(-HISTORY_CAP) }));
+    const p = pendingRef.current;
+    const list = p.map.get(ev.agent);
+    if (list) list.push(ev.sample);
+    else p.map.set(ev.agent, [ev.sample]);
+    if (p.timer == null) {
+      p.timer = window.setTimeout(() => {
+        p.timer = null;
+        if (p.map.size === 0) return;
+        const batch = p.map;
+        p.map = new Map();
+        hist.setData((h) => {
+          const next: MetricsHistory = { ...h };
+          for (const [agent, samples] of batch) {
+            next[agent] = [...(next[agent] ?? []), ...samples].slice(-HISTORY_CAP);
+          }
+          return next;
+        });
+      }, SAMPLE_BATCH_MS);
+    }
   });
   return hist;
 }

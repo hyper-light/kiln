@@ -385,12 +385,18 @@ pub async fn measure(hub: &Hub, es: &mut [Experiment]) {
 
 /// [`measure`], its criteria judged over `store` (none: not judged).
 pub(super) async fn measure_over(hub: &Hub, es: &mut [Experiment], store: Option<kiln_obs::machine::Shared>) {
+    if es.is_empty() {
+        return;
+    }
     let now = crate::util::now_ms();
-    for e in es.iter_mut() {
-        match settled(hub, &e.id, now).await {
-            Ok(draws) => fill(e, &draws, now),
-            Err(err) => tracing::warn!(experiment = %e.id, error = %format!("{err:#}"), "an experiment's sessions weren't read: it's answered without its measures"),
+    match settled_batch(hub, es, now).await {
+        Ok(mut by_exp) => {
+            for e in es.iter_mut() {
+                let draws = by_exp.remove(&e.id).unwrap_or_default();
+                fill(e, &draws, now);
+            }
         }
+        Err(err) => tracing::warn!(error = %format!("{err:#}"), "experiments' sessions weren't read: they're answered without their measures"),
     }
     let Some(store) = store else { return };
     let asked: Vec<(Vec<Criterion>, Vec<String>)> = es.iter().map(|e| (e.criteria.clone(), e.variants.iter().map(|v| v.id.clone()).collect())).collect();
@@ -438,30 +444,39 @@ fn kept(r: &rusqlite::Row<'_>) -> rusqlite::Result<Kept> {
     Ok(Kept { n: r.get(0)?, variant: r.get(1)?, session: r.get(2)?, reading: Reading { warm, first, end } })
 }
 
-/// Experiment `id`'s draws, in the order drawn, each with what its session came to: one not over yet read again now
-/// from kiln's sessions (`now`: when an end is seen that says no time), and what's new kept and written ([`keep`]).
-async fn settled(hub: &Hub, id: &str, now: i64) -> anyhow::Result<Vec<Kept>> {
-    let experiment = id.to_owned();
-    let mut draws: Vec<Kept> = hub
+/// Reads draws for all experiments in `es` in one batched SQL query, refreshes unsettled sessions from memory,
+/// and persists only newly settled readings.
+async fn settled_batch(hub: &Hub, es: &[Experiment], now: i64) -> anyhow::Result<std::collections::HashMap<String, Vec<Kept>>> {
+    let ids: Vec<String> = es.iter().map(|e| e.id.clone()).collect();
+    let ids_json = serde_json::to_string(&ids)?;
+    let mut by_exp: std::collections::HashMap<String, Vec<Kept>> = hub
         .store
         .read(move |c| {
-            let mut st = c.prepare_cached(&format!("SELECT {KEPT} FROM agent_def_experiment_draws WHERE experiment_id = ?1 ORDER BY draw"))?;
-            let rows = st.query_map(params![experiment], kept)?.collect::<Result<Vec<_>, _>>()?;
-            Ok(rows)
+            let mut st = c.prepare_cached(&format!(
+                "SELECT {KEPT}, experiment_id FROM agent_def_experiment_draws WHERE experiment_id IN (SELECT value FROM json_each(?1)) ORDER BY experiment_id, draw"
+            ))?;
+            let mut map: std::collections::HashMap<String, Vec<Kept>> = std::collections::HashMap::new();
+            for row in st.query_map(params![ids_json], |r| Ok((r.get::<_, String>(11)?, kept(r)?)))? {
+                let (exp_id, d) = row?;
+                map.entry(exp_id).or_default().push(d);
+            }
+            Ok(map)
         })
         .await?;
-    let mut changed = Vec::new();
-    for d in &mut draws {
-        let (Some(session), None) = (&d.session, d.reading.end) else { continue };
-        let Some(info) = hub.harness.info(session) else { continue };
-        let read = d.reading.and(Reading::of(&info, now));
-        if read != d.reading {
-            changed.push((d.n, d.variant.clone(), d.reading, read));
-            d.reading = read;
+    for (exp_id, draws) in &mut by_exp {
+        let mut changed = Vec::new();
+        for d in draws.iter_mut() {
+            let (Some(session), None) = (&d.session, d.reading.end) else { continue };
+            let Some(info) = hub.harness.info_shared(session) else { continue };
+            let read = d.reading.and(Reading::of(&info, now));
+            if read != d.reading {
+                changed.push((d.n, d.variant.clone(), d.reading, read));
+                d.reading = read;
+            }
         }
+        keep(hub, exp_id, changed).await;
     }
-    keep(hub, id, changed).await;
-    Ok(draws)
+    Ok(by_exp)
 }
 
 /// What's new of experiment `experiment`'s draws (each its draw, its variant, what was kept and what's read now) kept,

@@ -33,11 +33,12 @@ test("W21-R02 entry hints apply only to an agent document and accept bounded loc
   for (const path of ["/agents/a", "/agents/a/", "/agents/plan-123"]) assert.equal(agentEntry(path), true, path);
   for (const path of ["/agents", "/ship", "/agents/plans", "/agents/plans/a", "/agents/research", "/agents/sessions", "/agents/agentfiles", "/.kiln-peer/a/agents/b", "/shared/agents/a"])
     assert.equal(agentEntry(path), false, path);
-  assert.equal(preloadLinks({ version: 1, agent: ["/assets/agent-123.js", "/assets/agent-123.js"] }), '<link rel="modulepreload" crossorigin="anonymous" href="/assets/agent-123.js">');
+  assert.equal(preloadLinks({ version: 1, agent: ["/assets/agent-123.js", "/assets/agent-123.js"] }), '<link rel="preload" as="script" crossorigin="anonymous" href="/assets/agent-123.js">');
   assert.equal(
     preloadLinks({ version: 1, agent: ["/assets/icons~_app._~_app.agents._id-Csdk4V5P.js"] }),
-    '<link rel="modulepreload" crossorigin="anonymous" href="/assets/icons~_app._~_app.agents._id-Csdk4V5P.js">',
+    '<link rel="preload" as="script" crossorigin="anonymous" href="/assets/icons~_app._~_app.agents._id-Csdk4V5P.js">',
   );
+  assert.ok(!preloadLinks({ version: 1, agent: ["/assets/agent-123.js"] }).includes("modulepreload"), "never emit modulepreload over import-mapped chunks");
   for (const agent of [["https://elsewhere.test/code.js"], ["/assets/../private.js"], ['x" onload="alert(1)'], ["/assets/x.css"], Array(129).fill("/assets/x.js")])
     assert.equal(preloadLinks({ version: 1, agent }), "");
   assert.equal(preloadLinks({ version: 2, agent: ["/assets/x.js"] }), "");

@@ -29,7 +29,11 @@ function subscribeClock(fn: () => void) {
 
 /** Current time in ms, re-rendering once a second. */
 export function useNow(): number {
-  return useSyncExternalStore(subscribeClock, () => clockNow, () => clockNow);
+  return useSyncExternalStore(
+    subscribeClock,
+    () => clockNow,
+    () => clockNow,
+  );
 }
 
 /* ------------------------------------------------------------------ */
@@ -73,16 +77,27 @@ export function useFieldText(value: string): [string, (text: string) => void] {
   return [text, setText];
 }
 
+const mediaQueries = new Map<string, { subscribe: (cb: () => void) => () => void; get: () => boolean }>();
+
+function mediaQueryStore(query: string) {
+  let s = mediaQueries.get(query);
+  if (!s) {
+    s = {
+      subscribe: (cb: () => void) => {
+        const m = window.matchMedia(query);
+        m.addEventListener("change", cb);
+        return () => m.removeEventListener("change", cb);
+      },
+      get: () => window.matchMedia(query).matches,
+    };
+    mediaQueries.set(query, s);
+  }
+  return s;
+}
+
 export function useMediaQuery(query: string): boolean {
-  return useSyncExternalStore(
-    (cb) => {
-      const m = window.matchMedia(query);
-      m.addEventListener("change", cb);
-      return () => m.removeEventListener("change", cb);
-    },
-    () => window.matchMedia(query).matches,
-    () => false,
-  );
+  const s = mediaQueryStore(query);
+  return useSyncExternalStore(s.subscribe, s.get, () => false);
 }
 
 /**

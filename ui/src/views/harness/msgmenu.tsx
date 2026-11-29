@@ -8,6 +8,7 @@ import * as React from "react";
 import { DropdownMenu } from "radix-ui";
 import { MoreHorizontal } from "lucide-react";
 import { cn } from "@/lib/utils";
+import { tapClicks } from "@/lib/tap";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent } from "@/components/ui/dialog";
 
@@ -66,7 +67,7 @@ export function MsgMenu({ groups, label, className }: { groups: MenuGroup[]; lab
           </button>
         </DropdownMenu.Trigger>
         <DropdownMenu.Portal>
-          <DropdownMenu.Content className="popover w-64" sideOffset={4} align="end">
+          <DropdownMenu.Content className="popover w-64" sideOffset={4} align="end" {...tapClicks}>
             {groups.map((g, i) => (
               <React.Fragment key={i}>
                 {i > 0 && <DropdownMenu.Separator className="hx-menu-sep" />}

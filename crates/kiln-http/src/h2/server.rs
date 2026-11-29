@@ -1130,11 +1130,20 @@ impl<I: AsyncRead + AsyncWrite + Unpin, S: Service<Body: Unpin>> Conn<I, S> {
                 return Poll::Ready(Err(e));
             }
             if !self.wire.wbuf.is_empty() {
+                let was_full = self.wire.wbuf.len() >= HIGH_WATER;
                 match self.wire.poll_flush(cx) {
-                    Poll::Ready(Ok(())) => {}
+                    Poll::Ready(Ok(())) => {
+                        if was_full {
+                            busy = true;
+                        }
+                    }
                     Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
                     Poll::Pending if self.wire.wbuf.len() >= HIGH_WATER => return Poll::Pending,
-                    Poll::Pending => {}
+                    Poll::Pending => {
+                        if was_full {
+                            busy = true;
+                        }
+                    }
                 }
             }
             if self.going_away && self.streams.is_empty() && self.wire.wbuf.is_empty() {

@@ -9,7 +9,7 @@ export function preloadLinks(manifest: unknown): string {
   if (value.version !== 1 || !Array.isArray(value.agent) || value.agent.length > 128) return "";
   const paths = value.agent;
   if (!paths.every((p): p is string => typeof p === "string" && p.length <= 256 && /^\/assets\/[A-Za-z0-9_./~-]+\.js$/.test(p) && !p.includes(".."))) return "";
-  return [...new Set(paths)].map((path) => '<link rel="modulepreload" crossorigin="anonymous" href="' + path + '">').join("");
+  return [...new Set(paths)].map((path) => '<link rel="preload" as="script" crossorigin="anonymous" href="' + path + '">').join("");
 }
 
 /** Insert after the shell's hints so speculative imports cannot take their place in the queue. */

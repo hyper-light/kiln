@@ -13,11 +13,64 @@
 const EARLY_MS = 60_000;
 /** Taken, it's there for the other reads of the same render this long (ms). */
 const SHARED_MS = 1_000;
+/** HTTP statuses that cannot carry a response body under the Fetch spec. */
+const NULL_BODY_STATUS = new Set([101, 204, 205, 304]);
 
 declare global {
   interface Window {
     __kilnEarly?: Record<string, Promise<Response>>;
   }
+}
+
+interface BufferedResponse {
+  bytes: ArrayBuffer;
+  status: number;
+  statusText: string;
+  headers: Headers;
+}
+
+interface EarlyEntry {
+  raw: Promise<Response>;
+  /** Populated when shared across readers so the original stream is drained once instead of leaving a teed `Response.clone()` pinned. */
+  buffered: Promise<BufferedResponse> | null;
+  consumed: boolean;
+}
+
+interface SharedRead {
+  controller: AbortController;
+  raw: Promise<Response>;
+  /** Populated only when >1 reader shares an in-flight request; a sole reader receives `raw` directly without cloning. */
+  buffered: Promise<BufferedResponse> | null;
+  readers: number;
+  active: number;
+  settled: boolean;
+}
+
+function materialize(promise: Promise<Response>): Promise<BufferedResponse> {
+  const buffered = promise.then(async (res) => ({
+    bytes: await res.arrayBuffer(),
+    status: res.status,
+    statusText: res.statusText,
+    headers: new Headers(res.headers),
+  }));
+  // Prevent unhandled rejection noise when all readers abort or ignore a failed shared read.
+  buffered.catch(() => {});
+  return buffered;
+}
+
+function fromBuffered(b: BufferedResponse): Response {
+  const body = NULL_BODY_STATUS.has(b.status) ? null : b.bytes.slice(0);
+  return new Response(body, { status: b.status, statusText: b.statusText, headers: new Headers(b.headers) });
+}
+
+function discardEarly(entries: Map<string, EarlyEntry>) {
+  for (const entry of entries.values()) {
+    if (!entry.consumed) {
+      entry.consumed = true;
+      void entry.raw.then((r) => r.body?.cancel()).catch(() => {});
+    }
+  }
+  entries.clear();
 }
 
 /** A plain read: GET of a same-origin `/api/…` path, with nothing but credentials and a signal. */
@@ -35,37 +88,40 @@ function plainRead(input: RequestInfo | URL, init?: RequestInit): string | null 
   return input;
 }
 
-/** `answer` for one reader: its own copy of the body, given up when its signal is. */
-function forReader(answer: Promise<Response>, signal: AbortSignal | null | undefined): Promise<Response> {
-  const own = answer.then((r) => r.clone());
-  if (!signal) return own;
-  if (signal.aborted) return Promise.reject(signal.reason);
-  return new Promise((resolve, reject) => {
-    const abort = () => reject(signal.reason);
+/** Respects `signal` while awaiting a promise. */
+function withSignal<T>(promise: Promise<T>, signal: AbortSignal | null | undefined, onAbort?: () => void): Promise<T> {
+  if (!signal) return promise;
+  if (signal.aborted) {
+    onAbort?.();
+    return Promise.reject(signal.reason);
+  }
+  return new Promise<T>((resolve, reject) => {
+    const abort = () => {
+      onAbort?.();
+      reject(signal.reason);
+    };
     signal.addEventListener("abort", abort, { once: true });
-    own.then(
-      (r) => {
+    promise.then(
+      (value) => {
         signal.removeEventListener("abort", abort);
-        resolve(r);
+        resolve(value);
       },
-      (e: unknown) => {
+      (error: unknown) => {
         signal.removeEventListener("abort", abort);
-        reject(e);
+        reject(error);
       },
     );
   });
 }
 
 /** What the document asked (lib/early-script.ts), by URL: emptied by the first change the page makes. */
-let early = new Map<string, Promise<Response>>();
+let early = new Map<string, EarlyEntry>();
 
 /**
  * The document's own answer for `url`, for a caller whose request isn't a plain read and so never
  * passes through this module's fetch: the app's first sign-in check (lib/auth.ts asks with
- * `cache: "no-store"` and a signal of its own). Its own copy of the body, while nothing the page
- * did has changed what it says (a change empties what the document asked); none otherwise. The
- * check then costs no round trip of its own: the document asked `/api/me` as it was parsed, and
- * the app showed its splash until a second one, sent only once all its code was in, came back.
+ * `cache: "no-store"` and a signal of its own). Consumed and deleted once taken so the response
+ * stream is never left pinned in memory or re-served stale after sign-in state changes.
  *
  * Not held to `EARLY_MS`: that bound keeps a list read long before the events socket opened from
  * standing as current, and who this is has no such stream to miss. It is what the server said of
@@ -73,47 +129,96 @@ let early = new Map<string, Promise<Response>>();
  * (api/client.ts), as one that ends a minute into a page is.
  */
 export function earlyAnswer(url: string): Promise<Response> | null {
-  const asked = early.get(url);
-  return asked ? asked.then((r) => r.clone()) : null;
+  const entry = early.get(url);
+  if (!entry) return null;
+  early.delete(url);
+  if (entry.buffered) return entry.buffered.then(fromBuffered);
+  entry.consumed = true;
+  return entry.raw;
 }
 
 /** Puts this module's fetch in front of the page's (after lib/peer-base.ts's, which it calls): client.tsx imports this second, before anything reads. */
 function install() {
   const fetchHere = window.fetch.bind(window);
-  early = new Map(Object.entries(window.__kilnEarly ?? {}));
+  early = new Map(Object.entries(window.__kilnEarly ?? {}).map(([url, raw]) => [url, { raw, buffered: null, consumed: false }]));
   delete window.__kilnEarly;
   const taken = new Set<string>();
-  const reading = new Map<string, Promise<Response>>();
+  const reading = new Map<string, SharedRead>();
   window.fetch = (input: RequestInfo | URL, init?: RequestInit) => {
     const url = plainRead(input, init);
     if (url === null) {
-      // A change: what was asked before it may be out of date now.
-      if ((init?.method ?? "GET").toUpperCase() !== "GET") early = new Map();
+      // A change: what was asked before it may be out of date now; cancel any unread early streams.
+      if ((init?.method ?? "GET").toUpperCase() !== "GET") {
+        discardEarly(early);
+        early = new Map();
+      }
       return fetchHere(input, init);
     }
+    const signal = init?.signal;
+    if (signal?.aborted) return Promise.reject(signal.reason);
+
     const asked = early.get(url);
     if (asked && performance.now() < EARLY_MS) {
+      if (url === "/api/me") {
+        early.delete(url);
+        if (asked.buffered) return withSignal(asked.buffered.then(fromBuffered), signal);
+        asked.consumed = true;
+        return withSignal(asked.raw, signal, () => {
+          void asked.raw.then((r) => r.body?.cancel()).catch(() => {});
+        });
+      }
       if (!taken.has(url)) {
         // The page's first render asks from several places at once (the composer's machines and
-        // their names both read the agents): each of them takes it, then it's read afresh.
+        // their names both read the agents): materialize once so the underlying stream closes cleanly
+        // without leaving an unread `Response.clone()` branch pinned, then drop after SHARED_MS.
         taken.add(url);
         const from = early;
         window.setTimeout(() => from.delete(url), SHARED_MS);
       }
-      return forReader(asked, init?.signal);
+      asked.consumed = true;
+      asked.buffered ??= materialize(asked.raw);
+      return withSignal(asked.buffered.then(fromBuffered), signal);
     }
-    let answer = reading.get(url);
-    if (!answer) {
-      // Asked without the reader's signal: another reader may still want it.
-      const a = fetchHere(url, { credentials: "same-origin" });
-      answer = a;
-      reading.set(url, a);
+
+    let entry = reading.get(url);
+    if (!entry) {
+      const controller = new AbortController();
+      const raw = fetchHere(url, { credentials: "same-origin", signal: controller.signal });
+      const created: SharedRead = { controller, raw, buffered: null, readers: 1, active: 1, settled: false };
+      entry = created;
+      reading.set(url, created);
       const done = () => {
-        if (reading.get(url) === a) reading.delete(url);
+        created.settled = true;
+        if (reading.get(url) === created) reading.delete(url);
       };
-      a.then(done, done);
+      raw.then(done, done);
+    } else {
+      entry.readers += 1;
+      entry.active += 1;
+      entry.buffered ??= materialize(entry.raw);
     }
-    return forReader(answer, init?.signal);
+
+    const shared = entry;
+    let aborted = false;
+    const onReaderAbort = () => {
+      if (aborted) return;
+      aborted = true;
+      shared.active = Math.max(0, shared.active - 1);
+      if (shared.active === 0 && !shared.settled) {
+        if (reading.get(url) === shared) reading.delete(url);
+        shared.controller.abort(signal?.reason);
+      }
+    };
+
+    const response = shared.raw.then((res) => {
+      if (shared.buffered) return shared.buffered.then(fromBuffered);
+      if (aborted) {
+        void res.body?.cancel().catch(() => {});
+        return Promise.reject(signal?.reason);
+      }
+      return res;
+    });
+    return withSignal(response, signal, onReaderAbort);
   };
 }
 

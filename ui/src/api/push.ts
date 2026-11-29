@@ -99,16 +99,37 @@ async function registration() {
   return "serviceWorker" in navigator ? navigator.serviceWorker.getRegistration("/") : undefined;
 }
 
-export async function readThisDevice(): Promise<ThisDevice> {
+/** Local ServiceWorker/PushManager IPC deadline (ms): healthy browser lookup completes in <50ms; a blocked SW on hard refresh must not hang Mission Control. */
+export const SW_LOOKUP_TIMEOUT_MS = 2_000;
+
+export async function readThisDevice(signal?: AbortSignal, timeoutMs = SW_LOOKUP_TIMEOUT_MS): Promise<ThisDevice> {
   if (!window.isSecureContext) return { block: "insecure", permission: null, endpoint: null };
   if (ios() && !standalone()) return { block: "home-screen", permission: null, endpoint: null };
   if (!("serviceWorker" in navigator) || !("PushManager" in window) || !("Notification" in window)) return { block: "unsupported", permission: null, endpoint: null };
-  const sub = await (await registration())?.pushManager.getSubscription();
-  return { block: null, permission: Notification.permission, endpoint: sub?.endpoint ?? null };
+  const permission = Notification.permission;
+  if (signal?.aborted) return { block: null, permission, endpoint: null };
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  let onAbort: (() => void) | null = null;
+  const bounded = new Promise<null>((resolve) => {
+    timer = setTimeout(() => resolve(null), timeoutMs);
+    if (signal) {
+      onAbort = () => resolve(null);
+      signal.addEventListener("abort", onAbort, { once: true });
+    }
+  });
+  try {
+    const sub = await Promise.race([registration().then((reg) => reg?.pushManager.getSubscription() ?? null), bounded]);
+    return { block: null, permission, endpoint: sub?.endpoint ?? null };
+  } catch {
+    return { block: null, permission, endpoint: null };
+  } finally {
+    if (timer !== null) clearTimeout(timer);
+    if (signal && onAbort) signal.removeEventListener("abort", onAbort);
+  }
 }
 
 /** Read again whenever the server's side changes (a device on or off, from here or elsewhere). */
-export const thisDeviceRes: Res<ThisDevice> = { key: "push/this", fetch: () => readThisDevice(), opts: { on: ["push"] } };
+export const thisDeviceRes: Res<ThisDevice> = { key: "push/this", fetch: (signal) => readThisDevice(signal), opts: { on: ["push"] } };
 
 /** What this device is called in your list: "Chrome on Linux", "iPhone". */
 export function deviceName(): string {
