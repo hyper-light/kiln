@@ -119,18 +119,60 @@ pub fn package(store: &Store, id: &str, from: &str, cwd: Option<&str>, shown: (&
 /// [`package`], `in_place` when it goes on on the machine it was on (a crashed session resumed
 /// there): natively, from its harness's own record there ([`Carry::Native`]).
 pub fn package_for(store: &Store, id: &str, from: &str, cwd: Option<&str>, shown: (&str, &str), in_place: bool) -> anyhow::Result<Package> {
-    build_package(store, id, from, cwd, shown, in_place, false)?.map(|(p, _)| p).ok_or_else(|| anyhow::anyhow!("session was closed"))
+    package_for_in(store, None, id, from, cwd, shown, in_place)
+}
+
+#[derive(Clone, Copy)]
+enum ResumeMode {
+    Carry { in_place: bool },
+    Elected,
+}
+
+/// [`package_for`], additionally checking `state_dir`'s durable `closed-sessions.log` tombstone
+/// so blue/green crash recovery can never resurrect a closed session from a stale store.
+pub(crate) fn package_for_in(
+    store: &Store,
+    state_dir: Option<&std::path::Path>,
+    id: &str,
+    from: &str,
+    cwd: Option<&str>,
+    shown: (&str, &str),
+    in_place: bool,
+) -> anyhow::Result<Package> {
+    build_package(store, state_dir, id, from, cwd, shown, ResumeMode::Carry { in_place })?.map(|(p, _)| p).ok_or_else(|| anyhow::anyhow!("session was closed"))
 }
 
 /// The inbox already lives at the destination. Recover the provider without re-importing messages.
-pub(crate) fn after_election(store: &Store, id: &str, node: &str) -> anyhow::Result<Option<(Package, Option<String>)>> {
-    build_package(store, id, node, None, (node, node), false, true)
+pub(crate) fn after_election(store: &Store, state_dir: Option<&std::path::Path>, id: &str, node: &str) -> anyhow::Result<Option<(Package, Option<String>)>> {
+    build_package(store, state_dir, id, node, None, (node, node), ResumeMode::Elected)
 }
 
-fn build_package(store: &Store, id: &str, from: &str, cwd: Option<&str>, shown: (&str, &str), in_place: bool, elected: bool) -> anyhow::Result<Option<(Package, Option<String>)>> {
+fn build_package(
+    store: &Store,
+    state_dir: Option<&std::path::Path>,
+    id: &str,
+    from: &str,
+    cwd: Option<&str>,
+    shown: (&str, &str),
+    mode: ResumeMode,
+) -> anyhow::Result<Option<(Package, Option<String>)>> {
+    let (in_place, elected) = match mode {
+        ResumeMode::Carry { in_place } => (in_place, false),
+        ResumeMode::Elected => (false, true),
+    };
     // Ensure queued writes are committed once, then run all large transcript/event reads on the
     // concurrent `TursoRead` thread so resuming a huge conversation never stalls the writer.
     store.sync()?;
+    if state_dir.is_some_and(|dir| crate::bluegreen::is_closed_tombstone(dir, id)) {
+        if !store.is_closed_committed(id).unwrap_or(false) {
+            store.put(vec![super::rows::Row::Closed { session: id.to_owned(), at: crate::util::now_ms() }]);
+            store.sync()?;
+        }
+        return Ok(None);
+    }
+    if store.is_closed_committed(id)? || store.is_closed(id)? {
+        return Ok(None);
+    }
     let kept = store.kept_committed(id, MAX_EVENTS)?.ok_or_else(|| anyhow::anyhow!("the server's store has nothing of this session"))?;
     if kept.closed_at.is_some() { return Ok(None); }
     let info: Info = serde_json::from_str(kept.info.as_deref().ok_or_else(|| anyhow::anyhow!("missing session information"))?)?;
@@ -391,6 +433,31 @@ mod tests {
         store.send("s1", &Update::State { state: Box::new(full) });
         store.sync()?;
         assert_eq!(package(&store, "s1", "gone-box", None, ("gone-box", "here"))?.state.queue, queue);
+        Ok(())
+    }
+
+    #[test]
+    fn rt2_bluegreen_closed_tombstone_blocks_resume_and_backfills_store() -> anyhow::Result<()> {
+        let (_d, store) = crate::convo::store::scratch()?;
+        let state_dir = tempfile::tempdir()?;
+        store.send("s-bg-closed", &Update::Open { info: Box::new(info("claude", Some("cc-bg"))?), since: None });
+        store.send("s-bg-closed", &Update::State { state: Box::new(State { harness_session: Some("cc-bg".into()), epoch: 1, ..State::default() }) });
+        store.put(vec![Row::Record(Box::new(RecordRow {
+            session: "s-bg-closed".into(), source: "cc-bg".into(), n: 0, end: 10, line: r#"{"a":1}"#.into(), kept: None,
+        }))]);
+        store.sync()?;
+
+        // Record durable blue/green close tombstone without yet having Row::Closed in store.
+        crate::bluegreen::record_closed_tombstone(state_dir.path(), "s-bg-closed")?;
+        assert!(!store.is_closed_committed("s-bg-closed")?);
+
+        // `after_election` must refuse resumption (None) AND backfill Row::Closed into store.
+        assert!(after_election(&store, Some(state_dir.path()), "s-bg-closed", "box")?.is_none());
+        assert!(store.is_closed_committed("s-bg-closed")?, "bluegreen tombstone must backfill Row::Closed into store");
+
+        // `package_for_in` must likewise return an error.
+        let err = package_for_in(&store, Some(state_dir.path()), "s-bg-closed", "box", None, ("box", "box"), true);
+        assert!(err.is_err(), "package_for_in must refuse closed tombstone");
         Ok(())
     }
 }

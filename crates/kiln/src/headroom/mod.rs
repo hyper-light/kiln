@@ -186,6 +186,11 @@ fn publish_pressure(p: Pressure) {
     publish_pressure_into(&PRESSURE, &SHARED.pressure_changed, p);
 }
 
+#[cfg(test)]
+pub(crate) fn set_pressure_for_tests(p: Pressure) {
+    publish_pressure(p);
+}
+
 fn pressure_from_status(s: &kiln_ci::headroom::Status) -> Pressure {
     let alarmed = s.active_alarmed;
     let u64_pos = |v: Option<f64>| v.filter(|x| x.is_finite() && *x > 0.0).map_or(0, |x| x.round().min(u64::MAX as f64) as u64);
