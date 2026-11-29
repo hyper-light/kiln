@@ -849,3 +849,67 @@ Methods: `resolve`, `contains`, `file`, `manifest`, `runtime`, `compare`, `tags_
 - **DEPENDENCIES-11** repository URLs and git revision expressions are refused Invalid, and a missing ref is refused Missing
 - **DEPENDENCIES-12** code comparisons retain both captured identities and commits, include complete changed file bytes and modes within their bounds, and obey source access without accepting a pin
 - **DEPENDENCIES-13** the tags at a commit are its source's qualified tags pointing at it, in byte order; an untagged commit has none, a moved tag is found at its new commit, and an unknown commit is refused Missing
+
+## CiProvider
+
+What a CI provider does across all 18 UI-driven CI operations (AD-4, CI-W1-A; docs/ci.md W23):
+workflows (list, enable and disable), `workflow_dispatch` returning an immediate `DispatchedRun`
+(GitHub REST API `2026-03-10` `200 OK` shape), `repository_dispatch`, runs (filtered list and read),
+jobs carrying both `job_key` and `external_id` with steps, parsed per-step job logs with ISO
+timestamps and live running step status, cancel and force-cancel, rerun (all, failed, or single job
+with `enable_debug_logging`), artifacts (active listing omitting expired artifacts, bounded chunked
+streaming download via `ArtifactStream`, delete), caches (filtered list, aggregate usage, delete),
+pending deployment reviews, normalized environments for `/board` and `/:name` (protection rules,
+reviewers, wait timer, latest deployment), and repository or environment secrets (pre-sealed base64
+ciphertext and `key_id` only — plaintext never crosses the seam) and variables.
+
+Reads that take `IfNoneMatch` answer `Conditional::NotModified` (HTTP 304) when unchanged and cost
+nothing against the provider's rate limit; counted requests past the budget are refused
+`RateLimited` with `retry_after_ms`, never dropped. Missing permissions are refused
+`PermissionDenied` naming the required scope (`actions:read`, `actions:write`, `deployments:write`,
+`environments:read`, `secrets:read`, `secrets:write`, `actions_variables:read`,
+`actions_variables:write`). Credentials remain private inside the provider implementation.
+
+- **Implementations:** `kiln_seams::ci_provider::SimCiProvider`, deterministic, in memory, and
+  strictly bounded, with clock control and fault-injection hooks (rate limits, permission denials,
+  ETag 304, conflicts, unavailable, unsupported, and mid-stream artifact read failures); kiln's
+  GitHub Actions REST API `2026-03-10` adapter (`ci::providers::github_actions`, CI-W2-A) and
+  sibling provider adapters.
+- **Used by:** kiln's per-project federated CI provider layer (`ci::providers`, `ci::runs_api`,
+  `ci::workflows`, `ci::environments`, `ci::secrets`, `ci::retry`, `ci::api`), serving the UI
+  without provider-specific UI branching.
+- **Passed by:** the simulator, every clause; production provider adapters run the same suite
+  against isolated HTTP fixtures.
+- **Bounds:** names to 256 bytes; values and sealed payloads to 64 KiB; 100 items a page (limit 0
+  refused `Invalid`, limits above 100 clamped); artifact chunks to 1 MiB (never buffering a multi-GiB
+  archive in RAM); job logs to 64 MiB (truncated cleanly on a UTF-8 line boundary). The simulator
+  defaults to 5000 requests an hour and holds at most 256 repositories, 256 workflows, 10,000 runs,
+  1000 jobs a run, 1000 artifacts, 64 MiB of artifact bytes across repositories, 1000 caches, 256
+  environments (and 256 pending deployments a run), 1000 secrets and 1000 variables a scope, 1000
+  repository dispatches, and 256 queued faults; overflow is refused `Full`.
+
+Methods: `list_workflows`, `set_workflow_enabled`, `workflow_dispatch`, `repository_dispatch`, `list_runs`, `get_run`, `list_jobs`, `get_job_logs`, `cancel_run`, `rerun`, `list_artifacts`, `download_artifact`, `delete_artifact`, `list_caches`, `cache_usage`, `delete_cache`, `list_pending_deployments`, `review_pending_deployment`, `list_environments`, `get_environment`, `get_secrets_public_key`, `list_secrets`, `upsert_secret`, `delete_secret`, `list_variables`, `upsert_variable`, `delete_variable`.
+
+An artifact download hands out an `ArtifactStream`, yielding bounded chunks up to `CHUNK_MAX` until
+EOF (`Ok(None)`), refusing a chunk size of 0 `Invalid`.
+
+Methods of ArtifactStream: `size_hint`, `content_type`, `next_chunk`.
+
+- **CIPROVIDER-1** list_workflows lists a repository's workflows with ETag conditional reads (NotModified costs no request) and cursor pagination to exhaustion; a limit of 0 is refused Invalid
+- **CIPROVIDER-2** set_workflow_enabled disables and re-enables a workflow idempotently, updates its state and invalidates the workflows ETag; an unknown workflow is refused NotFound
+- **CIPROVIDER-3** workflow_dispatch returns an immediate DispatchedRun with external_id, url and html_url whose queued run is readable at once; dispatching a disabled workflow is refused Conflict
+- **CIPROVIDER-4** repository_dispatch records a custom event type and JSON payload for the repository, and refuses blank event types or oversized payloads Invalid or TooLarge
+- **CIPROVIDER-5** list_runs filters by workflow, branch, event and status, paginates with cursors to exhaustion, and answers NotModified for a matching ETag without counting against the rate limit
+- **CIPROVIDER-6** get_run reads a run by external id with conditional ETag support, and refuses an unknown run NotFound
+- **CIPROVIDER-7** list_jobs returns a run's jobs with job_key, external_id and steps with status, conclusion and timestamps, paged and conditional by ETag
+- **CIPROVIDER-8** get_job_logs parses per-step log slices with ISO timestamps, preserves running step status for in-progress jobs, and filters to a single step when asked
+- **CIPROVIDER-9** cancel_run cancels active runs idempotently across concurrent cancels, force-cancels runs stuck cancelling, and refuses Conflict on already-succeeded runs
+- **CIPROVIDER-10** rerun supports All, Failed and single Job scopes with enable_debug_logging, coalesces concurrent reruns idempotently, and refuses Conflict on an active first attempt
+- **CIPROVIDER-11** list_artifacts, download_artifact and delete_artifact omit expired artifacts, stream artifact bytes in bounded chunks up to CHUNK_MAX without buffering the whole archive, and remove deleted artifacts
+- **CIPROVIDER-12** list_caches, cache_usage and delete_cache filter caches by key prefix and ref, track active count and byte usage with conditional ETags, and update usage when a cache is deleted
+- **CIPROVIDER-13** list_pending_deployments and review_pending_deployment expose pending gates, approve or reject named environment ids with a comment, and refuse PermissionDenied when the caller cannot approve
+- **CIPROVIDER-14** list_environments and get_environment return normalized environments with protection rules, reviewers, wait timer and latest deployment, paged and conditional by ETag
+- **CIPROVIDER-15** get_secrets_public_key, list_secrets, upsert_secret and delete_secret operate on repository and environment scopes using pre-sealed base64 payloads and key_id only, never exposing values
+- **CIPROVIDER-16** list_variables, upsert_variable and delete_variable create, update, list with ETag and pagination, and delete variables across repository and environment scopes without cross-scope leakage
+- **CIPROVIDER-17** every counted request consumes rate-limit budget while NotModified does not; past the limit requests are refused RateLimited with retry_after_ms until the window resets
+- **CIPROVIDER-18** missing scopes are refused PermissionDenied naming the scope, and injected transient, conflict, unsupported and mid-stream faults surface typed without corrupting state
