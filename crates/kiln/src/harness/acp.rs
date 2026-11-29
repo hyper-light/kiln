@@ -2314,7 +2314,7 @@ impl Acp {
     /// What goes to Antigravity before kiln's queue may (true where something did, or the queue waits): a
     /// steer that waited, a message a held turn takes (A37), its process started again (A40, A41), and what a
     /// person picked (A43).
-    fn agy_next(&mut self, core: &mut Core) -> bool {
+    fn agy_next(&mut self, core: &mut Core, pop_held: bool) -> bool {
         if !self.ready || self.session.is_none() || core.state.status == Status::Exited || self.cancelling || self.agy_reading() {
             return false;
         }
@@ -2322,7 +2322,7 @@ impl Acp {
             let steers = self.steering == Some(true) && !self.agy_takes_none();
             let waited = core.state.queue.iter().position(|q| self.agy.steers.contains(&q.id)).filter(|_| steers);
             // A held turn has no prompt: what waits for that goes into it, but for what must go alone.
-            let held = steers && self.agy.turn.is_held() && core.state.approvals.is_empty();
+            let held = pop_held && steers && self.agy.turn.is_held() && core.state.approvals.is_empty();
             let first = held && core.state.queue.first().is_some_and(|q| !wire::slash_command(&q.text, q.attachments.len()));
             let at = match waited {
                 Some(at) => at,
@@ -2377,11 +2377,11 @@ impl Acp {
     /// The next in kiln's queue is a `/logout`, a waiting message edited into one: it's refused before anything of agy's
     /// its turn would start with, its session's opening, its settings or its process's start again (A30). True where it
     /// was.
-    fn agy_next_refuses_logout(&mut self, core: &mut Core) -> bool {
+    fn agy_next_refuses_logout(&mut self, core: &mut Core, pop_held: bool) -> bool {
         let next = core.state.queue.first().filter(|q| account::is_logout(&q.text, q.attachments.len())).cloned();
         let Some(m) = next else { return false };
         self.agy_refuses_logout(core, &m);
-        self.next(core);
+        self.next_with(core, pop_held);
         true
     }
 
@@ -2703,6 +2703,15 @@ impl Acp {
     fn agy_silent(&mut self, core: &mut Core, completed: bool, failure: Option<outcome::Failure>) {
         self.agy.restart = true;
         if completed && failure.is_none() {
+            let answer = json!({"result": {"stopReason": "end_turn"}});
+            for flight in self.agy.flights.drain_open() {
+                if let Some(id) = &flight.message {
+                    self.prompt_answered(core, id, &answer);
+                }
+            }
+            if let Some(late) = self.agy.flights.stop() {
+                self.agy_unsent(core, &late);
+            }
             self.agy_stops(core, "", Rest::Message, false);
             self.agy_over(core, "end_turn");
             return;
@@ -2747,6 +2756,7 @@ impl Acp {
         self.agy.settling = None;
         self.agy.going_on = None;
         self.agy.steers.clear();
+        self.agy.update_steps.clear();
         self.agy.cancel_by = None;
         self.agy.turn_mode = None;
         self.agy.maintenance = false;
@@ -2807,8 +2817,12 @@ impl Acp {
     }
 
     pub(crate) fn next(&mut self, core: &mut Core) {
+        self.next_with(core, true);
+    }
+
+    fn next_with(&mut self, core: &mut Core, pop_held: bool) {
         self.restore_waiting(core);
-        if self.agy() && self.agy_next_refuses_logout(core) {
+        if self.agy() && self.agy_next_refuses_logout(core, pop_held) {
             return;
         }
         if self.account_refresh(core) {
@@ -2817,7 +2831,7 @@ impl Acp {
         if self.next_change(core) {
             return;
         }
-        if self.agy() && self.agy_next(core) {
+        if self.agy() && self.agy_next(core, pop_held) {
             return;
         }
         if self.busy(core) || !self.ready || self.session.is_none() || core.state.status == Status::Exited {
@@ -2882,13 +2896,18 @@ impl Acp {
         if ask.agy.is_some() {
             self.agy_answer(core, &approval, ask, decision, choices.as_deref().unwrap_or_default());
             // ACP carries no words with a refusal: the feedback becomes the next prompt.
+            let mut feedback = false;
             if decision == Decision::Deny
                 && let Some(f) = message.filter(|m| !m.trim().is_empty())
             {
                 let m = QueueItem { id: crate::util::new_id(), text: f, at: Core::now(), attachments: Vec::new(), overrides: None, reply_to: None };
                 self.queue(core, m, true);
+                feedback = true;
             }
-            self.next(core);
+            // After Allow/Always (or bare Deny), agy owes a reply (`reply_open = true`); let steers,
+            // account_refresh, and next_change proceed without popping an unrelated SendMode::Queue
+            // message ahead of the approved tool.
+            self.next_with(core, feedback);
             return;
         }
         let pick = |kinds: &[&str]| ask.options.iter().find(|(_, k)| kinds.contains(&k.as_str())).map(|(o, _)| o.clone());
@@ -7188,6 +7207,27 @@ mod tests {
         assert_eq!(todos, [("Read code", "completed"), ("Patch bug", "in_progress"), ("Run tests", "pending")]);
         assert!(core.get("steps-1").is_none(), "update_steps tool call does not clutter timeline");
         assert!(a.agy.update_steps.is_empty(), "completed update_steps call is cleared");
+
+        // An interrupted in-progress `update_steps` call is cleared when the turn closes (`agy_closes`).
+        let prompt = turn(&mut a, &mut core, "steps-interrupted")?;
+        feed(
+            &mut a,
+            &mut core,
+            &[update(
+                "s1",
+                json!({
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": "steps-2",
+                    "kind": "other",
+                    "title": "Run update_steps",
+                    "status": "in_progress",
+                    "rawInput": {"steps": [{"title": "Interrupted", "status": "in_progress"}]}
+                }),
+            )],
+        );
+        assert!(!a.agy.update_steps.is_empty(), "in-progress update_steps call is tracked");
+        reply(&mut a, &mut core, &prompt, json!({"stopReason": "cancelled"}));
+        assert!(a.agy.update_steps.is_empty(), "agy_closes clears interrupted update_steps keys");
         Ok(())
     }
 
@@ -7205,6 +7245,34 @@ mod tests {
         let sent = written(&mut core);
         assert!(sent.iter().any(|v| v.get("id") == Some(&json!(77))), "approval reply sent");
         assert!(sent.iter().any(|v| v.get("method") == Some(&json!("session/prompt")) && v.pointer("/params/prompt/0/text") == Some(&json!("Try another approach"))), "queued feedback prompt sent immediately via self.next(core)");
+        Ok(())
+    }
+
+    #[test]
+    fn agy_t3code_ask_allow_keeps_queued_message_until_approved_tool_finishes() -> anyhow::Result<()> {
+        let mut a = Acp::from_spec(&agy_spec());
+        let mut core = Core::new();
+        agy_opened(&mut a, &mut core)?;
+        // Idle session wakes on a permission ask; user queues an unrelated message while deciding.
+        feed(&mut a, &mut core, &[json!({"jsonrpc": "2.0", "id": 78, "method": "session/request_permission", "params": {"sessionId": "s1", "toolCall": {"toolCallId": "t78", "kind": "execute", "title": "Run"}, "options": [{"optionId": "y", "kind": "allow_once"}, {"optionId": "n", "kind": "reject_once"}]}})]);
+        let _ = written(&mut core);
+        message(&mut a, &mut core, "later", SendMode::Queue);
+        assert!(written(&mut core).is_empty(), "queued message waits while approval is open");
+        assert_eq!(core.state.queue.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(), ["later"]);
+
+        // Approving with Allow sends only the approval reply and leaves the unrelated queued message
+        // in the queue so agy can execute the approved tool first.
+        a.command(&mut core, approve("78", Decision::Allow, None, None));
+        let sent = written(&mut core);
+        assert!(sent.iter().any(|v| v.get("id") == Some(&json!(78))), "approval reply sent");
+        assert!(!sent.iter().any(|v| v.get("method") == Some(&json!("session/prompt"))), "Allow must not pop an unrelated queued message ahead of the approved tool");
+        assert_eq!(core.state.queue.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(), ["later"]);
+
+        // Once agy completes its reply and the held turn settles, the queued message proceeds.
+        feed(&mut a, &mut core, &[update("s1", json!({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "Done."}})), update("s1", json!({"sessionUpdate": "usage_update", "used": 1, "size": 2}))]);
+        later(&mut a, &mut core, 3_000);
+        let next = request(&mut core, "session/prompt")?;
+        assert_eq!(next.pointer("/params/prompt/0/text"), Some(&json!("later")));
         Ok(())
     }
 
@@ -7231,24 +7299,47 @@ mod tests {
         let checked: Value = serde_json::from_str(&AgyWork::Records { profile: profile.clone(), session: "s1".into(), calls: Vec::new(), outcome }.run(dir.path()))?;
         assert_eq!((checked.get("completed"), checked.get("failure")), (Some(&json!(true)), Some(&Value::Null)));
 
-        // Feed completed=true into a retired silent turn: finishes cleanly as done without SILENT error.
+        // Feed completed=true into a retired silent turn: settles active flight Delivery::Completed
+        // and finishes cleanly as done without SILENT error.
         let mut a = Acp::from_spec(&agy_spec());
         let mut core = Core::new();
-        a.offer_profile(Some(profile));
+        a.offer_profile(Some(profile.clone()));
         agy_opened(&mut a, &mut core)?;
         message(&mut a, &mut core, "main", SendMode::Queue);
         let (job, _) = work_item(&mut core)?;
         a.run_done(&mut core, &job, Some(0), &json!({"blocks": [], "watch": {"log": null}}).to_string());
         request(&mut core, "session/prompt")?;
+        assert_eq!(core.state.delivery.get("main"), Some(&Delivery::Started));
         core.effects.clear();
         for minute in 1..=15 {
             later(&mut a, &mut core, minute * 60_000);
         }
         let (settle_job, _) = work_item(&mut core)?;
         a.run_done(&mut core, &settle_job, Some(0), &checked.to_string());
+        assert_eq!(core.state.delivery.get("main"), Some(&Delivery::Completed));
         assert_eq!((core.state.status, core.state.last_turn.as_ref().map(|t| t.how.as_str())), (Status::Idle, Some("done")));
         assert!(!core.events().any(|e| matches!(&e.body, Body::Notice { text, .. } if text == turn::SILENT)), "no silent failure notice");
         assert_eq!((stopped(&core), a.rests()), (Some(false), Some(Rest::Message)));
+
+        // Retired `/compact` completing with DONE PLANNER_RESPONSE also clears `core.state.compacting`.
+        let mut a = Acp::from_spec(&agy_spec());
+        let mut core = Core::new();
+        a.offer_profile(Some(profile));
+        agy_opened(&mut a, &mut core)?;
+        feed(&mut a, &mut core, &[update("s1", json!({"sessionUpdate": "available_commands_update", "availableCommands": [{"name": "compact", "description": "c"}]}))]);
+        message(&mut a, &mut core, "/compact", SendMode::Queue);
+        let (job, _) = work_item(&mut core)?;
+        a.run_done(&mut core, &job, Some(0), &json!({"blocks": [], "watch": {"log": null}}).to_string());
+        request(&mut core, "session/prompt")?;
+        assert!(core.state.compacting.is_some());
+        core.effects.clear();
+        for minute in 1..=15 {
+            later(&mut a, &mut core, minute * 60_000);
+        }
+        let (settle_job, _) = work_item(&mut core)?;
+        a.run_done(&mut core, &settle_job, Some(0), &checked.to_string());
+        assert_eq!(core.state.delivery.get("/compact"), Some(&Delivery::Completed));
+        assert!(core.state.compacting.is_none(), "retired /compact clears compacting state via prompt_answered");
         Ok(())
     }
 

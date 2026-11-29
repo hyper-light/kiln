@@ -22,6 +22,7 @@ import { useLabels } from "@/lib/data";
 import { errorMessage } from "@/lib/hooks";
 import { cn } from "@/lib/utils";
 import { copyText } from "@/views/terminal/clipboard";
+import { useListener } from "./dom";
 import { machineShown } from "./parts";
 import { Optic } from "./signals";
 import "./account-card.css";
@@ -95,7 +96,7 @@ class AccountStore {
 
   view = (target: string): MachineView => this.views.get(target) ?? NO_VIEW;
 
-  subscribe = (target: string, fn: () => void) => {
+  subscribe = (target: string, fn: () => void, checkAgyInstall = false) => {
     let set = this.listeners.get(target);
     if (!set) {
       set = new Set();
@@ -107,6 +108,11 @@ class AccountStore {
     if (isInstallRunning(this.view(target).agyInstall)) this.pollAgyInstall(target);
     // A card that shows the machine reads its accounts (again: the last read may be old).
     this.load(target);
+    if (checkAgyInstall) {
+      queueMicrotask(() => {
+        if (this.listeners.get(target)?.size) this.loadAgyInstall(target);
+      });
+    }
     return () => {
       set.delete(fn);
     };
@@ -129,7 +135,6 @@ class AccountStore {
       (accounts) => {
         this.reading.delete(target);
         this.patch(target, { accounts, error: null });
-        if (accounts.some((a) => a.kind === "antigravity")) this.loadAgyInstall(target);
       },
       (e: unknown) => {
         this.reading.delete(target);
@@ -216,6 +221,7 @@ class AccountStore {
   retry(target: string) {
     this.patch(target, { error: null });
     this.load(target);
+    if (this.view(target).agyInstallError !== null) this.loadAgyInstall(target);
   }
 
   /** Lets go of outcomes that are old news. */
@@ -349,8 +355,8 @@ class AccountStore {
 
 const store = new AccountStore();
 
-function useMachine(target: string): MachineView {
-  const subscribe = React.useCallback((fn: () => void) => store.subscribe(target, fn), [target]);
+function useMachine(target: string, checkAgyInstall: boolean): MachineView {
+  const subscribe = React.useCallback((fn: () => void) => store.subscribe(target, fn, checkAgyInstall), [target, checkAgyInstall]);
   const get = React.useCallback(() => store.view(target), [target]);
   return React.useSyncExternalStore(subscribe, get, get);
 }
@@ -397,15 +403,17 @@ function factsOf(a: Account): string[] {
  * The machine's other harnesses in its own order, then the agent's: last, nearest the composer, so
  * the others arriving above it never move it (or the step open under it).
  */
-function rowsOf(accounts: Account[] | null, kind: string, compact: boolean): Account[] {
-  const mine = accounts?.find((a) => a.kind === kind) ?? {
+function rowsOf(accounts: Account[] | null, kind: string, compact: boolean, agyInstall: AntigravityInstallState | null): Account[] {
+  const list = accounts ?? [];
+  const withAgy = !compact && agyInstall !== null && !list.some((a) => a.kind === "antigravity") ? [...list, { kind: "antigravity", name: nameOf("antigravity"), signed_in: null, methods: [] }] : list;
+  const mine = withAgy.find((a) => a.kind === kind) ?? {
     kind,
     name: nameOf(kind),
     signed_in: null,
     methods: [],
     error: accounts ? "kiln can't sign it in on this machine" : undefined,
   };
-  return compact ? [mine] : [...(accounts ?? []).filter((a) => a.kind !== kind), mine];
+  return compact ? [mine] : [...withAgy.filter((a) => a.kind !== kind), mine];
 }
 
 type Phase = "starting" | "waiting" | "checking" | "done" | "failed";
@@ -970,20 +978,35 @@ function FlowPanel({
 
 type Open = "signin" | "signout";
 
-function formatAgyInstall(s: AntigravityInstallState | null, loading: boolean): { summary: string; action: string | null } {
-  if (!s) return { summary: loading ? "checking runtime…" : "runtime unknown", action: "Install agy" };
+interface AgyInstallAction {
+  label: string;
+  kind: "install" | "check";
+}
+
+function formatAgyInstall(s: AntigravityInstallState | null, loading: boolean): { summary: string; action: AgyInstallAction | null } {
+  if (!s) return { summary: loading ? "checking runtime…" : "runtime unknown", action: { label: "Install agy", kind: "install" } };
   if (s.phase === "downloading") {
     const mb = s.downloaded_bytes > 0 ? ` (${(s.downloaded_bytes / (1024 * 1024)).toFixed(1)} MiB)` : "";
     return { summary: `downloading ${s.version ?? "agy"}${mb}…`, action: null };
   }
   if (s.phase === "extracting") return { summary: `extracting ${s.version ?? "agy"}…`, action: null };
   if (s.phase === "verifying") return { summary: `verifying ${s.version ?? "agy"}…`, action: null };
-  if (s.phase === "failed") return { summary: s.message ? `install failed: ${s.message}` : "install failed", action: s.installed_version ? "Update agy" : "Install agy" };
-  if (s.installed_version && s.version && s.version !== s.installed_version) {
-    return { summary: `agy ${s.installed_version} · ${s.version} available`, action: "Update agy" };
+  if (s.phase === "failed") {
+    return {
+      summary: s.message ? `install failed: ${s.message}` : "install failed",
+      action: { label: s.installed_version ? "Update agy" : "Install agy", kind: "install" },
+    };
   }
-  if (s.installed_version) return { summary: `agy ${s.installed_version}`, action: "Check / update agy" };
-  return { summary: s.version ? `agy ${s.version} available` : "agy not installed", action: "Install agy" };
+  if (s.installed_version && s.version && s.version !== s.installed_version) {
+    return { summary: `agy ${s.installed_version} · ${s.version} available`, action: { label: "Update agy", kind: "install" } };
+  }
+  if (s.installed_version) {
+    return {
+      summary: s.version === s.installed_version ? `agy ${s.installed_version} · up to date` : `agy ${s.installed_version}`,
+      action: { label: "Check for updates", kind: "check" },
+    };
+  }
+  return { summary: s.version ? `agy ${s.version} available` : "agy not installed", action: { label: "Install agy", kind: "install" } };
 }
 
 function AccountRow({
@@ -1027,6 +1050,10 @@ function AccountRow({
       ? "note"
       : open;
 
+  const showAgyTools = a.kind === "antigravity" && !compact;
+  const agyInstalled = Boolean(view.agyInstall?.installed_version);
+  const agyUninstalled = showAgyTools && a.signed_in === null && a.methods.length === 0 && view.agyInstall !== null && !agyInstalled;
+
   const tone = running ? (phase === "waiting" ? "wait" : "busy") : loading ? "loading" : listError ? "unknown" : a.signed_in === true ? "in" : a.signed_in === false ? "out" : "unknown";
   // While it runs, the line says what it's waiting for: briefly on a phone, whole where there's room.
   const [short, long] =
@@ -1034,12 +1061,12 @@ function AccountRow({
       ? flow.action === "logout"
         ? ["signing out…", "signing out…"]
         : liveState(phase ?? "starting", flow.asks ?? a.methods.find((m) => m.id === flow.method)?.asks, where)
-      : [loading ? "checking…" : listError ? "couldn't check" : a.signed_in === true ? "signed in" : a.signed_in === false ? "not signed in" : "couldn't tell"];
+      : [loading ? "checking…" : listError ? "couldn't check" : agyUninstalled ? "not installed" : a.signed_in === true ? "signed in" : a.signed_in === false ? "not signed in" : "couldn't tell"];
   // While it runs the line says what it waits for, and once through, who it is says it in full
   // below: either way the line doesn't repeat who.
-  const facts = listError ? [listError] : loading || running || (panel === "flow" && phase === "done") ? [] : factsOf(a);
+  const facts = listError ? [listError] : loading || running || agyUninstalled || (panel === "flow" && phase === "done") ? [] : factsOf(a);
   // The line's own action steps aside (keeping its room) while a step is open under it.
-  const away = loading || panel === "signin" || panel === "signout" || (panel === "flow" && (running || phase === "failed"));
+  const away = loading || (!listError && agyUninstalled) || panel === "signin" || panel === "signout" || (panel === "flow" && (running || phase === "failed"));
   const act = listError ? "Retry" : a.signed_in === true ? "Sign out" : "Sign in";
 
   let body: React.ReactNode = null;
@@ -1094,7 +1121,6 @@ function AccountRow({
       </div>
     );
 
-  const showAgyTools = a.kind === "antigravity" && !compact;
   const agyRuntime = showAgyTools ? formatAgyInstall(view.agyInstall, view.agyInstallLoading) : null;
   const agyInstallBusy = view.agyInstallLoading || isInstallRunning(view.agyInstall);
 
@@ -1144,11 +1170,28 @@ function AccountRow({
           <span className="ac-tools-meta">{agyRuntime.summary}</span>
           <div className="ac-tools-actions">
             {agyRuntime.action && (
-              <Button size="xs" variant="ghost" className="ac-btn" disabled={agyInstallBusy} pending={agyInstallBusy} onClick={() => void store.installAgy(target)}>
-                {agyRuntime.action}
+              <Button
+                size="xs"
+                variant="ghost"
+                className="ac-btn"
+                disabled={agyInstallBusy}
+                pending={agyInstallBusy}
+                onClick={() => {
+                  if (agyRuntime.action?.kind === "check") store.loadAgyInstall(target);
+                  else void store.installAgy(target);
+                }}
+              >
+                {agyRuntime.action.label}
               </Button>
             )}
-            <Button size="xs" variant="ghost" className="ac-btn" disabled={view.agyRefreshing || agyInstallBusy} pending={view.agyRefreshing} onClick={() => void store.refreshAgyModels(target)}>
+            <Button
+              size="xs"
+              variant="ghost"
+              className="ac-btn"
+              disabled={!agyInstalled || view.agyRefreshing || agyInstallBusy}
+              pending={view.agyRefreshing}
+              onClick={() => void store.refreshAgyModels(target)}
+            >
               {view.agyRefreshing ? "Refreshing…" : "Refresh models"}
             </Button>
           </div>
@@ -1183,6 +1226,7 @@ export interface AccountCardProps {
 export interface AccountCardHandle {
   close: () => void;
   stepOpen: () => boolean;
+  closeStep: () => void;
 }
 
 /**
@@ -1196,19 +1240,20 @@ export function AccountDialog({ target, kind, intent, onClose }: { target: strin
   const reveal = React.useCallback((el: HTMLDivElement | null) => {
     el?.scrollIntoView({ block: "nearest" });
   }, []);
+  useListener<KeyboardEvent>(
+    typeof document !== "undefined" ? document : null,
+    "keydown",
+    (e) => {
+      if (e.key !== "Escape" || e.isComposing) return;
+      e.preventDefault();
+      e.stopPropagation();
+      if (card.current?.stepOpen()) card.current.closeStep();
+      else (card.current?.close ?? onClose)();
+    },
+    { capture: true },
+  );
   return (
-    <div
-      ref={reveal}
-      className="ac-inline"
-      role="region"
-      aria-label={`Accounts on ${machineShown(target)}`}
-      onKeyDown={(e) => {
-        if (e.key === "Escape" && !card.current?.stepOpen()) {
-          e.stopPropagation();
-          (card.current?.close ?? onClose)();
-        }
-      }}
-    >
+    <div ref={reveal} className="ac-inline" role="region" aria-label={`Accounts on ${machineShown(target)}`}>
       <AccountCard ref={card} target={target} kind={kind} intent={intent} onClose={onClose} />
     </div>
   );
@@ -1216,7 +1261,7 @@ export function AccountDialog({ target, kind, intent, onClose }: { target: strin
 
 export function AccountCard({ target, kind, intent, compact = false, onClose, className, ref }: AccountCardProps) {
   useLabels();
-  const view = useMachine(target);
+  const view = useMachine(target, !compact);
   const shown = React.useCallback(
     (el: HTMLElement | null) => {
       if (!el) return;
@@ -1256,7 +1301,7 @@ export function AccountCard({ target, kind, intent, compact = false, onClose, cl
   const [said, setSaid] = React.useState("");
   const loading = view.accounts === null && view.error === null;
   const listError = view.accounts === null ? view.error : null;
-  const rows = React.useMemo(() => rowsOf(view.accounts, kind, compact), [view.accounts, kind, compact]);
+  const rows = React.useMemo(() => rowsOf(view.accounts, kind, compact, view.agyInstall), [view.accounts, kind, compact, view.agyInstall]);
   const where = whereIn(target);
   // Said aloud: a sign-out leaves no panel to read. Noticed as the flows change: a harness shown
   // here whose sign-out was under way and is now through.
@@ -1283,7 +1328,7 @@ export function AccountCard({ target, kind, intent, compact = false, onClose, cl
     }
     onClose?.();
   };
-  React.useImperativeHandle(ref, () => ({ close, stepOpen: () => open !== null }));
+  React.useImperativeHandle(ref, () => ({ close, stepOpen: () => open !== null, closeStep: () => setOpen(null) }));
 
   // Under a message, a card that can't read the machine's accounts says nothing (the message stands);
   // opened with /login it says why, with a way to try again.
@@ -1298,7 +1343,8 @@ export function AccountCard({ target, kind, intent, compact = false, onClose, cl
         lastFocus.current = e.target;
       }}
       onKeyDown={(e) => {
-        if (e.key === "Escape" && open) {
+        if (e.key === "Escape" && open && !e.defaultPrevented) {
+          e.preventDefault();
           e.stopPropagation();
           setOpen(null);
         }

@@ -750,6 +750,10 @@
 
 /* Inline page-flow frame for /login and /logout (no modal popup, per AGENTS.md). */
 .ac-inline {
+  flex: 0 1 auto;
+  max-height: min(60vh, 520px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
   padding: 10px 14px 14px;
   border-top: 1px solid #1d1f24;
   background: #0a0c0f;

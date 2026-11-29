@@ -413,7 +413,7 @@ fn reset_at(text: &str, now: Option<i64>) -> Option<i64> {
         .or_else(|| after_word(text, "retryDelay:").find_map(|s| go_duration(s, false)))
         .or_else(|| after_word(text, "Resets in ").find_map(|s| go_duration(s, true)))?;
     let now = now?;
-    (delay > 0.0).then(|| now.saturating_add(delay as i64))
+    (delay.is_finite() && delay > 0.0 && delay < i64::MAX as f64).then(|| now.saturating_add(delay.ceil() as i64))
 }
 
 /// A time as Google writes one (RFC 3339, or its date alone), which JS's `Date` reads alike.
@@ -436,9 +436,16 @@ fn go_duration(text: &str, sentence: bool) -> Option<f64> {
         let fraction = rest.get(whole..)?.strip_prefix('.').map_or(0, |f| f.bytes().take_while(u8::is_ascii_digit).count());
         let len = if fraction > 0 { whole + 1 + fraction } else { whole };
         let amount: f64 = rest.get(..len)?.parse().ok()?;
+        if !amount.is_finite() {
+            return None;
+        }
         let after = rest.get(len..)?;
         let (unit, ms) = units.iter().filter(|(u, _)| after.starts_with(**u)).max_by_key(|(u, _)| u.len())?;
-        total = Some(total.unwrap_or(0.0) + amount * ms);
+        let next = total.unwrap_or(0.0) + amount * ms;
+        if !next.is_finite() {
+            return None;
+        }
+        total = Some(next);
         rest = after.get(unit.len()..)?;
     }
     let valid_end = if sentence {
@@ -638,7 +645,11 @@ mod tests {
         let reset = |text: &str| reset_at(text, Some(1_000));
         assert_eq!(reset("[quotaResetDelay:1h2m3.5s]"), Some(1_000 + 3_600_000 + 120_000 + 3_500));
         assert_eq!(reset("[quotaResetDelay:5ms x]"), Some(1_005));
-        assert_eq!(reset("[quotaResetDelay:1.5µs x]"), Some(1_000));
+        assert_eq!(reset("[quotaResetDelay:1.5µs x]"), Some(1_001));
+        assert_eq!(reset("Resets in 500us"), Some(1_001), "sub-ms delay rounds up to at least now + 1");
+        assert_eq!(reset("Resets in 99999999999999999999h"), None, "finite delay overflowing i64::MAX is rejected");
+        let huge = format!("Resets in {}h", "9".repeat(320));
+        assert_eq!(reset(&huge), None, "infinite f64 delay is rejected");
         assert_eq!(reset("retryDelay:2s]"), Some(3_000));
         assert_eq!([reset("quotaResetDelay:5s"), reset("quotaResetDelay:0s]"), reset("xquotaResetDelay:5s]"), reset("quotaResetDelay:5d]")], [None; 4]);
         assert_eq!(reset("quotaResetTimeStamp:2026-11-09] quotaResetDelay:5s]"), Some(1_794_182_400_000));

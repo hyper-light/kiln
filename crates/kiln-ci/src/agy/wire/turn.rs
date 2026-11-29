@@ -172,9 +172,24 @@ impl Tool {
         match update.get("_meta") {
             Some(Value::Object(m)) => {
                 self.mcp = m.get("is_mcp_tool_call") == Some(&Value::Bool(true));
-                let swarm = m.get("antigravity").and_then(Value::as_object).and_then(|a| a.get("swarm")).and_then(Value::as_object);
-                self.swarm_meta_tool = swarm.and_then(|s| s.get("tool")).and_then(Value::as_str).filter(|t| SWARM_TOOLS.contains(t)).map(str::to_owned);
-                self.swarm_meta_action = swarm.and_then(|s| s.get("action")).and_then(Value::as_str).map(trim).filter(|a| !a.is_empty()).map(str::to_owned);
+                match m.get("antigravity") {
+                    Some(Value::Null) => {
+                        self.swarm_meta_tool = None;
+                        self.swarm_meta_action = None;
+                    }
+                    Some(Value::Object(a)) => match a.get("swarm") {
+                        Some(Value::Null) => {
+                            self.swarm_meta_tool = None;
+                            self.swarm_meta_action = None;
+                        }
+                        Some(Value::Object(s)) => {
+                            self.swarm_meta_tool = s.get("tool").and_then(Value::as_str).filter(|t| SWARM_TOOLS.contains(t)).map(str::to_owned);
+                            self.swarm_meta_action = s.get("action").and_then(Value::as_str).map(trim).filter(|a| !a.is_empty()).map(str::to_owned);
+                        }
+                        _ => {}
+                    },
+                    _ => {}
+                }
             }
             Some(Value::Null) => {
                 self.mcp = false;
@@ -187,7 +202,11 @@ impl Tool {
             Some(Value::Object(o)) if !o.is_empty() => {
                 self.input = Some(Input { daemon: o.get("IsDaemon") == Some(&Value::Bool(true)), command: native(o, &["CommandLine", "command_line", "commandLine", "command"]) });
                 self.command |= direct_command(o);
-                self.swarm_input_action = o.get("action").and_then(Value::as_str).map(trim).filter(|a| !a.is_empty()).map(str::to_owned);
+                match o.get("action") {
+                    Some(Value::Null) => self.swarm_input_action = None,
+                    Some(v) => self.swarm_input_action = v.as_str().map(trim).filter(|a| !a.is_empty()).map(str::to_owned),
+                    None => {}
+                }
             }
             Some(Value::Null) => {
                 self.input = None;
