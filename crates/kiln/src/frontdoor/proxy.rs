@@ -134,21 +134,30 @@ impl Shared {
 }
 
 /// The handler for requests one by one while this runner holds a replica of kiln's records
-/// (docs/p2p.md, P2); `None`: none here, and connections are piped to the upstream whole.
+/// (docs/p2p.md, P2) or a live [`super::replica::LocalNode`] (direct P2P forwarding even before
+/// or without a cluster Raft learner); `None`: none here, and connections are piped to the upstream whole.
 fn door_for(shared: &Shared, upstream: &Upstream) -> Option<Arc<super::replica::Door>> {
-    let Some(learner) = crate::store::learner::global() else {
-        // None now: the one before lets its replica go.
-        if shared.door.load().is_some() {
-            shared.door.set(None);
+    if let Some(learner) = crate::store::learner::global() {
+        if let Some(d) = Option::as_ref(&shared.door.load()).filter(|d| d.serves(&learner, upstream)) {
+            return Some(Arc::clone(d));
         }
-        return None;
-    };
-    if let Some(d) = Option::as_ref(&shared.door.load()).filter(|d| d.serves(&learner, upstream)) {
-        return Some(Arc::clone(d));
+        let d = Arc::new(super::replica::Door::new(upstream.clone(), learner).ok()?);
+        shared.door.set(Some(Arc::clone(&d)));
+        return Some(d);
     }
-    let d = Arc::new(super::replica::Door::new(upstream.clone(), learner).ok()?);
-    shared.door.set(Some(Arc::clone(&d)));
-    Some(d)
+    if let Some(local) = super::replica::local_node() {
+        if let Some(d) = Option::as_ref(&shared.door.load()).filter(|d| d.serves_node(&local, upstream)) {
+            return Some(Arc::clone(d));
+        }
+        let d = Arc::new(super::replica::Door::for_node(upstream.clone(), (*local).clone()).ok()?);
+        shared.door.set(Some(Arc::clone(&d)));
+        return Some(d);
+    }
+    // None now: the one before lets its replica/node door go.
+    if shared.door.load().is_some() {
+        shared.door.set(None);
+    }
+    None
 }
 
 /// Serves one peered cluster's address on a front-door connection.

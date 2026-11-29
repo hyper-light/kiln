@@ -756,6 +756,7 @@ run out, and two lines can't take the same one by accident as they could a bit.
   asked to reset none.
   `p2p-mail`: peer-to-peer routed harness messages forwarded directly between runners (`reach::wire::Ask::HarnessSend`,
   `Say::HarnessSaid`, and direct `hyper-quic` runner-to-runner streams) without enqueueing locally on a non-owning node.
+  `p2p-redirect-v1`: append-only authoritative session owner redirects (`reach::wire::P2pSendReply::Redirect`, `SESSION_OWNER_QUERY`, `reach::Question::SessionOwner`); legacy peers without it keep receiving `NoSession`/`Refused`.
   `p2p-fleet-mail`: the destination checks fleet-authorized user messages arriving over peer-to-peer Reach (`CP-T3.2`).
   `convo-raft`: per-session conversation Raft replication (`convo::raft`, `reach::wire::Ask::ConvoRaft`, `Say::ConvoRaft`,
   and `convo::feed::Msg::Raft`), led initially by the node where each session starts and runs and replicated across connected nodes in the fleet. The selected host founds the group.

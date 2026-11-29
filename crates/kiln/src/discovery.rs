@@ -754,6 +754,79 @@ fn is_virtual(name: &str) -> bool {
     PLUMBING.iter().any(|p| name.starts_with(p))
 }
 
+/// Overlay / VPN tunnel interfaces on Unix (`utun*`, `tailscale*`, `wg*`, `zt*`, `tun*`, etc.).
+/// Excluded from multicast mDNS ([`interfaces`]) but included AFTER LAN addresses for unicast
+/// peer-to-peer QUIC/UDP ([`p2p_addrs`]).
+#[cfg(any(unix, test))]
+fn is_overlay_unix(name: &str) -> bool {
+    const OVERLAY: [&str; 10] = ["utun", "tailscale", "wg", "zt", "tun", "tap", "ppp", "ipsec", "nordlynx", "mullvad"];
+    OVERLAY.iter().any(|p| name.starts_with(p))
+}
+
+/// Classify a Unix interface for unicast P2P QUIC: `Some(true)` = LAN (preferred),
+/// `Some(false)` = VPN/overlay (fallback tier), `None` = skip.
+#[cfg(any(unix, test))]
+fn classify_unix_p2p(name: &str, up: bool, running: bool, loopback: bool, pointopoint: bool) -> Option<bool> {
+    if !up || !running || loopback || is_virtual(name) {
+        return None;
+    }
+    if pointopoint || is_overlay_unix(name) {
+        Some(false)
+    } else {
+        Some(true)
+    }
+}
+
+/// Order unicast P2P addresses with LAN addresses first, then VPN/overlay addresses, deduplicated
+/// while filtering loopback, link-local, and unspecified IPv4s.
+pub fn order_p2p_addrs(lan: Vec<IpAddr>, overlay: Vec<IpAddr>) -> Vec<IpAddr> {
+    let mut out = Vec::with_capacity(lan.len().saturating_add(overlay.len()));
+    for ip in lan.into_iter().chain(overlay) {
+        let usable = match ip {
+            IpAddr::V4(v4) => !v4.is_loopback() && !v4.is_link_local() && !v4.is_unspecified(),
+            IpAddr::V6(v6) => !v6.is_loopback() && !v6.is_unspecified() && !v6.is_unicast_link_local(),
+        };
+        if usable && !out.contains(&ip) {
+            out.push(ip);
+        }
+    }
+    out
+}
+
+/// Unicast IPv4 addresses suitable for direct peer-to-peer QUIC/UDP endpoints (`reach::quic`).
+/// Unlike multicast [`interfaces`], this includes up & running VPN/overlay tunnels (`utun*`,
+/// `tailscale*`, `wg*`, `zt*`, `tun*`) AFTER LAN addresses while still excluding loopback,
+/// link-local, and container/VM plumbing.
+#[cfg(unix)]
+pub fn p2p_addrs() -> Vec<IpAddr> {
+    use nix::net::if_::InterfaceFlags as F;
+    let Ok(addrs) = nix::ifaddrs::getifaddrs() else { return Vec::new() };
+    let mut lan = Vec::new();
+    let mut overlay = Vec::new();
+    for ifa in addrs {
+        let f = ifa.flags;
+        let Some(is_lan) = classify_unix_p2p(
+            &ifa.interface_name,
+            f.contains(F::IFF_UP),
+            f.contains(F::IFF_RUNNING),
+            f.contains(F::IFF_LOOPBACK),
+            f.contains(F::IFF_POINTOPOINT),
+        ) else {
+            continue;
+        };
+        let Some(addr) = ifa.address.as_ref() else { continue };
+        if let Some(sin) = addr.as_sockaddr_in() {
+            let ip = IpAddr::V4(sin.ip());
+            if is_lan {
+                lan.push(ip);
+            } else {
+                overlay.push(ip);
+            }
+        }
+    }
+    order_p2p_addrs(lan, overlay)
+}
+
 /// The interfaces to use: `allow` when given, else every interface that is up, running and
 /// multicast-capable, except loopback, point-to-point links (VPNs) and container/VM bridges.
 #[cfg(unix)]
@@ -792,16 +865,76 @@ pub fn interfaces(allow: &[String]) -> Vec<Iface> {
     out
 }
 
+/// Hypervisor/container switches on Windows excluded from both multicast and unicast P2P.
+#[cfg(any(windows, test))]
+fn is_hypervisor_windows(name: &str, description: &str) -> bool {
+    const PLUMBING: [&str; 8] = ["vethernet", "hyper-v", "virtualbox", "vmware", "docker", "wsl", "npcap", "loopback"];
+    let (n, d) = (name.to_ascii_lowercase(), description.to_ascii_lowercase());
+    PLUMBING.iter().any(|p| n.contains(p) || d.contains(p))
+}
+
+/// VPN / overlay adapters on Windows (excluded from multicast mDNS, included AFTER LAN for unicast P2P).
+#[cfg(any(windows, test))]
+fn is_vpn_windows(name: &str, description: &str) -> bool {
+    const VPN: [&str; 6] = ["tailscale", "wireguard", "zerotier", "wintun", "tap-windows", "openvpn"];
+    let (n, d) = (name.to_ascii_lowercase(), description.to_ascii_lowercase());
+    VPN.iter().any(|p| n.contains(p) || d.contains(p))
+}
+
 /// Virtual adapters on Windows (Hyper-V and WSL switches, VM host-only networks, VPN tunnels),
 /// by name or description.
 #[cfg(any(windows, test))]
 fn is_virtual_windows(name: &str, description: &str) -> bool {
-    const PLUMBING: [&str; 14] = [
-        "vethernet", "hyper-v", "virtualbox", "vmware", "docker", "wsl", "npcap", "loopback", "tailscale", "wireguard", "zerotier", "wintun",
-        "tap-windows", "openvpn",
-    ];
-    let (n, d) = (name.to_ascii_lowercase(), description.to_ascii_lowercase());
-    PLUMBING.iter().any(|p| n.contains(p) || d.contains(p))
+    is_hypervisor_windows(name, description) || is_vpn_windows(name, description)
+}
+
+/// Classify a Windows adapter for unicast P2P QUIC: `Some(true)` = LAN (preferred),
+/// `Some(false)` = VPN/overlay (Wintun/Tailscale/WireGuard/ZeroTier/tunnel/PPP), `None` = skip.
+#[cfg(any(windows, test))]
+fn classify_windows_p2p(name: &str, description: &str, up: bool, if_type: u32) -> Option<bool> {
+    const IF_TYPE_PPP: u32 = 23;
+    const IF_TYPE_SOFTWARE_LOOPBACK: u32 = 24;
+    const IF_TYPE_PROP_VIRTUAL: u32 = 53;
+    const IF_TYPE_TUNNEL: u32 = 131;
+    if !up || if_type == IF_TYPE_SOFTWARE_LOOPBACK || is_hypervisor_windows(name, description) {
+        return None;
+    }
+    let tunnel = matches!(if_type, IF_TYPE_PPP | IF_TYPE_TUNNEL | IF_TYPE_PROP_VIRTUAL);
+    if tunnel || is_vpn_windows(name, description) {
+        Some(false)
+    } else {
+        Some(true)
+    }
+}
+
+/// Unicast IPv4 addresses suitable for direct peer-to-peer QUIC/UDP endpoints on Windows
+/// (`GetAdaptersAddresses`): LAN adapters first, then VPN/overlay adapters (Tailscale, WireGuard,
+/// Wintun, ZeroTier, OpenVPN), excluding loopback and hypervisor/container virtual switches.
+#[cfg(windows)]
+pub fn p2p_addrs() -> Vec<IpAddr> {
+    let adapters = match winnet::adapters() {
+        Ok(a) => a,
+        Err(e) => {
+            tracing::debug!(error = %e, "cannot list the network adapters for p2p_addrs");
+            return Vec::new();
+        }
+    };
+    let mut lan = Vec::new();
+    let mut overlay = Vec::new();
+    for a in adapters {
+        let Some(is_lan) = classify_windows_p2p(&a.name, &a.description, a.up, a.if_type) else {
+            continue;
+        };
+        for (ip, _) in a.v4 {
+            let ip = IpAddr::V4(ip);
+            if is_lan {
+                lan.push(ip);
+            } else {
+                overlay.push(ip);
+            }
+        }
+    }
+    order_p2p_addrs(lan, overlay)
 }
 
 /// The interfaces to use on Windows (`GetAdaptersAddresses`), by the same rules as on Unix:
@@ -2280,5 +2413,57 @@ mod tests {
             assert!(engine.may_answer(at("10.9.9.9:40000")), "on-link");
             Ok(())
         })
+    }
+
+    /// Cross-Runner-Route-Fix (Test 11): unicast P2P interface classification includes VPN/overlay
+    /// tunnels (`utun*`, `tailscale*`, `wg*`, Windows Wintun/Tailscale/WireGuard) AFTER LAN
+    /// addresses while excluding container/hypervisor plumbing and loopback/link-local addresses.
+    #[test]
+    fn cross_route_11_p2p_addrs_lan_before_vpn_unix_and_windows() {
+        // Unix classification: LAN first, overlay/VPN second, loopback & container plumbing skipped.
+        assert_eq!(classify_unix_p2p("en0", true, true, false, false), Some(true));
+        assert_eq!(classify_unix_p2p("eth0", true, true, false, false), Some(true));
+        assert_eq!(classify_unix_p2p("utun3", true, true, false, true), Some(false));
+        assert_eq!(classify_unix_p2p("tailscale0", true, true, false, true), Some(false));
+        assert_eq!(classify_unix_p2p("wg0", true, true, false, false), Some(false));
+        assert_eq!(classify_unix_p2p("lo0", true, true, true, false), None);
+        assert_eq!(classify_unix_p2p("docker0", true, true, false, false), None);
+        assert_eq!(classify_unix_p2p("veth1234", true, true, false, false), None);
+        assert_eq!(classify_unix_p2p("en1", false, true, false, false), None);
+
+        // Windows classification: physical LAN first, Wintun/Tailscale/WireGuard/Tunnel second,
+        // Hyper-V/WSL/Docker/Loopback skipped.
+        assert_eq!(classify_windows_p2p("Ethernet", "Intel(R) I225-V", true, 6), Some(true));
+        assert_eq!(classify_windows_p2p("Wi-Fi", "Intel(R) Wi-Fi 6E AX211", true, 71), Some(true));
+        assert_eq!(classify_windows_p2p("Tailscale", "Tailscale Tunnel", true, 53), Some(false));
+        assert_eq!(classify_windows_p2p("wg-corp", "WireGuard Tunnel", true, 53), Some(false));
+        assert_eq!(classify_windows_p2p("ZeroTier", "ZeroTier Virtual Port", true, 131), Some(false));
+        assert_eq!(classify_windows_p2p("Ethernet 2", "Wintun Userspace Tunnel", true, 6), Some(false));
+        assert_eq!(classify_windows_p2p("vEthernet (WSL)", "Hyper-V Virtual Ethernet Adapter", true, 6), None);
+        assert_eq!(classify_windows_p2p("Loopback", "Software Loopback Interface", true, 24), None);
+        assert_eq!(classify_windows_p2p("Ethernet", "Down NIC", false, 6), None);
+
+        // Ordering: LAN ahead of VPN/overlay, deduplicated, loopback & link-local filtered.
+        let ordered = order_p2p_addrs(
+            vec![
+                IpAddr::V4(Ipv4Addr::LOCALHOST),
+                IpAddr::V4(Ipv4Addr::new(169, 254, 1, 10)),
+                IpAddr::V4(Ipv4Addr::new(192, 168, 1, 50)),
+                IpAddr::V4(Ipv4Addr::new(10, 0, 0, 5)),
+            ],
+            vec![
+                IpAddr::V4(Ipv4Addr::new(100, 64, 0, 7)),
+                IpAddr::V4(Ipv4Addr::new(192, 168, 1, 50)),
+                IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+            ],
+        );
+        assert_eq!(
+            ordered,
+            vec![
+                IpAddr::V4(Ipv4Addr::new(192, 168, 1, 50)),
+                IpAddr::V4(Ipv4Addr::new(10, 0, 0, 5)),
+                IpAddr::V4(Ipv4Addr::new(100, 64, 0, 7)),
+            ]
+        );
     }
 }

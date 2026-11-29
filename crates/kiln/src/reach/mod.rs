@@ -197,6 +197,13 @@ pub enum Question {
     /// runner's runs are (`crate::secrets::lessor::answer`). A server from before refuses it
     /// `unknown`, which its runner takes for its broker unavailable.
     Lessor { ask: crate::secrets::lessor::Ask },
+    /// Authoritative lookup of a conversation session's current executing owner, committed epoch,
+    /// closed tombstone status, and whether it executes locally on the central server
+    /// (`proto::feature::P2P_REDIRECT`). Appended LAST.
+    SessionOwner {
+        #[serde(default)]
+        session: String,
+    },
 }
 
 /// The MCP servers whose tools are reach's: a runner's own kiln server (`kiln`, `crate::reach::mcp`),

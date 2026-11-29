@@ -162,6 +162,9 @@ pub enum Say {
 
 /// A read-only lookup on the authenticated harness RPC, including through an older relay.
 pub const SESSION_EPOCH_QUERY: &str = r#"{"kiln":"session_epoch"}"#;
+/// A read-only session owner lookup on the authenticated harness RPC (`proto::feature::P2P_REDIRECT`):
+/// answers `Epoch { epoch }` if held locally, or `Redirect { owner, epoch, closed }` otherwise.
+pub const SESSION_OWNER_QUERY: &str = r#"{"kiln":"session_owner"}"#;
 
 /// Outcome of a peer-to-peer forwarded harness message ([`Ask::HarnessSend`] / [`Say::HarnessSaid`]).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -180,6 +183,16 @@ pub enum P2pSendReply {
     /// The selected node’s response to a fleet-authorized offline session start.
     Started { status: u16, value: serde_json::Value },
     Kinds { kinds: Vec<crate::harness::kinds::KindInfo> },
+    /// Authoritative redirect or closed tombstone from a peer speaking `proto::feature::P2P_REDIRECT`.
+    /// Appended LAST after `Kinds` so wire order stays strictly append-only.
+    Redirect {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        owner: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        epoch: Option<u64>,
+        #[serde(default)]
+        closed: bool,
+    },
 }
 
 /// The machine a link reached.
