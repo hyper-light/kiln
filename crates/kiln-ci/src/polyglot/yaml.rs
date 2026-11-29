@@ -209,7 +209,7 @@ fn neutralize_template_display(s: &str) -> String {
 /// Escapes any literal `${{` in a filesystem path evaluated as a workflow template
 /// (`working-directory`, `cache.paths`) using a constant string literal expression
 /// (`${{ '${{' }}`), preserving the exact literal path with zero variable/secret references.
-fn escape_template_literal(s: &str) -> String {
+pub(crate) fn escape_template_literal(s: &str) -> String {
     if !s.contains("${{") {
         return s.to_owned();
     }

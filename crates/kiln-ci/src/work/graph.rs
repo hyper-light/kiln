@@ -397,9 +397,8 @@ fn parse_cargo_lock(text: &str) -> Option<ParsedCargoLock> {
             let dep_arr = raw_deps.as_array()?;
             for dep_val in dep_arr {
                 let dep = dep_val.as_str()?;
-                if let Some(dep_name) = dep.split_whitespace().next() {
-                    rev.entry(dep_name.to_owned()).or_default().insert(name.to_owned());
-                }
+                let dep_name = dep.split_whitespace().next()?;
+                rev.entry(dep_name.to_owned()).or_default().insert(name.to_owned());
             }
         }
         packages.entry(name.to_owned()).or_default().push(entry.to_string());
@@ -452,7 +451,7 @@ fn parse_pnpm_lock(text: &str) -> Option<ParsedPnpmLock> {
     let ver = doc
         .get("lockfileVersion")
         .and_then(|v| v.as_f64().or_else(|| v.as_str().and_then(|s| s.trim().parse::<f64>().ok())))?;
-    if ver < 6.0 {
+    if !ver.is_finite() || ver < 6.0 {
         return None;
     }
     let mut meta: BTreeMap<String, serde_yaml::Value> = BTreeMap::new();

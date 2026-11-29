@@ -415,7 +415,7 @@ fn detect_javascript(ctx: &mut ScanContext<'_>, out: &mut Vec<Subproject>) {
         let tc_digest = compute_toolchain_digest(tool.as_str(), &pins);
         let lane = lane_id(tool.as_str(), dir);
 
-        let commands = js_commands(ctx.snapshot, dir, tool, pkg_doc.as_ref(), !lockfiles.is_empty());
+        let commands = js_commands(ctx.snapshot, dir, tool, pkg_doc.as_ref());
         let target_specs = build_target_specs(ctx.targets, |_| commands.clone());
 
         let mut key_files = lockfiles.clone();
@@ -507,7 +507,7 @@ fn detect_js_manager(snapshot: &Snapshot, dir: &str, pkg: Option<&Json>) -> (Too
     (ToolKind::Npm, "defaulted to npm (no alternative JS lockfile found)".to_owned())
 }
 
-fn js_commands(snapshot: &Snapshot, dir: &str, tool: ToolKind, pkg: Option<&Json>, has_lockfile: bool) -> Vec<StepCommand> {
+fn js_commands(snapshot: &Snapshot, dir: &str, tool: ToolKind, pkg: Option<&Json>) -> Vec<StepCommand> {
     let mut cmds = Vec::new();
     let install_cmd = match tool {
         ToolKind::Pnpm => {
@@ -539,7 +539,7 @@ fn js_commands(snapshot: &Snapshot, dir: &str, tool: ToolKind, pkg: Option<&Json
             }
         }
         _ => {
-            if has_lockfile {
+            if snapshot.has_in_dir(dir, "package-lock.json") || snapshot.has_in_dir(dir, "npm-shrinkwrap.json") {
                 "npm ci"
             } else {
                 "npm install"

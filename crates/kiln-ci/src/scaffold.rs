@@ -145,13 +145,13 @@ fn program(name: &str, plan: &crate::polyglot::DetectedPlan, branch: &str) -> St
     let q = |s: &str| serde_json::to_string(s).unwrap_or_default();
     let jobs_src: Vec<String> = if plan.subprojects.len() <= 1 {
         let cmds = plan.subprojects.first().map(subproject_commands).unwrap_or_else(|| vec!["echo \"it runs\"".to_owned()]);
-        let wd = plan.subprojects.first().map(|s| s.root_dir.as_str()).unwrap_or_default();
+        let wd = plan.subprojects.first().map(|s| crate::polyglot::yaml::escape_template_literal(&s.root_dir)).unwrap_or_default();
         let steps: Vec<String> = std::iter::once("step({ uses: \"kiln/checkout@v1\" })".to_owned())
             .chain(cmds.iter().map(|c| {
                 if wd.is_empty() {
                     format!("step({{ run: {} }})", q(c))
                 } else {
-                    format!("step({{ run: {}, \"working-directory\": {} }})", q(c), q(wd))
+                    format!("step({{ run: {}, \"working-directory\": {} }})", q(c), q(&wd))
                 }
             }))
             .collect();
@@ -165,12 +165,13 @@ fn program(name: &str, plan: &crate::polyglot::DetectedPlan, branch: &str) -> St
             .iter()
             .map(|sub| {
                 let cmds = subproject_commands(sub);
+                let safe_wd = crate::polyglot::yaml::escape_template_literal(&sub.root_dir);
                 let steps: Vec<String> = std::iter::once("step({ uses: \"kiln/checkout@v1\" })".to_owned())
                     .chain(cmds.iter().map(|c| {
-                        if sub.root_dir.is_empty() {
+                        if safe_wd.is_empty() {
                             format!("step({{ run: {} }})", q(c))
                         } else {
-                            format!("step({{ run: {}, \"working-directory\": {} }})", q(c), q(&sub.root_dir))
+                            format!("step({{ run: {}, \"working-directory\": {} }})", q(c), q(&safe_wd))
                         }
                     }))
                     .collect();
@@ -391,5 +392,50 @@ mod tests {
         let errors: Vec<String> = diags.iter().filter(|d| d.is_error()).map(|d| d.render(&f.path)).collect();
         assert!(errors.is_empty(), "parse errors: {errors:?}\n{}", f.text);
         assert_eq!(wf.map(|w| w.jobs.len()), Some(4));
+    }
+
+    /// Rev-CI-W1-B: TypeScript workflow emitter escapes `${{` in `working-directory` for both
+    /// single-root and multi-root repositories so `Site::StepWorkingDirectory` never leaks
+    /// `secrets` or fails `KCI2002` on unclosed `${{bad`.
+    #[test]
+    fn ad3_typescript_scaffold_escapes_working_directory_templates() {
+        let cases: &[&[&str]] = &[
+            &["apps/${{secrets.LEAK}}/Cargo.toml"],
+            &["apps/${{bad/Cargo.toml"],
+            &["apps/${{secrets.LEAK}}/Cargo.toml", "apps/${{bad/Cargo.toml"],
+        ];
+        for paths in cases {
+            let files = scaffold(Kind::Workflow, Dialect::TypeScript, "ci", Start::Recommended, paths, "main").unwrap_or_default();
+            assert_eq!(files.len(), 1, "{paths:?}: {files:?}");
+            let Some(f) = files.first() else { return };
+            assert!(crate::wf::code::erase(&f.text).is_ok(), "{paths:?}:\n{}", f.text);
+            assert!(!f.text.contains("${{secrets.LEAK}}"), "unescaped secret template in:\n{}", f.text);
+            assert!(!f.text.contains("${{bad"), "unescaped unclosed template in:\n{}", f.text);
+            // Verify every emitted working-directory string literal parses cleanly under StepWorkingDirectory
+            // with zero KCI2002 errors and zero `secrets` references.
+            for line in f.text.lines() {
+                if let Some((_, rest)) = line.split_once("\"working-directory\": ")
+                    && let Some(json_str) = rest.split(" })").next()
+                {
+                    let wd: String = serde_json::from_str(json_str).unwrap_or_default();
+                    let spans = crate::expr::template_spans(&wd, crate::expr::Dialect::Kiln);
+                    assert!(spans.is_ok(), "template_spans failed on `{wd}`: {spans:?}");
+                    let opts = crate::expr::ParseOptions {
+                        dialect: crate::expr::Dialect::Kiln,
+                        contexts: Some(vec!["github".to_owned(), "secrets".to_owned()]),
+                        status_functions: false,
+                        hash_files: true,
+                    };
+                    for (a, b) in spans.unwrap_or_default() {
+                        let body = wd.get(a..b).unwrap_or_default();
+                        let parsed = crate::expr::Expr::parse_with(body, &opts);
+                        assert!(parsed.is_ok(), "Expr::parse_with failed on `{body}`: {parsed:?}");
+                        if let Ok(expr) = parsed {
+                            assert!(expr.references().is_empty(), "unexpected expr references in `{wd}`: {:?}", expr.references());
+                        }
+                    }
+                }
+            }
+        }
     }
 }
