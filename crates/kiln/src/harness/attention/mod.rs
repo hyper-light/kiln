@@ -56,6 +56,85 @@ pub fn forget(id:&str){
     }
     known.retain(|k,_|!gone.contains(k));
 }
+
+/// RT-Fix-2 (#5): delete durable `attention_archive` and `attention_archive_groups` rows in
+/// `kiln.db` when an agent is permanently closed, so stale archive entries can never resurrect it.
+pub async fn purge_archive(hub: &Hub, id: &str) {
+    let sid = id.to_owned();
+    let res = hub
+        .store
+        .call(move |c| {
+            let tx = c.savepoint()?;
+            tx.execute("DELETE FROM attention_archive WHERE agent=?1", [&sid])?;
+            let mut q = tx.prepare("SELECT root, members FROM attention_archive_groups")?;
+            let groups: Vec<(String, String)> = q
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<Result<_, _>>()?;
+            drop(q);
+            for (root, raw_members) in groups {
+                let mut members: Vec<String> = serde_json::from_str(&raw_members).unwrap_or_default();
+                if root == sid {
+                    for member in &members {
+                        tx.execute("DELETE FROM attention_archive WHERE agent=?1", [member])?;
+                    }
+                    tx.execute("DELETE FROM attention_archive_groups WHERE root=?1", [&root])?;
+                } else if members.iter().any(|m| m == &sid) {
+                    members.retain(|m| m != &sid);
+                    if members.is_empty() {
+                        tx.execute("DELETE FROM attention_archive_groups WHERE root=?1", [&root])?;
+                    } else {
+                        tx.execute(
+                            "UPDATE attention_archive_groups SET members=?2 WHERE root=?1",
+                            params![root, serde_json::to_string(&members)?],
+                        )?;
+                    }
+                }
+            }
+            tx.commit()?;
+            Ok(())
+        })
+        .await;
+    if let Err(e) = res {
+        tracing::warn!(session = %id, error = %format!("{e:#}"), "could not purge attention_archive rows for closed agent");
+    }
+}
+
+/// Non-blocking spawn wrapper of [`purge_archive`] for synchronous close paths in `Registry`.
+pub fn purge_archive_soon(hub: &Arc<Hub>, id: &str) {
+    let (hub, id) = (Arc::clone(hub), id.to_owned());
+    drop(crate::rt::spawn(async move {
+        purge_archive(&hub, &id).await;
+    }));
+}
+
+async fn is_permanently_closed(hub: &Hub, id: &str) -> bool {
+    if crate::bluegreen::is_closed_tombstone(&hub.cfg.server.data_dir, id) {
+        return true;
+    }
+    if hub
+        .harness
+        .session_consensus()
+        .ok()
+        .flatten()
+        .is_some_and(|mgr| mgr.is_closed_or_terminal(id))
+    {
+        return true;
+    }
+    let convo = hub.harness.convo.clone();
+    let local = Arc::clone(&hub.harness.local);
+    let sid = id.to_owned();
+    crate::rt::blocking(move || {
+        if local.is_closed_committed(&sid) {
+            return true;
+        }
+        convo.is_some_and(|st| {
+            st.is_closed_committed(&sid).unwrap_or(false)
+                || st.is_closed(&sid).unwrap_or(false)
+        })
+    })
+    .await
+    .unwrap_or(false)
+}
 fn display_row(id:&str,visible:&[Info],known:&BTreeMap<String,RowLineage>)->String{
     let ids:HashSet<_>=visible.iter().map(|i|i.id.as_str()).collect();let mut row=id.to_owned();let mut seen=HashSet::new();
     while seen.insert(row.clone()){
@@ -769,6 +848,10 @@ async fn restore_locked(hub:&Arc<Hub>,caller:&Caller,root:&str,saved:BTreeMap<St
     let mut ids=archive_group(hub,root).await?.ok_or((StatusCode::NOT_FOUND,"no archived group".into()))?.0;
     ids.reverse();
     for id in &ids{
+        if is_permanently_closed(hub,id).await{
+            purge_archive(hub,id).await;
+            return Err((StatusCode::CONFLICT,format!("agent {id} was permanently closed and cannot be restored")));
+        }
         let data=saved.get(id).ok_or((StatusCode::NOT_FOUND,"archive member is not accessible".into()))?;
         archive_target(hub,caller,&data.info,"restore an agent").await?;
     }
@@ -1823,6 +1906,72 @@ mod tests{
             written_through(&hub,&target).await?;
             assert_eq!(count().await?,before,"the usage poll records nothing");
             hub.harness.close(&hub,&other).await;hub.harness.close(&hub,&target).await;
+            Ok(())
+        })
+    }
+
+    /// RT-Fix-2 (#5): a closed session with leftover `attention_archive` /
+    /// `attention_archive_groups` rows in `kiln.db` CANNOT be resurrected by `restore`, and
+    /// `Registry::close` deletes its durable archive rows from `kiln.db`.
+    #[test]
+    fn rt2_closed_session_with_leftover_attention_archive_cannot_restore_and_close_purges_rows() -> anyhow::Result<()> {
+        crate::rt::block_on(async {
+            let hub = crate::hub::tests::scratch_hub().await?;
+            let owner = Caller::owner();
+
+            // 1. Insert a leftover `attention_archive` + `attention_archive_groups` entry for a
+            //    session that has a durable close tombstone in `convo` (and another with a
+            //    blue/green `closed-sessions.log` tombstone).
+            for (sid, use_bg) in [("s-arch-closed-db", false), ("s-arch-closed-bg", true)] {
+                let info = Info { id: sid.into(), kind: "claude".into(), name: sid.into(), target: "local".into(), ..Info::default() };
+                let payload = serde_json::to_string(&Archived { info, state: None, status: Some("archived".into()), group: sid.into(), reason: None })?;
+                let sid_owned = sid.to_owned();
+                hub.store
+                    .call(move |c| {
+                        store::begin_archive_checked(c, &sid_owned, &[(sid_owned.clone(), "owner".into(), payload)], 1_000, |_| Ok(()))?;
+                        c.execute("UPDATE attention_archive SET status='archived' WHERE agent=?1", [&sid_owned])?;
+                        c.execute("UPDATE attention_archive_groups SET status='archived' WHERE root=?1", [&sid_owned])?;
+                        Ok(())
+                    })
+                    .await?;
+                if use_bg {
+                    crate::bluegreen::record_closed_tombstone(&hub.cfg.server.data_dir, sid)?;
+                } else if let Some(convo) = &hub.harness.convo {
+                    convo.put(vec![crate::convo::rows::Row::Closed { session: sid.into(), at: 2_000 }]);
+                    convo.sync()?;
+                }
+                let res = restore(&hub, &owner, sid, false).await;
+                assert!(matches!(res, Err((StatusCode::CONFLICT, _))), "closed session {sid} must refuse restore: {res:?}");
+                let sid_check = sid.to_owned();
+                let (arch_rows, grp_rows): (i64, i64) = hub
+                    .store
+                    .call(move |c| {
+                        let a = c.query_row("SELECT COUNT(*) FROM attention_archive WHERE agent=?1", [&sid_check], |r| r.get(0))?;
+                        let g = c.query_row("SELECT COUNT(*) FROM attention_archive_groups WHERE root=?1", [&sid_check], |r| r.get(0))?;
+                        Ok((a, g))
+                    })
+                    .await?;
+                assert_eq!((arch_rows, grp_rows), (0, 0), "refused closed restore must purge stale attention_archive rows for {sid}");
+            }
+
+            // 2. Closing a live session via `Registry::close` must delete leftover archive rows in kiln.db.
+            let sid = "s-live-close-purge";
+            let info = Info { id: sid.into(), kind: "claude".into(), name: sid.into(), target: "agent:box-p".into(), ..Info::default() };
+            let payload = serde_json::to_string(&Archived { info: info.clone(), state: None, status: Some("restoring".into()), group: sid.into(), reason: None })?;
+            hub.harness.ingest(&super::super::registry::Location::Machine("box-p".into()), sid, super::super::core::Update::Open { info: Box::new(info), since: None }).await;
+            hub.store
+                .call(move |c| store::begin_archive_checked(c, sid, &[(sid.into(), "owner".into(), payload)], 3_000, |_| Ok(())))
+                .await?;
+            assert!(hub.harness.close(&hub, sid).await);
+            let (arch_rows, grp_rows): (i64, i64) = hub
+                .store
+                .call(move |c| {
+                    let a = c.query_row("SELECT COUNT(*) FROM attention_archive WHERE agent=?1", [sid], |r| r.get(0))?;
+                    let g = c.query_row("SELECT COUNT(*) FROM attention_archive_groups WHERE root=?1", [sid], |r| r.get(0))?;
+                    Ok((a, g))
+                })
+                .await?;
+            assert_eq!((arch_rows, grp_rows), (0, 0), "Registry::close must delete attention_archive & attention_archive_groups rows");
             Ok(())
         })
     }

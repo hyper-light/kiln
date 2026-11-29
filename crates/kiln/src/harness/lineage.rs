@@ -988,31 +988,28 @@ fn host_session_baseline(hub: &Hub, runners: &[String]) -> kiln_ci::sched::state
 }
 
 /// If `target` (`agent:<runner>`) is under headroom pressure, selects a calmer same-OS + same-arch
-/// peer that has harness `kind` available, is ready, and is authorized for `asker` (`may_run_on`).
+/// peer strictly within the already-validated `among` candidate slice (preserving all caller `on`
+/// constraints such as `+gpu`, `cpus`, `mem`, labels, tools, directories, `kind`, and `ready`) and
+/// authorized for `asker` (`may_run_on`).
 fn redirect_host_target(
     hub: &Hub,
     target: &str,
-    kind: &str,
+    among: &[String],
     needs: &kiln_ci::sched::state::Resources,
     asker: Option<&crate::authz::Caller>,
 ) -> Option<String> {
+    if among.len() <= 1 {
+        return None;
+    }
     let runner = target.strip_prefix("agent:")?;
-    let redirect = hub.redirect_same_platform_peer(runner, needs.cpu.get(), needs.mem)?;
+    let redirect = hub.redirect_same_platform_peer_among(runner, among, needs.cpu.get(), needs.mem)?;
     let peer_target = format!("agent:{}", redirect.peer);
     if let Some(caller) = asker
         && may_run_on(caller, &peer_target, "start an agent there").is_err()
     {
         return None;
     }
-    let has_kind = hub.harness.kinds().get(&peer_target).is_some_and(|ks| ks.iter().any(|k| k.id == kind && k.available))
-        || hub.reach_directory().into_iter().any(|r| r.name == redirect.peer && r.harnesses.iter().any(|h| h == kind));
-    if !has_kind {
-        return None;
-    }
-    if ready(hub, vec![peer_target.clone()], kind).is_err() {
-        return None;
-    }
-    tracing::info!(from = runner, to = %redirect.peer, kind, why = %redirect.why, "redirecting pressured auto-placed host agent start to calmer same-platform peer");
+    tracing::info!(from = runner, to = %redirect.peer, why = %redirect.why, "redirecting pressured auto-placed host agent start to calmer same-platform eligible peer");
     Some(peer_target)
 }
 
@@ -1051,28 +1048,31 @@ async fn place_agents(
     let auto_placed = by_needs(hub, on, default.as_deref());
     let targets = if isolation.is_none() && auto_placed { ready(hub, targets, kind)? } else { targets };
     let unplaced = |why: &str| -> Refused { (StatusCode::CONFLICT, format!("an isolated agent is placed only by kiln's balancer, and {why} (kiln plan 01a1cd8e862e7169a074db3d5fa33f3d step 32)")) };
-    let mut runners: Vec<String> = targets.iter().filter_map(|t| t.strip_prefix("agent:")).map(str::to_owned).collect();
-    // Strictly restrict headroom redirection to auto-placed / unpinned / needs-based starts without
-    // a host-bound `cwd` or `reach = "off"` parent, performed at most once with `may_run_on` checked.
-    if isolation.is_none()
-        && auto_placed
-        && redirect.allowed
-        && parent.is_none_or(|p| p.reach.as_deref() != Some("off"))
-        && let [only] = runners.as_slice()
-    {
-        let baseline = host_session_baseline(hub, &runners);
-        if let Some(peer_target) = redirect_host_target(hub, &format!("agent:{only}"), kind, &baseline, redirect.asker)
-            && let Some(peer) = peer_target.strip_prefix("agent:")
-        {
-            runners = vec![peer.to_owned()];
-        }
-    }
+    let runners: Vec<String> = targets.iter().filter_map(|t| t.strip_prefix("agent:")).map(str::to_owned).collect();
     if runners.is_empty() {
         if isolation.is_some() {
             return Err(unplaced("the server's kiln is no runner it places agents on: pick a runner that starts microVMs with `on` (`microvm`)"));
         }
         return Ok(vec![("local".to_owned(), None); count]);
     }
+    let allow_redirect = isolation.is_none()
+        && auto_placed
+        && redirect.allowed
+        && parent.is_none_or(|p| p.reach.as_deref() != Some("off"))
+        && runners.len() > 1;
+    let pick_fallback = || -> Result<String, Refused> {
+        let picked = pick(hub, on, kind, default.as_deref())?;
+        if allow_redirect {
+            let mut req = requested(hub, on).request;
+            if req.cpu.is_zero() {
+                req.cpu = host_session_baseline(hub, &runners).cpu;
+            }
+            if let Some(peer) = redirect_host_target(hub, &picked, &runners, &req, redirect.asker) {
+                return Ok(peer);
+            }
+        }
+        Ok(picked)
+    };
     let places = |n: &str| {
         let i = hub.instances.load();
         let speaking = i.speaking(crate::proto::feature::SESSIONS);
@@ -1105,7 +1105,7 @@ async fn place_agents(
         if let [only] = runners.as_slice() {
             return Ok(vec![(format!("agent:{only}"), None); count]);
         }
-        let t = pick(hub, on, kind, default.as_deref())?;
+        let t = pick_fallback()?;
         return Ok(vec![(t, None); count]);
     };
     // What it needs of a machine beyond where it may go, as `on` spells it (`cpus=4`, `+gpu`); an
@@ -1129,7 +1129,7 @@ async fn place_agents(
                 let_go(hub, &out).await;
                 return Err(unplaced(&format!("{} can't be asked to place it now", hub.shown(&owner))));
             }
-            let t = pick(hub, on, kind, default.as_deref())?;
+            let t = pick_fallback()?;
             out.push((t, None));
             continue;
         };
@@ -1141,7 +1141,7 @@ async fn place_agents(
                 Ok(SessionWord::Go { runner, claim }) => break Ok((format!("agent:{runner}"), Some(claim))),
                 Ok(SessionWord::Answer { answer: a @ kiln_ci::place::Answer::Never { .. } }) => break Err((StatusCode::CONFLICT, a.words(crate::util::now_ms()))),
                 Ok(SessionWord::Fallback { .. }) if isolation.is_some() => break Err(unplaced("only runners that don't place agents could start it")),
-                Ok(SessionWord::Fallback { .. }) => break pick(hub, on, kind, default.as_deref()).map(|t| (t, None)),
+                Ok(SessionWord::Fallback { .. }) => break pick_fallback().map(|t| (t, None)),
                 // Queued, its place and why: it waits there, and is told to go when there's room.
                 // Who asked hears so now, not past its own wait (agents.start, 2026-11-11).
                 Ok(SessionWord::Answer { answer }) => queued.say(answer.words(crate::util::now_ms())),
@@ -3284,5 +3284,95 @@ mod tests {
         assert_eq!(access_of(&agent("a1", "u1"), false, &all, "a", u1, u1), Access::See, "a child doesn't steer its parent");
         assert_eq!(access_of(&agent("a", "u1"), true, &all, "b", u1, u2), Access::None, "a manager's agent reaches only its own and its person's");
         assert_eq!(access_of(&agent("a", "u1"), false, &all, "b", u1, None), Access::None);
+    }
+
+    /// RT-Fix-2 (#7): headroom redirection MUST respect all caller `on` constraints (`+gpu`, etc.)
+    /// and never redirect outside the validated `runners` candidate set.
+    #[test]
+    fn rt2_redirect_host_target_respects_on_gpu_constraint_and_only_redirects_within_eligible_candidates() -> anyhow::Result<()> {
+        crate::rt::block_on(async {
+            let hub = crate::hub::tests::scratch_hub().await?;
+            let claude_only = || {
+                super::super::kinds::offered()
+                    .into_iter()
+                    .map(|mut k| {
+                        k.available = k.id == "claude";
+                        k
+                    })
+                    .collect::<Vec<_>>()
+            };
+            let gpu = || kiln_ci::facts::Gpu {
+                vendor: "nvidia".into(),
+                model: "H100".into(),
+                memory: 80 << 30,
+                memory_used: Some(0),
+                busy_per_mille: Some(0),
+                ..Default::default()
+            };
+
+            // 1. Two Linux/x86_64 runners: `r1` has GPU + is headroom-alarmed; `r2` is calm with NO GPU.
+            crate::hub::tests::join_runner(&hub, 1, "r1", crate::proto::CAP_HEADROOM);
+            crate::hub::tests::join_runner(&hub, 2, "r2", crate::proto::CAP_HEADROOM);
+            let mut r1 = crate::hub::tests::live_runner("r1", "linux", "x86_64");
+            r1.facts = Some(Box::new(kiln_ci::facts::RunnerFacts {
+                os: "linux".into(),
+                arch: "x86_64".into(),
+                cpu: kiln_ci::facts::Cpu { cores: 16, threads: 16, ..Default::default() },
+                mem: kiln_ci::facts::Mem { total: 64 << 30, ..Default::default() },
+                gpus: vec![gpu()],
+                ..Default::default()
+            }));
+            let mut r2 = crate::hub::tests::live_runner("r2", "linux", "x86_64");
+            r2.facts = Some(Box::new(kiln_ci::facts::RunnerFacts {
+                os: "linux".into(),
+                arch: "x86_64".into(),
+                cpu: kiln_ci::facts::Cpu { cores: 8, threads: 8, ..Default::default() },
+                mem: kiln_ci::facts::Mem { total: 64 << 30, ..Default::default() },
+                gpus: Vec::new(),
+                ..Default::default()
+            }));
+            hub.put_agent(r1);
+            hub.put_agent(r2);
+            hub.harness.set_kinds("agent:r1", claude_only());
+            hub.harness.set_kinds("agent:r2", claude_only());
+            crate::headroom::control::on_status(&hub, 1, "r1", r#"{"active_alarmed":true,"cpu_budget":1.0,"wanted_cpu":8.0}"#.into());
+
+            // `on: "gpus=1"` has `r1` as its SOLE eligible candidate: MUST stay on `agent:r1`!
+            let placed = place_agents(
+                &hub,
+                None,
+                Some("gpus=1"),
+                "claude",
+                1,
+                (None, &[]),
+                (&Queued::default(), RedirectPolicy { allowed: true, asker: None }),
+            )
+            .await
+            .map_err(|(_, why)| anyhow::anyhow!("placement failed: {why}"))?;
+            assert_eq!(placed.first().map(|(t, _)| t.as_str()), Some("agent:r1"), "on=gpus=1 must stay on sole GPU runner r1, never redirect to GPU-less r2");
+
+            // 2. Once `r2` ALSO has a GPU, `r2` is an eligible calm same-platform peer -> redirects from pressured `r1` to calm `r2`!
+            hub.agents.update(|m| {
+                if let Some(a) = m.get_mut("r2") {
+                    let live = std::sync::Arc::make_mut(a);
+                    if let Some(f) = live.facts.as_mut() {
+                        f.gpus = vec![gpu()];
+                    }
+                }
+            });
+            let placed2 = place_agents(
+                &hub,
+                None,
+                Some("gpus=1"),
+                "claude",
+                1,
+                (None, &[]),
+                (&Queued::default(), RedirectPolicy { allowed: true, asker: None }),
+            )
+            .await
+            .map_err(|(_, why)| anyhow::anyhow!("placement failed: {why}"))?;
+            assert_eq!(placed2.first().map(|(t, _)| t.as_str()), Some("agent:r2"), "when r2 also satisfies +gpu, pressured r1 redirects cleanly to calm r2");
+            Ok(())
+        })
     }
 }

@@ -3423,6 +3423,7 @@ impl Hub {
             }
         }
         metrics::agent_samples().update(|m| m.remove(name));
+        self.headrooms.clear_pressure(name);
         // Its agent sessions keep running there too; they are announced again on reconnect.
         self.harness.machine_lost(self, name).await;
         if let Ok(Some(mgr)) = self.harness.session_consensus() {
@@ -4859,6 +4860,9 @@ impl Hub {
         let held: Vec<(String, kiln_ci::sched::state::Resources)> = prev.iter().flat_map(|a| a.held.iter()).filter(|(j, _)| running.contains(j)).cloned().collect();
         let exclusive = prev.as_ref().is_some_and(|a| a.exclusive) && !running.is_empty();
         let was_connected = prev.as_ref().is_some_and(|a| a.connected);
+        if !was_connected {
+            self.headrooms.clear_pressure(&name);
+        }
         let live = match prev {
             Some(prev) if !joined.newest => AgentLive { connected: true, last_seen: now, running, busy, lost_at: None, ..prev },
             _ => AgentLive { draining, running, busy, facts: prev_facts, battery: prev_battery, held, exclusive, ..live },
@@ -5703,10 +5707,22 @@ impl Hub {
     /// Select the healthiest connected **same-OS + same-arch** peer when `local_name` is under
     /// headroom pressure (`alarmed` or `pressure_pm > 1000`). Lock-free over `Hub.agents` (`Rcu`)
     /// + `Hub.headrooms.pressures()` (`Rcu`), honoring `scripts/locks/hot.toml`.
+    #[cfg(test)]
     pub(crate) fn redirect_same_platform_peer(&self, local_name: &str, need_cpu_milli: u64, need_mem_bytes: u64) -> Option<kiln_ci::place::redirect::Redirect> {
         let g = self.agents.load();
         let pressures = self.headrooms.pressures();
         self.redirect_same_platform_peer_in(&g, &pressures, local_name, need_cpu_milli, need_mem_bytes, |a| !a.ephemeral && !a.outpost && !a.draining && a.connected)
+    }
+
+    /// Same as [`Self::redirect_same_platform_peer`], restricted strictly to peers already
+    /// validated in `among` (preserving caller `on` constraints such as `+gpu`, labels, tools,
+    /// directories, and `ready`).
+    pub(crate) fn redirect_same_platform_peer_among(&self, local_name: &str, among: &[String], need_cpu_milli: u64, need_mem_bytes: u64) -> Option<kiln_ci::place::redirect::Redirect> {
+        let g = self.agents.load();
+        let pressures = self.headrooms.pressures();
+        self.redirect_same_platform_peer_in(&g, &pressures, local_name, need_cpu_milli, need_mem_bytes, |a| {
+            !a.ephemeral && !a.outpost && !a.draining && a.connected && among.iter().any(|cand| cand == &a.name)
+        })
     }
 
     fn redirect_same_platform_peer_in(
@@ -5806,10 +5822,15 @@ impl Hub {
                 .map(|a| V1Candidate { name: &a.name, slots: a.slots, headroom: if a.ephemeral || !self.cfg.ci.scheduler.headroom { None } else { known_headroom(a) }, full: fullness_of(a, &asked) });
             (v1_best(found, &asked, target)?.to_owned(), None)
         };
-        // Headroom -> LB same-OS/same-arch peer redirect: if the picked runner is under headroom
-        // pressure, redirect only to a calmer peer that satisfies FULL per-job eligibility
-        // (`fast_member` + `job_fits_agent`), and unwind any `legs` reservation on `picked` so
-        // zero room is ever leaked.
+        Some(self.finish_or_redirect_pick(job, picked, fast_run, incoming))
+    }
+
+    /// Finalize a `pick_agent` or `fast_chosen` (auction) pick: if `picked` is under headroom
+    /// pressure, redirect to a calmer same-OS/same-arch peer satisfying full job eligibility
+    /// (`fast_member` + `job_fits_agent`), unwind `fast_run`, and reserve `redir.peer` in
+    /// `self.legs` so subsequent jobs in the same `schedule_once` sweep do not pile onto it.
+    fn finish_or_redirect_pick(&self, job: &Job, picked: String, fast_run: Option<kiln_ci::lb::Handle>, incoming: kiln_ci::sched::state::Incoming) -> String {
+        let asked = job.spec.as_ref().map(|s| v1_asked(&s.resources)).unwrap_or_default();
         let g = self.agents.load();
         let pressures = self.headrooms.pressures();
         if let Some(a) = g.get(&picked) {
@@ -5832,18 +5853,25 @@ impl Hub {
                     .redirect_peer(&req, &g, &pressures, |cand| (cand.name.as_str(), cand.os.as_str(), cand.arch.as_str(), eligible(cand)))
                     .or_else(|| self.redirect_same_platform_peer_in(&g, &pressures, &picked, asked.cpu.get(), asked.mem, eligible));
                 if let Some(redir) = redir {
+                    let mut legs = self.legs.lock();
                     if let Some(run) = fast_run {
-                        self.legs.lock().unsent(run);
+                        legs.unsent(run);
+                    }
+                    if let Some((_, need)) = fast_kind(job) {
+                        let rkey = legs::Legs::kind(&[], &[], &format!("headroom-redirect:{}", redir.peer));
+                        if let Some((_, redir_run)) = legs.pick(rkey, need, &g, |cand: &AgentLive| cand.name.as_str(), |cand: &AgentLive| cand.name == redir.peer) {
+                            legs.sent(&job.id, redir_run);
+                        }
                     }
                     tracing::info!(job = %job.id, from = %picked, to = %redir.peer, why = %redir.why, "redirected job away from headroom-pressured runner");
-                    return Some(redir.peer);
+                    return redir.peer;
                 }
             }
         }
         if let Some(run) = fast_run {
             self.legs.lock().sent(&job.id, run);
         }
-        Some(picked)
+        picked
     }
 
     /// The kernel's pick for an ordinary leg (docs/lb.md, "Adopted"; W05-R23), validated against
@@ -5889,12 +5917,12 @@ impl Hub {
                 && declined.get(&(job.id.clone(), a.name.clone())).is_none_or(|t| t.elapsed() >= DECLINE_BACKOFF)
                 && agent_room(a.slots, a.facts.as_deref(), &a.held, a.exclusive, a.running.len(), kiln_ci::sched::state::Incoming::Ordinary)
         });
-        let mut legs = self.legs.lock();
+        drop(declined);
+        drop(g);
         if fits {
-            legs.sent(&job.id, run);
-            Some(name)
+            Some(self.finish_or_redirect_pick(job, name, Some(run), kiln_ci::sched::state::Incoming::Ordinary))
         } else {
-            legs.unsent(run);
+            self.legs.lock().unsent(run);
             None
         }
     }
@@ -9062,6 +9090,102 @@ pub(crate) mod tests {
                 .redirect_same_platform_peer("linux-hot", 1_000, 0)
                 .ok_or_else(|| anyhow::anyhow!("alarmed runner must redirect to calmer same-platform peer"))?;
             assert_eq!(redir.peer, "linux-calm", "redirect must pick calmer same-OS/same-arch peer, never mac-calm");
+            hub.shutdown.cancel();
+            Ok(())
+        })
+    }
+
+    /// RT-Fix-2 (#10a, #10c, #10d):
+    /// 1. `Hub::agent_lost` clears stale headroom pressure so a restarted runner isn't stuck alarmed.
+    /// 2. Redirecting a pressured `pick_agent` OR `fast_chosen` (auction) job reserves `redir.peer`
+    ///    in `self.legs` so subsequent jobs in the same sweep see reduced room and spread across calm peers.
+    #[test]
+    fn rt2_headroom_clear_on_disconnect_and_redirect_reserves_legs_for_pick_and_auction() -> anyhow::Result<()> {
+        use crate::store::{Repo, Run};
+        crate::rt::block_on(async {
+            let hub = scratch_hub().await?;
+            // 1. Disconnect pressure clear.
+            join_runner(&hub, 1, "box-drop", proto::CAP_HEADROOM);
+            crate::headroom::control::on_status(&hub, 1, "box-drop", r#"{"active_alarmed":true,"cpu_budget":1.0,"wanted_cpu":4.0}"#.into());
+            assert!(hub.headrooms.pressure("box-drop").alarmed, "alarm must be recorded");
+            hub.agent_lost("box-drop", "disconnected").await;
+            assert!(!hub.headrooms.pressure("box-drop").alarmed, "agent_lost must clear stale alarmed pressure");
+            assert_eq!(hub.headrooms.pressure("box-drop").pressure_pm, 0);
+
+            // 2. Three same-platform Linux/x86_64 runners with FastWord room in `self.legs`:
+            //    `hot` has 8 CPUs (most room in legs, so legs picks it first) BUT is headroom-alarmed.
+            //    `calm1` has 4 CPUs (4000m), `calm2` has 3 CPUs (3000m).
+            //    Jobs each request 4 CPUs (`cpus: 4`):
+            //    - Job 1 redirects from `hot` -> `calm1` AND reserves 4000m on `calm1` in `self.legs`.
+            //    - Job 2 (in the SAME sweep, before `calm1` sends a new FastWord!) must see `calm1`
+            //      reduced to 0m in `self.legs` and therefore redirect from `hot` -> `calm2` (Wait:
+            //      3000m < 4000m, so give `calm2` 3500m and jobs request 2 CPUs so job 1 takes 2000m
+            //      from `calm1` leaving 2000m < `calm2`'s 3000m -> job 2 MUST go to `calm2`!).
+            let now = crate::util::now_unix();
+            for (pid, name, cpus) in [(10, "hot", 8u64), (11, "calm1", 4u64), (12, "calm2", 3u64)] {
+                let mut r = live_runner(name, "linux", "x86_64");
+                r.labels = vec!["pool".into()];
+                r.slots = 4;
+                r.facts = Some(Box::new(kiln_ci::facts::RunnerFacts {
+                    os: "linux".into(),
+                    arch: "x86_64".into(),
+                    cpu: kiln_ci::facts::Cpu { cores: cpus as u32, threads: cpus as u32, ..Default::default() },
+                    mem: kiln_ci::facts::Mem { total: 32 << 30, ..Default::default() },
+                    ..Default::default()
+                }));
+                hub.put_agent(r);
+                let hello = Hello { protocol: proto::VERSION, name: name.into(), labels: vec!["pool".into()], slots: 4, hostname: name.into(), os: "linux".into(), arch: "x86_64".into(), version: "test".into(), ephemeral: false, dedicated_job: None, running: Vec::new(), terminal: true };
+                hub.instances.update(|i| {
+                    i.join(pid, name, hello.clone(), now);
+                    i.set_build(pid, "test".into(), 0);
+                    i.set_wide(pid, proto::CAP_HEADROOM);
+                });
+                let fw = kiln_ci::place::msg::FastWord {
+                    epoch: 1,
+                    room: [cpus * 1_000, 32 << 30, 0, 0],
+                    whole: true,
+                    budget: [cpus * 1_000, 32 << 30, 0, 0],
+                    ..Default::default()
+                };
+                hub.legs.lock().hint(name, &fw);
+            }
+            crate::headroom::control::on_status(&hub, 10, "hot", r#"{"active_alarmed":true,"cpu_budget":1.0,"wanted_cpu":8.0}"#.into());
+
+            let repo = hub
+                .store
+                .upsert_repo(Repo { id: "r-redir".into(), name: "acme/redir".into(), clone_url: "https://example/r".into(), branches: vec![], poll_seconds: 60, enabled: true, created_at: 0, last_polled_at: None, last_error: None, mode: "upstream".into(), default_branch: None, mirror: None })
+                .await?;
+            let yaml = "name: ci\njobs:\n  j1:\n    runs-on: [pool]\n    resources: { cpu: '2' }\n    steps: [{run: a}]\n  j2:\n    runs-on: [pool]\n    resources: { cpu: '2' }\n    steps: [{run: b}]\n  j3:\n    runs-on: [pool]\n    resources: { cpu: '2' }\n    steps: [{run: c}]\n";
+            let planned = crate::pipeline::plan(&crate::pipeline::parse(yaml)?, &Context::default())?;
+            let run = Run { id: "run-redir".into(), repo_id: repo.id.clone(), repo_name: repo.name.clone(), number: 0, pipeline: "ci".into(), event: "push".into(), branch: "main".into(), sha: "abc".into(), message: String::new(), author: String::new(), status: Status::Queued, created_at: 0, started_at: None, finished_at: None, error: None, concurrency_group: None };
+            hub.store.create_run(run, planned).await?;
+            let queued = hub.store.scheduling(10).await?.queued;
+            anyhow::ensure!(queued.len() == 3, "expected 3 queued jobs");
+            let j1 = queued.first().ok_or_else(|| anyhow::anyhow!("missing j1"))?;
+            let j2 = queued.get(1).ok_or_else(|| anyhow::anyhow!("missing j2"))?;
+            let j3 = queued.get(2).ok_or_else(|| anyhow::anyhow!("missing j3"))?;
+
+            // Job 1 via `pick_agent`: redirects `hot` -> `calm1` (4000m > 3000m) and reserves 2000m on `calm1` (leaving 2000m).
+            let p1 = hub.pick_agent(j1);
+            assert_eq!(p1.as_deref(), Some("calm1"), "j1 must redirect away from hot to calm1 (4000m)");
+
+            // Job 2 via `pick_agent` in the SAME sweep: `calm1` now has 2000m left while `calm2` has 3000m -> MUST pick `calm2` (not pile onto `calm1`!).
+            let p2 = hub.pick_agent(j2);
+            assert_eq!(p2.as_deref(), Some("calm2"), "j2 must see calm1's legs reservation and redirect to calm2 (3000m > 2000m)");
+
+            // Job 3 via `fast_chosen` (auction path) handed a pre-picked `hot` handle: MUST ALSO redirect away from alarmed `hot`!
+            let (key, need) = fast_kind(j3).ok_or_else(|| anyhow::anyhow!("fast_kind j3"))?;
+            let g = hub.agents.load();
+            let (picked_name, handle) = hub
+                .legs
+                .lock()
+                .pick(key, need, &g, |a: &AgentLive| a.name.as_str(), |a: &AgentLive| a.name == "hot")
+                .ok_or_else(|| anyhow::anyhow!("pick hot for auction test"))?;
+            drop(g);
+            assert_eq!(picked_name, "hot");
+            let p3 = hub.fast_chosen(j3, picked_name, handle);
+            assert_eq!(p3.as_deref(), Some("calm1"), "auction fast_chosen must redirect away from alarmed hot to remaining calm peer");
+
             hub.shutdown.cancel();
             Ok(())
         })

@@ -750,6 +750,10 @@ pub struct Host {
     /// promoted yet: that one takes them back if it never is, so this one takes no messages till
     /// then (each refused `moved`, and sent again).
     held: AtomicBool,
+    /// Set by [`Host::move_out_signing`] once active sessions are detached for blue/green handover:
+    /// prevents any pre-armed or newly scheduled `mark_dirty()` timer from overwriting `harness.json`
+    /// with `[]` before green promotes (cleared if a session is later opened/re-adopted here).
+    handed_over: AtomicBool,
     /// The hand-overs this machine took (CP-T3.2), kept for every runner process of it: none
     /// without a record file.
     handovers: Option<Handovers>,
@@ -1088,6 +1092,7 @@ impl Host {
             lanes: Mutex::new(HashMap::new()),
             ending: Mutex::new(HashMap::new()),
             held: AtomicBool::new(false),
+            handed_over: AtomicBool::new(false),
             handovers,
             microvm: Mutex::new(crate::sandbox::microvm()),
             homes: std::sync::OnceLock::new(),
@@ -2095,10 +2100,21 @@ impl Host {
         }
         anyhow::ensure!(crate::agent::owns_session(manager, id, new_epoch), "local custody changed before provider recovery");
         anyhow::ensure!(crate::convo::inbox::session_ok(id.as_bytes()).is_some(), "invalid session id");
-        // Bugbash #15 (M3/M7): never respawn a durably closed session on failover or staged move.
+        // Bugbash #15 (M3/M7) & RT-Fix-2 (#3): never respawn a durably closed session on failover
+        // or staged move; check both the local conversation store AND `closed-sessions.log`.
         {
-            let (db, sid) = (store.clone(), id.to_owned());
-            if crate::rt::blocking(move || is_closed_in_store(&db, &sid)).await.unwrap_or(false) {
+            let (db, sid, tombstoned) = (store.clone(), id.to_owned(), self.is_closed_tombstoned(id));
+            let closed = crate::rt::blocking(move || {
+                if tombstoned {
+                    if !is_closed_in_store(&db, &sid) {
+                        db.put(vec![crate::convo::rows::Row::Closed { session: sid, at: crate::util::now_ms() }]);
+                        let _ = db.sync();
+                    }
+                    return true;
+                }
+                is_closed_in_store(&db, &sid)
+            }).await.unwrap_or(tombstoned);
+            if closed {
                 return Ok(false);
             }
         }
@@ -2134,9 +2150,9 @@ impl Host {
                 Ok(true)
             }).await?;
         }
-        let (database, session, node) = (store.clone(), id.to_owned(), manager.identity().0);
+        let (database, state_dir, session, node) = (store.clone(), self.state_dir(), id.to_owned(), manager.identity().0);
         let prepared = crate::rt::blocking(move || -> anyhow::Result<_> {
-            let Some((mut pkg, env)) = crate::convo::resume::after_election(&database, &session, &node)? else { return Ok(None); };
+            let Some((mut pkg, env)) = crate::convo::resume::after_election(&database, state_dir.as_deref(), &session, &node)? else { return Ok(None); };
             let volume = crate::workspace::arrived_here(&mut pkg.spec);
             let cwd = session::resolve_cwd(pkg.spec.cwd.as_deref());
             anyhow::ensure!(volume || std::path::Path::new(&cwd).is_dir(), "session workspace {cwd} is unavailable on the elected node");
@@ -2349,6 +2365,7 @@ impl Host {
         if let Some(inbox) = &self.inbox {
             inbox.bring(&id, &brought);
         }
+        self.handed_over.store(false, Ordering::Release);
         self.sessions.lock().insert(id.clone(), Arc::clone(&s));
         self.open_lane(&mut lanes, &id, epoch, back);
         drop(lanes);
@@ -3066,6 +3083,28 @@ impl Host {
         self.archive_dir().map(|p| p.join(format!("{id}.json"))).ok_or_else(|| "this host has no durable session record".into())
     }
 
+    /// Machine state directory (`<state>`), stripping `instances/<id>` when `self.file` lives
+    /// inside a blue/green instance directory (matching `archive_dir` and `bluegreen::is_closed_tombstone`).
+    pub(crate) fn state_dir(&self) -> Option<PathBuf> {
+        if let Some(homes) = self.homes.get()
+            && let Some(parent) = homes.parent()
+        {
+            return Some(parent.to_path_buf());
+        }
+        let own = self.file.as_ref()?.parent()?;
+        let root = match own.parent() {
+            Some(instances) if instances.file_name().is_some_and(|n| n == "instances") => instances.parent().unwrap_or(own),
+            _ => own,
+        };
+        Some(root.to_path_buf())
+    }
+
+    /// True when `id` has a durable per-machine blue/green close tombstone in `closed-sessions.log`.
+    pub(crate) fn is_closed_tombstoned(&self, id: &str) -> bool {
+        self.state_dir().is_some_and(|dir| crate::bluegreen::is_closed_tombstone(&dir, id))
+            || self.file.as_ref().and_then(|f| f.parent()).is_some_and(|own| crate::bluegreen::is_closed_tombstone(own, id))
+    }
+
     /// Blue/green runner instances have their active records in <state>/instances/<id>.
     /// Archives belong to the machine, so a later instance can explicitly restore them.
     pub(crate) fn archive_dir(&self) -> Option<PathBuf> {
@@ -3220,6 +3259,25 @@ impl Host {
         let operation = self.archive_lock(id);
         let _guard = operation.lock().await;
         let _machine_guard = Self::archive_file_lock(path.clone()).await?;
+        // RT-Fix-2 (#5): refuse restoring any permanently closed session (store tombstone OR
+        // per-machine `closed-sessions.log`) and retire any stale archive file on disk.
+        let closed = {
+            let me = self.me.upgrade();
+            let sid = id.to_owned();
+            let retire_path = path.clone();
+            crate::rt::blocking(move || {
+                let is_closed = me.as_ref().is_some_and(|h| h.is_closed_committed(&sid));
+                if is_closed && retire_path.exists() {
+                    let _ = ArchivedSession::retire(&retire_path);
+                }
+                is_closed
+            })
+            .await
+            .unwrap_or(false)
+        };
+        if closed {
+            return Err("session was permanently closed and cannot be restored".into());
+        }
         let read = path.clone();
         let archive = crate::rt::blocking(move || ArchivedSession::read(&read)).await.map_err(|e| e.to_string())?;
         let mut archive = match archive {
@@ -3302,9 +3360,17 @@ impl Host {
     fn end_matching(&self, id: &str, expected: Option<&Arc<Session>>) -> (Ended, Option<Arc<Session>>) {
         let operation = self.archive_lock(id);
         let Some(_guard) = operation.try_lock() else { return (Ended::Refused("its archive or restore is under way: end it once that's done".into()), None) };
-        if self.get(id).is_none_or(|live| expected.is_some_and(|opened| !Arc::ptr_eq(opened, &live))) { return (Ended::NotHere, None); }
+        if self.get(id).is_some_and(|live| expected.is_some_and(|opened| !Arc::ptr_eq(opened, &live))) {
+            return (Ended::NotHere, None);
+        }
+        // RT-Fix-2 (#5): ALWAYS retire any leftover `<archive_dir>/<id>.json` on explicit close
+        // (`expected.is_none()`) even when `self.get(id)` is `None` (already archived or stopped).
         let mut machine_guard = None;
-        if let Ok(path) = self.archive_path(id) && path.exists() {
+        let mut retired_archive = false;
+        if (expected.is_none() || self.get(id).is_some())
+            && let Ok(path) = self.archive_path(id)
+            && path.exists()
+        {
             let lock = crate::os::with_mode(std::fs::OpenOptions::new().create(true).truncate(false).write(true), 0o600).open(path.with_extension("lock"));
             match lock {
                 Ok(lock) if lock.try_lock().is_ok() => machine_guard = Some(lock),
@@ -3315,6 +3381,18 @@ impl Host {
                 tracing::warn!(session = %id, error = %e, "could not retire a session's archive before ending it");
                 return (Ended::Refused(format!("its unfinished archive couldn't be retired: {e}")), None);
             }
+            retired_archive = true;
+        }
+        if self.get(id).is_none() {
+            if retired_archive
+                && expected.is_none()
+                && let Some(dir) = self.state_dir()
+                && let Err(e) = crate::bluegreen::record_closed_tombstone(&dir, id)
+            {
+                tracing::warn!(session = id, error = %e, "could not record per-machine close tombstone for retired archive");
+            }
+            drop(machine_guard);
+            return (Ended::NotHere, None);
         }
         // Open publishes both the process and its lane under this same lock. A changed
         // incarnation cannot be removed, nor can a late cleanup forget its successor's lane.
@@ -3562,6 +3640,10 @@ impl Host {
             self.resume_prepared(handed).await?;
             return Err(why);
         }
+        // Suppress delayed `mark_dirty()` saves before detaching active sessions so neither a
+        // pre-armed 500ms timer nor a post-detach dirty signal can overwrite `harness.json` with
+        // `[]` before green promotes.
+        self.handed_over.store(true, Ordering::Release);
         let mut out = Vec::new();
         for (s, h) in handed {
             if h.is_none()
@@ -3594,9 +3676,9 @@ impl Host {
             let hand_on = signed.and_then(|(epoch, events)| crate::runner::custody::hand_on(&s.id, epoch, &events, "handed to this machine's new build (blue/green)"));
             out.push((rec, h, hand_on));
         }
-        // Defer saving until promotion/coalesce so a crash before promotion still restores
-        // in-flight sessions from `harness.json` instead of erasing them prematurely.
-        self.mark_dirty();
+        // Leave `harness.json` intact until green promotes or blue rolls back (which writes it
+        // cleanly via `save_checked()` / `mark_dirty()`), so a crash before promotion still
+        // restores in-flight sessions instead of reading a wiped `[]` after the 500ms dirty timer.
         Ok(out)
     }
 
@@ -3628,9 +3710,12 @@ impl Host {
         self.move_in_prepared(prepared).await
     }
 
-    /// True when the local conversation store already holds a durable committed close tombstone for
-    /// `id` (Bugbash #15 blue/green anti-resurrection).
+    /// True when the local conversation store OR per-machine `closed-sessions.log` already holds a
+    /// durable close tombstone for `id` (Bugbash #15 / RT-Fix-2 anti-resurrection).
     pub fn is_closed_committed(&self, id: &str) -> bool {
+        if self.is_closed_tombstoned(id) {
+            return true;
+        }
         let store = match self.convo.get() {
             Some(crate::convo::inbox::Source::Store(st)) => Some(st.clone()),
             Some(crate::convo::inbox::Source::Held(h)) => h.current(),
@@ -3880,6 +3965,39 @@ impl Host {
                 if let Some(h) = handed.remove(&id) { stop_process(h.process.pid); }
                 continue;
             }
+            // Bugbash #15 (M4) & RT-Fix-2 (#3, #5): check durable close tombstones (`closed-sessions.log`
+            // AND conversation store `closed_sessions` / `sessions.closed_at`) UNCONDITIONALLY, even
+            // when a stale `recovering` archive marker exists on disk! Backfill `Row::Closed` into
+            // `store`, retire stale archive markers, stop orphaned processes, and prune `harness.json`.
+            let tombstoned = self.is_closed_tombstoned(&id);
+            let closed_in_store = store.is_some_and(|st| is_closed_in_store(st, &id)) || self.is_closed_committed(&id);
+            if tombstoned || closed_in_store {
+                if tombstoned
+                    && let Some(st) = store
+                    && !is_closed_in_store(st, &id)
+                {
+                    st.put(vec![crate::convo::rows::Row::Closed { session: id.clone(), at: crate::util::now_ms() }]);
+                    let _ = st.sync();
+                }
+                if let Some((path, _)) = recovering.get(&id) {
+                    if let Err(e) = ArchivedSession::retire(path) {
+                        tracing::warn!(session = %id, file = %path.display(), error = %e, "could not retire stale recovering archive for closed session");
+                    }
+                } else if let Ok(path) = self.archive_path(&id)
+                    && path.exists()
+                    && let Err(e) = ArchivedSession::retire(&path)
+                {
+                    tracing::warn!(session = %id, file = %path.display(), error = %e, "could not retire stale archive for closed session");
+                }
+                if let Some(h) = handed.remove(&id) { stop_process(h.process.pid); }
+                let mut processes = super::survivors::alive(&s.ran);
+                if let Some(h) = &s.harness { processes.extend(super::survivors::alive(std::slice::from_ref(h))); }
+                if let Some(found) = found.get(&id) { processes.extend(found.apart.iter().chain(&found.agents).cloned()); }
+                super::survivors::stop(&processes.iter().map(|r| r.pid).collect::<Vec<_>>());
+                if let Some(group) = crate::os::contain::Group::existing(&id) { group.kill(); group.remove(); }
+                pruned_closed = true;
+                continue;
+            }
             if let Some((_, archive)) = recovering.get(&id) {
                 if let Err(e) = archive.restore_files(&self.files_dir.join(&id)) {
                     tracing::warn!(session = %id, error = %e, "restored agent's attachments could not be recovered; intent retained");
@@ -3893,17 +4011,6 @@ impl Host {
                 super::survivors::stop(&processes.iter().map(|r| r.pid).collect::<Vec<_>>());
                 if let Some(h) = handed.remove(&id) { stop_process(h.process.pid); }
                 if let Some(group) = crate::os::contain::Group::existing(&id) { group.kill(); group.remove(); }
-            }
-            if !recovering.contains_key(&id) && store.is_some_and(|st| is_closed_in_store(st, &id)) {
-                // Bugbash #15 (M4): durably closed sessions found in a stale `harness.json` /
-                // `local.json` must never be resurrected; stop any orphaned process and prune.
-                if let Some(h) = handed.remove(&id) { stop_process(h.process.pid); }
-                let mut processes = super::survivors::alive(&s.ran);
-                if let Some(found) = found.get(&id) { processes.extend(found.apart.iter().chain(&found.agents).cloned()); }
-                super::survivors::stop(&processes.iter().map(|r| r.pid).collect::<Vec<_>>());
-                if let Some(group) = crate::os::contain::Group::existing(&id) { group.kill(); group.remove(); }
-                pruned_closed = true;
-                continue;
             }
             if !recovering.contains_key(&id) && self.archive_path(&id).is_ok_and(|p| p.exists()) {
                 // A crash between the durable archive and active-record removal must finish
@@ -4168,7 +4275,7 @@ impl Host {
     }
 
     fn mark_dirty(&self) {
-        if self.file.is_none() || self.dirty.swap(true, Ordering::AcqRel) {
+        if self.file.is_none() || self.handed_over.load(Ordering::Acquire) || self.dirty.swap(true, Ordering::AcqRel) {
             return;
         }
         let me = self.me.clone();
@@ -4178,6 +4285,9 @@ impl Host {
             clock.sleep(SAVE_AFTER).await;
             if let Some(h) = me.upgrade() {
                 h.dirty.store(false, Ordering::Release);
+                if h.handed_over.load(Ordering::Acquire) {
+                    return;
+                }
                 let _ = crate::rt::blocking(move || h.save_now()).await;
             }
         });
@@ -4492,9 +4602,11 @@ pub const WATCH_EVERY: Duration = Duration::from_secs(10);
 /// How long changes are gathered before the record is written.
 pub const SAVE_AFTER: Duration = Duration::from_millis(500);
 
-/// True when `store` already holds a durable `closed_at` tombstone for session `id`.
+/// True when `store` already holds a durable close tombstone (`closed_sessions` or `sessions.closed_at`) for `id`.
 fn is_closed_in_store(store: &crate::convo::store::Store, id: &str) -> bool {
-    store.kept_committed(id, 0).ok().flatten().is_some_and(|k| k.closed_at.is_some())
+    store.is_closed_committed(id).unwrap_or(false)
+        || store.is_closed(id).unwrap_or(false)
+        || store.kept_committed(id, 0).ok().flatten().is_some_and(|k| k.closed_at.is_some())
         || store.kept(id, 0).ok().flatten().is_some_and(|k| k.closed_at.is_some())
 }
 
@@ -8198,6 +8310,124 @@ while True:
             anyhow::ensure!(host.command("prio-live", Command::Interrupt));
             host.settled("prio-live").await;
             let _ = host.close("prio-live");
+            Ok(())
+        })
+    }
+
+    /// RT-Fix-2 (#3 & #5): `restore_with_authority` honors `closed-sessions.log` tombstones
+    /// unconditionally — EVEN when a stale `ArchivePhase::Restoring` marker exists on disk —
+    /// backfilling `Row::Closed` into `store`, retiring the stale marker, and pruning `harness.json`.
+    #[test]
+    fn rt2_restore_with_authority_honors_bluegreen_tombstone_and_retires_recovering_archive() -> anyhow::Result<()> {
+        crate::rt::block_on(async {
+            let dir = tempfile::tempdir()?;
+            let state_dir = dir.path().join("state");
+            let own_dir = state_dir.join("instances").join("blue");
+            std::fs::create_dir_all(&own_dir)?;
+            let file = own_dir.join("harness.json");
+            let (_sdir, store) = crate::convo::store::scratch()?;
+
+            // 1. Open and archive a session, then plant an interrupted `Restoring` marker AND a
+            //    stale `harness.json` entry.
+            let (tx, _rx) = async_channel::unbounded();
+            let host = sim(tx, Some(file.clone()), Limits::default());
+            let session = host.open(Some("bg-tomb-recover".into()), no_harness(dir.path()))?;
+            let saved_old = host.recorded(&session);
+            host.archive("bg-tomb-recover").await.map_err(anyhow::Error::msg)?;
+            let marker = host.archive_path("bg-tomb-recover").map_err(anyhow::Error::msg)?;
+            let mut archive = ArchivedSession::read(&marker)?;
+            archive.phase = ArchivePhase::Restoring;
+            archive.restore_host = Some(file.clone());
+            archive.write(&marker)?;
+            crate::util::write_secret(&file, &serde_json::to_vec(&vec![saved_old])?, 0o600)?;
+            drop(session);
+            drop(host);
+
+            // 2. Write ONLY `closed-sessions.log` under `<state>` (store does NOT have Row::Closed yet).
+            crate::bluegreen::record_closed_tombstone(&state_dir, "bg-tomb-recover")?;
+            assert!(!store.is_closed_committed("bg-tomb-recover")?);
+
+            // 3. Restart host over the same `own_dir/harness.json`: must NOT resurrect despite
+            //    `recovering` marker, must backfill `Row::Closed` into `store`, retire marker,
+            //    and prune `harness.json`.
+            let (tx2, _rx2) = async_channel::unbounded();
+            let restarted = sim(tx2, Some(file.clone()), Limits::default());
+            restarted.restore_with_authority(Some(&store), None);
+            assert!(restarted.get("bg-tomb-recover").is_none(), "tombstoned session must never resurrect even with recovering marker");
+            assert!(store.is_closed_committed("bg-tomb-recover")?, "store must receive backfilled Row::Closed");
+            assert!(!marker.exists(), "stale Restoring archive marker must be retired");
+            let pruned: Vec<Saved> = serde_json::from_slice(&std::fs::read(&file)?)?;
+            assert!(pruned.iter().all(|s| s.id != "bg-tomb-recover"), "closed session must be pruned from harness.json");
+            Ok(())
+        })
+    }
+
+    /// RT-Fix-2 (#5): `restore_archive_mode` refuses permanently closed sessions (store OR
+    /// `closed-sessions.log`) and retires their stale archive file; `end()` retires leftover
+    /// `<archive_dir>/<id>.json` even when `self.get(id)` is `None`.
+    #[test]
+    fn rt2_restore_archive_refuses_closed_and_end_retires_archive_when_not_live() -> anyhow::Result<()> {
+        crate::rt::block_on(async {
+            let dir = tempfile::tempdir()?;
+            let file = dir.path().join("harness.json");
+            let (_sdir, store) = crate::convo::store::scratch()?;
+            let (tx, _rx) = async_channel::unbounded();
+            let host = Host::keeping_in(
+                tx,
+                Some(file.clone()),
+                Limits::default(),
+                Arc::new(SimClock::new()),
+                Some(crate::convo::inbox::Source::Store(store.clone())),
+            );
+            // Case A: archived session later marked closed in store -> restore_archive refuses & retires file.
+            host.open(Some("arch-closed-store".into()), no_harness(dir.path()))?;
+            host.archive("arch-closed-store").await.map_err(anyhow::Error::msg)?;
+            let marker_a = host.archive_path("arch-closed-store").map_err(anyhow::Error::msg)?;
+            assert!(marker_a.exists() && host.get("arch-closed-store").is_none());
+            store.put(vec![crate::convo::rows::Row::Closed { session: "arch-closed-store".into(), at: 500 }]);
+            store.sync()?;
+            assert!(host.restore_archive("arch-closed-store").await.is_err(), "closed session must refuse restore_archive");
+            assert!(host.get("arch-closed-store").is_none());
+            assert!(!marker_a.exists(), "stale archive file must be retired on closed restore refusal");
+
+            // Case B: archived session (`get(id) == None`) ended directly via `host.end(id)` ->
+            // `<archive_dir>/<id>.json` MUST be retired even though no live session exists.
+            host.open(Some("arch-end-offline".into()), no_harness(dir.path()))?;
+            host.archive("arch-end-offline").await.map_err(anyhow::Error::msg)?;
+            let marker_b = host.archive_path("arch-end-offline").map_err(anyhow::Error::msg)?;
+            assert!(marker_b.exists() && host.get("arch-end-offline").is_none());
+            assert_eq!(host.end("arch-end-offline"), Ended::NotHere);
+            assert!(!marker_b.exists(), "Host::end must retire leftover archive file even when not live");
+            Ok(())
+        })
+    }
+
+    /// RT-Fix-2 (#9): `Host::move_out_signing` must NOT arm the 500ms `mark_dirty()` timer that
+    /// overwrites `harness.json` with `[]` before green promotes.
+    #[test]
+    fn rt2_move_out_signing_keeps_harness_json_intact_past_save_after() -> anyhow::Result<()> {
+        crate::rt::block_on(async {
+            let dir = tempfile::tempdir()?;
+            let file = dir.path().join("harness.json");
+            let clock = Arc::new(SimClock::new());
+            let clock_dyn: Arc<dyn kiln_seams::Clock> = clock.clone();
+            let (tx, _rx) = async_channel::unbounded();
+            let host = Host::with_clock(tx, Some(file.clone()), Limits::default(), clock_dyn);
+            host.open(Some("bg-keep".into()), no_harness(dir.path()))?;
+            host.save_checked()?;
+            let before: Vec<Saved> = serde_json::from_slice(&std::fs::read(&file)?)?;
+            assert_eq!(before.len(), 1);
+
+            let moved = host.move_out_signing(false, None).await.map_err(anyhow::Error::msg)?;
+            assert_eq!(moved.len(), 1);
+            assert!(host.get("bg-keep").is_none(), "session removed from active map");
+
+            // Advance the simulated clock well past `SAVE_AFTER` (500ms) and let any spawned timer task run.
+            clock.advance(Duration::from_secs(2));
+            crate::rt::sleep(Duration::from_millis(25)).await;
+            let after: Vec<Saved> = serde_json::from_slice(&std::fs::read(&file)?)?;
+            assert_eq!(after.len(), 1, "harness.json must remain intact before green promotes (must not be wiped to [])");
+            assert_eq!(after.first().map(|s| s.id.as_str()), Some("bg-keep"));
             Ok(())
         })
     }

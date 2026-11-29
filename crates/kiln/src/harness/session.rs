@@ -1271,9 +1271,15 @@ impl Sink {
             match crate::agent::journal_session_update(&manager, &store, s, epoch, &update).await {
                 Ok(crate::agent::SessionJournal::Fenced) => {
                     if matches!(update, Update::Closed) {
-                        // Bugbash #15 (M3): transient Raft custody loss during explicit close must
-                        // never swallow `Update::Closed`; persist local close tombstone and forward.
-                        store.put(vec![crate::convo::rows::Row::Closed { session: s.id.clone(), at: crate::util::now_ms() }]);
+                        // Bugbash #15 (M3) & RT-Fix-2 (#4): transient Raft custody loss during
+                        // explicit close must never swallow `Update::Closed`; persist local close
+                        // tombstone, submit durable close intent to conversation Raft (forwarding
+                        // to voters / leader), and let the update propagate.
+                        let at = crate::util::now_ms();
+                        store.put(vec![crate::convo::rows::Row::Closed { session: s.id.clone(), at }]);
+                        if let Err(e) = manager.propose_close(&s.id, at) {
+                            tracing::warn!(session = %s.id, error = %format!("{e:#}"), "forwarding fenced session close to conversation Raft failed");
+                        }
                         break;
                     }
                     return Ok(());

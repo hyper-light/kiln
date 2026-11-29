@@ -1443,6 +1443,9 @@ struct Dispatch {
     /// from it, and placement takes the measured report of the newest.
     warm: HashMap<String, (u64, kiln_ci::work::slots::WorkState)>,
     warm_seq: u64,
+    /// Runners for which we synthesized a minimal headroom sample because `HeadroomStatus` arrived
+    /// before the first `AgentMsg::Sample` (so subsequent alarm-clear also updates the scheduler).
+    synthesized_headroom_sample: std::collections::HashSet<String>,
 }
 
 fn now_ms() -> i64 {
@@ -1616,6 +1619,7 @@ pub fn spawn(hub: Arc<Hub>) {
             decisions: HashMap::new(),
             warm: HashMap::new(),
             warm_seq: 0,
+            synthesized_headroom_sample: std::collections::HashSet::new(),
         };
         // A test build's fault: the rebuild late, so the runners say hello first (W22-AC04).
         if let Some(late) = crate::runner::chaos::get().and_then(|c| c.rebuild_after) {
@@ -1700,6 +1704,7 @@ impl Dispatch {
                 Ok(())
             }
             Msg::RunnerLost { agent } => {
+                self.synthesized_headroom_sample.remove(&agent);
                 let cmds = self.sched.handle(Input::RunnerLost { runner: agent }, now_ms());
                 Box::pin(self.commands(cmds)).await;
                 Ok(())
@@ -1973,18 +1978,49 @@ impl Dispatch {
 
     /// A runner's latest sample, to the engine ([`sample_of`]), overlaid with its live headroom
     /// engine alarm / learned CPU budget (`Hub.headrooms`) so the scheduler routes away from
-    /// runners experiencing local pressure immediately.
+    /// runners experiencing local pressure immediately — even if `HeadroomStatus` arrives before
+    /// the runner's first `AgentMsg::Sample`.
     async fn runner_sample(&mut self, agent: &str) {
         // With headroom off, runners are placed as before their samples (W05-R03).
         if !self.hub.cfg.ci.scheduler.headroom {
             return;
         }
+        let pressure = self.hub.headrooms.pressure(agent);
+        let strained = pressure.alarmed || pressure.pressure_pm > 1_000 || pressure.cpu_budget_milli.is_some();
+        let mut had_host_sample = false;
         let sample = {
             let g = self.hub.agents.load();
-            g.get(agent).and_then(|a| a.sample.as_ref().map(|s| sample_of(s, a.facts.as_deref())))
+            g.get(agent).and_then(|a| {
+                if let Some(s) = a.sample.as_ref() {
+                    had_host_sample = true;
+                    Some(sample_of(s, a.facts.as_deref()))
+                } else if strained || self.synthesized_headroom_sample.contains(agent) {
+                    let cpus = a.facts.as_ref().map_or_else(
+                        || a.slots.max(1),
+                        |f| if f.cpu.threads > 0 { f.cpu.threads } else { f.cpu.cores.max(a.slots.max(1)) },
+                    );
+                    let mem_total = a.facts.as_ref().map_or(0, |f| f.mem.total);
+                    let work = a.facts.as_ref().and_then(|f| f.work.as_ref());
+                    Some(kiln_ci::sched::state::Sample {
+                        cpus,
+                        busy: 0.0,
+                        load1: 0.0,
+                        mem_total,
+                        mem_used: 0,
+                        io_full: work.and_then(|w| w.io_full),
+                        mem_full: work.and_then(|w| w.mem_full),
+                    })
+                } else {
+                    None
+                }
+            })
         };
+        if had_host_sample || !strained {
+            self.synthesized_headroom_sample.remove(agent);
+        } else if sample.is_some() {
+            self.synthesized_headroom_sample.insert(agent.to_owned());
+        }
         let Some(mut sample) = sample else { return };
-        let pressure = self.hub.headrooms.pressure(agent);
         if pressure.alarmed {
             sample.busy = 1.0;
         } else if pressure.pressure_pm > 1_000 {
@@ -2003,6 +2039,7 @@ impl Dispatch {
     }
 
     async fn runner_up(&mut self, agent: &str, running: &[String]) {
+        self.synthesized_headroom_sample.remove(agent);
         let Some(a) = self.hub.agents.load().get(agent).cloned() else { return };
         let view = runner_view(&self.hub, &a);
         // Legs this runner was running that it no longer has were lost.
@@ -4933,6 +4970,7 @@ mod tests {
             decisions: std::collections::HashMap::new(),
             warm: std::collections::HashMap::new(),
             warm_seq: 0,
+            synthesized_headroom_sample: std::collections::HashSet::new(),
         }
     }
 
@@ -5712,5 +5750,58 @@ mod tests {
         anyhow::ensure!(h.kept.load().len() == 8 * 200);
         anyhow::ensure!((0..8).all(|t| h.kept_by(&format!("l{t}-199"), &format!("m{t}"))));
         Ok(())
+    }
+
+    /// RT-Fix-2 (#10b): when `HeadroomStatus` arrives BEFORE the runner's first `AgentMsg::Sample`
+    /// (`sample.is_none()`), `runner_sample` must synthesize a minimal sample carrying the alarm
+    /// (instead of dropping it) and clear cleanly when the alarm recovers prior to `AgentMsg::Sample`.
+    #[test]
+    fn rt2_pre_sample_headroom_alarm_is_preserved_and_clears_cleanly() -> anyhow::Result<()> {
+        crate::rt::block_on(async {
+            let hub = crate::hub::tests::scratch_hub_with(|c| c.ci.scheduler.headroom = true).await?;
+            crate::hub::tests::join_runner(&hub, 1, "early-hot", crate::proto::CAP_HEADROOM);
+            hub.instances.update(|i| i.set_build(1, "test".into(), crate::proto::CAP_REACH | crate::proto::CAP_CI2));
+            let mut r = crate::hub::tests::live_runner("early-hot", "linux", "x86_64");
+            r.labels = vec!["pool".into()];
+            r.slots = 4;
+            r.sample = None;
+            r.facts = Some(Box::new(kiln_ci::facts::RunnerFacts {
+                os: "linux".into(),
+                arch: "x86_64".into(),
+                cpu: kiln_ci::facts::Cpu { cores: 8, threads: 8, ..Default::default() },
+                mem: kiln_ci::facts::Mem { total: 32 << 30, ..Default::default() },
+                ..Default::default()
+            }));
+            hub.put_agent(r);
+
+            let mut d = dispatcher(&hub);
+            d.handle(super::Msg::RunnerUp { agent: "early-hot".into(), running: Vec::new() }).await;
+            d.handle(super::Msg::RunnerFacts { agent: "early-hot".into() }).await;
+            assert!(d.sched.headroom("early-hot").is_none(), "no sample recorded yet");
+            assert!(!d.synthesized_headroom_sample.contains("early-hot"));
+
+            // Headroom alarm arrives BEFORE any AgentMsg::Sample (`a.sample` is still `None`).
+            crate::headroom::control::on_status(&hub, 1, "early-hot", r#"{"active_alarmed":true,"cpu_budget":1.0,"wanted_cpu":8.0}"#.into());
+            d.handle(super::Msg::RunnerSample { agent: "early-hot".into() }).await;
+            assert!(
+                d.sched.headroom("early-hot").is_some_and(|h| h.cpus == 0.0),
+                "pre-sample headroom alarm must push synthesized sample with 0 free CPUs: {:?}",
+                d.sched.headroom("early-hot")
+            );
+            assert!(d.synthesized_headroom_sample.contains("early-hot"), "synthesized sample must be tracked while alarmed");
+
+            // Headroom alarm clears STILL before any AgentMsg::Sample arrives.
+            crate::headroom::control::on_status(&hub, 1, "early-hot", r#"{"active_alarmed":false}"#.into());
+            d.handle(super::Msg::RunnerSample { agent: "early-hot".into() }).await;
+            assert!(
+                d.sched.headroom("early-hot").is_some_and(|h| (h.cpus - 8.0).abs() < 1e-6),
+                "pre-sample headroom recovery must restore full CPU headroom: {:?}",
+                d.sched.headroom("early-hot")
+            );
+            assert!(!d.synthesized_headroom_sample.contains("early-hot"), "synthesized sample tracking must clear on recovery");
+
+            hub.shutdown.cancel();
+            Ok(())
+        })
     }
 }

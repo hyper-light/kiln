@@ -448,7 +448,9 @@ impl Turso {
                         }
                     };
                     // What the copy dropped is gone from it already: nothing to drop here.
-                    if !ours || matches!(c.row, Row::Reset { .. } | Row::RecordReset { .. }) {
+                    // Always admit `Row::Closed` tombstones even for sessions this store already
+                    // knows so mirror restores propagate permanent closes monotonically.
+                    if (!ours && !is_close) || matches!(c.row, Row::Reset { .. } | Row::RecordReset { .. }) {
                         took.left += 1;
                         continue;
                     }
@@ -457,12 +459,16 @@ impl Turso {
                     std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
                     std::collections::hash_map::Entry::Vacant(e) => e.insert((t.epoch_of(session)?, false)),
                 };
-                // A former writer's rows (it moved on elsewhere) never count again.
-                if c.epoch < *current {
+                // A former writer's non-close rows (it moved on elsewhere) never count again;
+                // monotonic `Row::Closed` tombstones always apply regardless of epoch so a close
+                // emitted at epoch 0 still closes a higher-epoch mirror or fed replica.
+                if !is_close && c.epoch < *current {
                     took.fenced += 1;
                     continue;
                 }
-                *accepted = true;
+                if c.epoch >= *current {
+                    *accepted = true;
+                }
                 if c.epoch > *current {
                     // Its new writer, from here on: said before its rows (it may be new here).
                     t.rev += 1;
@@ -4360,6 +4366,62 @@ mod tests {
         assert!(closed_ids.contains(&"s1") && closed_ids.contains(&"s2"), "changes must emit closed_sessions tombstones: {closed_ids:?}");
         b.take("a", None, 0, &batch)?;
         assert!(b.is_closed("s1")? && b.is_closed("s2")?, "peer must hold synced tombstones");
+        Ok(())
+    }
+
+    #[test]
+    fn rt2_take_and_take_copy_exempt_row_closed_from_epoch_fence() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut fed = Turso::open(&dir.path().join("fed.db"))?;
+        let mut copy_dst = Turso::open(&dir.path().join("copy.db"))?;
+        let open_e1 = |id: &str| Row::Session {
+            session: id.into(),
+            info: Some(format!(r#"{{"id":"{id}","target":"agent:new-box"}}"#)),
+            meta: None,
+            state: None,
+            changes: None,
+            epoch: Some(1),
+            open: true,
+            at: 100,
+        };
+        fed.apply(&[open_e1("s-fed"), Row::Machine { session: "s-fed".into(), machine: "new-box".into() }])?;
+        copy_dst.apply(&[open_e1("s-copy"), Row::Machine { session: "s-copy".into(), machine: "new-box".into() }])?;
+        assert!(!fed.is_closed("s-fed")?);
+        assert!(!copy_dst.is_closed("s-copy")?);
+
+        // Live feed delivers `Row::Closed` at epoch 0 against a replica already at epoch 1:
+        // must close monotonically without overwriting machine or lowering epoch.
+        let fed_batch = Changes {
+            rows: vec![Change { rev: 1, epoch: 0, row: Row::Closed { session: "s-fed".into(), at: 900 } }],
+            upto: 1,
+        };
+        let took = fed.take("old-peer", Some("old-box"), 0, &fed_batch)?;
+        assert_eq!(took.fenced, 0, "Row::Closed must never be fenced by lower epoch: {took:?}");
+        assert_eq!(took.applied, 1, "Row::Closed must apply: {took:?}");
+        assert!(fed.is_closed("s-fed")?, "fed replica must be closed");
+        let kept_fed = fed.kept("s-fed", 10)?.ok_or_else(|| anyhow::anyhow!("s-fed missing"))?;
+        assert_eq!(kept_fed.closed_at, Some(900));
+        assert_eq!(fed.epoch_of("s-fed")?, 1, "epoch must stay 1");
+        let mut machine = None;
+        let mut stmt = fed.prepare("SELECT machine FROM sessions WHERE id=?1")?;
+        fed.run(&mut stmt, &[Value::from_text("s-fed")], |r| {
+            machine = r.get::<String>(0).ok();
+            Ok(())
+        })?;
+        assert_eq!(machine.as_deref(), Some("new-box"), "lower-epoch close must not overwrite machine");
+
+        // Mirror copy restore (`take_copy`) delivers `Row::Closed` at epoch 0 for an already-known
+        // session at epoch 1: must also close monotonically instead of being dropped by `!ours` or epoch fence.
+        let copy_batch = Changes {
+            rows: vec![Change { rev: 1, epoch: 0, row: Row::Closed { session: "s-copy".into(), at: 950 } }],
+            upto: 1,
+        };
+        let took_copy = copy_dst.take_copy("mirror/m1", 0, &copy_batch)?;
+        assert_eq!(took_copy.fenced, 0, "take_copy must not epoch-fence Row::Closed: {took_copy:?}");
+        assert_eq!(took_copy.left, 0, "take_copy must not drop Row::Closed on !ours: {took_copy:?}");
+        assert_eq!(took_copy.applied, 1, "take_copy must apply Row::Closed: {took_copy:?}");
+        assert!(copy_dst.is_closed("s-copy")?, "copy replica must be closed");
+        assert_eq!(copy_dst.kept("s-copy", 10)?.and_then(|k| k.closed_at), Some(950));
         Ok(())
     }
 }

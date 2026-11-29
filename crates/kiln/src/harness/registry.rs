@@ -3400,18 +3400,22 @@ impl Registry {
             None => (None, None),
         };
         // A session held closed (its close came before its announcement, or it was closed before a
-        // server restart) gets no copy again (HARNESS-4 / Bugbash #15 / P1-3); evaluate BEFORE
-        // writing to the conversation store so a stale Open never clears `closed_at` on disk and
-        // resurrects a closed session.
-        let durable_closed = matches!(u, Update::Open { .. })
+        // server restart) gets no copy again (HARNESS-4 / Bugbash #15 / P1-3 / RT-Fix-2): evaluate
+        // BEFORE writing to the conversation store so a stale Open/State/Events never clears
+        // `closed_at` on disk or resurrects a closed session, and fence the runner with HarnessClose.
+        let durable_closed = !matches!(u, Update::Closed | Update::Archived)
             && s.get(id).is_none()
             && (s.is_tombstoned(id)
-                || self.convo.as_ref().is_some_and(|st| st.kept_committed(id, 0).ok().flatten().is_some_and(|k| k.closed_at.is_some())));
+                || crate::bluegreen::is_closed_tombstone(&hub.cfg.server.data_dir, id)
+                || self.convo.as_ref().is_some_and(|st| {
+                    st.is_closed_committed(id).unwrap_or(false)
+                        || st.kept_committed(id, 0).ok().flatten().is_some_and(|k| k.closed_at.is_some())
+                }));
         if durable_closed {
             s.mark_tombstone(id);
         }
         let held = s.closed_open(id, &from, &u) || durable_closed;
-        if held && matches!(u, Update::Open { .. }) && let Location::Machine(machine) = &from {
+        if held && !matches!(u, Update::Closed | Update::Archived) && let Location::Machine(machine) = &from {
             hub.command_soon(machine, &ServerMsg::HarnessClose { session: id.to_owned() }).log_when_answered(crate::hub::LOG_WITHIN);
         }
         // Its row's writing, timed: a state's and a meta's part of what writing them out takes (learned below). What's learned
@@ -3563,8 +3567,8 @@ impl Registry {
         let mut write: Option<(String, Location)> = None;
         let mut took_written = false;
         let Some((m, catalogs)) = s.copy_and_catalogs(id) else {
-            // Its events are stored all the same, as they were before a copy took them.
-            if let Some(store) = store.filter(|_| matches!(u, Update::Events { .. })) {
+            // Its events are stored all the same, as they were before a copy took them (unless tombstoned).
+            if !held && let Some(store) = store.filter(|_| matches!(u, Update::Events { .. })) {
                 store.send(id, &u);
             }
             // Bugbash #15 (M1b): late `Update::Closed` when no copy exists must still clear
@@ -3578,6 +3582,7 @@ impl Registry {
                 }
                 super::archive::closed(hub, id);
                 super::attention::forget(id);
+                super::attention::purge_archive_soon(hub, id);
                 goals_ended(hub, id);
             } else if matches!(u, Update::Archived) {
                 self.release_move_claim_soon(hub, id);
@@ -4001,6 +4006,7 @@ impl Registry {
             self.asked.forget(id);
             if gone {
                 super::archive::closed(hub, id);
+                super::attention::purge_archive_soon(hub, id);
             }
             super::attention::forget(id);
             hub.emit(&crate::wire::events::ServerEvent::HarnessClosed { id: id.to_string() });
@@ -6117,7 +6123,8 @@ impl Registry {
         // plan 01a1a87b2cec step 3).
         let in_place = from_name == to;
         let legacy = self.session_consensus().map_err(|e| e.to_string())?.is_none();
-        let (mut pkg, timeline) = crate::rt::blocking(move || crate::convo::resume::package_for(&st, &i, &f, cwd.as_deref(), (&from_shown, &to_shown), in_place).map(|mut p| {
+        let data_dir = hub.cfg.server.data_dir.clone();
+        let (mut pkg, timeline) = crate::rt::blocking(move || crate::convo::resume::package_for_in(&st, Some(&data_dir), &i, &f, cwd.as_deref(), (&from_shown, &to_shown), in_place).map(|mut p| {
             if legacy { p.state.epoch = p.state.epoch.max(former_epoch); }
             let t = crate::custody::timeline(&i, p.state.epoch, &p.events);
             (p, t)
@@ -6305,11 +6312,28 @@ impl Registry {
             self.streams.forget(hub, id).await;
             self.opened.forget(id);
             self.asked.forget(id);
+            let close_at = crate::util::now_ms();
             if let Some(store) = &self.convo {
-                store.put(vec![crate::convo::rows::Row::Closed { session: id.to_owned(), at: crate::util::now_ms() }]);
+                store.put(vec![crate::convo::rows::Row::Closed { session: id.to_owned(), at: close_at }]);
+            }
+            if let Err(e) = crate::bluegreen::record_closed_tombstone(&hub.cfg.server.data_dir, id) {
+                tracing::warn!(session = %id, error = %e, "could not record per-machine close tombstone");
+            }
+            // RT-Fix-2 (#4): always propose `Row::Closed` into the session's Raft group so an
+            // offline owner's Raft peers commit close instead of winning failover and resurrecting it.
+            let consensus = self
+                .session_consensus()
+                .ok()
+                .flatten()
+                .or_else(|| crate::convo::raft::global().filter(|mgr| mgr.status(id).is_some()));
+            if let Some(mgr) = consensus
+                && let Err(e) = mgr.propose_close(id, close_at)
+            {
+                tracing::warn!(session = %id, error = %format!("{e:#}"), "could not propose close into conversation Raft group");
             }
             super::archive::closed(hub, id);
             super::attention::forget(id);
+            super::attention::purge_archive(hub, id).await;
             // Its goal stack with it, and what it held as another stack's subagent back there (`crate::goals::forget`),
             // whoever closed it (its port, not kiln's own end of it, which forgets it too).
             if let Err(e) = crate::goals::forget(hub, id).await {
@@ -10349,6 +10373,70 @@ mod tests {
             anyhow::ensure!(hub.harness.info(&info.id).map(|i| i.name) == Some("My Custom Name".to_owned()));
             hub.harness.ingest(&Location::Machine("box1".into()), &info.id, Update::Closed).await;
             anyhow::ensure!(!hub.harness.names.load().contains_key(&info.id), "close must remove custom name");
+            Ok(())
+        })
+    }
+
+    /// RT-Fix-2 (#3 & #4): closing a Raft-managed session via `Registry::close` while its runner
+    /// is offline proposes `Row::Closed` into `self.session_consensus()`, records the durable
+    /// `closed-sessions.log` tombstone, and fences late reconnecting updates (`Open` or `State`)
+    /// with `ServerMsg::HarnessClose`.
+    #[test]
+    fn rt2_registry_close_while_offline_proposes_raft_close_and_fences_late_updates() -> anyhow::Result<()> {
+        crate::rt::block_on(async {
+            let wal_dir = tempfile::tempdir()?;
+            let hub = crate::hub::tests::scratch_hub().await?;
+            let convo = hub.harness.convo.clone().ok_or_else(|| anyhow::anyhow!("missing convo store"))?;
+            let mgr = crate::convo::raft::Manager::open("server-node", wal_dir.path(), Some(convo.clone()))?;
+            hub.harness.bind_session_consensus(&mgr)?;
+
+            let sid = "s-raft-offline-close";
+            mgr.open_leader(sid, 1, Vec::new())?;
+            anyhow::ensure!(mgr.flush(std::time::Duration::from_secs(5)), "raft open_leader flush");
+
+            hub.put_agent(crate::hub::tests::live_runner("box-off", "linux", "x86_64"));
+            let info = Info { id: sid.into(), kind: "claude".into(), name: "Raft".into(), target: "agent:box-off".into(), ..Info::default() };
+            hub.harness.ingest(&Location::Machine("box-off".into()), sid, Update::Open { info: Box::new(info.clone()), since: None }).await;
+            hub.agents.update(|a| {
+                if let Some(r) = a.get_mut("box-off") {
+                    Arc::make_mut(r).connected = false;
+                }
+            });
+
+            anyhow::ensure!(hub.harness.close(&hub, sid).await, "close returns true");
+            anyhow::ensure!(crate::bluegreen::is_closed_tombstone(&hub.cfg.server.data_dir, sid), "bluegreen tombstone recorded");
+
+            // Wait for the Raft group to commit `Row::Closed` and retire.
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            loop {
+                let _ = mgr.flush(std::time::Duration::from_secs(1));
+                let _ = convo.sync();
+                if convo.is_closed_committed(sid)? && mgr.is_closed_or_terminal(sid) {
+                    break;
+                }
+                anyhow::ensure!(std::time::Instant::now() < deadline, "Registry::close must commit Row::Closed into Raft group");
+                crate::rt::sleep(std::time::Duration::from_millis(15)).await;
+            }
+
+            // Reconnecting runner sending a late `Update::State` (not even `Open`) must be fenced with HarnessClose.
+            crate::hub::tests::join_runner(&hub, 7, "box-off", crate::proto::CAP_WIRE);
+            hub.cmds.ask(|c| c.connected(7)).await;
+            anyhow::ensure!(hub.cmds.ask(|c| c.waiting()).await == Some(0));
+            hub.harness
+                .ingest(&Location::Machine("box-off".into()), sid, Update::State { state: Box::new(State::default()) })
+                .await;
+            hub.harness.applied(sid).await;
+            anyhow::ensure!(hub.harness.info(sid).is_none(), "closed session must remain absent");
+            let fence_deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            let mut fenced = false;
+            while std::time::Instant::now() < fence_deadline {
+                if hub.cmds.ask(|c| c.waiting()).await.unwrap_or(0) > 0 {
+                    fenced = true;
+                    break;
+                }
+                crate::rt::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            anyhow::ensure!(fenced, "late Update::State for tombstoned session must fence runner with HarnessClose");
             Ok(())
         })
     }

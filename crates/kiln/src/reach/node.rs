@@ -1085,10 +1085,29 @@ pub fn start(cfg: Config) -> anyhow::Result<(Handle, crate::memory::queue::Recei
         node.place_open().await;
         node.keeper_open().await;
         node.timers();
+        let mut last_headroom_seq = crate::headroom::pressure().seq;
         loop {
-            let first = futures::select_biased! {
-                m = net_rx.recv().fuse() => m,
-                m = rx.recv().fuse() => m,
+            let first = if sensing {
+                let mut headroom_listen = std::pin::pin!(crate::headroom::pressure_changed().fuse());
+                let now_seq = crate::headroom::pressure().seq;
+                if now_seq != last_headroom_seq {
+                    last_headroom_seq = now_seq;
+                    Ok(In::Woke)
+                } else {
+                    futures::select_biased! {
+                        m = net_rx.recv().fuse() => m,
+                        m = rx.recv().fuse() => m,
+                        () = headroom_listen => {
+                            last_headroom_seq = crate::headroom::pressure().seq;
+                            Ok(In::Woke)
+                        }
+                    }
+                }
+            } else {
+                futures::select_biased! {
+                    m = net_rx.recv().fuse() => m,
+                    m = rx.recv().fuse() => m,
+                }
             };
             let Ok(first) = first else { return };
             // Whatever else is waiting, then everything said goes out together: many messages per
@@ -4528,5 +4547,77 @@ mod tests {
         assert_eq!(commit_retry(Duration::from_secs(40), 2), most, "at most sixty seconds");
         assert_eq!(commit_retry(Duration::ZERO, 1), Duration::from_nanos(1), "below the clock's resolution: that resolution");
         assert_eq!(commit_retry(took, u32::MAX), most, "a long run of refusals stays at the most");
+    }
+
+    /// RT-Fix-2 (#8): headroom pressure alarm/recovery transitions wake a sensing reach node via
+    /// `headroom::pressure_changed()` -> `In::Woke` -> immediate `Placer::settle` + `Offers` emission.
+    #[test]
+    fn rt2_headroom_pressure_changed_wakes_sensing_reach_node() -> anyhow::Result<()> {
+        crate::rt::block_on(async {
+            let dir = tempfile::tempdir()?;
+            let mirrors = dir.path().join("mirrors");
+            std::fs::create_dir_all(&mirrors)?;
+            // Reset headroom pressure to calm before starting so the alarm transition is guaranteed.
+            crate::headroom::set_pressure_for_tests(crate::headroom::Pressure::default());
+            let cfg = Config {
+                name: "headroom-wake-test".into(),
+                dir: dir.path().join("reach"),
+                accept: true,
+                mirrors,
+                using: Arc::default(),
+                adopt: None,
+                adopt_policy: crate::harness::moving::stream::StoragePolicy::Off,
+                objects: None,
+                sense: true,
+                on_battery: kiln_ci::pace::power::OnBattery::default(),
+                place: kiln_ci::place::runner::Settings::default(),
+                version: super::wire::VERSION,
+                root: Vec::new(),
+                capacity: None,
+                harness_send: None,
+                convo_raft: None,
+                sessions_only: false,
+                session_executor: true,
+                direct_quic: false,
+            };
+            let (handle, out_rx) = start(cfg)?;
+            // Enable server offers + connected state so settle emits `AgentMsg::Offers` on wakeup.
+            let _ = handle.net.try_send(In::Server(true));
+            let _ = handle.net.try_send(In::Offers(true));
+            let _ = handle.net.try_send(In::LocalFacts(Box::new(kiln_ci::facts::RunnerFacts {
+                os: std::env::consts::OS.to_owned(),
+                arch: std::env::consts::ARCH.to_owned(),
+                cpu: kiln_ci::facts::Cpu { cores: 8, threads: 8, ..Default::default() },
+                mem: kiln_ci::facts::Mem { total: 16 << 30, ..Default::default() },
+                ..Default::default()
+            })));
+            // Drain initial startup messages before triggering headroom alarm.
+            crate::rt::sleep(Duration::from_millis(50)).await;
+            while out_rx.try_recv().is_ok() {}
+
+            // Trigger a headroom alarm transition: `headroom::pressure_changed()` must wake the
+            // node task immediately and trigger an `AgentMsg::Offers` emission reflecting strain.
+            crate::headroom::set_pressure_for_tests(crate::headroom::Pressure {
+                alarmed: true,
+                cpu_pressure_pm: 1_500,
+                cpu_budget_milli: 2_000,
+                ..crate::headroom::Pressure::default()
+            });
+            let woke = crate::rt::timeout(Duration::from_secs(5), async {
+                loop {
+                    match out_rx.recv().await {
+                        Ok(AgentMsg::Offers { .. }) => return true,
+                        Ok(_) => continue,
+                        Err(_) => return false,
+                    }
+                }
+            })
+            .await
+            .unwrap_or(false);
+            // Restore calm state so sibling tests see clean global pressure.
+            crate::headroom::set_pressure_for_tests(crate::headroom::Pressure::default());
+            anyhow::ensure!(woke, "headroom pressure alarm transition must wake sensing reach node and emit updated Offers");
+            Ok(())
+        })
     }
 }

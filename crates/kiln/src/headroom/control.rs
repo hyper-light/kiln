@@ -131,6 +131,19 @@ impl Headrooms {
         v
     }
 
+    /// Clear transient live pressure for a disconnected or freshly reconnecting runner while
+    /// keeping its admin-configured settings intact.
+    pub fn clear_pressure(&self, runner: &str) {
+        if let Some(e) = self.inner.lock().get_mut(runner) {
+            e.pressure = Pressure::default();
+            e.status = None;
+            e.status_at = 0;
+        }
+        self.pressures.update(|m| {
+            m.remove(runner);
+        });
+    }
+
     /// Forget a runner (it was forgotten itself).
     pub async fn forget(&self, store: &crate::store::Store, runner: &str) {
         self.inner.lock().remove(runner);
