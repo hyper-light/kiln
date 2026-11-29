@@ -418,6 +418,7 @@ mod imp {
         let d = dir();
         let bin_dir = crate::install::bin_path(false).parent().map(Path::to_path_buf).unwrap_or_default();
         let launchers = crate::config::default_data_dir().join("launcher");
+        let versions = crate::config::default_data_dir().join("agent").join("versions");
         let script = d.join("resign");
         let body = format!(
             r#"#!/bin/sh
@@ -428,9 +429,9 @@ pw=$(cat "{pass}" 2>/dev/null) || exit 0
 /usr/bin/security unlock-keychain -p "$pw" "$kc" 2>/dev/null || exit 0
 id=$(/usr/bin/security find-identity -v -p codesigning "$kc" 2>/dev/null | /usr/bin/awk '/{name}/ {{print $2; exit}}')
 [ -n "$id" ] || exit 0
-for f in "{bin}" "{launchers}"/*; do
+for f in "{bin}" "{launchers}"/* "{versions}"/*/kiln; do
   [ -f "$f" ] && [ -x "$f" ] || continue
-  case "$f" in *.new.*|*.signing.*|*.kiln-build) continue ;; esac
+  case "$f" in *.new.*|*.part|*.signing.*|*.kiln-build) continue ;; esac
   /usr/bin/codesign -dvv "$f" 2>&1 | /usr/bin/grep -q "^Authority={name}" && continue
   tmp="$f.signing.$$"
   # The build it was handed out as (the start of its SHA-256 before signing), beside it as signed,
@@ -448,6 +449,7 @@ done
             name = NAME,
             bin = crate::install::bin_path(false).display(),
             launchers = launchers.display(),
+            versions = versions.display(),
             ident = IDENTIFIER,
         );
         let log = d.join("resign.log");
@@ -457,11 +459,12 @@ done
             "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n\
              <plist version=\"1.0\"><dict><key>Label</key><string>{WATCHER}</string>\
              <key>ProgramArguments</key><array><string>/bin/sh</string><string>{}</string></array>\
-             <key>WatchPaths</key><array><string>{}</string><string>{}</string></array>\
+             <key>WatchPaths</key><array><string>{}</string><string>{}</string><string>{}</string></array>\
              <key>RunAtLoad</key><true/><key>StandardOutPath</key><string>{}</string><key>StandardErrorPath</key><string>{}</string></dict></plist>\n",
             script.display(),
             bin_dir.display(),
             launchers.display(),
+            versions.display(),
             log.display(),
             log.display(),
         );

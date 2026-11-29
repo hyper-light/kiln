@@ -8973,10 +8973,7 @@ pub(crate) mod tests {
             // 5. Both older runners can still be upgraded to the newest release commit.
             let target = crate::fleet::refresh(&hub).await.ok_or_else(|| anyhow::anyhow!("fleet target not resolved"))?;
             anyhow::ensure!(target.commit == history.head, "expected fleet target {}, got {}", history.head, target.commit);
-            let mut elf = vec![0u8; 2 << 20];
-            if let Some(magic) = elf.get_mut(..4) {
-                magic.copy_from_slice(b"\x7fELF");
-            }
+            let elf = crate::updates::fake_executable_for("x86_64-unknown-linux-musl", 0, usize::try_from(crate::updates::MIN_BINARY)?);
             let mut arriving = crate::updates::Arriving::new(&crate::updates::arriving_dir(&hub))?;
             arriving.write(&elf)?;
             let bin = crate::updates::keep_built(&hub, "x86_64-unknown-linux-musl", &arriving.done()?, "new", &history.head).await?;

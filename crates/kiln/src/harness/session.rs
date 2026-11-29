@@ -2138,7 +2138,6 @@ impl Session {
         let _ = self.ctl.try_send(Ctl::Close);
     }
 
-    #[cfg(any(unix, test))]
     pub(crate) async fn publish_owned_change(&self)->Result<(),String>{
         self.ctl.send(Ctl::OwnedChanged).await.map_err(|_|"the owning session stopped publishing state".to_owned())
     }
@@ -2163,6 +2162,25 @@ impl Session {
             && state.approvals.is_empty() && !state.tasks.iter().any(|task|task.live())
             && state.pause.is_none() && state.room_wait.is_none() && state.frozen.is_none()
             && state.switching.is_none() && !state.manual_resume && !core.hold
+    }
+
+    /// Whether this session has reached a clean turn boundary with all staged/retained/receipt
+    /// inputs flushed and no live owned-reach runs remaining (Part 3 pre-handover quiesce).
+    pub(crate) fn quiesced_for_handover(&self) -> bool {
+        if self.turn_open.load(Ordering::Acquire) {
+            return false;
+        }
+        let core = self.core.lock();
+        let idle = !matches!(core.state.status, Status::Running | Status::Starting);
+        let flushed = core.input_stages.is_empty() && core.input_retained.is_empty() && core.input_receipts.is_empty();
+        drop(core);
+        idle && flushed && self.owned_reach.lock().is_empty()
+    }
+
+    /// Cleanly stop any remaining owned-reach runs before handover so they are drained rather than
+    /// marked lost when the runner process switches.
+    pub(crate) fn drain_owned_reach(&self) {
+        self.stop_owned_reach(None);
     }
 
     fn stop_owned_reach(&self, task:Option<&str>){

@@ -553,11 +553,11 @@ enum Ev {
     /// What headroom decides changed (docs/headroom.md).
     Headroom,
     /// A blue/green upgrade step done off the loop (`crate::bluegreen`).
-    #[cfg(unix)]
     Bg(Bg),
     /// A server frame about something another runner process of this machine handed over (or a
-    /// rollback took back), handled as if the server had sent it here.
-    Forwarded(Vec<u8>),
+    /// rollback took back), handled as if the server had sent it here; optional `done` fires once
+    /// processed so green can emit synchronous `Frame::ForwardAck`.
+    Forwarded(Vec<u8>, Option<futures::channel::oneshot::Sender<()>>),
     /// A test build's fault: the connection drops (W22-AC04).
     ChaosDrop,
     /// A gap in the server's commands it asked for is still there: it asks again.
@@ -582,7 +582,7 @@ fn in_kind(ev: &Ev) -> crate::route_latency::InKind {
     use crate::route_latency::InKind;
     match ev {
         Ev::Net(Some(NetEvent::Frame { kind, lane, data, .. })) => crate::wire::fan::peek_server(*kind, *lane, data).1,
-        Ev::Forwarded(data) | Ev::Deferred(_, _, data) => crate::wire::fan::peek_server(Kind::Control, LANE_CONTROL, data).1,
+        Ev::Forwarded(data, _) | Ev::Deferred(_, _, data) => crate::wire::fan::peek_server(Kind::Control, LANE_CONTROL, data).1,
         Ev::Routed(r) => match &r.ev {
             NetEvent::Frame { kind, lane, data, .. } => crate::wire::fan::peek_server(*kind, *lane, data).1,
             _ => InKind::Link,
@@ -598,7 +598,6 @@ enum HarnessApplied {
     Inbox(String, crate::harness::core::Update, Instant),
     Command { reply: Option<(String, u64)>, result: Result<(), (crate::wire::channel::Refusal, String)> },
     Native(NativePrepared),
-    #[cfg(unix)]
     LegacyPromotion(Result<(), crate::harness::inbox::PromotionError>),
 }
 type HarnessOperations=futures::stream::FuturesUnordered<futures::future::BoxFuture<'static,HarnessApplied>>;
@@ -607,18 +606,15 @@ async fn next_harness_operation(operations:&mut HarnessOperations)->HarnessAppli
     match operations.next().await{Some(answer)=>answer,None=>futures::future::pending().await}
 }
 
-#[cfg(unix)]
 #[derive(Clone, Copy)]
 enum LegacyCause { Observe, Promoted }
 
-#[cfg(unix)]
 impl LegacyCause {
     fn joined(self, other: Self) -> Self { if matches!(self, Self::Promoted) || matches!(other, Self::Promoted) { Self::Promoted } else { Self::Observe } }
 }
 
 /// One metadata operation in the existing owner. A failed promotion keeps its actual event
 /// until another real connection/identity event retries it; bookkeeping never self-retries.
-#[cfg(unix)]
 #[derive(Default)]
 enum LegacyProgress {
     #[default]
@@ -627,7 +623,6 @@ enum LegacyProgress {
     Held(LegacyCause),
 }
 
-#[cfg(unix)]
 impl LegacyProgress {
     fn request(&mut self, host: Option<&Arc<crate::harness::host::Host>>, operations: &mut HarnessOperations, tx: &crate::memory::queue::Sender<Bg>, cause: LegacyCause) {
         let cause = match self {
@@ -648,7 +643,6 @@ impl LegacyProgress {
     }
 }
 
-#[cfg(unix)]
 async fn legacy_promotion_progress(host: &Arc<crate::harness::host::Host>, cause: LegacyCause, tx: &crate::memory::queue::Sender<Bg>) -> Result<(), crate::harness::inbox::PromotionError> {
     let mut after = None;
     let mut first_error = None;
@@ -659,7 +653,6 @@ async fn legacy_promotion_progress(host: &Arc<crate::harness::host::Host>, cause
     first_error.map_or(Ok(()), Err)
 }
 
-#[cfg(unix)]
 async fn legacy_session_progress(host: &Arc<crate::harness::host::Host>, session: &str, mut promotion: crate::harness::inbox::Promotion, cause: LegacyCause, tx: &crate::memory::queue::Sender<Bg>) -> Result<(), crate::harness::inbox::PromotionError> {
     use crate::harness::inbox::{PromotionError, PromotionPhase};
     if promotion.phase == PromotionPhase::Active && !host.legacy_recovery_pending(session, promotion.from_epoch, promotion.to_epoch).await? { return Ok(()); }
@@ -679,30 +672,24 @@ async fn legacy_session_progress(host: &Arc<crate::harness::host::Host>, session
     Ok(())
 }
 
-#[cfg(unix)]
 type PreparedSessions = Vec<(crate::harness::host::Saved, Option<Box<crate::harness::session::Handed>>, Option<serde_json::Value>)>;
 
-#[cfg(unix)]
-struct BlueGreenReady { job: String, conn: Arc<crate::bluegreen::Conn>, instance: String, custody: bool, role: Option<String>, relays: bool, stores: bool, mail: bool }
+struct BlueGreenReady { job: String, conn: Arc<crate::bluegreen::Conn>, instance: String, custody: bool, role: Option<String>, relays: bool, stores: bool, mail: bool, forward_ack: bool }
 
 enum NativePreparation {
-    #[cfg(unix)]
     BlueGreen { ready: BlueGreenReady, machine: String },
     InPlace { exe: PathBuf, mtime: Option<std::time::SystemTime> },
-    #[cfg(unix)]
     Rollback { job: String, why: String, acks: Vec<Ack>, records: Vec<crate::harness::host::Saved> },
 }
 
 enum NativePrepared {
-    #[cfg(unix)]
     BlueGreen { ready: BlueGreenReady, sessions: Result<PreparedSessions, String> },
     InPlace { exe: PathBuf, mtime: Option<std::time::SystemTime>, result: Result<usize, String> },
-    #[cfg(unix)]
     Rollback { job: String, why: String, acks: Vec<Ack>, allowed: Result<bool, String> },
 }
 
 #[derive(PartialEq, Eq)]
-enum NativeKind { #[cfg(unix)] BlueGreen(String), InPlace, #[cfg(unix)] Rollback(String) }
+enum NativeKind { BlueGreen(String), InPlace, Rollback(String) }
 
 /// One native preparation in the existing operation set. Cancellation records intent; it does
 /// not drop the future that may already own detached native descriptors. Its completion hands
@@ -720,7 +707,6 @@ impl NativeHandover {
         let Self::Preparing { kind, cancel, wake } = self else { return false };
         let same = match (job, &*kind) {
             (None, _) => true,
-            #[cfg(unix)]
             (Some(job), NativeKind::BlueGreen(active) | NativeKind::Rollback(active)) => active == job,
             (Some(_), _) => false,
         };
@@ -735,18 +721,22 @@ impl NativeHandover {
     fn prepare(&mut self, operations: &mut HarnessOperations, host: Option<Arc<crate::harness::host::Host>>, operation: NativePreparation) -> bool {
         if !self.idle() { return false; }
         let kind = match &operation {
-            #[cfg(unix)]
             NativePreparation::BlueGreen { ready, .. } => NativeKind::BlueGreen(ready.job.clone()),
             NativePreparation::InPlace { .. } => NativeKind::InPlace,
-            #[cfg(unix)]
             NativePreparation::Rollback { job, .. } => NativeKind::Rollback(job.clone()),
         };
         let wake = crate::rt::Shutdown::new();
         *self = Self::Preparing { kind, cancel: None, wake: wake.clone() };
         operations.push(async move {
             HarnessApplied::Native(match operation {
-                #[cfg(unix)]
                 NativePreparation::BlueGreen { ready, machine } => {
+                    // Part 3: quiesce active streaming turns to a clean turn boundary and flush
+                    // staged/retained/receipt inputs + drain owned_reach BEFORE detaching pipes!
+                    // Budget derived as a quarter of `HANDOVER_IO_TIMEOUT` so handover I/O keeps 3/4.
+                    if let Some(host) = &host {
+                        let quiesced = host.quiesce_for_handover(crate::bluegreen::HANDOVER_IO_TIMEOUT / 4).await;
+                        tracing::info!(job = %ready.job, quiesced, "pre-handover conversation quiesce finished");
+                    }
                     let destination = crate::harness::host::transfer::NativeDestination { machine, instance: ready.instance.clone(), mail: ready.mail, cancel: wake };
                     let sessions = match host { Some(host) => host.move_out_signing(ready.custody, Some(destination)).await, None => Ok(Vec::new()) };
                     NativePrepared::BlueGreen { ready, sessions }
@@ -755,7 +745,6 @@ impl NativeHandover {
                     let result = match host { Some(host) => host.hand_over_all().await, None => Ok(0) };
                     NativePrepared::InPlace { exe, mtime, result }
                 }
-                #[cfg(unix)]
                 NativePreparation::Rollback { job, why, acks, records } => {
                     let allowed = match host { Some(host) => host.abort_native_records(&records).await, None if records.is_empty() => Ok(true), None => Err("the rollback source journal is unavailable; native owners remain retained".into()) };
                     NativePrepared::Rollback { job, why, acks, allowed }
@@ -875,66 +864,47 @@ impl MailReplay {
     }
 }
 
-/// Blue/green upgrade steps (`crate::bluegreen`) done off the event loop, back to it (none on
-/// Windows, which has no blue/green upgrades).
+/// Cross-platform blue/green upgrade steps (`crate::bluegreen`) done off the event loop, back to it.
 enum Bg {
     /// (The runner being upgraded.) The new build is downloaded and checked: start it beside this one.
-    #[cfg(unix)]
     Fetched { job: String, exe: PathBuf, build: String },
     /// The new build's runner is connected and ready: hand it everything.
-    #[cfg(unix)]
-    /// `custody`: the new build takes sessions signed for (docs/ci.md W27-R08); `role`: its instance,
-    /// when it takes the machine's runner role signed for too; `relays`: it checks this runner's
-    /// records of the frames it forwards (docs/ci.md W27-R08's relays); `stores`: it takes blue's
-    /// conversation stores over too.
     Ready(BlueGreenReady),
     /// Source native preparation completed while the control loop kept draining its sink.
-    #[cfg(unix)]
     Prepared { ready: BlueGreenReady, sessions: Result<PreparedSessions, String> },
     /// Everything was sent: what the new build said of each, in order (`broke`: the connection
-    /// failed part-way), and where it set aside each conversation store that wouldn't open there
-    /// (`aside`, as [`Given::aside`]).
-    #[cfg(unix)]
-    Moved { job: String, conn: Arc<crate::bluegreen::Conn>, acks: Vec<Ack>, broke: Option<String>, aside: Option<[Option<PathBuf>; 2]> },
+    /// failed part-way), where it set aside each conversation store (`aside`), and any live
+    /// fallback PIDs to stop ONLY after `sup.promote` commits (`stop_after_promote`).
+    Moved { job: String, conn: Arc<crate::bluegreen::Conn>, acks: Vec<Ack>, broke: Option<String>, aside: Option<[Option<PathBuf>; 2]>, stop_after_promote: Vec<u32> },
     /// The new build didn't come up: this runner goes on.
-    #[cfg(unix)]
     Failed { job: String, why: String },
     /// Exact source manifest Abort is durable; only this event may stop green and resume blue.
-    #[cfg(unix)]
     RollbackAuthorized { job: String, why: String, acks: Vec<Ack> },
-    #[cfg(unix)]
     ReopenRestoredWal { attempt: i64, device: u64, inode: u64 },
-    /// (The new build's runner.) A terminal handed over: take it, and say how it went.
+    /// (The new build's runner.) A terminal handed over (Unix PTY): take it, and say how it went.
     #[cfg(unix)]
     TakeTerminal { session: String, command: Option<String>, cols: u16, rows: u16, replay: Vec<u8>, fd: std::os::fd::OwnedFd, pid: u32, done: futures::channel::oneshot::Sender<Result<(), String>> },
     /// (The new build's runner.) Everything handed over is in: the server hears what runs here.
-    #[cfg(unix)]
     TookOver { sessions: usize, terminals: usize, refused: usize },
-    /// (The new build's runner.) The conversation stores it goes on with: the files the runner it
-    /// takes over from moved into this one's folder (`crate::bluegreen::Frame::Stores`: its own and
-    /// its copy of the server's), or none (one of its own, then). Say how it went: what it set aside
-    /// and went on without, or why it keeps none.
-    #[cfg(unix)]
+    /// (The new build's runner.) The conversation stores it goes on with.
     Stores { own: Option<PathBuf>, mirror: Option<PathBuf>, done: futures::channel::oneshot::Sender<Taken> },
-    /// (The new build's runner.) The runner it took over from is gone (or never answered).
-    #[cfg(unix)]
-    TakeOverEnded,
+    /// (The new build's runner.) The runner it took over from is gone (or never answered); carries
+    /// blue's OS-verified PID so green never prematurely unholds while blue is still alive.
+    TakeOverEnded { blue_pid: Option<u32> },
+    /// (The new build's runner.) Blue's local handover receipt to carry to the server on promotion.
+    Receipt(crate::bluegreen::SignedReceipt),
     /// (The new build's runner.) It is the runner now: the server hears it's the newest.
-    #[cfg(unix)]
     Promoted,
     /// A durable promotion asks only its exact destination epoch, outside the metadata worker.
-    #[cfg(unix)]
     LegacyIdentity { session: String, epoch: u64 },
-    /// A server frame for [`Ev::Forwarded`].
-    #[cfg(unix)]
-    Forwarded(Vec<u8>),
+    /// A server frame for [`Ev::Forwarded`], with optional synchronous completion notifier.
+    Forwarded { data: Vec<u8>, done: Option<futures::channel::oneshot::Sender<()>> },
     /// A server frame to take again ([`Ev::Forwarded`]): a terminal into a leg this runner holds,
     /// asked for (by its session) before the leg had its shell.
     Again(String, Vec<u8>),
 }
 
 /// What the new build said of one thing handed to it (blue/green).
-#[cfg(unix)]
 enum Ack {
     /// It holds it now.
     Taken,
@@ -946,14 +916,25 @@ enum Ack {
     Skipped,
 }
 
-/// A blue/green upgrade under way on the runner being upgraded (`crate::bluegreen`).
+/// Cross-platform kept handles for a detached harness process: 3 fds on Unix (`stdin`, `stdout`,
+/// `stderr`), 5 handles on Windows (`stdin`, `stdout`, `stderr`, `process`, `job`).
 #[cfg(unix)]
+type KeptHandles = [std::os::fd::OwnedFd; 3];
+#[cfg(windows)]
+type KeptHandles = [std::os::windows::io::OwnedHandle; 5];
+
+/// Number of OS handles accompanying a live `Handed` harness process.
+const NATIVE_HANDLE_COUNT: usize = if cfg!(windows) { 5 } else { 3 };
+
+/// A blue/green upgrade under way on the runner being upgraded (`crate::bluegreen`).
 struct Moving {
     stopped_green: bool,
     rollback_attempts: i64,
     green: crate::bluegreen::Green,
     /// The new build's instance (its own directory under `<state>/instances/`).
     instance: String,
+    /// Target build id for the local signed handover receipt.
+    build: String,
     /// The `kiln::upgrade` spans: the whole upgrade, and the new build coming up.
     root: tracing::Span,
     healthy: Option<tracing::Span>,
@@ -966,32 +947,30 @@ struct Moving {
     /// Server frames about those that reached this runner meanwhile: for the new build once it's
     /// promoted, else handled here.
     held: Vec<Vec<u8>>,
-    /// The new build checks this runner's records of the frames it forwards (`Frame::Ready`'s
-    /// `relays`, docs/ci.md W27-R08's relays).
+    /// Sessions explicitly closed while handover was in flight (Bugbash #15 anti-resurrection).
+    closed_during_handover: std::collections::HashSet<String>,
+    /// Live process PIDs to stop ONLY after `sup.promote` commits (zero pre-promotion kills!).
+    stop_after_promote: Vec<u32>,
+    /// The new build checks this runner's records of the frames it forwards.
     relays: bool,
+    /// The new build supports synchronous `Frame::ForwardAck`.
+    forward_ack: bool,
     /// Its conversation stores, given to the new build: a rollback takes them back.
     stores: Option<Given>,
     /// Its conversation Raft WAL directory (`own_dir/convo-raft`), moved beside `conversations.db`.
     raft_move: Option<(PathBuf, PathBuf, Arc<std::sync::atomic::AtomicBool>)>,
 }
 
-/// The conversation stores a runner gave the new build ([`Moving::stores`]): each file, moved from
-/// and to, and the tee its own store was taken from, to give it back to.
-#[cfg(unix)]
+/// The conversation stores a runner gave the new build ([`Moving::stores`]).
 struct Given {
     store_id: String,
     held: crate::convo::store::Held,
     moves: Vec<(PathBuf, PathBuf)>,
     own_dir: PathBuf,
-    /// Where the new build set aside each (its own, the copy) that wouldn't open there, as it said
-    /// (`crate::bluegreen::Frame::StoresTaken`); None: its answer never came.
     aside: Option<[Option<PathBuf>; 2]>,
 }
 
-/// (The new build's runner.) How it took the conversation stores handed to it ([`Bg::Stores`],
-/// `crate::bluegreen::Frame::StoresTaken`): whether it keeps one, where it set aside each that
-/// wouldn't open, and what it did.
-#[cfg(unix)]
+/// (The new build's runner.) How it took the conversation stores handed to it.
 #[derive(Default)]
 struct Taken {
     kept: bool,
@@ -1001,14 +980,14 @@ struct Taken {
 }
 
 /// One thing handed to the new build (blue/green), as this runner keeps it until then.
-#[cfg(unix)]
 enum Item {
     Session {
         record: Box<crate::harness::host::Saved>,
-        /// Its handover as sent (JSON) and this side's copies of its pipes; `None`: it couldn't
+        /// Its handover as sent (JSON) and this side's copies of its handles; `None`: it couldn't
         /// be handed over running, and starts again from its record there.
-        kept: Option<(Vec<u8>, [std::os::fd::OwnedFd; 3])>,
+        kept: Option<(Vec<u8>, KeptHandles)>,
     },
+    #[cfg(unix)]
     Terminal {
         session: String,
         state: Arc<crate::termsess::Session>,
@@ -1017,11 +996,11 @@ enum Item {
     },
 }
 
-#[cfg(unix)]
 impl Item {
     fn what(&self) -> &'static str {
         match self {
             Self::Session { .. } => "session",
+            #[cfg(unix)]
             Self::Terminal { .. } => "terminal",
         }
     }
@@ -1029,33 +1008,28 @@ impl Item {
     fn id(&self) -> &str {
         match self {
             Self::Session { record, .. } => record.id(),
+            #[cfg(unix)]
             Self::Terminal { session, .. } => session,
         }
     }
 }
 
 /// After the new build is promoted, this runner waits this long (and as long once its last job
-/// ends) before it exits: what it sent last reaches the server, and the server has heard from the
-/// new build that it holds what was handed over.
-#[cfg(unix)]
+/// ends) before it exits.
 const RETIRE_QUIET: Duration = Duration::from_secs(8);
-/// How long a terminal into a leg this runner holds waits for the leg's shell (its workspace and
-/// environment set up, its images pulled) before it's refused.
+/// How long a terminal into a leg this runner holds waits for the leg's shell before it's refused.
 const LEG_SHELL_WAIT: Duration = Duration::from_secs(60);
 
 /// How long a new build whose link to the runner it upgraded ended with no word of a promotion
-/// (everything handed over, or part of it) holds messages still (a runner that takes its sessions
-/// back stops it well before).
-#[cfg(unix)]
+/// holds messages still before checking whether blue actually exited.
 const TAKE_OVER_GRACE: Duration = Duration::from_secs(30);
 
-#[cfg(unix)]
 use crate::upgrade::with_instance;
 
-/// This side's copies of a handed-over harness process's pipes, kept (not inherited by anything
-/// this runner starts) until the new build has them; `None` when one isn't open.
+/// Reclaim this side's OS handles for a detached harness process so they survive until green takes
+/// them (or rollback restores them).
 #[cfg(unix)]
-fn keep_pipes(p: &crate::proc::Detached) -> Option<[std::os::fd::OwnedFd; 3]> {
+fn keep_pipes(p: &crate::proc::Detached) -> Option<KeptHandles> {
     let take = |raw: i32| {
         let fd = crate::os::reclaim_fd(raw)?;
         rustix::io::fcntl_setfd(&fd, rustix::io::FdFlags::CLOEXEC).ok()?;
@@ -1064,9 +1038,124 @@ fn keep_pipes(p: &crate::proc::Detached) -> Option<[std::os::fd::OwnedFd; 3]> {
     Some([take(p.stdin)?, take(p.stdout)?, take(p.stderr)?])
 }
 
-/// Go on with a terminal here from its PTY master (`fd`) and its shell (another process's child,
-/// or this one's still reaped where it was spawned): its output flows again, and it's kept with
-/// `state`. Whether it could.
+#[cfg(windows)]
+#[allow(unsafe_code)]
+fn keep_pipes(p: &crate::proc::Detached) -> Option<KeptHandles> {
+    use std::os::windows::io::FromRawHandle as _;
+    let [stdin, stdout, stderr, process, job] = [p.stdin, p.stdout, p.stderr, p.process, p.job];
+    // Validate ALL five handles before claiming ownership of any so a partial failure never
+    // closes handles that the caller still owns (zero double-close / half-owned leak).
+    if [stdin, stdout, stderr, process, job].iter().any(|&raw| raw == 0 || raw == -1) {
+        return None;
+    }
+    let wrap = |raw: i64| {
+        // SAFETY: all 5 handles validated non-null/non-INVALID_HANDLE_VALUE above and created by
+        // `Duplex::detach` via `DuplicateHandle`, exclusively owned by `Detached`.
+        unsafe { std::os::windows::io::OwnedHandle::from_raw_handle(raw as isize as *mut std::ffi::c_void) }
+    };
+    Some([wrap(stdin), wrap(stdout), wrap(stderr), wrap(process), wrap(job)])
+}
+
+#[cfg(unix)]
+fn raw_transfer_handles(kept: &KeptHandles) -> Vec<crate::bluegreen::RawTransferHandle> {
+    use std::os::fd::AsRawFd as _;
+    kept.iter().map(|f| f.as_raw_fd()).collect()
+}
+
+#[cfg(windows)]
+fn raw_transfer_handles(kept: &KeptHandles) -> Vec<crate::bluegreen::RawTransferHandle> {
+    use std::os::windows::io::AsRawHandle as _;
+    kept.iter().map(|h| h.as_raw_handle() as usize as u64).collect()
+}
+
+#[cfg(unix)]
+fn file_raw_transfer_handle(file: &std::fs::File) -> crate::bluegreen::RawTransferHandle {
+    use std::os::fd::AsRawFd as _;
+    file.as_raw_fd()
+}
+
+#[cfg(windows)]
+fn file_raw_transfer_handle(file: &std::fs::File) -> crate::bluegreen::RawTransferHandle {
+    use std::os::windows::io::AsRawHandle as _;
+    file.as_raw_handle() as usize as u64
+}
+
+#[cfg(unix)]
+fn attach_transfer_handles(hd: &mut crate::harness::session::Handed, handles: Vec<crate::bluegreen::OwnedTransferHandle>) -> Result<(), String> {
+    use std::os::fd::IntoRawFd as _;
+    let mut it = handles.into_iter();
+    let (Some(stdin), Some(stdout), Some(stderr)) = (it.next(), it.next(), it.next()) else {
+        return Err("native process descriptors are incomplete".into());
+    };
+    hd.process.stdin = stdin.into_raw_fd();
+    hd.process.stdout = stdout.into_raw_fd();
+    hd.process.stderr = stderr.into_raw_fd();
+    hd.process.foreign = true;
+    Ok(())
+}
+
+#[cfg(windows)]
+fn attach_transfer_handles(hd: &mut crate::harness::session::Handed, handles: Vec<crate::bluegreen::OwnedTransferHandle>) -> Result<(), String> {
+    use std::os::windows::io::IntoRawHandle as _;
+    let mut it = handles.into_iter();
+    let (Some(stdin), Some(stdout), Some(stderr), Some(process), Some(job)) = (it.next(), it.next(), it.next(), it.next(), it.next()) else {
+        return Err("native process handles are incomplete".into());
+    };
+    hd.process.stdin = stdin.into_raw_handle() as isize as i64;
+    hd.process.stdout = stdout.into_raw_handle() as isize as i64;
+    hd.process.stderr = stderr.into_raw_handle() as isize as i64;
+    hd.process.process = process.into_raw_handle() as isize as i64;
+    hd.process.job = job.into_raw_handle() as isize as i64;
+    hd.process.foreign = true;
+    Ok(())
+}
+
+#[cfg(unix)]
+fn restore_kept_handles(hd: &mut crate::harness::session::Handed, [i, o, e]: KeptHandles) {
+    use std::os::fd::IntoRawFd as _;
+    hd.process.stdin = i.into_raw_fd();
+    hd.process.stdout = o.into_raw_fd();
+    hd.process.stderr = e.into_raw_fd();
+    hd.process.foreign = true;
+}
+
+#[cfg(windows)]
+fn restore_kept_handles(hd: &mut crate::harness::session::Handed, [i, o, e, proc_h, job_h]: KeptHandles) {
+    use std::os::windows::io::IntoRawHandle as _;
+    hd.process.stdin = i.into_raw_handle() as isize as i64;
+    hd.process.stdout = o.into_raw_handle() as isize as i64;
+    hd.process.stderr = e.into_raw_handle() as isize as i64;
+    hd.process.process = proc_h.into_raw_handle() as isize as i64;
+    hd.process.job = job_h.into_raw_handle() as isize as i64;
+    hd.process.foreign = true;
+}
+
+/// Transfer Raft leadership cleanly away from this node on every active non-closed group that has
+/// another voter when explicitly draining the runner (`ServerMsg::Drain`). Uses `convo::raft`'s
+/// own RFC-6298-derived transfer timeout rather than a hardcoded wall-clock ceiling.
+async fn drain_raft_leadership(mgr: &Arc<crate::convo::raft::Manager>) {
+    let led: Vec<String> = mgr
+        .all_status()
+        .into_iter()
+        .filter(|st| st.is_leader && !st.closed && st.voters.len() > 1)
+        .map(|st| st.session)
+        .collect();
+    if led.is_empty() {
+        return;
+    }
+    tracing::info!(groups = led.len(), "transferring conversation Raft leadership for runner drain");
+    let futs = led.into_iter().map(|session| {
+        let mgr = Arc::clone(mgr);
+        async move {
+            if let Err(e) = mgr.transfer_leadership(&session, None).await {
+                tracing::debug!(%session, error = %format!("{e:#}"), "Raft leadership transfer did not complete");
+            }
+        }
+    });
+    futures::future::join_all(futs).await;
+}
+
+/// Go on with a terminal here from its PTY master (`fd`) and its shell (Unix).
 #[cfg(unix)]
 fn take_terminal_back(terms: &mut HashMap<String, (PtySession, Arc<crate::termsess::Session>)>, term_tx: &crate::memory::queue::Sender<(String, PtyOut)>, session: String, state: Arc<crate::termsess::Session>, fd: std::os::fd::OwnedFd, pid: u32) -> bool {
     use std::os::fd::IntoRawFd as _;
@@ -1085,7 +1174,6 @@ fn take_terminal_back(terms: &mut HashMap<String, (PtySession, Arc<crate::termse
 }
 
 /// The terminals this runner process holds, as the server is told of them.
-#[cfg(unix)]
 fn term_list(terms: &HashMap<String, (PtySession, Arc<crate::termsess::Session>)>) -> Vec<proto::TermInfo> {
     terms
         .iter()
@@ -1098,7 +1186,6 @@ fn term_list(terms: &HashMap<String, (PtySession, Arc<crate::termsess::Session>)
 
 /// Tell the server which terminals (`sessions`, [`term_list`]) and agent sessions this runner
 /// process holds: they're its own from now on (another process of the machine had them).
-#[cfg(unix)]
 async fn announce(sessions: Vec<proto::TermInfo>, harness: Option<&Arc<crate::harness::host::Host>>, uplink: &Uplink) {
     uplink.0.send(Up::Term(AgentMsg::TermList { sessions })).await.ok();
     if let Some(h) = harness
@@ -1344,7 +1431,6 @@ async fn leg_room(reach: Option<&crate::reach::node::Handle>, id: &str, key: Str
 /// Serve the machine's local sockets (`kiln run`, `kiln spawn`) from this runner process (runner
 /// `name`, its sockets named by `sock`): the new build once it has taken over, or the old one again
 /// after a rollback (the paths are the same).
-#[cfg(unix)]
 fn serve_sockets(reach: Option<&crate::reach::node::Handle>, harness: Option<&Arc<crate::harness::host::Host>>, name: &str, sock: &str, state_dir: &std::path::Path) -> anyhow::Result<()> {
     crate::browser::set_home(state_dir);
     if let Some(r) = reach {
@@ -1356,11 +1442,8 @@ fn serve_sockets(reach: Option<&crate::reach::node::Handle>, harness: Option<&Ar
     Ok(())
 }
 
-/// Take back everything handed to the new build (it didn't take over). The new build is killed
-/// first, so nothing of it hangs up a terminal or reads a pipe this runner takes back; then each
-/// terminal and agent session goes on here as it was (a session the new build had stopped
-/// starts again from its record). What couldn't come back.
-#[cfg(unix)]
+/// Take back everything handed to the new build (it didn't take over).
+#[allow(unused_variables)]
 async fn roll_back(
     mv: &mut Moving,
     acks: &[Ack],
@@ -1370,19 +1453,15 @@ async fn roll_back(
     term_tx: &crate::memory::queue::Sender<(String, PtyOut)>,
     state_dir: &std::path::Path,
 ) -> (Vec<String>, Option<crate::convo::store::Store>, bool, bool) {
-    use std::os::fd::IntoRawFd as _;
     let empty = tracing::field::Empty;
     let span = tracing::info_span!(target: "kiln::upgrade", parent: &mv.root, "upgrade.rollback", reason = %why, result = empty, error = empty);
-    // Nothing is taken back until the new build is seen gone: one left running takes messages again
-    // a while after its link here ends (`Bg::TakeOverEnded`), and the two would hold the same
-    // sessions, each with an inbox of its own (CP-T3.2, the thirteenth adversarial check's). One
-    // that can't be stopped keeps what it took over.
     if !mv.stopped_green && !stop_new_build(crate::bluegreen::Supervisor::from_env(), mv.green, Duration::from_secs(5)).await {
         tracing::error!(pid = mv.green.pid, "the new build couldn't be stopped: what it took over stays with it, and nothing is taken back here");
         let kept: Vec<String> = mv
             .items
             .iter()
             .map(|item| match item {
+                #[cfg(unix)]
                 Item::Terminal { session, .. } => format!("terminal {session}: kept by the new build, which couldn't be stopped"),
                 Item::Session { record, .. } => format!("agent session {}: kept by the new build, which couldn't be stopped", record.id()),
             })
@@ -1395,8 +1474,6 @@ async fn roll_back(
     }
     mv.stopped_green = true;
     let mut problems = Vec::new();
-    // Its conversation stores and WAL first, before what comes back writes into them: moved back
-    // out of the new build's folder (removed below ONLY once every restore succeeded!).
     let store = mv.stores.as_ref().and_then(|g| take_stores_back(g, &mut problems));
     let stores_ready = mv.stores.is_none() || store.is_some();
     let mut wal_ready = mv.raft_move.is_some();
@@ -1416,6 +1493,7 @@ async fn roll_back(
     let stranded = !problems.is_empty();
     for (i, item) in mv.items.drain(..).enumerate() {
         match item {
+            #[cfg(unix)]
             Item::Terminal { session, state, fd, pid } => {
                 if !take_terminal_back(terms, term_tx, session.clone(), state, fd, pid) {
                     problems.push(format!("terminal {session}"));
@@ -1424,28 +1502,28 @@ async fn roll_back(
             Item::Session { record, kept } => {
                 let Some(h) = harness.filter(|_| stores_ready) else { continue };
                 let id = record.id().to_owned();
-                // Bugbash #15 (M7): never resurrect a session that green closed before rollback.
-                if let Some(st) = store.as_ref() {
-                    let (st, sid) = (st.clone(), id.clone());
-                    if matches!(crate::rt::blocking(move || st.is_closed(&sid)).await, Ok(Ok(true))) {
-                        tracing::info!(session = %id, "skipping blue/green rollback restore of durably closed session");
-                        if let Some((json, _)) = kept
-                            && let Ok(hd) = serde_json::from_slice::<crate::harness::session::Handed>(&json)
-                        {
-                            crate::harness::host::stop_process(hd.process.pid);
-                        }
-                        continue;
+                // Bugbash #15 (M7/B4/B5): never resurrect a session that was closed in the store,
+                // in the durable per-machine tombstone log, or during handover.
+                let closed_in_store = match store.as_ref() {
+                    Some(st) => {
+                        let (st, sid) = (st.clone(), id.clone());
+                        matches!(crate::rt::blocking(move || Ok::<bool, anyhow::Error>(st.is_closed_committed(&sid)? || st.is_closed(&sid)?)).await, Ok(Ok(true)))
                     }
+                    None => h.is_closed_committed(&id),
+                };
+                if closed_in_store || mv.closed_during_handover.contains(&id) || crate::bluegreen::is_closed_tombstone(state_dir, &id) {
+                    tracing::info!(session = %id, "skipping blue/green rollback restore of durably closed session");
+                    if let Some((json, _)) = kept
+                        && let Ok(hd) = serde_json::from_slice::<crate::harness::session::Handed>(&json)
+                    {
+                        crate::harness::host::stop_process(hd.process.pid);
+                    }
+                    continue;
                 }
-                // The new build stopped it (and started it again, now gone with it): it starts again here.
                 let stopped = matches!(acks.get(i), Some(Ack::Refused(_)));
-                let handed = kept.filter(|_| !stopped).and_then(|(json, [i, o, e])| {
+                let handed = kept.filter(|_| !stopped).and_then(|(json, handles)| {
                     let mut hd: crate::harness::session::Handed = serde_json::from_slice(&json).ok()?;
-                    hd.process.stdin = i.into_raw_fd();
-                    hd.process.stdout = o.into_raw_fd();
-                    hd.process.stderr = e.into_raw_fd();
-                    // Still this runner's child, reaped where it was spawned: watched here.
-                    hd.process.foreign = true;
+                    restore_kept_handles(&mut hd, handles);
                     Some(Box::new(hd))
                 });
                 if let Err(e) = h.move_in(*record, handed).await {
@@ -1453,6 +1531,9 @@ async fn roll_back(
                 }
             }
         }
+    }
+    if let Some(h) = harness {
+        h.resume_taking_all();
     }
     if !stranded {
         let _ = std::fs::remove_dir_all(crate::upgrade::instance_dir(state_dir, &mv.instance));
@@ -1468,13 +1549,7 @@ async fn roll_back(
     (problems, store, wal_ready, stores_ready)
 }
 
-/// (The runner being upgraded.) Its conversation stores, let go of for the new build
-/// (`Frame::Stores`): the tee lets go of its own, everything its sessions said in it already (each
-/// update is kept as it's handed on); each store is closed, as long as its disk takes to sync it (the
-/// new build waits for this frame, and opens no store meanwhile), and its files moved as `moves` says
-/// (its own first, then its copy of the server's). What couldn't be is left out, and the new build
-/// opens a store of its own for it.
-#[cfg(unix)]
+/// (The runner being upgraded.) Its conversation stores, let go of for the new build (`Frame::Stores`).
 fn give_stores(held: &crate::convo::store::Held, own: Option<crate::convo::store::Store>, mirror: Option<crate::convo::store::Store>, moves: &[(PathBuf, PathBuf)]) -> crate::bluegreen::Frame {
     let _ = held.take();
     let closed = |st: Option<crate::convo::store::Store>, what: &str| {
@@ -1511,7 +1586,6 @@ fn give_stores(held: &crate::convo::store::Held, own: Option<crate::convo::store
 /// opened again for its tee: the store to go on with. One the new build set aside (it wouldn't open
 /// there) is this runner's own as it was: that comes back, from where the new build said it put it,
 /// not the new store in its place. What went wrong goes in `problems`.
-#[cfg(unix)]
 fn take_stores_back(g: &Given, problems: &mut Vec<String>) -> Option<crate::convo::store::Store> {
     for (i, (from, to)) in g.moves.iter().enumerate() {
         let there = match &g.aside {
@@ -1854,7 +1928,7 @@ pub(crate) fn drive_session_ownership(mgr: Arc<crate::convo::raft::Manager>, sto
                                     return Ok(());
                                 }
                                 if host.get(id).is_none_or(|h| h.epoch() != s.epoch) || (s.native_move_digest.is_some() && !s.native_move_ready) {
-                                    host.resume_from_failover(id, s.epoch, &db, &mgr, authority.as_ref().and_then(std::sync::Weak::upgrade).as_deref()).await?;
+                                    Box::pin(host.resume_from_failover(id, s.epoch, &db, &mgr, authority.as_ref().and_then(std::sync::Weak::upgrade).as_deref())).await?;
                                 }
                             }
                             Work::Custody => {
@@ -1942,7 +2016,6 @@ fn start_feed(st: &crate::convo::store::Store, harness: Option<&Arc<crate::harne
 }
 
 /// (The new build's runner.) The stores it goes on with ([`Bg::Stores`]): how it went.
-#[cfg(unix)]
 async fn set_stores(tx: &crate::memory::queue::Sender<Bg>, own: Option<PathBuf>, mirror: Option<PathBuf>) -> Taken {
     let stopping = || Taken { note: Some("this runner is stopping".to_owned()), ..Taken::default() };
     let (done, said) = futures::channel::oneshot::channel();
@@ -1952,27 +2025,29 @@ async fn set_stores(tx: &crate::memory::queue::Sender<Bg>, own: Option<PathBuf>,
     said.await.unwrap_or_else(|_| stopping())
 }
 
-/// Stops the new build `green`, a rollback's first step: its supervisor `sup` kills it (none, or it
-/// didn't: killed here), and it's seen gone within `patience` of each. Whether it's gone.
-#[cfg(unix)]
+/// Stops the new build `green`, a rollback's first step.
 async fn stop_new_build(sup: Option<crate::bluegreen::Supervisor>, green: crate::bluegreen::Green, patience: Duration) -> bool {
     if let Some(sup) = sup
         && let Ok(Err(e)) | Err(e) = crate::rt::blocking(move || sup.kill(green)).await
     {
-        // Gone already (it exited, or it was never started), or its supervisor couldn't.
         tracing::debug!(error = %format!("{e:#}"), pid = green.pid, "stopping the new build");
     }
     if gone_within(green.pid, patience).await {
         return true;
     }
+    #[cfg(unix)]
     if let Ok(pid) = i32::try_from(green.pid) {
         let _ = nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), nix::sys::signal::Signal::SIGKILL);
+    }
+    #[cfg(windows)]
+    {
+        let pid = green.pid;
+        let _ = crate::rt::blocking(move || crate::os::proc::taskkill_tree(pid)).await;
     }
     gone_within(green.pid, patience).await
 }
 
-/// Whether process `pid` is gone within `patience` (looked at every 20 ms).
-#[cfg(unix)]
+/// Whether process `pid` is gone within `patience`.
 #[allow(clippy::disallowed_methods)] // (e) polls a process's exit; its exit would tell
 async fn gone_within(pid: u32, patience: Duration) -> bool {
     let until = std::time::Instant::now() + patience;
@@ -1987,7 +2062,6 @@ async fn gone_within(pid: u32, patience: Duration) -> bool {
 
 /// A Welcome does not settle named features: that reply follows independently on the
 /// same connection. Only an actual Caps-negative or Features reply releases native Ready.
-#[cfg(unix)]
 #[derive(Default, Debug, PartialEq, Eq)]
 enum FeatureNegotiation {
     #[default]
@@ -1997,7 +2071,6 @@ enum FeatureNegotiation {
     Named,
 }
 
-#[cfg(unix)]
 impl FeatureNegotiation {
     fn caps(&mut self, caps: u64) {
         if caps & proto::CAP_FEATURES == 0 {
@@ -2015,35 +2088,36 @@ impl FeatureNegotiation {
 }
 
 /// Uses the existing one-shot takeover owner after this connection's handshake is settled.
-#[cfg(unix)]
-fn start_take_over(path: PathBuf, harness: Option<Arc<crate::harness::host::Host>>, tx: crate::memory::queue::Sender<Bg>, me: Me, takes: bool) {
+fn start_take_over(path: PathBuf, state_dir: PathBuf, harness: Option<Arc<crate::harness::host::Host>>, tx: crate::memory::queue::Sender<Bg>, me: Me, takes: bool) {
     crate::rt::spawn(async move {
-        if let Err(e) = take_over_from(path, harness, tx.clone(), me, takes).await {
-            tracing::warn!(error = %format!("{e:#}"), "couldn't take over from the runner being upgraded");
-        }
+        let blue_pid = match take_over_from(path, state_dir, harness, tx.clone(), me, takes).await {
+            Ok(pid) => pid,
+            Err(e) => {
+                tracing::warn!(error = %format!("{e:#}"), "couldn't take over from the runner being upgraded");
+                None
+            }
+        };
         crate::reach::told::predecessor_ended();
-        let _ = tx.send(Bg::TakeOverEnded).await;
+        let _ = tx.send(Bg::TakeOverEnded { blue_pid }).await;
     });
 }
 
-/// (The new build's runner, blue/green.) Take over from the runner being upgraded, at `path`: say
-/// it's ready, take each agent session and terminal it hands over (saying how each went), then the
-/// server's frames about them that reached it meanwhile, until that runner ends. Terminals are
-/// taken on this runner's loop (`tx`), which also hears once everything is in. `takes_stores`: it
-/// waits for that runner's conversation stores (it keeps conversations).
-#[cfg(unix)]
-async fn take_over_from(path: PathBuf, harness: Option<Arc<crate::harness::host::Host>>, tx: crate::memory::queue::Sender<Bg>, me: Me, takes_stores: bool) -> anyhow::Result<()> {
+/// (The new build's runner, cross-platform blue/green.) Take over from the runner being upgraded.
+async fn take_over_from(path: PathBuf, state_dir: PathBuf, harness: Option<Arc<crate::harness::host::Host>>, tx: crate::memory::queue::Sender<Bg>, me: Me, takes_stores: bool) -> anyhow::Result<Option<u32>> {
     use crate::bluegreen::Frame;
-    use base64::Engine as _;
     let conn = Arc::new(crate::rt::blocking(move || crate::bluegreen::connect(&path)).await??);
+    let blue_pid = conn.peer_pid();
     let c = Arc::clone(&conn);
     let (custody, instance) = (crate::runner::custody::signs(), me.instance.clone());
     let mail_transfer = harness.as_ref().is_some_and(|host| host.inbox().is_some()) && crate::harness::handing::takes_mail();
-    crate::rt::blocking(move || c.send(&Frame::Ready { pid: std::process::id(), instance, custody, role: custody, relays: custody, stores: takes_stores, mail_transfer }, &[])).await??;
-    tracing::info!(upgrade = %std::env::var("KILN_UPGRADE_ID").unwrap_or_default(), "connected to the runner being upgraded: taking over");
-    // Read on a thread of its own: once everything is in, the connection stays open (idle) until
-    // the old runner ends.
-    let (ftx, frx) = crate::memory::queue::unbounded::<anyhow::Result<(Frame, Vec<std::os::fd::OwnedFd>)>>(&crate::memory::owners::CHANNELS);
+    let pid = std::process::id();
+    crate::rt::blocking(move || {
+        c.send(&Frame::Phase { pid, phase: "welcomed".into() }, &[])?;
+        c.send(&Frame::Ready { pid, instance, custody, role: custody, relays: custody, stores: takes_stores, mail_transfer, forward_ack: true }, &[])
+    })
+    .await??;
+    tracing::info!(upgrade = %std::env::var("KILN_UPGRADE_ID").unwrap_or_default(), ?blue_pid, "connected to the runner being upgraded: taking over");
+    let (ftx, frx) = crate::memory::queue::unbounded::<anyhow::Result<(Frame, Vec<crate::bluegreen::OwnedTransferHandle>)>>(&crate::memory::owners::CHANNELS);
     let c = Arc::clone(&conn);
     std::thread::Builder::new().name("kiln-take-over".into()).spawn(move || {
         loop {
@@ -2056,12 +2130,9 @@ async fn take_over_from(path: PathBuf, harness: Option<Arc<crate::harness::host:
     })?;
     let (mut sessions, mut terminals, mut refused) = (0usize, 0usize, 0usize);
     let mut done = false;
-    // Whether it knows which conversation store it goes on with: the runner it takes over from says
-    // first (`Frame::Stores`); one from before says nothing, and this one opens its own then. One
-    // that takes none knows already.
     let mut stores = !takes_stores;
     while let Ok(got) = frx.recv().await {
-        let (frame, fds) = match got {
+        let (frame, handles) = match got {
             Ok(f) => f,
             Err(e) => {
                 if !done {
@@ -2073,7 +2144,6 @@ async fn take_over_from(path: PathBuf, harness: Option<Arc<crate::harness::host:
         };
         if let Frame::Stores { own, mirror } = frame {
             stores = true;
-            // Whether it keeps one, where it set aside what wouldn't open, and what it did.
             let t = set_stores(&tx, own.map(PathBuf::from), mirror.map(PathBuf::from)).await;
             let path = |p: Option<PathBuf>| p.map(|p| p.to_string_lossy().into_owned());
             let taken = Frame::StoresTaken { kept: t.kept, own_aside: path(t.own_aside), mirror_aside: path(t.mirror_aside), note: t.note };
@@ -2090,24 +2160,33 @@ async fn take_over_from(path: PathBuf, harness: Option<Arc<crate::harness::host:
         }
         let (id, r) = match frame {
             Frame::Session { id, record, handed, hand_on } => {
-                let r = take_session(harness.as_ref(), &id, *record, handed, hand_on, fds).await;
+                let r = take_session(harness.as_ref(), &state_dir, &id, *record, handed, hand_on, handles).await;
                 if r.is_ok() {
                     sessions += 1;
                 }
                 (id, r)
             }
             Frame::Terminal { session, command, cols, rows, replay, pid } => {
-                let r = match fds.into_iter().next() {
-                    None => Err("its PTY didn't come with it".to_owned()),
-                    Some(fd) => {
-                        let replay = base64::engine::general_purpose::STANDARD.decode(replay.as_bytes()).unwrap_or_default();
-                        let (done_tx, done_rx) = futures::channel::oneshot::channel();
-                        if tx.send(Bg::TakeTerminal { session: session.clone(), command, cols, rows, replay, fd, pid, done: done_tx }).await.is_err() {
-                            Err("this runner is stopping".to_owned())
-                        } else {
-                            done_rx.await.unwrap_or_else(|_| Err("this runner is stopping".to_owned()))
+                #[cfg(unix)]
+                let r = {
+                    use base64::Engine as _;
+                    match handles.into_iter().next() {
+                        None => Err("its PTY didn't come with it".to_owned()),
+                        Some(fd) => {
+                            let replay = base64::engine::general_purpose::STANDARD.decode(replay.as_bytes()).unwrap_or_default();
+                            let (done_tx, done_rx) = futures::channel::oneshot::channel();
+                            if tx.send(Bg::TakeTerminal { session: session.clone(), command, cols, rows, replay, fd, pid, done: done_tx }).await.is_err() {
+                                Err("this runner is stopping".to_owned())
+                            } else {
+                                done_rx.await.unwrap_or_else(|_| Err("this runner is stopping".to_owned()))
+                            }
                         }
                     }
+                };
+                #[cfg(not(unix))]
+                let r = {
+                    let _ = (command, cols, rows, replay, pid, handles);
+                    Err("PTY handover is Unix-only; terminal stays on retiring runner".to_owned())
                 };
                 if r.is_ok() {
                     terminals += 1;
@@ -2119,23 +2198,32 @@ async fn take_over_from(path: PathBuf, harness: Option<Arc<crate::harness::host:
                 let _ = tx.send(Bg::TookOver { sessions, terminals, refused }).await;
                 continue;
             }
+            Frame::HandoverReceipt(receipt) => {
+                let _ = tx.send(Bg::Receipt(receipt)).await;
+                continue;
+            }
             Frame::Promoted => {
                 let _ = tx.send(Bg::Promoted).await;
                 continue;
             }
-            Frame::Forward { data, passed_on: record } => {
+            Frame::Forward { seq, data, passed_on: record } => {
                 if let Some(d) = passed_on(&data, record.as_deref(), &me) {
-                    let _ = tx.send(Bg::Forwarded(d)).await;
+                    let (done_tx, done_rx) = futures::channel::oneshot::channel();
+                    if tx.send(Bg::Forwarded { data: d, done: Some(done_tx) }).await.is_ok() {
+                        let _ = done_rx.await;
+                    }
+                }
+                if seq > 0 {
+                    let c = Arc::clone(&conn);
+                    let _ = crate::rt::blocking(move || c.send(&Frame::ForwardAck { seq }, &[])).await;
                 }
                 continue;
             }
-            // The machine's runner role: this process's receipt, signed once its own identity is
-            // certified, goes to the server with blue's hand-on (docs/ci.md W27-R08).
             Frame::Role { hand_on } => {
                 crate::runner::custody::role_taken(&hand_on);
                 ("runner role".to_owned(), Ok(()))
             }
-            Frame::Ready { .. } | Frame::Ack { .. } | Frame::Stores { .. } | Frame::StoresTaken { .. } => continue,
+            Frame::Ready { .. } | Frame::Ack { .. } | Frame::Stores { .. } | Frame::StoresTaken { .. } | Frame::Phase { .. } | Frame::ForwardAck { .. } => continue,
         };
         if r.is_err() {
             refused += 1;
@@ -2144,31 +2232,23 @@ async fn take_over_from(path: PathBuf, harness: Option<Arc<crate::harness::host:
         let c = Arc::clone(&conn);
         crate::rt::blocking(move || c.send(&ack, &[])).await??;
     }
-    Ok(())
+    Ok(blue_pid)
 }
 
-/// This runner process, as a hand-over's word names the process it's for (docs/ci.md W27-R08): its
-/// machine and instance, and kiln's root, which the server's signature on a word chains to.
-#[cfg(unix)]
+/// This runner process, as a hand-over's word names the process it's for (docs/ci.md W27-R08).
 struct Me {
     machine: String,
     instance: String,
     root: Vec<u8>,
 }
 
-/// The session a server frame is a hand-over's word about (a local MoveTo, a HandedOver: about the
-/// hold of the process it's sent to, never another's).
-#[cfg(unix)]
+/// The session a server frame is a hand-over's word about.
 fn hand_overs_word(msg: &ServerMsg) -> Option<&str> {
     let ServerMsg::HarnessCmd { session, json } = msg else { return None };
     crate::runner::custody::hand_overs_word(json).then_some(session.as_str())
 }
 
-/// (The runner being upgraded, blue/green.) Whether a server frame goes on to the new build: what
-/// it's about, when that was handed there, or is new while this runner hands everything over or
-/// retires (`leaving`); else nothing, and this runner takes it. A hand-over's word stays here
-/// ([`hand_overs_word`]): about a session handed over, it was meant for this runner's hold.
-#[cfg(unix)]
+/// (The runner being upgraded, blue/green.) Whether a server frame goes on to the new build.
 fn goes_on(msg: &ServerMsg, moved: &std::collections::HashSet<crate::instances::Owned>, leaving: bool) -> Option<crate::instances::Owned> {
     if hand_overs_word(msg).is_some() {
         return None;
@@ -2177,12 +2257,7 @@ fn goes_on(msg: &ServerMsg, moved: &std::collections::HashSet<crate::instances::
     crate::instances::Owned::of(msg).filter(|w| opens || moved.contains(w))
 }
 
-/// (The new build's runner.) A server frame the runner being upgraded passed on: its bytes, taken
-/// as the server's own once its record of passing it on (`record`) holds, numbered next on its
-/// stream here (docs/ci.md W27-R08's relays: else refused, and kiln told). Not a hand-over's word
-/// ([`hand_overs_word`]), which was meant for that runner (one from before this build passes those
-/// on too): refused, and kiln told whom it was for.
-#[cfg(unix)]
+/// (The new build's runner.) A server frame the runner being upgraded passed on.
 fn passed_on(data: &str, record: Option<&str>, me: &Me) -> Option<Vec<u8>> {
     use base64::Engine as _;
     let d = base64::engine::general_purpose::STANDARD.decode(data.as_bytes()).ok()?;
@@ -2202,9 +2277,7 @@ fn passed_on(data: &str, record: Option<&str>, me: &Me) -> Option<Vec<u8>> {
     Some(d)
 }
 
-/// Whether an agent session this runner doesn't hold is gone, as it says when asked about it: not
-/// one it handed to its new build (blue/green), which runs it now.
-#[cfg(unix)]
+/// Whether an agent session this runner doesn't hold is gone, as it says when asked about it.
 fn gone_here(session: &str, moved: &std::collections::HashSet<crate::instances::Owned>) -> bool {
     !moved.contains(&crate::instances::Owned::Agent(session.to_owned()))
 }
@@ -2228,13 +2301,26 @@ fn harness_host(sink: impl Into<crate::harness::session::Sink>, state_dir: &std:
     h
 }
 
-/// (The new build's runner.) An agent session handed over: with its harness process, whose pipes
-/// came as `fds` (stdin, stdout, stderr); else started again from its record. When its process
-/// can't go on here it is stopped and the session starts again from its record (an error, saying so).
-#[cfg(unix)]
-async fn take_session(h: Option<&Arc<crate::harness::host::Host>>, id: &str, mut rec: crate::harness::host::Saved, handed: Option<Box<crate::harness::session::Handed>>, hand_on: Option<String>, fds: Vec<std::os::fd::OwnedFd>) -> Result<(), String> {
-    use std::os::fd::IntoRawFd as _;
+/// (The new build's runner.) An agent session handed over: with its harness process handles
+/// (`stdin`, `stdout`, `stderr`; plus `process` and `job` on Windows); else started again from its
+/// record. Enforces Bugbash #15 durable close tombstones so closed sessions never resurrect.
+async fn take_session(
+    h: Option<&Arc<crate::harness::host::Host>>,
+    state_dir: &std::path::Path,
+    id: &str,
+    mut rec: crate::harness::host::Saved,
+    handed: Option<Box<crate::harness::session::Handed>>,
+    hand_on: Option<String>,
+    handles: Vec<crate::bluegreen::OwnedTransferHandle>,
+) -> Result<(), String> {
     let Some(h) = h else { return Err("this runner runs no agent sessions".to_owned()) };
+    if crate::bluegreen::is_closed_tombstone(state_dir, id) || h.is_closed_committed(id) {
+        tracing::info!(session = %id, "refusing take_session for session with durable close tombstone");
+        if let Some(hd) = handed {
+            crate::harness::host::stop_process(hd.process.pid);
+        }
+        return Ok(());
+    }
     if h.get(id).is_some() {
         return Ok(());
     }
@@ -2244,13 +2330,9 @@ async fn take_session(h: Option<&Arc<crate::harness::host::Host>>, id: &str, mut
         if manifest.session != id { return Err("the native journal names a different session".into()); }
         native_journal_hand_on(manifest, handed.as_deref().map(|h| &h.core), given.as_ref())?;
     }
-    let native_count = if handed.is_some() { 3 } else { 0 };
+    let native_count = if handed.is_some() { NATIVE_HANDLE_COUNT } else { 0 };
     let expected = native_count + usize::from(rec.mail_manifest().is_some());
-    if fds.len() != expected { return Err("the native handover did not carry its exact native/journal descriptors; the source retains custody".into()); }
-    // A live process's hand-over is promoted on its frozen timeline. A session with none running
-    // (idle, its harness exited) is its record alone, and goes on from it as after a restart: its
-    // refusal for want of a timeline left it with neither process, as the one it came from counts
-    // every refusal as started again here (Amphora, 2026-11-11 21:12: 43 handed, 42 taken).
+    if handles.len() != expected { return Err("the native handover did not carry its exact native/journal handles; the source retains custody".into()); }
     let durable_legacy = manifest.is_none() && handed.is_some() && crate::runner::custody::signs();
     if durable_legacy {
         let frozen = &handed.as_ref().ok_or_else(|| "the legacy native handover has no retained source timeline; its source keeps custody".to_owned())?.core;
@@ -2261,21 +2343,15 @@ async fn take_session(h: Option<&Arc<crate::harness::host::Host>>, id: &str, mut
         proof.hand_on = hand_on;
         h.prepare_legacy_promotion(id, from, to, proof).await.map_err(|error| error.to_string())?;
     }
-    let mut fds = fds;
+    let mut handles = handles;
     if rec.mail_manifest().is_some() {
-        let journal = fds.pop().ok_or_else(|| "the native journal descriptor is missing".to_owned())?;
+        let journal = handles.pop().ok_or_else(|| "the native journal handle is missing".to_owned())?;
         rec.attach_journal(std::fs::File::from(journal));
     }
-    // This await occurs on the handover receiver, never the control loop draining its source
-    // sink. Native descriptors are still owned and no process is stopped on precommit refusal.
     let mut prepared = h.prepare_native_import(rec, handed).await?;
     if let Some(manifest) = &manifest {
-        // The journal commit already advanced ownership. Register its one receipt before Open
-        // can request the destination certificate; legacy promotion would advance it again.
         native_journal_receipt(manifest, prepared.handed.as_deref().map(|h| &h.core), given.as_ref())?;
     }
-    // Signed for by the runner it came from, or by none (one from before): it goes on at its epoch
-    // until this runner is promoted, its receipt waiting till then (docs/ci.md W27-R08).
     let taken = |r: Result<(), String>| {
         if manifest.is_none() && !durable_legacy && r.is_ok()
             && let Some(s) = h.get(id)
@@ -2289,19 +2365,12 @@ async fn take_session(h: Option<&Arc<crate::harness::host::Host>>, id: &str, mut
         r
     };
     if let Some(handed) = &mut prepared.handed {
-            let mut fds = fds.into_iter();
-            let (Some(stdin), Some(stdout), Some(stderr)) = (fds.next(), fds.next(), fds.next()) else { return Err("native process descriptors are incomplete".into()) };
-            handed.process.stdin = stdin.into_raw_fd();
-            handed.process.stdout = stdout.into_raw_fd();
-            handed.process.stderr = stderr.into_raw_fd();
-            handed.process.foreign = true;
+        attach_transfer_handles(handed, handles)?;
     }
     taken(h.move_in_prepared(prepared).await.map_err(|e| format!("{e:#}")))
 }
 
 /// W27-R08: bind the untrusted hand-on to this retained timeline before building its receipt.
-/// The server alone validates its signer, root and complete revocations before certification.
-#[cfg(unix)]
 fn native_journal_hand_on(manifest: &crate::harness::mail::TransferManifest, frozen: Option<&crate::harness::core::Frozen>, hand_on: Option<&serde_json::Value>) -> Result<(), String> {
     use kiln_ci::identity::{chain::{Actor, Identity}, custody, statement};
     if !crate::runner::custody::signs() { return Ok(()); }
@@ -2324,7 +2393,6 @@ fn native_journal_hand_on(manifest: &crate::harness::mail::TransferManifest, fro
     Ok(())
 }
 
-#[cfg(unix)]
 fn native_journal_receipt(manifest: &crate::harness::mail::TransferManifest, frozen: Option<&crate::harness::core::Frozen>, hand_on: Option<&serde_json::Value>) -> Result<(), String> {
     native_journal_hand_on(manifest, frozen, hand_on)?;
     if let (Some(frozen), Some(hand_on)) = (frozen, hand_on) {
@@ -2474,8 +2542,19 @@ pub async fn run(o: Opts, shutdown: Shutdown) -> anyhow::Result<()> {
     run_node(o, shutdown, None).await
 }
 
-#[allow(clippy::disallowed_methods)] // (e) picked graces before it acts (a cancel's, a take-over's, an exit's last word) and a test build's delays; its loop's every wait is an event or one item's due time (goal 9)
+#[inline(never)]
+fn box_run_node(o: Opts, shutdown: Shutdown, embedded: Option<Arc<crate::hub::Hub>>) -> futures::future::BoxFuture<'static, anyhow::Result<()>> {
+    Box::pin(run_node_inner(o, shutdown, embedded))
+}
+
+/// Heap-boxed wrapper around [`run_node_inner`] so the runner event loop never inflates the
+/// caller's or `hyper-rt` shard's stack frame in debug builds.
 pub(crate) async fn run_node(o: Opts, shutdown: Shutdown, embedded: Option<Arc<crate::hub::Hub>>) -> anyhow::Result<()> {
+    box_run_node(o, shutdown, embedded).await
+}
+
+#[allow(clippy::disallowed_methods)] // (e) picked graces before it acts (a cancel's, a take-over's, an exit's last word) and a test build's delays; its loop's every wait is an event or one item's due time (goal 9)
+async fn run_node_inner(o: Opts, shutdown: Shutdown, embedded: Option<Arc<crate::hub::Hub>>) -> anyhow::Result<()> {
     crate::os::start_reaper();
     // Its binary read beside its first connection, which says its build (`updates::runner_build`).
     crate::updates::open_own();
@@ -2504,10 +2583,8 @@ pub(crate) async fn run_node(o: Opts, shutdown: Shutdown, embedded: Option<Arc<c
     // A new build started to take over from the runner being upgraded (blue/green): ranked oldest
     // until it's promoted, so new work stays with that runner, which also keeps the machine's
     // local sockets until everything is handed over.
-    let take_over_pending: Option<PathBuf> = if cfg!(unix) { std::env::var_os(crate::bluegreen::TAKE_OVER_ENV).map(PathBuf::from) } else { None };
-    #[cfg_attr(not(unix), allow(unused_variables))]
+    let take_over_pending: Option<PathBuf> = std::env::var_os(crate::bluegreen::TAKE_OVER_ENV).map(PathBuf::from);
     let real_created_at = crate::upgrade::created_at(&o.state_dir, &instance_id);
-    #[cfg_attr(not(unix), allow(unused_mut))]
     let mut instance_hello = proto::InstanceHello {
         id: instance_id.clone(),
         created_at: if take_over_pending.is_some() { -1 } else { real_created_at },
@@ -2922,8 +2999,9 @@ pub(crate) async fn run_node(o: Opts, shutdown: Shutdown, embedded: Option<Arc<c
     // Which of the server's command streams are current: an item of one let go of is dropped.
     let mut wire_current = crate::wire::commands::Current::new();
     let mut answer_after: Option<(String, u64, Option<(crate::wire::channel::Refusal, String)>)> = None;
+    let mut forward_ack_after: Option<futures::channel::oneshot::Sender<()>> = None;
+    let mut pending_receipt: Option<crate::bluegreen::SignedReceipt> = None;
     let mut harness_operations=HarnessOperations::new();
-    #[cfg(unix)]
     let mut legacy_progress = LegacyProgress::default();
     let mut native_handover = NativeHandover::default();
     // When it says what it has of them again soon after a link came up, and how many more times.
@@ -2936,16 +3014,12 @@ pub(crate) async fn run_node(o: Opts, shutdown: Shutdown, embedded: Option<Arc<c
     let mut announced: std::collections::HashSet<String> = std::collections::HashSet::new();
     // Blue/green: this runner's upgrade under way (it is the old one), its steps' results, and (it is
     // the new one) the runner it takes over from.
-    #[cfg_attr(not(unix), allow(unused_variables))]
     let (bg_tx, bg_rx) = crate::memory::queue::unbounded::<Bg>(&crate::memory::owners::CHANNELS);
-    #[cfg(unix)]
     let mut moving: Option<Moving> = None;
-    #[cfg(unix)]
     let mut take_over: Option<PathBuf> = take_over_pending.clone();
     // Handed everything to the new build: it retires once its own jobs (and any terminal that
     // couldn't go) end, `retire_at` at the soonest. What it handed over, and where the server's
     // frames about those go meanwhile.
-    #[cfg_attr(not(unix), allow(unused_mut))]
     let mut retiring = false;
     let mut retire_at: Option<Instant> = None;
     let mut retire_span: Option<tracing::Span> = None;
@@ -2953,16 +3027,12 @@ pub(crate) async fn run_node(o: Opts, shutdown: Shutdown, embedded: Option<Arc<c
     // Shutting down, until when the loop runs on: the log sources' last writes come back over its
     // connection before they write their places down (a stop then repeats no record).
     let mut lingering: Option<Instant> = None;
-    #[cfg(unix)]
     let mut moved: std::collections::HashSet<crate::instances::Owned> = std::collections::HashSet::new();
-    #[cfg(unix)]
-    let mut forward: Option<crate::memory::queue::Sender<Vec<u8>>> = None;
+    let mut forward: Option<crate::memory::queue::Sender<(Vec<u8>, Option<futures::channel::oneshot::Sender<bool>>)>> = None;
     // The local sockets (`kiln spawn`, `kiln run`) are the machine's: a new build taking over
     // serves them once it holds the sessions.
-    #[cfg(unix)]
     let mut sockets_served = take_over_pending.is_none();
     // It took the sessions over (the runner it upgrades said that was everything).
-    #[cfg(unix)]
     let mut took_over = false;
     // Conversations kept on disk as they happen (docs/conversations.md), and sent to the server's
     // store over this link (`crate::convo::feed`).
@@ -2970,10 +3040,8 @@ pub(crate) async fn run_node(o: Opts, shutdown: Shutdown, embedded: Option<Arc<c
     // The store's tee, which holds it so that it can be handed to a new build
     // (`crate::bluegreen::Frame::Stores`), or in a new build taking over, come from the runner it
     // takes over from.
-    #[cfg_attr(not(unix), allow(unused_variables, unused_assignments))]
     let mut convo_held: Option<crate::convo::store::Held> = None;
     // A new build taking over doesn't know yet which store it goes on with: its feed starts then.
-    #[cfg_attr(not(unix), allow(unused_mut))]
     let mut stores_wait = false;
     // How many agent sessions it has at work at once (docs/agents.md, "How many agents a machine
     // runs"): what was set for this machine from the server (kept here for its restarts), else its
@@ -2991,7 +3059,6 @@ pub(crate) async fn run_node(o: Opts, shutdown: Shutdown, embedded: Option<Arc<c
     // The features the server speaks by name (docs/wire.md, "Named features"), said on this
     // connection after its caps say `CAP_FEATURES`: none from a server before them.
     let mut server_features: Vec<String> = Vec::new();
-    #[cfg(unix)]
     let mut feature_negotiation = FeatureNegotiation::default();
     let mut grants: HashMap<String, proto::Grant> = HashMap::new();
     let mut renew_seq = 0u64;
@@ -3012,7 +3079,7 @@ pub(crate) async fn run_node(o: Opts, shutdown: Shutdown, embedded: Option<Arc<c
         }));
         // What an agent changes in the runner's own folders is an agent's own (docs/agents.md).
         crate::harness::whose::note_kiln(&o.state_dir);
-        let waits = cfg!(unix) && take_over_pending.is_some() && !crate::convo::off();
+        let waits = take_over_pending.is_some() && !crate::convo::off();
         if !waits {
             convo = crate::convo::open(&own_dir, crate::config::Conversations::default().upkeep());
         }
@@ -3094,7 +3161,6 @@ pub(crate) async fn run_node(o: Opts, shutdown: Shutdown, embedded: Option<Arc<c
             Err(e)=>tracing::warn!(error=%format!("{e:#}"),"`kiln run` will not be available on this machine"),
         }}
     }
-    #[cfg(unix)]
     legacy_progress.request(harness.as_ref(), &mut harness_operations, &bg_tx, LegacyCause::Observe);
     // Which of the machine's processes are its agent sessions' own: a run they ask for elsewhere
     // is their act (docs/ci.md W27-R08).
@@ -3397,6 +3463,9 @@ pub(crate) async fn run_node(o: Opts, shutdown: Shutdown, embedded: Option<Arc<c
             answers_at.push_back((Instant::now(), last.map_or(crate::route_latency::InKind::Command, |(_, k)| k)));
             own.0.send(Up::Term(AgentMsg::Wire(a))).await.ok();
         }
+        if let Some(done) = forward_ack_after.take() {
+            let _ = done.send(());
+        }
         if let Some(n) = routed_n.take() {
             marks.took(crate::wire::fan::CONTROL, n);
         }
@@ -3413,9 +3482,8 @@ pub(crate) async fn run_node(o: Opts, shutdown: Shutdown, embedded: Option<Arc<c
             r.feed(crate::reach::node::In::Drain(drain_now)).await;
             drain_said = drain_now;
         }
-        // Blue/green (Unix): from a new build's start until nothing's handed to it any more, this loop decides what goes on
-        // there, the session loops handing it their frames (`loops::Deferral`).
-        #[cfg(unix)]
+        // Blue/green (cross-platform): from a new build's start until nothing's handed to it any more,
+        // this loop decides what goes on there, the session loops handing it their frames (`loops::Deferral`).
         {
             let handing = retiring || moving.is_some() || !moved.is_empty();
             if handing && !shared.deferral.under_way() {
@@ -3563,11 +3631,9 @@ pub(crate) async fn run_node(o: Opts, shutdown: Shutdown, embedded: Option<Arc<c
             () = front_door_changed(front_door.as_ref()).fuse() => Ev::FrontDoor,
             () = headroom_changed(headroom.as_ref()).fuse() => Ev::Headroom,
             b = bg_rx.recv().fuse() => match b {
-                #[cfg(unix)]
-                Ok(Bg::Forwarded(data)) => Ev::Forwarded(data),
+                Ok(Bg::Forwarded { data, done }) => Ev::Forwarded(data, done),
                 // Unless the terminal was closed meanwhile.
-                Ok(Bg::Again(session, data)) => if shell_waits.contains_key(&session) { Ev::Forwarded(data) } else { Ev::Watchdog },
-                #[cfg(unix)]
+                Ok(Bg::Again(session, data)) => if shell_waits.contains_key(&session) { Ev::Forwarded(data, None) } else { Ev::Watchdog },
                 Ok(b) => Ev::Bg(b),
                 Err(_) => Ev::Watchdog,
             },
@@ -3615,14 +3681,13 @@ pub(crate) async fn run_node(o: Opts, shutdown: Shutdown, embedded: Option<Arc<c
             }
             Ev::Deferred(k, n, data) => {
                 deferred_n = Some((k, n));
-                Ev::Forwarded(data)
+                Ev::Forwarded(data, None)
             }
             ev => ev,
         };
         // What this loop holds from now (runner-fan), by what it is.
         holding = Some((Instant::now(), kind));
         match ev {
-            #[cfg(unix)]
             Ev::HarnessApplied(HarnessApplied::LegacyPromotion(result)) => {
                 if let Err(error) = &result { tracing::warn!(%error, "legacy ownership promotion remains durably held"); }
                 legacy_progress.finish(&result, harness.as_ref(), &mut harness_operations, &bg_tx);
@@ -3635,6 +3700,12 @@ pub(crate) async fn run_node(o: Opts, shutdown: Shutdown, embedded: Option<Arc<c
             Ev::HarnessApplied(HarnessApplied::Command { reply, result })=>{
                 if let Some((stream,seq))=reply{
                     let answer=match result{Ok(())=>wire_in.took(&stream,seq),Err((code,why))=>wire_in.refused(&stream,seq,code,why)};
+                    if crate::wire::commands::session_of(&stream).is_some() {
+                        let has = wire_in.state(&stream);
+                        shared.adopt.update(|m| {
+                            m.insert(stream.clone(), has.clone());
+                        });
+                    }
                     // On this loop's own channel, never the uplink it alone drains (W22-AC04), counted as an answer.
                     answers_at.push_back((Instant::now(), crate::route_latency::InKind::Command));
                     own.0.send(Up::Term(AgentMsg::Wire(answer))).await.ok();
@@ -3660,11 +3731,9 @@ pub(crate) async fn run_node(o: Opts, shutdown: Shutdown, embedded: Option<Arc<c
                 upgrade_pending = false;
                 exe_mtime = mtime;
             }
-            #[cfg(unix)]
             Ev::HarnessApplied(HarnessApplied::Native(NativePrepared::BlueGreen { ready, sessions })) => {
                 taken.push_front(Ev::Bg(Bg::Prepared { ready, sessions }));
             }
-            #[cfg(unix)]
             Ev::HarnessApplied(HarnessApplied::Native(NativePrepared::Rollback { job, why, acks, allowed })) => {
                 native_handover.finish();
                 match allowed {
@@ -3751,10 +3820,8 @@ pub(crate) async fn run_node(o: Opts, shutdown: Shutdown, embedded: Option<Arc<c
                     net.command(Out::Disconnect { peer: SERVER_PEER }).await;
                 }
             }
-            #[cfg(unix)]
             Ev::Bg(b) => {
                 use crate::bluegreen::Frame;
-                use std::os::fd::AsRawFd as _;
                 let empty = tracing::field::Empty;
                 match b {
                     Bg::Fetched { job, exe, build } => {
@@ -3762,11 +3829,9 @@ pub(crate) async fn run_node(o: Opts, shutdown: Shutdown, embedded: Option<Arc<c
                             own.msg(AgentMsg::UpgradeDone { job, ok: false, error: Some("a native handover already owns this runner's preparation; the existing owner is retained".into()) }).await;
                             continue;
                         }
-                        // Known since this runner said its build; this loop never waits for it either way.
                         let from = crate::updates::own_binary_now().and_then(Result::ok).map_or_else(|| "unknown".to_owned(), |o| o.build);
                         let root = tracing::info_span!(target: "kiln::upgrade", "upgrade", runner = %name, from = %from, to = %build, upgrade_id = %job, result = empty, error = empty);
                         let start = tracing::info_span!(target: "kiln::upgrade", parent: &root, "upgrade.start", result = empty, error = empty);
-                        // The new build runs as another instance of this machine, newer than this one.
                         let gid = crate::util::new_id();
                         let idir = crate::upgrade::instance_dir(&o.state_dir, &gid);
                         let created_at = crate::util::now_unix().max(crate::upgrade::created_at(&o.state_dir, &instance_id) + 1);
@@ -3779,7 +3844,7 @@ pub(crate) async fn run_node(o: Opts, shutdown: Shutdown, embedded: Option<Arc<c
                             crate::util::write_secret(&idir.join("instance.json"), &serde_json::to_vec_pretty(&rec)?, 0o644)?;
                             let listener = crate::bluegreen::Listener::bind(&sock)?;
                             let sup = crate::bluegreen::Supervisor::from_env().context("this runner's supervisor can't start a new build beside it")?;
-                            let green = crate::rt::blocking(move || sup.start(&exe, &args, &env)).await??;
+                            let green = crate::rt::blocking(move || sup.start_candidate(&exe, &args, &env)).await??;
                             Ok((green, listener))
                         }
                         .await;
@@ -3793,11 +3858,28 @@ pub(crate) async fn run_node(o: Opts, shutdown: Shutdown, embedded: Option<Arc<c
                                 let (tx, j) = (bg_tx.clone(), job.clone());
                                 let waited = std::thread::Builder::new().name("kiln-upgrade".into()).spawn(move || {
                                     let _ = match listener.ready(green.pid, Instant::now() + crate::bluegreen::READY_WITHIN) {
-                                        Ok((conn, instance, custody, role, relays, stores, mail)) => tx.send_blocking(Bg::Ready(BlueGreenReady { job: j, conn: Arc::new(conn), instance: instance.clone(), custody, role: role.then_some(instance), relays, stores, mail })),
+                                        Ok((conn, instance, custody, role, relays, stores, mail, forward_ack)) => tx.send_blocking(Bg::Ready(BlueGreenReady { job: j, conn: Arc::new(conn), instance: instance.clone(), custody, role: role.then_some(instance), relays, stores, mail, forward_ack })),
                                         Err(e) => tx.send_blocking(Bg::Failed { job: j, why: format!("{e:#}") }),
                                     };
                                 });
-                                moving = Some(Moving { stopped_green: false, rollback_attempts: 0, green, instance: gid, root, healthy: Some(healthy), handing: false, items: Vec::new(), held: Vec::new(), relays: false, stores: None, raft_move: None });
+                                moving = Some(Moving {
+                                    stopped_green: false,
+                                    rollback_attempts: 0,
+                                    green,
+                                    instance: gid,
+                                    build,
+                                    root,
+                                    healthy: Some(healthy),
+                                    handing: false,
+                                    items: Vec::new(),
+                                    held: Vec::new(),
+                                    closed_during_handover: std::collections::HashSet::new(),
+                                    stop_after_promote: Vec::new(),
+                                    relays: false,
+                                    forward_ack: false,
+                                    stores: None,
+                                    raft_move: None,
+                                });
                                 if let Err(e) = waited {
                                     let _ = bg_tx.try_send(Bg::Failed { job, why: format!("couldn't wait for the new build: {e}") });
                                 }
@@ -3815,17 +3897,24 @@ pub(crate) async fn run_node(o: Opts, shutdown: Shutdown, embedded: Option<Arc<c
                         }
                     }
                     Bg::Ready(ready) => {
-                        if moving.is_some() { native_handover.prepare(&mut harness_operations, harness.clone(), NativePreparation::BlueGreen { ready, machine: name.clone() }); }
+                        if moving.is_some() {
+                            // Part 3: immediately enter Draining BEFORE preparing handover so
+                            // reach stops placing new work while active turns quiesce cleanly.
+                            draining = true;
+                            if let Some(r) = &reach {
+                                r.feed(crate::reach::node::In::Drain(true)).await;
+                                drain_said = true;
+                            }
+                            native_handover.prepare(&mut harness_operations, harness.clone(), NativePreparation::BlueGreen { ready, machine: name.clone() });
+                        }
                     }
-                    Bg::Prepared { ready: BlueGreenReady { job, conn, custody: _, role, relays, stores, .. }, sessions } => {
+                    Bg::Prepared { ready: BlueGreenReady { job, conn, custody: _, role, relays, stores, forward_ack, .. }, sessions } => {
                         let cancellation = native_handover.finish();
                         let sessions = match sessions {
                             Ok(sessions) => sessions,
                             Err(why) => { taken.push_back(Ev::Bg(Bg::Failed { job, why })); continue; }
                         };
                         let Some(mv) = moving.as_mut() else {
-                            // A stale completion cannot silently discard detached Saved/native
-                            // handles. No destination was sent them from this operation yet.
                             if let Some(host) = &harness {
                                 for (record, handed, _) in sessions {
                                     if let Err(error) = host.move_in(record, handed).await { tracing::error!(%error, "a stale native preparation could not resume; its source journal remains retained"); }
@@ -3838,7 +3927,8 @@ pub(crate) async fn run_node(o: Opts, shutdown: Shutdown, embedded: Option<Arc<c
                         }
                         mv.handing = true;
                         mv.relays = relays;
-                        let mut frames: Vec<(Frame, Vec<std::os::fd::RawFd>)> = Vec::new();
+                        mv.forward_ack = forward_ack;
+                        let mut frames: Vec<(Frame, Vec<crate::bluegreen::RawTransferHandle>)> = Vec::new();
                         {
                             for (rec, handed, hand_on) in sessions {
                                 let id = rec.id().to_owned();
@@ -3850,16 +3940,17 @@ pub(crate) async fn run_node(o: Opts, shutdown: Shutdown, embedded: Option<Arc<c
                                     },
                                     None => None,
                                 };
-                                // Not handed over running after all: stopped, it starts again from its record there.
+                                // ZERO pre-promotion kills: if handles couldn't be captured, defer
+                                // stopping the process until AFTER `sup.promote` commits!
                                 if kept.is_none()
                                     && let Some(hd) = handed.take()
                                 {
-                                    let pid = hd.process.pid;
-                                    let _ = crate::rt::blocking(move || crate::harness::host::stop_process(pid)).await;
+                                    mv.stop_after_promote.push(hd.process.pid);
                                 }
-                                let mut fds: Vec<_> = kept.as_ref().map(|(_, p)| p.iter().map(|f| f.as_raw_fd()).collect()).unwrap_or_default();
-                                if let Some(journal) = rec.journal() { fds.push(journal.as_raw_fd()); }
-                                // Signed for as it goes, to a new build that takes it so (docs/ci.md W27-R08).
+                                let mut fds: Vec<crate::bluegreen::RawTransferHandle> = kept.as_ref().map(|(_, p)| raw_transfer_handles(p)).unwrap_or_default();
+                                if let Some(journal) = rec.journal() {
+                                    fds.push(file_raw_transfer_handle(journal));
+                                }
                                 let hand_on = hand_on.map(|b| b.to_string());
                                 frames.push((Frame::Session { id: id.clone(), record: Box::new(rec.clone()), handed, hand_on }, fds));
                                 moved.insert(crate::instances::Owned::Agent(id));
@@ -3867,50 +3958,53 @@ pub(crate) async fn run_node(o: Opts, shutdown: Shutdown, embedded: Option<Arc<c
                             }
                         }
                         if let Some(why) = cancellation {
-                            // Every prepared native process now belongs to Moving's existing
-                            // rollback records/pipes. Cancellation must never drop that result.
                             taken.push_front(Ev::Bg(Bg::Failed { job, why }));
                             continue;
                         }
-                        let ids: Vec<String> = terms.keys().cloned().collect();
-                        for id in ids {
-                            let Some((pty, state)) = terms.remove(&id) else { continue };
-                            match pty.hand_off() {
-                                Ok((fd, pid)) => {
-                                    use base64::Engine as _;
-                                    let info = state.info();
-                                    let a = state.attach();
-                                    state.detach();
-                                    let replay = base64::engine::general_purpose::STANDARD.encode(&a.replay);
-                                    frames.push((Frame::Terminal { session: id.clone(), command: state.command.clone(), cols: info.cols, rows: info.rows, replay, pid }, vec![fd.as_raw_fd()]));
-                                    moved.insert(crate::instances::Owned::Terminal(id.clone()));
-                                    mv.items.push(Item::Terminal { session: id, state, fd, pid });
-                                }
-                                // It can't go over: it stays here, and this runner with it until it ends.
-                                Err(pty) => {
-                                    tracing::warn!(session = %id, "a terminal couldn't be handed to the new build; it stays with this runner");
-                                    terms.insert(id, (pty, state));
+                        #[cfg(unix)]
+                        {
+                            use std::os::fd::AsRawFd as _;
+                            let ids: Vec<String> = terms.keys().cloned().collect();
+                            for id in ids {
+                                let Some((pty, state)) = terms.remove(&id) else { continue };
+                                match pty.hand_off() {
+                                    Ok((fd, pid)) => {
+                                        use base64::Engine as _;
+                                        let info = state.info();
+                                        let a = state.attach();
+                                        state.detach();
+                                        let replay = base64::engine::general_purpose::STANDARD.encode(&a.replay);
+                                        frames.push((Frame::Terminal { session: id.clone(), command: state.command.clone(), cols: info.cols, rows: info.rows, replay, pid }, vec![fd.as_raw_fd()]));
+                                        moved.insert(crate::instances::Owned::Terminal(id.clone()));
+                                        mv.items.push(Item::Terminal { session: id, state, fd, pid });
+                                    }
+                                    Err(pty) => {
+                                        tracing::warn!(session = %id, "a terminal couldn't be handed to the new build; it stays with this runner");
+                                        terms.insert(id, (pty, state));
+                                    }
                                 }
                             }
                         }
-                        // The machine's runner role, last, signed for as it goes to a new build that
-                        // takes it so (docs/ci.md W27-R08; the Transfers plan's step 8). Its answer
-                        // comes after every item's, so it pairs with none of them.
                         if let Some(to) = role.as_deref()
                             && let Some(hand_on) = crate::runner::custody::role_hand_on(to)
                         {
                             frames.push((Frame::Role { hand_on }, Vec::new()));
                         }
-                        let (sessions, terminals) = (mv.items.iter().filter(|i| matches!(i, Item::Session { .. })).count(), mv.items.iter().filter(|i| matches!(i, Item::Terminal { .. })).count());
+                        let (sessions, terminals) = (
+                            mv.items.iter().filter(|i| matches!(i, Item::Session { .. })).count(),
+                            mv.items.iter().filter(|i| i.what() == "terminal").count(),
+                        );
                         let line = format!("the new build is connected to the server: handing it {sessions} agent session(s) and {terminals} terminal(s), their processes running on");
                         own.msg(AgentMsg::UpgradeLog { job: job.clone(), line }).await;
-                        // Its conversation stores go too, to a new build that takes them, first: let
-                        // go of once what its sessions said last is in, and moved into the new
-                        // build's folder, so that the server's feed of them, and the server's to
-                        // this copy of its own, go on where they are and nothing is sent again.
-                        // Its own feed and its copy end here (what the server answers them goes
-                        // nowhere now); a rollback brings them back.
-                        if stores { drop(node_http.take()); }
+                        // Synchronously close `:7073` listener BEFORE sending `Frame::Stores` so
+                        // green never hits `AddrInUse` racing blue's socket teardown.
+                        if stores && let Some(l) = node_http.take() {
+                            l.close().await;
+                        }
+                        // Same-machine blue/green hands the local Raft WAL and live harness
+                        // processes directly to green under the same node identity; do NOT
+                        // transfer Raft leadership to another machine here (just stop `convo_raft`
+                        // cleanly below and move the WAL directory).
                         let raft_give = if stores {
                             if let Some(stop) = convo_raft_stop.take() {
                                 stop.cancel();
@@ -3949,10 +4043,8 @@ pub(crate) async fn run_node(o: Opts, shutdown: Shutdown, embedded: Option<Arc<c
                             let mut acks = Vec::with_capacity(frames.len());
                             let mut broke: Option<String> = None;
                             let mut aside = None;
+                            let mut stop_after_promote: Vec<u32> = Vec::new();
                             if let Some((mgr, from_wal, to_wal, moved)) = raft_give {
-                                // Stop WAL owner thread & close every `convo-raft-*.log` fd before moving directory.
-                                // A failed WAL move MUST abort handover and roll back so the new build
-                                // never opens an empty WAL and loses term/vote/log!
                                 mgr.shutdown();
                                 drop(mgr);
                                 if let Err(e) = crate::convo::raft::move_wal_dir_checked(&from_wal, &to_wal, true) {
@@ -3989,18 +4081,15 @@ pub(crate) async fn run_node(o: Opts, shutdown: Shutdown, embedded: Option<Arc<c
                                 }
                                 match conn.send(f, fds).and_then(|()| conn.recv()) {
                                     Ok((Frame::Ack { ok: true, .. }, _)) => acks.push(Ack::Taken),
-                                    // Refused with its process running: this runner has already let go of it
-                                    // (`Host::move_out_signing`) and the new build didn't take it, so it had no
-                                    // owner, and its process died on its first write once this runner ended
-                                    // (Amphora, 2026-11-12 21:12:49Z: absent from the new build's records).
-                                    // Its process is stopped and it goes again as its record alone, which the
-                                    // new build starts again from, its conversation resumed.
+                                    // ZERO pre-promotion kills: defer stopping `hd.process.pid`
+                                    // until AFTER `sup.promote` commits so rollback preserves live
+                                    // processes intact!
                                     Ok((Frame::Ack { error, .. }, _)) => acks.push(match f {
                                         Frame::Session { id, record, handed: Some(hd), hand_on } => {
                                             let first = error.unwrap_or_else(|| "refused".to_owned());
-                                            crate::harness::host::stop_process(hd.process.pid);
+                                            stop_after_promote.push(hd.process.pid);
                                             let again = Frame::Session { id: id.clone(), record: record.clone(), handed: None, hand_on: hand_on.clone() };
-                                            let journal: Vec<std::os::fd::RawFd> = record.journal().map(|j| j.as_raw_fd()).into_iter().collect();
+                                            let journal: Vec<crate::bluegreen::RawTransferHandle> = record.journal().map(|j| file_raw_transfer_handle(j)).into_iter().collect();
                                             match conn.send(&again, &journal).and_then(|()| conn.recv()) {
                                                 Ok((Frame::Ack { ok: true, .. }, _)) => {
                                                     tracing::warn!(session = %id, why = %first, "the new build didn't take an agent session with its process running: it starts again there from its record");
@@ -4036,13 +4125,13 @@ pub(crate) async fn run_node(o: Opts, shutdown: Shutdown, embedded: Option<Arc<c
                             {
                                 broke = Some(format!("{e:#}"));
                             }
-                            let _ = tx.send_blocking(Bg::Moved { job, conn, acks, broke, aside });
+                            let _ = tx.send_blocking(Bg::Moved { job, conn, acks, broke, aside, stop_after_promote });
                         });
                         if let Err(e) = sent {
                             tracing::error!(error = %e, "couldn't hand over to the new build");
                         }
                     }
-                    Bg::Moved { job, conn, acks, broke, aside } => {
+                    Bg::Moved { job, conn, acks, broke, aside, mut stop_after_promote } => {
                         let Some(mut mv) = moving.take() else { continue };
                         if let Some(g) = mv.stores.as_mut() {
                             g.aside = aside;
@@ -4067,19 +4156,41 @@ pub(crate) async fn run_node(o: Opts, shutdown: Shutdown, embedded: Option<Arc<c
                         };
                         match promoted {
                             Ok(()) => {
+                                // Only NOW that `sup.promote` has committed, stop any fallback
+                                // processes that were not handed over running.
+                                stop_after_promote.append(&mut mv.stop_after_promote);
+                                if !stop_after_promote.is_empty() {
+                                    let _ = crate::rt::blocking(move || {
+                                        for pid in stop_after_promote {
+                                            crate::harness::host::stop_process(pid);
+                                        }
+                                    })
+                                    .await;
+                                }
                                 let mut said = Vec::new();
+                                let mut close_pids = Vec::new();
                                 let (mut sessions, mut terminals) = (0usize, 0usize);
                                 for (item, ack) in std::mem::take(&mut mv.items).into_iter().zip(acks) {
                                     match (item, ack) {
                                         (Item::Session { .. }, Ack::Taken) => sessions += 1,
+                                        #[cfg(unix)]
                                         (Item::Terminal { .. }, Ack::Taken) => terminals += 1,
-                                        // Refused even as its record alone: nobody else holds it, so it's back here,
-                                        // started again from its record, and this runner ends with it (as a terminal
-                                        // that couldn't go), never left to no one (Amphora, 2026-11-12 21:12:49Z).
-                                        (Item::Session { record, .. }, Ack::Refused(e) | Ack::Lost(e)) => {
+                                        (Item::Session { record, kept }, Ack::Refused(e) | Ack::Lost(e)) => {
                                             let id = record.id().to_owned();
-                                            tracing::warn!(session = %id, why = %e, "the new build didn't take an agent session: it stays with this runner");
                                             moved.remove(&crate::instances::Owned::Agent(id.clone()));
+                                            if mv.closed_during_handover.contains(&id)
+                                                || crate::bluegreen::is_closed_tombstone(&o.state_dir, &id)
+                                                || harness.as_ref().is_some_and(|h| h.is_closed_committed(&id))
+                                            {
+                                                tracing::info!(session = %id, "skipping re-adoption of refused session closed during handover");
+                                                if let Some((json, _)) = kept
+                                                    && let Ok(hd) = serde_json::from_slice::<crate::harness::session::Handed>(&json)
+                                                {
+                                                    close_pids.push(hd.process.pid);
+                                                }
+                                                continue;
+                                            }
+                                            tracing::warn!(session = %id, why = %e, "the new build didn't take an agent session: it stays with this runner");
                                             let back = match &harness {
                                                 Some(host) => host.move_in(*record, None).await.map_err(|e| format!("{e:#}")),
                                                 None => Err("this runner runs no agent sessions".to_owned()),
@@ -4092,7 +4203,7 @@ pub(crate) async fn run_node(o: Opts, shutdown: Shutdown, embedded: Option<Arc<c
                                                 }
                                             }
                                         }
-                                        // Back here: it ends with this runner (which waits for it).
+                                        #[cfg(unix)]
                                         (Item::Terminal { session, state, fd, pid }, ack) => {
                                             moved.remove(&crate::instances::Owned::Terminal(session.clone()));
                                             let why = match ack {
@@ -4103,39 +4214,83 @@ pub(crate) async fn run_node(o: Opts, shutdown: Shutdown, embedded: Option<Arc<c
                                                 said.push(format!("terminal {session} stays with this runner (it couldn't go: {why}); this runner ends with it"));
                                             }
                                         }
-                                        (Item::Session { .. }, Ack::Skipped) => {}
+                                        (Item::Session { record, kept }, Ack::Skipped) => {
+                                            let id = record.id();
+                                            if (mv.closed_during_handover.contains(id)
+                                                || crate::bluegreen::is_closed_tombstone(&o.state_dir, id)
+                                                || harness.as_ref().is_some_and(|h| h.is_closed_committed(id)))
+                                                && let Some((json, _)) = kept
+                                                && let Ok(hd) = serde_json::from_slice::<crate::harness::session::Handed>(&json)
+                                            {
+                                                close_pids.push(hd.process.pid);
+                                            }
+                                        }
                                     }
                                 }
-                                // What reached this runner meanwhile, then whatever still does, goes to the new build.
-                                let (ftx, frx) = crate::memory::queue::unbounded::<Vec<u8>>(&crate::memory::owners::CHANNELS);
+                                if !close_pids.is_empty() {
+                                    let _ = crate::rt::blocking(move || {
+                                        for pid in close_pids {
+                                            crate::harness::host::stop_process(pid);
+                                        }
+                                    })
+                                    .await;
+                                }
+                                // Sign and commit local handover receipt FIRST so green carries
+                                // authenticated completion to the server even if blue's link drops.
+                                let unsigned_receipt = crate::bluegreen::SignedReceipt {
+                                    job: job.clone(),
+                                    from_instance: instance_id.clone(),
+                                    to_instance: mv.instance.clone(),
+                                    build: mv.build.clone(),
+                                    sessions,
+                                    terminals,
+                                    at: crate::util::now_unix(),
+                                    mac: String::new(),
+                                };
+                                let receipt = {
+                                    let dir = o.state_dir.clone();
+                                    let mut r = unsigned_receipt.clone();
+                                    match crate::rt::blocking_in(crate::rt::SHARE_FS, move || {
+                                        r.sign(&dir)?;
+                                        crate::bluegreen::write_receipt(&dir, &r)?;
+                                        Ok::<_, anyhow::Error>(r)
+                                    })
+                                    .await
+                                    .unwrap_or_else(Err)
+                                    {
+                                        Ok(signed) => signed,
+                                        Err(e) => {
+                                            tracing::warn!(%job, error = %format!("{e:#}"), "failed to sign/persist local handover receipt");
+                                            unsigned_receipt
+                                        }
+                                    }
+                                };
+                                let (ftx, frx) = crate::memory::queue::unbounded::<(Vec<u8>, Option<futures::channel::oneshot::Sender<bool>>)>(&crate::memory::owners::CHANNELS);
                                 for d in std::mem::take(&mut mv.held) {
-                                    let _ = ftx.try_send(d);
+                                    let _ = ftx.try_send((d, None));
                                 }
                                 let c = Arc::clone(&conn);
-                                // Each with this runner's record of passing it on, numbered on its
-                                // stream to the new build, when it checks them (docs/ci.md W27-R08's
-                                // relays).
                                 let to = if mv.relays { crate::runner::custody::forwarding_to(&mv.instance) } else { None };
+                                let wait_ack = mv.forward_ack;
                                 let fwd = std::thread::Builder::new().name("kiln-forward".into()).spawn(move || {
                                     use base64::Engine as _;
                                     use crate::runner::chaos::RelayFault;
-                                    // It is the runner now: it says so to the server, which sends it new work.
+                                    let _ = c.send(&Frame::HandoverReceipt(receipt), &[]);
                                     if c.send(&Frame::Promoted, &[]).is_err() {
                                         return;
                                     }
-                                    let (mut seq, mut before) = (0u64, None::<Vec<u8>>);
-                                    while let Ok(d) = frx.recv_blocking() {
-                                        // Numbered only as recorded: a frame with no signed
-                                        // statement goes on unrecorded.
+                                    let _ = c.set_read_timeout(Some(crate::bluegreen::FORWARD_ACK_TIMEOUT));
+                                    let (mut seq, mut fwd_seq, mut before) = (0u64, 0u64, None::<Vec<u8>>);
+                                    while let Ok((d, ack_tx)) = frx.recv_blocking() {
                                         let passed_on = to.as_ref().and_then(|(to, stream)| crate::runner::custody::forward_record(&d, to, stream, seq + 1));
                                         if passed_on.is_some() {
                                             seq += 1;
                                         }
-                                        // A test build's faulty forwarder (`relay_forward`): every second
-                                        // frame dropped, swapped for the one before, or a byte of it
-                                        // changed, once recorded.
                                         let d = match crate::runner::chaos::get().and_then(|f| f.relay_forward).filter(|_| passed_on.is_some() && RelayFault::strikes(seq)) {
-                                            Some(RelayFault::Drop) => continue,
+                                            Some(RelayFault::Drop) => {
+                                                if let Some(tx) = ack_tx { let _ = tx.send(false); }
+                                                continue;
+                                            }
                                             Some(RelayFault::Swap) => before.replace(d.clone()).unwrap_or(d),
                                             Some(RelayFault::Alter) => {
                                                 let mut d = d;
@@ -4149,8 +4304,29 @@ pub(crate) async fn run_node(o: Opts, shutdown: Shutdown, embedded: Option<Arc<c
                                                 d
                                             }
                                         };
+                                        fwd_seq = fwd_seq.saturating_add(1);
                                         let data = base64::engine::general_purpose::STANDARD.encode(&d);
-                                        if c.send(&Frame::Forward { data, passed_on }, &[]).is_err() {
+                                        if c.send(&Frame::Forward { seq: fwd_seq, data, passed_on }, &[]).is_err() {
+                                            if let Some(tx) = ack_tx { let _ = tx.send(false); }
+                                            break;
+                                        }
+                                        let mut acked = !wait_ack;
+                                        if wait_ack {
+                                            loop {
+                                                match c.recv() {
+                                                    Ok((Frame::ForwardAck { seq: got }, _)) if got == fwd_seq => {
+                                                        acked = true;
+                                                        break;
+                                                    }
+                                                    Ok((Frame::ForwardAck { .. }, _)) => continue,
+                                                    _ => break,
+                                                }
+                                            }
+                                        }
+                                        if let Some(tx) = ack_tx {
+                                            let _ = tx.send(acked);
+                                        }
+                                        if wait_ack && !acked {
                                             break;
                                         }
                                     }
@@ -4169,15 +4345,13 @@ pub(crate) async fn run_node(o: Opts, shutdown: Shutdown, embedded: Option<Arc<c
                                 retire_span = Some(tracing::info_span!(target: "kiln::upgrade", parent: &mv.root, "upgrade.retire", jobs = left, result = empty, error = empty));
                                 tracing::info!(%job, sessions, terminals, jobs = left, "handed over to the new build; this runner retires once its jobs end");
                                 retiring = true;
-                                // The new build keeps the copies of other runners' trees from now on.
                                 crate::reach::keeper::retire();
-                                // No new jobs here: this runner finishes its own, then retires.
                                 draining = true;
                                 retire_at = Some(Instant::now() + RETIRE_QUIET);
                                 retire_job = Some(job);
                             }
                             Err(why) => {
-                                let records = mv.items.iter().filter_map(|item| match item { Item::Session { record, .. } => Some((**record).clone()), Item::Terminal { .. } => None }).collect();
+                                let records = mv.items.iter().filter_map(|item| match item { Item::Session { record, .. } => Some((**record).clone()), #[cfg(unix)] Item::Terminal { .. } => None }).collect();
                                 moving = Some(mv);
                                 native_handover.prepare(&mut harness_operations, harness.clone(), NativePreparation::Rollback { job, why, acks, records });
                             }
@@ -4185,14 +4359,22 @@ pub(crate) async fn run_node(o: Opts, shutdown: Shutdown, embedded: Option<Arc<c
                     }
                     Bg::Failed { job, why } => {
                         if native_handover.cancel(Some(&job), why.clone()) { continue; }
-                        let records = moving.as_ref().map(|moving| moving.items.iter().filter_map(|item| match item { Item::Session { record, .. } => Some((**record).clone()), Item::Terminal { .. } => None }).collect()).unwrap_or_default();
+                        let records = moving.as_ref().map(|moving| moving.items.iter().filter_map(|item| match item { Item::Session { record, .. } => Some((**record).clone()), #[cfg(unix)] Item::Terminal { .. } => None }).collect()).unwrap_or_default();
                         native_handover.prepare(&mut harness_operations, harness.clone(), NativePreparation::Rollback { job, why, acks: Vec::new(), records });
                     }
                     Bg::ReopenRestoredWal { attempt, device, inode } => {
-                        use std::os::unix::fs::MetadataExt as _;
                         let wal = own_dir.join("convo-raft");
-                        if convo_raft.is_some() || moving.is_some() || retiring || convo.is_none()
-                            || !std::fs::metadata(&wal).is_ok_and(|m| m.dev() == device && m.ino() == inode) { continue; }
+                        #[cfg(unix)]
+                        let wal_matches = {
+                            use std::os::unix::fs::MetadataExt as _;
+                            std::fs::metadata(&wal).is_ok_and(|m| m.dev() == device && m.ino() == inode)
+                        };
+                        #[cfg(not(unix))]
+                        let wal_matches = {
+                            let _ = (device, inode);
+                            wal.exists()
+                        };
+                        if convo_raft.is_some() || moving.is_some() || retiring || convo.is_none() || !wal_matches { continue; }
                         match open_convo_raft(name.clone(), wal, o.state_dir.clone(), false, convo.clone(), harness.clone(), upstream_raft_name.clone(), own.0.clone(), reach.clone(), shutdown.clone()).await {
                             Some((mgr, stop)) => {
                                 (convo_raft, convo_raft_stop) = (Some(mgr), Some(stop));
@@ -4246,17 +4428,24 @@ pub(crate) async fn run_node(o: Opts, shutdown: Shutdown, embedded: Option<Arc<c
                                 }
                                 (convo, shipper) = (Some(st), Some(ship));
                             }
-                            // Only reopen `convo_raft` if rollback actually stopped the incoming
-                            // build and restored our WAL directory (never opening on a live rival!).
                             if wal_ready && convo_held.is_some() && convo.is_some() && convo_raft.is_none() {
-                                use std::os::unix::fs::MetadataExt as _;
                                 let wal = own_dir.join("convo-raft");
                                 match std::fs::metadata(&wal) {
                                     Ok(meta) => match open_convo_raft(name.clone(), wal, o.state_dir.clone(), false, convo.clone(), harness.clone(), upstream_raft_name.clone(), own.0.clone(), reach.clone(), shutdown.clone()).await {
                                         Some((mgr, stop)) => { (convo_raft, convo_raft_stop) = (Some(mgr), Some(stop)); }
                                         None => {
                                             rb_problems.push("restored conversation WAL is unavailable, reopening will retry".into());
-                                            taken.push_back(Ev::Bg(Bg::ReopenRestoredWal { attempt: 1, device: meta.dev(), inode: meta.ino() }));
+                                            #[cfg(unix)]
+                                            let (device, inode) = {
+                                                use std::os::unix::fs::MetadataExt as _;
+                                                (meta.dev(), meta.ino())
+                                            };
+                                            #[cfg(not(unix))]
+                                            let (device, inode) = {
+                                                let _ = meta;
+                                                (0u64, 0u64)
+                                            };
+                                            taken.push_back(Ev::Bg(Bg::ReopenRestoredWal { attempt: 1, device, inode }));
                                         }
                                     },
                                     Err(error) => rb_problems.push(format!("cannot verify restored conversation WAL: {error}")),
@@ -4271,7 +4460,7 @@ pub(crate) async fn run_node(o: Opts, shutdown: Shutdown, embedded: Option<Arc<c
                                 }
                             }
                             if let Err(e) = serve_sockets(reach.as_ref(), harness.as_ref(), &name, &sock, &o.state_dir) { rb_problems.push(format!("{e:#}")); }
-                            for data in held_back { taken.push_back(Ev::Forwarded(data)); }
+                            for data in held_back { taken.push_back(Ev::Forwarded(data, None)); }
                             if let Some(host) = &harness { host.hold(wal_ready && convo_raft.is_none()); }
                             if !rb_problems.is_empty() {
                                 let joined = rb_problems.join("; ");
@@ -4374,7 +4563,16 @@ pub(crate) async fn run_node(o: Opts, shutdown: Shutdown, embedded: Option<Arc<c
                             node.convo = convo.clone();
                             crate::frontdoor::replica::set_local_node(Some(node.clone()));
                             if node_http.is_none() && o.node_http.is_some() {
-                                match bind_node(&node) {
+                                // Bounded retry in case OS socket teardown lags slightly after blue closed `:7073`.
+                                let mut bound = Ok(None);
+                                for attempt in 0u32..10 {
+                                    bound = bind_node(&node);
+                                    if matches!(bound, Ok(Some(_)) | Err(_)) {
+                                        break;
+                                    }
+                                    crate::rt::sleep(Duration::from_millis(20u64.saturating_mul(1u64 << attempt.min(3)))).await;
+                                }
+                                match bound {
                                     Ok(Some(listener)) => node_http = Some(listener),
                                     other => {
                                         taken.kept = false;
@@ -4396,6 +4594,7 @@ pub(crate) async fn run_node(o: Opts, shutdown: Shutdown, embedded: Option<Arc<c
                         }
                         let _ = done.send(taken);
                     }
+                    #[cfg(unix)]
                     Bg::TakeTerminal { session, command, cols, rows, replay, fd, pid, done } => {
                         let state = crate::termsess::Session::detached(session.clone(), "agent".into(), command, cols, rows);
                         state.output(&replay);
@@ -4406,7 +4605,6 @@ pub(crate) async fn run_node(o: Opts, shutdown: Shutdown, embedded: Option<Arc<c
                         if convo_held.is_some() && !o.ephemeral && !o.outpost && (convo.is_none() || convo_raft.is_none()) { continue; }
                         took_over = true;
                         tracing::info!(sessions, terminals, refused, "took over from the runner being upgraded");
-                        // The server learns they run here now.
                         announce(term_list(&terms), harness.as_ref(), &own).await;
                         if !sockets_served {
                             match serve_sockets(reach.as_ref(), harness.as_ref(), &name, &sock, &o.state_dir) {
@@ -4415,10 +4613,23 @@ pub(crate) async fn run_node(o: Opts, shutdown: Shutdown, embedded: Option<Arc<c
                             }
                         }
                     }
-                    Bg::TakeOverEnded => {
+                    Bg::Receipt(receipt) => {
+                        if receipt.to_instance != instance_id {
+                            tracing::warn!(to = %receipt.to_instance, me = %instance_id, "ignoring handover receipt addressed to a different instance");
+                        } else {
+                            let dir = o.state_dir.clone();
+                            let verified = crate::rt::blocking_in(crate::rt::SHARE_FS, move || receipt.verify(&dir).then_some(receipt)).await.ok().flatten();
+                            if verified.is_some() {
+                                pending_receipt = verified;
+                            } else {
+                                tracing::warn!("ignoring blue/green handover receipt with invalid HMAC");
+                            }
+                        }
+                    }
+                    Bg::TakeOverEnded { blue_pid } => {
                         if stores_wait {
                             let (done, _) = futures::channel::oneshot::channel();
-                            taken.push_front(Ev::Bg(Bg::TakeOverEnded));
+                            taken.push_front(Ev::Bg(Bg::TakeOverEnded { blue_pid }));
                             taken.push_front(Ev::Bg(Bg::Stores { own: None, mirror: None, done }));
                             continue;
                         }
@@ -4429,16 +4640,22 @@ pub(crate) async fn run_node(o: Opts, shutdown: Shutdown, embedded: Option<Arc<c
                                 Err(e) => tracing::warn!(%e, "local sockets are unavailable after handover"),
                             }
                         }
-                        // Its link to the runner it upgraded ended, and no word of its promotion: that
-                        // one is gone (one that takes its sessions back stops this one first), whether
-                        // it had handed everything over or ended part-way, with what this one took
-                        // then (CP-T3.2). It takes messages again after a while.
+                        // Bugbash #15 split-brain fence: only unhold after `TAKE_OVER_GRACE` if
+                        // blue has actually exited (or a verified promotion receipt addressed to
+                        // this instance exists). Never unilaterally unhold while blue is still
+                        // alive without promotion!
                         if let Some(h) = harness.as_ref().filter(|h| h.is_held()) {
-                            let (h, whole) = (Arc::clone(h), took_over);
+                            let (h, whole, state_dir, my_instance) = (Arc::clone(h), took_over, o.state_dir.clone(), instance_id.clone());
                             crate::rt::spawn(async move {
                                 crate::rt::sleep(TAKE_OVER_GRACE).await;
                                 if h.is_held() {
-                                    tracing::warn!(took_over = whole, "no word of a promotion after the take-over ended: this runner takes messages again");
+                                    let blue_alive = blue_pid.is_some_and(crate::bluegreen::alive);
+                                    let has_receipt = !crate::bluegreen::pending_receipts_for(&state_dir, &my_instance).is_empty();
+                                    if blue_alive && !has_receipt {
+                                        tracing::warn!(?blue_pid, "predecessor runner is still alive without promotion; keeping candidate sessions fenced to prevent split-brain");
+                                        return;
+                                    }
+                                    tracing::warn!(took_over = whole, ?blue_pid, "predecessor gone after take-over ended: this runner takes messages again");
                                     h.hold(false);
                                 }
                             });
@@ -4449,12 +4666,22 @@ pub(crate) async fn run_node(o: Opts, shutdown: Shutdown, embedded: Option<Arc<c
                             tracing::warn!("promotion awaits durable session custody");
                             continue;
                         }
-                        // Joined ranked oldest (new work stayed with the old runner): the newest now.
                         tracing::info!("promoted: this runner is the machine's newest; new work comes here");
-                        // Its sessions are its own for good: it takes their messages, and each it
-                        // was handed signed for asks for its next epoch now (docs/ci.md W27-R08).
                         if let Some(h) = &harness {
                             h.hold(false);
+                        }
+                        // Carry blue's verified handover receipt addressed to this instance to the
+                        // server over green's live uplink so `Updates::through` succeeds even if
+                        // blue's link dropped.
+                        if let Some(r) = pending_receipt.take() {
+                            own.msg(AgentMsg::UpgradeDone { job: r.job.clone(), ok: true, error: None }).await;
+                            crate::bluegreen::clear_receipt(&o.state_dir, &r.job);
+                        }
+                        let (dir, me) = (o.state_dir.clone(), instance_id.clone());
+                        let disk_receipts = crate::rt::blocking_in(crate::rt::SHARE_FS, move || crate::bluegreen::pending_receipts_for(&dir, &me)).await.unwrap_or_default();
+                        for r in disk_receipts {
+                            own.msg(AgentMsg::UpgradeDone { job: r.job.clone(), ok: true, error: None }).await;
+                            crate::bluegreen::clear_receipt(&o.state_dir, &r.job);
                         }
                         // Each it took over signed for goes to the epoch its hand-on names: its ask, with
                         // the hand-on and this process's receipt, goes now (and on the heartbeat until
@@ -4479,7 +4706,7 @@ pub(crate) async fn run_node(o: Opts, shutdown: Shutdown, embedded: Option<Arc<c
                         }
                     }
                     // Turned into Ev::Forwarded as they're received.
-                    Bg::Forwarded(_) | Bg::Again(..) => {}
+                    Bg::Forwarded { .. } | Bg::Again(..) => {}
                 }
             }
             Ev::Redial => match redials.on_deadline(Instant::now()) {
@@ -4657,8 +4884,7 @@ pub(crate) async fn run_node(o: Opts, shutdown: Shutdown, embedded: Option<Arc<c
             }
             Ev::Net(None) => anyhow::bail!("transport stopped"),
             Ev::Net(Some(NetEvent::Connected { binding, secured, .. })) => {
-                #[cfg(unix)]
-                { feature_negotiation = FeatureNegotiation::default(); }
+                feature_negotiation = FeatureNegotiation::default();
                 // A connection of its own: what an earlier one's caps said goes with it (`secrets::lessor::Heard`).
                 crate::secrets::lessor::heard(crate::secrets::lessor::Word::Gone);
                 crate::harness::handing::mail_supported(false);
@@ -4845,10 +5071,10 @@ pub(crate) async fn run_node(o: Opts, shutdown: Shutdown, embedded: Option<Arc<c
                 }
                 connected = false;
                 welcomed = false;
+                updates_on = false;
                 mail_replay = MailReplay::default();
                 crate::harness::handing::mail_supported(false);
-                #[cfg(unix)]
-                { feature_negotiation = FeatureNegotiation::default(); }
+                feature_negotiation = FeatureNegotiation::default();
                 crate::secrets::lessor::heard(crate::secrets::lessor::Word::Gone);
                 leases.away();
                 // The channel's items in flight go again once the server says what it has, and
@@ -4893,7 +5119,15 @@ pub(crate) async fn run_node(o: Opts, shutdown: Shutdown, embedded: Option<Arc<c
                     redials.hold(until);
                 }
             }
-            Ev::Net(Some(NetEvent::Frame { data, .. })) | Ev::Forwarded(data) => {
+            ev @ (Ev::Net(Some(NetEvent::Frame { .. })) | Ev::Forwarded(_, _)) => {
+                let data = match ev {
+                    Ev::Net(Some(NetEvent::Frame { data, .. })) => data,
+                    Ev::Forwarded(data, done) => {
+                        forward_ack_after = done;
+                        data
+                    }
+                    _ => continue,
+                };
                 let msg: ServerMsg = match proto::read_server(&data) {
                     Ok(m) => m,
                     // The server hears of it, when it takes word of it (docs/wire.md, "What can't
@@ -4957,12 +5191,56 @@ pub(crate) async fn run_node(o: Opts, shutdown: Shutdown, embedded: Option<Arc<c
                 };
                 // About something handed to the new build (blue/green), or new while this runner
                 // hands everything over or retires: it goes there.
-                #[cfg(unix)]
                 if let Some(what) = goes_on(&msg, &moved, retiring || moving.as_ref().is_some_and(|m| m.handing)) {
                     moved.insert(what.clone());
+                    // Bugbash #15 (M7/B4): persist close tombstone synchronously BEFORE forwarding
+                    // or buffering `HarnessClose`. NEVER mutate `mv.items` while `kiln-handover`
+                    // borrows handles from it or while `acks` aligns 1:1 with `mv.items`; record
+                    // in `mv.closed_during_handover` so `Bg::Moved` and `roll_back` skip adoption
+                    // and stop the detached process safely. Wait for `ForwardAck` non-blockingly on
+                    // `harness_operations` so the runner event loop never stalls!
+                    if let ServerMsg::HarnessClose { session } = &msg {
+                        let (dir, sid) = (o.state_dir.clone(), session.clone());
+                        if let Err(e) = crate::rt::blocking_in(crate::rt::SHARE_FS, move || crate::bluegreen::record_closed_tombstone(&dir, &sid)).await.unwrap_or_else(|e| Err(std::io::Error::other(e))) {
+                            tracing::warn!(%session, error = %e, "failed to persist machine close tombstone during handover");
+                        }
+                        if let Some(mv) = moving.as_mut() {
+                            mv.closed_during_handover.insert(session.clone());
+                        }
+                        match (&forward, moving.as_mut()) {
+                            (Some(f), _) => {
+                                let (ack_tx, ack_rx) = futures::channel::oneshot::channel();
+                                if f.try_send((data, Some(ack_tx))).is_ok() {
+                                    let reply = answer_after.take().map(|(stream, seq, _)| (stream, seq));
+                                    harness_operations.push(async move {
+                                        let acked = matches!(crate::rt::timeout(crate::bluegreen::FORWARD_ACK_TIMEOUT, ack_rx).await, Ok(Ok(true)));
+                                        let result = if acked {
+                                            Ok(())
+                                        } else {
+                                            Err((crate::wire::channel::Refusal::Unknown, "forwarded close acknowledgement timed out; close tombstone persisted".to_owned()))
+                                        };
+                                        HarnessApplied::Command { reply, result }
+                                    }.boxed());
+                                } else {
+                                    refuse(&mut answer_after, crate::wire::channel::Refusal::Unknown, "forward channel closed; close tombstone persisted");
+                                }
+                            }
+                            (None, Some(mv)) => {
+                                // Buffered in `mv.held` until promotion: do NOT prematurely ACK
+                                // `Taken` on an unforwarded close; the server retries safely while
+                                // the durable machine close tombstone guarantees zero resurrection!
+                                mv.held.push(data);
+                                refuse(&mut answer_after, crate::wire::channel::Refusal::Unknown, "session handover in progress; close tombstone persisted and queued for successor");
+                            }
+                            (None, None) => {
+                                refuse(&mut answer_after, crate::wire::channel::Refusal::Unknown, "forwarded close had no live successor; close tombstone persisted");
+                            }
+                        }
+                        continue;
+                    }
                     match (&forward, moving.as_mut()) {
                         (Some(f), _) => {
-                            let _ = f.try_send(data);
+                            let _ = f.try_send((data, None));
                         }
                         (None, Some(mv)) => mv.held.push(data),
                         (None, None) => tracing::debug!(?what, "a frame about something handed over, with nowhere to go"),
@@ -5066,10 +5344,7 @@ pub(crate) async fn run_node(o: Opts, shutdown: Shutdown, embedded: Option<Arc<c
                     // A command for one agent session (`loops::command`): here from a server that sends none on a session's own
                     // streams, or one a session loop handed this loop while blue/green decides (runner-fan).
                     Carried::Read(FromServer::HarnessCmd { session, command }) => {
-                        #[cfg(unix)]
                         let gone = gone_here(&session, &moved);
-                        #[cfg(not(unix))]
-                        let gone = true;
                         if let Some((code, why)) = loops::command(&shared, session, *command, raw.as_deref().unwrap_or_default(), gone).await {
                             refuse(&mut answer_after, code, why);
                         }
@@ -5131,7 +5406,6 @@ pub(crate) async fn run_node(o: Opts, shutdown: Shutdown, embedded: Option<Arc<c
                                     crate::runner::custody::Certification::DurablePromotion | crate::runner::custody::Certification::Receipt | crate::runner::custody::Certification::Untracked => {}
                                 }
                         }
-                        #[cfg(unix)]
                         legacy_progress.request(harness.as_ref(), &mut harness_operations, &bg_tx, LegacyCause::Observe);
                         if server_custody {
                             for json in crate::runner::custody::drain() {
@@ -5522,11 +5796,11 @@ pub(crate) async fn run_node(o: Opts, shutdown: Shutdown, embedded: Option<Arc<c
                             }
                             #[cfg(target_os = "linux")]
                             let result = match microvm {
-                                Some(ca) => crate::runner::firecracker::run(leg, Some(ca)).await,
-                                None => leg.run().await,
+                                Some(ca) => Box::pin(crate::runner::firecracker::run(leg, Some(ca))).await,
+                                None => Box::pin(leg.run()).await,
                             };
                             #[cfg(not(target_os = "linux"))]
-                            let result = leg.run().await;
+                            let result = Box::pin(leg.run()).await;
                             let _ = done.send(result).await;
                         });
                         continue;
@@ -5572,7 +5846,6 @@ pub(crate) async fn run_node(o: Opts, shutdown: Shutdown, embedded: Option<Arc<c
                         server_kept.extend(sessions.into_iter().map(|k| (k.session.clone(), k)));
                     }
                     ServerMsg::Caps { caps } => {
-                        #[cfg(unix)]
                         feature_negotiation.caps(caps);
                         // Whether its named features, which say whether it answers this runner's runs' leases, follow.
                         crate::secrets::lessor::heard(crate::secrets::lessor::Word::Caps { names: caps & proto::CAP_FEATURES != 0 });
@@ -5667,11 +5940,9 @@ pub(crate) async fn run_node(o: Opts, shutdown: Shutdown, embedded: Option<Arc<c
                             own.0.send(Up::Term(AgentMsg::Wire(loops::have_of(wire_in.have(), &shared)))).await.ok();
                             have_soon = Some((Instant::now() + HAVE_SOON, HAVES_SOON));
                         }
-                        #[cfg(unix)]
                         legacy_progress.request(harness.as_ref(), &mut harness_operations, &bg_tx, LegacyCause::Observe);
-                        #[cfg(unix)]
                         if let Some(path) = feature_negotiation.take_over(welcomed, &mut take_over) {
-                            start_take_over(path, harness.clone(), bg_tx.clone(), Me { machine: name.clone(), instance: instance_id.clone(), root: root.clone() }, stores_wait);
+                            start_take_over(path, o.state_dir.clone(), harness.clone(), bg_tx.clone(), Me { machine: name.clone(), instance: instance_id.clone(), root: root.clone() }, stores_wait);
                         }
                     }
                     // The relay refused a frame of this runner's reach links: as a close, its code
@@ -5811,13 +6082,22 @@ pub(crate) async fn run_node(o: Opts, shutdown: Shutdown, embedded: Option<Arc<c
                         if proto::feature::speaks(&server_features, proto::feature::MAIL_FLOW) {
                             request_mail_replay(&mut mail_replay, harness.as_ref(), &own, !updates_on).await;
                         }
+                        // Flush any locally committed blue/green handover receipts addressed to
+                        // THIS instance on Welcome so `Updates::through` completes even if blue's
+                        // link dropped right after promote (never consuming another instance's receipt).
+                        if take_over.is_none() {
+                            let (dir, me) = (o.state_dir.clone(), instance_id.clone());
+                            let disk_receipts = crate::rt::blocking_in(crate::rt::SHARE_FS, move || crate::bluegreen::pending_receipts_for(&dir, &me)).await.unwrap_or_default();
+                            for r in disk_receipts {
+                                own.msg(AgentMsg::UpgradeDone { job: r.job.clone(), ok: true, error: None }).await;
+                                crate::bluegreen::clear_receipt(&o.state_dir, &r.job);
+                            }
+                        }
                         // Keep the existing takeover pending until this connection's feature
                         // answer is known; Welcome alone cannot advertise journal support.
-                        #[cfg(unix)]
                         legacy_progress.request(harness.as_ref(), &mut harness_operations, &bg_tx, LegacyCause::Observe);
-                        #[cfg(unix)]
                         if let Some(path) = feature_negotiation.take_over(welcomed, &mut take_over) {
-                            start_take_over(path, harness.clone(), bg_tx.clone(), Me { machine: name.clone(), instance: instance_id.clone(), root: root.clone() }, stores_wait);
+                            start_take_over(path, o.state_dir.clone(), harness.clone(), bg_tx.clone(), Me { machine: name.clone(), instance: instance_id.clone(), root: root.clone() }, stores_wait);
                         }
                         // The server knows this runner now: reach may relay (its links resume).
                         if let Some(r) = &reach {
@@ -5968,7 +6248,6 @@ pub(crate) async fn run_node(o: Opts, shutdown: Shutdown, embedded: Option<Arc<c
                         let transfers = proto::feature::speaks(&names, proto::feature::MAIL_TRANSFER);
                         let transfer_replay = welcomed && transfers && !proto::feature::speaks(&server_features, proto::feature::MAIL_TRANSFER);
                         crate::harness::handing::mail_supported(transfers);
-                        #[cfg(unix)]
                         feature_negotiation.names();
                         sent_changes.state_pages = pages;
                         tracing::debug!(?names, "the server speaks these features");
@@ -6004,11 +6283,9 @@ pub(crate) async fn run_node(o: Opts, shutdown: Shutdown, embedded: Option<Arc<c
                         }
                         if replay || transfer_replay { request_mail_replay(&mut mail_replay, harness.as_ref(), &own, !updates_on).await; }
                         if !mail && !transfers { mail_replay = MailReplay::default(); }
-                        #[cfg(unix)]
                         legacy_progress.request(harness.as_ref(), &mut harness_operations, &bg_tx, LegacyCause::Observe);
-                        #[cfg(unix)]
                         if let Some(path) = feature_negotiation.take_over(welcomed, &mut take_over) {
-                            start_take_over(path, harness.clone(), bg_tx.clone(), Me { machine: name.clone(), instance: instance_id.clone(), root: root.clone() }, stores_wait);
+                            start_take_over(path, o.state_dir.clone(), harness.clone(), bg_tx.clone(), Me { machine: name.clone(), instance: instance_id.clone(), root: root.clone() }, stores_wait);
                         }
                     }
                     ServerMsg::HarnessMailTransfer { json } => {
@@ -6104,7 +6381,17 @@ pub(crate) async fn run_node(o: Opts, shutdown: Shutdown, embedded: Option<Arc<c
                         }
                         leases.renewed(seq, lease_ms, epoch, &named(&lost), crate::runner::lease::now_ms());
                     }
-                    ServerMsg::Drain => draining = true,
+                    ServerMsg::Drain => {
+                        draining = true;
+                        // Transfer conversation Raft leadership cleanly off the draining runner
+                        // (`leadership_only = true` in `convo::raft`, so remote peers take Raft
+                        // leadership without fencing active sessions or killing `owned_reach`).
+                        if let Some(mgr) = convo_raft.clone() {
+                            crate::rt::spawn(async move {
+                                drain_raft_leadership(&mgr).await;
+                            });
+                        }
+                    }
                     ServerMsg::Retire { instance } => {
                         // An older runner process of this machine holds nothing any more: stop
                         // the service this instance replaces (it checks for terminals itself).
@@ -6235,7 +6522,7 @@ pub(crate) async fn run_node(o: Opts, shutdown: Shutdown, embedded: Option<Arc<c
                         let Some(host)=harness.clone() else{refuse(&mut answer_after,crate::wire::channel::Refusal::Unknown,"this runner has no agent host");continue;};
                         let reply=answer_after.take().map(|(stream,seq,_)|(stream,seq));
                         harness_operations.push(async move{
-                            let result=host.restore_archive_copy(&session).await.map_err(|why|(crate::wire::channel::Refusal::Unknown,why));
+                            let result=Box::pin(host.restore_archive_copy(&session)).await.map_err(|why|(crate::wire::channel::Refusal::Unknown,why));
                             HarnessApplied::Command { reply, result }
                         }.boxed());
                     }
@@ -6246,18 +6533,22 @@ pub(crate) async fn run_node(o: Opts, shutdown: Shutdown, embedded: Option<Arc<c
                         // Retain its future and withhold the command ACK until every stop confirms.
                         harness_operations.push(async move{
                             use crate::wire::channel::Refusal;
-                            let result=if restore && only_if_quiet{Err((Refusal::Refused,"quiet-only archive admission cannot restore a session".into()))}else if restore{host.restore_archive(&session).await.map_err(|why|(Refusal::Unknown,why))}else if only_if_quiet{
-                                match host.archive_if_quiet(&session).await{
+                            let result=if restore && only_if_quiet{Err((Refusal::Refused,"quiet-only archive admission cannot restore a session".into()))}else if restore{Box::pin(host.restore_archive(&session)).await.map_err(|why|(Refusal::Unknown,why))}else if only_if_quiet{
+                                match Box::pin(host.archive_if_quiet(&session)).await{
                                     Ok(true)=>Ok(()),
                                     Ok(false)=>Err((Refusal::Refused,"the agent received work before automatic archive; it remains active".into())),
                                     Err(why)=>Err((Refusal::Unknown,why)),
                                 }
-                            }else{host.archive(&session).await.map_err(|why|(Refusal::Unknown,why))};
+                            }else{Box::pin(host.archive(&session)).await.map_err(|why|(Refusal::Unknown,why))};
                             if result.is_ok() && !restore{crate::browser::apps::stop(&session);crate::browser::stream::streams().close_session(&dir,&session).await;}
                             HarnessApplied::Command { reply, result }
                         }.boxed());
                     }
                     ServerMsg::HarnessClose { session } => {
+                        let (dir, sid) = (o.state_dir.clone(), session.clone());
+                        if let Err(e) = crate::rt::blocking_in(crate::rt::SHARE_FS, move || crate::bluegreen::record_closed_tombstone(&dir, &sid)).await.unwrap_or_else(|e| Err(std::io::Error::other(e))) {
+                            tracing::warn!(%session, error = %e, "failed to persist machine close tombstone");
+                        }
                         if let Some((code, why)) = loops::close(&shared, session) {
                             refuse(&mut answer_after, code, why);
                         }
@@ -6281,10 +6572,7 @@ pub(crate) async fn run_node(o: Opts, shutdown: Shutdown, embedded: Option<Arc<c
                         };
                         // Handing everything to a new build of it, or retiring: an older process's
                         // hand-over isn't taken here (`Host::adopt_package`).
-                        #[cfg(unix)]
                         let leaving = retiring || moving.as_ref().is_some_and(|m| m.handing);
-                        #[cfg(not(unix))]
-                        let leaving = false;
                         match h.receive_package(&session, offset, &data, done) {
                             Ok(Some(path)) => {
                                 let up = uplink.0.clone();
@@ -6335,13 +6623,11 @@ pub(crate) async fn run_node(o: Opts, shutdown: Shutdown, embedded: Option<Arc<c
                         let error = Some("this machine refuses upgrades: its kiln config says [updates] accept = false".to_owned());
                         own.msg(AgentMsg::UpgradeDone { job, ok: false, error }).await;
                     }
-                    #[cfg(unix)]
                     ServerMsg::Upgrade { job, path, sha256, size } if moving.is_some() || retiring => {
                         let _ = (path, sha256, size);
                         let error = Some("this runner is already being upgraded".to_owned());
                         own.msg(AgentMsg::UpgradeDone { job, ok: false, error }).await;
                     }
-                    #[cfg(unix)]
                     ServerMsg::Upgrade { job, path, sha256, size } if !o.ephemeral && crate::bluegreen::Supervisor::from_env().is_some() => {
                         // Blue/green: the new build is fetched beside this one and started next to
                         // it by the supervisor; this runner goes on until it's ready.
@@ -6819,7 +7105,19 @@ pub(crate) async fn run_node(o: Opts, shutdown: Shutdown, embedded: Option<Arc<c
                     }
                     // A new session's Open is its stream's picture. Its frames say how long this runner held it
                     // (goal 10, plan 01a1a87b2dae step 5).
-                    push_update(&mut updates, &session, &u, opens, &mut sent_changes, Some(taken_at));
+                    let (_, accepted) = push_update_checked(&mut updates, &session, &u, opens, &mut sent_changes, Some(taken_at));
+                    // Transient answers (inbox acknowledgements, one-shot replies) are not part of
+                    // a session's snapshot picture: if the stream isn't taking items (not started
+                    // yet, stale, or past ROOM), send them directly so waiting senders aren't hung.
+                    if !accepted
+                        && connected
+                        && welcomed
+                        && matches!(u, crate::harness::core::Update::Inbox { .. } | crate::harness::core::Update::Reply { .. })
+                    {
+                        for json in harness_frames(&session, &u) {
+                            own.0.send(Up::Term(AgentMsg::Harness { session: session.clone(), json })).await.ok();
+                        }
+                    }
                     if matches!(u, crate::harness::core::Update::Closed) {
                         updates.closing(&key);
                     }
@@ -7285,6 +7583,12 @@ fn fit_changes(files: &[crate::harness::model::FileChange]) -> Option<String> {
 /// came so: each of its frames says how long before it was made (`crate::wire::stamp`; goal 10, plan
 /// 01a1a87b2dae step 5). A stream's snapshot is the session as it stands, taken in before: it says none.
 fn push_update(updates: &mut crate::wire::uplink::Updates, session: &str, u: &crate::harness::core::Update, picture: bool, sent: &mut SentChanges, taken: Option<Instant>) -> usize {
+    push_update_checked(updates, session, u, picture, sent, taken).0
+}
+
+/// Like [`push_update`], also reporting whether the stream accepted every frame (false when the
+/// stream hasn't started yet, is stale, or overflowed its backlog).
+fn push_update_checked(updates: &mut crate::wire::uplink::Updates, session: &str, u: &crate::harness::core::Update, picture: bool, sent: &mut SentChanges, taken: Option<Instant>) -> (usize, bool) {
     use crate::harness::core::Update;
     let key = crate::wire::uplink::session_key(session);
     let frames = match u {
@@ -7320,9 +7624,12 @@ fn push_update(updates: &mut crate::wire::uplink::Updates, session: &str, u: &cr
         })
         .collect();
     let bytes = bodies.iter().map(Vec::len).sum();
+    let mut accepted = true;
     if picture {
         for b in bodies {
-            updates.picture(&key, b);
+            if !updates.picture(&key, b) {
+                accepted = false;
+            }
         }
     } else if matches!(u, Update::State { .. }) {
         // The session whole as it stands: held behind its last one while that waits for its
@@ -7331,7 +7638,9 @@ fn push_update(updates: &mut crate::wire::uplink::Updates, session: &str, u: &cr
     } else if matches!(u, Update::Closed | Update::Reset { .. } | Update::Open { .. }) {
         // What ends or starts its timeline over: no state of before it comes after it.
         for b in bodies {
-            updates.push_after_state(&key, b);
+            if !updates.push_after_state(&key, b) {
+                accepted = false;
+            }
         }
     } else if matches!(u, Update::MailFlow { .. }) {
         // Its mail's flow is kept in its journal, which a replay sends again: one with no room goes
@@ -7339,15 +7648,18 @@ fn push_update(updates: &mut crate::wire::uplink::Updates, session: &str, u: &cr
         for b in bodies {
             if !updates.push_kept(&key, b) {
                 sent.mail_behind.insert(session.to_owned());
+                accepted = false;
                 break;
             }
         }
     } else {
         for b in bodies {
-            updates.push(&key, b);
+            if !updates.push(&key, b) {
+                accepted = false;
+            }
         }
     }
-    bytes
+    (bytes, accepted)
 }
 
 /// Starts `session`'s channel stream (again), its snapshot first: when the server's copy is of
@@ -7454,7 +7766,6 @@ async fn installed_identity(given: crate::proto::IdentityGiven, state_dir: PathB
 /// This process was promoted (blue/green): the sessions it took over held at the epoch they go on
 /// at, each let go of so its ask for the next epoch (the one the hand-on names) may go
 /// ([`ask_agent_identity`], `custody::to_ask`), as `(session, epoch it goes on at now)`.
-#[cfg(any(unix, test))]
 fn promoted_asks() -> Vec<(String, u64)> {
     crate::runner::custody::promoted()
 }
@@ -8149,7 +8460,7 @@ mod tests {
             for (rec, handed, hand_on) in out {
                 anyhow::ensure!(handed.is_none(), "no process ran");
                 let id = rec.id().to_owned();
-                take_session(Some(&new), &id, rec, handed, hand_on.map(|b| b.to_string()), Vec::new()).await.map_err(anyhow::Error::msg)?;
+                take_session(Some(&new), dir.path(), &id, rec, handed, hand_on.map(|b| b.to_string()), Vec::new()).await.map_err(anyhow::Error::msg)?;
             }
             anyhow::ensure!(new.get("idle").is_some(), "the new build holds it");
             Ok(())
@@ -9148,7 +9459,8 @@ mod native_handover_tests {
     fn a_held_mail_replay_retries_once_its_share_grows_never_for_another_sessions_release() -> anyhow::Result<()> {
         crate::rt::block_on(async {
             let (sink, _updates) = async_channel::unbounded();
-            let host = Host::with_records(sink, None, Limits::default(), Arc::new(SimClock::new()), Some(Arc::new(kiln_seams::records::SimRecords::new())));
+            let shares = crate::memory::room::Shares::new();
+            let host = Host::with_records_following(sink, None, Limits::default(), Arc::new(SimClock::new()), Some(Arc::new(kiln_seams::records::SimRecords::new())), &shares);
             host.set_input_budget(100);
             let other = host.reserve_input_buffer(90).map_err(|_| anyhow::anyhow!("another session's reserve failed"))?.ok_or_else(|| anyhow::anyhow!("another session's reserve refused"))?;
             let before = host.native_budget_counts();
@@ -9239,6 +9551,213 @@ mod native_handover_tests {
                 drop(rx);
                 let _ = host.end("native-prepare");
             }
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn push_update_checked_reports_unaccepted_on_unstarted_or_stale_stream() {
+        use crate::harness::inbox::{Answer, Said};
+        let mut updates = crate::wire::uplink::Updates::with("b1", 256, Duration::from_secs(15));
+        let mut sent = SentChanges::default();
+        let inbox = Update::Inbox {
+            said: Box::new(Said {
+                message: "m1".into(),
+                answer: Ok(Answer { session: "s".into(), message: "m1".into(), epoch: 0, at: 1, seq: 1, repeat: false }),
+            }),
+        };
+        let (_, accepted) = push_update_checked(&mut updates, "s", &inbox, false, &mut sent, None);
+        assert!(!accepted);
+        let key = crate::wire::uplink::session_key("s");
+        updates.start(&key);
+        let (_, accepted) = push_update_checked(&mut updates, "s", &inbox, false, &mut sent, None);
+        assert!(accepted);
+        let big = Update::Stream { id: "e1".into(), text: "x".repeat(512) };
+        let (_, big_ok) = push_update_checked(&mut updates, "s", &big, false, &mut sent, None);
+        assert!(!big_ok);
+        let (_, after_stale) = push_update_checked(&mut updates, "s", &inbox, false, &mut sent, None);
+        assert!(!after_stale);
+    }
+
+    /// Bugbash #15 (M7/B4/B5): a session closed before or during blue/green handover MUST NOT
+    /// resurrect on green (`take_session`) or on blue (`roll_back` / `move_in`).
+    #[test]
+    fn closed_session_never_resurrects_across_blue_green_take_session_or_rollback() -> anyhow::Result<()> {
+        use crate::harness::host::{Host, Limits};
+        use crate::harness::session::Spec;
+        crate::rt::block_on(async {
+            let dir = tempfile::tempdir()?;
+            let state_dir = dir.path().join("state");
+            let own_dir = dir.path().join("own");
+            std::fs::create_dir_all(&state_dir)?;
+            std::fs::create_dir_all(&own_dir)?;
+            let store = crate::convo::open(&own_dir, crate::config::Conversations::default().upkeep()).ok_or_else(|| anyhow::anyhow!("open convo store"))?;
+            let (tx, _rx) = crate::memory::queue::unbounded::<crate::harness::session::Taken>(&crate::memory::owners::CHANNELS);
+            let (sink, held) = crate::convo::store::tee_held(tx, Some(store.clone()));
+            let host = Host::keeping_in(sink, Some(own_dir.join("harness.json")), Limits::default(), crate::rt::clock(), Some(crate::convo::inbox::Source::Held(held)));
+            let spec = Spec {
+                kind: "claude".into(),
+                cwd: Some(dir.path().to_string_lossy().into_owned()),
+                program: Some(dir.path().join("no-provider").to_string_lossy().into_owned()),
+                ..Spec::default()
+            };
+            host.open(Some("bg-close-1".into()), spec)?;
+            let exported = host.move_out_signing(false, None).await.map_err(anyhow::Error::msg)?;
+            let (saved, _, _) = exported.into_iter().next().ok_or_else(|| anyhow::anyhow!("missing exported session"))?;
+
+            // Record durable per-machine close tombstone (as blue does on HarnessClose during handover).
+            crate::bluegreen::record_closed_tombstone(&state_dir, "bg-close-1")?;
+            // Green's `take_session` refuses to resurrect the closed session.
+            take_session(Some(&host), &state_dir, "bg-close-1", saved.clone(), None, None, Vec::new()).await.map_err(anyhow::Error::msg)?;
+            assert!(host.get("bg-close-1").is_none(), "green take_session must not resurrect tombstoned session");
+
+            // Durable store committed close tombstone also blocks `Host::move_in` on rollback.
+            let fresh_state = dir.path().join("fresh-state");
+            std::fs::create_dir_all(&fresh_state)?;
+            store.put(vec![crate::convo::rows::Row::Closed { session: "bg-close-1".into(), at: crate::util::now_unix() }]);
+            store.sync()?;
+            assert!(host.is_closed_committed("bg-close-1"));
+            host.move_in(saved.clone(), None).await?;
+            assert!(host.get("bg-close-1").is_none(), "move_in must not resurrect store-closed session");
+
+            // Rollback with `closed_during_handover` also skips restoring the closed session.
+            let mut mv = Moving {
+                stopped_green: true,
+                rollback_attempts: 0,
+                green: crate::bluegreen::Green { pid: 0 },
+                instance: "inst-green".into(),
+                build: "deadbeef1234".into(),
+                root: tracing::Span::none(),
+                healthy: None,
+                handing: true,
+                items: vec![Item::Session { record: Box::new(saved), kept: None }],
+                held: Vec::new(),
+                closed_during_handover: std::collections::HashSet::from(["bg-close-1".to_owned()]),
+                stop_after_promote: Vec::new(),
+                relays: false,
+                forward_ack: true,
+                stores: None,
+                raft_move: None,
+            };
+            let (term_tx, _term_rx) = crate::memory::queue::unbounded::<(String, PtyOut)>(&crate::memory::owners::CHANNELS);
+            let mut terms = HashMap::new();
+            let (problems, _, _, _) = roll_back(&mut mv, &[], "test rollback", Some(&host), &mut terms, &term_tx, &fresh_state).await;
+            assert!(problems.is_empty(), "rollback problems: {problems:?}");
+            assert!(host.get("bg-close-1").is_none(), "rollback must never resurrect closed session");
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn agent_run_future_is_boxed_small_for_hyper_rt_shards() {
+        let opts = Opts {
+            server_url: "https://127.0.0.1:7070".into(),
+            quic: None,
+            name: "test".into(),
+            labels: Vec::new(),
+            slots: 1,
+            work_dir: PathBuf::from("."),
+            state_dir: PathBuf::from("."),
+            join_token: None,
+            ephemeral: true,
+            dedicated_job: None,
+            dedicated_session: None,
+            terminal: false,
+            job_terminal: false,
+            shell: None,
+            credentials: None,
+            instance: None,
+            config: None,
+            reach: None,
+            observe: false,
+            outpost: false,
+            declared: crate::runner::probe::Declared::default(),
+            leasing: None,
+            node_http: None,
+        };
+        let fut = run(opts, Shutdown::new());
+        let size = std::mem::size_of_val(&fut);
+        assert!(size <= 4096, "agent::run future must remain boxed/small for hyper-rt shard stacks, got {size} bytes");
+    }
+
+    #[test]
+    fn handover_close_preserves_item_ack_alignment_on_rollback() -> anyhow::Result<()> {
+        use crate::harness::host::{Host, Limits};
+        use crate::harness::session::Spec;
+        crate::rt::block_on(async {
+            let dir = tempfile::tempdir()?;
+            let state_dir = dir.path().join("state");
+            let own_dir = dir.path().join("own");
+            std::fs::create_dir_all(&state_dir)?;
+            std::fs::create_dir_all(&own_dir)?;
+            let (tx, _rx) = crate::memory::queue::unbounded::<crate::harness::session::Taken>(&crate::memory::owners::CHANNELS);
+            let host = Host::keeping_in(tx, Some(own_dir.join("harness.json")), Limits::default(), crate::rt::clock(), None);
+            let spec = Spec {
+                kind: "claude".into(),
+                cwd: Some(dir.path().to_string_lossy().into_owned()),
+                program: Some(dir.path().join("no-provider").to_string_lossy().into_owned()),
+                ..Spec::default()
+            };
+            host.open(Some("s-closed".into()), spec.clone())?;
+            host.open(Some("s-kept".into()), spec)?;
+            let exported = host.move_out_signing(false, None).await.map_err(anyhow::Error::msg)?;
+            let mut items: Vec<Item> = exported.into_iter().map(|(record, _, _)| Item::Session { record: Box::new(record), kept: None }).collect();
+            items.sort_by(|a, b| a.id().cmp(b.id()));
+            assert_eq!(items.len(), 2);
+            // Closing `s-closed` during handover MUST NOT remove it from `mv.items`, preserving
+            // 1:1 index alignment with `acks` while still blocking resurrection on rollback.
+            let mut mv = Moving {
+                stopped_green: true,
+                rollback_attempts: 0,
+                green: crate::bluegreen::Green { pid: 0 },
+                instance: "inst-green".into(),
+                build: "deadbeef1234".into(),
+                root: tracing::Span::none(),
+                healthy: None,
+                handing: true,
+                items,
+                held: Vec::new(),
+                closed_during_handover: std::collections::HashSet::from(["s-closed".to_owned()]),
+                stop_after_promote: Vec::new(),
+                relays: false,
+                forward_ack: true,
+                stores: None,
+                raft_move: None,
+            };
+            let acks = vec![Ack::Taken, Ack::Refused("green refused s-kept".into())];
+            let (term_tx, _term_rx) = crate::memory::queue::unbounded::<(String, PtyOut)>(&crate::memory::owners::CHANNELS);
+            let mut terms = HashMap::new();
+            let (problems, _, _, _) = roll_back(&mut mv, &acks, "alignment rollback", Some(&host), &mut terms, &term_tx, &state_dir).await;
+            assert!(problems.is_empty(), "rollback problems: {problems:?}");
+            assert!(host.get("s-closed").is_none(), "closed session must not resurrect on rollback");
+            assert!(host.get("s-kept").is_some(), "unclosed sibling session must restore cleanly via intact ack alignment");
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn drain_raft_leadership_does_not_fence_active_host_sessions() -> anyhow::Result<()> {
+        use crate::harness::host::{Host, Limits};
+        use crate::harness::session::Spec;
+        crate::rt::block_on(async {
+            let dir = tempfile::tempdir()?;
+            let (tx, _rx) = crate::memory::queue::unbounded::<crate::harness::session::Taken>(&crate::memory::owners::CHANNELS);
+            let host = Host::keeping_in(tx, Some(dir.path().join("harness.json")), Limits::default(), crate::rt::clock(), None);
+            let spec = Spec {
+                kind: "claude".into(),
+                cwd: Some(dir.path().to_string_lossy().into_owned()),
+                program: Some(dir.path().join("no-provider").to_string_lossy().into_owned()),
+                ..Spec::default()
+            };
+            host.open(Some("drain-live".into()), spec)?;
+            let (_sd, store) = crate::convo::store::scratch()?;
+            let mgr = crate::convo::raft::Manager::open("drain-node", &dir.path().join("raft"), Some(store))?;
+            drain_raft_leadership(&mgr).await;
+            // `ServerMsg::Drain` runs `drain_raft_leadership` WITHOUT calling `quiesce_for_handover`,
+            // so active sessions remain unfenced (`moving == false`) and keep accepting messages.
+            let session = host.get("drain-live").ok_or_else(|| anyhow::anyhow!("session missing after drain"))?;
+            assert!(!session.is_moving(), "draining Raft leadership must never leave active sessions fenced");
+            mgr.shutdown();
             Ok(())
         })
     }

@@ -2139,8 +2139,7 @@ impl Node {
     async fn take_name_page(&self, answer: &mut Value, history: bool) -> bool {
         let Some(raw) = answer.as_object_mut().and_then(|o| o.remove("session_names")) else { return false; };
         let routes = self.routes.clone();
-        let mgr = crate::convo::raft::runner_global().filter(|m| m.node_name() == self.cfg.name)
-            .or_else(|| crate::convo::raft::server_global().filter(|m| m.node_name() == self.cfg.name));
+        let mgr = crate::convo::raft::global().filter(|m| m.node_name() == self.cfg.name);
         match crate::rt::blocking(move || routes.names.accept(serde_json::from_value(raw)?, mgr.as_deref(), history)).await {
             Ok(Ok(next)) => next,
             result => { tracing::warn!(?result, "could not verify fleet session name page"); false }
@@ -2209,8 +2208,7 @@ impl Node {
         // Register all connected fleet runners in this node's per-session conversation Raft manager
         // so conversations led here replicate across every connected peer automatically, and mark
         // explicitly disconnected peers unreachable so closed-session retirement never wedges.
-        if let Some(mgr) = crate::convo::raft::runner_global().filter(|m| m.node_name() == self.cfg.name)
-            .or_else(||crate::convo::raft::server_global().filter(|m| m.node_name() == self.cfg.name)) {
+        if let Some(mgr) = crate::convo::raft::global().filter(|m| m.node_name() == self.cfg.name) {
             if self.routes.names.needs_install(&mgr) {
                 let (routes, manager) = (self.routes.clone(), mgr.clone());
                 if let Err(e) = crate::rt::blocking(move || routes.names.restore(&manager)).await.and_then(|r| r) {

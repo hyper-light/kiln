@@ -170,11 +170,8 @@ impl Saved {
         &self.id
     }
 
-    #[cfg(unix)]
     pub(crate) fn mail_manifest(&self) -> Option<&super::mail::TransferManifest> { self.mail.as_ref() }
-    #[cfg(unix)]
     pub(crate) fn journal(&self) -> Option<&Arc<std::fs::File>> { self.journal.as_ref() }
-    #[cfg(unix)]
     pub(crate) fn attach_journal(&mut self, file: std::fs::File) { self.journal = Some(Arc::new(file)); }
 }
 
@@ -695,7 +692,9 @@ fn seed_learned(input: &super::admission::Input, depth: Option<usize>) {
     if let Some(depth) = depth { let _ = input.controller.lock().seed(depth); }
 }
 
-/// What kiln says first to a session whose turn its restart cut short.
+/// What kiln says first to a session whose turn an unplanned restart cut short (`s.cut == true`).
+/// Clean quiesced handovers and graceful shutdowns finish turns first (`s.cut == false`), so they
+/// never inject this prompt.
 const CUT_BY_RESTART: &str = "kiln restarted on this machine part-way through your last turn, which stopped it. Pick up where you left off.";
 
 pub struct Host {
@@ -764,6 +763,8 @@ pub struct Host {
     /// (`crate::sandbox::isolated::reach_of`): as its maker keeps them ([`Host::keep_homes`]), none
     /// till then.
     homes: std::sync::OnceLock<PathBuf>,
+    /// Local conversation store source (for durable `is_closed_committed` checks during handover/rollback).
+    convo: std::sync::OnceLock<crate::convo::inbox::Source>,
 }
 
 /// Per-session lane handles: priority control commands take `high` and preempt `data`.
@@ -833,24 +834,20 @@ impl Host {
         Self::with_clock(sink, file, limits, crate::rt::clock())
     }
 
-    #[cfg(unix)]
     pub(crate) async fn legacy_recovery_pending(&self, id: &str, from: u64, to: u64) -> Result<bool, inbox::PromotionError> {
         if let Some(session) = self.get(id) { return Ok(session.core.lock().input.as_ref().is_some_and(|input| input.controller.lock().promoting_epoch(from, to))); }
         let host = self.me.upgrade().ok_or_else(|| inbox::PromotionError::Storage { why: HOST_GONE.into() })?;
         let id = id.to_owned();
         crate::rt::blocking(move || host.legacy_fence_epochs(&id)).await.map_err(|error| inbox::PromotionError::Storage { why: error.to_string() })?.map(|epochs| epochs == Some((from, to))).map_err(|why| inbox::PromotionError::Storage { why })
     }
-    #[cfg(unix)]
     pub(crate) async fn legacy_promotion(&self, id: &str) -> Result<Option<inbox::Promotion>, inbox::PromotionError> {
         self.inbox.as_ref().ok_or_else(|| inbox::PromotionError::Storage { why: "source journal is unavailable".into() })?.promotion(id).await
     }
 
-    #[cfg(unix)]
     pub(crate) async fn legacy_promotion_next(&self, after: Option<String>) -> Result<Option<(String, inbox::Promotion)>, inbox::PromotionError> {
         self.inbox.as_ref().ok_or_else(|| inbox::PromotionError::Storage { why: "source journal is unavailable".into() })?.promotion_next(after).await
     }
 
-    #[cfg(unix)]
     pub(crate) async fn prepare_legacy_promotion(&self, id: &str, from: u64, to: u64, proof: crate::runner::custody::LegacyProof) -> Result<(), inbox::PromotionError> {
         proof.validate(id, from, to).map_err(|why| inbox::PromotionError::Invalid { why })?;
         let host = self.me.upgrade().ok_or_else(|| inbox::PromotionError::Storage { why: HOST_GONE.into() })?;
@@ -861,7 +858,6 @@ impl Host {
         self.wake_legacy_promotion(id).await
     }
 
-    #[cfg(unix)]
     pub(crate) async fn promote_legacy(&self, id: &str, to: u64) -> Result<(), inbox::PromotionError> {
         let promotion = self.legacy_promotion(id).await?.ok_or(inbox::PromotionError::Stale)?;
         if promotion.to_epoch != to { return Err(inbox::PromotionError::Stale); }
@@ -872,7 +868,6 @@ impl Host {
         self.wake_legacy_promotion(id).await
     }
 
-    #[cfg(unix)]
     pub(crate) async fn certify_legacy(&self, id: &str, to: u64) -> Result<(), inbox::PromotionError> {
         let promotion = self.legacy_promotion(id).await?.ok_or(inbox::PromotionError::Stale)?;
         if promotion.to_epoch != to { return Err(inbox::PromotionError::Stale); }
@@ -886,7 +881,6 @@ impl Host {
         self.wake_legacy_promotion(id).await
     }
 
-    #[cfg(unix)]
     async fn wake_legacy_promotion(&self, id: &str) -> Result<(), inbox::PromotionError> {
         let promotion = self.legacy_promotion(id).await?.ok_or(inbox::PromotionError::Stale)?;
         crate::runner::custody::legacy_waiting(id, &promotion).map_err(|why| inbox::PromotionError::Invalid { why })?;
@@ -894,7 +888,6 @@ impl Host {
         Ok(())
     }
 
-    #[cfg(unix)]
     fn recover_legacy_owner(&self, id: &str, promotion: &inbox::Promotion) -> Result<(), inbox::PromotionError> {
         if self.get(id).is_some() { return Ok(()); }
         let mut saved = self.native_active_record(id).map_err(|why| inbox::PromotionError::Storage { why })?;
@@ -1031,8 +1024,14 @@ impl Host {
     /// brought into the store once. None: as [`Host::counting_into`] (the store is off here).
     pub fn keeping_in(sink: impl Into<Sink>, file: Option<PathBuf>, limits: Limits, clock: Arc<dyn Clock>, store: Option<crate::convo::inbox::Source>) -> Arc<Self> {
         let Some(store) = store else { return Self::counting_into(sink, file, limits, clock, crate::metrics::agents()) };
+        let convo_ref = match &store {
+            crate::convo::inbox::Source::Held(h) => crate::convo::inbox::Source::Held(h.clone()),
+            crate::convo::inbox::Source::Store(st) => crate::convo::inbox::Source::Store(st.clone()),
+        };
         let records = inbox_records(file.as_ref().and_then(|f| f.parent()), store);
-        Self::build(sink, file, limits, clock, records, crate::metrics::agents(), crate::memory::room::server())
+        let host = Self::build(sink, file, limits, clock, records, crate::metrics::agents(), crate::memory::room::server());
+        let _ = host.convo.set(convo_ref);
+        host
     }
 
     /// A host whose sessions' inboxes keep their records in `records` (none: no inboxes).
@@ -1092,6 +1091,7 @@ impl Host {
             handovers,
             microvm: Mutex::new(crate::sandbox::microvm()),
             homes: std::sync::OnceLock::new(),
+            convo: std::sync::OnceLock::new(),
         });
         shares.follow_input(&host);
         host
@@ -2295,6 +2295,7 @@ impl Host {
         let on_change: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
             if let Some(h) = me.upgrade() {
                 h.mark_dirty();
+                h.changed.notify();
             }
         });
         let files = self.files_for(&id);
@@ -3555,7 +3556,9 @@ impl Host {
                 let session = handed.iter().find(|(session, _)| session.id == manifest.session).map(|(session, _)| Arc::clone(session));
                 session.map(|session| { let mut saved = record(&session); saved.mail = Some(manifest.clone()); saved.journal = Some(Arc::clone(journal)); saved.mail_bound = *bound; saved.local_mail = (!bound).then(|| self.inbox.as_ref().map(|inbox| transfer::NativeReceipt::new(Arc::clone(inbox)))).flatten(); saved })
             })).flatten().collect();
-            if !self.abort_native_records(&successful).await? { return futures::future::pending().await; }
+            if !self.abort_native_records(&successful).await? {
+                return Err("native destination committed custody; source remains durably fenced".into());
+            }
             self.resume_prepared(handed).await?;
             return Err(why);
         }
@@ -3591,10 +3594,9 @@ impl Host {
             let hand_on = signed.and_then(|(epoch, events)| crate::runner::custody::hand_on(&s.id, epoch, &events, "handed to this machine's new build (blue/green)"));
             out.push((rec, h, hand_on));
         }
-        if let Err(e) = self.save_checked() {
-            tracing::warn!(error = %e, "could not persist agent session record during move-out");
-            self.mark_dirty();
-        }
+        // Defer saving until promotion/coalesce so a crash before promotion still restores
+        // in-flight sessions from `harness.json` instead of erasing them prematurely.
+        self.mark_dirty();
         Ok(out)
     }
 
@@ -3626,7 +3628,67 @@ impl Host {
         self.move_in_prepared(prepared).await
     }
 
+    /// True when the local conversation store already holds a durable committed close tombstone for
+    /// `id` (Bugbash #15 blue/green anti-resurrection).
+    pub fn is_closed_committed(&self, id: &str) -> bool {
+        let store = match self.convo.get() {
+            Some(crate::convo::inbox::Source::Store(st)) => Some(st.clone()),
+            Some(crate::convo::inbox::Source::Held(h)) => h.current(),
+            None => None,
+        };
+        store.is_some_and(|st| is_closed_in_store(&st, id))
+    }
+
+    /// Pre-handover active drain (Part 3): stop admitting new turns, wait up to `max_wait` for
+    /// active streaming turns to reach a clean turn boundary and flush `input_stages` /
+    /// `input_retained` / `input_receipts`, and cleanly drain any remaining `owned_reach` runs.
+    /// Returns `true` if every session reached a clean turn boundary before `max_wait`.
+    pub async fn quiesce_for_handover(&self, max_wait: Duration) -> bool {
+        let sessions: Vec<Arc<Session>> = self.sessions.lock().values().cloned().collect();
+        if sessions.is_empty() {
+            return true;
+        }
+        for s in &sessions {
+            s.stop_taking();
+        }
+        let all_quiesced = || sessions.iter().all(|s| s.quiesced_for_handover());
+        let deadline = std::time::Instant::now() + max_wait;
+        while !all_quiesced() {
+            let Some(rem) = deadline.checked_duration_since(std::time::Instant::now()) else {
+                break;
+            };
+            let wait = self.changed.listen();
+            if all_quiesced() {
+                break;
+            }
+            if crate::rt::timeout(rem, wait).await.is_err() {
+                break;
+            }
+        }
+        for s in &sessions {
+            if !s.owned_reach.lock().is_empty() {
+                s.drain_owned_reach();
+            }
+        }
+        all_quiesced()
+    }
+
+    /// Resume admitting turns on all sessions after a rolled-back blue/green handover.
+    pub fn resume_taking_all(&self) {
+        let sessions: Vec<Arc<Session>> = self.sessions.lock().values().cloned().collect();
+        for s in sessions {
+            s.resume_taking();
+        }
+    }
+
     fn move_in_plain(&self, rec: Saved, handed: Option<Box<session::Handed>>, input: Option<super::admission::Input>) -> anyhow::Result<()> {
+        if self.is_closed_committed(&rec.id) {
+            tracing::info!(session = %rec.id, "refusing move_in for session with durable close tombstone");
+            if let Some(h) = handed {
+                stop_process(h.process.pid);
+            }
+            return Ok(());
+        }
         match handed {
             Some(h) => {
                 let (harness, ran) = (rec.harness.clone(), rec.ran.clone());
@@ -3987,8 +4049,8 @@ impl Host {
             core.state.move_on_limit = s.move_on_limit;
             core.state.wait_at_limit = s.wait_at_limit;
             core.state.move_plan = s.move_plan;
-            // The turn the restart cut short goes on first, in kiln's words, with what it started
-            // that still runs.
+            // Forced crash mid-turn (`s.cut == true`): queue pick-up with any surviving processes.
+            // Clean quiesced handover/shutdown finishes turns first (`s.cut == false`).
             if cut {
                 picks_up(&mut core.state.queue, &super::survivors::said(&trees, now_s));
             }
@@ -4414,9 +4476,9 @@ fn settle_left(tasks: &mut Vec<super::model::Task>, taken: Vec<super::model::Tas
     changed
 }
 
-/// The turn a restart cut short goes on first: kiln's word (shown as kiln's), ahead of what was
-/// already queued, with what it started that still runs (`also`), unless it's waiting there
-/// already (a restart before it went out).
+/// The turn an unplanned restart cut short goes on first: kiln's word (shown as kiln's), ahead of
+/// what was already queued, with what it started that still runs (`also`), unless it's waiting
+/// there already (a second crash before it went out).
 fn picks_up(queue: &mut Vec<QueueItem>, also: &str) {
     if queue.first().is_some_and(|q| q.text.starts_with(CUT_BY_RESTART)) {
         return;
@@ -5798,10 +5860,11 @@ mod tests {
                 Ok((again, busy, idle))
             };
             let (again, busy, idle) = restore()?;
+            // Unplanned crash mid-turn (`cut == true`) queues pick-up once; idle/quiesced sessions stay empty.
             assert_eq!(busy.len(), 1);
             assert!(busy.first().is_some_and(|q| q.id.starts_with(super::super::core::KEEP_ID) && q.text.ends_with("Pick up where you left off.")), "{busy:?}");
             assert!(idle.is_empty());
-            // Restarted again before it went out: it's there once, not twice.
+            // A second crash before pick-up went out does not duplicate the prompt.
             if let Some(s) = again.sessions.lock().get("busy") {
                 s.turn_open.store(true, Ordering::Relaxed);
             }
@@ -5809,7 +5872,7 @@ mod tests {
             drop(again);
             let (again, busy, _) = restore()?;
             assert_eq!(busy.len(), 1, "{busy:?}");
-            // Once its turn has ended, a restart says nothing.
+            // Once its turn has ended (clean quiesced handover/shutdown), no cut is recorded.
             if let Some(s) = again.sessions.lock().get("busy") {
                 s.turn_open.store(false, Ordering::Relaxed);
             }

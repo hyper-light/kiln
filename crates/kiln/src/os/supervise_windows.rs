@@ -70,16 +70,13 @@ impl ChildControl {
     }
 }
 
-/// Wait for the child (a 100 ms `try_wait` poll) and report how it ended: its exit code and a
-/// description.
-#[allow(clippy::disallowed_methods)] // (e) polls a child on Windows; its handle's wait would tell
+/// Wait for the child using its real OS process `HANDLE` (`WaitForSingleObject` via `Child::wait`
+/// on the blocking pool) and report its exit code and description without polling.
 pub async fn wait_child(mut child: Child) -> (Option<i32>, String) {
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => return (status.code(), status.to_string()),
-            Ok(None) => crate::rt::sleep(Duration::from_millis(100)).await,
-            Err(e) => return (None, format!("wait error: {e}")),
-        }
+    match crate::rt::blocking(move || child.wait()).await {
+        Ok(Ok(status)) => (status.code(), status.to_string()),
+        Ok(Err(e)) => (None, format!("wait error: {e}")),
+        Err(e) => (None, format!("wait worker failed: {e}")),
     }
 }
 

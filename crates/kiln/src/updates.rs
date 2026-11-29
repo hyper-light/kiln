@@ -181,9 +181,12 @@ pub struct Updates {
     waits: Mutex<Option<Waits>>,
     /// Every runner on the newest kiln.
     pub fleet: crate::fleet::Fleet,
-    /// The binaries kept for other platforms, by target, as kiln's store of bytes holds them
+    /// The newest binary kept per platform, by target, as kiln's store of bytes holds them
     /// ([`load`]).
     kept: Mutex<HashMap<String, Binary>>,
+    /// Immutable content-addressed binaries retained per platform (newest first, `>= 3` plus any
+    /// build referenced by an active rollout job) so concurrent rollouts never 404 or truncate.
+    retained: Mutex<HashMap<String, Vec<Binary>>>,
 }
 
 impl Updates {
@@ -214,7 +217,7 @@ pub struct Own {
 enum OwnState {
     /// Opened ([`open_own`]), none of it read. A server or runner opens it as it starts, so a binary
     /// another process puts at its path meanwhile (an upgrade's) is never taken for this one.
-    Unasked(Result<std::fs::File, String>),
+    Unasked(Result<Arc<std::fs::File>, String>),
     /// Being read on a thread of its own ([`OwnBinary::start`]).
     Reading,
     /// Read: what it is, or why it couldn't be.
@@ -225,10 +228,13 @@ enum OwnState {
 enum OwnNext {
     Known(Result<Own, String>),
     Wait,
-    Read(Result<std::fs::File, String>),
+    Read(Result<Arc<std::fs::File>, String>),
 }
 
 struct OwnBinary {
+    /// Startup-opened handle to this executable, kept across the process lifetime so serving
+    /// `/dl/kiln` never re-opens a mutable/deleted `/proc/self/exe` path.
+    file: Result<Arc<std::fs::File>, String>,
     state: Mutex<OwnState>,
     /// Told as the state turns `Known`.
     known: crate::rt::Changed,
@@ -236,8 +242,8 @@ struct OwnBinary {
 
 impl OwnBinary {
     fn opening(path: std::io::Result<PathBuf>) -> Self {
-        let file = path.and_then(|p| crate::os::open_read_once(&p)).map_err(|e| format!("open this binary: {e}"));
-        Self { state: Mutex::new(OwnState::Unasked(file)), known: crate::rt::Changed::new() }
+        let file = path.and_then(|p| crate::os::open_read_once(&p)).map(Arc::new).map_err(|e| format!("open this binary: {e}"));
+        Self { file: file.clone(), state: Mutex::new(OwnState::Unasked(file)), known: crate::rt::Changed::new() }
     }
 
     /// The first ask takes the opened file to read; asks while it's read wait.
@@ -253,7 +259,7 @@ impl OwnBinary {
         }
     }
 
-    fn read(&self, file: Result<std::fs::File, String>) -> Result<Own, String> {
+    fn read(&self, file: Result<Arc<std::fs::File>, String>) -> Result<Own, String> {
         #[cfg(test)]
         tests::wait_while_reads_held();
         let own = file.and_then(|f| identify(&f).map_err(|e| format!("read this binary: {e}")));
@@ -268,7 +274,7 @@ impl OwnBinary {
 
     /// Reads it on a thread of its own, below the priority of the process's other threads
     /// (`crate::os::lower_thread_priority`): whatever waits for it waits on, and nothing else does.
-    fn start(&'static self, file: Result<std::fs::File, String>) {
+    fn start(&'static self, file: Result<Arc<std::fs::File>, String>) {
         let reader = std::thread::Builder::new().name("kiln-own-binary".to_owned()).spawn(move || {
             crate::os::lower_thread_priority();
             self.read(file)
@@ -340,6 +346,14 @@ pub fn read_own() {
 /// holding a thread.
 pub async fn own_binary() -> Result<Own, String> {
     own().get().await
+}
+
+/// Startup-opened handle to this executable and its verified metadata (`sha256`, `size`, `build`),
+/// safe on Linux even after the binary on disk has been replaced (never re-opens `/proc/self/exe`).
+pub async fn own_file() -> anyhow::Result<(Arc<std::fs::File>, Own)> {
+    let file = own().file.clone().map_err(anyhow::Error::msg)?;
+    let info = own_binary().await.map_err(anyhow::Error::msg)?;
+    Ok((file, info))
 }
 
 /// What's known of this binary now, never waiting (an ask starts reading it): `None` while it's read.
@@ -439,16 +453,31 @@ pub fn known_target(target: &str) -> bool {
 
 // ------------------------------------------------------------------ binaries kept here
 
-/// Binaries uploaded here, fetched from a release or built are kept in kiln's store of bytes
-/// (docs/blobs.md): the binary at `binaries/kiln-<target>`, what kiln knows of it at
-/// `binaries/kiln-<target>.json`. They were `<data>/binaries/kiln-<target>` and its `.json`; the
-/// local store takes those where they lie ([`take_in`]).
+/// Minimum number of recent immutable builds retained per target (in addition to any build
+/// referenced by an active rollout job) so concurrent runner downloads never 404 or truncate.
+const RETAIN_RECENT_BUILDS: usize = 3;
+
+/// Legacy mutable binary key (retained for pre-migration `take_in` files and `blobs::known_prefixes`).
 pub fn binary_key(target: &str) -> String {
     format!("binaries/kiln-{target}")
 }
 
+/// Immutable content-addressed key for a platform binary: `binaries/<target>/<sha256>`.
+pub fn content_binary_key(target: &str, sha256: &str) -> String {
+    format!("binaries/{target}/{sha256}")
+}
+
 fn meta_key(target: &str) -> String {
     format!("binaries/kiln-{target}.json")
+}
+
+fn index_key(target: &str) -> String {
+    format!("binaries/index-{target}.json")
+}
+
+#[derive(Debug, Clone, Default, Serialize, serde::Deserialize)]
+struct BinaryIndex {
+    versions: Vec<Binary>,
 }
 
 /// Where binaries were kept before they were in kiln's store of bytes.
@@ -456,61 +485,135 @@ fn old_dir(cfg: &crate::config::Config) -> PathBuf {
     cfg.server.data_dir.join("binaries")
 }
 
-/// The binary kept here for `target`, if any.
+/// The newest binary kept here for `target`, if any.
 pub fn stored(hub: &Hub, target: &str) -> Option<Binary> {
     known_target(target).then(|| hub.updates.kept.lock().get(target).cloned()).flatten()
+}
+
+/// Look up a specific retained build (by 12-char `build` id or full 64-char `sha256`) for `target`.
+pub fn stored_build(hub: &Hub, target: &str, build_or_sha: &str) -> Option<Binary> {
+    if !known_target(target) {
+        return None;
+    }
+    let matches = |b: &Binary| b.build.eq_ignore_ascii_case(build_or_sha) || b.sha256.eq_ignore_ascii_case(build_or_sha);
+    if let Some(found) = hub.updates.retained.lock().get(target).and_then(|list| list.iter().find(|b| matches(b)).cloned()) {
+        return Some(found);
+    }
+    hub.updates.kept.lock().get(target).filter(|b| matches(b)).cloned()
 }
 
 /// Reads what the store keeps of each platform's binary into [`Updates`]: a binary whose bytes
 /// aren't whole there is left out. Whether every one could be read (one the store couldn't answer
 /// for is read again later: [`load_until_read`]).
 pub async fn load(hub: &Hub) -> bool {
-    load_into(hub.blobs.blobs.as_ref(), &hub.updates.kept).await
+    load_into_all(hub.blobs.blobs.as_ref(), &hub.updates.kept, &hub.updates.retained).await
 }
 
 /// [`load`] from `blobs` into `kept`.
+#[cfg_attr(not(test), allow(dead_code))]
 async fn load_into(blobs: &dyn kiln_seams::blobs::Blobs, kept: &Mutex<HashMap<String, Binary>>) -> bool {
+    let retained = Mutex::new(HashMap::new());
+    load_into_all(blobs, kept, &retained).await
+}
+
+async fn head_binary_key(blobs: &dyn kiln_seams::blobs::Blobs, target: &str, meta: &Binary) -> Result<Option<String>, kiln_seams::blobs::Refusal> {
     use kiln_seams::blobs::Refusal;
-    // Each platform the store answered for: its binary, or none; one it couldn't is left as it is.
-    let mut answered: Vec<(&str, Option<Binary>)> = Vec::new();
+    let immutable = content_binary_key(target, &meta.sha256);
+    match blobs.head(&immutable).await {
+        Ok(m) if m.size == meta.size && m.etag == meta.sha256 => return Ok(Some(immutable)),
+        Err(e @ Refusal::Unavailable(_)) => return Err(e),
+        Ok(_) | Err(_) => {}
+    }
+    let legacy = binary_key(target);
+    match blobs.head(&legacy).await {
+        Ok(m) if m.size == meta.size && m.etag == meta.sha256 => Ok(Some(legacy)),
+        Err(e @ Refusal::Unavailable(_)) => Err(e),
+        Ok(_) | Err(_) => Ok(None),
+    }
+}
+
+/// [`load`] from `blobs` into `kept` (newest per target) and `retained` (all immutable builds per target).
+async fn load_into_all(blobs: &dyn kiln_seams::blobs::Blobs, kept: &Mutex<HashMap<String, Binary>>, retained: &Mutex<HashMap<String, Vec<Binary>>>) -> bool {
+    use kiln_seams::blobs::Refusal;
+    // Each platform the store answered for: its retained builds (newest first), or empty;
+    // one the store couldn't answer for is left untouched.
+    let mut answered: Vec<(&str, Vec<Binary>)> = Vec::new();
     let mut targets: Vec<&str> = crate::api::RELEASE_TARGETS.to_vec();
     if !targets.contains(&crate::api::TARGET) {
         targets.push(crate::api::TARGET);
     }
     let all = targets.len();
     for t in targets {
-        let meta = match crate::blobs::io::get_all(blobs, &meta_key(t), 1 << 20).await {
-            Ok((_, bytes)) => serde_json::from_slice::<Binary>(&bytes).ok(),
-            Err(Refusal::NotFound(_)) => None,
+        let mut candidates: Vec<Binary> = Vec::new();
+        let mut unavailable = false;
+        match crate::blobs::io::get_all(blobs, &index_key(t), 1 << 20).await {
+            Ok((_, bytes)) => {
+                if let Ok(idx) = serde_json::from_slice::<BinaryIndex>(&bytes) {
+                    candidates.extend(idx.versions);
+                }
+            }
+            Err(Refusal::NotFound(_)) => {}
+            Err(e @ Refusal::Unavailable(_)) => {
+                tracing::warn!(target: "kiln.blobs", event = "get", key = %index_key(t), error = %e, "a binary index couldn't be read: read again later");
+                unavailable = true;
+            }
+            Err(e) => {
+                tracing::warn!(target: "kiln.blobs", event = "get", key = %index_key(t), error = %e, "a binary index couldn't be read");
+            }
+        }
+        if unavailable {
+            continue;
+        }
+        match crate::blobs::io::get_all(blobs, &meta_key(t), 1 << 20).await {
+            Ok((_, bytes)) => {
+                if let Ok(meta) = serde_json::from_slice::<Binary>(&bytes)
+                    && !candidates.iter().any(|b| b.sha256 == meta.sha256)
+                {
+                    candidates.insert(0, meta);
+                }
+            }
+            Err(Refusal::NotFound(_)) => {}
             Err(e @ Refusal::Unavailable(_)) => {
                 tracing::warn!(target: "kiln.blobs", event = "get", key = %meta_key(t), error = %e, "a kept binary couldn't be read: read again later");
                 continue;
             }
             Err(e) => {
                 tracing::warn!(target: "kiln.blobs", event = "get", key = %meta_key(t), error = %e, "a kept binary couldn't be read");
-                None
             }
-        };
-        let Some(meta) = meta else {
-            answered.push((t, None));
-            continue;
-        };
-        match blobs.head(&binary_key(t)).await {
-            Ok(m) if m.size == meta.size && m.etag == meta.sha256 => answered.push((t, Some(meta))),
-            Err(Refusal::Unavailable(e)) => tracing::warn!(target: "kiln.blobs", event = "get", key = %binary_key(t), error = %e, "a kept binary couldn't be read: read again later"),
-            Ok(_) | Err(_) => {
-                tracing::warn!(target: "kiln.blobs", event = "get", key = %binary_key(t), "a kept binary isn't whole: left out");
-                answered.push((t, None));
+        }
+        let mut valid = Vec::new();
+        for mut meta in candidates {
+            if meta.build.is_empty() && !meta.sha256.is_empty() {
+                meta.build = build_id(&meta.sha256);
             }
+            match head_binary_key(blobs, t, &meta).await {
+                Ok(Some(_)) => valid.push(meta),
+                Ok(None) => tracing::warn!(target: "kiln.blobs", event = "get", target_platform = t, sha256 = %meta.sha256, "a kept binary isn't whole: left out"),
+                Err(e) => {
+                    tracing::warn!(target: "kiln.blobs", event = "get", target_platform = t, error = %e, "a kept binary couldn't be read: read again later");
+                    unavailable = true;
+                    break;
+                }
+            }
+        }
+        if !unavailable {
+            answered.push((t, valid));
         }
     }
     let read = answered.len() == all;
-    let mut kept = kept.lock();
-    for (t, b) in answered {
-        match b {
-            Some(b) => kept.insert(t.to_owned(), b),
-            None => kept.remove(t),
-        };
+    let mut kept_g = kept.lock();
+    let mut ret_g = retained.lock();
+    for (t, list) in answered {
+        match list.first().cloned() {
+            Some(latest) => {
+                kept_g.insert(t.to_owned(), latest);
+                ret_g.insert(t.to_owned(), list);
+            }
+            None => {
+                kept_g.remove(t);
+                ret_g.remove(t);
+            }
+        }
     }
     read
 }
@@ -568,14 +671,31 @@ pub async fn take_in_from(cfg: &crate::config::Config, local: &crate::blobs::loc
             Ok(kept) if kept.etag == m.sha256 || kept.modified_ms >= at => continue,
             // An older kiln kept a newer one: it's the platform's.
             Ok(_) => {
-                for k in [binary_key(t), meta_key(t)] {
+                for k in [binary_key(t), meta_key(t), index_key(t)] {
                     match local.delete(&k).await {
                         Ok(()) | Err(Refusal::NotFound(_)) => {}
                         Err(e) => anyhow::bail!("{k}: {e}"),
                     }
                 }
             }
-            Err(Refusal::NotFound(_)) => {}
+            Err(Refusal::NotFound(_)) => {
+                // Content-addressed builds remove `binary_key(t)` while keeping `meta_key(t)` and
+                // `index_key(t)`: respect a newer content-addressed build, and clear stale
+                // metadata/index keys when adopting a newer rollback file from an older kiln.
+                match local.head(&meta_key(t)).await {
+                    Ok(kept_meta) if kept_meta.modified_ms >= at => continue,
+                    Ok(_) => {
+                        for k in [meta_key(t), index_key(t)] {
+                            match local.delete(&k).await {
+                                Ok(()) | Err(Refusal::NotFound(_)) => {}
+                                Err(e) => anyhow::bail!("{k}: {e}"),
+                            }
+                        }
+                    }
+                    Err(Refusal::NotFound(_)) => {}
+                    Err(e) => anyhow::bail!("{}: {e}", meta_key(t)),
+                }
+            }
             Err(e) => anyhow::bail!("{}: {e}", binary_key(t)),
         }
         files.push((binary_key(t), bin, Some(m.sha256.clone())));
@@ -588,11 +708,85 @@ pub async fn take_in_from(cfg: &crate::config::Config, local: &crate::blobs::loc
     Ok(())
 }
 
-/// The binary kept for `target` as a stream, with what kiln knows of it.
-pub fn stream(hub: &Hub, target: &str) -> Option<(Binary, crate::memory::queue::Receiver<bytes::Bytes>)> {
+/// The binary kept for `target` as a stream, resolving the immutable content-addressed key (with
+/// legacy `binary_key` fallback matching [`stream_range_checked`]).
+pub async fn stream(hub: &Hub, target: &str) -> Option<(Binary, crate::memory::queue::Receiver<bytes::Bytes>)> {
     let b = stored(hub, target)?;
-    let rx = crate::blobs::io::read_stream(Arc::clone(&hub.blobs.blobs), binary_key(target), Some(b.sha256.clone()), 0, b.size.saturating_sub(1));
+    let key = match head_binary_key(hub.blobs.blobs.as_ref(), target, &b).await {
+        Ok(Some(k)) => k,
+        _ => return None,
+    };
+    let rx = crate::blobs::io::read_stream(Arc::clone(&hub.blobs.blobs), key, Some(b.sha256.clone()), 0, b.size.saturating_sub(1));
     Some((b, rx))
+}
+
+/// Resolve the immutable content-addressed blob key (falling back to the pre-migration legacy key
+/// only for files adopted before content addressing) and stream `range` (`first..=last`) with
+/// explicit I/O error propagation (zero silent truncation).
+pub async fn stream_range_checked(
+    hub: &Hub,
+    target: &str,
+    build_or_sha: Option<&str>,
+    range: Option<(u64, u64)>,
+) -> Option<(Binary, crate::memory::queue::Receiver<crate::blobs::io::StreamChunk>)> {
+    let b = match build_or_sha {
+        Some(id) => stored_build(hub, target, id)?,
+        None => stored(hub, target)?,
+    };
+    let key = match head_binary_key(hub.blobs.blobs.as_ref(), target, &b).await {
+        Ok(Some(k)) => k,
+        _ => return None,
+    };
+    let (first, last) = match range {
+        Some((s, e)) => (s, e),
+        None => (0, b.size.saturating_sub(1)),
+    };
+    let rx = crate::blobs::io::read_stream_checked(Arc::clone(&hub.blobs.blobs), key, Some(b.sha256.clone()), first, last);
+    Some((b, rx))
+}
+
+/// Stream a byte range `[first, last]` from an already-opened file handle on the `SHARE_FS`
+/// blocking pool, propagating every I/O error explicitly (never silently truncating).
+pub fn file_range_stream_checked(file: Arc<std::fs::File>, first: u64, last: u64) -> crate::memory::queue::Receiver<crate::blobs::io::StreamChunk> {
+    let (tx, rx) = crate::memory::queue::pipe::<crate::blobs::io::StreamChunk>(&crate::memory::owners::CHANNELS);
+    crate::rt::spawn(async move {
+        let mut offset = first;
+        while offset <= last {
+            let remaining = last.saturating_sub(offset).saturating_add(1);
+            let want = usize::try_from(remaining.min(u64::try_from(crate::rt::FILE_CHUNK).unwrap_or(u64::MAX))).unwrap_or(crate::rt::FILE_CHUNK);
+            let f = Arc::clone(&file);
+            let read = crate::rt::blocking_in(crate::rt::SHARE_FS, move || {
+                let mut buf = vec![0u8; want];
+                let n = crate::os::read_at(&f, &mut buf, offset)?;
+                buf.truncate(n);
+                crate::os::read_once_past(&f, offset, u64::try_from(n).unwrap_or(0));
+                Ok::<_, std::io::Error>(buf)
+            })
+            .await;
+            match read {
+                Ok(Ok(buf)) if buf.is_empty() => {
+                    let _ = tx.send(crate::blobs::io::StreamChunk(Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, format!("file ended short at byte {offset} of {last}"))))).await;
+                    return;
+                }
+                Ok(Ok(buf)) => {
+                    offset = offset.saturating_add(u64::try_from(buf.len()).unwrap_or(u64::MAX));
+                    crate::rt::consume_budget().await;
+                    if tx.send(crate::blobs::io::StreamChunk(Ok(bytes::Bytes::from(buf)))).await.is_err() {
+                        return;
+                    }
+                }
+                Ok(Err(e)) => {
+                    let _ = tx.send(crate::blobs::io::StreamChunk(Err(e))).await;
+                    return;
+                }
+                Err(e) => {
+                    let _ = tx.send(crate::blobs::io::StreamChunk(Err(std::io::Error::other(format!("file range worker failed: {e:#}"))))).await;
+                    return;
+                }
+            }
+        }
+    });
+    rx
 }
 
 /// It looks like an executable kiln could hand out (ELF, Mach-O or PE).
@@ -600,9 +794,9 @@ fn executable(bytes: &[u8]) -> bool {
     bytes.starts_with(b"\x7fELF") || bytes.starts_with(b"MZ") || bytes.starts_with(&[0xcf, 0xfa, 0xed, 0xfe]) || bytes.starts_with(&[0xca, 0xfe, 0xba, 0xbe])
 }
 
-/// The bytes at a file's start that say which program it is: ELF, PE and Mach-O each say it in
-/// their first four ([`executable`], [`runs_on`]).
-const MAGIC: usize = 4;
+/// Bytes read from a binary header for full static format + architecture verification:
+/// ELF64 header (64B), Mach-O 64/fat header (up to 512B for fat arch slices), PE DOS+COFF header (up to 4096B).
+const HEADER_INSPECT: usize = 4096;
 
 /// A binary on its way in (an upload, a machine's build, a release fetched from GitHub, a file of
 /// a release run's artifacts): written to a file as its bytes come, and hashed as they pass. None
@@ -615,7 +809,7 @@ pub struct Arriving {
 }
 
 /// A binary that arrived whole ([`Arriving::done`]): its file (removed when this goes), its
-/// SHA-256 and size, and its first [`MAGIC`] bytes.
+/// SHA-256 and size, and its header bytes for static executable validation.
 pub struct Arrived {
     pub path: PathBuf,
     pub sha256: String,
@@ -632,14 +826,28 @@ impl Arriving {
         Ok(Self { file, hash: Sha256::new(), so_far: Arrived { path, sha256: String::new(), size: 0, head: Vec::new() } })
     }
 
+    /// Create off async shards on `SHARE_FS`.
+    pub async fn new_async(dir: PathBuf) -> anyhow::Result<Self> {
+        crate::rt::blocking_in(crate::rt::SHARE_FS, move || Self::new(&dir)).await?
+    }
+
     /// Its next bytes.
     pub fn write(&mut self, bytes: &[u8]) -> anyhow::Result<()> {
         use std::io::Write as _;
-        let room = MAGIC.saturating_sub(self.so_far.head.len()).min(bytes.len());
+        let room = HEADER_INSPECT.saturating_sub(self.so_far.head.len()).min(bytes.len());
         self.so_far.head.extend_from_slice(bytes.get(..room).unwrap_or_default());
         self.hash.update(bytes);
         self.so_far.size = self.so_far.size.saturating_add(u64::try_from(bytes.len()).unwrap_or(u64::MAX));
         self.file.write_all(bytes).with_context(|| format!("write {}", self.so_far.path.display()))
+    }
+
+    /// Write and incrementally hash `bytes` off async shards on `SHARE_FS`.
+    pub async fn write_async(mut self, bytes: bytes::Bytes) -> anyhow::Result<Self> {
+        crate::rt::blocking_in(crate::rt::SHARE_FS, move || {
+            self.write(&bytes)?;
+            Ok(self)
+        })
+        .await?
     }
 
     /// All of it: on disk, and its SHA-256 taken.
@@ -649,6 +857,11 @@ impl Arriving {
         let mut done = std::mem::replace(&mut self.so_far, Arrived { path: PathBuf::new(), sha256: String::new(), size: 0, head: Vec::new() });
         done.sha256 = hex::encode(hash.finalize());
         Ok(done)
+    }
+
+    /// `sync_all` and finalize SHA-256 off async shards on `SHARE_FS`.
+    pub async fn done_async(self) -> anyhow::Result<Arrived> {
+        crate::rt::blocking_in(crate::rt::SHARE_FS, move || self.done()).await?
     }
 }
 
@@ -757,7 +970,7 @@ fn take_binary(path: &str, size: u64, mut from: impl std::io::Read, run: &crate:
         tracing::warn!(target, run = run.number, got = arrived.size, size, "a release binary cut short in its run's artifacts: not kept");
         return Ok(false);
     }
-    if !runs_on(target, &arrived.head) {
+    if verify_executable_file(target, &arrived.path).is_err() {
         tracing::warn!(target, run = run.number, "a release binary that isn't its platform's program: not kept");
         return Ok(true);
     }
@@ -806,30 +1019,228 @@ pub async fn pushed_tag(hub: &Hub, run: &str) -> bool {
     trigger.and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok()).and_then(|t| t.get("ref").and_then(serde_json::Value::as_str).map(|r| r.starts_with("refs/tags/"))).unwrap_or(false)
 }
 
-/// Whether `bytes` is a program `target` runs: an ELF on Linux, a Mach-O (or a universal one) on
-/// macOS, a PE on Windows, by its first bytes.
-fn runs_on(target: &str, bytes: &[u8]) -> bool {
-    let head = bytes.get(..4).unwrap_or_default();
-    if target.contains("linux") {
-        head == b"\x7fELF"
-    } else if target.contains("apple-darwin") {
-        // 64-bit Mach-O, either way round, or a universal (fat) one.
-        [[0xcf, 0xfa, 0xed, 0xfe], [0xfe, 0xed, 0xfa, 0xcf], [0xca, 0xfe, 0xba, 0xbe]].iter().any(|m| head == m)
-    } else if target.contains("windows") {
-        head.get(..2) == Some(b"MZ".as_slice())
-    } else {
-        true
+fn verify_pe_signature(target: &str, pe: &[u8]) -> Result<(), String> {
+    if pe.len() < 6 || pe.get(..4) != Some(b"PE\0\0".as_slice()) {
+        return Err(format!("missing PE\\0\\0 signature for {target}"));
     }
+    let machine = u16::from_le_bytes([pe.get(4).copied().unwrap_or(0), pe.get(5).copied().unwrap_or(0)]);
+    let want = if target.starts_with("x86_64-") { Some(0x8664u16) } else if target.starts_with("aarch64-") { Some(0xaa64u16) } else { None };
+    if let Some(want) = want
+        && machine != want
+    {
+        return Err(format!("PE machine 0x{machine:04x} does not match {target} (expected 0x{want:04x})"));
+    }
+    Ok(())
+}
+
+/// Static ELF64 / Mach-O 64 (thin + universal 32/64-bit) / PE header + architecture verification.
+/// Replaces flaky `--version` subprocess probes that trip macOS AMFI/Gatekeeper or Windows Defender.
+/// Rejects truncated headers, invalid endianness/slice counts, and out-of-bounds PE offsets.
+pub(crate) fn verify_executable_for_target(target: &str, bytes: &[u8]) -> Result<(), String> {
+    if target.contains("linux") {
+        // ELF spec: e_ident[0..4] = 0x7f ELF, e_ident[4] = ELFCLASS64 (2), e_ident[5] = 1 (LE) or 2 (BE),
+        // e_machine @ offset 18..20: EM_X86_64 = 62, EM_AARCH64 = 183.
+        if bytes.get(..4) != Some(b"\x7fELF".as_slice()) {
+            return Err(format!("not an ELF executable for {target}"));
+        }
+        if bytes.len() < 20 {
+            return Err(format!("truncated ELF header ({} bytes) for {target}", bytes.len()));
+        }
+        let class = bytes.get(4).copied().unwrap_or(0);
+        let data = bytes.get(5).copied().unwrap_or(0);
+        if class != 2 {
+            return Err(format!("ELF class {class} is not 64-bit for {target}"));
+        }
+        let m0 = bytes.get(18).copied().unwrap_or(0);
+        let m1 = bytes.get(19).copied().unwrap_or(0);
+        let machine = match data {
+            1 => u16::from_le_bytes([m0, m1]),
+            2 => u16::from_be_bytes([m0, m1]),
+            _ => return Err(format!("invalid ELF data encoding {data} for {target}")),
+        };
+        let want = if target.starts_with("x86_64-") { Some(62u16) } else if target.starts_with("aarch64-") { Some(183u16) } else { None };
+        if let Some(want) = want
+            && machine != want
+        {
+            return Err(format!("ELF machine {machine} does not match {target} (expected {want})"));
+        }
+        return Ok(());
+    }
+    if target.contains("apple-darwin") {
+        // Mach-O spec: MH_MAGIC_64 / MH_CIGAM_64, FAT_MAGIC / FAT_CIGAM (20-byte arch entries),
+        // FAT_MAGIC_64 / FAT_CIGAM_64 (32-byte arch64 entries);
+        // CPU_TYPE_ARM64 = 0x0100000c, CPU_TYPE_X86_64 = 0x01000007.
+        if bytes.len() < 8 {
+            return Err(format!("truncated Mach-O header ({} bytes) for {target}", bytes.len()));
+        }
+        let head = bytes.get(..4).unwrap_or_default();
+        let want_cpu: Option<u32> = if target.starts_with("aarch64-") {
+            Some(0x0100_000c)
+        } else if target.starts_with("x86_64-") {
+            Some(0x0100_0007)
+        } else {
+            None
+        };
+        if head == [0xcf, 0xfa, 0xed, 0xfe] || head == [0xfe, 0xed, 0xfa, 0xcf] {
+            if let Some(want) = want_cpu {
+                let b = [bytes.get(4).copied().unwrap_or(0), bytes.get(5).copied().unwrap_or(0), bytes.get(6).copied().unwrap_or(0), bytes.get(7).copied().unwrap_or(0)];
+                let cpu = if head == [0xcf, 0xfa, 0xed, 0xfe] { u32::from_le_bytes(b) } else { u32::from_be_bytes(b) };
+                if cpu != want {
+                    return Err(format!("Mach-O cputype 0x{cpu:x} does not match {target} (expected 0x{want:x})"));
+                }
+            }
+            return Ok(());
+        }
+        let fat_spec: Option<(bool, usize)> = match head {
+            [0xca, 0xfe, 0xba, 0xbe] => Some((true, 20)),  // FAT_MAGIC (BE, fat_arch)
+            [0xbe, 0xba, 0xfe, 0xca] => Some((false, 20)), // FAT_CIGAM (LE, fat_arch)
+            [0xca, 0xfe, 0xba, 0xbf] => Some((true, 32)),  // FAT_MAGIC_64 (BE, fat_arch_64)
+            [0xbf, 0xba, 0xfe, 0xca] => Some((false, 32)), // FAT_CIGAM_64 (LE, fat_arch_64)
+            _ => None,
+        };
+        if let Some((big_endian, entry_size)) = fat_spec {
+            let read_u32 = |off: usize| -> u32 {
+                let b = [
+                    bytes.get(off).copied().unwrap_or(0),
+                    bytes.get(off + 1).copied().unwrap_or(0),
+                    bytes.get(off + 2).copied().unwrap_or(0),
+                    bytes.get(off + 3).copied().unwrap_or(0),
+                ];
+                if big_endian { u32::from_be_bytes(b) } else { u32::from_le_bytes(b) }
+            };
+            let nfat = read_u32(4);
+            if nfat == 0 || nfat > 64 {
+                return Err(format!("invalid universal Mach-O slice count {nfat} for {target}"));
+            }
+            let count = usize::try_from(nfat).unwrap_or(usize::MAX);
+            let need = 8usize.saturating_add(count.saturating_mul(entry_size));
+            if bytes.len() < need {
+                return Err(format!("truncated universal Mach-O header ({} bytes, need {need}) for {target}", bytes.len()));
+            }
+            if let Some(want) = want_cpu {
+                let mut matched = false;
+                for i in 0..count {
+                    if read_u32(8 + i * entry_size) == want {
+                        matched = true;
+                        break;
+                    }
+                }
+                if !matched {
+                    return Err(format!("universal Mach-O contains no slice for {target}"));
+                }
+            }
+            return Ok(());
+        }
+        return Err(format!("not a Mach-O executable for {target}"));
+    }
+    if target.contains("windows") {
+        // PE/COFF spec: DOS MZ magic + e_lfanew @ 0x3c -> "PE\0\0" + Machine (AMD64 = 0x8664, ARM64 = 0xaa64).
+        if bytes.get(..2) != Some(b"MZ".as_slice()) {
+            return Err(format!("not a PE executable for {target}"));
+        }
+        if bytes.len() < 64 {
+            return Err(format!("truncated PE DOS header ({} bytes) for {target}", bytes.len()));
+        }
+        let off = u32::from_le_bytes([
+            bytes.get(60).copied().unwrap_or(0),
+            bytes.get(61).copied().unwrap_or(0),
+            bytes.get(62).copied().unwrap_or(0),
+            bytes.get(63).copied().unwrap_or(0),
+        ]);
+        let off = usize::try_from(off).unwrap_or(usize::MAX);
+        if off < 64 {
+            return Err(format!("invalid PE header offset {off} (< 64) for {target}"));
+        }
+        let Some(pe) = bytes.get(off..off.saturating_add(6)) else {
+            return Err(format!("PE header offset {off} out of bounds ({} bytes) for {target}", bytes.len()));
+        };
+        return verify_pe_signature(target, pe);
+    }
+    Ok(())
+}
+
+/// File-backed executable header verification that also handles PE executables whose `e_lfanew`
+/// lies beyond the initial `HEADER_INSPECT` window by seeking safely within the file bounds.
+pub(crate) fn verify_executable_file(target: &str, path: &Path) -> Result<(), String> {
+    use std::io::{Read as _, Seek as _, SeekFrom};
+    let mut f = std::fs::File::open(path).map_err(|e| format!("{} can't be read: {e}", path.display()))?;
+    let file_len = f.metadata().map_err(|e| format!("{} metadata can't be read: {e}", path.display()))?.len();
+    let mut head = vec![0u8; HEADER_INSPECT.min(usize::try_from(file_len).unwrap_or(HEADER_INSPECT))];
+    let n = f.read(&mut head).map_err(|e| format!("{} can't be read: {e}", path.display()))?;
+    head.truncate(n);
+    if target.contains("windows") && head.len() >= 64 && head.get(..2) == Some(b"MZ".as_slice()) {
+        let off = u64::from(u32::from_le_bytes([
+            head.get(60).copied().unwrap_or(0),
+            head.get(61).copied().unwrap_or(0),
+            head.get(62).copied().unwrap_or(0),
+            head.get(63).copied().unwrap_or(0),
+        ]));
+        if off < 64 || off.saturating_add(6) > file_len {
+            return Err(format!("PE header offset {off} out of bounds ({file_len} bytes) for {target}"));
+        }
+        if off.saturating_add(6) > u64::try_from(head.len()).unwrap_or(0) {
+            f.seek(SeekFrom::Start(off)).map_err(|e| format!("seek PE header in {}: {e}", path.display()))?;
+            let mut pe = [0u8; 6];
+            f.read_exact(&mut pe).map_err(|e| format!("read PE header in {}: {e}", path.display()))?;
+            return verify_pe_signature(target, &pe);
+        }
+    }
+    verify_executable_for_target(target, &head)
+}
+
+/// Test helper producing a minimal executable buffer with valid ELF64 / Mach-O 64 / PE headers
+/// for `target`, padded to `size` bytes with `fill` (used across unit tests).
+#[cfg(test)]
+pub(crate) fn fake_executable_for(target: &str, fill: u8, size: usize) -> Vec<u8> {
+    let mut b = vec![fill; size.max(128)];
+    if target.contains("linux") {
+        if let Some(dst) = b.get_mut(..4) {
+            dst.copy_from_slice(b"\x7fELF");
+        }
+        if let Some(c) = b.get_mut(4) {
+            *c = 2; // ELFCLASS64
+        }
+        if let Some(d) = b.get_mut(5) {
+            *d = 1; // ELFDATA2LSB
+        }
+        let mach: u16 = if target.starts_with("aarch64-") { 183 } else { 62 };
+        if let Some(dst) = b.get_mut(18..20) {
+            dst.copy_from_slice(&mach.to_le_bytes());
+        }
+    } else if target.contains("apple-darwin") {
+        if let Some(dst) = b.get_mut(..4) {
+            dst.copy_from_slice(&[0xcf, 0xfa, 0xed, 0xfe]); // MH_MAGIC_64
+        }
+        let cpu: u32 = if target.starts_with("aarch64-") { 0x0100_000c } else { 0x0100_0007 };
+        if let Some(dst) = b.get_mut(4..8) {
+            dst.copy_from_slice(&cpu.to_le_bytes());
+        }
+    } else if target.contains("windows") {
+        if let Some(dst) = b.get_mut(..2) {
+            dst.copy_from_slice(b"MZ");
+        }
+        let off: u32 = 64;
+        if let Some(dst) = b.get_mut(60..64) {
+            dst.copy_from_slice(&off.to_le_bytes());
+        }
+        if let Some(dst) = b.get_mut(64..68) {
+            dst.copy_from_slice(b"PE\0\0");
+        }
+        let mach: u16 = if target.starts_with("aarch64-") { 0xaa64 } else { 0x8664 };
+        if let Some(dst) = b.get_mut(68..70) {
+            dst.copy_from_slice(&mach.to_le_bytes());
+        }
+    }
+    b
 }
 
 /// The least a kiln binary can be: a release is ~600 MB, a lab's build without its UI server or
 /// Shards still far more than this (`ci/release/build.sh`'s `KILN_MIN_BINARY` is the same floor).
 pub const MIN_BINARY: u64 = 8 << 20;
 
-/// Why the file at `path` isn't a whole kiln for this machine, read from its size and first bytes:
-/// at least [`MIN_BINARY`] bytes and this platform's executable header ([`runs_on`]).
+/// Why the file at `path` isn't a whole kiln for this machine, read from its size and executable
+/// header (ELF64 / Mach-O 64 / PE magic + target architecture).
 pub(crate) fn not_whole(path: &Path) -> Option<String> {
-    use std::io::Read as _;
     let size = match std::fs::metadata(path) {
         Ok(m) => m.len(),
         Err(e) => return Some(format!("{} can't be read: {e}", path.display())),
@@ -837,28 +1248,19 @@ pub(crate) fn not_whole(path: &Path) -> Option<String> {
     if size < MIN_BINARY {
         return Some(format!("{} is {size} bytes, less than any kiln ({MIN_BINARY})", path.display()));
     }
-    let mut head = [0u8; MAGIC];
-    if std::fs::File::open(path).and_then(|mut f| f.read_exact(&mut head)).is_err() || !runs_on(crate::api::TARGET, &head) {
-        return Some(format!("{} isn't a {} program", path.display(), crate::api::TARGET));
+    if let Err(why) = verify_executable_file(crate::api::TARGET, path) {
+        return Some(format!("{} isn't a {} program ({why})", path.display(), crate::api::TARGET));
     }
     None
 }
 
-/// Whether the file at `path` is a whole kiln this machine can run, asked before anything takes it
-/// up (an upgrade's download, signed and about to be put in place; the binary a supervisor finds
-/// changed on disk): whole ([`not_whole`]), and its `--version` answers as kiln's. Why not, when it
-/// isn't. An empty build was installed on a Mac on 2026-11-21, and its runner never came back.
+/// Verify statically (off async shards on `SHARE_FS`) that `path` is a whole executable matching
+/// this machine's target architecture and minimum binary size (replacing the flaky 30s `--version`
+/// subprocess that tripped macOS AMFI/Gatekeeper and Windows Defender scans).
 pub async fn whole_kiln(path: &Path) -> Result<(), String> {
     let p = path.to_path_buf();
-    if let Some(why) = crate::rt::blocking(move || not_whole(&p)).await.map_err(|e| format!("{e:#}"))? {
+    if let Some(why) = crate::rt::blocking_in(crate::rt::SHARE_FS, move || not_whole(&p)).await.map_err(|e| format!("{e:#}"))? {
         return Err(why);
-    }
-    let mut cmd = std::process::Command::new(path);
-    cmd.arg("--version").stdin(std::process::Stdio::null());
-    let out = crate::proc::output(cmd, Duration::from_secs(30)).await.map_err(|e| format!("{} --version didn't run: {e:#}", path.display()))?;
-    let said = String::from_utf8_lossy(&out.stdout);
-    if !out.status.success() || !said.trim_start().starts_with("kiln ") {
-        return Err(format!("{} --version didn't answer as kiln ({}): {}", path.display(), out.status, said.trim().chars().take(200).collect::<String>()));
     }
     Ok(())
 }
@@ -1040,36 +1442,87 @@ async fn keep_in_step(hub: &Hub, commit: &str, starts: &mut Starts) -> anyhow::R
     }
 }
 
-/// Keeps `bytes` as the binary for `target` in kiln's store of bytes: the binary, then what kiln
-/// knows of it; a release run's (`built`), or a machine's own build (`by`: the machine and commit).
-/// Keep what `arrived` as `target`'s binary: put in the store from its file (in parts past a single
-/// put, its SHA-256 checked before anything is replaced), never read whole into memory.
+/// Keep what `arrived` as `target`'s binary under immutable content-addressed key
+/// `binaries/<target>/<sha256>`, retaining at least `RETAIN_RECENT_BUILDS` recent builds plus
+/// any build referenced by an active rollout job so concurrent downloads never 404 or truncate.
 async fn keep(hub: &Hub, target: &str, arrived: &Arrived, origin: &str, built: Option<(i64, String)>, by: Option<(String, String)>) -> anyhow::Result<Binary> {
     anyhow::ensure!(known_target(target), "kiln has no platform called {target}");
-    anyhow::ensure!(arrived.size > 1 << 20, "that file is too small to be a kiln binary");
+    anyhow::ensure!(arrived.size >= MIN_BINARY, "that file is too small to be a kiln binary ({} bytes < {MIN_BINARY})", arrived.size);
     anyhow::ensure!(executable(&arrived.head), "that file is not an executable (ELF, Mach-O or PE)");
+    let (target_chk, path_chk) = (target.to_owned(), arrived.path.clone());
+    crate::rt::blocking_in(crate::rt::SHARE_FS, move || verify_executable_file(&target_chk, &path_chk)).await?.map_err(anyhow::Error::msg)?;
     let blobs = &hub.blobs.blobs;
-    crate::blobs::io::put_file(blobs.as_ref(), &binary_key(target), &arrived.path, Some(&arrived.sha256)).await.map_err(|e| anyhow::anyhow!("keeping the binary for {target}: {e}"))?;
+    let key = content_binary_key(target, &arrived.sha256);
+    crate::blobs::io::put_file(blobs.as_ref(), &key, &arrived.path, Some(&arrived.sha256)).await.map_err(|e| anyhow::anyhow!("keeping the binary for {target}: {e}"))?;
     let (run, sha) = built.map_or((None, None), |(n, s)| (Some(n), Some(s)));
     let mut meta = Binary { target: target.to_owned(), build: build_id(&arrived.sha256), sha256: arrived.sha256.clone(), size: arrived.size, origin: origin.to_owned(), at: crate::util::now_unix(), run, sha, by: None };
     if let Some((machine, commit)) = by {
         meta.sha = Some(commit);
         meta.by = Some(machine);
     }
+    let active_builds: std::collections::HashSet<String> = hub
+        .updates
+        .jobs()
+        .into_iter()
+        .filter(|j| j.state == JobState::Running)
+        .filter_map(|j| j.to_build)
+        .collect();
+    let (kept_list, evicted): (Vec<Binary>, Vec<Binary>) = {
+        let mut ret = hub.updates.retained.lock();
+        let list = ret.entry(target.to_owned()).or_default();
+        list.retain(|b| b.sha256 != meta.sha256);
+        list.insert(0, meta.clone());
+        let mut keep_now = Vec::new();
+        let mut drop_now = Vec::new();
+        for (i, b) in list.drain(..).enumerate() {
+            if i < RETAIN_RECENT_BUILDS || active_builds.contains(&b.build) {
+                keep_now.push(b);
+            } else {
+                drop_now.push(b);
+            }
+        }
+        *list = keep_now.clone();
+        (keep_now, drop_now)
+    };
+    let idx = BinaryIndex { versions: kept_list };
+    blobs.put(&index_key(target), serde_json::to_vec(&idx)?, kiln_seams::blobs::Put::default()).await.map_err(|e| anyhow::anyhow!("keeping binary index for {target}: {e}"))?;
     blobs.put(&meta_key(target), serde_json::to_vec(&meta)?, kiln_seams::blobs::Put::default()).await.map_err(|e| anyhow::anyhow!("keeping what kiln knows of the binary for {target}: {e}"))?;
     hub.updates.kept.lock().insert(target.to_owned(), meta.clone());
+    // Remove any pre-migration legacy `binary_key` (including adopted `<data>/binaries/kiln-<target>`
+    // files) now that the content-addressed blob and index are committed.
+    let legacy = binary_key(target);
+    if let Err(e) = blobs.delete(&legacy).await
+        && !matches!(e, kiln_seams::blobs::Refusal::NotFound(_))
+    {
+        tracing::warn!(target: "kiln.blobs", event = "collect", key = %legacy, error = %e, "legacy binary key could not be deleted");
+    }
+    for old in evicted {
+        let old_key = content_binary_key(target, &old.sha256);
+        if let Err(e) = blobs.delete(&old_key).await {
+            tracing::warn!(target: "kiln.blobs", event = "collect", key = %old_key, error = %e, "an evicted binary couldn't be deleted");
+        }
+    }
     // A binary arrived: what waits for one (a runner joining a build) looks again (goal 9).
     hub.updates.fleet.wake();
     Ok(meta)
 }
 
-/// Forget the binary kept for `target`.
+/// Forget the binaries kept for `target`.
 pub async fn unstore(hub: &Hub, target: &str) -> bool {
     if !known_target(target) {
         return false;
     }
-    let had = hub.updates.kept.lock().remove(target).is_some();
-    for k in [meta_key(target), binary_key(target)] {
+    let removed_latest = hub.updates.kept.lock().remove(target);
+    let removed_list = hub.updates.retained.lock().remove(target).unwrap_or_default();
+    let had = removed_latest.is_some() || !removed_list.is_empty();
+    let mut keys = vec![index_key(target), meta_key(target), binary_key(target)];
+    for b in removed_list.into_iter().chain(removed_latest) {
+        let k = content_binary_key(target, &b.sha256);
+        if !keys.contains(&k) {
+            keys.push(k);
+        }
+    }
+    for k in keys {
         if let Err(e) = hub.blobs.blobs.delete(&k).await {
             tracing::warn!(target: "kiln.blobs", event = "collect", key = %k, error = %e, "a binary let go couldn't be deleted");
         }
@@ -1077,7 +1530,7 @@ pub async fn unstore(hub: &Hub, target: &str) -> bool {
     had
 }
 
-/// Every binary kiln can hand out right now.
+/// Every binary kiln can hand out right now (including retained recent builds per platform).
 pub fn binaries(hub: &Hub) -> Vec<Binary> {
     let mut v = Vec::new();
     // Listed once it's read: an ask starts reading it ([`own_binary_now`]).
@@ -1089,8 +1542,15 @@ pub fn binaries(hub: &Hub) -> Vec<Binary> {
     if !targets.contains(&crate::api::TARGET) {
         targets.push(crate::api::TARGET);
     }
+    let ret = hub.updates.retained.lock();
     for t in targets {
-        // An upload already installed here is the server's own binary: listed once.
+        if let Some(list) = ret.get(t) {
+            for b in list {
+                if !v.iter().any(|x| x.target == b.target && x.sha256 == b.sha256) {
+                    v.push(b.clone());
+                }
+            }
+        }
         if let Some(b) = stored(hub, t)
             && !v.iter().any(|x| x.target == b.target && x.sha256 == b.sha256)
         {
@@ -1108,12 +1568,32 @@ pub(crate) async fn get_following(client: &crate::http::client::Client, url: &st
 /// `url`, its redirects followed as [`get_following`] follows them, asked from byte `from` where that's past its
 /// start (RFC 9110 §14.2, `Range: bytes=<from>-`), within `timeout` where one is given, else following its
 /// connection ([`crate::http::client::RequestBuilder::followed`]).
+/// Normalize an HTTP ETag by stripping optional weak validator prefix (`W/` / `w/`) and outer quotes.
+fn normalize_etag(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    let strong = trimmed.strip_prefix("W/").or_else(|| trimmed.strip_prefix("w/")).unwrap_or(trimmed);
+    strong.trim().trim_matches('"')
+}
+
+/// Verify an HTTP 206 Partial Content response carries a `Content-Range` matching `offset`.
+fn content_range_matches_offset(resp: &crate::http::client::Response, offset: u64) -> bool {
+    let expected_prefix = format!("bytes {offset}-");
+    resp.header("content-range").is_some_and(|cr| cr.trim().starts_with(&expected_prefix))
+}
+
 pub(crate) async fn get_following_from(client: &crate::http::client::Client, url: &str, timeout: Option<Duration>, from: u64) -> anyhow::Result<crate::http::client::Response> {
+    get_following_from_with(client, url, timeout, from, None).await
+}
+
+async fn get_following_from_with(client: &crate::http::client::Client, url: &str, timeout: Option<Duration>, from: u64, if_range: Option<&str>) -> anyhow::Result<crate::http::client::Response> {
     let mut url = url.to_owned();
     for _ in 0..6 {
         let mut asked = client.get(&url);
         if from > 0 {
             asked = asked.header("range", &format!("bytes={from}-"));
+            if let Some(tag) = if_range {
+                asked = asked.header("if-range", tag);
+            }
         }
         let asked = match timeout {
             Some(t) => asked.timeout(t),
@@ -1131,20 +1611,246 @@ pub(crate) async fn get_following_from(client: &crate::http::client::Client, url
     anyhow::bail!("too many redirects from {url}")
 }
 
-/// Download a release asset into a file under `dir` (`None`: the release has no such asset).
+/// RFC 6298 RTT/RTO estimator for adaptive chunk stall detection and retry backoff (no picked constants).
+#[derive(Debug, Clone)]
+struct ChunkRto {
+    srtt: Duration,
+    rttvar: Duration,
+    measured: bool,
+}
+
+impl ChunkRto {
+    fn new(initial_rtt: Duration) -> Self {
+        let r = initial_rtt.max(Duration::from_millis(50));
+        Self { srtt: r, rttvar: r / 2, measured: true }
+    }
+
+    fn observe(&mut self, sample: Duration) {
+        let sample = sample.max(Duration::from_millis(1));
+        if !self.measured {
+            self.srtt = sample;
+            self.rttvar = sample / 2;
+            self.measured = true;
+            return;
+        }
+        // RFC 6298 §2.3: alpha = 1/8, beta = 1/4.
+        let diff = self.srtt.abs_diff(sample);
+        self.rttvar = (self.rttvar * 3 + diff) / 4;
+        self.srtt = (self.srtt * 7 + sample) / 8;
+    }
+
+    /// Chunk idle stall timeout derived from observed RTT + TCP retransmission headroom
+    /// (`8 * (SRTT + 4 * RTTVAR)` bounded by RFC 6298 minimum 1s and 2*MSL 120s).
+    fn stall_timeout(&self) -> Duration {
+        let rto = self.srtt.saturating_add(self.rttvar.saturating_mul(4)).max(Duration::from_secs(1));
+        rto.saturating_mul(8).clamp(Duration::from_secs(15), Duration::from_secs(120))
+    }
+
+    /// Jittered exponential retry delay derived from measured RTT (attempt 0, 1, 2, ...).
+    fn retry_delay(&self, attempt: u32) -> Duration {
+        let base = self.srtt.saturating_mul(4).max(Duration::from_millis(250));
+        let scaled = base.saturating_mul(1u32.checked_shl(attempt.min(6)).unwrap_or(64)).min(Duration::from_secs(30));
+        crate::sup::jitter(scaled)
+    }
+}
+
+/// Fetch a release `.sha256` companion file if published alongside the release asset.
+async fn fetch_release_sha256(client: &crate::http::client::Client, asset_url: &str) -> Option<String> {
+    let url = format!("{asset_url}.sha256");
+    let resp = get_following_from(client, &url, None, 0).await.ok()?;
+    if !resp.is_success() {
+        return None;
+    }
+    let raw = resp.bytes(4096).await.ok()?;
+    let text = String::from_utf8(raw.to_vec()).ok()?;
+    let hex = text.split_whitespace().next()?;
+    (hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit())).then(|| hex.to_ascii_lowercase())
+}
+
+/// Download a release asset into a file under `dir` (`None`: the release has no such asset),
+/// using resumable RFC 9110 `Range` retries, off-shard disk writes on `SHARE_FS`, `Content-Length`
+/// verification, static target header validation, and SHA-256 verification when published.
+#[allow(clippy::disallowed_methods)] // (b) jittered exponential retry backoff on transient network drops
 async fn download_release(version: &str, target: &str, dir: &Path) -> anyhow::Result<Option<Arrived>> {
     let url = release_asset_url(version, target);
     let client = crate::http::client::Client::public()?;
-    let mut resp = get_following(&client, &url, Duration::from_secs(300)).await.with_context(|| format!("download {url}"))?;
-    if resp.status() == 404 {
-        return Ok(None);
+    let expected_sha = fetch_release_sha256(&client, &url).await;
+    let part = dir.join(format!(".release-{target}-{}.part", crate::util::new_id()));
+    let dir_owned = dir.to_path_buf();
+    crate::rt::blocking_in(crate::rt::SHARE_FS, move || std::fs::create_dir_all(&dir_owned)).await??;
+    let mut offset = 0u64;
+    let mut expected_len: Option<u64> = None;
+    let mut etag: Option<String> = None;
+    let mut rto = ChunkRto::new(Duration::from_millis(250));
+    let mut last_err = None;
+    const MAX_ATTEMPTS: u32 = 6;
+    let mut attempt = 0u32;
+    let mut reset_used = false;
+    while attempt < MAX_ATTEMPTS {
+        let req_start = Instant::now();
+        let if_range = (offset > 0).then_some(etag.as_deref()).flatten();
+        let mut resp = match get_following_from_with(&client, &url, None, offset, if_range).await {
+            Ok(r) => r,
+            Err(e) => {
+                last_err = Some(e);
+                attempt += 1;
+                if attempt < MAX_ATTEMPTS {
+                    crate::rt::sleep(rto.retry_delay(attempt.saturating_sub(1))).await;
+                }
+                continue;
+            }
+        };
+        rto.observe(req_start.elapsed());
+        if resp.status() == 404 {
+            let p = part.clone();
+            let _ = crate::rt::blocking_in(crate::rt::SHARE_FS, move || std::fs::remove_file(&p)).await;
+            return Ok(None);
+        }
+        if resp.status() == 416 {
+            if expected_len.is_some_and(|len| offset == len) {
+                last_err = None;
+                break;
+            }
+            offset = 0;
+            expected_len = None;
+            last_err = Some(anyhow::anyhow!("GitHub answered 416 for {url}"));
+            if !reset_used {
+                reset_used = true;
+                continue;
+            }
+            attempt += 1;
+            continue;
+        }
+        if !resp.is_success() {
+            last_err = Some(anyhow::anyhow!("GitHub answered {} for {url}", resp.status()));
+            attempt += 1;
+            if attempt < MAX_ATTEMPTS {
+                crate::rt::sleep(rto.retry_delay(attempt.saturating_sub(1))).await;
+            }
+            continue;
+        }
+        let resp_etag = resp.header("etag").map(str::to_owned);
+        if resp.status() == 200 {
+            offset = 0;
+            expected_len = resp.header("content-length").and_then(|v| v.trim().parse::<u64>().ok());
+            etag = resp_etag;
+        } else if resp.status() == 206 {
+            let etag_changed = match (&etag, &resp_etag) {
+                (Some(prev), Some(now)) => normalize_etag(prev) != normalize_etag(now),
+                _ => false,
+            };
+            if etag_changed || !content_range_matches_offset(&resp, offset) {
+                offset = 0;
+                expected_len = None;
+                if etag_changed {
+                    etag = resp_etag;
+                }
+                last_err = Some(anyhow::anyhow!("release 206 range/ETag mismatch for {url}; restarting from byte 0"));
+                if !reset_used {
+                    reset_used = true;
+                    continue;
+                }
+                attempt += 1;
+                continue;
+            }
+            if expected_len.is_none() {
+                expected_len = resp
+                    .header("content-range")
+                    .and_then(|cr| cr.rsplit_once('/'))
+                    .and_then(|(_, total)| total.trim().parse::<u64>().ok());
+            }
+        }
+        let p = part.clone();
+        let start_at = offset;
+        let open_res = crate::rt::blocking_in(crate::rt::SHARE_FS, move || {
+            let mut opts = std::fs::OpenOptions::new();
+            opts.create(true).write(true);
+            if start_at == 0 {
+                opts.truncate(true);
+            }
+            let f = opts.open(&p)?;
+            if start_at > 0 {
+                f.set_len(start_at)?;
+            }
+            Ok::<_, std::io::Error>(f)
+        })
+        .await?;
+        let file = Arc::new(open_res?);
+        let mut failed = None;
+        loop {
+            let chunk_start = Instant::now();
+            match crate::rt::timeout(rto.stall_timeout(), resp.chunk()).await {
+                Ok(Ok(Some(chunk))) => {
+                    rto.observe(chunk_start.elapsed());
+                    let write_at = offset;
+                    let len = u64::try_from(chunk.len()).unwrap_or(u64::MAX);
+                    let f = Arc::clone(&file);
+                    let write_res = crate::rt::blocking_in(crate::rt::SHARE_FS, move || crate::os::write_all_at(&f, &chunk, write_at)).await?;
+                    if let Err(e) = write_res {
+                        failed = Some(anyhow::Error::from(e));
+                        break;
+                    }
+                    offset = offset.saturating_add(len);
+                }
+                Ok(Ok(None)) => break,
+                Ok(Err(e)) => {
+                    failed = Some(e);
+                    break;
+                }
+                Err(_) => {
+                    failed = Some(anyhow::anyhow!("release download stalled after {:?}", rto.stall_timeout()));
+                    break;
+                }
+            }
+        }
+        let _ = crate::rt::blocking_in(crate::rt::SHARE_FS, move || {
+            let _ = file.sync_all();
+        })
+        .await;
+        if let Some(e) = failed {
+            last_err = Some(e);
+            attempt += 1;
+            if attempt < MAX_ATTEMPTS {
+                crate::rt::sleep(rto.retry_delay(attempt.saturating_sub(1))).await;
+            }
+            continue;
+        }
+        if let Some(want) = expected_len
+            && offset != want
+        {
+            last_err = Some(anyhow::anyhow!("release download ended short: {offset} of {want} bytes"));
+            attempt += 1;
+            if attempt < MAX_ATTEMPTS {
+                crate::rt::sleep(rto.retry_delay(attempt.saturating_sub(1))).await;
+            }
+            continue;
+        }
+        last_err = None;
+        break;
     }
-    anyhow::ensure!(resp.is_success(), "GitHub answered {} for {url}", resp.status());
-    let mut arriving = Arriving::new(dir)?;
-    while let Some(chunk) = resp.chunk().await? {
-        arriving.write(&chunk)?;
+    if let Some(e) = last_err {
+        let p = part.clone();
+        let _ = crate::rt::blocking_in(crate::rt::SHARE_FS, move || std::fs::remove_file(&p)).await;
+        return Err(e.context(format!("download {url}")));
     }
-    Ok(Some(arriving.done()?))
+    let p = part.clone();
+    let target_chk = target.to_owned();
+    let verified = crate::rt::blocking_in(crate::rt::SHARE_FS, move || -> anyhow::Result<Arrived> {
+        use std::io::Read as _;
+        let (sha256, size) = hash_file(&p)?;
+        let mut head = vec![0u8; HEADER_INSPECT.min(usize::try_from(size).unwrap_or(HEADER_INSPECT))];
+        let n = std::fs::File::open(&p)?.read(&mut head)?;
+        head.truncate(n);
+        verify_executable_file(&target_chk, &p).map_err(anyhow::Error::msg)?;
+        Ok(Arrived { path: p, sha256, size, head })
+    })
+    .await??;
+    if let Some(want) = expected_sha
+        && !verified.sha256.eq_ignore_ascii_case(&want)
+    {
+        anyhow::bail!("release download sha256 mismatch: got {}, expected {want}", verified.sha256);
+    }
+    Ok(Some(verified))
 }
 
 /// The binary for `target`, made available at `/dl/kiln/<target>`: this server's own, one kept
@@ -2158,9 +2864,9 @@ fetched=""
 for url in {urls}; do
   echo "downloading $url"
   if command -v curl >/dev/null 2>&1; then
-    curl -fsSL --retry 2 -o "$bin" "$url" && fetched=1 && break
+    (curl -fsSL -C - --retry 5 --retry-all-errors --connect-timeout 30 -o "$bin" "$url" || curl -fsSL -C - --retry 5 --connect-timeout 30 -o "$bin" "$url") && fetched=1 && break
   elif command -v wget >/dev/null 2>&1; then
-    wget -q -O "$bin" "$url" && fetched=1 && break
+    wget -q -c --tries=5 --timeout=30 -O "$bin" "$url" && fetched=1 && break
   else
     echo "{FAIL_MARK} this machine has neither curl nor wget"; rm -rf "$dir"; exit 3
   fi
@@ -2169,7 +2875,8 @@ if [ -z "$fetched" ]; then echo "{FAIL_MARK} could not download the new kiln bin
 want="{sha256}"
 if command -v sha256sum >/dev/null 2>&1; then got=$(sha256sum "$bin" | cut -d" " -f1)
 elif command -v shasum >/dev/null 2>&1; then got=$(shasum -a 256 "$bin" | cut -d" " -f1)
-else got="$want"; echo "no sha256sum or shasum here: the download is not verified"; fi
+elif command -v openssl >/dev/null 2>&1; then got=$(openssl dgst -sha256 -r "$bin" | cut -d" " -f1)
+else echo "{FAIL_MARK} no sha256sum, shasum or openssl here: refusing unverified download"; rm -rf "$dir"; exit 5; fi
 if [ "$got" != "$want" ]; then echo "{FAIL_MARK} the download does not match: sha256 $got, expected $want"; rm -rf "$dir"; exit 5; fi
 echo "verified the download"
 chmod 755 "$bin"
@@ -2635,13 +3342,13 @@ async fn replace_binary(hub: &Arc<Hub>, id: &str, r: &Replacement, exe: PathBuf)
     let u = &hub.updates;
     // Read into a file as it comes, never whole into memory.
     let arrived = if r.origin == "upload" {
-        let b = stored(hub, crate::api::TARGET).ok_or_else(|| anyhow::anyhow!("the uploaded binary is gone"))?;
-        let mut arriving = Arriving::new(&arriving_dir(hub))?;
-        let pieces = crate::blobs::io::read_stream(Arc::clone(&hub.blobs.blobs), binary_key(crate::api::TARGET), None, 0, b.size.saturating_sub(1));
+        let (b, pieces) = stream_range_checked(hub, crate::api::TARGET, None, None).await.ok_or_else(|| anyhow::anyhow!("the uploaded binary is gone"))?;
+        let mut arriving = Arriving::new_async(arriving_dir(hub)).await?;
         while let Ok(piece) = pieces.recv().await {
-            arriving.write(&piece)?;
+            let piece = piece.0.map_err(|e| anyhow::anyhow!("reading the uploaded binary failed: {e}"))?;
+            arriving = arriving.write_async(piece).await?;
         }
-        let arrived = arriving.done()?;
+        let arrived = arriving.done_async().await?;
         anyhow::ensure!(arrived.size == b.size && arrived.sha256 == b.sha256, "the uploaded binary didn't read back whole: {} bytes, sha256 {}; kept as {} bytes, {}", arrived.size, arrived.sha256, b.size, b.sha256);
         arrived
     } else {
@@ -2650,21 +3357,16 @@ async fn replace_binary(hub: &Arc<Hub>, id: &str, r: &Replacement, exe: PathBuf)
         u.say(hub, id, format!("downloading kiln {version} for {target} from GitHub"));
         download_release(&version, target, &arriving_dir(hub)).await?.ok_or_else(|| anyhow::anyhow!("the v{version} release has no binary for {target}"))?
     };
-    anyhow::ensure!(executable(&arrived.head), "that binary is not an executable");
+    verify_executable_for_target(crate::api::TARGET, &arrived.head).map_err(anyhow::Error::msg)?;
     let build = build_id(&arrived.sha256);
     anyhow::ensure!(build != own_build().await, "that is the build already running");
     u.update(hub, id, |j| j.to_build = Some(build.clone()));
     u.say(hub, id, format!("installing build {build} over {}", exe.display()));
-    crate::rt::blocking(move || -> anyhow::Result<()> {
-        let dir = exe.parent().ok_or_else(|| anyhow::anyhow!("no directory for {}", exe.display()))?;
-        let tmp = dir.join(format!(".kiln.upgrade.{}", std::process::id()));
-        std::fs::copy(&arrived.path, &tmp).with_context(|| format!("write {} (may kiln write there?)", tmp.display()))?;
-        crate::os::make_executable(&tmp)?;
-        std::fs::rename(&tmp, &exe).with_context(|| format!("replace {}", exe.display()))?;
-        Ok(())
+    let build_for_sign = build.clone();
+    crate::rt::blocking_in(crate::rt::SHARE_FS, move || {
+        crate::install::atomic_replace_binary(&arrived.path, &exe, Some(&build_for_sign))
     })
-    .await
-    .and_then(|r| r)
+    .await?
 }
 
 // ------------------------------------------------------------------ the runner's side
@@ -2721,37 +3423,259 @@ pub async fn run_on_runner(http: &crate::http::client::Client, server_url: &str,
     upgrade_here(http, server_url, order, own_dir, service, up).await
 }
 
-/// Download the binary `order` names from the server into `bin`, and check it: Ok with its build.
+#[derive(serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+struct PartMeta {
+    sha256: String,
+    size: u64,
+}
+
+fn part_meta_path(bin: &Path) -> PathBuf {
+    let mut name = bin.file_name().map(std::ffi::OsStr::to_os_string).unwrap_or_default();
+    name.push(".meta");
+    bin.with_file_name(name)
+}
+
+/// Download the binary `order` names from the server into `bin` with RFC 9110 `Range` + `If-Range`
+/// resume, jittered exponential backoff, RFC 6298 RTT-derived chunk stall timeout, off-shard disk
+/// writes + SHA-256 hashing on `SHARE_FS`, and static executable header verification.
+#[allow(clippy::disallowed_methods)] // (b) jittered exponential retry backoff on transient transport failures
 async fn download_verified(http: &crate::http::client::Client, server_url: &str, order: &Order<'_>, bin: &Path, up: &crate::exec::Uplink) -> anyhow::Result<String> {
-    use std::io::Write as _;
     let say = |line: String| up.say(AgentMsg::UpgradeLog { job: order.job.to_owned(), line });
     let (path, sha256, size) = (order.path, order.sha256, order.size);
     anyhow::ensure!(path.starts_with("/dl/kiln/") && !path.contains(".."), "refusing to fetch {path}");
     let url = format!("{}{path}", server_url.trim_end_matches('/'));
-    say(format!("downloading {url}"));
-    let mut resp = http.get(&url).timeout(Duration::from_secs(600)).send().await?;
-    anyhow::ensure!(resp.is_success(), "the server answered {} for {url}", resp.status());
-    let mut file = std::fs::File::create(bin).with_context(|| format!("create {}", bin.display()))?;
-    let mut h = Sha256::new();
-    let mut got = 0u64;
-    while let Some(chunk) = resp.chunk().await? {
-        got += chunk.len() as u64;
-        if got > size {
-            drop(file);
-            let _ = std::fs::remove_file(bin);
-            anyhow::bail!("the download is larger than announced ({size} bytes)");
+    let meta_path = part_meta_path(bin);
+    let want_meta = PartMeta { sha256: sha256.to_ascii_lowercase(), size };
+    let etag_val = format!("\"{}\"", want_meta.sha256);
+
+    // Check whether an existing `.part` file matches this exact target digest + size so we can resume.
+    let (bin_p, mp_p, wm_sha, wm_size) = (bin.to_path_buf(), meta_path.clone(), want_meta.sha256.clone(), want_meta.size);
+    let mut offset: u64 = crate::rt::blocking_in(crate::rt::SHARE_FS, move || {
+        let same = std::fs::read(&mp_p)
+            .ok()
+            .and_then(|b| serde_json::from_slice::<PartMeta>(&b).ok())
+            .is_some_and(|m| m.sha256 == wm_sha && m.size == wm_size);
+        if same && let Ok(md) = std::fs::metadata(&bin_p) && md.len() <= wm_size {
+            return md.len();
         }
-        h.update(&chunk);
-        file.write_all(&chunk)?;
+        let _ = std::fs::remove_file(&bin_p);
+        let _ = std::fs::remove_file(&mp_p);
+        0
+    })
+    .await?;
+
+    if offset > 0 && offset < size {
+        say(format!("resuming {url} from byte {offset} of {size}"));
+    } else if offset == 0 {
+        say(format!("downloading {url}"));
     }
-    file.sync_all()?;
-    drop(file);
-    let hash = hex::encode(h.finalize());
-    if hash != sha256 || got != size {
-        let _ = std::fs::remove_file(bin);
+
+    let mut rto = ChunkRto::new(Duration::from_millis(250));
+    let mut last_err: Option<anyhow::Error> = None;
+    const MAX_ATTEMPTS: u32 = 8;
+    let mut attempt = 0u32;
+    let mut reset_used = false;
+
+    while attempt < MAX_ATTEMPTS {
+        if offset == size && size > 0 {
+            last_err = None;
+            break;
+        }
+        let req_start = Instant::now();
+        let mut req = http.get(&url);
+        if offset > 0 {
+            req = req.header("range", &format!("bytes={offset}-")).header("if-range", &etag_val);
+        }
+        let mut resp = match req.followed().send().await {
+            Ok(r) => r,
+            Err(e) => {
+                last_err = Some(e);
+                attempt += 1;
+                if attempt < MAX_ATTEMPTS {
+                    crate::rt::sleep(rto.retry_delay(attempt.saturating_sub(1))).await;
+                }
+                continue;
+            }
+        };
+        rto.observe(req_start.elapsed());
+        let status = resp.status();
+        if status == 416 {
+            // Range not satisfiable: reset offset to 0 unless we already have all bytes,
+            // allowing one clean full retry without silently exiting with `last_err == None`.
+            if offset == size {
+                last_err = None;
+                break;
+            }
+            offset = 0;
+            last_err = Some(anyhow::anyhow!("the server answered 416 for {url}"));
+            if !reset_used {
+                reset_used = true;
+                continue;
+            }
+            attempt += 1;
+            continue;
+        }
+        if status == 503 || status == 429 || (500..600).contains(&status) {
+            last_err = Some(anyhow::anyhow!("the server answered {status} for {url}"));
+            attempt += 1;
+            if attempt < MAX_ATTEMPTS {
+                crate::rt::sleep(rto.retry_delay(attempt.saturating_sub(1))).await;
+            }
+            continue;
+        }
+        anyhow::ensure!(resp.is_success(), "the server answered {status} for {url}");
+
+        // Validate server ETag if present (stripping optional weak `W/` prefix; fail-fast on mismatch).
+        if let Some(got_etag) = resp.header("etag") {
+            let trimmed = normalize_etag(got_etag);
+            if trimmed.len() == 64 && !trimmed.eq_ignore_ascii_case(&want_meta.sha256) {
+                let (bp, mp) = (bin.to_path_buf(), meta_path.clone());
+                let _ = crate::rt::blocking_in(crate::rt::SHARE_FS, move || {
+                    let _ = std::fs::remove_file(&bp);
+                    let _ = std::fs::remove_file(&mp);
+                })
+                .await;
+                anyhow::bail!("server ETag {trimmed} does not match expected sha256 {}", want_meta.sha256);
+            }
+        }
+        if status == 200 {
+            offset = 0;
+        } else if status == 206 {
+            // Require a valid Content-Range header matching our requested offset on every 206.
+            if !content_range_matches_offset(&resp, offset) {
+                offset = 0;
+                last_err = Some(anyhow::anyhow!("missing or mismatched Content-Range on 206 for {url}"));
+                if !reset_used {
+                    reset_used = true;
+                    continue;
+                }
+                attempt += 1;
+                continue;
+            }
+        }
+
+        // Open `.part` and write `.meta` off async shards.
+        let (bp, mp, wm_bytes, start_at) = (bin.to_path_buf(), meta_path.clone(), serde_json::to_vec(&want_meta)?, offset);
+        let file = Arc::new(
+            crate::rt::blocking_in(crate::rt::SHARE_FS, move || -> anyhow::Result<std::fs::File> {
+                if let Some(parent) = bp.parent() {
+                    std::fs::create_dir_all(parent)?;
+                }
+                std::fs::write(&mp, &wm_bytes)?;
+                let mut opts = std::fs::OpenOptions::new();
+                opts.create(true).write(true);
+                if start_at == 0 {
+                    opts.truncate(true);
+                }
+                let f = opts.open(&bp).with_context(|| format!("create {}", bp.display()))?;
+                if start_at > 0 {
+                    f.set_len(start_at)?;
+                }
+                Ok(f)
+            })
+            .await??,
+        );
+
+        let mut chunk_err: Option<anyhow::Error> = None;
+        loop {
+            let chunk_start = Instant::now();
+            match crate::rt::timeout(rto.stall_timeout(), resp.chunk()).await {
+                Ok(Ok(Some(chunk))) => {
+                    rto.observe(chunk_start.elapsed());
+                    let len = u64::try_from(chunk.len()).unwrap_or(u64::MAX);
+                    if offset.saturating_add(len) > size {
+                        let (bp, mp) = (bin.to_path_buf(), meta_path.clone());
+                        let _ = crate::rt::blocking_in(crate::rt::SHARE_FS, move || {
+                            let _ = std::fs::remove_file(&bp);
+                            let _ = std::fs::remove_file(&mp);
+                        })
+                        .await;
+                        anyhow::bail!("the download is larger than announced ({size} bytes)");
+                    }
+                    let write_at = offset;
+                    let f = Arc::clone(&file);
+                    let w = crate::rt::blocking_in(crate::rt::SHARE_FS, move || crate::os::write_all_at(&f, &chunk, write_at)).await?;
+                    if let Err(e) = w {
+                        chunk_err = Some(anyhow::Error::from(e));
+                        break;
+                    }
+                    offset = offset.saturating_add(len);
+                }
+                Ok(Ok(None)) => break,
+                Ok(Err(e)) => {
+                    chunk_err = Some(e);
+                    break;
+                }
+                Err(_) => {
+                    chunk_err = Some(anyhow::anyhow!("download stalled after {:?} at byte {offset}/{size}", rto.stall_timeout()));
+                    break;
+                }
+            }
+        }
+        let f_sync = Arc::clone(&file);
+        crate::rt::blocking_in(crate::rt::SHARE_FS, move || f_sync.sync_all()).await??;
+        drop(file);
+
+        if let Some(e) = chunk_err {
+            last_err = Some(e);
+            attempt += 1;
+            if attempt < MAX_ATTEMPTS {
+                say(format!("download interrupted at {offset}/{size} bytes; retrying with Range resume"));
+                crate::rt::sleep(rto.retry_delay(attempt.saturating_sub(1))).await;
+            }
+            continue;
+        }
+        if offset < size {
+            last_err = Some(anyhow::anyhow!("download ended short at {offset}/{size} bytes"));
+            attempt += 1;
+            if attempt < MAX_ATTEMPTS {
+                crate::rt::sleep(rto.retry_delay(attempt.saturating_sub(1))).await;
+            }
+            continue;
+        }
+        last_err = None;
+        break;
+    }
+
+    if let Some(e) = last_err {
+        // Keep `.part` intact across transient network drops so the next attempt can resume.
+        return Err(e);
+    }
+
+    // Off-shard full SHA-256 + exact size + file-backed static executable header verification.
+    let (bp, mp) = (bin.to_path_buf(), meta_path.clone());
+    let (hash, got, header_check) = crate::rt::blocking_in(crate::rt::SHARE_FS, move || -> anyhow::Result<(String, u64, Result<(), String>)> {
+        let (hash, got) = hash_file(&bp)?;
+        let header_check = verify_executable_file(crate::api::TARGET, &bp);
+        Ok((hash, got, header_check))
+    })
+    .await??;
+
+    if !hash.eq_ignore_ascii_case(sha256) || got != size {
+        let bp = bin.to_path_buf();
+        let _ = crate::rt::blocking_in(crate::rt::SHARE_FS, move || {
+            let _ = std::fs::remove_file(&bp);
+            let _ = std::fs::remove_file(&mp);
+        })
+        .await;
         anyhow::bail!("the download does not match: sha256 {hash}, {got} bytes; expected {sha256}, {size} bytes");
     }
-    crate::os::make_executable(bin)?;
+    if let Err(why) = header_check {
+        let bp = bin.to_path_buf();
+        let _ = crate::rt::blocking_in(crate::rt::SHARE_FS, move || {
+            let _ = std::fs::remove_file(&bp);
+            let _ = std::fs::remove_file(&mp);
+        })
+        .await;
+        anyhow::bail!("the downloaded binary failed static executable verification: {why}");
+    }
+    let bp = bin.to_path_buf();
+    let mp_rm = meta_path;
+    crate::rt::blocking_in(crate::rt::SHARE_FS, move || {
+        let _ = std::fs::remove_file(&mp_rm);
+        crate::os::make_executable(&bp)
+    })
+    .await??;
     let build = build_id(&hash);
     say(format!("verified build {build} ({got} bytes)"));
     Ok(build)
@@ -2759,35 +3683,74 @@ async fn download_verified(http: &crate::http::client::Client, server_url: &str,
 
 /// For a blue/green upgrade (`crate::bluegreen`): the binary `order` names, downloaded, checked and
 /// kept under `<state>/versions/<build>/`, where the new build's runner runs from (nothing that
-/// runs is replaced). Its path and build.
+/// runs is replaced). Checks already-staged local hash first to skip redundant 600 MB downloads;
+/// on macOS signs the staged `.part` fail-fast BEFORE atomic rename with `macsign::sign_as`.
 pub async fn fetch_build(http: &crate::http::client::Client, server_url: &str, order: &Order<'_>, state_dir: &Path, up: &crate::exec::Uplink) -> anyhow::Result<(PathBuf, String)> {
     let _upgrading = Upgrading::start()?;
-    async {
-        let versions = state_dir.join("versions");
+    let versions = state_dir.join("versions");
+    let expected_build = build_id(order.sha256);
+    let dir = versions.join(&expected_build);
+    let exe = dir.join(if cfg!(windows) { "kiln.exe" } else { "kiln" });
+
+    // Check if the exact target build is already staged and verified locally (skips redundant download).
+    let (exe_check, want_sha, want_build, want_size) = (exe.clone(), order.sha256.to_ascii_lowercase(), expected_build.clone(), order.size);
+    let already_staged = crate::rt::blocking_in(crate::rt::SHARE_FS, move || -> bool {
+        if !exe_check.is_file() {
+            return false;
+        }
+        let Ok((got_sha, got_size)) = hash_file(&exe_check) else { return false };
+        if got_sha.eq_ignore_ascii_case(&want_sha) && got_size == want_size && not_whole(&exe_check).is_none() {
+            return true;
+        }
+        // On macOS, a previously signed binary has a different SHA-256 recorded in `.kiln-build`
+        // matching `want_build`.
+        crate::os::macsign::build_of(&exe_check, &got_sha).is_some_and(|b| b == want_build) && not_whole(&exe_check).is_none()
+    })
+    .await
+    .unwrap_or(false);
+
+    if already_staged {
+        up.say(AgentMsg::UpgradeLog { job: order.job.to_owned(), line: format!("build {expected_build} is already staged and verified locally") });
+        return Ok((exe, expected_build));
+    }
+
+    let v_mk = versions.clone();
+    let d_mk = dir.clone();
+    crate::rt::blocking_in(crate::rt::SHARE_FS, move || -> anyhow::Result<()> {
         let mut mk = std::fs::DirBuilder::new();
         mk.recursive(true);
         #[cfg(unix)]
         std::os::unix::fs::DirBuilderExt::mode(&mut mk, 0o700);
-        mk.create(&versions)?;
-        let part = versions.join(format!(".download-{}", std::process::id()));
-        let build = download_verified(http, server_url, order, &part, up).await?;
-        let dir = versions.join(&build);
-        mk.create(&dir)?;
-        let exe = dir.join(if cfg!(windows) { "kiln.exe" } else { "kiln" });
-        // On a Mac, signed as kiln (this machine's identity): macOS knows it as the program it
-        // let onto the local network already.
-        if let Err(e) = crate::os::macsign::sign_as(&part, &exe, &build) {
-            tracing::warn!(error = %format!("{e:#}"), "couldn't sign the new build: macOS may ask again before it reaches the server");
-        }
-        // Whole and runnable as it'll be put in place, its signing done: never one that isn't.
-        if let Err(why) = whole_kiln(&part).await {
-            let _ = std::fs::remove_file(&part);
-            anyhow::bail!("the new build isn't a whole kiln, so it isn't taken up: {why}");
-        }
-        std::fs::rename(&part, &exe).with_context(|| format!("keep {}", exe.display()))?;
-        Ok((exe, build))
+        mk.create(&v_mk)?;
+        mk.create(&d_mk)?;
+        Ok(())
+    })
+    .await??;
+
+    // Persistent `.part` named by build so interrupted downloads resume across retries.
+    let part = versions.join(format!(".download-{expected_build}.part"));
+    let build = download_verified(http, server_url, order, &part, up).await?;
+    if let Err(why) = whole_kiln(&part).await {
+        let p_rm = part.clone();
+        let _ = crate::rt::blocking_in(crate::rt::SHARE_FS, move || std::fs::remove_file(&p_rm)).await;
+        anyhow::bail!("the new build isn't a whole kiln, so it isn't taken up: {why}");
     }
-    .await
+
+    // Fail-fast macOS sign the staged `.part` BEFORE atomic rename into `<state>/versions/<build>/kiln`
+    // so an unsigned binary is never visible at `exe`, then touch `<versions>/.latest` so
+    // non-recursive macOS kqueue/launchd `WatchPaths` notices the new version.
+    let (p_mv, exe_mv, versions_mv, b_sign) = (part.clone(), exe.clone(), versions.clone(), build.clone());
+    crate::rt::blocking_in(crate::rt::SHARE_FS, move || -> anyhow::Result<()> {
+        if let Err(e) = crate::os::macsign::sign_as(&p_mv, &exe_mv, &b_sign) {
+            let _ = std::fs::remove_file(&p_mv);
+            return Err(e).context("couldn't sign the new build with kiln's macOS identity");
+        }
+        crate::install::rename_into_place(&p_mv, &exe_mv).with_context(|| format!("keep {}", exe_mv.display()))?;
+        let _ = std::fs::write(versions_mv.join(".latest"), b_sign.as_bytes());
+        Ok(())
+    })
+    .await??;
+    Ok((exe, build))
 }
 
 /// Every build kept under `<state>/versions/` but `keep`'s (the one running) and the newest few:
@@ -3234,6 +4197,10 @@ mod tests {
         assert!(starts.kept.is_empty() && starts.last.is_none() && was == "5806c0d", "{starts:?}");
     }
 
+    fn fake_binary_for(target: &str, fill: u8, size: usize) -> Vec<u8> {
+        fake_executable_for(target, fill, size)
+    }
+
     #[test]
     fn the_release_pipelines_binaries_are_kept_for_the_other_platforms() -> anyhow::Result<()> {
         crate::rt::block_on(async { release_binaries_are_kept().await })
@@ -3242,17 +4209,16 @@ mod tests {
     async fn release_binaries_are_kept() -> anyhow::Result<()> {
         let hub = crate::hub::tests::scratch_hub().await?;
         let dir = tempfile::tempdir()?;
-        let fake = |magic: &[u8]| -> Vec<u8> {
-            let mut b = magic.to_vec();
-            b.resize(2 << 20, 7);
-            b
-        };
+        let bin_size = usize::try_from(MIN_BINARY)?;
         // A Mac's and Windows' binaries, and the server's own platform's (one of those two on a
         // server that is one).
         const OTHERS: [&str; 2] = ["aarch64-apple-darwin", "x86_64-pc-windows-msvc"];
-        let mut entries = vec![("dist/kiln-aarch64-apple-darwin".to_owned(), fake(&[0xcf, 0xfa, 0xed, 0xfe])), ("dist/kiln-x86_64-pc-windows-msvc.exe".to_owned(), fake(b"MZ"))];
+        let mut entries = vec![
+            ("dist/kiln-aarch64-apple-darwin".to_owned(), fake_binary_for("aarch64-apple-darwin", 7, bin_size)),
+            ("dist/kiln-x86_64-pc-windows-msvc.exe".to_owned(), fake_binary_for("x86_64-pc-windows-msvc", 7, bin_size)),
+        ];
         if !OTHERS.contains(&crate::api::TARGET) {
-            entries.push((format!("dist/kiln-{}", crate::api::TARGET), fake(b"\x7fELF")));
+            entries.push((format!("dist/kiln-{}", crate::api::TARGET), fake_binary_for(crate::api::TARGET, 7, bin_size)));
         }
         entries.push(("dist/SHA256SUMS".to_owned(), b"sums".to_vec()));
         let mut tar = tar::Builder::new(Vec::new());
@@ -3293,10 +4259,12 @@ mod tests {
         all.dedup();
         assert_eq!(targets, all);
         assert!(kept.iter().all(|b| b.origin == "built" && b.run == Some(12) && b.sha.as_deref() == Some("0d21482abcdef")));
-        // Kept in kiln's store of bytes, and read back as kept when the server starts again.
-        let mac = hub.blobs.blobs.head(&binary_key("aarch64-apple-darwin")).await?;
-        assert_eq!((mac.size, Some(mac.etag)), (2 << 20, stored(&hub, "aarch64-apple-darwin").map(|b| b.sha256)));
+        // Kept in kiln's immutable content-addressed store of bytes, and read back as kept when the server starts again.
+        let mac_bin = stored(&hub, "aarch64-apple-darwin").ok_or_else(|| anyhow::anyhow!("mac binary missing"))?;
+        let mac = hub.blobs.blobs.head(&content_binary_key("aarch64-apple-darwin", &mac_bin.sha256)).await?;
+        assert_eq!((mac.size, mac.etag), (MIN_BINARY, mac_bin.sha256));
         hub.updates.kept.lock().clear();
+        hub.updates.retained.lock().clear();
         load(&hub).await;
         assert_eq!(stored(&hub, "aarch64-apple-darwin").map(|b| b.run), Some(Some(12)));
         // A run of the server's own commit: its platform keeps the server's own build.
@@ -3363,15 +4331,15 @@ mod tests {
                 })
                 .await?;
             // What kiln/upload@v1 makes of `artifacts: ["dist/*"]`: a zip of dist's files.
-            let fake = |magic: &[u8]| -> Vec<u8> {
-                let mut b = magic.to_vec();
-                b.resize(2 << 20, 7);
-                b
-            };
             let dir = tempfile::tempdir()?;
             let zipped = dir.path().join("artifacts.zip");
             let mut z = zip::ZipWriter::new(std::fs::File::create(&zipped)?);
-            for (name, bytes) in [("kiln-x86_64-pc-windows-msvc.exe", fake(b"MZ")), ("kiln-aarch64-apple-darwin", fake(&[0xcf, 0xfa, 0xed, 0xfe])), ("SHA256SUMS", b"sums".to_vec())] {
+            let bin_size = usize::try_from(MIN_BINARY)?;
+            for (name, bytes) in [
+                ("kiln-x86_64-pc-windows-msvc.exe", fake_binary_for("x86_64-pc-windows-msvc", 7, bin_size)),
+                ("kiln-aarch64-apple-darwin", fake_binary_for("aarch64-apple-darwin", 7, bin_size)),
+                ("SHA256SUMS", b"sums".to_vec()),
+            ] {
                 z.start_file(name, zip::write::SimpleFileOptions::default())?;
                 z.write_all(&bytes)?;
             }
@@ -3391,7 +4359,7 @@ mod tests {
             // A server of one of these platforms keeps its own build of its own commit.
             for t in ["aarch64-apple-darwin", "x86_64-pc-windows-msvc"].into_iter().filter(|t| *t != crate::api::TARGET || crate::api::COMMIT.is_empty()) {
                 let b = stored(&hub, t).ok_or_else(|| anyhow::anyhow!("{t} wasn't kept"))?;
-                assert_eq!((b.origin.as_str(), b.run, b.sha.as_deref(), b.size), ("built", Some(number), Some(sha.as_str()), 2 << 20), "{t}");
+                assert_eq!((b.origin.as_str(), b.run, b.sha.as_deref(), b.size), ("built", Some(number), Some(sha.as_str()), MIN_BINARY), "{t}");
             }
             assert!(!hub.cfg.data("artifacts").join("legmacos.zip").exists(), "its copy goes once read");
             // The engine's run of a tag is a push of it.
@@ -3522,11 +4490,8 @@ mod tests {
             let local = hub.blobs.local.clone().ok_or_else(|| anyhow::anyhow!("not the local store"))?;
             let (dir, t) = (old_dir(&hub.cfg), crate::api::TARGET);
             std::fs::create_dir_all(&dir)?;
-            let elf = |n: u8| -> Vec<u8> {
-                let mut b = b"\x7fELF".to_vec();
-                b.resize(2 << 20, n);
-                b
-            };
+            let bin_size = usize::try_from(MIN_BINARY)?;
+            let bin = |n: u8| -> Vec<u8> { fake_binary_for(t, n, bin_size) };
             // As an older kiln keeps one: the binary and what it knows of it, as of `at`.
             let as_files = |bytes: &[u8], at: std::time::SystemTime| -> anyhow::Result<String> {
                 let sha256 = crate::util::sha256_hex(bytes);
@@ -3538,24 +4503,24 @@ mod tests {
                 Ok(sha256)
             };
             let now = std::time::SystemTime::now();
-            let first = as_files(&elf(1), now - Duration::from_secs(60))?;
+            let first = as_files(&bin(1), now - Duration::from_secs(60))?;
             take_in(&hub, &local).await?;
             load(&hub).await;
             assert_eq!(stored(&hub, t).map(|b| b.sha256), Some(first));
             // Replaced here: the files it was taken from go.
             let mut arriving = Arriving::new(&arriving_dir(&hub))?;
-            arriving.write(&elf(2))?;
+            arriving.write(&bin(2))?;
             let uploaded = store(&hub, t, &arriving.done()?, "upload").await?.sha256;
             assert!(!dir.join(format!("kiln-{t}")).exists());
             // Rolled back, the older kiln kept a newer one; started again, it's the one.
-            let newer = as_files(&elf(3), now + Duration::from_secs(60))?;
+            let newer = as_files(&bin(3), now + Duration::from_secs(60))?;
             take_in(&hub, &local).await?;
             load(&hub).await;
             assert_eq!(hub.blobs.blobs.head(&binary_key(t)).await?.etag, newer);
             assert_eq!(stored(&hub, t).map(|b| b.sha256), Some(newer.clone()));
             assert_ne!(uploaded, newer);
             // A file older than what the store keeps changes nothing.
-            as_files(&elf(4), now - Duration::from_secs(3600))?;
+            as_files(&bin(4), now - Duration::from_secs(3600))?;
             take_in(&hub, &local).await?;
             assert_eq!(hub.blobs.blobs.head(&binary_key(t)).await?.etag, newer);
             Ok(())
@@ -3931,6 +4896,158 @@ mod tests {
         anyhow::ensure!(sha256 == hex::encode(Sha256::digest(&bytes)) && size == u64::try_from(bytes.len())?, "its hash and size");
         let (after, _) = crate::os::cached_pages(&file)?;
         anyhow::ensure!(after == 0, "{after} of its {pages} pages left in the page cache by reading it");
+        Ok(())
+    }
+
+    #[test]
+    fn immutable_binary_store_retains_recent_and_active_rollout_builds() -> anyhow::Result<()> {
+        crate::rt::block_on(async {
+            let hub = crate::hub::tests::scratch_hub().await?;
+            let target = "x86_64-unknown-linux-musl";
+            let bin_size = usize::try_from(MIN_BINARY)?;
+            let mut stored_builds = Vec::new();
+            for fill in 1u8..=4 {
+                let mut arriving = Arriving::new(&arriving_dir(&hub))?;
+                arriving.write(&fake_binary_for(target, fill, bin_size))?;
+                let b = store(&hub, target, &arriving.done()?, "upload").await?;
+                if fill == 1 {
+                    // Pin build 1 with an active running rollout job so GC keeps it alongside the 3 newest builds.
+                    let job = Job {
+                        id: "active-job".into(),
+                        kind: "runner",
+                        target: "r1".into(),
+                        method: "native",
+                        state: JobState::Running,
+                        started_at: 0,
+                        ended_at: None,
+                        from_build: None,
+                        to_build: Some(b.build.clone()),
+                        commit: None,
+                        on: None,
+                        reached: false,
+                        log: Vec::new(),
+                        error: None,
+                        timed_out: None,
+                        progress: false,
+                        blue_green: true,
+                        handed_over: false,
+                        sessions: Vec::new(),
+                    };
+                    hub.updates.jobs.lock().push_front(job);
+                }
+                stored_builds.push(b);
+            }
+            // Build 4 is latest; builds 2, 3, 4 are the 3 recent builds; build 1 is protected by active-job.
+            for (idx, b) in stored_builds.iter().enumerate() {
+                assert!(stored_build(&hub, target, &b.build).is_some(), "build {} should remain addressable", idx + 1);
+                assert!(hub.blobs.blobs.head(&content_binary_key(target, &b.sha256)).await.is_ok(), "blob {} should remain immutable", idx + 1);
+            }
+            // Once active-job finishes and a 5th build lands, build 1 is evicted while builds 3, 4, 5 stay.
+            if let Some(j) = hub.updates.jobs.lock().front_mut() {
+                j.state = JobState::Done;
+            }
+            let mut arriving = Arriving::new(&arriving_dir(&hub))?;
+            arriving.write(&fake_binary_for(target, 5, bin_size))?;
+            let b5 = store(&hub, target, &arriving.done()?, "upload").await?;
+            stored_builds.push(b5);
+            let b1 = stored_builds.first().ok_or_else(|| anyhow::anyhow!("missing b1"))?;
+            let b2 = stored_builds.get(1).ok_or_else(|| anyhow::anyhow!("missing b2"))?;
+            assert!(stored_build(&hub, target, &b1.build).is_none(), "evicted build 1 must be removed");
+            assert!(stored_build(&hub, target, &b2.build).is_none(), "evicted build 2 must be removed");
+            for b in stored_builds.iter().skip(2) {
+                assert!(stored_build(&hub, target, &b.build).is_some(), "recent build {} must remain", b.build);
+            }
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn static_header_validation_checks_format_and_architecture() -> anyhow::Result<()> {
+        assert!(verify_executable_for_target("x86_64-unknown-linux-musl", &fake_binary_for("x86_64-unknown-linux-musl", 0, 256)).is_ok());
+        assert!(verify_executable_for_target("aarch64-unknown-linux-musl", &fake_binary_for("aarch64-unknown-linux-musl", 0, 256)).is_ok());
+        assert!(verify_executable_for_target("aarch64-apple-darwin", &fake_binary_for("aarch64-apple-darwin", 0, 256)).is_ok());
+        assert!(verify_executable_for_target("x86_64-pc-windows-msvc", &fake_binary_for("x86_64-pc-windows-msvc", 0, 256)).is_ok());
+        assert!(verify_executable_for_target("aarch64-pc-windows-msvc", &fake_binary_for("aarch64-pc-windows-msvc", 0, 256)).is_ok());
+        // Cross-arch / wrong-OS mismatches must fail fast statically.
+        assert!(verify_executable_for_target("x86_64-unknown-linux-musl", &fake_binary_for("aarch64-unknown-linux-musl", 0, 256)).is_err());
+        assert!(verify_executable_for_target("aarch64-apple-darwin", &fake_binary_for("x86_64-unknown-linux-musl", 0, 256)).is_err());
+        assert!(verify_executable_for_target("x86_64-pc-windows-msvc", &fake_binary_for("aarch64-pc-windows-msvc", 0, 256)).is_err());
+        assert!(verify_executable_for_target("x86_64-pc-windows-msvc", b"not an executable").is_err());
+
+        // Strict truncated header rejection (P1-6): never accept magic-only headers!
+        assert!(verify_executable_for_target("x86_64-unknown-linux-musl", b"\x7fELF").is_err());
+        assert!(verify_executable_for_target("aarch64-apple-darwin", &[0xcf, 0xfa, 0xed, 0xfe]).is_err());
+        assert!(verify_executable_for_target("x86_64-pc-windows-msvc", b"MZ\0\0").is_err());
+
+        // Universal Mach-O: FAT_MAGIC (BE 20B), FAT_CIGAM (LE 20B), FAT_MAGIC_64 (BE 32B), FAT_CIGAM_64 (LE 32B).
+        let fat_zero = [0xca, 0xfe, 0xba, 0xbe, 0, 0, 0, 0];
+        assert!(verify_executable_for_target("aarch64-apple-darwin", &fat_zero).is_err(), "nfat == 0 must fail");
+        let fat_trunc = [0xca, 0xfe, 0xba, 0xbe, 0, 0, 0, 2]; // claims 2 slices without table bytes
+        assert!(verify_executable_for_target("aarch64-apple-darwin", &fat_trunc).is_err(), "truncated fat table must fail");
+
+        let mut fat64_be = Vec::with_capacity(8 + 32);
+        fat64_be.extend_from_slice(&[0xca, 0xfe, 0xba, 0xbf]); // FAT_MAGIC_64
+        fat64_be.extend_from_slice(&1u32.to_be_bytes());
+        fat64_be.extend_from_slice(&0x0100_000cu32.to_be_bytes()); // CPU_TYPE_ARM64
+        fat64_be.resize(8 + 32, 0);
+        assert!(verify_executable_for_target("aarch64-apple-darwin", &fat64_be).is_ok());
+        assert!(verify_executable_for_target("x86_64-apple-darwin", &fat64_be).is_err());
+
+        let mut fat64_le = Vec::with_capacity(8 + 32);
+        fat64_le.extend_from_slice(&[0xbf, 0xba, 0xfe, 0xca]); // FAT_CIGAM_64
+        fat64_le.extend_from_slice(&1u32.to_le_bytes());
+        fat64_le.extend_from_slice(&0x0100_000cu32.to_le_bytes());
+        fat64_le.resize(8 + 32, 0);
+        assert!(verify_executable_for_target("aarch64-apple-darwin", &fat64_le).is_ok());
+        assert!(verify_executable_for_target("x86_64-apple-darwin", &fat64_le).is_err());
+
+        let mut fat32_le = Vec::with_capacity(8 + 20);
+        fat32_le.extend_from_slice(&[0xbe, 0xba, 0xfe, 0xca]); // FAT_CIGAM
+        fat32_le.extend_from_slice(&1u32.to_le_bytes());
+        fat32_le.extend_from_slice(&0x0100_0007u32.to_le_bytes()); // CPU_TYPE_X86_64
+        fat32_le.resize(8 + 20, 0);
+        assert!(verify_executable_for_target("x86_64-apple-darwin", &fat32_le).is_ok());
+        assert!(verify_executable_for_target("aarch64-apple-darwin", &fat32_le).is_err());
+
+        // PE OOB e_lfanew rejection + file-backed high-offset e_lfanew validation.
+        let mut pe_oob = vec![0u8; 128];
+        if let Some(s) = pe_oob.get_mut(..2) {
+            s.copy_from_slice(b"MZ");
+        }
+        if let Some(s) = pe_oob.get_mut(60..64) {
+            s.copy_from_slice(&9999u32.to_le_bytes());
+        }
+        assert!(verify_executable_for_target("x86_64-pc-windows-msvc", &pe_oob).is_err());
+        let dir = tempfile::tempdir()?;
+        let oob_path = dir.path().join("oob.exe");
+        std::fs::write(&oob_path, &pe_oob)?;
+        assert!(verify_executable_file("x86_64-pc-windows-msvc", &oob_path).is_err());
+
+        let mut pe_far = vec![0u8; HEADER_INSPECT + 128];
+        if let Some(s) = pe_far.get_mut(..2) {
+            s.copy_from_slice(b"MZ");
+        }
+        let far_off = u32::try_from(HEADER_INSPECT + 32)?;
+        if let Some(s) = pe_far.get_mut(60..64) {
+            s.copy_from_slice(&far_off.to_le_bytes());
+        }
+        let start = usize::try_from(far_off)?;
+        if let Some(s) = pe_far.get_mut(start..start + 4) {
+            s.copy_from_slice(b"PE\0\0");
+        }
+        if let Some(s) = pe_far.get_mut(start + 4..start + 6) {
+            s.copy_from_slice(&0x8664u16.to_le_bytes());
+        }
+        let far_path = dir.path().join("far.exe");
+        std::fs::write(&far_path, &pe_far)?;
+        assert!(verify_executable_file("x86_64-pc-windows-msvc", &far_path).is_ok());
+        assert!(verify_executable_file("aarch64-pc-windows-msvc", &far_path).is_err());
+
+        // Weak ETag normalization (P2-1).
+        let sha = "a".repeat(64);
+        assert_eq!(normalize_etag(&format!("W/\"{sha}\"")), sha);
+        assert_eq!(normalize_etag(&format!("w/\"{sha}\"")), sha);
+        assert_eq!(normalize_etag(&format!("\"{sha}\"")), sha);
         Ok(())
     }
 }

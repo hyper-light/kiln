@@ -89,8 +89,38 @@ pub fn pidfd(pid: u32) -> Option<OwnedFd> {
         .and_then(|p| rustix::process::pidfd_open(p, rustix::process::PidfdFlags::empty()).ok())
 }
 
-/// No pidfds outside Linux: exits are polled.
-#[cfg(not(target_os = "linux"))]
+/// A kqueue watching `EVFILT_PROC | NOTE_EXIT` for `pid` on macOS: becomes readable as soon as
+/// the child exits so `wait_pid_exit` wakes immediately via hyper-rt readiness without polling.
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
+pub fn pidfd(pid: u32) -> Option<OwnedFd> {
+    use nix::libc;
+    use std::os::fd::FromRawFd as _;
+    let ident = usize::try_from(pid).ok()?;
+    // SAFETY: `kqueue()` takes no arguments and returns a new fd or -1.
+    let raw = unsafe { libc::kqueue() };
+    if raw < 0 {
+        return None;
+    }
+    // SAFETY: newly created kqueue fd owned exclusively here.
+    let kq = unsafe { OwnedFd::from_raw_fd(raw) };
+    let _ = rustix::io::fcntl_setfd(&kq, rustix::io::FdFlags::CLOEXEC);
+    // SAFETY: all-zero kevent is valid.
+    let mut ev: libc::kevent = unsafe { std::mem::zeroed() };
+    ev.ident = ident;
+    ev.filter = libc::EVFILT_PROC;
+    ev.flags = libc::EV_ADD | libc::EV_ONESHOT;
+    ev.fflags = libc::NOTE_EXIT;
+    // SAFETY: registers one event on our kqueue fd with no output list or timeout.
+    let rc = unsafe { libc::kevent(kq.as_raw_fd(), &raw const ev, 1, std::ptr::null_mut(), 0, std::ptr::null()) };
+    if rc < 0 {
+        return None;
+    }
+    Some(kq)
+}
+
+/// No pidfds outside Linux and macOS: exits are polled.
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 pub fn pidfd(_pid: u32) -> Option<OwnedFd> {
     None
 }

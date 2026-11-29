@@ -54,6 +54,15 @@ pub mod supervise;
 #[path = "supervise_windows.rs"]
 pub mod supervise;
 
+/// Cross-platform blue/green handover and supervisor control IPC (UDS + peer-PID + `SCM_RIGHTS`
+/// on Unix; owner-DACL Named Pipes + client-PID + `DuplicateHandle` on Windows).
+#[cfg(unix)]
+#[path = "handover_unix.rs"]
+pub mod handover;
+#[cfg(windows)]
+#[path = "handover_windows.rs"]
+pub mod handover;
+
 /// Each agent session's processes held together by the system, so everything an agent started is
 /// known (however it was parented since), whose a process is takes one look, and ending them all
 /// is one call: a cgroup of its own on Linux, a job object on Windows, followed fork by fork on

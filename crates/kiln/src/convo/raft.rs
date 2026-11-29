@@ -6608,7 +6608,14 @@ impl ShardOwner {
                 {
                     let machine = replica.machine();
                     let owner = node_id(&machine.leader_name);
-                    let requested = machine.native_move.as_ref().is_some_and(|m| !m.ready && !m.cancel && m.epoch == machine.epoch && m.target == self.me);
+                    let leadership_held_here = machine
+                        .native_move
+                        .as_ref()
+                        .is_some_and(|m| m.leadership_only && !m.cancel && m.epoch == machine.epoch && m.target == self.me);
+                    let requested = machine
+                        .native_move
+                        .as_ref()
+                        .is_some_and(|m| !m.leadership_only && !m.ready && !m.cancel && m.epoch == machine.epoch && m.target == self.me);
                     let disk = replica.disk_is_slow(owner);
                     let remembered_loss = sg.lost_owner == Some(owner);
                     let automatic = machine.published() && machine.policy.unwrap_or_default().auto_failover;
@@ -6636,7 +6643,11 @@ impl ShardOwner {
                         }
                     } else if !lost {
                         sg.held_owner = Some(owner);
-                        if !disk
+                        // Keep Raft leadership on this target when an intentional leadership-only
+                        // drain moved it here (do not immediately bounce lead back to the draining
+                        // owner, and never claim execution ownership).
+                        if !leadership_held_here
+                            && !disk
                             && self.executors.get(&owner) == Some(&true)
                             && sg.membership.can_receive_lead(owner)
                             && replica.applied().term == term
@@ -7440,26 +7451,6 @@ pub fn set_global(manager: Option<Arc<Manager>>) {
 /// Active conversation Raft manager for this peer node, if started.
 pub fn global() -> Option<Arc<Manager>> {
     NODE_GLOBAL.load_full()
-}
-
-/// Unified peer-node delegate (kept for callers still referencing the legacy server-role name).
-pub fn set_server_global(manager: Option<Arc<Manager>>) {
-    set_global(manager);
-}
-
-/// Unified peer-node delegate (kept for callers still referencing the legacy server-role name).
-pub fn server_global() -> Option<Arc<Manager>> {
-    global()
-}
-
-/// Unified peer-node delegate (kept for callers still referencing the legacy runner-role name).
-pub fn set_runner_global(manager: Option<Arc<Manager>>) {
-    set_global(manager);
-}
-
-/// Unified peer-node delegate (kept for callers still referencing the legacy runner-role name).
-pub fn runner_global() -> Option<Arc<Manager>> {
-    global()
 }
 
 struct ClearFreezing<'a>(&'a parking_lot::RwLock<NameAdmission>);
@@ -8767,9 +8758,12 @@ fn group_status(session: &str, me: &str, my_id: u64, sg: &SessionGroup, replica:
         .flatten().and_then(|info| serde_json::from_str::<OriginalStart>(info).ok()?.start_request);
     let current_owner = node_id(&machine.leader_name);
     let owner_disk_slow = replica.disk_is_slow(current_owner) || current_owner == my_id && sg.local_disk_slow;
+    let leadership_held = machine.native_move.as_ref().is_some_and(|m| {
+        m.leadership_only && !m.cancel && m.epoch == machine.epoch && leader_id == node_id(&m.target)
+    });
     let execution_held = !recovering && machine.published() && (leader_id != 0 || sg.held_owner == Some(my_id) && sg.has_process_quorum(replica, my_id))
         && (leader_id != current_owner || machine.owner_term != replica.term() || owner_disk_slow)
-        && sg.held_owner == Some(node_id(&machine.leader_name)) && sg.lost_owner != sg.held_owner && sg.pending_claim.is_none();
+        && (sg.held_owner == Some(current_owner) || leadership_held) && sg.lost_owner != Some(current_owner) && sg.pending_claim.is_none();
     GroupStatus {
         execution_held,
         name_conflict,
@@ -11713,7 +11707,45 @@ mod tests {
         })?;
         anyhow::ensure!(second.is_ok(), "subsequent transfer after cancelled leadership transfer must succeed: {second:?}");
         fleet.settle_except(&["ct-b"])?;
-        anyhow::ensure!(fleet.mgr("ct-c")?.status(sess).is_some_and(|s| s.is_leader), "ct-c must hold leadership");
+        let st_c = fleet.mgr("ct-c")?.status(sess).context("ct-c status")?;
+        anyhow::ensure!(st_c.is_leader, "ct-c must hold Raft leadership");
+        anyhow::ensure!(st_c.owner.as_deref() == Some("ct-a") && st_c.epoch == 1, "leadership-only transfer must preserve execution owner ct-a at epoch 1: {st_c:?}");
+        Ok(())
+    }
+
+    #[test]
+    fn leadership_only_transfer_never_triggers_remote_failover_claim() -> anyhow::Result<()> {
+        let fleet = Fleet::new(&["lo-a", "lo-b", "lo-c"])?;
+        let sess = "sess-leadership-only";
+        fleet.open("lo-a", sess, 1, vec![user_event(sess, 1, "init")])?;
+        fleet.settle()?;
+        fleet.detector_partition(&[], false)?;
+        fleet.settle()?;
+
+        let mgr_a = fleet.mgr("lo-a")?.clone();
+        let mgr_b = fleet.mgr("lo-b")?.clone();
+        let failover_b = mgr_b.failover_events();
+        let id_b = node_id("lo-b");
+        let res = thread::scope(|scope| -> anyhow::Result<anyhow::Result<()>> {
+            let m = mgr_a.clone();
+            let task = scope.spawn(move || crate::rt::block_on(async move { m.transfer_leadership(sess, Some(id_b)).await }));
+            let deadline = Instant::now() + HANG;
+            while !task.is_finished() && Instant::now() < deadline {
+                fleet.settle()?;
+            }
+            task.join().map_err(|_| anyhow::anyhow!("transfer task panicked"))
+        })?;
+        anyhow::ensure!(res.is_ok(), "leadership_only transfer should succeed: {res:?}");
+        fleet.settle()?;
+
+        let st_b = mgr_b.status(sess).context("lo-b status")?;
+        let st_a = mgr_a.status(sess).context("lo-a status")?;
+        anyhow::ensure!(st_b.is_leader, "lo-b must hold Raft leadership");
+        anyhow::ensure!(st_b.owner.as_deref() == Some("lo-a") && st_b.epoch == 1, "lo-b must NOT propose_claim or bump epoch on leadership_only transfer: {st_b:?}");
+        anyhow::ensure!(st_a.owner.as_deref() == Some("lo-a") && st_a.epoch == 1, "lo-a must retain execution ownership at epoch 1: {st_a:?}");
+        while let Ok(ev) = failover_b.try_recv() {
+            anyhow::ensure!(!matches!(ev, FailoverEvent::Claimed { .. }), "leadership_only transfer must never emit FailoverEvent::Claimed on remote peer: {ev:?}");
+        }
         Ok(())
     }
 

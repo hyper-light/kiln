@@ -23,9 +23,16 @@ use crate::hub::{Hub, LOG_WITHIN};
 use crate::instances::{Owned, PeerId};
 use crate::proto::ServerMsg;
 
-/// A hand-over not heard of for this long is asked for again (its older process may have missed
-/// the ask: a turn that never ends keeps it waiting no longer than its turn).
-const ASK_AGAIN: Duration = Duration::from_secs(30 * 60);
+/// Initial backoff before re-asking a silent hand-over (derived from `LOG_WITHIN` so retries align
+/// with the command-answer observation window); doubles exponentially up to `ASK_AGAIN`.
+const ASK_INITIAL: Duration = LOG_WITHIN;
+/// Upper bound on exponential backoff between hand-over retries (`60 * ASK_INITIAL`).
+const ASK_AGAIN: Duration = Duration::from_secs(LOG_WITHIN.as_secs() * 60);
+
+fn ask_backoff(attempts: u32) -> Duration {
+    let shift = attempts.saturating_sub(1).min(8);
+    ASK_INITIAL.saturating_mul(1u32 << shift).min(ASK_AGAIN)
+}
 
 /// One session on its way from an older process of `machine` to its newest.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -35,6 +42,8 @@ pub struct Handover {
     /// The process its package goes to, fixed at its first piece.
     pub to: Option<PeerId>,
     pub asked: Instant,
+    /// How many times this hand-over has been asked from `from`.
+    pub attempts: u32,
     /// Its whole package went to `to`: gone away before saying how it went, it may have taken the
     /// session over (CP-T3.2).
     pub whole: bool,
@@ -115,12 +124,13 @@ impl Handovers {
         let due: Vec<String> = held
             .into_iter()
             .filter(|id| match self.by_session.get(id) {
-                Some(h) => h.from != from || (h.to.is_none() && now.duration_since(h.asked) >= ASK_AGAIN),
+                Some(h) => h.from != from || (h.to.is_none() && now.duration_since(h.asked) >= ask_backoff(h.attempts)),
                 None => true,
             })
             .collect();
         for id in &due {
-            self.by_session.insert(id.clone(), Handover { machine: machine.to_owned(), from, to: None, asked: now, whole: false });
+            let attempts = self.by_session.get(id).filter(|h| h.from == from).map_or(1, |h| h.attempts.saturating_add(1));
+            self.by_session.insert(id.clone(), Handover { machine: machine.to_owned(), from, to: None, asked: now, attempts, whole: false });
         }
         due
     }
@@ -140,7 +150,7 @@ impl Handovers {
             }
             match newest.filter(|n| *n != from) {
                 Some(n) => {
-                    self.by_session.insert(id.to_owned(), Handover { machine: machine.to_owned(), from, to: Some(n), asked: Instant::now(), whole: false });
+                    self.by_session.insert(id.to_owned(), Handover { machine: machine.to_owned(), from, to: Some(n), asked: Instant::now(), attempts: 1, whole: false });
                     return Piece::To(n);
                 }
                 None => return Piece::NoneNewer("no hand-over of it is under way on the server, and this machine has no newer runner process connected".into()),
@@ -500,8 +510,11 @@ mod tests {
         let mut h = Handovers::default();
         let t = Instant::now();
         h.due("box", 1, vec!["s1".into()], t);
-        assert!(h.due("box", 1, vec!["s1".into()], t + ASK_AGAIN - Duration::from_secs(1)).is_empty());
-        assert_eq!(h.due("box", 1, vec!["s1".into()], t + ASK_AGAIN), vec!["s1".to_owned()]);
+        assert!(h.due("box", 1, vec!["s1".into()], t + ASK_INITIAL - Duration::from_secs(1)).is_empty());
+        assert_eq!(h.due("box", 1, vec!["s1".into()], t + ASK_INITIAL), vec!["s1".to_owned()]);
+        // Second retry backs off exponentially (2 * ASK_INITIAL).
+        assert!(h.due("box", 1, vec!["s1".into()], t + ASK_INITIAL + ASK_INITIAL).is_empty());
+        assert_eq!(h.due("box", 1, vec!["s1".into()], t + ASK_INITIAL * 3), vec!["s1".to_owned()]);
         // Once its package is on its way, it isn't.
         assert_eq!(h.piece("box", "s1", 1, Some(2), false), Piece::To(2));
         assert!(h.due("box", 1, vec!["s1".into()], t + ASK_AGAIN * 3).is_empty());

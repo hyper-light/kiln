@@ -163,10 +163,53 @@ impl srv::Handler for PeerDoor {
     }
 }
 
-/// A running listener: it stops, with its connections, when dropped.
+/// Lock-free notification guard dropped after a listener socket drops, so [`Listening::close`]
+/// knows the OS socket is released before a blue/green successor binds the same port.
+pub(super) struct CloseGuard {
+    flag: Arc<std::sync::atomic::AtomicBool>,
+    notify: Arc<crate::rt::Changed>,
+}
+
+impl CloseGuard {
+    pub(super) fn pair() -> (Self, Arc<std::sync::atomic::AtomicBool>, Arc<crate::rt::Changed>) {
+        let flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let notify = Arc::new(crate::rt::Changed::new());
+        (Self { flag: Arc::clone(&flag), notify: Arc::clone(&notify) }, flag, notify)
+    }
+}
+
+impl Drop for CloseGuard {
+    fn drop(&mut self) {
+        self.flag.store(true, Ordering::Release);
+        self.notify.notify();
+    }
+}
+
+/// A running listener: it stops, with its connections, when dropped, or synchronously via [`Self::close`].
 pub struct Listening {
     pub(super) stop: Shutdown,
+    pub(super) closed_flag: Arc<std::sync::atomic::AtomicBool>,
+    pub(super) closed: Arc<crate::rt::Changed>,
     pub bound: SocketAddr,
+}
+
+impl Listening {
+    /// Cancel the listener and wait until its OS socket has actually been dropped (preventing
+    /// `:7073` `AddrInUse` races during blue/green handover).
+    pub async fn close(self) {
+        self.stop.cancel();
+        let deadline = Duration::from_secs(2);
+        let _ = crate::rt::timeout(deadline, async {
+            while !self.closed_flag.load(Ordering::Acquire) {
+                let wait = self.closed.listen();
+                if self.closed_flag.load(Ordering::Acquire) {
+                    break;
+                }
+                wait.await;
+            }
+        })
+        .await;
+    }
 }
 
 impl Drop for Listening {
@@ -211,9 +254,11 @@ fn adopt(l: std::net::TcpListener) -> io::Result<hyper_rt::tcp::TcpListener> {
 pub fn listen_https(port: u16, shared: &Arc<Shared>) -> io::Result<Listening> {
     let (std_listener, bound) = bind(port)?;
     let stop = Shutdown::new();
+    let (guard, closed_flag, closed) = CloseGuard::pair();
     crate::rt::spawn(follow_h2(Arc::clone(shared), stop.clone()));
     let (sh, sd) = (Arc::clone(shared), stop.clone());
     crate::rt::spawn(async move {
+        let _guard = guard;
         let listener = match adopt(std_listener) {
             Ok(l) => l,
             Err(e) => {
@@ -250,7 +295,7 @@ pub fn listen_https(port: u16, shared: &Arc<Shared>) -> io::Result<Listening> {
             });
         }
     });
-    Ok(Listening { stop, bound })
+    Ok(Listening { stop, closed_flag, closed, bound })
 }
 
 /// Keeps [`Shared::h2`] saying whether the upstream speaks HTTP/2: asked at once when the upstream
@@ -626,8 +671,10 @@ fn html_escape(s: &str) -> String {
 pub fn listen_redirect(port: u16, redirect: &Arc<Redirect>) -> io::Result<Listening> {
     let (std_listener, bound) = bind(port)?;
     let stop = Shutdown::new();
+    let (guard, closed_flag, closed) = CloseGuard::pair();
     let (handler, sd) = (Arc::new(RedirectHandler(Arc::clone(redirect))), stop.clone());
     crate::rt::spawn(async move {
+        let _guard = guard;
         let listener = match adopt(std_listener) {
             Ok(l) => l,
             Err(e) => {
@@ -657,7 +704,7 @@ pub fn listen_redirect(port: u16, redirect: &Arc<Redirect>) -> io::Result<Listen
             });
         }
     });
-    Ok(Listening { stop, bound })
+    Ok(Listening { stop, closed_flag, closed, bound })
 }
 
 #[cfg(test)]

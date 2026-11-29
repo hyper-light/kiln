@@ -646,24 +646,41 @@ pub async fn install_alongside(unit: &str, server: Option<&str>, say: &(dyn Fn(S
         anyhow::anyhow!("no installed kiln agent service ({unit}) found to upgrade beside; install one with `kiln install --agent` first")
     })?;
     let to = server;
-    // launchd (macOS): the binary the job's runner runs is replaced (never its launcher, which
-    // macOS knows the job by), and the runner takes it up as a fresh process once its jobs are
-    // done, keeping its terminals; a runner from before launchers has launchd start it afresh,
-    // from a launcher, instead.
+    let state_dir = arg_value(&existing.args, "--state-dir").map_or_else(|| crate::config::default_data_dir().join("agent"), PathBuf::from);
+    let exe = std::env::current_exe()?;
+    let (sha256, _) = crate::updates::hash_file(&exe).with_context(|| format!("hash {}", exe.display()))?;
+    let build = crate::updates::build_id(&sha256);
+    let current_server = arg_value(&existing.args, "--server").or_else(|| crate::join::stored(&state_dir, "server"));
+    let server_changes = to.is_some_and(|u| current_server.as_deref() != Some(u));
+    // Unified supervised upgrade path: when a live `kiln supervise` control endpoint exists for
+    // this service and the target server URL has not changed, replace `existing.bin` atomically
+    // (signing on macOS BEFORE rename, with zero temp-copy leaks) so `kiln supervise` and the
+    // running runner take it up through their normal handover/promotion lifecycle without ever
+    // spawning an unwired orphan candidate or dual systemd unit.
+    let ctl_path = crate::supervise::control_path(&state_dir, &existing.args);
+    if !server_changes && crate::bluegreen::Supervisor::at(ctl_path).is_some() {
+        crate::install::atomic_replace_binary(&exe, &existing.bin, Some(&build)).with_context(|| format!("install {}", existing.bin.display()))?;
+        say(format!("runner      {} (build {build}; supervisor for {unit} takes it up cleanly with rollback preserved)", existing.bin.display()));
+        return Ok(());
+    }
+    // launchd (macOS) fallback when no supervisor control endpoint is active (or server URL updated).
     if existing.boot == "launchd" {
-        copy_atomic(&std::env::current_exe()?, &existing.bin).with_context(|| format!("install {}", existing.bin.display()))?;
+        if let Some(url) = to.filter(|_| server_changes) {
+            let _ = std::fs::write(state_dir.join("server"), url.as_bytes());
+        }
+        crate::install::atomic_replace_binary(&exe, &existing.bin, Some(&build)).with_context(|| format!("install {}", existing.bin.display()))?;
         say(format!("runner      {} (taken up once its jobs are done; it keeps its terminals)", existing.bin.display()));
         return Ok(());
     }
-    // Windows: the binary the runner's Scheduled Task (or Startup-folder script) starts is
-    // replaced, the running one moved aside as Windows allows; its supervisor sees it change and
-    // restarts the runner into it.
+    // Windows fallback when no supervisor control endpoint is active (or server URL updated).
     if existing.boot == "task" || existing.boot == "startup" {
-        crate::install::place_binary(&existing.bin)?;
+        if let Some(url) = to.filter(|_| server_changes) {
+            let _ = std::fs::write(state_dir.join("server"), url.as_bytes());
+        }
+        crate::install::atomic_replace_binary(&exe, &existing.bin, Some(&build)).with_context(|| format!("install {}", existing.bin.display()))?;
         say(format!("runner      {} (its supervisor restarts the runner into it)", existing.bin.display()));
         return Ok(());
     }
-    let state_dir = arg_value(&existing.args, "--state-dir").map_or_else(|| crate::config::default_data_dir().join("agent"), PathBuf::from);
     let (machine_cert, key) = machine_credentials(&state_dir)?;
     let server = to.map(str::to_owned).or_else(|| arg_value(&existing.args, "--server")).or_else(|| crate::join::stored(&state_dir, "server")).ok_or_else(|| {
         anyhow::anyhow!("cannot tell which server the installed agent uses (no --server in {unit})")
@@ -672,7 +689,6 @@ pub async fn install_alongside(unit: &str, server: Option<&str>, say: &(dyn Fn(S
         .ok_or_else(|| anyhow::anyhow!("the machine's certificate names no machine"))?;
     let runner_dir = crate::config::default_data_dir().join("runner");
     let stable_bin = runner_dir.join(if cfg!(windows) { "kiln.exe" } else { "kiln" });
-    let exe = std::env::current_exe()?;
 
     // Already set up: take this binary up in place (the new runner re-executes itself, keeping its
     // terminals) and make sure its service runs.

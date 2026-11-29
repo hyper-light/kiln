@@ -28,6 +28,8 @@ use crate::rt::{Interval, Signals};
 const MIN_BACKOFF: Duration = Duration::from_millis(500);
 const MAX_BACKOFF: Duration = Duration::from_secs(60);
 const HEALTHY: Duration = Duration::from_secs(60);
+/// Consecutive rapid crashes (each shorter than `HEALTHY`) before rolling back a promoted build to N-1.
+const ROLLBACK_CRASH_LIMIT: u32 = 3;
 const GRACE: Duration = Duration::from_secs(20);
 /// A runner that takes up a new binary itself which still runs the old one this long after: it
 /// isn't going to (a build that can't). Restarted once nothing runs under it.
@@ -198,6 +200,49 @@ struct ChildCmd {
     args: Vec<String>,
 }
 
+/// Persisted supervisor state (`supervise-<key>.json`): the active promoted build plus explicit
+/// `previous_healthy` (`N-1`) for automatic rollback on crash/readiness failure instead of
+/// falling back to a stale initial binary.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct SuperviseState {
+    current: ChildCmd,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    previous_healthy: Option<ChildCmd>,
+}
+
+impl SuperviseState {
+    fn load(path: &Path, own: &ChildCmd) -> Self {
+        let Ok(bytes) = std::fs::read(path) else {
+            return Self { current: own.clone(), previous_healthy: None };
+        };
+        if let Ok(st) = serde_json::from_slice::<Self>(&bytes) {
+            let current = if st.current.exe.is_file() { st.current } else { st.previous_healthy.clone().filter(|p| p.exe.is_file()).unwrap_or_else(|| own.clone()) };
+            let previous_healthy = st.previous_healthy.filter(|p| p.exe.is_file() && *p != current);
+            return Self { current, previous_healthy };
+        }
+        // Legacy format: bare `ChildCmd`.
+        if let Ok(cmd) = serde_json::from_slice::<ChildCmd>(&bytes)
+            && cmd.exe.is_file()
+        {
+            return Self { current: cmd, previous_healthy: Some(own.clone()).filter(|o| o.exe.is_file()) };
+        }
+        Self { current: own.clone(), previous_healthy: None }
+    }
+
+    fn save(&self, path: &Path) -> std::io::Result<()> {
+        let bytes = serde_json::to_vec(self).map_err(std::io::Error::other)?;
+        crate::util::write_secret(path, &bytes, 0o600)
+    }
+
+    fn rollback_target(&self, own: &ChildCmd) -> ChildCmd {
+        self.previous_healthy
+            .as_ref()
+            .filter(|p| p.exe.is_file() && **p != self.current)
+            .cloned()
+            .unwrap_or_else(|| own.clone())
+    }
+}
+
 /// A new build started beside the child for a blue/green upgrade (`crate::bluegreen`): it becomes
 /// the child once promoted and the old one has ended.
 struct Candidate {
@@ -213,16 +258,15 @@ fn key_of(args: &[String]) -> String {
     key.get(..12).unwrap_or("x").to_owned()
 }
 
-/// Where the build a runner was last promoted to is kept: started again after this supervisor is.
+/// Where the build a runner was last promoted to (plus its `N-1` rollback target) is kept.
 fn current_path(state_dir: &Path, args: &[String]) -> PathBuf {
     state_dir.join(format!("supervise-{}.json", key_of(args)))
 }
 
-/// Where the child asks this supervisor to start, promote or stop a new build: in the user's
-/// runtime directory (Unix socket paths are short), named after the state directory and child.
+/// Where the child (or local CLI upgrade) asks this supervisor to start, promote or stop a new
+/// build (Unix socket on Linux/macOS, owner-DACL Named Pipe on Windows).
 pub fn control_path(state_dir: &Path, args: &[String]) -> PathBuf {
-    let tag = crate::util::sha256_hex(format!("{}\n{}", state_dir.display(), args.join(" ")).as_bytes());
-    crate::harness::socket::runtime_path(&format!("supervise-{}.sock", tag.get(..16).unwrap_or("0")))
+    crate::os::handover::control_path(state_dir, args)
 }
 
 fn spawn_cmd(c: &ChildCmd, generation: u64, control: Option<&Path>, env: &[(String, String)]) -> std::process::Command {
@@ -255,14 +299,19 @@ pub async fn run(opts: Options) -> anyhow::Result<()> {
         let (pid, generation) = v.split_once(':')?;
         Some((pid.parse().ok()?, generation.parse().ok()?))
     });
-    // The child it runs: its own binary, or the build a runner was last promoted to.
+    // The child it runs: its own binary, or the build a runner was last promoted to, alongside
+    // `previous_healthy` (`N-1`) for automatic rollback.
     let own = ChildCmd { exe: exe.clone(), args: opts.args.clone() };
     let saved = current_path(&opts.state_dir, &opts.args);
-    let mut current = std::fs::read(&saved).ok().and_then(|b| serde_json::from_slice::<ChildCmd>(&b).ok()).filter(|c| c.exe.is_file()).unwrap_or_else(|| own.clone());
+    let mut state = SuperviseState::load(&saved, &own);
     let control_at = control_path(&opts.state_dir, &opts.args);
-    let ctl = control::listen(&control_at).map_err(|e| tracing::warn!(error = %format!("{e:#}"), "no control socket: upgrades of the child aren't blue/green")).ok();
+    let ctl = control::listen(&control_at).map_err(|e| tracing::warn!(error = %format!("{e:#}"), "no control endpoint: upgrades of the child aren't blue/green")).ok();
     let ctl_path = ctl.as_ref().map(|_| control_at.as_path());
     let mut candidate: Option<Candidate> = None;
+    // True when a promoted candidate died and fell back to `state.current` while the retiring old
+    // runner was still finishing — so the retiring old runner's clean exit is not miscounted as a
+    // crash (`quick_ends`) of the newly promoted build.
+    let mut retiring_old = false;
     // When a promoted build that died was last started again, and how many times in a row the
     // build the child was promoted to ended soon after it started.
     let mut respawned: Option<Instant> = None;
@@ -291,7 +340,7 @@ pub async fn run(opts: Options) -> anyhow::Result<()> {
             tracing::info!(generation, pid, "supervising the child carried over from the previous binary");
             (spawn_pid_waiter(pid), control)
         } else {
-            let mut cmd = spawn_cmd(&current, generation, ctl_path, &[]);
+            let mut cmd = spawn_cmd(&state.current, generation, ctl_path, &[]);
             if takes == Takes::Successor {
                 handover = crate::os::supervise::Handover::for_child(&mut cmd);
                 if let Some(t) = &handed
@@ -314,12 +363,15 @@ pub async fn run(opts: Options) -> anyhow::Result<()> {
                     (spawn_waiter(child), control)
                 }
                 Err(e) => {
-                    tracing::error!(error = %e, exe = %current.exe.display(), "spawn failed");
+                    tracing::error!(error = %e, exe = %state.current.exe.display(), "spawn failed");
                     crash_log(&opts.state_dir, &format!("spawn failed: {e}"));
-                    // A promoted build that can't start: back to this supervisor's own.
-                    if current != own {
-                        current = own.clone();
-                        let _ = std::fs::remove_file(&saved);
+                    // A promoted build that can't start: roll back to N-1 (`previous_healthy`), or `own`.
+                    let target = state.rollback_target(&own);
+                    if target != state.current {
+                        tracing::warn!(from = %state.current.exe.display(), to = %target.exe.display(), "rolling back unstartable build to N-1");
+                        state.current = target;
+                        state.previous_healthy = None;
+                        let _ = state.save(&saved);
                     }
                     crate::rt::sleep(crate::sup::jitter(backoff)).await;
                     backoff = (backoff * 2).min(MAX_BACKOFF);
@@ -327,7 +379,7 @@ pub async fn run(opts: Options) -> anyhow::Result<()> {
                 }
             }
         };
-        tracing::info!(generation, pid = ?control.pid(), exe = %current.exe.display(), "child started");
+        tracing::info!(generation, pid = ?control.pid(), exe = %state.current.exe.display(), "child started");
         let mut started = Instant::now();
         let mut upgrade_check = Interval::new(Duration::from_secs(10));
         // Since when the child has run a binary that isn't the one on disk, and whether that was said.
@@ -365,7 +417,8 @@ pub async fn run(opts: Options) -> anyhow::Result<()> {
                         tracing::info!(pid = c.pid, status = %status.1, "the old runner ended; the new build is the runner now");
                         control = c.control;
                         exited = c.exited;
-                        current = c.cmd;
+                        state.current = c.cmd;
+                        retiring_old = false;
                         started = Instant::now();
                         stale_since = None;
                         continue;
@@ -382,11 +435,8 @@ pub async fn run(opts: Options) -> anyhow::Result<()> {
                         let msg = format!("the new build's runner (pid {}) exited ({status}){}", c.pid, if c.promoted { " after it took over" } else { " before it took over" });
                         tracing::warn!("{msg}");
                         crash_log(&opts.state_dir, &msg);
-                        // Promoted, it holds the machine's sessions: started again at once (it
-                        // takes them up from its own records), unless it already was within the
-                        // minute. Then it is started once the old runner ends, as the child.
                         if c.promoted {
-                            let again = respawned.is_none_or(|t: Instant| t.elapsed() >= Duration::from_secs(60));
+                            let again = respawned.is_none_or(|t: Instant| t.elapsed() >= HEALTHY);
                             match again.then(|| ChildControl::spawn(&mut spawn_cmd(&c.cmd, generation, ctl_path, &[]))) {
                                 Some(Ok((child, control))) => {
                                     respawned = Some(Instant::now());
@@ -395,19 +445,54 @@ pub async fn run(opts: Options) -> anyhow::Result<()> {
                                     candidate = Some(Candidate { pid, control, exited: spawn_waiter(child), cmd: c.cmd, promoted: true });
                                 }
                                 other => {
-                                    if let Some(Err(e)) = other {
+                                    if let Some(Err(ref e)) = other {
                                         tracing::error!(error = %e, "the promoted build couldn't start again");
                                     }
-                                    current = c.cmd;
+                                    // Roll back to N-1 immediately when the promoted candidate keeps
+                                    // dying rapidly or cannot respawn, and start the fallback runner
+                                    // right away so the node is never stranded with zero green runner
+                                    // while retiring blue drains long CI jobs.
+                                    quick_ends += 1;
+                                    let fallback = if quick_ends >= ROLLBACK_CRASH_LIMIT || other.is_none() {
+                                        let target = state.rollback_target(&own);
+                                        tracing::error!(from = %c.cmd.exe.display(), to = %target.exe.display(), crashes = quick_ends, "promoted candidate failed during retirement; starting N-1 fallback candidate");
+                                        state.current = target.clone();
+                                        state.previous_healthy = None;
+                                        let _ = state.save(&saved);
+                                        quick_ends = 0;
+                                        target
+                                    } else {
+                                        state.current = c.cmd.clone();
+                                        c.cmd
+                                    };
+                                    if fallback != own || state.current == own {
+                                        match ChildControl::spawn(&mut spawn_cmd(&fallback, generation, ctl_path, &[])) {
+                                            Ok((child, fb_control)) => {
+                                                let pid = child.id();
+                                                respawned = Some(Instant::now());
+                                                tracing::info!(pid, exe = %fallback.exe.display(), "started N-1 fallback candidate while old runner retires");
+                                                candidate = Some(Candidate { pid, control: fb_control, exited: spawn_waiter(child), cmd: fallback, promoted: true });
+                                                retiring_old = false;
+                                            }
+                                            Err(e) => {
+                                                tracing::error!(error = %e, exe = %fallback.exe.display(), "couldn't start N-1 fallback candidate; waiting for old runner to exit");
+                                                retiring_old = true;
+                                            }
+                                        }
+                                    } else {
+                                        retiring_old = true;
+                                    }
                                 }
                             }
                         }
                     }
                 }
                 Ev::Control(Some(stream)) => {
+                    let peer_pid = stream.peer_pid();
+                    let active_pid = control.pid().and_then(|p| u32::try_from(p).ok());
                     let req = stream.request().await;
                     let answer = match req {
-                        Ok(r) => handle(r, &mut candidate, &saved, generation, ctl_path).await,
+                        Ok(r) => handle(r, peer_pid, active_pid, &mut candidate, &mut state, &saved, started.elapsed() >= HEALTHY, generation, ctl_path).await,
                         Err(e) => serde_json::json!({ "ok": false, "error": format!("{e:#}") }),
                     };
                     stream.answer(&answer).await;
@@ -419,13 +504,44 @@ pub async fn run(opts: Options) -> anyhow::Result<()> {
                 }
                 Ev::Signal(Some(crate::rt::SIGINT)) => break Exit::Shutdown("interrupt"),
                 Ev::Signal(_) => break Exit::Shutdown("terminate"),
-                // Runs a promoted build (blue/green): the kiln on disk changing (installed again by
-                // hand) is what it runs next time it starts, not now.
-                Ev::UpgradeCheck if current != own => {
-                    if exe_mtime(&exe) != started_mtime && !std::mem::replace(&mut noticed, true) {
-                        tracing::info!(exe = %exe.display(), "kiln was installed again; the runner runs it from its next start");
-                        current = own.clone();
-                        let _ = std::fs::remove_file(&saved);
+                // Runs a promoted build (blue/green): if the base binary on disk was swapped by
+                // hand (`~/.local/bin/kiln`), verify it statically and keep re-checking until idle
+                // before switching `state.current` and triggering `Exit::Upgrade` (never stalling
+                // busy manual swaps on `Takes::Successor`).
+                Ev::UpgradeCheck if state.current != own => {
+                    let changed = exe_mtime(&exe);
+                    if changed != started_mtime && started.elapsed() > Duration::from_secs(5) {
+                        let whole = match &judged {
+                            Some((at, verdict)) if *at == changed => *verdict,
+                            _ => {
+                                let verdict = crate::updates::whole_kiln(&exe).await;
+                                if let Err(why) = &verdict {
+                                    let msg = format!("kiln on disk changed, but it isn't a whole kiln, so it isn't taken up: {why}");
+                                    tracing::error!("{msg}");
+                                    crash_log(&opts.state_dir, &msg);
+                                }
+                                judged = Some((changed, verdict.is_ok()));
+                                verdict.is_ok()
+                            }
+                        };
+                        if whole {
+                            if !std::mem::replace(&mut noticed, true) {
+                                tracing::info!(exe = %exe.display(), "base kiln binary replaced on disk; will switch once runner is idle with N-1 rollback preserved");
+                            }
+                            if candidate.is_none()
+                                && !crate::rt::blocking({
+                                    let pid = control.pid().and_then(|p| u32::try_from(p).ok()).unwrap_or(0);
+                                    move || pid != 0 && busy_under(pid)
+                                })
+                                .await
+                                .unwrap_or(true)
+                            {
+                                state.previous_healthy = Some(state.current.clone());
+                                state.current = own.clone();
+                                let _ = state.save(&saved);
+                                break Exit::Upgrade;
+                            }
+                        }
                     }
                 }
                 Ev::UpgradeCheck => {
@@ -452,11 +568,23 @@ pub async fn run(opts: Options) -> anyhow::Result<()> {
                     };
                     if whole {
                         match takes {
-                            // The runner takes it up once idle, as a fresh process started here.
+                            // The runner takes it up once idle, as a fresh process started here;
+                            // if it never hands itself over after `STALE_LIMIT`, restart once idle.
                             Takes::Successor => {
                                 if !noticed {
                                     noticed = true;
+                                    stale_since = Some(Instant::now());
                                     tracing::info!("binary changed on disk; the runner takes it up as a fresh process once it is idle");
+                                } else if candidate.is_none()
+                                    && stale_since.is_some_and(|s| s.elapsed() >= STALE_LIMIT)
+                                    && !crate::rt::blocking({
+                                        let pid = control.pid().and_then(|p| u32::try_from(p).ok()).unwrap_or(0);
+                                        move || pid != 0 && busy_under(pid)
+                                    })
+                                    .await
+                                    .unwrap_or(true)
+                                {
+                                    break Exit::Upgrade;
                                 }
                             }
                             Takes::InPlace => {
@@ -531,18 +659,37 @@ pub async fn run(opts: Options) -> anyhow::Result<()> {
                 backoff = MIN_BACKOFF;
             }
             Exit::Child((_, status)) => {
+                if std::mem::take(&mut retiring_old) {
+                    // The retiring old runner exited cleanly while `state.current` already points at
+                    // the next build; start it immediately without penalizing `quick_ends`.
+                    tracing::info!(status = %status, "retiring runner finished; starting {}", state.current.exe.display());
+                    backoff = MIN_BACKOFF;
+                    continue;
+                }
                 if started.elapsed() >= HEALTHY {
                     backoff = MIN_BACKOFF;
                     quick_ends = 0;
-                } else if current != own {
-                    quick_ends += 1;
-                    if quick_ends >= 3 {
-                        let msg = format!("the build the runner was upgraded to ({}) ended {quick_ends} times soon after it started: back to {}", current.exe.display(), own.exe.display());
-                        tracing::error!("{msg}");
-                        crash_log(&opts.state_dir, &msg);
-                        current = own.clone();
-                        let _ = std::fs::remove_file(&saved);
-                        quick_ends = 0;
+                    if state.previous_healthy.as_ref() != Some(&state.current) {
+                        // Mark current healthy so future upgrades can roll back to it (N-1).
+                        let _ = state.save(&saved);
+                    }
+                } else {
+                    let target = state.rollback_target(&own);
+                    if target != state.current {
+                        quick_ends += 1;
+                        if quick_ends >= 3 {
+                            let msg = format!(
+                                "the build the runner was upgraded to ({}) ended {quick_ends} times soon after it started: rolling back to N-1 ({})",
+                                state.current.exe.display(),
+                                target.exe.display()
+                            );
+                            tracing::error!("{msg}");
+                            crash_log(&opts.state_dir, &msg);
+                            state.current = target;
+                            state.previous_healthy = None;
+                            let _ = state.save(&saved);
+                            quick_ends = 0;
+                        }
                     }
                 }
                 let msg = format!(
@@ -589,10 +736,11 @@ async fn candidate_exit(c: &mut Option<Candidate>) -> String {
     }
 }
 
-/// What the child asks of its supervisor (`crate::bluegreen::Supervisor`).
+/// What the child (or same-user local CLI upgrade) asks of its supervisor (`crate::bluegreen::Supervisor`).
 #[derive(serde::Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 enum Request {
+    #[serde(alias = "start_candidate")]
     Start {
         exe: PathBuf,
         args: Vec<String>,
@@ -604,18 +752,42 @@ enum Request {
     },
     Stop {
         pid: u32,
-        /// At once (SIGKILL), not asked to shut down: a rollback.
+        /// At once (SIGKILL / TerminateProcess), not asked to shut down: a rollback.
         #[serde(default)]
         kill: bool,
     },
 }
 
-async fn handle(r: Request, candidate: &mut Option<Candidate>, saved: &Path, generation: u64, ctl: Option<&Path>) -> serde_json::Value {
+#[allow(clippy::too_many_arguments)]
+async fn handle(
+    r: Request,
+    peer_pid: Option<u32>,
+    active_pid: Option<u32>,
+    candidate: &mut Option<Candidate>,
+    state: &mut SuperviseState,
+    saved: &Path,
+    active_healthy: bool,
+    generation: u64,
+    ctl: Option<&Path>,
+) -> serde_json::Value {
     use serde_json::json;
+    // Promote and Stop mutate live custody and MUST fail CLOSED unless the OS-authenticated
+    // peer PID strictly matches the active supervised child.
+    if matches!(r, Request::Promote { .. } | Request::Stop { .. })
+        && let Some(active) = active_pid
+        && peer_pid != Some(active)
+    {
+        tracing::warn!(?peer_pid, active, "refused supervisor control request from unauthenticated or non-active pid");
+        return json!({ "ok": false, "error": format!("unauthorized caller pid {peer_pid:?} (active child is {active})") });
+    }
     match r {
         Request::Start { exe, args, env } => {
-            if let Some(c) = candidate {
-                return json!({ "ok": false, "error": format!("a new build is already starting (pid {})", c.pid) });
+            if let Some(c) = candidate.as_ref() {
+                if crate::os::pid_alive(c.pid) {
+                    return json!({ "ok": false, "error": format!("a new build is already starting (pid {})", c.pid) });
+                }
+                tracing::warn!(pid = c.pid, "cleaning up exited blue/green candidate before starting next candidate");
+                *candidate = None;
             }
             let cmd = ChildCmd { exe, args };
             let mut spawn = spawn_cmd(&cmd, generation, ctl, &env);
@@ -632,11 +804,14 @@ async fn handle(r: Request, candidate: &mut Option<Candidate>, saved: &Path, gen
         Request::Promote { pid } => match candidate {
             Some(c) if c.pid == pid => {
                 c.promoted = true;
-                let written = serde_json::to_vec(&c.cmd).map_err(std::io::Error::other).and_then(|b| crate::util::write_secret(saved, &b, 0o600));
-                if let Err(e) = written {
+                if active_healthy || state.previous_healthy.is_none() {
+                    state.previous_healthy = Some(state.current.clone());
+                }
+                state.current = c.cmd.clone();
+                if let Err(e) = state.save(saved) {
                     tracing::warn!(error = %e, "couldn't remember the promoted build: a restart of the supervisor starts its own");
                 }
-                tracing::info!(pid, "the new build is promoted: it is the runner once the old one ends");
+                tracing::info!(pid, previous = ?state.previous_healthy.as_ref().map(|p| p.exe.display().to_string()), "the new build is promoted: it is the runner once the old one ends");
                 json!({ "ok": true })
             }
             _ => json!({ "ok": false, "error": format!("no new build with pid {pid}") }),
@@ -660,101 +835,39 @@ async fn handle(r: Request, candidate: &mut Option<Candidate>, saved: &Path, gen
     }
 }
 
-/// The control socket (Unix only: elsewhere upgrades of the child aren't blue/green).
+/// Cross-platform supervisor control endpoint (Unix domain socket on Linux/macOS, owner-DACL Named
+/// Pipe on Windows), with OS-authenticated peer PID on every connection.
 mod control {
     use std::path::Path;
 
-    #[cfg(unix)]
-    pub struct Listener(std::os::unix::net::UnixListener);
-    #[cfg(not(unix))]
-    pub struct Listener;
+    pub type Listener = crate::os::handover::ControlListener;
 
-    #[cfg(unix)]
-    pub struct Stream(std::os::unix::net::UnixStream);
-    #[cfg(not(unix))]
-    pub struct Stream;
+    pub struct Stream(crate::os::handover::ControlStream);
 
-    #[cfg(unix)]
     pub fn listen(path: &Path) -> anyhow::Result<Listener> {
-        use std::os::unix::fs::PermissionsExt as _;
-        let _ = std::fs::remove_file(path);
-        let l = std::os::unix::net::UnixListener::bind(path)?;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
-        l.set_nonblocking(true)?;
-        Ok(Listener(l))
-    }
-
-    #[cfg(not(unix))]
-    pub fn listen(_path: &Path) -> anyhow::Result<Listener> {
-        anyhow::bail!("no Unix sockets here")
+        Listener::bind(path)
     }
 
     /// The next connection (`None` on a failed accept); never, without a listener.
-    #[cfg(unix)]
-    #[allow(clippy::disallowed_methods)] // (b) accept failed: retried after a picked backoff
     pub async fn accept(l: Option<&Listener>) -> Option<Stream> {
-        use std::os::fd::AsRawFd as _;
-        let Some(Listener(l)) = l else { return std::future::pending().await };
-        loop {
-            match l.accept() {
-                Ok((s, _)) => return Some(Stream(s)),
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                    if hyper_rt::readiness::readable(l.as_raw_fd()).await.is_err() {
-                        crate::rt::sleep(std::time::Duration::from_millis(200)).await;
-                    }
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
-                Err(e) => {
-                    tracing::warn!(error = %e, "supervisor control accept failed");
-                    crate::rt::sleep(std::time::Duration::from_millis(500)).await;
-                    return None;
-                }
-            }
+        match l {
+            Some(l) => l.accept().await.map(Stream),
+            None => std::future::pending().await,
         }
-    }
-
-    #[cfg(not(unix))]
-    pub async fn accept(_l: Option<&Listener>) -> Option<Stream> {
-        std::future::pending().await
     }
 
     impl Stream {
-        /// Its one request: a JSON line.
-        #[cfg(unix)]
-        pub async fn request(&self) -> anyhow::Result<super::Request> {
-            let s = self.0.try_clone()?;
-            let line = crate::rt::blocking(move || -> anyhow::Result<String> {
-                use std::io::BufRead as _;
-                s.set_nonblocking(false)?;
-                s.set_read_timeout(Some(std::time::Duration::from_secs(10)))?;
-                let mut line = String::new();
-                std::io::BufReader::new(s).read_line(&mut line)?;
-                Ok(line)
-            })
-            .await??;
-            Ok(serde_json::from_str(&line)?)
+        pub fn peer_pid(&self) -> Option<u32> {
+            self.0.peer_pid()
         }
 
-        #[cfg(not(unix))]
         pub async fn request(&self) -> anyhow::Result<super::Request> {
-            anyhow::bail!("no Unix sockets here")
+            self.0.read_json().await
         }
 
-        #[cfg(unix)]
         pub async fn answer(self, v: &serde_json::Value) {
-            let mut line = v.to_string();
-            line.push('\n');
-            let _ = crate::rt::blocking(move || {
-                use std::io::Write as _;
-                let mut s = self.0;
-                let _ = s.set_nonblocking(false);
-                s.write_all(line.as_bytes())
-            })
-            .await;
+            self.0.write_json(v).await;
         }
-
-        #[cfg(not(unix))]
-        pub async fn answer(self, _v: &serde_json::Value) {}
     }
 }
 
@@ -770,38 +883,90 @@ async fn stop_child(exited: &mut oneshot::Receiver<Ended>, control: &mut ChildCo
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     use anyhow::Context as _;
 
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     #[test]
     fn a_new_build_is_started_promoted_and_killed_as_the_runner_asks() -> anyhow::Result<()> {
         crate::rt::block_on(async {
             let dir = tempfile::tempdir()?;
             let saved = dir.path().join("supervise-x.json");
+            let v1 = dir.path().join("kiln-v1");
+            std::fs::write(&v1, b"v1")?;
+            let own = ChildCmd { exe: v1.clone(), args: vec!["agent".into()] };
+            let mut state = SuperviseState { current: own.clone(), previous_healthy: None };
             let mut candidate = None;
             let ask = |json: &str| serde_json::from_str::<Request>(json).map_err(anyhow::Error::from);
-            let start = ask(r#"{"op":"start","exe":"/bin/sleep","args":["60"],"env":[["KILN_TAKE_OVER_FROM","/x.sock"]]}"#)?;
-            let v = handle(start, &mut candidate, &saved, 1, None).await;
+            let start = ask(r#"{"op":"start_candidate","exe":"/bin/sleep","args":["60"],"env":[["KILN_TAKE_OVER_FROM","/x.sock"]]}"#)?;
+            let v = handle(start, Some(100), Some(100), &mut candidate, &mut state, &saved, true, 1, None).await;
             let pid = v.get("pid").and_then(serde_json::Value::as_u64).and_then(|p| u32::try_from(p).ok()).context("no pid")?;
             assert!(crate::os::pid_alive(pid));
-            // One at a time.
-            let again = handle(ask(r#"{"op":"start","exe":"/bin/sleep","args":["60"]}"#)?, &mut candidate, &saved, 1, None).await;
+            // One live candidate at a time.
+            let again = handle(ask(r#"{"op":"start","exe":"/bin/sleep","args":["60"]}"#)?, Some(100), Some(100), &mut candidate, &mut state, &saved, true, 1, None).await;
             assert_eq!(again.get("ok"), Some(&serde_json::Value::Bool(false)));
-            // Only the process it started is promoted; that is remembered for the supervisor's next start.
-            let wrong = handle(ask(&format!(r#"{{"op":"promote","pid":{}}}"#, pid + 1))?, &mut candidate, &saved, 1, None).await;
+            // Peer-PID authentication fails CLOSED: rejects both wrong PID and missing (`None`) peer PID.
+            let unauth = handle(ask(&format!(r#"{{"op":"promote","pid":{pid}}}"#))?, Some(999), Some(100), &mut candidate, &mut state, &saved, true, 1, None).await;
+            assert_eq!(unauth.get("ok"), Some(&serde_json::Value::Bool(false)));
+            let none_promote = handle(ask(&format!(r#"{{"op":"promote","pid":{pid}}}"#))?, None, Some(100), &mut candidate, &mut state, &saved, true, 1, None).await;
+            assert_eq!(none_promote.get("ok"), Some(&serde_json::Value::Bool(false)), "peer_pid == None must fail closed on Promote");
+            let none_stop = handle(ask(&format!(r#"{{"op":"stop","pid":{pid},"kill":true}}"#))?, None, Some(100), &mut candidate, &mut state, &saved, true, 1, None).await;
+            assert_eq!(none_stop.get("ok"), Some(&serde_json::Value::Bool(false)), "peer_pid == None must fail closed on Stop");
+            // Only the process it started is promoted; that is remembered along with N-1 rollback target.
+            let wrong = handle(ask(&format!(r#"{{"op":"promote","pid":{}}}"#, pid + 1))?, Some(100), Some(100), &mut candidate, &mut state, &saved, true, 1, None).await;
             assert_eq!(wrong.get("ok"), Some(&serde_json::Value::Bool(false)));
-            let ok = handle(ask(&format!(r#"{{"op":"promote","pid":{pid}}}"#))?, &mut candidate, &saved, 1, None).await;
+            let ok = handle(ask(&format!(r#"{{"op":"promote","pid":{pid}}}"#))?, Some(100), Some(100), &mut candidate, &mut state, &saved, true, 1, None).await;
             assert_eq!(ok.get("ok"), Some(&serde_json::Value::Bool(true)));
-            let kept: ChildCmd = serde_json::from_slice(&std::fs::read(&saved)?)?;
-            assert_eq!(kept, ChildCmd { exe: "/bin/sleep".into(), args: vec!["60".into()] });
+            let loaded = SuperviseState::load(&saved, &own);
+            assert_eq!(loaded.current, ChildCmd { exe: "/bin/sleep".into(), args: vec!["60".into()] });
+            assert_eq!(loaded.previous_healthy, Some(own.clone()));
+            assert_eq!(loaded.rollback_target(&ChildCmd { exe: PathBuf::from("/ancient"), args: vec![] }), own);
             // A rollback kills it outright.
             let stop = ask(&format!(r#"{{"op":"stop","pid":{pid},"kill":true}}"#))?;
             assert!(matches!(stop, Request::Stop { kill: true, .. }));
-            let v = handle(stop, &mut candidate, &saved, 1, None).await;
+            let v = handle(stop, Some(100), Some(100), &mut candidate, &mut state, &saved, true, 1, None).await;
             assert_eq!(v.get("ok"), Some(&serde_json::Value::Bool(true)));
             assert!(candidate.is_none() && !crate::os::pid_alive(pid));
             assert!(matches!(ask(r#"{"op":"stop","pid":1}"#)?, Request::Stop { kill: false, .. }));
+            Ok(())
+        })
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dead_candidate_is_cleaned_up_and_n_minus_1_rollback_prefers_previous_healthy() -> anyhow::Result<()> {
+        crate::rt::block_on(async {
+            let dir = tempfile::tempdir()?;
+            let saved = dir.path().join("supervise-n1.json");
+            let v0 = dir.path().join("v0");
+            let v1 = dir.path().join("v1");
+            let v2 = dir.path().join("v2");
+            for p in [&v0, &v1, &v2] {
+                std::fs::write(p, b"bin")?;
+            }
+            let own = ChildCmd { exe: v0, args: vec!["agent".into()] };
+            let prev = ChildCmd { exe: v1, args: vec!["agent".into()] };
+            let bad = ChildCmd { exe: v2, args: vec!["agent".into()] };
+            let mut st = SuperviseState { current: bad.clone(), previous_healthy: Some(prev.clone()) };
+            st.save(&saved)?;
+            let loaded = SuperviseState::load(&saved, &own);
+            assert_eq!(loaded.rollback_target(&own), prev, "rollback must choose N-1 (v1), not ancient v0");
+
+            // A candidate that immediately exits must not block subsequent start_candidate calls.
+            let mut candidate = None;
+            let req1: Request = serde_json::from_str(r#"{"op":"start_candidate","exe":"/usr/bin/true","args":[]}"#)?;
+            let r1 = handle(req1, Some(10), Some(10), &mut candidate, &mut st, &saved, true, 1, None).await;
+            assert_eq!(r1.get("ok"), Some(&serde_json::Value::Bool(true)));
+            if let Some(c) = candidate.as_mut() {
+                let _ = crate::rt::timeout(Duration::from_secs(5), &mut c.exited).await;
+            }
+            let req2: Request = serde_json::from_str(r#"{"op":"start_candidate","exe":"/bin/sleep","args":["30"]}"#)?;
+            let r2 = handle(req2, Some(10), Some(10), &mut candidate, &mut st, &saved, true, 1, None).await;
+            assert_eq!(r2.get("ok"), Some(&serde_json::Value::Bool(true)), "dead candidate must not block next start: {r2}");
+            if let Some(pid) = r2.get("pid").and_then(serde_json::Value::as_u64).and_then(|p| u32::try_from(p).ok()) {
+                let stop: Request = serde_json::from_str(&format!(r#"{{"op":"stop","pid":{pid},"kill":true}}"#))?;
+                let _ = handle(stop, Some(10), Some(10), &mut candidate, &mut st, &saved, true, 1, None).await;
+            }
             Ok(())
         })
     }

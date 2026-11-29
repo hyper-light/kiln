@@ -25,9 +25,17 @@ Build every platform** (or the Runners page, when a machine's platform has no bu
    server or behind it: a push's binaries wait in its run until the server runs that commit, and
    are kept then.
 3. Every runner can then be upgraded remotely, from the Runners page or System → Updates; the
-   server also serves the binaries at `/dl/kiln/<target>`, so `install.sh` / `install.ps1` install
-   from it on any machine, with no GitHub involved. A runner of the server's own platform gets the
-   server's own build.
+   server keeps release binaries immutably and content-addressed under `binaries/<target>/<sha256>`
+   (retaining at least the 3 most recent builds per target plus every active rollout target), serves
+   its own binary from a startup-opened file descriptor (never re-opening a replaced `/proc/self/exe`),
+   and supports RFC 9110 `Range` / `If-Range` / `206 Partial Content` / `416 Range Not Satisfiable`
+   with `ETag`, `Accept-Ranges: bytes`, `Content-Length`, and explicit stream error propagation on
+   `/dl/kiln`, `/dl/kiln/<target>`, and `/dl/kiln/<target>/<build>`. Runners check local staged
+   digests first, resume `.part` downloads with jittered exponential backoff and RFC 6298
+   RTT-derived stall timeouts, validate ELF64 / Mach-O 64 / PE executable headers + architecture +
+   SHA-256 statically off async shards, sign staged builds fail-fast on macOS **before** atomic
+   rename (never exposing an unsigned binary at the destination), and perform rename-aside with
+   guaranteed `.old-<pid>` rollback on Windows.
 
 **Each runner has an update policy, and nothing is forced.** System → Updates sets it for one
 runner, any selection of them, or all:
@@ -78,30 +86,42 @@ way, the other Macs wait for it rather than start another.
 
 ## How a runner is upgraded: blue/green
 
-A runner under `kiln supervise` on Linux or macOS (how `kiln install --agent` runs one) is never
-replaced while it runs. The new build comes up beside it, and takes over only once it works:
+A runner under `kiln supervise` on Linux (`amd64`/`arm64`), macOS (`arm64`), or Windows
+(`amd64`/`arm64`) is never killed abruptly while it runs. Remote/automatic upgrades (fleet
+rollouts, UI upgrades, `kiln updates upgrade`) start a parallel candidate via the supervisor's
+`start_candidate` RPC, while manual binary swaps (`kiln install --agent --upgrade` on the same
+server) atomically replace the installed binary (signed before rename on macOS) and converge
+through `kiln supervise` once idle, preserving `N-1` rollback. In a blue/green rollout, the new
+build comes up beside the running one and takes over only once it proves healthy:
 
-1. The runner downloads the new build, checks it, and keeps it in `<state>/versions/<build>/`.
-2. Its supervisor starts the new build beside it, as another process of the same machine. The new
-   build has 3 minutes to connect to the server and say it's ready. Until then it ranks as the
-   machine's oldest process, so new work still goes to the runner it replaces.
-3. Once it's ready, the runner hands it every agent session and terminal over a local socket.
-   Their processes keep running: pipes and PTYs are passed across, not reopened. A reply that was
-   streaming goes on, and background commands never stop. Whatever reaches the old runner
-   meanwhile (a message for an agent, keystrokes, a new session) goes on to the new build. The
-   server's word on a hand-over (hand a session to the newest process, or let go of one) doesn't:
-   it names the process it's for, its machine, instance and epoch, signed by the server
-   (docs/ci.md W27-R08), and any other process refuses it, and kiln records that. The old runner
-   keeps such a word and refuses one about a session it handed to the new build, and the new build
-   refuses one passed on to it. Once kiln certifies the new build for a session, it sends that
-   session's words to the new build. The old runner's conversation stores go first: let go of,
-   moved into the new build's folder and gone on with there under the same ids, so nothing is sent
-   to the server again (docs/conversations.md, "A runner's upgrade"). A new build from before takes
-   none, and opens its own; one that can't open them sets them aside, kept whole, and opens its
-   own: the stores never hold an upgrade back.
-4. The supervisor promotes the new build, and the server sends it new work from then on. The old
-   runner finishes the jobs it's running (jobs aren't moved yet), then exits. The supervisor keeps
-   the new build, and starts it again after a restart or reboot.
+1. The runner checks whether `<state>/versions/<build>/` already holds the verified digest, or
+   resumes downloading into `.part` over RFC 9110 `Range` + `If-Range`, verifies static ELF64 /
+   Mach-O 64 / PE headers, architecture, size, and SHA-256 off async shards, signs the staged
+   `.part` fail-fast on macOS **before** renaming it atomically into `<state>/versions/<build>/`,
+   and touches `<state>/versions/.latest` so non-recursive macOS `WatchPaths` fires.
+2. Its supervisor starts the new build beside it (`start_candidate`), authenticated over an
+   owner-only Unix domain socket (`SO_PEERCRED` / `LOCAL_PEERPID` on Linux/macOS) or owner-SID DACL
+   Named Pipe (`GetNamedPipeClientProcessId` on Windows). The supervisor tracks children via real OS
+   handles (`pidfd` on Linux, `kqueue EVFILT_PROC` on macOS, `HANDLE` on Windows). The new build
+   emits `Frame::Phase` progress heartbeats while connecting to the server and ranks oldest until
+   promoted so new work stays with the existing runner.
+3. Once green is ready, blue enters `Draining` immediately, actively quiesces active streaming turns
+   to a clean turn boundary (flushing `input_stages` / `input_retained` / `input_receipts` and
+   draining `owned_reach`), synchronously closes its local HTTP listener (`:7073`), shuts down its
+   local `convo_raft` instance and moves the local Raft WAL and conversation stores directly to
+   green under the same node identity (explicit `ServerMsg::Drain` transfers Raft leadership using
+   `leadership_only` intent without triggering cross-machine failover or fencing sessions), and
+   transfers every agent session (plus PTYs on Unix) with live OS handles (`SCM_RIGHTS` on Unix,
+   `DuplicateHandle` on Windows). No live process is killed before supervisor promotion commits.
+   Forwarded frames use synchronous `Frame::ForwardAck` (awaited off the runner event loop), and
+   session closes persist durable per-machine tombstones (`<state>/closed-sessions.log`) plus
+   committed store tombstones so a closed conversation never resurrects across handover or rollback.
+4. Once handover finishes, the supervisor atomically promotes green and records the previous healthy
+   build (`N-1`) in `supervise-<key>.json`. Blue signs a local handover receipt with HMAC-SHA256
+   using `<state>/handover.key` addressed to green's `to_instance`
+   (`<state>/handover-receipt-<job>.json`) and sends it to green so green delivers authenticated
+   completion to the server even if blue's QUIC link drops right after promotion (and retiring blue
+   never consumes green's receipt). Blue finishes running CI jobs, then exits.
 
 Each agent session handed over running is signed for (docs/ci.md W27-R08): the runner upgraded
 signs its hand-on at the session's epoch, and the new build, once it's promoted, asks for the
@@ -118,11 +138,11 @@ certified; both go to the server. The upgrade's job, which is the replant's reco
 to its new build, and each agent session it held as the upgrade began (`transfers`), and anything
 that moved without one (`moved_without_a_transfer`).
 
-If the new build doesn't come up, the runner goes on with everything, as it was, and the machine
-never goes offline. That covers a build that can't connect, crashes, or can't take over in time.
-The new build is killed, and the upgrade's log says why it failed. A new build that ends soon after
-it starts, three times in a row, is dropped: the supervisor goes back to the binary it was
-installed with.
+If the new build doesn't come up, the runner rolls back without losing live processes and the
+machine never goes offline. That covers a build that can't connect, crashes, or fails readiness.
+The new build is killed, and the upgrade's log says why it failed. A promoted build that crashes
+rapidly three times in a row automatically rolls back to the explicitly tracked `previous_healthy`
+(`N-1`) build rather than falling back to a stale installation binary.
 
 The upgrade's log (System → Updates, and the Runners page) follows each step: the download, the
 new build starting and connecting, what was handed over and what couldn't be, and the old runner
@@ -224,8 +244,9 @@ runner from before keeps what it runs until that ends, as it always did.
 System → Updates says what each runner does next, and what went wrong when an upgrade failed (its
 row reads *upgrade failed* or *build failed*, with the upgrade's output under it). From there:
 
-- **Retry** tries the same way again now, without waiting for kiln's next automatic try (a failed
-  automatic upgrade is tried again after 30 minutes, twice per commit).
+- **Retry** tries the same way again now, without waiting for kiln's next automatic try (failed
+  automatic upgrades back off exponentially from 5 minutes up to 24 hours rather than being
+  permanently abandoned after 2 tries).
 - **Download instead** / **Build it instead**: the other way, when it's open. A download needs a
   binary of the newest kiln for the machine's platform. A build needs a machine with the tools to
   make it: the runner's own, or for a Mac without them, another Mac (or a Linux machine,

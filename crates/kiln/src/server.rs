@@ -54,8 +54,18 @@ pub fn token_path(cfg: &Config) -> PathBuf {
     cfg.server.admin_token_file.clone().unwrap_or_else(|| cfg.data("admin.token"))
 }
 
-#[allow(clippy::disallowed_methods)] // (b) accept failed: retried after a picked backoff
 pub async fn run(cfg: Config, shutdown: Shutdown) -> anyhow::Result<()> {
+    // Keep `run`'s caller frame small (a single heap-pinned future pointer) so spawning or awaiting
+    // `server::run` on a 2 MiB hyper-rt shard stack never overflows in debug builds.
+    #[inline(never)]
+    fn box_run(cfg: Config, shutdown: Shutdown) -> std::pin::Pin<Box<dyn std::future::Future<Output = anyhow::Result<()>> + Send>> {
+        Box::pin(run_inner(cfg, shutdown))
+    }
+    box_run(cfg, shutdown).await
+}
+
+#[allow(clippy::disallowed_methods)] // (b) accept failed: retried after a picked backoff
+async fn run_inner(cfg: Config, shutdown: Shutdown) -> anyhow::Result<()> {
     // When this start began: how long it takes to answer runners is the restart expected while none is learned
     // (`crate::hub::admission`).
     let began = std::time::Instant::now();
@@ -824,5 +834,16 @@ mod tests {
         assert_eq!(host_of("http://kiln.kiln.svc:7070").as_deref(), Some("kiln.kiln.svc"));
         assert_eq!(host_of("10.0.0.5:7071").as_deref(), Some("10.0.0.5"));
         assert_eq!(host_of("https://ci.example/x").as_deref(), Some("ci.example"));
+    }
+
+    #[test]
+    fn server_run_future_is_boxed_small_for_hyper_rt_shards() {
+        let fut = run(Config::default(), Shutdown::new());
+        let sz = std::mem::size_of_val(&fut);
+        // `server::run` takes `Config` by value (~5 KiB) and boxes `run_inner` behind a single
+        // heap-pinned pointer so it adds only pointer overhead rather than the ~96 KiB unboxed
+        // state machine on a 2 MiB hyper-rt shard stack in debug builds.
+        let ceiling = std::mem::size_of::<Config>().saturating_add(1024);
+        assert!(sz <= ceiling, "server::run future grew to {sz} bytes (ceiling {ceiling})");
     }
 }
