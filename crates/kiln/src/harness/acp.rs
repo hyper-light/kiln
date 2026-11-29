@@ -861,6 +861,7 @@ impl Acp {
     /// Antigravity's account's profile on this machine: agy's records of its turns are read there
     /// (agy-t3code A39, A40, A67).
     pub fn offer_profile(&mut self, dir: Option<String>) {
+        let dir = dir.filter(|d| !d.trim().is_empty());
         self.agy.turn.set_reads(dir.is_some());
         self.agy.profile = dir;
     }
@@ -917,7 +918,7 @@ impl Acp {
     /// The sign-in its account's usage limits are read with: Antigravity's, on this machine or in
     /// its microVM, the method it authenticates with (agy-t3code A52, A55; Google's own where kiln keeps none).
     fn quota(&self) -> Option<kiln_ci::agy::Method> {
-        if !self.agy() {
+        if !self.agy() || (!self.local && self.agy.profile.is_none()) {
             return None;
         }
         kiln_ci::agy::Method::parse(self.sign_in.as_deref().unwrap_or(kiln_ci::agy::Method::OauthPersonal.id()))
@@ -1451,11 +1452,12 @@ impl Acp {
             self.agy_looked(core, id, output);
         } else if job == AGY_GO_ON {
             self.agy_went_on(core, output);
-        } else if let Some(lands) = if self.agy.profile.is_some() || self.local {
-            super::agy_quota::lands_in(self.agy.profile.as_deref(), job)
-        } else {
-            super::agy_quota::lands_in(Some(""), job)
-        }
+        } else if !self.local && self.agy.profile.is_none() {
+            if job.starts_with(super::agy_quota::JOB) {
+                super::agy_quota::clear(core);
+            }
+            return;
+        } else if let Some(lands) = super::agy_quota::lands_in(self.agy.profile.as_deref(), job)
             && let Some(method) = self.quota()
         {
             super::agy_quota::landed(core, method, if lands { output } else { "" });
@@ -7396,6 +7398,55 @@ mod tests {
         // Feeding a read at generation 1 lands cleanly.
         a.run_done(&mut core, &format!("{}:1", crate::harness::agy_quota::JOB), Some(0), &serde_json::to_string(&read)?);
         assert_eq!(core.state.limits.len(), 1, "fresh read at isolated generation must land");
+        Ok(())
+    }
+
+    #[test]
+    fn rt3_container_and_unprofiled_isolated_acp_disable_quota_and_reject_host_completion() -> anyhow::Result<()> {
+        let now = crate::util::now_ms();
+        let w = kiln_ci::agy::quota::Window { id: "gemini-5h".into(), label: "Gemini · 5-hour".into(), kind: kiln_ci::agy::quota::Kind::Session, used_percent: 42.0, resets_at: None, minutes: Some(300) };
+        let host_read = serde_json::to_string(&kiln_ci::agy::quota::Limits::Read { checked_at: now, windows: vec![w], account: "host-acct".into() })?;
+
+        let specs = [
+            (
+                "container",
+                super::super::session::Spec {
+                    kind: "antigravity".into(),
+                    container: Some(super::super::session::InContainer { image: "kiln/agy:latest".into() }),
+                    ..Default::default()
+                },
+            ),
+            (
+                "unprofiled-microvm",
+                super::super::session::Spec {
+                    kind: "antigravity".into(),
+                    isolation: Some(super::super::session::Isolation::microvm()),
+                    ..Default::default()
+                },
+            ),
+        ];
+
+        for (label, spec) in specs {
+            let mut a = Acp::from_spec(&spec);
+            assert_eq!(a.quota(), None, "{label}: non-local session without isolated profile must return None from quota()");
+            let mut core = Core::new();
+            a.start(&mut core);
+            assert!(
+                !core.effects.iter().any(|e| matches!(e, Effect::AgyLimits { .. })),
+                "{label}: start() must never emit Effect::AgyLimits without isolated profile: {:?}",
+                core.effects
+            );
+            assert_eq!(core.state.inventory.limits, Known::Unsupported, "{label}: inventory limits must be Unsupported");
+            assert!(!a.check_limits(&mut core), "{label}: check_limits() must return false");
+
+            // Feeding a host `agy-limits:0` completion must NEVER populate limits into this session.
+            a.run_done(&mut core, &format!("{}:0", crate::harness::agy_quota::JOB), Some(0), &host_read);
+            assert!(core.state.limits.is_empty(), "{label}: host agy-limits:0 completion must be rejected");
+            assert_eq!(core.state.inventory.limits, Known::Unsupported, "{label}: inventory limits must stay Unsupported");
+
+            a.run_done(&mut core, crate::harness::agy_quota::JOB, Some(0), &host_read);
+            assert!(core.state.limits.is_empty(), "{label}: bare host agy-limits completion must be rejected");
+        }
         Ok(())
     }
 }

@@ -4413,21 +4413,30 @@ fn effects(s: &Arc<Session>, kind: &'static Kind, files: &Files, done: &crate::m
             }
             super::core::Effect::AgyLimits { method, fresh } => {
                 let tx = done.clone();
-                let profile_dir = {
+                let (non_local, profile_dir) = {
                     let spec = s.spec.lock();
-                    if spec.isolation.is_some() {
+                    let non_local = spec.isolation.is_some() || spec.container.is_some();
+                    let dir = if spec.isolation.is_some() && spec.container.is_none() {
                         homes_root.as_deref().and_then(|root| super::isolated::home::host_env_for(root, &spec)).and_then(|env| {
                             let state = env.iter().rev().find(|(k, _)| k == "XDG_STATE_HOME").map(|(_, v)| v.clone())?;
                             Some(kiln_ci::agy::Profile::of(kiln_ci::agy::Os::Linux, &format!("{state}/kiln"), kiln_ci::agy::ACCOUNT).dir)
                         })
                     } else {
                         None
-                    }
+                    };
+                    (non_local, dir)
                 };
-                crate::rt::spawn(async move {
-                    let (job, output) = super::agy_quota::answer_in(profile_dir.as_deref(), &method, fresh).await;
-                    let _ = tx.send(Done::Run { job, code: Some(0), output }).await;
-                });
+                if non_local && profile_dir.is_none() {
+                    let output = serde_json::to_string(&kiln_ci::agy::quota::Limits::failed(crate::util::now_ms())).unwrap_or_default();
+                    crate::rt::spawn(async move {
+                        let _ = tx.send(Done::Run { job: super::agy_quota::JOB.to_owned(), code: Some(0), output }).await;
+                    });
+                } else {
+                    crate::rt::spawn(async move {
+                        let (job, output) = super::agy_quota::answer_in(profile_dir.as_deref(), &method, fresh).await;
+                        let _ = tx.send(Done::Run { job, code: Some(0), output }).await;
+                    });
+                }
             }
         }
     }
