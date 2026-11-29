@@ -132,6 +132,22 @@ pub const MIGRATIONS: &[&str] = &[
     // 14: each former executor confirms its own durable admission fence independently of
     // the replicated head, which now belongs to the newly elected owner.
     "CREATE TABLE convo_local_owner_fence(session TEXT PRIMARY KEY, epoch INTEGER NOT NULL);",
+    // 15: Bugbash #15 monotonic tombstone table for permanently ended conversations so ended
+    // conversations can never resurrect across restarts, upgrades, feeds, or Raft replays.
+    "CREATE TABLE IF NOT EXISTS closed_sessions (
+        id TEXT PRIMARY KEY,
+        closed_at INTEGER NOT NULL,
+        closed_by TEXT NOT NULL DEFAULT '',
+        epoch INTEGER NOT NULL DEFAULT 0,
+        rev INTEGER NOT NULL DEFAULT 0
+    );
+    CREATE INDEX IF NOT EXISTS closed_sessions_by_rev ON closed_sessions (rev);
+    INSERT INTO closed_sessions (id, closed_at, closed_by, epoch, rev)
+    SELECT id, closed_at, COALESCE(machine, ''), epoch, rev FROM sessions WHERE closed_at IS NOT NULL
+    ON CONFLICT (id) DO UPDATE SET
+        closed_at = MIN(closed_sessions.closed_at, excluded.closed_at),
+        epoch = MAX(closed_sessions.epoch, excluded.epoch),
+        rev = MAX(closed_sessions.rev, excluded.rev);",
 
 ];
 
@@ -171,13 +187,24 @@ pub const SESSION_UPSERT: &str = "INSERT INTO sessions (id, info, meta, state, c
         updated_at = excluded.updated_at,
         epoch = MAX(excluded.epoch, sessions.epoch),
         rev = excluded.rev";
-/// It (re)started: it isn't closed.
-pub const SESSION_OPEN: &str = "UPDATE sessions SET closed_at = NULL WHERE id = ?1";
-pub const SESSION_CLOSE: &str = "UPDATE sessions SET closed_at = ?2, rev = ?3 WHERE id = ?1";
+/// Bugbash #15: strictly monotonic close on `sessions` (write-once `closed_at`; creates a
+/// minimal closed row if the session row has not been written yet so out-of-order closes stick).
+pub const SESSION_CLOSE: &str = "INSERT INTO sessions (id, updated_at, closed_at, epoch, rev) VALUES (?1, ?2, ?2, 0, ?3)
+    ON CONFLICT (id) DO UPDATE SET closed_at = COALESCE(sessions.closed_at, excluded.closed_at), rev = excluded.rev";
+/// Bugbash #15: strictly monotonic tombstone upsert in `closed_sessions`.
+pub const CLOSED_SESSION_UPSERT: &str = "INSERT INTO closed_sessions (id, closed_at, closed_by, epoch, rev) VALUES (?1, ?2, ?3, ?4, ?5)
+    ON CONFLICT (id) DO UPDATE SET
+        closed_at = MIN(closed_sessions.closed_at, excluded.closed_at),
+        closed_by = CASE WHEN closed_sessions.closed_by = '' THEN excluded.closed_by ELSE closed_sessions.closed_by END,
+        epoch = MAX(closed_sessions.epoch, excluded.epoch),
+        rev = MAX(closed_sessions.rev, excluded.rev)";
+pub const CLOSED_SESSION_GET: &str = "SELECT closed_at FROM closed_sessions WHERE id = ?1";
 pub const SESSION_GET: &str = "SELECT info, meta, state, changes, updated_at, closed_at FROM sessions WHERE id = ?1";
 pub const SESSION_EPOCH: &str = "SELECT epoch FROM sessions WHERE id = ?1";
 /// Sessions not ended, heard of since `?1` (unix ms).
 pub const SESSIONS_UNENDED: &str = "SELECT id, info, meta, state, machine FROM sessions WHERE closed_at IS NULL AND info IS NOT NULL AND updated_at >= ?1 ORDER BY updated_at";
+/// Sessions not ended, heard of since `?1` (unix ms), strictly excluding `closed_sessions` tombstones.
+pub const SESSIONS_UNENDED_TOMBSTONED: &str = "SELECT id, info, meta, state, machine FROM sessions WHERE closed_at IS NULL AND info IS NOT NULL AND updated_at >= ?1 AND NOT EXISTS (SELECT 1 FROM closed_sessions WHERE closed_sessions.id = sessions.id) ORDER BY updated_at";
 /// Sessions that ended after `(?1, ?2)` by close (unix ms) and id together, oldest first, `?3` at
 /// most: a page by keyset, so sessions that closed in one millisecond each come once.
 pub const SESSIONS_ENDED_AFTER: &str = "SELECT id, closed_at FROM sessions WHERE closed_at IS NOT NULL AND (closed_at > ?1 OR (closed_at = ?1 AND id > ?2)) ORDER BY closed_at, id LIMIT ?3";
@@ -322,9 +349,11 @@ pub const FEED_SESSIONS: &str = "SELECT id, info, meta, state, changes, updated_
 pub const FEED_EVENTS: &str = "SELECT session, id, seq, at, parent, by, kind, level, tool, status, text, body, rev FROM events WHERE rev > ?1 ORDER BY rev LIMIT ?2";
 pub const FEED_RECORDS: &str = "SELECT session, source, n, line_end, line, rev FROM records WHERE rev > ?1 ORDER BY rev LIMIT ?2";
 pub const FEED_DROPS: &str = "SELECT rev, session, what, source, n, at FROM drops WHERE rev > ?1 ORDER BY rev LIMIT ?2";
+pub const FEED_CLOSED: &str = "SELECT id, closed_at, epoch, rev FROM closed_sessions WHERE rev > ?1 ORDER BY rev LIMIT ?2";
 pub const VIEW_SESSIONS: &str = "SELECT id, info, meta, state, changes, updated_at, closed_at, epoch, rev, machine FROM sessions WHERE id = ?3 AND rev > ?1 ORDER BY rev LIMIT ?2";
 pub const VIEW_EVENTS: &str = "SELECT session, id, seq, at, parent, by, kind, level, tool, status, text, body, rev FROM events INDEXED BY events_by_session_rev WHERE session = ?3 AND rev > ?1 ORDER BY rev LIMIT ?2";
 pub const VIEW_DROPS: &str = "SELECT rev, session, what, source, n, at FROM drops INDEXED BY drops_by_session_rev WHERE session = ?3 AND rev > ?1 AND what != 'record' ORDER BY rev LIMIT ?2";
+pub const VIEW_CLOSED: &str = "SELECT id, closed_at, epoch, rev FROM closed_sessions WHERE id = ?3 AND rev > ?1 ORDER BY rev LIMIT ?2";
 pub const FEED_INBOX: &str = "SELECT session, family, key, value, rev FROM inbox WHERE rev > ?1 ORDER BY rev LIMIT ?2";
 /// The rest of one inbox commit a page of the feed cut short (its rows share its number).
 pub const FEED_INBOX_AT: &str = "SELECT session, family, key, value, rev FROM inbox WHERE rev = ?1";

@@ -10,7 +10,7 @@
 //!  ├─ sampler       server host metrics
 //!  ├─ retention     prune old runs + logs
 //!  ├─ discovery     multicast DNS: announce `_kiln._tcp.local.`, browse for other kiln instances
-//!  └─ local-agent   in-process agent over loopback QUIC (bare-metal mode)
+//!  └─ peer-node     in-process unified peer node (shared convo::raft, convo::store, P2P reach)
 //! ```
 
 use std::net::SocketAddr;
@@ -237,7 +237,7 @@ pub async fn run(cfg: Config, shutdown: Shutdown) -> anyhow::Result<()> {
         crate::fleet::charter::initialize(&hub, &manager).await?;
         hub.harness.bind_session_consensus(&manager)?;
         if let Some(group)=hub.store.group() {group.bind_liveness(manager.node_name(),manager.node_name())?;}
-        crate::convo::raft::set_server_global(Some(manager.clone()));
+        crate::convo::raft::set_global(Some(manager.clone()));
         let (out, h, sd) = (manager.outgoing(), hub.clone(), shutdown.clone());
         let (name, _) = manager.identity();
         crate::rt::spawn(async move {
@@ -246,16 +246,27 @@ pub async fn run(cfg: Config, shutdown: Shutdown) -> anyhow::Result<()> {
                     () = sd.cancelled().fuse() => break,
                     m = out.recv().fuse() => {
                         let Ok(m) = m else { break };
-                        let json = crate::convo::feed::encode(&crate::convo::feed::Msg::Raft {
-                            store: "server".into(), session: m.session.clone(), from: name.clone(),
-                        });
-                        let msg = crate::proto::ServerMsg::Convo { json, data: m.bytes };
-                        let sent = h.send_to_agent(&m.to_name, crate::proto::LANE_CONVO, &msg).await;
+                        // Unified PeerNode P2P transport FIRST: only send via `reach::node::global()`
+                        // when its authenticated peer identity matches `manager.node_name()`. Upgraded
+                        // servers retaining a legacy `"server"`/`"server-<uuid>"` WAL identity keep
+                        // routing over `LANE_CONVO` so receiving peers match `msg.from == node_id(from)`.
+                        let direct = crate::reach::node::global()
+                            .filter(|r| r.name() == name)
+                            .is_some_and(|r| r.send_convo_raft(&m.to_name, &m.session, m.bytes.clone(), m.is_snapshot));
+                        let sent = if direct {
+                            true
+                        } else {
+                            let json = crate::convo::feed::encode(&crate::convo::feed::Msg::Raft {
+                                store: "server".into(), session: m.session.clone(), from: name.clone(),
+                            });
+                            let msg = crate::proto::ServerMsg::Convo { json, data: m.bytes };
+                            h.send_to_agent(&m.to_name, crate::proto::LANE_CONVO, &msg).await
+                        };
                         if m.is_snapshot && (!sent || m.snapshot_last) { manager.report_snapshot(&m.session, &m.to_name, sent); }
                     }
                 }
             }
-            crate::convo::raft::set_server_global(None);
+            crate::convo::raft::set_global(None);
             let _ = crate::rt::blocking(move || manager.shutdown()).await;
         });
     }
@@ -560,7 +571,7 @@ pub async fn run(cfg: Config, shutdown: Shutdown) -> anyhow::Result<()> {
                 // Bound through std (SO_REUSEADDR: a restart rebinds at once despite TIME_WAIT,
                 // and a second server on the same port fails loudly), then adopted by hyper-rt.
                 let std_listener = std::net::TcpListener::bind(addr).with_context(|| format!("bind {addr}"))?;
-                let listener = hyper_rt::tcp::TcpListener::from_owned(hyper_rt::tcp::OwnedStream::from(std_listener), 128)
+                let listener = hyper_rt::tcp::TcpListener::from_owned(hyper_rt::tcp::OwnedStream::from(std_listener), crate::net::TCP_BACKLOG)
                     .map_err(|e| anyhow::anyhow!("adopt listener {addr}: {e}"))?;
                 tracing::info!(%addr, url = %hub.cfg.server.public_url, https = tls.is_some(), "HTTP listening (hyper-rt)");
                 let api = Arc::new(crate::api::Api { hub });
@@ -621,7 +632,7 @@ pub async fn run(cfg: Config, shutdown: Shutdown) -> anyhow::Result<()> {
             async move {
                 let addr: SocketAddr = listen.parse().with_context(|| format!("the registry's listen {listen}"))?;
                 let std_listener = std::net::TcpListener::bind(addr).with_context(|| format!("bind {addr}"))?;
-                let listener = hyper_rt::tcp::TcpListener::from_owned(hyper_rt::tcp::OwnedStream::from(std_listener), 128).map_err(|e| anyhow::anyhow!("adopt listener {addr}: {e}"))?;
+                let listener = hyper_rt::tcp::TcpListener::from_owned(hyper_rt::tcp::OwnedStream::from(std_listener), crate::net::TCP_BACKLOG).map_err(|e| anyhow::anyhow!("adopt listener {addr}: {e}"))?;
                 tracing::info!(%addr, mirror = prefix.as_deref().unwrap_or("-"), "the registry listening");
                 let only = Arc::new(crate::ci::registry::Only { hub, prefix });
                 // A burst of connections taken in turns, as the main listener's (goal 9, plan 01a1a87b2cec step 3).
@@ -669,7 +680,7 @@ pub async fn run(cfg: Config, shutdown: Shutdown) -> anyhow::Result<()> {
             async move {
                 let addr: SocketAddr = listen.parse().with_context(|| format!("[ci.oidc] listen {listen}"))?;
                 let std_listener = std::net::TcpListener::bind(addr).with_context(|| format!("bind {addr}"))?;
-                let listener = hyper_rt::tcp::TcpListener::from_owned(hyper_rt::tcp::OwnedStream::from(std_listener), 128).map_err(|e| anyhow::anyhow!("adopt listener {addr}: {e}"))?;
+                let listener = hyper_rt::tcp::TcpListener::from_owned(hyper_rt::tcp::OwnedStream::from(std_listener), crate::net::TCP_BACKLOG).map_err(|e| anyhow::anyhow!("adopt listener {addr}: {e}"))?;
                 tracing::info!(%addr, https = tls.is_some(), "the OIDC issuer listening");
                 let only = Arc::new(crate::ci::oidc::Only::new(hub));
                 // A burst of connections taken in turns, as the main listener's (goal 9, plan 01a1a87b2cec step 3).
@@ -742,10 +753,11 @@ pub async fn run(cfg: Config, shutdown: Shutdown) -> anyhow::Result<()> {
             // In-process local-agent shares the process with `kiln server`, which already holds `http_addr`.
             node_http: None,
         };
-        // `kiln workflow run`'s server stops its runner itself, once the runs it follows ended.
+        // Unified PeerNode execution role co-hosted in-process (shares this node's single
+        // `convo::raft::Manager`, `convo::store::Store`, and P2P `reach` mesh directly).
         let agent_down = if cfg.ci.local { shutdown.clone() } else { shutdown_child() };
         let local_hub = hub.clone();
-        sup::spawn(reg, "local-agent", shutdown.clone(), move || crate::agent::run_node(opts.clone(), agent_down.clone(), Some(local_hub.clone())));
+        sup::spawn(reg, "peer-node", shutdown.clone(), move || crate::agent::run_node(opts.clone(), agent_down.clone(), Some(local_hub.clone())));
     }
 
     tracing::info!(
@@ -769,11 +781,16 @@ pub async fn run(cfg: Config, shutdown: Shutdown) -> anyhow::Result<()> {
     // Sync's activity of the last few seconds, which it saves now and then.
     hub.sync.flush().await;
     // Flush every pending kept metadata file (`names.json`, `holders.json`, mirrors), commit all
-    // queued conversation store updates, and drain any pending SQLite group-commit writes before
-    // exiting so graceful restarts never drop recent conversations or state.
+    // queued conversation store updates, and drain pending SQLite group-commit writes FIRST.
+    // Only stop local harnesses when no handover holds them (`!local.is_held()`), synchronously
+    // flushing `local.json` via `stop_all()` without killing handed-over processes.
     crate::keep::flush().await;
     hub.harness.flush_convo().await;
     let _ = hub.store.flush_group();
+    if !hub.harness.local.is_held() {
+        let local = Arc::clone(&hub.harness.local);
+        let _ = crate::rt::blocking(move || local.stop_all()).await;
+    }
     // Lets the close frames go out and in-flight responses finish.
     crate::rt::sleep(Duration::from_millis(300)).await;
     Ok(())

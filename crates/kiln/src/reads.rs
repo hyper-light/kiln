@@ -415,6 +415,28 @@ pub fn runs_listed(c: &rusqlite::Connection) -> anyhow::Result<bytes::Bytes> {
     encode(&hosted(&list, &hosts)?)
 }
 
+/// Verify an unrestricted owner Bearer PAT (`kiln_pat_…`) directly against this node's locally
+/// replicated cluster SQLite store (`tokens` table), avoiding central `/api/cluster/owner` round
+/// trips when the replica is confirmed fresh. Non-PAT tokens are rejected before hashing or I/O.
+pub async fn verify_local_owner_pat(store: &Store, token: &str, now_unix: i64) -> Option<String> {
+    use rusqlite::OptionalExtension as _;
+    if !token.starts_with(crate::authz::gate::PAT_PREFIX) {
+        return None;
+    }
+    let token_hash = crate::util::sha256_hex(token.as_bytes());
+    store
+        .read(move |c| {
+            let mut stmt = c.prepare_cached(
+                "SELECT scopes FROM tokens WHERE hash = ?1 AND kind = 'pat' AND principal = 'owner' AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > ?2) LIMIT 1",
+            )?;
+            let row: Option<String> = stmt.query_row(rusqlite::params![token_hash, now_unix], |r| r.get(0)).optional()?;
+            Ok(row)
+        })
+        .await
+        .ok()
+        .flatten()
+}
+
 /// Whether a replica answers `GET` of this route (its path's segments).
 pub fn answers(segments: &[&str]) -> bool {
     matches!(
@@ -525,5 +547,38 @@ pub async fn answer(store: &Store, segments: &[&str], q: &HashMap<String, String
             tracing::debug!(error = %format!("{e:#}"), "a read the replica couldn't answer");
             None
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn p0_1_verify_local_owner_pat_requires_pat_prefix_and_rejects_revoked() -> anyhow::Result<()> {
+        crate::rt::block_on(async {
+            let dir = tempfile::tempdir()?;
+            let db_path = dir.path().join("kiln.db");
+            let store = Store::open(&db_path)?;
+            let now = crate::util::now_unix();
+            let scopes = r#"{"grants":[{"what":"owner","scope":{"kind":"server"},"deny":false}]}"#;
+            let active = "kiln_pat_active_secret";
+            let revoked = "kiln_pat_revoked_secret";
+            let not_pat = "admin_raw_secret";
+            {
+                let conn = rusqlite::Connection::open(&db_path)?;
+                for (tok, rev_at) in [(active, None), (revoked, Some(now - 1)), (not_pat, None)] {
+                    let hash = crate::util::sha256_hex(tok.as_bytes());
+                    conn.execute(
+                        "INSERT INTO tokens (id, kind, principal, hash, scopes, created_at, revoked_at) VALUES (?1, 'pat', 'owner', ?2, ?3, ?4, ?5)",
+                        rusqlite::params![hash, hash, scopes, now - 10, rev_at],
+                    )?;
+                }
+            }
+            assert!(verify_local_owner_pat(&store, active, now).await.is_some(), "active owner kiln_pat_ must pass");
+            assert!(verify_local_owner_pat(&store, revoked, now).await.is_none(), "revoked owner kiln_pat_ must be rejected");
+            assert!(verify_local_owner_pat(&store, not_pat, now).await.is_none(), "non-kiln_pat_ token must be rejected before lookup");
+            Ok(())
+        })
     }
 }

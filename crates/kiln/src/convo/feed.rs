@@ -539,7 +539,9 @@ async fn ship(store: Store, rx: crate::memory::queue::Receiver<Link>, commits: s
             // How far its store had grown as this read began: what's committed after is the next read's.
             let read_at = store.grown();
             let began = Instant::now();
-            let mut batch = match crate::rt::blocking(move || s.changes_as(from, BATCH_BYTES, kept, inbox)).await {
+            let is_restore = through.is_some();
+            let skip_raft = !is_restore && crate::convo::raft::global().is_some();
+            let mut batch = match crate::rt::blocking(move || read_feed_batch(&s, from, BATCH_BYTES, kept, inbox, skip_raft)).await {
                 Ok(Ok(b)) => {
                     retry = None;
                     b
@@ -551,7 +553,7 @@ async fn ship(store: Store, rx: crate::memory::queue::Receiver<Link>, commits: s
                     break;
                 }
             };
-            if batch.rows.is_empty() {
+            if batch.rows.is_empty() && batch.upto <= st.sent {
                 // All it had is read: at its store's tip, nothing behind.
                 (behind, catching_up, grown_at) = (false, false, read_at);
                 break;
@@ -618,6 +620,43 @@ async fn ship(store: Store, rx: crate::memory::queue::Receiver<Link>, commits: s
             st.flight.push_back((from, upto));
             stats.sent(upto, rows, bytes, st.flight.len());
         }
+    }
+}
+
+/// Read the next feed batch from `s` starting at `from`. When `skip_raft_managed` is true,
+/// strips non-close rows belonging to sessions already replicated via `convo::raft` while
+/// coalescing consecutive all-skipped ranges into a single cursor-advance `Changes { upto, rows: [] }`
+/// so the server advances `peers` atomically and never enters a `from != have` rewind livelock.
+fn read_feed_batch(s: &Store, from: u64, max_bytes: usize, kept: bool, inbox: bool, skip_raft_managed: bool) -> anyhow::Result<Changes> {
+    if !skip_raft_managed {
+        return s.changes_as(from, max_bytes, kept, inbox);
+    }
+    let mut cursor = from;
+    let mut raft_cache: HashMap<String, bool> = HashMap::new();
+    loop {
+        let mut b = s.changes_as(cursor, max_bytes, kept, inbox)?;
+        if b.rows.is_empty() {
+            return Ok(Changes { rows: Vec::new(), upto: b.upto.max(cursor) });
+        }
+        b.rows.retain(|c| {
+            if matches!(c.row, super::rows::Row::Closed { .. }) {
+                return true;
+            }
+            let sid = c.row.session();
+            let managed = match raft_cache.get(sid) {
+                Some(&m) => m,
+                None => {
+                    let m = s.has_raft_projection(sid).unwrap_or(false);
+                    raft_cache.insert(sid.to_owned(), m);
+                    m
+                }
+            };
+            !managed
+        });
+        if !b.rows.is_empty() || b.upto <= cursor {
+            return Ok(b);
+        }
+        cursor = b.upto;
     }
 }
 
@@ -2098,6 +2137,68 @@ mod tests {
             brotli::BrotliDecompress(&mut zip(&json)?.as_slice(), &mut back)?;
             anyhow::ensure!(back == json, "{len} bytes came back as {}", back.len());
         }
+        Ok(())
+    }
+
+    /// P0-6: skipping Raft-managed session rows in `convo::feed` advances the server's `peers`
+    /// cursor via an empty cursor-advance batch without triggering a `from != have` rewind loop,
+    /// and delivers subsequent `Row::Closed` tombstones cleanly.
+    #[test]
+    fn skipping_raft_managed_rows_advances_cursor_and_delivers_closed_tombstone_without_rewind() -> anyhow::Result<()> {
+        use super::super::rows::Row;
+        let (_r, runner) = super::super::store::scratch()?;
+        let (_s, server) = super::super::store::scratch()?;
+        let mut partial = HashMap::new();
+        let hello = took(&server, &mut partial, 7, "box", Brings::TheirMachine, &encode(&Msg::Hello { store: runner.id().to_owned(), restore: false }), Vec::new(), &Restores::default(), None);
+        let Some(Msg::From { mut rev, zip, kept, .. }) = hello.into_iter().next() else { anyhow::bail!("no answer to hello") };
+        let told = Some(rev);
+
+        // 1. Write Raft-managed session rows on runner (mark session in `convo_raft_state`).
+        runner.begin_raft_projection("sess-raft", 0)?;
+        runner.replace_raft_rows_with_origin(
+            "sess-raft",
+            1,
+            1,
+            vec![
+                Row::Session { session: "sess-raft".into(), info: Some(r#"{"id":"sess-raft"}"#.into()), meta: None, state: None, changes: None, epoch: Some(1), open: true, at: 100 },
+                super::super::rows::of("sess-raft", &said("ev-1", 1, "replicated via raft"), 101).into_iter().next().ok_or_else(|| anyhow::anyhow!("missing event"))?,
+            ],
+            1,
+            None,
+            false,
+        )?;
+        runner.sync()?;
+
+        // First feed pass: Raft-managed rows are stripped, returning an empty cursor-advance batch.
+        let skipped = read_feed_batch(&runner, rev, 64 << 10, kept, true, true)?;
+        anyhow::ensure!(skipped.rows.is_empty() && skipped.upto > rev, "expected empty cursor-advance batch: {skipped:?}");
+        let mut answer = Vec::new();
+        for (m, data) in parts(runner.id(), rev, &skipped, zip, told)? {
+            answer = took(&server, &mut partial, 7, "box", Brings::TheirMachine, &encode(&m), data, &Restores::default(), None);
+        }
+        match answer.first() {
+            Some(Msg::Ack { rev: r, .. }) if *r == skipped.upto => rev = *r,
+            other => anyhow::bail!("expected Ack advancing cursor without rewind, got {other:?}"),
+        }
+
+        // 2. Now close the Raft-managed session and write a non-Raft row after it.
+        runner.put(vec![Row::Closed { session: "sess-raft".into(), at: 500 }]);
+        runner.send("sess-plain", &said("p1", 1, "non-raft message"));
+        runner.sync()?;
+
+        let next = read_feed_batch(&runner, rev, 64 << 10, kept, true, true)?;
+        anyhow::ensure!(next.rows.iter().any(|c| matches!(&c.row, Row::Closed { session, .. } if session == "sess-raft")), "expected Row::Closed tombstone in next batch: {next:?}");
+        anyhow::ensure!(next.rows.iter().any(|c| c.row.session() == "sess-plain"), "expected non-Raft row in next batch");
+        let mut answer = Vec::new();
+        for (m, data) in parts(runner.id(), rev, &next, zip, told)? {
+            answer = took(&server, &mut partial, 7, "box", Brings::TheirMachine, &encode(&m), data, &Restores::default(), None);
+        }
+        match answer.first() {
+            Some(Msg::Ack { rev: r, .. }) if *r == next.upto => {}
+            other => anyhow::bail!("expected Ack delivering tombstone without rewind, got {other:?}"),
+        }
+        anyhow::ensure!(server.is_closed_committed("sess-raft")?, "server must hold delivered Row::Closed tombstone");
+        anyhow::ensure!(server.kept("sess-plain", 10)?.is_some_and(|k| k.events.len() == 1), "server must hold non-Raft session row");
         Ok(())
     }
 }

@@ -924,13 +924,13 @@ async fn changes(cx: Cx, v: Value) -> Out {
             }
         }
         None => {
-            let mut out = Vec::new();
+            let mut visible = Vec::new();
             for r in crate::workspace::change::all(&cx.hub).await {
                 if cx.hub.harness.info(&r.agent).is_none() || lineage::may_see(&cx.hub, &cx.caller, &r.agent).await.is_ok() {
-                    out.push(crate::workspace::change::shown(&crate::workspace::change::fresh(&cx.hub, r).await));
+                    visible.push(r);
                 }
             }
-            out
+            crate::workspace::change::fresh_all(&cx.hub, visible).await.iter().map(crate::workspace::change::shown).collect()
         }
     };
     Ok(json!({"changes": list}))

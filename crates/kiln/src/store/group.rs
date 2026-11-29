@@ -41,7 +41,7 @@
 use std::collections::{BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::task::{Wake, Waker};
 use std::thread::{self, JoinHandle, Thread};
@@ -378,6 +378,11 @@ enum Request {
     Step(Box<Message>),
     /// The learners the group should have (the server's: the runners that hold a replica).
     Learners(BTreeSet<u64>),
+    /// Opt-in gate for P3 multi-voter promotion (only enabled once peer-to-peer cluster Raft
+    /// transport carries arbitrary voter-to-voter frames rather than the star `AgentMsg::Cluster` link).
+    MultiVoter(bool),
+    /// Linearizable quorum ReadIndex lease confirmation for P4 singletons.
+    ConfirmLease(mpsc::SyncSender<bool>),
     /// A member no link reaches now: the group stops sending it entries until it answers again.
     Unreachable(u64),
     /// Prompt the leader to heartbeat learners immediately (e.g. on runner connect/reconnect or ReadIndex Ask).
@@ -400,6 +405,10 @@ impl Wake for Unpark {
         self.0.unpark();
     }
 }
+
+/// Minimum odd voter quorum for P3 multi-voter fault tolerance (`2f + 1` with `f = 1`).
+/// Fleets with `< 3` peers remain 1-voter so a single peer outage never loses quorum.
+pub const CLUSTER_MIN_VOTERS: usize = 3;
 
 /// The group: its thread, which owns the log and the replica.
 pub struct Group {
@@ -425,6 +434,14 @@ pub struct Group {
     /// The group's term while this member leads (the server's), else 0: the CI engine's epoch
     /// (docs/ci.md W05-R25). Every open campaigns, so each raises it.
     term: Arc<AtomicU64>,
+    /// True while this member is the committed cluster Raft leader (drives P4 leased singletons).
+    leading: Arc<AtomicBool>,
+    /// Current committed voter count (`1` = sole voter, `>= 3` = multi-voter quorum).
+    voter_count: Arc<AtomicU64>,
+    /// Monotonic `shard_clock_ns` of the most recent quorum confirmation (ReadIndex or quorum commit).
+    lease_confirmed_ns: Arc<AtomicU64>,
+    /// Derived quorum freshness window (nanoseconds), sourced from the replica's election span.
+    lease_window_ns: Arc<AtomicU64>,
     /// The leaves of the entries it applied, which checkpoints of the log run over.
     leaves: Arc<Mutex<Leaves>>,
     /// The learners out of step now (the server's): dropped, and probed until they answer.
@@ -532,8 +549,17 @@ impl Group {
         let log_start = Arc::new(AtomicU64::new(0));
         let stopped = Arc::new(Mutex::new(None));
         let term = Arc::new(AtomicU64::new(0));
+        let leading = Arc::new(AtomicBool::new(false));
+        let voter_count = Arc::new(AtomicU64::new(1));
+        let lease_confirmed_ns = Arc::new(AtomicU64::new(0));
+        let default_election_ns = u64::try_from(
+            crate::sync::group::TICK.saturating_mul(u32::try_from(crate::sync::group::BEAT * 3).unwrap_or(u32::MAX)).as_nanos(),
+        )
+        .unwrap_or(u64::MAX);
+        let lease_window_ns = Arc::new(AtomicU64::new(default_election_ns));
         let (away, log_reads) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)));
-        let (applied2, applied_notify2, point2, log_start2, stopped2, term2) = (applied.clone(), applied_notify.clone(), point.clone(), log_start.clone(), stopped.clone(), term.clone());
+        let (applied2, applied_notify2, point2, log_start2, stopped2, term2, leading2) = (applied.clone(), applied_notify.clone(), point.clone(), log_start.clone(), stopped.clone(), term.clone(), leading.clone());
+        let (voter_count2, lease_confirmed_ns2, lease_window_ns2) = (voter_count.clone(), lease_confirmed_ns.clone(), lease_window_ns.clone());
         let (away2, log_reads2) = (away.clone(), log_reads.clone());
         let join = thread::Builder::new()
             .name("kiln-cluster".into())
@@ -556,6 +582,7 @@ impl Group {
                     waker,
                     rx,
                     pending: std::collections::HashMap::new(),
+                    pending_reads: std::collections::HashMap::new(),
                     next: 1,
                     membership: None,
                     evidence: Arc::default(),
@@ -569,6 +596,12 @@ impl Group {
                     log_start: log_start2,
                     stopped: stopped2,
                     term: term2,
+                    leading: leading2,
+                    voter_count: voter_count2,
+                    lease_confirmed_ns: lease_confirmed_ns2,
+                    lease_window_ns: lease_window_ns2,
+                    last_quorum_commit: 0,
+                    multi_voter: false,
                     outgoing: out_tx,
                     server: !learner,
                     wanted: None,
@@ -588,7 +621,7 @@ impl Group {
             Ok(Err(e)) => return Err(e),
             Err(_) => return Err(failed(anyhow::anyhow!("the cluster group didn't start within 60 s"))),
         }
-        Ok(Group { liveness_binding: Mutex::default(), tx, thread, join: Some(join), seq, applied, applied_notify, point, log_start, outgoing, stopped, leaves, away, log_reads, term })
+        Ok(Group { liveness_binding: Mutex::default(), tx, thread, join: Some(join), seq, applied, applied_notify, point, log_start, outgoing, stopped, leaves, away, log_reads, term, leading, voter_count, lease_confirmed_ns, lease_window_ns })
     }
 
     /// Bind the fixed WAL voter to its physical, authenticated bootstrap identity.
@@ -684,10 +717,70 @@ impl Group {
     }
 
     /// The learners the group should have: each runner holding a replica (the server's member).
+    /// Learners stay non-voting by default on the star `AgentMsg::Cluster` link; P3 multi-voter
+    /// promotion activates only when [`Self::set_multi_voter`] is explicitly enabled over a
+    /// peer-to-peer cluster Raft transport.
     pub fn learners(&self, members: BTreeSet<u64>) {
         if self.tx.try_send(Request::Learners(members)).is_ok() {
             self.thread.unpark();
         }
+    }
+
+    /// Enable or disable P3 automatic 3-voter promotion via `ConfChangeV2`.
+    /// Must only be enabled when peer-to-peer cluster Raft message routing delivers frames
+    /// between any pair of voters (not star-only `AgentMsg::Cluster` to `SERVER = 1`).
+    pub fn set_multi_voter(&self, enabled: bool) {
+        if self.tx.try_send(Request::MultiVoter(enabled)).is_ok() {
+            self.thread.unpark();
+        }
+    }
+
+    /// Current committed cluster Raft voting members (P3).
+    pub fn voters(&self) -> Vec<u64> {
+        self.point.lock().1.voters.clone()
+    }
+
+    /// Whether this peer node is currently the committed cluster Raft leader (P3/P4).
+    pub fn is_leader(&self) -> bool {
+        self.leading.load(Ordering::Acquire)
+    }
+
+    /// P4 leased singleton gate: returns true iff this node holds active cluster Raft leadership
+    /// backed by a recent quorum confirmation within the group's derived election span (never a
+    /// stale partitioned local `is_leader()` flag).
+    pub fn holds_singleton_lease(&self) -> bool {
+        if !self.is_leader() || self.stopped.lock().is_some() {
+            return false;
+        }
+        let confirmed = self.lease_confirmed_ns.load(Ordering::Acquire);
+        if confirmed == 0 {
+            return false;
+        }
+        if self.voter_count.load(Ordering::Acquire) <= 1 {
+            return true;
+        }
+        let now = hyper_rt::machine::clock::shard_clock_ns();
+        let window = self.lease_window_ns.load(Ordering::Acquire);
+        now.saturating_sub(confirmed) <= window
+    }
+
+    /// Actively confirm cluster Raft leadership via a linearizable quorum `ReadIndex` round,
+    /// refreshing the P4 singleton lease timestamp on success.
+    pub fn confirm_singleton_lease(&self, within: Duration) -> bool {
+        if !self.is_leader() || self.stopped.lock().is_some() {
+            return false;
+        }
+        let (reply, answer) = mpsc::sync_channel(1);
+        if self.tx.try_send(Request::ConfirmLease(reply)).is_err() {
+            return false;
+        }
+        self.thread.unpark();
+        matches!(answer.recv_timeout(within), Ok(true))
+    }
+
+    /// Current monotonic singleton lease epoch (the committed cluster Raft term while leasing).
+    pub fn singleton_epoch(&self) -> Option<u64> {
+        self.holds_singleton_lease().then(|| self.term.load(Ordering::Acquire))
     }
 
     /// A member no link reaches now (its runner is away).
@@ -866,6 +959,15 @@ impl Held {
     }
 }
 
+/// Membership transition step in flight during [`Driver::reconcile`].
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ConfStep {
+    AddLearner,
+    Remove,
+    PromoteVoter,
+    DemoteLearner,
+}
+
 struct Driver {
     replica: Member,
     // Kept open for as long as the replica writes to it.
@@ -874,6 +976,8 @@ struct Driver {
     rx: mpsc::Receiver<Request>,
     /// Proposals answered once applied: the barrier and flushes.
     pending: std::collections::HashMap<u64, mpsc::SyncSender<Result<(), String>>>,
+    /// Quorum ReadIndex lease confirmations waiting on `out.reads`.
+    pending_reads: std::collections::HashMap<u64, mpsc::SyncSender<bool>>,
     next: u64,
     membership: Option<crate::convo::liveness::Membership>,
     evidence: Arc<Mutex<crate::convo::liveness::Inbox>>,
@@ -898,12 +1002,24 @@ struct Driver {
     stopped: Arc<Mutex<Option<String>>>,
     /// Its term while it leads, for [`Group::term`].
     term: Arc<AtomicU64>,
+    /// Whether this member currently leads the cluster group, for [`Group::is_leader`].
+    leading: Arc<AtomicBool>,
+    /// Current committed voter count.
+    voter_count: Arc<AtomicU64>,
+    /// Monotonic `shard_clock_ns` of the latest quorum confirmation (ReadIndex or quorum commit).
+    lease_confirmed_ns: Arc<AtomicU64>,
+    /// Derived quorum freshness window (nanoseconds).
+    lease_window_ns: Arc<AtomicU64>,
+    /// Highest durable commit index observed while leading (tracks multi-voter quorum progress).
+    last_quorum_commit: u64,
+    /// Explicit opt-in for P3 multi-voter promotion (default false on star `AgentMsg::Cluster`).
+    multi_voter: bool,
     /// The server's member (the group's leader), or a runner's learner.
     server: bool,
     /// The learners the group should have, once the server has said.
     wanted: Option<BTreeSet<u64>>,
-    /// A change of learners under way: the learner, added or not, and when it was proposed.
-    changing: Option<(u64, bool, Instant)>,
+    /// A membership change under way: `(member, desired_kind, proposed_at)`.
+    changing: Option<(u64, ConfStep, Instant)>,
 
     /// Writes' parts and barriers waiting for room in the log, in order.
     held: Held,
@@ -961,6 +1077,23 @@ impl Driver {
                         }
                     }
                     Request::Learners(members) => self.wanted = Some(members),
+                    Request::MultiVoter(enabled) => self.multi_voter = enabled,
+                    Request::ConfirmLease(reply) => {
+                        if !self.replica.is_leader() || self.broken.is_some() {
+                            let _ = reply.send(false);
+                        } else {
+                            let id = self.next;
+                            self.next = self.next.wrapping_add(1);
+                            match self.replica.read(id.to_le_bytes().to_vec()) {
+                                Ok(()) => {
+                                    self.pending_reads.insert(id, reply);
+                                }
+                                Err(_) => {
+                                    let _ = reply.send(false);
+                                }
+                            }
+                        }
+                    }
                     Request::Unreachable(member) => {
                         self.replica.report_unreachable(member).ok();
                     }
@@ -1012,6 +1145,11 @@ impl Driver {
                 for (_, reply) in self.pending.drain() {
                     reply.send(Err(format!("the cluster group failed: {e:#}"))).ok();
                 }
+                for (_, reply) in self.pending_reads.drain() {
+                    reply.send(false).ok();
+                }
+                self.leading.store(false, Ordering::Release);
+                self.lease_confirmed_ns.store(0, Ordering::Release);
                 self.broken = Some(format!("{e:#}"));
                 *self.stopped.lock() = Some(format!("{e:#}"));
                 for what in self.held.give_up() {
@@ -1025,6 +1163,9 @@ impl Driver {
                         Request::Flush(reply) => {
                             reply.send(Err(format!("the cluster group failed: {e:#}"))).ok();
                         }
+                        Request::ConfirmLease(reply) => {
+                            reply.send(false).ok();
+                        }
                         Request::Stop => return,
                         _ => {}
                     }
@@ -1032,15 +1173,32 @@ impl Driver {
                 return;
             }
             let was_changing = self.changing;
-            if self.server {
-                self.reconcile();
-
+            let is_leader = self.replica.is_leader();
+            let voters_len = u64::try_from(self.replica.configuration().voters.len()).unwrap_or(u64::MAX);
+            self.voter_count.store(voters_len, Ordering::Release);
+            if let Some(span) = self.membership.as_ref().and_then(|m| m.election()) {
+                self.lease_window_ns.store(u64::try_from(span.as_nanos()).unwrap_or(u64::MAX), Ordering::Release);
+            }
+            self.leading.store(is_leader, Ordering::Release);
+            if is_leader {
                 // A new term while it leads (a leader again, elected anew): the CI engine's next
                 // epoch (docs/ci.md W05-R25).
-                if self.replica.is_leader() {
-                    self.term.fetch_max(self.replica.term(), Ordering::SeqCst);
+                self.term.fetch_max(self.replica.term(), Ordering::SeqCst);
+                let committed = self.replica.durable_commit();
+                if voters_len <= 1 || committed > self.last_quorum_commit {
+                    self.last_quorum_commit = committed;
+                    self.lease_confirmed_ns.store(self.now(), Ordering::Release);
                 }
                 self.away.store(kiln_obs::group::away(&self.replica), Ordering::Relaxed);
+                self.reconcile();
+            } else {
+                self.lease_confirmed_ns.store(0, Ordering::Release);
+                for (_, reply) in self.pending_reads.drain() {
+                    let _ = reply.send(false);
+                }
+                if self.server {
+                    self.away.store(kiln_obs::group::away(&self.replica), Ordering::Relaxed);
+                }
             }
             self.log_reads.store(self.replica.log().handle().asked(), Ordering::Relaxed);
             if let Ok((start, _)) = self.replica.log_mut().bounds() {
@@ -1075,7 +1233,14 @@ impl Driver {
     /// of its own) applies, and with it everything before (the log's writes kiln.db didn't hold),
     /// so the store serves what's committed.
     fn lead(&mut self) -> anyhow::Result<()> {
-        anyhow::ensure!(self.replica.configuration().voters.as_slice() == [self.replica.id()], "database startup requires its established sole voter");
+        let voters = self.replica.configuration().voters.clone();
+        anyhow::ensure!(voters.contains(&self.replica.id()), "database startup requires this node to be a cluster voter");
+        if voters.as_slice() != [self.replica.id()] {
+            // P3 multi-voter restart: drive the replica cleanly so peers can complete election
+            // once connected without demanding sole-voter self-election before peers arrive.
+            self.drive()?;
+            return Ok(());
+        }
         self.replica.campaign().map_err(|e| anyhow::anyhow!("campaigning: {e:?}"))?;
         let until = Instant::now() + Duration::from_secs(30);
         loop {
@@ -1088,6 +1253,9 @@ impl Driver {
         if !self.replica.is_leader() {
             bail!("the cluster group's sole voter didn't elect itself");
         }
+        self.leading.store(true, Ordering::Release);
+        self.voter_count.store(1, Ordering::Release);
+        self.lease_confirmed_ns.store(self.now(), Ordering::Release);
         let (reply, answer) = mpsc::sync_channel(1);
         self.barrier(reply);
         self.settle()?;
@@ -1123,24 +1291,80 @@ impl Driver {
         }
     }
 
-    /// Brings the group's learners to those wanted, one change at a time.
+    /// Brings the cluster group's membership to `wanted`, one joint-consensus change at a time:
+    /// 1. Enrolls new peers as learners so they catch up via snapshot/log first.
+    /// 2. Removes departed learners/non-self voters.
+    /// 3. P3 multi-voter promotion: when total fleet size (`self + wanted`) is `>= CLUSTER_MIN_VOTERS`
+    ///    (3), automatically promotes caught-up learners to form an odd voting quorum (`3`), while
+    ///    keeping 1–2 node fleets as 1-voter so a single peer outage never loses quorum.
     fn reconcile(&mut self) {
+        if !self.replica.is_leader() {
+            return;
+        }
         let Some(wanted) = &self.wanted else { return };
         let conf = self.replica.configuration();
-        if let Some((member, add, at)) = self.changing {
-            let done = conf.learners.contains(&member) == add;
-            if !done && self.membership.as_ref().and_then(|m|m.election()).is_none_or(|span|at.elapsed()<span) {
+        if !conf.voters_outgoing.is_empty() {
+            return;
+        }
+        if let Some((member, step, at)) = self.changing {
+            let done = match step {
+                ConfStep::AddLearner => conf.learners.contains(&member) || conf.voters.contains(&member),
+                ConfStep::Remove => !conf.learners.contains(&member) && !conf.voters.contains(&member),
+                ConfStep::PromoteVoter => conf.voters.contains(&member),
+                ConfStep::DemoteLearner => conf.learners.contains(&member) && !conf.voters.contains(&member),
+            };
+            if !done && self.membership.as_ref().and_then(|m| m.election()).is_none_or(|span| at.elapsed() < span) {
                 return;
             }
             self.changing = None;
         }
-        let have: BTreeSet<u64> = conf.learners.iter().copied().collect();
-        let change = wanted.difference(&have).next().map(|m| (*m, true)).or_else(|| have.difference(wanted).next().map(|m| (*m, false)));
-        if let Some((member, add)) = change
-            && self.replica.change(Vec::new(), &crate::sync::group::learner(member, add)).is_ok()
+        let me = self.replica.id();
+        let learners: BTreeSet<u64> = conf.learners.iter().copied().collect();
+        let voters: BTreeSet<u64> = conf.voters.iter().copied().collect();
+        let known: BTreeSet<u64> = learners.union(&voters).copied().collect();
+
+        // 1. Add missing wanted members as learners first.
+        if let Some(&member) = wanted.difference(&known).next() {
+            if self.replica.change(Vec::new(), &crate::sync::group::learner(member, true)).is_ok() {
+                tracing::info!(member, "cluster group adding learner");
+                self.changing = Some((member, ConfStep::AddLearner, Instant::now()));
+            }
+            return;
+        }
+        // 2. Remove departed learners or departed non-self voters.
+        if let Some(&member) = learners.difference(wanted).next() {
+            if self.replica.change(Vec::new(), &crate::sync::group::learner(member, false)).is_ok() {
+                tracing::info!(member, "cluster group removing learner");
+                self.changing = Some((member, ConfStep::Remove, Instant::now()));
+            }
+            return;
+        }
+        if let Some(member) = voters.iter().copied().find(|&m| m != me && !wanted.contains(&m)) {
+            if self.replica.change(Vec::new(), &crate::sync::group::learner(member, false)).is_ok() {
+                tracing::info!(member, "cluster group removing departed voter");
+                self.changing = Some((member, ConfStep::Remove, Instant::now()));
+            }
+            return;
+        }
+        // 3. P3 odd multi-voter quorum: gated behind explicit `multi_voter` opt-in (enabled only
+        //    when peer-to-peer cluster Raft transport carries voter-to-voter messages, never on
+        //    the star-only `AgentMsg::Cluster` link). When enabled, promote caught-up learners to
+        //    3 voters on >= 3-peer fleets; 1–2 node fleets always stay 1-voter.
+        let total_peers = 1 + wanted.iter().filter(|&&m| m != me).count();
+        let target_voters = if self.multi_voter && total_peers >= CLUSTER_MIN_VOTERS { CLUSTER_MIN_VOTERS } else { 1 };
+        if voters.len() < target_voters {
+            if let Some(member) = learners.iter().copied().find(|&m| wanted.contains(&m) && self.replica.caught_up(m))
+                && self.replica.change(Vec::new(), &crate::sync::group::voter(member, true)).is_ok()
+            {
+                tracing::info!(member, voters = voters.len() + 1, target_voters, "cluster group promoting caught-up learner to voter (P3)");
+                self.changing = Some((member, ConfStep::PromoteVoter, Instant::now()));
+            }
+        } else if voters.len() > target_voters
+            && let Some(member) = voters.iter().copied().rev().find(|&m| m != me)
+            && self.replica.change(Vec::new(), &crate::sync::group::voter(member, false)).is_ok()
         {
-            tracing::info!(member, add, "the cluster group's learners change");
-            self.changing = Some((member, add, Instant::now()));
+            tracing::info!(member, voters = voters.len() - 1, target_voters, "cluster group demoting voter to learner on fleet shrink");
+            self.changing = Some((member, ConfStep::DemoteLearner, Instant::now()));
         }
     }
 
@@ -1169,9 +1393,12 @@ impl Driver {
         self.propose_held();
     }
 
-    /// Offers the log what's held, oldest first, while it has room ([`Held`]), and says what it
-    /// refused for good.
+    /// Offers the log what's held, oldest first, while this member leads and has room ([`Held`]),
+    /// keeping writes safely buffered across a multi-voter restart election until leadership holds.
     fn propose_held(&mut self) {
+        if !self.replica.is_leader() {
+            return;
+        }
         for (what, why) in self.held.drain(&mut self.replica) {
             self.refused(what, &why);
         }
@@ -1234,6 +1461,15 @@ impl Driver {
             for (id, result) in out.answers.drain(..) {
                 if let Some(reply) = self.pending.remove(&id) {
                     reply.send(result).ok();
+                }
+            }
+            for (ctx, _index) in out.reads.drain(..) {
+                self.lease_confirmed_ns.store(self.now(), Ordering::Release);
+                if let Ok(bytes) = <[u8; 8]>::try_from(ctx.as_slice()) {
+                    let id = u64::from_le_bytes(bytes);
+                    if let Some(reply) = self.pending_reads.remove(&id) {
+                        reply.send(true).ok();
+                    }
                 }
             }
             for m in out.messages.drain(..) {
@@ -2944,6 +3180,102 @@ mod tests {
             until("both saying they applied past the changed entry", || Ok(g.standing().1 > changed && learner.standing().1 > changed))?;
             let applied = g.standing().1.min(learner.standing().1);
             anyhow::ensure!(g.digest(changed, applied) == learner.digest(changed, applied), "a checkpoint after the changed entry holds");
+            Ok(())
+        })();
+        done.store(true, Ordering::SeqCst);
+        links.join().ok();
+        checked
+    }
+
+    /// Cluster Raft P3 & P4: by default (star transport) 3-node fleets stay 1-voter so restarts
+    /// never brick; once `set_multi_voter(true)` is enabled over peer-to-peer links, a >=3-node
+    /// fleet promotes to a 3-voter quorum via `ConfChangeV2`, and `confirm_singleton_lease` /
+    /// `holds_singleton_lease` verify real quorum ReadIndex leadership (and fail when partitioned).
+    #[test]
+    fn p3_multi_voter_promotes_three_voters_and_p4_singleton_lease_tracks_leader() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let server = Store::open_grouped(&dir.path().join("kiln.db"), &dir.path().join("cluster"))?;
+        let g = server.group().context("grouped")?;
+        assert_eq!(g.voters(), vec![SERVER]);
+        assert!(g.is_leader() && g.holds_singleton_lease(), "leader must hold P4 singleton lease");
+        assert!(g.singleton_epoch().is_some(), "leader must expose P4 singleton epoch");
+
+        let fetch: Fetch = {
+            let server = server.clone();
+            Arc::new(move |dest: &Path| {
+                let (s, d) = (server.clone(), dest.to_path_buf());
+                crate::rt::block_on(async move { s.copy_for_learner(d).await })
+            })
+        };
+        let m2 = member_of("node-2");
+        let m3 = member_of("node-3");
+        let p2 = Arc::new(Group::learner(&dir.path().join("n2").join("kiln.db"), &dir.path().join("n2").join("cluster"), m2, fetch.clone())?);
+        let p3 = Arc::new(Group::learner(&dir.path().join("n3").join("kiln.db"), &dir.path().join("n3").join("cluster"), m3, fetch)?);
+        assert!(!p2.holds_singleton_lease(), "learner must not hold P4 singleton lease");
+
+        let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let partitioned = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let links = {
+            let (server, p2, p3, done, partitioned) = (server.clone(), p2.clone(), p3.clone(), done.clone(), partitioned.clone());
+            thread::spawn(move || {
+                let Some(g) = server.group() else { return };
+                let peers: [(u64, &Group); 3] = [(SERVER, g), (m2, &p2), (m3, &p3)];
+                while !done.load(Ordering::SeqCst) {
+                    let mut moved = false;
+                    let cut = partitioned.load(Ordering::Acquire);
+                    for (from_id, src) in &peers {
+                        while let Ok((to, bytes)) = src.outgoing().try_recv() {
+                            moved = true;
+                            if cut && (*from_id == SERVER || to == SERVER) {
+                                continue;
+                            }
+                            if let Some((_, dst)) = peers.iter().find(|(id, _)| *id == to) {
+                                let _ = dst.step(&bytes);
+                            }
+                        }
+                    }
+                    if !moved {
+                        thread::sleep(Duration::from_millis(1));
+                    }
+                }
+            })
+        };
+
+        let checked = (|| -> anyhow::Result<()> {
+            // Default star-topology safety: 3 peers stay 1-voter until multi-voter is enabled.
+            g.learners([m2, m3].into());
+            until("m2 and m3 added as learners", || {
+                let conf = g.point().1;
+                Ok(conf.learners.contains(&m2) && conf.learners.contains(&m3))
+            })?;
+            assert_eq!(g.voters(), vec![SERVER], "default star transport must stay 1-voter");
+
+            // Enabling multi-voter on a 2-node fleet still stays 1-voter.
+            g.set_multi_voter(true);
+            g.learners([m2].into());
+            until("m3 removed as learner", || Ok(!g.point().1.learners.contains(&m3)))?;
+            assert_eq!(g.voters(), vec![SERVER], "2-node fleet must stay 1-voter");
+
+            // 3-node fleet with P2P cluster links promotes both peers to a 3-voter quorum.
+            g.learners([m2, m3].into());
+            until("3-voter quorum promoted", || Ok(g.voters().len() == 3))?;
+            set(&server, "quorum-key", "committed")?;
+            server.flush_group()?;
+            let read_on = |p: &Path| -> anyhow::Result<Option<String>> {
+                let c = Connection::open_with_flags(p, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+                Ok(c.query_row("SELECT v FROM kv WHERE k = 'quorum-key'", [], |r| r.get(0)).ok())
+            };
+            until("quorum write replicated to n2 and n3", || {
+                Ok(read_on(&dir.path().join("n2").join("kiln.db"))?.as_deref() == Some("committed")
+                    && read_on(&dir.path().join("n3").join("kiln.db"))?.as_deref() == Some("committed"))
+            })?;
+            assert!(g.confirm_singleton_lease(Duration::from_secs(5)), "quorum ReadIndex must confirm P4 singleton lease");
+            assert!(g.holds_singleton_lease(), "leader must hold freshly confirmed P4 lease");
+            assert!(!p2.confirm_singleton_lease(Duration::from_millis(100)), "non-leader voter must not hold P4 lease");
+
+            // Partition SERVER from quorum: linearizable ReadIndex confirmation must fail.
+            partitioned.store(true, Ordering::Release);
+            assert!(!g.confirm_singleton_lease(Duration::from_millis(200)), "partitioned leader must fail quorum lease confirmation");
             Ok(())
         })();
         done.store(true, Ordering::SeqCst);

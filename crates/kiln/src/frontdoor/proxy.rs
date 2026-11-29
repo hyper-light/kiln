@@ -203,7 +203,7 @@ fn bind(port: u16) -> io::Result<(std::net::TcpListener, SocketAddr)> {
 }
 
 fn adopt(l: std::net::TcpListener) -> io::Result<hyper_rt::tcp::TcpListener> {
-    hyper_rt::tcp::TcpListener::from_owned(hyper_rt::tcp::OwnedStream::from(l), 256).map_err(crate::rt::to_io)
+    hyper_rt::tcp::TcpListener::from_owned(hyper_rt::tcp::OwnedStream::from(l), crate::net::TCP_BACKLOG).map_err(crate::rt::to_io)
 }
 
 /// Serve HTTPS on `port` with what `shared` holds.

@@ -1424,6 +1424,19 @@ async fn roll_back(
             Item::Session { record, kept } => {
                 let Some(h) = harness.filter(|_| stores_ready) else { continue };
                 let id = record.id().to_owned();
+                // Bugbash #15 (M7): never resurrect a session that green closed before rollback.
+                if let Some(st) = store.as_ref() {
+                    let (st, sid) = (st.clone(), id.clone());
+                    if matches!(crate::rt::blocking(move || st.is_closed(&sid)).await, Ok(Ok(true))) {
+                        tracing::info!(session = %id, "skipping blue/green rollback restore of durably closed session");
+                        if let Some((json, _)) = kept
+                            && let Ok(hd) = serde_json::from_slice::<crate::harness::session::Handed>(&json)
+                        {
+                            crate::harness::host::stop_process(hd.process.pid);
+                        }
+                        continue;
+                    }
+                }
                 // The new build stopped it (and started it again, now gone with it): it starts again here.
                 let stopped = matches!(acks.get(i), Some(Ack::Refused(_)));
                 let handed = kept.filter(|_| !stopped).and_then(|(json, [i, o, e])| {
@@ -1582,7 +1595,7 @@ async fn open_convo_raft(
             return None;
         }
     };
-    crate::convo::raft::set_runner_global(Some(Arc::clone(&mgr)));
+    crate::convo::raft::set_global(Some(Arc::clone(&mgr)));
     let loop_stop = crate::rt::Shutdown::new();
     let (out_rx, mgr_stop, sd_loop, sd_parent) = (mgr.outgoing(), Arc::clone(&mgr), loop_stop.clone(), shutdown.clone());
     crate::rt::spawn(async move {
@@ -1590,7 +1603,7 @@ async fn open_convo_raft(
             let next = futures::select_biased! {
                 () = sd_loop.cancelled().fuse() => return,
                 () = sd_parent.cancelled().fuse() => {
-                    crate::convo::raft::set_runner_global(None);
+                    crate::convo::raft::set_global(None);
                     let _ = crate::rt::blocking(move || mgr_stop.shutdown()).await;
                     return;
                 }
@@ -1642,14 +1655,30 @@ pub(crate) async fn journal_session_update(mgr: &Arc<crate::convo::raft::Manager
         _ => epoch,
     };
     let opening = matches!(update, Update::Open { .. });
-    let (founding, owned) = mgr.with_status(id, |s| {
-        let founding = opening && !s.founded && !s.recovering && (s.is_leader || s.voters.as_slice() == [s.node_id]);
+    let closing = matches!(update, Update::Closed);
+    let (founding, owned, closed) = mgr.with_status(id, |s| {
+        let founding = opening && !s.founded && !s.closed && !s.recovering && (s.is_leader || s.voters.as_slice() == [s.node_id]);
         // A healthy log leader can temporarily retain the trusted executor elsewhere while
         // that executor's disk catches up. Its existing provider output still has local custody.
-        let owned = s.founded && !s.recovering && (s.is_leader || s.execution_held) && s.epoch == epoch && s.owner.as_deref() == Some(&s.node);
-        (founding, owned)
-    }).unwrap_or((opening, false));
-    if !founding && !owned { return Ok(SessionJournal::Fenced); }
+        let owned = s.founded && !s.closed && !s.recovering && (s.is_leader || s.execution_held) && s.epoch == epoch && s.owner.as_deref() == Some(&s.node);
+        (founding, owned, s.closed)
+    }).unwrap_or((opening, false, false));
+    if closed && !closing {
+        return Ok(SessionJournal::Fenced);
+    }
+    if !founding && !owned {
+        if closing {
+            // Bugbash #15 (M3/B4): never silently swallow `Update::Closed` on transient custody
+            // fence — durably write the authoritative local tombstone and let the update propagate.
+            let (store, close_rows) = (store.clone(), rows);
+            crate::rt::blocking(move || -> anyhow::Result<()> {
+                store.put(close_rows);
+                store.sync()
+            }).await??;
+            return Ok(SessionJournal::Current);
+        }
+        return Ok(SessionJournal::Fenced);
+    }
     let (store, id, manager) = (store.clone(), id.clone(), mgr.clone());
     if founding {
         // A founder that dies immediately after Start must leave the state and opening prompt
@@ -1673,9 +1702,9 @@ pub(crate) async fn journal_session_update(mgr: &Arc<crate::convo::raft::Manager
     Ok(SessionJournal::Current)
 }
 
-/// A receipt belongs to the committed owner at exactly the accepting epoch.
+/// A receipt belongs to the committed owner at exactly the accepting epoch (and never a closed session).
 pub(crate) fn owns_session(mgr: &crate::convo::raft::Manager, session: &str, epoch: u64) -> bool {
-    mgr.with_status(session, |s| s.founded && !s.recovering && !s.execution_held && s.is_leader && s.epoch == epoch && s.owner.as_deref() == Some(s.node.as_str())).unwrap_or(false)
+    mgr.with_status(session, |s| s.founded && !s.closed && !s.recovering && !s.execution_held && s.is_leader && s.epoch == epoch && s.owner.as_deref() == Some(s.node.as_str())).unwrap_or(false)
 }
 
 pub(crate) async fn drain_session(manager: &Arc<crate::convo::raft::Manager>, store: &crate::convo::store::Store, session: &str, epoch: u64, receipt: bool) -> anyhow::Result<()> {
@@ -1753,9 +1782,21 @@ pub(crate) fn drive_session_ownership(mgr: Arc<crate::convo::raft::Manager>, sto
                 }
                 scan_outbox = false;
             }
+            // Bugbash #15 (M3): drain `Work::Outbox` for `id` strictly BEFORE dispatching
+            // `Work::Custody` -> `resume_from_failover` so a pending `Row::Closed` in `inbox_outbox`
+            // always commits before custody evaluation and never races to respawn an ended session.
+            let outbox_pending: std::collections::HashSet<String> = queued
+                .iter()
+                .chain(busy.iter())
+                .filter(|(_, work)| matches!(work, Work::Outbox))
+                .map(|(id, _)| id.clone())
+                .collect();
             // Remember changes received during a running operation. Only that session waits for
             // its earlier work. A provider taking time to stop cannot hold up another's fencing.
             queued.retain(|key| {
+                if matches!(key.1, Work::Custody) && (scan_error.is_some() || outbox_pending.contains(&key.0)) {
+                    return true;
+                }
                 if !busy.insert(key.clone()) { return true; }
                 let (mgr, db, host, key, authority) = (mgr.clone(), store.clone(), host.clone(), key.clone(), authority.clone());
                 let attempts = failures.get(&key).copied().unwrap_or_default();
@@ -1781,6 +1822,12 @@ pub(crate) fn drive_session_ownership(mgr: Arc<crate::convo::raft::Manager>, sto
                             }
                             return Ok(());
                         };
+                        if s.closed {
+                            if matches!(work, Work::Custody) && let Some(provider) = host.get(id) {
+                                host.fence_stale_owner(id, provider.epoch()).await?;
+                            }
+                            return Ok(());
+                        }
                         if !s.founded {
                             if s.recovering && matches!(work, Work::Custody) && let Some(provider) = host.get(id) {
                                 host.fence_stale_owner(id, provider.epoch()).await?;
@@ -1799,6 +1846,13 @@ pub(crate) fn drive_session_ownership(mgr: Arc<crate::convo::raft::Manager>, sto
                                 drain_session(&mgr, &db, id, s.epoch, false).await?;
                             }
                             Work::Custody if local => {
+                                let (chk_db, chk_id) = (db.clone(), id.to_owned());
+                                if matches!(crate::rt::blocking(move || chk_db.is_closed(&chk_id)).await, Ok(Ok(true))) {
+                                    if let Some(provider) = host.get(id) {
+                                        host.fence_stale_owner(id, provider.epoch()).await?;
+                                    }
+                                    return Ok(());
+                                }
                                 if host.get(id).is_none_or(|h| h.epoch() != s.epoch) || (s.native_move_digest.is_some() && !s.native_move_ready) {
                                     host.resume_from_failover(id, s.epoch, &db, &mgr, authority.as_ref().and_then(std::sync::Weak::upgrade).as_deref()).await?;
                                 }
@@ -2801,9 +2855,9 @@ pub(crate) async fn run_node(o: Opts, shutdown: Shutdown, embedded: Option<Arc<c
     let exe = std::env::current_exe().ok();
     let mut exe_mtime = exe.as_deref().and_then(binary_mtime);
     let mut upgrade_pending = false;
-    // Only a `kiln agent` process upgrades itself: the server's in-process agent shares its
-    // process with the server, whose upgrades its supervisor handles.
-    let standalone = std::env::args().skip(1).find(|a| !a.starts_with('-')).as_deref() == Some("agent");
+    // Only a standalone `kiln agent` / `kiln node` process upgrades itself: the server's in-process
+    // peer node shares its process with the server, whose upgrades its supervisor handles.
+    let standalone = matches!(std::env::args().skip(1).find(|a| !a.starts_with('-')).as_deref(), Some("agent" | "node"));
     let started_as = adopt_handover(&o, &mut terms, &term_tx);
     let successor = crate::os::UPGRADE_BY_SUCCESSOR && standalone && !o.ephemeral;
     let channel = crate::os::supervise::has_supervisor_channel();
@@ -3074,8 +3128,14 @@ pub(crate) async fn run_node(o: Opts, shutdown: Shutdown, embedded: Option<Arc<c
     let mut mirror_store: Option<crate::convo::store::Store> = None;
     let mut restoring: Option<(String, crate::convo::feed::Shipper)> = None;
     // Started again by a blue/green upgrade's hand-over and its rollback (Unix).
+    // Unified PeerNode: skip loopback feed shipping when co-hosted (`embedded.is_some()`) since
+    // this node already shares the single local `convo::store::Store` and `convo::raft::Manager`.
     #[cfg_attr(not(unix), allow(unused_mut))]
-    let mut shipper = convo.as_ref().map(|st| start_feed(st, harness.as_ref(), &uplink.0));
+    let mut shipper = if embedded.is_some() {
+        None
+    } else {
+        convo.as_ref().map(|st| start_feed(st, harness.as_ref(), &uplink.0))
+    };
     // What `kiln spawn` in this machine's terminals talks to.
     let harness_sock = harness.as_ref().and_then(|h| {
         let path = crate::harness::socket::path(&sock, &o.state_dir);
@@ -3126,12 +3186,12 @@ pub(crate) async fn run_node(o: Opts, shutdown: Shutdown, embedded: Option<Arc<c
         h.restore_from(convo.as_ref());
     }
     if !o.ephemeral && !o.outpost && (convo_held.is_some() || embedded.is_some()) {
-        let server_mgr = embedded.as_ref().and_then(|_| crate::convo::raft::server_global());
-        if let (Some(r), Some(m)) = (reach.clone(), server_mgr.clone()) {
+        let unified_mgr = crate::convo::raft::global();
+        if let (Some(r), Some(m)) = (reach.clone(), unified_mgr.clone()) {
             crate::rt::blocking(move || r.restore_session_members(&m)).await??;
         }
-        // Long-lived inbound Raft frame dispatcher reading `convo::raft::runner_global()` dynamically so
-        // blue/green hand-overs and rollbacks seamlessly attach without stale manager handles.
+        // Long-lived inbound Raft frame dispatcher reading unified `convo::raft::global()` dynamically
+        // so blue/green hand-overs and rollbacks seamlessly attach without stale manager handles.
         let stop_in = shutdown.clone();
         crate::rt::spawn(async move {
             loop {
@@ -3139,7 +3199,7 @@ pub(crate) async fn run_node(o: Opts, shutdown: Shutdown, embedded: Option<Arc<c
                     () = stop_in.cancelled().fuse() => return,
                     m = convo_raft_rx.recv().fuse() => match m {
                         Ok(m) => {
-                            if let Some(mgr) = crate::convo::raft::runner_global().or_else(|| server_mgr.clone()) {
+                            if let Some(mgr) = crate::convo::raft::global().or_else(|| unified_mgr.clone()) {
                                 let _ = mgr.step_owned(&m.from, &m.session, m.bytes);
                             }
                         }
@@ -3166,8 +3226,8 @@ pub(crate) async fn run_node(o: Opts, shutdown: Shutdown, embedded: Option<Arc<c
             host: match &embedded { Some(h) => h.cfg.terminal.enabled.then(|| h.harness.local.clone()), None => harness.clone() },
             reach: reach.clone(),
             convo: embedded.as_ref().and_then(|h| h.harness.convo.clone()).or_else(|| convo.clone()),
-            // Resolved dynamically via `convo::raft::global()` so blue/green hand-overs never hold a closed manager.
-            convo_raft: embedded.as_ref().and_then(|_| crate::convo::raft::server_global()),
+            // Resolved dynamically via unified `convo::raft::global()`.
+            convo_raft: embedded.as_ref().and_then(|_| crate::convo::raft::global()),
         };
         crate::frontdoor::replica::set_local_node(Some(ln.clone()));
         // Handle inbound P2P routed harness sends arriving over direct `hyper-quic` (or relayed reach).
@@ -3625,6 +3685,20 @@ pub(crate) async fn run_node(o: Opts, shutdown: Shutdown, embedded: Option<Arc<c
                 for r in jobs.values() {
                     r.cancel.cancel();
                 }
+                // Flush conversation store and kept metadata FIRST; never stop handed-over
+                // harness processes while a native handover is in flight or holds the host.
+                if let Some(st) = convo.as_ref() {
+                    let st = st.clone();
+                    let _ = crate::rt::blocking(move || st.sync()).await;
+                }
+                crate::keep::flush().await;
+                if native_handover.idle()
+                    && let Some(h) = harness.as_ref()
+                    && !h.is_held()
+                {
+                    let h = Arc::clone(h);
+                    let _ = crate::rt::blocking(move || h.stop_all()).await;
+                }
                 // The browsers it drives closed before it goes.
                 crate::browser::driven::stop_all().await;
                 // What this machine collected and counted written before it goes: three seconds
@@ -3841,7 +3915,7 @@ pub(crate) async fn run_node(o: Opts, shutdown: Shutdown, embedded: Option<Arc<c
                             if let Some(stop) = convo_raft_stop.take() {
                                 stop.cancel();
                             }
-                            crate::convo::raft::set_runner_global(None);
+                            crate::convo::raft::set_global(None);
                             let from_wal = own_dir.join("convo-raft");
                             let to_wal = crate::upgrade::instance_dir(&o.state_dir, &mv.instance).join("convo-raft");
                             convo_raft.take().map(|mgr| {
@@ -6191,7 +6265,7 @@ pub(crate) async fn run_node(o: Opts, shutdown: Shutdown, embedded: Option<Arc<c
                     ServerMsg::ConvoTransferOwnership { session, target, epoch, digest } => {
                         let reply = answer_after.take().map(|(stream, seq, _)| (stream, seq));
                         harness_operations.push(async move {
-                            let result = crate::rt::blocking_in(crate::rt::SHARE_SESSION, move || crate::convo::raft::runner_global().is_some_and(|m| m.move_to(&session, &target, epoch, digest).is_ok())).await;
+                            let result = crate::rt::blocking_in(crate::rt::SHARE_SESSION, move || crate::convo::raft::global().is_some_and(|m| m.move_to(&session, &target, epoch, digest).is_ok())).await;
                             let result = match result {
                                 Ok(true) => Ok(()),
                                 _ => Err((crate::wire::channel::Refusal::Refused, "this node cannot transfer the requested session epoch".to_owned())),

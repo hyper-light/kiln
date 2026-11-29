@@ -45,6 +45,10 @@ use crate::pki::Leaf;
 /// The server is always peer 1 from an agent's point of view.
 pub const SERVER_PEER: PeerId = 1;
 
+/// Dirty Group 7: standard high-throughput TCP listen backlog (`SOMAXCONN` / 1024 on modern
+/// Linux/macOS/Windows kernels, up from 128 which dropped SYN bursts under load).
+pub const TCP_BACKLOG: u32 = 1024;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Class {
     Interactive,

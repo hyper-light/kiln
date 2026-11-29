@@ -965,14 +965,79 @@ fn features_coming(hub: &Hub, runners: &[String]) -> bool {
 /// `volumes` (P6.2) are asked of a machine's disk for what they may still grow by there
 /// ([`session_needs`], `agentdefs::volumes::held_on`). An agent on its machine's host goes to any of
 /// them, whatever each can do (the person's decision of 2026-11-23: the engine is its session's).
-async fn place_agents(hub: &Hub, parent: Option<&Info>, on: Option<&str>, kind: &str, count: usize, (isolation, volumes): (Option<&Isolation>, &[crate::agentdefs::volumes::Given]), queued: &Queued) -> Result<Vec<(String, Option<crate::reach::place::Claim>)>, Refused> {
+/// Derives a non-zero CPU baseline for an un-sized host agent session from the candidate runners'
+/// advertised cores and slots so concurrent starts deduct room in `lb::Owner` instead of herding
+/// with `[0, 0, 0, 0]`: 1 core (`Cpus::whole(1)`), bounded above by the smallest candidate's
+/// per-slot core share when reported.
+fn host_session_baseline(hub: &Hub, runners: &[String]) -> kiln_ci::sched::state::Resources {
+    let g = hub.agents.load();
+    let per_slot_milli = runners
+        .iter()
+        .filter_map(|name| g.get(name))
+        .filter_map(|a| {
+            let cpus = a.facts.as_ref().map_or(0, |f| if f.cpu.threads > 0 { f.cpu.threads } else { f.cpu.cores });
+            let slots = a.slots.max(1);
+            (cpus > 0).then(|| (u64::from(cpus).saturating_mul(1_000) / u64::from(slots)).max(1))
+        })
+        .min();
+    let cpu = match per_slot_milli {
+        Some(m) if m < 1_000 => kiln_ci::sched::state::Cpus::of_f64(m as f64 / 1_000.0).unwrap_or_else(|| kiln_ci::sched::state::Cpus::whole(1)),
+        _ => kiln_ci::sched::state::Cpus::whole(1),
+    };
+    kiln_ci::sched::state::Resources { cpu, ..kiln_ci::sched::state::Resources::default() }
+}
+
+/// If `target` (`agent:<runner>`) is under headroom pressure, selects a calmer same-OS + same-arch
+/// peer that has harness `kind` available, is ready, and is authorized for `asker` (`may_run_on`).
+fn redirect_host_target(
+    hub: &Hub,
+    target: &str,
+    kind: &str,
+    needs: &kiln_ci::sched::state::Resources,
+    asker: Option<&crate::authz::Caller>,
+) -> Option<String> {
+    let runner = target.strip_prefix("agent:")?;
+    let redirect = hub.redirect_same_platform_peer(runner, needs.cpu.get(), needs.mem)?;
+    let peer_target = format!("agent:{}", redirect.peer);
+    if let Some(caller) = asker
+        && may_run_on(caller, &peer_target, "start an agent there").is_err()
+    {
+        return None;
+    }
+    let has_kind = hub.harness.kinds().get(&peer_target).is_some_and(|ks| ks.iter().any(|k| k.id == kind && k.available))
+        || hub.reach_directory().into_iter().any(|r| r.name == redirect.peer && r.harnesses.iter().any(|h| h == kind));
+    if !has_kind {
+        return None;
+    }
+    if ready(hub, vec![peer_target.clone()], kind).is_err() {
+        return None;
+    }
+    tracing::info!(from = runner, to = %redirect.peer, kind, why = %redirect.why, "redirecting pressured auto-placed host agent start to calmer same-platform peer");
+    Some(peer_target)
+}
+
+#[derive(Clone, Copy, Default)]
+struct RedirectPolicy<'a> {
+    allowed: bool,
+    asker: Option<&'a crate::authz::Caller>,
+}
+
+async fn place_agents(
+    hub: &Hub,
+    parent: Option<&Info>,
+    on: Option<&str>,
+    kind: &str,
+    count: usize,
+    (isolation, volumes): (Option<&Isolation>, &[crate::agentdefs::volumes::Given]),
+    (queued, redirect): (&Queued, RedirectPolicy<'_>),
+) -> Result<Vec<(String, Option<crate::reach::place::Claim>)>, Refused> {
     use crate::reach::place::{SessionAsk, SessionWord};
     let default = parent.map(target_of);
     let targets = may_start_on(hub, on, kind, default.as_deref(), isolation.is_some())?;
     // One that asks for a microVM only where its runner can run microVMs now; refused, each runner's why said.
     let targets = able(hub, targets, isolation.is_some())?;
-    // A host-process start naming its destination needs no placement claim. Even a
-    // disconnected known host owns its queue, so its source may hold a failed forward.
+    // Explicitly pinned runner names (`on` naming a machine, including `reach = "off"` subagents)
+    // NEVER get redirected away from their pinned machine.
     if isolation.is_none() && volumes.is_empty()
         && let [target] = targets.as_slice()
         && on.is_some_and(|s| named(hub, s).is_some())
@@ -983,9 +1048,25 @@ async fn place_agents(hub: &Hub, parent: Option<&Info>, on: Option<&str>, kind: 
     // Chosen by what it needs, not a machine named nor its parent's: only where its harness is signed
     // in and its account has room, as far as kiln knows (2026-11-13). An isolated agent's harness
     // and sign-in are its image's.
-    let targets = if isolation.is_none() && by_needs(hub, on, default.as_deref()) { ready(hub, targets, kind)? } else { targets };
+    let auto_placed = by_needs(hub, on, default.as_deref());
+    let targets = if isolation.is_none() && auto_placed { ready(hub, targets, kind)? } else { targets };
     let unplaced = |why: &str| -> Refused { (StatusCode::CONFLICT, format!("an isolated agent is placed only by kiln's balancer, and {why} (kiln plan 01a1cd8e862e7169a074db3d5fa33f3d step 32)")) };
-    let runners: Vec<String> = targets.iter().filter_map(|t| t.strip_prefix("agent:")).map(str::to_owned).collect();
+    let mut runners: Vec<String> = targets.iter().filter_map(|t| t.strip_prefix("agent:")).map(str::to_owned).collect();
+    // Strictly restrict headroom redirection to auto-placed / unpinned / needs-based starts without
+    // a host-bound `cwd` or `reach = "off"` parent, performed at most once with `may_run_on` checked.
+    if isolation.is_none()
+        && auto_placed
+        && redirect.allowed
+        && parent.is_none_or(|p| p.reach.as_deref() != Some("off"))
+        && let [only] = runners.as_slice()
+    {
+        let baseline = host_session_baseline(hub, &runners);
+        if let Some(peer_target) = redirect_host_target(hub, &format!("agent:{only}"), kind, &baseline, redirect.asker)
+            && let Some(peer) = peer_target.strip_prefix("agent:")
+        {
+            runners = vec![peer.to_owned()];
+        }
+    }
     if runners.is_empty() {
         if isolation.is_some() {
             return Err(unplaced("the server's kiln is no runner it places agents on: pick a runner that starts microVMs with `on` (`microvm`)"));
@@ -1021,16 +1102,23 @@ async fn place_agents(hub: &Hub, parent: Option<&Info>, on: Option<&str>, kind: 
         if isolation.is_some() {
             return Err(unplaced("no runner that places agents is connected"));
         }
+        if let [only] = runners.as_slice() {
+            return Ok(vec![(format!("agent:{only}"), None); count]);
+        }
         let t = pick(hub, on, kind, default.as_deref())?;
         return Ok(vec![(t, None); count]);
     };
     // What it needs of a machine beyond where it may go, as `on` spells it (`cpus=4`, `+gpu`); an
-    // isolated agent's, its microVM's own (step 32).
+    // isolated agent's, its microVM's own (step 32). Un-sized host sessions carry a derived non-zero
+    // baseline CPU share so concurrent starts deduct room in `lb::Owner` rather than herding at 0.
     let held = match isolation {
         Some(_) => crate::agentdefs::volumes::held_on(hub, &runners, volumes).await,
         None => 0,
     };
-    let needs = session_needs(requested(hub, on), isolation, held).map_err(bad)?;
+    let mut needs = session_needs(requested(hub, on), isolation, held).map_err(bad)?;
+    if isolation.is_none() && needs.request.cpu.is_zero() {
+        needs.request.cpu = host_session_baseline(hub, &runners).cpu;
+    }
     let actor = parent.map_or_else(|| "person".to_owned(), |p| p.id.clone());
     let mut out = Vec::new();
     for _ in 0..count {
@@ -1118,7 +1206,7 @@ pub fn session_needs(mut asked: kiln_ci::sched::needs::Needs, isolation: Option<
 /// its start to its end. However an isolated agent is started, the balancer places it.
 pub async fn place_on(hub: &Hub, target: &str, spec: &Spec, count: usize, parent: Option<&Info>) -> Result<Vec<crate::reach::place::Claim>, Refused> {
     let want = named(hub, target).unwrap_or_else(|| Ok(target.to_owned()))?;
-    let placed = place_agents(hub, parent, Some(target), &spec.kind, count, (spec.isolation.as_ref(), &spec.volumes), &Queued::default()).await?;
+    let placed = place_agents(hub, parent, Some(target), &spec.kind, count, (spec.isolation.as_ref(), &spec.volumes), (&Queued::default(), RedirectPolicy::default())).await?;
     let mut claims = Vec::new();
     for (t, c) in &placed {
         match c {
@@ -1135,7 +1223,7 @@ pub async fn place_on(hub: &Hub, target: &str, spec: &Spec, count: usize, parent
 /// [`place_agents`], for reach's doors tests to drive with their lab's runners (docs/ci.md W05-R03).
 #[cfg(all(test, unix))]
 pub(crate) async fn place_agents_for_tests(hub: &Hub, parent: Option<&Info>, on: Option<&str>, kind: &str, count: usize) -> Result<Vec<(String, Option<crate::reach::place::Claim>)>, Refused> {
-    place_agents(hub, parent, on, kind, count, (None, &[]), &Queued::default()).await
+    place_agents(hub, parent, on, kind, count, (None, &[]), (&Queued::default(), RedirectPolicy { allowed: true, asker: None })).await
 }
 
 /// An agent start's placement as [`start_as`] makes it (kiln plan 01a1cd8e862e7169a074db3d5fa33f3d
@@ -1144,7 +1232,8 @@ pub(crate) async fn place_agents_for_tests(hub: &Hub, parent: Option<&Info>, on:
 #[cfg(all(test, unix))]
 pub(crate) async fn place_start_for_tests(hub: &Hub, parent: Option<&Info>, ask: &Ask) -> Result<(Option<Isolation>, Vec<(String, Option<crate::reach::place::Claim>)>), Refused> {
     let isolation = start_isolation(hub, parent, ask, None, ask.on.as_deref())?;
-    let placed = place_agents(hub, parent, ask.on.as_deref(), &ask.kind, ask.count.unwrap_or(1), (isolation.as_ref(), &[]), &Queued::default()).await?;
+    let allow_redirect = ask.cwd.as_deref().map(str::trim).is_none_or(str::is_empty);
+    let placed = place_agents(hub, parent, ask.on.as_deref(), &ask.kind, ask.count.unwrap_or(1), (isolation.as_ref(), &[]), (&Queued::default(), RedirectPolicy { allowed: allow_redirect, asker: None })).await?;
     Ok((isolation, placed))
 }
 
@@ -2085,7 +2174,11 @@ async fn start_as(hub: &Hub, by: &Starter, ask: Ask, tune: impl FnOnce(&mut Spec
     // or as its parent is held, else its machine's host, wherever it's placed.
     let isolation = isolation.map(|i| Isolation { disk, ..i });
     let isolated = isolation.is_some();
-    let placed = place_agents(hub, by.parent.as_ref(), on.as_deref(), kind.id, count, (isolation.as_ref(), &given), &ask.queued).await?;
+    let redirect = RedirectPolicy {
+        allowed: ask.cwd.as_deref().map(str::trim).is_none_or(str::is_empty),
+        asker: by.asker.as_ref(),
+    };
+    let placed = place_agents(hub, by.parent.as_ref(), on.as_deref(), kind.id, count, (isolation.as_ref(), &given), (&ask.queued, redirect)).await?;
     static PARENT_STARTS:std::sync::LazyLock<crate::turn::Keyed<String,crate::turn::Gate>>=std::sync::LazyLock::new(crate::turn::Keyed::new);
     let admission=by.parent.as_ref().map(|p|PARENT_STARTS.of(&p.id));
     let _parent_turn=match &admission {Some(g)=>Some(g.turn().await),None=>None};

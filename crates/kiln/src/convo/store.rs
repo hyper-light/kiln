@@ -233,6 +233,11 @@ pub trait Engine: Send + 'static {
     fn apply(&mut self, rows: &[Row]) -> anyhow::Result<()>;
     /// What is kept of `session` (None: nothing). `last`: at most its last this many events.
     fn kept(&mut self, session: &str, last: usize) -> anyhow::Result<Option<Kept>>;
+    /// Bugbash #15: whether `session` has a durable terminal close tombstone (`closed_sessions` or
+    /// `sessions.closed_at IS NOT NULL`). Strictly monotonic once true.
+    fn is_closed(&mut self, session: &str) -> anyhow::Result<bool> {
+        Ok(self.kept(session, 0)?.is_some_and(|k| k.closed_at.is_some()))
+    }
     /// A session's events before `before` (its event numbers), the newest `limit`, oldest first.
     fn events(&mut self, session: &str, before: Option<u64>, limit: usize) -> anyhow::Result<Vec<EventRow>>;
     /// Ascending `(seq, rowid)` keyset page of all events for `session` with `seq <= max_seq`
@@ -409,6 +414,10 @@ pub trait Read {
     fn unended(&mut self, since: i64) -> anyhow::Result<Vec<Unended>>;
     /// As [`Engine::kept`].
     fn kept(&mut self, session: &str, last: usize) -> anyhow::Result<Option<Kept>>;
+    /// As [`Engine::is_closed`].
+    fn is_closed(&mut self, session: &str) -> anyhow::Result<bool> {
+        Ok(self.kept(session, 0)?.is_some_and(|k| k.closed_at.is_some()))
+    }
     /// As [`Engine::ended`].
     fn ended(&mut self, after: (i64, &str), limit: usize) -> anyhow::Result<Vec<(String, i64)>>;
     /// What lists a session again: its row (by its id, the table's key) and its newest `last` events by number
@@ -447,6 +456,10 @@ impl Read for OnWriter<'_> {
 
     fn kept(&mut self, session: &str, last: usize) -> anyhow::Result<Option<Kept>> {
         self.0.kept(session, last)
+    }
+
+    fn is_closed(&mut self, session: &str) -> anyhow::Result<bool> {
+        self.0.is_closed(session)
     }
 
     fn ended(&mut self, after: (i64, &str), limit: usize) -> anyhow::Result<Vec<(String, i64)>> {
@@ -1303,6 +1316,20 @@ impl Store {
     pub fn kept_committed(&self, session: &str, last: usize) -> anyhow::Result<Option<Kept>> {
         let s = session.to_owned();
         self.read(move |r| r.kept(&s, last))
+    }
+
+    /// Bugbash #15: whether `id` is durably tombstoned as closed, read on the writer (linearized
+    /// behind all queued writes). Blocking.
+    pub fn is_closed(&self, id: &str) -> anyhow::Result<bool> {
+        let s = id.to_owned();
+        self.run(move |e| e.is_closed(&s))
+    }
+
+    /// Bugbash #15: whether `id` is durably tombstoned as closed, read beside the writer at the
+    /// last commit. Blocking, for `READ_WAIT` at most.
+    pub fn is_closed_committed(&self, id: &str) -> anyhow::Result<bool> {
+        let s = id.to_owned();
+        self.read(move |r| r.is_closed(&s))
     }
 
     /// [`Store::marks`], read beside the writer at the last commit. Blocking.

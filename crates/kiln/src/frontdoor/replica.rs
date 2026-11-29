@@ -490,7 +490,7 @@ impl LocalNode {
     }
 
     pub(super) fn manager(&self) -> Option<Arc<crate::convo::raft::Manager>> {
-        self.convo_raft.clone().or_else(|| crate::convo::raft::runner_global().filter(|m| m.node_name() == self.machine))
+        self.convo_raft.clone().or_else(|| crate::convo::raft::global().filter(|m| m.node_name() == self.machine))
     }
 
     fn store(&self) -> Option<crate::convo::store::Store> {
@@ -1355,10 +1355,29 @@ impl Door {
     /// Native control scope belongs to the operator of the machine running this session.
     /// A session-node certificate grants start and message forwarding only.
     async fn local_control(&self, headers: &HeaderMap, session: &str, target: Option<&str>, id: &str, command: crate::harness::model::Command) -> crate::harness::registry::Sent {
+        self.local_control_as(headers, session, target, id, command, false).await
+    }
+
+    async fn local_control_as(
+        &self,
+        headers: &HeaderMap,
+        session: &str,
+        target: Option<&str>,
+        id: &str,
+        command: crate::harness::model::Command,
+        allow_fleet_owner: bool,
+    ) -> crate::harness::registry::Sent {
         use crate::harness::{model::Command as C, registry::Sent};
         use crate::wire::channel::Refusal;
         let reject = |code, why: &str| Sent::Rejected { code, why: why.into() };
-        if !self.current_node_credential(headers).await { return reject(Refusal::Refused,"this control requires the session owner's node credential"); }
+        let allowed = if allow_fleet_owner {
+            self.owner(headers).await || self.offline_owner(headers).await
+        } else {
+            self.current_node_credential(headers).await
+        };
+        if !allowed {
+            return reject(Refusal::Refused, "this control requires the session owner's credential");
+        }
         if id.is_empty() || id.len() > crate::harness::ops::KEY_MAX || id.chars().any(char::is_control) { return reject(Refusal::Malformed, "invalid command id"); }
         let Some(node) = self.active_local() else { return Sent::Unreachable };
         if target.and_then(normalize_target).is_some_and(|t| !node.matches_target(t)) { return reject(Refusal::Refused,"use the selected runner's local API for this control"); }
@@ -1381,6 +1400,49 @@ impl Door {
         live.owned_control(&manager,epoch,id,command).await
     }
 
+    /// Forward a non-message session control to upstream when a direct local WebSocket encounters
+    /// a fleet-only control (`keep_going`, `agentenv` restart) or leadership has transferred away.
+    async fn forward_ws_control(
+        &self,
+        headers: &HeaderMap,
+        session: &str,
+        id: &str,
+        command: &crate::harness::model::Command,
+    ) -> Option<crate::harness::registry::Sent> {
+        use crate::harness::registry::Sent;
+        use crate::wire::channel::Refusal;
+        let body = serde_json::to_vec(command).ok()?;
+        let mut req = http::Request::builder()
+            .method(Method::POST)
+            .uri(format!("/api/harness/sessions/{session}/command"))
+            .body(srv::full(body))
+            .ok()?;
+        let mut out_headers = without_hops(headers);
+        out_headers.insert(header::CONTENT_TYPE, HeaderValue::from_static("application/json"));
+        if let Ok(key) = HeaderValue::from_str(id) {
+            out_headers.insert(HeaderName::from_static("idempotency-key"), key);
+        }
+        *req.headers_mut() = out_headers;
+        let resp = self.send(req, false).await.ok()?;
+        let status = resp.status();
+        if status.is_success() {
+            return Some(Sent::Taken);
+        }
+        let raw = resp.into_body().collect().await.ok()?.to_bytes();
+        let why = serde_json::from_slice::<serde_json::Value>(&raw)
+            .ok()
+            .and_then(|v| v.get("error").and_then(serde_json::Value::as_str).map(str::to_owned))
+            .unwrap_or_else(|| String::from_utf8_lossy(&raw).trim().to_owned());
+        let code = match status {
+            StatusCode::NOT_FOUND => return Some(Sent::NoSession),
+            StatusCode::BAD_REQUEST => Refusal::Malformed,
+            StatusCode::CONFLICT => Refusal::StaleEpoch,
+            StatusCode::NOT_IMPLEMENTED => Refusal::Unsupported,
+            _ => Refusal::Refused,
+        };
+        Some(Sent::Rejected { code, why: if why.is_empty() { format!("upstream returned {status}") } else { why } })
+    }
+
     /// Resolve custody before looking at a possibly stale local process.
     async fn route_p2p_command(&self, session: &str, c: &crate::harness::model::Command, target_hint: Option<&str>, sender: &str, status_key: Option<crate::harness::mail::StatusKey>) -> Option<P2pRoute> {
         use crate::harness::inbox::Refusal;
@@ -1388,7 +1450,10 @@ impl Door {
         if !crate::harness::session::is_message(c) { return None; }
         let local = self.active_local()?;
         let custody = local.manager().and_then(|m| {
-            m.with_status(session, |s| s.owner.clone().map(|name| (s.epoch, name))).flatten()
+            m.with_status(session, |s| {
+                s.owner.clone().or_else(|| s.leader_name.clone()).map(|name| (s.epoch, name))
+            })
+            .flatten()
         });
         let hint=target_hint.map(str::trim).filter(|s| !s.is_empty()).map(|s|s.strip_prefix("agent:").unwrap_or(s));
         let owner = custody.as_ref().map(|(_, name)| name.as_str());
@@ -2010,6 +2075,13 @@ impl Door {
     }
 
     async fn fleet_owner(&self, headers: &HeaderMap) -> bool {
+        // Verify owner Bearer PATs directly against the replicated cluster store ONLY while the
+        // replica is bounded-fresh (`!self.stale()` and `learner.current(CURRENT_WITHIN)`), so a
+        // revoked PAT never passes on a lagging or partitioned runner; stale/non-PAT credentials
+        // fall through to upstream `/api/cluster/owner`.
+        if self.fresh_local_pat(headers).await {
+            return true;
+        }
         let get = |h: header::HeaderName| headers.get(h).and_then(|v| v.to_str().ok()).unwrap_or_default().to_owned();
         let (cookie, auth) = (get(header::COOKIE), get(header::AUTHORIZATION));
         if cookie.is_empty() && auth.is_empty() {
@@ -2030,38 +2102,36 @@ impl Door {
         match asked.await { Ok(owner) => owner, Err(_) => self.offline_pat(headers).await }
     }
 
-    /// Either check the currently provisioned local fleet authority, or require a fresh replica
-    /// watermark before using an unrestricted owner PAT from the token database.
+    /// Verify a `kiln_pat_…` Bearer PAT against the locally replicated `tokens` table strictly
+    /// after confirming bounded replica freshness (`!self.stale()` and `learner.current`).
+    async fn fresh_local_pat(&self, headers: &HeaderMap) -> bool {
+        let Some(auth) = headers.get(header::AUTHORIZATION).and_then(|h| h.to_str().ok()) else { return false };
+        let Some(bearer) = auth.strip_prefix("Bearer ").or_else(|| auth.strip_prefix("bearer ")) else { return false };
+        let tok = bearer.trim();
+        if !tok.starts_with(crate::authz::gate::PAT_PREFIX) {
+            return false;
+        }
+        let Some(learner) = self.active_learner() else { return false };
+        if learner.stopped().is_some() || self.stale() {
+            return false;
+        }
+        if !learner.current(CURRENT_WITHIN).await {
+            self.stale_until.store(self.since_born(STALE_FOR), std::sync::atomic::Ordering::Release);
+            return false;
+        }
+        let now = crate::util::now_unix();
+        let Some(scopes) = crate::reads::verify_local_owner_pat(learner.store(), tok, now).await else { return false };
+        is_unrestricted_owner_token_scopes(&scopes)
+    }
+
+    /// Either check the currently provisioned local fleet authority, or require a bounded-fresh
+    /// replica watermark before trusting an unrestricted owner PAT from the replicated token table.
     async fn offline_owner(&self, headers: &HeaderMap) -> bool {
         self.current_node_credential(headers).await || self.offline_pat(headers).await
     }
 
     async fn offline_pat(&self, headers: &HeaderMap) -> bool {
-        let Some(auth) = headers.get(header::AUTHORIZATION).and_then(|h| h.to_str().ok()) else { return false };
-        use rusqlite::OptionalExtension as _;
-        let Some(learner) = self.active_learner() else { return false };
-        let Some(bearer) = auth.strip_prefix("Bearer ").or_else(|| auth.strip_prefix("bearer ")) else { return false };
-        let tok = bearer.trim();
-        if tok.is_empty() {
-            return false;
-        }
-        if !learner.current(CURRENT_WITHIN).await { return false; }
-        let hash = crate::util::sha256_hex(tok.as_bytes());
-        let now = crate::util::now_unix();
-        let scopes: Option<String> = learner
-            .store()
-            .read(move |c| {
-                let mut stmt = c.prepare_cached(
-                    "SELECT scopes FROM tokens WHERE hash = ?1 AND kind = 'pat' AND principal = 'owner' AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > ?2) LIMIT 1",
-                )?;
-                let row: Option<String> = stmt.query_row(rusqlite::params![hash, now], |r| r.get(0)).optional()?;
-                Ok(row)
-            })
-            .await
-            .ok()
-            .flatten();
-        let Some(scopes) = scopes else { return false };
-        is_unrestricted_owner_token_scopes(&scopes)
+        self.fresh_local_pat(headers).await
     }
 
     fn authority(&self) -> String {
@@ -2186,7 +2256,7 @@ impl Door {
         }))
     }
 
-    async fn forward_http(&self, req: Request) -> anyhow::Result<Response> {
+    async fn forward_http(&self, mut req: Request) -> anyhow::Result<Response> {
         if self.active_local().is_some() {
             match (req.method(), req.uri().path()) {
                 (&Method::POST, "/api/auth/login") => return self.session_login(req).await,
@@ -2201,6 +2271,23 @@ impl Door {
         }
         // A read with nothing to send can go again; a write might have been done the first time.
         let again = matches!(*req.method(), Method::GET | Method::HEAD) && req.body().is_end_stream();
+        // Local-first serving on every unified peer node: serve existing embedded UI static assets
+        // (falling through on 404 for rolling-upgrade hashes), explicit client SPA routes, and
+        // locally-authoritative conversation reads before falling back to `upstream`.
+        if again && self.active_local().is_some() {
+            if !req.uri().path().starts_with("/api/")
+                && let Some(ui_resp) = self.serve_online_ui(&req)
+            {
+                return Ok(ui_resp);
+            }
+            if req.uri().path().starts_with("/api/harness/") {
+                let (parts, body) = req.into_parts();
+                if let Some(local_convo) = self.read_local_convo(&parts, false).await {
+                    return Ok(local_convo);
+                }
+                req = Request::from_parts(parts, body);
+            }
+        }
         let resp = if again {
             let mut up = http::Request::builder().method(req.method().clone()).uri(target(req.uri())).body(srv::empty())?;
             *up.headers_mut() = without_hops(req.headers());
@@ -2272,8 +2359,14 @@ impl Door {
     }
 
     /// Answer local/replicated conversation reads directly from this node's local `Host` and
-    /// Raft-replicated `convo::store::Store` when the upstream server is offline.
+    /// Raft-replicated `convo::store::Store` when upstream is offline.
     async fn read_local_offline(&self, parts: &http::request::Parts) -> Option<Response> {
+        self.read_local_convo(parts, true).await
+    }
+
+    /// Part 3.1 + Bugbash #15 (B8): local-first conversation reads from this peer node's local
+    /// Raft `convo::store::Store` + `Host`, strictly filtering out sessions in `closed_sessions`.
+    async fn read_local_convo(&self, parts: &http::request::Parts, offline: bool) -> Option<Response> {
         let local = self.active_local()?;
         let seg: Vec<String> = parts.uri.path().trim_matches('/').split('/').filter(|s| !s.is_empty()).map(srv::decode).collect();
         let s: Vec<&str> = seg.iter().map(String::as_str).collect();
@@ -2281,9 +2374,42 @@ impl Door {
         if !is_convo_route {
             return None;
         }
-        if !self.offline_owner(&parts.headers).await {
+        // While online, NEVER answer fleet-wide list/aggregate endpoints solely from a partial
+        // local runner replica — proxy to upstream so multi-node sessions stay visible.
+        if !offline {
+            let single_session = match s.as_slice() {
+                ["api", "harness", "sessions", id] | ["api", "harness", "sessions", id, "events" | "timeline"] => Some(*id),
+                _ => None,
+            };
+            let id = single_session?;
+            let is_local_owner = local.manager().is_some_and(|m| {
+                m.owned_epoch(id).is_some()
+                    || m.with_status(id, |st| st.is_leader && st.founded && !st.recovering) == Some(true)
+            }) || (local.manager().is_none() && local.host.as_ref().is_some_and(|h| h.get(id).is_some()));
+            if !is_local_owner {
+                return None;
+            }
+        }
+        let authed = if offline {
+            self.offline_owner(&parts.headers).await
+        } else {
+            self.owner(&parts.headers).await
+        };
+        if !authed {
             return None;
         }
+        // When online (`!offline`), only serve conversation reads locally-first when this node has
+        // an active local conversation store.
+        if !offline && local.store().is_none() {
+            return None;
+        }
+        let tag = |resp: Response| -> Response {
+            if offline {
+                srv::with_header(resp, HeaderName::from_static(STALE_HEADER), "1")
+            } else {
+                srv::with_header(resp, HeaderName::from_static(READ_HEADER), &self.machine)
+            }
+        };
         let query: HashMap<String, String> = parts.uri.query().unwrap_or_default().split('&').filter_map(|kv| kv.split_once('='))
             .map(|(k,v)| (srv::decode(k), srv::decode(v))).collect();
         match s.as_slice() {
@@ -2300,13 +2426,23 @@ impl Door {
                 let manager = local.manager();
                 let Some(store) = local.store() else { return Some(srv::text(StatusCode::SERVICE_UNAVAILABLE, "session list is unavailable on this node")); };
                 let owners = manager.clone();
+                let store_for_host = store.clone();
                 let listed = crate::rt::blocking_in(crate::rt::SHARE_STORE, move || {
                     let rows = store.unended_committed(0)?;
                     let mut by_id = HashMap::with_capacity(rows.len());
                     for row in rows {
+                        // Bugbash #15 (B8): strictly exclude any session in `closed_sessions` or closed in Raft.
+                        if store.is_closed_committed(&row.id)? {
+                            continue;
+                        }
+                        if owners.as_ref().is_some_and(|m| m.with_status(&row.id, |s| s.closed) == Some(true)) {
+                            continue;
+                        }
                         let mut info: Info = serde_json::from_str(&row.info).with_context(|| format!("unreadable session record {}", row.id))?;
                         anyhow::ensure!(info.id == row.id, "session record {} contains a different id", row.id);
-                        if let Some(owner) = owners.as_ref().and_then(|m| m.with_status(&row.id, |s| s.owner.clone()).flatten()) { info.target = format!("agent:{owner}"); }
+                        if let Some(owner) = owners.as_ref().and_then(|m| m.with_status(&row.id, |s| s.owner.clone().or_else(|| s.leader_name.clone())).flatten()) {
+                            info.target = format!("agent:{owner}");
+                        }
                         by_id.insert(row.id, Arc::new(info));
                     }
                     anyhow::Ok(by_id)
@@ -2316,8 +2452,30 @@ impl Door {
                     Err(e) => return Some(srv::text(StatusCode::SERVICE_UNAVAILABLE, &format!("session list is unavailable: {e:#}"))),
                 };
                 if let Some(host) = &local.host {
-                    for mut info in host.list() {
-                        if manager.as_ref().is_some_and(|m| m.owned_epoch(&info.id) != Some(info.epoch)) { continue; }
+                    let live = host.list();
+                    let live_ids: Vec<String> = live.iter().map(|i| i.id.clone()).collect();
+                    let closed_live: std::collections::HashSet<String> = if live_ids.is_empty() {
+                        std::collections::HashSet::new()
+                    } else {
+                        crate::rt::blocking_in(crate::rt::SHARE_STORE, move || {
+                            let mut set = std::collections::HashSet::new();
+                            for id in live_ids {
+                                if store_for_host.is_closed_committed(&id).unwrap_or(false) {
+                                    set.insert(id);
+                                }
+                            }
+                            set
+                        })
+                        .await
+                        .unwrap_or_default()
+                    };
+                    for mut info in live {
+                        if closed_live.contains(&info.id) {
+                            continue;
+                        }
+                        if manager.as_ref().is_some_and(|m| m.with_status(&info.id, |s| s.closed) == Some(true) || m.owned_epoch(&info.id) != Some(info.epoch)) {
+                            continue;
+                        }
                         info.target = format!("agent:{}",local.machine);
                         by_id.insert(info.id.clone(), Arc::new(info));
                     }
@@ -2336,25 +2494,37 @@ impl Door {
                         srv::response(StatusCode::OK, "application/json", srv::full(bytes))
                     } else { srv::json(StatusCode::OK, &list) }
                 };
-                Some(srv::with_header(body, HeaderName::from_static(STALE_HEADER), "1"))
+                Some(tag(body))
             }
             ["api", "harness", "sessions", id] => {
-                if let Some(host) = &local.host
+                let store_chk = local.store();
+                let is_tombstoned = match store_chk.clone() {
+                    Some(st) => {
+                        let id_c = (*id).to_owned();
+                        matches!(crate::rt::blocking(move || st.is_closed_committed(&id_c)).await, Ok(Ok(true)))
+                    }
+                    None => false,
+                };
+                if !is_tombstoned
+                    && let Some(host) = &local.host
                     && let Some(sess) = host.get(id)
                     && local.manager().is_none_or(|m| m.owned_epoch(id) == Some(sess.epoch()))
                 {
                     let mut info = sess.info();
                     info.target = format!("agent:{}", local.machine);
                     let r = srv::json(StatusCode::OK, &info);
-                    return Some(srv::with_header(r, HeaderName::from_static(STALE_HEADER), "1"));
+                    return Some(tag(r));
                 }
-                let store = local.store()?;
+                let store = store_chk?;
                 let id_q = (*id).to_owned();
                 let kept = crate::rt::blocking(move || store.kept_committed(&id_q, 0)).await.ok()?.ok()??;
+                if is_tombstoned || kept.closed_at.is_some() {
+                    return None;
+                }
                 let mut v: crate::harness::session::Info = serde_json::from_str(&kept.info?).ok()?;
-                if let Some(owner) = local.manager().and_then(|m| m.with_status(id, |s| s.owner.clone()).flatten()) { v.target = format!("agent:{owner}"); }
+                if let Some(owner) = local.manager().and_then(|m| m.with_status(id, |s| s.owner.clone().or_else(|| s.leader_name.clone())).flatten()) { v.target = format!("agent:{owner}"); }
                 let r = srv::json(StatusCode::OK, &v);
-                Some(srv::with_header(r, HeaderName::from_static(STALE_HEADER), "1"))
+                Some(tag(r))
             }
             ["api", "harness", "sessions", id, "timeline"] => {
                 let before = match query.get("before").and_then(|v| v.parse::<u64>().ok()) { Some(n) => n, None => return Some(srv::text(StatusCode::BAD_REQUEST,"invalid timeline position")) };
@@ -2363,6 +2533,9 @@ impl Door {
                 let notice=local.host.as_ref().and_then(|h|h.fence_notice(&id));
                 let page = crate::rt::blocking(move || {
                     let rows = store.events_committed(&id,Some(before),crate::harness::window::ROWS)?;
+                    if !offline && rows.is_empty() && store.kept_committed(&id, 0)?.is_none() {
+                        return anyhow::Ok(None);
+                    }
                     let len = rows.len();
                     let mut events = Vec::new();
                     for row in rows {
@@ -2371,9 +2544,9 @@ impl Door {
                     }
                     let mut page=crate::api::store_page(events,len,1);
                     crate::api::append_fence_notice(&mut page.events,Some(before),notice)?;
-                    anyhow::Ok(page)
-                }).await.ok()?.ok()?;
-                Some(srv::with_header(srv::json(StatusCode::OK, &page), HeaderName::from_static(STALE_HEADER), "1"))
+                    anyhow::Ok(Some(page))
+                }).await.ok()?.ok()??;
+                Some(tag(srv::json(StatusCode::OK, &page)))
             }
             ["api", "harness", "sessions", id, "events"] => {
                 let store = local.store()?;
@@ -2392,33 +2565,68 @@ impl Door {
                         crate::api::append_fence_notice(&mut events, Some(before), notice)?;
                         Ok(Some(json!({"events":events,"history":history,"revision":revision})))
                     }).await.ok()?.ok()?;
-                    return Some(match result {
-                        Some(v) => srv::with_header(srv::json(StatusCode::OK, &v), header::CACHE_CONTROL, "private, no-store"),
-                        None => srv::text(StatusCode::CONFLICT,"the conversation changed; reconnect before loading history"),
-                    });
+                    return match result {
+                        Some(v) => Some(srv::with_header(srv::json(StatusCode::OK, &v), header::CACHE_CONTROL, "private, no-store")),
+                        None if !offline => None,
+                        None => Some(srv::text(StatusCode::CONFLICT, "the conversation changed; reconnect before loading history")),
+                    };
                 }
                 let id_q = (*id).to_owned();
                 let notice=local.host.as_ref().and_then(|h|h.fence_notice(&id_q));
-                let bytes = crate::rt::blocking(move || crate::api::stored_events_with_notice(&store.events(&id_q, before, limit)?,before,notice)).await.ok()?.ok()?;
+                let bytes = crate::rt::blocking(move || -> anyhow::Result<Option<bytes::Bytes>> {
+                    let rows = store.events(&id_q, before, limit)?;
+                    if !offline && rows.is_empty() && store.kept(&id_q, 0)?.is_none() {
+                        return Ok(None);
+                    }
+                    Ok(Some(crate::api::stored_events_with_notice(&rows, before, notice)?))
+                }).await.ok()?.ok()??;
                 let r = srv::response(StatusCode::OK, "application/json", srv::full(bytes));
-                Some(srv::with_header(r, HeaderName::from_static(STALE_HEADER), "1"))
+                Some(tag(r))
             }
             _ => None,
         }
     }
 
+    /// Serve embedded UI assets or explicit client SPA routes directly while online.
+    /// Asset misses (`404`, e.g. newer rolling-upgrade hashes) and all non-SPA server routes
+    /// (`/metrics`, `/install.*`, `/ca.*`, `/dl/*`, `/v/*`, `/v1/*`, `/v2/*`, `/git/*`, `/readyz`,
+    /// `/healthz/*`, `/.well-known/*`, CI open routes, etc.) return `None` to fall through upstream.
+    fn serve_online_ui(&self, req: &Request) -> Option<Response> {
+        let path = req.uri().path();
+        if path.starts_with("/api/") {
+            return None;
+        }
+        if let Some(resp) = crate::ui::static_file(req) {
+            return (resp.status() != StatusCode::NOT_FOUND).then_some(resp);
+        }
+        if is_client_spa_route(path) && crate::ui::renders_in_browser(path) {
+            return Some(crate::ui::shell(req));
+        }
+        None
+    }
+
     /// Serve embedded UI assets or SPA shell directly from this node's binary when upstream is offline.
     fn serve_offline_ui(&self, req: &Request) -> Option<Response> {
-        if req.uri().path().starts_with("/api/") {
+        let path = req.uri().path();
+        if path.starts_with("/api/") {
             return None;
         }
         if let Some(resp) = crate::ui::static_file(req) {
             return Some(resp);
         }
-        if crate::ui::renders_in_browser(req.uri().path()) {
+        if is_client_spa_route(path) && crate::ui::renders_in_browser(path) {
             return Some(crate::ui::shell(req));
         }
         None
+    }
+
+    async fn has_local_snapshot(store: &crate::convo::store::Store, session: &str) -> bool {
+        let (s, id) = (store.clone(), session.to_owned());
+        crate::rt::blocking(move || s.viewer_snapshot(&id, 1).map(|(_, _, snap)| snap.is_some()))
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .unwrap_or(false)
     }
 
     /// Fallback read from local Raft replica when upstream is unreachable (offline resilience).
@@ -2451,7 +2659,12 @@ impl Door {
 
     async fn standalone_ws(self: Arc<Self>, req: Request, session: String) -> anyhow::Result<Response> {
         let Some(store) = self.active_local().and_then(|n| n.store()) else { anyhow::bail!("conversation store unavailable") };
-        if !self.offline_owner(req.headers()).await { return Ok(srv::status(StatusCode::UNAUTHORIZED)); }
+        if !self.owner(req.headers()).await && !self.offline_owner(req.headers()).await {
+            return Ok(srv::status(StatusCode::UNAUTHORIZED));
+        }
+        if !Self::has_local_snapshot(&store, &session).await {
+            return Ok(srv::text(StatusCode::NOT_FOUND, "session is not replicated on this node"));
+        }
         let headers = req.headers().clone();
         let takes = crate::api::Takes::of(req.uri().query());
         let (response, upgraded) = match crate::http::ws::accept_commands(req) {
@@ -2460,16 +2673,16 @@ impl Door {
         crate::rt::spawn_local(async move {
             if let Ok(ws) = upgraded.await
                 && let Err(e) = offline_socket(self, store, session, headers, takes.history, ws).await
-            { tracing::debug!(error = %e, "offline session socket ended"); }
-        }).map_err(|e| anyhow::anyhow!("spawn offline session socket: {e}"))?;
+            { tracing::debug!(error = %e, "p2p session socket ended"); }
+        }).map_err(|e| anyhow::anyhow!("spawn p2p session socket: {e}"))?;
         Ok(response)
     }
 
-    /// A WebSocket: the upgrade asked of the server first, its answer the browser's; then both
-    /// connections piped until either ends. For `/api/harness/sessions/:id/ws` on a runner node,
-    /// incoming browser `SessionUp::Under` message frames are intercepted so submits to this node
-    /// enqueue locally and submits to another runner forward directly over `hyper-quic` without
-    /// bouncing through the upstream WebSocket or enqueueing on the receiving node.
+    /// A WebSocket: for `/api/harness/sessions/:id/ws`, serve directly locally when THIS node is
+    /// the confirmed active session owner with a local viewer snapshot (forwarding fleet-only
+    /// controls cleanly to upstream). Otherwise pipe through upstream (`pipe_session_ws`), which
+    /// still routes session messages directly P2P over `hyper-quic` to the Raft leader while
+    /// keeping every interactive control command working without interruption.
     async fn forward_ws(self: Arc<Self>, mut req: Request) -> anyhow::Result<Response> {
         let seg: Vec<String> = req.uri().path().trim_matches('/').split('/').filter(|s| !s.is_empty()).map(srv::decode).collect();
         let s: Vec<&str> = seg.iter().map(String::as_str).collect();
@@ -2487,11 +2700,32 @@ impl Door {
                 None => Ok(srv::status(StatusCode::FORBIDDEN)),
             };
         }
+        // Online direct local WebSocket fast path: ONLY when this node actively owns the session
+        // locally AND already has a local `viewer_snapshot` (never accepting 101 + disconnecting
+        // on missing replicas, and never stranding controls for sessions owned by remote peers).
+        if let Some(session) = intercept_session.as_ref()
+            && let Some(local) = self.active_local()
+            && let Some(store) = local.store()
+        {
+            let local_owner = local.host.as_ref().filter(|h| !h.is_held()).and_then(|h| h.get(session)).is_some_and(|live| {
+                local.manager().is_none_or(|m| m.owned_epoch(session) == Some(live.epoch()))
+            });
+            if local_owner && Self::has_local_snapshot(&store, session).await {
+                return self.standalone_ws(req, session.clone()).await;
+            }
+        }
         let (host, port) = (self.upstream.host.clone(), self.upstream.port);
         let tcp = match redial(|| crate::http::io::connect(&host, port)).await {
             Ok(tcp) => tcp,
             Err(e) => {
                 let Some(session) = intercept_session else { return Err(e) };
+                let has_snap = match self.active_local().and_then(|n| n.store()) {
+                    Some(st) => Self::has_local_snapshot(&st, &session).await,
+                    None => false,
+                };
+                if !has_snap {
+                    return Err(e);
+                }
                 return self.standalone_ws(req, session).await;
             }
         };
@@ -2562,6 +2796,41 @@ impl Door {
     }
 }
 
+/// Whether `path` is an explicit client-side SPA route rendered by the embedded TanStack Start
+/// bundle (strictly excluding server routes such as `/api/*`, `/metrics`, `/install.*`, `/ca.*`,
+/// `/dl/*`, `/v/*`, `/v1/*`, `/v2/*`, `/git/*`, `/readyz`, `/healthz/*`, `/.well-known/*`,
+/// `/_kiln/*`, `/_apis/*`, `/oidc/*`, `/twirp/*`, `/__live/*`, `/shared/*`, CI open routes, and
+/// Datadog ingest routes).
+fn is_client_spa_route(path: &str) -> bool {
+    let seg: Vec<String> = path.trim_matches('/').split('/').filter(|s| !s.is_empty()).map(srv::decode).collect();
+    let s: Vec<&str> = seg.iter().map(String::as_str).collect();
+    if crate::ci::api::is_open(&s) || crate::observe::ddagent::is_datadog(&s) {
+        return false;
+    }
+    matches!(
+        s.as_slice(),
+        [] | ["agents"
+            | "clusters"
+            | "deployments"
+            | "goals"
+            | "insights"
+            | "logs"
+            | "observe"
+            | "plans"
+            | "repos"
+            | "review"
+            | "runners"
+            | "runs"
+            | "settings"
+            | "ship"
+            | "sync"
+            | "system"
+            | "telemetry"
+            | "terminal"
+            | "workflows", ..]
+    )
+}
+
 fn native_control_response(sent: &crate::harness::registry::Sent, flag: Option<&str>) -> Response {
     use crate::harness::registry::Sent;
     if matches!(sent,Sent::Taken) {
@@ -2603,6 +2872,29 @@ impl ViewerFields {
     }
 }
 
+async fn run_ws_control(
+    door: &Door,
+    headers: &HeaderMap,
+    session: &str,
+    id: &str,
+    target: Option<&str>,
+    c: crate::harness::model::Command,
+) -> String {
+    use crate::harness::registry::Sent;
+    use crate::wire::channel::Refusal;
+    let mut sent = door.local_control_as(headers, session, target, id, c.clone(), true).await;
+    let needs_fleet = matches!(
+        &sent,
+        Sent::Rejected { code: Refusal::Unsupported | Refusal::StaleEpoch, .. } | Sent::NoSession | Sent::Unreachable
+    );
+    if needs_fleet && !door.node_browser(headers).await
+        && let Some(forwarded) = door.forward_ws_control(headers, session, id, &c).await
+    {
+        sent = forwarded;
+    }
+    crate::harness::asked::frame(id, &sent, crate::harness::asked::Kind::default())
+}
+
 async fn offline_socket(door: Arc<Door>, store: crate::convo::store::Store, session: String, headers: HeaderMap, limits: Option<crate::harness::history::Limits>, ws: crate::http::ws::WebSocket) -> anyhow::Result<()> {
     use crate::wire::ui::{SessionDown, SessionFrame, SessionUp};
     use crate::http::ws::{Message, text};
@@ -2613,19 +2905,22 @@ async fn offline_socket(door: Arc<Door>, store: crate::convo::store::Store, sess
         while let Some(Ok(frame)) = receive.next().await {
             let frame = match frame {
                 Message::Text(line) => {
-                    if !door.offline_owner(&headers).await { break; }
+                    if !door.owner(&headers).await && !door.offline_owner(&headers).await { break; }
                     let result = match crate::wire::ui::session_up(line.as_str()) {
                         Ok(SessionUp::Under { id, c, target, .. }) => {
                             match door.route_p2p_command(&session, &c, target.as_deref(), "admin", None).await {
                                 Some(route) => route.ack(&id),
-                                None => {
-                                    let sent = door.local_control(&headers,&session,target.as_deref(),&id,c).await;
-                                    crate::harness::asked::frame(&id, &sent, crate::harness::asked::Kind::default())
-                                }
+                                None => run_ws_control(&door, &headers, &session, &id, target.as_deref(), c).await,
                             }
                         }
                         Ok(SessionUp::Unread(_)) => continue,
-                        Ok(SessionUp::Bare(_)) => SessionDown::from(SessionFrame::Error { error: "an offline command requires a request id".into(), refused: None }).text(),
+                        Ok(SessionUp::Bare(c)) => {
+                            let id = crate::util::new_id();
+                            match door.route_p2p_command(&session, &c, None, "admin", None).await {
+                                Some(route) => route.ack(&id),
+                                None => run_ws_control(&door, &headers, &session, &id, None, c).await,
+                            }
+                        }
                         Err(no) => crate::harness::asked::nack(no.id.as_deref(), "malformed", "invalid session command"),
                     };
                     text(result)
@@ -2640,7 +2935,13 @@ async fn offline_socket(door: Arc<Door>, store: crate::convo::store::Store, sess
     };
     let outbound = async {
         let (s, id) = (store.clone(), session.clone());
-        let owner = door.active_local().and_then(|n| n.manager()).and_then(|m| m.with_status(&id, |s| s.owner.clone()).flatten());
+        let leader_now = |door: &Door, id: &str| {
+            door.active_local()
+                .and_then(|n| n.manager())
+                .and_then(|m| m.with_status(id, |s| s.owner.clone().or_else(|| s.leader_name.clone())).flatten().or_else(|| m.leader_of(id)))
+        };
+        let mut last_owner = leader_now(&door, &id);
+        let owner = last_owner.clone();
         let (mut cursor, initial, ended, mut documents) = crate::rt::blocking(move || {
             let bound = crate::harness::window::ROWS;
             let (tip, token, snapshot) = s.viewer_snapshot(&id, bound.saturating_add(1))?;
@@ -2674,8 +2975,9 @@ async fn offline_socket(door: Arc<Door>, store: crate::convo::store::Store, sess
             anyhow::Ok((tip, frames, kept.closed_at.is_some(), documents))
         }).await??;
         let fences=door.active_local().and_then(|n|n.host.clone()).and_then(|h|h.inbox().map(|i|i.owner_fences.clone()));
+        let raft_changed = door.active_local().and_then(|n| n.manager()).map(|m| m.changed());
         let mut prior_notice=fences.as_ref().and_then(|f|f.notice(&session));
-        if !door.offline_owner(&headers).await { return Ok(()); }
+        if !door.owner(&headers).await && !door.offline_owner(&headers).await { return Ok(()); }
         for frame in initial { send.send(text(frame)).await?; }
         if let Some(notice)=&prior_notice {
             send.send(text(SessionDown::from(SessionFrame::Events {events:vec![serde_json::to_value(notice)?]}).text())).await?;
@@ -2683,27 +2985,34 @@ async fn offline_socket(door: Arc<Door>, store: crate::convo::store::Store, sess
         if ended { send.send(text(SessionDown::from(SessionFrame::Closed).text())).await?; return Ok(()); }
         loop {
             let fence_change=fences.as_ref().map(|f|f.changed.listen());
+            let leader_change = raft_changed.as_ref().map(|c| c.listen());
             let current_notice=fences.as_ref().and_then(|f|f.notice(&session));
             if current_notice!=prior_notice {
                 if let Some(notice)=&current_notice {
-                    if !door.offline_owner(&headers).await {break;}
+                    if !door.owner(&headers).await && !door.offline_owner(&headers).await {break;}
                     send.send(text(SessionDown::from(SessionFrame::Events {events:vec![serde_json::to_value(notice)?]}).text())).await?;
                 }
                 prior_notice=current_notice;
             }
             let (s, id) = (store.clone(), session.clone());
-            let owner = door.active_local().and_then(|n| n.manager()).and_then(|m| m.with_status(&id, |s| s.owner.clone()).flatten());
+            let owner = leader_now(&door, &id);
+            let leader_moved = owner.is_some() && owner != last_owner;
+            if leader_moved {
+                last_owner = owner.clone();
+            }
             let (next, frames, closed, current) = crate::rt::blocking(move || {
                 use crate::convo::rows::Row;
                 let changes = s.viewer_changes(&id, cursor, crate::http::ws::SOCKET_WRITE)?;
                 let mut frames = Vec::new();
                 let mut closed = false;
+                let mut emitted_resumed = false;
                 for change in changes.rows {
                     let f = match change.row {
                         Row::Session { info, meta, state, changes, .. } => {
                             let resumed = changed_field(info,&mut documents.info);
                             if let Some(raw) = &resumed {
                                 frames.push(SessionDown::from(SessionFrame::Resumed {info: viewer_info(raw,owner.as_deref())?, born:None}).text());
+                                emitted_resumed = true;
                             }
                             documents.frames(meta, state, changes, &mut frames)?;
                             if resumed.is_some() { frames.push(SessionDown::from(SessionFrame::Synced).text()); }
@@ -2716,11 +3025,21 @@ async fn offline_socket(door: Arc<Door>, store: crate::convo::store::Store, sess
                     };
                     frames.push(SessionDown::from(f).text());
                 }
+                // Transparent P2P failover / move re-subscribe: when Raft leadership transfers to
+                // a new peer without an info row rewrite, push the updated leader target so the
+                // browser stays seamlessly attached without dropping the WebSocket.
+                if leader_moved && !emitted_resumed && !closed
+                    && let Some(kept) = s.kept_committed(&id, 0)?
+                    && let Some(raw) = kept.info
+                {
+                    frames.push(SessionDown::from(SessionFrame::Resumed { info: viewer_info(&raw, owner.as_deref())?, born: None }).text());
+                    frames.push(SessionDown::from(SessionFrame::Synced).text());
+                }
                 anyhow::Ok((changes.upto, frames, closed, documents))
             }).await??;
             documents = current;
             if !frames.is_empty() {
-                if !door.offline_owner(&headers).await { break; }
+                if !door.owner(&headers).await && !door.offline_owner(&headers).await { break; }
                 for frame in frames { send.send(text(frame)).await?; }
             }
             if closed { break; }
@@ -2729,6 +3048,7 @@ async fn offline_socket(door: Arc<Door>, store: crate::convo::store::Store, sess
             futures::select! {
                 _ = watcher.notified().fuse() => {},
                 () = async {match fence_change {Some(f)=>f.await,None=>futures::future::pending().await}}.fuse()=>{},
+                () = async {match leader_change {Some(l)=>l.await,None=>futures::future::pending().await}}.fuse()=>{},
                 frame = replies.recv().fuse() => match frame { Ok(frame) => send.send(frame).await?, Err(_) => break },
             }
         }
@@ -4415,5 +4735,142 @@ mod tests {
         assert!(!is_unrestricted_owner_token_scopes(denied_pat), "PAT with deny grant must NEVER pass offline owner check");
         let owner_pat = r#"{"grants":[{"what":"owner","scope":{"kind":"server"},"deny":false}]}"#;
         assert!(is_unrestricted_owner_token_scopes(owner_pat), "unrestricted wildcard owner PAT must pass");
+    }
+
+    /// Bugbash #15 (B8) + Part 3: local-first/offline conversation reads filter out any session
+    /// tombstoned in `closed_sessions` and serve directly from the node's local conversation store.
+    #[test]
+    fn bugbash15_b8_frontdoor_offline_reads_filter_closed_sessions_tombstones() -> anyhow::Result<()> {
+        use crate::convo::rows::Row;
+        let dir = tempfile::tempdir()?;
+        let (_sdir, convo) = crate::convo::store::scratch()?;
+        let open_info = serde_json::to_string(&crate::harness::session::Info {
+            id: "open-1".into(),
+            kind: "claude".into(),
+            target: "agent:node-a".into(),
+            ..crate::harness::session::Info::default()
+        })?;
+        let closed_info = serde_json::to_string(&crate::harness::session::Info {
+            id: "closed-1".into(),
+            kind: "claude".into(),
+            target: "agent:node-a".into(),
+            ..crate::harness::session::Info::default()
+        })?;
+        convo.put(vec![
+            Row::Session {
+                session: "open-1".into(),
+                info: Some(open_info),
+                meta: None,
+                state: None,
+                changes: None,
+                epoch: Some(1),
+                open: true,
+                at: 100,
+            },
+            Row::Session {
+                session: "closed-1".into(),
+                info: Some(closed_info),
+                meta: None,
+                state: None,
+                changes: None,
+                epoch: Some(1),
+                open: true,
+                at: 100,
+            },
+            Row::Closed { session: "closed-1".into(), at: 200 },
+        ]);
+        convo.sync()?;
+
+        let owner_key_file = dir.path().join("fleet-owner");
+        let owner_key = crate::util::random_token();
+        std::fs::write(&owner_key_file, &owner_key)?;
+        let expires = crate::util::now_unix() + 3600;
+        let sig = crate::util::hmac_hex(owner_key.as_bytes(), format!("session:{expires}").as_bytes());
+        let cookie = format!("kiln_session={expires}.{sig}");
+
+        let door = Arc::new(Door::for_node(
+            Upstream::parse("http://127.0.0.1:1", &[])?,
+            LocalNode {
+                machine: "node-a".into(),
+                instance: String::new(),
+                authority_store: None,
+                registry: None,
+                node_admin_key: false,
+                max_children: None,
+                owner_key_file: Some(owner_key_file),
+                label: Some("Node A".into()),
+                host: None,
+                reach: None,
+                convo: Some(convo),
+                convo_raft: None,
+            },
+        )?);
+        let at = serve(door)?;
+        let (status, _, body) = get(at, "/api/harness/sessions", Some(&cookie))?;
+        assert_eq!(status, 200, "local-first conversation read failed: {body}");
+        let list: Vec<serde_json::Value> = serde_json::from_str(&body)?;
+        let ids: Vec<&str> = list.iter().filter_map(|v| v.get("id").and_then(serde_json::Value::as_str)).collect();
+        assert_eq!(ids, vec!["open-1"], "closed-1 tombstone must be filtered out of local conversation reads: {ids:?}");
+        Ok(())
+    }
+
+    #[test]
+    fn p0_2_client_spa_route_excludes_all_server_routes_and_matches_spa_paths() {
+        for server_route in [
+            "/metrics",
+            "/install.sh",
+            "/install.ps1",
+            "/ca.pem",
+            "/ca.crt",
+            "/ca.mobileconfig",
+            "/dl/kiln/x86_64-unknown-linux-musl",
+            "/v/0123/page.html",
+            "/v1/metrics",
+            "/v1/logs",
+            "/v2/repo/manifests/latest",
+            "/git/acme/app.git/info/refs",
+            "/acme/app.git/info/refs",
+            "/readyz",
+            "/healthz",
+            "/healthz/server",
+            "/.well-known/openid-configuration",
+            "/_kiln/blob/abc",
+            "/_apis/artifactcache/caches",
+            "/oidc/jwks",
+            "/twirp/pkg.Svc/Method",
+            "/__live/app.js",
+            "/api/runs",
+            "/shared/plans/tok",
+            "/mcp",
+            "/oauth/authorize",
+            "/auth/callback",
+            "/login",
+            "/logout",
+            "/callback",
+        ] {
+            assert!(!is_client_spa_route(server_route), "server route must NEVER be hijacked as SPA shell: {server_route}");
+        }
+        for spa_route in [
+            "/",
+            "/agents",
+            "/agents/abc123",
+            "/runners",
+            "/runners/add",
+            "/ship",
+            "/ship/acme/my.repo/deadbeef",
+            "/runs",
+            "/runs/r1/jobs/j1",
+            "/terminal",
+            "/settings",
+            "/observe/logs",
+            "/deployments",
+            "/review",
+            "/repos",
+            "/plans",
+            "/goals",
+            "/workflows",
+        ] {
+            assert!(is_client_spa_route(spa_route), "SPA route must match client shell whitelist: {spa_route}");
+        }
     }
 }
