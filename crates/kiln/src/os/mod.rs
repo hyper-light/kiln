@@ -988,6 +988,43 @@ fn reg_query_value(out: &str, name: &str) -> Option<String> {
     })
 }
 
+/// Desired minimum soft open-files limit (`RLIMIT_NOFILE`) for kiln processes on Unix.
+///
+/// macOS defaults to a soft limit of 256 when launched outside `kiln install`'s launchd plist
+/// (`NumberOfFiles = 10240`), which a server or agent exhausts quickly with kqueues, sockets, and
+/// SQLite/Turso stores. Raising toward `65_536` (falling back to macOS's `OPEN_MAX` `10_240` if
+/// the kernel rejects the higher value) never lowers an existing higher limit.
+#[cfg(unix)]
+const TARGET_NOFILE: u64 = 65_536;
+#[cfg(unix)]
+const FALLBACK_NOFILE: u64 = 10_240;
+
+/// Raises this process's soft `RLIMIT_NOFILE` toward `min(hard, 65_536)` (falling back to
+/// `min(hard, 10_240)` if refused), never lowering an already higher soft limit. Returns the
+/// resulting soft limit (`u64::MAX` for unlimited), or `None` on non-Unix platforms.
+pub fn raise_nofile() -> Option<u64> {
+    #[cfg(unix)]
+    {
+        use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
+        let now = getrlimit(Resource::Nofile);
+        let current = now.current.unwrap_or(u64::MAX);
+        for want in [TARGET_NOFILE, FALLBACK_NOFILE] {
+            let target = now.maximum.map_or(want, |m| m.min(want));
+            if current >= target {
+                return Some(current);
+            }
+            if setrlimit(Resource::Nofile, Rlimit { current: Some(target), maximum: now.maximum }).is_ok() {
+                return Some(target);
+            }
+        }
+        Some(current)
+    }
+    #[cfg(not(unix))]
+    {
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1359,6 +1396,22 @@ mod tests {
         let n = read_at(&f, &mut buf, 0)?;
         assert_eq!(buf.get(..n), Some(&b"hello world"[..]));
         Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn raise_nofile_raises_soft_limit_without_lowering() {
+        use rustix::process::{Resource, getrlimit};
+        let before = getrlimit(Resource::Nofile);
+        let before_soft = before.current.unwrap_or(u64::MAX);
+        let after = raise_nofile();
+        let now = getrlimit(Resource::Nofile).current.unwrap_or(u64::MAX);
+        assert_eq!(after, Some(now));
+        assert!(now >= before_soft, "raise_nofile lowered RLIMIT_NOFILE: before={before_soft}, after={now}");
+        let hard = before.maximum.unwrap_or(u64::MAX);
+        let floor = hard.min(FALLBACK_NOFILE);
+        assert!(now >= floor, "soft RLIMIT_NOFILE {now} below floor {floor} (hard={hard})");
+        assert_eq!(raise_nofile(), Some(now));
     }
 }
 
