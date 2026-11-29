@@ -546,6 +546,9 @@ pub fn main() -> ExitCode {
     }
     // The allocator's settings, before any other thread starts (goal 11, plan 01a1a87b2e56 step 4).
     kiln::os::alloc::init();
+    // Raise soft RLIMIT_NOFILE (macOS defaults to 256 outside launchd plists) before opening stores,
+    // kqueues, sockets, or watches.
+    let _ = kiln::os::raise_nofile();
     thread_stacks();
     // A microVM's init (docs/ci.md W13-R05): before anything else starts, as PID 1 forks.
     #[cfg(target_os = "linux")]

@@ -58,8 +58,8 @@ fn folders(dirs: &[PathBuf], depth: Depth) -> Vec<(PathBuf, bool)> {
             None => {}
         }
     }
-    out.sort();
-    out.dedup();
+    out.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.cmp(&a.1)));
+    out.dedup_by(|b, a| a.0 == b.0);
     out
 }
 
@@ -76,6 +76,9 @@ fn below(dir: &Path, n: u32, depth: Depth, out: &mut Vec<(PathBuf, bool)>) {
 }
 
 pub(super) fn start(w: &Arc<Watched>) {
+    if w.dirs().is_empty() {
+        return;
+    }
     let all = folders(w.dirs(), w.depth());
     // Every folder there, each watched alone or as a whole tree: what's waited on stays as it is
     // (in threads of 63). Else (a few folders deep, or one not there yet) one thread looks at the
@@ -89,11 +92,16 @@ pub(super) fn start(w: &Arc<Watched>) {
             tracing::warn!("a folder watch's thread couldn't be made: what waits on it waits on its other events");
             continue;
         }
-        ends().lock().entry(w.id).or_default().push(end as usize);
-        let (weak, end) = (Arc::downgrade(w), end as usize);
-        let spawned = std::thread::Builder::new().name("kiln-watch".into()).spawn(move || run(&weak, end, if fixed { Some(chunk) } else { None }));
-        if let Err(e) = spawned {
-            tracing::warn!(error = %e, "a folder watch's thread couldn't start: what waits on it waits on its other events");
+        let (weak, end_addr) = (Arc::downgrade(w), end as usize);
+        match std::thread::Builder::new().name("kiln-watch".into()).spawn(move || run(&weak, end_addr, if fixed { Some(chunk) } else { None })) {
+            Ok(_) => ends().lock().entry(w.id).or_default().push(end_addr),
+            Err(e) => {
+                // SAFETY: the event just made, never handed to a thread or `ends`, closed once.
+                unsafe {
+                    CloseHandle(end);
+                }
+                tracing::warn!(error = %e, "a folder watch's thread couldn't start: what waits on it waits on its other events");
+            }
         }
     }
 }
