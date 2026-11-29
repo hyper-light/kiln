@@ -152,6 +152,8 @@ function useChoices() {
     setPicked(null);
     setFolder(null);
     setShell(handed.shell ?? "");
+    if (handed.workspace) setWorkspace(handed.workspace);
+    if (handed.agentenv) setAgentenvs([handed.agentenv]);
     setCount(1);
     setUnchecked(null);
   }
@@ -241,7 +243,12 @@ function resolve(c: Choices, m: Machines) {
   );
   const speeds = speedsFor(info, model.chosen);
   const speed = oneOf(speeds, c.speedByKind[kind]);
-  const canVolume = m.workspaces[target]?.available === true;
+  // In a microVM, Slates serves volumes directly over virtio-fs (`served.available`) without needing
+  // a host mount driver (e.g. WinFsp on Windows).
+  const proj = projectOf(cwd, c.shell);
+  const wantsMicrovm = Boolean(c.seed?.isolation) || Boolean(c.agentfiles[`${kind}\n${proj}`]);
+  const ws = m.workspaces[target];
+  const canVolume = wantsMicrovm ? ws?.served?.available === true || ws?.available === true : ws?.available === true;
   // The other harnesses on that machine, by their models: choosing one starts the agent there.
   // The other harnesses the machine runs, by their models (another machine's list where it has none yet; "Default" where none
   // has one): choosing one starts the agent there, as the agent page's model select switches it.
@@ -296,7 +303,8 @@ const cantTitle = (why: string | null) => why ?? "It can't run microVMs";
 function useAgentfile(c: Choices, s: Setup) {
   const choices = choicesFor(useRes(agentfileChoicesRes).data, s.kind);
   const project = projectOf(s.cwd, c.shell);
-  const chosen = chosenFor(c.agentfiles, choices, s.kind, project);
+  const chosen =
+    chosenFor(c.agentfiles, choices, s.kind, project) ?? (c.seed?.isolation ? (choices.find((x) => x.image === c.seed?.isolation?.image) ?? choices.find((x) => x.whose === "kiln") ?? null) : null);
   const on = microvmsOn(s.target, s.machines);
   const refused = chosen && s.target && !on.can ? `${s.machine} can't run microVMs${on.why ? `: ${on.why.replace(/\.$/, "")}` : ""}.` : null;
   return { choices, project, chosen, on, refused };
@@ -704,7 +712,7 @@ function PastList({
     <ul className="ps-list">
       {list.map((p) => (
         <li key={`${p.isolation ? "microvm" : "machine"}:${p.id}`}>
-          <button type="button" className="ps-row" onClick={() => onPick(p, p.isolation ? resumedImage(agentfiles, kept, p.kind, p.cwd) : undefined)}>
+          <button type="button" className="ps-row" onClick={() => onPick(p, p.isolation ? resumedImage(agentfiles, kept, p.kind, p.cwd, p.isolation.image) : undefined)}>
             <span className="ps-title">{p.title || p.last_prompt || p.id}</span>
             <span className="ps-meta">
               {tildify(p.cwd)}

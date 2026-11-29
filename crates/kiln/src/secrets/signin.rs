@@ -56,6 +56,45 @@ const CODEX_CLIENT: &str = "app_EMoamEEZ73f0CkXaXp7hrann";
 /// token responses within (Shards' `tcp::TO_GUEST`, D242 step 8's question 3).
 const RESPONSE_MAX: usize = 4 << 20;
 
+/// Provider API hosts for each of the 10 supported harnesses' well-known API-key variables, used
+/// when delivering credentials by reference via Shards' credential injector (`Launch::credentials`).
+pub fn api_key_hosts(var: &str) -> Option<&'static [&'static str]> {
+    match var {
+        "ANTHROPIC_API_KEY" => Some(&["api.anthropic.com"]),
+        "OPENAI_API_KEY" | "CODEX_API_KEY" => Some(&["api.openai.com"]),
+        "GEMINI_API_KEY" | "GOOGLE_API_KEY" => Some(&["generativelanguage.googleapis.com"]),
+        "DEVIN_API_KEY" => Some(&["api.devin.ai"]),
+        "CURSOR_API_KEY" => Some(&["api2.cursor.sh"]),
+        "AMP_API_KEY" => Some(&["ampcode.com"]),
+        "OPENROUTER_API_KEY" => Some(&["openrouter.ai"]),
+        "XAI_API_KEY" => Some(&["api.x.ai"]),
+        "GROQ_API_KEY" => Some(&["api.groq.com"]),
+        "DEEPSEEK_API_KEY" => Some(&["api.deepseek.com"]),
+        "MISTRAL_API_KEY" => Some(&["api.mistral.ai"]),
+        _ => None,
+    }
+}
+
+/// Broker secret reference for a person's user-scoped API-key secret (`secrets/<person_dir>/<NAME>`),
+/// validated against both `kiln_ci::secrets::check_name` and `kiln_seams::secrets::check_name`.
+pub fn api_key_reference(owner: &str, secret_name: &str) -> Option<String> {
+    let person = crate::harness::isolated::home::person_dir(owner).ok()?;
+    let secret = kiln_ci::secrets::check_name(secret_name).ok()?;
+    let reference = format!("secrets/{person}/{secret}");
+    kiln_seams::secrets::check_name(&reference).ok()?;
+    Some(reference)
+}
+
+/// Parses a broker API-key secret reference (`secrets/<person_dir>/<NAME>`) into `(person_dir, secret_name)`.
+pub fn parse_api_key_reference(reference: &str) -> Option<(&str, &str)> {
+    let rest = reference.strip_prefix("secrets/")?;
+    let (person_dir, secret) = rest.split_once('/')?;
+    if person_dir.is_empty() || secret.is_empty() || secret.contains('/') {
+        return None;
+    }
+    Some((person_dir, secret))
+}
+
 /// Every provider, in the order kiln reads a sign-in's name against them.
 const PROVIDERS: [Provider; 3] = [Provider::ClaudeCode, Provider::Codex, Provider::Goose];
 

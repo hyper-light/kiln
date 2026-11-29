@@ -173,8 +173,48 @@ pub async fn launch(kind: &Kind, spec: &Spec, session: &str, vms: &Microvms, hom
     let source = source_of(kind, spec).map_err(anyhow::Error::msg)?;
     let mut launch = launch_of(kind, spec, source.name())?;
     let folder = crate::harness::session::resolve_cwd(spec.cwd.as_deref());
-    let files = crate::rt::blocking(move || host_tools::tracked(Path::new(&folder))).await?;
-    host_tools::check(files.iter().map(String::as_str))?;
+    let folder_for_tools = folder.clone();
+    let files = crate::rt::blocking(move || host_tools::tracked(Path::new(&folder_for_tools))).await?;
+    if let Err(why) = host_tools::check(files.iter().map(String::as_str)) {
+        // Non-blocking warning: projects containing Xcode/MSBuild files can still be edited,
+        // inspected, and tested with cross-platform tools inside a Linux microVM.
+        tracing::warn!(harness = kind.id, folder = %folder, warning = %why, "host-only build project opened in microVM (proceeding with warning)");
+    }
+    // P1-5: if the project folder is a linked git worktree, mount its common git dir writable at
+    // the matching guest path so `.git` pointer discovery works naturally without hijacking other
+    // repos via global GIT_DIR/GIT_COMMON_DIR/GIT_WORK_TREE. Append `worktree.useRelativePaths=true`
+    // cleanly to any existing `GIT_CONFIG_COUNT`.
+    let folder_for_git = folder.clone();
+    if let Ok(Some((git_dir, common_dir, _work_tree))) = crate::rt::blocking(move || crate::workspace::git::linked_worktree_dirs(Path::new(&folder_for_git))).await
+        && let Ok(guest_common) = guest_path(&common_dir.to_string_lossy())
+    {
+        let common_host = common_dir.to_string_lossy().into_owned();
+        if !launch.shares.iter().any(|s| s.at == guest_common) {
+            launch.shares.push(Share { host: common_host, at: guest_common, writable: true, members: Vec::new() });
+        }
+        if !git_dir.starts_with(&common_dir)
+            && let Ok(guest_git) = guest_path(&git_dir.to_string_lossy())
+            && !launch.shares.iter().any(|s| s.at == guest_git)
+        {
+            launch.shares.push(Share { host: git_dir.to_string_lossy().into_owned(), at: guest_git, writable: true, members: Vec::new() });
+        }
+        let count: usize = launch.env.iter().rev().find(|(k, _)| k == "GIT_CONFIG_COUNT").and_then(|(_, v)| v.parse().ok()).unwrap_or(0);
+        launch.env.retain(|(k, _)| k != "GIT_CONFIG_COUNT");
+        launch.env.push(("GIT_CONFIG_COUNT".to_owned(), (count.saturating_add(1)).to_string()));
+        launch.env.push((format!("GIT_CONFIG_KEY_{count}"), "worktree.useRelativePaths".to_owned()));
+        launch.env.push((format!("GIT_CONFIG_VALUE_{count}"), "true".to_owned()));
+    }
+    // P0-2: inject broker-leased credentials by reference (Shards D242): mint fresh 256-bit
+    // placeholders into `launch.env` before egress discovery (`reach_of`), never plaintext secrets.
+    let mut pending_creds: Vec<kiln_seams::sandbox::CredentialGrant> = Vec::new();
+    if let Some(agentenv) = spec.agentenv.as_ref() {
+        for (var_name, reference, toward) in crate::harness::agentenv::credentials(agentenv) {
+            let placeholder = crate::secrets::broker::mint_placeholder().map_err(|e| anyhow::anyhow!("minting credential placeholder for {var_name}: {e}"))?;
+            launch.env.retain(|(k, _)| k != &var_name);
+            launch.env.push((var_name, placeholder.clone()));
+            pending_creds.push(kiln_seams::sandbox::CredentialGrant { reference, toward, placeholder });
+        }
+    }
     for (k, v) in env::member_env(session, kind) {
         if !launch.env.iter().any(|(e, _)| *e == k) {
             launch.env.push((k, v));
@@ -218,6 +258,29 @@ pub async fn launch(kind: &Kind, spec: &Spec, session: &str, vms: &Microvms, hom
         Some(provider) => sign_in_of(provider, person, layout.as_ref(), &launch.egress, vms).await?,
         None => Vec::new(),
     };
+    if !pending_creds.is_empty() {
+        let leases = vms.hex.as_ref().is_some_and(|h| kiln_seams::Sandbox::holds(&**h).credentials);
+        anyhow::ensure!(
+            leases && crate::secrets::lessor::answering().await,
+            "{}: this machine's microVMs cannot lease credentials by reference",
+            crate::harness::agentenv::SECRET_IN_MICROVM
+        );
+        for grant in &pending_creds {
+            for host in &grant.toward {
+                let reached = match &launch.egress {
+                    Egress::Any => true,
+                    Egress::Only(hosts) => hosts.iter().any(|h| h.split(':').next().is_some_and(|name| name.eq_ignore_ascii_case(host))),
+                };
+                anyhow::ensure!(
+                    reached,
+                    "{}: this microVM's egress does not reach {host} for credential {}",
+                    crate::harness::agentenv::SECRET_IN_MICROVM,
+                    grant.reference
+                );
+            }
+        }
+        launch.credentials = pending_creds;
+    }
     launch.shares.extend(mounts.into_iter().map(|m| Share { host: m.host.to_string_lossy().into_owned(), at: m.guest, writable: true, members: Vec::new() }));
     // Where a folder a person gives it while it runs is plugged in live (Shards' `ImageSpec::plug_roots`, D271): the
     // top-level directories of its project and its person's volumes, and its session's own root, where kiln puts such a
@@ -233,6 +296,18 @@ pub async fn launch(kind: &Kind, spec: &Spec, session: &str, vms: &Microvms, hom
         let at = guest_path(&dir).map_err(anyhow::Error::msg)?;
         launch.args.extend(["--plugin-dir".to_owned(), at.clone()]);
         launch.shares.push(Share { host: dir, at, writable: false, members: Vec::new() });
+    }
+    // Codex skills parity: mount the session's installed skill folder read-only into the microVM
+    // so `extraRoots` (`codex.rs`) resolves inside the guest.
+    if matches!(kind.protocol, Protocol::CodexAppServer)
+        && let Some(dir) = crate::skills::place::session_folder(session)
+    {
+        let host_dir = dir.to_string_lossy().into_owned();
+        if let Ok(at) = guest_path(&host_dir)
+            && !launch.shares.iter().any(|s| s.at == at)
+        {
+            launch.shares.push(Share { host: host_dir, at, writable: false, members: Vec::new() });
+        }
     }
     // kiln's MCP once its person's volume is made (agy's config is kept there), where its lane is carried.
     let lanes = match vms.mcp() {
@@ -407,22 +482,43 @@ pub fn volume_at(host: &str) -> Result<String, String> {
 /// no drive (a share's, `\\server\share\…`), which WSL names at no path either, and one of neither
 /// kind.
 pub fn guest_path(host: &str) -> Result<String, String> {
+    if host.contains('\0') {
+        return Err(format!("{host:?} contains a NUL byte"));
+    }
+    let has_dot = |parts: &[&str]| parts.iter().any(|p| matches!(*p, "." | ".."));
     if host.starts_with('/') {
+        let parts: Vec<&str> = host.split('/').filter(|s| !s.is_empty()).collect();
+        if has_dot(&parts) {
+            return Err(format!("{host:?} must not contain `.` or `..` path components"));
+        }
         return Ok(host.to_owned());
+    }
+    // Windows UNC share paths (`\\server\share\...` and `\\?\UNC\server\share\...`): map beneath
+    // `/mnt/unc/<server>/<share>/...` so microVMs can address network shares cleanly on Windows.
+    if let Some(unc) = host.strip_prefix(r"\\?\UNC\").or_else(|| host.strip_prefix(r"\\?\unc\")).or_else(|| (!host.starts_with(r"\\?\")).then(|| host.strip_prefix(r"\\")).flatten()) {
+        let parts: Vec<&str> = unc.split(['\\', '/']).filter(|s| !s.is_empty()).collect();
+        if parts.len() >= 2 && !has_dot(&parts) {
+            return Ok(format!("{DRIVES}/unc/{}", parts.join("/")));
+        }
+        return Err(format!(r"{host:?} is not a valid Windows UNC path (`\\server\share\…`) without `.` or `..`"));
     }
     let path = host.strip_prefix(r"\\?\").unwrap_or(host);
     let mut head = path.chars();
     match (head.next(), head.next(), head.next()) {
         (Some(drive), Some(':'), Some('\\' | '/')) if drive.is_ascii_alphabetic() => {
+            let steps: Vec<&str> = path.get(3..).unwrap_or_default().split(['\\', '/']).filter(|s| !s.is_empty()).collect();
+            if has_dot(&steps) {
+                return Err(format!("{host:?} must not contain `.` or `..` path components"));
+            }
             let mut at = format!("{DRIVES}/{}", drive.to_ascii_lowercase());
             // A doubled or trailing separator names no step.
-            for step in path.get(3..).unwrap_or_default().split(['\\', '/']).filter(|s| !s.is_empty()) {
+            for step in steps {
                 at.push('/');
                 at.push_str(step);
             }
             Ok(at)
         }
-        _ => Err(format!(r"{host:?} is neither a Unix path nor one on a Windows drive (`C:\…`), which its microVM sees beneath {DRIVES} as WSL does; a share's (`\\server\share\…`) is on none until a drive is mapped to it")),
+        _ => Err(format!(r"{host:?} is neither a Unix path, a Windows drive path (`C:\…`), nor a Windows UNC path (`\\server\share\…`)")),
     }
 }
 
@@ -613,13 +709,18 @@ async fn home_of(root: &Path, person: &str, kind: &Kind, source: Source<'_>, ima
 /// for its word, as Hex grants a sign-in only as a box is made (its C8): granted then, or not, as any launch's is.
 async fn sign_in_of(provider: signin::Provider, person: Option<&str>, layout: Option<&home::Layout>, egress: &Egress, vms: &Microvms) -> anyhow::Result<Vec<signin::SignIn>> {
     let leases = vms.hex.as_ref().is_some_and(|h| kiln_seams::Sandbox::holds(&**h).credentials);
-    let leased = leases && person.is_some() && matches!(egress, Egress::Only(_)) && crate::secrets::lessor::answering().await;
-    let (Some(person), Egress::Only(hosts), true) = (person, egress, leased) else {
+    let leased = leases && person.is_some() && crate::secrets::lessor::answering().await;
+    let (Some(person), true) = (person, leased) else {
         tracing::warn!(?provider, leased, person = person.is_some(), "its harness signs in itself, its tokens in its microVM: kiln takes a sign-in outside only for a person's run in microVMs that lease credentials");
         return Ok(Vec::new());
     };
+    let hosts: Vec<String> = match egress {
+        Egress::Only(hosts) => hosts.clone(),
+        // `Egress::Any` reaches every host, including the provider's token and API hosts.
+        Egress::Any => std::iter::once(provider.token_host()).chain(provider.toward().iter().copied()).map(|h| format!("{h}:443")).collect(),
+    };
     let file = layout.and_then(|l| provider.file_in(l).and_then(|guest| l.host_of(&guest)));
-    let (person, hosts) = (person.to_owned(), hosts.clone());
+    let person = person.to_owned();
     let granted = crate::rt::blocking(move || {
         let text = file.as_deref().and_then(cli_file);
         provider.grant(&person, &hosts, text.as_ref().and_then(|t| std::str::from_utf8(t.expose()).ok()))
@@ -1163,11 +1264,15 @@ mod tests {
         assert_eq!(harness_cwd(&spec(r"\\?\D:\repos\kiln", true)), "/mnt/d/repos/kiln");
         // A drive's root keeps its `\`, `D:` alone naming the drive's current folder.
         assert_eq!(host_of(Seen::of(&spec(r"D:\", true)).as_ref(), "/mnt/d"), r"D:\");
-        for (cwd, isolated) in [("/Users/ada/src/app", true), (r"C:\src\app", false), (r"\\server\share\app", true)] {
+        for (cwd, isolated) in [("/Users/ada/src/app", true), (r"C:\src\app", false), (r"\\server", true)] {
             assert_eq!(Seen::of(&spec(cwd, isolated)), None, "{cwd}");
             assert_eq!(harness_cwd(&spec(cwd, isolated)), cwd);
             assert_eq!(host_of(Seen::of(&spec(cwd, isolated)).as_ref(), "/mnt/c/x"), "/mnt/c/x", "{cwd}");
         }
+        let unc_seen = Seen::of(&spec(r"\\server\share\app", true));
+        assert_eq!(harness_cwd(&spec(r"\\server\share\app", true)), "/mnt/unc/server/share/app");
+        assert_eq!(said(unc_seen.as_ref(), r"\\server\share\app\src\a.rs"), "/mnt/unc/server/share/app/src/a.rs");
+        assert_eq!(host_of(unc_seen.as_ref(), "/mnt/unc/server/share/app/src/a.rs"), r"\\server\share\app\src\a.rs");
     }
 
     /// Step 17 part 7: a file an isolated harness names is read where the machine has it (`host_file`): a
@@ -1214,10 +1319,18 @@ mod tests {
         // path; one on no drive, a share's, refused.
         let windows = project_share(r"C:\Users\ada\proj").map_err(anyhow::Error::msg)?;
         assert_eq!(windows, Share { host: r"C:\Users\ada\proj".into(), at: "/mnt/c/Users/ada/proj".into(), writable: true, members: Vec::new() });
-        for (host, at) in [(r"\\?\C:\Users\ada\proj\", "/mnt/c/Users/ada/proj"), ("D:/src/kiln", "/mnt/d/src/kiln"), (r"e:\a\\b\", "/mnt/e/a/b"), (r"C:\", "/mnt/c"), ("/Users/ada/proj", "/Users/ada/proj")] {
+        for (host, at) in [
+            (r"\\?\C:\Users\ada\proj\", "/mnt/c/Users/ada/proj"),
+            ("D:/src/kiln", "/mnt/d/src/kiln"),
+            (r"e:\a\\b\", "/mnt/e/a/b"),
+            (r"C:\", "/mnt/c"),
+            ("/Users/ada/proj", "/Users/ada/proj"),
+            (r"\\server\share\repo", "/mnt/unc/server/share/repo"),
+            (r"\\?\UNC\server\share\repo", "/mnt/unc/server/share/repo"),
+        ] {
             assert_eq!(guest_path(host), Ok(at.to_owned()), "{host}");
         }
-        for nowhere in [r"\\server\share\repo", r"\\?\UNC\server\share\repo", "relative\\proj", "C:relative", ""] {
+        for nowhere in ["relative\\proj", "C:relative", "", r"\\server", r"\\server\share\..\escape", r"C:\src\..\escape", "/Users/ada/../etc", r"C:\src\.\a", "/tmp/a\0b"] {
             assert!(guest_path(nowhere).is_err(), "{nowhere}");
         }
         assert_eq!(codex.env, vec![("LANG".to_owned(), "fr_FR.UTF-8".to_owned()), ("TZ".to_owned(), "Europe/Paris".to_owned())]);

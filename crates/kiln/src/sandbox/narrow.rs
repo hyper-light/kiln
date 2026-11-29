@@ -161,10 +161,20 @@ type Uses = Result<Vec<(String, String)>, Whole>;
 /// can't tell from SSO by its settings, and with ADC but where its credentials file says it's no
 /// external account's.
 fn antigravity(r: &Reads<'_>) -> Uses {
-    let settings_file = format!("{}/.gemini/antigravity-cli/settings.json", r.home);
-    let settings = r.json(&settings_file)?;
-    if settings.as_ref().and_then(|s| s.get("modelProvider")).and_then(Value::as_str) == Some("gemini") {
-        return Ok(vec![(format!("{settings_file}'s modelProvider"), "gemini-api-key".to_owned())]);
+    // Check both kiln's private Antigravity profile (written by `agy_launch::in_microvm`) and
+    // Antigravity's default `~/.gemini/antigravity-cli/settings.json`.
+    let profile = kiln_ci::agy::Profile::of(kiln_ci::agy::Os::Linux, &format!("{}/.local/state/kiln", r.home.trim_end_matches('/')), kiln_ci::agy::ACCOUNT);
+    let profile_settings_file = format!("{}/settings.json", profile.app_data(kiln_ci::agy::Os::Linux));
+    let default_settings_file = format!("{}/.gemini/antigravity-cli/settings.json", r.home);
+    let (settings_file, settings) = match r.json(&profile_settings_file)? {
+        Some(s) => (profile_settings_file, Some(s)),
+        None => (default_settings_file, r.json(&format!("{}/.gemini/antigravity-cli/settings.json", r.home))?),
+    };
+    let auth_type = settings.as_ref().and_then(|s| s.pointer("/auth/type")).and_then(Value::as_str);
+    if settings.as_ref().and_then(|s| s.get("modelProvider")).and_then(Value::as_str) == Some("gemini")
+        || matches!(auth_type, Some("gemini-api-key" | "agent-platform"))
+    {
+        return Ok(vec![(format!("{settings_file}'s auth"), "gemini-api-key".to_owned())]);
     }
     let config_file = format!("{}/.gemini/config/config.json", r.home);
     let enable_adc = r.json(&config_file)?.as_ref().and_then(|c| c.get("enableAdc")).and_then(Value::as_bool) == Some(true);
@@ -184,6 +194,14 @@ fn antigravity(r: &Reads<'_>) -> Uses {
         return Ok(vec![
             (what.clone(), enterprise(&what, location)?),
             (format!("{settings_file}'s gcp"), "workforce-identity-federation".to_owned()),
+        ]);
+    }
+    if auth_type == Some("oauth-business") {
+        let location = settings.as_ref().and_then(|s| s.pointer("/auth/location")).and_then(Value::as_str).unwrap_or("global");
+        let what = format!("{settings_file}'s auth.location");
+        return Ok(vec![
+            (what.clone(), enterprise(&what, location)?),
+            (format!("{settings_file}'s auth"), "workforce-identity-federation".to_owned()),
         ]);
     }
     Ok(vec![(format!("{settings_file} (no API key, ADC or license)"), "google-account".to_owned())])

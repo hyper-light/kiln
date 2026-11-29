@@ -132,7 +132,7 @@ fn build_package(store: &Store, id: &str, from: &str, cwd: Option<&str>, shown: 
     // concurrent `TursoRead` thread so resuming a huge conversation never stalls the writer.
     store.sync()?;
     let kept = store.kept_committed(id, MAX_EVENTS)?.ok_or_else(|| anyhow::anyhow!("the server's store has nothing of this session"))?;
-    if elected && kept.closed_at.is_some() { return Ok(None); }
+    if kept.closed_at.is_some() { return Ok(None); }
     let info: Info = serde_json::from_str(kept.info.as_deref().ok_or_else(|| anyhow::anyhow!("missing session information"))?)?;
     let state: State = match kept.state.as_deref() {
         Some(raw) => serde_json::from_str(raw)?,

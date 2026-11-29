@@ -76,6 +76,13 @@ pub enum Set {
     /// One of its owner's secrets, its value opened (a `secret` variable's): never in a microVM, where a secret is
     /// granted by name alone. Appended last.
     Secret(String),
+    /// A broker-leased credential granted by reference to an isolated microVM (P0-2 / Shards D242):
+    /// holds only the broker secret reference and allowed provider hostnames, NEVER a plaintext secret.
+    /// Appended last (append-only wire format).
+    Credential {
+        reference: String,
+        toward: Vec<String>,
+    },
 }
 
 impl std::fmt::Debug for Set {
@@ -86,6 +93,7 @@ impl std::fmt::Debug for Set {
             Self::Value(_) => f.write_str("Value(..)"),
             Self::Unset => f.write_str("Unset"),
             Self::Secret(_) => f.write_str("Secret(..)"),
+            Self::Credential { reference, toward } => f.debug_struct("Credential").field("reference", reference).field("toward", toward).finish(),
         }
     }
 }
@@ -327,11 +335,27 @@ pub fn layer(env: &Resolved, user: &[(String, String)]) -> Vec<(String, Option<S
             let v = match set {
                 Set::Value(v) | Set::Secret(v) => Some(v.clone()),
                 Set::Machine(of) => lookup(user, of).map(str::to_owned),
-                Set::Unset => None,
+                Set::Unset | Set::Credential { .. } => None,
             };
             (k.clone(), v)
         })
         .collect()
+}
+
+/// Effective broker-leased credentials in `env` (`Set::Credential`), honoring variable ordering so a
+/// later override (`Value`, `Machine`, `Unset`, or another `Credential`) wins. Never returns kiln's own vars.
+pub fn credentials(env: &Resolved) -> Vec<(String, String, Vec<String>)> {
+    let mut active: Vec<(String, String, Vec<String>)> = Vec::new();
+    for (k, set) in &env.vars {
+        if kilns(k) {
+            continue;
+        }
+        active.retain(|(name, _, _)| !same_name(name, k));
+        if let Set::Credential { reference, toward } = set {
+            active.push((k.clone(), reference.clone(), toward.clone()));
+        }
+    }
+    active
 }
 
 /// The refusal's code where a microVM's environment has a secret (docs/agents.md, "Operations").

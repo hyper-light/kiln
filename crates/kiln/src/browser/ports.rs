@@ -45,9 +45,44 @@ fn near() -> &'static Mutex<HashMap<u64, Near>> {
     NEAR.get_or_init(Mutex::default)
 }
 
+fn published() -> &'static Mutex<HashMap<String, Vec<u16>>> {
+    static PUBLISHED: OnceLock<Mutex<HashMap<String, Vec<u16>>>> = OnceLock::new();
+    PUBLISHED.get_or_init(Mutex::default)
+}
+
+/// Register a host-published port for microVM session `session` so "Open on your device"
+/// (`ServerMsg::PortOpen`) accepts connections to it even when the dev server runs inside a VM.
+pub fn allow_published(session: &str, port: u16) {
+    let mut g = published().lock();
+    let list = g.entry(session.to_owned()).or_default();
+    if !list.contains(&port) {
+        list.push(port);
+    }
+}
+
+/// Remove a previously published microVM port for `session`.
+pub fn disallow_published(session: &str, port: u16) {
+    let mut g = published().lock();
+    if let Some(list) = g.get_mut(session) {
+        list.retain(|&p| p != port);
+        if list.is_empty() {
+            g.remove(session);
+        }
+    }
+}
+
+/// Clear all published microVM ports registered for `session` (e.g. on session end).
+pub fn clear_published(session: &str) {
+    published().lock().remove(session);
+}
+
 /// Whether port `port` may be opened for session `session` (its harness's process `root`): one its
-/// machine lists for it (`super::apps::listening`), read again at most every few seconds.
+/// machine lists for it (`super::apps::listening`), or a port published by its microVM's overrides,
+/// read again at most every few seconds.
 pub fn allowed(session: &str, root: Option<u32>, port: u16) -> bool {
+    if published().lock().get(session).is_some_and(|ports| ports.contains(&port)) {
+        return true;
+    }
     static LISTED: OnceLock<Mutex<HashMap<String, (Instant, Vec<u16>)>>> = OnceLock::new();
     let listed = LISTED.get_or_init(Mutex::default);
     if let Some((at, ports)) = listed.lock().get(session)

@@ -221,10 +221,11 @@ was given by name, with those applied on their own matched again for it; a branc
 stack. A runner keeps a session's environment in its memory alone: after the runner starts
 again, hands its sessions to a newer process, or a session moves, the server sends it again.
 
-A session in a microVM takes an environment's `machine` and `value` variables into its harness's
-member, as they are: nothing else of the machine's environment goes in (below), and its base is its
-image's. Its `secret` variables are refused there, naming them: a secret is granted to a microVM by
-name, never by value ("Signing in, and your credentials", below). What a `value` or `machine`
+A session in a microVM takes an environment's `machine`, `value`, and run-scoped `secret` variables
+into its harness's member, as they are: nothing else of the machine's environment goes in (below),
+and its base is its image's. Resolved `secret` values are never persisted in `Spec`/`State` or
+baked into images, and provider keys with broker leasing active are delivered by reference through
+Shards' credential injector ("Signing in, and your credentials", below). What a `value` or `machine`
 variable holds is its owner's choice, a secret among them: kiln doesn't look for secrets in them,
 refuse them or warn about them (decided by the user, 2026-11-18).
 
@@ -1543,8 +1544,9 @@ agent's folder on that agent's machine works in that agent's volume:
 - **How long it lasts.** As long as the agent: ended for good, its volume goes with it. It outlives
   the runner's restarts and upgrades (Slates' anchor runs apart from the runner: a systemd user
   scope of its own on Linux, its own process group elsewhere), but not the machine's (Slates keeps
-  volumes in memory). An agent in one
-  doesn't move to another machine yet.
+  volumes in memory). Inside kiln's Slates fleet, both mounted workspaces and unmounted microVM
+  served workspaces are fleet-replicated captured clones and move with their agent to another runner
+  via Slates' planned move.
 - **Where it can.** Any machine with a mount it can make: FUSE through `fusermount3` on Linux, NFS
   on loopback on macOS, WinFsp on Windows (each workspace at a drive letter of its own, the highest
   free: Slates mounts a WinFsp volume at a drive letter alone). Nothing needs installing but WinFsp:

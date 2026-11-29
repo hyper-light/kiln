@@ -22,6 +22,7 @@
 //! - [`windows_path`]: a Windows folder's place, judged from its text as Windows judges it, on any host: what an
 //!   isolated session's harness on a Windows machine is told of its folders (docs/agentic.md W8, piece 2).
 
+pub mod api;
 pub mod container;
 #[cfg(test)]
 pub mod fake;
@@ -125,6 +126,14 @@ impl Microvms {
             Some(refused) => Err(refused),
             None => held.swap(launch).await,
         }
+    }
+
+    /// Execute `args` inside live microVM `vm`'s harness member via Hex `exec_member`.
+    pub async fn exec(&self, vm: &str, args: Vec<String>, cwd: Option<String>, timeout: Duration, max_bytes: usize) -> Result<(Option<i32>, String), String> {
+        let Some(hex) = &self.hex else {
+            return Err("this machine's microVMs do not support in-VM exec".to_owned());
+        };
+        hex.exec(vm, args, cwd, timeout, max_bytes).await
     }
 }
 

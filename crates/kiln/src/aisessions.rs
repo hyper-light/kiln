@@ -1085,7 +1085,7 @@ impl Folders {
 fn volumes_of(homes: &Path, person: &str) -> Result<Vec<Folders>, Refusal> {
     let isolation = Some(Isolation { person: Some(person.to_owned()), ..Isolation::microvm() });
     let mut out: Vec<Folders> = Vec::new();
-    for harness in ["claude", "codex", "devin"] {
+    for harness in ["claude", "codex", "devin", "antigravity", "cursor", "gemini", "goose", "pi", "opencode", "amp"] {
         let kilns = home::of_kilns(homes, person, harness)?.and_then(|l| l.kept_in());
         let mut folders: Vec<PathBuf> = Vec::new();
         for guest in kilns.into_iter().chain(home::kept_ins(&home::ran_in_dir(homes, person, harness)?)) {
@@ -1095,22 +1095,47 @@ fn volumes_of(homes: &Path, person: &str) -> Result<Vec<Folders>, Refusal> {
                 folders.push(at);
             }
         }
-        out.extend(folders.into_iter().map(|at| {
+        out.extend(folders.into_iter().filter_map(|at| {
             let (claude, codex, devin) = match harness {
                 "claude" => (Some(at), None, None),
                 "codex" => (None, Some(at), None),
-                _ => (None, None, Some(at)),
+                "devin" => (None, None, Some(at)),
+                // Other harnesses record `ran-in` metadata under `<homes>/<person>/<harness>.ran-in`
+                // and do not keep Claude/Codex/Devin JSONL history folders.
+                _ => return None,
             };
-            Folders { claude, codex, devin, isolation: isolation.clone() }
+            Some(Folders { claude, codex, devin, isolation: isolation.clone() })
         }));
     }
     Ok(out)
+}
+
+/// Normalize a Linux-guest `/mnt/<drive>/...` (or `/mnt/unc/<server>/<share>/...`) path recorded
+/// inside a Windows microVM back into a Windows host path (`C:\...` / `\\server\share\...`).
+pub(crate) fn host_cwd_from_guest(cwd: &str) -> String {
+    if let Some(rest) = cwd.strip_prefix("/mnt/unc/") {
+        let parts: Vec<&str> = rest.split('/').filter(|p| !p.is_empty()).collect();
+        if parts.len() >= 2 {
+            return format!(r"\\{}", parts.join(r"\"));
+        }
+    }
+    if let Some(rest) = cwd.strip_prefix("/mnt/")
+        && let Some(drive) = rest.chars().next().filter(char::is_ascii_alphabetic)
+        && (rest.len() == 1 || rest.get(1..2) == Some("/"))
+    {
+        let tail = rest.get(2..).unwrap_or_default().replace('/', r"\");
+        return if tail.is_empty() { format!(r"{}:\", drive.to_ascii_uppercase()) } else { format!(r"{}:\{tail}", drive.to_ascii_uppercase()) };
+    }
+    cwd.to_owned()
 }
 
 /// `p`, from a person's microVM volume under `homes`, goes on in the Agentfile it ran in, as kiln kept it
 /// beside the volume (`home::RanIn`, kiln plan 01a1cd8e862e7169a074db3d5fa33f3d step 17, goal 65's
 /// finding), not the one a start would take today; one kiln kept nothing of stays as it is.
 fn ran_in(p: &mut PastSession, homes: Option<&Path>) {
+    if cfg!(windows) && p.isolation.is_some() {
+        p.cwd = host_cwd_from_guest(&p.cwd);
+    }
     let (Some(homes), Some(isolation)) = (homes, p.isolation.as_mut()) else {
         return;
     };

@@ -198,6 +198,9 @@ pub enum Update {
     },
     /// Source-owned admission and provider acceptance evidence, for the durable relay.
     MailFlow { event: Box<super::admission::FlowEvent> },
+    /// The session was archived cleanly without permanently closing it (Bugbash #15: keeps
+    /// `closed_at` null so `agents.restore` can reopen the same session id).
+    Archived,
 }
 
 /// An update read as serde's derive reads an internally tagged enum (`#[serde(tag = "t")]`: the same updates, the
@@ -229,6 +232,7 @@ enum UpdateKind {
     Reset,
     ChangesPatch,
     MailFlow,
+    Archived,
 }
 
 struct UpdateVisitor;
@@ -340,6 +344,10 @@ fn update_of<'de, D: serde::Deserializer<'de>>(kind: UpdateKind, rest: D) -> Res
         UpdateKind::ChangesPatch => {
             let ChangesPatchOf { set, gone } = ChangesPatchOf::deserialize(rest)?;
             Update::ChangesPatch { set, gone }
+        }
+        UpdateKind::Archived => {
+            serde::de::IgnoredAny::deserialize(rest)?;
+            Update::Archived
         }
     })
 }
@@ -625,6 +633,36 @@ impl SkillRefresh {
     }
 }
 
+/// Keeps `State` small on the wire and in the conversation store: queued attachments live on disk
+/// (`path`) and never carry multi-MB `data_base64` payloads inside `Update::State`.
+fn strip_inline_attachments(state: &mut State) {
+    for item in &mut state.queue {
+        for a in &mut item.attachments {
+            a.data_base64.clear();
+        }
+    }
+    for t in &mut state.tasks {
+        for item in &mut t.queue {
+            for a in &mut item.attachments {
+                a.data_base64.clear();
+            }
+        }
+    }
+}
+
+/// An image file on disk to base64-encode into a queued stdin JSON line right before writing to
+/// the harness (`session::flush`), so multi-MB image bytes never live inside `State` or
+/// `Update::State`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PendingImage {
+    /// Index into `Core::writes` of the JSON line holding this image block.
+    pub write_idx: usize,
+    /// RFC 6901 JSON pointer to the `"data"` string field inside that JSON line.
+    pub pointer: String,
+    /// Path on disk to read and base64-encode off the executor shard.
+    pub path: String,
+}
+
 pub struct Core {
     /// The agent session it is (kiln's id): headroom holds and lets in work by it.
     pub session_id: String,
@@ -659,6 +697,8 @@ pub struct Core {
     pub out: Vec<Update>,
     /// Lines for the harness's stdin.
     pub writes: Vec<String>,
+    /// On-disk images to splice into `writes` in `session::flush`.
+    write_images: Vec<PendingImage>,
     pub previews: Vec<PreviewJob>,
     state_dirty: bool,
     meta_dirty: bool,
@@ -763,6 +803,8 @@ pub struct Frozen {
     /// Updates not sent yet, and lines for the harness not written yet: the next image sends them.
     out: Vec<Update>,
     writes: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    write_images: Vec<PendingImage>,
     hold: bool,
     harness: Option<String>,
 }
@@ -827,6 +869,7 @@ impl Core {
             next_seq: 1,
             out: Vec::new(),
             writes: Vec::new(),
+            write_images: Vec::new(),
             previews: Vec::new(),
             state_dirty: true,
             meta_dirty: true,
@@ -898,6 +941,7 @@ impl Core {
             changed: self.changed.clone(),
             out: self.out.clone(),
             writes: self.writes.clone(),
+            write_images: self.write_images.clone(),
             hold: self.hold,
             harness: self.harness.clone(),
         }
@@ -943,6 +987,7 @@ impl Core {
         c.changed = f.changed;
         c.out = f.out;
         c.writes = f.writes;
+        c.write_images = f.write_images;
         c.hold = f.hold;
         c.harness = f.harness;
         // An older image kept every task: the first state this one sends must fit a frame.
@@ -1630,6 +1675,20 @@ impl Core {
         self.writes.push(v.to_string());
     }
 
+    /// Queues a JSON line for the harness's stdin along with on-disk images whose base64 bytes
+    /// `session::flush` will splice into the line off-shard before sending to stdin.
+    pub fn write_with_images(&mut self, v: &serde_json::Value, images: Vec<(String, String)>) {
+        let write_idx = self.writes.len();
+        self.writes.push(v.to_string());
+        for (pointer, path) in images {
+            self.write_images.push(PendingImage { write_idx, pointer, path });
+        }
+    }
+
+    pub(super) fn restore_write_images(&mut self, images: Vec<PendingImage>) {
+        self.write_images = images;
+    }
+
     pub fn reply(&mut self, client: String, value: serde_json::Value) {
         self.flush();
         self.out.push(Update::Reply { client, value });
@@ -1823,7 +1882,9 @@ impl Core {
         if self.state_dirty {
             self.state_dirty = false;
             self.state.left_behind = self.state.count_left_behind();
-            self.out.push(Update::State { state: Box::new(self.state.clone()) });
+            let mut state = self.state.clone();
+            strip_inline_attachments(&mut state);
+            self.out.push(Update::State { state: Box::new(state) });
         }
     }
 
@@ -1835,6 +1896,7 @@ impl Core {
         merge_owned_reach(&mut state.tasks, &self.owned_reach);
         state.left_behind = state.count_left_behind();
         bound_tasks(&mut state.tasks);
+        strip_inline_attachments(&mut state);
         let mut out = vec![Update::Reset { from }, Update::Meta { meta: Box::new(self.meta.clone()) }, Update::State { state: Box::new(state) }];
         if !self.changes.is_empty() {
             out.push(Update::Changes { files: self.changes() });
@@ -1875,7 +1937,12 @@ impl Core {
     }
 
     pub fn take_writes(&mut self) -> Vec<String> {
+        self.write_images.clear();
         std::mem::take(&mut self.writes)
+    }
+
+    pub fn take_writes_with_images(&mut self) -> (Vec<String>, Vec<PendingImage>) {
+        (std::mem::take(&mut self.writes), std::mem::take(&mut self.write_images))
     }
 
     /// The conversation as Markdown, from the timeline (for harnesses without an export of their
@@ -1997,6 +2064,7 @@ mod tests {
                 gone: Vec<FileKey>,
             },
             MailFlow { event: Box<super::super::admission::FlowEvent> },
+            Archived,
         }
         let derived = |json: &str| -> Result<Update, serde_json::Error> {
             Ok(match serde_json::from_str::<Derived>(json)? {
@@ -2012,6 +2080,7 @@ mod tests {
                 Derived::MailFlow { event } => Update::MailFlow { event },
                 Derived::Reset { from } => Update::Reset { from },
                 Derived::ChangesPatch { set, gone } => Update::ChangesPatch { set, gone },
+                Derived::Archived => Update::Archived,
             })
         };
         let file = FileChange { path: "src/a.rs".into(), tree: Some("/w".into()), created: true, deleted: false, added: 3, removed: 1, hunks: Vec::new(), truncated: false, at: 9, by: vec!["s1".into()], place: None };
@@ -2032,6 +2101,7 @@ mod tests {
             Update::Reset { from: None },
             Update::ChangesPatch { set: vec![file], gone: vec![FileKey { path: "src/b.rs".into(), tree: None }] },
             Update::ChangesPatch { set: Vec::new(), gone: Vec::new() },
+            Update::Archived,
         ];
         for u in all {
             let written = serde_json::to_string(&u)?;
@@ -2731,5 +2801,25 @@ mod tests {
         o.append(&big);
         let (bytes, offset, truncated) = o.since(0);
         assert_eq!((bytes.len(), offset, truncated), (TASK_OUTPUT_MAX, 11 + TASK_OUTPUT_MAX as u64 + 10, true));
+    }
+
+    #[test]
+    fn queued_attachments_never_carry_inline_base64_in_state_updates() -> anyhow::Result<()> {
+        use super::super::model::{Attachment, QueueItem};
+        let mut c = Core::new();
+        let big = Attachment { name: "photo.png".into(), mime: "image/png".into(), data_base64: "A".repeat(1024), file_id: None, path: Some("/tmp/photo.png".into()) };
+        c.state.queue.push(QueueItem { id: "m1".into(), text: "look".into(), at: 1, attachments: vec![big.clone()], overrides: None, reply_to: None });
+        let mut t = task("sub-1", Some("t1"), "running");
+        t.queue.push(QueueItem { id: "m2".into(), text: "sub".into(), at: 2, attachments: vec![big], overrides: None, reply_to: None });
+        c.state.tasks.push(t);
+        c.touch_state();
+        let live = c.take_out().into_iter().find_map(|u| if let Update::State { state } = u { Some(*state) } else { None }).ok_or_else(|| anyhow::anyhow!("no live state"))?;
+        assert!(live.queue.iter().flat_map(|q| &q.attachments).all(|a| a.data_base64.is_empty()));
+        assert!(live.tasks.iter().flat_map(|t| &t.queue).flat_map(|q| &q.attachments).all(|a| a.data_base64.is_empty()));
+        assert_eq!(live.queue.first().and_then(|q| q.attachments.first()).and_then(|a| a.path.as_deref()), Some("/tmp/photo.png"));
+        let snap = c.snapshot(256 * 1024).into_iter().find_map(|u| if let Update::State { state } = u { Some(*state) } else { None }).ok_or_else(|| anyhow::anyhow!("no snapshot state"))?;
+        assert!(snap.queue.iter().flat_map(|q| &q.attachments).all(|a| a.data_base64.is_empty()));
+        assert!(snap.tasks.iter().flat_map(|t| &t.queue).flat_map(|q| &q.attachments).all(|a| a.data_base64.is_empty()));
+        Ok(())
     }
 }

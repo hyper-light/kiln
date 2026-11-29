@@ -409,7 +409,7 @@ impl Pi {
             Command::Control { id, value } => {
                 super::goback::control(core, &id, value.as_ref());
             }
-            Command::StopTask { .. } | Command::StopTasks | Command::Restart | Command::ForceStop | Command::Snapshot | Command::MoveTo { .. } | Command::Moving { .. } | Command::HandedOver { .. } | Command::OwnEdits { .. } | Command::RemoveTask { .. } | Command::Override { .. } | Command::Agentenv { .. } | Command::Reset { .. } => {}
+            Command::StopTask { .. } | Command::StopTasks | Command::Restart | Command::ForceStop | Command::Snapshot | Command::MoveTo { .. } | Command::Moving { .. } | Command::HandedOver { .. } | Command::OwnEdits { .. } | Command::RemoveTask { .. } | Command::Override { .. } | Command::Agentenv { .. } | Command::Reset { .. } | Command::MoveIsolation { .. } => {}
             // A pause's commands are the session's (`harness::pause`); it has no subagents.
             Command::Resume | Command::AutoResume { .. } | Command::PauseAt { .. } | Command::MaxSubagents { .. } | Command::MoveOnLimit { .. } | Command::LimitHold { .. } | Command::Pause { .. } | Command::Perms { .. } | Command::Branch { .. } => {}
             // Its own commands, its extensions', templates and skills run as "/name args" messages.
@@ -559,17 +559,26 @@ impl Pi {
     }
 
     /// A message as Pi takes one: its words (with the conversation so far before the first), the
-    /// files attached by their paths on this machine, and pictures inline where its model takes them.
-    fn words(&mut self, m: &QueueItem, first: bool) -> (String, Vec<Value>) {
+    /// files attached by their paths on this machine, and pictures inline where its model takes them
+    /// (with path-backed images resolved off the session lock via `core.write_with_images`).
+    fn words(&mut self, m: &QueueItem, first: bool) -> (String, Vec<Value>, Vec<(String, String)>) {
         let context = if first { self.context.take() } else { None };
         let mut text = match context {
             Some(c) => format!("{c}\n\n{}", m.text),
             None => m.text.clone(),
         };
         let mut images = Vec::new();
+        let mut pending_images = Vec::new();
         for a in &m.attachments {
-            if a.is_image() && !a.data_base64.is_empty() && self.images != Some(false) {
+            if a.is_image() && self.images != Some(false) && !a.data_base64.is_empty() {
                 images.push(json!({"type": "image", "data": a.data_base64, "mimeType": a.mime}));
+            } else if a.is_image()
+                && self.images != Some(false)
+                && let Some(p) = &a.path
+            {
+                let idx = images.len();
+                images.push(json!({"type": "image", "data": "", "mimeType": a.mime}));
+                pending_images.push((format!("/images/{idx}/data"), p.clone()));
             } else if let Some(p) = &a.path {
                 if !text.is_empty() {
                     text.push_str("\n\n");
@@ -577,7 +586,7 @@ impl Pi {
                 text.push_str(&format!("[Attached: {p}]"));
             }
         }
-        (text, images)
+        (text, images, pending_images)
     }
 
     fn command_of(kind: &str, id: &str, text: String, images: Vec<Value>) -> Value {
@@ -599,9 +608,9 @@ impl Pi {
 
     fn prompt(&mut self, core: &mut Core, m: QueueItem) {
         self.close_blocks(core);
-        let (text, images) = self.words(&m, true);
+        let (text, images, pending_images) = self.words(&m, true);
         // Its id is the message's: Pi's answer to it names it.
-        core.write(&Self::command_of("prompt", &m.id, text, images));
+        core.write_with_images(&Self::command_of("prompt", &m.id, text, images), pending_images);
         self.pending.insert(m.id.clone(), Req::Prompt(m.id.clone()));
         self.turn = Some(m.id.clone());
         self.error = None;
@@ -615,8 +624,8 @@ impl Pi {
 
     /// Into the run under way: Pi takes it after the turn's tool calls, before its next model call.
     fn steer(&mut self, core: &mut Core, m: QueueItem) {
-        let (text, images) = self.words(&m, false);
-        core.write(&Self::command_of("steer", &m.id, text, images));
+        let (text, images, pending_images) = self.words(&m, false);
+        core.write_with_images(&Self::command_of("steer", &m.id, text, images), pending_images);
         self.pending.insert(m.id.clone(), Req::Steer(m.id.clone()));
         Self::shown(core, &m, Delivery::Sent);
         self.steered.push(m);

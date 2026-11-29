@@ -92,7 +92,7 @@ impl Weigh for Update {
             Update::ChangesPatch { set, gone } => set.iter().map(change).chain(gone.iter().map(key)).fold(0usize, usize::saturating_add),
             Update::Stream { id, text } => id.len().saturating_add(text.len()),
             Update::Reply { client, value: v } => client.len().saturating_add(value(v)),
-            Update::Closed | Update::Reset { .. } => 0,
+            Update::Closed | Update::Archived | Update::Reset { .. } => 0,
         })
     }
 }

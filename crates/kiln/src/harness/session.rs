@@ -1252,6 +1252,12 @@ impl Sink {
     async fn send_for(&self, s: &Session, update: Update) -> Result<(), async_channel::SendError<(String, Update)>> {
         let Some(host) = s.host.as_ref().and_then(std::sync::Weak::upgrade) else { return self.send((s.id.clone(), update)).await; };
         let Some(inbox) = host.inbox() else { return self.send((s.id.clone(), update)).await; };
+        if matches!(update, Update::Archived) {
+            // Reversible archive emits no terminal store row; deliver directly without Raft fencing.
+            let next = match self { Sink::To(next) => next, Sink::Kept(tee) => tee.next() };
+            let taken = Taken { session: s.id.clone(), update, at: std::time::Instant::now() };
+            return next.send_taken(taken).await.map_err(|e| async_channel::SendError((e.0.session, e.0.update)));
+        }
         let epoch = s.epoch();
         let mut tries = 0i64;
         loop {
@@ -1263,7 +1269,15 @@ impl Sink {
             };
             let Some(store) = manager.store() else { return Err(async_channel::SendError((s.id.clone(), update))); };
             match crate::agent::journal_session_update(&manager, &store, s, epoch, &update).await {
-                Ok(crate::agent::SessionJournal::Fenced) => return Ok(()),
+                Ok(crate::agent::SessionJournal::Fenced) => {
+                    if matches!(update, Update::Closed) {
+                        // Bugbash #15 (M3): transient Raft custody loss during explicit close must
+                        // never swallow `Update::Closed`; persist local close tombstone and forward.
+                        store.put(vec![crate::convo::rows::Row::Closed { session: s.id.clone(), at: crate::util::now_ms() }]);
+                        break;
+                    }
+                    return Ok(());
+                }
                 Ok(crate::agent::SessionJournal::Founded) => { host.replay_founded(&s.id, epoch).await; break; }
                 Ok(crate::agent::SessionJournal::Current) => break,
                 Err(e) => {
@@ -1371,7 +1385,8 @@ pub struct Files {
     pub host: Option<std::sync::Weak<super::host::Host>>,
     pub dir: std::path::PathBuf,
     pub take: Arc<dyn Fn(&str) -> Option<std::path::PathBuf> + Send + Sync>,
-    pub spawn: Arc<dyn Fn(Spec) + Send + Sync>,
+    /// A branch: another session on this machine. Its id, or why it couldn't start.
+    pub spawn: Arc<dyn Fn(Spec) -> Result<String, String> + Send + Sync>,
     /// The session went on on another machine: this one lets go of it (it isn't closed).
     pub release: Arc<dyn Fn(&str) + Send + Sync>,
     /// The ids of the messages a session took that go with it when it moves ([`super::host::Host::carried`]).
@@ -1470,14 +1485,30 @@ fn immutable_attachment(path: &std::path::Path, source: Option<&std::path::Path>
     written
 }
 
-/// All attachments or an explicit failure. Original upload ids/inline bytes remain in metadata
-/// so a later replay verifies the same immutable input rather than trusting a supplied path.
+/// True when `path` is an existing regular file directly inside `dir` (no traversal or symlink
+/// escape), so `Command::QueueEdit` can keep attachments already stored for this session.
+fn existing_in_dir(dir: &std::path::Path, path: &str) -> bool {
+    let Ok(root) = std::fs::canonicalize(dir) else { return false };
+    let Ok(file) = std::fs::canonicalize(path) else { return false };
+    file.parent() == Some(root.as_path()) && file.is_file()
+}
+
+/// All attachments or an explicit failure. Each attachment gets an immutable on-disk `path` and
+/// drops its inline `data_base64` so `State` stays small; harnesses that take images inline encode
+/// them from `path` off-shard right before writing to stdin (`expand_writes`).
 fn store_attachments(files: &Files, msg: &str, list: Vec<super::model::Attachment>) -> std::io::Result<Vec<super::model::Attachment>> {
     use base64::Engine as _;
     let b64 = base64::engine::general_purpose::STANDARD;
     std::fs::create_dir_all(&files.dir)?;
     let mut out = Vec::with_capacity(list.len());
     for (i, mut a) in list.into_iter().enumerate() {
+        if a.file_id.is_none()
+            && a.data_base64.is_empty()
+            && a.path.as_deref().is_some_and(|p| existing_in_dir(&files.dir, p))
+        {
+            out.push(a);
+            continue;
+        }
         let index = i.to_string();
         let tag = crate::util::derive_id(&["harness-materialized-v1", msg, &index, &a.name, a.file_id.as_deref().unwrap_or(&a.data_base64)]);
         let name: String = a.name.chars().map(|c| if c.is_alphanumeric() || matches!(c, '.' | '-' | '_') { c } else { '_' }).take(80).collect();
@@ -1496,7 +1527,8 @@ fn store_attachments(files: &Files, msg: &str, list: Vec<super::model::Attachmen
             }
         };
         immutable_attachment(&path, source.as_deref(), &bytes)?;
-        if a.is_image() && a.data_base64.is_empty() { a.data_base64 = b64.encode(std::fs::read(&path)?); }
+        a.data_base64.clear();
+        a.file_id = None;
         a.path = Some(path.to_string_lossy().into_owned());
         out.push(a);
     }
@@ -1631,6 +1663,15 @@ async fn take_override(s: &Session, change: super::overrides::Change, run: Optio
             Some(held) => Some(held.change(seam).await),
             None => None,
         };
+        // Register/unregister host-published microVM ports so `browser::ports::allowed` accepts
+        // "Open on your device" connections for microVM dev servers.
+        if matches!(took, Some(Ok(())) | None) {
+            match &change {
+                o::Change::Publish(p) => crate::browser::ports::allow_published(&s.id, p.host_port),
+                o::Change::Unpublish(k) => crate::browser::ports::disallow_published(&s.id, k.host_port),
+                _ => {}
+            }
+        }
         let mut core = s.core.lock();
         match (o::place_of(&core.state.overrides, &change), took) {
             (Some(place), Some(r)) => o::set_took(&mut core.state.overrides, place, o::microvm_took(r)),
@@ -1789,6 +1830,14 @@ pub(super) async fn prepare(files: &Files, c: Command) -> Result<Command, Prepar
                 .map_err(|_| PreparationFailure { message: Some(id.clone()), code: PreparationCode::AttachmentUnavailable })?;
             Ok(Command::Send { id, text, mode, attachments: stored, overrides, reply_to, task })
         }
+        Command::QueueEdit { id, text, attachments: Some(attachments) } if !attachments.is_empty() => {
+            let files = files.clone();
+            let msg = id.clone();
+            let stored = crate::rt::blocking(move || store_attachments(&files, &msg, attachments)).await
+                .map_err(|_| PreparationFailure { message: Some(id.clone()), code: PreparationCode::WorkerUnavailable })?
+                .map_err(|_| PreparationFailure { message: Some(id.clone()), code: PreparationCode::AttachmentUnavailable })?;
+            Ok(Command::QueueEdit { id, text, attachments: Some(stored) })
+        }
         other => Ok(other),
     }
 }
@@ -1831,6 +1880,9 @@ enum Ctl {
     /// Automatic archive inspects after previously accepted commands reach this actor.
     ArchiveQuiet(futures::channel::oneshot::Sender<bool>),
     Close,
+    /// Reversible archive stop (Bugbash #15): stops the harness cleanly and emits `Update::Archived`
+    /// without recording a terminal `Row::Closed` tombstone.
+    Archive,
     /// This image of the process ends next (an in-place upgrade): the harness process, still
     /// running, goes to the next one.
     HandOver(futures::channel::oneshot::Sender<Result<Option<Box<Handed>>, String>>),
@@ -2122,6 +2174,14 @@ impl Session {
     pub async fn close_wait(&self) {
         self.stop_owned_reach(None);
         let _ = self.ctl.send(Ctl::Close).await;
+        self.wait_for_end().await;
+    }
+
+    /// Stops the harness cleanly for a reversible archive (`Ctl::Archive` -> `Update::Archived`),
+    /// waiting until its process and driver task exit without recording `Row::Closed`.
+    pub async fn archive_wait(&self) {
+        self.stop_owned_reach(None);
+        let _ = self.ctl.send(Ctl::Archive).await;
         self.wait_for_end().await;
     }
 
@@ -3292,18 +3352,86 @@ async fn flush_input(s: &Session) -> bool {
     write_ready
 }
 
+/// Splices base64-encoded bytes of on-disk images into stdin JSON lines right before writing to
+/// the harness process. Blocking: runs on the blocking pool so disk I/O and encoding never stall a
+/// `hyper-rt` shard and multi-MB base64 never lives in `State` or `Update::State`.
+fn expand_writes(mut writes: Vec<String>, images: Vec<super::core::PendingImage>) -> Vec<String> {
+    use base64::Engine as _;
+    let b64 = base64::engine::general_purpose::STANDARD;
+    let mut by_line: std::collections::BTreeMap<usize, Vec<super::core::PendingImage>> = std::collections::BTreeMap::new();
+    for img in images {
+        by_line.entry(img.write_idx).or_default().push(img);
+    }
+    for (idx, imgs) in by_line {
+        let Some(slot) = writes.get_mut(idx) else { continue };
+        let Ok(mut val) = serde_json::from_str::<serde_json::Value>(slot) else { continue };
+        for img in imgs {
+            let encoded = std::fs::metadata(&img.path)
+                .ok()
+                .filter(|m| m.len() > 0 && m.len() <= super::host::ATTACHMENT_MAX)
+                .and_then(|_| std::fs::read(&img.path).ok())
+                .filter(|b| !b.is_empty() && u64::try_from(b.len()).is_ok_and(|n| n <= super::host::ATTACHMENT_MAX))
+                .map(|b| b64.encode(b));
+            match encoded {
+                Some(data) => {
+                    if let Some(target) = val.pointer_mut(&img.pointer) {
+                        *target = serde_json::Value::String(data);
+                    }
+                }
+                None => {
+                    tracing::warn!(path = %img.path, "could not read attached image for harness; substituting text note");
+                    let block_ptr = img.pointer.strip_suffix("/source/data").or_else(|| img.pointer.strip_suffix("/data"));
+                    if let Some(block) = block_ptr.and_then(|p| val.pointer_mut(p)) {
+                        *block = serde_json::json!({"type": "text", "text": "(attached image could not be read from disk)"});
+                    }
+                }
+            }
+        }
+        if let Ok(line) = serde_json::to_string(&val) {
+            *slot = line;
+        }
+    }
+    writes
+}
+
 async fn flush(s: &Session, sink: &Sink, stdin: Option<&crate::memory::queue::Sender<Vec<u8>>>) -> Jobs {
     let write_ready = flush_input(s).await;
-    let (updates, writes, previews, changes) = {
+    let (updates, writes, write_images, previews, changes) = {
         let mut core = s.core.lock();
         let u = core.take_out();
-        let writes = core.take_writes();
-        let writes = if write_ready { writes } else {
-            let (held, control): (Vec<_>, Vec<_>) = writes.into_iter().partition(|wire| super::admission::native_input(wire));
+        let (writes, write_images) = core.take_writes_with_images();
+        let (writes, write_images) = if write_ready {
+            (writes, write_images)
+        } else {
+            let mut held = Vec::new();
+            let mut held_images = Vec::new();
+            let mut control = Vec::new();
+            let mut control_images = Vec::new();
+            let mut held_map = std::collections::HashMap::new();
+            let mut ctrl_map = std::collections::HashMap::new();
+            for (idx, wire) in writes.into_iter().enumerate() {
+                if super::admission::native_input(&wire) {
+                    held_map.insert(idx, held.len());
+                    held.push(wire);
+                } else {
+                    ctrl_map.insert(idx, control.len());
+                    control.push(wire);
+                }
+            }
+            for mut img in write_images {
+                if let Some(&new_idx) = held_map.get(&img.write_idx) {
+                    img.write_idx = new_idx;
+                    held_images.push(img);
+                } else if let Some(&new_idx) = ctrl_map.get(&img.write_idx) {
+                    img.write_idx = new_idx;
+                    control_images.push(img);
+                }
+            }
             core.writes = held;
-            control
+            core.restore_write_images(held_images);
+            (control, control_images)
         };
-        (u, writes, std::mem::take(&mut core.previews), core.take_change_jobs())
+        (u, writes, write_images, std::mem::take(&mut core.previews), core.take_change_jobs())
     };
     if let Some(stdin) = stdin {
         // W20-R01: bridge the current scoped skills at actual delivery, after queueing/holds.
@@ -3332,6 +3460,11 @@ async fn flush(s: &Session, sink: &Sink, stdin: Option<&crate::memory::queue::Se
                 Err(_) => { let mut core = s.core.lock(); core.skill_refresh = core.skill_refresh.merge(refresh); core.skill_told |= was_told; writes }
             }
         } else { writes };
+        let writes = if write_images.is_empty() {
+            writes
+        } else {
+            crate::rt::blocking(move || expand_writes(writes, write_images)).await.unwrap_or_default()
+        };
         for w in writes {
             let mut line = w.into_bytes();
             line.push(b'\n');
@@ -3821,7 +3954,7 @@ async fn retry_provider_fence(s: &Session, ctl: &crate::memory::queue::Receiver<
     // Retain the original handle, discard provider work and wait for the next explicit attempt.
     loop {
         match ctl.recv().await {
-            Ok(Ctl::LetGo | Ctl::Close) => return true,
+            Ok(Ctl::LetGo | Ctl::Close | Ctl::Archive) => return true,
             Ok(_) => continue,
             Err(_) => return false,
         }
@@ -3969,9 +4102,11 @@ struct Asked {
     stop: Option<bool>,
 }
 
-fn effects(s: &Arc<Session>, kind: &'static Kind, files: &Files, done: &crate::memory::queue::Sender<Done>) -> Asked {
+fn effects(s: &Arc<Session>, kind: &'static Kind, files: &Files, done: &crate::memory::queue::Sender<Done>, boundary: Option<&Arc<crate::sandbox::held::Held>>) -> Asked {
     let effects = std::mem::take(&mut s.core.lock().effects);
     let mut asked = Asked::default();
+    let host_ref = files.host.as_ref().and_then(std::sync::Weak::upgrade);
+    let homes_root = host_ref.as_ref().and_then(|h| h.homes().map(std::path::Path::to_path_buf));
     for e in effects {
         match e {
             super::core::Effect::Branch { resume, resume_at } => {
@@ -3979,8 +4114,10 @@ fn effects(s: &Arc<Session>, kind: &'static Kind, files: &Files, done: &crate::m
                 b.resume = Some(resume);
                 b.resume_at = resume_at;
                 b.fork = true;
-                b.name = Some(format!("{} (branch)", s.info().name));
-                (files.spawn)(b);
+                let name = format!("{} (branch)", s.info().name);
+                b.name = Some(name.clone());
+                let started = (files.spawn)(b);
+                super::goback::branched(&mut s.core.lock(), &name, started);
             }
             super::core::Effect::Restart { resume_at } => asked.restart = Some(resume_at),
             super::core::Effect::Stop { force } => asked.stop = Some(asked.stop.unwrap_or(false) || force),
@@ -4003,11 +4140,14 @@ fn effects(s: &Arc<Session>, kind: &'static Kind, files: &Files, done: &crate::m
                         b.resume = None;
                         b.resume_at = None;
                         b.fork = false;
-                        b.name = Some(format!("{} (branch)", s.info().name));
+                        let name = format!("{} (branch)", s.info().name);
+                        b.name = Some(name.clone());
                         b.prompt = Some(super::goback::branch_prompt(&s.core.lock(), if op == super::core::GoBackOp::Branch { Some(event.as_str()) } else { None }));
-                        (files.spawn)(b);
+                        let started = (files.spawn)(b);
+                        super::goback::branched(&mut s.core.lock(), &name, started);
                     }
                     _ => {
+                        let unmounted_slates = crate::workspace::is_unmounted(s.spec.lock().workspace.as_ref());
                         let mut core = s.core.lock();
                         let (at, words) = match core.get(&event) {
                             Some(e) => (e.at, match &e.body { super::model::Body::User { text, .. } => super::model::clip_middle(text.trim(), 80).0, _ => String::new() }),
@@ -4015,7 +4155,15 @@ fn effects(s: &Arc<Session>, kind: &'static Kind, files: &Files, done: &crate::m
                         };
                         let cwd = core.state.cwd.clone();
                         // The workspace goes back to the checkpoint the prompt's own moment made.
-                        let did = if cwd.is_empty() { "the folder isn't known".to_owned() } else { super::goback::restore_files(&cwd, &s.id, at) };
+                        // P1-6: never run host-repo git checkout when the session works in an
+                        // unmounted Slates volume (would clobber the user's host repository).
+                        let did = if unmounted_slates {
+                            "file checkpoints aren't supported on an unmounted Slates workspace volume".to_owned()
+                        } else if cwd.is_empty() {
+                            "the folder isn't known".to_owned()
+                        } else {
+                            super::goback::restore_files(&cwd, &s.id, at)
+                        };
                         if op == super::core::GoBackOp::RewindFiles {
                             super::goback::notice(&mut core, super::model::Level::Info, format!("Restored files to \"{words}\": {did}."));
                         } else {
@@ -4042,12 +4190,29 @@ fn effects(s: &Arc<Session>, kind: &'static Kind, files: &Files, done: &crate::m
                 // Its harness's own CLI runs as its harness does: with its environment.
                 spec.agentenv = s.agentenv.lock().clone();
                 let tx = done.clone();
-                // Nothing of an isolated session's harness runs on this host (kiln goal 3cd82843, r734: a stand-in
-                // antigravity in a microVM had the host's `agy models` and `agy --version` run): its CLI's answer is its
-                // image's own record where that holds it, else none, said why (`in_microvm_alone`).
+                // In a microVM: execute the harness CLI inside the live microVM via Hex `exec_member`
+                // when a live boundary + runtime exist; otherwise answer from the image's own record
+                // (`in_microvm_alone`), never running the host's CLI.
                 if let Some(isolation) = &spec.isolation {
-                    let (code, output) = in_microvm_alone(&spec.kind, isolation.image.as_deref(), &args);
+                    let vm_id = boundary.and_then(|b| b.id());
+                    let vms = host_ref.as_ref().and_then(|h| h.microvm());
+                    let cwd = s.core.lock().state.cwd.clone();
+                    let fallback_kind = spec.kind.clone();
+                    let fallback_image = isolation.image.clone();
+                    let prog = kind.program.to_owned();
                     crate::rt::spawn(async move {
+                        let (code, output) = if let (Some(vm), Some(vms)) = (vm_id, vms) {
+                            let guest_cwd = crate::sandbox::isolated::guest_path(&cwd).ok();
+                            let mut full = Vec::with_capacity(args.len().saturating_add(1));
+                            full.push(prog);
+                            full.extend(args.iter().cloned());
+                            match vms.exec(&vm, full, guest_cwd, RUN_TIMEOUT, RUN_OUTPUT_MAX).await {
+                                Ok((c, out)) => (c, super::model::clip_middle(out.trim(), RUN_OUTPUT_MAX).0),
+                                Err(_) => in_microvm_alone(&fallback_kind, fallback_image.as_deref(), &args),
+                            }
+                        } else {
+                            in_microvm_alone(&fallback_kind, fallback_image.as_deref(), &args)
+                        };
                         let _ = tx.send(Done::Run { job, code, output }).await;
                     });
                     continue;
@@ -4090,31 +4255,93 @@ fn effects(s: &Arc<Session>, kind: &'static Kind, files: &Files, done: &crate::m
             }
             super::core::Effect::Read { client, paths } => {
                 let tx = done.clone();
+                let spec = s.spec.lock().clone();
+                let seen = crate::sandbox::isolated::Seen::of(&spec);
+                let workspace = spec.workspace.clone();
+                let homes = homes_root.clone();
                 crate::rt::spawn(async move {
-                    let value = crate::rt::blocking(move || read_first(&paths)).await.unwrap_or_else(|e| serde_json::json!({"error": format!("{e:#}")}));
+                    let value = crate::rt::blocking(move || {
+                        let resolved: Vec<String> = paths
+                            .into_iter()
+                            .map(|p| {
+                                let host_p = seen.as_ref().map_or(p.clone(), |s| s.host_of(&p));
+                                if host_p != p {
+                                    return host_p;
+                                }
+                                if let (Some(root), Some(person)) = (homes.as_deref(), spec.isolation.as_ref().and_then(|i| i.person.as_deref()))
+                                    && let Ok(Some(at)) = super::isolated::home::kept_at(root, person, &spec.kind, &p)
+                                    && at.exists()
+                                {
+                                    return at.to_string_lossy().into_owned();
+                                }
+                                p
+                            })
+                            .collect();
+                        if let Some(w) = workspace.as_ref().filter(|w| w.made.as_ref().is_some_and(|m| m.mount.is_empty() && !m.volume.is_empty())) {
+                            for p in &resolved {
+                                if std::path::Path::new(p).extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase).as_deref() == Some("md")
+                                    && let Some(Ok(content)) = super::diff::read_in_workspace(Some(w), p)
+                                {
+                                    return serde_json::json!({ "content": content, "path": p });
+                                }
+                            }
+                        }
+                        read_first(&resolved)
+                    })
+                    .await
+                    .unwrap_or_else(|e| serde_json::json!({"error": format!("{e:#}")}));
                     let _ = tx.send(Done::Reply { client, value }).await;
                 });
             }
             super::core::Effect::Own { client, ask } => {
                 let tx = done.clone();
+                let workspace = s.spec.lock().workspace.clone();
                 crate::rt::spawn(async move {
-                    let value = crate::rt::blocking(move || super::diff::own_edits(&ask, super::diff::read_now)).await.unwrap_or_else(|e| serde_json::json!({"error": format!("{e:#}")}));
+                    let value = crate::rt::blocking(move || super::diff::own_edits(&ask, |abs| super::diff::read_in_workspace(workspace.as_ref(), abs))).await.unwrap_or_else(|e| serde_json::json!({"error": format!("{e:#}")}));
                     let _ = tx.send(Done::Reply { client, value }).await;
                 });
             }
             super::core::Effect::Fetch { job, url } => {
                 let tx = done.clone();
+                let isolated = s.spec.lock().isolation.is_some();
+                let vm_id = boundary.and_then(|b| b.id());
+                let vms = host_ref.as_ref().and_then(|h| h.microvm());
                 crate::rt::spawn(async move {
+                    // P0-3: enforce loopback allowlist BEFORE any fetch (host or microVM) so
+                    // non-loopback / file:// URLs are always refused.
+                    let Some((host, port, target)) = loopback_target(&url) else {
+                        let _ = tx.send(Done::Run { job, code: None, output: "Only an http://localhost or http://127.0.0.1 address can be completed on the agent's machine.".to_owned() }).await;
+                        return;
+                    };
+                    if isolated {
+                        // P0-3: isolated microVM sessions NEVER fall through to host loopback!
+                        let (code, output) = match (vm_id, vms) {
+                            (Some(vm), Some(vms)) => {
+                                let canonical = if host == "::1" { format!("http://[::1]:{port}{target}") } else { format!("http://{host}:{port}{target}") };
+                                let script = "if command -v curl >/dev/null 2>&1; then curl -fsS -- \"$1\"; elif command -v wget >/dev/null 2>&1; then wget -qO- -- \"$1\"; else exit 127; fi";
+                                match vms.exec(&vm, vec!["sh".into(), "-c".into(), script.into(), "kiln-fetch".into(), canonical], None, RUN_TIMEOUT, RUN_OUTPUT_MAX).await {
+                                    Ok((Some(0), body)) => (Some(0), body),
+                                    Ok((code, body)) => (code, if body.trim().is_empty() { format!("Could not reach {host}:{port} inside the agent's microVM") } else { body }),
+                                    Err(e) => (None, format!("Could not reach {host}:{port} inside the agent's microVM: {e:#}")),
+                                }
+                            }
+                            _ => (None, "The agent's microVM is not running.".to_owned()),
+                        };
+                        let _ = tx.send(Done::Run { job, code, output }).await;
+                        return;
+                    }
                     let (code, output) = crate::rt::blocking(move || fetch_loopback(&url)).await.unwrap_or_else(|e| (None, format!("{e:#}")));
                     let _ = tx.send(Done::Run { job, code, output }).await;
                 });
             }
             super::core::Effect::Checkpoint { at } => {
+                let unmounted_slates = crate::workspace::is_unmounted(s.spec.lock().workspace.as_ref());
                 let cwd = s.core.lock().state.cwd.clone();
                 let id = s.id.clone();
                 let tx = done.clone();
                 crate::rt::spawn(async move {
-                    let made = if cwd.is_empty() { None } else { crate::rt::blocking(move || super::pause::snapshot(&cwd, &id, at)).await.ok().flatten() };
+                    // P1-6: never snapshot the user's host repository for an unmounted Slates workspace.
+                    let made = if unmounted_slates || cwd.is_empty() { None } else { crate::rt::blocking(move || super::pause::snapshot(&cwd, &id, at)).await.ok().flatten() };
                     let (code, output) = match made {
                         Some((git_ref, commit)) => (Some(0), format!("{git_ref} {commit}")),
                         None => (Some(1), String::new()),
@@ -4125,9 +4352,35 @@ fn effects(s: &Arc<Session>, kind: &'static Kind, files: &Files, done: &crate::m
             super::core::Effect::Kill { job, command } => {
                 let tx = done.clone();
                 let root = *s.pid.lock();
+                let isolated = s.spec.lock().isolation.is_some();
+                let vm_id = boundary.and_then(|b| b.id());
+                let vms = host_ref.as_ref().and_then(|h| h.microvm());
                 crate::rt::spawn(async move {
                     let killed = match root {
                         Some(root) => crate::rt::blocking(move || kill_command(root, &command)).await.unwrap_or(false),
+                        None if isolated => match (vm_id, vms) {
+                            (Some(vm), Some(vms)) => {
+                                // P1-9: match exact process cmdline via /proc/[0-9]*/cmdline without
+                                // `pkill -f` (no regex injection, no self-kill, never kills PID 1 or harness).
+                                let script = concat!(
+                                    "want=$1; [ -n \"$want\" ] || exit 1; hit=0; ",
+                                    "for d in /proc/[0-9]*; do ",
+                                    "  pid=${d#/proc/}; ",
+                                    "  [ \"$pid\" = \"1\" ] || [ \"$pid\" = \"$$\" ] || [ \"$pid\" = \"$PPID\" ] && continue; ",
+                                    "  [ -r \"$d/stat\" ] && [ -r \"$d/cmdline\" ] || continue; ",
+                                    "  ppid=$(awk '{sub(/^.*\\) /,\"\"); print $2}' \"$d/stat\" 2>/dev/null); ",
+                                    "  [ \"$ppid\" = \"$$\" ] && continue; ",
+                                    "  full=$(tr '\\0' ' ' < \"$d/cmdline\" 2>/dev/null); full=${full% }; ",
+                                    "  last=$(tr '\\0' '\\n' < \"$d/cmdline\" 2>/dev/null | tail -n 1); ",
+                                    "  if [ \"$full\" = \"$want\" ] || [ \"$last\" = \"$want\" ]; then ",
+                                    "    kill -TERM \"$pid\" 2>/dev/null && hit=1; ",
+                                    "  fi; ",
+                                    "done; [ \"$hit\" = \"1\" ]"
+                                );
+                                matches!(vms.exec(&vm, vec!["sh".into(), "-c".into(), script.into(), "kiln-kill".into(), command], None, Duration::from_secs(5), 4096).await, Ok((Some(0), _)))
+                            }
+                            _ => false,
+                        },
                         None => false,
                     };
                     let (code, output) = if killed { (Some(0), String::new()) } else { (None, "it is not running any more".to_owned()) };
@@ -4136,8 +4389,19 @@ fn effects(s: &Arc<Session>, kind: &'static Kind, files: &Files, done: &crate::m
             }
             super::core::Effect::AgyLimits { method, fresh } => {
                 let tx = done.clone();
+                let profile_dir = {
+                    let spec = s.spec.lock();
+                    if spec.isolation.is_some() {
+                        homes_root.as_deref().and_then(|root| super::isolated::home::host_env_for(root, &spec)).and_then(|env| {
+                            let state = env.iter().rev().find(|(k, _)| k == "XDG_STATE_HOME").map(|(_, v)| v.clone())?;
+                            Some(kiln_ci::agy::Profile::of(kiln_ci::agy::Os::Linux, &format!("{state}/kiln"), kiln_ci::agy::ACCOUNT).dir)
+                        })
+                    } else {
+                        None
+                    }
+                };
                 crate::rt::spawn(async move {
-                    let (job, output) = super::agy_quota::answer(&method, fresh).await;
+                    let (job, output) = super::agy_quota::answer_in(profile_dir.as_deref(), &method, fresh).await;
                     let _ = tx.send(Done::Run { job, code: Some(0), output }).await;
                 });
             }
@@ -4684,6 +4948,14 @@ async fn carry_over(s: &Arc<Session>, from: &'static Kind, sw: Switch, left: usi
     Some((to, seed))
 }
 
+/// Target isolation state staged by the server immediately before moving an isolated session.
+struct MoveIsolation {
+    claim: Option<crate::reach::place::Claim>,
+    agentfile: Option<String>,
+    build_secrets: Vec<crate::secrets::mine::BuildSecret>,
+    egress_ceiling: Vec<String>,
+}
+
 /// A move to another runner, waiting for the turn under way to end.
 struct Move {
     to: String,
@@ -4700,25 +4972,19 @@ struct Move {
     native: bool,
     /// Its workspace volume goes with it, by Slates' own move (`Command::MoveTo::slates`, K4).
     slates: Option<crate::workspace::slates_move::VolumeMove>,
+    /// Server-prepared target placement claim, Agentfile, build secrets, and egress ceiling for an
+    /// isolated session move.
+    isolation: Option<MoveIsolation>,
 }
 
 /// A move asked for: kiln's queue waits (what is queued goes along), and the timeline says so.
 /// `now`: the turn under way isn't waited for (the caller interrupts it). `unstarted`: no turn is
 /// under way, only messages its harness never started, which nothing ends (`Adapter::unstarted_only`):
 /// there's no turn to wait for (the caller asks the harness what it holds, and they leave the
-/// session). None: an isolated agent doesn't go to another machine (its microVM and what its
-/// harness keeps there are this one's, kiln plan 01a1cd8e862e7169a074db3d5fa33f3d step 17), refused
-/// before anything of it stops, saying so.
+/// session).
 #[allow(clippy::too_many_arguments)]
-fn move_wanted(s: &Session, to: String, cwd: String, note: Option<String>, now: bool, unstarted: bool, kind: Option<&'static Kind>, model: Option<String>, local: bool, native: bool, slates: Option<crate::workspace::slates_move::VolumeMove>) -> Option<Move> {
-    // Its spec before its core: never the one lock inside the other.
-    let isolated = s.spec.lock().isolation.is_some();
+fn move_wanted(s: &Session, to: String, cwd: String, note: Option<String>, now: bool, unstarted: bool, kind: Option<&'static Kind>, model: Option<String>, local: bool, native: bool, slates: Option<crate::workspace::slates_move::VolumeMove>, isolation: Option<MoveIsolation>) -> Option<Move> {
     let mut core = s.core.lock();
-    if isolated && !local {
-        refuse_move(&mut core, MoveNote::Asked, &to, false, &crate::workspace::slates_move::MoveRefused::Isolated.reported());
-        core.touch_state();
-        return None;
-    }
     core.hold = true;
     let busy = !unstarted && !(core.state.status == Status::Idle && core.state.approvals.is_empty()) && !matches!(core.state.status, Status::Exited);
     let picks_up = now && busy;
@@ -4734,7 +5000,7 @@ fn move_wanted(s: &Session, to: String, cwd: String, note: Option<String>, now: 
     };
     move_noted(&mut core, MoveNote::Asked, Level::Info, text);
     core.touch_state();
-    Some(Move { to, cwd, note, picks_up: picks_up && !local, kind: kind.filter(|_| !local), model, local, native: native && local, slates: slates.filter(|_| !local) })
+    Some(Move { to, cwd, note, picks_up: picks_up && !local, kind: kind.filter(|_| !local), model, local, native: native && local, slates: slates.filter(|_| !local), isolation: isolation.filter(|_| !local) })
 }
 
 /// A person pauses it, or resumes it (`Command::Pause` without a task), or why it can't be, said in its conversation.
@@ -4783,7 +5049,10 @@ fn branch(s: &Session, files: &Files, words: &str, top: bool, task: Option<&str>
     let conversation = if task.is_none() && !(can_fork && own.resume.is_some()) { super::goback::branch_prompt(&core, None) } else { String::new() };
     drop(core);
     let from = super::goback::BranchFrom { id: &s.id, own, can_fork, conversation, task: task.as_ref().map(|(t, w)| (t.as_str(), w.clone())) };
-    (files.spawn)(super::goback::branch_spec(from, words, top));
+    let spec = super::goback::branch_spec(from, words, top);
+    let name = spec.name.clone().unwrap_or_default();
+    let started = (files.spawn)(spec);
+    super::goback::branched(&mut s.core.lock(), &name, started);
 }
 
 /// How a move is getting on before it starts (its repository being copied there).
@@ -5072,15 +5341,15 @@ async fn left_behind(cwd: &str, st: &crate::sync::runner::Standing) -> Result<()
 enum Arrived {
     /// They're here (or can't be waited for): it goes on.
     GoOn,
-    /// It was closed meanwhile, or (`let_go`) went on elsewhere.
-    End { let_go: bool },
+    /// It was closed meanwhile, archived (`archived`), or (`let_go`) went on elsewhere.
+    End { let_go: bool, archived: bool },
 }
 
 /// A session that moved here goes on once its folder has taken its repo's sync log as far as the
 /// machine it left had it: it never starts on files older than the ones it left. Messages sent
 /// meanwhile wait in `carry`; closing it ends the wait.
 #[allow(clippy::disallowed_methods)] // (e) a session's files looked at every second; their writes could tell
-async fn files_in(s: &Session, sink: &Sink, mark: &crate::sync::runner::Mark, ctl_rx: &crate::memory::queue::Receiver<Ctl>, carry: &mut Vec<Command>, files: &Files) -> Arrived {
+async fn files_in(s: &Session, sink: &Sink, mark: &crate::sync::runner::Mark, ctl_rx: &crate::memory::queue::Receiver<Ctl>, carry: &mut Vec<Command>, pending_move_isolation: &mut Option<MoveIsolation>, files: &Files) -> Arrived {
     let note = |text: String, level: Level| s.core.lock().upsert("move-files", None, super::model::Body::Notice { level, text });
     let Some(sync) = crate::sync::runner::global() else {
         note("This machine doesn't sync folders, so its folder here may not have its last changes".into(), Level::Warn);
@@ -5134,6 +5403,9 @@ async fn files_in(s: &Session, sink: &Sink, mark: &crate::sync::runner::Mark, ct
             m = msg => match m {
                 Ok(Ctl::Cmd(c)) => match *c {
                     Command::Moving { text } => moving_note(s, &text),
+                    Command::MoveIsolation { claim, agentfile, build_secrets, egress_ceiling } => {
+                        *pending_move_isolation = Some(MoveIsolation { claim, agentfile, build_secrets, egress_ceiling });
+                    }
                     c @ (Command::Send { .. } | Command::SkillRun { .. }) => match prepare(files, c).await { Ok(command) => carry.push(command), Err(error) => preparation_failed(s, error).await },
                     c => carry.push(c),
                 },
@@ -5141,8 +5413,9 @@ async fn files_in(s: &Session, sink: &Sink, mark: &crate::sync::runner::Mark, ct
                 Ok(Ctl::HandOver(reply)) => {
                     let _ = reply.send(Ok(None));
                 }
-                Ok(Ctl::LetGo) => return Arrived::End { let_go: true },
-                Ok(Ctl::Close) | Err(_) => return Arrived::End { let_go: false },
+                Ok(Ctl::LetGo) => return Arrived::End { let_go: true, archived: false },
+                Ok(Ctl::Archive) => return Arrived::End { let_go: false, archived: true },
+                Ok(Ctl::Close) | Err(_) => return Arrived::End { let_go: false, archived: false },
                 // What it carries goes once it's on, asking for room then.
                 Ok(Ctl::Room) => {}
                 Ok(Ctl::OwnedChanged) => {flush(s,sink,None).await;}
@@ -5156,6 +5429,58 @@ async fn files_in(s: &Session, sink: &Sink, mark: &crate::sync::runner::Mark, ct
                 }
             },
             () = tick => {}
+        }
+    }
+}
+
+/// Waits for the server's direct `Command::MoveIsolation` delivery of a kept Agentfile and its build
+/// secrets on the target runner of an isolated move (P0-1), so build secrets never travel through the
+/// source runner. Returns `Arrived::GoOn` once delivered or timed out, or `Arrived::End` if closed.
+async fn wait_move_isolation(
+    s: &Session,
+    sink: &Sink,
+    ctl_rx: &crate::memory::queue::Receiver<Ctl>,
+    carry: &mut Vec<Command>,
+    pending_move_isolation: &mut Option<MoveIsolation>,
+    files: &Files,
+) -> Arrived {
+    let deadline = Instant::now() + crate::hub::COMMAND_WITHIN;
+    loop {
+        if pending_move_isolation.as_ref().is_some_and(|m| m.claim.is_none()) {
+            return Arrived::GoOn;
+        }
+        if Instant::now() >= deadline {
+            return Arrived::GoOn;
+        }
+        let timeout = crate::rt::sleep_until(deadline).fuse();
+        let msg = ctl_rx.recv().fuse();
+        futures::pin_mut!(timeout, msg);
+        futures::select_biased! {
+            m = msg => match m {
+                Ok(Ctl::Cmd(c)) => match *c {
+                    Command::Moving { text } => moving_note(s, &text),
+                    Command::MoveIsolation { claim, agentfile, build_secrets, egress_ceiling } => {
+                        *pending_move_isolation = Some(MoveIsolation { claim, agentfile, build_secrets, egress_ceiling });
+                        if pending_move_isolation.as_ref().is_some_and(|m| m.claim.is_none()) {
+                            return Arrived::GoOn;
+                        }
+                    }
+                    c @ (Command::Send { .. } | Command::SkillRun { .. }) => match prepare(files, c).await { Ok(command) => carry.push(command), Err(error) => preparation_failed(s, error).await },
+                    c => carry.push(c),
+                },
+                Ok(Ctl::HandOver(reply)) => { let _ = reply.send(Ok(None)); }
+                Ok(Ctl::LetGo) => return Arrived::End { let_go: true, archived: false },
+                Ok(Ctl::Archive) => return Arrived::End { let_go: false, archived: true },
+                Ok(Ctl::Close) | Err(_) => return Arrived::End { let_go: false, archived: false },
+                Ok(Ctl::Room) => {}
+                Ok(Ctl::OwnedChanged) => { flush(s, sink, None).await; }
+                Ok(Ctl::Promotion) => { progress_promotion(s, files).await; flush(s, sink, None).await; }
+                Ok(Ctl::OwnedControl { reply, .. }) => { let _ = reply.send(false); }
+                Ok(Ctl::ArchiveQuiet(reply)) => { let _ = reply.send(false); }
+                Ok(Ctl::Epoch(e)) => raise_epoch(s, files, e).await,
+                Ok(Ctl::Hook(_, reply)) => { let _ = reply.send(serde_json::json!({})); }
+            },
+            () = timeout => return Arrived::GoOn,
         }
     }
 }
@@ -5312,8 +5637,9 @@ async fn unfenced(s: &Session, fence: &FenceFor, why: String) -> String {
 /// it (all of it went, and no answer came) is asked again until it says: meanwhile the session
 /// takes nothing here.
 #[allow(clippy::disallowed_methods)] // (e) a hand-over's measured pause
-async fn hand_over(s: &Arc<Session>, kind: &'static Kind, mv: &Move, ids: &CarriedIds, fence: &FenceFor, settle: &SettleFor) -> Result<(), String> {
+async fn hand_over(s: &Arc<Session>, kind: &'static Kind, mv: &Move, files: &Files) -> Result<(), String> {
     use super::moving::Carry;
+    let (ids, fence, settle) = (&files.carried, &files.fence, &files.settle);
     if mv.local {
         // Its process is a terminal's: it stays with the process it runs in until it ends.
         if matches!(kind.protocol, super::kinds::Protocol::Terminal) {
@@ -5324,6 +5650,24 @@ async fn hand_over(s: &Arc<Session>, kind: &'static Kind, mv: &Move, ids: &Carri
     let reach = crate::reach::node::global().ok_or_else(|| "this runner can't reach other runners (an older one?)".to_owned())?;
     let me = reach.name().to_owned();
     let mut spec = s.resume_spec();
+    // Apply server-prepared target placement claim and egress ceiling to the outgoing spec without
+    // touching the source session's own claim (freed on Host::release). Kept Agentfile text and
+    // build secrets are never carried through the source runner (P0-1): the server delivers them
+    // directly to the target runner upon `Update::Open`.
+    if let Some(mi) = &mv.isolation {
+        spec.claim = mi.claim.clone();
+        if !mi.egress_ceiling.is_empty() {
+            spec.egress_ceiling = mi.egress_ceiling.clone();
+        }
+    } else if spec.isolation.is_some() {
+        spec.claim = None;
+    }
+    if spec.isolation.is_some()
+        && (mv.kind.is_some() || spec.isolation.as_ref().and_then(|i| i.image.as_deref()).is_some_and(|img| img.starts_with(crate::sandbox::isolated::KEPT)))
+    {
+        spec.agentfile = None;
+        spec.build_secrets.clear();
+    }
     // Its workspace volume goes first, by Slates' own move to the node of the runner it goes to (K4,
     // `workspace::slates_move`): its harness is down, so nothing of it holds the volume. Refused, it stays here, its
     // workspace mounted again, the refusal said by kind.
@@ -5352,17 +5696,28 @@ async fn hand_over(s: &Arc<Session>, kind: &'static Kind, mv: &Move, ids: &Carri
         note.push(' ');
         note.push_str(n);
     }
+    let homes_root = files.host.as_ref().and_then(|h| h.upgrade()).and_then(|h| h.homes().map(std::path::Path::to_path_buf));
     let (carry, home) = match mv.kind {
         // Its record, and what its harness keeps for it in its home besides (`homes`).
         None => {
-            let env = spec.env.clone();
+            let env = if spec.isolation.is_some() && !spec.env.iter().any(|(k, _)| k == "CLAUDE_CONFIG_DIR" || k == "HOME") {
+                homes_root.as_deref().and_then(|root| super::isolated::home::host_env_for(root, &spec)).unwrap_or_else(|| spec.env.clone())
+            } else {
+                spec.env.clone()
+            };
             // In a microVM of its own, what its harness keeps is in its person's volume here.
-            let dirs = super::homes::Dirs::of(&spec);
+            let dirs = super::homes::Dirs::of_in(&spec, homes_root.as_deref());
             let timeline: Vec<_> = handed_events(&events, &state.queue).into_iter().cloned().collect();
-            let (cwd, objective) = (from_cwd.clone(), state.objective.clone());
+            let harness_cwd = if spec.isolation.is_some() {
+                crate::sandbox::isolated::guest_path(&from_cwd).unwrap_or_else(|_| from_cwd.clone())
+            } else {
+                from_cwd.clone()
+            };
+            let host_cwd = from_cwd.clone();
+            let objective = state.objective.clone();
             crate::rt::blocking(move || {
                 let carry = super::moving::record(&kind.protocol, &env, session.as_deref(), &timeline, &note)?;
-                let home = dirs.map(|d| super::homes::pack(kind.id, &d, session.as_deref(), &cwd, super::moving::transcript_of(&carry), objective.as_ref()));
+                let home = dirs.map(|d| super::homes::pack_for(kind.id, &d, session.as_deref(), &host_cwd, &harness_cwd, super::moving::transcript_of(&carry), objective.as_ref()));
                 Ok::<_, String>((carry, home))
             })
             .await
@@ -5372,8 +5727,13 @@ async fn hand_over(s: &Arc<Session>, kind: &'static Kind, mv: &Move, ids: &Carri
         // writes one (`carried`).
         Some(to) => {
             let model = mv.model.clone().unwrap_or_default();
+            let env = if spec.isolation.is_some() && !spec.env.iter().any(|(k, _)| k == "CLAUDE_CONFIG_DIR" || k == "HOME") {
+                homes_root.as_deref().and_then(|root| super::isolated::home::host_env_for(root, &spec)).unwrap_or_else(|| spec.env.clone())
+            } else {
+                spec.env.clone()
+            };
             let timeline = timeline_of(kind, &events, &state.todos, &state.queue);
-            let c = carried(kind, to, &spec.env, session, timeline, &mv.cwd, &state.model, &state.mode, &state.effort, spec.allow_bypass, &model, Some(&note)).await?;
+            let c = carried(kind, to, &env, session, timeline, &mv.cwd, &state.model, &state.mode, &state.effort, spec.allow_bypass, &model, Some(&note)).await?;
             let (carry, there) = match c.record {
                 Record::Claude { session, records } => (Carry::ClaudeLines { session: session.clone(), lines: records.iter().map(serde_json::Value::to_string).collect() }, Some(session)),
                 Record::Codex(items) => (Carry::Seed { items }, None),
@@ -5381,6 +5741,9 @@ async fn hand_over(s: &Arc<Session>, kind: &'static Kind, mv: &Move, ids: &Carri
                 Record::Nothing => (Carry::Nothing, None),
             };
             to.id.clone_into(&mut spec.kind);
+            if let Some(iso) = spec.isolation.as_mut() {
+                iso.image = None;
+            }
             spec.model = mv.model.clone().filter(|m| !m.is_empty());
             spec.mode.clone_from(&c.mode);
             spec.effort.clone_from(&c.effort);
@@ -5394,53 +5757,59 @@ async fn hand_over(s: &Arc<Session>, kind: &'static Kind, mv: &Move, ids: &Carri
     };
     // Its folder's last changes go first, so it goes on there from them; then its repository's
     // state besides its files (only a synced folder's: there's a repository there to take it).
-    let barrier = tracing::info_span!(target: "kiln.sync", "move.barrier", repo = tracing::field::Empty, machine = %mv.to, result = tracing::field::Empty);
-    let started = Instant::now();
-    let synced = files_out(s, &from_cwd, &mv.to).instrument(barrier.clone()).await;
-    let waited = started.elapsed();
-    barrier.record("result", if synced.is_ok() { "ok" } else { "failed" });
-    if let Ok(Some(x)) = &synced {
-        barrier.record("repo", x.name.as_str());
-        tracing::Span::current().record("repo", x.name.as_str());
-        crate::metrics::sync().move_barrier.observe(waited.as_secs_f64());
-    }
-    drop(barrier);
-    // How this machine's part went, for the repo's activity on the server.
-    let news = |repo: &str, index: u64, phase: &str, error: Option<&str>| crate::sync::wire::MoveNews {
-        repo: repo.to_owned(),
-        index,
-        session: s.id.clone(),
-        from: me.clone(),
-        to: mv.to.clone(),
-        phase: phase.to_owned(),
-        waited_ms: u64::try_from(waited.as_millis()).unwrap_or(u64::MAX),
-        error: error.map(str::to_owned),
-    };
-    let synced = match synced {
-        Ok(x) => x,
-        Err(why) => {
-            if let Some(st) = standing(&from_cwd).await {
-                tell_move(news(&st.repo, st.reached, "failed", Some(&why)));
-            }
-            return Err(why);
+    // When a Slates volume moved directly, skip host sync/git packing.
+    let (synced, out) = if mv.slates.is_some() {
+        (None, GitOut::default())
+    } else {
+        let barrier = tracing::info_span!(target: "kiln.sync", "move.barrier", repo = tracing::field::Empty, machine = %mv.to, result = tracing::field::Empty);
+        let started = Instant::now();
+        let synced = files_out(s, &from_cwd, &mv.to).instrument(barrier.clone()).await;
+        let waited = started.elapsed();
+        barrier.record("result", if synced.is_ok() { "ok" } else { "failed" });
+        if let Ok(Some(x)) = &synced {
+            barrier.record("repo", x.name.as_str());
+            tracing::Span::current().record("repo", x.name.as_str());
+            crate::metrics::sync().move_barrier.observe(waited.as_secs_f64());
         }
-    };
-    // Said now, before the machine it goes to says it went on there.
-    if let Some(x) = &synced {
-        tell_move(news(&x.mark.repo, x.mark.index, "left", None));
-    }
-    let out = match &synced {
-        Some(x) => git_out(s, &from_cwd, &x.folder, &mv.to, &mv.cwd).await,
-        None => Ok(GitOut::default()),
-    };
-    let out = match out {
-        Ok(o) => o,
-        Err(why) => {
-            if let Some(x) = &synced {
-                tell_move(news(&x.mark.repo, x.mark.index, "failed", Some(&why)));
+        drop(barrier);
+        // How this machine's part went, for the repo's activity on the server.
+        let news = |repo: &str, index: u64, phase: &str, error: Option<&str>| crate::sync::wire::MoveNews {
+            repo: repo.to_owned(),
+            index,
+            session: s.id.clone(),
+            from: me.clone(),
+            to: mv.to.clone(),
+            phase: phase.to_owned(),
+            waited_ms: u64::try_from(waited.as_millis()).unwrap_or(u64::MAX),
+            error: error.map(str::to_owned),
+        };
+        let synced = match synced {
+            Ok(x) => x,
+            Err(why) => {
+                if let Some(st) = standing(&from_cwd).await {
+                    tell_move(news(&st.repo, st.reached, "failed", Some(&why)));
+                }
+                return Err(why);
             }
-            return Err(why);
+        };
+        // Said now, before the machine it goes to says it went on there.
+        if let Some(x) = &synced {
+            tell_move(news(&x.mark.repo, x.mark.index, "left", None));
         }
+        let out = match &synced {
+            Some(x) => git_out(s, &from_cwd, &x.folder, &mv.to, &mv.cwd).await,
+            None => Ok(GitOut::default()),
+        };
+        let out = match out {
+            Ok(o) => o,
+            Err(why) => {
+                if let Some(x) = &synced {
+                    tell_move(news(&x.mark.repo, x.mark.index, "failed", Some(&why)));
+                }
+                return Err(why);
+            }
+        };
+        (synced, out)
     };
     let carried = carried_bytes(&out, home.as_ref());
     // Paused for a limit: it goes on there, where it moved for room, the cut-off turn first.
@@ -5524,7 +5893,16 @@ async fn hand_over(s: &Arc<Session>, kind: &'static Kind, mv: &Move, ids: &Carri
         }
     }
     if let (Some(x), Err(e)) = (&synced, &handed) {
-        tell_move(news(&x.mark.repo, x.mark.index, "failed", Some(e)));
+        tell_move(crate::sync::wire::MoveNews {
+            repo: x.mark.repo.clone(),
+            index: x.mark.index,
+            session: s.id.clone(),
+            from: me.clone(),
+            to: mv.to.clone(),
+            phase: "failed".to_owned(),
+            waited_ms: 0,
+            error: Some(e.clone()),
+        });
     }
     if handed.is_ok() {
         for (what, n) in carried {
@@ -5620,9 +5998,10 @@ async fn drive(s: Arc<Session>, kind: &'static Kind, ctl_rx: crate::memory::queu
         }
     }
     // Paused by a person before this runner started (its pacer's guard started its processes again
-    // as the last runner ended): held again, or said to run if this machine can't hold it.
+    // as the last runner ended): held again on the host immediately, or in its microVM once launched.
     let frozen = s.core.lock().state.frozen.is_some();
-    if frozen && let Err(why) = crate::headroom::pause(&s.id, true) {
+    let frozen_isolated = frozen && s.spec.lock().isolation.is_some();
+    if frozen && !frozen_isolated && let Err(why) = crate::headroom::pause(&s.id, true) {
         let mut core = s.core.lock();
         core.state.frozen = None;
         core.touch_state();
@@ -5649,6 +6028,9 @@ async fn drive(s: Arc<Session>, kind: &'static Kind, ctl_rx: crate::memory::queu
     let mut account_wait: bool;
     // A message that arrived while the process was down, sent once it is back.
     let mut carry: Vec<Command> = Vec::new();
+    // Server-prepared isolation state for an outgoing move (or direct server delivery on arrival);
+    // declared before `files_in` so MoveIsolation is never dropped into `carry` (P0-1).
+    let mut pending_move_isolation: Option<MoveIsolation> = None;
     // Skill runs sent while there was no room on its machine for it to go to work: run once there
     // is (a message waits in its queue instead; `super::limit`).
     let mut for_room: Vec<Command> = Vec::new();
@@ -5664,12 +6046,14 @@ async fn drive(s: Arc<Session>, kind: &'static Kind, ctl_rx: crate::memory::queu
     let arriving = s.core.lock().state.arriving.clone();
     if let Some(mark) = arriving {
         let span = tracing::info_span!(target: "kiln.sync", "move.files", repo = tracing::field::Empty, session = %s.id, result = tracing::field::Empty);
-        let arrived = files_in(&s, &sink, &mark, &ctl_rx, &mut carry, &files).instrument(span.clone()).await;
+        let arrived = files_in(&s, &sink, &mark, &ctl_rx, &mut carry, &mut pending_move_isolation, &files).instrument(span.clone()).await;
         span.record("result", if arrived == Arrived::GoOn { "ok" } else { "ended" });
         drop(span);
-        if let Arrived::End { let_go } = arrived {
+        if let Arrived::End { let_go, archived } = arrived {
             if let_go {
                 (files.release)(&s.id);
+            } else if archived {
+                let _ = sink.send_for(&s, Update::Archived).await;
             } else {
                 let _ = sink.send_for(&s, Update::Closed).await;
             }
@@ -5683,6 +6067,41 @@ async fn drive(s: Arc<Session>, kind: &'static Kind, ctl_rx: crate::memory::queu
         }
         // Its files in: its repository as it was there.
         git_in(&s, &sink, &files).await;
+    }
+    // P0-1: an isolated session with a kept custom Agentfile (`agentfile:<id>`) that arrived from a
+    // peer runner has its Agentfile text and build secrets delivered directly from the server upon
+    // `Update::Open` (never routed through the source runner). Wait for that delivery before launch.
+    let needs_kept_agentfile = !handed && {
+        let sp = s.spec.lock();
+        sp.isolation.as_ref().and_then(|i| i.image.as_deref()).is_some_and(|img| img.starts_with(crate::sandbox::isolated::KEPT)) && sp.agentfile.is_none()
+    };
+    if needs_kept_agentfile {
+        let arrived = wait_move_isolation(&s, &sink, &ctl_rx, &mut carry, &mut pending_move_isolation, &files).await;
+        if let Arrived::End { let_go, archived } = arrived {
+            if let_go {
+                (files.release)(&s.id);
+            } else if archived {
+                let _ = sink.send_for(&s, Update::Archived).await;
+            } else {
+                let _ = sink.send_for(&s, Update::Closed).await;
+            }
+            on_change();
+            return;
+        }
+        if pending_move_isolation.as_ref().is_some_and(|m| m.claim.is_none())
+            && let Some(mi) = pending_move_isolation.take()
+        {
+            let mut sp = s.spec.lock();
+            if mi.agentfile.is_some() {
+                sp.agentfile = mi.agentfile;
+            }
+            if !mi.build_secrets.is_empty() {
+                sp.build_secrets = mi.build_secrets;
+            }
+            if !mi.egress_ceiling.is_empty() {
+                sp.egress_ceiling = mi.egress_ceiling;
+            }
+        }
     }
     // A rewind: the harness starts again, continuing its session from this point.
     let mut rewind_to: Option<Option<String>> = None;
@@ -5730,7 +6149,7 @@ async fn drive(s: Arc<Session>, kind: &'static Kind, ctl_rx: crate::memory::queu
             // hasn't taken go with it in its queue, and the rest it was told waits for the move.
             let held = gather(&s, &ctl_rx, &mut carry);
             let span = tracing::info_span!(target: "kiln.sync", "move", repo = tracing::field::Empty, machine = %mv.to, session = %s.id, result = tracing::field::Empty);
-            let handed = hand_over(&s, kind, &mv, &files.carried, &files.fence, &files.settle).instrument(span.clone()).await;
+            let handed = hand_over(&s, kind, &mv, &files).instrument(span.clone()).await;
             let result = if handed.is_ok() { "ok" } else { "failed" };
             span.record("result", result);
             drop(span);
@@ -5811,7 +6230,8 @@ async fn drive(s: Arc<Session>, kind: &'static Kind, ctl_rx: crate::memory::queu
                 }
             },
             None => {
-                let mut adapter = kind.adapter(&spec);
+                let host_homes = files.host.as_ref().and_then(std::sync::Weak::upgrade).and_then(|h| h.homes().map(std::path::Path::to_path_buf));
+                let mut adapter = kind.adapter_in(&spec, host_homes.as_deref());
                 let mut servers = super::kinds::acp_servers(&spec, &s.id);
                 // In a microVM, kiln's MCP only where its microVMs carry its lane (Shards D254): its bridge is there.
                 if spec.isolation.is_some() && files.host.as_ref().and_then(std::sync::Weak::upgrade).and_then(|h| h.microvm()).is_none_or(|v| v.mcp().is_err()) {
@@ -5829,8 +6249,18 @@ async fn drive(s: Arc<Session>, kind: &'static Kind, ctl_rx: crate::memory::queu
                 // Where Antigravity's own records are, its files this machine's (agy-t3code A39, A40, A67), and kiln's
                 // skills as they are now, for its system prompt (A31).
                 if kind.id == "antigravity" {
-                    if spec.isolation.is_none() && spec.container.is_none() {
-                        adapter.offer_profile(Some(super::agy_launch::profile().dir));
+                    if spec.container.is_none() {
+                        let prof = if spec.isolation.is_some() {
+                            host_homes.as_deref().and_then(|root| super::isolated::home::host_env_for(root, &spec)).and_then(|env| {
+                                let state = env.iter().rev().find(|(k, _)| k == "XDG_STATE_HOME").map(|(_, v)| v.clone())?;
+                                Some(kiln_ci::agy::Profile::of(kiln_ci::agy::Os::Linux, &format!("{state}/kiln"), kiln_ci::agy::ACCOUNT).dir)
+                            })
+                        } else {
+                            Some(super::agy_launch::profile().dir)
+                        };
+                        if let Some(dir) = prof {
+                            adapter.offer_profile(Some(dir));
+                        }
                     }
                     let bridge = Arc::clone(&s.core.lock().skill_bridge);
                     let folder = crate::skills::place::root().join("sessions").join(&s.id);
@@ -5980,7 +6410,15 @@ async fn drive(s: Arc<Session>, kind: &'static Kind, ctl_rx: crate::memory::queu
                     core.settle_foreign();
                     adapter.upgraded(&mut core);
                     for c in carry.drain(..) {
-                        adapter.command(&mut core, c);
+                        match c {
+                            Command::MoveIsolation { claim, agentfile, build_secrets, egress_ceiling } => {
+                                pending_move_isolation = Some(MoveIsolation { claim, agentfile, build_secrets, egress_ceiling });
+                            }
+                            c @ Command::MoveTo { .. } => {
+                                let _ = s.ctl.try_send(Ctl::Cmd(Box::new(c)));
+                            }
+                            c => adapter.command(&mut core, c),
+                        }
                     }
                     drop(core);
                     if kind.protocol != super::kinds::Protocol::CodexAppServer {
@@ -5999,7 +6437,15 @@ async fn drive(s: Arc<Session>, kind: &'static Kind, ctl_rx: crate::memory::queu
                         adapter.command(&mut core, Command::Send { id, text: prompt, mode: Default::default(), attachments: Vec::new(), overrides: None, reply_to: None, task: None });
                     }
                     for c in carry.drain(..) {
-                        adapter.command(&mut core, c);
+                        match c {
+                            Command::MoveIsolation { claim, agentfile, build_secrets, egress_ceiling } => {
+                                pending_move_isolation = Some(MoveIsolation { claim, agentfile, build_secrets, egress_ceiling });
+                            }
+                            c @ Command::MoveTo { .. } => {
+                                let _ = s.ctl.try_send(Ctl::Cmd(Box::new(c)));
+                            }
+                            c => adapter.command(&mut core, c),
+                        }
                     }
                     drop(core);
                     if kind.protocol != super::kinds::Protocol::CodexAppServer {
@@ -6032,10 +6478,21 @@ async fn drive(s: Arc<Session>, kind: &'static Kind, ctl_rx: crate::memory::queu
                 // Its run's boundary as its end records it (P7.1's measures): kept apart from `p`, which a switch in
                 // its microVM hands on to the next harness's launch (P6c.5), and read again as a resume replaces `p`.
                 let mut boundary = p.boundary();
-                // agy as a process of this machine's, which it stops as t3code does (agy-t3code A59, W7).
+                // Restore-frozen in a microVM: pause the freshly launched microVM via `Held::pause`.
+                if s.core.lock().state.frozen.is_some()
+                    && let Some(held) = &boundary
+                    && let Err(why) = held.pause(true).await
+                {
+                    let mut core = s.core.lock();
+                    core.state.frozen = None;
+                    core.touch_state();
+                    core.upsert(&format!("pause-refused-{}", Core::now()), None, super::model::Body::Notice { level: Level::Warn, text: format!("No longer paused: {why}.") });
+                }
+                // agy as a process of this machine's or inside a microVM (agy-t3code A59, W7).
                 let agy_group = if kind.id == "antigravity" { p.host_pid() } else { None };
+                let agy_active = kind.id == "antigravity" && (agy_group.is_some() || boundary.is_some());
                 // Its place among its account's processes, and what it says of the account (agy-t3code A26, A29, A30).
-                let account = agy_group.map(|_| run_dir.as_ref().and_then(super::agy_launch::RunDir::running).unwrap_or_else(super::agy_account::Running::adopted));
+                let account = agy_active.then(|| run_dir.as_ref().and_then(super::agy_launch::RunDir::running).unwrap_or_else(super::agy_account::Running::adopted));
                 let mut heard = super::agy_account::Heard::of(account.as_ref());
                 loop {
                     for job in jobs.previews.drain(..) {
@@ -6057,9 +6514,10 @@ async fn drive(s: Arc<Session>, kind: &'static Kind, ctl_rx: crate::memory::queu
                             (cwd, core.folders().to_vec())
                         };
                         let roots = roots.clone();
+                        let workspace = s.spec.lock().workspace.clone();
                         changes.push(async move {
                             let abs = job.abs.clone();
-                            let change = crate::rt::blocking(move || super::diff::placed_change(&job, &home, &folders, &roots)).await.unwrap_or_default();
+                            let change = crate::rt::blocking(move || super::diff::placed_change(&job, &home, &folders, &roots, workspace.as_ref())).await.unwrap_or_default();
                             (abs, change)
                         });
                     }
@@ -6204,12 +6662,16 @@ async fn drive(s: Arc<Session>, kind: &'static Kind, ctl_rx: crate::memory::queu
                                     switching = Some(sw);
                                 }
                             }
+                            Command::MoveIsolation { claim, agentfile, build_secrets, egress_ceiling } => {
+                                pending_move_isolation = Some(MoveIsolation { claim, agentfile, build_secrets, egress_ceiling });
+                            }
                             Command::MoveTo { to, cwd, note, now, kind: into, model, local, native, slates } => {
                                 // No turn under way, only what its harness never started: nothing
                                 // would end the wait (Slates, 2026-11-20: 2.5 minutes, until its
                                 // person's message stopped it).
                                 let unstarted = adapter.unstarted_only(&s.core.lock());
-                                if let Some(mv) = move_wanted(&s, to, cwd, note, now, unstarted, into.as_deref().and_then(Kind::get).filter(|k| k.id != kind.id), model, local, native, slates) {
+                                let iso = if local { None } else { pending_move_isolation.take() };
+                                if let Some(mv) = move_wanted(&s, to, cwd, note, now, unstarted, into.as_deref().and_then(Kind::get).filter(|k| k.id != kind.id), model, local, native, slates, iso) {
                                     // Not waiting for the turn: it stops here, and goes on there.
                                     // Or none is under way: asked what it holds, its harness
                                     // answers, and what it never started leaves the session.
@@ -6459,7 +6921,7 @@ async fn drive(s: Arc<Session>, kind: &'static Kind, ctl_rx: crate::memory::queu
                             let _ = reply.send(Ok(Some(Box::new(Handed { kind: kind.id.to_owned(), process, core, adapter: adapter.freeze(), partial }))));
                             return;
                         }
-                        Ev::Ctl(ctl @ (Some(Ctl::Close | Ctl::LetGo) | None)) => {
+                        Ev::Ctl(ctl @ (Some(Ctl::Close | Ctl::Archive | Ctl::LetGo) | None)) => {
                             let fenced = s.fencing.load(Ordering::Acquire);
                             s.stop_owned_reach(None);
                             if !fenced {
@@ -6532,6 +6994,9 @@ async fn drive(s: Arc<Session>, kind: &'static Kind, ctl_rx: crate::memory::queu
                             if matches!(ctl, Some(Ctl::LetGo)) {
                                 tracing::info!(session = %s.id, "agent session went on on another machine; this one lets go of it");
                                 (files.release)(&s.id);
+                            } else if matches!(ctl, Some(Ctl::Archive)) {
+                                let _ = flush(&s, &sink, None).await;
+                                let _ = sink.send_for(&s, Update::Archived).await;
                             } else {
                                 // Its last state, what an ended agent shows, says all of it stopped
                                 // (the harness's own word on it was never read).
@@ -6634,7 +7099,7 @@ async fn drive(s: Arc<Session>, kind: &'static Kind, ctl_rx: crate::memory::queu
                         super::kinds::note_models(kind.id, &m);
                         models_seen = m;
                     }
-                    let asked = effects(&s, kind, &files, &fx_tx);
+                    let asked = effects(&s, kind, &files, &fx_tx, boundary.as_ref());
                     if let Some(at) = asked.restart {
                         rewind_to = Some(at);
                     }
@@ -6811,6 +7276,7 @@ async fn drive(s: Arc<Session>, kind: &'static Kind, ctl_rx: crate::memory::queu
                     if let Some((by, why)) = resetting.take() {
                         reset_session(&s, by.as_deref(), why.as_deref(), kind.name).await;
                         moving = None;
+                        pending_move_isolation = None;
                         switching = None;
                         reloading = false;
                         swap_now = false;
@@ -6951,7 +7417,7 @@ async fn drive(s: Arc<Session>, kind: &'static Kind, ctl_rx: crate::memory::queu
             }
             // Its process ended without anyone ending it: it starts again when its wait is over.
             let (due, account) = (again_at, account_wait);
-            let on_account = kind.id == "antigravity" && spec.isolation.is_none() && spec.container.is_none();
+            let on_account = kind.id == "antigravity" && spec.container.is_none();
             let mut woke = false;
             let wake = async move {
                 match due {
@@ -7005,6 +7471,7 @@ async fn drive(s: Arc<Session>, kind: &'static Kind, ctl_rx: crate::memory::queu
                         stop_left(&s, None).await;
                         reset_session(&s, by.as_deref(), why.as_deref(), kind.name).await;
                         moving = None;
+                        pending_move_isolation = None;
                         switching = None;
                         reloading = false;
                         swap_now = false;
@@ -7050,9 +7517,13 @@ async fn drive(s: Arc<Session>, kind: &'static Kind, ctl_rx: crate::memory::queu
                             break;
                         }
                     }
+                    Command::MoveIsolation { claim, agentfile, build_secrets, egress_ceiling } => {
+                        pending_move_isolation = Some(MoveIsolation { claim, agentfile, build_secrets, egress_ceiling });
+                    }
                     // Another runner: it goes there, now.
                     Command::MoveTo { to, cwd, note, now, kind: into, model, local, native, slates } => {
-                        if let Some(mv) = move_wanted(&s, to, cwd, note, now, false, into.as_deref().and_then(Kind::get).filter(|k| k.id != kind.id), model, local, native, slates) {
+                        let iso = if local { None } else { pending_move_isolation.take() };
+                        if let Some(mv) = move_wanted(&s, to, cwd, note, now, false, into.as_deref().and_then(Kind::get).filter(|k| k.id != kind.id), model, local, native, slates, iso) {
                             moving = Some(mv);
                             break;
                         }
@@ -7211,7 +7682,7 @@ async fn drive(s: Arc<Session>, kind: &'static Kind, ctl_rx: crate::memory::queu
                         Ev::PromotionJournal => progress_promotion(&s, &files).await,
                 Ev::Ctl(Some(Ctl::ArchiveQuiet(reply))) => {let _=reply.send(s.archive_quiet_now(start_asked || !carry.is_empty() || !for_room.is_empty() || moving.is_some() || switching.is_some() || reloading));},
                 Ev::Ctl(Some(Ctl::Epoch(e))) => raise_epoch(&s, &files, e).await,
-                Ev::Ctl(ctl @ (Some(Ctl::Close | Ctl::LetGo) | None)) => {
+                Ev::Ctl(ctl @ (Some(Ctl::Close | Ctl::Archive | Ctl::LetGo) | None)) => {
                     s.stop_owned_reach(None);
                     // Ending the agent ends what it left running that kiln took back over, and the
                     // rest of its group of processes, which then goes.
@@ -7233,6 +7704,9 @@ async fn drive(s: Arc<Session>, kind: &'static Kind, ctl_rx: crate::memory::queu
                     if matches!(ctl, Some(Ctl::LetGo)) {
                         tracing::info!(session = %s.id, "agent session went on on another machine; this one lets go of it");
                         (files.release)(&s.id);
+                    } else if matches!(ctl, Some(Ctl::Archive)) {
+                        let _ = flush(&s, &sink, None).await;
+                        let _ = sink.send_for(&s, Update::Archived).await;
                     } else {
                         end_tasks(&mut s.core.lock());
                         let _ = flush(&s, &sink, None).await;
@@ -7253,7 +7727,7 @@ async fn drive(s: Arc<Session>, kind: &'static Kind, ctl_rx: crate::memory::queu
             }
             flush(&s, &sink, None).await;
             if let Some(reply) = control { let _ = reply.send(true); }
-            if let Some(at) = effects(&s, kind, &files, &fx_tx).restart {
+            if let Some(at) = effects(&s, kind, &files, &fx_tx, None).restart {
                 rewind_to = Some(at);
                 break;
             }
@@ -7456,7 +7930,7 @@ mod tests {
     }
 
     fn attachment_files(dir: std::path::PathBuf) -> Files {
-        Files { host: None, dir, take: Arc::new(|_| None), spawn: Arc::new(|_| {}), release: Arc::new(|_| {}), carried: Arc::new(|_| Box::pin(async { Ok(Vec::new()) })), fence: Arc::new(|_, _| Box::pin(async { Ok(()) })), settle: Arc::new(|_, _, _| Box::pin(async { Ok(None) })), room: Arc::new(|| true), work: Arc::new(|_, _| {}) }
+        Files { host: None, dir, take: Arc::new(|_| None), spawn: Arc::new(|_| Err(String::new())), release: Arc::new(|_| {}), carried: Arc::new(|_| Box::pin(async { Ok(Vec::new()) })), fence: Arc::new(|_, _| Box::pin(async { Ok(()) })), settle: Arc::new(|_, _, _| Box::pin(async { Ok(None) })), room: Arc::new(|| true), work: Arc::new(|_, _| {}) }
     }
 
     #[test]
@@ -8057,7 +8531,7 @@ for line in sys.stdin:
                 let (sink, updates) = async_channel::unbounded();
                 let files = Files {
                     host: None,
-                    dir: dir.path().to_owned(), take: Arc::new(|_| None), spawn: Arc::new(|_| {}), release: Arc::new(|_| {}),
+                    dir: dir.path().to_owned(), take: Arc::new(|_| None), spawn: Arc::new(|_| Err(String::new())), release: Arc::new(|_| {}),
                     carried: Arc::new(|_| Box::pin(async { Ok(Vec::new()) })), fence: Arc::new(|_, _| Box::pin(async { Ok(()) })),
                     settle: Arc::new(|_, _, _| Box::pin(async { Ok(None) })), room: Arc::new(|| true), work: Arc::new(|_, _| {}),
                 };
@@ -8152,7 +8626,7 @@ for line in sys.stdin:
             let (sink, updates) = async_channel::unbounded();
             let files = Files {
                 host: None,
-                dir: dir.path().to_owned(), take: Arc::new(|_| None), spawn: Arc::new(|_| {}), release: Arc::new(|_| {}),
+                dir: dir.path().to_owned(), take: Arc::new(|_| None), spawn: Arc::new(|_| Err(String::new())), release: Arc::new(|_| {}),
                 carried: Arc::new(|_| Box::pin(async { Ok(Vec::new()) })), fence: Arc::new(|_, _| Box::pin(async { Ok(()) })),
                 settle: Arc::new(|_, _, _| Box::pin(async { Ok(None) })), room: Arc::new(|| true), work: Arc::new(|_, _| {}),
             };
@@ -8228,7 +8702,7 @@ for line in sys.stdin:
             let (sink, updates) = async_channel::unbounded();
             let files = Files {
                 host: None,
-                dir: dir.path().to_owned(), take: Arc::new(|_| None), spawn: Arc::new(|_| {}), release: Arc::new(|_| {}),
+                dir: dir.path().to_owned(), take: Arc::new(|_| None), spawn: Arc::new(|_| Err(String::new())), release: Arc::new(|_| {}),
                 carried: Arc::new(|_| Box::pin(async { Ok(Vec::new()) })), fence: Arc::new(|_, _| Box::pin(async { Ok(()) })),
                 settle: Arc::new(|_, _, _| Box::pin(async { Ok(None) })), room: Arc::new(|| true), work: Arc::new(|_, _| {}),
             };
@@ -8337,7 +8811,7 @@ for line in sys.stdin:
             let (sink, updates) = async_channel::unbounded();
             let files = Files {
                 host: None,
-                dir: dir.path().to_owned(), take: Arc::new(|_| None), spawn: Arc::new(|_| {}), release: Arc::new(|_| {}),
+                dir: dir.path().to_owned(), take: Arc::new(|_| None), spawn: Arc::new(|_| Err(String::new())), release: Arc::new(|_| {}),
                 carried: Arc::new(|_| Box::pin(async { Ok(Vec::new()) })), fence: Arc::new(|_, _| Box::pin(async { Ok(()) })),
                 settle: Arc::new(|_, _, _| Box::pin(async { Ok(None) })), room: Arc::new(|| true), work: Arc::new(|_, _| {}),
             };
@@ -8503,7 +8977,7 @@ for line in sys.stdin:
         let (sink, updates) = async_channel::unbounded();
         let files = Files {
             host: None,
-            dir: dir.to_owned(), take: Arc::new(|_| None), spawn: Arc::new(|_| {}), release: Arc::new(|_| {}),
+            dir: dir.to_owned(), take: Arc::new(|_| None), spawn: Arc::new(|_| Err(String::new())), release: Arc::new(|_| {}),
             carried: Arc::new(|_| Box::pin(async { Ok(Vec::new()) })), fence: Arc::new(|_, _| Box::pin(async { Ok(()) })),
             settle: Arc::new(|_, _, _| Box::pin(async { Ok(None) })), room: Arc::new(|| true), work: Arc::new(|_, _| {}),
         };
@@ -8717,7 +9191,7 @@ sys.exit(1)
         use super::super::handing::NotHanded;
         use super::super::host::Decided;
         let kind = Kind::get("claude").ok_or_else(|| anyhow::anyhow!("no claude kind"))?;
-        let mv = Move { to: "newer".into(), cwd: String::new(), note: None, picks_up: false, kind: None, model: None, local: true, native: false, slates: None };
+        let mv = Move { to: "newer".into(), cwd: String::new(), note: None, picks_up: false, kind: None, model: None, local: true, native: false, slates: None, isolation: None };
         let kept: CarriedIds = Arc::new(|_| Box::pin(async { Ok(vec![("m1".to_owned(), "d1".to_owned()), ("m2".to_owned(), "d2".to_owned())]) }));
         let unreadable: CarriedIds = Arc::new(|_| Box::pin(async { Err("its records are gone".to_owned()) }));
         let unknown = || -> Result<(), NotHanded> { Err(NotHanded::Unknown("the link dropped".into())) };
@@ -8801,7 +9275,7 @@ sys.exit(1)
         crate::rt::block_on(async move {
             for (kid, native) in [("gemini", true), ("gemini", false), ("antigravity", true), ("antigravity", false), ("claude", true), ("claude", false)] {
                 let kind = Kind::get(kid).ok_or_else(|| anyhow::anyhow!("no {kid}"))?;
-                let mv = Move { to: "newer".into(), cwd: String::new(), note: None, picks_up: false, kind: None, model: None, local: true, native, slates: None };
+                let mv = Move { to: "newer".into(), cwd: String::new(), note: None, picks_up: false, kind: None, model: None, local: true, native, slates: None, isolation: None };
                 let (s, _rx) = idle("h1");
                 {
                     let mut core = s.core.lock();
@@ -8841,7 +9315,7 @@ sys.exit(1)
     #[test]
     fn a_hand_over_fences_its_inbox_then_reads_its_ids_then_copies_what_it_holds() -> anyhow::Result<()> {
         let kind = Kind::get("claude").ok_or_else(|| anyhow::anyhow!("no claude kind"))?;
-        let mv = Move { to: "newer".into(), cwd: String::new(), note: None, picks_up: false, kind: None, model: None, local: true, native: false, slates: None };
+        let mv = Move { to: "newer".into(), cwd: String::new(), note: None, picks_up: false, kind: None, model: None, local: true, native: false, slates: None, isolation: None };
         crate::rt::block_on(async move {
             let (s, _rx) = idle("h1");
             let s = Arc::new(s);

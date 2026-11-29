@@ -19,14 +19,36 @@ use crate::harness::agentenv::{From as VarFrom, Resolved, Set};
 use crate::harness::registry::Location;
 use crate::hub::Hub;
 
+/// Secret variables in `env` that cannot be safely injected by reference into an isolated microVM
+/// (P0-2): either the run-lease broker is not open, or the variable name has no provider host
+/// allowlist (`secrets::signin::api_key_hosts`) or valid broker reference.
+fn microvm_unsupported_secrets(hub: &Hub, env: &Agentenv) -> Vec<String> {
+    let broker_open = hub.lessors.get().is_some();
+    env.vars
+        .iter()
+        .filter(|v| v.from == VarFrom::Secret)
+        .filter(|v| {
+            !broker_open
+                || crate::secrets::signin::api_key_hosts(&v.name).is_none()
+                || v.secret.as_deref().and_then(|s| crate::secrets::signin::api_key_reference(&env.owner, s)).is_none()
+        })
+        .map(|v| v.name.clone())
+        .collect()
+}
+
 /// `env` opened for a session's runner: each `secret` read from its owner's own (marked used, audited by
-/// name as `by`'s use of it `for_what`), refused naming those its owner holds none of; in a microVM
-/// (`microvm`), refused naming its `secret` variables, whose values never go there.
+/// name as `by`'s use of it `for_what`), refused naming those its owner holds none of.
+///
+/// On a host/container (`!microvm`), secret values are opened into `Set::Secret` in run-scoped memory.
+/// In an isolated microVM (`microvm`), plaintext secret values are NEVER sent into the microVM (P0-2):
+/// matched provider API keys with an active lease broker are synced to the broker and emitted as
+/// `Set::Credential { reference, toward }`; any secret without a host allowlist or active broker is
+/// refused with `Refusal::SecretInMicrovm`.
 pub async fn open(hub: &Hub, env: &Agentenv, microvm: bool, by: &str, for_what: &str) -> R<Resolved> {
     if microvm {
-        let secret = super::secret_vars(&env.vars);
-        if !secret.is_empty() {
-            return Err(Refusal::SecretInMicrovm(secret));
+        let bad = microvm_unsupported_secrets(hub, env);
+        if !bad.is_empty() {
+            return Err(Refusal::SecretInMicrovm(bad));
         }
     }
     let names = super::secrets_of(&env.vars);
@@ -44,7 +66,24 @@ pub async fn open(hub: &Hub, env: &Agentenv, microvm: bool, by: &str, for_what: 
             VarFrom::Secret => {
                 let name = v.secret.as_deref().and_then(|s| kiln_ci::secrets::check_name(s).ok()).unwrap_or_default();
                 let value = opened.get(&name).ok_or_else(|| Refusal::SecretMissing(vec![name.clone()]))?;
-                Set::Secret(value.clone())
+                if microvm {
+                    let Some(lessors) = hub.lessors.get() else {
+                        return Err(Refusal::SecretInMicrovm(vec![v.name.clone()]));
+                    };
+                    let Some(hosts) = crate::secrets::signin::api_key_hosts(&v.name) else {
+                        return Err(Refusal::SecretInMicrovm(vec![v.name.clone()]));
+                    };
+                    let Some(reference) = crate::secrets::signin::api_key_reference(&env.owner, &name) else {
+                        return Err(Refusal::SecretInMicrovm(vec![v.name.clone()]));
+                    };
+                    lessors
+                        .sync_credential(&reference, kiln_seams::secrets::SecretValue::new(value.as_bytes().to_vec()))
+                        .await
+                        .map_err(|e| Refusal::Other(anyhow::anyhow!("syncing broker credential {reference}: {e}")))?;
+                    Set::Credential { reference, toward: hosts.iter().map(|h| (*h).to_owned()).collect() }
+                } else {
+                    Set::Secret(value.clone())
+                }
             }
             VarFrom::Unset => Set::Unset,
         };
@@ -56,14 +95,8 @@ pub async fn open(hub: &Hub, env: &Agentenv, microvm: bool, by: &str, for_what: 
 /// A session's stack `envs`, top first, opened as one ([`open`] each) for its runner: its id the stack's ids, top first,
 /// joined by `+` ([`super::stack_id`]); its name theirs joined by ` + `; its version 0 (one alone: its own); its base
 /// the top one's; its variables the bottom one's first and the top one's last, so where two set one the higher wins.
-/// None for none: its machine's user's. In a microVM, refused naming every `secret` variable of the stack.
+/// None for none: its machine's user's.
 pub async fn open_stack(hub: &Hub, envs: &[Agentenv], microvm: bool, by: &str, for_what: &str) -> R<Option<Resolved>> {
-    if microvm {
-        let secret: Vec<String> = envs.iter().flat_map(|e| super::secret_vars(&e.vars)).collect();
-        if !secret.is_empty() {
-            return Err(Refusal::SecretInMicrovm(secret));
-        }
-    }
     let mut opened = Vec::with_capacity(envs.len());
     for e in envs {
         opened.push(open(hub, e, microvm, by, for_what).await?);
@@ -84,12 +117,13 @@ pub fn flatten(opened: Vec<Resolved>) -> Option<Resolved> {
 }
 
 /// Whether a session on `target` (`local`, `agent:<machine>`) in a microVM or not (`microvm`) can run with
-/// `env`: its runner must name feature `agentenv`, and a microVM takes no `secret` variable.
+/// `env`: its runner must name feature `agentenv`, and for a microVM any secret variable must be injectable
+/// by reference through an active run-lease broker (P0-2).
 pub fn runs_there(hub: &Hub, env: &Agentenv, target: &str, microvm: bool) -> R<()> {
     if microvm {
-        let secret = super::secret_vars(&env.vars);
-        if !secret.is_empty() {
-            return Err(Refusal::SecretInMicrovm(secret));
+        let bad = microvm_unsupported_secrets(hub, env);
+        if !bad.is_empty() {
+            return Err(Refusal::SecretInMicrovm(bad));
         }
     }
     match target.strip_prefix("agent:") {

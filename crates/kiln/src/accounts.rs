@@ -156,6 +156,39 @@ const CLIS: &[Cli] = &[
         ],
         terminal: None,
     },
+    Cli {
+        kind: "gemini",
+        name: "Gemini CLI",
+        program: "gemini",
+        methods: &[
+            Method { id: "google", label: "Google account", asks: Some("code"), args: "auth login" },
+            Method { id: "api_key", label: "Gemini API key", asks: Some("api_key"), args: "auth login --api-key" },
+        ],
+        terminal: Some(Terminal { env: "NO_BROWSER=true", status: "auth status", logout: &["auth logout"], read: read_generic }),
+    },
+    Cli {
+        kind: "goose",
+        name: "Goose",
+        program: "goose",
+        methods: &[Method { id: "configure", label: "Provider login", asks: None, args: "configure" }],
+        // P1-7: `goose configure` is an interactive TUI that would hang a non-interactive logout;
+        // Goose has no non-interactive logout command.
+        terminal: Some(Terminal { env: "", status: "info -v", logout: &[], read: read_generic }),
+    },
+    Cli {
+        kind: "opencode",
+        name: "OpenCode",
+        program: "opencode",
+        methods: &[Method { id: "login", label: "Provider sign-in", asks: Some("code"), args: "auth login" }],
+        terminal: Some(Terminal { env: "", status: "auth list", logout: &["auth logout"], read: read_generic }),
+    },
+    Cli {
+        kind: "amp",
+        name: "Amp",
+        program: "amp",
+        methods: &[Method { id: "login", label: "Amp account", asks: None, args: "login" }],
+        terminal: Some(Terminal { env: "NO_OPEN_BROWSER=1", status: "whoami", logout: &["logout"], read: read_generic }),
+    },
 ];
 
 fn cli(kind: &str) -> anyhow::Result<&'static Cli> {
@@ -255,6 +288,73 @@ fn read_cursor(out: &str) -> Account {
 /// of the providers it has credentials for, one a line under its header (`provider  model  context
 /// max-out  thinking  images`), or "No models available." with none. Signed in: some provider it
 /// can use; which, its method.
+/// Generic status reader for CLIs (`gemini`, `goose`, `opencode`, `amp`): requires a zero exit
+/// code and an explicit signed-in indicator (never treats command-not-found or arbitrary error text
+/// as signed in; P1-7).
+fn read_generic(out: &str) -> Account {
+    read_generic_status(Some(0), out)
+}
+
+fn read_generic_status(code: Option<i32>, out: &str) -> Account {
+    let text = plain(out);
+    let lower = text.to_ascii_lowercase();
+    if lower.contains("not logged in")
+        || lower.contains("not authenticated")
+        || lower.contains("not signed in")
+        || lower.contains("no credentials")
+        || lower.contains("unauthenticated")
+        || lower.contains("no active account")
+        || lower.contains("no providers")
+    {
+        return Account { signed_in: Some(false), ..Account::default() };
+    }
+    let error_like = lower.contains("command not found")
+        || lower.contains(": not found")
+        || lower.contains("is not recognized")
+        || lower.contains("unknown command")
+        || lower.contains("unrecognized")
+        || lower.contains("usage:")
+        || lower.starts_with("error:")
+        || lower.contains("\nerror:");
+    if code != Some(0) || error_like {
+        return Account {
+            error: Some(last_words(&text).unwrap_or_else(|| match code {
+                Some(c) => format!("status exited with code {c}"),
+                None => "it gave no status".to_owned(),
+            })),
+            ..Account::default()
+        };
+    }
+    let email = text
+        .split_whitespace()
+        .find(|w| w.contains('@') && w.contains('.') && !w.starts_with('@') && !w.ends_with('.'))
+        .map(|w| w.trim_matches(|c: char| !c.is_alphanumeric() && !matches!(c, '@' | '.' | '-' | '_' | '+')).to_owned());
+    let has_indicator = email.is_some()
+        || [
+            "logged in",
+            "authenticated",
+            "signed in",
+            "account:",
+            "user:",
+            "provider:",
+            "goose_provider",
+            "api key",
+            "oauth",
+            "credential",
+            "active",
+        ]
+        .iter()
+        .any(|needle| lower.contains(needle));
+    let line = text.lines().map(str::trim).find(|l| !l.is_empty());
+    if has_indicator {
+        Account { signed_in: Some(true), email, method: line.map(str::to_owned), ..Account::default() }
+    } else if line.is_none() {
+        Account { signed_in: Some(false), ..Account::default() }
+    } else {
+        Account { error: Some(last_words(&text).unwrap_or_else(|| "it gave no status".to_owned())), ..Account::default() }
+    }
+}
+
 fn read_pi(out: &str) -> Account {
     let text = plain(out);
     if text.lines().any(|l| l.trim_start().starts_with("No models available")) {
@@ -450,8 +550,10 @@ async fn account(hub: &Arc<Hub>, target: &str, cli: &'static Cli) -> Account {
             Err(e) => Account { error: Some(format!("{e:#}")), ..Account::default() },
             Ok(()) => {
                 let id = crate::util::new_id();
-                match run(hub, target, script(&id, &invocation(cli, terminal), terminal.status, false), QUICK_TIMEOUT).await {
+                let cmd = script_for_cli(target_is_windows(hub, target), &id, cli, terminal, terminal.status, false);
+                match run(hub, target, cmd, QUICK_TIMEOUT).await {
                     Ok((Some(127), _)) => Account { error: Some(format!("{} isn't installed there", cli.program)), ..Account::default() },
+                    Ok((code, out)) if matches!(cli.kind, "gemini" | "goose" | "opencode" | "amp") => read_generic_status(code, &out),
                     Ok((_, out)) => (terminal.read)(&out),
                     Err(e) => Account { error: Some(format!("{e:#}")), ..Account::default() },
                 }
@@ -486,7 +588,8 @@ pub async fn login(hub: &Arc<Hub>, target: &str, kind: &str, method: Option<&str
     let session = match &cli.terminal {
         Some(terminal) => {
             runs_there(hub, target, cli)?;
-            Some(open(hub, target, script(&id, &invocation(cli, terminal), m.args, key))?)
+            let cmd = script_for_cli(target_is_windows(hub, target), &id, cli, terminal, m.args, key);
+            Some(open(hub, target, cmd)?)
         }
         None => None,
     };
@@ -854,10 +957,19 @@ pub async fn logout(hub: &Arc<Hub>, target: &str, kind: &str) -> anyhow::Result<
         });
         return get(&id).ok_or_else(|| anyhow::anyhow!("the sign-out was forgotten"));
     };
+    if terminal.logout.is_empty() {
+        let msg = format!("{} has no non-interactive sign-out command; sign out in its terminal", cli.name);
+        finish(hub, &id, |f| {
+            f.state = "failed";
+            f.error = Some(msg.clone());
+        });
+        anyhow::bail!(msg);
+    }
     // Each step in turn, its output after the one before; the first that fails says how it went.
+    let windows = target_is_windows(hub, target);
     let mut ran: anyhow::Result<(Option<i32>, String)> = Ok((Some(0), String::new()));
     for args in terminal.logout {
-        match run(hub, target, script(&id, &invocation(cli, terminal), args, false), QUICK_TIMEOUT).await {
+        match run(hub, target, script_for_cli(windows, &id, cli, terminal, args, false), QUICK_TIMEOUT).await {
             Ok((code, out)) => {
                 if let Ok((was, all)) = &mut ran {
                     all.push_str(&out);
@@ -910,20 +1022,16 @@ fn reachable(hub: &Hub, target: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Whether what kiln runs for `cli` runs on `target`: a CLI's script doesn't on Windows yet (its
-/// shells read it differently); Antigravity's machine's kiln needs none.
-fn runs_there(hub: &Hub, target: &str, cli: &Cli) -> anyhow::Result<()> {
-    let windows = match target.strip_prefix("agent:").unwrap_or(target) {
+fn target_is_windows(hub: &Hub, target: &str) -> bool {
+    match target.strip_prefix("agent:").unwrap_or(target) {
         "local" => cfg!(windows),
         machine => hub.agents.load().get(machine).is_some_and(|a| a.os == "windows"),
-    };
-    anyhow::ensure!(
-        !windows || cli.terminal.is_none(),
-        "signing {} in from kiln isn't available on Windows yet: run `{} {}` on that machine",
-        cli.name,
-        cli.program,
-        cli.methods.first().map_or("", |m| m.args)
-    );
+    }
+}
+
+/// Whether what kiln runs for `cli` runs on `target`: supported across Linux, macOS, and Windows
+/// (PowerShell invocation on Windows, POSIX `sh` elsewhere; Antigravity uses kiln's native driver).
+fn runs_there(_hub: &Hub, _target: &str, _cli: &Cli) -> anyhow::Result<()> {
     Ok(())
 }
 
@@ -982,10 +1090,37 @@ fn push(out: &mut String, bytes: &[u8]) {
 /// `secret`: the CLI takes one on its input (an API key) and won't read it from a terminal, so the
 /// script reads it, unechoed, and pipes it in.
 fn script(id: &str, program: &str, args: &str, secret: bool) -> String {
-    if secret {
-        format!("sh -c '{MARK}{id}\nstty -echo 2>/dev/null\nread -r secret\nstty echo 2>/dev/null\necho \"$secret\" | {program} {args}'")
+    script_for(false, id, "", program, args, secret)
+}
+
+fn script_for_cli(windows: bool, id: &str, cli: &Cli, terminal: &Terminal, args: &str, secret: bool) -> String {
+    if windows {
+        script_for(true, id, terminal.env, cli.program, args, secret)
     } else {
-        format!("sh -c '{MARK}{id}\nexec {program} {args}'")
+        script(id, &invocation(cli, terminal), args, secret)
+    }
+}
+
+fn script_for(windows: bool, id: &str, env: &str, program: &str, args: &str, secret: bool) -> String {
+    if windows {
+        let mut prefix = String::new();
+        for pair in env.split_whitespace() {
+            if let Some((k, v)) = pair.split_once('=') {
+                let escaped = v.replace('\'', "''");
+                prefix.push_str(&format!("$env:{k}='{escaped}'; "));
+            }
+        }
+        let cmd = format!("{program} {args}");
+        if secret {
+            return format!("# {MARK}{id}\n{prefix}$s = Read-Host -AsSecureString; $p = [Runtime.InteropServices.Marshal]::PtrToStringAuto([Runtime.InteropServices.Marshal]::SecureStringToBSTR($s)); $p | {cmd}");
+        }
+        return format!("# {MARK}{id}\n{prefix}{cmd}");
+    }
+    let full = if env.is_empty() { program.to_owned() } else { format!("env {env} {program}") };
+    if secret {
+        format!("sh -c '{MARK}{id}\nstty -echo 2>/dev/null\nread -r secret\nstty echo 2>/dev/null\necho \"$secret\" | {full} {args}'")
+    } else {
+        format!("sh -c '{MARK}{id}\nexec {full} {args}'")
     }
 }
 
@@ -1309,5 +1444,33 @@ mod tests {
         assert_eq!(why(None, Some(127), &[], None), "its CLI isn't installed on that machine");
         assert_eq!(why(Some("the machine disconnected".into()), None, &lines, None), "the machine disconnected");
         assert_eq!(why(None, Some(0), &[], Some(false)), "it finished, but the harness still isn't signed in");
+    }
+
+    /// P1-7: Windows PowerShell scripts use `$env:K='V';` (never POSIX `env`), `read_generic_status`
+    /// never mistakes errors or missing binaries for signed-in accounts, and Goose does not run an
+    /// interactive `configure` TUI during logout.
+    #[test]
+    fn p1_7_windows_powershell_env_generic_status_and_goose_logout() {
+        let cursor = CLIS.iter().find(|c| c.kind == "cursor");
+        let term = cursor.and_then(|c| c.terminal.as_ref());
+        assert!(cursor.is_some() && term.is_some());
+        if let (Some(c), Some(t)) = (cursor, term) {
+            let win_cmd = script_for_cli(true, "01abc", c, t, "logout", false);
+            assert!(win_cmd.contains("$env:NO_OPEN_BROWSER='1'; agent logout"), "{win_cmd}");
+            assert!(!win_cmd.contains("env NO_OPEN_BROWSER"), "{win_cmd}");
+            let win_secret = script_for_cli(true, "01abc", c, t, "login --api-key", true);
+            assert!(win_secret.contains("$env:NO_OPEN_BROWSER='1'; $s = Read-Host") && win_secret.ends_with("$p | agent login --api-key"), "{win_secret}");
+        }
+        // Goose must not invoke interactive `configure` during non-interactive logout.
+        let goose_logout = CLIS.iter().find(|c| c.kind == "goose").and_then(|c| c.terminal.as_ref()).map(|t| t.logout);
+        assert_eq!(goose_logout, Some(&[][..]));
+        // `read_generic_status` rejects errors and non-zero exits instead of marking signed_in=true.
+        assert_eq!(read_generic_status(Some(1), "gemini: command not found\n").signed_in, None);
+        assert_eq!(read_generic_status(Some(0), "sh: 1: amp: not found\n").signed_in, None);
+        assert_eq!(read_generic_status(Some(1), "Error: token expired\n").signed_in, None);
+        assert_eq!(read_generic_status(Some(0), "unexpected banner text\n").signed_in, None);
+        assert_eq!(read_generic_status(Some(1), "Not logged in\n").signed_in, Some(false));
+        let ok = read_generic_status(Some(0), "Logged in as ada@example.com\n");
+        assert_eq!((ok.signed_in, ok.email.as_deref()), (Some(true), Some("ada@example.com")));
     }
 }
