@@ -983,17 +983,30 @@ struct Taken {
 enum Item {
     Session {
         record: Box<crate::harness::host::Saved>,
-        /// Its handover as sent (JSON) and this side's copies of its handles; `None`: it couldn't
-        /// be handed over running, and starts again from its record there.
-        kept: Option<(Vec<u8>, KeptHandles)>,
+        /// Its handover as sent (JSON) and this side's copies of its handles (shared via `Arc`
+        /// with the `"kiln-handover"` thread so `Ev::Shutdown` can never close FDs/HANDLEs while
+        /// `sendmsg` / `DuplicateHandle` is in flight); `None`: it couldn't be handed over
+        /// running, and starts again from its record there.
+        kept: Option<(Vec<u8>, Arc<KeptHandles>)>,
     },
     #[cfg(unix)]
     Terminal {
         session: String,
         state: Arc<crate::termsess::Session>,
-        fd: std::os::fd::OwnedFd,
+        fd: Arc<std::os::fd::OwnedFd>,
         pid: u32,
     },
+}
+
+/// Owned handle guards retained by the `"kiln-handover"` thread for the exact lifetime of its
+/// raw FD/HANDLE syscalls (`sendmsg` / `DuplicateHandle`), preventing use-after-close if the
+/// event loop returns early on `Ev::Shutdown`.
+#[allow(dead_code)] // Fields are retained solely for their RAII Drop lifetime across FFI syscalls.
+enum HandoverKeepAlive {
+    Session(Arc<KeptHandles>),
+    Journal(Arc<std::fs::File>),
+    #[cfg(unix)]
+    Terminal(Arc<std::os::fd::OwnedFd>),
 }
 
 impl Item {
@@ -1111,6 +1124,36 @@ fn attach_transfer_handles(hd: &mut crate::harness::session::Handed, handles: Ve
 }
 
 #[cfg(unix)]
+fn unwrap_kept_handles(handles: Arc<KeptHandles>) -> Option<KeptHandles> {
+    match Arc::try_unwrap(handles) {
+        Ok(h) => Some(h),
+        Err(shared) => {
+            let [i, o, e] = shared.as_ref();
+            Some([i.try_clone().ok()?, o.try_clone().ok()?, e.try_clone().ok()?])
+        }
+    }
+}
+
+#[cfg(windows)]
+fn unwrap_kept_handles(handles: Arc<KeptHandles>) -> Option<KeptHandles> {
+    match Arc::try_unwrap(handles) {
+        Ok(h) => Some(h),
+        Err(shared) => {
+            let [i, o, e, p, j] = shared.as_ref();
+            Some([i.try_clone().ok()?, o.try_clone().ok()?, e.try_clone().ok()?, p.try_clone().ok()?, j.try_clone().ok()?])
+        }
+    }
+}
+
+#[cfg(unix)]
+fn unwrap_owned_fd(fd: Arc<std::os::fd::OwnedFd>) -> Option<std::os::fd::OwnedFd> {
+    match Arc::try_unwrap(fd) {
+        Ok(f) => Some(f),
+        Err(shared) => shared.try_clone().ok(),
+    }
+}
+
+#[cfg(unix)]
 fn restore_kept_handles(hd: &mut crate::harness::session::Handed, [i, o, e]: KeptHandles) {
     use std::os::fd::IntoRawFd as _;
     hd.process.stdin = i.into_raw_fd();
@@ -1128,31 +1171,6 @@ fn restore_kept_handles(hd: &mut crate::harness::session::Handed, [i, o, e, proc
     hd.process.process = proc_h.into_raw_handle() as isize as i64;
     hd.process.job = job_h.into_raw_handle() as isize as i64;
     hd.process.foreign = true;
-}
-
-/// Transfer Raft leadership cleanly away from this node on every active non-closed group that has
-/// another voter when explicitly draining the runner (`ServerMsg::Drain`). Uses `convo::raft`'s
-/// own RFC-6298-derived transfer timeout rather than a hardcoded wall-clock ceiling.
-async fn drain_raft_leadership(mgr: &Arc<crate::convo::raft::Manager>) {
-    let led: Vec<String> = mgr
-        .all_status()
-        .into_iter()
-        .filter(|st| st.is_leader && !st.closed && st.voters.len() > 1)
-        .map(|st| st.session)
-        .collect();
-    if led.is_empty() {
-        return;
-    }
-    tracing::info!(groups = led.len(), "transferring conversation Raft leadership for runner drain");
-    let futs = led.into_iter().map(|session| {
-        let mgr = Arc::clone(mgr);
-        async move {
-            if let Err(e) = mgr.transfer_leadership(&session, None).await {
-                tracing::debug!(%session, error = %format!("{e:#}"), "Raft leadership transfer did not complete");
-            }
-        }
-    });
-    futures::future::join_all(futs).await;
 }
 
 /// Go on with a terminal here from its PTY master (`fd`) and its shell (Unix).
@@ -1491,11 +1509,11 @@ async fn roll_back(
         return (problems, store, wal_ready, false);
     }
     let stranded = !problems.is_empty();
-    for (i, item) in mv.items.drain(..).enumerate() {
+    for item in mv.items.drain(..) {
         match item {
             #[cfg(unix)]
             Item::Terminal { session, state, fd, pid } => {
-                if !take_terminal_back(terms, term_tx, session.clone(), state, fd, pid) {
+                if !unwrap_owned_fd(fd).is_some_and(|fd| take_terminal_back(terms, term_tx, session.clone(), state, fd, pid)) {
                     problems.push(format!("terminal {session}"));
                 }
             }
@@ -1520,10 +1538,11 @@ async fn roll_back(
                     }
                     continue;
                 }
-                let stopped = matches!(acks.get(i), Some(Ack::Refused(_)));
-                let handed = kept.filter(|_| !stopped).and_then(|(json, handles)| {
+                // `stop_after_promote` never runs on rollback, so even if green returned
+                // `Ack::Refused(_)` the live harness process is still running and keeps its handles.
+                let handed = kept.and_then(|(json, handles)| {
                     let mut hd: crate::harness::session::Handed = serde_json::from_slice(&json).ok()?;
-                    restore_kept_handles(&mut hd, handles);
+                    restore_kept_handles(&mut hd, unwrap_kept_handles(handles)?);
                     Some(Box::new(hd))
                 });
                 if let Err(e) = h.move_in(*record, handed).await {
@@ -1742,13 +1761,31 @@ pub(crate) async fn journal_session_update(mgr: &Arc<crate::convo::raft::Manager
     }
     if !founding && !owned {
         if closing {
-            // Bugbash #15 (M3/B4): never silently swallow `Update::Closed` on transient custody
-            // fence — durably write the authoritative local tombstone and let the update propagate.
-            let (store, close_rows) = (store.clone(), rows);
+            // Bugbash #15 (M3/B4): never silently swallow `Update::Closed` on transient non-leader
+            // or epoch mismatch — durably write the local SQLite close tombstone AND attempt to
+            // commit/queue `Row::Closed` via `convo_raft` (and `drive_session_ownership` also
+            // reconciles any local SQLite close tombstone into Raft whenever leadership returns).
+            let (store, manager, sid, close_rows) = (store.clone(), mgr.clone(), id.clone(), rows);
             crate::rt::blocking(move || -> anyhow::Result<()> {
-                store.put(close_rows);
-                store.sync()
-            }).await??;
+                store.put(close_rows.clone());
+                store.sync()?;
+                if let Some(st) = manager.status(&sid)
+                    && !st.closed
+                {
+                    if st.is_leader && st.owner.as_deref() == Some(st.node.as_str()) {
+                        if let Err(e) = manager.propose_sync(&sid, st.epoch, close_rows.clone()) {
+                            tracing::warn!(session = %sid, error = %format!("{e:#}"), "direct Raft close proposal deferred to outbox/custody reconciliation");
+                            let _ = store.journal_raft_rows(&sid, st.epoch, close_rows);
+                        }
+                    } else {
+                        // Transiently non-leader: queue in Raft outbox (best-effort) alongside the
+                        // durable SQLite tombstone so leadership/reconnect propagates the close.
+                        let _ = store.journal_raft_rows(&sid, st.epoch, close_rows);
+                    }
+                }
+                Ok(())
+            })
+            .await??;
             return Ok(SessionJournal::Current);
         }
         return Ok(SessionJournal::Fenced);
@@ -1925,6 +1962,15 @@ pub(crate) fn drive_session_ownership(mgr: Arc<crate::convo::raft::Manager>, sto
                                     if let Some(provider) = host.get(id) {
                                         host.fence_stale_owner(id, provider.epoch()).await?;
                                     }
+                                    // Local SQLite holds a durable `Row::Closed` tombstone while
+                                    // Raft `s.closed` is still false (e.g. closed while transiently
+                                    // non-leader or during blue/green handover): commit `Row::Closed`
+                                    // into Raft now that this node owns leadership so every peer learns!
+                                    let (mgr_c, cid, epoch) = (mgr.clone(), id.to_owned(), s.epoch);
+                                    crate::rt::blocking(move || {
+                                        mgr_c.propose_sync(&cid, epoch, vec![crate::convo::rows::Row::Closed { session: cid.clone(), at: crate::util::now_unix() }])
+                                    })
+                                    .await??;
                                     return Ok(());
                                 }
                                 if host.get(id).is_none_or(|h| h.epoch() != s.epoch) || (s.native_move_digest.is_some() && !s.native_move_ready) {
@@ -3029,6 +3075,7 @@ async fn run_node_inner(o: Opts, shutdown: Shutdown, embedded: Option<Arc<crate:
     let mut lingering: Option<Instant> = None;
     let mut moved: std::collections::HashSet<crate::instances::Owned> = std::collections::HashSet::new();
     let mut forward: Option<crate::memory::queue::Sender<(Vec<u8>, Option<futures::channel::oneshot::Sender<bool>>)>> = None;
+    let mut forward_uses_ack = false;
     // The local sockets (`kiln spawn`, `kiln run`) are the machine's: a new build taking over
     // serves them once it holds the sessions.
     let mut sockets_served = take_over_pending.is_none();
@@ -3549,7 +3596,7 @@ async fn run_node_inner(o: Opts, shutdown: Shutdown, embedded: Option<Arc<crate:
         renew_alarm.set(if connected && server_leases { leases.renew_due(holds_legs) } else { None });
         let old_beat = (connected && !server_leases).then(|| beat_due(&beat_said, o.slots, upgrade_pending || retiring, &jobs)).flatten();
         let chores_due = [crate::runner::custody::reach_due_at(), told.flush_due().filter(|_| server_unread), journal_next, identity_due(&identity_asked).filter(|_| server_identity && connected), old_beat].into_iter().flatten().min();
-        let updates_due = if connected && updates_on { updates.due(Instant::now()) } else { None };
+        let updates_due = if connected && welcomed && updates_on { updates.due(Instant::now()) } else { None };
         let watchdog_due = [
             // Its first look, as it was: an upgrade or a relaunch is taken up no sooner than this.
             (started.elapsed() < WATCHDOG_SETTLE).then(|| started + WATCHDOG_SETTLE),
@@ -3929,13 +3976,14 @@ async fn run_node_inner(o: Opts, shutdown: Shutdown, embedded: Option<Arc<crate:
                         mv.relays = relays;
                         mv.forward_ack = forward_ack;
                         let mut frames: Vec<(Frame, Vec<crate::bluegreen::RawTransferHandle>)> = Vec::new();
+                        let mut keep_alive: Vec<HandoverKeepAlive> = Vec::new();
                         {
                             for (rec, handed, hand_on) in sessions {
                                 let id = rec.id().to_owned();
                                 let mut handed = handed;
                                 let kept = match handed.as_ref() {
                                     Some(hd) => match keep_pipes(&hd.process) {
-                                        Some(pipes) => serde_json::to_vec(hd).ok().map(|json| (json, pipes)),
+                                        Some(pipes) => serde_json::to_vec(hd).ok().map(|json| (json, Arc::new(pipes))),
                                         None => None,
                                     },
                                     None => None,
@@ -3947,8 +3995,15 @@ async fn run_node_inner(o: Opts, shutdown: Shutdown, embedded: Option<Arc<crate:
                                 {
                                     mv.stop_after_promote.push(hd.process.pid);
                                 }
-                                let mut fds: Vec<crate::bluegreen::RawTransferHandle> = kept.as_ref().map(|(_, p)| raw_transfer_handles(p)).unwrap_or_default();
+                                let mut fds: Vec<crate::bluegreen::RawTransferHandle> = match kept.as_ref() {
+                                    Some((_, p)) => {
+                                        keep_alive.push(HandoverKeepAlive::Session(Arc::clone(p)));
+                                        raw_transfer_handles(p)
+                                    }
+                                    None => Vec::new(),
+                                };
                                 if let Some(journal) = rec.journal() {
+                                    keep_alive.push(HandoverKeepAlive::Journal(Arc::clone(journal)));
                                     fds.push(file_raw_transfer_handle(journal));
                                 }
                                 let hand_on = hand_on.map(|b| b.to_string());
@@ -3974,6 +4029,8 @@ async fn run_node_inner(o: Opts, shutdown: Shutdown, embedded: Option<Arc<crate:
                                         let a = state.attach();
                                         state.detach();
                                         let replay = base64::engine::general_purpose::STANDARD.encode(&a.replay);
+                                        let fd = Arc::new(fd);
+                                        keep_alive.push(HandoverKeepAlive::Terminal(Arc::clone(&fd)));
                                         frames.push((Frame::Terminal { session: id.clone(), command: state.command.clone(), cols: info.cols, rows: info.rows, replay, pid }, vec![fd.as_raw_fd()]));
                                         moved.insert(crate::instances::Owned::Terminal(id.clone()));
                                         mv.items.push(Item::Terminal { session: id, state, fd, pid });
@@ -4039,7 +4096,11 @@ async fn run_node_inner(o: Opts, shutdown: Shutdown, embedded: Option<Arc<crate:
                             _ => None,
                         };
                         let tx = bg_tx.clone();
+                        let handoff = Arc::new(parking_lot::Mutex::new(Some((raft_give, giving))));
+                        let handoff_bg = Arc::clone(&handoff);
+                        let job_bg = job.clone();
                         let sent = std::thread::Builder::new().name("kiln-handover".into()).spawn(move || {
+                            let Some((raft_give, giving)) = handoff_bg.lock().take() else { return };
                             let mut acks = Vec::with_capacity(frames.len());
                             let mut broke: Option<String> = None;
                             let mut aside = None;
@@ -4125,10 +4186,34 @@ async fn run_node_inner(o: Opts, shutdown: Shutdown, embedded: Option<Arc<crate:
                             {
                                 broke = Some(format!("{e:#}"));
                             }
-                            let _ = tx.send_blocking(Bg::Moved { job, conn, acks, broke, aside, stop_after_promote });
+                            // Release our `Arc` handle guards BEFORE notifying the event loop so
+                            // `Arc::try_unwrap` succeeds immediately if the event loop rolls back.
+                            drop(frames);
+                            drop(keep_alive);
+                            let _ = tx.send_blocking(Bg::Moved { job: job_bg, conn, acks, broke, aside, stop_after_promote });
                         });
                         if let Err(e) = sent {
-                            tracing::error!(error = %e, "couldn't hand over to the new build");
+                            tracing::error!(error = %e, "couldn't spawn handover thread; rolling back cleanly");
+                            // Recover taken `convo`/`raft_give` state before sending `Bg::Failed`
+                            // so a thread spawn error never permanently wedges this runner.
+                            let recovered = handoff.lock().take();
+                            if let Some((raft_give, giving)) = recovered {
+                                if let Some((mgr, _, _, _)) = raft_give {
+                                    let _ = crate::rt::blocking(move || mgr.shutdown()).await;
+                                }
+                                if let Some((_, own, copy, _)) = giving {
+                                    if let Some(st) = own {
+                                        let ship = start_feed(&st, harness.as_ref(), &uplink.0);
+                                        if connected {
+                                            ship.link(crate::convo::feed::Link::Up);
+                                        }
+                                        (convo, shipper) = (Some(st), Some(ship));
+                                    }
+                                    mirror_store = copy;
+                                    mv.stores = None;
+                                }
+                            }
+                            taken.push_back(Ev::Bg(Bg::Failed { job, why: format!("couldn't spawn handover thread: {e}") }));
                         }
                     }
                     Bg::Moved { job, conn, acks, broke, aside, mut stop_after_promote } => {
@@ -4169,7 +4254,9 @@ async fn run_node_inner(o: Opts, shutdown: Shutdown, embedded: Option<Arc<crate:
                                 }
                                 let mut said = Vec::new();
                                 let mut close_pids = Vec::new();
-                                let (mut sessions, mut terminals) = (0usize, 0usize);
+                                let mut sessions = 0usize;
+                                #[cfg_attr(not(unix), allow(unused_mut))]
+                                let mut terminals = 0usize;
                                 for (item, ack) in std::mem::take(&mut mv.items).into_iter().zip(acks) {
                                     match (item, ack) {
                                         (Item::Session { .. }, Ack::Taken) => sessions += 1,
@@ -4210,7 +4297,7 @@ async fn run_node_inner(o: Opts, shutdown: Shutdown, embedded: Option<Arc<crate:
                                                 Ack::Refused(e) | Ack::Lost(e) => e,
                                                 _ => "not sent".to_owned(),
                                             };
-                                            if take_terminal_back(&mut terms, &term_tx, session.clone(), state, fd, pid) {
+                                            if unwrap_owned_fd(fd).is_some_and(|fd| take_terminal_back(&mut terms, &term_tx, session.clone(), state, fd, pid)) {
                                                 said.push(format!("terminal {session} stays with this runner (it couldn't go: {why}); this runner ends with it"));
                                             }
                                         }
@@ -4333,6 +4420,7 @@ async fn run_node_inner(o: Opts, shutdown: Shutdown, embedded: Option<Arc<crate:
                                 });
                                 if fwd.is_ok() {
                                     forward = Some(ftx);
+                                    forward_uses_ack = wait_ack;
                                 }
                                 for line in said {
                                     own.msg(AgentMsg::UpgradeLog { job: job.clone(), line }).await;
@@ -4650,7 +4738,12 @@ async fn run_node_inner(o: Opts, shutdown: Shutdown, embedded: Option<Arc<crate:
                                 crate::rt::sleep(TAKE_OVER_GRACE).await;
                                 if h.is_held() {
                                     let blue_alive = blue_pid.is_some_and(crate::bluegreen::alive);
-                                    let has_receipt = !crate::bluegreen::pending_receipts_for(&state_dir, &my_instance).is_empty();
+                                    let (sd_chk, me_chk) = (state_dir.clone(), my_instance.clone());
+                                    let has_receipt = crate::rt::blocking_in(crate::rt::SHARE_FS, move || {
+                                        !crate::bluegreen::pending_receipts_for(&sd_chk, &me_chk).is_empty()
+                                    })
+                                    .await
+                                    .unwrap_or(false);
                                     if blue_alive && !has_receipt {
                                         tracing::warn!(?blue_pid, "predecessor runner is still alive without promotion; keeping candidate sessions fenced to prevent split-brain");
                                         return;
@@ -4675,13 +4768,15 @@ async fn run_node_inner(o: Opts, shutdown: Shutdown, embedded: Option<Arc<crate:
                         // blue's link dropped.
                         if let Some(r) = pending_receipt.take() {
                             own.msg(AgentMsg::UpgradeDone { job: r.job.clone(), ok: true, error: None }).await;
-                            crate::bluegreen::clear_receipt(&o.state_dir, &r.job);
+                            let (dir, job_id) = (o.state_dir.clone(), r.job);
+                            let _ = crate::rt::blocking_in(crate::rt::SHARE_FS, move || crate::bluegreen::clear_receipt(&dir, &job_id)).await;
                         }
                         let (dir, me) = (o.state_dir.clone(), instance_id.clone());
                         let disk_receipts = crate::rt::blocking_in(crate::rt::SHARE_FS, move || crate::bluegreen::pending_receipts_for(&dir, &me)).await.unwrap_or_default();
                         for r in disk_receipts {
                             own.msg(AgentMsg::UpgradeDone { job: r.job.clone(), ok: true, error: None }).await;
-                            crate::bluegreen::clear_receipt(&o.state_dir, &r.job);
+                            let (dir, job_id) = (o.state_dir.clone(), r.job);
+                            let _ = crate::rt::blocking_in(crate::rt::SHARE_FS, move || crate::bluegreen::clear_receipt(&dir, &job_id)).await;
                         }
                         // Each it took over signed for goes to the epoch its hand-on names: its ask, with
                         // the hand-on and this process's receipt, goes now (and on the heartbeat until
@@ -5071,7 +5166,9 @@ async fn run_node_inner(o: Opts, shutdown: Shutdown, embedded: Option<Arc<crate:
                 }
                 connected = false;
                 welcomed = false;
-                updates_on = false;
+                // Do NOT clear `updates_on` on disconnect: `updates.down()` preserves started
+                // streams so offline `Ev::Harness` & `Ev::Term` updates keep buffering until
+                // `Welcome` reconnects (which resets `updates_on = false` if `!server_wire`).
                 mail_replay = MailReplay::default();
                 crate::harness::handing::mail_supported(false);
                 feature_negotiation = FeatureNegotiation::default();
@@ -5200,8 +5297,20 @@ async fn run_node_inner(o: Opts, shutdown: Shutdown, embedded: Option<Arc<crate:
                     // and stop the detached process safely. Wait for `ForwardAck` non-blockingly on
                     // `harness_operations` so the runner event loop never stalls!
                     if let ServerMsg::HarnessClose { session } = &msg {
-                        let (dir, sid) = (o.state_dir.clone(), session.clone());
-                        if let Err(e) = crate::rt::blocking_in(crate::rt::SHARE_FS, move || crate::bluegreen::record_closed_tombstone(&dir, &sid)).await.unwrap_or_else(|e| Err(std::io::Error::other(e))) {
+                        let (dir, sid, st_opt) = (o.state_dir.clone(), session.clone(), convo.clone());
+                        let tombstone_res = crate::rt::blocking_in(crate::rt::SHARE_FS, move || {
+                            let file_res = crate::bluegreen::record_closed_tombstone(&dir, &sid);
+                            if let Some(st) = st_opt {
+                                st.put(vec![crate::convo::rows::Row::Closed { session: sid, at: crate::util::now_unix() }]);
+                                if let Err(e) = st.sync() {
+                                    tracing::warn!(error = %format!("{e:#}"), "failed to sync local SQLite close tombstone during handover");
+                                }
+                            }
+                            file_res
+                        })
+                        .await
+                        .unwrap_or_else(|e| Err(std::io::Error::other(e)));
+                        if let Err(e) = tombstone_res {
                             tracing::warn!(%session, error = %e, "failed to persist machine close tombstone during handover");
                         }
                         if let Some(mv) = moving.as_mut() {
@@ -5240,10 +5349,40 @@ async fn run_node_inner(o: Opts, shutdown: Shutdown, embedded: Option<Arc<crate:
                     }
                     match (&forward, moving.as_mut()) {
                         (Some(f), _) => {
-                            let _ = f.try_send((data, None));
+                            if answer_after.is_some() && forward_uses_ack {
+                                let (ack_tx, ack_rx) = futures::channel::oneshot::channel();
+                                if f.try_send((data, Some(ack_tx))).is_ok() {
+                                    let reply = answer_after.take().map(|(stream, seq, _)| (stream, seq));
+                                    harness_operations.push(async move {
+                                        let acked = matches!(crate::rt::timeout(crate::bluegreen::FORWARD_ACK_TIMEOUT, ack_rx).await, Ok(Ok(true)));
+                                        let result = if acked {
+                                            Ok(())
+                                        } else {
+                                            Err((crate::wire::channel::Refusal::Unknown, "forwarded command acknowledgement timed out".to_owned()))
+                                        };
+                                        HarnessApplied::Command { reply, result }
+                                    }.boxed());
+                                } else {
+                                    refuse(&mut answer_after, crate::wire::channel::Refusal::Unknown, "forward channel closed");
+                                }
+                            } else if f.try_send((data, None)).is_err() {
+                                refuse(&mut answer_after, crate::wire::channel::Refusal::Unknown, "forward channel closed");
+                            }
                         }
-                        (None, Some(mv)) => mv.held.push(data),
-                        (None, None) => tracing::debug!(?what, "a frame about something handed over, with nowhere to go"),
+                        (None, Some(mv)) => {
+                            if answer_after.is_some() {
+                                // Reliable wire command: never falsely ACK `Took` while handover is
+                                // still in flight; refuse transiently so the server retries cleanly
+                                // once green promotes.
+                                refuse(&mut answer_after, crate::wire::channel::Refusal::Unknown, "session handover in progress; command deferred");
+                            } else {
+                                mv.held.push(data);
+                            }
+                        }
+                        (None, None) => {
+                            tracing::debug!(?what, "a frame about something handed over, with nowhere to go");
+                            refuse(&mut answer_after, crate::wire::channel::Refusal::Unknown, "forwarded command had no live successor");
+                        }
                     }
                     continue;
                 }
@@ -6041,12 +6180,19 @@ async fn run_node_inner(o: Opts, shutdown: Shutdown, embedded: Option<Arc<crate:
                         if let Some(h) = &harness {
                             hold_agent_limit(h, crate::harness::limit::held(limit_asked, limit_config), &mut limit_said, server_limit, &own).await;
                         }
+                        // Set `updates_on` unconditionally on `Welcome` (outside `if let Some(h)`
+                        // so terminals-only runners without harness also negotiate/restore it).
+                        if server_wire {
+                            updates_on = true;
+                        } else {
+                            updates_on = false;
+                            updates = crate::wire::uplink::Updates::new(format!("{:016x}", rand::random::<u64>()));
+                        }
                         // The server learns (again) which agent sessions run here, then what it lacks
                         // of each: over the channel only that (a session's stream not started yet
                         // starts with its snapshot), else all of each.
                         if let Some(h) = &harness {
                             if server_wire {
-                                updates_on = true;
                                 // Updates queued meanwhile go on their streams; those of sessions
                                 // whose stream starts now are in its snapshot.
                                 while let Ok(crate::harness::session::Taken { session, update: u, at }) = harness_rx.try_recv() {
@@ -6057,8 +6203,6 @@ async fn run_node_inner(o: Opts, shutdown: Shutdown, embedded: Option<Arc<crate:
                                     }
                                 }
                             } else {
-                                updates_on = false;
-                                updates = crate::wire::uplink::Updates::new(format!("{:016x}", rand::random::<u64>()));
                                 while harness_rx.try_recv().is_ok() {}
                             }
                             if let Ok(json) = serde_json::to_string(&h.inventory()) {
@@ -6077,6 +6221,8 @@ async fn run_node_inner(o: Opts, shutdown: Shutdown, embedded: Option<Arc<crate:
                                     raw_harness_update(&own, &info.id, &u).await;
                                 }
                             }
+                        }
+                        if updates_on {
                             flush_updates(&mut updates, &own).await;
                         }
                         if proto::feature::speaks(&server_features, proto::feature::MAIL_FLOW) {
@@ -6090,7 +6236,8 @@ async fn run_node_inner(o: Opts, shutdown: Shutdown, embedded: Option<Arc<crate:
                             let disk_receipts = crate::rt::blocking_in(crate::rt::SHARE_FS, move || crate::bluegreen::pending_receipts_for(&dir, &me)).await.unwrap_or_default();
                             for r in disk_receipts {
                                 own.msg(AgentMsg::UpgradeDone { job: r.job.clone(), ok: true, error: None }).await;
-                                crate::bluegreen::clear_receipt(&o.state_dir, &r.job);
+                                let (dir, job_id) = (o.state_dir.clone(), r.job);
+                                let _ = crate::rt::blocking_in(crate::rt::SHARE_FS, move || crate::bluegreen::clear_receipt(&dir, &job_id)).await;
                             }
                         }
                         // Keep the existing takeover pending until this connection's feature
@@ -6382,15 +6529,10 @@ async fn run_node_inner(o: Opts, shutdown: Shutdown, embedded: Option<Arc<crate:
                         leases.renewed(seq, lease_ms, epoch, &named(&lost), crate::runner::lease::now_ms());
                     }
                     ServerMsg::Drain => {
+                        // Stop accepting new work while keeping Raft leadership on the active
+                        // execution owner so inbox receipts and outbox replication never freeze
+                        // while existing sessions finish or migrate.
                         draining = true;
-                        // Transfer conversation Raft leadership cleanly off the draining runner
-                        // (`leadership_only = true` in `convo::raft`, so remote peers take Raft
-                        // leadership without fencing active sessions or killing `owned_reach`).
-                        if let Some(mgr) = convo_raft.clone() {
-                            crate::rt::spawn(async move {
-                                drain_raft_leadership(&mgr).await;
-                            });
-                        }
                     }
                     ServerMsg::Retire { instance } => {
                         // An older runner process of this machine holds nothing any more: stop
@@ -6936,7 +7078,7 @@ async fn run_node_inner(o: Opts, shutdown: Shutdown, embedded: Option<Arc<crate:
                     if exited {
                         updates.closing(&key);
                     }
-                    if connected {
+                    if connected && welcomed {
                         flush_updates(&mut updates, &own).await;
                     }
                 } else {
@@ -7094,7 +7236,7 @@ async fn run_node_inner(o: Opts, shutdown: Shutdown, embedded: Option<Arc<crate:
                         let kept = server_kept.get(&session).filter(|k| k.epoch == info.epoch);
                         if let (Some(kept), Some(s)) = (kept, harness.as_ref().and_then(|h| h.get(&session))) {
                             start_stream(&mut updates, &session, &s, Some(kept), &mut sent_changes);
-                            if connected {
+                            if connected && welcomed {
                                 let behind = !own_rx.is_empty() || !taken.is_empty();
                                 flush_updates_now(&mut updates, &own, behind, |data| send_term(&net, delay_line.as_ref(), data)).await;
                             }
@@ -7133,7 +7275,7 @@ async fn run_node_inner(o: Opts, shutdown: Shutdown, embedded: Option<Arc<crate:
                     }
                     // Straight to the link from this turn, unless what this loop said or took before waits to go
                     // (`flush_updates_now`; goal 10, plan 01a1a87b2dae step 5).
-                    if connected {
+                    if connected && welcomed {
                         let behind = !own_rx.is_empty() || !taken.is_empty();
                         flush_updates_now(&mut updates, &own, behind, |data| send_term(&net, delay_line.as_ref(), data)).await;
                     }
@@ -7319,7 +7461,7 @@ async fn run_node_inner(o: Opts, shutdown: Shutdown, embedded: Option<Arc<crate:
             // An item of its updates' channel is overdue (lost below the channel): it goes again, at
             // its own RTO (`Updates::due`), where every sample looked.
             Ev::Overdue => {
-                if connected && updates_on {
+                if connected && welcomed && updates_on {
                     flush_updates(&mut updates, &own).await;
                 }
             }
@@ -9736,7 +9878,38 @@ mod native_handover_tests {
     }
 
     #[test]
-    fn drain_raft_leadership_does_not_fence_active_host_sessions() -> anyhow::Result<()> {
+    fn offline_harness_updates_buffer_across_disconnect_and_flush_on_reconnect() -> anyhow::Result<()> {
+        use crate::harness::core::Update;
+        let mut updates = crate::wire::uplink::Updates::new("gen-offline-test");
+        let mut sent_changes = SentChanges::default();
+        let session = "sess-offline-1";
+        let key = crate::wire::uplink::session_key(session);
+        updates.start(&key);
+        let (_, accepted_online) = push_update_checked(
+            &mut updates,
+            session,
+            &Update::State { state: Box::new(crate::harness::model::State::default()) },
+            true,
+            &mut sent_changes,
+            None,
+        );
+        assert!(accepted_online);
+        // Simulate disconnect (`updates.down()`) WITHOUT clearing `updates_on`: started streams
+        // stay open and offline updates continue buffering cleanly for delivery on reconnect.
+        updates.down();
+        assert!(updates.started(&key), "disconnect must preserve started stream");
+        let (_, accepted_offline) = push_update_checked(&mut updates, session, &Update::Closed, false, &mut sent_changes, None);
+        assert!(accepted_offline, "offline Ev::Harness update must buffer into started stream while disconnected");
+
+        // Reconnect: server sends `Have` with empty receipt -> both pre-disconnect and offline updates flush.
+        updates.on_frame(crate::wire::channel::Frame::Have(Vec::new()));
+        let flushed = updates.poll(Instant::now());
+        assert!(flushed.len() >= 2, "both pre-disconnect and offline updates must flush after reconnect, got {}", flushed.len());
+        Ok(())
+    }
+
+    #[test]
+    fn non_leader_close_persists_locally_and_reconciles_into_raft_on_leadership() -> anyhow::Result<()> {
         use crate::harness::host::{Host, Limits};
         use crate::harness::session::Spec;
         crate::rt::block_on(async {
@@ -9749,14 +9922,24 @@ mod native_handover_tests {
                 program: Some(dir.path().join("no-provider").to_string_lossy().into_owned()),
                 ..Spec::default()
             };
-            host.open(Some("drain-live".into()), spec)?;
+            host.open(Some("non-leader-close".into()), spec)?;
+            let session = host.get("non-leader-close").ok_or_else(|| anyhow::anyhow!("missing session"))?;
             let (_sd, store) = crate::convo::store::scratch()?;
-            let mgr = crate::convo::raft::Manager::open("drain-node", &dir.path().join("raft"), Some(store))?;
-            drain_raft_leadership(&mgr).await;
-            // `ServerMsg::Drain` runs `drain_raft_leadership` WITHOUT calling `quiesce_for_handover`,
-            // so active sessions remain unfenced (`moving == false`) and keep accepting messages.
-            let session = host.get("drain-live").ok_or_else(|| anyhow::anyhow!("session missing after drain"))?;
-            assert!(!session.is_moving(), "draining Raft leadership must never leave active sessions fenced");
+            store.enable_inbox_for("node-a")?;
+            let mgr = crate::convo::raft::Manager::open("node-a", &dir.path().join("raft"), Some(store.clone()))?;
+            let epoch = session.epoch();
+            let seed_rows = crate::convo::rows::of("non-leader-close", &crate::harness::core::Update::State { state: Box::new(session.core.lock().state.clone()) }, crate::util::now_ms());
+            mgr.open_leader("non-leader-close", epoch, seed_rows)?;
+
+            // Simulate stale/mismatched epoch (`epoch + 99` vs Raft `epoch`) so `owned == false`
+            // on `Update::Closed`: `journal_session_update` must BOTH durably write SQLite AND
+            // commit `Row::Closed` into Raft using the authoritative epoch (not silently drop it!).
+            let res = journal_session_update(&mgr, &store, &session, epoch + 99, &crate::harness::core::Update::Closed).await?;
+            assert!(matches!(res, SessionJournal::Current));
+            assert!(store.is_closed("non-leader-close")?, "local SQLite must record durable close tombstone");
+            let status = mgr.status("non-leader-close").ok_or_else(|| anyhow::anyhow!("missing Raft status"))?;
+            assert!(status.closed, "Raft group must record committed Row::Closed instead of silently dropping on !owned");
+            assert!(!session.is_moving(), "active host session remains unfenced when not drained via leadership transfer");
             mgr.shutdown();
             Ok(())
         })

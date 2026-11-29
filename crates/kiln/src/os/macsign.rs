@@ -40,10 +40,22 @@ pub fn state() -> State {
     imp::state()
 }
 
-/// Sign `tmp`, a copy not yet in place, which becomes `dest`, as build `build`. `Ok(false)`: this
-/// machine has no identity to sign with, so it stays as built.
-pub fn sign_as(tmp: &Path, dest: &Path, build: &str) -> anyhow::Result<bool> {
-    imp::sign_as(tmp, dest, build)
+/// Sign `tmp`, a copy not yet in place, under kiln's signing identity (`IDENTIFIER`).
+/// Returns `Ok(true)` if signed, `Ok(false)` ONLY when no signing keychain exists on this Mac
+/// (or on non-macOS), and `Err` (failing closed) if a signing keychain exists but cannot be
+/// unlocked or has no trusted code-signing identity.
+/// Callers MUST invoke [`remember`] strictly AFTER renaming `tmp` into its final destination.
+pub fn sign_as(tmp: &Path) -> anyhow::Result<bool> {
+    imp::sign_as(tmp)
+}
+
+/// Record the unsigned `build` id beside `dest` (`<dest>.kiln-build`) for the signed binary bytes
+/// at `signed`. Call strictly AFTER `rename_into_place` commits `dest`.
+pub fn remember(dest: &Path, signed: &Path, build: &str) -> anyhow::Result<()> {
+    let (sha256, _) = crate::updates::hash_file(signed)?;
+    let body = serde_json::to_vec(&Signed { build: build.to_owned(), sha256 })?;
+    crate::util::write_secret(&sidecar(dest), &body, 0o644)?;
+    Ok(())
 }
 
 /// `kiln signing setup`: the identity (made, and trusted after macOS asks once), then every kiln
@@ -100,9 +112,10 @@ pub fn resign(path: &Path) -> anyhow::Result<bool> {
     let build = build_of(path, &sha256).unwrap_or_else(|| crate::updates::build_id(&sha256));
     let tmp = path.with_extension(format!("signing.{}", std::process::id()));
     std::fs::copy(path, &tmp)?;
-    match sign_as(&tmp, path, &build) {
+    match sign_as(&tmp) {
         Ok(true) => {
             std::fs::rename(&tmp, path)?;
+            remember(path, path, &build)?;
             Ok(true)
         }
         other => {
@@ -164,12 +177,20 @@ fn sidecar(path: &Path) -> PathBuf {
     path.with_file_name(name)
 }
 
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-fn remember(dest: &Path, signed: &Path, build: &str) -> anyhow::Result<()> {
-    let (sha256, _) = crate::updates::hash_file(signed)?;
-    let body = serde_json::to_vec(&Signed { build: build.to_owned(), sha256 })?;
-    crate::util::write_secret(&sidecar(dest), &body, 0o644)?;
-    Ok(())
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+fn xml_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            _ => out.push(c),
+        }
+    }
+    out
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -188,7 +209,7 @@ mod imp {
         Ok(())
     }
 
-    pub fn sign_as(_tmp: &Path, _dest: &Path, _build: &str) -> anyhow::Result<bool> {
+    pub fn sign_as(_tmp: &Path) -> anyhow::Result<bool> {
         Ok(false)
     }
 
@@ -248,12 +269,19 @@ mod imp {
         out.lines().find(|l| l.contains(NAME)).and_then(|l| l.split_whitespace().nth(1)).map(str::to_owned)
     }
 
-    fn identity() -> Option<String> {
-        if !keychain().exists() {
-            return None;
+    /// Resolve kiln's trusted macOS code-signing identity SHA-1.
+    /// Returns `Ok(None)` ONLY when the signing keychain does not exist (signing not configured).
+    /// Fails CLOSED with `Err` whenever the keychain exists but its password cannot be read,
+    /// unlock fails, or no trusted code-signing identity is present.
+    fn identity() -> anyhow::Result<Option<String>> {
+        let kc = keychain();
+        if !kc.exists() {
+            return Ok(None);
         }
-        unlock(&password().ok()?).ok()?;
-        find(true)
+        let pw = password()?;
+        unlock(&pw).with_context(|| format!("unlock signing keychain {}", kc.display()))?;
+        let id = find(true).ok_or_else(|| anyhow::anyhow!("kiln's signing identity in {} is missing or not trusted for code signing", kc.display()))?;
+        Ok(Some(id))
     }
 
     pub fn state() -> State {
@@ -261,13 +289,14 @@ mod imp {
             return State::Missing("kiln has no signing identity on this Mac: run `kiln signing setup` once, so macOS asks for the local network once, not after every upgrade".to_owned());
         }
         match identity() {
-            Some(id) => State::Ready(id),
-            None => State::Missing("kiln's signing identity here isn't trusted for code signing: run `kiln signing setup` again".to_owned()),
+            Ok(Some(id)) => State::Ready(id),
+            Ok(None) => State::Missing("kiln has no signing identity on this Mac: run `kiln signing setup` once, so macOS asks for the local network once, not after every upgrade".to_owned()),
+            Err(e) => State::Missing(format!("kiln's signing identity here isn't usable ({e:#}): run `kiln signing setup` again")),
         }
     }
 
     pub fn signer() -> Signer {
-        identity().map_or(Signer::AdHoc, Signer::Kiln)
+        identity().ok().flatten().map_or(Signer::AdHoc, Signer::Kiln)
     }
 
     pub fn sign_carried(path: &Path, entitlements: Option<&Path>, signer: &Signer) -> anyhow::Result<()> {
@@ -290,8 +319,8 @@ mod imp {
         Ok(())
     }
 
-    pub fn sign_as(tmp: &Path, dest: &Path, build: &str) -> anyhow::Result<bool> {
-        let Some(id) = identity() else { return Ok(false) };
+    pub fn sign_as(tmp: &Path) -> anyhow::Result<bool> {
+        let Some(id) = identity()? else { return Ok(false) };
         let kc = keychain();
         let out = Command::new("/usr/bin/codesign")
             .args(["--force", "--sign", &id, "--keychain"])
@@ -302,7 +331,6 @@ mod imp {
             .output()
             .context("run /usr/bin/codesign")?;
         anyhow::ensure!(out.status.success(), "codesign: {}", String::from_utf8_lossy(&out.stderr).trim());
-        super::remember(dest, tmp, build)?;
         Ok(true)
     }
 
@@ -396,7 +424,7 @@ mod imp {
     }
 
     pub fn keep_watching() {
-        if !keychain().exists() || identity().is_none() {
+        if !keychain().exists() || !matches!(identity(), Ok(Some(_))) {
             return;
         }
         match watch(false) {
@@ -453,6 +481,7 @@ done
             ident = IDENTIFIER,
         );
         let log = d.join("resign.log");
+        let esc = |p: &Path| super::xml_escape(&p.display().to_string());
         let mut plist = String::new();
         let _ = write!(
             plist,
@@ -461,12 +490,12 @@ done
              <key>ProgramArguments</key><array><string>/bin/sh</string><string>{}</string></array>\
              <key>WatchPaths</key><array><string>{}</string><string>{}</string><string>{}</string></array>\
              <key>RunAtLoad</key><true/><key>StandardOutPath</key><string>{}</string><key>StandardErrorPath</key><string>{}</string></dict></plist>\n",
-            script.display(),
-            bin_dir.display(),
-            launchers.display(),
-            versions.display(),
-            log.display(),
-            log.display(),
+            esc(&script),
+            esc(&bin_dir),
+            esc(&launchers),
+            esc(&versions),
+            esc(&log),
+            esc(&log),
         );
         let agents = crate::os::home_dir().join("Library/LaunchAgents");
         let path = agents.join(format!("{WATCHER}.plist"));
@@ -500,5 +529,10 @@ mod tests {
         let (sha, _) = crate::updates::hash_file(&bin)?;
         assert_eq!(build_of(&bin, &sha), None);
         Ok(())
+    }
+
+    #[test]
+    fn xml_escape_escapes_all_plist_special_characters() {
+        assert_eq!(xml_escape(r#"/Users/a&b/<c>"d"'e'"#), "/Users/a&amp;b/&lt;c&gt;&quot;d&quot;&apos;e&apos;");
     }
 }

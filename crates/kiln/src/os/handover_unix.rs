@@ -17,6 +17,16 @@ use serde::de::DeserializeOwned;
 pub type RawTransferHandle = RawFd;
 pub type OwnedTransferHandle = OwnedFd;
 
+/// Upper bound on one JSON-line supervisor control message (matches Windows Named Pipe buffer size).
+const MAX_CONTROL_LINE: u64 = 64 * 1024;
+
+fn read_bounded_line(stream: UnixStream) -> Result<String> {
+    let mut line = String::new();
+    let n = io::BufReader::new(stream.take(MAX_CONTROL_LINE + 1)).read_line(&mut line)?;
+    anyhow::ensure!(u64::try_from(n).unwrap_or(u64::MAX) <= MAX_CONTROL_LINE, "control message exceeds {MAX_CONTROL_LINE} bytes");
+    Ok(line)
+}
+
 /// Supervisor control endpoint path for `(state_dir, args)`.
 pub fn control_path(state_dir: &Path, args: &[String]) -> PathBuf {
     let tag = crate::util::sha256_hex(format!("{}\n{}", state_dir.display(), args.join(" ")).as_bytes());
@@ -127,9 +137,7 @@ impl ControlStream {
         let line = crate::rt::blocking(move || -> Result<String> {
             s.set_nonblocking(false)?;
             s.set_read_timeout(Some(Duration::from_secs(10)))?;
-            let mut line = String::new();
-            io::BufReader::new(s).read_line(&mut line)?;
-            Ok(line)
+            read_bounded_line(s)
         })
         .await??;
         Ok(serde_json::from_str(&line)?)
@@ -141,6 +149,7 @@ impl ControlStream {
         let _ = crate::rt::blocking(move || {
             let mut s = self.stream;
             let _ = s.set_nonblocking(false);
+            let _ = s.set_write_timeout(Some(Duration::from_secs(10)));
             s.write_all(line.as_bytes())
         })
         .await;
@@ -151,11 +160,11 @@ impl ControlStream {
 pub fn control_ask(path: &Path, req: &serde_json::Value) -> Result<serde_json::Value> {
     let mut s = UnixStream::connect(path).with_context(|| format!("reach the supervisor at {}", path.display()))?;
     s.set_read_timeout(Some(Duration::from_secs(30)))?;
+    s.set_write_timeout(Some(Duration::from_secs(30)))?;
     let mut line = req.to_string();
     line.push('\n');
     s.write_all(line.as_bytes())?;
-    let mut answer = String::new();
-    io::BufReader::new(s).read_line(&mut answer)?;
+    let answer = read_bounded_line(s)?;
     let v: serde_json::Value = serde_json::from_str(&answer).context("the supervisor's answer")?;
     if v.get("ok").and_then(serde_json::Value::as_bool) != Some(true) {
         bail!("{}", v.get("error").and_then(serde_json::Value::as_str).unwrap_or("the supervisor refused"));

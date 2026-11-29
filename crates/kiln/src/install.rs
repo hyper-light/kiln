@@ -218,9 +218,19 @@ pub(crate) fn say(msg: impl AsRef<str>) {
     }
 }
 
-/// Copy `src` to `dest` atomically with fail-fast pre-rename macOS code signing and
-/// cross-platform Windows rename-aside rollback (W2-C Part 1).
+/// Copy `src` to `dest` atomically with fail-fast pre-rename macOS code signing, guaranteed
+/// temp-file cleanup on any error, post-rename `.kiln-build` sidecar recording, and cross-platform
+/// Windows rename-aside rollback (W2-C Part 1).
 pub(crate) fn atomic_replace_binary(src: &Path, dest: &Path, build_for_sign: Option<&str>) -> anyhow::Result<()> {
+    struct TempGuard<'a>(&'a Path, bool);
+    impl Drop for TempGuard<'_> {
+        fn drop(&mut self) {
+            if self.1 {
+                let _ = std::fs::remove_file(self.0);
+            }
+        }
+    }
+
     let dir = dest.parent().map(Path::to_path_buf).unwrap_or_else(|| PathBuf::from("."));
     std::fs::create_dir_all(&dir)?;
     // Old binaries moved aside by an earlier upgrade (Windows), once nothing runs them any more.
@@ -233,6 +243,7 @@ pub(crate) fn atomic_replace_binary(src: &Path, dest: &Path, build_for_sign: Opt
         }
     }
     let tmp = dest.with_extension(format!("new.{}", std::process::id()));
+    let mut guard = TempGuard(&tmp, true);
     std::fs::copy(src, &tmp).with_context(|| format!("copy {} to {}", src.display(), tmp.display()))?;
     if let Ok(f) = std::fs::File::open(&tmp) {
         let _ = f.sync_all();
@@ -240,14 +251,18 @@ pub(crate) fn atomic_replace_binary(src: &Path, dest: &Path, build_for_sign: Opt
     crate::os::make_executable(&tmp)?;
     // Sign the staged temp file BEFORE `rename_into_place` (with explicit `--identifier` so the
     // Mach-O signature is valid for `dest` regardless of temp filename). On signing failure,
-    // remove `tmp` so `dest` is NEVER overwritten with an unsigned binary.
-    if let Some(build) = build_for_sign
-        && let Err(e) = crate::os::macsign::sign_as(&tmp, dest, build)
-    {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(e).with_context(|| format!("sign {}", dest.display()));
-    }
+    // `TempGuard` removes `tmp` so `dest` is NEVER overwritten with an unsigned binary.
+    let signed = if build_for_sign.is_some() {
+        crate::os::macsign::sign_as(&tmp).with_context(|| format!("sign {}", dest.display()))?
+    } else {
+        false
+    };
     rename_into_place(&tmp, dest)?;
+    guard.1 = false;
+    // Record `<dest>.kiln-build` strictly AFTER `rename_into_place` commits `dest`.
+    if signed && let Some(build) = build_for_sign {
+        crate::os::macsign::remember(dest, dest, build).with_context(|| format!("remember build for {}", dest.display()))?;
+    }
     Ok(())
 }
 
@@ -1294,13 +1309,8 @@ fn ensure_launcher(unit: &str, bin: &Path) -> anyhow::Result<PathBuf> {
     if runs {
         return Ok(launcher);
     }
-    let dir = launcher.parent().map(Path::to_path_buf).unwrap_or_else(|| PathBuf::from("."));
-    std::fs::create_dir_all(&dir).with_context(|| format!("create {}", dir.display()))?;
-    let tmp = launcher.with_extension(format!("new.{}", std::process::id()));
-    std::fs::copy(bin, &tmp).with_context(|| format!("copy {} to {}", bin.display(), tmp.display()))?;
-    crate::os::make_executable(&tmp)?;
-    rename_into_place(&tmp, &launcher)?;
-    crate::os::macsign::sign_as(&launcher, &launcher, &crate::updates::own_build_blocking()).with_context(|| format!("sign {}", launcher.display()))?;
+    let build = crate::updates::own_build_blocking();
+    atomic_replace_binary(bin, &launcher, Some(&build)).with_context(|| format!("install launcher {}", launcher.display()))?;
     Ok(launcher)
 }
 

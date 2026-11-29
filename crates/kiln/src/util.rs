@@ -141,21 +141,46 @@ pub fn write_secret_unsynced(path: &Path, contents: &[u8], mode: u32) -> std::io
     write_private(path, contents, mode, false)
 }
 
+static WRITE_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 fn write_private(path: &Path, contents: &[u8], mode: u32, sync: bool) -> std::io::Result<()> {
     use std::io::Write as _;
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
-    let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
-    {
-        let mut f = crate::os::with_mode(std::fs::OpenOptions::new().create(true).truncate(true).write(true), mode)
-            .open(&tmp)?;
+    let base_name = path.file_name().map(std::ffi::OsStr::to_os_string).unwrap_or_default();
+    let pid = std::process::id();
+    let (tmp, mut f) = {
+        let mut opened = None;
+        for _ in 0..8 {
+            let seq = WRITE_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let nonce: u32 = rand::random();
+            let mut name = base_name.clone();
+            name.push(format!(".tmp.{pid}.{seq}.{nonce:08x}"));
+            let candidate = path.with_file_name(name);
+            match crate::os::with_mode(std::fs::OpenOptions::new().create_new(true).write(true), mode).open(&candidate) {
+                Ok(file) => {
+                    opened = Some((candidate, file));
+                    break;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        opened.ok_or_else(|| std::io::Error::new(std::io::ErrorKind::AlreadyExists, "could not allocate unique temp file"))?
+    };
+    let res = (|| -> std::io::Result<()> {
         f.write_all(contents)?;
         if sync {
             f.sync_all()?;
         }
+        drop(f);
+        std::fs::rename(&tmp, path)
+    })();
+    if res.is_err() {
+        let _ = std::fs::remove_file(&tmp);
     }
-    std::fs::rename(&tmp, path)
+    res
 }
 
 /// Read a secret file, or create it with a fresh random token. Never prompts.
@@ -285,5 +310,37 @@ mod tests {
     fn a_token_never_begins_with_a_dash() {
         // One in 64 would, without the care.
         assert!((0..10_000).map(|_| super::random_token()).all(|t| !t.starts_with('-') && t.len() == 43));
+    }
+
+    #[test]
+    fn write_secret_handles_concurrent_writers_without_tmp_leaks() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let a = dir.path().join("agent.pem");
+        let b = dir.path().join("agent.key");
+        std::thread::scope(|s| -> anyhow::Result<()> {
+            let mut handles = Vec::new();
+            for t in 0..4usize {
+                let (pa, pb) = (a.clone(), b.clone());
+                handles.push(s.spawn(move || -> anyhow::Result<()> {
+                    for i in 0..20usize {
+                        super::write_secret_unsynced(&pa, format!("pem-{t}-{i}").as_bytes(), 0o600)?;
+                        super::write_secret_unsynced(&pb, format!("key-{t}-{i}").as_bytes(), 0o600)?;
+                    }
+                    Ok(())
+                }));
+            }
+            for h in handles {
+                h.join().map_err(|_| anyhow::anyhow!("writer thread panicked"))??;
+            }
+            Ok(())
+        })?;
+        assert!(std::fs::read_to_string(&a)?.starts_with("pem-"));
+        assert!(std::fs::read_to_string(&b)?.starts_with("key-"));
+        let leftovers: Vec<_> = std::fs::read_dir(dir.path())?
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp."))
+            .collect();
+        assert!(leftovers.is_empty(), "leftover temp files: {leftovers:?}");
+        Ok(())
     }
 }

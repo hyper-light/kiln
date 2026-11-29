@@ -100,22 +100,26 @@ build comes up beside the running one and takes over only once it proves healthy
    `.part` fail-fast on macOS **before** renaming it atomically into `<state>/versions/<build>/`,
    and touches `<state>/versions/.latest` so non-recursive macOS `WatchPaths` fires.
 2. Its supervisor starts the new build beside it (`start_candidate`), authenticated over an
-   owner-only Unix domain socket (`SO_PEERCRED` / `LOCAL_PEERPID` on Linux/macOS) or owner-SID DACL
-   Named Pipe (`GetNamedPipeClientProcessId` on Windows). The supervisor tracks children via real OS
-   handles (`pidfd` on Linux, `kqueue EVFILT_PROC` on macOS, `HANDLE` on Windows). The new build
-   emits `Frame::Phase` progress heartbeats while connecting to the server and ranks oldest until
-   promoted so new work stays with the existing runner.
+   owner-only Unix domain socket (`SO_PEERCRED` / `LOCAL_PEERPID` on Linux/macOS) or explicit
+   user-SID DACL Named Pipe (`GetNamedPipeClientProcessId` on Windows), failing closed on every
+   control RPC unless the peer PID matches the active supervised child. The supervisor tracks
+   children via real OS handles (`pidfd` on Linux, `kqueue EVFILT_PROC` on macOS, `HANDLE` on
+   Windows). Once welcomed by the server, the new build connects to blue's handover endpoint,
+   sends a `Frame::Phase` progress heartbeat (extending blue's readiness deadline up to
+   `3 * READY_WITHIN`) followed by `Frame::Ready`, and ranks oldest until promoted so new work
+   stays with the existing runner.
 3. Once green is ready, blue enters `Draining` immediately, actively quiesces active streaming turns
    to a clean turn boundary (flushing `input_stages` / `input_retained` / `input_receipts` and
    draining `owned_reach`), synchronously closes its local HTTP listener (`:7073`), shuts down its
    local `convo_raft` instance and moves the local Raft WAL and conversation stores directly to
-   green under the same node identity (explicit `ServerMsg::Drain` transfers Raft leadership using
-   `leadership_only` intent without triggering cross-machine failover or fencing sessions), and
+   green under the same node identity (explicit `ServerMsg::Drain` stops new work placement while
+   keeping Raft leadership on the active execution owner until sessions finish or migrate), and
    transfers every agent session (plus PTYs on Unix) with live OS handles (`SCM_RIGHTS` on Unix,
    `DuplicateHandle` on Windows). No live process is killed before supervisor promotion commits.
-   Forwarded frames use synchronous `Frame::ForwardAck` (awaited off the runner event loop), and
-   session closes persist durable per-machine tombstones (`<state>/closed-sessions.log`) plus
-   committed store tombstones so a closed conversation never resurrects across handover or rollback.
+   Forwarded reliable commands use synchronous `Frame::ForwardAck` (awaited off the runner event
+   loop), and session closes persist durable per-machine tombstones (`<state>/closed-sessions.log`)
+   plus local SQLite and Raft tombstones so a closed conversation never resurrects across handover,
+   failover, or rollback.
 4. Once handover finishes, the supervisor atomically promotes green and records the previous healthy
    build (`N-1`) in `supervise-<key>.json`. Blue signs a local handover receipt with HMAC-SHA256
    using `<state>/handover.key` addressed to green's `to_instance`

@@ -789,9 +789,16 @@ pub fn file_range_stream_checked(file: Arc<std::fs::File>, first: u64, last: u64
     rx
 }
 
-/// It looks like an executable kiln could hand out (ELF, Mach-O or PE).
+/// It looks like an executable kiln could hand out (ELF, Mach-O 64 thin/universal LE/BE, or PE).
 fn executable(bytes: &[u8]) -> bool {
-    bytes.starts_with(b"\x7fELF") || bytes.starts_with(b"MZ") || bytes.starts_with(&[0xcf, 0xfa, 0xed, 0xfe]) || bytes.starts_with(&[0xca, 0xfe, 0xba, 0xbe])
+    bytes.starts_with(b"\x7fELF")
+        || bytes.starts_with(b"MZ")
+        || bytes.starts_with(&[0xcf, 0xfa, 0xed, 0xfe]) // MH_MAGIC_64 (LE)
+        || bytes.starts_with(&[0xfe, 0xed, 0xfa, 0xcf]) // MH_CIGAM_64 (BE)
+        || bytes.starts_with(&[0xca, 0xfe, 0xba, 0xbe]) // FAT_MAGIC (BE)
+        || bytes.starts_with(&[0xbe, 0xba, 0xfe, 0xca]) // FAT_CIGAM (LE)
+        || bytes.starts_with(&[0xca, 0xfe, 0xba, 0xbf]) // FAT_MAGIC_64 (BE)
+        || bytes.starts_with(&[0xbf, 0xba, 0xfe, 0xca]) // FAT_CIGAM_64 (LE)
 }
 
 /// Bytes read from a binary header for full static format + architecture verification:
@@ -1467,36 +1474,81 @@ async fn keep(hub: &Hub, target: &str, arrived: &Arrived, origin: &str, built: O
         .filter(|j| j.state == JobState::Running)
         .filter_map(|j| j.to_build)
         .collect();
-    let (kept_list, evicted): (Vec<Binary>, Vec<Binary>) = {
-        let mut ret = hub.updates.retained.lock();
-        let list = ret.entry(target.to_owned()).or_default();
+    // Compute `(keep_now, drop_now)` on a snapshot WITHOUT mutating in-memory state yet so a
+    // blob store persistence failure never leaves `kept` / `retained` out of sync with storage.
+    let (keep_now, drop_now): (Vec<Binary>, Vec<Binary>) = {
+        let mut list = hub.updates.retained.lock().get(target).cloned().unwrap_or_default();
         list.retain(|b| b.sha256 != meta.sha256);
         list.insert(0, meta.clone());
         let mut keep_now = Vec::new();
         let mut drop_now = Vec::new();
-        for (i, b) in list.drain(..).enumerate() {
+        for (i, b) in list.into_iter().enumerate() {
             if i < RETAIN_RECENT_BUILDS || active_builds.contains(&b.build) {
                 keep_now.push(b);
             } else {
                 drop_now.push(b);
             }
         }
-        *list = keep_now.clone();
         (keep_now, drop_now)
     };
-    let idx = BinaryIndex { versions: kept_list };
+    let idx = BinaryIndex { versions: keep_now.clone() };
     blobs.put(&index_key(target), serde_json::to_vec(&idx)?, kiln_seams::blobs::Put::default()).await.map_err(|e| anyhow::anyhow!("keeping binary index for {target}: {e}"))?;
     blobs.put(&meta_key(target), serde_json::to_vec(&meta)?, kiln_seams::blobs::Put::default()).await.map_err(|e| anyhow::anyhow!("keeping what kiln knows of the binary for {target}: {e}"))?;
-    hub.updates.kept.lock().insert(target.to_owned(), meta.clone());
-    // Remove any pre-migration legacy `binary_key` (including adopted `<data>/binaries/kiln-<target>`
-    // files) now that the content-addressed blob and index are committed.
+    // Commit in-memory maps ONLY after both `blobs.put` succeed, strictly respecting the global
+    // lock order (`kept` before `retained`).
+    {
+        let mut kept_g = hub.updates.kept.lock();
+        let mut ret_g = hub.updates.retained.lock();
+        kept_g.insert(target.to_owned(), meta.clone());
+        ret_g.insert(target.to_owned(), keep_now.clone());
+    }
+    // Delete legacy `binary_key(target)` ONLY after confirming EVERY build in `keep_now` exists
+    // at its immutable `content_binary_key` (migrating any adopted pre-migration build from
+    // `legacy` into `content_binary_key` first so retained builds never 404 when `legacy` goes).
     let legacy = binary_key(target);
-    if let Err(e) = blobs.delete(&legacy).await
+    let mut all_content_addressed = true;
+    for b in &keep_now {
+        let ckey = content_binary_key(target, &b.sha256);
+        let ok = matches!(blobs.head(&ckey).await, Ok(m) if m.size == b.size && m.etag == b.sha256);
+        if ok {
+            continue;
+        }
+        let in_legacy = matches!(blobs.head(&legacy).await, Ok(m) if m.size == b.size && m.etag == b.sha256);
+        if in_legacy && let Ok(initial) = Arriving::new_async(arriving_dir(hub)).await {
+            let pieces = crate::blobs::io::read_stream_checked(Arc::clone(blobs), legacy.clone(), Some(b.sha256.clone()), 0, b.size.saturating_sub(1));
+            let mut migrating = Some(initial);
+            while let Ok(chunk) = pieces.recv().await {
+                let Some(cur) = migrating.take() else { break };
+                match chunk.0 {
+                    Ok(bytes) => match cur.write_async(bytes).await {
+                        Ok(next) => migrating = Some(next),
+                        Err(_) => break,
+                    },
+                    Err(_) => break,
+                }
+            }
+            if let Some(cur) = migrating
+                && let Ok(done) = cur.done_async().await
+                && done.size == b.size
+                && done.sha256 == b.sha256
+                && crate::blobs::io::put_file(blobs.as_ref(), &ckey, &done.path, Some(&b.sha256)).await.is_ok()
+            {
+                continue;
+            }
+        }
+        all_content_addressed = false;
+        break;
+    }
+    if all_content_addressed
+        && let Err(e) = blobs.delete(&legacy).await
         && !matches!(e, kiln_seams::blobs::Refusal::NotFound(_))
     {
         tracing::warn!(target: "kiln.blobs", event = "collect", key = %legacy, error = %e, "legacy binary key could not be deleted");
     }
-    for old in evicted {
+    for old in drop_now {
+        if keep_now.iter().any(|k| k.sha256 == old.sha256) {
+            continue;
+        }
         let old_key = content_binary_key(target, &old.sha256);
         if let Err(e) = blobs.delete(&old_key).await {
             tracing::warn!(target: "kiln.blobs", event = "collect", key = %old_key, error = %e, "an evicted binary couldn't be deleted");
@@ -1542,19 +1594,23 @@ pub fn binaries(hub: &Hub) -> Vec<Binary> {
     if !targets.contains(&crate::api::TARGET) {
         targets.push(crate::api::TARGET);
     }
-    let ret = hub.updates.retained.lock();
+    // Lock strictly in global lock order (`kept` before `retained`) to prevent AB-BA deadlocks
+    // with `load_into_all` and `keep`.
+    let kept_g = hub.updates.kept.lock();
+    let ret_g = hub.updates.retained.lock();
     for t in targets {
-        if let Some(list) = ret.get(t) {
+        if let Some(list) = ret_g.get(t) {
             for b in list {
                 if !v.iter().any(|x| x.target == b.target && x.sha256 == b.sha256) {
                     v.push(b.clone());
                 }
             }
         }
-        if let Some(b) = stored(hub, t)
+        if known_target(t)
+            && let Some(b) = kept_g.get(t)
             && !v.iter().any(|x| x.target == b.target && x.sha256 == b.sha256)
         {
-            v.push(b);
+            v.push(b.clone());
         }
     }
     v
@@ -1568,11 +1624,23 @@ pub(crate) async fn get_following(client: &crate::http::client::Client, url: &st
 /// `url`, its redirects followed as [`get_following`] follows them, asked from byte `from` where that's past its
 /// start (RFC 9110 §14.2, `Range: bytes=<from>-`), within `timeout` where one is given, else following its
 /// connection ([`crate::http::client::RequestBuilder::followed`]).
+/// Whether an HTTP ETag is a weak validator (`W/` or `w/`). RFC 9110 §13.1.5 forbids sending
+/// weak entity-tags in `If-Range`.
+fn is_weak_etag(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    trimmed.starts_with("W/") || trimmed.starts_with("w/")
+}
+
 /// Normalize an HTTP ETag by stripping optional weak validator prefix (`W/` / `w/`) and outer quotes.
 fn normalize_etag(raw: &str) -> &str {
     let trimmed = raw.trim();
     let strong = trimmed.strip_prefix("W/").or_else(|| trimmed.strip_prefix("w/")).unwrap_or(trimmed);
     strong.trim().trim_matches('"')
+}
+
+/// Parse the total byte length from an HTTP `Content-Range: bytes <first>-<last>/<total>` header.
+fn parse_content_range_total(header: &str) -> Option<u64> {
+    header.rsplit_once('/').and_then(|(_, total)| total.trim().parse::<u64>().ok())
 }
 
 /// Verify an HTTP 206 Partial Content response carries a `Content-Range` matching `offset`.
@@ -1688,7 +1756,8 @@ async fn download_release(version: &str, target: &str, dir: &Path) -> anyhow::Re
     let mut reset_used = false;
     while attempt < MAX_ATTEMPTS {
         let req_start = Instant::now();
-        let if_range = (offset > 0).then_some(etag.as_deref()).flatten();
+        // RFC 9110 §13.1.5: omit `If-Range` when ETag is weak (`W/` / `w/`).
+        let if_range = (offset > 0).then_some(etag.as_deref()).flatten().filter(|t| !is_weak_etag(t));
         let mut resp = match get_following_from_with(&client, &url, None, offset, if_range).await {
             Ok(r) => r,
             Err(e) => {
@@ -1719,6 +1788,9 @@ async fn download_release(version: &str, target: &str, dir: &Path) -> anyhow::Re
                 continue;
             }
             attempt += 1;
+            if attempt < MAX_ATTEMPTS {
+                crate::rt::sleep(rto.retry_delay(attempt.saturating_sub(1))).await;
+            }
             continue;
         }
         if !resp.is_success() {
@@ -1739,25 +1811,27 @@ async fn download_release(version: &str, target: &str, dir: &Path) -> anyhow::Re
                 (Some(prev), Some(now)) => normalize_etag(prev) != normalize_etag(now),
                 _ => false,
             };
-            if etag_changed || !content_range_matches_offset(&resp, offset) {
+            let cr_total = resp.header("content-range").and_then(parse_content_range_total);
+            let total_mismatch = expected_len.is_some_and(|want| cr_total != Some(want));
+            if etag_changed || !content_range_matches_offset(&resp, offset) || total_mismatch {
                 offset = 0;
                 expected_len = None;
                 if etag_changed {
                     etag = resp_etag;
                 }
-                last_err = Some(anyhow::anyhow!("release 206 range/ETag mismatch for {url}; restarting from byte 0"));
+                last_err = Some(anyhow::anyhow!("release 206 range/ETag/length mismatch for {url}; restarting from byte 0"));
                 if !reset_used {
                     reset_used = true;
                     continue;
                 }
                 attempt += 1;
+                if attempt < MAX_ATTEMPTS {
+                    crate::rt::sleep(rto.retry_delay(attempt.saturating_sub(1))).await;
+                }
                 continue;
             }
             if expected_len.is_none() {
-                expected_len = resp
-                    .header("content-range")
-                    .and_then(|cr| cr.rsplit_once('/'))
-                    .and_then(|(_, total)| total.trim().parse::<u64>().ok());
+                expected_len = cr_total;
             }
         }
         let p = part.clone();
@@ -3357,7 +3431,8 @@ async fn replace_binary(hub: &Arc<Hub>, id: &str, r: &Replacement, exe: PathBuf)
         u.say(hub, id, format!("downloading kiln {version} for {target} from GitHub"));
         download_release(&version, target, &arriving_dir(hub)).await?.ok_or_else(|| anyhow::anyhow!("the v{version} release has no binary for {target}"))?
     };
-    verify_executable_for_target(crate::api::TARGET, &arrived.head).map_err(anyhow::Error::msg)?;
+    let path_chk = arrived.path.clone();
+    crate::rt::blocking_in(crate::rt::SHARE_FS, move || verify_executable_file(crate::api::TARGET, &path_chk)).await?.map_err(anyhow::Error::msg)?;
     let build = build_id(&arrived.sha256);
     anyhow::ensure!(build != own_build().await, "that is the build already running");
     u.update(hub, id, |j| j.to_build = Some(build.clone()));
@@ -3513,6 +3588,9 @@ async fn download_verified(http: &crate::http::client::Client, server_url: &str,
                 continue;
             }
             attempt += 1;
+            if attempt < MAX_ATTEMPTS {
+                crate::rt::sleep(rto.retry_delay(attempt.saturating_sub(1))).await;
+            }
             continue;
         }
         if status == 503 || status == 429 || (500..600).contains(&status) {
@@ -3541,8 +3619,9 @@ async fn download_verified(http: &crate::http::client::Client, server_url: &str,
         if status == 200 {
             offset = 0;
         } else if status == 206 {
-            // Require a valid Content-Range header matching our requested offset on every 206.
-            if !content_range_matches_offset(&resp, offset) {
+            // Require a valid Content-Range header matching our requested offset (and total size) on every 206.
+            let cr_total = resp.header("content-range").and_then(parse_content_range_total);
+            if !content_range_matches_offset(&resp, offset) || cr_total.is_some_and(|total| total != size) {
                 offset = 0;
                 last_err = Some(anyhow::anyhow!("missing or mismatched Content-Range on 206 for {url}"));
                 if !reset_used {
@@ -3550,6 +3629,9 @@ async fn download_verified(http: &crate::http::client::Client, server_url: &str,
                     continue;
                 }
                 attempt += 1;
+                if attempt < MAX_ATTEMPTS {
+                    crate::rt::sleep(rto.retry_delay(attempt.saturating_sub(1))).await;
+                }
                 continue;
             }
         }
@@ -3741,11 +3823,17 @@ pub async fn fetch_build(http: &crate::http::client::Client, server_url: &str, o
     // non-recursive macOS kqueue/launchd `WatchPaths` notices the new version.
     let (p_mv, exe_mv, versions_mv, b_sign) = (part.clone(), exe.clone(), versions.clone(), build.clone());
     crate::rt::blocking_in(crate::rt::SHARE_FS, move || -> anyhow::Result<()> {
-        if let Err(e) = crate::os::macsign::sign_as(&p_mv, &exe_mv, &b_sign) {
-            let _ = std::fs::remove_file(&p_mv);
-            return Err(e).context("couldn't sign the new build with kiln's macOS identity");
-        }
+        let signed = match crate::os::macsign::sign_as(&p_mv) {
+            Ok(s) => s,
+            Err(e) => {
+                let _ = std::fs::remove_file(&p_mv);
+                return Err(e).context("couldn't sign the new build with kiln's macOS identity");
+            }
+        };
         crate::install::rename_into_place(&p_mv, &exe_mv).with_context(|| format!("keep {}", exe_mv.display()))?;
+        if signed {
+            crate::os::macsign::remember(&exe_mv, &exe_mv, &b_sign).context("couldn't record signed build sidecar")?;
+        }
         let _ = std::fs::write(versions_mv.join(".latest"), b_sign.as_bytes());
         Ok(())
     })
@@ -5043,11 +5131,115 @@ mod tests {
         assert!(verify_executable_file("x86_64-pc-windows-msvc", &far_path).is_ok());
         assert!(verify_executable_file("aarch64-pc-windows-msvc", &far_path).is_err());
 
-        // Weak ETag normalization (P2-1).
+        // Weak ETag normalization and `If-Range` weak-validator detection (RFC 9110 §13.1.5).
         let sha = "a".repeat(64);
         assert_eq!(normalize_etag(&format!("W/\"{sha}\"")), sha);
         assert_eq!(normalize_etag(&format!("w/\"{sha}\"")), sha);
         assert_eq!(normalize_etag(&format!("\"{sha}\"")), sha);
+        assert!(is_weak_etag(&format!("W/\"{sha}\"")));
+        assert!(is_weak_etag(&format!("w/\"{sha}\"")));
+        assert!(!is_weak_etag(&format!("\"{sha}\"")));
+        assert_eq!(parse_content_range_total("bytes 100-199/200"), Some(200));
+        assert_eq!(parse_content_range_total("bytes 100-199/*"), None);
+
+        // `executable()` accepts all Mach-O thin/universal LE/BE magics matching `verify_executable_for_target`.
+        assert!(executable(&[0xfe, 0xed, 0xfa, 0xcf, 0, 0, 0, 0])); // MH_CIGAM_64
+        assert!(executable(&[0xbe, 0xba, 0xfe, 0xca, 0, 0, 0, 0])); // FAT_CIGAM
+        assert!(executable(&[0xca, 0xfe, 0xba, 0xbf, 0, 0, 0, 0])); // FAT_MAGIC_64
+        assert!(executable(&[0xbf, 0xba, 0xfe, 0xca, 0, 0, 0, 0])); // FAT_CIGAM_64
         Ok(())
+    }
+
+    #[test]
+    fn binaries_and_load_into_all_never_deadlock_concurrently() -> anyhow::Result<()> {
+        crate::rt::block_on(async {
+            let hub = crate::hub::tests::scratch_hub().await?;
+            let target = "aarch64-unknown-linux-musl";
+            let mut arriving = Arriving::new(&arriving_dir(&hub))?;
+            arriving.write(&fake_binary_for(target, 7, usize::try_from(MIN_BINARY)? + 64))?;
+            let _ = store(&hub, target, &arriving.done()?, "upload").await?;
+
+            // Hammer `binaries()` on OS threads concurrently with `load_into_all` to prove strict
+            // `kept -> retained` lock ordering has zero AB-BA deadlock.
+            let stop = Arc::new(AtomicBool::new(false));
+            let mut readers = Vec::new();
+            for _ in 0..4 {
+                let h = Arc::clone(&hub);
+                let s = Arc::clone(&stop);
+                readers.push(std::thread::spawn(move || {
+                    let mut seen = 0usize;
+                    while !s.load(Ordering::Acquire) {
+                        seen += binaries(&h).len();
+                    }
+                    seen
+                }));
+            }
+            for _ in 0..50 {
+                let ok = load_into_all(hub.blobs.blobs.as_ref(), &hub.updates.kept, &hub.updates.retained).await;
+                assert!(ok);
+            }
+            stop.store(true, Ordering::Release);
+            for r in readers {
+                let _ = r.join().map_err(|_| anyhow::anyhow!("reader thread panicked"))?;
+            }
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn keep_migrates_or_preserves_legacy_key_so_retained_builds_never_404() -> anyhow::Result<()> {
+        crate::rt::block_on(async {
+            let hub = crate::hub::tests::scratch_hub().await?;
+            let target = "aarch64-unknown-linux-musl";
+            let size = usize::try_from(MIN_BINARY)? + 64;
+            let legacy_bytes = fake_binary_for(target, 1, size);
+            let legacy_sha = crate::util::sha256_hex(&legacy_bytes);
+            let legacy_key = binary_key(target);
+            hub.blobs.blobs.put(&legacy_key, legacy_bytes, kiln_seams::blobs::Put { sha256: Some(legacy_sha.clone()), ..Default::default() }).await.map_err(anyhow::Error::msg)?;
+            let legacy_meta = Binary {
+                target: target.to_owned(),
+                build: build_id(&legacy_sha),
+                sha256: legacy_sha.clone(),
+                size: u64::try_from(size)?,
+                origin: "legacy".to_owned(),
+                at: 1,
+                run: None,
+                sha: None,
+                by: None,
+            };
+            hub.updates.retained.lock().insert(target.to_owned(), vec![legacy_meta.clone()]);
+
+            // Storing a newer content-addressed build migrates the retained legacy build to its
+            // immutable `content_binary_key` BEFORE retiring `binary_key(target)` so it stays addressable.
+            let mut arriving = Arriving::new(&arriving_dir(&hub))?;
+            arriving.write(&fake_binary_for(target, 2, size))?;
+            let _ = store(&hub, target, &arriving.done()?, "upload").await?;
+            assert!(
+                hub.blobs.blobs.head(&content_binary_key(target, &legacy_sha)).await.is_ok(),
+                "retained legacy build must exist at immutable content_binary_key after retirement of legacy key"
+            );
+            assert!(stored_build(&hub, target, &legacy_meta.build).is_some());
+
+            // And if a retained entry has NO backing blob at its content_binary_key (nor matching legacy),
+            // `keep()` must NOT delete a live `binary_key(target)`!
+            let orphan = Binary {
+                target: target.to_owned(),
+                build: "deadbeef0000".into(),
+                sha256: "f".repeat(64),
+                size: u64::try_from(size)?,
+                origin: "legacy".to_owned(),
+                at: 2,
+                run: None,
+                sha: None,
+                by: None,
+            };
+            hub.blobs.blobs.put(&legacy_key, fake_binary_for(target, 9, size), kiln_seams::blobs::Put::default()).await.map_err(anyhow::Error::msg)?;
+            hub.updates.retained.lock().entry(target.to_owned()).or_default().insert(0, orphan);
+            let mut arriving2 = Arriving::new(&arriving_dir(&hub))?;
+            arriving2.write(&fake_binary_for(target, 3, size))?;
+            let _ = store(&hub, target, &arriving2.done()?, "upload").await?;
+            assert!(hub.blobs.blobs.head(&legacy_key).await.is_ok(), "legacy key must NOT be deleted when a retained build lacks its content_binary_key");
+            Ok(())
+        })
     }
 }

@@ -251,6 +251,56 @@ struct Candidate {
     exited: oneshot::Receiver<Ended>,
     cmd: ChildCmd,
     promoted: bool,
+    started: Instant,
+}
+
+/// Deterministic decision for a promoted blue/green candidate exit during retirement.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CandidateCrashPlan {
+    cmd: ChildCmd,
+    rolled_back: bool,
+    delay: Duration,
+    next_backoff: Duration,
+    next_quick_ends: u32,
+}
+
+fn plan_candidate_crash(
+    crashed_cmd: &ChildCmd,
+    uptime: Duration,
+    quick_ends: u32,
+    backoff: Duration,
+    state: &mut SuperviseState,
+    own: &ChildCmd,
+) -> CandidateCrashPlan {
+    if uptime >= HEALTHY {
+        return CandidateCrashPlan {
+            cmd: crashed_cmd.clone(),
+            rolled_back: false,
+            delay: MIN_BACKOFF,
+            next_backoff: (MIN_BACKOFF * 2).min(MAX_BACKOFF),
+            next_quick_ends: 0,
+        };
+    }
+    let next_quick_ends = quick_ends.saturating_add(1);
+    let target = state.rollback_target(own);
+    if next_quick_ends >= ROLLBACK_CRASH_LIMIT && target != *crashed_cmd {
+        state.current = target.clone();
+        state.previous_healthy = None;
+        return CandidateCrashPlan {
+            cmd: target,
+            rolled_back: true,
+            delay: MIN_BACKOFF,
+            next_backoff: (MIN_BACKOFF * 2).min(MAX_BACKOFF),
+            next_quick_ends: 0,
+        };
+    }
+    CandidateCrashPlan {
+        cmd: crashed_cmd.clone(),
+        rolled_back: false,
+        delay: backoff,
+        next_backoff: (backoff * 2).min(MAX_BACKOFF),
+        next_quick_ends,
+    }
 }
 
 fn key_of(args: &[String]) -> String {
@@ -308,13 +358,9 @@ pub async fn run(opts: Options) -> anyhow::Result<()> {
     let ctl = control::listen(&control_at).map_err(|e| tracing::warn!(error = %format!("{e:#}"), "no control endpoint: upgrades of the child aren't blue/green")).ok();
     let ctl_path = ctl.as_ref().map(|_| control_at.as_path());
     let mut candidate: Option<Candidate> = None;
-    // True when a promoted candidate died and fell back to `state.current` while the retiring old
-    // runner was still finishing — so the retiring old runner's clean exit is not miscounted as a
-    // crash (`quick_ends`) of the newly promoted build.
-    let mut retiring_old = false;
-    // When a promoted build that died was last started again, and how many times in a row the
-    // build the child was promoted to ended soon after it started.
-    let mut respawned: Option<Instant> = None;
+    let mut candidate_respawn: Option<(Instant, ChildCmd)> = None;
+    let mut candidate_backoff = MIN_BACKOFF;
+    let mut candidate_quick_ends = 0u32;
     let mut quick_ends = 0u32;
     if inherited.is_some() && takes == Takes::Successor {
         // An older kiln re-executed this supervisor in place, which on macOS can cut its whole
@@ -388,6 +434,7 @@ pub async fn run(opts: Options) -> anyhow::Result<()> {
 
         enum Exit {
             Child(Ended),
+            RetiringFinished { delay: Option<Duration>, next_backoff: Duration },
             Shutdown(&'static str),
             Upgrade,
         }
@@ -396,14 +443,17 @@ pub async fn run(opts: Options) -> anyhow::Result<()> {
             Signal(Option<i32>),
             UpgradeCheck,
             CandidateExited(String),
+            CandidateRespawn,
             Control(Option<control::Stream>),
         }
         let mut noticed = false;
         let exit = loop {
+            let respawn_at = candidate_respawn.as_ref().map(|(at, _)| *at);
             let ev = futures::select_biased! {
                 st = (&mut exited).fuse() => Ev::Exited(st.unwrap_or_else(|_| (None, "waiter lost".to_owned()))),
                 sig = signals.next().fuse() => Ev::Signal(sig),
                 st = candidate_exit(&mut candidate).fuse() => Ev::CandidateExited(st),
+                () = candidate_respawn_due(respawn_at).fuse() => Ev::CandidateRespawn,
                 c = control::accept(ctl.as_ref()).fuse() => Ev::Control(c),
                 () = upgrade_check.tick().fuse() => Ev::UpgradeCheck,
             };
@@ -418,10 +468,23 @@ pub async fn run(opts: Options) -> anyhow::Result<()> {
                         control = c.control;
                         exited = c.exited;
                         state.current = c.cmd;
-                        retiring_old = false;
-                        started = Instant::now();
+                        candidate_respawn = None;
+                        started = c.started;
+                        quick_ends = candidate_quick_ends;
+                        backoff = candidate_backoff;
                         stale_since = None;
                         continue;
+                    }
+                    // The old runner ended while a promoted/fallback candidate was waiting out its
+                    // crash backoff: carry the remaining backoff cleanly into the outer loop.
+                    if let Some((at, cmd)) = candidate_respawn.take() {
+                        tracing::info!(status = %status.1, exe = %cmd.exe.display(), "retiring runner finished while candidate awaited backoff");
+                        state.current = cmd;
+                        quick_ends = candidate_quick_ends;
+                        break Exit::RetiringFinished {
+                            delay: at.checked_duration_since(Instant::now()),
+                            next_backoff: candidate_backoff,
+                        };
                     }
                     // It ended mid-upgrade: the new build, not ready, goes too.
                     if let Some(mut c) = candidate.take() {
@@ -436,53 +499,43 @@ pub async fn run(opts: Options) -> anyhow::Result<()> {
                         tracing::warn!("{msg}");
                         crash_log(&opts.state_dir, &msg);
                         if c.promoted {
-                            let again = respawned.is_none_or(|t: Instant| t.elapsed() >= HEALTHY);
-                            match again.then(|| ChildControl::spawn(&mut spawn_cmd(&c.cmd, generation, ctl_path, &[]))) {
-                                Some(Ok((child, control))) => {
-                                    respawned = Some(Instant::now());
-                                    let pid = child.id();
-                                    tracing::info!(pid, "the promoted build started again");
-                                    candidate = Some(Candidate { pid, control, exited: spawn_waiter(child), cmd: c.cmd, promoted: true });
+                            let plan = plan_candidate_crash(&c.cmd, c.started.elapsed(), candidate_quick_ends, candidate_backoff, &mut state, &own);
+                            if plan.rolled_back {
+                                tracing::error!(
+                                    from = %c.cmd.exe.display(),
+                                    to = %plan.cmd.exe.display(),
+                                    crashes = ROLLBACK_CRASH_LIMIT,
+                                    "promoted candidate crashed rapidly during retirement; rolling back to N-1"
+                                );
+                                let _ = state.save(&saved);
+                            }
+                            candidate_quick_ends = plan.next_quick_ends;
+                            candidate_backoff = plan.next_backoff;
+                            let delay = crate::sup::jitter(plan.delay);
+                            tracing::info!(exe = %plan.cmd.exe.display(), delay = ?delay, crashes = candidate_quick_ends, "scheduling promoted candidate respawn after backoff");
+                            candidate_respawn = Some((Instant::now() + delay, plan.cmd));
+                        }
+                    }
+                }
+                Ev::CandidateRespawn => {
+                    if let Some((_, cmd)) = candidate_respawn.take() {
+                        match ChildControl::spawn(&mut spawn_cmd(&cmd, generation, ctl_path, &[])) {
+                            Ok((child, fb_control)) => {
+                                let pid = child.id();
+                                tracing::info!(pid, exe = %cmd.exe.display(), "restarted promoted candidate while old runner retires");
+                                candidate = Some(Candidate { pid, control: fb_control, exited: spawn_waiter(child), cmd, promoted: true, started: Instant::now() });
+                            }
+                            Err(e) => {
+                                tracing::error!(error = %e, exe = %cmd.exe.display(), "couldn't restart promoted candidate");
+                                crash_log(&opts.state_dir, &format!("promoted candidate spawn failed ({}): {e}", cmd.exe.display()));
+                                let plan = plan_candidate_crash(&cmd, Duration::ZERO, candidate_quick_ends, candidate_backoff, &mut state, &own);
+                                if plan.rolled_back {
+                                    let _ = state.save(&saved);
                                 }
-                                other => {
-                                    if let Some(Err(ref e)) = other {
-                                        tracing::error!(error = %e, "the promoted build couldn't start again");
-                                    }
-                                    // Roll back to N-1 immediately when the promoted candidate keeps
-                                    // dying rapidly or cannot respawn, and start the fallback runner
-                                    // right away so the node is never stranded with zero green runner
-                                    // while retiring blue drains long CI jobs.
-                                    quick_ends += 1;
-                                    let fallback = if quick_ends >= ROLLBACK_CRASH_LIMIT || other.is_none() {
-                                        let target = state.rollback_target(&own);
-                                        tracing::error!(from = %c.cmd.exe.display(), to = %target.exe.display(), crashes = quick_ends, "promoted candidate failed during retirement; starting N-1 fallback candidate");
-                                        state.current = target.clone();
-                                        state.previous_healthy = None;
-                                        let _ = state.save(&saved);
-                                        quick_ends = 0;
-                                        target
-                                    } else {
-                                        state.current = c.cmd.clone();
-                                        c.cmd
-                                    };
-                                    if fallback != own || state.current == own {
-                                        match ChildControl::spawn(&mut spawn_cmd(&fallback, generation, ctl_path, &[])) {
-                                            Ok((child, fb_control)) => {
-                                                let pid = child.id();
-                                                respawned = Some(Instant::now());
-                                                tracing::info!(pid, exe = %fallback.exe.display(), "started N-1 fallback candidate while old runner retires");
-                                                candidate = Some(Candidate { pid, control: fb_control, exited: spawn_waiter(child), cmd: fallback, promoted: true });
-                                                retiring_old = false;
-                                            }
-                                            Err(e) => {
-                                                tracing::error!(error = %e, exe = %fallback.exe.display(), "couldn't start N-1 fallback candidate; waiting for old runner to exit");
-                                                retiring_old = true;
-                                            }
-                                        }
-                                    } else {
-                                        retiring_old = true;
-                                    }
-                                }
+                                candidate_quick_ends = plan.next_quick_ends;
+                                candidate_backoff = plan.next_backoff;
+                                let delay = crate::sup::jitter(plan.delay);
+                                candidate_respawn = Some((Instant::now() + delay, plan.cmd));
                             }
                         }
                     }
@@ -491,10 +544,16 @@ pub async fn run(opts: Options) -> anyhow::Result<()> {
                     let peer_pid = stream.peer_pid();
                     let active_pid = control.pid().and_then(|p| u32::try_from(p).ok());
                     let req = stream.request().await;
+                    let was_promoted = candidate.as_ref().is_some_and(|c| c.promoted);
                     let answer = match req {
                         Ok(r) => handle(r, peer_pid, active_pid, &mut candidate, &mut state, &saved, started.elapsed() >= HEALTHY, generation, ctl_path).await,
                         Err(e) => serde_json::json!({ "ok": false, "error": format!("{e:#}") }),
                     };
+                    if !was_promoted && candidate.as_ref().is_some_and(|c| c.promoted) {
+                        candidate_quick_ends = 0;
+                        candidate_backoff = MIN_BACKOFF;
+                        candidate_respawn = None;
+                    }
                     stream.answer(&answer).await;
                 }
                 Ev::Control(None) => {}
@@ -529,6 +588,7 @@ pub async fn run(opts: Options) -> anyhow::Result<()> {
                                 tracing::info!(exe = %exe.display(), "base kiln binary replaced on disk; will switch once runner is idle with N-1 rollback preserved");
                             }
                             if candidate.is_none()
+                                && candidate_respawn.is_none()
                                 && !crate::rt::blocking({
                                     let pid = control.pid().and_then(|p| u32::try_from(p).ok()).unwrap_or(0);
                                     move || pid != 0 && busy_under(pid)
@@ -536,7 +596,9 @@ pub async fn run(opts: Options) -> anyhow::Result<()> {
                                 .await
                                 .unwrap_or(true)
                             {
-                                state.previous_healthy = Some(state.current.clone());
+                                if started.elapsed() >= HEALTHY || state.previous_healthy.is_none() {
+                                    state.previous_healthy = Some(state.current.clone());
+                                }
                                 state.current = own.clone();
                                 let _ = state.save(&saved);
                                 break Exit::Upgrade;
@@ -645,6 +707,26 @@ pub async fn run(opts: Options) -> anyhow::Result<()> {
                 backoff = MIN_BACKOFF;
                 continue;
             }
+            Exit::RetiringFinished { delay, next_backoff } => {
+                if let Some(d) = delay.filter(|d| !d.is_zero()) {
+                    let pause = crate::rt::sleep(d).fuse();
+                    futures::pin_mut!(pause);
+                    loop {
+                        futures::select_biased! {
+                            sig = signals.next().fuse() => match sig {
+                                Some(crate::rt::SIGHUP) => {}
+                                _ => {
+                                    sweep();
+                                    return Ok(());
+                                }
+                            },
+                            () = pause => break,
+                        }
+                    }
+                }
+                backoff = next_backoff;
+                continue;
+            }
             Exit::Child((code, _)) if takes == Takes::Successor && code == Some(i32::from(HANDOVER_EXIT)) => {
                 // The runner stopped to take up the new binary, its terminals handed over.
                 handed = match handover {
@@ -659,13 +741,6 @@ pub async fn run(opts: Options) -> anyhow::Result<()> {
                 backoff = MIN_BACKOFF;
             }
             Exit::Child((_, status)) => {
-                if std::mem::take(&mut retiring_old) {
-                    // The retiring old runner exited cleanly while `state.current` already points at
-                    // the next build; start it immediately without penalizing `quick_ends`.
-                    tracing::info!(status = %status, "retiring runner finished; starting {}", state.current.exe.display());
-                    backoff = MIN_BACKOFF;
-                    continue;
-                }
                 if started.elapsed() >= HEALTHY {
                     backoff = MIN_BACKOFF;
                     quick_ends = 0;
@@ -677,7 +752,7 @@ pub async fn run(opts: Options) -> anyhow::Result<()> {
                     let target = state.rollback_target(&own);
                     if target != state.current {
                         quick_ends += 1;
-                        if quick_ends >= 3 {
+                        if quick_ends >= ROLLBACK_CRASH_LIMIT {
                             let msg = format!(
                                 "the build the runner was upgraded to ({}) ended {quick_ends} times soon after it started: rolling back to N-1 ({})",
                                 state.current.exe.display(),
@@ -736,6 +811,14 @@ async fn candidate_exit(c: &mut Option<Candidate>) -> String {
     }
 }
 
+/// Fires when a delayed promoted-candidate respawn becomes due (never, when none is scheduled).
+async fn candidate_respawn_due(at: Option<Instant>) {
+    match at {
+        Some(deadline) => crate::rt::sleep_until(deadline).await,
+        None => std::future::pending().await,
+    }
+}
+
 /// What the child (or same-user local CLI upgrade) asks of its supervisor (`crate::bluegreen::Supervisor`).
 #[derive(serde::Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
@@ -771,12 +854,13 @@ async fn handle(
     ctl: Option<&Path>,
 ) -> serde_json::Value {
     use serde_json::json;
-    // Promote and Stop mutate live custody and MUST fail CLOSED unless the OS-authenticated
-    // peer PID strictly matches the active supervised child.
-    if matches!(r, Request::Promote { .. } | Request::Stop { .. })
-        && let Some(active) = active_pid
-        && peer_pid != Some(active)
-    {
+    // ALL mutating supervisor control RPCs (`Start`, `Promote`, `Stop`) MUST fail CLOSED unless
+    // an active supervised child PID is known AND the OS-authenticated peer PID strictly matches it.
+    let Some(active) = active_pid else {
+        tracing::warn!(?peer_pid, "refused supervisor control request while active child pid is unknown");
+        return json!({ "ok": false, "error": "unauthorized: supervisor has no active child pid" });
+    };
+    if peer_pid != Some(active) {
         tracing::warn!(?peer_pid, active, "refused supervisor control request from unauthenticated or non-active pid");
         return json!({ "ok": false, "error": format!("unauthorized caller pid {peer_pid:?} (active child is {active})") });
     }
@@ -795,7 +879,7 @@ async fn handle(
                 Ok((child, control)) => {
                     let pid = child.id();
                     tracing::info!(pid, exe = %cmd.exe.display(), "a new build started beside the runner");
-                    *candidate = Some(Candidate { pid, control, exited: spawn_waiter(child), cmd, promoted: false });
+                    *candidate = Some(Candidate { pid, control, exited: spawn_waiter(child), cmd, promoted: false, started: Instant::now() });
                     json!({ "ok": true, "pid": pid })
                 }
                 Err(e) => json!({ "ok": false, "error": format!("couldn't start {}: {e}", cmd.exe.display()) }),
@@ -804,6 +888,7 @@ async fn handle(
         Request::Promote { pid } => match candidate {
             Some(c) if c.pid == pid => {
                 c.promoted = true;
+                c.started = Instant::now();
                 if active_healthy || state.previous_healthy.is_none() {
                     state.previous_healthy = Some(state.current.clone());
                 }
@@ -1025,5 +1110,87 @@ mod tests {
         // Windows (which has no exec), its agent sessions handed to the supervisor first (A1).
         let runner = if cfg!(any(target_os = "macos", windows)) { Takes::Successor } else { Takes::InPlace };
         assert_eq!(takes_upgrade(&args(&["--config=/c.toml", "agent", "--name", "x"])), runner);
+    }
+
+    #[test]
+    fn control_requests_fail_closed_for_start_promote_and_stop() -> anyhow::Result<()> {
+        crate::rt::block_on(async {
+            let dir = tempfile::tempdir()?;
+            let saved = dir.path().join("supervise-auth.json");
+            let v1 = dir.path().join("v1");
+            std::fs::write(&v1, b"bin")?;
+            let own = ChildCmd { exe: v1, args: vec!["agent".into()] };
+            let mut state = SuperviseState { current: own, previous_healthy: None };
+            let mut candidate = None;
+            let reqs = [
+                r#"{"op":"start_candidate","exe":"/bin/sleep","args":["60"]}"#,
+                r#"{"op":"promote","pid":42}"#,
+                r#"{"op":"stop","pid":42,"kill":true}"#,
+            ];
+            let unauthorized_pairs = [(None, Some(100)), (Some(100), None), (None, None), (Some(999), Some(100))];
+            for raw in reqs {
+                for (peer_pid, active_pid) in unauthorized_pairs {
+                    let req: Request = serde_json::from_str(raw)?;
+                    let resp = handle(req, peer_pid, active_pid, &mut candidate, &mut state, &saved, true, 1, None).await;
+                    assert_eq!(
+                        resp.get("ok"),
+                        Some(&serde_json::Value::Bool(false)),
+                        "request {raw} with peer={peer_pid:?}, active={active_pid:?} must fail closed: {resp}"
+                    );
+                }
+            }
+            assert!(candidate.is_none());
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn promoted_candidate_crash_plan_enforces_rollback_limit_and_backoff() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let v0 = dir.path().join("v0");
+        let v1 = dir.path().join("v1");
+        let v2 = dir.path().join("v2");
+        for p in [&v0, &v1, &v2] {
+            std::fs::write(p, b"bin")?;
+        }
+        let own = ChildCmd { exe: v0, args: vec!["agent".into()] };
+        let prev = ChildCmd { exe: v1, args: vec!["agent".into()] };
+        let cand = ChildCmd { exe: v2, args: vec!["agent".into()] };
+        let mut state = SuperviseState { current: cand.clone(), previous_healthy: Some(prev.clone()) };
+        let quick = Duration::from_secs(2);
+
+        // Crash #1: increment quick_ends to 1, stay on candidate, wait MIN_BACKOFF, double next backoff.
+        let p1 = plan_candidate_crash(&cand, quick, 0, MIN_BACKOFF, &mut state, &own);
+        assert!(!p1.rolled_back && p1.cmd == cand && p1.next_quick_ends == 1 && p1.delay == MIN_BACKOFF);
+        assert_eq!(p1.next_backoff, MIN_BACKOFF * 2);
+
+        // Crash #2: increment quick_ends to 2, stay on candidate, backoff doubled.
+        let p2 = plan_candidate_crash(&cand, quick, p1.next_quick_ends, p1.next_backoff, &mut state, &own);
+        assert!(!p2.rolled_back && p2.cmd == cand && p2.next_quick_ends == 2 && p2.delay == MIN_BACKOFF * 2);
+        assert_eq!(p2.next_backoff, MIN_BACKOFF * 4);
+
+        // Crash #3: hits ROLLBACK_CRASH_LIMIT (3), rolls back to N-1 (`prev`), non-zero delay.
+        let p3 = plan_candidate_crash(&cand, quick, p2.next_quick_ends, p2.next_backoff, &mut state, &own);
+        assert!(p3.rolled_back && p3.cmd == prev && p3.next_quick_ends == 0 && p3.delay == MIN_BACKOFF);
+        assert_eq!(state.current, prev);
+        assert_eq!(state.previous_healthy, None);
+
+        // If `own` itself crashes repeatedly, NEVER spin with zero delay; back off up to MAX_BACKOFF.
+        state.current = own.clone();
+        let mut qe = 0u32;
+        let mut bo = MIN_BACKOFF;
+        for _ in 0..10 {
+            let p = plan_candidate_crash(&own, quick, qe, bo, &mut state, &own);
+            assert!(!p.rolled_back && p.cmd == own);
+            assert!(p.delay >= MIN_BACKOFF && p.delay <= MAX_BACKOFF, "delay must never be zero: {:?}", p.delay);
+            qe = p.next_quick_ends;
+            bo = p.next_backoff;
+        }
+        assert_eq!(bo, MAX_BACKOFF);
+
+        // Healthy uptime resets quick_ends and backoff.
+        let ph = plan_candidate_crash(&own, HEALTHY, qe, bo, &mut state, &own);
+        assert!(!ph.rolled_back && ph.next_quick_ends == 0 && ph.delay == MIN_BACKOFF && ph.next_backoff == MIN_BACKOFF * 2);
+        Ok(())
     }
 }
