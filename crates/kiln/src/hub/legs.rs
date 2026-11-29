@@ -377,6 +377,50 @@ impl Legs {
         placement.hash(&mut h);
         h.finish()
     }
+
+    /// Selects the healthiest connected same-OS + same-arch peer when `local_name` is under
+    /// headroom pressure, reading the LB kernel's lock-free room and slowness views (zero locks,
+    /// `hot.toml` compliant). `describe` returns `(name, os, arch, connected)` for each agent.
+    #[allow(dead_code, clippy::too_many_arguments)] // Wired by W2-A fleet redirect path.
+    pub(crate) fn redirect_peer<A>(
+        &self,
+        local_name: &str,
+        local_os: &str,
+        local_arch: &str,
+        local_pressure_pm: u32,
+        local_alarmed: bool,
+        need: lb::Amounts,
+        agents: &HashMap<String, Arc<A>>,
+        describe: impl Fn(&A) -> (&str, &str, &str, bool),
+    ) -> Option<kiln_ci::place::redirect::Redirect> {
+        let mut candidates = Vec::with_capacity(agents.len());
+        for a in agents.values() {
+            let (name, os, arch, connected) = describe(a);
+            let Some(&r) = self.ids.get(name) else { continue };
+            let Some(view) = self.lb.view(lb::RunnerId(r)) else { continue };
+            let slowness = self.lb.slowness_of(lb::RunnerId(r));
+            candidates.push(kiln_ci::place::redirect::PeerCandidate {
+                name,
+                os,
+                arch,
+                free_cpu_milli: view[0],
+                free_mem_bytes: view[1],
+                pressure_pm: slowness,
+                alarmed: view[0] == 0 && slowness > 1_000,
+                connected,
+            });
+        }
+        kiln_ci::place::redirect::select_same_platform_redirect(
+            local_name,
+            local_os,
+            local_arch,
+            local_pressure_pm,
+            local_alarmed,
+            need[0],
+            need[1],
+            &candidates,
+        )
+    }
 }
 
 #[cfg(test)]

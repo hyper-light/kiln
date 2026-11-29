@@ -16,7 +16,7 @@ pub mod settings;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
@@ -26,6 +26,141 @@ use serde::Serialize;
 
 pub use kiln_ci::headroom::Class;
 pub use settings::{Push, Settings};
+#[cfg(windows)]
+pub(crate) use pace::ntpid_key;
+pub(crate) use pace::record_frozen_job;
+
+/// Lock-free snapshot of local headroom pressure & learned knees, updated on every `Engine::step`
+/// and read directly by `reach::place` and `sense::health` with zero locks on hot paths.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Pressure {
+    /// True while any local headroom target is actively alarmed.
+    pub alarmed: bool,
+    /// Write demand over active write budget (or learned safe knee) in permille (`> 1000` = over budget).
+    pub write_pressure_pm: u32,
+    /// CPU demand over active CPU budget (or learned safe knee) in permille (`> 1000` = over budget).
+    pub cpu_pressure_pm: u32,
+    /// Active write budget in bytes/sec (`0` = unlimited).
+    pub budget_bps: u64,
+    /// Active CPU budget in milli-CPUs (`0` = unlimited).
+    pub cpu_budget_milli: u32,
+    /// Learned safe write knee in bytes/sec (`0` = unknown).
+    pub safe_bps: u64,
+    /// Learned safe CPU knee in milli-CPUs (`0` = unknown).
+    pub cpu_safe_milli: u32,
+    /// Monotonic generation incremented whenever any pressure field changes.
+    pub seq: u64,
+}
+
+impl Pressure {
+    /// Worst pressure ratio across disk and CPU in permille (`>= 1000` means at or over budget).
+    pub fn max_pressure_pm(self) -> u32 {
+        self.write_pressure_pm.max(self.cpu_pressure_pm)
+    }
+
+    /// True while headroom is actively alarming or pacing work (`max_pressure_pm > 1000`).
+    pub fn strained(self) -> bool {
+        self.alarmed || self.max_pressure_pm() > 1_000
+    }
+}
+
+struct AtomicPressure {
+    alarmed: AtomicBool,
+    write_pressure_pm: AtomicU32,
+    cpu_pressure_pm: AtomicU32,
+    budget_bps: AtomicU64,
+    cpu_budget_milli: AtomicU32,
+    safe_bps: AtomicU64,
+    cpu_safe_milli: AtomicU32,
+    seq: AtomicU64,
+}
+
+impl AtomicPressure {
+    const fn new() -> Self {
+        Self {
+            alarmed: AtomicBool::new(false),
+            write_pressure_pm: AtomicU32::new(0),
+            cpu_pressure_pm: AtomicU32::new(0),
+            budget_bps: AtomicU64::new(0),
+            cpu_budget_milli: AtomicU32::new(0),
+            safe_bps: AtomicU64::new(0),
+            cpu_safe_milli: AtomicU32::new(0),
+            seq: AtomicU64::new(0),
+        }
+    }
+
+    fn load(&self) -> Pressure {
+        let seq = self.seq.load(Ordering::Acquire);
+        Pressure {
+            alarmed: self.alarmed.load(Ordering::Acquire),
+            write_pressure_pm: self.write_pressure_pm.load(Ordering::Acquire),
+            cpu_pressure_pm: self.cpu_pressure_pm.load(Ordering::Acquire),
+            budget_bps: self.budget_bps.load(Ordering::Acquire),
+            cpu_budget_milli: self.cpu_budget_milli.load(Ordering::Acquire),
+            safe_bps: self.safe_bps.load(Ordering::Acquire),
+            cpu_safe_milli: self.cpu_safe_milli.load(Ordering::Acquire),
+            seq,
+        }
+    }
+
+    fn store(&self, p: Pressure) {
+        let cur = self.load();
+        if cur.alarmed == p.alarmed
+            && cur.write_pressure_pm == p.write_pressure_pm
+            && cur.cpu_pressure_pm == p.cpu_pressure_pm
+            && cur.budget_bps == p.budget_bps
+            && cur.cpu_budget_milli == p.cpu_budget_milli
+            && cur.safe_bps == p.safe_bps
+            && cur.cpu_safe_milli == p.cpu_safe_milli
+        {
+            return;
+        }
+        self.alarmed.store(p.alarmed, Ordering::Release);
+        self.write_pressure_pm.store(p.write_pressure_pm, Ordering::Release);
+        self.cpu_pressure_pm.store(p.cpu_pressure_pm, Ordering::Release);
+        self.budget_bps.store(p.budget_bps, Ordering::Release);
+        self.cpu_budget_milli.store(p.cpu_budget_milli, Ordering::Release);
+        self.safe_bps.store(p.safe_bps, Ordering::Release);
+        self.cpu_safe_milli.store(p.cpu_safe_milli, Ordering::Release);
+        self.seq.fetch_add(1, Ordering::AcqRel);
+    }
+}
+
+static PRESSURE: AtomicPressure = AtomicPressure::new();
+
+/// Reads the newest lock-free local headroom pressure snapshot (zero locks, safe on hot paths).
+pub fn pressure() -> Pressure {
+    PRESSURE.load()
+}
+
+fn publish_pressure(p: Pressure) {
+    PRESSURE.store(p);
+}
+
+fn pressure_from_status(s: &kiln_ci::headroom::Status) -> Pressure {
+    let alarmed = s.targets.iter().any(|t| t.alarm.is_some());
+    let u64_pos = |v: Option<f64>| v.filter(|x| x.is_finite() && *x > 0.0).map_or(0, |x| x.round().min(u64::MAX as f64) as u64);
+    let milli_pos = |v: Option<f64>| v.filter(|x| x.is_finite() && *x > 0.0).map_or(0, |x| (x * 1000.0).round().min(f64::from(u32::MAX)) as u32);
+    let ratio_pm = |demand: f64, limit: Option<f64>| -> u32 {
+        match limit.filter(|l| l.is_finite() && *l > 0.0) {
+            Some(l) if demand.is_finite() && demand > 0.0 => ((demand / l) * 1000.0).round().clamp(0.0, f64::from(u32::MAX)) as u32,
+            _ => 0,
+        }
+    };
+    let write_demand = s.wanted_bps.max(s.delivered_bps.unwrap_or(0.0));
+    let write_limit = s.budget_bps.or(s.safe_bps);
+    let cpu_limit = s.cpu_budget.or(s.cpu_safe);
+    Pressure {
+        alarmed,
+        write_pressure_pm: ratio_pm(write_demand, write_limit),
+        cpu_pressure_pm: ratio_pm(s.wanted_cpu, cpu_limit),
+        budget_bps: u64_pos(s.budget_bps),
+        cpu_budget_milli: milli_pos(s.cpu_budget),
+        safe_bps: u64_pos(s.safe_bps),
+        cpu_safe_milli: milli_pos(s.cpu_safe),
+        seq: 0,
+    }
+}
 
 /// The settings file in the runner's headroom folder.
 const SETTINGS: &str = "settings.json";
@@ -127,6 +262,10 @@ pub(super) fn clear_harness_pid(session: &str) {
 #[cfg(not(target_os = "linux"))]
 pub(super) fn harness_pid(session: &str) -> Option<u32> {
     SHARED.harness_pids.lock().get(session).copied()
+}
+
+pub(super) fn is_harness_pid(pid: u32) -> bool {
+    SHARED.harness_pids.lock().values().any(|&p| p == pid)
 }
 
 /// Marks a `reach` run group started directly by a person (never slowed by headroom).
@@ -413,35 +552,58 @@ pub struct Status {
     pub events: Vec<String>,
 }
 
-/// The work volume's write rate from its disks' own counters (`/proc/diskstats`: sectors written,
-/// of the work volume's underlying physical devices where resolved, else all whole physical
-/// devices), between two reads, and how long the busiest disk written sat idle meanwhile (their
-/// busy time, "# of milliseconds spent doing I/Os": iostats.rst).
+/// The work volume's write rate from its disks' own counters:
+/// - Linux: `/proc/diskstats` (sectors written and busy ms, scoped to the work volume's underlying
+///   physical devices where resolved, else all physical whole devices).
+/// - macOS: `crate::os::sense_disk_macos::Device` (IOKit `IOBlockStorageDriver` `Statistics` write
+///   bytes, eliminating the 80 KB/s fallback).
+/// - Windows: `crate::os::sense_disk_windows::Device` (`IOCTL_DISK_PERFORMANCE` write bytes and
+///   calibrated busy time).
 #[derive(Default)]
 struct Disks {
     /// Block device names backing the runner's work volume (`None`: fall back to all physical
-    /// whole devices in `/proc/diskstats`). Scoping to the work volume prevents unrelated drives
-    /// (OS disk, USB, backup volumes) from hiding work-disk saturation or inflating `others`.
+    /// whole devices in `/proc/diskstats` on Linux).
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     only: Option<HashSet<String>>,
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     last: Option<(std::time::Instant, BTreeMap<String, (u64, u64)>)>,
+    #[cfg(target_os = "macos")]
+    macos: Option<crate::os::sense_disk_macos::Device>,
+    #[cfg(target_os = "macos")]
+    last_macos: Option<(std::time::Instant, u64)>,
+    #[cfg(windows)]
+    windows: Option<crate::os::sense_disk_windows::Device>,
+    #[cfg(windows)]
+    last_windows: Option<(std::time::Instant, u64, Option<u64>)>,
 }
 
 impl Disks {
     fn for_dir(work_dir: &Path) -> Self {
         #[cfg(target_os = "linux")]
-        let only = crate::os::sense_disk_linux::facts(work_dir)
-            .filter(|s| !s.network)
-            .map(|s| s.devices.into_iter().filter(|d| !d.name.is_empty() && !matches!(d.kind, kiln_ci::facts::DeviceKind::Ram | kiln_ci::facts::DeviceKind::Network)).map(|d| d.name).collect::<HashSet<_>>())
-            .filter(|set| !set.is_empty());
-        #[cfg(not(target_os = "linux"))]
-        let only = {
+        {
+            let only = crate::os::sense_disk_linux::facts(work_dir)
+                .filter(|s| !s.network)
+                .map(|s| s.devices.into_iter().filter(|d| !d.name.is_empty() && !matches!(d.kind, kiln_ci::facts::DeviceKind::Ram | kiln_ci::facts::DeviceKind::Network)).map(|d| d.name).collect::<HashSet<_>>())
+                .filter(|set| !set.is_empty());
+            Self { only, last: None }
+        }
+        #[cfg(target_os = "macos")]
+        {
+            Self { only: None, last: None, macos: crate::os::sense_disk_macos::Device::of(work_dir), last_macos: None }
+        }
+        #[cfg(windows)]
+        {
+            Self { only: None, last: None, windows: crate::os::sense_disk_windows::Device::of(work_dir), last_windows: None }
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+        {
             let _ = work_dir;
-            None
-        };
-        Self { only, last: None }
+            Self::default()
+        }
     }
 
-    /// Each tracked block device's sectors written and milliseconds busy.
+    /// Each tracked block device's sectors written and milliseconds busy (Linux `/proc/diskstats`).
+    #[cfg(target_os = "linux")]
     fn counters(&self) -> Option<BTreeMap<String, (u64, u64)>> {
         let text = std::fs::read_to_string("/proc/diskstats").ok()?;
         let mut out = BTreeMap::new();
@@ -461,27 +623,61 @@ impl Disks {
     }
 
     /// Bytes written a second since the last read, and the shortest idle time (ms; none when none
-    /// wrote) of any tracked disk that wrote meanwhile: none on the first read, or where the
-    /// system can't say. Taking the minimum across work devices ensures one saturated member disk
-    /// is never masked by an idle sibling.
+    /// wrote or OS has no busy counter) of any tracked disk that wrote meanwhile: none on the
+    /// first read, or where the system can't say.
     fn rate(&mut self) -> Option<(f64, Option<f64>)> {
-        let now = std::time::Instant::now();
-        let cur = self.counters()?;
-        let out = self.last.as_ref().map(|(at, before)| {
-            let span = now.duration_since(*at);
-            let span_ms = span.as_secs_f64() * 1e3;
-            let written: u64 = cur.iter().map(|(d, (s, _))| s.saturating_sub(before.get(d).map_or(*s, |b| b.0))).sum();
-            let idle = cur
-                .iter()
-                .filter_map(|(d, (s, busy))| {
-                    let (s0, busy0) = before.get(d)?;
-                    (s > s0).then(|| (span_ms - busy.saturating_sub(*busy0) as f64).max(0.0))
-                })
-                .fold(None, |m: Option<f64>, i| Some(m.map_or(i, |m| m.min(i))));
-            (written as f64 * 512.0 / span.as_secs_f64().max(f64::MIN_POSITIVE), idle)
-        });
-        self.last = Some((now, cur));
-        out
+        #[cfg(target_os = "linux")]
+        {
+            let now = std::time::Instant::now();
+            let cur = self.counters()?;
+            let out = self.last.as_ref().map(|(at, before)| {
+                let span = now.duration_since(*at);
+                let span_ms = span.as_secs_f64() * 1e3;
+                let written: u64 = cur.iter().map(|(d, (s, _))| s.saturating_sub(before.get(d).map_or(*s, |b| b.0))).sum();
+                let idle = cur
+                    .iter()
+                    .filter_map(|(d, (s, busy))| {
+                        let (s0, busy0) = before.get(d)?;
+                        (s > s0).then(|| (span_ms - busy.saturating_sub(*busy0) as f64).max(0.0))
+                    })
+                    .fold(None, |m: Option<f64>, i| Some(m.map_or(i, |m| m.min(i))));
+                (written as f64 * 512.0 / span.as_secs_f64().max(f64::MIN_POSITIVE), idle)
+            });
+            self.last = Some((now, cur));
+            out
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let now = std::time::Instant::now();
+            let cur = self.macos.as_mut()?.counters()?;
+            let out = self.last_macos.map(|(at, prev_bytes)| {
+                let secs = now.duration_since(at).as_secs_f64().max(f64::MIN_POSITIVE);
+                (cur.write.bytes.saturating_sub(prev_bytes) as f64 / secs, None)
+            });
+            self.last_macos = Some((now, cur.write.bytes));
+            out
+        }
+        #[cfg(windows)]
+        {
+            let now = std::time::Instant::now();
+            let cur = self.windows.as_mut()?.counters()?;
+            let out = self.last_windows.map(|(at, prev_bytes, prev_busy)| {
+                let span = now.duration_since(at);
+                let secs = span.as_secs_f64().max(f64::MIN_POSITIVE);
+                let span_ms = secs * 1e3;
+                let idle = match (cur.write.bytes > prev_bytes, cur.busy_ns, prev_busy) {
+                    (true, Some(b1), Some(b0)) => Some((span_ms - b1.saturating_sub(b0) as f64 / 1e6).max(0.0)),
+                    _ => None,
+                };
+                (cur.write.bytes.saturating_sub(prev_bytes) as f64 / secs, idle)
+            });
+            self.last_windows = Some((now, cur.write.bytes, cur.busy_ns));
+            out
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+        {
+            None
+        }
     }
 }
 
@@ -550,46 +746,11 @@ fn class_of_group(g: &pace::Group, delivering: &HashSet<String>, subagents: &Has
     }
 }
 
-/// Minimum smooth throttle share kept during Stage 1 before ever escalating to a hard freeze:
-/// keeps demanding Rust builds making steady progress instead of locking up on spikes.
-const MIN_SOFT_SHARE: f64 = 0.10;
-/// Base escalation window before automatic pacing may freeze a group when smooth throttling failed
-/// to drain harm (10 s for tools/jobs/background, 20 s for subagents, 30 s for primary harnesses).
-const FREEZE_ESCALATION_US: u64 = 10_000_000;
-
-/// Progressive slow-before-freeze gate: converts sudden `share == 0.0` stop requests into smooth
-/// throttling ([`MIN_SOFT_SHARE`]) until harm persists across the tier's escalation window, so
-/// transient spikes and demanding builds slow smoothly and only freeze when all else fails.
-#[derive(Default)]
-struct FreezeGate {
-    zero_since: HashMap<PathBuf, u64>,
-}
-
-impl FreezeGate {
-    fn escalation_us(class: Class) -> u64 {
-        match class {
-            Class::Background | Class::Tool => FREEZE_ESCALATION_US,
-            Class::Subagent => FREEZE_ESCALATION_US * 2,
-            Class::Agent | Class::Runner => FREEZE_ESCALATION_US * 3,
-        }
-    }
-
-    fn apply(&mut self, dir: &Path, class: Class, share: f64, now_us: u64) -> f64 {
-        if share > 0.0 {
-            self.zero_since.remove(dir);
-            return share;
-        }
-        let since = *self.zero_since.entry(dir.to_path_buf()).or_insert(now_us);
-        if now_us.saturating_sub(since) >= Self::escalation_us(class) {
-            0.0
-        } else {
-            MIN_SOFT_SHARE
-        }
-    }
-
-    fn retain(&mut self, active: &HashMap<PathBuf, f64>) {
-        self.zero_since.retain(|d, _| active.contains_key(d));
-    }
+/// Automatic pacing never freezes a group to `0.0`: every automatically paced share stays at or
+/// above [`kiln_ci::headroom::pace::MIN_ACTIVE_SHARE`] (`>= 1%` step). Only explicit human
+/// [`pause`] (`with_paused`) sets `0.0`.
+fn automatic_share(share: f64) -> f64 {
+    share.max(kiln_ci::headroom::pace::MIN_ACTIVE_SHARE)
 }
 
 /// The share of the last `span` that a group was let run: all of it less what the pacer held it
@@ -651,7 +812,6 @@ fn run(ctx: Ctx, mut settings: Settings) {
     // held it stopped in all at the last look.
     let mut ran: HashMap<PathBuf, f64> = HashMap::new();
     let mut held_before: HashMap<PathBuf, Duration> = HashMap::new();
-    let mut freeze_gate = FreezeGate::default();
     let mut applied_shares: HashMap<PathBuf, f64> = HashMap::new();
     let mut events: Vec<String> = Vec::new();
     let mut last_status: Option<String> = None;
@@ -768,14 +928,14 @@ fn run(ctx: Ctx, mut settings: Settings) {
         let cores = std::thread::available_parallelism().ok().map(|n| n.get() as f64);
         let obs = Observation { now_us: now, answers, inflight, delivered_bps: delivered, disks_idle_ms: disks_idle, mem_free: mem_free_with(&mut machine_cpu), running, waiting, ended, cores, cpu_idle };
         let plan = engine.step(&obs);
+        publish_pressure(pressure_from_status(&plan.status));
         due = plan.due_us.map(|at| std::time::Instant::now() + Duration::from_micros(at.saturating_sub(now)));
         for (name, every) in &plan.probe_every_us {
             probes.set_interval(name, *every);
         }
         // Pacing: the engine's shares, unless off or another process of this machine paces.
-        // Smooth slowdown comes first (`FreezeGate`): sudden stop requests stay at `MIN_SOFT_SHARE`
-        // (smooth throttling) and only escalate to 0% freeze if harm persists past the tier's
-        // escalation window. Explicit human pauses (`with_paused`) always stop immediately.
+        // Automatic pacing NEVER escalates to hard freeze (`automatic_share` guarantees >= 1% run
+        // floor); explicit human pauses (`with_paused`) alone set `0.0`.
         let pacing = settings.enabled && !SHARED.standby.load(Ordering::Acquire);
         let mut shares: HashMap<PathBuf, f64> = if pacing {
             plan.shares
@@ -783,14 +943,12 @@ fn run(ctx: Ctx, mut settings: Settings) {
                 .filter(|p| p.share < 1.0)
                 .filter_map(|p| {
                     let g = groups.iter().find(|g| id_of(g) == p.id)?;
-                    let class = class_of_group(g, &delivering, &subagents, &person_groups);
-                    Some((g.dir.clone(), freeze_gate.apply(&g.dir, class, p.share, now)))
+                    Some((g.dir.clone(), automatic_share(p.share)))
                 })
                 .collect()
         } else {
             HashMap::new()
         };
-        freeze_gate.retain(&shares);
         with_paused(&mut shares, &groups, &paused);
         applied_shares.clone_from(&shares);
         pacer.set(shares.iter().map(|(d, s)| (d.clone(), pace::step_of(*s))).collect(), Duration::from_micros(probes.fastest_us()));
@@ -1006,26 +1164,62 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn freeze_gate_throttles_smoothly_first_and_escalates_by_tier_only_when_harm_persists() {
-        let mut gate = FreezeGate::default();
-        let tool = Path::new("/tools/s1");
-        let sub = Path::new("/session/sub1");
-        let agent = Path::new("/session/main1");
-        // Initial stop request at t=0: every tier stays at smooth `MIN_SOFT_SHARE` (10%), NEVER freezes immediately.
-        assert_eq!(gate.apply(tool, Class::Tool, 0.0, 0), MIN_SOFT_SHARE);
-        assert_eq!(gate.apply(sub, Class::Subagent, 0.0, 0), MIN_SOFT_SHARE);
-        assert_eq!(gate.apply(agent, Class::Agent, 0.0, 0), MIN_SOFT_SHARE);
-        // At 10s of continuous unimproved harm: Tool escalates to 0% freeze; Subagent & Agent stay smoothly throttled!
-        assert_eq!(gate.apply(tool, Class::Tool, 0.0, FREEZE_ESCALATION_US), 0.0);
-        assert_eq!(gate.apply(sub, Class::Subagent, 0.0, FREEZE_ESCALATION_US), MIN_SOFT_SHARE);
-        assert_eq!(gate.apply(agent, Class::Agent, 0.0, FREEZE_ESCALATION_US), MIN_SOFT_SHARE);
-        // At 20s: Subagent escalates; primary Agent still throttles smoothly until 30s!
-        assert_eq!(gate.apply(sub, Class::Subagent, 0.0, FREEZE_ESCALATION_US * 2), 0.0);
-        assert_eq!(gate.apply(agent, Class::Agent, 0.0, FREEZE_ESCALATION_US * 2), MIN_SOFT_SHARE);
-        assert_eq!(gate.apply(agent, Class::Agent, 0.0, FREEZE_ESCALATION_US * 3), 0.0);
-        // Non-zero share resets escalation immediately.
-        assert_eq!(gate.apply(tool, Class::Tool, 0.5, FREEZE_ESCALATION_US * 4), 0.5);
-        assert_eq!(gate.apply(tool, Class::Tool, 0.0, FREEZE_ESCALATION_US * 4 + 1_000), MIN_SOFT_SHARE);
+    fn automatic_pacing_never_freezes_and_pressure_snapshot_is_lock_free() {
+        // Automatic pacing floors even 0.0 shares at `MIN_ACTIVE_SHARE` (>= 1% step), never 0.
+        assert_eq!(automatic_share(0.0), kiln_ci::headroom::pace::MIN_ACTIVE_SHARE);
+        assert!(pace::step_of(automatic_share(0.0)) >= 1);
+        assert_eq!(automatic_share(0.35), 0.35);
+
+        // Lock-free pressure snapshot derives write/cpu permille & alarm state from engine status.
+        let status = kiln_ci::headroom::Status {
+            targets: vec![kiln_ci::headroom::TargetStatus {
+                name: "runner disk".into(),
+                tolerance_us: 1_000_000.0,
+                calm_us: Some(500.0),
+                level: 10.0,
+                threshold: 5.0,
+                alarm: Some(kiln_ci::headroom::detect::Alarm { since_us: 100, harm: true, quiet: false }),
+                regime_since_us: 0,
+            }],
+            budget_bps: Some(200_000_000.0),
+            safe_bps: Some(150_000_000.0),
+            unsafe_bps: Some(400_000_000.0),
+            cpu_budget: Some(4.0),
+            cpu_safe: Some(3.0),
+            cpu_unsafe: Some(8.0),
+            lag_us: None,
+            delivered_bps: Some(300_000_000.0),
+            wanted_bps: 300_000_000.0,
+            wanted_cpu: 6.0,
+        };
+        let p = pressure_from_status(&status);
+        assert!(p.alarmed);
+        assert!(p.strained());
+        assert_eq!(p.write_pressure_pm, 1_500);
+        assert_eq!(p.cpu_pressure_pm, 1_500);
+        assert_eq!(p.budget_bps, 200_000_000);
+        assert_eq!(p.cpu_budget_milli, 4_000);
+        let cell = AtomicPressure::new();
+        assert_eq!(cell.load().seq, 0);
+        cell.store(p);
+        let read = cell.load();
+        assert!(read.alarmed && read.write_pressure_pm == 1_500 && read.seq == 1);
+        // Unchanged store does not churn seq.
+        cell.store(p);
+        assert_eq!(cell.load().seq, 1);
+    }
+
+    #[test]
+    fn disks_rate_reads_real_os_counters_on_macos_and_windows() -> anyhow::Result<()> {
+        if cfg!(any(target_os = "macos", windows)) {
+            let dir = tempfile::tempdir()?;
+            let mut d = Disks::for_dir(dir.path());
+            let _ = d.rate();
+            std::thread::sleep(Duration::from_millis(25));
+            let r = d.rate();
+            assert!(r.is_some_and(|(bps, _)| bps >= 0.0 && bps.is_finite()), "expected real OS disk write rate, got {r:?}");
+        }
+        Ok(())
     }
 
     #[test]

@@ -307,6 +307,32 @@ const EXTREME_HDD_LATENCY_US: f64 = 25_000.0;
 /// preventing mild 11-15% transient PSI bursts on 32-64 core machines from cordoning the runner.
 const EXTREME_CORDON_TARGET_USE: f64 = 0.50;
 
+/// Translates a lock-free local headroom pressure snapshot into a placement strain reason when
+/// headroom is actively alarming or pacing work (`max_pressure_pm > 1000`), replacing the
+/// disconnected 50%-PSI / 10 s blindspot so LB owners redirect work away immediately.
+pub fn headroom_pressure_reason(p: crate::headroom::Pressure) -> Option<String> {
+    if !p.strained() {
+        return None;
+    }
+    if p.alarmed {
+        Some(format!(
+            "local headroom alarm active (write pressure {}‰, CPU pressure {}‰)",
+            p.write_pressure_pm, p.cpu_pressure_pm
+        ))
+    } else {
+        Some(format!(
+            "local headroom pacing active (write pressure {}‰, CPU pressure {}‰)",
+            p.write_pressure_pm, p.cpu_pressure_pm
+        ))
+    }
+}
+
+/// Unified placement strain check: surfaces active local headroom pressure immediately (zero
+/// lock, zero 10 s delay) and falls back to OS-level [`strained`] for PSI/swap/I/O saturation.
+pub fn pressure_strain(m: &Measure, target_use: f64, headroom: crate::headroom::Pressure) -> Option<String> {
+    headroom_pressure_reason(headroom).or_else(|| strained(m, target_use))
+}
+
 /// Why the machine is strained, or none (see the module doc): the worst of its own, the runner's
 /// cgroup's and kiln's other services' memory and I/O full stalls, past `1 − target_use`.
 pub fn strained(m: &Measure, target_use: f64) -> Option<String> {
@@ -590,5 +616,15 @@ mod tests {
         quiet.device = Some(disk::Activity { write_ops_per_s: 5.0, errors: disk::Errors { errors: Some(0), ..disk::Errors::default() }, ..disk::Activity::default() });
         h.measured(&quiet);
         assert_eq!(h.check(&key("leg:d"), &quiet, 0.85), Ok(()));
+    }
+
+    #[test]
+    fn headroom_pressure_surfaces_immediately_without_waiting_for_psi() {
+        let m = calm();
+        assert_eq!(pressure_strain(&m, 0.85, crate::headroom::Pressure::default()), None);
+        let pacing = crate::headroom::Pressure { write_pressure_pm: 1_500, ..crate::headroom::Pressure::default() };
+        assert!(pressure_strain(&m, 0.85, pacing).is_some_and(|w| w.contains("headroom pacing")));
+        let alarmed = crate::headroom::Pressure { alarmed: true, ..crate::headroom::Pressure::default() };
+        assert!(pressure_strain(&m, 0.85, alarmed).is_some_and(|w| w.contains("headroom alarm")));
     }
 }

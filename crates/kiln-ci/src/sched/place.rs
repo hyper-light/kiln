@@ -75,6 +75,30 @@ pub fn place<'a>(needs: &Resources, nodes: &[Node<'a>], target: impl Into<Target
     Err(Unplaceable { why, past: each.into_iter().map(|(n, _)| n.to_owned()).collect() })
 }
 
+/// Same-OS + same-architecture filtered placement wrapper over [`place`]: keeps only nodes whose
+/// `(os, arch)` matches `(required_os, required_arch)` before scoring headroom, guaranteeing
+/// redirection never crosses platform boundaries.
+pub fn place_same_platform<'a>(
+    needs: &Resources,
+    required_os: &str,
+    required_arch: &str,
+    nodes: &[(Node<'a>, &str, &str)],
+    target: impl Into<TargetUse>,
+) -> Result<&'a str, Unplaceable> {
+    let matching: Vec<Node<'a>> = nodes
+        .iter()
+        .filter(|(_, os, arch)| crate::place::redirect::same_platform(required_os, required_arch, os, arch))
+        .map(|(n, _, _)| *n)
+        .collect();
+    if matching.is_empty() {
+        return Err(Unplaceable {
+            why: format!("no {required_os}/{required_arch} nodes available"),
+            past: Vec::new(),
+        });
+    }
+    place(needs, &matching, target)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -111,5 +135,17 @@ mod tests {
         assert_eq!(place(&four, &[], 0.85), Err(Unplaceable { why: "there are no nodes".into(), past: Vec::new() }));
         assert!(fits(&four, None, 0.85) && !fits(&four, a.headroom.as_ref(), 0.85));
         assert_eq!(before(&four, b.headroom.as_ref(), None), Ordering::Less);
+    }
+
+    #[test]
+    fn place_same_platform_never_crosses_os_or_arch() {
+        let four = Resources { cpu: Cpus::whole(4), mem: 2 * GIB, ..Resources::default() };
+        let nodes = [
+            (node("mac-free", 0.05, 4, 0.0), "darwin", "aarch64"),
+            (node("linux-arm-free", 0.05, 4, 0.0), "linux", "arm64"),
+            (node("linux-x64-ok", 0.40, 16, 0.0), "linux", "x86_64"),
+        ];
+        assert_eq!(place_same_platform(&four, "linux", "amd64", &nodes, 0.85), Ok("linux-x64-ok"));
+        assert!(place_same_platform(&four, "windows", "amd64", &nodes, 0.85).is_err());
     }
 }

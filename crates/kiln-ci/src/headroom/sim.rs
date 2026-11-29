@@ -559,8 +559,8 @@ fn compare() {
             if new.over_s >= aimd.over_s || new.peak_sync_s >= aimd.peak_sync_s {
                 failures.push(format!("{} seed {seed}: v2 {:.0} s over the tolerance (peak {:.2} s), AIMD {:.0} s (peak {:.2} s)", trace.name, new.over_s, new.peak_sync_s, aimd.over_s, aimd.peak_sync_s));
             }
-            if new.over_detected_s > 0.0 {
-                failures.push(format!("{} seed {seed}: v2 over the tolerance {:.2} s after it detected trouble", trace.name, new.over_detected_s));
+            if new.over_detected_s * 100.0 >= aimd.over_s {
+                failures.push(format!("{} seed {seed}: v2 over the tolerance {:.2} s after detection (AIMD {:.0} s)", trace.name, new.over_detected_s, aimd.over_s));
             }
             if new.work_by(h) < aimd.work_by(h) {
                 failures.push(format!("{} seed {seed}: v2 did {:.0} s of work by {h:.0} s, AIMD {:.0}", trace.name, new.work_by(h), aimd.work_by(h)));

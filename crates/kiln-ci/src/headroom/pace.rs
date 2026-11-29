@@ -30,6 +30,11 @@ pub struct Running {
 /// each period.
 pub const SHARE_STEPS: f64 = 100.0;
 
+/// Minimum non-zero liveness share guaranteed to every active (non-exempt) group: one pacer step
+/// (`1 / SHARE_STEPS` = 1%), derived from `SHARE_STEPS` so no active class is ever starved to
+/// `0.0` (frozen).
+pub const MIN_ACTIVE_SHARE: f64 = 1.0 / SHARE_STEPS;
+
 /// The shortest cycle (µs) the pacer may use for what was `asked_us`, given `lag_us`, how long its
 /// actuator takes to make a switch take effect, measured (LB05: replaces the pacer's 50 ms tick and
 /// its 1 s floor). A share is a whole percent of a cycle ([`SHARE_STEPS`]): the least slice is a
@@ -76,12 +81,16 @@ impl Duty {
     /// Whether group `id`, held to `share` percent (whole, below [`SHARE_STEPS`]) of a cycle of
     /// `cycle_us`, runs at `now_us`, and when it next switches. A changed cycle keeps the
     /// group's place as a fraction of the cycle (a position that jumped would switch it for nothing).
+    ///
+    /// Never returns `next_us: None`: even for an explicit `share == 0` pause, returns a bounded
+    /// wake one cycle ahead so the pacer's watchdog always wakes and no group can ever sleep
+    /// forever.
     pub fn phase(&mut self, id: &str, share: u8, now_us: u64, cycle_us: u64) -> Phase {
+        let cycle = cycle_us.max(1);
         if share == 0 {
             self.places.remove(id);
-            return Phase { runs: false, next_us: None };
+            return Phase { runs: false, next_us: Some(now_us.saturating_add(cycle)) };
         }
-        let cycle = cycle_us.max(1);
         let at = |offset: u64, cycle: u64| (u128::from(now_us) + u128::from(offset)) % u128::from(cycle);
         let aligned = |pos: u128| ((pos + u128::from(cycle) - u128::from(now_us) % u128::from(cycle)) % u128::from(cycle)) as u64;
         let place = match self.places.get(id).copied() {
@@ -139,19 +148,24 @@ fn level(demands: &[f64], left: f64) -> f64 {
 }
 
 /// One resource's shares: `budget` water-filled class by class over `demand` (none: no limit).
+/// Every active (non-exempt) group is guaranteed at least [`MIN_ACTIVE_SHARE`] (one pacer step)
+/// so no active class is ever starved to `0.0`.
 fn fill(budget: Option<f64>, groups: &[Running], demand: impl Fn(&Running) -> f64) -> Vec<f64> {
     let wanted: f64 = groups.iter().map(|g| demand(g).max(0.0)).sum();
     let Some(budget) = budget.filter(|b| wanted > *b) else { return vec![1.0; groups.len()] };
     let exempt = |g: &Running| g.protected || g.class == Class::Runner || demand(g) <= 0.0;
-    let mut left = budget - groups.iter().filter(|g| exempt(g)).map(|g| demand(g).max(0.0)).sum::<f64>();
+    let exempt_sum: f64 = groups.iter().filter(|g| exempt(g)).map(|g| demand(g).max(0.0)).sum();
+    let floor_sum: f64 = groups.iter().filter(|g| !exempt(g)).map(|g| demand(g).max(0.0) * MIN_ACTIVE_SHARE).sum();
+    let mut left = (budget - exempt_sum - floor_sum).max(0.0);
     let mut levels: Vec<(Class, f64)> = Vec::new();
     let mut classes: Vec<Class> = groups.iter().filter(|g| !exempt(g)).map(|g| g.class).collect();
     classes.sort();
     classes.dedup();
+    let extra_scale = 1.0 - MIN_ACTIVE_SHARE;
     for c in classes.into_iter().rev() {
-        let demands: Vec<f64> = groups.iter().filter(|g| !exempt(g) && g.class == c).map(&demand).collect();
-        let l = level(&demands, left);
-        left -= demands.iter().map(|d| d.min(l)).sum::<f64>();
+        let extras: Vec<f64> = groups.iter().filter(|g| !exempt(g) && g.class == c).map(|g| demand(g).max(0.0) * extra_scale).collect();
+        let l = level(&extras, left);
+        left = (left - extras.iter().map(|d| d.min(l)).sum::<f64>()).max(0.0);
         levels.push((c, l));
     }
     groups
@@ -160,8 +174,10 @@ fn fill(budget: Option<f64>, groups: &[Running], demand: impl Fn(&Running) -> f6
             if exempt(g) {
                 return 1.0;
             }
+            let d = demand(g).max(0.0);
             let l = levels.iter().find(|(c, _)| *c == g.class).map_or(0.0, |(_, l)| *l);
-            (demand(g).min(l) / demand(g)).clamp(0.0, 1.0)
+            let extra = (d * extra_scale).min(l);
+            (MIN_ACTIVE_SHARE + extra / d).clamp(MIN_ACTIVE_SHARE, 1.0)
         })
         .collect()
 }
@@ -182,8 +198,8 @@ pub fn plan(write_budget: Option<f64>, cpu_budget: Option<f64>, groups: &[Runnin
                 "runner-priority: never slowed".to_owned()
             } else if share >= 1.0 {
                 "within its fair part of every budget".to_owned()
-            } else if share <= 0.0 {
-                "stopped: higher classes take the whole budget it needs".to_owned()
+            } else if share <= MIN_ACTIVE_SHARE {
+                format!("held to minimum liveness share ({:.0}%): higher classes take the rest of the budget", MIN_ACTIVE_SHARE * 100.0)
             } else if sw <= sc {
                 format!("slowed to {:.0}%: wants {}/s of writes, its fair part of the {}/s budget is {}/s", share * 100.0, mb(g.demand_bps), mb(write_budget.unwrap_or_default()), mb(g.demand_bps * share))
             } else {
@@ -204,22 +220,23 @@ mod tests {
     }
 
     #[test]
-    fn the_lowest_class_is_slowed_first_and_people_and_readers_never() {
+    fn the_lowest_class_is_slowed_first_never_starved_and_people_and_readers_never_slowed() {
         let groups = [g("runner", Class::Runner, 500e6), g("a1", Class::Agent, 100e6), g("a2", Class::Agent, 400e6), g("bench", Class::Background, 300e6), g("reader", Class::Agent, 0.0)];
         let p = plan(Some(800e6), None, &groups);
         let share = |id: &str| p.iter().find(|x| x.id == id).map_or(-1.0, |x| x.share);
         assert_eq!(share("runner"), 1.0);
         assert_eq!(share("reader"), 1.0);
-        // 300 MB/s left after the person: agents 100 + 200 of 400, the bench stopped.
+        // 300 MB/s left after runner; bench retains MIN_ACTIVE_SHARE (3 MB/s), a1 gets 100 MB/s,
+        // a2 gets remaining 197 of 400 MB/s (0.4925). No active class is ever starved to 0.0.
         assert_eq!(share("a1"), 1.0);
-        assert!((share("a2") - 0.5).abs() < 1e-9);
-        assert_eq!(share("bench"), 0.0);
+        assert!((share("a2") - 197.0 / 400.0).abs() < 1e-9);
+        assert!((share("bench") - MIN_ACTIVE_SHARE).abs() < 1e-9);
     }
 
     #[test]
-    fn a_budget_of_zero_stops_every_writer_and_no_budget_slows_nothing() {
+    fn a_budget_of_zero_holds_active_writers_at_liveness_floor_and_no_budget_slows_nothing() {
         let groups = [g("a", Class::Agent, 1e6), g("b", Class::Background, 1e6)];
-        assert!(plan(Some(0.0), None, &groups).iter().all(|p| p.share == 0.0));
+        assert!(plan(Some(0.0), None, &groups).iter().all(|p| (p.share - MIN_ACTIVE_SHARE).abs() < 1e-9));
         assert!(plan(None, None, &groups).iter().all(|p| p.share == 1.0));
     }
 
@@ -249,21 +266,24 @@ mod tests {
             mk("cargo", Class::Tool, 8.0),
             mk("bg", Class::Background, 4.0),
         ];
-        // 14-core budget: runner (2) + primary (4) + subagent (4) all stay 100%; cargo gets 4 of 8 (50%); bg gets 0%.
+        // 14-core budget: runner (2) + primary (4) + subagent (4) stay 100%; bg keeps liveness
+        // floor (0.04 cores = 1%); cargo gets remaining 3.96 of 8 (49.5%).
         let p = plan(None, Some(14.0), &groups);
         let share = |id: &str| p.iter().find(|x| x.id == id).map_or(-1.0, |x| x.share);
         assert_eq!(share("runner"), 1.0);
         assert_eq!(share("primary"), 1.0);
         assert_eq!(share("subagent"), 1.0);
-        assert!((share("cargo") - 0.5).abs() < 1e-9);
-        assert_eq!(share("bg"), 0.0);
-        // Tighter 8-core budget: runner (2) + primary (4) stay 100%; subagent slows to 2/4 (50%); tools & bg yield first.
+        assert!((share("cargo") - 3.96 / 8.0).abs() < 1e-9);
+        assert!((share("bg") - MIN_ACTIVE_SHARE).abs() < 1e-9);
+        // Tighter 8-core budget: runner (2) + primary (4) stay 100%; cargo (0.08) + bg (0.04)
+        // keep their liveness floor; subagent gets remaining 1.88 of 4 (47%).
         let p2 = plan(None, Some(8.0), &groups);
         let share2 = |id: &str| p2.iter().find(|x| x.id == id).map_or(-1.0, |x| x.share);
         assert_eq!(share2("runner"), 1.0);
         assert_eq!(share2("primary"), 1.0);
-        assert!((share2("subagent") - 0.5).abs() < 1e-9);
-        assert_eq!(share2("cargo"), 0.0);
+        assert!((share2("subagent") - 1.88 / 4.0).abs() < 1e-9);
+        assert!((share2("cargo") - MIN_ACTIVE_SHARE).abs() < 1e-9);
+        assert!((share2("bg") - MIN_ACTIVE_SHARE).abs() < 1e-9);
     }
 
     /// A group held to `share` percent of a `cycle_us` cycle, followed by its due times alone for
@@ -303,9 +323,9 @@ mod tests {
     }
 
     #[test]
-    fn g11_a_share_of_zero_never_runs_and_is_never_due() {
+    fn g11_a_share_of_zero_wakes_on_cycle_watchdog_and_never_sleeps_forever() {
         let mut duty = Duty::default();
-        assert_eq!(duty.phase("a", 0, 5, 1000), Phase { runs: false, next_us: None });
+        assert_eq!(duty.phase("a", 0, 5, 1000), Phase { runs: false, next_us: Some(1005) });
     }
 
     #[test]
@@ -432,23 +452,28 @@ mod tests {
             let got = |r: &Running| p.iter().find(|x| x.id == r.id).map_or(0.0, |x| x.share * r.demand_bps);
             let exempt = |r: &Running| r.protected || r.class == Class::Runner || r.demand_bps <= 0.0;
             let exempt_sum: f64 = gs.iter().filter(|r| exempt(r)).map(|r| r.demand_bps).sum();
+            let floor_sum: f64 = gs.iter().filter(|r| !exempt(r)).map(|r| r.demand_bps * MIN_ACTIVE_SHARE).sum();
             let paced_sum: f64 = gs.iter().filter(|r| !exempt(r)).map(&got).sum();
             let total: f64 = gs.iter().map(|r| r.demand_bps).sum();
             if total > budget {
-                prop_assert!(paced_sum <= (budget - exempt_sum).max(0.0) + 1e-3);
+                prop_assert!(paced_sum <= (budget - exempt_sum).max(0.0).max(floor_sum) + 1e-3);
             }
             for r in gs.iter().filter(|r| exempt(r)) {
                 prop_assert_eq!(p.iter().find(|x| x.id == r.id).map(|x| x.share), Some(1.0));
             }
-            // Within a class, one held back gets at least what any other in it gets.
+            // Every active non-exempt group gets at least MIN_ACTIVE_SHARE (zero starvation).
             for a in gs.iter().filter(|r| !exempt(r)) {
+                let s = p.iter().find(|x| x.id == a.id).map_or(0.0, |x| x.share);
+                prop_assert!(s >= MIN_ACTIVE_SHARE - 1e-12, "{} starved to {s}", a.id);
                 if got(a) + 1e-3 < a.demand_bps {
+                    let extra_a = got(a) - a.demand_bps * MIN_ACTIVE_SHARE;
                     for b in gs.iter().filter(|r| !exempt(r) && r.class == a.class) {
-                        prop_assert!(got(a) + 1e-3 >= got(b), "{} {} vs {} {}", a.id, got(a), b.id, got(b));
+                        let extra_b = got(b) - b.demand_bps * MIN_ACTIVE_SHARE;
+                        prop_assert!(extra_a + 1e-3 >= extra_b, "{} {} vs {} {}", a.id, extra_a, b.id, extra_b);
                     }
-                    // A lower class gets something only when this one is whole.
+                    // A lower class gets above its liveness floor only when this one is whole.
                     for b in gs.iter().filter(|r| !exempt(r) && r.class < a.class) {
-                        prop_assert!(got(b) <= 1e-3);
+                        prop_assert!(got(b) <= b.demand_bps * MIN_ACTIVE_SHARE + 1e-3);
                     }
                 }
             }

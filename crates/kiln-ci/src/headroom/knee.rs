@@ -8,6 +8,10 @@
 
 use serde::{Deserialize, Serialize};
 
+/// EWMA smoothing factor for cut-to-effect lag (RFC 6298 §2.3, SRTT α = 1/8): adapts to the
+/// machine's current responsiveness instead of trapping `hold_us` at a lifetime maximum for hours.
+const LAG_ALPHA: f64 = 0.125;
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Knee {
     /// The highest write rate (bytes a second) held calm in this regime.
@@ -28,8 +32,11 @@ pub struct Knee {
     held_last: Option<u64>,
     /// When the last cut was made, to time how long it takes to show.
     cut_at: Option<u64>,
-    /// The longest a cut has taken to show (µs): from the cut to the first probe after it that
-    /// answered faster than the one before, however long the rest takes to drain.
+    /// Whether the current cut's lag has already been folded into `lag_us`.
+    #[serde(skip)]
+    cut_shown: bool,
+    /// Decayed (RFC 6298 §2.3 EWMA) time a cut takes to show (µs): from the cut to the first probe
+    /// after it that answered faster than the one before, or alarm clear.
     pub lag_us: Option<f64>,
 }
 
@@ -37,17 +44,17 @@ impl Knee {
     /// An alarm began with `delivered` bytes a second being written: that rate is unsafe. With
     /// `drain` (the level that empties what's queued in time, where the machine's capacity is
     /// known) below it, the budget drops to that; else to the highest rate held calm below it, or
-    /// to half of it when there's none. `least` is the least a cut can change of this resource on
-    /// this machine (below it kiln's work can't be what slows a target; and from zero a budget
-    /// raised by doubling never comes back): a pacer's step of what the machine has, the
-    /// engine's `least` (LB05: replaced 1 MB/s and 1 core).
+    /// to half of it when there's none. `least` is the derived non-zero minimum budget floor (one
+    /// pacer step of machine capacity, `capacity / SHARE_STEPS`): `budget` never collapses to
+    /// `0.0`.
     pub fn alarm(&mut self, now_us: u64, delivered: f64, drain: Option<f64>, unit: Unit, least: f64) -> String {
         let r = delivered.max(0.0);
         if r <= 0.0 {
             // Trouble with none of it in use: nothing of kiln's to cut, and no level learned.
             return format!("{} not cut: none in use when trouble began", unit.what());
         }
-        if r < least {
+        let floor = least.max(f64::MIN_POSITIVE);
+        if r < floor {
             // Too little in use to cause it (`least`): cutting it would only stop kiln's
             // work. On 2026-11-05 a Mac's agents used about 0.01 cores and a few kB/s between them,
             // and one slow fsync cut them to 0.0 cores, which stopped every one of them.
@@ -63,15 +70,15 @@ impl Knee {
             // What held calm before doesn't now: the machine got slower under us.
             self.safe = None;
         }
-        let drained = drain.filter(|d| *d < r).map(|d| d.max(0.0));
-        // Never below the least that's worth cutting to, unless the disks' known capacity says
-        // what drains the queue (where kiln's writers may be stopped on purpose).
-        let to = drained.unwrap_or_else(|| self.safe.unwrap_or(r / 2.0).max(least));
+        // Guarantee a derived non-zero minimum budget floor (`floor`): never collapse to 0.0.
+        let drained = drain.filter(|d| *d < r).map(|d| d.max(floor));
+        let to = drained.unwrap_or_else(|| self.safe.unwrap_or(r / 2.0).max(floor)).max(floor);
         self.budget = Some(to);
         self.held_since = None;
         self.held_area = 0.0;
         self.held_last = None;
         self.cut_at = Some(now_us);
+        self.cut_shown = false;
         let why = if drained.is_some() { ", what drains the queue within the tolerance".to_owned() } else { self.safe.map(|s| format!(", {} held calm before", unit.fmt(s))).unwrap_or_default() };
         format!("{} cut to {}: trouble began at {}{why}", unit.what(), unit.fmt(to), unit.fmt(r))
     }
@@ -88,11 +95,18 @@ impl Knee {
         Some(self.alarm(now_us, delivered, drain, unit, least))
     }
 
-    /// The last cut showed (trouble began to drain): how long that took is noted.
+    /// The last cut showed (trouble began to drain): fold how long that took into the decayed
+    /// cut-to-effect lag (RFC 6298 §2.3 EWMA, α = 1/8) at most once per cut.
     pub fn shown(&mut self, now_us: u64) {
-        if let Some(c) = self.cut_at {
+        if let Some(c) = self.cut_at
+            && !self.cut_shown
+        {
             let took = now_us.saturating_sub(c) as f64;
-            self.lag_us = Some(self.lag_us.map_or(took, |l| l.max(took)));
+            self.lag_us = Some(match self.lag_us {
+                None => took,
+                Some(prev) => (1.0 - LAG_ALPHA) * prev + LAG_ALPHA * took,
+            });
+            self.cut_shown = true;
         }
     }
 
@@ -101,15 +115,25 @@ impl Knee {
         self.cut_at.is_some()
     }
 
-    /// The alarm cleared; a cut not yet shown shows now at the latest.
+    /// The alarm cleared; a cut not yet shown shows now at the latest so fast recoveries decay lag.
     pub fn clear(&mut self, now_us: u64) {
-        if self.cut_at.is_some() && self.lag_us.is_none() {
+        if self.cut_at.is_some() {
             self.shown(now_us);
         }
         self.cut_at = None;
+        self.cut_shown = false;
     }
 
     /// Calm now (see [`Calm`]). Says what it raised the budget to, when it did.
+    ///
+    /// Guards against all three recovery dead-ends:
+    /// 1. `safe == 0.0` / `budget == 0.0`: steps by at least `resolution` so recovery never stalls
+    ///    at `0.0 * 2.0 == 0.0`.
+    /// 2. `cap <= 0.0` (e.g. `others >= capacity` during calm): ignores non-positive caps so calm
+    ///    recovery is never pinned at zero.
+    /// 3. `!limited` (load dropped below a stale low budget): relaxes the budget upward after each
+    ///    calm `hold_us` span (without claiming untested rates as `safe`) and lifts the budget to
+    ///    `None` once calm holds without an active unsafe bound.
     pub fn calm(&mut self, now_us: u64, c: Calm, unit: Unit) -> Option<String> {
         let Calm { delivered, limited, hold_us, resolution, cap } = c;
         let since = *self.held_since.get_or_insert(now_us);
@@ -128,27 +152,70 @@ impl Knee {
         if held > 0.0 {
             self.safe = Some(self.safe.map_or(held, |s| s.max(held)));
         }
+        let step = resolution.max(self.budget.unwrap_or(0.0) / super::pace::SHARE_STEPS).max(f64::MIN_POSITIVE);
         // Held calm at the bound (as near it as the pacer goes): the bound was wrong.
-        let disproved = self.unsafe_at.is_some_and(|u| self.safe.is_some_and(|s| s + resolution >= u));
+        let disproved = self.unsafe_at.is_some_and(|u| self.safe.is_some_and(|s| s + step >= u));
         if disproved {
             // The next bound up, if an alarm ever began above what held.
-            let held = self.safe.unwrap_or_default() + resolution;
-            self.above.retain(|u| *u > held);
+            let held_bound = self.safe.unwrap_or_default() + step;
+            self.above.retain(|u| *u > held_bound);
             self.above.sort_by(f64::total_cmp);
             self.unsafe_at = (!self.above.is_empty()).then(|| self.above.remove(0));
         }
         self.held_since = Some(now_us);
         self.held_area = 0.0;
         let budget = self.budget?;
+        let cap = cap.filter(|c| c.is_finite() && *c > 0.0);
         if !limited {
-            return None;
+            // Only relax when actual usage is genuinely below half the budget (idle or light load),
+            // never while active load is running right against the budget ceiling.
+            if held >= budget / 2.0 {
+                return None;
+            }
+            // Work dropped well below a stale budget and stayed calm for a full `hold_us` span:
+            // relax the cap gradually rather than staying permanently trapped at a low budget.
+            let target = match self.unsafe_at {
+                Some(u) if u > budget + 2.0 * step => (budget + u) / 2.0,
+                Some(u) if u > budget => {
+                    self.unsafe_at = (!self.above.is_empty()).then(|| {
+                        self.above.sort_by(f64::total_cmp);
+                        self.above.remove(0)
+                    });
+                    u
+                }
+                _ => {
+                    if let Some(c) = cap {
+                        if budget >= c {
+                            return None;
+                        }
+                        let doubled = (budget * 2.0).max(budget + step);
+                        if doubled >= c && self.unsafe_at.is_none() {
+                            self.budget = None;
+                            return Some(format!("{} limit lifted after calm idle period", unit.what()));
+                        }
+                        doubled.min(c)
+                    } else if held <= 0.0 {
+                        self.unsafe_at = None;
+                        self.budget = None;
+                        return Some(format!("{} limit lifted after calm idle period", unit.what()));
+                    } else {
+                        (budget * 2.0).max(budget + step)
+                    }
+                }
+            };
+            let to = cap.map_or(target, |c| target.min(c));
+            if to <= budget {
+                return None;
+            }
+            self.budget = Some(to);
+            return Some(format!("{} relaxed to {} after calm period", unit.what(), unit.fmt(to)));
         }
         let safe = self.safe.unwrap_or(budget).max(budget);
         let to = match self.unsafe_at {
             // Finer than the pacer can apply: try the bound itself.
-            Some(u) if u - safe <= 2.0 * resolution => u,
+            Some(u) if u - safe <= 2.0 * step => u,
             Some(u) => (safe + u) / 2.0,
-            None => safe * 2.0,
+            None => (safe * 2.0).max(safe + step),
         };
         let to = cap.map_or(to, |c| to.min(c));
         if to <= budget {
@@ -169,11 +236,9 @@ impl Knee {
         }
     }
 
-    /// A new regime: what was learned about this machine's rates no longer holds.
+    /// A new regime: what was learned about this machine's rates and lag no longer holds.
     pub fn regime(&mut self) {
-        let lag = self.lag_us;
-        *self = Knee { lag_us: lag, ..Knee::default() };
-        self.above.clear();
+        *self = Knee::default();
     }
 }
 
@@ -263,17 +328,65 @@ mod tests {
     }
 
     #[test]
-    fn work_under_the_budget_never_raises_it_and_a_new_regime_forgets() {
+    fn idle_under_stale_budget_relaxes_and_new_regime_forgets_lag() {
         let mut k = Knee::default();
         k.alarm(0, 400e6, None, Unit::Writes, LEAST);
         assert_eq!(k.budget, Some(200e6));
-        assert_eq!(k.calm(5_000_000, Calm { delivered: 50e6, limited: false, hold_us: 1e6, resolution: 0.5e6, cap: None }, Unit::Writes), None);
-        assert_eq!(k.calm(7_000_000, Calm { delivered: 50e6, limited: false, hold_us: 1e6, resolution: 0.5e6, cap: None }, Unit::Writes), None);
+        // Active load running near the budget (`held >= budget / 2`, `!limited`) does not lift prematurely.
+        assert_eq!(k.calm(5_000_000, Calm { delivered: 150e6, limited: false, hold_us: 1e6, resolution: 0.5e6, cap: None }, Unit::Writes), None);
+        assert_eq!(k.calm(7_000_000, Calm { delivered: 150e6, limited: false, hold_us: 1e6, resolution: 0.5e6, cap: None }, Unit::Writes), None);
         assert_eq!(k.budget, Some(200e6));
+        // Once genuinely idle/light below half the budget for a full `hold_us`, stale budget relaxes.
+        assert!(k.calm(9_000_000, Calm { delivered: 0.0, limited: false, hold_us: 1e6, resolution: 0.5e6, cap: None }, Unit::Writes).is_some());
+        assert!(k.budget.is_some_and(|b| b > 200e6), "{k:?}");
         k.clear(1_500_000);
         assert_eq!(k.lag_us, Some(1.5e6));
         k.regime();
-        assert_eq!((k.budget, k.safe, k.unsafe_at, k.lag_us), (None, None, None, Some(1.5e6)));
+        assert_eq!((k.budget, k.safe, k.unsafe_at, k.lag_us), (None, None, None, None));
+    }
+
+    #[test]
+    fn knee_never_collapses_to_zero_recovers_from_all_three_traps_and_decays_lag() {
+        // 1. Non-zero minimum budget floor even when drain == 0.0.
+        let mut k = Knee::default();
+        k.alarm(0, 500e6, Some(0.0), Unit::Writes, LEAST);
+        assert_eq!(k.budget, Some(LEAST), "budget must never collapse to 0.0");
+
+        // 2. Trap 1: `safe == 0.0` and `budget == 0.0` escapes via `resolution`.
+        let mut t1 = Knee { safe: Some(0.0), budget: Some(0.0), ..Knee::default() };
+        t1.calm(0, Calm { delivered: 0.0, limited: true, hold_us: 1e6, resolution: 5e6, cap: None }, Unit::Writes);
+        t1.calm(2_000_000, Calm { delivered: 0.0, limited: true, hold_us: 1e6, resolution: 5e6, cap: None }, Unit::Writes);
+        assert!(t1.budget.is_some_and(|b| b >= 5e6), "trapped at safe=0/budget=0: {t1:?}");
+
+        // 3. Trap 2: non-positive `cap` (`others >= capacity`) does not pin recovery to 0.
+        let mut t2 = Knee { safe: Some(10e6), budget: Some(10e6), ..Knee::default() };
+        t2.calm(0, Calm { delivered: 10e6, limited: true, hold_us: 1e6, resolution: 1e6, cap: Some(-50e6) }, Unit::Writes);
+        t2.calm(2_000_000, Calm { delivered: 10e6, limited: true, hold_us: 1e6, resolution: 1e6, cap: Some(-50e6) }, Unit::Writes);
+        assert!(t2.budget.is_some_and(|b| b > 10e6), "trapped by non-positive cap: {t2:?}");
+
+        // 4. Trap 3: `!limited` idle machine relaxes stale cap and lifts it to None.
+        let mut t3 = Knee { budget: Some(20e6), unsafe_at: Some(40e6), ..Knee::default() };
+        let mut now = 0u64;
+        for _ in 0..16 {
+            now += 2_000_000;
+            t3.calm(now, Calm { delivered: 0.0, limited: false, hold_us: 1e6, resolution: 2e6, cap: None }, Unit::Writes);
+        }
+        assert_eq!(t3.budget, None, "stale !limited budget never lifted: {t3:?}");
+
+        // 5. EWMA lag decays after fast recoveries instead of staying stuck at a 221s lifetime max.
+        let mut lag_k = Knee::default();
+        lag_k.alarm(0, 500e6, None, Unit::Writes, LEAST);
+        lag_k.shown(221_000_000);
+        lag_k.clear(221_000_000);
+        assert_eq!(lag_k.lag_us, Some(221e6));
+        let mut t = 300_000_000u64;
+        for _ in 0..30 {
+            lag_k.alarm(t, 500e6, None, Unit::Writes, LEAST);
+            t += 500_000;
+            lag_k.clear(t);
+            t += 1_000_000;
+        }
+        assert!(lag_k.lag_us.is_some_and(|l| l < 10e6), "lag failed to decay via EWMA: {:?}", lag_k.lag_us);
     }
 
     #[test]

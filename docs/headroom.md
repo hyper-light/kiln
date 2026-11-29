@@ -46,23 +46,37 @@ Each target is probed on a thread of its own, at an interval the engine derives;
 counts while it hangs.
 
 **Detection.** A CUSUM on each target's log-latency against its calm, looking for a shift toward
-its tolerance, calibrated on the machine's own record against the false-alarm budget. A sample at
-the tolerance is harm, at once. A target that comes first (`kiln server delay`,
-[priority.md](priority.md)) is in trouble once it rises past what's calm: a second CUSUM, its
-reference half calm's standard deviation above calm's mean, calibrated the same way. Its alarm
-holds until it's back within calm's noise, and calm is learned only from what was measured with
-nothing of kiln's paced and no alarm that cut it.
+its tolerance, calibrated on the machine's own record against the false-alarm budget. On a cold
+start (zero recorded excursions) both the upward alarm threshold and downward regime-reset
+threshold are `INFINITY`, so a first blip never alarms or wipes calm calibration; once calibrated,
+the shift reference is `max(tolerance / e, sqrt(calm * tolerance))` (the geometric mean of a
+uniform queue ramp to tolerance: ~368 ms for a 1 s tolerance on NVMe), ignoring routine
+`cargo build` writeback far below tolerance. A sample at the tolerance is harm, at once. A target
+that comes first (`kiln server delay`, [priority.md](priority.md)) is in trouble once it rises
+past what's calm: a second CUSUM, its reference `max(spread / 2, ln((calm + tol / 100) / calm))`
+capped at half the tolerance span so sub-millisecond quiet jitter cannot trigger spurious CPU
+cuts, calibrated the same way. Its alarm holds until it's back within calm's noise, and calm is
+learned only from what was measured with nothing of kiln's paced and no alarm that cut it.
 
 **Budgets.** For kiln's own work, a budget of writes a second and one of CPU cores, each bisected
-between the highest level held calm and the lowest level trouble began at. Where the system says
-what its disks write (Linux), what they delivered while trouble last showed is all they take, and
-the write budget is never raised past it less what others write.
+between the highest level held calm and the lowest level trouble began at, with a derived non-zero
+minimum budget floor (`least = max(sync_bytes / tol, …)` / `1 / SHARE_STEPS`) so a single sample
+never collapses either budget to zero (initial cuts cap by observed capacity and halve; deeper
+cuts require sustained harm). Where the system says what its disks write (Linux `/proc/diskstats`,
+macOS IOKit `IOBlockStorageDriver` `Statistics`, Windows `IOCTL_DISK_PERFORMANCE`), what they
+delivered while trouble last showed is all they take, and the write budget is never raised past it
+less what others write. Cut-response lag uses an RFC 6298 §2.3 EWMA (`α = 1/8`) rather than a
+lifetime maximum so recovery never stalls for hours, and `calm()` always recovers cleanly from
+`safe == 0`, non-positive capacity caps, and idle un-limited budgets.
 
 **Cutting only what's short.** kiln's CPU is cut for trouble only while the CPU is short: no core
-of the machine idle to within the pacer's step (all processes counted), or a target in trouble
-measures how late work is scheduled itself (the server's delay). With cores idle, cutting kiln's
-CPU can't speed a disk's probe or a harness up. On 2026-11-05 a Mac's agents were held to 1 core of
-18, with 8 idle, for an fsync that slowed.
+of the machine idle to within the pacer's step (all processes counted) AND an active non-passive
+target is harmed (passive `agent messages` waits, 99% `cargo build` with healthy targets, and
+`cpu_idle == None` never blindly slash CPU), or a target in trouble measures how late work is
+scheduled itself (`first`: the server's delay). `not_kiln` undo-cut applies across ALL target
+classes when cutting kiln fails to improve harm. With cores idle, cutting kiln's CPU can't speed a
+disk's probe or a harness up. On 2026-11-05 a Mac's agents were held to 1 core of 18, with 8 idle,
+for an fsync that slowed.
 
 **Agent messages.** Whether messages get through to the runner's agents is a target too, kiln's
 own on every runner (`headroom/messages.rs`), and the same for every harness: Claude Code, Codex,
@@ -88,69 +102,53 @@ included, and nothing sent to them arrived.
 
 **Holding.** Writes and CPU aren't held for: the pacer shares the budgets among what runs, from
 the first moment it runs, so holding work it could slow would protect nothing and only delay it.
-Memory can't be slowed: a session's next turn, a turn kiln continues after a restart, or a goal
-starts when its learned peak memory fits what's free (Linux's `MemAvailable`; on macOS the free
-pages and the inactive ones beyond what the compressor holds, the room kiln's balancer places by,
-docs/needs.md), highest response ratio first, with
-conservative backfilling, so short work goes first and nothing starves. It waits in kiln's queue
-and goes the moment the engine lets it (held sessions are woken; nothing polls). A message a
-person sends "now" never waits.
+Memory can't be slowed: historical `peak_mem` decays via RFC 6298 §2.3 EWMA (`α = 1/8`) so stale
+`cargo build` spikes do not linger, cold-start reservations expire automatically on a bounded
+horizon instead of leaking `u64::MAX`, and interactive conversation turns (`Agent` / `Subagent`)
+are never held indefinitely when memory is free (`mem_free > 0`). Direct messages from a person
+(`Class::Runner`) and all conversation, MCP, tunnel, and update HTTP/WebSocket endpoints are never
+held by headroom or shed with HTTP 503.
 
-**Pacing.** When running work wants more than a budget, the budget is water-filled class by class,
-max-min fair within a class, and each group runs that share of every period (`cgroup.freeze`):
-only for the resource that's short. Each group has a place of its own in a cycle, stopped for the
-first part of it and running for its share at the end, and the pacer wakes at each group's next
-switch, a due time for that group alone (`kiln_ci::headroom::pace::Duty`), or when told of new
-shares: nothing looks on a clock, and there's no credit to catch up after a stall. A share above
-zero always runs, and every cycle holds exactly its share (a 5 ms period, which a fast disk's probe
-asks for, once gave every share under a fifth no time at all). A cycle is the fastest probe's
-interval, and never shorter than a hundred of the actuator's switches take to take effect, as
-measured (RFC 6298's estimator on how late each switch came): so the shortest slice, a step, is as
-long as a switch, and a late switch costs at most a step. A group's CPU and writes are measured over
-at least a hundred ticks of the machine's CPU counters (`sysconf(_SC_CLK_TCK)`: 1 s where it's 100),
-so each CPU's idle time is read to within a pacer's step, and the engine is told the part of that
-time the group was let run, not the share it was given. Groups are each agent session's cgroup, each CI
-job's (a leg's microVM's among them; a job a person paused is the pause's alone, neither stopped nor
-let go on by the pacer), and, with `escapes` on, the user's transient units (`systemd-run --user`:
-agents' builds). Those units are paced only by the machine's installed runner: the one its supervisor started (its parent is
-the process serving the supervisor's control socket it was given), holding `$XDG_RUNTIME_DIR/kiln-headroom-escapes.lock`
-(tried again until held, so a runner that took over from another takes it once that one is gone).
-A runner a test or a person started paces its own sessions and jobs only. Units kiln itself runs in, units
-the desktop starts for a person (`app-…`, `dbus-…`, `xdg-…`) and kiln's guards
-(`kiln-headroom-guard-…`) are never paced, and neither is anything someone else froze: a cgroup
-already frozen when headroom would stop it is left as it is, and never thawed by headroom. Legs
-and agents also run below the server where the machine lets kiln say so
-([priority.md](priority.md)): the scheduler puts the server first before the pacer has to.
-
-On macOS and Windows a group is each agent session's processes as kiln holds them (followed fork
-by fork on macOS, its job object on Windows), metered process by process (CPU time, bytes
-written, resident memory: `sysinfo`) and stopped process by process: SIGSTOP and SIGCONT on
-macOS, every thread suspended and resumed on Windows. A process an agent starts while its group
-is stopped runs until the next stop; one someone else stopped (macOS) is left alone, and on
-Windows each suspension is undone by one resume, so only kiln's own are. Neither system says what
-its disks write in all, so `delivered_bps` is unknown there: budgets are measured on kiln's own
-work either way.
+**Pacing (zero permanent freeze).** When running work wants more than a budget, the budget is
+water-filled class by class, max-min fair within a class, reserving `MIN_ACTIVE_SHARE` (`1%`) for
+every active non-exempt group so NO active class is ever starved to `share == 0.0`. Demand updates
+for paced groups use precision-weighted smoothing `(1 - s) * prev + used` (never dividing by tiny
+`s`), and paced groups dropping to idle always clear demand and trigger share recomputation.
+Automatic pacing NEVER escalates to a hard freeze (`Duty::phase` always returns a finite wake
+deadline and `pace::run` enforces a mandatory one-cycle watchdog auto-thaw for every `share > 0`
+group). Interactive harness PIDs, desktop apps (`app-…`, `dbus-…`, `xdg-…`), kiln's guards, and
+sibling kiln/MCP systemd units are NEVER frozen on any OS:
+- **Linux:** Prefers smooth `cpu.max` quotas; when `cpu.max` is absent in a delegated cgroup,
+  degrades to `nice` (`PRIO_MAX = 19`) on non-harness PIDs instead of `cgroup.freeze`. Startup and
+  guard recovery auto-thaw stale frozen kiln-owned cgroups (`kiln-agents/*`, dead `kiln-jobs-*`).
+- **macOS (`arm64`):** Only child tool groups (`tools:<session>`, strictly excluding the harness
+  PID) and `run-*` commands are paced via short-cycle `SIGSTOP`/`SIGCONT`; `Proc::alive()` tolerates
+  ±2 s NTP/sleep start-time skew with executable-name matching so `SIGCONT` is never skipped;
+  startup auto-resumes stopped kiln-owned PIDs; real disk write rates (`delivered_bps`) come from
+  IOKit `IOBlockStorageDriver` `Statistics`.
+- **Windows (`amd64`/`arm64`):** Uses nested child-tool Job Objects (`Local\kiln-tools-<session>`)
+  for `JOB_OBJECT_CPU_RATE_CONTROL_HARD_CAP` so interactive harness PIDs are never capped or
+  suspended; cross-process guard release opens `Local\kiln-agent-<session>` / `Local\kiln-tools-<session>`
+  via `OpenJobObjectW`; process-exit waiting uses `WaitForSingleObject`; real disk write rates and
+  busy times come from `IOCTL_DISK_PERFORMANCE`.
 
 **Failing safe.** Nothing stays stopped once what stopped it is gone, however it goes (killed,
 crashed, its unit restarted, replaced by a build without headroom). Every pacer has a guard, `kiln
-headroom-guard`, a small process of its own: under a user manager the installed runner's guard
-runs in a scope of its own (`kiln-headroom-guard-<pid>-<start>.scope`, which a restart of the
-runner's unit leaves running); elsewhere it runs in a process group of its own, and on Windows
-outside the runner's job where the job allows. The pacer stops nothing until its guard says it
-runs, and tells it everything it may stop (a cgroup's folder; a process by its id and start on
-macOS and Windows) before stopping any of it. The guard keeps the last list whole; once the
-pacer's end of its input closes, which the system does however the pacer ends, the guard starts
-it all again and goes, and so it does once its pacer ends with that end held open elsewhere (a
-process the pacer left): it waits on its pacer's end, the kernel's word (a pidfd on Linux, kqueue's
-`NOTE_EXIT` on macOS; on Windows the pacer's end of the pipe is its alone). Each pacer also keeps its
-list in `<state>/headroom/paced/<pid>-<start>.json`: a pacer releases every record whose pacer and
-guard have both ended, as it starts and each time a record appears or the pacer or guard of one ends
-(inotify and pidfds on Linux, kqueue on macOS; and, as it starts, the single `paced.json` older
-builds kept). A guard that ends while its pacer runs takes nothing with it: the
-pacer starts everything again itself and stops nothing until a guard runs again. What was
-learned is kept in `<state>/headroom/learned.json`. Headroom runs on its own threads, from
-settings it kept, with the server away. How many agent sessions a machine has at work at once is
-the agent limit's (`docs/agents.md`), not headroom's.
+headroom-guard`, placed to outlive it (in a systemd user scope on Linux, its own process group on
+Unix, breakaway job on Windows). Every stop, quota, job-cap, or `runner::freeze` (`cgroup`,
+`pgid:`, `ntpid:`) record is fsynced with its parent directory to `<state>/headroom/paced/` before
+stopping anything. When the pacer ends (`pidfd` on Linux, `kqueue` `NOTE_EXIT` on macOS,
+`WaitForSingleObject` on Windows) or stdin closes, the guard drains any buffered pipe lists, merges
+EVERY key from both the pipe and the fsynced record (never filtering only `cpumax2:`), skips
+release only if both the owner and a different live guard own the record (tolerating ±2 s start
+skew), releases EVERY key, and ONLY THEN deletes the record.
+
+**Headroom → Load Balancer.** On every engine step, `crates/kiln/src/headroom` publishes a
+lock-free atomic `Pressure` snapshot (alarm state, write/CPU pressure permille, active budgets and
+learned knees). `sense::health` and `reach::place` read it directly with zero locks so a runner
+under real headroom pressure immediately advertises reduced room and elevated `slowness` in its
+`FastWord` and offers hint—triggering same-OS + same-arch peer redirection (`kiln_ci::place::redirect`)
+without waiting for OS PSI stalls.
 
 **A person's pause.** A session a person paused (`Command::Pause`, `docs/agents.md`, "What a
 person does with an agent's subagents") has its group held at share 0 on every pass, paced or not:

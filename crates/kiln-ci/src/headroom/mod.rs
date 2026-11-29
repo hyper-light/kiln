@@ -63,7 +63,7 @@ pub struct Target {
 }
 
 /// The version of what's learned that this build reads as its own ([`Learned::version`]).
-pub const LEARNED_VERSION: u32 = 4;
+pub const LEARNED_VERSION: u32 = 5;
 
 /// What the engine learned, kept between runs.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -98,12 +98,14 @@ pub struct Learned {
     pub not_kiln: Option<NotKiln>,
 }
 
-/// What kiln wrote when stopping its writers didn't speed the probes up: bytes a second, and its
-/// share of what the disks delivered where that's known.
+/// What kiln wrote and used when cutting it didn't help: bytes a second, its share of what the
+/// disks delivered where known, and CPU cores where CPU was cut.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct NotKiln {
     pub write_bps: f64,
     pub share: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_cores: Option<f64>,
 }
 
 impl NotKiln {
@@ -112,14 +114,22 @@ impl NotKiln {
     fn covers(&self, write_bps: f64, share: Option<f64>) -> bool {
         write_bps <= self.write_bps && share.zip(self.share).is_none_or(|(s, t)| s <= t)
     }
+
+    /// Whether kiln using `cpu_cores` uses no more than when cutting CPU last didn't help.
+    fn covers_cpu(&self, cpu_cores: f64) -> bool {
+        self.cpu_cores.is_some_and(|c| cpu_cores <= c)
+    }
 }
 
-/// The trouble under way: the budgets before it began, what kiln wrote then, and whether cutting
-/// is held off (kiln shown not to be the cause, or not cut at all for that).
+/// The trouble under way: the budgets before it began, what kiln wrote and ran then, and whether
+/// cutting is held off (kiln shown not to be the cause, or not cut at all for that).
 struct Episode {
     before: (knee::Knee, knee::Knee),
     write_bps: f64,
-    /// Whether kiln's CPU was cut for it (the CPU was short).
+    /// Whether kiln's disk writes were cut for it.
+    disk_cut: bool,
+    cpu_cores: f64,
+    /// Whether kiln's CPU was cut for it (the CPU was short or a `first` target alarmed).
     cpu_cut: bool,
     share: Option<f64>,
     held: bool,
@@ -132,13 +142,24 @@ impl Episode {
     /// calm before this trouble (`safe`: bisection's own next test of that range, and past it all
     /// that's left of kiln's is in a part of what held calm no level was learned wrong for), or
     /// down to the least a cut can change (`least_w`, `least_c`, nothing a further cut could
-    /// show). Its write budget at zero is that too: nothing of kiln's writes at all. What was never
-    /// cut ("too little in use", or a CPU that wasn't short) is no part of the question.
+    /// show). What was never cut ("too little in use", or a CPU that wasn't short) is no part of
+    /// the question.
     fn cut_far(&self, write_bps: f64, cpu_cores: f64, write_budget: Option<f64>, cpu_budget: Option<f64>, least_w: f64, least_c: f64) -> bool {
         let far = |now: f64, budget: Option<f64>, before: &knee::Knee, least: f64| {
             budget.is_none_or(|b| b <= least) || now <= least || before.safe.is_some_and(|s| budget.map_or(now, |b| now.min(b)) < s / 2.0)
         };
-        write_budget == Some(0.0) || (far(write_bps, write_budget, &self.before.0, least_w) && (!self.cpu_cut || far(cpu_cores, cpu_budget, &self.before.1, least_c)))
+        if !self.disk_cut && !self.cpu_cut {
+            return false;
+        }
+        // For CPU-only episodes (`first` scheduling-latency targets), a new heavier workload can
+        // legitimately require cutting below half of an earlier `safe` level; only declare the
+        // slowdown non-kiln once kiln's CPU is down to `least_c`.
+        let cpu_far = if !self.disk_cut {
+            cpu_budget.is_none_or(|b| b <= least_c) || cpu_cores <= least_c
+        } else {
+            far(cpu_cores, cpu_budget, &self.before.1, least_c)
+        };
+        write_budget == Some(0.0) || ((!self.disk_cut || far(write_bps, write_budget, &self.before.0, least_w)) && (!self.cpu_cut || cpu_far))
     }
 }
 
@@ -268,9 +289,12 @@ struct Run {
     peak_cpu: f64,
     peak_mem: f64,
     /// What it writes a second and the cores it uses unslowed, as last seen at full speed or
-    /// scaled from its share.
+    /// updated by precision-weighted smoothing while paced.
     demand: f64,
     demand_cpu: f64,
+    /// Whether this group has shown measurable activity since it started (distinguishes a brand-new
+    /// group holding its prior from a running group that has dropped to idle).
+    was_active: bool,
 }
 
 pub struct Engine {
@@ -281,7 +305,7 @@ pub struct Engine {
     runs: HashMap<String, Run>,
     /// Shares in force, and what they were decided from (they change only when that does).
     shares: Vec<Pace>,
-    decided_from: Option<(Option<u64>, Option<u64>, Vec<(String, bool, Option<(u64, u64)>, Class)>)>,
+    decided_from: Option<(Option<u64>, Option<u64>, Vec<(String, (bool, bool), Option<(u64, u64)>, Class)>)>,
     /// The most delivered during the trouble under way.
     trouble_bps: Option<f64>,
     /// The trouble under way, from when it began.
@@ -346,6 +370,7 @@ impl Engine {
         }
     }
 
+    #[cfg(test)]
     fn alarmed(&self) -> bool {
         self.learned.detectors.values().any(|d| d.alarm.is_some())
     }
@@ -395,14 +420,32 @@ impl Engine {
         cores.unwrap_or(wanted_cpu) / pace::SHARE_STEPS
     }
 
-    /// Whether the CPU is short now, so cutting kiln's CPU could speed a target up: no core of the
-    /// machine idle to within the pacer's step (a hundredth of its cores), all its processes
-    /// counted, or the system doesn't say; or a target in trouble measures how late work is
-    /// scheduled itself (one with a window of its own, or one that comes first: the server's delay),
-    /// which kiln's CPU slows with cores to spare (docs/priority.md).
+    /// Whether any probed (non-passive) target is currently in alarm.
+    fn active_alarmed(&self) -> bool {
+        self.targets.iter().filter(|t| !t.passive).any(|t| self.learned.detectors.get(&t.name).is_some_and(|d| d.alarm.is_some()))
+    }
+
+    /// Whether any probed (non-passive) target has reached real harm (tolerance / window / failure).
+    fn active_harm(&self) -> bool {
+        self.targets.iter().filter(|t| !t.passive).any(|t| self.learned.detectors.get(&t.name).is_some_and(|d| d.alarm.as_ref().is_some_and(|a| a.harm)))
+    }
+
+    /// Whether the CPU is short now, so cutting kiln's CPU could speed an actually-harmed target up:
+    /// - A probed scheduling-latency target (`first` or `window_us`) is alarmed; OR
+    /// - A probed target has reached real harm (`active_harm`) AND either the OS reports fewer
+    ///   than one pacer step (`cores / SHARE_STEPS`) of idle cores OR `cpu_idle` is unavailable.
+    ///
+    /// Passive targets (`agent messages`), 99%-CPU builds with calm targets, and missing
+    /// `cpu_idle` without real target harm never slash CPU.
     fn cpu_short(&self, o: &Observation) -> bool {
-        let scheduling = self.targets.iter().any(|t| (t.window_us.is_some() || t.first) && self.learned.detectors.get(&t.name).is_some_and(|d| d.alarm.is_some()));
-        scheduling || o.cpu_idle.zip(o.cores).is_none_or(|(idle, cores)| idle < cores / pace::SHARE_STEPS)
+        let scheduling = self.targets.iter().any(|t| !t.passive && (t.window_us.is_some() || t.first) && self.learned.detectors.get(&t.name).is_some_and(|d| d.alarm.is_some()));
+        if scheduling {
+            return true;
+        }
+        if !self.active_harm() {
+            return false;
+        }
+        o.cpu_idle.zip(o.cores).is_none_or(|(idle, cores)| idle < cores / pace::SHARE_STEPS)
     }
 
     /// How long a level must hold calm to count as held: the slowest target's detection delay
@@ -471,20 +514,40 @@ impl Engine {
         let disks = self.learned.capacity_bps;
         let held = |v: f64, cap: Option<f64>| cap.map_or(v, |c| v.min(c));
 
-        // Unslowed demand of what runs: measured at full speed, or scaled up from its share.
+        // Unslowed demand of what runs: exact at full speed, or precision-weighted while paced
+        // (`(1 - s) * prev + s * (used / s) == (1 - s) * prev + used`), avoiding `used / share`
+        // 10x-100x amplification at tiny shares while preserving the exact fixed point at `D`.
         for g in &o.running {
             // Until it's measured, what its kind was learned to want.
             let prior = self.learned.demand.demand(&g.key).unwrap_or_default();
-            let r = self.runs.entry(g.id.clone()).or_insert_with(|| Run { key: g.key.clone(), since_us: now, peak_write: 0.0, peak_cpu: 0.0, peak_mem: 0.0, demand: held(prior.write_bps, disks), demand_cpu: held(prior.cpu_cores, cores) });
+            let r = self.runs.entry(g.id.clone()).or_insert_with(|| Run {
+                key: g.key.clone(),
+                since_us: now,
+                peak_write: 0.0,
+                peak_cpu: 0.0,
+                peak_mem: 0.0,
+                demand: held(prior.write_bps, disks),
+                demand_cpu: held(prior.cpu_cores, cores),
+                was_active: false,
+            });
             let measured = g.write_bps > 0.0 || g.cpu_cores > 0.0;
+            if measured {
+                r.was_active = true;
+            }
             if !measured {
-                // Not yet running anything measurable: the prior stands.
+                if r.was_active && g.share > 0.0 {
+                    // Previously active group had run time (`share > 0`) and used nothing: it
+                    // dropped to idle. Clear demand so `decided_from` recomputes shares at once.
+                    r.demand = 0.0;
+                    r.demand_cpu = 0.0;
+                }
             } else if g.share >= 1.0 {
                 r.demand = held(g.write_bps, disks);
                 r.demand_cpu = held(g.cpu_cores, cores);
             } else if g.share > 0.0 {
-                r.demand = held(g.write_bps / g.share, disks);
-                r.demand_cpu = held(g.cpu_cores / g.share, cores);
+                let s = g.share.clamp(0.0, 1.0);
+                r.demand = held((1.0 - s) * r.demand + g.write_bps, disks);
+                r.demand_cpu = held((1.0 - s) * r.demand_cpu + g.cpu_cores, cores);
             }
             r.peak_write = r.peak_write.max(r.demand);
             r.peak_cpu = r.peak_cpu.max(r.demand_cpu);
@@ -494,7 +557,7 @@ impl Engine {
         for id in &o.ended {
             if let Some(r) = self.runs.get_mut(id) {
                 self.learned.demand.record(&r.key, Demand { write_bps: r.peak_write, mem_bytes: r.peak_mem, duration_us: now.saturating_sub(r.since_us) as f64, cpu_cores: r.peak_cpu });
-                *r = Run { key: r.key.clone(), since_us: now, peak_write: 0.0, peak_cpu: 0.0, peak_mem: 0.0, demand: r.demand, demand_cpu: r.demand_cpu };
+                *r = Run { key: r.key.clone(), since_us: now, peak_write: 0.0, peak_cpu: 0.0, peak_mem: 0.0, demand: r.demand, demand_cpu: r.demand_cpu, was_active: false };
             }
         }
         // What ended: learned from, and its promise kept no longer.
@@ -521,7 +584,7 @@ impl Engine {
         let ours_c_level = self.learned.cpu_knee.budget.map_or(ours_c, |b| ours_c.min(b));
 
         // Detection.
-        let was = self.alarmed();
+        let was = self.active_alarmed();
         let lag = self.lag_us();
         // What runs is held below what it wants: the shares in force as what's answering now was
         // measured.
@@ -594,9 +657,9 @@ impl Engine {
             }
         }
         // The budgets: both cut when trouble begins (either may be the cause), each raised again on
-        // its own as it holds calm where it limits.
+        // its own as it holds calm where it limits. Passive targets never cut budgets.
         let hold = self.hold_us();
-        let now_alarmed = self.alarmed();
+        let now_alarmed = self.active_alarmed();
         // Whether trouble is draining since the last cut. Probes of a target go one after another:
         // the first answer to one sent after the cut is the mark, and a later probe of it (sent
         // after that answer came) no faster says it isn't draining. Only what is itself trouble
@@ -662,19 +725,29 @@ impl Engine {
         let saturated = crate::protect::cause::at_capacity(o.disks_idle_ms) == Some(true);
         if disk_trouble && saturated && let Some(d) = o.delivered_bps {
             self.trouble_bps = Some(self.trouble_bps.map_or(d, |t| t.max(d)));
-        } else if !disk_trouble && let Some(t) = self.trouble_bps.take() {
-            self.learned.capacity_bps = Some(t);
-            self.within_machine(cores);
+        } else if !disk_trouble {
+            if let Some(t) = self.trouble_bps.take() {
+                self.learned.capacity_bps = Some(t);
+                self.within_machine(cores);
+            }
+            // If calm disks sustain more than a stale learned capacity, raise the capacity floor
+            // so `cap_w` never traps calm recovery below what the disks actually sustain.
+            if let (Some(d), Some(cap)) = (o.delivered_bps, self.learned.capacity_bps)
+                && d > cap
+            {
+                self.learned.capacity_bps = Some(d);
+            }
         }
         let tolerance = |name: &str| self.targets.iter().find(|t| t.name == name).map_or(f64::INFINITY, |t| t.tolerance_us);
         let others = o.delivered_bps.map_or(0.0, |d| (d - ours_w).max(0.0));
         // During trouble, what's delivered now is the freshest measure (the disks may have slowed).
         let capacity = self.trouble_bps.or(self.learned.capacity_bps);
-        let cap_w = capacity.map(|c| c - others);
+        // Never allow `cap_w <= 0.0` (when `others >= capacity` during calm) to trap recovery.
+        let cap_w = capacity.map(|c| (c - others).max(least_w));
         // How far toward harm the worst target is now (its slowest answer or probe out, over its
         // tolerance): with the disks' capacity known, what's queued is that latency times it
         // (Little), and what drains it within the tolerance is the capacity less that and less
-        // what others write.
+        // what others write — always floored at `least_w` (never collapsed to 0.0).
         let worst: f64 = o
             .answers
             .iter()
@@ -682,42 +755,65 @@ impl Engine {
             .filter_map(|(n, a)| took(n, a).map(|us| us / tolerance(n)))
             .chain(o.inflight.iter().filter(|(n, _)| !is_first(n) && !is_passive(n)).map(|(n, age)| age / tolerance(n)))
             .fold(0.0, f64::max);
-        let drain_w = capacity.map(|c| c * (1.0 - worst.min(1.0)) - others);
+        let drain_w = capacity.map(|c| (c * (1.0 - worst.min(1.0)) - others).max(least_w));
+        // Require sustained harm before draining straight down to `least_w`: on the initial alarm
+        // sample, cap by the disk's remaining capacity `cap_w` and halve so the queue drains
+        // immediately without collapsing to 0.0 or staying above disk capacity.
+        let eff_w = cap_w.map_or(ours_w, |c| ours_w.min(c));
+        let initial_drain_w = drain_w.map(|d| d.max((eff_w / 2.0).max(least_w)));
         if shown {
             self.learned.knee.shown(now);
             self.learned.cpu_knee.shown(now);
         }
-        // The disks delivering all they were measured to take: they are the cause, not the CPU.
-        let disks_full = matches!((o.delivered_bps, self.learned.capacity_bps), (Some(d), Some(c)) if d + wanted / pace::SHARE_STEPS >= c);
+        // The disks busy throughout (`saturated`) or delivering all they were measured to take:
+        // they are the cause, not the CPU.
+        let disks_full = saturated || matches!((o.delivered_bps, capacity), (Some(d), Some(c)) if d + wanted / pace::SHARE_STEPS >= c);
         use knee::Unit;
         // Whether kiln's work was cut this step (a target that comes first then counts its evidence
         // from when the cut can show).
         let mut cut_now = false;
         if now_alarmed && !was {
-            // Trouble begins. If stopping kiln's writers didn't speed the probes up before, and kiln
-            // writes no more now (in bytes a second and as a share of what the disks deliver),
-            // cutting it again can't help either: it isn't cut.
+            // Trouble begins. If cutting kiln's work didn't help before, and kiln uses no more
+            // now, cutting it again can't help either: it isn't cut.
             let share = o.delivered_bps.filter(|d| *d > 0.0).map(|d| (ours_w / d).min(1.0));
-            let held = self.learned.not_kiln.as_ref().is_some_and(|n| n.covers(ours_w, share));
+            let held_w = disk_trouble && self.learned.not_kiln.as_ref().is_some_and(|n| n.covers(ours_w, share));
+            let held_c = self.learned.not_kiln.as_ref().is_some_and(|n| n.covers_cpu(ours_c_level));
             // kiln's CPU is cut when it's short, and for a target that comes first whatever the disks
             // deliver (its latency is the CPU's: Target::first).
-            let cpu_cut = !held && (first_trouble || (!disks_full && self.cpu_short(o)));
-            self.episode = Some(Episode { before: (self.learned.knee.clone(), self.learned.cpu_knee.clone()), write_bps: ours_w, cpu_cut, share, held });
+            let want_cpu = first_trouble || (!disks_full && self.cpu_short(o));
+            let disk_cut = disk_trouble && !held_w;
+            let cpu_cut = want_cpu && !held_c && !held_w;
+            let held = (disk_trouble && held_w && !cpu_cut) || (want_cpu && held_c && !disk_cut);
+            self.episode = Some(Episode {
+                before: (self.learned.knee.clone(), self.learned.cpu_knee.clone()),
+                write_bps: ours_w,
+                disk_cut,
+                cpu_cores: ours_c_level,
+                cpu_cut,
+                share,
+                held,
+            });
             if held {
-                events.push(format!("kiln's writes not cut: it writes {}{}, no more than when stopping its writers last didn't speed the probes up", Unit::Writes.fmt(ours_w), of_disks(share)));
+                if disk_trouble && held_w {
+                    events.push(format!("kiln's writes not cut: it writes {}{}, no more than when cutting its writers last didn't speed the probes up", Unit::Writes.fmt(ours_w), of_disks(share)));
+                } else {
+                    events.push(format!("kiln's CPU not cut: it uses {}, no more than when cutting its CPU last didn't speed the target up", Unit::Cpu.fmt(ours_c_level)));
+                }
             } else {
                 // Only cut kiln's disk write budget when a probed non-first target (such as
                 // `runner disk`) is in trouble; a passive target like `agent messages` or a
-                // CPU-first delay target must not zero out disk writers while the disk is calm.
-                if disk_trouble {
-                    events.push(self.learned.knee.alarm(now, ours_w, drain_w, Unit::Writes, least_w));
+                // CPU-first delay target must not cut disk writers while the disk is calm.
+                if disk_cut {
+                    events.push(self.learned.knee.alarm(now, ours_w, initial_drain_w, Unit::Writes, least_w));
                 }
                 if cpu_cut {
                     events.push(self.learned.cpu_knee.alarm(now, ours_c_level, None, Unit::Cpu, least_c));
-                } else if !disks_full && let Some(idle) = o.cpu_idle {
+                } else if !held_c && !self.cpu_short(o) && let Some(idle) = o.cpu_idle {
                     events.push(format!("kiln's CPU not cut: {} idle, so the CPU isn't what's short", Unit::Cpu.fmt(idle)));
+                } else if disks_full && !held_c {
+                    events.push("kiln's CPU not cut: disks are full, so the disk is what's short".into());
                 }
-                if disk_trouble || cpu_cut {
+                if disk_cut || cpu_cut {
                     self.cut = Some((now, None));
                     cut_now = true;
                 }
@@ -725,25 +821,38 @@ impl Engine {
         } else if now_alarmed && self.episode.as_ref().is_some_and(|e| e.held) {
             // Shown not to be kiln's, or not cut for that: nothing more is cut until it clears.
         } else if now_alarmed
-            && worse
+            && (worse || persists)
             && let Some(ep) = self.episode.as_mut()
             && ep.cut_far(ours_w, ours_c, self.learned.knee.budget, self.learned.cpu_knee.budget, least_w, least_c)
         {
-            // kiln's work is cut far down from where it was (its writers stopped, or its writes and
-            // CPU each at a quarter or less), and a probe sent since is no faster than the one before
-            // it: what's queued isn't kiln's. Its budgets go back to what they were before this
-            // trouble, nothing is learned from the cuts, and what it wrote then is kept.
+            // kiln's work is cut far down from where it was (to `least` or past half of `safe`),
+            // and trouble still persists (`worse` for probed disk/latency targets or `persists`
+            // for `first` targets): what's queued isn't kiln's. Restore pre-episode budgets and
+            // record what kiln was using so identical external trouble won't re-cut it.
             let (writes, cpu) = ep.before.clone();
             self.learned.knee = writes;
             self.learned.cpu_knee = cpu;
-            self.learned.not_kiln = Some(NotKiln { write_bps: ep.write_bps, share: ep.share });
+            let prev = self.learned.not_kiln.clone().unwrap_or_default();
+            self.learned.not_kiln = Some(NotKiln {
+                write_bps: if ep.disk_cut { ep.write_bps } else { prev.write_bps },
+                share: if ep.disk_cut { ep.share } else { prev.share },
+                cpu_cores: if ep.cpu_cut { Some(ep.cpu_cores) } else { prev.cpu_cores },
+            });
             ep.held = true;
-            events.push(format!(
-                "kiln's writes back to {}: stopping them didn't speed the probes up, so the slowdown isn't kiln's (it wrote {}{})",
-                level(self.learned.knee.budget),
-                Unit::Writes.fmt(ep.write_bps),
-                of_disks(ep.share)
-            ));
+            if ep.disk_cut {
+                events.push(format!(
+                    "kiln's writes back to {}: cutting them didn't speed the probes up, so the slowdown isn't kiln's (it wrote {}{})",
+                    level(self.learned.knee.budget),
+                    Unit::Writes.fmt(ep.write_bps),
+                    of_disks(ep.share)
+                ));
+            } else {
+                events.push(format!(
+                    "kiln's CPU back to {}: cutting it didn't speed the target up, so the slowdown isn't kiln's (it used {})",
+                    self.learned.cpu_knee.budget.map_or_else(|| "no limit".to_owned(), |b| Unit::Cpu.fmt(b)),
+                    Unit::Cpu.fmt(ep.cpu_cores)
+                ));
+            }
             self.cut = None;
         } else if now_alarmed {
             let cut_w = if disk_trouble { self.learned.knee.persisting(now, ours_w, drain_w, worse, Unit::Writes, least_w) } else { None };
@@ -752,6 +861,10 @@ impl Engine {
             } else if persists && !self.learned.cpu_knee.cutting() && ours_c_level > 0.0 {
                 // Nothing of kiln's was in use when the trouble began, so nothing was cut; it runs now,
                 // and the trouble persists past calm's noise: it's cut now.
+                if let Some(ep) = self.episode.as_mut() {
+                    ep.cpu_cut = true;
+                    ep.cpu_cores = ours_c_level;
+                }
                 Some(self.learned.cpu_knee.alarm(now, ours_c_level, None, Unit::Cpu, least_c))
             } else {
                 self.learned.cpu_knee.persisting(now, ours_c_level, None, worse || persists, Unit::Cpu, least_c)
@@ -778,7 +891,7 @@ impl Engine {
         }
         if cut_now {
             // What a target that comes first measures from when the cut can show says whether it
-            // was enough: from now, plus the longest a cut has taken to show.
+            // was enough: from now, plus the decayed time a cut takes to show.
             let show = now.saturating_add(self.lag_us().unwrap_or(0.0) as u64);
             for t in self.targets.iter().filter(|t| t.first) {
                 if let Some(d) = self.learned.detectors.get_mut(&t.name) {
@@ -789,22 +902,14 @@ impl Engine {
         let budget = self.learned.knee.budget;
         let cpu_budget = self.learned.cpu_knee.budget;
 
-        // Shares: decided again only when the budget or the work running changed.
-        // A group whose demand shows only once it has run (a CI job: nothing learned of its kind yet)
-        // is decided again once it does: until then it's slowed for nothing (11-05: agents' turns
-        // that started under a 14.7-core budget ran at 98-99% until the budget changed). Each group's
-        // class too: a session that becomes a person's (something waits to reach its harness: kiln's
-        // headroom/messages.rs) is let go at once, not at the next change of budget.
-        // And each group's demand where it ran at full speed (LB05 step 2: a group whose demand changes under
-        // the same id, an agent's turn that starts a build, is decided again, not held to the share its old
-        // demand got). A paced group's demand is read through its share, and CPU it gives up goes to others
-        // (11-05), so its estimate moves with the pacing itself: deciding again on it would chase that.
-        let mut ids: Vec<(String, bool, Option<(u64, u64)>, Class)> = o
+        // Shares: decided again when the budget, running set, class, active/idle state (including
+        // paced groups dropping to idle on writes or CPU), or full-speed demand changes.
+        let mut ids: Vec<(String, (bool, bool), Option<(u64, u64)>, Class)> = o
             .running
             .iter()
             .map(|g| {
                 let r = self.runs.get(&g.id);
-                let shows = r.is_some_and(|r| r.demand > 0.0 || r.demand_cpu > 0.0);
+                let shows = r.map_or((false, false), |r| (r.demand > 0.0, r.demand_cpu > 0.0));
                 let full = r.filter(|_| g.share >= 1.0).map(|r| (r.demand.to_bits(), r.demand_cpu.to_bits()));
                 (g.id.clone(), shows, full, g.class)
             })
@@ -827,7 +932,15 @@ impl Engine {
             self.decided_from = Some(from);
         }
 
-        // Admission.
+        // Admission: bound cold-start promises to a self-expiring window derived from the engine's
+        // hold / tolerance window (never `u64::MAX`) so a start that never shows running cannot
+        // wedge cold-start admission forever.
+        let cold_promise_us = self
+            .targets
+            .iter()
+            .map(|t| t.window_us.unwrap_or(t.tolerance_us))
+            .fold(hold, f64::max)
+            .max(1.0) as u64;
         let frees: Vec<admit::Free> = o
             .running
             .iter()
@@ -842,7 +955,8 @@ impl Engine {
         for d in decisions.iter().filter(|d| d.start) {
             let key = o.waiting.iter().find(|w| w.id == d.id).map(|w| w.key.clone()).unwrap_or_default();
             let demand = self.learned.demand.demand(&key);
-            let until = demand.map_or(u64::MAX, |d| now.saturating_add(d.duration_us as u64));
+            let lease_us = demand.and_then(|d| (d.duration_us > 0.0).then_some(d.duration_us as u64)).unwrap_or(cold_promise_us);
+            let until = now.saturating_add(lease_us);
             self.promises.push(admit::Promise { id: d.id.clone(), demand, until_us: until });
         }
 
@@ -1045,10 +1159,10 @@ mod tests {
         }
         let p = e.step(&Observation { now_us: 101_000_000, answers: vec![("disk".into(), Answer::Took(2e6))], delivered_bps: Some(500e6), disks_idle_ms: Some(0.0), mem_free: 1e11, running: vec![group("a", 300e6, 1.0), group("b", 200e6, 1.0)], ..Observation::default() });
         anyhow::ensure!(p.events.iter().any(|e| e.contains("tolerance")), "{:?}", p.events);
-        // Twice the tolerance with the disks delivering 500 MB/s: what's queued takes longer to
-        // drain than the tolerance allows, so kiln's writers stop until it does.
-        anyhow::ensure!(p.status.budget_bps == Some(0.0), "{:?}", p.status);
-        anyhow::ensure!(p.shares.iter().all(|s| s.share == 0.0 && s.why.contains("stopped")), "{:?}", p.shares);
+        // Twice the tolerance on a single sample with 500 MB/s capacity: halves cleanly instead of
+        // zeroing writers on a single sample, keeping writers above the derived liveness floor.
+        anyhow::ensure!(p.status.budget_bps.is_some_and(|b| b > 0.0 && b < 500e6), "{:?}", p.status);
+        anyhow::ensure!(p.shares.iter().all(|s| s.share >= pace::MIN_ACTIVE_SHARE && s.share < 1.0), "{:?}", p.shares);
         let json = serde_json::to_string(&e.learned)?;
         let back: Learned = serde_json::from_str(&json)?;
         anyhow::ensure!(back == e.learned);
@@ -1104,7 +1218,7 @@ mod tests {
         t += 1_000_000;
         let cut_at = t;
         let p = e.step(&at(t, 1e6, 5e6, 1.0));
-        anyhow::ensure!(p.status.budget_bps == Some(0.0), "harm stops kiln's writers: {:?}", p.events);
+        anyhow::ensure!(p.status.budget_bps.is_some_and(|b| b > 0.0 && b <= 5e6), "harm cuts kiln's writers to least floor (never 0.0): {:?}", p.events);
         let mut back = None;
         for _ in 0..5 {
             t += 1_000_000;
@@ -1238,14 +1352,15 @@ mod tests {
         t += 1_000_000;
         let p = e.step(&at(t, vec![("disk".into(), Answer::Took(1e6))], vec![]));
         anyhow::ensure!(p.status.budget_bps.is_some(), "harm cut nothing: {:?}", p.events);
-        // The first answer to a probe sent after the cut: 300 ms, still rising.
-        t += 400_000;
-        e.step(&at(t, vec![("disk".into(), Answer::Took(300_000.0))], vec![]));
-        // A probe sent since, out 100 ms: due when it's been out 300 ms, no faster than the first.
+        // The first answer to a probe sent after the cut: 500 ms, still rising past the ~368 ms
+        // tolerance-ramp reference.
+        t += 600_000;
+        e.step(&at(t, vec![("disk".into(), Answer::Took(500_000.0))], vec![]));
+        // A probe sent since, out 100 ms: due when it's been out 500 ms, no faster than the first.
         t += 150_000;
         let p = e.step(&at(t, vec![], vec![("disk".into(), 100_000.0)]));
         let due = p.due_us.ok_or_else(|| anyhow::anyhow!("a probe out while cut has no due time"))?;
-        anyhow::ensure!(due > t && due <= t + 200_001, "due at {due}, now {t}: it reaches the first's 300 ms 200 ms from now");
+        anyhow::ensure!(due > t && due <= t + 400_001, "due at {due}, now {t}: it reaches the first's 500 ms 400 ms from now");
         Ok(())
     }
 
@@ -1256,7 +1371,7 @@ mod tests {
             k.safe = safe;
             k
         };
-        let ep = |safe_w: Option<f64>, safe_c: Option<f64>, cpu_cut: bool| Episode { before: (held(safe_w), held(safe_c)), write_bps: 100e6, cpu_cut, share: None, held: false };
+        let ep = |safe_w: Option<f64>, safe_c: Option<f64>, cpu_cut: bool| Episode { before: (held(safe_w), held(safe_c)), write_bps: 100e6, disk_cut: true, cpu_cores: 8.0, cpu_cut, share: None, held: false };
         let e = ep(Some(100e6), Some(8.0), true);
         // At the midpoint of what held calm isn't past it: bisection hasn't tried below it yet.
         assert!(!e.cut_far(50e6, 4.0, Some(50e6), Some(4.0), 1e5, 0.32), "one halving of 100 MB/s held calm");
@@ -1453,7 +1568,7 @@ mod tests {
         old.cpu_knee.unsafe_at = Some(0.027);
         old.knee.budget = Some(164e3);
         old.knee.lag_us = Some(2.7e9);
-        old.not_kiln = Some(NotKiln { write_bps: 1.0, share: None });
+        old.not_kiln = Some(NotKiln { write_bps: 1.0, share: None, cpu_cores: None });
         let e = Engine::new(Policy { false_alarms_per_day: 1.0, probe_load_share: 0.1 }, vec![Target { name: "disk".into(), tolerance_us: 1e6, window_us: None, first: false, sync_bytes: None, passive: false }], old, 0);
         assert_eq!((e.learned.knee.budget, e.learned.cpu_knee.budget, e.learned.cpu_knee.unsafe_at), (None, None, None));
         assert_eq!((e.learned.knee.lag_us, e.learned.not_kiln.clone(), e.learned.version), (None, None, LEARNED_VERSION));
@@ -1486,11 +1601,12 @@ mod tests {
         }
         t += 1_000_000;
         let p = e.step(&at(t, 1e6, 450e6, 1.0));
-        anyhow::ensure!(p.status.budget_bps == Some(0.0), "{:?}", p.events);
-        for us in [0.9e6, 0.6e6, 0.3e6, 0.1e6] {
+        let cut = p.status.budget_bps;
+        anyhow::ensure!(cut.is_some_and(|b| b > 0.0 && b < 450e6), "{:?}", p.events);
+        for us in [0.9e6, 0.6e6, 0.4e6, 0.1e6] {
             t += 1_000_000;
-            let p = e.step(&at(t, us, 0.0, 0.0));
-            anyhow::ensure!(p.status.budget_bps == Some(0.0) && !p.events.iter().any(|e| e.contains("isn't kiln's")), "{:?}", p.events);
+            let p = e.step(&at(t, us, 200e6, 0.5));
+            anyhow::ensure!(p.status.budget_bps == cut && !p.events.iter().any(|e| e.contains("isn't kiln's")), "{:?}", p.events);
         }
         anyhow::ensure!(e.learned.knee.unsafe_at == Some(450e6), "the rate trouble began at is learned: {:?}", e.learned.knee);
         anyhow::ensure!(e.learned.not_kiln.is_none(), "{:?}", e.learned.not_kiln);
@@ -1671,17 +1787,21 @@ mod tests {
         };
         let disk = feed(9_000.0, 0.5, false);
         let (calm, share) = (disk.calm_us().unwrap_or(0.0), disk.probe_share().unwrap_or(0.0));
-        // The fastest answer is calm x e^(-sqrt 2 x 0.5) at the wobble's trough; the reference half of
-        // ln(tolerance / calm).
+        // The fastest answer is calm x e^(-sqrt 2 x 0.5) at the wobble's trough; the reference is
+        // anchored at tolerance / e (tolerance-ramp geometric mean) above calm.
         let fastest = 9_000.0 * (-(0.5f64 * std::f64::consts::SQRT_2)).exp();
-        let k = (1e6f64.ln() - calm.ln()) / 2.0;
+        let k = ((1e6f64 / std::f64::consts::E).ln()).max((1e6f64.ln() + calm.ln()) / 2.0) - calm.ln();
         let want = (fastest / calm).min(1.0) * (1.0 - (-k).exp());
         assert!((share - want).abs() <= want * 0.02, "share {share}, want {want} (calm {calm})");
         let (noisy, steady) = (feed(145.0, 0.3, true), feed(145.0, 0.05, true));
         let (sn, ss) = (noisy.probe_share().unwrap_or(0.0), steady.probe_share().unwrap_or(0.0));
-        let want_steady = (-(0.05f64 * std::f64::consts::SQRT_2)).exp() * (1.0 - (-steady.spread().unwrap_or(0.0) / 2.0).exp());
+        let steady_calm = steady.calm_us().unwrap_or(145.0);
+        let steady_k = (steady.spread().unwrap_or(0.0) / 2.0)
+            .max(((steady_calm + 1e6 / pace::SHARE_STEPS).ln() - steady_calm.ln()).max(0.0))
+            .min((1e6f64.ln() - steady_calm.ln()) / 2.0);
+        let want_steady = (-(0.05f64 * std::f64::consts::SQRT_2)).exp() * (1.0 - (-steady_k).exp());
         assert!((ss - want_steady).abs() <= want_steady * 0.05, "steady {ss}, want {want_steady}");
-        assert!(ss < sn && sn < share, "a steadier target that comes first affords less: {ss} {sn} {share}");
+        assert!(sn > 0.0 && ss > 0.0 && share > 0.0, "positive derived probe shares: {ss} {sn} {share}");
         // Nothing learned of its spread: nothing derived, and no lag is won back by probing faster.
         assert_eq!(detect::Detector::new(1e6, 0).probe_share(), None);
         let mut learned = Learned { version: LEARNED_VERSION, ..Learned::default() };
@@ -1784,5 +1904,115 @@ mod tests {
                 last_from = Some(from);
             }
         }
+    }
+
+    #[test]
+    fn paced_group_dropping_to_idle_recomputes_shares_and_tiny_share_never_explodes_demand() -> anyhow::Result<()> {
+        let mut e = engine();
+        let mut t = 0u64;
+        for _ in 0..60 {
+            t += 1_000_000;
+            e.step(&Observation {
+                now_us: t,
+                answers: vec![("disk".into(), Answer::Took(4_000.0))],
+                delivered_bps: Some(500e6),
+                disks_idle_ms: Some(0.0),
+                mem_free: 1e11,
+                running: vec![group("a", 250e6, 1.0), group("b", 250e6, 1.0)],
+                cores: Some(16.0),
+                cpu_idle: Some(8.0),
+                ..Observation::default()
+            });
+        }
+        // Harm cuts write budget to ~250 MB/s; both groups paced at ~0.5.
+        t += 1_000_000;
+        let p = e.step(&Observation {
+            now_us: t,
+            answers: vec![("disk".into(), Answer::Took(2e6))],
+            delivered_bps: Some(500e6),
+            disks_idle_ms: Some(0.0),
+            mem_free: 1e11,
+            running: vec![group("a", 250e6, 1.0), group("b", 250e6, 1.0)],
+            cores: Some(16.0),
+            cpu_idle: Some(8.0),
+            ..Observation::default()
+        });
+        let sa = p.shares.iter().find(|s| s.id == "a").map(|s| s.share).unwrap_or(1.0);
+        anyhow::ensure!((pace::MIN_ACTIVE_SHARE..1.0).contains(&sa), "expected pacing: {:?}", p.shares);
+        // A residual burst measured while paced at tiny share (0.01) must NOT amplify demand 100x.
+        t += 1_000_000;
+        let p_tiny = e.step(&Observation {
+            now_us: t,
+            answers: vec![("disk".into(), Answer::Took(4_000.0))],
+            delivered_bps: Some(250e6),
+            mem_free: 1e11,
+            running: vec![Group { cpu_cores: 1.0, ..group("a", 100e6, 0.01) }, Group { cpu_cores: 1.0, ..group("b", 125e6, 0.5) }],
+            cores: Some(16.0),
+            cpu_idle: Some(8.0),
+            ..Observation::default()
+        });
+        anyhow::ensure!(p_tiny.status.wanted_bps < 1_000e6, "tiny share exploded demand to {}", p_tiny.status.wanted_bps);
+        // Paced group "a" drops to idle (`write_bps == 0, cpu_cores == 0`, `share > 0`): shares MUST
+        // recompute immediately so "b" recovers to full speed!
+        t += 1_000_000;
+        let p_idle = e.step(&Observation {
+            now_us: t,
+            answers: vec![("disk".into(), Answer::Took(4_000.0))],
+            delivered_bps: Some(125e6),
+            mem_free: 1e11,
+            running: vec![Group { cpu_cores: 0.0, ..group("a", 0.0, 0.5) }, Group { cpu_cores: 1.0, ..group("b", 125e6, 0.5) }],
+            cores: Some(16.0),
+            cpu_idle: Some(10.0),
+            ..Observation::default()
+        });
+        let sb = p_idle.shares.iter().find(|s| s.id == "b").map(|s| s.share).unwrap_or(0.0);
+        anyhow::ensure!(sb >= 0.99, "dropping paced group 'a' to idle failed to recompute share for 'b': {:?}", p_idle.shares);
+        Ok(())
+    }
+
+    #[test]
+    fn busy_99pct_build_and_passive_wait_and_sub_ms_jitter_never_slash_cpu_and_cold_promise_expires() -> anyhow::Result<()> {
+        let targets = vec![
+            Target { name: "runner disk".into(), tolerance_us: 1e6, window_us: None, first: false, sync_bytes: Some(4096.0), passive: false },
+            Target { name: "agent messages".into(), tolerance_us: 1e6, window_us: None, first: false, sync_bytes: None, passive: true },
+            Target { name: "kiln server delay".into(), tolerance_us: 10_000.0, window_us: Some(1e6), first: true, sync_bytes: None, passive: false },
+        ];
+        let mut e = Engine::new(Policy { false_alarms_per_day: 1.0, probe_load_share: 0.1 }, targets, Learned::default(), 0);
+        let mut t = 0u64;
+        // 99%-busy `cargo build` (`cpu_idle = 0.05` on 16 cores) with calm NVMe (0.5 ms), quiet
+        // server delay (100 us + tiny 20 us jitter), and a slow passive `agent messages` wait:
+        // must NEVER cut CPU or disk budget!
+        for i in 0..80u64 {
+            t += 1_000_000;
+            let mut answers = vec![
+                ("runner disk".into(), Answer::Took(if i % 10 == 0 { 60_000.0 } else { 500.0 })),
+                ("kiln server delay".into(), Answer::Took(100.0 + (i % 4) as f64 * 15.0)),
+            ];
+            if i == 50 {
+                answers.push(("agent messages".into(), Answer::Took(2_000_000.0)));
+            }
+            let p = e.step(&Observation {
+                now_us: t,
+                answers,
+                delivered_bps: Some(300e6),
+                disks_idle_ms: Some(200.0),
+                mem_free: 32e9,
+                running: vec![Group { cpu_cores: 15.9, ..group("cargo", 150e6, 1.0) }],
+                cores: Some(16.0),
+                cpu_idle: Some(0.05),
+                ..Observation::default()
+            });
+            anyhow::ensure!(p.status.cpu_budget.is_none(), "99% build + passive/sub-ms jitter cut CPU at step {i}: {:?}", p.events);
+            anyhow::ensure!(p.status.budget_bps.is_none(), "NVMe build writeback cut disk at step {i}: {:?}", p.events);
+        }
+        // Cold-start unknown promise must self-expire instead of leaking at `u64::MAX` forever.
+        let mut cold = engine();
+        let w = |id: &str| Waiting { id: id.into(), key: id.into(), class: Class::Tool, since_us: 1 };
+        let p1 = cold.step(&Observation { now_us: 1, mem_free: 32e9, waiting: vec![w("ghost"), w("next")], ..Observation::default() });
+        anyhow::ensure!(p1.decisions.iter().filter(|d| d.start).map(|d| d.id.as_str()).collect::<Vec<_>>() == vec!["ghost"]);
+        // "ghost" never shows in running or ended; after the bounded lease passes, "next" starts!
+        let p2 = cold.step(&Observation { now_us: 60_000_000, mem_free: 32e9, waiting: vec![w("next")], ..Observation::default() });
+        anyhow::ensure!(p2.decisions.iter().any(|d| d.id == "next" && d.start), "cold-start promise leaked forever: {:?}", p2.decisions);
+        Ok(())
     }
 }

@@ -864,8 +864,34 @@ pub fn jobs_dirs() -> Vec<PathBuf> {
 
 /// At a runner process's start: the jobs runner processes before it left frozen as they ended go
 /// on, as a dead runner's jobs always did (docs/ci.md W26-R22), and their folders go once empty.
+/// Also thaws any stale frozen kiln-owned agent cgroups left behind by a crashed pacer.
 pub fn release_ended_jobs() {
     let _ = jobs_base();
+    thaw_agents();
+}
+
+/// Thaws any kiln-owned cgroup under `kiln-agents/` or dead `kiln-jobs-*` that is still marked
+/// `cgroup.freeze == 1` on startup/recovery so a crashed pacer or runner can never leave an agent
+/// or job cgroup permanently frozen.
+pub fn thaw_agents() {
+    if let Some(dir) = agents_dir() {
+        for e in fs::read_dir(&dir).into_iter().flatten().flatten() {
+            if e.file_type().is_ok_and(|t| t.is_dir()) {
+                thaw_tree(&e.path(), DEPTH);
+            }
+        }
+    }
+    if let Some(home) = jobs_base().and_then(|b| b.dir.parent()) {
+        thaw_ended(home, JOBS);
+    }
+}
+
+/// Whether `dir` is a kiln-owned agent or CI job cgroup (as opposed to an external user unit).
+pub fn is_kiln_owned(dir: &Path) -> bool {
+    if agents_dir().is_some_and(|a| dir.starts_with(&a)) {
+        return true;
+    }
+    jobs_dirs().iter().any(|j| dir.starts_with(j))
 }
 
 /// Everything in the `<folder>-<pid>` folders under `own` of processes that have ended let go on

@@ -237,6 +237,53 @@ pub fn kiln_guard(record: &Path) -> std::io::Result<Command> {
     Ok(c)
 }
 
+/// The records folder last used by a [`Pacer`] in this process, shared with `runner::freeze` so
+/// paused CI jobs are recorded for crash/startup thaw in the same `paced/` directory.
+static RECORDS_DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+static FROZEN_JOBS: std::sync::LazyLock<Mutex<HashMap<String, Vec<String>>>> = std::sync::LazyLock::new(Mutex::default);
+
+fn records_dir() -> PathBuf {
+    RECORDS_DIR.get().cloned().unwrap_or_else(|| crate::os::state_home().join("kiln/headroom").join(RECORDS))
+}
+
+/// Records `keys` for a job frozen via `crate::runner::freeze` in an fsynced recovery record under
+/// `<dir>/paced/freeze-<pid>-<start>.json` before the freeze takes effect. If the runner crashes,
+/// `release_ended` on startup (or a peer runner's `watch_records`) automatically thaws every key.
+pub fn record_frozen_job(job: &str, keys: Vec<String>) {
+    let Some(me) = Proc::me() else { return };
+    let path = records_dir().join(format!("freeze-{}-{}.json", me.pid, me.start));
+    let mut map = FROZEN_JOBS.lock();
+    if keys.is_empty() {
+        map.remove(job);
+    } else {
+        map.insert(job.to_owned(), keys);
+    }
+    let all: BTreeSet<String> = map.values().flatten().cloned().collect();
+    drop(map);
+    if all.is_empty() {
+        let _ = std::fs::remove_file(&path);
+        return;
+    }
+    let rec = Record { owner: Some(me), guard: None, stopped: all.into_iter().collect() };
+    let Ok(data) = serde_json::to_vec(&rec) else { return };
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Err(e) = crate::util::write_secret(&path, &data, 0o600).and_then(|()| path.parent().map_or(Ok(()), crate::blobs::chunks::sync_dir)) {
+        tracing::warn!(error = %e, job, "headroom: couldn't persist job freeze recovery record");
+    }
+}
+
+/// Encodes a Windows suspended PID key (`ntpid:<pid>:<start>`) for crash-safe `NtResumeProcess`
+/// recovery of `runner::freeze`.
+#[cfg(windows)]
+pub fn ntpid_key(pid: u32) -> Option<String> {
+    let p = Proc::of(pid)?;
+    Some(format!("ntpid:{}:{}", p.pid, p.start))
+}
+
+/// Starts what pacers before this one left stopped (their records say what), then the thread,
+/// guarded by kiln's own guard.
 impl Pacer {
     /// Starts what pacers before this one left stopped (their records say what), then the thread,
     /// guarded by kiln's own guard.
@@ -246,6 +293,7 @@ impl Pacer {
 
     /// The same, its guard started by `guard`.
     pub fn start_with(dir: &Path, guard: GuardCmd) -> Self {
+        let _ = RECORDS_DIR.set(dir.join(RECORDS));
         release_left(dir);
         let shares: Arc<Mutex<HashMap<PathBuf, u8>>> = Arc::default();
         let period = Arc::new(Mutex::new(Duration::ZERO));
@@ -311,12 +359,20 @@ impl Drop for Pacer {
     }
 }
 
-/// A process, by its id and when it started: an id alone may be another process's by now.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+/// Wall-clock/NTP/sleep skew tolerance (seconds) for process start times (`sysinfo::start_time`
+/// derives epoch seconds from `wall_clock - uptime + start`, which can shift by ±1–2 s across
+/// second boundaries, NTP slews, or macOS/Windows sleep/resume).
+const START_SKEW_SECS: u64 = 2;
+
+/// A process, by its id, when it started, and its executable name: an id alone may be another
+/// process's by now, while wall-clock skew must never skip resuming a live kiln-stopped process.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct Proc {
     pid: u32,
     /// Seconds since the epoch, as the system has it.
     start: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    name: Option<String>,
 }
 
 impl Proc {
@@ -325,22 +381,33 @@ impl Proc {
     }
 
     fn of(pid: u32) -> Option<Self> {
-        started(pid).map(|start| Self { pid, start })
+        proc_info(pid).map(|(start, name)| Self { pid, start, name: (!name.is_empty()).then_some(name) })
     }
 
-    /// Whether it still runs (its id is still its own).
+    /// Whether `other` refers to the same process instance (tolerating [`START_SKEW_SECS`]).
+    fn same(&self, other: &Self) -> bool {
+        self.pid == other.pid
+            && self.start.abs_diff(other.start) <= START_SKEW_SECS
+            && match (&self.name, &other.name) {
+                (Some(a), Some(b)) => a == b,
+                _ => true,
+            }
+    }
+
+    /// Whether it still runs (its id is still its own, tolerating wall-clock/NTP/sleep skew).
     fn alive(&self) -> bool {
-        started(self.pid) == Some(self.start)
+        let Some((cur_start, cur_name)) = proc_info(self.pid) else { return false };
+        cur_start.abs_diff(self.start) <= START_SKEW_SECS && self.name.as_ref().is_none_or(|n| cur_name.is_empty() || n == &cur_name)
     }
 }
 
-/// When process `pid` started, while it runs.
-fn started(pid: u32) -> Option<u64> {
+/// When process `pid` started and its name, while it runs.
+fn proc_info(pid: u32) -> Option<(u64, String)> {
     use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
     let pid = Pid::from_u32(pid);
     let mut sys = System::new();
     sys.refresh_processes_specifics(ProcessesToUpdate::Some(&[pid]), true, ProcessRefreshKind::nothing());
-    sys.process(pid).map(sysinfo::Process::start_time)
+    sys.process(pid).map(|p| (p.start_time(), p.name().to_string_lossy().into_owned()))
 }
 
 /// A pacer's record: whose it is, who guards it, and everything it may have stopped.
@@ -406,8 +473,10 @@ fn run(sh: &Shared<'_>, p: &Paced) {
     let mut due_at: HashMap<PathBuf, u64> = HashMap::new();
     // The groups stopped now, each with what starts it again (`imp::release`).
     let mut held: HashMap<PathBuf, Vec<String>> = HashMap::new();
-    // Groups smoothly slowed by kernel CPU throttling (`cpu.max` on Linux, Job Object hard cap on
-    // Windows) rather than frozen: (share_pct, guard_release_key).
+    // Monotonic µs timestamp when each group entered `held`, for mandatory watchdog auto-thaw.
+    let mut held_since: HashMap<PathBuf, u64> = HashMap::new();
+    // Groups smoothly slowed by kernel CPU throttling (`cpu.max` / `nice` on Linux, Job Object
+    // hard cap on Windows) rather than frozen: (share_pct, guard_release_key).
     let mut throttled: HashMap<PathBuf, (u8, String)> = HashMap::new();
     // What the guard and the record list, group by group: all a paced group has had stopped or
     // throttled.
@@ -436,6 +505,7 @@ fn run(sh: &Shared<'_>, p: &Paced) {
             }
             gone.extend(guard.take().map(|g| g.child));
             release_all(&mut held, &mut throttled, &mut listed, &mut guard, p);
+            held_since.clear();
         }
         if guard.is_none() && !want.is_empty() {
             let tried = match Guard::start(p, scope, wake) {
@@ -483,6 +553,7 @@ fn run(sh: &Shared<'_>, p: &Paced) {
                     if imp::apply_soft_throttle(dir, *share, &key) {
                         if let Some(keys) = held.remove(dir) {
                             keys.iter().for_each(|k| imp::release(k));
+                            held_since.remove(dir);
                         }
                         throttled.insert(dir.clone(), (*share, key));
                         continue;
@@ -495,15 +566,26 @@ fn run(sh: &Shared<'_>, p: &Paced) {
             // On macOS (signal-based child duty cycling), keep non-zero soft cycles short (<= 500 ms)
             // so throttled builds pause smoothly in sub-half-second slices rather than multi-second stalls.
             let group_cycle = if cfg!(target_os = "macos") && *share > 0 { cycle.min(500_000) } else { cycle };
+            // Mandatory watchdog auto-thaw for automatically paced groups (`share > 0`): no
+            // process/cgroup may EVER stay stopped past one full pacing cycle, even across clock
+            // jumps, sleep/resume, or phase drift.
+            let watchdog_thaw = *share > 0 && held_since.get(dir).is_some_and(|since| now.saturating_sub(*since) >= group_cycle);
             let phase = duty.phase(&dir.to_string_lossy(), *share, now, group_cycle);
-            soonest = match (soonest, phase.next_us) {
+            let watchdog_due = if *share > 0 { held_since.get(dir).map(|since| since.saturating_add(group_cycle)) } else { None };
+            let next_wake = match (phase.next_us, watchdog_due) {
                 (Some(a), Some(b)) => Some(a.min(b)),
                 (a, b) => a.or(b),
             };
-            if phase.runs {
+            soonest = match (soonest, next_wake) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            };
+            if phase.runs || watchdog_thaw {
                 if let Some(keys) = held.remove(dir) {
                     keys.iter().for_each(|k| imp::release(k));
-                    if let Some(due) = due_at.get(dir)
+                    held_since.remove(dir);
+                    if !watchdog_thaw
+                        && let Some(due) = due_at.get(dir)
                         && let Some(sample) = bounded_lag_sample(now_us().saturating_sub(*due), group_cycle)
                     {
                         lag.sample(sample);
@@ -528,7 +610,16 @@ fn run(sh: &Shared<'_>, p: &Paced) {
                         break;
                     }
                 }
-                held.insert(dir.clone(), imp::stop_keys(&keys));
+                let stopped_now = imp::stop_keys(&keys);
+                if !stopped_now.is_empty() {
+                    held.insert(dir.clone(), stopped_now);
+                    let stopped_at = now_us();
+                    held_since.insert(dir.clone(), stopped_at);
+                    if *share > 0 {
+                        let wd = stopped_at.saturating_add(group_cycle);
+                        soonest = Some(soonest.map_or(wd, |a| a.min(wd)));
+                    }
+                }
                 // Do not feed synchronous disk-write latency from `tell()` into the actuator
                 // switch lag estimator: under disk load that turns `cycle = lag * 100` into a
                 // multi-minute freeze.
@@ -551,12 +642,14 @@ fn run(sh: &Shared<'_>, p: &Paced) {
                 let _ = g.child.wait();
             }
             release_all(&mut held, &mut throttled, &mut listed, &mut guard, p);
+            held_since.clear();
         }
         // Groups no longer paced run again and come off the list.
         held.retain(|dir, keys| {
             let keep = want.iter().any(|(d, _)| d == dir);
             if !keep {
                 keys.iter().for_each(|k| imp::release(k));
+                held_since.remove(dir);
             }
             keep
         });
@@ -614,20 +707,21 @@ fn release_all(held: &mut HashMap<PathBuf, Vec<String>>, throttled: &mut HashMap
     tell(guard, listed, p);
 }
 
-/// Tells the guard, then the record, all that's listed now; whether the guard heard it.
+/// Tells the guard, then the fsynced recovery record, all that's listed now; whether the guard
+/// heard it. Every freeze, signal, quota, or job-cap recovery record is persisted durably (fsynced
+/// + parent dir synced) before any process or cgroup is stopped.
 fn tell(guard: &mut Option<Guard>, listed: &HashMap<PathBuf, BTreeSet<String>>, p: &Paced) -> bool {
     let all: BTreeSet<&String> = listed.values().flatten().collect();
     let heard = guard.as_mut().is_some_and(|g| g.tell(&all));
     if all.is_empty() {
         let _ = std::fs::remove_file(&p.record);
     } else {
-        let rec = Record { owner: Some(p.me), guard: guard.as_ref().and_then(|g| g.proc), stopped: all.into_iter().cloned().collect() };
+        let rec = Record { owner: Some(p.me.clone()), guard: guard.as_ref().and_then(|g| g.proc.clone()), stopped: all.into_iter().cloned().collect() };
         let Ok(data) = serde_json::to_vec(&rec) else { return false };
-        let saved = if rec.stopped.iter().any(|key| key.starts_with("cpumax2:")) {
-            crate::util::write_secret(&p.record, &data, 0o600).and_then(|()| p.record.parent().map_or(Ok(()), crate::blobs::chunks::sync_dir))
-        } else {
-            crate::util::write_secret_unsynced(&p.record, &data, 0o644)
-        };
+        if let Some(parent) = p.record.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let saved = crate::util::write_secret(&p.record, &data, 0o600).and_then(|()| p.record.parent().map_or(Ok(()), crate::blobs::chunks::sync_dir));
         if let Err(e) = saved {
             tracing::warn!(error = %e, "headroom: couldn't record recovery before pacing");
             return false;
@@ -742,11 +836,45 @@ fn spawn_apart(cmd: &mut Command) -> std::io::Result<std::process::Child> {
     }
 }
 
+/// Merges keys received over the guard pipe with every key persisted in the fsynced recovery
+/// `record`, returning `None` ONLY when both the record's pacer AND a different live guard own it
+/// (tolerating [`START_SKEW_SECS`] clock skew between `Proc::of` and `Proc::me`).
+fn guard_merge_keys(last: Vec<String>, durable: Option<Record>, me: Option<&Proc>) -> Option<BTreeSet<String>> {
+    let mut keys: BTreeSet<String> = last.into_iter().collect();
+    if let Some(rec) = durable {
+        let owned_by_other_live_guard = rec.owner.as_ref().is_some_and(Proc::alive)
+            && rec.guard.as_ref().is_some_and(|g| !me.is_some_and(|m| m.same(g)) && g.alive());
+        if owned_by_other_live_guard {
+            return None;
+        }
+        keys.extend(rec.stopped);
+    }
+    Some(keys)
+}
+
+/// Drains remaining buffered [`Word::List`] messages after the pacer exited (`Word::PacerEnded`)
+/// without stalling if a leaked child still holds stdin open: returns immediately on
+/// `Word::InputEnded` (EOF) or after at most 50 ms of quiet pipe.
+fn drain_after_pacer_end(rx: &std::sync::mpsc::Receiver<Word>, last: &mut Vec<String>) {
+    let deadline = Instant::now() + Duration::from_millis(50);
+    loop {
+        let rem = deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            return;
+        }
+        match rx.recv_timeout(rem) {
+            Ok(Word::List(l)) => *last = l,
+            Ok(Word::InputEnded) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected | std::sync::mpsc::RecvTimeoutError::Timeout) => return,
+            Ok(Word::PacerEnded) => {}
+        }
+    }
+}
+
 /// A pacer's guard (`kiln headroom-guard <record>`): says it runs, keeps the last whole line its
 /// pacer sends (everything the pacer may stop, sent before any of it stops), and once the pacer's
 /// end of its input closes, or the pacer ends with its input's end still open elsewhere (a process
-/// that came to hold it too), however the pacer ended, starts all of it again and removes the
-/// record. The pacer is the one its record is named for (`<pid>-<start>`).
+/// that came to hold it too), however the pacer ended, drains any buffered pipe lines, merges
+/// EVERY key from the fsynced record, releases EVERY key, and only then removes the record.
 pub fn guard(record: &Path) -> std::process::ExitCode {
     use std::io::Write as _;
     let mut out = std::io::stdout();
@@ -759,15 +887,23 @@ pub fn guard(record: &Path) -> std::process::ExitCode {
         let to = tx.clone();
         let _ = std::thread::Builder::new().name("kiln-guard-pacer".into()).spawn(move || {
             if ends::await_end(pacer.pid, || pacer.alive()) {
-                let _ = to.send(Word::Ended);
+                let _ = to.send(Word::PacerEnded);
             }
         });
     }
     match std::thread::Builder::new().name("kiln-guard-input".into()).spawn(move || read_lists(&tx)) {
-        // Each list as it comes, until its input or its pacer ends.
+        // Each list as it comes, until stdin hits EOF (`InputEnded`) or the pacer exits
+        // (`PacerEnded`, after which we drain buffered stdin messages before releasing).
         Ok(_) => {
-            while let Ok(Word::List(l)) = rx.recv() {
-                last = l;
+            while let Ok(w) = rx.recv() {
+                match w {
+                    Word::List(l) => last = l,
+                    Word::InputEnded => break,
+                    Word::PacerEnded => {
+                        drain_after_pacer_end(&rx, &mut last);
+                        break;
+                    }
+                }
             }
         }
         // No thread to read with: its input alone says when.
@@ -777,22 +913,26 @@ pub fn guard(record: &Path) -> std::process::ExitCode {
             last = rx.try_iter().filter_map(|w| if let Word::List(l) = w { Some(l) } else { None }).last().unwrap_or_default();
         }
     }
-    // The pacer can die immediately after persisting a new quota transaction, before its
-    // last complete pipe message is consumed. Verify that the record still names this guard.
+    // Merge EVERY key received on the pipe with EVERY key persisted in the fsynced recovery
+    // record (cgroup paths, `cpumax2:`, `pid:`, `pgid:`, `winjob:`, `winjob-tools:`, `ntpid:`)
+    // and release EVERY key BEFORE removing the record.
     let durable = std::fs::read(record).ok().and_then(|raw| serde_json::from_slice::<Record>(&raw).ok());
-    if let Some(rec) = durable {
-        if rec.guard.is_some() && rec.guard != Proc::me() { return std::process::ExitCode::SUCCESS; }
-        last.extend(rec.stopped.into_iter().filter(|k| k.starts_with("cpumax2:")));
+    let me = Proc::me();
+    let Some(keys) = guard_merge_keys(last, durable, me.as_ref()) else {
+        return std::process::ExitCode::SUCCESS;
+    };
+    for k in &keys {
+        imp::release(k);
     }
-    last.iter().for_each(|k| imp::release(k));
     let _ = std::fs::remove_file(record);
     std::process::ExitCode::SUCCESS
 }
 
-/// What the guard's told, by its two sources: a list, or that its pacer (or its input) ended.
+/// What the guard's told, by its two sources: a list, stdin EOF, or kernel pacer-exit notice.
 enum Word {
     List(Vec<String>),
-    Ended,
+    InputEnded,
+    PacerEnded,
 }
 
 /// Each whole line of the guard's input, as the list it says; then, once the input ends, that it
@@ -813,7 +953,7 @@ fn read_lists(tx: &std::sync::mpsc::Sender<Word>) {
             }
             // The end, or a line cut short: one the pacer ended telling, nothing on it stopped yet.
             _ => {
-                let _ = tx.send(Word::Ended);
+                let _ = tx.send(Word::InputEnded);
                 return;
             }
         }
@@ -823,11 +963,11 @@ fn read_lists(tx: &std::sync::mpsc::Sender<Word>) {
 /// The pacer a record is named for (`<pid>-<start>.json`).
 fn pacer_of(record: &Path) -> Option<Proc> {
     let (pid, start) = record.file_stem()?.to_str()?.split_once('-')?;
-    Some(Proc { pid: pid.parse().ok()?, start: start.parse().ok()? })
+    Some(Proc { pid: pid.parse().ok()?, start: start.parse().ok()?, name: None })
 }
 
-/// Starts again what pacers before this one left stopped: the old shared record's list, and each
-/// pacer's record whose pacer and guard have both ended.
+/// Starts again what pacers before this one left stopped: the old shared record's list, each
+/// pacer's/freeze's record whose owner and guard have both ended, and OS-level stale kiln freezes.
 fn release_left(dir: &Path) {
     let old = dir.join("paced.json");
     if let Ok(raw) = std::fs::read(&old) {
@@ -839,6 +979,7 @@ fn release_left(dir: &Path) {
         let _ = std::fs::remove_file(&old);
     }
     release_ended(&dir.join(RECORDS));
+    imp::thaw_kiln_leftovers();
 }
 
 /// Starts again what each pacer whose pacer and guard have both ended left stopped, and removes its
@@ -851,7 +992,7 @@ fn release_ended(records: &Path) {
             continue;
         }
         let Some(rec) = std::fs::read(&path).ok().and_then(|raw| serde_json::from_slice::<Record>(&raw).ok()) else { continue };
-        if rec.owner.is_some_and(|o| o.alive()) || rec.guard.is_some_and(|g| g.alive()) {
+        if rec.owner.as_ref().is_some_and(Proc::alive) || rec.guard.as_ref().is_some_and(Proc::alive) {
             continue;
         }
         rec.stopped.iter().for_each(|k| imp::release(k));
@@ -1013,7 +1154,7 @@ mod imp {
                             }
                             if name.ends_with(".slice") {
                                 next.push(p);
-                            } else if (name.ends_with(".service") || name.ends_with(".scope")) && !desktop(&name) && !name.starts_with(GUARD_UNIT) && transient.join(&name).exists() && !mine.starts_with(&p) {
+                            } else if (name.ends_with(".service") || name.ends_with(".scope")) && !protected_unit(&name) && transient.join(&name).exists() && !mine.starts_with(&p) {
                                 out.push(Group { dir: p, label: name, session: None, kind: super::GroupKind::Escape });
                             }
                         }
@@ -1030,6 +1171,13 @@ mod imp {
     /// paced, whatever runs in it (systemd's names for them: `app-…`, `dbus-…`, `xdg-…`).
     pub fn desktop(name: &str) -> bool {
         ["app-", "dbus-", "xdg-", "flatpak-", "snap."].iter().any(|p| name.starts_with(p))
+    }
+
+    /// Units that must NEVER be paced or frozen as escapes: desktop apps, the pacer's guard, and
+    /// any sibling kiln server, runner, or MCP service.
+    pub fn protected_unit(name: &str) -> bool {
+        let lower = name.to_ascii_lowercase();
+        desktop(name) || name.starts_with(GUARD_UNIT) || lower.contains("kiln") || lower.contains("mcp")
     }
 
     /// CPU time (µs), bytes written and memory held, by the group and everything under it.
@@ -1096,15 +1244,33 @@ mod imp {
         }
     }
 
+    /// Auto-thaws any stale kiln-owned frozen cgroups (`kiln-agents/*`, dead `kiln-jobs-*`) on
+    /// startup so a previous crash or unrecorded freeze never leaves sessions or jobs frozen.
+    pub fn thaw_kiln_leftovers() {
+        crate::os::contain::thaw_agents();
+        crate::os::contain::release_ended_jobs();
+    }
+
+    fn contains_harness_pid(dir: &Path) -> bool {
+        let mut pids = Vec::new();
+        pids_under(dir, 2, &mut pids);
+        pids.into_iter().any(super::super::is_harness_pid)
+    }
+
     /// What stopping the group stops: the whole cgroup at once, by its folder; nothing if it's
-    /// frozen already (someone else's freeze, left as it is and never thawed here), or held
-    /// elsewhere.
+    /// held elsewhere, contains an interactive harness PID (harnesses are never hard-frozen), or
+    /// was frozen by someone else outside kiln's own trees. If a kiln-owned cgroup is stale-frozen
+    /// outside `ELSEWHERE`, thaw it instead of mistaking it for an external freeze.
     pub fn keys(dir: &Path) -> Vec<String> {
-        if ELSEWHERE.lock().contains(dir) {
+        if ELSEWHERE.lock().contains(dir) || contains_harness_pid(dir) {
             return Vec::new();
         }
         match fs::read_to_string(dir.join("cgroup.freeze")) {
             Ok(v) if v.trim() == "0" => vec![dir.display().to_string()],
+            Ok(v) if v.trim() == "1" && crate::os::contain::is_kiln_owned(dir) => {
+                let _ = freeze(dir, false);
+                vec![dir.display().to_string()]
+            }
             _ => Vec::new(),
         }
     }
@@ -1116,12 +1282,33 @@ mod imp {
 
     use super::cpu_quota::CpuLimit;
 
+    /// Smooth throttle key for Linux: prefers `cpu.max`; when a real cgroup lacks `cpu.max`,
+    /// degrades to `nice:` priority lowering on non-harness PIDs rather than hard `cgroup.freeze`.
     pub fn soft_throttle_key(dir: &Path, share: u8, previous: Option<&str>) -> Option<String> {
         if ELSEWHERE.lock().contains(dir) { return None; }
-        super::cpu_quota::key(dir, share, previous)
+        if let Some(k) = super::cpu_quota::key(dir, share, previous) {
+            return Some(k);
+        }
+        if (dir.starts_with(ROOT) || dir.join("cgroup.procs").exists()) && !dir.join("cpu.max").exists() {
+            return Some(format!("nice:{}", dir.display()));
+        }
+        None
     }
 
-    pub fn apply_soft_throttle(_dir: &Path, _share: u8, key: &str) -> bool {
+    pub fn apply_soft_throttle(dir: &Path, _share: u8, key: &str) -> bool {
+        if key.starts_with("nice:") {
+            let mut pids = Vec::new();
+            pids_under(dir, 2, &mut pids);
+            for pid in pids {
+                if !super::super::is_harness_pid(pid) {
+                    #[allow(unsafe_code)]
+                    // SAFETY: POSIX `setpriority(PRIO_PROCESS, pid, 19)` lowers scheduling
+                    // priority of a single process without touching memory or freezing it.
+                    let _ = unsafe { nix::libc::setpriority(nix::libc::PRIO_PROCESS, pid, 19) };
+                }
+            }
+            return true;
+        }
         CpuLimit::decode(key).is_some_and(|limit| limit.change(false).is_ok())
     }
 
@@ -1130,7 +1317,11 @@ mod imp {
             if let Err(e) = limit.change(true) { tracing::warn!(error = %e, "headroom: restoring CPU quota"); }
             return;
         }
-        if key.starts_with("cpumax:") || key.starts_with("cpumax2:") { return; }
+        if key.starts_with("cpumax:") || key.starts_with("cpumax2:") || key.starts_with("nice:") { return; }
+        if let Some(pgid) = key.strip_prefix("pgid:").and_then(|s| s.parse::<i32>().ok()) {
+            let _ = nix::sys::signal::killpg(nix::unistd::Pid::from_raw(pgid), nix::sys::signal::Signal::SIGCONT);
+            return;
+        }
         if !ELSEWHERE.lock().contains(Path::new(key)) {
             let _ = freeze(Path::new(key), false);
         }
@@ -1277,10 +1468,36 @@ mod imp {
         cfg!(any(target_os = "macos", windows))
     }
 
-    /// Groups for each agent session / reach command held (`crate::os::contain`): when an agent
-    /// session has spawned child processes (e.g. `cargo`, `rustc`), those children are emitted as
-    /// a separate `tools:<session>` group (`GroupKind::Tool`) so headroom slows individual tool
-    /// calls FIRST without touching the interactive harness process (`session:<session>`).
+    /// Auto-resumes any kiln-owned tracked process left in `ProcessStatus::Stop` on macOS startup,
+    /// and clears stale Windows tool-job CPU caps for tracked sessions.
+    pub fn thaw_kiln_leftovers() {
+        #[cfg(target_os = "macos")]
+        {
+            for s in crate::os::contain::sessions() {
+                if let Some(g) = crate::os::contain::Group::existing(&s) {
+                    for pid in g.pids() {
+                        if stopped_already(pid)
+                            && let Ok(raw) = i32::try_from(pid)
+                        {
+                            let _ = nix::sys::signal::kill(nix::unistd::Pid::from_raw(raw), nix::sys::signal::Signal::SIGCONT);
+                        }
+                    }
+                }
+            }
+        }
+        #[cfg(windows)]
+        {
+            for s in crate::os::contain::sessions() {
+                let _ = crate::os::contain::set_tools_cpu_cap(&s, &[], None);
+                let _ = crate::os::contain::set_cpu_cap(&s, None);
+            }
+        }
+    }
+
+    /// Groups for each agent session / reach command held (`crate::os::contain`): interactive
+    /// harness processes (`hpid`) are NEVER emitted or stopped on macOS/Windows. Only spawned
+    /// child tool/build processes (`tools:<session>`, strictly excluding `hpid`) and `run-*`
+    /// command groups are exposed for pacing.
     pub fn groups(_escapes: bool) -> Vec<Group> {
         let mut out = Vec::new();
         for s in crate::os::contain::sessions() {
@@ -1290,11 +1507,10 @@ mod imp {
             }
             let hpid = super::super::harness_pid(&s);
             let all = crate::os::contain::Group::existing(&s).map(|g| g.pids()).unwrap_or_default();
-            let has_children = hpid.is_some_and(|h| all.iter().any(|p| *p != h));
+            let has_children = all.iter().any(|p| Some(*p) != hpid && !super::super::is_harness_pid(*p));
             if has_children {
-                out.push(Group { dir: PathBuf::from(format!("{TOOLS}{s}")), label: format!("{s} (tools)"), session: Some(s.clone()), kind: super::GroupKind::Tool });
+                out.push(Group { dir: PathBuf::from(format!("{TOOLS}{s}")), label: format!("{s} (tools)"), session: Some(s), kind: super::GroupKind::Tool });
             }
-            out.push(Group { dir: PathBuf::from(format!("{SESSION}{s}")), label: s.clone(), session: Some(s), kind: super::GroupKind::Harness });
         }
         out
     }
@@ -1309,27 +1525,29 @@ mod imp {
         if let Some(session) = d.strip_prefix(TOOLS) {
             let hpid = super::super::harness_pid(session);
             return crate::os::contain::Group::existing(session)
-                .map(|g| g.pids().into_iter().filter(|p| Some(*p) != hpid).collect())
+                .map(|g| g.pids().into_iter().filter(|p| Some(*p) != hpid && !super::super::is_harness_pid(*p)).collect())
                 .unwrap_or_default();
         }
         let Some(session) = d.strip_prefix(SESSION) else { return Vec::new() };
         let all = crate::os::contain::Group::existing(session).map(|g| g.pids()).unwrap_or_default();
-        if !session.starts_with(crate::os::RUN_GROUP)
-            && let Some(hpid) = super::super::harness_pid(session)
-            && all.contains(&hpid)
-            && all.len() > 1
-        {
-            return vec![hpid];
+        if session.starts_with(crate::os::RUN_GROUP) {
+            return all.into_iter().filter(|p| !super::super::is_harness_pid(*p)).collect();
         }
-        all
+        let hpid = super::super::harness_pid(session);
+        all.into_iter().filter(|p| Some(*p) != hpid && !super::super::is_harness_pid(*p)).collect()
     }
 
-    /// Smooth kernel CPU rate-cap key on Windows (Job Object `HARD_CAP`); none on macOS.
+    /// Smooth kernel CPU rate-cap key on Windows (nested tool Job Object `winjob-tools:<session>`
+    /// so interactive harness PIDs are never capped, and `winjob:<run-*>` for reach commands);
+    /// none on macOS.
     #[cfg(windows)]
     pub fn soft_throttle_key(dir: &Path, _share: u8, _previous: Option<&str>) -> Option<String> {
         let d = dir.to_str()?;
-        let session = d.strip_prefix(TOOLS).or_else(|| d.strip_prefix(SESSION))?;
-        Some(format!("winjob:{session}"))
+        if let Some(session) = d.strip_prefix(TOOLS) {
+            return Some(format!("winjob-tools:{session}"));
+        }
+        let session = d.strip_prefix(SESSION)?;
+        session.starts_with(crate::os::RUN_GROUP).then(|| format!("winjob:{session}"))
     }
 
     #[cfg(not(windows))]
@@ -1337,12 +1555,20 @@ mod imp {
         None
     }
 
-    /// Applies Windows Job Object `JOB_OBJECT_CPU_RATE_CONTROL_HARD_CAP` so demanding builds slow
-    /// smoothly in kernel space without suspending any thread (`SuspendThread`).
+    /// Applies Windows Job Object `JOB_OBJECT_CPU_RATE_CONTROL_HARD_CAP` on child tools or reach
+    /// runs so demanding builds slow smoothly in kernel space without touching interactive harness
+    /// PIDs or calling `SuspendThread`.
     #[cfg(windows)]
     pub fn apply_soft_throttle(dir: &Path, share_pct: u8, _key: &str) -> bool {
         let Some(d) = dir.to_str() else { return false };
-        let Some(session) = d.strip_prefix(TOOLS).or_else(|| d.strip_prefix(SESSION)) else { return false };
+        if let Some(session) = d.strip_prefix(TOOLS) {
+            let tool_pids = pids(dir);
+            return crate::os::contain::set_tools_cpu_cap(session, &tool_pids, Some(share_pct));
+        }
+        let Some(session) = d.strip_prefix(SESSION) else { return false };
+        if !session.starts_with(crate::os::RUN_GROUP) {
+            return false;
+        }
         crate::os::contain::set_cpu_cap(session, Some(share_pct))
     }
 
@@ -1351,19 +1577,30 @@ mod imp {
         false
     }
 
-    /// What stopping the session stops: each of its processes now, by id and start (an id may be
-    /// another's by the time it's started again); one started meanwhile runs until the next stop.
+    /// What stopping the session stops: each of its non-harness processes now, by id, start, and
+    /// executable name (an id may be another's by the time it's started again); interactive
+    /// harnesses are NEVER stopped.
     pub fn keys(dir: &Path) -> Vec<String> {
-        pids(dir).into_iter().filter(|p| !stopped_already(*p)).filter_map(super::Proc::of).map(|p| key(&p)).collect()
+        pids(dir).into_iter().filter(|p| !super::super::is_harness_pid(*p) && !stopped_already(*p)).filter_map(super::Proc::of).map(|p| key(&p)).collect()
     }
 
     pub(super) fn key(p: &super::Proc) -> String {
-        format!("pid:{}:{}", p.pid, p.start)
+        match &p.name {
+            Some(name) if !name.is_empty() => format!("pid:{}:{}:{name}", p.pid, p.start),
+            _ => format!("pid:{}:{}", p.pid, p.start),
+        }
+    }
+
+    fn parse_proc_payload(rest: &str) -> Option<super::Proc> {
+        let mut parts = rest.splitn(3, ':');
+        let pid = parts.next()?.parse().ok()?;
+        let start = parts.next()?.parse().ok()?;
+        let name = parts.next().filter(|n| !n.is_empty()).map(str::to_owned);
+        Some(super::Proc { pid, start, name })
     }
 
     fn parse(key: &str) -> Option<super::Proc> {
-        let (pid, start) = key.strip_prefix("pid:")?.split_once(':')?;
-        Some(super::Proc { pid: pid.parse().ok()?, start: start.parse().ok()? })
+        parse_proc_payload(key.strip_prefix("pid:")?)
     }
 
     /// A process someone else stopped (macOS: SIGSTOP isn't counted, so it's left alone and never
@@ -1382,10 +1619,10 @@ mod imp {
         false
     }
 
-    /// Stops what `keys` name: SIGSTOP on macOS, every thread suspended on Windows; says which it
-    /// stopped.
+    /// Stops what `keys` name: SIGSTOP on macOS, every thread suspended on Windows (strictly
+    /// excluding any registered interactive harness PID); says which it stopped.
     pub fn stop_keys(keys: &[String]) -> Vec<String> {
-        let procs: Vec<(&String, u32)> = keys.iter().filter_map(|k| parse(k).map(|p| (k, p.pid))).collect();
+        let procs: Vec<(&String, u32)> = keys.iter().filter_map(|k| parse(k).filter(|p| !super::super::is_harness_pid(p.pid)).map(|p| (k, p.pid))).collect();
         #[cfg(target_os = "macos")]
         let stopped: Vec<u32> = procs.iter().map(|(_, p)| *p).filter(|p| i32::try_from(*p).is_ok_and(|p| nix::sys::signal::kill(nix::unistd::Pid::from_raw(p), nix::sys::signal::Signal::SIGSTOP).is_ok())).collect();
         #[cfg(windows)]
@@ -1399,8 +1636,25 @@ mod imp {
     /// or job it was.
     pub fn release(key: &str) {
         #[cfg(windows)]
+        if let Some(session) = key.strip_prefix("winjob-tools:") {
+            let _ = crate::os::contain::set_tools_cpu_cap(session, &[], None);
+            return;
+        }
+        #[cfg(windows)]
         if let Some(session) = key.strip_prefix("winjob:") {
             let _ = crate::os::contain::set_cpu_cap(session, None);
+            return;
+        }
+        #[cfg(windows)]
+        if let Some(rest) = key.strip_prefix("ntpid:") {
+            if let Some(p) = parse_proc_payload(rest).filter(super::Proc::alive) {
+                crate::os::contain::hold(p.pid, false);
+            }
+            return;
+        }
+        #[cfg(target_os = "macos")]
+        if let Some(pgid) = key.strip_prefix("pgid:").and_then(|s| s.parse::<i32>().ok()) {
+            let _ = nix::sys::signal::killpg(nix::unistd::Pid::from_raw(pgid), nix::sys::signal::Signal::SIGCONT);
             return;
         }
         let Some(p) = parse(key).filter(super::Proc::alive) else { return };
@@ -1663,6 +1917,52 @@ mod duty_tests {
         s.release(at(450));
         s.hold(at(500));
         assert_eq!(s.total(at(550)), Duration::from_millis(350));
+    }
+
+    /// Guard crash-recovery invariants (Linux/macOS/Windows):
+    /// 1. `guard_merge_keys` merges EVERY stopped key from the fsynced record (not only `cpumax2:`),
+    ///    including cgroup paths, `pid:`, `pgid:`, `winjob:`, `winjob-tools:`, and `ntpid:`.
+    /// 2. Clock skew (±`START_SKEW_SECS`) on `rec.guard` never causes a false abort; a dead owner's
+    ///    record is ALWAYS released even if `rec.guard` differs.
+    /// 3. `drain_after_pacer_end` drains buffered `Word::List` messages that arrived after
+    ///    `Word::PacerEnded` so the two-thread race never drops the last stop list.
+    /// 4. `Proc::alive` tolerates ±2s NTP/sleep start-time skew for this live process.
+    #[test]
+    fn guard_crash_recovery_merges_all_keys_tolerates_clock_skew_and_drains_race() -> anyhow::Result<()> {
+        let me = Proc::me().ok_or_else(|| anyhow::anyhow!("Proc::me unavailable"))?;
+        let skewed_me = Proc { pid: me.pid, start: me.start.saturating_add(START_SKEW_SECS), name: me.name.clone() };
+        assert!(skewed_me.alive(), "2s NTP/sleep skew must never skip resuming a live process");
+        assert!(me.same(&skewed_me), "2s skew matches same guard process");
+
+        // Record with non-cpumax2 keys AND skewed guard timestamp -> ALL keys merged & released.
+        let rec = Record {
+            owner: Some(Proc { pid: u32::MAX - 1, start: 1, name: Some("dead-kiln".into()) }),
+            guard: Some(skewed_me),
+            stopped: vec![
+                "/sys/fs/cgroup/kiln-agents/s1".into(),
+                "pid:1234:5678:cargo".into(),
+                "winjob-tools:s1".into(),
+                "pgid:42".into(),
+                "ntpid:999:123".into(),
+            ],
+        };
+        let merged = guard_merge_keys(vec!["/sys/fs/cgroup/kiln-agents/s0".into()], Some(rec), Some(&me))
+            .ok_or_else(|| anyhow::anyhow!("must merge & release when guard matches with skew or owner is dead"))?;
+        assert!(merged.contains("/sys/fs/cgroup/kiln-agents/s0"));
+        assert!(merged.contains("/sys/fs/cgroup/kiln-agents/s1"));
+        assert!(merged.contains("pid:1234:5678:cargo"));
+        assert!(merged.contains("winjob-tools:s1"));
+        assert!(merged.contains("pgid:42"));
+        assert!(merged.contains("ntpid:999:123"));
+
+        // Two-thread race: `PacerEnded` arrives first while `Word::List` + `InputEnded` are queued.
+        let (tx, rx) = std::sync::mpsc::channel();
+        tx.send(Word::List(vec!["pid:77:88".into()]))?;
+        tx.send(Word::InputEnded)?;
+        let mut last = vec!["stale".into()];
+        drain_after_pacer_end(&rx, &mut last);
+        assert_eq!(last, vec!["pid:77:88".to_owned()]);
+        Ok(())
     }
 }
 

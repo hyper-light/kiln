@@ -196,8 +196,66 @@ pub fn reexec(_exe: &Path, _args: &[std::ffi::OsString], _env: &[(&str, String)]
 /// Windows keeps a finished child's exit in its handle: there are no zombies to reap.
 pub fn start_reaper() {}
 
-pub fn pid_alive(_pid: u32) -> bool {
-    false
+#[allow(unsafe_code)]
+mod proc_wait {
+    use std::ffi::c_void;
+
+    const SYNCHRONIZE: u32 = 0x0010_0000;
+    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+    const INFINITE: u32 = 0xFFFF_FFFF;
+    const WAIT_OBJECT_0: u32 = 0;
+    const STILL_ACTIVE: u32 = 259;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn OpenProcess(access: u32, inherit: i32, pid: u32) -> *mut c_void;
+        fn GetExitCodeProcess(process: *mut c_void, code: *mut u32) -> i32;
+        fn WaitForSingleObject(handle: *mut c_void, ms: u32) -> u32;
+        fn CloseHandle(handle: *mut c_void) -> i32;
+    }
+
+    struct Handle(*mut c_void);
+
+    impl Handle {
+        fn open(access: u32, pid: u32) -> Option<Self> {
+            // SAFETY: Win32 OpenProcess with caller-specified access flags and pid.
+            let h = unsafe { OpenProcess(access, 0, pid) };
+            (!h.is_null() && h as isize != -1).then_some(Self(h))
+        }
+    }
+
+    impl Drop for Handle {
+        fn drop(&mut self) {
+            // SAFETY: closing a valid process handle owned exclusively by this wrapper.
+            unsafe { CloseHandle(self.0) };
+        }
+    }
+
+    pub fn pid_alive(pid: u32) -> bool {
+        let Some(h) = Handle::open(PROCESS_QUERY_LIMITED_INFORMATION, pid) else { return false };
+        let mut code = 0u32;
+        // SAFETY: valid process handle and writable u32 out-parameter.
+        unsafe { GetExitCodeProcess(h.0, &raw mut code) != 0 && code == STILL_ACTIVE }
+    }
+
+    pub fn await_pid_exit(pid: u32, alive: impl Fn() -> bool) -> bool {
+        let Some(h) = Handle::open(SYNCHRONIZE, pid) else { return !alive() };
+        if !alive() {
+            return true;
+        }
+        // SAFETY: valid SYNCHRONIZE process handle waited to exit.
+        unsafe { WaitForSingleObject(h.0, INFINITE) == WAIT_OBJECT_0 }
+    }
+}
+
+pub fn pid_alive(pid: u32) -> bool {
+    proc_wait::pid_alive(pid)
+}
+
+/// Blocks until Windows process `pid` exits via `WaitForSingleObject`, verifying process identity
+/// with `alive` after arming the handle so a recycled PID is never waited on.
+pub fn await_pid_exit(pid: u32, alive: impl Fn() -> bool) -> bool {
+    proc_wait::await_pid_exit(pid, alive)
 }
 
 /// Not needed on Windows (no launchd); 0.
