@@ -885,6 +885,11 @@ pub mod feature {
     /// `Say::HarnessSaid`): any node receiving a message for a session owned by another runner forwards it directly to that
     /// runner's inbox without enqueueing it locally.
     pub const P2P_MAIL: &str = "p2p-mail";
+    /// Append-only peer-to-peer session owner redirect (`reach::wire::P2pSendReply::Redirect`,
+    /// `SESSION_OWNER_QUERY`, `reach::Question::SessionOwner`): a non-owning node returns the
+    /// authoritative owner/epoch/closed tombstone instead of `NoSession` so senders hop directly
+    /// with a fresh signed grant and never falsely fail moved sessions.
+    pub const P2P_REDIRECT: &str = "p2p-redirect-v1";
     /// CP-T3.2. The destination can check a fleet-authorized user message over Reach.
     pub const AUTHORITY_MAIL: &str = "p2p-fleet-mail";
     /// Per-session conversation Raft replication (`convo::raft`, `reach::wire::Ask::ConvoRaft`,
@@ -926,7 +931,7 @@ pub mod feature {
     /// signed in and which models it has (agy-t3code A26 to A30, A46; [`super::ServerMsg::HarnessAccount`]). A runner
     /// that didn't name it isn't asked: a person is told to upgrade it.
     pub const HARNESS_ACCOUNT: &str = "harness.account";
-    pub const ALL: &[&str] = &[PLACE, LINK_FEATURES, OFFERS, TOLD, SIZES, SESSIONS, PLACE_HEALTH, PLACE_SYNC, FAST, KEEP, PLACE_BUDGET, PLACE_HANDOFF, PLACE_TOKENS, SKILLS, STATE_PAGES, MAIL_FLOW, MAIL_TRANSFER, NATIVE_RESUME, PLACE_KEEPER, HISTORY_VOLUMES, ADOPT_POLICY, PREBUILD, LEASES, VOLUMES, PREBUILD_END, SLATES_MOVE, AGENTENV, VOLUME_EXEC, RUNNER_ROLE, WORKSPACE_HOLD, MAIL_ROUTE, RESET, P2P_MAIL, CONVO_RAFT, CONVO_RAFT_V2, CONVO_RAFT_V3, P2P_DATAGRAM_V1, P2P_TRANSPORT_V1, ROUTE_RECEIPT, CONVO_MOVE, CONVO_EXECUTOR, CONVO_NAME_CHARTER, CONVO_LIVENESS, SESSION_STARTS, AUTHORITY_MAIL, HARNESS_INSTALL, HARNESS_ACCOUNT];
+    pub const ALL: &[&str] = &[PLACE, LINK_FEATURES, OFFERS, TOLD, SIZES, SESSIONS, PLACE_HEALTH, PLACE_SYNC, FAST, KEEP, PLACE_BUDGET, PLACE_HANDOFF, PLACE_TOKENS, SKILLS, STATE_PAGES, MAIL_FLOW, MAIL_TRANSFER, NATIVE_RESUME, PLACE_KEEPER, HISTORY_VOLUMES, ADOPT_POLICY, PREBUILD, LEASES, VOLUMES, PREBUILD_END, SLATES_MOVE, AGENTENV, VOLUME_EXEC, RUNNER_ROLE, WORKSPACE_HOLD, MAIL_ROUTE, RESET, P2P_MAIL, P2P_REDIRECT, CONVO_RAFT, CONVO_RAFT_V2, CONVO_RAFT_V3, P2P_DATAGRAM_V1, P2P_TRANSPORT_V1, ROUTE_RECEIPT, CONVO_MOVE, CONVO_EXECUTOR, CONVO_NAME_CHARTER, CONVO_LIVENESS, SESSION_STARTS, AUTHORITY_MAIL, HARNESS_INSTALL, HARNESS_ACCOUNT];
 
     /// [`ALL`], as a message carries them.
     pub fn for_session_host(executable: bool, detector: bool) -> Vec<String> {

@@ -1642,10 +1642,37 @@ fn route_target(to: &Location) -> String {
 }
 
 /// A command sent ([`Registry::dispatch`]): how it fared already, or the answer still to come.
+/// Authoritative answer to `reach::Question::SessionOwner` (`proto::feature::P2P_REDIRECT`).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct SessionOwnerInfo {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub epoch: Option<u64>,
+    #[serde(default)]
+    pub closed: bool,
+    #[serde(default)]
+    pub server_local: bool,
+}
+
+/// An in-flight routed message attempt whose outcome settles through [`Registry::settle_destination`]'s
+/// bounded redirect loop (`HOPS_MAX`, fresh re-signed grants per hop, anti-resurrection check).
+pub struct RoutedAttempt {
+    id: String,
+    message: String,
+    to: Location,
+    command: Command,
+    route: super::route::Route,
+    relayed: Option<Value>,
+    committed: Option<u64>,
+    reply: futures::future::BoxFuture<'static, Option<crate::reach::wire::P2pSendReply>>,
+}
+
 pub enum Pending {
     Now(Sent),
-    /// Dispatched in order. Only the destination and request bound to this future may settle it.
-    Destination(futures::future::BoxFuture<'static, Sent>),
+    /// Dispatched in order. Only the destination and request bound to this attempt may settle it,
+    /// with bounded redirect forwarding on `Redirect`/`Moved`/`StaleEpoch`/stale `NoSession`.
+    Destination(Box<RoutedAttempt>),
     /// A message on its way, its inbox's answer waited for ([`Registry::settle`]).
     Answer { message: String, rx: futures::channel::oneshot::Receiver<Said> },
     /// A command on its runner's command stream, its answer to come ([`Sent::of`]).
@@ -4788,6 +4815,9 @@ impl Registry {
             if infos.len() != count {
                 return Err(StartSlots(slots).into());
             }
+            for info in &infos {
+                hub.emit(&crate::wire::events::ServerEvent::Harness { info: Box::new(info.clone()) });
+            }
             return Ok(infos);
         }
         let mut previous = std::collections::HashMap::new();
@@ -5268,6 +5298,17 @@ impl Registry {
         self.command_from_to(hub, id, sender, None, c).await
     }
 
+    /// Anti-resurrection guard shared across all central-server message entrypoints: when
+    /// `routable_to` returns `None`, a closed session MUST return terminal [`Sent::NoSession`],
+    /// never retryable [`Self::unknown_message_owner`].
+    fn unroutable_message_sent(&self, id: &str) -> Sent {
+        if self.is_closed_session_server(id) {
+            Sent::NoSession
+        } else {
+            Self::unknown_message_owner(id)
+        }
+    }
+
     /// [`Registry::command_from`], honoring an optional UI-supplied `target_hint` runner id
     /// (`X-Kiln-Target` / `SessionUp::Under.target`) so messages route straight to the owning
     /// runner without enqueueing in the central server's mail table.
@@ -5277,7 +5318,9 @@ impl Registry {
         if let Some(to) = self.routable_to(hub, id, &c, target_hint) {
             return self.send_routed(hub, id, to, c, sender, sender, None, None).await;
         }
-        if super::session::is_message(&c) {return Self::unknown_message_owner(id);}
+        if super::session::is_message(&c) {
+            return self.unroutable_message_sent(id);
+        }
         self.command(hub, id, c).await
     }
 
@@ -5297,7 +5340,9 @@ impl Registry {
         if let Some(to) = self.routable_to(hub, id, &command, target) {
             return self.send_routed(hub, id, to, command, &owner, &sender, status, provenance).await;
         }
-        if super::session::is_message(&command) {return Self::unknown_message_owner(id);}
+        if super::session::is_message(&command) {
+            return self.unroutable_message_sent(id);
+        }
         match self.publish_command(hub, id, command, provenance, owner, sender, status).await {
             Ok(receipt) => Sent::Published(receipt),
             Err(error) => Sent::PublicationRefused(error),
@@ -5311,7 +5356,9 @@ impl Registry {
         if let Some(to) = self.routable(hub, id, &command) {
             return self.send_routed(hub, id, to, command, "server", "server", Some(status), None).await;
         }
-        if super::session::is_message(&command) {return Self::unknown_message_owner(id);}
+        if super::session::is_message(&command) {
+            return self.unroutable_message_sent(id);
+        }
         match self.publish_command(hub, id, command, None, "server".into(), "server".into(), Some(status)).await {
             Ok(receipt) => Sent::Published(receipt),
             Err(error) => Sent::PublicationRefused(error),
@@ -5386,17 +5433,109 @@ impl Registry {
         Sent::Refused(inbox::Refusal::Unavailable {session:id.to_owned(),why:"no committed owner, recorded location or confirmed session holder".into()})
     }
 
+    /// Anti-resurrection check on the central server: true when `id` has a durable close tombstone
+    /// in the local host/store or committed `convo::raft` state.
+    pub(crate) fn is_closed_session_server(&self, id: &str) -> bool {
+        if self.local.is_closed_committed(id) {
+            return true;
+        }
+        if self.convo.as_ref().and_then(|st| st.is_closed_committed(id).ok()) == Some(true) {
+            return true;
+        }
+        self.session_consensus()
+            .ok()
+            .flatten()
+            .and_then(|m| m.with_status(id, |s| s.closed))
+            == Some(true)
+    }
+
+    /// Authoritative session owner, epoch, closed tombstone, and server-local execution status
+    /// used both by `hub.rs` (`Question::SessionOwner`) and `Registry::settle_destination`.
+    pub(crate) fn session_owner_info(&self, hub: &Hub, id: &str) -> SessionOwnerInfo {
+        let mgr = self.session_consensus().ok().flatten();
+        let raft = mgr.as_ref().and_then(|m| {
+            m.with_status(id, |s| (s.closed, s.founded, s.recovering, s.execution_held, s.owner.clone(), s.epoch))
+        });
+        if self.local.is_closed_committed(id)
+            || self.convo.as_ref().and_then(|st| st.is_closed_committed(id).ok()) == Some(true)
+            || raft.as_ref().is_some_and(|(closed, ..)| *closed)
+        {
+            return SessionOwnerInfo { owner: None, epoch: raft.map(|t| t.5), closed: true, server_local: false };
+        }
+        let server_key = hub.cfg.local_agent.enabled.then(|| hub.cfg.local_agent_key());
+        let local_name = mgr.as_ref().map(|m| m.node_name().to_owned());
+        let is_server_name = |name: &str| {
+            matches!(name, "local" | "server")
+                || local_name.as_deref() == Some(name)
+                || server_key.as_deref() == Some(name)
+        };
+        if let Some((_, founded, recovering, execution_held, Some(owner), epoch)) = raft
+            && founded
+            && !recovering
+            && !execution_held
+        {
+            if is_server_name(&owner) {
+                return SessionOwnerInfo { owner: server_key, epoch: Some(epoch), closed: false, server_local: true };
+            }
+            return SessionOwnerInfo { owner: Some(owner), epoch: Some(epoch), closed: false, server_local: false };
+        }
+        match self.routed_target(hub, id, None) {
+            Some(Location::Local) => SessionOwnerInfo {
+                owner: server_key,
+                epoch: Some(self.epoch_of(id)),
+                closed: false,
+                server_local: true,
+            },
+            Some(Location::Machine(machine)) => SessionOwnerInfo {
+                owner: Some(machine),
+                epoch: Some(self.epoch_of(id)),
+                closed: false,
+                server_local: false,
+            },
+            None => SessionOwnerInfo { owner: None, epoch: None, closed: false, server_local: false },
+        }
+    }
+
+    fn location_for_owner(&self, hub: &Hub, owner: &str) -> Location {
+        let local_name = self.session_consensus().ok().flatten().map(|m| m.node_name().to_owned());
+        let server_key = hub.cfg.local_agent.enabled.then(|| hub.cfg.local_agent_key());
+        if matches!(owner, "local" | "server")
+            || local_name.as_deref() == Some(owner)
+            || server_key.as_deref() == Some(owner)
+        {
+            Location::Local
+        } else {
+            Location::Machine(owner.to_owned())
+        }
+    }
+
     pub fn routed_target(&self, hub: &Hub, id: &str, target_hint: Option<&str>) -> Option<Location> {
+        if self.is_closed_session_server(id) {
+            return None;
+        }
         let manager = self.session_consensus().ok()?;
         let local_name = manager.as_ref().map(|m| m.node_name());
-        let destination = |name: &str| if name == "local" || name == "server" || Some(name) == local_name {
-            Location::Local
-        } else { Location::Machine(name.to_owned()) };
+        let server_key = hub.cfg.local_agent.enabled.then(|| hub.cfg.local_agent_key());
+        let destination = |name: &str| {
+            if name == "local" || name == "server" || Some(name) == local_name || server_key.as_deref() == Some(name) {
+                Location::Local
+            } else {
+                Location::Machine(name.to_owned())
+            }
+        };
         let hint = target_hint.map(str::trim).filter(|s| !s.is_empty()).map(|t| t.strip_prefix("agent:").unwrap_or(t));
-        let committed = manager.as_ref().and_then(|m| m.with_status(id, |s| s.owner.as_deref().map(destination)).flatten());
+        let committed = manager.as_ref().and_then(|m| {
+            m.with_status(id, |s| {
+                if s.closed || !s.founded || s.recovering || s.execution_held {
+                    return None;
+                }
+                s.owner.as_deref().map(destination)
+            })
+            .flatten()
+        });
         if let Some(owner) = committed {
             if hint.is_some_and(|name| match &owner {
-                Location::Local => !matches!(name,"server"|"local") && Some(name)!=local_name,
+                Location::Local => !matches!(name,"server"|"local") && Some(name)!=local_name && server_key.as_deref()!=Some(name),
                 Location::Machine(machine) => name!=machine,
             }) { crate::metrics::sends().stale_target.inc(); }
             return Some(owner);
@@ -5429,17 +5568,53 @@ impl Registry {
     /// of it needs while its answer is waited for ([`super::answers::Routed`]). Another agent's words kiln relayed carry its record of
     /// relaying them (`relayed`, docs/ci.md W27-R08), which that runner checks before the session takes them.
     async fn route(&self, hub: &Hub, id: &str, to: Location, c: Command, route: super::route::Route, relayed: Option<&Value>) -> Pending {
-        let Some(message) = message_id(&c) else { return Pending::Now(Sent::Refused(inbox::Refusal::Invalid { what: "message id".into(), why: "a routed message needs a stable nonempty id".into() })); };
+        if self.is_closed_session_server(id) {
+            return Pending::Now(Sent::NoSession);
+        }
+        match self.route_once(hub, id, to, c, route, relayed, None).await {
+            Ok(attempt) => Pending::Destination(Box::new(attempt)),
+            Err(sent) => Pending::Now(sent),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn route_once(
+        &self,
+        hub: &Hub,
+        id: &str,
+        to: Location,
+        c: Command,
+        route: super::route::Route,
+        relayed: Option<&Value>,
+        epoch_override: Option<u64>,
+    ) -> Result<RoutedAttempt, Sent> {
+        let Some(message) = message_id(&c) else {
+            return Err(Sent::Refused(inbox::Refusal::Invalid { what: "message id".into(), why: "a routed message needs a stable nonempty id".into() }));
+        };
+        if route.hops > super::route::HOPS_MAX {
+            return Err(Sent::Refused(inbox::Refusal::Unavailable {
+                session: id.to_owned(),
+                why: format!("routed message exceeded max hops ({})", super::route::HOPS_MAX),
+            }));
+        }
         let authority = match self.session_consensus() {
             Ok(manager) => manager,
-            Err(e) => return Pending::Now(Sent::Refused(inbox::Refusal::Unavailable {session:id.to_owned(),why:e.to_string()})),
+            Err(e) => return Err(Sent::Refused(inbox::Refusal::Unavailable { session: id.to_owned(), why: e.to_string() })),
         };
-        let c = match self.route_attachments_on(hub, id, &to, c, LANE_TERM).await {
-            Ok(c) => c,
-            Err(e) => return Pending::Now(e),
-        };
+        let original = c.clone();
+        let c = self.route_attachments_on(hub, id, &to, c, LANE_TERM).await?;
         use crate::reach::wire::P2pSendReply;
-        let committed = authority.as_ref().and_then(|mgr| mgr.with_status(id, |s| s.owner.as_ref().map(|_| s.epoch)).flatten());
+        let committed = epoch_override.or_else(|| {
+            authority.as_ref().and_then(|mgr| {
+                mgr.with_status(id, |s| {
+                    if s.closed || !s.founded || s.recovering || s.execution_held {
+                        return None;
+                    }
+                    s.owner.as_ref().map(|_| s.epoch)
+                })
+                .flatten()
+            })
+        });
         let epoch = committed.unwrap_or_else(|| self.epoch_of(id));
         let session = id.to_owned();
         let unavailable = {
@@ -5447,51 +5622,56 @@ impl Registry {
             move || Sent::Refused(inbox::Refusal::Unavailable { session: id.clone(), why: format!("receipt for {mid} is unknown; retry the same message id at the destination") })
         };
         let clock = hub.clock.clone();
-        let reply: futures::future::BoxFuture<'static, Option<P2pSendReply>> = match to {
+        let reply: futures::future::BoxFuture<'static, Option<P2pSendReply>> = match &to {
             Location::Local => {
-                if authority.as_ref().is_some_and(|m| !crate::agent::owns_session(m, id, epoch)) { return Pending::Now(unavailable()); }
-                let Some(rx) = self.local.command_routed_reply(id, c, epoch, route) else { return Pending::Now(unavailable()); };
-                let (store, id) = (self.convo.clone(), session.clone());
-                Box::pin(async move {
-                    let futures::future::Either::Left((Ok(mut said), _)) = futures::future::select(rx, clock.sleep(ANSWER_WAIT)).await else { return None; };
-                    if authority.is_some() { crate::agent::verify_inbox_answer(authority.as_ref(), store.as_ref(), &id, &mut said).await; }
-                    Some(match said.answer {
-                        Ok(answer) => P2pSendReply::Accepted { answer },
-                        Err(refusal) => P2pSendReply::Refused { refusal },
+                if authority.as_ref().is_some_and(|m| !crate::agent::owns_session(m, id, epoch)) {
+                    Box::pin(futures::future::ready(Some(P2pSendReply::NoSession)))
+                } else {
+                    let Some(rx) = self.local.command_routed_reply(id, c.clone(), epoch, route.clone()) else {
+                        return Err(unavailable());
+                    };
+                    let (store, id) = (self.convo.clone(), session.clone());
+                    Box::pin(async move {
+                        let futures::future::Either::Left((Ok(mut said), _)) = futures::future::select(rx, clock.sleep(ANSWER_WAIT)).await else { return None; };
+                        if authority.is_some() { crate::agent::verify_inbox_answer(authority.as_ref(), store.as_ref(), &id, &mut said).await; }
+                        Some(match said.answer {
+                            Ok(answer) => P2pSendReply::Accepted { answer },
+                            Err(refusal) => P2pSendReply::Refused { refusal },
+                        })
                     })
-                })
+                }
             }
             Location::Machine(machine) => {
-                let Some(json) = serde_json::to_value(&c).ok().and_then(|v| route.attach(v, relayed)) else { return Pending::Now(unavailable()); };
+                let Some(json) = serde_json::to_value(&c).ok().and_then(|v| route.attach(v, relayed)) else { return Err(unavailable()); };
                 // The fleet signs the exact authenticated sender, message, destination and epoch.
                 // Earlier peers accept a node operator or an independently signed agent relay.
                 let local = crate::frontdoor::replica::local_node().filter(|l| l.reach.is_some() && authority.as_ref().is_some_and(|m| l.bound_to(m)));
                 let fleet_proof = local.as_ref().is_some_and(|l| {
-                    l.reach.as_ref().is_some_and(|r| r.authority_mail(&machine)) || {
+                    l.reach.as_ref().is_some_and(|r| r.authority_mail(machine)) || {
                         let known = hub.instances.load();
-                        known.newest(&machine).and_then(|p| known.get(p)).is_some_and(|i| crate::proto::feature::speaks(&i.features, crate::proto::feature::AUTHORITY_MAIL))
+                        known.newest(machine).and_then(|p| known.get(p)).is_some_and(|i| crate::proto::feature::speaks(&i.features, crate::proto::feature::AUTHORITY_MAIL))
                     }
                 });
                 if let Some(local) = local.filter(|_| fleet_proof || route.sender == "admin" || relayed.is_some()) {
                     let proof = fleet_proof.then(|| Arc::clone(&hub.pki));
-                    let Ok(answer) = local.begin_authorized_message(&machine, id, committed, json, proof).await else { return Pending::Now(unavailable()); };
+                    let Ok(answer) = local.begin_authorized_message(machine, id, committed, json, proof).await else { return Err(unavailable()); };
                     Box::pin(async move { answer.await.ok() })
                 } else {
                     let live = hub.instances.load();
-                    let Some(peer) = live.reaches(&machine, &crate::instances::Owned::Agent(session.clone())).filter(|&p| live.current_connection(p)
-                        && live.get(p).is_some_and(|v| v.name == machine && crate::proto::feature::speaks(&v.features, crate::proto::feature::ROUTE_RECEIPT))) else {
-                        return Pending::Now(Sent::Unreachable);
+                    let Some(peer) = live.reaches(machine, &crate::instances::Owned::Agent(session.clone())).filter(|&p| live.current_connection(p)
+                        && live.get(p).is_some_and(|v| v.name == *machine && crate::proto::feature::speaks(&v.features, crate::proto::feature::ROUTE_RECEIPT))) else {
+                        return Err(Sent::Unreachable);
                     };
                     drop(live);
-                    let Some((request, rx)) = self.answers.request(&machine, id) else { return Pending::Now(unavailable()); };
-                    let Ok(mut body) = serde_json::from_str::<Value>(&json) else { return Pending::Now(unavailable()); };
-                    let Some(fields) = body.as_object_mut() else { return Pending::Now(unavailable()); };
+                    let Some((request, rx)) = self.answers.request(machine, id) else { return Err(unavailable()); };
+                    let Ok(mut body) = serde_json::from_str::<Value>(&json) else { return Err(unavailable()); };
+                    let Some(fields) = body.as_object_mut() else { return Err(unavailable()); };
                     fields.insert("receipt_request".into(), Value::String(request.id.clone()));
                     let msg = ServerMsg::HarnessSend { session: id.into(), epoch, json: body.to_string() };
                     #[cfg(test)]
                     self.routed_sends.lock().push((machine.clone(), msg.clone()));
-                    let Ok(bytes) = crate::proto::encode(&msg) else { return Pending::Now(unavailable()); };
-                    if !hub.net.send(peer, LANE_TERM, crate::net::Kind::Term, bytes).await { return Pending::Now(Sent::Unreachable); }
+                    let Ok(bytes) = crate::proto::encode(&msg) else { return Err(unavailable()); };
+                    if !hub.net.send(peer, LANE_TERM, crate::net::Kind::Term, bytes).await { return Err(Sent::Unreachable); }
                     Box::pin(async move {
                         let _waiter = request;
                         match futures::future::select(rx, clock.sleep(ANSWER_WAIT)).await {
@@ -5502,14 +5682,132 @@ impl Registry {
                 }
             }
         };
-        Pending::Destination(Box::pin(async move {
-            match reply.await {
-                Some(P2pSendReply::Accepted { answer }) if answer.session == session && answer.message == message && committed.is_none_or(|e| answer.epoch == e || answer.repeat && answer.epoch < e) => Sent::Accepted(answer),
-                Some(P2pSendReply::Refused { refusal }) => Sent::Refused(refusal),
-                Some(P2pSendReply::NoSession) => Sent::NoSession,
-                _ => unavailable(),
+        Ok(RoutedAttempt {
+            id: session,
+            message,
+            to,
+            command: original,
+            route,
+            relayed: relayed.cloned(),
+            committed,
+            reply,
+        })
+    }
+
+    /// Bounded redirect loop (`0..=HOPS_MAX`) settling a routed [`Pending::Destination`] on the
+    /// central server: follows `Redirect { owner: Some(next), epoch }`, retries `StaleEpoch` once
+    /// with a fresh re-signed `fleet ` grant, re-resolves stale `NoSession`/`Moved` without falsely
+    /// returning terminal `Sent::NoSession`, and enforces anti-resurrection & cycle/hop limits.
+    async fn settle_destination(&self, hub: &Hub, initial: RoutedAttempt) -> Sent {
+        use crate::reach::wire::P2pSendReply;
+        let mut visited: std::collections::HashSet<Location> = std::collections::HashSet::new();
+        let mut stale_epoch_retried: std::collections::HashSet<Location> = std::collections::HashSet::new();
+        let mut attempt = initial;
+        loop {
+            visited.insert(attempt.to.clone());
+            let reply = attempt.reply.await;
+            let unavailable = |why: String| Sent::Refused(inbox::Refusal::Unavailable { session: attempt.id.clone(), why });
+            match reply {
+                Some(P2pSendReply::Accepted { answer })
+                    if answer.session == attempt.id
+                        && answer.message == attempt.message
+                        && attempt.committed.is_none_or(|e| answer.epoch == e || (answer.repeat && answer.epoch < e)) =>
+                {
+                    return Sent::Accepted(answer);
+                }
+                Some(P2pSendReply::Redirect { closed: true, .. }) => {
+                    return Sent::NoSession;
+                }
+                Some(P2pSendReply::Redirect { owner: Some(next_owner), epoch, closed: false }) => {
+                    if self.is_closed_session_server(&attempt.id) {
+                        return Sent::NoSession;
+                    }
+                    let next_to = self.location_for_owner(hub, &next_owner);
+                    let Some(next_route) = (!visited.contains(&next_to))
+                        .then(|| attempt.route.onward(route_target(&next_to)))
+                        .flatten()
+                    else {
+                        return unavailable(format!(
+                            "redirect cycle or hop limit ({}) exceeded while forwarding to {next_owner}",
+                            super::route::HOPS_MAX
+                        ));
+                    };
+                    match self.route_once(hub, &attempt.id, next_to, attempt.command, next_route, attempt.relayed.as_ref(), epoch).await {
+                        Ok(next) => attempt = next,
+                        Err(sent) => return sent,
+                    }
+                }
+                Some(P2pSendReply::Refused { refusal: inbox::Refusal::StaleEpoch { session, sent, current } }) => {
+                    self.raise_epoch(&attempt.id, current);
+                    if stale_epoch_retried.insert(attempt.to.clone())
+                        && let Some(next_route) = attempt.route.onward(route_target(&attempt.to))
+                    {
+                        match self.route_once(hub, &attempt.id, attempt.to, attempt.command, next_route, attempt.relayed.as_ref(), Some(current)).await {
+                            Ok(next) => attempt = next,
+                            Err(sent) => return sent,
+                        }
+                    } else {
+                        return Sent::Refused(inbox::Refusal::StaleEpoch { session, sent, current });
+                    }
+                }
+                Some(
+                    ref r @ (P2pSendReply::NoSession
+                    | P2pSendReply::Redirect { owner: None, closed: false, .. }
+                    | P2pSendReply::Refused { refusal: inbox::Refusal::Moved { .. } | inbox::Refusal::NoSession { .. } }),
+                ) => {
+                    if self.is_closed_session_server(&attempt.id) {
+                        return Sent::NoSession;
+                    }
+                    let info = self.session_owner_info(hub, &attempt.id);
+                    if info.closed {
+                        return Sent::NoSession;
+                    }
+                    let next_loc = if info.server_local {
+                        Some(Location::Local)
+                    } else {
+                        info.owner.as_deref().map(|o| self.location_for_owner(hub, o))
+                    };
+                    if let Some(next_to) = next_loc {
+                        if let Some(next_route) = (!visited.contains(&next_to))
+                            .then(|| attempt.route.onward(route_target(&next_to)))
+                            .flatten()
+                        {
+                            match self.route_once(hub, &attempt.id, next_to, attempt.command, next_route, attempt.relayed.as_ref(), info.epoch).await {
+                                Ok(next) => {
+                                    attempt = next;
+                                    continue;
+                                }
+                                Err(sent) => return sent,
+                            }
+                        }
+                        return unavailable(format!(
+                            "session {} moved or redirect hop limit ({}) exceeded; retry with the same message id",
+                            attempt.id,
+                            super::route::HOPS_MAX
+                        ));
+                    }
+                    // No known holder anywhere on the central server: confirm terminal NoSession
+                    // only if not explicitly `Moved` and no recorded location remains.
+                    if self.location(&attempt.id).is_none()
+                        && !matches!(r, P2pSendReply::Refused { refusal: inbox::Refusal::Moved { .. } })
+                    {
+                        return Sent::NoSession;
+                    }
+                    return unavailable(format!(
+                        "session {} owner is currently unknown after move; retry with the same message id",
+                        attempt.id
+                    ));
+                }
+                Some(P2pSendReply::Refused { refusal }) => return Sent::Refused(refusal),
+                Some(P2pSendReply::Error { why }) => return unavailable(why),
+                _ => {
+                    return unavailable(format!(
+                        "receipt for {} is unknown; retry the same message id at the destination",
+                        attempt.message
+                    ));
+                }
             }
-        }))
+        }
     }
 
     pub(crate) fn routed_receipt(&self, from: &str, session: &str, request: &str, json: &str) {
@@ -5520,7 +5818,7 @@ impl Registry {
     async fn pending_sent(&self, hub: &Hub, id: &str, pending: Pending) -> Sent {
         match pending {
             Pending::Now(sent) => sent,
-            Pending::Destination(result) => result.await,
+            Pending::Destination(attempt) => self.settle_destination(hub, *attempt).await,
             Pending::Answer { message, rx } => self.answer(hub, id, &message, rx).await,
             Pending::Command(p) => Sent::of(p.answer_or_parked(crate::hub::COMMAND_WITHIN).await),
         }
@@ -5541,14 +5839,22 @@ impl Registry {
         self.pending_sent(hub, id, pending).await
     }
 
-    /// A message this server routed to runner `from` for session `id`, sent back by it as it doesn't hold the session (it
-    /// moved on, or was never there; `json`, as that runner forwards it): sent on, a hop further, to where the session is
-    /// now (docs/sends.md, "Routed to its session"), whose inbox answers its sender, who still waits for it. Only the words
-    /// this server routed there go on, as it routed them: a forward of a message it didn't route to `from`, or whose
-    /// answer it no longer waits for, is let go of. Past [`super::route::HOPS_MAX`] hops, back to `from`, or where it can't
-    /// go on (nowhere routed now, or with its attachments, which went to `from`'s machine), its sender is told it was
-    /// refused as gone (`moved`), and keeps it to send again (the UI's held copy, a keyed retry).
+    /// Unified handler for `AgentMsg::HarnessForward` sent back by a runner that no longer holds
+    /// session `id`: wakes any matching in-flight `receipt_request` directly into
+    /// [`Registry::settle_destination`]'s bounded redirect loop (instead of timing out 30s), while
+    /// retaining compatibility with legacy `answers.routed` sends.
     pub async fn forward(&self, hub: &Hub, from: &str, id: &str, json: &str) {
+        if let Ok(val) = serde_json::from_str::<Value>(json)
+            && let Some(req_id) = val.get("receipt_request").and_then(Value::as_str)
+        {
+            self.answers.complete(
+                from,
+                id,
+                req_id,
+                crate::reach::wire::P2pSendReply::Redirect { owner: None, epoch: None, closed: false },
+            );
+            return;
+        }
         let Some(message) = serde_json::from_str::<Command>(json).ok().as_ref().and_then(message_id) else { return };
         let Some(routed) = self.answers.routed(id, &message).await else { return };
         if routed.to != from {
@@ -5654,7 +5960,7 @@ impl Registry {
             return;
         }
         if super::session::is_message(&c) {
-            let sent=Self::unknown_message_owner(id);
+            let sent = self.unroutable_message_sent(id);
             self.asked.answered(id,scope,cmd,&sent,Instant::now());
             return;
         }
@@ -5677,7 +5983,7 @@ impl Registry {
     pub async fn resolve(&self, hub: &Hub, id: &str, c: Command, p: Pending) -> Sent {
         match p {
             Pending::Now(sent) => sent,
-            Pending::Destination(result) => result.await,
+            Pending::Destination(attempt) => self.settle_destination(hub, *attempt).await,
             Pending::Answer { message, rx } => self.settle(hub, id, c, &message, rx).await,
             Pending::Command(p) => Sent::of(p.answer_or_parked(crate::hub::COMMAND_WITHIN).await),
         }
@@ -5707,7 +6013,7 @@ impl Registry {
     async fn command_once(&self, hub: &Hub, id: &str, c: Command) -> Sent {
         match self.dispatch(hub, id, c).await {
             Pending::Now(sent) => sent,
-            Pending::Destination(result) => result.await,
+            Pending::Destination(attempt) => self.settle_destination(hub, *attempt).await,
             Pending::Answer { message, rx } => self.answer(hub, id, &message, rx).await,
             Pending::Command(p) => Sent::of(p.answer_or_parked(crate::hub::COMMAND_WITHIN).await),
         }
@@ -5766,7 +6072,7 @@ impl Registry {
                 self.raise_epoch(id, current);
                 return match self.dispatch_relayed(hub, id, c, Some(&relayed)).await {
                     Pending::Now(sent) => sent,
-            Pending::Destination(result) => result.await,
+                    Pending::Destination(attempt) => self.settle_destination(hub, *attempt).await,
                     Pending::Answer { message, rx } => self.answer(hub, id, &message, rx).await,
                     Pending::Command(p) => Sent::of(p.answer_or_parked(crate::hub::COMMAND_WITHIN).await),
                 };
@@ -5986,7 +6292,9 @@ impl Registry {
             let route = super::route::Route::new(route_target(&to), "server");
             return self.route(hub, id, to, c, route, relayed).await;
         }
-        if super::session::is_message(&c) {return Pending::Now(Self::unknown_message_owner(id));}
+        if super::session::is_message(&c) {
+            return Pending::Now(self.unroutable_message_sent(id));
+        }
         let Some(loc) = self.location(id) else { return Pending::Now(Sent::NoSession) };
         // Kiln's own (`goals::keep`), kept here: its harness has nothing to do with it.
         if let Command::Control { id: control, value } = &c
@@ -10437,6 +10745,349 @@ mod tests {
                 crate::rt::sleep(std::time::Duration::from_millis(10)).await;
             }
             anyhow::ensure!(fenced, "late Update::State for tombstoned session must fence runner with HarnessClose");
+            Ok(())
+        })
+    }
+
+    /// Cross-Runner-Route-Fix (Test 10): central server `Registry::route` (`Pending::Destination`)
+    /// executes a bounded redirect loop (`HOPS_MAX`) on `Redirect`, `StaleEpoch`, `Moved`,
+    /// `AgentMsg::HarnessForward` (unified via `receipt_request`), cyclic redirect termination,
+    /// anti-resurrection closed tombstones, and authoritative `session_owner_info` (`Question::SessionOwner`).
+    #[test]
+    fn cross_route_10_central_server_pending_destination_redirects_on_redirect_moved_stale_epoch_and_forward() -> anyhow::Result<()> {
+        use std::time::Duration;
+        use crate::reach::wire::P2pSendReply;
+        crate::rt::block_on(async {
+            let hub = crate::hub::tests::scratch_hub().await?;
+            routing_runner(&hub, 1, "box-b", "s-redir", 1, 1).await?;
+            routing_runner(&hub, 2, "box-c", "s-other", 1, 1).await?;
+
+            // Subtest A: `box-b` answers `Redirect { owner: Some("box-c"), epoch: Some(2), closed: false }` ->
+            // `settle_destination` hops immediately to `box-c` with `hops = 1` and delivers `Accepted`!
+            let pending = hub.harness.dispatch(&hub, "s-redir", routed_message("m-hop")).await;
+            let req_b = request_for(&hub, "box-b", "m-hop")?;
+            hub.harness.routed_receipt(
+                "box-b",
+                "s-redir",
+                &req_b,
+                &serde_json::to_string(&P2pSendReply::Redirect { owner: Some("box-c".into()), epoch: Some(2), closed: false })?,
+            );
+            let settle_fut = hub.harness.pending_sent(&hub, "s-redir", pending);
+            let answer_c = async {
+                loop {
+                    if let Ok(req_c) = request_for(&hub, "box-c", "m-hop") {
+                        // Verify hop 1 stamped `route.hops == 1` and preserved `m-hop`!
+                        let sent_hops = hub.harness.routed_sends.lock().iter().rev().find_map(|(peer, msg)| {
+                            let ServerMsg::HarnessSend { json, .. } = msg else { return None };
+                            let v: Value = serde_json::from_str(json).ok()?;
+                            (peer == "box-c" && v.get("id").and_then(Value::as_str) == Some("m-hop"))
+                                .then(|| v.pointer("/route/hops").and_then(Value::as_u64))
+                                .flatten()
+                        });
+                        anyhow::ensure!(sent_hops == Some(1), "redirected hop must stamp route.hops=1: {sent_hops:?}");
+                        hub.harness.routed_receipt(
+                            "box-c",
+                            "s-redir",
+                            &req_c,
+                            &serde_json::to_string(&P2pSendReply::Accepted {
+                                answer: Answer { session: "s-redir".into(), message: "m-hop".into(), epoch: 2, at: 10, seq: 1, repeat: false },
+                            })?,
+                        );
+                        return anyhow::Ok(());
+                    }
+                    hyper_rt::futures::yield_now().await;
+                }
+            };
+            let (sent_a, res_c) = crate::rt::timeout(Duration::from_secs(5), futures::future::join(settle_fut, answer_c)).await?;
+            res_c?;
+            anyhow::ensure!(
+                matches!(sent_a, Sent::Accepted(ref a) if a.message == "m-hop" && a.epoch == 2),
+                "Redirect must hop to box-c and accept: {sent_a:?}"
+            );
+
+            // Subtest B: `box-b` answers `Refusal::StaleEpoch { current: 5 }` -> `settle_destination`
+            // immediately re-sends to `box-b` at epoch 5 and accepts.
+            let pending_stale = hub.harness.dispatch(&hub, "s-redir", routed_message("m-stale")).await;
+            let req_stale_1 = request_for(&hub, "box-b", "m-stale")?;
+            hub.harness.routed_receipt(
+                "box-b",
+                "s-redir",
+                &req_stale_1,
+                &serde_json::to_string(&P2pSendReply::Refused {
+                    refusal: inbox::Refusal::StaleEpoch { session: "s-redir".into(), sent: 1, current: 5 },
+                })?,
+            );
+            let settle_stale = hub.harness.pending_sent(&hub, "s-redir", pending_stale);
+            let answer_stale = async {
+                loop {
+                    if let Ok(req_stale_2) = request_for(&hub, "box-b", "m-stale")
+                        && req_stale_2 != req_stale_1
+                    {
+                        hub.harness.routed_receipt(
+                            "box-b",
+                            "s-redir",
+                            &req_stale_2,
+                            &serde_json::to_string(&P2pSendReply::Accepted {
+                                answer: Answer { session: "s-redir".into(), message: "m-stale".into(), epoch: 5, at: 11, seq: 2, repeat: false },
+                            })?,
+                        );
+                        return anyhow::Ok(());
+                    }
+                    hyper_rt::futures::yield_now().await;
+                }
+            };
+            let (sent_b, res_b) = crate::rt::timeout(Duration::from_secs(5), futures::future::join(settle_stale, answer_stale)).await?;
+            res_b?;
+            anyhow::ensure!(
+                matches!(sent_b, Sent::Accepted(ref a) if a.message == "m-stale" && a.epoch == 5),
+                "StaleEpoch must retry immediately at epoch 5: {sent_b:?}"
+            );
+
+            // Subtest C: unified `Registry::forward` wakes `receipt_request` into `settle_destination`
+            // after session location moved to `box-c` (never falsely returning terminal `Sent::NoSession`!).
+            let pending_fwd = hub.harness.dispatch(&hub, "s-redir", routed_message("m-fwd")).await;
+            let req_fwd_b = request_for(&hub, "box-b", "m-fwd")?;
+            // Move session ownership on server registry to `box-c`, then have `box-b` send `HarnessForward`.
+            hub.harness
+                .ingest(
+                    &Location::Machine("box-c".into()),
+                    "s-redir",
+                    Update::Open { info: Box::new(Info { id: "s-redir".into(), kind: "claude".into(), epoch: 6, ..Default::default() }), since: None },
+                )
+                .await;
+            hub.harness.forward(&hub, "box-b", "s-redir", &serde_json::json!({"receipt_request": req_fwd_b}).to_string()).await;
+            let settle_fwd = hub.harness.pending_sent(&hub, "s-redir", pending_fwd);
+            let answer_fwd_c = async {
+                loop {
+                    if let Ok(req_fwd_c) = request_for(&hub, "box-c", "m-fwd") {
+                        hub.harness.routed_receipt(
+                            "box-c",
+                            "s-redir",
+                            &req_fwd_c,
+                            &serde_json::to_string(&P2pSendReply::Accepted {
+                                answer: Answer { session: "s-redir".into(), message: "m-fwd".into(), epoch: 6, at: 12, seq: 3, repeat: false },
+                            })?,
+                        );
+                        return anyhow::Ok(());
+                    }
+                    hyper_rt::futures::yield_now().await;
+                }
+            };
+            let (sent_c, res_fwd) = crate::rt::timeout(Duration::from_secs(5), futures::future::join(settle_fwd, answer_fwd_c)).await?;
+            res_fwd?;
+            anyhow::ensure!(
+                matches!(sent_c, Sent::Accepted(ref a) if a.message == "m-fwd" && a.epoch == 6),
+                "HarnessForward must wake settle_destination and forward to box-c: {sent_c:?}"
+            );
+
+            // Subtest D: cyclic redirect `box-c -> box-b -> box-c` terminates with retryable `Unavailable`.
+            let pending_cyc = hub.harness.dispatch(&hub, "s-redir", routed_message("m-cyc")).await;
+            let req_cyc_c = request_for(&hub, "box-c", "m-cyc")?;
+            hub.harness.routed_receipt(
+                "box-c",
+                "s-redir",
+                &req_cyc_c,
+                &serde_json::to_string(&P2pSendReply::Redirect { owner: Some("box-b".into()), epoch: Some(6), closed: false })?,
+            );
+            let settle_cyc = hub.harness.pending_sent(&hub, "s-redir", pending_cyc);
+            let answer_cyc_b = async {
+                loop {
+                    if let Ok(req_cyc_b) = request_for(&hub, "box-b", "m-cyc") {
+                        hub.harness.routed_receipt(
+                            "box-b",
+                            "s-redir",
+                            &req_cyc_b,
+                            &serde_json::to_string(&P2pSendReply::Redirect { owner: Some("box-c".into()), epoch: Some(6), closed: false })?,
+                        );
+                        return anyhow::Ok(());
+                    }
+                    hyper_rt::futures::yield_now().await;
+                }
+            };
+            let (sent_cyc, res_cyc) = crate::rt::timeout(Duration::from_secs(5), futures::future::join(settle_cyc, answer_cyc_b)).await?;
+            res_cyc?;
+            anyhow::ensure!(
+                matches!(sent_cyc, Sent::Refused(inbox::Refusal::Unavailable { .. })),
+                "cyclic redirect must return retryable Unavailable, not 404 or infinite loop: {sent_cyc:?}"
+            );
+
+            // Subtest E: `session_owner_info` (`Question::SessionOwner`) & closed tombstone anti-resurrection.
+            let info_live = hub.harness.session_owner_info(&hub, "s-redir");
+            anyhow::ensure!(info_live.owner.as_deref() == Some("box-c") && !info_live.closed && !info_live.server_local);
+            let pending_closed = hub.harness.dispatch(&hub, "s-redir", routed_message("m-closed")).await;
+            let req_closed = request_for(&hub, "box-c", "m-closed")?;
+            hub.harness.routed_receipt(
+                "box-c",
+                "s-redir",
+                &req_closed,
+                &serde_json::to_string(&P2pSendReply::Redirect { owner: None, epoch: Some(6), closed: true })?,
+            );
+            let sent_closed = hub.harness.pending_sent(&hub, "s-redir", pending_closed).await;
+            anyhow::ensure!(matches!(sent_closed, Sent::NoSession), "Redirect closed=true must return terminal NoSession: {sent_closed:?}");
+            Ok(())
+        })
+    }
+
+    /// Cross-Runner-Route-Fix (Blocker #3 regression): closed sessions return terminal
+    /// `Sent::NoSession` (not retryable 503 `Unavailable`) across ALL central-server message
+    /// entrypoints (`command_from_to`, `command_sent`, `command_status`).
+    #[test]
+    fn cross_route_10b_closed_session_returns_terminal_no_session_across_command_entry_points() -> anyhow::Result<()> {
+        crate::rt::block_on(async {
+            let dir = tempfile::tempdir()?;
+            let data_dir = dir.path().to_path_buf();
+            let d = data_dir.clone();
+            let hub = crate::hub::tests::scratch_hub_persistent(data_dir.join("kiln.db"), move |cfg| cfg.server.data_dir = d).await?;
+            let session = "sess-closed-server-1";
+            hub.harness
+                .ingest(
+                    &Location::Machine("box-closed".into()),
+                    session,
+                    Update::Open { info: Box::new(Info { id: session.into(), kind: "claude".into(), target: "agent:box-closed".into(), ..Info::default() }), since: None },
+                )
+                .await;
+            anyhow::ensure!(hub.harness.close(&hub, session).await, "session must close cleanly");
+            anyhow::ensure!(hub.harness.is_closed_session_server(session), "closed tombstone must be visible on server");
+
+            let mk = |mid: &str| Command::Send {
+                id: mid.into(),
+                text: "must not resurrect".into(),
+                mode: crate::harness::model::SendMode::Queue,
+                attachments: Vec::new(),
+                overrides: None,
+                reply_to: None,
+                task: None,
+            };
+
+            let r1 = hub.harness.command_from_to(&hub, session, "admin", None, mk("m-cft")).await;
+            anyhow::ensure!(matches!(r1, Sent::NoSession), "command_from_to on closed session must return Sent::NoSession: {r1:?}");
+
+            let r2 = hub.harness.command_sent(&hub, session, None, mk("m-csent"), None, "admin".into(), "admin".into(), None).await;
+            anyhow::ensure!(matches!(r2, Sent::NoSession), "command_sent on closed session must return Sent::NoSession: {r2:?}");
+
+            let status_key = crate::harness::mail::StatusKey { task: None, key: "child:test".into() };
+            let r3 = hub.harness.command_status(&hub, session, mk("m-cstat"), status_key).await;
+            anyhow::ensure!(matches!(r3, Sent::NoSession), "command_status on closed session must return Sent::NoSession: {r3:?}");
+            Ok(())
+        })
+    }
+
+    /// Cross-Runner-Route-Fix (Blocker #4 regression): `route_once` stores the ORIGINAL un-rewritten
+    /// `Command` in `RoutedAttempt` before `route_attachments_on` clears `data_base64` / rewrites
+    /// `file_id`, so redirecting a message with an inline attachment from `box-b` to `box-c`
+    /// streams the complete original attachment to `box-c` too instead of failing hop 2.
+    #[test]
+    fn cross_route_10c_redirect_preserves_original_attachment_across_hops() -> anyhow::Result<()> {
+        use std::time::Duration;
+        use base64::Engine as _;
+        use crate::harness::inbox::Answer;
+        use crate::reach::wire::P2pSendReply;
+        crate::rt::block_on(async {
+            let hub = crate::hub::tests::scratch_hub().await?;
+            let caps = crate::proto::CAP_WIRE | crate::proto::CAP_INBOX;
+            for (peer, name) in [(11, "att-b"), (12, "att-c")] {
+                crate::hub::tests::join_runner(&hub, peer, name, caps);
+                hub.instances.update(|i| {
+                    i.set_features(
+                        peer,
+                        vec![crate::proto::feature::ROUTE_RECEIPT.to_owned(), crate::proto::feature::P2P_REDIRECT.to_owned()],
+                    );
+                });
+            }
+            hub.harness
+                .ingest(
+                    &Location::Machine("att-b".into()),
+                    "s-att",
+                    Update::Open { info: Box::new(Info { id: "s-att".into(), kind: "claude".into(), epoch: 1, ..Default::default() }), since: None },
+                )
+                .await;
+
+            let raw_bytes = b"hello-attachment-across-redirect-hops";
+            let cmd = Command::Send {
+                id: "m-att-1".into(),
+                text: "see attached".into(),
+                mode: crate::harness::model::SendMode::Queue,
+                attachments: vec![crate::harness::model::Attachment {
+                    name: "note.txt".into(),
+                    mime: "text/plain".into(),
+                    data_base64: base64::engine::general_purpose::STANDARD.encode(raw_bytes),
+                    file_id: None,
+                    path: None,
+                }],
+                overrides: None,
+                reply_to: None,
+                task: None,
+            };
+
+            let request_for = |hub: &Hub, machine: &str, msg_id: &str| -> anyhow::Result<String> {
+                let sends = hub.harness.routed_sends.lock();
+                sends
+                    .iter()
+                    .rev()
+                    .find_map(|(m, msg)| {
+                        let ServerMsg::HarnessSend { json, .. } = msg else { return None };
+                        if m != machine { return None; }
+                        let v: Value = serde_json::from_str(json).ok()?;
+                        (v.get("id").and_then(Value::as_str) == Some(msg_id))
+                            .then(|| v.get("receipt_request").and_then(Value::as_str).map(str::to_owned))
+                            .flatten()
+                    })
+                    .ok_or_else(|| anyhow::anyhow!("missing routed send for {machine} {msg_id}"))
+            };
+
+            let pending = hub.harness.dispatch(&hub, "s-att", cmd).await;
+            let req_b = request_for(&hub, "att-b", "m-att-1")?;
+            hub.harness.routed_receipt(
+                "att-b",
+                "s-att",
+                &req_b,
+                &serde_json::to_string(&P2pSendReply::Redirect { owner: Some("att-c".into()), epoch: Some(2), closed: false })?,
+            );
+
+            let settle_fut = hub.harness.pending_sent(&hub, "s-att", pending);
+            let answer_c = async {
+                loop {
+                    if let Ok(req_c) = request_for(&hub, "att-c", "m-att-1") {
+                        hub.harness.routed_receipt(
+                            "att-c",
+                            "s-att",
+                            &req_c,
+                            &serde_json::to_string(&P2pSendReply::Accepted {
+                                answer: Answer { session: "s-att".into(), message: "m-att-1".into(), epoch: 2, at: 42, seq: 1, repeat: false },
+                            })?,
+                        );
+                        return anyhow::Ok(());
+                    }
+                    hyper_rt::futures::yield_now().await;
+                }
+            };
+            let (sent, res_c) = crate::rt::timeout(Duration::from_secs(5), futures::future::join(settle_fut, answer_c)).await?;
+            res_c?;
+            anyhow::ensure!(
+                matches!(sent, Sent::Accepted(ref a) if a.message == "m-att-1" && a.epoch == 2),
+                "redirected message with inline attachment must succeed on hop 2: {sent:?}"
+            );
+
+            // Both hop 1 (`att-b`) and hop 2 (`att-c`) MUST have successfully passed
+            // `route_attachments_on` from the original `data_base64` and emitted the exact derived
+            // `file_id` on their `ServerMsg::HarnessSend` payload (without `PublicationRefused`).
+            let sha256 = crate::util::sha256_hex(raw_bytes);
+            let expected_fid = crate::util::derive_id(&["harness-attachment-v1", "s-att", "m-att-1", "0", &sha256]);
+            let sends = hub.harness.routed_sends.lock();
+            let has_att = |machine: &str| {
+                sends.iter().any(|(m, msg)| {
+                    let ServerMsg::HarnessSend { json, .. } = msg else { return false };
+                    if m != machine { return false; }
+                    serde_json::from_str::<Value>(json).ok().is_some_and(|v| {
+                        v.pointer("/attachments/0/file_id").and_then(Value::as_str) == Some(expected_fid.as_str())
+                            && v.pointer("/attachments/0/name").and_then(Value::as_str) == Some("note.txt")
+                            && v.pointer("/attachments/0/data_base64").and_then(Value::as_str).unwrap_or_default().is_empty()
+                    })
+                })
+            };
+            let got_b = has_att("att-b");
+            let got_c = has_att("att-c");
+            anyhow::ensure!(got_b && got_c, "both hop 1 and hop 2 must route the preserved attachment with derived file_id {expected_fid}: got_b={got_b} got_c={got_c}");
             Ok(())
         })
     }

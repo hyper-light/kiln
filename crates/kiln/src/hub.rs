@@ -4449,11 +4449,12 @@ impl Hub {
                     let renewal=raw.get("renew_session_grant").cloned().and_then(|v|serde_json::from_value::<crate::fleet::sessions::Renewal>(v).ok()).map(|r|(agent.to_owned(),r));
                     let hub=Arc::clone(self);
                     crate::rt::spawn(async move {
+                        let server_peer = hub.cfg.local_agent.enabled.then(|| hub.cfg.local_agent_key());
                         let mut answer=if hub.cfg.ci.budgets.is_empty() {
-                            serde_json::json!({"runners":runners,"server":server,"complete":true})
+                            serde_json::json!({"runners":runners,"server":server,"server_peer":server_peer,"complete":true})
                         } else {
                             let budgets=crate::reach::budget::for_directory(&hub.cfg,&*hub.records,&runners).await;
-                            serde_json::json!({"runners":runners,"server":server,"budgets":budgets,"complete":true})
+                            serde_json::json!({"runners":runners,"server":server,"server_peer":server_peer,"budgets":budgets,"complete":true})
                         };
                         if let Some((machine,request))=renewal {
                             match crate::fleet::sessions::renew_grant(&hub.store,&hub.pki,&machine,request).await {
@@ -4531,6 +4532,15 @@ impl Hub {
                             None => None,
                         };
                         hub.send_peer(peer, &ServerMsg::ReachAnswer { req, json: serde_json::json!({ "uri": uri }).to_string() }).await;
+                    });
+                }
+                // Authoritative session owner/epoch/tombstone lookup (`proto::feature::P2P_REDIRECT`).
+                crate::reach::Question::SessionOwner { session } => {
+                    let hub = Arc::clone(self);
+                    crate::rt::spawn(async move {
+                        let info = hub.harness.session_owner_info(&hub, &session);
+                        let json = serde_json::to_string(&info).unwrap_or_else(|_| "{}".to_owned());
+                        hub.send_peer(peer, &ServerMsg::ReachAnswer { req, json }).await;
                     });
                 }
                 // An agent's MCP server on the runner asks for kiln's operations: answered on

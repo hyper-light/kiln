@@ -174,7 +174,7 @@ impl Config {
         use crate::proto::feature as f;
         let mut features = f::for_session_host(self.session_executor, detector);
         if self.sessions_only {
-            features.retain(|name| matches!(name.as_str(), f::LINK_FEATURES | f::SESSION_STARTS | f::P2P_MAIL | f::AUTHORITY_MAIL | f::CONVO_RAFT | f::CONVO_RAFT_V2 | f::CONVO_RAFT_V3 | f::P2P_DATAGRAM_V1 | f::P2P_TRANSPORT_V1 | f::CONVO_EXECUTOR | f::CONVO_NAME_CHARTER | f::CONVO_LIVENESS));
+            features.retain(|name| matches!(name.as_str(), f::LINK_FEATURES | f::SESSION_STARTS | f::P2P_MAIL | f::P2P_REDIRECT | f::AUTHORITY_MAIL | f::CONVO_RAFT | f::CONVO_RAFT_V2 | f::CONVO_RAFT_V3 | f::P2P_DATAGRAM_V1 | f::P2P_TRANSPORT_V1 | f::CONVO_EXECUTOR | f::CONVO_NAME_CHARTER | f::CONVO_LIVENESS));
             features.push(f::SESSION_LINK_ONLY.to_owned());
         }
         features
@@ -357,12 +357,25 @@ pub enum Local {
     /// Placement's records (`Handle::records`).
     Records { reply: oneshot::Sender<Option<Arc<dyn kiln_seams::Records>>> },
     /// Forward a routed harness message to `peer` over its reach link (relayed fallback when direct `hyper-quic` is unavailable).
-    HarnessSend { peer: String, session: String, epoch: Option<u64>, json: String, reply: oneshot::Sender<anyhow::Result<wire::P2pSendReply>>, room: super::quic::FrameCharge },
+    HarnessSend { peer: String, session: String, epoch: Option<u64>, json: String, reply: oneshot::Sender<anyhow::Result<wire::P2pSendReply>>, room: super::quic::FrameCharge, deadline: Instant },
     CancelHarness(String),
     /// Send a per-session conversation Raft message to `peer` over reach (relayed fallback when direct `hyper-quic` is unavailable).
     ConvoRaft { peer: String, session: String, bytes: Vec<u8>, room: super::quic::FrameCharge },
     /// Connected peer runner names known to this node.
     KnownPeers { reply: oneshot::Sender<Vec<String>> },
+}
+
+/// Shared lock-free state carried behind a single `Arc` on [`Handle`] so `Handle` keeps its
+/// compact inline footprint (and never trips `large_enum_variant` on `reach::mcp::Link`).
+struct HandleState {
+    announce: Announce,
+    /// Whether the runner's control uplink to the central server is currently connected.
+    server_connected: std::sync::atomic::AtomicBool,
+    /// Enrolled reach peer name of the central server's local agent (if enabled), learned from
+    /// `Question::Directory`'s optional `"server_peer"` field.
+    server_peer: arc_swap::ArcSwapOption<String>,
+    /// Lock-free view of peer capabilities (`transport_v1`, `datagram_v1`, `redirect_v1`).
+    peer_caps: crate::rcu::Rcu<HashMap<String, crate::convo::transport::PeerCaps>>,
 }
 
 /// How the agent and local tools reach the node. What the network and the node's own runs say
@@ -375,7 +388,7 @@ pub struct Handle {
     relay_frames: Arc<super::quic::FrameRoom>,
     net: crate::memory::queue::Sender<In>,
     tx: crate::memory::queue::Sender<In>,
-    announce: Arc<Announce>,
+    state: Arc<HandleState>,
     busy: Arc<AtomicU64>,
     name: String,
     /// Where its identity and pins live, and the hashes of the trees it syncs.
@@ -439,12 +452,17 @@ impl Handle {
     pub(crate) fn session_peers(&self) -> Vec<String> { self.routes.member_names() }
 
     /// The frame announcing this runner's reach identity, for every (re)connect.
+    /// Refreshes `quic_addrs` dynamically on interface change (LAN before VPN/overlay).
     pub fn hello(&self) -> AgentMsg {
-        AgentMsg::ReachHello { json: serde_json::to_string(&*self.announce).unwrap_or_default() }
+        let mut ann = self.state.announce.clone();
+        if let Some(q) = &self.quic {
+            ann.quic_addrs = q.advertised_addrs();
+        }
+        AgentMsg::ReachHello { json: serde_json::to_string(&ann).unwrap_or_default() }
     }
 
     pub fn fingerprint(&self) -> &str {
-        &self.announce.fingerprint
+        &self.state.announce.fingerprint
     }
 
     /// This runner's name.
@@ -452,9 +470,26 @@ impl Handle {
         &self.name
     }
 
-    /// Direct `hyper-quic` UDP endpoints advertised by this runner (empty if unbound).
-    pub fn quic_addrs(&self) -> &[String] {
-        &self.announce.quic_addrs
+    /// Whether the uplink to the central kiln server is currently connected.
+    pub fn server_connected(&self) -> bool {
+        self.state.server_connected.load(Ordering::Acquire)
+    }
+
+    /// Enrolled reach peer id of the central server's local agent (when `local_agent.enabled`),
+    /// learned from the server's `Question::Directory` response.
+    pub fn server_peer(&self) -> Option<String> {
+        self.state.server_peer.load().as_deref().cloned()
+    }
+
+    /// Whether `peer` advertises `proto::feature::P2P_REDIRECT` (`p2p-redirect-v1`).
+    pub fn speaks_redirect(&self, peer: &str) -> bool {
+        self.state.peer_caps.load().get(peer).is_some_and(|c| c.redirect_v1)
+    }
+
+    /// Direct `hyper-quic` UDP endpoints advertised by this runner (empty if unbound),
+    /// dynamically refreshed so interface/VPN changes propagate without a restart.
+    pub fn quic_addrs(&self) -> Vec<String> {
+        self.quic.as_ref().map_or_else(|| self.state.announce.quic_addrs.clone(), super::quic::PeerQuic::advertised_addrs)
     }
 
     /// Direct `hyper-quic` forwarding endpoint handle, if bound.
@@ -486,18 +521,43 @@ impl Handle {
         self.begin_harness_rpc(peer, session, epoch, json).await?.await
     }
 
+    /// Begin a harness RPC to `peer`, preferring direct `hyper-quic` when available and
+    /// IMMEDIATELY falling back to `LANE_REACH` relay in the same call whenever direct QUIC fails
+    /// with [`super::quic::DirectSendErr::PreSend`] (before packet transmission on the wire).
     pub(crate) async fn begin_harness_rpc(&self, peer: &str, session: &str, epoch: Option<u64>, json: String) -> anyhow::Result<futures::future::BoxFuture<'static, anyhow::Result<wire::P2pSendReply>>> {
         if let Some(q) = &self.quic && q.has_direct(peer) {
-            return q.begin_harness_message(peer, session, epoch, json);
+            match q.begin_harness_message(peer, session, epoch, json.clone()) {
+                Ok(fut) => {
+                    let handle = self.clone();
+                    let peer = peer.to_owned();
+                    let session = session.to_owned();
+                    return Ok(Box::pin(async move {
+                        match fut.await {
+                            Ok(reply) => Ok(reply),
+                            Err(super::quic::DirectSendErr::PreSend(why)) => {
+                                tracing::debug!(peer = %peer, session = %session, %why, "direct QUIC failed pre-send; immediately falling back to reach relay");
+                                handle.begin_relay_harness_rpc(&peer, &session, epoch, json).await?.await
+                            }
+                            Err(err @ super::quic::DirectSendErr::Uncertain(_)) => Err(err.into()),
+                        }
+                    }));
+                }
+                Err(super::quic::DirectSendErr::PreSend(why)) => {
+                    tracing::debug!(peer = %peer, session = %session, %why, "direct QUIC submit failed pre-send; immediately falling back to reach relay");
+                }
+                Err(err @ super::quic::DirectSendErr::Uncertain(_)) => return Err(err.into()),
+            }
         }
-        self.begin_relay_harness_rpc(peer,session,epoch,json).await
+        self.begin_relay_harness_rpc(peer, session, epoch, json).await
     }
 
     pub(crate) async fn begin_relay_harness_rpc(&self, peer: &str, session: &str, epoch: Option<u64>, json: String) -> anyhow::Result<futures::future::BoxFuture<'static, anyhow::Result<wire::P2pSendReply>>> {
-        // Establish the relay before submitting. Never replay a queued mutation after link loss.
+        // Reserve relay frame budget before submitting; if the link is still Connecting/Retry,
+        // `Local::HarnessSend` parks the request cleanly up to `DIAL_TIMEOUT` and dispatches on Ready.
+        let since = Instant::now();
         let bytes = json.capacity().saturating_add(session.len()).saturating_add(std::mem::size_of::<Local>());
         let room = self.relay_frames.reserve(peer, bytes)?;
-        crate::rt::timeout(super::quic::DIAL_TIMEOUT, self.connect(peer)).await??;
+        let deadline = since + super::quic::DIAL_TIMEOUT;
         struct Pending { node: Handle, peer: String, rx: Option<oneshot::Receiver<anyhow::Result<wire::P2pSendReply>>> }
         impl Pending {
             async fn wait(mut self, since: Instant) -> anyhow::Result<wire::P2pSendReply> {
@@ -513,10 +573,10 @@ impl Handle {
             }
         }
         let (reply, rx) = oneshot::channel();
-        let cmd = Local::HarnessSend { peer: peer.to_owned(), session: session.to_owned(), epoch, json, reply, room };
+        let cmd = Local::HarnessSend { peer: peer.to_owned(), session: session.to_owned(), epoch, json, reply, room, deadline };
         self.tx.try_send(In::Local(cmd)).map_err(|_| anyhow::anyhow!("relay queue is unavailable"))?;
         let pending = Pending { node: self.clone(), peer: peer.to_owned(), rx: Some(rx) };
-        Ok(Box::pin(pending.wait(Instant::now())))
+        Ok(Box::pin(pending.wait(since)))
     }
 
     /// Send a per-session conversation Raft message to `peer`: ALWAYS prefers direct `hyper-quic`
@@ -991,8 +1051,14 @@ pub fn start(cfg: Config) -> anyhow::Result<(Handle, crate::memory::queue::Recei
             }
         }
     } else { None };
-    let quic_addrs = quic.as_ref().map(|q| q.advertised_addrs().to_vec()).unwrap_or_default();
+    let quic_addrs = quic.as_ref().map(super::quic::PeerQuic::advertised_addrs).unwrap_or_default();
     let announce = Announce { fingerprint: identity.fingerprint.clone(), accept: cfg.accept, version: cfg.version, features: cfg.link_features(quic.as_ref().is_some_and(|q| q.has_liveness())), quic_addrs };
+    let handle_state = Arc::new(HandleState {
+        announce,
+        server_connected: std::sync::atomic::AtomicBool::new(false),
+        server_peer: arc_swap::ArcSwapOption::empty(),
+        peer_caps: crate::rcu::Rcu::new(HashMap::new()),
+    });
     let (dir, root) = (cfg.dir.clone(), Arc::new(cfg.root.clone()));
     // Each with the bound its channel had: the network's and the node's own unbounded, local tools'
     // 1,024 at most, whatever each carries.
@@ -1073,6 +1139,7 @@ pub fn start(cfg: Config) -> anyhow::Result<(Handle, crate::memory::queue::Recei
         root: Arc::clone(&root),
         keeper: Keeping::default(),
         quic: quic.clone(),
+        handle_state: Arc::clone(&handle_state),
     };
     let boxes = node.place.numbering();
     let busy = Arc::new(AtomicU64::new(0));
@@ -1134,7 +1201,7 @@ pub fn start(cfg: Config) -> anyhow::Result<(Handle, crate::memory::queue::Recei
     let fleet_key = x509_parser::parse_x509_certificate(&root).ok().and_then(|(_, cert)| {
         aws_lc_rs::signature::ParsedPublicKey::new(&aws_lc_rs::signature::ECDSA_P256_SHA256_ASN1, cert.public_key().subject_public_key.data.as_ref()).ok().map(Arc::new)
     });
-    Ok((Handle { fleet_key, relay_frames: Arc::new(super::quic::FrameRoom::new()), net: net_tx, tx, announce: Arc::new(announce), busy, name: node_name, dir, root, boxes, quic, routes, starts }, out_rx))
+    Ok((Handle { fleet_key, relay_frames: Arc::new(super::quic::FrameRoom::new()), net: net_tx, tx, state: handle_state, busy, name: node_name, dir, root, boxes, quic, routes, starts }, out_rx))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1204,6 +1271,17 @@ enum PeerState {
     Retry { at: Instant, backoff: Duration },
 }
 
+/// A relayed `HarnessSend` parked while its peer's reach link is `Idle`/`Resolving`/`Connecting`/`Retry`,
+/// bounded by `FrameRoom` and its remaining `DIAL_TIMEOUT` deadline.
+struct ParkedHarnessSend {
+    session: String,
+    epoch: Option<u64>,
+    json: String,
+    reply: oneshot::Sender<anyhow::Result<wire::P2pSendReply>>,
+    room: super::quic::FrameCharge,
+    deadline: Instant,
+}
+
 /// A runner this side asks things of.
 struct Peer {
     session: String,
@@ -1215,6 +1293,8 @@ struct Peer {
     adopts: HashMap<u64, Says>,
     /// Relayed P2P harness sends awaiting a `Say::HarnessSaid` reply, by id.
     harness_sends: HashMap<u64, (oneshot::Sender<anyhow::Result<wire::P2pSendReply>>, super::quic::FrameCharge)>,
+    /// Relayed P2P harness sends parked while the reach link establishes/recovers.
+    parked_harness: VecDeque<ParkedHarnessSend>,
     /// Asks waiting for the link.
     queue: VecDeque<Ask>,
     next_id: u64,
@@ -1243,6 +1323,7 @@ impl Peer {
             syncs: HashMap::new(),
             adopts: HashMap::new(),
             harness_sends: HashMap::new(),
+            parked_harness: VecDeque::new(),
             queue: VecDeque::new(),
             next_id: 1,
             host: None,
@@ -1257,19 +1338,24 @@ impl Peer {
     }
 
     fn busy(&self) -> bool {
-        !self.follows.is_empty() || !self.syncs.is_empty() || !self.adopts.is_empty() || !self.harness_sends.is_empty() || !self.queue.is_empty() || !self.waiters.is_empty()
+        !self.follows.is_empty() || !self.syncs.is_empty() || !self.adopts.is_empty() || !self.harness_sends.is_empty() || !self.parked_harness.is_empty() || !self.queue.is_empty() || !self.waiters.is_empty()
     }
 
     /// When the node next does something with it on its own (goal 9): with work, its retry once its
-    /// backoff is over; with none, letting it go [`IDLE_LINK`] after it was last used. None while it
-    /// has work and waits out no backoff: what it waits for then comes as an event.
+    /// backoff is over (or the earliest parked relay deadline); with none, letting it go [`IDLE_LINK`]
+    /// after it was last used.
     fn due(&self) -> Option<Instant> {
         if !self.busy() {
             return self.last_used.checked_add(IDLE_LINK);
         }
-        match self.state {
+        let retry_at = match self.state {
             PeerState::Retry { at, .. } => Some(at),
             _ => None,
+        };
+        let parked_due = self.parked_harness.iter().map(|p| p.deadline).min();
+        match (retry_at, parked_due) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
         }
     }
 }
@@ -1507,6 +1593,7 @@ struct Node {
     keeper: Keeping,
     /// Direct runner-to-runner `hyper-quic` endpoint, updated from the reach directory & pins.
     quic: Option<super::quic::PeerQuic>,
+    handle_state: Arc<HandleState>,
 }
 
 /// What a node with a capacity keeper keeps for it (docs/lb.md "A machine's keeper"): the link its
@@ -1550,6 +1637,7 @@ impl Node {
             In::Server(up) => {
                 if up && !self.server {self.starts.linked("server");}
                 self.server = up;
+                self.handle_state.server_connected.store(up, Ordering::Release);
                 // It says again whether it takes hints once it's back (`Features`).
                 self.hints &= up;
                 // The calls this process passes on to kiln are numbered afresh for each connection
@@ -1573,6 +1661,11 @@ impl Node {
                 if up && self.cfg.convo_raft.is_some() { self.fetch_directory().await; }
                 if !up {
                     self.cfg.adopt_policy = crate::harness::moving::stream::StoragePolicy::Unknown;
+                    for p in self.peers.values_mut() {
+                        for item in p.parked_harness.drain(..) {
+                            let _ = item.reply.send(Err(anyhow::anyhow!("the connection to the kiln server dropped")));
+                        }
+                    }
                     let ids: Vec<String> = self.links.keys().cloned().collect();
                     for id in ids {
                         self.drop_link(&id, "the connection to the kiln server dropped", false).await;
@@ -2190,6 +2283,12 @@ impl Node {
             tracing::warn!("ignored invalid fleet directory response");
             return;
         };
+        if let Some(sp) = answer.get("server_peer") {
+            match sp.as_str().filter(|s| !s.is_empty()) {
+                Some(name) => self.handle_state.server_peer.store(Some(Arc::new(name.to_owned()))),
+                None => self.handle_state.server_peer.store(None),
+            }
+        }
         self.last_directory_req = req;
         let cursor=answer.get("need_legacy_names_after").and_then(Value::as_str);
         let legacy_advanced=cursor.is_some() && self.legacy_cursor.as_deref()!=cursor;
@@ -2291,6 +2390,7 @@ impl Node {
                 crate::convo::transport::PeerCaps {
                     transport_v1: crate::proto::feature::speaks(&r.features, crate::proto::feature::P2P_TRANSPORT_V1),
                     datagram_v1: crate::proto::feature::speaks(&r.features, crate::proto::feature::P2P_DATAGRAM_V1),
+                    redirect_v1: crate::proto::feature::speaks(&r.features, crate::proto::feature::P2P_REDIRECT),
                 },
             );
             if !r.connected {
@@ -2308,9 +2408,16 @@ impl Node {
             } else if !r.reach && !crate::proto::feature::speaks(&r.features, crate::proto::feature::SESSION_LINK_ONLY) { continue; }
             if r.fingerprint.is_none() { continue; }
             let Ok(key) = self.expected(&r.name) else { continue };
-            let mut addrs: Vec<std::net::SocketAddr> = r.quic_addrs.iter().filter_map(|s| s.parse().ok()).collect();
-            addrs.sort_unstable();
-            addrs.dedup();
+            // Preserve the peer's advertised address priority order (LAN before VPN/overlay)
+            // while deduplicating.
+            let mut addrs: Vec<std::net::SocketAddr> = Vec::new();
+            for s in &r.quic_addrs {
+                if let Ok(a) = s.parse()
+                    && !addrs.contains(&a)
+                {
+                    addrs.push(a);
+                }
+            }
             let v2 = crate::proto::feature::speaks(&r.features, crate::proto::feature::CONVO_RAFT_V2);
             let raft = crate::proto::feature::speaks(&r.features, crate::proto::feature::CONVO_RAFT) && !r.labels.iter().any(|l| l == crate::proto::OUTPOST_LABEL);
             let executor = raft && crate::proto::feature::speaks(&r.features, crate::proto::feature::CONVO_EXECUTOR);
@@ -2327,6 +2434,7 @@ impl Node {
             if let Some(quic)=&self.quic{quic.update_peers(Vec::new());}
             return;
         }
+        self.handle_state.peer_caps.set(peer_caps.clone());
         if let Some(quic) = &self.quic {
             quic.update_peer_caps(peer_caps);
             quic.update_peers(self.routes.entries());
@@ -2683,6 +2791,48 @@ impl Node {
                 let _ = reply.send(Err(anyhow::anyhow!("{why}")));
             }
         }
+        for item in p.parked_harness.drain(..) {
+            let _ = item.reply.send(Err(anyhow::anyhow!("{why}")));
+        }
+    }
+
+    async fn send_harness_on_link(&mut self, peer: &str, link: &str, item: ParkedHarnessSend) {
+        if item.reply.is_canceled() {
+            return;
+        }
+        let Some(p) = self.peers.get_mut(peer) else {
+            let _ = item.reply.send(Err(anyhow::anyhow!("relay is unavailable")));
+            return;
+        };
+        let id = p.next_id;
+        p.next_id = id.wrapping_add(1);
+        p.harness_sends.insert(id, (item.reply, item.room));
+        if !self.say_on(link, &Ask::HarnessSend { id, session: item.session, epoch: item.epoch, json: item.json }).await
+            && let Some((tx, _room)) = self.peers.get_mut(peer).and_then(|p| p.harness_sends.remove(&id))
+        {
+            let _ = tx.send(Err(anyhow::anyhow!("relay write was not confirmed")));
+        }
+    }
+
+    async fn flush_parked_harness(&mut self, name: &str) {
+        let now = Instant::now();
+        let (link, parked) = match self.peers.get_mut(name) {
+            Some(p) if p.state == PeerState::Ready => match p.link.clone() {
+                Some(link) => (link, std::mem::take(&mut p.parked_harness)),
+                None => return,
+            },
+            _ => return,
+        };
+        for item in parked {
+            if item.reply.is_canceled() {
+                continue;
+            }
+            if now >= item.deadline {
+                let _ = item.reply.send(Err(anyhow::anyhow!("relay dial timed out")));
+                continue;
+            }
+            self.send_harness_on_link(name, &link, item).await;
+        }
     }
 
     async fn flush_queue(&mut self, name: &str) {
@@ -2774,6 +2924,7 @@ impl Node {
                 }
                 let outs = self.place.runner_link(&name, true, crate::util::now_ms());
                 self.flush_queue(&name).await;
+                self.flush_parked_harness(&name).await;
                 self.place_do(outs).await;
             }
             Say::Refused { reason } => {
@@ -3892,22 +4043,43 @@ impl Node {
                 let _ = reply.send(id);
             }
             Local::CancelHarness(peer) => {
-                if let Some(p) = self.peers.get_mut(&peer) { p.harness_sends.retain(|_,(r,_)| !r.is_canceled()); }
+                if let Some(p) = self.peers.get_mut(&peer) {
+                    p.harness_sends.retain(|_, (r, _)| !r.is_canceled());
+                    p.parked_harness.retain(|item| !item.reply.is_canceled());
+                }
             }
-            Local::HarnessSend { peer, session, epoch, json, reply, room } => {
+            Local::HarnessSend { peer, session, epoch, json, reply, room, deadline } => {
                 if peer == self.cfg.name {
                     let _ = reply.send(Err(anyhow::anyhow!("cannot forward harness message to self")));
                     return;
                 }
                 if reply.is_canceled() { return; }
-                let Some(p) = self.peers.get_mut(&peer) else { let _ = reply.send(Err(anyhow::anyhow!("relay is unavailable"))); return };
-                let Some(link) = p.link.clone().filter(|_| p.state == PeerState::Ready) else { let _ = reply.send(Err(anyhow::anyhow!("relay is unavailable"))); return };
-                let id = p.next_id;
-                p.next_id = id.wrapping_add(1);
-                p.harness_sends.insert(id, (reply, room));
-                if !self.say_on(&link, &Ask::HarnessSend { id, session, epoch, json }).await && let Some((tx, _room)) = self.peers.get_mut(&peer).and_then(|p| p.harness_sends.remove(&id)) {
-                    let _ = tx.send(Err(anyhow::anyhow!("relay write was not confirmed")));
+                let now = Instant::now();
+                let ready_link = self.peers.get_mut(&peer).and_then(|p| {
+                    p.last_used = now;
+                    (p.state == PeerState::Ready).then(|| p.link.clone()).flatten()
+                });
+                if let Some(link) = ready_link {
+                    self.send_harness_on_link(&peer, &link, ParkedHarnessSend { session, epoch, json, reply, room, deadline }).await;
+                    return;
                 }
+                if !self.server {
+                    let _ = reply.send(Err(anyhow::anyhow!("not connected to the kiln server")));
+                    return;
+                }
+                if now >= deadline {
+                    let _ = reply.send(Err(anyhow::anyhow!("relay is unavailable")));
+                    return;
+                }
+                let p = self.peers.entry(peer.clone()).or_insert_with(Peer::new);
+                p.last_used = now;
+                if matches!(p.state, PeerState::Retry { .. }) {
+                    // Reset retry backoff so a pending 5s backoff cannot outlive the 4s DIAL_TIMEOUT
+                    // deadline of a freshly parked relay fallback send.
+                    p.state = PeerState::Idle;
+                }
+                p.parked_harness.push_back(ParkedHarnessSend { session, epoch, json, reply, room, deadline });
+                self.ensure_link(&peer).await;
             }
             Local::ConvoRaft { peer, session, bytes, room: _room } => {
                 if peer == self.cfg.name {
@@ -4082,9 +4254,26 @@ impl Node {
         for (id, why) in dead {
             self.drop_link(&id, &why, true).await;
         }
-        // Peers: retry those with work once their backoff is over; let idle ones go.
+        // Peers: expire overdue parked relay sends, retry those with work once their backoff is
+        // over, and let idle ones go.
         let names: Vec<String> = self.peers.keys().cloned().collect();
         for n in names {
+            if let Some(p) = self.peers.get_mut(&n)
+                && !p.parked_harness.is_empty()
+            {
+                let mut kept = VecDeque::with_capacity(p.parked_harness.len());
+                for item in p.parked_harness.drain(..) {
+                    if item.reply.is_canceled() {
+                        continue;
+                    }
+                    if now >= item.deadline {
+                        let _ = item.reply.send(Err(anyhow::anyhow!("relay is unavailable (timed out waiting for link)")));
+                        continue;
+                    }
+                    kept.push_back(item);
+                }
+                p.parked_harness = kept;
+            }
             let Some(p) = self.peers.get(&n) else { continue };
             if !came(p.due(), now) {
                 continue;
@@ -4617,6 +4806,140 @@ mod tests {
             // Restore calm state so sibling tests see clean global pressure.
             crate::headroom::set_pressure_for_tests(crate::headroom::Pressure::default());
             anyhow::ensure!(woke, "headroom pressure alarm transition must wake sensing reach node and emit updated Offers");
+            Ok(())
+        })
+    }
+
+    /// Cross-Runner-Route-Fix (Test 8): when direct QUIC fails with `DirectSendErr::PreSend`
+    /// (simulating Windows Defender Firewall blocking UDP) AND the peer's relay link is still
+    /// `Idle`/`Connecting`, `Handle::begin_harness_rpc` immediately falls back to relay in the
+    /// same call, parks `Local::HarnessSend` until `Say::Welcome`, and delivers `Accepted`.
+    #[test]
+    fn cross_route_08_direct_quic_presend_blocked_falls_back_immediately_to_relay_and_parks_connecting() -> anyhow::Result<()> {
+        crate::rt::block_on(async {
+            let dir_a = tempfile::tempdir()?;
+            let dir_b = tempfile::tempdir()?;
+            let (b_send_tx, b_send_rx) = crate::memory::queue::unbounded::<crate::reach::quic::HarnessSendAsk>(&crate::memory::owners::CHANNELS);
+            let mut cfg_a = Config::for_runner("fw-node-a", dir_a.path(), true);
+            cfg_a.sense = false;
+            cfg_a.direct_quic = true;
+            let mut cfg_b = Config::for_runner("fw-node-b", dir_b.path(), true);
+            cfg_b.sense = false;
+            cfg_b.direct_quic = false;
+            cfg_b.harness_send = Some(b_send_tx);
+
+            let (handle_a, out_a) = start(cfg_a)?;
+            let (handle_b, out_b) = start(cfg_b)?;
+
+            // Simulate Windows Defender Firewall dropping UDP packets on peer B's advertised UDP port.
+            let blackhole = std::net::UdpSocket::bind("127.0.0.1:0")?;
+            let blocked_addr = blackhole.local_addr()?;
+
+            // Bring both server uplinks online and wire an in-memory relay + directory responder.
+            handle_a.feed(In::Server(true)).await;
+            handle_b.feed(In::Server(true)).await;
+
+            let fp_a = handle_a.fingerprint().to_owned();
+            let fp_b = handle_b.fingerprint().to_owned();
+            let features = crate::proto::feature::all();
+            let info_a = RunnerInfo {
+                name: "fw-node-a".into(),
+                hostname: "fw-node-a".into(),
+                connected: true,
+                reach: true,
+                fingerprint: Some(fp_a),
+                reach_version: Some(super::wire::VERSION),
+                features: features.clone(),
+                quic_addrs: handle_a.quic_addrs(),
+                ..Default::default()
+            };
+            let info_b = RunnerInfo {
+                name: "fw-node-b".into(),
+                hostname: "fw-node-b".into(),
+                connected: true,
+                reach: true,
+                fingerprint: Some(fp_b),
+                reach_version: Some(super::wire::VERSION),
+                features,
+                quic_addrs: vec![blocked_addr.to_string()],
+                ..Default::default()
+            };
+            let runners_json = serde_json::json!({
+                "runners": [info_a, info_b],
+                "server_peer": null,
+                "complete": true,
+            });
+
+            // Feed directory directly to both nodes so direct QUIC knows the blocked UDP address.
+            let (ha_relay, hb_relay) = (handle_a.clone(), handle_b.clone());
+            let dir_json_a = runners_json.clone();
+            let dir_json_b = runners_json;
+            let pump_a = crate::rt::spawn(async move {
+                while let Ok(msg) = out_a.recv().await {
+                    match msg {
+                        AgentMsg::ReachAsk { req, .. } => {
+                            let _ = ha_relay.feed(In::Answer { req, answer: dir_json_a.clone() }).await;
+                        }
+                        AgentMsg::Reach { to, link, open, data, close } if to == "fw-node-b" => {
+                            let _ = hb_relay.feed(In::Frame { from: "fw-node-a".into(), link, open, data, close }).await;
+                        }
+                        _ => {}
+                    }
+                }
+            });
+            let (ha_relay2, hb_relay2) = (handle_a.clone(), handle_b.clone());
+            let pump_b = crate::rt::spawn(async move {
+                while let Ok(msg) = out_b.recv().await {
+                    match msg {
+                        AgentMsg::ReachAsk { req, .. } => {
+                            let _ = hb_relay2.feed(In::Answer { req, answer: dir_json_b.clone() }).await;
+                        }
+                        AgentMsg::Reach { to, link, open, data, close } if to == "fw-node-a" => {
+                            let _ = ha_relay2.feed(In::Frame { from: "fw-node-b".into(), link, open, data, close }).await;
+                        }
+                        _ => {}
+                    }
+                }
+            });
+
+            // Fetch directory once so Node A learns fw-node-b's blocked UDP addr & p2p-redirect-v1 cap.
+            let _ = handle_a.directory().await?;
+            let _ = handle_b.directory().await?;
+            anyhow::ensure!(handle_a.has_direct("fw-node-b"), "node A must initially attempt direct QUIC to fw-node-b");
+            anyhow::ensure!(handle_a.speaks_redirect("fw-node-b"), "node A must track p2p-redirect-v1 cap");
+
+            let responder = crate::rt::spawn(async move {
+                if let Ok(ask) = b_send_rx.recv().await {
+                    anyhow::ensure!(ask.from == "fw-node-a" && ask.session == "sess-fw");
+                    let _ = ask.reply.send(super::wire::P2pSendReply::Accepted {
+                        answer: crate::harness::inbox::Answer {
+                            session: "sess-fw".into(),
+                            message: "m-fw-1".into(),
+                            epoch: 1,
+                            at: 100,
+                            seq: 1,
+                            repeat: false,
+                        },
+                    });
+                }
+                anyhow::Ok(())
+            });
+
+            // Single call: direct QUIC hits blocked UDP -> DirectSendErr::PreSend -> immediate relay
+            // fallback -> parks while relay link connects -> dispatches on Ready -> Accepted!
+            let reply = crate::rt::timeout(
+                Duration::from_secs(12),
+                handle_a.harness_rpc("fw-node-b", "sess-fw", Some(1), r#"{"msg":"m-fw-1"}"#.into()),
+            )
+            .await??;
+            anyhow::ensure!(
+                matches!(reply, super::wire::P2pSendReply::Accepted { ref answer } if answer.message == "m-fw-1"),
+                "blocked direct QUIC must immediately fall back to relay and deliver Accepted: {reply:?}"
+            );
+            responder.await??;
+            pump_a.abort();
+            pump_b.abort();
+            drop(blackhole);
             Ok(())
         })
     }

@@ -4,7 +4,7 @@
 //! else goes to the server as it came (a read on a connection kept from an earlier request when
 //! one is free), a WebSocket piped through.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -45,6 +45,10 @@ pub const TARGET_HEADER: &str = "x-kiln-target";
 const COMMAND_BODY_MAX: usize = 16 << 20;
 /// Timeout waiting for a local session's inbox receipt after local enqueue.
 const LOCAL_INBOX_WAIT: Duration = crate::harness::registry::ANSWER_WAIT;
+/// Short bounded timeout for cold/stale session owner discovery (`Question::SessionOwner` or peer fan-out).
+const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(2);
+/// Maximum concurrent peer probes in pure-P2P cold/stale owner discovery fan-out.
+const DISCOVERY_FANOUT_MAX: usize = 16;
 /// Connections to the server kept for the requests after, at most. A page's pictures and frames
 /// go on connections earlier requests opened, as they do when a browser's connection is piped
 /// whole: one new connection each, on a busy server that takes them late, lost a phone most of
@@ -532,10 +536,6 @@ impl LocalNode {
         }).await.is_ok_and(|v| v.is_ok())
     }
 
-    pub(crate) async fn send_authorized_message(&self, peer: &str, session: &str, epoch: Option<u64>, raw: String) -> anyhow::Result<crate::reach::wire::P2pSendReply> {
-        self.begin_authorized_message(peer, session, epoch, raw, None).await?.await
-    }
-
     pub(crate) async fn begin_authorized_message(&self, peer: &str, session: &str, epoch: Option<u64>, raw: String, authority: Option<Arc<crate::pki::Pki>>) -> anyhow::Result<futures::future::BoxFuture<'static, anyhow::Result<crate::reach::wire::P2pSendReply>>> {
         use crate::reach::wire::P2pSendReply;
         let reach = self.reach.as_ref().context("no route to destination")?;
@@ -639,18 +639,26 @@ impl LocalNode {
     }
 
     pub(super) async fn forward_held_start(&self, peer: &str, mut start: SessionStart) -> Forward {
+        if let Some(p) = start.placement.take() {
+            return if peer == "server" {
+                self.forward_pipeline(start.agents, p).await
+            } else {
+                Forward::Refused(StatusCode::BAD_REQUEST, "placement must go to the server".into())
+            };
+        }
+        match self.start_peer(peer).await {
+            Ok(Some(_)) => {}
+            Ok(None) => return Forward::Refused(StatusCode::NOT_FOUND, format!("unknown runner {peer}")),
+            Err(e) => return Forward::Unavailable(format!("could not verify the destination: {e:#}")),
+        }
+        self.forward_held_start_verified(peer, start).await
+    }
+
+    async fn forward_held_start_verified(&self, peer: &str, mut start: SessionStart) -> Forward {
         use crate::reach::wire::P2pSendReply;
         let Some(reach) = &self.reach else {
             return Forward::Unavailable("no reach transport".into());
         };
-        if let Some(p)=start.placement.take(){
-            return if peer=="server" {self.forward_pipeline(start.agents,p).await} else {Forward::Refused(StatusCode::BAD_REQUEST,"placement must go to the server".into())};
-        }
-        match self.start_peer(peer).await {
-            Ok(Some(_))=>{},
-            Ok(None)=>return Forward::Refused(StatusCode::NOT_FOUND,format!("unknown runner {peer}")),
-            Err(e)=>return Forward::Unavailable(format!("could not verify the destination: {e:#}")),
-        }
         if reach.start_support(peer) == Some(false) {
             return Forward::Refused(StatusCode::CONFLICT, format!("runner {peer} does not support destination-confirmed session starts"));
         }
@@ -870,7 +878,7 @@ impl LocalNode {
         start.sign_placement(pki,&self.machine).await?;
         let generation = reach.starts.generation(peer);
         let encode = |outcome: &str, code: StatusCode, why: &str| json!({"id":id,"target":peer,"outcome":outcome,"status":code.as_u16(),"why":why});
-        match self.forward_held_start(peer, start.clone()).await {
+        match self.forward_held_start_verified(peer, start.clone()).await {
             Forward::Started(body) => {
                 let mut info = body
                     .pointer("/0")
@@ -1036,6 +1044,271 @@ impl LocalNode {
         Ok(value)
     }
 
+    /// True when a durable close tombstone exists locally (host `closed-sessions.log` / convo store)
+    /// or in committed `convo::raft` state (Bugbash #15 / anti-resurrection invariant).
+    pub(crate) fn is_closed_session(&self, session: &str) -> (bool, Option<u64>) {
+        let raft = self.manager().and_then(|m| m.with_status(session, |s| (s.closed, s.epoch)));
+        if raft.is_some_and(|(closed, _)| closed) {
+            return (true, raft.map(|(_, e)| e));
+        }
+        if self.host.as_ref().is_some_and(|h| h.is_closed_committed(session)) {
+            return (true, raft.map(|(_, e)| e));
+        }
+        if self.convo.as_ref().and_then(|st| st.is_closed_committed(session).ok()) == Some(true) {
+            return (true, raft.map(|(_, e)| e));
+        }
+        (false, raft.map(|(_, e)| e))
+    }
+
+    /// Committed custody epoch ONLY when this node currently holds live execution of `session`.
+    fn live_owned_epoch(&self, session: &str) -> Option<u64> {
+        let host = self.host.as_ref()?;
+        let live = host.get(session)?;
+        let current = self.manager()?.owned_epoch(session)?;
+        (live.epoch() == current).then_some(current)
+    }
+
+    /// Look up the authoritative executing owner and committed epoch known to this node when this
+    /// node does NOT hold live execution of `session`. Never falls back to a non-executing
+    /// `s.leader_name`, and never returns `self.machine` (preventing self-redirect loops).
+    fn authoritative_redirect_target(&self, session: &str) -> (Option<String>, Option<u64>, bool) {
+        let (closed, closed_epoch) = self.is_closed_session(session);
+        if closed {
+            return (None, closed_epoch, true);
+        }
+        if let Some(mgr) = self.manager()
+            && let Some((owner, epoch)) = mgr
+                .with_status(session, |s| {
+                    if s.closed || !s.founded || s.recovering || s.execution_held {
+                        return None;
+                    }
+                    s.owner.clone().map(|o| (o, s.epoch))
+                })
+                .flatten()
+        {
+            let owner = (owner != self.machine).then_some(owner);
+            return (owner, Some(epoch), false);
+        }
+        if let Some(hub) = self.registry.as_ref().and_then(std::sync::Weak::upgrade) {
+            let info = hub.harness.session_owner_info(&hub, session);
+            if info.closed {
+                return (None, info.epoch, true);
+            }
+            let owner = info.owner.filter(|o| o != &self.machine);
+            return (owner, info.epoch, false);
+        }
+        (None, None, false)
+    }
+
+    /// Build a non-owning reply for `peer`: returns `P2pSendReply::Redirect` to peers advertising
+    /// `proto::feature::P2P_REDIRECT` (or answering `SESSION_OWNER_QUERY`), and keeps legacy
+    /// `P2pSendReply::NoSession` for older peers during rolling upgrades.
+    fn redirect_or_no_session(&self, peer: &str, session: &str, force_redirect: bool) -> crate::reach::wire::P2pSendReply {
+        use crate::reach::wire::P2pSendReply;
+        let speaks_redirect = force_redirect || self.reach.as_ref().is_some_and(|r| r.speaks_redirect(peer));
+        let (owner, epoch, closed) = self.authoritative_redirect_target(session);
+        if !speaks_redirect {
+            return P2pSendReply::NoSession;
+        }
+        P2pSendReply::Redirect { owner, epoch, closed }
+    }
+
+    /// Case (a) target normalization: maps `"local"` / `"server"` explicitly to local execution (on
+    /// an embedded central server), the server's enrolled reach peer id (when `local_agent.enabled`
+    /// and present in the reach directory), or [`RouteDest::UpstreamServer`] (when the server has
+    /// no enrolled reach peer so HTTP/WS/MCP forwards directly via `self.upstream`).
+    pub(crate) fn normalize_route_dest(&self, raw: &str) -> Result<RouteDest, String> {
+        let t = raw.trim();
+        let t = t.strip_prefix("agent:").unwrap_or(t).trim();
+        if t.is_empty() {
+            return Err("empty routing target".into());
+        }
+        if t == "local" || t == "server" {
+            if self.registry.as_ref().and_then(std::sync::Weak::upgrade).is_some() {
+                return Ok(RouteDest::Local);
+            }
+            if let Some(reach) = &self.reach
+                && let Some(sp) = reach.server_peer()
+            {
+                if self.matches_target(&sp) {
+                    return Ok(RouteDest::Local);
+                }
+                let enrolled = reach.resolve_session_target(&sp).ok().flatten().is_some()
+                    || reach.peer_quic().is_some_and(|q| q.knows_peer(&sp))
+                    || reach.session_peers().iter().any(|p| p == &sp);
+                if enrolled {
+                    return Ok(RouteDest::Peer(sp));
+                }
+            }
+            return Ok(RouteDest::UpstreamServer);
+        }
+        let resolved = self.selected_peer(t).map_err(|e| e.to_string())?;
+        if self.matches_target(resolved.as_ref()) {
+            Ok(RouteDest::Local)
+        } else {
+            Ok(RouteDest::Peer(resolved.into_owned()))
+        }
+    }
+
+    /// Immediate cold/stale session owner discovery when local state yields no owner or after a
+    /// stale redirect / legacy `NoSession` (excluding `visited`).
+    ///
+    /// 1. Checks anti-resurrection locally.
+    /// 2. If embedded server: reads authoritative `Registry::session_owner_info`.
+    /// 3. If server uplink is live: 1-RTT `reach.query(Question::SessionOwner { session })`.
+    /// 4. If server uplink is offline (pure P2P mesh) or server returned `owner: None` / error:
+    ///    bounded parallel fan-out of `SESSION_OWNER_QUERY` (falling back to `SESSION_EPOCH_QUERY`
+    ///    for older peers) across connected `reach.known_peers()` excluding `visited`, short-circuiting
+    ///    on the first `Epoch` / `Redirect { owner: Some(..) }` / `closed: true`.
+    async fn discover_session_owner(&self, session: &str, visited: &HashSet<String>) -> DiscoveredOwner {
+        use crate::reach::wire::{P2pSendReply, SESSION_EPOCH_QUERY, SESSION_OWNER_QUERY};
+        if self.is_closed_session(session).0 {
+            return DiscoveredOwner::Closed;
+        }
+        let mut server_confirmed_none = false;
+        let mut server_error = false;
+        let mut saw_stale_or_cycle = false;
+        if let Some(hub) = self.registry.as_ref().and_then(std::sync::Weak::upgrade) {
+            let info = hub.harness.session_owner_info(&hub, session);
+            if info.closed {
+                return DiscoveredOwner::Closed;
+            }
+            if info.server_local {
+                if !visited.contains(&self.machine) {
+                    return DiscoveredOwner::Found { dest: RouteDest::Local, epoch: info.epoch };
+                }
+                saw_stale_or_cycle = true;
+            } else if let Some(owner) = info.owner {
+                if let Ok(dest) = self.normalize_route_dest(&owner)
+                    && !dest_visited(&dest, &self.machine, visited)
+                {
+                    return DiscoveredOwner::Found { dest, epoch: info.epoch };
+                }
+                saw_stale_or_cycle = true;
+            } else {
+                server_confirmed_none = true;
+            }
+        }
+        let Some(reach) = self.reach.as_ref() else {
+            return if server_confirmed_none && !saw_stale_or_cycle {
+                DiscoveredOwner::NotFoundConfirmed
+            } else {
+                DiscoveredOwner::Unavailable("reach transport is unavailable for session owner discovery".into())
+            };
+        };
+        if !server_confirmed_none && !saw_stale_or_cycle && reach.server_connected() {
+            if let Ok(req_json) = serde_json::to_string(&crate::reach::Question::SessionOwner { session: session.to_owned() }) {
+                match crate::rt::timeout(DISCOVERY_TIMEOUT, reach.query(req_json)).await {
+                    Ok(Ok(raw)) => match serde_json::from_str::<serde_json::Value>(&raw) {
+                        Ok(val) if val.get("error").is_none() => {
+                            let info = serde_json::from_value::<crate::harness::registry::SessionOwnerInfo>(val);
+                            match info {
+                                Ok(info) if info.closed => return DiscoveredOwner::Closed,
+                                Ok(info) if info.server_local => {
+                                    if let Some(owner) = info.owner
+                                        && let Ok(RouteDest::Peer(peer)) = self.normalize_route_dest(&owner)
+                                    {
+                                        let enrolled = reach.resolve_session_target(&peer).ok().flatten().is_some()
+                                            || reach.peer_quic().is_some_and(|q| q.knows_peer(&peer))
+                                            || reach.session_peers().iter().any(|p| p == &peer);
+                                        if enrolled && !visited.contains(&peer) {
+                                            return DiscoveredOwner::Found { dest: RouteDest::Peer(peer), epoch: info.epoch };
+                                        }
+                                    }
+                                    return DiscoveredOwner::Found { dest: RouteDest::UpstreamServer, epoch: info.epoch };
+                                }
+                                Ok(info) => {
+                                    if let Some(owner) = info.owner {
+                                        if let Ok(dest) = self.normalize_route_dest(&owner)
+                                            && !dest_visited(&dest, &self.machine, visited)
+                                        {
+                                            return DiscoveredOwner::Found { dest, epoch: info.epoch };
+                                        }
+                                        // Server named an owner already in `visited` or invalid:
+                                        // stale pointer or redirect cycle -> NEVER confirm 404.
+                                        saw_stale_or_cycle = true;
+                                    } else {
+                                        server_confirmed_none = true;
+                                    }
+                                }
+                                Err(_) => server_error = true,
+                            }
+                        }
+                        _ => server_error = true,
+                    },
+                    _ => server_error = true,
+                }
+            } else {
+                server_error = true;
+            }
+        }
+        // Pure P2P mesh fallback (or server returned no owner / stale pointer / error): bounded
+        // parallel fan-out across known peers excluding self and `visited`.
+        let all_candidates: Vec<String> = reach
+            .known_peers()
+            .await
+            .into_iter()
+            .filter(|p| p != &self.machine && !visited.contains(p))
+            .collect();
+        let truncated = all_candidates.len() > DISCOVERY_FANOUT_MAX;
+        let candidates: Vec<String> = all_candidates.into_iter().take(DISCOVERY_FANOUT_MAX).collect();
+        if candidates.is_empty() {
+            return if server_confirmed_none && !server_error && !saw_stale_or_cycle {
+                DiscoveredOwner::NotFoundConfirmed
+            } else {
+                DiscoveredOwner::Unavailable("no reachable authorities or peers to discover session owner".into())
+            };
+        }
+        let mut probes = futures::stream::FuturesUnordered::new();
+        for peer in candidates {
+            let reach = reach.clone();
+            let sess = session.to_owned();
+            let query = if reach.speaks_redirect(&peer) { SESSION_OWNER_QUERY } else { SESSION_EPOCH_QUERY };
+            probes.push(async move {
+                let res = reach.harness_rpc(&peer, &sess, None, query.to_owned()).await;
+                (peer, res)
+            });
+        }
+        let mut had_errors = false;
+        let deadline = Instant::now() + DISCOVERY_TIMEOUT;
+        while !probes.is_empty() {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                had_errors = true;
+                break;
+            }
+            match crate::rt::timeout(remaining, probes.next()).await {
+                Ok(Some((peer, Ok(P2pSendReply::Epoch { epoch })))) => {
+                    return DiscoveredOwner::Found { dest: RouteDest::Peer(peer), epoch: Some(epoch) };
+                }
+                Ok(Some((_, Ok(P2pSendReply::Redirect { closed: true, .. })))) => {
+                    return DiscoveredOwner::Closed;
+                }
+                Ok(Some((_, Ok(P2pSendReply::Redirect { owner: Some(next), epoch, closed: false })))) => {
+                    if let Ok(dest) = self.normalize_route_dest(&next)
+                        && !dest_visited(&dest, &self.machine, visited)
+                    {
+                        return DiscoveredOwner::Found { dest, epoch };
+                    }
+                    // Peer pointed back into `visited` (redirect cycle / stale pointer):
+                    // NEVER treat as a confirmed miss.
+                    saw_stale_or_cycle = true;
+                    had_errors = true;
+                }
+                Ok(Some((_, Ok(P2pSendReply::Redirect { owner: None, closed: false, .. } | P2pSendReply::NoSession)))) => {}
+                Ok(Some((_, _))) => {
+                    had_errors = true;
+                }
+                Ok(None) => break,
+                Err(_) => {
+                    had_errors = true;
+                    break;
+                }
+            }
+        }
+        discovery_final_outcome(server_confirmed_none, server_error, saw_stale_or_cycle, had_errors, truncated)
+    }
+
     pub(crate) async fn receive_harness(&self, ask: &crate::reach::quic::HarnessSendAsk) -> crate::reach::wire::P2pSendReply {
         use crate::reach::wire::P2pSendReply;
         let published = local_node().filter(|n| n.machine == self.machine);
@@ -1064,11 +1337,24 @@ impl LocalNode {
                 }
             } else { P2pSendReply::NoSession };
         }
+        if ask.json == crate::reach::wire::SESSION_OWNER_QUERY {
+            // Anti-resurrection FIRST, then live execution ownership, else authoritative redirect.
+            if node.is_closed_session(&ask.session).0 {
+                return node.redirect_or_no_session(&ask.from, &ask.session, true);
+            }
+            if let Some(epoch) = node.live_owned_epoch(&ask.session) {
+                return P2pSendReply::Epoch { epoch };
+            }
+            return node.redirect_or_no_session(&ask.from, &ask.session, true);
+        }
         if ask.json == crate::reach::wire::SESSION_EPOCH_QUERY {
-            return match node.manager().and_then(|mgr| mgr.owned_epoch(&ask.session)) {
-                Some(epoch) if node.host.as_ref().and_then(|h| h.get(&ask.session)).is_some_and(|s| s.epoch() == epoch) => P2pSendReply::Epoch { epoch },
-                _ => P2pSendReply::NoSession,
-            };
+            if node.is_closed_session(&ask.session).0 {
+                return node.redirect_or_no_session(&ask.from, &ask.session, false);
+            }
+            if let Some(epoch) = node.live_owned_epoch(&ask.session) {
+                return P2pSendReply::Epoch { epoch };
+            }
+            return node.redirect_or_no_session(&ask.from, &ask.session, false);
         }
         let refused = || P2pSendReply::Error { why: "unverified session message".into() };
         let Some((proof, rest)) = ask.json.strip_prefix(MESSAGE_PREFIX).and_then(|r| r.split_once('\n')) else { return refused() };
@@ -1085,6 +1371,15 @@ impl LocalNode {
         } else { node.verify_operation(&ask.from, grant, proof).await };
         if !verified { return refused(); }
         let Some((route, has_proof)) = crate::harness::route::Route::with_proof(raw) else { return refused() };
+        // Enforce bounded redirect hop limit on verified routed commands.
+        if route.hops > crate::harness::route::HOPS_MAX {
+            return P2pSendReply::Refused {
+                refusal: crate::harness::inbox::Refusal::Unavailable {
+                    session: ask.session.clone(),
+                    why: format!("routed message exceeded max hops ({})", crate::harness::route::HOPS_MAX),
+                },
+            };
+        }
         // The enrollment grant binds the origin's own session operator. A fleet person's
         // identity is vouched for by the authority, an agent's by its signed custody chain.
         if proof.starts_with("cert ") && route.sender != "admin" && !has_proof { return refused(); }
@@ -1092,6 +1387,10 @@ impl LocalNode {
         if has_proof {
             let Some(reach) = &node.reach else { return refused() };
             if crate::runner::custody::relayed_words(&ask.session, raw, reach.root(), &node.machine, &node.instance).is_err() { return refused(); }
+        }
+        // Anti-resurrection FIRST, then live ownership check: NEVER enqueue locally on mismatch.
+        if node.is_closed_session(&ask.session).0 || node.live_owned_epoch(&ask.session).is_none() {
+            return node.redirect_or_no_session(&ask.from, &ask.session, false);
         }
         match crate::wire::payload::payload::<crate::harness::model::Command>(crate::wire::unread::Wire::ReachLink, "harness.command", raw) {
             Ok(cmd) if crate::harness::session::is_message(&cmd) => node.enqueue_local(&ask.session, ask.epoch, cmd, route).await,
@@ -1106,13 +1405,16 @@ impl LocalNode {
         use crate::reach::wire::P2pSendReply;
         use crate::harness::inbox::Refusal;
         let unavailable = |why: &str| P2pSendReply::Refused { refusal: Refusal::Unavailable { session: session.into(), why: why.into() } };
+        if self.is_closed_session(session).0 {
+            return P2pSendReply::NoSession;
+        }
         let Some(host) = &self.host else { return P2pSendReply::NoSession };
         let Some(live) = host.get(session) else { return P2pSendReply::NoSession };
         let Some(mgr) = self.manager() else { return unavailable("session custody is unavailable") };
         let Some(store) = mgr.store().or_else(|| self.convo.clone()) else { return unavailable("session store is unavailable") };
-        let Some(current) = mgr.owned_epoch(session) else { return unavailable("session has no committed local leader") };
+        let Some(current) = mgr.owned_epoch(session) else { return P2pSendReply::NoSession };
         if !self.matches_target(&route.target) || live.epoch() != current {
-            return unavailable("this runner does not hold the committed session");
+            return P2pSendReply::NoSession;
         }
         let Some(epoch) = epoch else { return unavailable("sender has no committed session epoch") };
         if epoch != current {
@@ -1129,6 +1431,52 @@ impl LocalNode {
             },
             _ => unavailable("session receipt is unconfirmed; retry with the same message id"),
         }
+    }
+}
+
+/// Normalized routing destination for a peer-to-peer message attempt.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum RouteDest {
+    /// Execute locally on this node.
+    Local,
+    /// Forward over direct QUIC (or immediate relay fallback) to this enrolled reach peer.
+    Peer(String),
+    /// Session runs on the central server without an enrolled reach peer (`local_agent.enabled == false`):
+    /// HTTP/WS/MCP entrypoints forward directly via `self.upstream`.
+    UpstreamServer,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum DiscoveredOwner {
+    Found { dest: RouteDest, epoch: Option<u64> },
+    Closed,
+    NotFoundConfirmed,
+    Unavailable(String),
+}
+
+/// Pure terminal verdict after probing server + peer fan-out: only returns `NotFoundConfirmed`
+/// when the authoritative server explicitly confirmed `owner: None && !server_local` AND every
+/// candidate peer answered cleanly with no errors, no cycles/stale pointers, and no fan-out
+/// truncation. Offline terminal `NoSession` is reserved strictly for `DiscoveredOwner::Closed`.
+fn discovery_final_outcome(
+    server_confirmed_none: bool,
+    server_error: bool,
+    saw_stale_or_cycle: bool,
+    had_errors: bool,
+    truncated: bool,
+) -> DiscoveredOwner {
+    if server_confirmed_none && !server_error && !saw_stale_or_cycle && !had_errors && !truncated {
+        DiscoveredOwner::NotFoundConfirmed
+    } else {
+        DiscoveredOwner::Unavailable("session owner discovery timed out, cycled, or peers were unreachable".into())
+    }
+}
+
+fn dest_visited(dest: &RouteDest, local_machine: &str, visited: &HashSet<String>) -> bool {
+    match dest {
+        RouteDest::Local => visited.contains(local_machine),
+        RouteDest::Peer(p) => visited.contains(p),
+        RouteDest::UpstreamServer => false,
     }
 }
 
@@ -1188,6 +1536,12 @@ impl P2pRoute {
 }
 
 /// The front door's handler with a replica and/or local P2P runner node here.
+/// Compile-time witness that [`Door::owner`] has already verified the request's headers as an
+/// authenticated fleet owner or node browser, avoiding double auth checks while guaranteeing
+/// non-owner RBAC tokens can never enter [`Door::try_route_agents_send`].
+#[derive(Clone, Copy)]
+struct VerifiedOwner;
+
 pub struct Door {
     upstream: Upstream,
     /// For a plain-HTTP upstream, which needs none.
@@ -1243,6 +1597,11 @@ impl Door {
     /// Whether it's the handler for this replica and this upstream.
     pub fn serves(&self, learner: &Arc<Learner>, upstream: &Upstream) -> bool {
         self.learner.as_ref().is_some_and(|l| Arc::ptr_eq(l, learner)) && self.upstream.url == upstream.url
+    }
+
+    /// Whether it's the node-only handler (no cluster Raft learner yet) for this local node and upstream.
+    pub fn serves_node(&self, local: &LocalNode, upstream: &Upstream) -> bool {
+        self.learner.is_none() && self.machine == local.machine && self.upstream.url == upstream.url
     }
 
     /// `after` from now, in nanoseconds after `born`.
@@ -1443,80 +1802,325 @@ impl Door {
         Some(Sent::Rejected { code, why: if why.is_empty() { format!("upstream returned {status}") } else { why } })
     }
 
-    /// Resolve custody before looking at a possibly stale local process.
+    /// Resolve custody before looking at a possibly stale local process, with immediate owner
+    /// discovery and a bounded redirect loop (`0..=HOPS_MAX`) that re-signs fresh grants per hop
+    /// while preserving `message_id` for at-most-once inbox deduplication.
+    ///
+    /// Returns `None` ONLY when the command is not a message OR when the resolved owner is
+    /// [`RouteDest::UpstreamServer`] (central server without an enrolled reach peer), so HTTP/WS/MCP
+    /// callers forward transparently via `self.upstream`.
     async fn route_p2p_command(&self, session: &str, c: &crate::harness::model::Command, target_hint: Option<&str>, sender: &str, status_key: Option<crate::harness::mail::StatusKey>) -> Option<P2pRoute> {
         use crate::harness::inbox::Refusal;
+        use crate::harness::route::HOPS_MAX;
         use crate::reach::wire::P2pSendReply;
         if !crate::harness::session::is_message(c) { return None; }
         let local = self.active_local()?;
+        let unavailable = |why: String| Refusal::Unavailable { session: session.into(), why };
+        let Some(message) = crate::harness::registry::message_id(c) else {
+            return Some(P2pRoute::LocalRefused(Refusal::Invalid { what: "message id".into(), why: "a routed message requires a stable id".into() }));
+        };
+        // Pre-check anti-resurrection FIRST: a durably closed session never accepts new messages.
+        if local.is_closed_session(session).0 {
+            return Some(P2pRoute::LocalRefused(Refusal::NoSession { session: session.into() }));
+        }
+        let hint = target_hint.map(str::trim).filter(|s| !s.is_empty()).map(|s| s.strip_prefix("agent:").unwrap_or(s));
+
+        // 5-step Resolution Ladder:
+        // 1. Committed `convo::raft`: pick `(s.owner, Some(s.epoch))` ONLY when founded, not
+        //    recovering, and not execution_held (NEVER fall back to a non-executing `s.leader_name`).
         let custody = local.manager().and_then(|m| {
             m.with_status(session, |s| {
-                s.owner.clone().or_else(|| s.leader_name.clone()).map(|name| (s.epoch, name))
+                if s.closed || !s.founded || s.recovering || s.execution_held {
+                    return None;
+                }
+                s.owner.clone().map(|name| (s.epoch, name))
             })
             .flatten()
         });
-        let hint=target_hint.map(str::trim).filter(|s| !s.is_empty()).map(|s|s.strip_prefix("agent:").unwrap_or(s));
-        let owner = custody.as_ref().map(|(_, name)| name.as_str());
-        // An embedded server has an authenticated registry even for a session whose
-        // Raft state has not reached this front door. Joined nodes confirm cold hints
-        // with the destination's signed epoch reply before sending their message.
-        let recorded = if owner.is_none() {
-            local.registry.as_ref().and_then(std::sync::Weak::upgrade)
-                .and_then(|hub| hub.harness.routed_target(&hub, session, target_hint))
+
+        // 2. Embedded server registry (`local.registry.upgrade()` -> `session_owner_info`).
+        let mut initial: Option<(RouteDest, Option<u64>)> = if let Some((epoch, owner)) = custody {
+            if hint.is_some_and(|name| {
+                name != owner
+                    && !(owner == local.machine && local.matches_target(name))
+                    && !local.selected_peer(name).is_ok_and(|resolved| resolved.as_ref() == owner)
+            }) {
+                crate::metrics::sends().stale_target.inc();
+            }
+            match local.normalize_route_dest(&owner) {
+                Ok(dest) => Some((dest, Some(epoch))),
+                Err(why) => return Some(P2pRoute::QuicRefused { peer: owner, refusal: Refusal::Invalid { what: "target".into(), why } }),
+            }
+        } else if let Some(hub) = local.registry.as_ref().and_then(std::sync::Weak::upgrade) {
+            let info = hub.harness.session_owner_info(&hub, session);
+            if info.closed {
+                return Some(P2pRoute::LocalRefused(Refusal::NoSession { session: session.into() }));
+            }
+            if info.server_local {
+                Some((RouteDest::Local, info.epoch))
+            } else if let Some(owner) = info.owner {
+                match local.normalize_route_dest(&owner) {
+                    Ok(dest) => Some((dest, info.epoch)),
+                    Err(why) => return Some(P2pRoute::QuicRefused { peer: owner, refusal: Refusal::Invalid { what: "target".into(), why } }),
+                }
+            } else {
+                None
+            }
         } else {
             None
         };
-        let target = if let Some(owner) = owner {
-            if hint.is_some_and(|name| name != owner
-                && !(owner == local.machine && local.matches_target(name))
-                && !local.selected_peer(name).is_ok_and(|resolved|resolved.as_ref() == owner)) {
-                crate::metrics::sends().stale_target.inc();
+
+        // 3. Local live host OR local `convo::store::kept_committed` last owner hint, then caller hint.
+        if initial.is_none() {
+            if let Some(epoch) = local.live_owned_epoch(session) {
+                initial = Some((RouteDest::Local, Some(epoch)));
+            } else if local.host.as_ref().is_some_and(|h| h.get(session).is_some()) {
+                initial = Some((RouteDest::Local, None));
+            } else {
+                let kept_hint = if let Some(store) = local.store() {
+                    let sess = session.to_owned();
+                    match crate::rt::blocking_in(crate::rt::SHARE_STORE, move || {
+                        let Some(kept) = store.kept_committed(&sess, 0)? else { return anyhow::Ok(None) };
+                        if kept.closed_at.is_some() {
+                            return Ok(Some(Err(())));
+                        }
+                        let owner = kept
+                            .info
+                            .as_deref()
+                            .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
+                            .and_then(|v| v.get("target").and_then(|t| t.as_str()).map(str::to_owned));
+                        Ok(owner.map(Ok))
+                    })
+                    .await
+                    {
+                        Ok(Ok(Some(Err(())))) => return Some(P2pRoute::LocalRefused(Refusal::NoSession { session: session.into() })),
+                        Ok(Ok(Some(Ok(owner)))) => Some(owner),
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+                // 4. Case (a) target normalization on kept hint or caller target hint.
+                let raw_hint = kept_hint.as_deref().or(hint);
+                if let Some(raw) = raw_hint {
+                    match local.normalize_route_dest(raw) {
+                        Ok(dest) => initial = Some((dest, None)),
+                        Err(why) => return Some(P2pRoute::QuicRefused { peer: raw.into(), refusal: Refusal::Invalid { what: "target".into(), why } }),
+                    }
+                }
             }
-            Some(owner)
-        } else {
-            match &recorded {
-                Some(crate::harness::registry::Location::Local) => Some(local.machine.as_str()),
-                Some(crate::harness::registry::Location::Machine(machine)) => Some(machine.as_str()),
-                None if local.host.as_ref().is_some_and(|host| host.get(session).is_some()) => Some(local.machine.as_str()),
-                None => hint,
+        }
+
+        let mut visited: HashSet<String> = HashSet::new();
+        let mut stale_epoch_retried: HashSet<String> = HashSet::new();
+        // 5. Immediate cold discovery when steps 1-4 yielded None.
+        let (mut current_dest, mut current_epoch) = match initial {
+            Some(pair) => pair,
+            None => match local.discover_session_owner(session, &visited).await {
+                DiscoveredOwner::Found { dest, epoch } => (dest, epoch),
+                DiscoveredOwner::Closed | DiscoveredOwner::NotFoundConfirmed => {
+                    return Some(P2pRoute::LocalRefused(Refusal::NoSession { session: session.into() }));
+                }
+                DiscoveredOwner::Unavailable(why) => {
+                    return Some(P2pRoute::QuicRefused { peer: local.machine.clone(), refusal: unavailable(why) });
+                }
+            },
+        };
+
+        // Bounded redirect loop (`hops: 0..=HOPS_MAX`) preserving exact `message_id` across hops.
+        let mut hops: u8 = 0;
+        loop {
+            match current_dest {
+                RouteDest::UpstreamServer => return None,
+                RouteDest::Local => {
+                    visited.insert(local.machine.clone());
+                    let hop_epoch = current_epoch.or_else(|| local.live_owned_epoch(session));
+                    let route = crate::harness::route::Route {
+                        target: local.machine.clone(),
+                        sender: sender.to_owned(),
+                        hops,
+                        status: status_key.clone(),
+                    };
+                    let reply = local.enqueue_local(session, hop_epoch, c.clone(), route).await;
+                    match reply {
+                        P2pSendReply::Accepted { answer }
+                            if answer.session == session
+                                && answer.message == message
+                                && hop_epoch.is_none_or(|sent| answer.epoch == sent || (answer.repeat && answer.epoch < sent)) =>
+                        {
+                            return Some(P2pRoute::LocalAccepted(answer));
+                        }
+                        P2pSendReply::Accepted { .. } | P2pSendReply::Kinds { .. } | P2pSendReply::Epoch { .. } | P2pSendReply::Started { .. } => {
+                            return Some(P2pRoute::LocalRefused(unavailable("destination returned a different operation or epoch".into())));
+                        }
+                        P2pSendReply::Refused { refusal: Refusal::StaleEpoch { current, .. } }
+                            if hops < HOPS_MAX && stale_epoch_retried.insert(local.machine.clone()) =>
+                        {
+                            current_dest = RouteDest::Local;
+                            current_epoch = Some(current);
+                            hops = hops.saturating_add(1);
+                            continue;
+                        }
+                        P2pSendReply::Redirect { closed: true, .. } => {
+                            return Some(P2pRoute::LocalRefused(Refusal::NoSession { session: session.into() }));
+                        }
+                        P2pSendReply::Redirect { owner: Some(next), epoch, closed: false } => {
+                            let next_dest = match local.normalize_route_dest(&next) {
+                                Ok(d) => d,
+                                Err(why) => return Some(P2pRoute::LocalRefused(unavailable(why))),
+                            };
+                            if next_dest == RouteDest::UpstreamServer {
+                                return None;
+                            }
+                            if hops >= HOPS_MAX || dest_visited(&next_dest, &local.machine, &visited) {
+                                return Some(P2pRoute::LocalRefused(unavailable(format!("redirect loop or hop limit ({HOPS_MAX}) exceeded"))));
+                            }
+                            current_dest = next_dest;
+                            current_epoch = epoch;
+                            hops = hops.saturating_add(1);
+                            continue;
+                        }
+                        P2pSendReply::NoSession
+                        | P2pSendReply::Redirect { owner: None, closed: false, .. }
+                        | P2pSendReply::Refused { refusal: Refusal::Moved { .. } | Refusal::NoSession { .. } } => {
+                            if local.is_closed_session(session).0 {
+                                return Some(P2pRoute::LocalRefused(Refusal::NoSession { session: session.into() }));
+                            }
+                            if hops >= HOPS_MAX {
+                                return Some(P2pRoute::LocalRefused(unavailable(format!("redirect hop limit ({HOPS_MAX}) exceeded"))));
+                            }
+                            match local.discover_session_owner(session, &visited).await {
+                                DiscoveredOwner::Found { dest, epoch } => {
+                                    if dest == RouteDest::UpstreamServer {
+                                        return None;
+                                    }
+                                    if dest_visited(&dest, &local.machine, &visited) {
+                                        return Some(P2pRoute::LocalRefused(unavailable("redirect cycle detected during owner discovery".into())));
+                                    }
+                                    current_dest = dest;
+                                    current_epoch = epoch;
+                                    hops = hops.saturating_add(1);
+                                    continue;
+                                }
+                                DiscoveredOwner::Closed | DiscoveredOwner::NotFoundConfirmed => {
+                                    return Some(P2pRoute::LocalRefused(Refusal::NoSession { session: session.into() }));
+                                }
+                                DiscoveredOwner::Unavailable(why) => {
+                                    return Some(P2pRoute::LocalRefused(unavailable(why)));
+                                }
+                            }
+                        }
+                        P2pSendReply::Refused { refusal } => return Some(P2pRoute::LocalRefused(refusal)),
+                        P2pSendReply::Error { why } => return Some(P2pRoute::LocalRefused(unavailable(why))),
+                    }
+                }
+                RouteDest::Peer(target) => {
+                    visited.insert(target.clone());
+                    let hop_epoch = current_epoch;
+                    let route = crate::harness::route::Route {
+                        target: target.clone(),
+                        sender: sender.to_owned(),
+                        hops,
+                        status: status_key.clone(),
+                    };
+                    let (reply, post_send_err) = if let Some(json) = serde_json::to_value(c).ok().and_then(|v| route.attach(v, None)) {
+                        match local.begin_authorized_message(&target, session, hop_epoch, json, None).await {
+                            Ok(fut) => match fut.await {
+                                Ok(r) => (r, false),
+                                Err(e) => (P2pSendReply::Error { why: format!("{e:#}") }, true),
+                            },
+                            Err(e) => (P2pSendReply::Error { why: format!("{e:#}") }, false),
+                        }
+                    } else {
+                        (P2pSendReply::Error { why: format!("no route to {target}") }, false)
+                    };
+                    match reply {
+                        P2pSendReply::Accepted { answer }
+                            if answer.session == session
+                                && answer.message == message
+                                && hop_epoch.is_none_or(|sent| answer.epoch == sent || (answer.repeat && answer.epoch < sent)) =>
+                        {
+                            return Some(P2pRoute::QuicAccepted { peer: target, answer });
+                        }
+                        P2pSendReply::Accepted { .. } | P2pSendReply::Kinds { .. } | P2pSendReply::Epoch { .. } | P2pSendReply::Started { .. } => {
+                            return Some(P2pRoute::QuicRefused { peer: target, refusal: unavailable("destination returned a different operation or epoch".into()) });
+                        }
+                        P2pSendReply::Redirect { closed: true, .. } => {
+                            return Some(P2pRoute::QuicRefused { peer: target, refusal: Refusal::NoSession { session: session.into() } });
+                        }
+                        P2pSendReply::Redirect { owner: Some(next), epoch, closed: false } => {
+                            let next_dest = match local.normalize_route_dest(&next) {
+                                Ok(d) => d,
+                                Err(why) => return Some(P2pRoute::QuicRefused { peer: target, refusal: unavailable(why) }),
+                            };
+                            if next_dest == RouteDest::UpstreamServer {
+                                return None;
+                            }
+                            if hops >= HOPS_MAX || dest_visited(&next_dest, &local.machine, &visited) {
+                                return Some(P2pRoute::QuicRefused {
+                                    peer: target,
+                                    refusal: unavailable(format!("redirect loop or hop limit ({HOPS_MAX}) exceeded while routing to {next}")),
+                                });
+                            }
+                            // Immediate 0ms hop to authoritative redirect target with fresh re-signed grant.
+                            current_dest = next_dest;
+                            current_epoch = epoch;
+                            hops = hops.saturating_add(1);
+                            continue;
+                        }
+                        P2pSendReply::Refused { refusal: Refusal::StaleEpoch { current, .. } }
+                            if hops < HOPS_MAX && stale_epoch_retried.insert(target.clone()) =>
+                        {
+                            // Immediate 1-shot re-sign at the destination's reported current epoch.
+                            current_dest = RouteDest::Peer(target);
+                            current_epoch = Some(current);
+                            hops = hops.saturating_add(1);
+                            continue;
+                        }
+                        P2pSendReply::Error { why } if hop_epoch.is_some() || post_send_err || hops >= HOPS_MAX => {
+                            return Some(P2pRoute::QuicRefused { peer: target, refusal: unavailable(why) });
+                        }
+                        P2pSendReply::Redirect { owner: None, closed: false, .. }
+                        | P2pSendReply::NoSession
+                        | P2pSendReply::Refused { refusal: Refusal::Moved { .. } | Refusal::NoSession { .. } }
+                        | P2pSendReply::Error { .. } => {
+                            if hops >= HOPS_MAX {
+                                return Some(P2pRoute::QuicRefused {
+                                    peer: target,
+                                    refusal: unavailable(format!("redirect hop limit ({HOPS_MAX}) exceeded")),
+                                });
+                            }
+                            match local.discover_session_owner(session, &visited).await {
+                                DiscoveredOwner::Found { dest, epoch } => {
+                                    if dest == RouteDest::UpstreamServer {
+                                        return None;
+                                    }
+                                    if dest_visited(&dest, &local.machine, &visited) {
+                                        return Some(P2pRoute::QuicRefused {
+                                            peer: target,
+                                            refusal: unavailable("redirect cycle detected during owner discovery".into()),
+                                        });
+                                    }
+                                    current_dest = dest;
+                                    current_epoch = epoch;
+                                    hops = hops.saturating_add(1);
+                                    continue;
+                                }
+                                DiscoveredOwner::Closed | DiscoveredOwner::NotFoundConfirmed => {
+                                    return Some(P2pRoute::QuicRefused { peer: target, refusal: Refusal::NoSession { session: session.into() } });
+                                }
+                                DiscoveredOwner::Unavailable(why) => {
+                                    return Some(P2pRoute::QuicRefused { peer: target, refusal: unavailable(why) });
+                                }
+                            }
+                        }
+                        P2pSendReply::Refused { refusal } => {
+                            return Some(P2pRoute::QuicRefused { peer: target, refusal });
+                        }
+                    }
+                }
             }
-        };
-        let Some(target)=target else {
-            return Some(P2pRoute::QuicRefused { peer:local.machine.clone(), refusal:Refusal::Unavailable {session:session.into(),why:"no committed owner, recorded location or confirmed session holder".into()} });
-        };
-        let resolved = match local.selected_peer(target) {
-            Ok(t) => t,
-            Err(e) => return Some(P2pRoute::QuicRefused { peer: target.into(), refusal: Refusal::Invalid { what:"target".into(), why:e.to_string() } }),
-        };
-        let target = resolved.as_ref();
-        let epoch = custody.as_ref().map(|(epoch, _)| *epoch);
-        let route = crate::harness::route::Route { status: status_key, ..crate::harness::route::Route::new(target, sender) };
-        let message = crate::harness::registry::message_id(c);
-        let unavailable = |why: String| Refusal::Unavailable { session: session.into(), why };
-        let reply = if message.is_none() {
-            P2pSendReply::Refused { refusal: Refusal::Invalid { what: "message id".into(), why: "a routed message requires a stable id".into() } }
-        } else if local.matches_target(target) {
-            local.enqueue_local(session, epoch, c.clone(), route).await
-        } else if let Some(json) = serde_json::to_value(c).ok().and_then(|v| route.attach(v, None))
-        {
-            local.send_authorized_message(target, session, epoch, json).await.unwrap_or_else(|e| P2pSendReply::Error { why: format!("{e:#}") })
-        } else {
-            P2pSendReply::Error { why: format!("no route to {target}") }
-        };
-        let result = match reply {
-            P2pSendReply::Accepted { answer } if answer.session == session && Some(&answer.message) == message.as_ref()
-                && epoch.is_none_or(|sent| answer.epoch == sent || (answer.repeat && answer.epoch < sent)) => Ok(answer),
-            P2pSendReply::Accepted { .. } | P2pSendReply::Kinds { .. } | P2pSendReply::Epoch { .. } | P2pSendReply::Started { .. } => Err(unavailable("destination returned a different operation".into())),
-            P2pSendReply::Refused { refusal } => Err(refusal),
-            P2pSendReply::NoSession => Err(Refusal::NoSession { session: session.into() }),
-            P2pSendReply::Error { why } => Err(unavailable(why)),
-        };
-        Some(match (local.matches_target(target), result) {
-            (true, Ok(a)) => P2pRoute::LocalAccepted(a),
-            (true, Err(r)) => P2pRoute::LocalRefused(r),
-            (false, Ok(answer)) => P2pRoute::QuicAccepted { peer: target.into(), answer },
-            (false, Err(refusal)) => P2pRoute::QuicRefused { peer: target.into(), refusal },
-        })
+        }
     }
 
     /// A node login starts on its selected host or delegates to placement. Fleet accounts
@@ -1964,24 +2568,173 @@ impl Door {
         native_control_response(&sent,Some(flag))
     }
 
-    /// Intercept `POST /api/harness/sessions/:id/command` on a runner node: authenticate owner,
-    /// check initial-recipient target match, handle locally or forward over direct `hyper-quic`
-    /// without enqueueing locally on mismatch. After dispatch, return the destination receipt or error.
+    async fn verify_owner(&self, headers: &HeaderMap) -> Option<VerifiedOwner> {
+        self.owner(headers).await.then_some(VerifiedOwner)
+    }
+
+    /// Route an `agents.send` operation payload through [`Door::route_p2p_command`] for
+    /// authenticated fleet owners (`VerifiedOwner`) and node browsers (`node_browser == true`).
+    ///
+    /// CRITICAL LEAST-PRIVILEGE INVARIANT: non-owner RBAC users MUST NEVER enter this path or mint
+    /// `"admin"` P2P grants; callers construct [`VerifiedOwner`] once via [`Self::verify_owner`]
+    /// and otherwise fall through to upstream.
+    ///
+    /// Returns `None` when:
+    /// - `!node_browser && !crate::util::is_id(&session)`: short 4-8 char agent ID prefixes fall
+    ///   through cleanly to upstream `ops::known()` resolution instead of exact-match 404.
+    /// - The resolved owner is [`RouteDest::UpstreamServer`] (central server with
+    ///   `local_agent.enabled == false`), so fleet-owner callers forward directly to upstream.
+    async fn try_route_agents_send(
+        &self,
+        _owner: VerifiedOwner,
+        node_browser: bool,
+        headers: &HeaderMap,
+        mut value: serde_json::Value,
+    ) -> Option<Response> {
+        use crate::harness::model::Command;
+        let op = crate::mcp::session_node::operations().find(|op| op.name == "agents.send")?;
+        let Some(object) = value.as_object_mut() else {
+            return Some(srv::text(StatusCode::BAD_REQUEST, "expected an operation object"));
+        };
+        for (field, header) in [("key", "idempotency-key"), ("target", TARGET_HEADER)] {
+            if let Some(v) = headers.get(header) {
+                let Ok(v) = v.to_str() else {
+                    return Some(srv::text(StatusCode::BAD_REQUEST, "invalid operation header"));
+                };
+                if object.get(field).is_some_and(|b| !b.is_null() && b.as_str() != Some(v)) {
+                    return Some(srv::text(StatusCode::BAD_REQUEST, "the header and body disagree"));
+                }
+                object.insert(field.into(), json!(v));
+            }
+        }
+        if let Err(m) = op.input.fits(&value) {
+            return Some(srv::text(StatusCode::BAD_REQUEST, &m.said("agents.send")));
+        }
+        let key = match crate::harness::ops::key_of(&value) {
+            Ok(k) => k,
+            Err((code, why)) => return Some(srv::text(code, &why)),
+        };
+        let session = match crate::ops::text(&value, "agent") {
+            Ok(id) => id,
+            Err((code, why)) => return Some(srv::text(code, &why)),
+        };
+        if !node_browser && !crate::util::is_id(&session) {
+            return None;
+        }
+        let target = value.get("target").and_then(|v| v.as_str());
+        let words = crate::ops::text(&value, "text").and_then(|text| {
+            Ok((text, crate::harness::ops::send_mode(&value, "queue")?, crate::harness::ops::status_of(&value)?))
+        });
+        let (text, mode, status) = match words {
+            Ok(s) => s,
+            Err((code, why)) => return Some(srv::text(code, &why)),
+        };
+        let id = key.map_or_else(crate::util::new_id, |k| crate::util::derive_id(&["agents.send", "admin", &session, &k]));
+        let command = Command::Send { id: id.clone(), text, mode, attachments: Vec::new(), overrides: None, reply_to: None, task: None };
+        self.route_p2p_command(&session, &command, target, "admin", status)
+            .await
+            .map(|routed| routed.http(&self.machine, &Some(id)))
+    }
+
+    /// Intercept `POST /api/ops/agents.send` and single-call `POST /api/mcp` (`agents_send`) for
+    /// authenticated **fleet owners** on a runner front door so messages go directly P2P without a
+    /// central-server double hop.
+    ///
+    /// Non-owner RBAC users (`!self.owner(headers)`) ALWAYS fall through untouched to `self.forward`
+    /// so the central server enforces RBAC grants and signs `fleet ` proofs with their real sender.
+    async fn maybe_route_owner_ops_or_mcp(&self, req: Request) -> Result<Response, Box<Request>> {
+        if self.active_local().is_none() || req.method() != Method::POST {
+            return Err(Box::new(req));
+        }
+        let path = req.uri().path();
+        if path != "/api/ops/agents.send" && path != "/api/mcp" {
+            return Err(Box::new(req));
+        }
+        if self.node_browser(req.headers()).await {
+            return Err(Box::new(req));
+        }
+        let Some(owner) = self.verify_owner(req.headers()).await else {
+            return Err(Box::new(req));
+        };
+        let is_mcp = path == "/api/mcp";
+        let (parts, body) = req.into_parts();
+        let bytes = match srv::body_bytes(body, COMMAND_BODY_MAX).await {
+            Ok(b) => b,
+            Err(e) => return Ok(srv::text(StatusCode::PAYLOAD_TOO_LARGE, &format!("{e:#}"))),
+        };
+        if !is_mcp {
+            if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&bytes)
+                && let Some(resp) = self.try_route_agents_send(owner, false, &parts.headers, val).await
+            {
+                return Ok(resp);
+            }
+        } else if let Ok(rpc_val) = serde_json::from_slice::<serde_json::Value>(&bytes)
+            && let Some(obj) = rpc_val.as_object()
+            && obj.get("method").and_then(serde_json::Value::as_str) == Some("tools/call")
+            && let Some(req_id) = obj.get("id").cloned()
+            && let Some(params) = obj.get("params").and_then(serde_json::Value::as_object)
+            && params.get("name").and_then(serde_json::Value::as_str) == Some("agents_send")
+        {
+            let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
+            if let Some(resp) = self.try_route_agents_send(owner, false, &parts.headers, args).await {
+                let status = resp.status();
+                let resp_bytes = resp.into_body().collect().await.map(|b| b.to_bytes()).unwrap_or_default();
+                let rpc_body = if status.is_success() {
+                    let result = serde_json::from_slice::<serde_json::Value>(&resp_bytes).unwrap_or_else(|_| json!({}));
+                    let text = serde_json::to_string(&result).unwrap_or_else(|_| "{}".to_owned());
+                    let structured = if result.is_object() { result } else { json!({ "result": result }) };
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "result": {
+                            "content": [{ "type": "text", "text": text }],
+                            "structuredContent": structured,
+                            "isError": false,
+                        }
+                    })
+                } else {
+                    let why = serde_json::from_slice::<serde_json::Value>(&resp_bytes)
+                        .ok()
+                        .and_then(|v| v.get("error").and_then(serde_json::Value::as_str).map(str::to_owned))
+                        .unwrap_or_else(|| String::from_utf8_lossy(&resp_bytes).into_owned());
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "result": {
+                            "content": [{ "type": "text", "text": why }],
+                            "isError": true,
+                        }
+                    })
+                };
+                return Ok(srv::json(StatusCode::OK, &rpc_body));
+            }
+        }
+        let resp = self.forward_buffered(parts, bytes).await.unwrap_or_else(|e| {
+            tracing::debug!(error = %format!("{e:#}"), "front door: kiln's server didn't answer");
+            srv::text(StatusCode::BAD_GATEWAY, &format!("kiln's server ({}) didn't answer: {e:#}", self.upstream.url))
+        });
+        Ok(resp)
+    }
+
+    /// Intercept `POST /api/harness/sessions/:id/command` and `POST /api/harness/agents/:id/send`
+    /// on a runner node: authenticate owner, resolve owner/redirect P2P without enqueueing locally
+    /// on mismatch. Non-owner RBAC users ALWAYS fall through to upstream for canonical RBAC checks.
     async fn maybe_route_http_command(&self, req: Request) -> Result<Response, Box<Request>> {
         if self.active_local().is_none() || req.method() != Method::POST {
             return Err(Box::new(req));
         }
         let seg: Vec<String> = req.uri().path().trim_matches('/').split('/').filter(|s| !s.is_empty()).map(srv::decode).collect();
         let s: Vec<&str> = seg.iter().map(String::as_str).collect();
+        let scoped = self.node_browser(req.headers()).await;
         let (session, operation) = match s.as_slice() {
             ["api", "harness", "sessions", session, "command"] => ((*session).to_owned(), None),
-            ["api", "harness", "agents", session, op @ ("send" | "interrupt" | "control" | "restart")] if self.node_browser(req.headers()).await => ((*session).to_owned(), Some(*op)),
+            ["api", "harness", "agents", session, "send"] => ((*session).to_owned(), Some("send")),
+            ["api", "harness", "agents", session, op @ ("interrupt" | "control" | "restart")] if scoped => ((*session).to_owned(), Some(*op)),
             _ => return Err(Box::new(req)),
         };
-        if !self.owner(req.headers()).await {
+        let Some(owner) = self.verify_owner(req.headers()).await else {
             return Err(Box::new(req));
-        }
-        let scoped = self.node_browser(req.headers()).await;
+        };
         let key = crate::api::idempotency_key(&req);
         if key.as_ref().is_some_and(|k| k.len() > crate::harness::ops::KEY_MAX || k.chars().any(char::is_control)) {
             return Ok(srv::text(StatusCode::BAD_REQUEST, "invalid Idempotency-Key"));
@@ -2009,25 +2762,37 @@ impl Door {
                 let Some(object) = val.as_object_mut() else { return Ok(srv::text(StatusCode::BAD_REQUEST, "expected an operation object")); };
                 object.insert("agent".into(), json!(session));
                 if let Some(t) = target_hint { object.insert("target".into(),json!(t)); }
-                return Ok(self.session_operation(&parts.headers,&format!("agents.{op}"),val).await);
-            }
-            let parsed = serde_json::from_value::<crate::harness::model::Command>(val).map(|mut cmd| {
-                crate::api::apply_command_key(&mut cmd, "admin", &session, key.as_deref());
-                cmd
-            });
-            if let Ok(cmd) = &parsed && scoped && !crate::harness::session::is_message(cmd) {
-                use crate::harness::model::Command as C;
-                if matches!(cmd, C::Interrupt | C::Control { .. } | C::Restart) {
-                    return Ok(srv::text(StatusCode::BAD_REQUEST,"use the named agent operation for this control"));
+                if op == "send" {
+                    if let Some(resp) = self.try_route_agents_send(owner, scoped, &parts.headers, val).await {
+                        return Ok(resp);
+                    }
+                    if scoped {
+                        return Ok(srv::text(StatusCode::SERVICE_UNAVAILABLE, "the selected session owner is unknown"));
+                    }
+                    // RouteDest::UpstreamServer or short-ID prefix: fleet owner falls through
+                    // cleanly to forward_buffered below.
+                } else {
+                    return Ok(self.session_operation(&parts.headers,&format!("agents.{op}"),val).await);
                 }
-                let id = key.unwrap_or_else(crate::util::new_id);
-                let sent = self.local_control(&parts.headers,&session,target_hint,&id,cmd.clone()).await;
-                return Ok(native_control_response(&sent,None));
-            }
-            if let Ok(cmd) = parsed && let Some(routed) = self.route_p2p_command(&session, &cmd, target_hint, "admin", None).await
-            {
-                let message = crate::harness::registry::message_id(&cmd);
-                return Ok(routed.http(&self.machine,&message));
+            } else {
+                let parsed = serde_json::from_value::<crate::harness::model::Command>(val).map(|mut cmd| {
+                    crate::api::apply_command_key(&mut cmd, "admin", &session, key.as_deref());
+                    cmd
+                });
+                if let Ok(cmd) = &parsed && scoped && !crate::harness::session::is_message(cmd) {
+                    use crate::harness::model::Command as C;
+                    if matches!(cmd, C::Interrupt | C::Control { .. } | C::Restart) {
+                        return Ok(srv::text(StatusCode::BAD_REQUEST,"use the named agent operation for this control"));
+                    }
+                    let id = key.unwrap_or_else(crate::util::new_id);
+                    let sent = self.local_control(&parts.headers,&session,target_hint,&id,cmd.clone()).await;
+                    return Ok(native_control_response(&sent,None));
+                }
+                if let Ok(cmd) = parsed && let Some(routed) = self.route_p2p_command(&session, &cmd, target_hint, "admin", None).await
+                {
+                    let message = crate::harness::registry::message_id(&cmd);
+                    return Ok(routed.http(&self.machine,&message));
+                }
             }
         }
         if scoped { return Ok(srv::json(StatusCode::SERVICE_UNAVAILABLE, &json!({"error":"the selected owner did not accept this command"}))); }
@@ -2846,7 +3611,11 @@ fn native_control_response(sent: &crate::harness::registry::Sent, flag: Option<&
 /// Snapshot and change frames use the same schema as the online session socket.
 #[derive(Default)]
 struct ViewerFields {
-    info: Option<blake3::Hash>, meta: Option<blake3::Hash>, state: Option<blake3::Hash>, changes: Option<blake3::Hash>,
+    info: Option<blake3::Hash>,
+    meta: Option<blake3::Hash>,
+    state: Option<blake3::Hash>,
+    changes: Option<blake3::Hash>,
+    admission: Option<crate::harness::admission::Capacity>,
 }
 
 fn changed_field(value: Option<String>, previous: &mut Option<blake3::Hash>) -> Option<String> {
@@ -2866,7 +3635,27 @@ impl ViewerFields {
     fn frames(&mut self, meta: Option<String>, state: Option<String>, changes: Option<String>, out: &mut Vec<String>) -> anyhow::Result<()> {
         use crate::wire::ui::{SessionDown, SessionFrame};
         if let Some(raw) = changed_field(meta,&mut self.meta) { out.push(SessionDown::from(SessionFrame::Meta { meta: serde_json::from_str(&raw)? }).text()); }
-        if let Some(raw) = changed_field(state,&mut self.state) { out.push(SessionDown::from(SessionFrame::State { state: serde_json::from_str(&raw)? }).text()); }
+        if let Some(raw) = changed_field(state,&mut self.state) {
+            let parsed: serde_json::Value = serde_json::from_str(&raw)?;
+            let next_admission = parsed
+                .get("admission")
+                .cloned()
+                .and_then(|v| serde_json::from_value::<crate::harness::admission::Capacity>(v).ok());
+            out.push(SessionDown::from(SessionFrame::State { state: parsed }).text());
+            if let Some(capacity) = next_admission
+                && self.admission.as_ref() != Some(&capacity)
+            {
+                self.admission = Some(capacity.clone());
+                out.push(
+                    SessionDown::from(SessionFrame::MailFlow {
+                        event: Box::new(crate::harness::admission::FlowEvent::Capacity { capacity }),
+                        publication: None,
+                        mail_scope: None,
+                    })
+                    .text(),
+                );
+            }
+        }
         if let Some(raw) = changed_field(changes,&mut self.changes) { out.push(SessionDown::from(SessionFrame::Changes { files: serde_json::from_str(&raw)? }).text()); }
         Ok(())
     }
@@ -3175,6 +3964,10 @@ impl srv::Handler for Door {
             return r;
         }
         let req = match self.maybe_open_local_session(req).await {
+            Ok(resp) => return resp,
+            Err(req) => *req,
+        };
+        let req = match self.maybe_route_owner_ops_or_mcp(req).await {
             Ok(resp) => return resp,
             Err(req) => *req,
         };
@@ -4874,5 +5667,967 @@ mod tests {
         ] {
             assert!(is_client_spa_route(spa_route), "SPA route must match client shell whitelist: {spa_route}");
         }
+    }
+
+    fn post_http(at: SocketAddr, path: &str, headers: &[(&str, &str)], body: &str) -> anyhow::Result<(u16, String, String)> {
+        let mut s = std::net::TcpStream::connect(at)?;
+        s.set_read_timeout(Some(HANG))?;
+        let mut head_str = format!(
+            "POST {path} HTTP/1.1\r\nhost: localhost:7070\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n",
+            body.len()
+        );
+        for (k, v) in headers {
+            head_str.push_str(&format!("{k}: {v}\r\n"));
+        }
+        head_str.push_str("\r\n");
+        s.write_all(head_str.as_bytes())?;
+        s.write_all(body.as_bytes())?;
+        let mut raw = String::new();
+        s.read_to_string(&mut raw)?;
+        let (head, resp_body) = raw.split_once("\r\n\r\n").unwrap_or((raw.as_str(), ""));
+        let status = head.split_whitespace().nth(1).and_then(|v| v.parse::<u16>().ok()).unwrap_or(0);
+        Ok((status, head.to_ascii_lowercase(), resp_body.to_owned()))
+    }
+
+    fn make_owner_key_and_cookie(dir: &std::path::Path) -> anyhow::Result<(std::path::PathBuf, String)> {
+        let key_file = dir.join("fleet-owner");
+        let key = crate::util::random_token();
+        std::fs::write(&key_file, &key)?;
+        let expires = crate::util::now_unix() + 3600;
+        let sig = crate::util::hmac_hex(key.as_bytes(), format!("session:{expires}").as_bytes());
+        Ok((key_file, format!("kiln_session={expires}.{sig}")))
+    }
+
+    /// Start a tiny HTTP/1.1 upstream stub returning `{"owner": true}` for `kiln_session=owner`,
+    /// `{"owner": false}` for any other credential on `/api/cluster/owner`, and recording every
+    /// forwarded POST `(path, auth_header)` into `forwarded` while replying `200 {"upstream":true}`.
+    fn start_upstream_stub(forwarded: Arc<parking_lot::Mutex<Vec<(String, Option<String>)>>>) -> anyhow::Result<String> {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+        let addr = listener.local_addr()?;
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let forwarded = Arc::clone(&forwarded);
+                std::thread::spawn(move || {
+                    let mut s = stream;
+                    let _ = s.set_read_timeout(Some(Duration::from_secs(5)));
+                    let mut buf = vec![0u8; 65536];
+                    let Ok(n) = s.read(&mut buf) else { return };
+                    let req = String::from_utf8_lossy(buf.get(..n).unwrap_or_default());
+                    let first = req.lines().next().unwrap_or_default();
+                    let mut parts = first.split_whitespace();
+                    let method = parts.next().unwrap_or_default();
+                    let path = parts.next().unwrap_or_default();
+                    let mut cookie = None;
+                    let mut auth = None;
+                    for line in req.lines().skip(1) {
+                        if line.is_empty() {
+                            break;
+                        }
+                        if let Some((k, v)) = line.split_once(':') {
+                            if k.eq_ignore_ascii_case("cookie") {
+                                cookie = Some(v.trim().to_owned());
+                            } else if k.eq_ignore_ascii_case("authorization") {
+                                auth = Some(v.trim().to_owned());
+                            }
+                        }
+                    }
+                    let body = if path == "/api/cluster/owner" {
+                        let is_owner = cookie.as_deref().is_some_and(|c| c.contains("kiln_session=owner"));
+                        format!(r#"{{"owner":{is_owner}}}"#)
+                    } else {
+                        if method == "POST" {
+                            forwarded.lock().push((path.to_owned(), auth));
+                        }
+                        r#"{"upstream":true}"#.to_owned()
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = s.write_all(resp.as_bytes());
+                });
+            }
+        });
+        Ok(format!("http://{addr}"))
+    }
+
+    /// Cross-Runner-Route-Fix (Test 1 — Case a): `"local"` / `"server"` target normalization maps
+    /// to the server's enrolled reach peer when `local_agent.enabled = true`, or to
+    /// `RouteDest::UpstreamServer` (forwarding directly via `self.upstream`) when `local_agent.enabled = false`.
+    #[test]
+    fn cross_route_01_case_a_local_and_server_target_normalization() -> anyhow::Result<()> {
+        let dir_a = tempfile::tempdir()?;
+        let dir_srv = tempfile::tempdir()?;
+        let (handle_a, out_a) = crate::reach::node::start(crate::reach::node::Config {
+            sense: false,
+            direct_quic: true,
+            ..crate::reach::node::Config::for_runner("runner-a", dir_a.path(), true)
+        })?;
+        let (handle_srv, _out_srv) = crate::reach::node::start(crate::reach::node::Config {
+            sense: false,
+            direct_quic: true,
+            ..crate::reach::node::Config::for_runner("server-peer-key", dir_srv.path(), true)
+        })?;
+        let quic_srv = handle_srv.peer_quic().context("srv quic")?.clone();
+        let addr_srv = SocketAddr::from(([127, 0, 0, 1], quic_srv.local_addr().port()));
+        let fp_srv = handle_srv.fingerprint().to_owned();
+        let features = crate::proto::feature::all();
+
+        // Scenario 1: `local_agent.enabled = true` (`server_peer = "server-peer-key"` in directory).
+        let srv_info = crate::reach::directory::RunnerInfo {
+            name: "server-peer-key".into(),
+            hostname: "central".into(),
+            connected: true,
+            reach: true,
+            fingerprint: Some(fp_srv),
+            reach_version: Some(crate::reach::wire::VERSION),
+            features,
+            quic_addrs: vec![addr_srv.to_string()],
+            ..Default::default()
+        };
+        let dir_with_server = json!({
+            "runners": [srv_info],
+            "server_peer": "server-peer-key",
+            "complete": true,
+        });
+        let dir_without_server = json!({
+            "runners": [],
+            "server_peer": null,
+            "complete": true,
+        });
+
+        let mode_enabled = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let (ha_p, m_p, d_yes, d_no) = (handle_a.clone(), Arc::clone(&mode_enabled), dir_with_server, dir_without_server);
+        let pump = crate::rt::block_on(async move {
+            ha_p.feed(crate::reach::node::In::Server(true)).await;
+            let ha2 = ha_p.clone();
+            Ok::<_, anyhow::Error>(crate::rt::spawn(async move {
+                while let Ok(msg) = out_a.recv().await {
+                    if let crate::proto::AgentMsg::ReachAsk { req, .. } = msg {
+                        let answer = if m_p.load(Ordering::Acquire) { d_yes.clone() } else { d_no.clone() };
+                        let _ = ha2.feed(crate::reach::node::In::Answer { req, answer }).await;
+                    }
+                }
+            }))
+        })?;
+        let ha_dir1 = handle_a.clone();
+        let _ = crate::rt::block_on(async move { ha_dir1.directory().await })?;
+
+        let local_a = LocalNode {
+            machine: "runner-a".into(),
+            reach: Some(handle_a.clone()),
+            ..LocalNode::default()
+        };
+        anyhow::ensure!(
+            local_a.normalize_route_dest("local") == Ok(RouteDest::Peer("server-peer-key".into()))
+                && local_a.normalize_route_dest("server") == Ok(RouteDest::Peer("server-peer-key".into()))
+                && local_a.normalize_route_dest("agent:local") == Ok(RouteDest::Peer("server-peer-key".into())),
+            "with local_agent.enabled=true, local/server must map to server_peer"
+        );
+
+        // Scenario 2: `local_agent.enabled = false` (`server_peer: null`) -> `RouteDest::UpstreamServer`
+        // AND HTTP `POST /api/harness/sessions/:id/command` with `X-Kiln-Target: local` forwards to upstream!
+        mode_enabled.store(false, Ordering::Release);
+        let ha_dir2 = handle_a.clone();
+        crate::rt::block_on(async move {
+            ha_dir2.feed(crate::reach::node::In::Server(false)).await;
+            ha_dir2.feed(crate::reach::node::In::Server(true)).await;
+            let _ = ha_dir2.directory().await?;
+            anyhow::Ok(())
+        })?;
+        anyhow::ensure!(
+            local_a.normalize_route_dest("local") == Ok(RouteDest::UpstreamServer)
+                && local_a.normalize_route_dest("server") == Ok(RouteDest::UpstreamServer),
+            "with local_agent.enabled=false, local/server must map to RouteDest::UpstreamServer"
+        );
+
+        let forwarded = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let up_url = start_upstream_stub(Arc::clone(&forwarded))?;
+        let door_a = Arc::new(Door::for_node(Upstream::parse(&up_url, &[])?, local_a)?);
+        let at_a = serve(door_a)?;
+        let (st, _, body) = post_http(
+            at_a,
+            "/api/harness/sessions/sess-srv/command",
+            &[("cookie", "kiln_session=owner"), ("x-kiln-target", "local")],
+            r#"{"type":"send","id":"m-srv-1","text":"hi server","mode":"queue"}"#,
+        )?;
+        anyhow::ensure!(st == 200 && body.contains("\"upstream\":true"), "UpstreamServer must forward to upstream: {st} {body}");
+        anyhow::ensure!(
+            forwarded.lock().iter().any(|(p, _)| p == "/api/harness/sessions/sess-srv/command"),
+            "upstream stub must have received the forwarded POST"
+        );
+        pump.abort();
+        Ok(())
+    }
+
+    /// Cross-Runner-Route-Fix (Test 2 — Case b): cold/unreplicated Runner A discovers Runner B via
+    /// 1-RTT `Question::SessionOwner` (HTTP `/agents/:id/send`, `/ops/agents.send`, `/api/mcp`
+    /// `agents_send`) AND when server uplink is offline via bounded parallel peer fan-out (`SESSION_OWNER_QUERY`).
+    #[test]
+    fn cross_route_02_case_b_cold_runner_discovers_owner_via_session_owner_and_peer_fanout_http_ws_mcp() -> anyhow::Result<()> {
+        let dir_a = tempfile::tempdir()?;
+        let dir_b = tempfile::tempdir()?;
+        let dir_c = tempfile::tempdir()?;
+        let (owner_key_file, _cookie) = make_owner_key_and_cookie(dir_a.path())?;
+        let (b_tx, b_rx) = crate::memory::queue::unbounded::<crate::reach::quic::HarnessSendAsk>(&crate::memory::owners::CHANNELS);
+        let (c_tx, c_rx) = crate::memory::queue::unbounded::<crate::reach::quic::HarnessSendAsk>(&crate::memory::owners::CHANNELS);
+
+        let (handle_a, out_a) = crate::reach::node::start(crate::reach::node::Config {
+            sense: false,
+            direct_quic: true,
+            ..crate::reach::node::Config::for_runner("cold-a", dir_a.path(), true)
+        })?;
+        let (handle_b, _out_b) = crate::reach::node::start(crate::reach::node::Config {
+            sense: false,
+            direct_quic: true,
+            harness_send: Some(b_tx),
+            ..crate::reach::node::Config::for_runner("cold-b", dir_b.path(), true)
+        })?;
+        let (handle_c, _out_c) = crate::reach::node::start(crate::reach::node::Config {
+            sense: false,
+            direct_quic: true,
+            harness_send: Some(c_tx),
+            ..crate::reach::node::Config::for_runner("cold-c", dir_c.path(), true)
+        })?;
+
+        let quic_a = handle_a.peer_quic().context("quic a")?.clone();
+        let quic_b = handle_b.peer_quic().context("quic b")?.clone();
+        let quic_c = handle_c.peer_quic().context("quic c")?.clone();
+        let addr_a = SocketAddr::from(([127, 0, 0, 1], quic_a.local_addr().port()));
+        let addr_b = SocketAddr::from(([127, 0, 0, 1], quic_b.local_addr().port()));
+        let addr_c = SocketAddr::from(([127, 0, 0, 1], quic_c.local_addr().port()));
+        let fp_a = handle_a.fingerprint().to_owned();
+        let fp_b = handle_b.fingerprint().to_owned();
+        let fp_c = handle_c.fingerprint().to_owned();
+        let features = crate::proto::feature::all();
+
+        let mk_cold = |name: &str, fp: String, addr: SocketAddr| crate::reach::directory::RunnerInfo {
+            name: name.into(),
+            hostname: name.into(),
+            connected: true,
+            reach: true,
+            fingerprint: Some(fp),
+            reach_version: Some(crate::reach::wire::VERSION),
+            features: features.clone(),
+            quic_addrs: vec![addr.to_string()],
+            ..Default::default()
+        };
+        let dir_json = json!({
+            "runners": [
+                mk_cold("cold-a", fp_a, addr_a),
+                mk_cold("cold-b", fp_b, addr_b),
+                mk_cold("cold-c", fp_c, addr_c),
+            ],
+            "server_peer": null,
+            "complete": true,
+        });
+        quic_b.update_peers(vec![crate::reach::quic::PeerEntry { name: "cold-a".into(), fingerprint: handle_a.fingerprint().to_owned(), addrs: vec![addr_a] }]);
+        quic_c.update_peers(vec![crate::reach::quic::PeerEntry { name: "cold-a".into(), fingerprint: handle_a.fingerprint().to_owned(), addrs: vec![addr_a] }]);
+
+        let b_received = Arc::new(parking_lot::Mutex::new(Vec::<String>::new()));
+        let b_rec_clone = Arc::clone(&b_received);
+        let (ha_p, dj) = (handle_a.clone(), dir_json);
+        let (pump_a, pump_b, pump_c) = crate::rt::block_on(async move {
+            ha_p.feed(crate::reach::node::In::Server(true)).await;
+            let ha2 = ha_p.clone();
+            let pa = crate::rt::spawn(async move {
+                while let Ok(msg) = out_a.recv().await {
+                    if let crate::proto::AgentMsg::ReachAsk { req, json } = msg {
+                        let answer = if json.contains("\"session_owner\"") {
+                            json!({"owner": "cold-b", "epoch": 2, "closed": false, "server_local": false})
+                        } else {
+                            dj.clone()
+                        };
+                        let _ = ha2.feed(crate::reach::node::In::Answer { req, answer }).await;
+                    }
+                }
+            });
+            let pb = crate::rt::spawn(async move {
+                while let Ok(ask) = b_rx.recv().await {
+                    if ask.json == crate::reach::wire::SESSION_OWNER_QUERY || ask.json == crate::reach::wire::SESSION_EPOCH_QUERY {
+                        let _ = ask.reply.send(crate::reach::wire::P2pSendReply::Epoch { epoch: 2 });
+                        continue;
+                    }
+                    let raw = ask.json.splitn(3, '\n').last().unwrap_or_default();
+                    let msg_id = serde_json::from_str::<serde_json::Value>(raw)
+                        .ok()
+                        .and_then(|v| v.get("id").and_then(|s| s.as_str()).map(str::to_owned))
+                        .unwrap_or_else(|| "unknown".into());
+                    b_rec_clone.lock().push(msg_id.clone());
+                    let _ = ask.reply.send(crate::reach::wire::P2pSendReply::Accepted {
+                        answer: crate::harness::inbox::Answer { session: ask.session, message: msg_id, epoch: 2, at: 1, seq: 1, repeat: false },
+                    });
+                }
+            });
+            let pc = crate::rt::spawn(async move {
+                while let Ok(ask) = c_rx.recv().await {
+                    let _ = ask.reply.send(crate::reach::wire::P2pSendReply::Redirect { owner: None, epoch: None, closed: false });
+                }
+            });
+            anyhow::Ok((pa, pb, pc))
+        })?;
+        let ha_cold_dir = handle_a.clone();
+        let _ = crate::rt::block_on(async move { ha_cold_dir.directory().await })?;
+
+        let forwarded = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let up_url = start_upstream_stub(Arc::clone(&forwarded))?;
+        let door_a = Arc::new(Door::for_node(
+            Upstream::parse(&up_url, &[])?,
+            LocalNode {
+                machine: "cold-a".into(),
+                owner_key_file: Some(owner_key_file),
+                reach: Some(handle_a.clone()),
+                ..LocalNode::default()
+            },
+        )?);
+        let at_a = serve(Arc::clone(&door_a))?;
+
+        // Part A (server online -> 1-RTT Question::SessionOwner): all 3 owner entrypoints go straight P2P
+        // for canonical 32-hex session IDs!
+        let cold_id = crate::util::new_id();
+        let (st1, h1, b1) = post_http(
+            at_a,
+            &format!("/api/harness/agents/{cold_id}/send"),
+            &[("cookie", "kiln_session=owner")],
+            r#"{"text":"via agents send","key":"k-agents"}"#,
+        )?;
+        anyhow::ensure!(st1 == 200 && h1.contains("kiln-routed: quic cold-b"), "agents/:id/send failed: {st1} {h1} {b1}");
+
+        let (st2, h2, b2) = post_http(
+            at_a,
+            "/api/ops/agents.send",
+            &[("cookie", "kiln_session=owner")],
+            &serde_json::json!({"agent": cold_id, "text": "via ops", "key": "k-ops"}).to_string(),
+        )?;
+        anyhow::ensure!(st2 == 200 && h2.contains("kiln-routed: quic cold-b"), "ops/agents.send failed: {st2} {h2} {b2}");
+
+        let (st3, _, b3) = post_http(
+            at_a,
+            "/api/mcp",
+            &[("cookie", "kiln_session=owner")],
+            &serde_json::json!({"jsonrpc":"2.0","id":42,"method":"tools/call","params":{"name":"agents_send","arguments":{"agent":cold_id,"text":"via mcp","key":"k-mcp"}}}).to_string(),
+        )?;
+        anyhow::ensure!(st3 == 200 && b3.contains("\"isError\":false") && b3.contains("\"sent\":true"), "mcp agents_send failed: {st3} {b3}");
+        anyhow::ensure!(forwarded.lock().is_empty(), "owner sends must NOT double-hop through central server: {:?}", forwarded.lock());
+
+        // Part B (server OFFLINE -> pure P2P mesh parallel peer fan-out `SESSION_OWNER_QUERY`!).
+        let ha_off = handle_a.clone();
+        crate::rt::block_on(async move {
+            ha_off.feed(crate::reach::node::In::Server(false)).await;
+            anyhow::Ok(())
+        })?;
+        let (st4, h4, b4) = post_http(
+            at_a,
+            "/api/harness/sessions/sess-cold-p2p/command",
+            &[("cookie", "kiln_session=owner")],
+            r#"{"type":"send","id":"m-p2p-fanout","text":"pure p2p discover","mode":"queue"}"#,
+        )?;
+        anyhow::ensure!(st4 == 200 && h4.contains("kiln-routed: quic cold-b"), "pure-P2P fan-out discovery failed: {st4} {h4} {b4}");
+        anyhow::ensure!(b_received.lock().len() == 4, "cold-b must have received all 4 messages: {:?}", b_received.lock());
+
+        pump_a.abort();
+        pump_b.abort();
+        pump_c.abort();
+        Ok(())
+    }
+
+    /// Cross-Runner-Route-Fix (Tests 3, 4, 5, 6, 7):
+    /// - Test 3 (Case c): stale owner B returns `Redirect { owner: Some(C), epoch: 3 }` -> 0ms hop
+    ///   to C with fresh re-signed grant (`hops = 1`), 0 rows on B, 1 row on C, no false 404.
+    /// - Test 4: legacy peer returning `NoSession` -> triggers discovery -> forwards to C.
+    /// - Test 5: cyclic redirect `B <-> C` and `route.hops > HOPS_MAX` -> retryable 503 `Unavailable`.
+    /// - Test 6: anti-resurrection closed tombstone -> immediate terminal 404 `NoSession` (0 rows).
+    /// - Test 7: `client_id` deduplication across redirect -> `repeat: true`, at-most-once execution.
+    #[test]
+    fn cross_route_03_to_07_redirect_legacy_cycle_tombstone_and_dedup() -> anyhow::Result<()> {
+        use crate::convo::inbox::InboxRecords;
+        use crate::convo::rows::Row;
+        use crate::harness::inbox::{Inbox, Limits};
+        use crate::reach::wire::P2pSendReply;
+
+        let dir_a = tempfile::tempdir()?;
+        let dir_b = tempfile::tempdir()?;
+        let dir_c = tempfile::tempdir()?;
+        let (_sdir_a, store_a) = crate::convo::store::scratch()?;
+        let (_sdir_c, store_c) = crate::convo::store::scratch()?;
+        let (owner_key_file, owner_cookie) = make_owner_key_and_cookie(dir_a.path())?;
+
+        let (b_tx, b_rx) = crate::memory::queue::unbounded::<crate::reach::quic::HarnessSendAsk>(&crate::memory::owners::CHANNELS);
+        let (c_tx, c_rx) = crate::memory::queue::unbounded::<crate::reach::quic::HarnessSendAsk>(&crate::memory::owners::CHANNELS);
+
+        let (handle_a, _oa) = crate::reach::node::start(crate::reach::node::Config {
+            sense: false, direct_quic: true, ..crate::reach::node::Config::for_runner("redir-a", dir_a.path(), true)
+        })?;
+        let (handle_b, _ob) = crate::reach::node::start(crate::reach::node::Config {
+            sense: false, direct_quic: true, harness_send: Some(b_tx), ..crate::reach::node::Config::for_runner("redir-b", dir_b.path(), true)
+        })?;
+        let (handle_c, _oc) = crate::reach::node::start(crate::reach::node::Config {
+            sense: false, direct_quic: true, harness_send: Some(c_tx), ..crate::reach::node::Config::for_runner("redir-c", dir_c.path(), true)
+        })?;
+
+        let quic_a = handle_a.peer_quic().context("qa")?.clone();
+        let quic_b = handle_b.peer_quic().context("qb")?.clone();
+        let quic_c = handle_c.peer_quic().context("qc")?.clone();
+        let addr_a = SocketAddr::from(([127, 0, 0, 1], quic_a.local_addr().port()));
+        let addr_b = SocketAddr::from(([127, 0, 0, 1], quic_b.local_addr().port()));
+        let addr_c = SocketAddr::from(([127, 0, 0, 1], quic_c.local_addr().port()));
+
+        // Push directory directly via `server_directory` so A knows B and C with `p2p-redirect-v1`.
+        let make_info = |name: &str, fp: &str, addr: SocketAddr, redirect: bool| crate::reach::directory::RunnerInfo {
+            name: name.into(),
+            hostname: name.into(),
+            connected: true,
+            reach: true,
+            fingerprint: Some(fp.to_owned()),
+            reach_version: Some(crate::reach::wire::VERSION),
+            features: if redirect {
+                crate::proto::feature::all()
+            } else {
+                crate::proto::feature::ALL.iter().copied().filter(|f| *f != crate::proto::feature::P2P_REDIRECT).map(str::to_owned).collect()
+            },
+            quic_addrs: vec![addr.to_string()],
+            ..Default::default()
+        };
+        let ha_sd1 = handle_a.clone();
+        let sd1 = vec![
+            make_info("redir-b", handle_b.fingerprint(), addr_b, true),
+            make_info("redir-c", handle_c.fingerprint(), addr_c, true),
+        ];
+        crate::rt::block_on(async move { ha_sd1.server_directory(sd1).await })?;
+        quic_b.update_peers(vec![crate::reach::quic::PeerEntry { name: "redir-a".into(), fingerprint: handle_a.fingerprint().to_owned(), addrs: vec![addr_a] }]);
+        quic_c.update_peers(vec![crate::reach::quic::PeerEntry { name: "redir-a".into(), fingerprint: handle_a.fingerprint().to_owned(), addrs: vec![addr_a] }]);
+
+        let b_enqueued = Arc::new(AtomicUsize::new(0));
+        let c_hops_seen = Arc::new(parking_lot::Mutex::new(Vec::<u8>::new()));
+        let c_inbox = Arc::new(Inbox::new(Arc::new(InboxRecords::new(crate::convo::inbox::Source::Store(store_c.clone()), crate::harness::inbox::FAMILIES, None)), Limits::default()));
+
+        let owner_key_c = std::fs::read_to_string(&owner_key_file)?.trim().to_owned();
+        let (b_enq_t, c_hops_t, c_inb_t) = (Arc::clone(&b_enqueued), Arc::clone(&c_hops_seen), Arc::clone(&c_inbox));
+        let (pb, pc) = crate::rt::block_on(async move {
+            let _ = c_inb_t.open("sess-moved", 3).await;
+            let _ = c_inb_t.open("sess-legacy", 4).await;
+            let pb = crate::rt::spawn(async move {
+                while let Ok(ask) = b_rx.recv().await {
+                    let reply = match ask.session.as_str() {
+                        // Test 3 & 7: stale owner B redirects to C at epoch 3 (0 local rows!).
+                        "sess-moved" => P2pSendReply::Redirect { owner: Some("redir-c".into()), epoch: Some(3), closed: false },
+                        // Test 4: legacy peer B returns NoSession.
+                        "sess-legacy" => P2pSendReply::NoSession,
+                        // Test 5: cyclic redirect B -> C.
+                        "sess-cycle" => P2pSendReply::Redirect { owner: Some("redir-c".into()), epoch: Some(1), closed: false },
+                        // Test 6b: remote tombstone redirect closed=true.
+                        "sess-closed-remote" => P2pSendReply::Redirect { owner: None, epoch: Some(2), closed: true },
+                        _ => {
+                            b_enq_t.fetch_add(1, Ordering::Relaxed);
+                            P2pSendReply::NoSession
+                        }
+                    };
+                    let _ = ask.reply.send(reply);
+                }
+            });
+            let pc = crate::rt::spawn(async move {
+                while let Ok(ask) = c_rx.recv().await {
+                    if ask.session == "sess-cycle" {
+                        let _ = ask.reply.send(P2pSendReply::Redirect { owner: Some("redir-b".into()), epoch: Some(1), closed: false });
+                        continue;
+                    }
+                    if ask.json == crate::reach::wire::SESSION_OWNER_QUERY || ask.json == crate::reach::wire::SESSION_EPOCH_QUERY {
+                        let ep = if ask.session == "sess-moved" { 3 } else { 4 };
+                        let _ = ask.reply.send(P2pSendReply::Epoch { epoch: ep });
+                        continue;
+                    }
+                    // Verify fresh HMAC grant bound specifically to `redir-c`!
+                    let reply = if let Some((proof, rest)) = ask.json.strip_prefix(MESSAGE_PREFIX).and_then(|r| r.split_once('\n'))
+                        && let Some((exp_s, raw)) = rest.split_once('\n')
+                        && let Ok(expires) = exp_s.parse::<i64>()
+                        && let Ok(grant) = grant_body(MESSAGE_PREFIX, &ask.from, "redir-c", &ask.session, ask.epoch, expires, raw)
+                        && let Some(hmac_hex) = proof.strip_prefix("hmac ")
+                        && SessionStart::proof(&owner_key_c, &grant) == hmac_hex
+                        && let Some((route, _)) = crate::harness::route::Route::with_proof(raw)
+                    {
+                        c_hops_t.lock().push(route.hops);
+                        match serde_json::from_str::<crate::harness::model::Command>(raw) {
+                            Ok(crate::harness::model::Command::Send { id, text, .. }) => {
+                                let dig = crate::harness::inbox::digest(&text, &[]);
+                                match c_inb_t.accept(&ask.session, &id, &dig, ask.epoch, 1000).await {
+                                    Ok(answer) => P2pSendReply::Accepted { answer },
+                                    Err(refusal) => P2pSendReply::Refused { refusal },
+                                }
+                            }
+                            _ => P2pSendReply::Error { why: "unexpected cmd".into() },
+                        }
+                    } else {
+                        P2pSendReply::Error { why: "invalid re-signed grant on C".into() }
+                    };
+                    let _ = ask.reply.send(reply);
+                }
+            });
+            anyhow::Ok((pb, pc))
+        })?;
+
+        // Pre-record a local closed tombstone for Test 6a (`sess-closed-local`).
+        store_a.put(vec![Row::Closed { session: "sess-closed-local".into(), at: 500 }]);
+        store_a.sync()?;
+
+        let local_a = LocalNode {
+            machine: "redir-a".into(),
+            owner_key_file: Some(owner_key_file.clone()),
+            reach: Some(handle_a.clone()),
+            convo: Some(store_a.clone()),
+            ..LocalNode::default()
+        };
+        let door_a = Arc::new(Door::for_node(Upstream::parse("http://127.0.0.1:1", &[])?, local_a.clone())?);
+        let at_a = serve(Arc::clone(&door_a))?;
+
+        // Test 3 (Case c): stale target hint `agent:redir-b` -> B returns Redirect(redir-c, epoch=3) ->
+        // A re-signs fresh grant for `redir-c` with `hops = 1` -> C accepts (200 OK, 0 rows on B)!
+        let (st3, h3, b3) = post_http(
+            at_a,
+            "/api/harness/sessions/sess-moved/command",
+            &[("cookie", &owner_cookie), ("x-kiln-target", "agent:redir-b")],
+            r#"{"type":"send","id":"m-dedup-1","text":"hello C via B","mode":"queue"}"#,
+        )?;
+        anyhow::ensure!(st3 == 200 && h3.contains("kiln-routed: quic redir-c") && !b3.contains("\"repeat\":true"), "Case c redirect failed: {st3} {h3} {b3}");
+        anyhow::ensure!(b_enqueued.load(Ordering::Relaxed) == 0, "stale owner B must enqueue 0 rows");
+        anyhow::ensure!(c_hops_seen.lock().last().copied() == Some(1), "redirect hop must stamp route.hops=1: {:?}", c_hops_seen.lock());
+
+        // Test 7: exact same `client_id` (`m-dedup-1`) retried through stale B -> C deduplicates (`repeat: true`, 1 row)!
+        let (st7, h7, b7) = post_http(
+            at_a,
+            "/api/harness/sessions/sess-moved/command",
+            &[("cookie", &owner_cookie), ("x-kiln-target", "agent:redir-b")],
+            r#"{"type":"send","id":"m-dedup-1","text":"hello C via B","mode":"queue"}"#,
+        )?;
+        anyhow::ensure!(st7 == 200 && h7.contains("kiln-routed: quic redir-c") && b7.contains("\"repeat\":true"), "dedup across redirect must return repeat=true: {st7} {h7} {b7}");
+        store_c.sync()?;
+        let rows_c = store_c.inbox_rows("inbox", b"sess-moved/".to_vec())?;
+        anyhow::ensure!(rows_c.len() == 1, "C inbox must contain m-dedup-1 exactly once: {rows_c:?}");
+
+        // Test 4: stale legacy peer B returning `NoSession` -> triggers peer discovery -> forwards to C!
+        let (st4, h4, b4) = post_http(
+            at_a,
+            "/api/harness/sessions/sess-legacy/command",
+            &[("cookie", &owner_cookie), ("x-kiln-target", "agent:redir-b")],
+            r#"{"type":"send","id":"m-legacy-1","text":"hello C after legacy NoSession","mode":"queue"}"#,
+        )?;
+        anyhow::ensure!(st4 == 200 && h4.contains("kiln-routed: quic redir-c"), "legacy NoSession must trigger discovery and forward to C: {st4} {h4} {b4}");
+
+        // Test 5a: cyclic redirect B <-> C terminates cleanly with retryable 503 Unavailable (not 404 or hang!).
+        let (st5, _, b5) = post_http(
+            at_a,
+            "/api/harness/sessions/sess-cycle/command",
+            &[("cookie", &owner_cookie), ("x-kiln-target", "agent:redir-b")],
+            r#"{"type":"send","id":"m-cycle-1","text":"loop guard","mode":"queue"}"#,
+        )?;
+        anyhow::ensure!(st5 == 503, "cyclic redirect must return retryable 503 Unavailable: {st5} {b5}");
+
+        // Test 5b: receiver `receive_harness` refuses `route.hops > HOPS_MAX` even with a valid signature!
+        let over_hop_raw = serde_json::json!({
+            "type": "send",
+            "id": "m-overhop",
+            "text": "too many hops",
+            "mode": "queue",
+            "route": { "target": "redir-a", "sender": "admin", "hops": crate::harness::route::HOPS_MAX + 1 }
+        })
+        .to_string();
+        let exp = grant_expiry();
+        let owner_key = std::fs::read_to_string(&owner_key_file)?.trim().to_owned();
+        let g = grant_body(MESSAGE_PREFIX, "redir-b", "redir-a", "sess-overhop", Some(1), exp, &over_hop_raw)?;
+        let proof = format!("hmac {}", SessionStart::proof(&owner_key, &g));
+        let (tx_over, _rx_over) = futures::channel::oneshot::channel();
+        let over_ask = crate::reach::quic::HarnessSendAsk::for_test(
+            "redir-b",
+            "sess-overhop",
+            Some(1),
+            format!("{MESSAGE_PREFIX}{proof}\n{exp}\n{over_hop_raw}"),
+            tx_over,
+        );
+        let la_over = local_a.clone();
+        let over_reply = crate::rt::block_on(async move { anyhow::Ok(la_over.receive_harness(&over_ask).await) })?;
+        anyhow::ensure!(
+            matches!(over_reply, P2pSendReply::Refused { refusal: crate::harness::inbox::Refusal::Unavailable { .. } }),
+            "receiver must refuse route.hops > HOPS_MAX with Unavailable: {over_reply:?}"
+        );
+
+        // Test 6a: local closed tombstone -> immediate terminal 404 NoSession.
+        let (st6a, _, b6a) = post_http(
+            at_a,
+            "/api/harness/sessions/sess-closed-local/command",
+            &[("cookie", &owner_cookie), ("x-kiln-target", "agent:redir-b")],
+            r#"{"type":"send","id":"m-closed-a","text":"do not resurrect","mode":"queue"}"#,
+        )?;
+        anyhow::ensure!(st6a == 404, "local closed tombstone must return immediate terminal 404: {st6a} {b6a}");
+
+        // Test 6b: remote Redirect { closed: true } -> immediate terminal 404 NoSession.
+        let (st6b, _, b6b) = post_http(
+            at_a,
+            "/api/harness/sessions/sess-closed-remote/command",
+            &[("cookie", &owner_cookie), ("x-kiln-target", "agent:redir-b")],
+            r#"{"type":"send","id":"m-closed-b","text":"do not resurrect","mode":"queue"}"#,
+        )?;
+        anyhow::ensure!(st6b == 404, "remote closed=true Redirect must return immediate terminal 404: {st6b} {b6b}");
+
+        // Receiver-side rolling-upgrade safety: legacy peer without `p2p-redirect-v1` gets `NoSession`,
+        // while `p2p-redirect-v1` peer gets `Redirect { closed: true }` for tombstoned session!
+        let ha_sd2 = handle_a.clone();
+        let sd2 = vec![
+            make_info("redir-b", handle_b.fingerprint(), addr_b, false),
+            make_info("redir-c", handle_c.fingerprint(), addr_c, true),
+        ];
+        crate::rt::block_on(async move { ha_sd2.server_directory(sd2).await })?;
+        let (tx_leg, _) = futures::channel::oneshot::channel();
+        let la_leg = local_a.clone();
+        let leg_reply = crate::rt::block_on(async move {
+            anyhow::Ok(
+                la_leg
+                    .receive_harness(&crate::reach::quic::HarnessSendAsk::for_test(
+                        "redir-b",
+                        "sess-closed-local",
+                        None,
+                        crate::reach::wire::SESSION_EPOCH_QUERY,
+                        tx_leg,
+                    ))
+                    .await,
+            )
+        })?;
+        anyhow::ensure!(leg_reply == P2pSendReply::NoSession, "legacy peer without p2p-redirect-v1 must get NoSession: {leg_reply:?}");
+        let (tx_new, _) = futures::channel::oneshot::channel();
+        let la_new = local_a.clone();
+        let new_reply = crate::rt::block_on(async move {
+            anyhow::Ok(
+                la_new
+                    .receive_harness(&crate::reach::quic::HarnessSendAsk::for_test(
+                        "redir-c",
+                        "sess-closed-local",
+                        None,
+                        crate::reach::wire::SESSION_EPOCH_QUERY,
+                        tx_new,
+                    ))
+                    .await,
+            )
+        })?;
+        anyhow::ensure!(
+            matches!(new_reply, P2pSendReply::Redirect { owner: None, closed: true, .. }),
+            "p2p-redirect-v1 peer must get Redirect closed=true on tombstoned session: {new_reply:?}"
+        );
+
+        pb.abort();
+        pc.abort();
+        Ok(())
+    }
+
+    /// Cross-Runner-Route-Fix (Test 9 — AuthZ / Least-Privilege Invariant):
+    /// a non-owner RBAC bearer token on Runner A MUST NEVER enter `route_p2p_command` or mint an
+    /// `"admin"` P2P grant across `/sessions/:id/command`, `/agents/:id/send`, `/ops/agents.send`,
+    /// or `/api/mcp` — all 4 MUST forward untouched to the upstream central server!
+    #[test]
+    fn cross_route_09_non_owner_rbac_token_never_mints_admin_p2p_grant() -> anyhow::Result<()> {
+        let dir_a = tempfile::tempdir()?;
+        let dir_b = tempfile::tempdir()?;
+        let (owner_key_file, _) = make_owner_key_and_cookie(dir_a.path())?;
+        let (b_tx, b_rx) = crate::memory::queue::unbounded::<crate::reach::quic::HarnessSendAsk>(&crate::memory::owners::CHANNELS);
+        let (handle_a, _oa) = crate::reach::node::start(crate::reach::node::Config {
+            sense: false, direct_quic: true, ..crate::reach::node::Config::for_runner("authz-a", dir_a.path(), true)
+        })?;
+        let (handle_b, _ob) = crate::reach::node::start(crate::reach::node::Config {
+            sense: false, direct_quic: true, harness_send: Some(b_tx), ..crate::reach::node::Config::for_runner("authz-b", dir_b.path(), true)
+        })?;
+        let quic_a = handle_a.peer_quic().context("qa")?.clone();
+        let quic_b = handle_b.peer_quic().context("qb")?.clone();
+        let addr_a = SocketAddr::from(([127, 0, 0, 1], quic_a.local_addr().port()));
+        let addr_b = SocketAddr::from(([127, 0, 0, 1], quic_b.local_addr().port()));
+        quic_a.update_peers(vec![crate::reach::quic::PeerEntry { name: "authz-b".into(), fingerprint: handle_b.fingerprint().to_owned(), addrs: vec![addr_b] }]);
+        quic_b.update_peers(vec![crate::reach::quic::PeerEntry { name: "authz-a".into(), fingerprint: handle_a.fingerprint().to_owned(), addrs: vec![addr_a] }]);
+
+        let p2p_hits = Arc::new(AtomicUsize::new(0));
+        let p2p_hits_t = Arc::clone(&p2p_hits);
+        let pb = crate::rt::block_on(async move {
+            anyhow::Ok(crate::rt::spawn(async move {
+                while let Ok(ask) = b_rx.recv().await {
+                    p2p_hits_t.fetch_add(1, Ordering::Relaxed);
+                    let _ = ask.reply.send(crate::reach::wire::P2pSendReply::Epoch { epoch: 1 });
+                }
+            }))
+        })?;
+
+        let forwarded = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let up_url = start_upstream_stub(Arc::clone(&forwarded))?;
+        let door_a = Arc::new(Door::for_node(
+            Upstream::parse(&up_url, &[])?,
+            LocalNode {
+                machine: "authz-a".into(),
+                owner_key_file: Some(owner_key_file),
+                reach: Some(handle_a),
+                ..LocalNode::default()
+            },
+        )?);
+        let at_a = serve(door_a)?;
+
+        let rbac_auth = "Bearer kiln_pat_nonowner_rbac_token";
+        let calls = [
+            ("/api/harness/sessions/s1/command", r#"{"type":"send","id":"m1","text":"hi","mode":"queue"}"#),
+            ("/api/harness/agents/s1/send", r#"{"text":"hi"}"#),
+            ("/api/ops/agents.send", r#"{"agent":"s1","text":"hi"}"#),
+            ("/api/mcp", r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"agents_send","arguments":{"agent":"s1","text":"hi"}}}"#),
+        ];
+        for (path, body) in calls {
+            let (st, _, resp_body) = post_http(
+                at_a,
+                path,
+                &[("authorization", rbac_auth), ("x-kiln-target", "agent:authz-b")],
+                body,
+            )?;
+            anyhow::ensure!(st == 200 && resp_body.contains("\"upstream\":true"), "non-owner RBAC call to {path} must forward to upstream: {st} {resp_body}");
+        }
+        anyhow::ensure!(
+            p2p_hits.load(Ordering::Relaxed) == 0,
+            "non-owner RBAC user MUST NEVER mint admin P2P grant or reach peer B directly (got {} hits)",
+            p2p_hits.load(Ordering::Relaxed)
+        );
+        let seen = forwarded.lock();
+        anyhow::ensure!(seen.len() == 4 && seen.iter().all(|(_, auth)| auth.as_deref() == Some(rbac_auth)), "all 4 calls must forward with original RBAC header: {seen:?}");
+        pb.abort();
+        Ok(())
+    }
+
+    /// Cross-Runner-Route-Fix (Test 11c — `:3100` `offline_socket` `MailFlow`): `ViewerFields::frames`
+    /// emits `SessionFrame::MailFlow` (`FlowEvent::Capacity`) whenever `state.admission` appears or
+    /// changes so UI `retryMail()` wakes reliably on replicated peer front doors.
+    #[test]
+    fn cross_route_11_viewer_fields_emits_mail_flow_on_admission_change() -> anyhow::Result<()> {
+        let mut fields = ViewerFields::default();
+        let cap1 = crate::harness::admission::Capacity {
+            epoch: 1,
+            generation: 1,
+            retry_generation: Some(1),
+            learning: crate::harness::admission::Learning::Bootstrap,
+            target: 8,
+            admitted: 1,
+            bytes: 128,
+            peers: 1,
+            eligible_peer: None,
+            feedback_generation: Some(1),
+            depth: Some(8),
+        };
+        let state1 = serde_json::json!({ "status": "idle", "admission": cap1 }).to_string();
+        let mut frames1 = Vec::new();
+        fields.frames(None, Some(state1), None, &mut frames1)?;
+        anyhow::ensure!(frames1.len() == 2, "initial state with admission must emit State + MailFlow: {frames1:?}");
+        anyhow::ensure!(frames1.iter().any(|f| f.contains("\"t\":\"mail_flow\"")), "must emit mail_flow frame: {frames1:?}");
+
+        // State change with identical admission must NOT emit duplicate MailFlow.
+        let state2 = serde_json::json!({ "status": "running", "admission": cap1 }).to_string();
+        let mut frames2 = Vec::new();
+        fields.frames(None, Some(state2), None, &mut frames2)?;
+        anyhow::ensure!(frames2.len() == 1 && !frames2.iter().any(|f| f.contains("\"t\":\"mail_flow\"")), "unchanged admission must not emit duplicate mail_flow: {frames2:?}");
+
+        // Admission credit refill MUST emit a fresh MailFlow frame so UI `retryMail()` wakes!
+        let mut cap2 = cap1;
+        cap2.generation = 2;
+        cap2.retry_generation = Some(2);
+        cap2.admitted = 0;
+        let state3 = serde_json::json!({ "status": "running", "admission": cap2 }).to_string();
+        let mut frames3 = Vec::new();
+        fields.frames(None, Some(state3), None, &mut frames3)?;
+        anyhow::ensure!(frames3.len() == 2 && frames3.iter().any(|f| f.contains("\"t\":\"mail_flow\"") && f.contains("\"generation\":2")), "refilled admission must emit updated mail_flow: {frames3:?}");
+        Ok(())
+    }
+
+    /// Cross-Runner-Route-Fix (Blocker #2 regression): `LocalNode::discover_session_owner` MUST
+    /// NEVER return false terminal `NotFoundConfirmed` (404) on:
+    /// 1. Stale server pointing to an already-`visited` peer;
+    /// 2. Peer fan-out `B <-> C` redirect cycle;
+    /// 3. Truncated `> DISCOVERY_FANOUT_MAX` (16+) peer fan-out;
+    /// 4. Offline server with non-member peer returning `NoSession` (offline terminal 404 is
+    ///    strictly reserved for `DiscoveredOwner::Closed` tombstones).
+    #[test]
+    fn cross_route_02b_discovery_never_false_404_on_stale_server_cycle_truncated_or_offline_miss() -> anyhow::Result<()> {
+        use crate::reach::wire::P2pSendReply;
+
+        // Pure verdict gate check covering truncation & every individual veto flag.
+        anyhow::ensure!(discovery_final_outcome(true, false, false, false, false) == DiscoveredOwner::NotFoundConfirmed);
+        anyhow::ensure!(matches!(discovery_final_outcome(true, false, false, false, true), DiscoveredOwner::Unavailable(_)), "truncated >16 fan-out must return Unavailable");
+        anyhow::ensure!(matches!(discovery_final_outcome(true, false, true, false, false), DiscoveredOwner::Unavailable(_)), "stale/cycle must return Unavailable");
+        anyhow::ensure!(matches!(discovery_final_outcome(false, false, false, false, false), DiscoveredOwner::Unavailable(_)), "offline non-member miss without server confirmation must return Unavailable");
+        anyhow::ensure!(matches!(discovery_final_outcome(true, false, false, true, false), DiscoveredOwner::Unavailable(_)), "probe error must return Unavailable");
+
+        let dir_a = tempfile::tempdir()?;
+        let dir_c = tempfile::tempdir()?;
+        let (owner_key_file, _) = make_owner_key_and_cookie(dir_a.path())?;
+        let (c_tx, c_rx) = crate::memory::queue::unbounded::<crate::reach::quic::HarnessSendAsk>(&crate::memory::owners::CHANNELS);
+
+        let (handle_a, out_a) = crate::reach::node::start(crate::reach::node::Config {
+            sense: false, direct_quic: true, ..crate::reach::node::Config::for_runner("disc-a", dir_a.path(), true)
+        })?;
+        let (handle_c, _out_c) = crate::reach::node::start(crate::reach::node::Config {
+            sense: false, direct_quic: true, harness_send: Some(c_tx), ..crate::reach::node::Config::for_runner("disc-c", dir_c.path(), true)
+        })?;
+
+        let quic_a = handle_a.peer_quic().context("qa")?.clone();
+        let quic_c = handle_c.peer_quic().context("qc")?.clone();
+        let addr_a = SocketAddr::from(([127, 0, 0, 1], quic_a.local_addr().port()));
+        let addr_c = SocketAddr::from(([127, 0, 0, 1], quic_c.local_addr().port()));
+        let features = crate::proto::feature::all();
+        let mk = move |name: &str, fp: String, addr: SocketAddr| crate::reach::directory::RunnerInfo {
+            name: name.into(),
+            hostname: name.into(),
+            connected: true,
+            reach: true,
+            fingerprint: Some(fp),
+            reach_version: Some(crate::reach::wire::VERSION),
+            features: features.clone(),
+            quic_addrs: vec![addr.to_string()],
+            ..Default::default()
+        };
+        let dir_json = json!({
+            "runners": [
+                mk("disc-a", handle_a.fingerprint().to_owned(), addr_a),
+                mk("disc-c", handle_c.fingerprint().to_owned(), addr_c),
+            ],
+            "server_peer": null,
+            "complete": true,
+        });
+        quic_c.update_peers(vec![crate::reach::quic::PeerEntry { name: "disc-a".into(), fingerprint: handle_a.fingerprint().to_owned(), addrs: vec![addr_a] }]);
+
+        // Server answer and directory controlled by test per subcase.
+        let server_reply = Arc::new(parking_lot::Mutex::new(json!({"owner": null, "epoch": null, "closed": false, "server_local": false})));
+        let dir_reply = Arc::new(parking_lot::Mutex::new(dir_json));
+        let c_reply = Arc::new(parking_lot::Mutex::new(P2pSendReply::NoSession));
+        let (sr, dr, cr, ha_p) = (Arc::clone(&server_reply), Arc::clone(&dir_reply), Arc::clone(&c_reply), handle_a.clone());
+        let (pa, pc) = crate::rt::block_on(async move {
+            ha_p.feed(crate::reach::node::In::Server(true)).await;
+            let ha2 = ha_p.clone();
+            let pa = crate::rt::spawn(async move {
+                while let Ok(msg) = out_a.recv().await {
+                    if let crate::proto::AgentMsg::ReachAsk { req, json } = msg {
+                        let answer = if json.contains("\"session_owner\"") { sr.lock().clone() } else { dr.lock().clone() };
+                        let _ = ha2.feed(crate::reach::node::In::Answer { req, answer }).await;
+                    }
+                }
+            });
+            let pc = crate::rt::spawn(async move {
+                while let Ok(ask) = c_rx.recv().await {
+                    let reply = cr.lock().clone();
+                    let _ = ask.reply.send(reply);
+                }
+            });
+            anyhow::Ok((pa, pc))
+        })?;
+        let ha_d = handle_a.clone();
+        let _ = crate::rt::block_on(async move { ha_d.directory().await })?;
+
+        let local_a = LocalNode {
+            machine: "disc-a".into(),
+            owner_key_file: Some(owner_key_file),
+            reach: Some(handle_a.clone()),
+            ..LocalNode::default()
+        };
+
+        crate::rt::block_on(async move {
+            let mut visited = HashSet::new();
+            visited.insert("disc-b".to_owned());
+
+            // 1. Stale server points back to already-visited `disc-b` while `disc-c` has no session
+            //    -> MUST return retryable `Unavailable` (NEVER `NotFoundConfirmed`).
+            *server_reply.lock() = json!({"owner": "disc-b", "epoch": 2, "closed": false, "server_local": false});
+            *c_reply.lock() = P2pSendReply::NoSession;
+            let r1 = local_a.discover_session_owner("sess-stale-srv", &visited).await;
+            anyhow::ensure!(matches!(r1, DiscoveredOwner::Unavailable(_)), "stale server pointing to visited peer must return Unavailable: {r1:?}");
+
+            // 2. Peer fan-out `B <-> C` cycle: server has no owner, `disc-c` redirects back to
+            //    visited `disc-b` -> MUST return retryable `Unavailable` (NEVER `NotFoundConfirmed`).
+            *server_reply.lock() = json!({"owner": null, "epoch": null, "closed": false, "server_local": false});
+            *c_reply.lock() = P2pSendReply::Redirect { owner: Some("disc-b".into()), epoch: Some(3), closed: false };
+            let r2 = local_a.discover_session_owner("sess-fanout-cycle", &visited).await;
+            anyhow::ensure!(matches!(r2, DiscoveredOwner::Unavailable(_)), "fan-out cycle to visited peer must return Unavailable: {r2:?}");
+
+            // 3. Control: online server confirms `owner: None` AND all <=16 peers answer `NoSession`
+            //    cleanly -> confirms `NotFoundConfirmed`.
+            *c_reply.lock() = P2pSendReply::NoSession;
+            let r_ok = local_a.discover_session_owner("sess-truly-absent", &visited).await;
+            anyhow::ensure!(r_ok == DiscoveredOwner::NotFoundConfirmed, "authoritative server+peer miss must confirm NotFoundConfirmed: {r_ok:?}");
+
+            // 4. Server offline + non-member peer returns `NoSession` -> MUST return `Unavailable`
+            //    (NEVER false terminal 404); only `Redirect { closed: true }` returns `Closed`!
+            handle_a.feed(crate::reach::node::In::Server(false)).await;
+            let r4a = local_a.discover_session_owner("sess-offline-miss", &visited).await;
+            anyhow::ensure!(matches!(r4a, DiscoveredOwner::Unavailable(_)), "offline non-member NoSession must return Unavailable: {r4a:?}");
+            *c_reply.lock() = P2pSendReply::Redirect { owner: None, epoch: Some(4), closed: true };
+            let r4b = local_a.discover_session_owner("sess-offline-closed", &visited).await;
+            anyhow::ensure!(r4b == DiscoveredOwner::Closed, "offline closed tombstone must return Closed: {r4b:?}");
+
+            // 5. Truncated >16-peer directory (18 peers > DISCOVERY_FANOUT_MAX=16) -> MUST return
+            //    `Unavailable`, NEVER `NotFoundConfirmed`.
+            *c_reply.lock() = P2pSendReply::NoSession;
+            let mut big_dir = vec![mk("disc-c", handle_c.fingerprint().to_owned(), addr_c)];
+            for i in 0..17u8 {
+                let name = format!("extra-peer-{i:02}");
+                big_dir.push(mk(&name, format!("{i:064x}"), SocketAddr::from(([127, 0, 0, 1], 1))));
+            }
+            *dir_reply.lock() = json!({
+                "runners": big_dir,
+                "server_peer": null,
+                "complete": true,
+            });
+            handle_a.feed(crate::reach::node::In::Server(true)).await;
+            let _ = handle_a.directory().await?;
+            anyhow::ensure!(
+                handle_a.known_peers().await.len() > DISCOVERY_FANOUT_MAX,
+                "directory must contain > DISCOVERY_FANOUT_MAX peers"
+            );
+            let r5 = local_a.discover_session_owner("sess-truncated", &visited).await;
+            anyhow::ensure!(matches!(r5, DiscoveredOwner::Unavailable(_)), "truncated >16-peer fan-out must return Unavailable: {r5:?}");
+            anyhow::Ok(())
+        })?;
+
+        pa.abort();
+        pc.abort();
+        Ok(())
+    }
+
+    /// Cross-Runner-Route-Fix (Blocker #5 & Cleanup #7 regression): fleet-owner sends using a
+    /// short 4-8 char agent ID prefix (`!util::is_id(&session)`) MUST fall through cleanly to
+    /// upstream `ops::known()` resolution instead of returning an exact-match 404; non-canonical
+    /// MCP tool name `"agents.send"` also falls through to upstream rather than being intercepted.
+    #[test]
+    fn cross_route_05b_short_agent_id_prefix_falls_through_to_upstream() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (owner_key_file, owner_cookie) = make_owner_key_and_cookie(dir.path())?;
+        let forwarded = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let up_url = start_upstream_stub(Arc::clone(&forwarded))?;
+
+        let door = Arc::new(Door::for_node(
+            Upstream::parse(&up_url, &[])?,
+            LocalNode {
+                machine: "prefix-a".into(),
+                owner_key_file: Some(owner_key_file),
+                ..LocalNode::default()
+            },
+        )?);
+        let at = serve(door)?;
+
+        let short_id = "deadbeef";
+        let full_id = crate::util::new_id();
+        let calls = [
+            (format!("/api/harness/agents/{short_id}/send"), r#"{"text":"short prefix http"}"#.to_owned()),
+            ("/api/ops/agents.send".to_owned(), format!(r#"{{"agent":"{short_id}","text":"short prefix ops"}}"#)),
+            (
+                "/api/mcp".to_owned(),
+                format!(r#"{{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{{"name":"agents_send","arguments":{{"agent":"{short_id}","text":"short prefix mcp"}}}}}}"#),
+            ),
+            (
+                "/api/mcp".to_owned(),
+                format!(r#"{{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{{"name":"agents.send","arguments":{{"agent":"{full_id}","text":"non-canonical mcp name"}}}}}}"#),
+            ),
+        ];
+        for (path, body) in &calls {
+            let (st, _, resp_body) = post_http(at, path, &[("cookie", &owner_cookie)], body)?;
+            anyhow::ensure!(
+                st == 200 && resp_body.contains("\"upstream\":true"),
+                "call to {path} with body {body} must fall through cleanly to upstream: {st} {resp_body}"
+            );
+        }
+        anyhow::ensure!(forwarded.lock().len() == 4, "all 4 calls must reach upstream: {:?}", forwarded.lock());
+        Ok(())
     }
 }

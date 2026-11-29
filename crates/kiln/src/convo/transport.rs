@@ -227,11 +227,13 @@ pub struct PeerCaps {
     pub transport_v1: bool,
     /// Peer speaks `proto::feature::P2P_DATAGRAM_V1` (`hyper-datagram` UDP control plane).
     pub datagram_v1: bool,
+    /// Peer speaks `proto::feature::P2P_REDIRECT` (`P2pSendReply::Redirect`, `SESSION_OWNER_QUERY`).
+    pub redirect_v1: bool,
 }
 
 impl Default for PeerCaps {
     fn default() -> Self {
-        Self { transport_v1: true, datagram_v1: true }
+        Self { transport_v1: true, datagram_v1: true, redirect_v1: false }
     }
 }
 
