@@ -5,8 +5,11 @@ class Socket {
   static OPEN = 1;
   static CONNECTING = 0;
   static CLOSED = 3;
+  static all: Socket[] = [];
   readyState = Socket.CONNECTING;
-  constructor(readonly url = "") {}
+  constructor(readonly url = "") {
+    Socket.all.push(this);
+  }
   send() {}
   close() {}
 }
@@ -33,6 +36,7 @@ Object.assign(globalThis, {
 });
 
 const { loaded, setData } = await import("../src/lib/resource.ts");
+const { sessionStore } = await import("../src/api/harness.ts");
 const { startAgents, startAgain, useStarting } = await import("../src/views/harness/starting.ts");
 type Info = { id: string; status: string; name: string };
 
@@ -46,11 +50,8 @@ const listed = (key: string) => {
 };
 const id = (c: string) => c.repeat(32);
 const start = (ids: string[]) => startAgents({ ids, target: "agent:m1", spec: { kind: "claude", prompt: "Fix the tests" }, kindName: "Claude Code", machine: "m1", text: "Fix the tests", files: [] });
-/** agents.start's answer (its agents, briefly; P5.6 S8), then each one's read whole, as the page reads them next. */
-const ok = (infos: Partial<Info>[]) => [
-  () => new Response(JSON.stringify({ agents: infos.map((i) => ({ id: i.id })), parent: null }), { status: 200 }),
-  ...infos.map((i) => () => new Response(JSON.stringify({ name: "Claude Code", status: "starting", ...i }), { status: 200 })),
-];
+/** agents.start's single POST answer carrying confirmed briefs (zero redundant GET /api/harness/sessions/:id). */
+const ok = (infos: Partial<Info>[]) => [() => new Response(JSON.stringify({ agents: infos.map((i) => ({ name: "Claude Code", status: "starting", ...i })), parent: null }), { status: 200 })];
 const refused = (status: number, error: string) => () => new Response(JSON.stringify({ error }), { status });
 
 const settle = async () => {
@@ -59,7 +60,8 @@ const settle = async () => {
 
 for (const key of LISTS) await loaded(key, async () => []);
 
-await test("W21-R15: an agent starts under the id made here, listed starting at once, and done once the server answers", async () => {
+await test("W21-R15: an agent starts under the id made here, listed starting at once, and done once the server answers (zero redundant session GET)", async () => {
+  const before = asked.length;
   answers.push(...ok([{ id: id("a") }]));
   start([id("a")]);
   // Before any answer: its start under way, and it's listed, starting, on every list.
@@ -72,6 +74,7 @@ await test("W21-R15: an agent starts under the id made here, listed starting at 
   await settle();
   assert.equal(useStarting.getState().starts[id("a")]?.state, "started");
   for (const key of LISTS) assert.deepEqual(listed(key), ["aaa:starting"]);
+  assert.equal(asked.length, before + 1, "POST /api/harness/agents already returned confirmed brief: zero redundant GET /api/harness/sessions/:id");
 });
 
 /** The server's answer to a lookup of one agent: there (as it lists it), or not. */
@@ -173,7 +176,7 @@ await test("W21-R15: retrying explicit per-slot results preserves the original c
     () =>
       new Response(
         JSON.stringify({
-          agents: [{ id: one }],
+          agents: [{ id: one, name: "Claude Code", status: "running" }],
           slots: [
             { id: one, outcome: "forwarded", why: "started" },
             { id: two, outcome: "refused", why: "destination declined" },
@@ -181,7 +184,6 @@ await test("W21-R15: retrying explicit per-slot results preserves the original c
         }),
         { status: 207 },
       ),
-    there(one),
   );
   start(ids);
   await settle();
@@ -196,4 +198,34 @@ await test("W21-R15: retrying explicit per-slot results preserves the original c
   assert.deepEqual(retried.ids, ids);
   assert.equal(retried.count, ids.length);
   await settle();
+});
+
+await test("start-latency: pending POST suppresses premature WS open and connects immediately when POST resolves", async () => {
+  const sid = id("p");
+  let releasePost!: (res: Response) => void;
+  const postPromise = new Promise<Response>((resolve) => {
+    releasePost = resolve;
+  });
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = (async (url: string, init?: RequestInit) => {
+    asked.push({ method: init?.method ?? "GET", url, body: init?.body ? JSON.parse(String(init.body)) : undefined });
+    return postPromise;
+  }) as typeof fetch;
+  const socketsBefore = Socket.all.length;
+  const off = (() => {
+    start([sid]);
+    // Page opens immediately while POST /api/harness/agents is still in flight.
+    return sessionStore(sid).subscribe(() => {});
+  })();
+  try {
+    await settle();
+    assert.equal(Socket.all.length, socketsBefore, "WS must NOT open prematurely before POST registers the session");
+    releasePost(new Response(JSON.stringify({ agents: [{ id: sid, name: "Claude Code", status: "starting" }], parent: null }), { status: 200 }));
+    await settle();
+    assert.equal(Socket.all.length, socketsBefore + 1, "WS must connect immediately (0ms delay) once POST resolves");
+    assert.ok(Socket.all.at(-1)?.url.includes(sid));
+  } finally {
+    globalThis.fetch = realFetch;
+    off();
+  }
 });

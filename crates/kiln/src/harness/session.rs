@@ -1244,26 +1244,48 @@ async fn said(q: &crate::memory::queue::Sender<Local>, (session, update): (Strin
     })
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SendForOutcome {
+    Sent,
+    Founded,
+    Fenced,
+}
+
 impl Sink {
     /// Hands an update on, waiting while there's no room for it: an error, with it, once no one takes
     /// updates any more. A runner's sink notes when ([`To::Stamped`]), and keeps it in its store first ([`Sink::Kept`]).
     /// A provider's updates retain its epoch and order through local persistence. While one
     /// provider waits for its founder commit or disk, the runner can still process Raft frames.
     async fn send_for(&self, s: &Session, update: Update) -> Result<(), async_channel::SendError<(String, Update)>> {
-        let Some(host) = s.host.as_ref().and_then(std::sync::Weak::upgrade) else { return self.send((s.id.clone(), update)).await; };
-        let Some(inbox) = host.inbox() else { return self.send((s.id.clone(), update)).await; };
+        self.send_for_outcome(s, update).await.map(|_| ())
+    }
+
+    /// Like [`send_for`], returning whether the update founded a new Raft group (`Founded`),
+    /// was fenced (`Fenced`), or flowed normally (`Sent`).
+    async fn send_for_outcome(&self, s: &Session, update: Update) -> Result<SendForOutcome, async_channel::SendError<(String, Update)>> {
+        let Some(host) = s.host.as_ref().and_then(std::sync::Weak::upgrade) else {
+            self.send((s.id.clone(), update)).await?;
+            return Ok(SendForOutcome::Sent);
+        };
+        let Some(inbox) = host.inbox() else {
+            self.send((s.id.clone(), update)).await?;
+            return Ok(SendForOutcome::Sent);
+        };
         if matches!(update, Update::Archived) {
             // Reversible archive emits no terminal store row; deliver directly without Raft fencing.
-            let next = match self { Sink::To(next) => next, Sink::Kept(tee) => tee.next() };
-            let taken = Taken { session: s.id.clone(), update, at: std::time::Instant::now() };
-            return next.send_taken(taken).await.map_err(|e| async_channel::SendError((e.0.session, e.0.update)));
+            self.send_direct(s, update).await?;
+            return Ok(SendForOutcome::Sent);
         }
         let epoch = s.epoch();
         let mut tries = 0i64;
+        let mut outcome = SendForOutcome::Sent;
         loop {
-            if s.fencing.load(std::sync::atomic::Ordering::Acquire) { return Ok(()); }
+            if s.fencing.load(std::sync::atomic::Ordering::Acquire) { return Ok(SendForOutcome::Fenced); }
             let manager = match inbox.session_authority() {
-                Ok(None) => return self.send((s.id.clone(), update)).await,
+                Ok(None) => {
+                    self.send((s.id.clone(), update)).await?;
+                    return Ok(SendForOutcome::Sent);
+                }
                 Ok(Some(manager)) => manager,
                 Err(_) => return Err(async_channel::SendError((s.id.clone(), update))),
             };
@@ -1282,9 +1304,13 @@ impl Sink {
                         }
                         break;
                     }
-                    return Ok(());
+                    return Ok(SendForOutcome::Fenced);
                 }
-                Ok(crate::agent::SessionJournal::Founded) => { host.replay_founded(&s.id, epoch).await; break; }
+                Ok(crate::agent::SessionJournal::Founded) => {
+                    host.replay_founded(&s.id, epoch).await;
+                    outcome = SendForOutcome::Founded;
+                    break;
+                }
                 Ok(crate::agent::SessionJournal::Current) => break,
                 Err(e) => {
                     tries = tries.saturating_add(1);
@@ -1293,6 +1319,14 @@ impl Sink {
                 }
             }
         }
+        self.send_direct(s, update).await?;
+        Ok(outcome)
+    }
+
+    /// Forwards an update straight to the transport sink without re-journaling it through
+    /// conversation Raft (used for initial snapshot `Meta`/`State`/`Changes`/`Reset { from: None }`
+    /// already coalesced into the single founding `Row::Session` commit).
+    async fn send_direct(&self, s: &Session, update: Update) -> Result<(), async_channel::SendError<(String, Update)>> {
         let next = match self { Sink::To(next) => next, Sink::Kept(tee) => tee.next() };
         let taken = Taken { session: s.id.clone(), update, at: std::time::Instant::now() };
         next.send_taken(taken).await.map_err(|e| async_channel::SendError((e.0.session, e.0.update)))
@@ -5974,6 +6008,367 @@ fn carried_bytes(out: &GitOut, home: Option<&super::homes::Home>) -> [(&'static 
     ]
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SnapshotOutcome {
+    Ready,
+    Fenced,
+}
+
+/// Announces the session's initial snapshot. When `Update::Open` founds a brand-new Raft group,
+/// `agent::journal_session_update` already coalesced initial `Meta`, `State`, and `Changes` into
+/// the single founding `Row::Session` commit, so those updates (plus a no-op `Reset { from: None }`)
+/// are forwarded directly to the transport sink without 4 redundant serial Raft commits & custody
+/// records.
+async fn send_snapshot_updates(sink: &Sink, s: &Session, stored: bool, updates: Vec<Update>) -> SnapshotOutcome {
+    let mut founded_coalesced = false;
+    for u in updates {
+        if stored && matches!(u, Update::Reset { .. } | Update::Events { .. }) {
+            continue;
+        }
+        if matches!(u, Update::Open { .. }) {
+            match sink.send_for_outcome(s, u).await {
+                Ok(SendForOutcome::Fenced) => return SnapshotOutcome::Fenced,
+                Ok(SendForOutcome::Founded) => founded_coalesced = true,
+                Ok(SendForOutcome::Sent) | Err(_) => {}
+            }
+            continue;
+        }
+        if founded_coalesced && matches!(u, Update::Meta { .. } | Update::State { .. } | Update::Changes { .. } | Update::Reset { from: None }) {
+            let _ = sink.send_direct(s, u).await;
+            continue;
+        }
+        if matches!(sink.send_for_outcome(s, u).await, Ok(SendForOutcome::Fenced)) {
+            return SnapshotOutcome::Fenced;
+        }
+    }
+    if s.fencing.load(std::sync::atomic::Ordering::Acquire) {
+        SnapshotOutcome::Fenced
+    } else {
+        SnapshotOutcome::Ready
+    }
+}
+
+struct Prelaunched {
+    spec: Spec,
+    adapter: super::kinds::Adapter,
+    spawned: anyhow::Result<crate::proc::Duplex>,
+    partial: Vec<u8>,
+    out_open: bool,
+    adapter_started: bool,
+    run_dir: Option<super::agy_launch::RunDir>,
+    launching: Instant,
+}
+
+/// Terminates an unprompted child process and removes any temporary run directory when startup is
+/// fenced or aborted before committed Raft ownership is established.
+async fn kill_unprompted_child(kind: &'static Kind, spawned: anyhow::Result<crate::proc::Duplex>, run_dir: Option<super::agy_launch::RunDir>) {
+    if let Ok(p) = spawned {
+        if let Some(pid) = p.host_pid() {
+            crate::proc::terminate_tree(i32::try_from(pid).unwrap_or(0), forced_grace(kind)).await;
+        }
+        drop(p);
+    }
+    if let Some(dir) = run_dir {
+        dir.remove().await;
+    }
+}
+
+/// Sends ONLY read-only adapter initialization control frames (e.g. Claude/Codex/ACP `initialize`,
+/// Pi `get_state`) to a freshly spawned process before Raft founding commits. Strictly refuses to
+/// emit any `native_input` prompt/turn bytes or flush updates to the sink before ownership fences.
+async fn start_adapter_early(s: &Session, adapter: &mut super::kinds::Adapter, stdin: &crate::memory::queue::Sender<Vec<u8>>) {
+    let control_writes = {
+        let mut core = s.core.lock();
+        adapter.start(&mut core);
+        let (writes, write_images) = core.take_writes_with_images();
+        let mut held = Vec::new();
+        let mut held_images = Vec::new();
+        let mut control = Vec::new();
+        let mut held_map = std::collections::HashMap::new();
+        for (idx, wire) in writes.into_iter().enumerate() {
+            if super::admission::native_input(&wire) {
+                held_map.insert(idx, held.len());
+                held.push(wire);
+            } else {
+                control.push(wire);
+            }
+        }
+        for mut img in write_images {
+            if let Some(&new_idx) = held_map.get(&img.write_idx) {
+                img.write_idx = new_idx;
+                held_images.push(img);
+            }
+        }
+        core.writes = held;
+        core.restore_write_images(held_images);
+        control
+    };
+    for w in control_writes {
+        let mut line = w.into_bytes();
+        line.push(b'\n');
+        let _ = stdin.send(line).await;
+    }
+}
+
+/// Whether a brand-new local host session can safely overlap its read-only CLI spawn and
+/// `initialize` handshake concurrently with Raft founding (`open_leader_with_seed`).
+fn can_overlap_readonly_launch(s: &Session, handed: bool, frozen: bool, carried: &Option<Vec<serde_json::Value>>) -> bool {
+    if handed || frozen || carried.is_some() {
+        return false;
+    }
+    {
+        let mut core = s.core.lock();
+        if core.state.arriving.is_some() || !core.has_room() {
+            return false;
+        }
+    }
+    let sp = s.spec.lock();
+    sp.takeover_pid.is_none()
+        && sp.isolation.is_none()
+        && sp.container.is_none()
+        && sp.workspace.as_ref().is_none_or(|w| w.kind != "volume")
+}
+
+/// Read-only local host harness launch (`lay_components`, `agentenv::refresh`, `workspace::prepare`,
+/// `kind.prepare`, `agy_launch::ready`, `spawn_duplex_in_pool`). Emits zero prompts or turns.
+async fn launch_local_host_readonly(
+    s: &Session,
+    kind: &'static Kind,
+    files: &Files,
+    mut spec: Spec,
+) -> (Spec, super::kinds::Adapter, anyhow::Result<crate::proc::Duplex>, Option<super::agy_launch::RunDir>, Instant) {
+    spec.agentenv = s.agentenv.lock().clone();
+    spec.dirs = super::overrides::dirs(&s.core.lock().state.overrides);
+    lay_components(s, files, kind, &mut spec).await;
+    let launching = Instant::now();
+    let host_homes = files.host.as_ref().and_then(std::sync::Weak::upgrade).and_then(|h| h.homes().map(std::path::Path::to_path_buf));
+    let mut adapter = kind.adapter_in(&spec, host_homes.as_deref());
+    let servers = super::kinds::acp_servers(&spec, &s.id);
+    adapter.offer_mcp(servers);
+    if kind.id == "antigravity" {
+        adapter.offer_profile(Some(super::agy_launch::profile().dir));
+        let bridge = Arc::clone(&s.core.lock().skill_bridge);
+        let folder = crate::skills::place::root().join("sessions").join(&s.id);
+        if let Ok((text, standing)) = crate::rt::blocking(move || bridge.lock().standing(&folder)).await {
+            adapter.offer_system_prompt(Some(text), Some(standing));
+        }
+    }
+    let user = super::agentenv::refresh().await;
+    if let Some(env) = &spec.agentenv {
+        unset_machine_vars(s, env, &user.vars);
+    }
+    let blocked = match crate::workspace::prepare(&mut spec, &s.id).await {
+        Ok(()) => None,
+        Err(e) => Some(format!("its workspace: {e:#}")),
+    };
+    if blocked.is_none() {
+        kind.prepare(&spec).await;
+    }
+    let agy = if blocked.is_none() && kind.id == "antigravity" {
+        Some(super::agy_launch::ready(&spec).await)
+    } else {
+        None
+    };
+    let mut run_dir = None;
+    let spawned = match blocked {
+        Some(why) => Err(anyhow::anyhow!(why)),
+        None => match launched(kind, &spec, &s.id, agy, &mut run_dir) {
+            Ok(mut p) => {
+                p.env(super::survivors::MARK, &s.id);
+                let (sign, kiln) = (crate::runner::identity::enabled(), crate::runner::identity::kiln_git());
+                if sign || !kiln.is_empty() {
+                    match crate::gitsign::installed() {
+                        Ok(program) => {
+                            let had = std::env::var("GIT_CONFIG_COUNT").ok().and_then(|n| n.parse().ok()).unwrap_or(0);
+                            for (k, v) in crate::gitsign::git_env(&program, sign.then_some(crate::gitsign::AGENT_KEY), &kiln, had) {
+                                p.env(k, v);
+                            }
+                        }
+                        Err(e) => tracing::warn!(session = %s.id, error = %format!("{e:#}"), "its git won't sign or push as the agent"),
+                    }
+                }
+                crate::os::onto_work_cpus(&mut p);
+                crate::proc::spawn_duplex_in_pool(p, crate::os::contain::Group::of(&s.id)).await
+            }
+            Err(e) => Err(e),
+        },
+    };
+    (spec, adapter, spawned, run_dir, launching)
+}
+
+/// Drains a control message arriving during `Status::Starting` (once Raft founding is committed):
+/// stages `Command::Send { task: None, .. }` immediately into `core.state.queue` so accepted
+/// messages appear as `queued` while the harness CLI finishes booting, and keeps `QueueEdit`,
+/// `QueueRemove`, `QueueMove` synchronized with `carry`.
+#[allow(clippy::too_many_arguments)]
+async fn stage_starting_ctl(
+    s: &Session,
+    sink: &Sink,
+    files: &Files,
+    ctl: Option<Ctl>,
+    carry: &mut Vec<Command>,
+    staged_queue_ids: &mut std::collections::HashSet<String>,
+    pending_move_isolation: &mut Option<MoveIsolation>,
+) -> Option<Arrived> {
+    match ctl {
+        Some(Ctl::Cmd(c)) => match *c {
+            Command::StateRead { client, read } => {
+                read_state(&mut s.core.lock(), client, read);
+                flush(s, sink, None).await;
+            }
+            Command::Moving { text } => {
+                moving_note(s, &text);
+                flush(s, sink, None).await;
+            }
+            Command::MoveIsolation { claim, agentfile, build_secrets, egress_ceiling } => {
+                *pending_move_isolation = Some(MoveIsolation { claim, agentfile, build_secrets, egress_ceiling });
+            }
+            c @ Command::Send { .. } => match prepare(files, c).await {
+                Ok(prepared) => {
+                    if let Command::Send { id, text, attachments, overrides, reply_to, task: None, .. } = &prepared {
+                        let mut core = s.core.lock();
+                        if !core.state.queue.iter().any(|q| q.id == *id) {
+                            core.state.queue.push(super::model::QueueItem {
+                                id: id.clone(),
+                                text: text.clone(),
+                                at: Core::now(),
+                                attachments: attachments.clone(),
+                                overrides: overrides.clone(),
+                                reply_to: reply_to.clone(),
+                            });
+                            core.touch_state();
+                            staged_queue_ids.insert(id.clone());
+                        }
+                    }
+                    carry.push(prepared);
+                    flush(s, sink, None).await;
+                }
+                Err(error) => {
+                    preparation_failed(s, error).await;
+                    flush(s, sink, None).await;
+                }
+            },
+            c @ Command::SkillRun { .. } => match prepare(files, c).await {
+                Ok(cmd) => carry.push(cmd),
+                Err(error) => {
+                    preparation_failed(s, error).await;
+                    flush(s, sink, None).await;
+                }
+            },
+            Command::QueueEdit { id, text, attachments } => {
+                let mut touched = false;
+                {
+                    let mut core = s.core.lock();
+                    if let Some(q) = core.state.queue.iter_mut().find(|q| q.id == id) {
+                        q.text.clone_from(&text);
+                        if let Some(a) = &attachments {
+                            q.attachments.clone_from(a);
+                        }
+                        core.touch_state();
+                        touched = true;
+                    }
+                }
+                for cmd in carry.iter_mut() {
+                    if let Command::Send { id: cid, text: ctext, attachments: catts, task: None, .. } = cmd
+                        && *cid == id
+                    {
+                        ctext.clone_from(&text);
+                        if let Some(a) = &attachments {
+                            catts.clone_from(a);
+                        }
+                    }
+                }
+                if !touched {
+                    carry.push(Command::QueueEdit { id, text, attachments });
+                } else {
+                    flush(s, sink, None).await;
+                }
+            }
+            Command::QueueRemove { id } => {
+                let removed = staged_queue_ids.remove(&id);
+                {
+                    let mut core = s.core.lock();
+                    let before = core.state.queue.len();
+                    core.state.queue.retain(|q| q.id != id);
+                    if core.state.queue.len() != before {
+                        core.touch_state();
+                    }
+                }
+                if removed {
+                    carry.retain(|cmd| !matches!(cmd, Command::Send { id: cid, task: None, .. } if *cid == id));
+                    flush(s, sink, None).await;
+                } else {
+                    carry.push(Command::QueueRemove { id });
+                }
+            }
+            Command::QueueMove { id, index } => {
+                let mut moved = false;
+                let order: Vec<String> = {
+                    let mut core = s.core.lock();
+                    if let Some(pos) = core.state.queue.iter().position(|q| q.id == id) {
+                        let item = core.state.queue.remove(pos);
+                        let dst = index.min(core.state.queue.len());
+                        core.state.queue.insert(dst, item);
+                        core.touch_state();
+                        moved = true;
+                    }
+                    core.state.queue.iter().map(|q| q.id.clone()).collect()
+                };
+                if moved {
+                    let send_positions: Vec<usize> = carry
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(i, cmd)| matches!(cmd, Command::Send { id: cid, task: None, .. } if staged_queue_ids.contains(cid)).then_some(i))
+                        .collect();
+                    let mut staged_cmds: Vec<(String, Command)> = Vec::with_capacity(send_positions.len());
+                    for &pos in send_positions.iter().rev() {
+                        let cmd = carry.remove(pos);
+                        let cid = match &cmd {
+                            Command::Send { id, .. } => id.clone(),
+                            _ => String::new(),
+                        };
+                        staged_cmds.push((cid, cmd));
+                    }
+                    staged_cmds.sort_by_key(|(cid, _)| order.iter().position(|o| o == cid).unwrap_or(usize::MAX));
+                    for (pos, (_, cmd)) in send_positions.into_iter().zip(staged_cmds) {
+                        let dst = pos.min(carry.len());
+                        carry.insert(dst, cmd);
+                    }
+                    flush(s, sink, None).await;
+                } else {
+                    carry.push(Command::QueueMove { id, index });
+                }
+            }
+            other => carry.push(other),
+        },
+        Some(Ctl::HandOver(reply)) => {
+            let _ = reply.send(Ok(None));
+        }
+        Some(Ctl::LetGo) => return Some(Arrived::End { let_go: true, archived: false }),
+        Some(Ctl::Archive) => return Some(Arrived::End { let_go: false, archived: true }),
+        Some(Ctl::Close) | None => return Some(Arrived::End { let_go: false, archived: false }),
+        Some(Ctl::Room) => {}
+        Some(Ctl::OwnedChanged) => {
+            flush(s, sink, None).await;
+        }
+        Some(Ctl::Promotion) => {
+            progress_promotion(s, files).await;
+            flush(s, sink, None).await;
+        }
+        Some(Ctl::OwnedControl { reply, .. }) => {
+            let _ = reply.send(false);
+        }
+        Some(Ctl::ArchiveQuiet(reply)) => {
+            let _ = reply.send(false);
+        }
+        Some(Ctl::Epoch(e)) => raise_epoch(s, files, e).await,
+        Some(Ctl::Hook(_, reply)) => {
+            let _ = reply.send(serde_json::json!({}));
+        }
+    }
+    None
+}
+
 /// The session's life: start the process, pump it, and after it exits wait to be restarted.
 #[allow(clippy::too_many_arguments)]
 #[allow(clippy::disallowed_methods)] // (e) a session's next due time; a picked 1.5 s look
@@ -6040,15 +6435,146 @@ async fn drive(s: Arc<Session>, kind: &'static Kind, ctl_rx: crate::memory::queu
         core.touch_state();
         core.upsert(&format!("pause-refused-{}", Core::now()), None, super::model::Body::Notice { level: Level::Warn, text: format!("No longer paused: {why}.") });
     }
+    // A message that arrived while the process was down, sent once it is back.
+    let mut carry: Vec<Command> = Vec::new();
+    // IDs staged into `core.state.queue` while `Status::Starting` so accepted messages immediately
+    // appear as `queued` while the CLI boots; cleared right before `carry.drain(..)` so zero dupes occur.
+    let mut staged_queue_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
+    // Server-prepared isolation state for an outgoing move (or direct server delivery on arrival);
+    // declared before `files_in` so MoveIsolation is never dropped into `carry` (P0-1).
+    let mut pending_move_isolation: Option<MoveIsolation> = None;
+    // Read-only local host launch overlapped concurrently with Raft founding (`open_leader_with_seed`).
+    let mut prelaunched: Option<Prelaunched> = None;
     // Announce it, whole, before anything else: whoever mirrors it starts from all of it. One
     // that started again from the conversation store announces all but its timeline: the store
     // has that, and the server's copy gets what it lacks as the session's stream starts.
     let stored = std::mem::take(&mut s.core.lock().stored);
-    for u in s.snapshot() {
-        if stored && matches!(u, Update::Reset { .. } | Update::Events { .. }) {
-            continue;
+    let initial_snapshot = s.snapshot();
+    if can_overlap_readonly_launch(&s, handed, frozen, &carried) {
+        let early_spec = s.spec.lock().clone();
+        let founding_fut = send_snapshot_updates(&sink, &s, stored, initial_snapshot).fuse();
+        let launch_fut = launch_local_host_readonly(&s, kind, &files, early_spec).fuse();
+        futures::pin_mut!(founding_fut, launch_fut);
+        let mut founding_done: Option<SnapshotOutcome> = None;
+        let mut early_done: Option<Prelaunched> = None;
+        let mut pre_found_ctl: Vec<Option<Ctl>> = Vec::new();
+        let mut early_end: Option<Arrived> = None;
+        loop {
+            if founding_done.is_some() && early_done.is_some() {
+                break;
+            }
+            if founding_done == Some(SnapshotOutcome::Fenced) || early_end.is_some() {
+                break;
+            }
+            enum BootEv {
+                Founded(SnapshotOutcome),
+                Launched(Box<(Spec, super::kinds::Adapter, anyhow::Result<crate::proc::Duplex>, Option<super::agy_launch::RunDir>, Instant)>),
+                Out(Option<Vec<u8>>),
+                Ctl(Option<Ctl>),
+            }
+            let ev = match early_done.as_mut() {
+                Some(pre) if pre.out_open && pre.spawned.is_ok() => {
+                    let stdout_ref = pre.spawned.as_ref().ok().map(|p| &p.stdout);
+                    let out_fut = async {
+                        match stdout_ref {
+                            Some(rx) => pipe(rx, true).await,
+                            None => futures::future::pending().await,
+                        }
+                    }
+                    .fuse();
+                    futures::pin_mut!(out_fut);
+                    futures::select_biased! {
+                        outcome = founding_fut => BootEv::Founded(outcome),
+                        chunk = out_fut => BootEv::Out(chunk),
+                        ctl = ctl_rx.recv().fuse() => BootEv::Ctl(ctl.ok()),
+                    }
+                }
+                _ => {
+                    futures::select_biased! {
+                        outcome = founding_fut => BootEv::Founded(outcome),
+                        launched = launch_fut => BootEv::Launched(Box::new(launched)),
+                        ctl = ctl_rx.recv().fuse() => BootEv::Ctl(ctl.ok()),
+                    }
+                }
+            };
+            match ev {
+                BootEv::Founded(outcome) => {
+                    founding_done = Some(outcome);
+                    if outcome == SnapshotOutcome::Ready {
+                        for ctl in pre_found_ctl.drain(..) {
+                            if let Some(end) = stage_starting_ctl(&s, &sink, &files, ctl, &mut carry, &mut staged_queue_ids, &mut pending_move_isolation).await {
+                                early_end = Some(end);
+                                break;
+                            }
+                        }
+                    }
+                }
+                BootEv::Launched(boxed) => {
+                    let (spec, mut adapter, mut spawned, run_dir, launching) = *boxed;
+                    let mut adapter_started = false;
+                    // Strictly read-only `initialize` control handshake before founding commits:
+                    // zero prompts/turns/native_input ever leave before `SnapshotOutcome::Ready`.
+                    if founding_done.is_none()
+                        && let Ok(p) = &mut spawned
+                    {
+                        start_adapter_early(&s, &mut adapter, &p.stdin).await;
+                        adapter_started = true;
+                    }
+                    let out_open = spawned.is_ok();
+                    early_done = Some(Prelaunched { spec, adapter, spawned, partial: Vec::new(), out_open, adapter_started, run_dir, launching });
+                }
+                BootEv::Out(Some(chunk)) => {
+                    if let Some(pre) = early_done.as_mut() {
+                        pre.partial.extend_from_slice(&chunk);
+                    }
+                }
+                BootEv::Out(None) => {
+                    if let Some(pre) = early_done.as_mut() {
+                        pre.out_open = false;
+                    }
+                }
+                BootEv::Ctl(ctl) => {
+                    if founding_done == Some(SnapshotOutcome::Ready) {
+                        if let Some(end) = stage_starting_ctl(&s, &sink, &files, ctl, &mut carry, &mut staged_queue_ids, &mut pending_move_isolation).await {
+                            early_end = Some(end);
+                        }
+                    } else {
+                        match ctl {
+                            None => early_end = Some(Arrived::End { let_go: false, archived: false }),
+                            Some(Ctl::LetGo) => early_end = Some(Arrived::End { let_go: true, archived: false }),
+                            Some(Ctl::Archive) => early_end = Some(Arrived::End { let_go: false, archived: true }),
+                            Some(Ctl::Close) => early_end = Some(Arrived::End { let_go: false, archived: false }),
+                            other => pre_found_ctl.push(other),
+                        }
+                    }
+                }
+            }
         }
-        let _ = sink.send_for(&s, u).await;
+        if let Some(Arrived::End { let_go, archived }) = early_end {
+            if let Some(pre) = early_done.take() {
+                kill_unprompted_child(kind, pre.spawned, pre.run_dir).await;
+            }
+            if let_go {
+                (files.release)(&s.id);
+            } else if archived {
+                let _ = sink.send_for(&s, Update::Archived).await;
+            } else {
+                let _ = sink.send_for(&s, Update::Closed).await;
+            }
+            on_change();
+            return;
+        }
+        if founding_done != Some(SnapshotOutcome::Ready) || s.fencing.load(std::sync::atomic::Ordering::Acquire) {
+            if let Some(pre) = early_done.take() {
+                kill_unprompted_child(kind, pre.spawned, pre.run_dir).await;
+            }
+            on_change();
+            return;
+        }
+        prelaunched = early_done;
+    } else if send_snapshot_updates(&sink, &s, stored, initial_snapshot).await == SnapshotOutcome::Fenced {
+        on_change();
+        return;
     }
     let mut first = !handed;
     // Its process ending never ends it: when it starts again by itself, whether its next start is
@@ -6059,11 +6585,6 @@ async fn drive(s: Arc<Session>, kind: &'static Kind, ctl_rx: crate::memory::queu
     let mut picks_up = false;
     // A sign-in of its account's stopped it with something waiting to go to it: it starts again once that is over.
     let mut account_wait: bool;
-    // A message that arrived while the process was down, sent once it is back.
-    let mut carry: Vec<Command> = Vec::new();
-    // Server-prepared isolation state for an outgoing move (or direct server delivery on arrival);
-    // declared before `files_in` so MoveIsolation is never dropped into `carry` (P0-1).
-    let mut pending_move_isolation: Option<MoveIsolation> = None;
     // Skill runs sent while there was no room on its machine for it to go to work: run once there
     // is (a message waits in its queue instead; `super::limit`).
     let mut for_room: Vec<Command> = Vec::new();
@@ -6223,186 +6744,218 @@ async fn drive(s: Arc<Session>, kind: &'static Kind, ctl_rx: crate::memory::queu
             first = false;
             on_change();
         }
-        let mut spec = if first { s.spec.lock().clone() } else { s.resume_spec() };
-        // Its environment, for this start alone: this copy of its spec goes nowhere else.
-        spec.agentenv = s.agentenv.lock().clone();
-        if let Some(at) = rewind_to.take() {
-            spec.resume_at = at;
-        }
-        // The folders a person gave it while it ran (`super::overrides`): its harness takes them as it starts.
-        spec.dirs = super::overrides::dirs(&s.core.lock().state.overrides);
-        // The components a person swapped in: laid in its microVM, or its harness run from where kiln installed it.
-        lay_components(&s, &files, kind, &mut spec).await;
-        // A start that takes a carried conversation is the harness's new session, not an old one, and so is
-        // Antigravity's of its own (agy-t3code A33, A40).
-        let anew = std::mem::take(&mut fresh) && kind.id == "antigravity";
-        if seed.is_some() || anew {
-            spec.resume = None;
-        }
         s.core.lock().harness = Some(kind.name.to_owned());
-        // Its start, timed from before its launch (a microVM's boot is part of it) to its getting
-        // ready (`READY_SLOWEST`).
-        let launching = Instant::now();
-        // The process the previous image handed over, still running; else a new one.
-        // Antigravity's run folder (agy-t3code A6): its process's own, deleted once that process ends here.
-        let (mut adapter, spawned, partial, adopted, mut run_dir) = match adopt.take() {
-            Some(a) => match crate::proc::adopt_duplex(a.process) {
-                Ok(p) => {
-                    tracing::info!(session = %s.id, pid = p.pid, "agent session went on with its process across the upgrade");
-                    (a.adapter, Ok(p), a.partial, true, None)
-                }
-                Err(e) => {
-                    // Its process can't be reached: stopped, and started again (its conversation
-                    // goes on), so two of it never run.
-                    tracing::warn!(session = %s.id, error = %format!("{e:#}"), "couldn't take over the agent's process after the upgrade: it starts again");
-                    crate::proc::terminate_tree(i32::try_from(a.process.pid).unwrap_or(0), forced_grace(kind)).await;
-                    // What its adapter held for it goes to the new one.
-                    let mut gone = a.adapter;
-                    gone.let_go(&mut s.core.lock());
-                    continue;
-                }
-            },
-            None => {
-                let host_homes = files.host.as_ref().and_then(std::sync::Weak::upgrade).and_then(|h| h.homes().map(std::path::Path::to_path_buf));
-                let mut adapter = kind.adapter_in(&spec, host_homes.as_deref());
-                let mut servers = super::kinds::acp_servers(&spec, &s.id);
-                // In a microVM, kiln's MCP only where its microVMs carry its lane (Shards D254): its bridge is there.
-                if spec.isolation.is_some() && files.host.as_ref().and_then(std::sync::Weak::upgrade).and_then(|h| h.microvm()).is_none_or(|v| v.mcp().is_err()) {
-                    servers.clear();
-                }
-                // In a container, none: kiln's MCP is reached through this machine's runner's socket, which no container
-                // reaches (docs/agentic.md W9).
-                if spec.container.is_some() {
-                    servers.clear();
-                }
-                adapter.offer_mcp(servers);
-                if std::mem::take(&mut reloads) {
-                    adapter.reload();
-                }
-                // Where Antigravity's own records are, its files this machine's (agy-t3code A39, A40, A67), and kiln's
-                // skills as they are now, for its system prompt (A31).
-                if kind.id == "antigravity" {
-                    if spec.container.is_none() {
-                        let prof = if spec.isolation.is_some() {
-                            host_homes.as_deref().and_then(|root| super::isolated::home::host_env_for(root, &spec)).and_then(|env| {
-                                let state = env.iter().rev().find(|(k, _)| k == "XDG_STATE_HOME").map(|(_, v)| v.clone())?;
-                                Some(kiln_ci::agy::Profile::of(kiln_ci::agy::Os::Linux, &format!("{state}/kiln"), kiln_ci::agy::ACCOUNT).dir)
-                            })
-                        } else {
-                            Some(super::agy_launch::profile().dir)
-                        };
-                        if let Some(dir) = prof {
-                            adapter.offer_profile(Some(dir));
+        let (spec, mut adapter, spawned, partial, initial_out_open, adapter_started, adopted, mut run_dir, launching, anew) = if let Some(pre) = prelaunched.take() {
+            (pre.spec, pre.adapter, pre.spawned, pre.partial, pre.out_open, pre.adapter_started, false, pre.run_dir, pre.launching, false)
+        } else {
+            let mut spec = if first { s.spec.lock().clone() } else { s.resume_spec() };
+            // Its environment, for this start alone: this copy of its spec goes nowhere else.
+            spec.agentenv = s.agentenv.lock().clone();
+            if let Some(at) = rewind_to.take() {
+                spec.resume_at = at;
+            }
+            // The folders a person gave it while it ran (`super::overrides`): its harness takes them as it starts.
+            spec.dirs = super::overrides::dirs(&s.core.lock().state.overrides);
+            // A start that takes a carried conversation is the harness's new session, not an old one, and so is
+            // Antigravity's of its own (agy-t3code A33, A40).
+            let anew = std::mem::take(&mut fresh) && kind.id == "antigravity";
+            if seed.is_some() || anew {
+                spec.resume = None;
+            }
+            // Its start, timed from before its launch (a microVM's boot is part of it) to its getting
+            // ready (`READY_SLOWEST`).
+            let launching = Instant::now();
+            // The process the previous image handed over, still running; else a new one.
+            // Antigravity's run folder (agy-t3code A6): its process's own, deleted once that process ends here.
+            match adopt.take() {
+                Some(a) => match crate::proc::adopt_duplex(a.process) {
+                    Ok(p) => {
+                        lay_components(&s, &files, kind, &mut spec).await;
+                        tracing::info!(session = %s.id, pid = p.pid, "agent session went on with its process across the upgrade");
+                        (spec, a.adapter, Ok(p), a.partial, true, false, true, None, launching, anew)
+                    }
+                    Err(e) => {
+                        // Its process can't be reached: stopped, and started again (its conversation
+                        // goes on), so two of it never run.
+                        tracing::warn!(session = %s.id, error = %format!("{e:#}"), "couldn't take over the agent's process after the upgrade: it starts again");
+                        crate::proc::terminate_tree(i32::try_from(a.process.pid).unwrap_or(0), forced_grace(kind)).await;
+                        // What its adapter held for it goes to the new one.
+                        let mut gone = a.adapter;
+                        gone.let_go(&mut s.core.lock());
+                        continue;
+                    }
+                },
+                None => {
+                    let reloads_now = std::mem::take(&mut reloads);
+                    let swap_in = swap_from.take();
+                    let launch_fut = async {
+                        // The components a person swapped in: laid in its microVM, or its harness run from where kiln installed it.
+                        lay_components(&s, &files, kind, &mut spec).await;
+                        let host_homes = files.host.as_ref().and_then(std::sync::Weak::upgrade).and_then(|h| h.homes().map(std::path::Path::to_path_buf));
+                        let mut adapter = kind.adapter_in(&spec, host_homes.as_deref());
+                        let mut servers = super::kinds::acp_servers(&spec, &s.id);
+                        // In a microVM, kiln's MCP only where its microVMs carry its lane (Shards D254): its bridge is there.
+                        if spec.isolation.is_some() && files.host.as_ref().and_then(std::sync::Weak::upgrade).and_then(|h| h.microvm()).is_none_or(|v| v.mcp().is_err()) {
+                            servers.clear();
                         }
-                    }
-                    let bridge = Arc::clone(&s.core.lock().skill_bridge);
-                    let folder = crate::skills::place::root().join("sessions").join(&s.id);
-                    if let Ok((text, standing)) = crate::rt::blocking(move || bridge.lock().standing(&folder)).await {
-                        adapter.offer_system_prompt(Some(text), Some(standing));
-                    }
-                }
-                if let Some(items) = &seed {
-                    adapter.seed(items.clone());
-                }
-                let blocked = if spec.takeover_pid.is_some() { takeover_ready(&s, &sink, Duration::from_secs(3)).await } else { None };
-                let isolated = spec.isolation.is_some();
-                // It runs with its user's environment as it is now (its PATH, and an API key it signs
-                // in by: `kinds::set_env`), its login shell's among it (asked, unless what it said is
-                // kept until one of its startup files changes); and its environment's `machine`
-                // variables are read from it, in a microVM too. One its user hasn't is said.
-                if blocked.is_none() && (!isolated || spec.agentenv.is_some()) {
-                    let user = super::agentenv::refresh().await;
-                    if let Some(env) = &spec.agentenv {
-                        unset_machine_vars(&s, env, &user.vars);
-                    }
-                }
-                // Its workspace readied before anything of its harness reads its folder, by the one path every start
-                // takes (`workspace::prepare`): mounted again where it says (one that moved here with it waits for its new
-                // owner to answer, K4), or made anew where its volume is gone, which its session keeps from then on.
-                let blocked = match blocked {
-                    None => {
-                        let volume = |spec: &Spec| spec.workspace.as_ref().and_then(|w| w.made.as_ref()).map(|m| m.volume.clone());
-                        let was = volume(&spec);
-                        match crate::workspace::prepare(&mut spec, &s.id).await {
-                            Ok(()) => {
-                                if volume(&spec) != was {
-                                    {
-                                        let mut kept = s.spec.lock();
-                                        kept.workspace.clone_from(&spec.workspace);
-                                        kept.cwd.clone_from(&spec.cwd);
-                                    }
-                                    {
-                                        let mut info = s.info.lock();
-                                        info.workspace.clone_from(&spec.workspace);
-                                        if let Some(cwd) = &spec.cwd {
-                                            info.cwd.clone_from(cwd);
+                        // In a container, none: kiln's MCP is reached through this machine's runner's socket, which no container
+                        // reaches (docs/agentic.md W9).
+                        if spec.container.is_some() {
+                            servers.clear();
+                        }
+                        adapter.offer_mcp(servers);
+                        if reloads_now {
+                            adapter.reload();
+                        }
+                        // Where Antigravity's own records are, its files this machine's (agy-t3code A39, A40, A67), and kiln's
+                        // skills as they are now, for its system prompt (A31).
+                        if kind.id == "antigravity" {
+                            if spec.container.is_none() {
+                                let prof = if spec.isolation.is_some() {
+                                    host_homes.as_deref().and_then(|root| super::isolated::home::host_env_for(root, &spec)).and_then(|env| {
+                                        let state = env.iter().rev().find(|(k, _)| k == "XDG_STATE_HOME").map(|(_, v)| v.clone())?;
+                                        Some(kiln_ci::agy::Profile::of(kiln_ci::agy::Os::Linux, &format!("{state}/kiln"), kiln_ci::agy::ACCOUNT).dir)
+                                    })
+                                } else {
+                                    Some(super::agy_launch::profile().dir)
+                                };
+                                if let Some(dir) = prof {
+                                    adapter.offer_profile(Some(dir));
+                                }
+                            }
+                            let bridge = Arc::clone(&s.core.lock().skill_bridge);
+                            let folder = crate::skills::place::root().join("sessions").join(&s.id);
+                            if let Ok((text, standing)) = crate::rt::blocking(move || bridge.lock().standing(&folder)).await {
+                                adapter.offer_system_prompt(Some(text), Some(standing));
+                            }
+                        }
+                        if let Some(items) = &seed {
+                            adapter.seed(items.clone());
+                        }
+                        let blocked = if spec.takeover_pid.is_some() { takeover_ready(&s, &sink, Duration::from_secs(3)).await } else { None };
+                        let isolated = spec.isolation.is_some();
+                        // It runs with its user's environment as it is now (its PATH, and an API key it signs
+                        // in by: `kinds::set_env`), its login shell's among it (asked, unless what it said is
+                        // kept until one of its startup files changes); and its environment's `machine`
+                        // variables are read from it, in a microVM too. One its user hasn't is said.
+                        if blocked.is_none() && (!isolated || spec.agentenv.is_some()) {
+                            let user = super::agentenv::refresh().await;
+                            if let Some(env) = &spec.agentenv {
+                                unset_machine_vars(&s, env, &user.vars);
+                            }
+                        }
+                        // Its workspace readied before anything of its harness reads its folder, by the one path every start
+                        // takes (`workspace::prepare`): mounted again where it says (one that moved here with it waits for its new
+                        // owner to answer, K4), or made anew where its volume is gone, which its session keeps from then on.
+                        let blocked = match blocked {
+                            None => {
+                                let volume = |spec: &Spec| spec.workspace.as_ref().and_then(|w| w.made.as_ref()).map(|m| m.volume.clone());
+                                let was = volume(&spec);
+                                match crate::workspace::prepare(&mut spec, &s.id).await {
+                                    Ok(()) => {
+                                        if volume(&spec) != was {
+                                            {
+                                                let mut kept = s.spec.lock();
+                                                kept.workspace.clone_from(&spec.workspace);
+                                                kept.cwd.clone_from(&spec.cwd);
+                                            }
+                                            {
+                                                let mut info = s.info.lock();
+                                                info.workspace.clone_from(&spec.workspace);
+                                                if let Some(cwd) = &spec.cwd {
+                                                    info.cwd.clone_from(cwd);
+                                                }
+                                            }
+                                            on_change();
                                         }
+                                        None
+                                    }
+                                    Err(e) => Some(format!("its workspace: {e:#}")),
+                                }
+                            }
+                            other => other,
+                        };
+                        // What it needs before it starts (kiln's MCP server in Antigravity's own config).
+                        if blocked.is_none() && !isolated && spec.container.is_none() {
+                            kind.prepare(&spec).await;
+                        }
+                        // Antigravity on this machine: found, its private profile made ready and its BROWSER helper checked, with a
+                        // run folder of its own (agy-t3code A1-A9).
+                        let agy = if blocked.is_none() && !isolated && spec.container.is_none() && kind.id == "antigravity" { Some(super::agy_launch::ready(&spec).await) } else { None };
+                        let mut run_dir = None;
+                        let spawned = match blocked {
+                            Some(why) => Err(anyhow::anyhow!(why)),
+                            // Isolated: its harness is a member of its image in a microVM of its own, through
+                            // the machine's microVMs (kiln plan 01a1cd8e862e7169a074db3d5fa33f3d step 17), and
+                            // never a process here; a machine without them refuses it.
+                            None if isolated => {
+                                let host = files.host.as_ref().and_then(std::sync::Weak::upgrade);
+                                match host.as_ref().and_then(|h| h.microvm()) {
+                                    Some(vms) => crate::sandbox::isolated::launch(kind, &spec, &s.id, vms.as_ref(), host.as_ref().and_then(|h| h.homes()), host.clone(), &build_secrets, swap_in).await,
+                                    None => Err(anyhow::anyhow!("{}", crate::sandbox::NO_MICROVM)),
+                                }
+                            }
+                            // In a container of its own on its workspace's volume, through the machine's container engine
+                            // (docs/agentic.md W9), its harness the image's, never a process here.
+                            None if spec.container.is_some() => {
+                                let image = spec.container.as_ref().map(|c| c.image.clone()).unwrap_or_default();
+                                crate::sandbox::container::launch(kind, &spec, &image).await
+                            }
+                            // In the session's group of processes where the machine has them, and marked as
+                            // its, and so is everything it starts (`survivors`).
+                            None => match launched(kind, &spec, &s.id, agy, &mut run_dir) {
+                                Ok(mut p) => {
+                                    p.env(super::survivors::MARK, &s.id);
+                                    // Its git signs as the agent, through this runner (W27-R03), where the
+                                    // server issues identities, and pushes to kiln as the agent where the
+                                    // server gives it a credential of its own; the person's own
+                                    // configuration, key and credential never.
+                                    let (sign, kiln) = (crate::runner::identity::enabled(), crate::runner::identity::kiln_git());
+                                    if sign || !kiln.is_empty() {
+                                        match crate::gitsign::installed() {
+                                            Ok(program) => {
+                                                let had = std::env::var("GIT_CONFIG_COUNT").ok().and_then(|n| n.parse().ok()).unwrap_or(0);
+                                                for (k, v) in crate::gitsign::git_env(&program, sign.then_some(crate::gitsign::AGENT_KEY), &kiln, had) {
+                                                    p.env(k, v);
+                                                }
+                                            }
+                                            Err(e) => tracing::warn!(session = %s.id, error = %format!("{e:#}"), "its git won't sign or push as the agent"),
+                                        }
+                                    }
+                                    // Off the cores of a server beside it, and so is everything it starts
+                                    // (docs/priority.md, "Legs and agents keep off the server's cores").
+                                    crate::os::onto_work_cpus(&mut p);
+                                    crate::proc::spawn_duplex_in_pool(p, crate::os::contain::Group::of(&s.id)).await
+                                }
+                                Err(e) => Err(e),
+                            },
+                        };
+                        (spec, adapter, spawned, run_dir)
+                    }
+                    .fuse();
+                    futures::pin_mut!(launch_fut);
+                    // Drain `ctl_rx` while launching so accepted messages appear as `queued`
+                    // immediately instead of sitting invisible until the CLI finishes booting.
+                    let (spec, adapter, spawned, run_dir) = loop {
+                        futures::select_biased! {
+                            done = launch_fut => break done,
+                            ctl = ctl_rx.recv().fuse() => {
+                                if let Some(Arrived::End { let_go, archived }) = stage_starting_ctl(&s, &sink, &files, ctl.ok(), &mut carry, &mut staged_queue_ids, &mut pending_move_isolation).await {
+                                    if let_go {
+                                        (files.release)(&s.id);
+                                    } else if archived {
+                                        let _ = sink.send_for(&s, Update::Archived).await;
+                                    } else {
+                                        let _ = sink.send_for(&s, Update::Closed).await;
                                     }
                                     on_change();
+                                    return;
                                 }
-                                None
                             }
-                            Err(e) => Some(format!("its workspace: {e:#}")),
                         }
-                    }
-                    other => other,
-                };
-                // What it needs before it starts (kiln's MCP server in Antigravity's own config).
-                if blocked.is_none() && !isolated && spec.container.is_none() {
-                    kind.prepare(&spec).await;
+                    };
+                    (spec, adapter, spawned, Vec::new(), true, false, false, run_dir, launching, anew)
                 }
-                // Antigravity on this machine: found, its private profile made ready and its BROWSER helper checked, with a
-                // run folder of its own (agy-t3code A1-A9).
-                let agy = if blocked.is_none() && !isolated && spec.container.is_none() && kind.id == "antigravity" { Some(super::agy_launch::ready(&spec).await) } else { None };
-                let mut run_dir = None;
-                let spawned = match blocked {
-                    Some(why) => Err(anyhow::anyhow!(why)),
-                    // Isolated: its harness is a member of its image in a microVM of its own, through
-                    // the machine's microVMs (kiln plan 01a1cd8e862e7169a074db3d5fa33f3d step 17), and
-                    // never a process here; a machine without them refuses it.
-                    None if isolated => {
-                        let host = files.host.as_ref().and_then(std::sync::Weak::upgrade);
-                        match host.as_ref().and_then(|h| h.microvm()) {
-                            Some(vms) => crate::sandbox::isolated::launch(kind, &spec, &s.id, vms.as_ref(), host.as_ref().and_then(|h| h.homes()), host.clone(), &build_secrets, swap_from.take()).await,
-                            None => Err(anyhow::anyhow!("{}", crate::sandbox::NO_MICROVM)),
-                        }
-                    }
-                    // In a container of its own on its workspace's volume, through the machine's container engine
-                    // (docs/agentic.md W9), its harness the image's, never a process here.
-                    None if spec.container.is_some() => {
-                        let image = spec.container.as_ref().map(|c| c.image.clone()).unwrap_or_default();
-                        crate::sandbox::container::launch(kind, &spec, &image).await
-                    }
-                    // In the session's group of processes where the machine has them, and marked as
-                    // its, and so is everything it starts (`survivors`).
-                    None => match launched(kind, &spec, &s.id, agy, &mut run_dir) {
-                        Ok(mut p) => {
-                            p.env(super::survivors::MARK, &s.id);
-                            // Its git signs as the agent, through this runner (W27-R03), where the
-                            // server issues identities, and pushes to kiln as the agent where the
-                            // server gives it a credential of its own; the person's own
-                            // configuration, key and credential never.
-                            let (sign, kiln) = (crate::runner::identity::enabled(), crate::runner::identity::kiln_git());
-                            if sign || !kiln.is_empty() {
-                                match crate::gitsign::installed() {
-                                    Ok(program) => {
-                                        let had = std::env::var("GIT_CONFIG_COUNT").ok().and_then(|n| n.parse().ok()).unwrap_or(0);
-                                        for (k, v) in crate::gitsign::git_env(&program, sign.then_some(crate::gitsign::AGENT_KEY), &kiln, had) {
-                                            p.env(k, v);
-                                        }
-                                    }
-                                    Err(e) => tracing::warn!(session = %s.id, error = %format!("{e:#}"), "its git won't sign or push as the agent"),
-                                }
-                            }
-                            // Off the cores of a server beside it, and so is everything it starts
-                            // (docs/priority.md, "Legs and agents keep off the server's cores").
-                            crate::os::onto_work_cpus(&mut p);
-                            crate::proc::spawn_duplex_in_pool(p, crate::os::contain::Group::of(&s.id)).await
-                        }
-                        Err(e) => Err(e),
-                    },
-                };
-                (adapter, spawned, Vec::new(), false, run_dir)
             }
         };
         again_at = None;
@@ -6442,6 +6995,11 @@ async fn drive(s: Arc<Session>, kind: &'static Kind, ctl_rx: crate::memory::queu
                     // An older image may have left what the harness before a switch ran looking live.
                     core.settle_foreign();
                     adapter.upgraded(&mut core);
+                    if !staged_queue_ids.is_empty() {
+                        core.state.queue.retain(|q| !staged_queue_ids.contains(&q.id));
+                        staged_queue_ids.clear();
+                        core.touch_state();
+                    }
                     for c in carry.drain(..) {
                         match c {
                             Command::MoveIsolation { claim, agentfile, build_secrets, egress_ceiling } => {
@@ -6462,7 +7020,14 @@ async fn drive(s: Arc<Session>, kind: &'static Kind, ctl_rx: crate::memory::queu
                     core.state.exit = None;
                     core.set_status(Status::Starting);
                     core.touch_state();
-                    adapter.start(&mut core);
+                    if !adapter_started {
+                        adapter.start(&mut core);
+                    }
+                    if !staged_queue_ids.is_empty() {
+                        core.state.queue.retain(|q| !staged_queue_ids.contains(&q.id));
+                        staged_queue_ids.clear();
+                        core.touch_state();
+                    }
                     let managed = s.host.as_ref().and_then(std::sync::Weak::upgrade).and_then(|h| h.inbox().cloned()).is_some_and(|i| !matches!(i.session_authority(), Ok(None)));
                     if !s.prompted.swap(true, std::sync::atomic::Ordering::Relaxed) && !managed && let Some(prompt) = spec.prompt.clone().filter(|p| !p.trim().is_empty()) {
                         // Its id is the session's own (CP-T3.2): made once, the same if it's ever made again.
@@ -6490,8 +7055,22 @@ async fn drive(s: Arc<Session>, kind: &'static Kind, ctl_rx: crate::memory::queu
                 let mut buf: Vec<u8> = partial;
                 // How much of `buf` is known to hold no newline ([`whole_lines`]).
                 let mut scanned = 0usize;
+                if !buf.is_empty() && !adopted {
+                    {
+                        let mut core = s.core.lock();
+                        for line in whole_lines(&mut buf, &mut scanned) {
+                            adapter.line(&mut core, &String::from_utf8_lossy(&line));
+                        }
+                        if super::pause::stop_mid_turn(&mut core) {
+                            adapter.command(&mut core, Command::Interrupt);
+                        }
+                    }
+                    let mut more = flush(&s, &sink, Some(&p.stdin)).await;
+                    jobs.previews.append(&mut more.previews);
+                    jobs.changes.append(&mut more.changes);
+                }
                 let mut stderr_tail: Vec<u8> = Vec::new();
-                let mut out_open = true;
+                let mut out_open = initial_out_open;
                 let mut err_open = true;
                 let mut last_session = s.core.lock().state.harness_session.clone();
                 let mut last_queue = 0usize;
@@ -10296,5 +10875,114 @@ mod move_note_tests {
             "one notice for each move asked, each refusal kept with its count"
         );
         assert_eq!(refused_moves(&core), 2);
+    }
+
+    fn test_session_fixture(id: &str, kind: &'static Kind, spec: Spec) -> (Arc<Session>, Files) {
+        let (ctl, _ctl_rx) = crate::memory::queue::unbounded(&crate::memory::owners::CHANNELS);
+        let core = Core::new();
+        let info = Info { id: id.to_owned(), kind: kind.id.to_owned(), kind_name: kind.name.to_owned(), ..Info::default() };
+        let session = Arc::new(Session {
+            node_controls: Default::default(),
+            host: None,
+            fencing: Default::default(),
+            fence_error: Default::default(),
+            id: id.to_owned(),
+            spec: Mutex::new(spec),
+            created_at: 0,
+            core: Mutex::new(core),
+            info: Mutex::new(info),
+            ctl,
+            pid: Mutex::new(None),
+            turn_open: std::sync::atomic::AtomicBool::new(false),
+            ran: Mutex::new((None, Vec::new())),
+            left: Mutex::new(Vec::new()),
+            moving: Mutex::new(false),
+            prompted: std::sync::atomic::AtomicBool::new(false),
+            carried: Mutex::new(None),
+            ended: std::sync::atomic::AtomicBool::new(false),
+            ended_changed: crate::rt::Changed::new(),
+            owned_reach: Mutex::new(std::collections::HashMap::new()),
+            agentenv: Mutex::new(None),
+        });
+        let files = Files {
+            host: None,
+            dir: std::env::temp_dir(),
+            take: Arc::new(|_| None),
+            spawn: Arc::new(|_| Err("test".into())),
+            release: Arc::new(|_| {}),
+            carried: Arc::new(|_| Box::pin(async { Ok(Vec::new()) })),
+            fence: Arc::new(|_, _| Box::pin(async { Ok(()) })),
+            settle: Arc::new(|_, _, _| Box::pin(async { Ok(None) })),
+            room: Arc::new(|| true),
+            work: Arc::new(|_, _| {}),
+        };
+        (session, files)
+    }
+
+    #[test]
+    fn start_latency_stage_starting_ctl_queues_edits_reorders_and_removes_without_duplicates() -> anyhow::Result<()> {
+        crate::rt::block_on(async {
+            let (tx, rx) = async_channel::unbounded();
+            let sink = Sink::To(To::Channel(tx));
+            let kind = Kind::get("claude").ok_or_else(|| anyhow::anyhow!("missing claude kind"))?;
+            let spec = Spec { kind: "claude".into(), cwd: Some("/tmp".into()), ..Spec::default() };
+            let (session, files) = test_session_fixture("start-stage-1", kind, spec);
+            let mut carry = Vec::new();
+            let mut staged = std::collections::HashSet::new();
+            let mut pending_mi = None;
+
+            // Send two messages during Status::Starting -> immediately staged into core.state.queue.
+            let send1 = Command::Send { id: "m1".into(), text: "first".into(), mode: Default::default(), attachments: Vec::new(), overrides: None, reply_to: None, task: None };
+            let send2 = Command::Send { id: "m2".into(), text: "second".into(), mode: Default::default(), attachments: Vec::new(), overrides: None, reply_to: None, task: None };
+            assert!(stage_starting_ctl(&session, &sink, &files, Some(Ctl::Cmd(Box::new(send1))), &mut carry, &mut staged, &mut pending_mi).await.is_none());
+            assert!(stage_starting_ctl(&session, &sink, &files, Some(Ctl::Cmd(Box::new(send2))), &mut carry, &mut staged, &mut pending_mi).await.is_none());
+            {
+                let core = session.core.lock();
+                let ids: Vec<&str> = core.state.queue.iter().map(|q| q.id.as_str()).collect();
+                assert_eq!(ids, vec!["m1", "m2"]);
+            }
+            assert_eq!(carry.len(), 2);
+
+            // Edit m1, move m2 before m1, remove m1 -> both core.state.queue and carry stay in sync.
+            let edit = Command::QueueEdit { id: "m1".into(), text: "first-edited".into(), attachments: None };
+            assert!(stage_starting_ctl(&session, &sink, &files, Some(Ctl::Cmd(Box::new(edit))), &mut carry, &mut staged, &mut pending_mi).await.is_none());
+            assert_eq!(session.core.lock().state.queue.first().map(|q| q.text.as_str()), Some("first-edited"));
+
+            let mv = Command::QueueMove { id: "m2".into(), index: 0 };
+            assert!(stage_starting_ctl(&session, &sink, &files, Some(Ctl::Cmd(Box::new(mv))), &mut carry, &mut staged, &mut pending_mi).await.is_none());
+            assert_eq!(session.core.lock().state.queue.first().map(|q| q.id.as_str()), Some("m2"));
+
+            let rm = Command::QueueRemove { id: "m1".into() };
+            assert!(stage_starting_ctl(&session, &sink, &files, Some(Ctl::Cmd(Box::new(rm))), &mut carry, &mut staged, &mut pending_mi).await.is_none());
+            assert_eq!(session.core.lock().state.queue.iter().map(|q| q.id.as_str()).collect::<Vec<_>>(), vec!["m2"]);
+            assert_eq!(carry.len(), 1);
+            assert!(rx.try_recv().is_ok(), "staged queue changes must flush state updates to sink");
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn start_latency_start_adapter_early_sends_only_readonly_initialize_never_prompts() -> anyhow::Result<()> {
+        crate::rt::block_on(async {
+            let kind = Kind::get("claude").ok_or_else(|| anyhow::anyhow!("missing claude kind"))?;
+            let spec = Spec { kind: "claude".into(), cwd: Some("/tmp".into()), prompt: Some("secret opening prompt".into()), ..Spec::default() };
+            let (session, _files) = test_session_fixture("start-early-1", kind, spec.clone());
+            let mut adapter = kind.adapter_in(&spec, None);
+            let (stdin_tx, stdin_rx) = crate::memory::queue::unbounded(&crate::memory::owners::CHANNELS);
+
+            // Seed a synthetic user input write to prove `start_adapter_early` strictly holds native_input back.
+            session.core.lock().writes.push(r#"{"type":"user","message":{"role":"user","content":"blocked"}}"#.to_owned());
+            start_adapter_early(&session, &mut adapter, &stdin_tx).await;
+
+            let mut sent = Vec::new();
+            while let Ok(line) = stdin_rx.try_recv() {
+                sent.push(String::from_utf8_lossy(&line).into_owned());
+            }
+            assert!(!sent.is_empty(), "read-only initialize frame must be sent immediately");
+            assert!(sent.iter().any(|l| l.contains("\"initialize\"")), "expected initialize handshake frame: {sent:?}");
+            assert!(sent.iter().all(|l| !l.contains("secret opening prompt") && !l.contains("blocked")), "prompts/native_input must NEVER be sent before founding commits: {sent:?}");
+            assert_eq!(session.core.lock().writes.len(), 1, "native_input write must remain held in core.writes");
+            Ok(())
+        })
     }
 }

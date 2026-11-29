@@ -102,12 +102,52 @@ pub fn compose_unix(runner: &[(String, String)], places: &[(Source, Vec<(String,
     c
 }
 
-/// The names in the domain's own `environment` block of `launchctl print gui/<uid>` (or
-/// `user/<uid>`): what `launchctl setenv` set "on all future processes launched by launchd in the
-/// caller's context" (launchctl(1)). Its output "is NOT API" (launchctl(1), `print`): names alone
-/// are taken from it, each read again with `launchctl getenv`, which is; a block it no longer shows
-/// so finds none.
+/// The variables in the domain's own `environment` block of `launchctl print gui/<uid>` (or
+/// `user/<uid>`): parsed directly from a single `launchctl print` output (`KEY => VALUE`), avoiding
+/// per-variable `launchctl getenv` subprocess forks on session start.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub fn launchd_environment(print: &str) -> Vec<(String, Option<String>)> {
+    let mut out: Vec<(String, Option<String>)> = Vec::new();
+    let mut inside = false;
+    let mut current: Option<(String, String)> = None;
+    let flush = |out: &mut Vec<(String, Option<String>)>, cur: &mut Option<(String, String)>| {
+        if let Some((name, val)) = cur.take()
+            && !val.is_empty()
+            && !out.iter().any(|(n, _)| n == &name)
+        {
+            out.push((name, Some(val)));
+        }
+    };
+    for line in print.lines() {
+        let line = line.strip_suffix('\r').unwrap_or(line);
+        if !inside {
+            // The domain's own block, one tab in; a service's would be deeper.
+            inside = line == "\tenvironment = {";
+            continue;
+        }
+        if line == "\t}" {
+            flush(&mut out, &mut current);
+            break;
+        }
+        if let Some((name, value)) = line.strip_prefix("\t\t").and_then(|l| l.split_once(" => ")) {
+            flush(&mut out, &mut current);
+            if super::valid_name(name) {
+                current = Some((name.to_owned(), value.to_owned()));
+            }
+            continue;
+        }
+        if let Some((_, val)) = current.as_mut() {
+            val.push('\n');
+            val.push_str(line);
+        }
+    }
+    flush(&mut out, &mut current);
+    out
+}
+
+/// The names in the domain's own `environment` block of `launchctl print gui/<uid>` (or
+/// `user/<uid>`): kept for parser unit tests.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn launchd_names(print: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut inside = false;
@@ -132,7 +172,7 @@ pub fn launchd_names(print: &str) -> Vec<String> {
 
 /// `launchctl getenv NAME`'s answer: its value and the newline it ends with; none when it prints
 /// nothing (no such variable).
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn launchd_value(out: &str) -> Option<String> {
     let v = out.strip_suffix('\n').unwrap_or(out);
     (!v.is_empty()).then(|| v.to_owned())
@@ -435,6 +475,39 @@ mod tests {
         assert!(launchd_names("gui/501 = {\n\ttype = gui\n}\n").is_empty());
         assert_eq!(launchd_value("v1\n").as_deref(), Some("v1"));
         assert_eq!(launchd_value("\n"), None);
+    }
+
+    #[test]
+    fn start_latency_launchd_environment_parses_values_without_getenv_forks() {
+        let print = concat!(
+            "gui/501 = {\n",
+            "\ttype = gui\n",
+            "\tenvironment = {\n",
+            "\t\tSSH_AUTH_SOCK => /private/tmp/x/Listeners\n",
+            "\t\tARROW_VAL => left => right\n",
+            "\t\tEMPTY_VAR => \n",
+            "\t\tMULTI => line1\n",
+            "line2\n",
+            "\t\tbad name => ignored\n",
+            "\t\tSSH_AUTH_SOCK => duplicate-ignored\n",
+            "\t}\n",
+            "\n",
+            "\tservices = {\n",
+            "\t\tenvironment = {\n",
+            "\t\t\tNOT_THE_DOMAINS => y\n",
+            "\t\t}\n",
+            "\t}\n",
+            "}\n",
+        );
+        assert_eq!(
+            launchd_environment(print),
+            vec![
+                ("SSH_AUTH_SOCK".into(), Some("/private/tmp/x/Listeners".into())),
+                ("ARROW_VAL".into(), Some("left => right".into())),
+                ("MULTI".into(), Some("line1\nline2".into())),
+            ]
+        );
+        assert!(launchd_environment("gui/501 = {\n\ttype = gui\n}\n").is_empty());
     }
 
     #[test]

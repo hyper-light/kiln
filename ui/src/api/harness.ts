@@ -479,11 +479,68 @@ export interface StartSlot {
   outcome: "started" | "forwarded" | "held" | "refused";
   why: string;
 }
+interface StartBrief {
+  id: string;
+  name?: string;
+  kind?: string;
+  kind_name?: string;
+  target?: string;
+  machine?: string;
+  cwd?: string;
+  status?: Status;
+  mode?: string;
+  model?: string;
+  title?: string;
+  summary?: string;
+  goal?: string;
+  queued?: number;
+  tasks_running?: number;
+  cost_usd?: number;
+  files_changed?: number;
+  lines_added?: number;
+  lines_removed?: number;
+  created_at?: number;
+  last_activity?: number;
+  harness_session?: string;
+}
 interface StartAnswer {
   slots?: StartSlot[];
-  agents: { id: string }[];
+  agents: StartBrief[];
   parent?: string | null;
   queued?: string;
+}
+
+/** Builds a full `AgentInfo` from `POST /api/harness/agents`'s confirmed brief without a redundant serial `GET /api/harness/sessions/:id`. */
+function infoFromStartBrief(brief: StartBrief, target: string, spec: Spec, now: number): AgentInfo {
+  const kind = brief.kind ?? spec.kind;
+  const resolvedTarget = brief.target ?? (brief.machine ? (brief.machine === "local" ? "local" : `agent:${brief.machine}`) : target);
+  return {
+    id: brief.id,
+    kind,
+    kind_name: brief.kind_name ?? kind,
+    target: resolvedTarget,
+    name: brief.name ?? (spec.name?.trim() || kind),
+    cwd: brief.cwd ?? spec.cwd ?? "",
+    created_at: brief.created_at ?? now,
+    status: brief.status ?? "starting",
+    title: brief.title ?? "",
+    model: brief.model ?? spec.model ?? "",
+    mode: brief.mode ?? spec.mode ?? "",
+    harness_session: brief.harness_session ?? spec.resume,
+    approvals: [],
+    queued: brief.queued ?? 0,
+    tasks_running: brief.tasks_running ?? 0,
+    cost_usd: brief.cost_usd ?? 0,
+    last_activity: brief.last_activity ?? now,
+    goal: brief.goal ?? (spec.prompt ?? "").slice(0, 200),
+    summary: brief.summary ?? "",
+    todos_done: 0,
+    todos_total: 0,
+    starts: [],
+    files_changed: brief.files_changed ?? 0,
+    lines_added: brief.lines_added ?? 0,
+    lines_removed: brief.lines_removed ?? 0,
+  };
 }
 
 /** A start asked as `agents.start` takes it, of the console's spec on its machine (`local`, `agent:<machine>`). */
@@ -512,17 +569,39 @@ export function startAsk(target: string, spec: Spec, count: number, ids?: string
 /** How long a start waiting for room is waited on here before its page goes on without it (it starts all the same). */
 const QUEUED_MS = 10 * 60_000;
 
-/** The agents `answer` started, each read whole; one that waits for room is read under its id once it has started there. */
-async function startedOf(answer: StartAnswer, ids: string[]): Promise<AgentInfo[]> {
+/**
+ * The agents `answer` started: when `POST /api/harness/agents` already confirmed them in
+ * `answer.agents` (non-queued starts), builds `AgentInfo` directly with zero redundant serial
+ * `GET /api/harness/sessions/:id` round-trips; only polls `session(id)` when queued for room or
+ * when confirmed slot IDs are absent from `answer.agents`.
+ */
+async function startedOf(answer: StartAnswer, ids: string[], target: string, spec: Spec): Promise<AgentInfo[]> {
   const wanted = answer.slots
     ? answer.slots.filter((slot) => slot.outcome === "started" || slot.outcome === "forwarded").map((slot) => slot.id)
     : answer.agents.length > 0
       ? answer.agents.map((a) => a.id)
       : ids;
+  if (wanted.length === 0) return [];
+  const byId = new Map(answer.agents.map((a) => [a.id, a]));
+  const now = Date.now();
+  if (!answer.queued) {
+    const resolved = new Map<string, AgentInfo>();
+    const missing: string[] = [];
+    for (const id of wanted) {
+      const brief = byId.get(id);
+      if (brief) resolved.set(id, infoFromStartBrief(brief, target, spec, now));
+      else missing.push(id);
+    }
+    if (missing.length > 0) {
+      const fetched = (await Promise.all(missing.map((id) => harnessApi.session(id).catch(() => null)))).filter((a): a is AgentInfo => a !== null);
+      for (const info of fetched) resolved.set(info.id, info);
+    }
+    return wanted.map((id) => resolved.get(id)).filter((a): a is AgentInfo => a !== undefined);
+  }
   const until = Date.now() + QUEUED_MS;
   for (;;) {
     const there = (await Promise.all(wanted.map((id) => harnessApi.session(id).catch(() => null)))).filter((a): a is AgentInfo => a !== null);
-    if (there.length === wanted.length || !answer.queued || Date.now() > until) return there;
+    if (there.length === wanted.length || Date.now() > until) return there;
     await new Promise((r) => setTimeout(r, 1000));
   }
 }
@@ -647,7 +726,7 @@ export const harnessApi = {
         })
         .then((answer) => {
           if (answer.slots) report?.(answer.slots);
-          return startedOf(answer, ids ?? []);
+          return startedOf(answer, ids ?? [], target, spec);
         }),
       ids ?? [],
       (started) => started.map((a) => a.id),
@@ -1240,6 +1319,27 @@ export class SessionStore {
   private wholes: Promise<void> | null = null;
 
   private mailConnection = "";
+  /** Pending per-command bounded-backoff retry timers (`later()`), cleared on settle/close/dispose. */
+  private retryTimers = new Map<string, number>();
+  /** Connection token on which `later()` scheduled a bounded-backoff retry (prevents a stale `open` `retryMail(true)` on the same connection from prematurely overriding backoff, while allowing any new connection or capacity wake to fire immediately). */
+  private backoffOn = new Map<string, string>();
+  /** Mail ids currently in flight on `this.mailConnection` (prevents a racing `retryMail()` from double-sending a message before its ack/nack returns). */
+  private mailInFlight = new Map<string, string>();
+
+  private clearRetryTimer(id?: string) {
+    if (id !== undefined) {
+      this.backoffOn.delete(id);
+      const timer = this.retryTimers.get(id);
+      if (timer !== undefined) {
+        window.clearTimeout(timer);
+        this.retryTimers.delete(id);
+      }
+      return;
+    }
+    this.backoffOn.clear();
+    for (const timer of this.retryTimers.values()) window.clearTimeout(timer);
+    this.retryTimers.clear();
+  }
 
   constructor(readonly id: string) {
     this.restoreMail();
@@ -1310,35 +1410,61 @@ export class SessionStore {
     if (this.disposed || this.speculation || this.ws?.readyState !== WebSocket.OPEN || !this.opened) return;
     this.restoreMail();
     const wake = this.mailWake();
-    for (const message of this.originals()) {
+    const originals = this.originals();
+    const originalIds = new Set(originals.map((message) => message.id));
+    for (const message of originals) {
       if (!message.custody || message.custody === "failed" || message.uploading?.length) continue;
       if ((message.custody === "retained" || this.out.get(message.id)?.publication) && !connection) continue;
-      // A runner from before admission pushes no capacity, so no wake comes for it: a new
-      // connection is its one event, and the server sends a person's message to its inbox.
-      if (message.custody !== "retained" && !wake && !(connection && !this.snap.info?.admission)) continue;
+      // Do not double-send a message that is already actively in flight on this exact WS connection.
+      if (this.mailInFlight.get(message.id) === this.mailConnection) continue;
+      // If `later()` already scheduled bounded backoff on this same connection, don't let a stale
+      // `open` `retryMail(true)` fire prematurely; a live capacity wake or a new connection overrides it.
+      if (connection && this.backoffOn.get(message.id) === this.mailConnection) continue;
+      // On a fresh/reconnected WS (`connection === true`), ALWAYS retry offered/waiting mail even
+      // when `info.admission` carries a stale epoch (`capacity.epoch !== info.epoch`).
+      if (message.custody !== "retained" && !wake && !connection) continue;
       const stamp = wake ?? `connection:${this.mailConnection}`;
       if (message.wait === stamp) continue;
       // Persist the event already answered before transmission: a repeated unchanged event
       // cannot run the legacy retry timer or submit this same original again.
       if (!(await useHeld.getState().attempt(this.id, message.id, stamp))) continue;
       if (this.disposed || owner !== mailScope()) return;
-      this.offerMail(heldCommand(message), message.at);
+      this.clearRetryTimer(message.id);
+      const tries = this.asked.get(message.id)?.tries;
+      this.offerMail(heldCommand(message), message.at, tries);
+    }
+    // Also retry any in-memory pending mail NOT backed by `useHeld` (e.g. without mailScope) on wake/connection.
+    if (connection || wake) {
+      for (const a of this.asked.values()) {
+        if (!a.mail || a.state !== "pending" || originalIds.has(a.id) || a.command.type !== "send") continue;
+        if (this.mailInFlight.get(a.id) === this.mailConnection) continue;
+        if (connection && this.backoffOn.get(a.id) === this.mailConnection) continue;
+        const going = this.out.get(a.id);
+        if (!going || going.o.state === "sent" || (going.publication && !connection)) continue;
+        this.clearRetryTimer(a.id);
+        this.offerMail(a.command, a.at, a.tries);
+      }
     }
   }
 
-  private offerMail(c: Extract<Command, { type: "send" }>, at: number) {
-    if (this.ws?.readyState !== WebSocket.OPEN) return;
-    this.asked.set(c.id, { id: c.id, command: c, at, state: "pending", mail: true, waiting: true });
+  private offerMail(c: Extract<Command, { type: "send" }>, at: number, tries?: number) {
+    if (this.ws?.readyState !== WebSocket.OPEN || !this.opened) return;
+    this.mailInFlight.set(c.id, this.mailConnection);
+    const prev = this.asked.get(c.id);
+    this.asked.set(c.id, { id: c.id, command: c, at, state: "pending", mail: true, waiting: true, ...(tries ? { tries } : {}), ...(prev?.why ? { why: prev.why } : {}) });
     try {
       const target = this.snap.info?.target;
       this.ws.send(JSON.stringify({ t: "cmd", id: c.id, c, ...(target ? { target } : {}) } satisfies SessionUp));
     } catch {
+      this.mailInFlight.delete(c.id);
       this.patch({ error: "The connection ended; the original message and files remain saved here." });
     }
     this.patch({ asked: [...this.asked.values()] });
   }
 
   private mailWaiting(id: string, code: string) {
+    this.clearRetryTimer(id);
+    this.mailInFlight.delete(id);
     const original = this.originals().find((message) => message.id === id);
     const going = this.out.get(id);
     if (!going) return;
@@ -1347,7 +1473,11 @@ export class SessionStore {
     // Refused before the server took it: the sender's to keep (this browser's copy stays and is
     // offered again on the next wake). With a receipt the server has it, and the copy goes.
     if (retained) this.saveMail(useHeld.getState().settled(this.id, id));
-    else if (original) this.saveMail(useHeld.getState().hold(this.id, { ...original, custody: "waiting", wait: this.mailWake() ?? `connection:${this.mailConnection}`, why }));
+    else if (original) {
+      const stamp = this.mailWake() ?? `connection:${this.mailConnection}`;
+      this.saveMail(useHeld.getState().hold(this.id, { ...original, custody: "waiting", why }));
+      this.saveMail(useHeld.getState().attempt(this.id, id, stamp));
+    }
     const asked = this.asked.get(id);
     if (asked) this.asked.set(id, { ...asked, mail: true, waiting: true, why });
     this.out.set(id, { ...going, o: { ...going.o, state: retained ? "retained" : "waiting", why } });
@@ -1360,6 +1490,8 @@ export class SessionStore {
       this.patch({ error: "The server returned an invalid custody receipt; the original remains saved here." });
       return;
     }
+    this.clearRetryTimer(id);
+    this.mailInFlight.delete(id);
     const original = this.originals().find((message) => message.id === id);
     const going = this.out.get(id);
     if (!going || receipt.id !== id) return;
@@ -1646,6 +1778,8 @@ export class SessionStore {
   /** Authentication ended or an unused cache entry expired: no late frame or retry may revive it. */
   dispose() {
     this.cancelHistory();
+    this.clearRetryTimer();
+    this.mailInFlight.clear();
     if (this.disposed) return;
     this.disposed = true;
     this.filledNow();
@@ -1736,19 +1870,22 @@ export class SessionStore {
     }
     const at = previous?.at ?? Date.now();
     // Memory has the copy before the frame goes (its receipt finds it); the write isn't awaited.
-    if (owner) this.saveMail(useHeld.getState().hold(this.id, heldFrom(c, at, { custody: "offered", wait: this.mailWake() ?? undefined, publication: previous?.publication, originals })));
+    // Never pre-set `wait` before transmission: only `mailWaiting` or `retryMail`'s `attempt()`
+    // stamps a capacity/connection wait token so a freshly sent message is never deadlocked.
+    if (owner) this.saveMail(useHeld.getState().hold(this.id, heldFrom(c, at, { custody: "offered", publication: previous?.publication, originals })));
     this.track(c);
-    if (this.ws?.readyState === WebSocket.OPEN) {
+    if (this.ws?.readyState === WebSocket.OPEN && this.opened) {
       this.offerMail(c, at);
       return true;
     }
-    // No socket: the server takes it now by its command, and holds it.
+    // No opened socket: the server takes it now by its command, and holds it durably (HTTP 200 OK).
     try {
       await harnessApi.command(this.id, c, c.id, this.snap.info?.target);
-      if (owner) this.saveMail(useHeld.getState().settled(this.id, c.id));
+      this.took(c.id);
+      if (this.asked.delete(c.id)) this.patch({ asked: [...this.asked.values()] });
       return true;
     } catch {
-      // Not taken: the copy here (if this browser could keep one) goes when the socket's back.
+      // Not taken: the copy here (if this browser could keep one) goes when the socket opens.
       this.want();
       this.restoreMail();
       return !!owner;
@@ -1795,28 +1932,66 @@ export class SessionStore {
     if (changed) this.patch({ asked: [...this.asked.values()] });
   }
 
-  /** Command `id` was answered for now: it waits, and goes again under its id in a while, on this socket if it's still open (or on the next as any waiting one does). */
+  /** Command `id` was answered for now: it waits honestly, and goes again under its exact id on bounded backoff or reconnect/capacity wake. */
   private later(id: string, why?: string) {
     const a = this.asked.get(id);
-    if (!a || a.state !== "pending" || a.mail) return;
+    if (!a || a.state !== "pending") return;
     const tries = (a.tries ?? 0) + 1;
+    const schedule = a.mail ? [500, 1000, 2000, 4000, 8000] : AGAIN_AFTER_MS;
+    const delay = schedule[Math.min(tries, schedule.length) - 1] ?? 8000;
+    this.clearRetryTimer(id);
+    this.mailInFlight.delete(id);
+    if (a.mail) {
+      const going = this.out.get(id);
+      const original = this.originals().find((message) => message.id === id);
+      const retained = Boolean(going?.publication ?? original?.publication);
+      const reason = why ?? going?.o.why ?? (retained ? "Queued in Kiln; it goes to the agent as soon as it takes messages" : "Waiting to reach the agent's machine");
+      this.asked.set(id, { ...a, tries, waiting: true, why: reason });
+      if (going && going.o.state !== "sent") {
+        this.out.set(id, { ...going, o: { ...going.o, state: retained ? "retained" : "waiting", why: reason } });
+        this.outChanged();
+      }
+      // Clear `wait` on retryable nack / parked / pending so reconnect, `open`, `state`, and
+      // `mail_flow` wakes are never blocked by an earlier attempt stamp.
+      if (retained) this.saveMail(useHeld.getState().settled(this.id, id));
+      else if (original) this.saveMail(useHeld.getState().hold(this.id, { ...original, custody: "waiting", wait: undefined, why: reason }));
+      this.patch({ asked: [...this.asked.values()] });
+      if (!retained) {
+        const ws = this.ws;
+        this.backoffOn.set(id, this.mailConnection);
+        const timer = window.setTimeout(() => {
+          this.retryTimers.delete(id);
+          this.backoffOn.delete(id);
+          if (this.disposed) return;
+          const now = this.asked.get(id);
+          const still = this.out.get(id);
+          if (!now || now.state !== "pending" || now.tries !== tries || !still || still.o.state === "sent" || still.publication) return;
+          if (ws && this.ws === ws && ws.readyState === WebSocket.OPEN && this.opened && now.command.type === "send") {
+            this.offerMail(now.command, now.at, tries);
+          }
+        }, delay);
+        this.retryTimers.set(id, timer);
+      }
+      return;
+    }
     this.asked.set(id, { ...a, tries, why });
     this.patch({ asked: [...this.asked.values()] });
     const ws = this.ws;
-    window.setTimeout(
-      () => {
-        const now = this.asked.get(id);
-        if (ws && this.ws === ws && ws.readyState === WebSocket.OPEN && now?.state === "pending" && !now.mail && now.tries === tries) {
-          const target = this.snap.info?.target;
-          ws.send(JSON.stringify({ t: "cmd", id, c: now.command, ...(target ? { target } : {}) } satisfies SessionUp));
-        }
-      },
-      AGAIN_AFTER_MS[Math.min(tries, AGAIN_AFTER_MS.length) - 1],
-    );
+    const timer = window.setTimeout(() => {
+      this.retryTimers.delete(id);
+      const now = this.asked.get(id);
+      if (ws && this.ws === ws && ws.readyState === WebSocket.OPEN && now?.state === "pending" && !now.mail && now.tries === tries) {
+        const target = this.snap.info?.target;
+        ws.send(JSON.stringify({ t: "cmd", id, c: now.command, ...(target ? { target } : {}) } satisfies SessionUp));
+      }
+    }, delay);
+    this.retryTimers.set(id, timer);
   }
 
   /** Command `id` was refused: shown so a moment, then let go of. A message refused so says so where it shows in the conversation, until it's sent again or let go of. */
   private refuse(id: string, code: string, why: string) {
+    this.clearRetryTimer(id);
+    this.mailInFlight.delete(id);
     const a = this.asked.get(id);
     if (!a) return;
     this.asked.set(id, { ...a, state: "refused", code, why });
@@ -2052,6 +2227,8 @@ export class SessionStore {
 
   private close() {
     this.wanted = false;
+    this.clearRetryTimer();
+    this.mailInFlight.clear();
     this.unhook.forEach((f) => f());
     this.unhook = [];
     window.clearTimeout(this.timer);
@@ -2090,7 +2267,7 @@ export class SessionStore {
   private connect() {
     window.clearTimeout(this.timer);
     this.timer = 0;
-    if (!this.wanted) return;
+    if (!this.wanted || isStartPending(this.id)) return;
     const reader = this.reader;
     this.reader = null;
     if (reader) void reader.cancel().catch(() => {});
@@ -2781,6 +2958,8 @@ export class SessionStore {
     }
     for (const id of shownIds(this.snap.state)) present.add(id);
     for (const id of present) {
+      this.clearRetryTimer(id);
+      this.mailInFlight.delete(id);
       this.out.delete(id);
       this.asked.delete(id);
     }
@@ -2794,15 +2973,17 @@ export class SessionStore {
 
   /** The messages still on their way: not taken by their machine yet. */
   private sending(): string[] {
-    return [...this.out.values()].filter((m) => m.o.state === "sending").map((m) => m.o.id);
+    return [...this.out.values()].filter((m) => m.o.state === "sending" || m.o.state === "waiting").map((m) => m.o.id);
   }
 
   /** Message `id`'s machine has it (its inbox took it, or its runner did): it shows as sent until the conversation shows it. */
   private took(id: string) {
+    this.clearRetryTimer(id);
+    this.mailInFlight.delete(id);
     const m = this.out.get(id);
     if (!m || m.o.state === "sent") return;
     this.saveMail(useHeld.getState().settled(this.id, id));
-    this.out.set(id, { ...m, o: { ...m.o, state: "sent" } });
+    this.out.set(id, { ...m, o: { ...m.o, state: "sent", why: undefined } });
     this.outChanged();
   }
 
@@ -2810,6 +2991,8 @@ export class SessionStore {
   private fail(ids: string[], why: string, fresh = false) {
     let changed = false;
     for (const id of ids) {
+      this.clearRetryTimer(id);
+      this.mailInFlight.delete(id);
       const m = this.out.get(id);
       if (!m || m.o.state === "sent") continue;
       const original = this.originals().find((message) => message.id === id);
@@ -2989,6 +3172,24 @@ function getSessionStore(id: string): SessionStore {
     stores.set(id, s);
   }
   return s;
+}
+
+/** Session IDs whose `POST /api/harness/agents` is still in flight; suppresses premature WS opens (and 250ms closed-backoff) until POST registers the session. */
+const pendingStarts = new Set<string>();
+
+export function markStartPending(ids: readonly string[]) {
+  for (const id of ids) pendingStarts.add(id);
+}
+
+export function isStartPending(id: string): boolean {
+  return pendingStarts.has(id);
+}
+
+export function clearStartPending(ids: readonly string[], wake = true) {
+  for (const id of ids) {
+    pendingStarts.delete(id);
+    if (wake) stores.get(id)?.wake();
+  }
 }
 
 export function sessionStore(id: string): SessionStore {

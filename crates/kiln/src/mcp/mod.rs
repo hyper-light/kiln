@@ -331,6 +331,23 @@ pub async fn runner_ask(hub: &Arc<Hub>, runner: &str, peer: crate::instances::Pe
     answer
 }
 
+/// Assembled `Question::Registry` payload and its serialized byte length, memoized per `cd_enabled`
+/// with lock-free `OnceLock` and computed on `crate::rt::compute` off the shards so answering a
+/// runner's MCP registry probe never triggers a shard stall.
+fn registry_answer(cd_enabled: bool) -> (Value, usize) {
+    static WITHOUT_CD: std::sync::OnceLock<(Value, usize)> = std::sync::OnceLock::new();
+    static WITH_CD: std::sync::OnceLock<(Value, usize)> = std::sync::OnceLock::new();
+    let slot = if cd_enabled { &WITH_CD } else { &WITHOUT_CD };
+    slot.get_or_init(|| {
+        let skills: Vec<Value> = skills::list().into_iter().map(|s| json!({"name": s.get("name"), "description": s.get("description")})).collect();
+        let tools: Vec<&str> = agent_ops().iter().map(|o| o.name).chain(CI_TOOLS.iter().copied()).collect();
+        let value = json!({"registry": code::registry_of(&crate::ops::listed(cd_enabled)), "skills": skills, "agent_tools": tools});
+        let size = value.to_string().len();
+        (value, size)
+    })
+    .clone()
+}
+
 /// [`runner_ask`], its runner's record of passing it on checked.
 async fn runner_ask_checked(hub: &Arc<Hub>, runner: &str, peer: crate::instances::PeerId, ask: &crate::reach::Question, raw: &Value) -> Value {
     use crate::reach::Question;
@@ -428,9 +445,15 @@ async fn runner_ask_checked(hub: &Arc<Hub>, runner: &str, peer: crate::instances
     };
     let answer = match ask {
         Question::Registry { .. } => {
-            let skills: Vec<Value> = skills::list().into_iter().map(|s| json!({"name": s.get("name"), "description": s.get("description")})).collect();
-            let tools: Vec<&str> = agent_ops().iter().map(|o| o.name).chain(CI_TOOLS.iter().copied()).collect();
-            json!({"registry": code::registry(hub), "skills": skills, "agent_tools": tools})
+            let cd_enabled = hub.cfg.cd.enabled;
+            let (value, size) = match crate::rt::compute(move || registry_answer(cd_enabled)).await {
+                Ok(v) => v,
+                Err(e) => return json!({"error": format!("couldn't assemble registry: {e:#}")}),
+            };
+            if size > RUNNER_ANSWER_MAX {
+                return json!({"error": format!("the answer is {size} bytes, more than the {RUNNER_ANSWER_MAX} a runner is sent: filter or page on the server")});
+            }
+            return value;
         }
         Question::Call { name, input, .. } => match crate::ops::misfit(&caller, name, input) {
             // An input that doesn't fit the operation: refused saying where and why, and noted,
@@ -2012,6 +2035,18 @@ mod tests {
             }
             assert_eq!(logs.parts.concat(), as_before(steps), "{} steps", steps.len());
             assert_eq!(logs.len, logs.parts.iter().map(String::len).sum::<usize>());
+        }
+    }
+
+    #[test]
+    fn start_latency_registry_answer_matches_direct_assembly_and_caches_size() {
+        for cd in [false, true] {
+            let (val, size) = registry_answer(cd);
+            assert_eq!(size, val.to_string().len());
+            assert_eq!(val.get("registry"), Some(&code::registry_of(&crate::ops::listed(cd))));
+            let (again, again_size) = registry_answer(cd);
+            assert_eq!(val, again);
+            assert_eq!(size, again_size);
         }
     }
 }

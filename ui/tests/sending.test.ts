@@ -120,7 +120,7 @@ await test("a message the agent queues goes from there once its queue (or its su
   }
 });
 
-await test("one refused for good says it failed to send, in the server's words; one refused for now, or parked, stays on its way", async () => {
+await test("one refused for good says it failed to send, in the server's words; one refused for now, or parked, transitions honestly to waiting and retries under the same id", async () => {
   const store = new SessionStore("refused");
   const off = store.subscribe(() => {});
   try {
@@ -135,10 +135,36 @@ await test("one refused for good says it failed to send, in the server's words; 
     await tick();
     assert.deepEqual(shown(store), [
       ["m4", "failed"],
-      ["m5", "sending"],
-      ["m6", "sending"],
+      ["m5", "waiting"],
+      ["m6", "waiting"],
     ]);
     assert.equal(store.get().outgoing[0]?.why, "this session is gone");
+    assert.equal(store.get().outgoing[1]?.why, "the session's machine is not connected");
+    assert.match(store.get().outgoing[2]?.why ?? "", /away/);
+    // Persisted custody is "waiting" with cleared `wait` so reconnect / wake / backoff retries are never blocked.
+    await useHeld.getState().ready();
+    const held5 = (useHeld.getState().held.refused ?? []).find((m) => m.id === "m5");
+    const held6 = (useHeld.getState().held.refused ?? []).find((m) => m.id === "m6");
+    assert.deepEqual([held5?.custody, held5?.wait], ["waiting", undefined]);
+    assert.deepEqual([held6?.custody, held6?.wait], ["waiting", undefined]);
+    // Bounded backoff retries m5 and m6 automatically under their EXACT original ids.
+    const sentBefore = ws.sent.length;
+    await new Promise((r) => setTimeout(r, 650));
+    const retriedIds = ws
+      .said()
+      .slice(sentBefore)
+      .map((f) => f.id)
+      .sort();
+    assert.deepEqual(retriedIds, ["m5", "m6"], "retryable nack and parked ack must retry automatically under the exact same id");
+    // Once confirmed, they transition honestly to "sent".
+    ws.frame({ t: "ack", id: "m5", outcome: "taken" });
+    ws.frame({ t: "ack", id: "m6", outcome: "taken" });
+    await tick();
+    assert.deepEqual(shown(store), [
+      ["m4", "failed"],
+      ["m5", "sent"],
+      ["m6", "sent"],
+    ]);
   } finally {
     off();
   }
@@ -306,6 +332,92 @@ await test("CP-T3.2: a message its inbox refuses as `reused` got there under its
     assert.equal(await store.resend("m20"), false, "nothing to send again");
     await tick();
     assert.equal(ws.sent.length, before, "and nothing went");
+  } finally {
+    off();
+  }
+});
+
+await test("sending-fix B.2: sendMail HTTP fallback transitions honestly to sent when HTTP 200 OK confirms acceptance (and never writes over an unopened WS)", async () => {
+  const realFetch = globalThis.fetch;
+  const httpCalls: { url: string; id: string }[] = [];
+  globalThis.fetch = (async (url: string, init?: RequestInit) => {
+    const body = init?.body ? (JSON.parse(String(init.body)) as { id?: string }) : {};
+    httpCalls.push({ url, id: body.id ?? "" });
+    return new Response(JSON.stringify({ ok: true }), { status: 200 });
+  }) as typeof fetch;
+  const store = new SessionStore("http-fallback");
+  const off = store.subscribe(() => {});
+  try {
+    const ws = Socket.all.at(-1)!;
+    // Socket is TCP-open, but server has NOT sent `{"t":"open"}` yet (`this.opened === false`).
+    ws.open();
+    assert.equal(await send(store, "m-http-1"), true);
+    await tick();
+    assert.equal(ws.sent.length, 0, 'offerMail/sendMail must NOT write over WS before {"t":"open"}');
+    assert.equal(httpCalls.length, 1, "must fall back to durable HTTP command endpoint");
+    assert.deepEqual(shown(store), [["m-http-1", "sent"]], "HTTP 200 OK acceptance must call took() and transition from sending -> sent");
+    assert.equal(store.get().asked.length, 0, "confirmed HTTP send must clear asked");
+  } finally {
+    globalThis.fetch = realFetch;
+    off();
+  }
+});
+
+await test("sending-fix B.3: sendMail does not pre-set wait, and reconnected WS retries offered/waiting mail even when info.admission has a stale epoch", async () => {
+  const store = new SessionStore("stale-epoch-retry");
+  const off = store.subscribe(() => {});
+  try {
+    const ws1 = attach(store);
+    await tick();
+    await send(store, "m-stale-1");
+    await useHeld.getState().ready();
+    const initialHeld = (useHeld.getState().held["stale-epoch-retry"] ?? []).find((m) => m.id === "m-stale-1");
+    assert.equal(initialHeld?.wait, undefined, "sendMail must NOT pre-set wait before transmission");
+    // Drop ws1 and reconnect ws2 where `info.admission` carries a stale epoch (`0`) while `info.epoch` advanced to `2`.
+    ws1.close();
+    store.wake();
+    const ws2 = Socket.all.at(-1)!;
+    assert.notEqual(ws2, ws1);
+    ws2.open();
+    const staleAdmission = { epoch: 0, generation: 1, learning: "bootstrap", target: 1, admitted: 0, bytes: 0, peers: 1 };
+    ws2.frame({ t: "open", info: { id: store.id, status: "idle", epoch: 2, admission: staleAdmission } });
+    ws2.frame({ t: "state", state: { ...idle, epoch: 2, admission: staleAdmission } });
+    ws2.frame({ t: "synced" });
+    await useHeld.getState().ready();
+    await tick();
+    await useHeld.getState().ready();
+    assert.deepEqual(
+      ws2.said().map((f) => [f.t, f.id]),
+      [["cmd", "m-stale-1"]],
+      "connection=true on fresh/reconnected WS must retry even when admission.epoch !== info.epoch",
+    );
+  } finally {
+    off();
+  }
+});
+
+await test("sending-fix B.1: ack pending and nack stale_epoch transition to waiting and settle cleanly on ack", async () => {
+  const store = new SessionStore("pending-retry");
+  const off = store.subscribe(() => {});
+  try {
+    const ws = attach(store);
+    await tick();
+    await send(store, "m-pend-1");
+    await send(store, "m-epoch-1");
+    ws.frame({ t: "ack", id: "m-pend-1", outcome: "pending" });
+    ws.frame({ t: "nack", id: "m-epoch-1", code: "stale_epoch", why: "session moved to epoch 2", again: true });
+    await tick();
+    assert.deepEqual(shown(store), [
+      ["m-pend-1", "waiting"],
+      ["m-epoch-1", "waiting"],
+    ]);
+    // Closing a dead session honestly fails unresolved waiting messages instead of leaving them stuck.
+    ws.frame({ t: "closed" });
+    await tick();
+    assert.deepEqual(shown(store), [
+      ["m-pend-1", "failed"],
+      ["m-epoch-1", "failed"],
+    ]);
   } finally {
     off();
   }

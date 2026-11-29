@@ -704,21 +704,109 @@ pub async fn cd_signed_off(pki: &std::sync::Arc<crate::pki::Pki>, s: statement::
     crate::rt::compute(move || cd_signed(&pki, &s)).await?
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SigningFileStamp {
+    len: u64,
+    modified: Option<std::time::SystemTime>,
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+    #[cfg(unix)]
+    ctime: i64,
+    #[cfg(unix)]
+    ctime_nsec: i64,
+}
+
+fn signing_file_stamp(path: &std::path::Path) -> std::io::Result<SigningFileStamp> {
+    let meta = std::fs::metadata(path)?;
+    #[cfg(unix)]
+    let stamp = {
+        use std::os::unix::fs::MetadataExt as _;
+        SigningFileStamp {
+            len: meta.len(),
+            modified: meta.modified().ok(),
+            dev: meta.dev(),
+            ino: meta.ino(),
+            ctime: meta.ctime(),
+            ctime_nsec: meta.ctime_nsec(),
+        }
+    };
+    #[cfg(not(unix))]
+    let stamp = SigningFileStamp { len: meta.len(), modified: meta.modified().ok() };
+    Ok(stamp)
+}
+
+struct CachedSigningKey {
+    key_stamp: SigningFileStamp,
+    cert_stamp: SigningFileStamp,
+    key: std::sync::Arc<rcgen::KeyPair>,
+    cert_der: std::sync::Arc<Vec<u8>>,
+}
+
+/// Cached parsed signing key + DER certificate per `(pki_dir, kind)`, invalidated on file metadata
+/// change (mtime/size, plus inode/dev/ctime on Unix) so rotation takes effect immediately while
+/// avoiding per-custody PEM disk reads and ASN.1 key parsing.
+static SIGNING_KEY_CACHE: std::sync::LazyLock<parking_lot::Mutex<std::collections::HashMap<(std::path::PathBuf, String), CachedSigningKey>>> =
+    std::sync::LazyLock::new(|| parking_lot::Mutex::new(std::collections::HashMap::new()));
+
+#[cfg(test)]
+static SIGNING_KEY_CACHE_HITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn load_own_signing_key(pki: &crate::pki::Pki, kind: &str) -> anyhow::Result<(std::sync::Arc<rcgen::KeyPair>, std::sync::Arc<Vec<u8>>)> {
+    use anyhow::Context as _;
+    let dir = pki.dir();
+    let key_file = format!("{kind}-signing.key");
+    let cert_file = format!("{kind}-signing.pem");
+    let key_path = dir.join(&key_file);
+    let cert_path = dir.join(&cert_file);
+    let key_stamp = signing_file_stamp(&key_path).with_context(|| format!("kiln's {kind}'s {key_file}"))?;
+    let cert_stamp = signing_file_stamp(&cert_path).with_context(|| format!("kiln's {kind}'s {cert_file}"))?;
+    let cache_key = (dir.to_path_buf(), kind.to_owned());
+    {
+        let cache = SIGNING_KEY_CACHE.lock();
+        if let Some(hit) = cache.get(&cache_key)
+            && hit.key_stamp == key_stamp
+            && hit.cert_stamp == cert_stamp
+        {
+            #[cfg(test)]
+            SIGNING_KEY_CACHE_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return Ok((std::sync::Arc::clone(&hit.key), std::sync::Arc::clone(&hit.cert_der)));
+        }
+    }
+    let key_pem = std::fs::read_to_string(&key_path).with_context(|| format!("kiln's {kind}'s {key_file}"))?;
+    let cert_pem = std::fs::read_to_string(&cert_path).with_context(|| format!("kiln's {kind}'s {cert_file}"))?;
+    let key = std::sync::Arc::new(rcgen::KeyPair::from_pem(&key_pem)?);
+    let cert_der = std::sync::Arc::new(crate::pki::der_of(&cert_pem)?);
+    // Re-stat after read: if a rotation happened mid-read, don't cache mismatched stamps.
+    if let (Ok(after_key), Ok(after_cert)) = (signing_file_stamp(&key_path), signing_file_stamp(&cert_path))
+        && after_key == key_stamp
+        && after_cert == cert_stamp
+    {
+        let mut cache = SIGNING_KEY_CACHE.lock();
+        if cache.len() >= 16 && !cache.contains_key(&cache_key) {
+            cache.clear();
+        }
+        cache.insert(
+            cache_key,
+            CachedSigningKey { key_stamp, cert_stamp, key: std::sync::Arc::clone(&key), cert_der: std::sync::Arc::clone(&cert_der) },
+        );
+    }
+    Ok((key, cert_der))
+}
+
 /// `s` signed as `payload_type` with the key of kiln's own identity `kind` (`server`, `cd`), whose
 /// URI is `by`, its body naming it.
 fn own_signed_as(pki: &crate::pki::Pki, kind: &str, by: &str, payload_type: &str, s: &statement::Statement) -> anyhow::Result<Value> {
-    use anyhow::Context as _;
     use rcgen::SigningKey as _;
-    let read = |f: &str| std::fs::read_to_string(pki.dir().join(f)).with_context(|| format!("kiln's {kind}'s {f}"));
-    let key = rcgen::KeyPair::from_pem(&read(&format!("{kind}-signing.key"))?)?;
-    let cert = read(&format!("{kind}-signing.pem"))?;
+    let (key, cert_der) = load_own_signing_key(pki, kind)?;
     let mut s = s.clone();
     if let Some(o) = s.body.as_object_mut() {
         o.insert("by".into(), Value::String(by.to_owned()));
     }
     let payload = statement::payload(&s)?;
     let signature = key.sign(&statement::to_sign(payload_type, &payload))?;
-    Ok(statement::bundle(payload_type, &payload, &signature, &crate::pki::der_of(&cert)?))
+    Ok(statement::bundle(payload_type, &payload, &signature, &cert_der))
 }
 
 /// A hand-over's word (`command`, a session command's JSON) as kiln's server sends it to runner
@@ -3498,6 +3586,54 @@ mod tests {
                 assert!(plan.iter().any(|p| p.contains("custody_things_name")) && !plan.iter().any(|p| p.contains("SCAN t")), "{plan:?}");
             }
             assert_eq!((plans.2, plans.3), (0, 0), "prepared once, whatever name is bound next");
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn start_latency_own_signing_key_caches_and_reloads_on_rotation() -> anyhow::Result<()> {
+        crate::rt::block_on(async {
+            let dir = tempfile::tempdir()?;
+            let store = Store::in_memory()?;
+            let pki = crate::pki::Pki::open_scratch(&dir.path().join("pki"))?;
+            crate::identities::own_identities(&store, &pki).await?;
+            let stmt = statement::Statement::new(json!({"v": statement::VERSION, "kind": "handed-on"}));
+            let before = SIGNING_KEY_CACHE_HITS.load(std::sync::atomic::Ordering::Relaxed);
+            let first = server_signed(&pki, &stmt)?;
+            let second = server_signed(&pki, &stmt)?;
+            let after = SIGNING_KEY_CACHE_HITS.load(std::sync::atomic::Ordering::Relaxed);
+            assert!(after > before, "second custody signing must hit cached key/cert");
+            assert_eq!(
+                first.pointer("/verificationMaterial/certificate/rawBytes"),
+                second.pointer("/verificationMaterial/certificate/rawBytes"),
+            );
+
+            // Rotate server signing key + cert on disk via atomic replacement and verify immediate reload.
+            let other_dir = tempfile::tempdir()?;
+            let other_store = Store::in_memory()?;
+            let other_pki = crate::pki::Pki::open_scratch(&other_dir.path().join("pki"))?;
+            crate::identities::own_identities(&other_store, &other_pki).await?;
+            let rotated_key = std::fs::read(other_pki.dir().join("server-signing.key"))?;
+            let rotated_cert = std::fs::read(other_pki.dir().join("server-signing.pem"))?;
+            let tmp_key = pki.dir().join("server-signing.key.new");
+            let tmp_cert = pki.dir().join("server-signing.pem.new");
+            std::fs::write(&tmp_key, &rotated_key)?;
+            std::fs::write(&tmp_cert, &rotated_cert)?;
+            std::fs::rename(&tmp_key, pki.dir().join("server-signing.key"))?;
+            std::fs::rename(&tmp_cert, pki.dir().join("server-signing.pem"))?;
+            #[cfg(windows)]
+            {
+                let bumped = std::time::SystemTime::now() + std::time::Duration::from_secs(2);
+                let _ = std::fs::File::options().write(true).open(pki.dir().join("server-signing.key")).and_then(|f| f.set_modified(bumped));
+                let _ = std::fs::File::options().write(true).open(pki.dir().join("server-signing.pem")).and_then(|f| f.set_modified(bumped));
+            }
+
+            let third = server_signed(&pki, &stmt)?;
+            assert_ne!(
+                first.pointer("/verificationMaterial/certificate/rawBytes"),
+                third.pointer("/verificationMaterial/certificate/rawBytes"),
+                "rotated key/cert must immediately bypass stale cache entry"
+            );
             Ok(())
         })
     }

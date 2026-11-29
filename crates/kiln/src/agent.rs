@@ -2005,10 +2005,27 @@ pub(crate) async fn journal_session_update(mgr: &Arc<crate::convo::raft::Manager
     }
     let (store, id, manager) = (store.clone(), id.clone(), mgr.clone());
     if founding {
-        // A founder that dies immediately after Start must leave the state and opening prompt
-        // together. The session's normal inbox handles the first prompt, including provider-flight fencing.
-        let state = session.core.lock().state.clone();
-        rows.extend(crate::convo::rows::of(&id, &Update::State { state: Box::new(state) }, now));
+        // A founder that dies immediately after Start must leave info, meta, state, changes, and
+        // opening prompt together in ONE founding commit (collapsing 4 serial commits & custody
+        // records into 1). The session's normal inbox handles the first prompt, including provider-flight fencing.
+        let (meta, state, changes) = {
+            let core = session.core.lock();
+            (core.meta.clone(), core.state.clone(), core.changes())
+        };
+        if let Some(crate::convo::rows::Row::Session { meta: m, state: st, changes: ch, epoch: ep, .. }) = rows.first_mut() {
+            *m = serde_json::to_string(&meta).ok();
+            *st = serde_json::to_string(&state).ok();
+            *ep = Some(state.epoch);
+            if !changes.is_empty() {
+                *ch = serde_json::to_string(&changes).ok();
+            }
+        } else {
+            rows.extend(crate::convo::rows::of(&id, &Update::Meta { meta: Box::new(meta) }, now));
+            rows.extend(crate::convo::rows::of(&id, &Update::State { state: Box::new(state) }, now));
+            if !changes.is_empty() {
+                rows.extend(crate::convo::rows::of(&id, &Update::Changes { files: changes }, now));
+            }
+        }
         let opening = {
             let spec = session.spec.lock();
             match spec.prompt.as_ref().filter(|p| !p.trim().is_empty()) {
