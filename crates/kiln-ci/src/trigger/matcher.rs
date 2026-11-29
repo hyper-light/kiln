@@ -22,8 +22,30 @@ pub fn default_types(event: &str) -> Option<&'static [&'static str]> {
 
 /// Whether `wf` runs for `e`; `Err` says why not.
 pub fn matches(wf: &Workflow, e: &Event) -> Result<(), String> {
+    matches_manual(wf, e, false)
+}
+
+/// Whether `wf` runs for `e`, optionally allowing implicit manual dispatch (`workflow_dispatch`)
+/// on workflows that only declare push/PR/other triggers without mutating their GHA AST
+/// (Bugbash #5).
+///
+/// With `allow_implicit == false`, this is identical to [`matches`]. With
+/// `allow_implicit == true` and `e.name == "workflow_dispatch"`, a workflow lacking an explicit
+/// `workflow_dispatch` trigger still matches cleanly as long as it has jobs and is not a
+/// reusable-only (`workflow_call`-only) workflow.
+pub fn matches_manual(wf: &Workflow, e: &Event, allow_implicit: bool) -> Result<(), String> {
     let triggers: Vec<&Trigger> = wf.on.iter().filter(|t| t.event == e.name).collect();
     if triggers.is_empty() {
+        if allow_implicit && e.name == "workflow_dispatch" {
+            let reusable_only = !wf.on.is_empty() && wf.on.iter().all(|t| t.event == "workflow_call");
+            if reusable_only {
+                return Err("it is a reusable-only (`workflow_call`) workflow and doesn't run on `workflow_dispatch`".into());
+            }
+            if wf.jobs.is_empty() {
+                return Err("it has no jobs to run on `workflow_dispatch`".into());
+            }
+            return Ok(());
+        }
         return Err(format!("it doesn't run on `{}`", e.name));
     }
     if skip::applies(&e.name, wf.honour_skip_ci) && e.message.as_deref().is_some_and(skip::asks_to_skip) {
@@ -508,5 +530,44 @@ mod tests {
         let hook = |id: &str, action: &str| Event { name: "webhook".into(), payload: serde_json::json!({"action": action, "kiln": {"hook": {"id": id}}}), ..Event::default() };
         assert!(matches(&w, &hook("h1", "opened")).is_ok());
         assert!(matches(&w, &hook("h2", "opened")).is_err() && matches(&w, &hook("h1", "closed")).is_err());
+    }
+
+    /// Bugbash #5 / CI-W1-C: `matches_manual(..., true)` allows manual `workflow_dispatch` on
+    /// push/PR-only GHA workflows without mutating the GHA AST, while strict `matches(...)` and
+    /// `matches_manual(..., false)` remain unchanged and reusable-only / non-dispatch events stay
+    /// rejected.
+    #[test]
+    fn bugbash5_matches_manual_allows_implicit_dispatch_while_matches_stays_strict() {
+        let dispatch = Event { name: "workflow_dispatch".into(), git_ref: "refs/heads/main".into(), message: Some("feat [skip ci]".into()), ..Event::default() };
+
+        // Push-only GHA workflow: AST stays push-only, strict matches rejects dispatch,
+        // matches_manual(..., true) succeeds.
+        let push_only = wf("  push:\n    branches: [main]", Dialect::Gha);
+        assert_eq!(push_only.on.iter().map(|t| t.event.as_str()).collect::<Vec<_>>(), vec!["push"], "GHA AST is never mutated");
+        assert!(matches(&push_only, &dispatch).is_err_and(|e| e.contains("doesn't run on `workflow_dispatch`")));
+        assert!(matches_manual(&push_only, &dispatch, false).is_err());
+        assert!(matches_manual(&push_only, &dispatch, true).is_ok());
+
+        // PR-only and push+PR GHA workflows also match implicit manual dispatch cleanly.
+        let pr_only = wf("  pull_request:\n    branches: [main]", Dialect::Gha);
+        assert!(matches(&pr_only, &dispatch).is_err());
+        assert!(matches_manual(&pr_only, &dispatch, true).is_ok());
+        // Non-`workflow_dispatch` events never get implicit bypass even when allow_implicit == true.
+        assert!(matches_manual(&pr_only, &push("refs/heads/main", None), true).is_err_and(|e| e.contains("doesn't run on `push`")));
+
+        // Explicit `workflow_dispatch` workflow works identically under both.
+        let explicit = wf("  push:\n  workflow_dispatch:", Dialect::Gha);
+        assert!(matches(&explicit, &dispatch).is_ok());
+        assert!(matches_manual(&explicit, &dispatch, false).is_ok());
+        assert!(matches_manual(&explicit, &dispatch, true).is_ok());
+
+        // Reusable-only (`workflow_call`) workflow is NOT runnable standalone via manual dispatch.
+        let reusable = wf("  workflow_call:", Dialect::Gha);
+        assert!(matches_manual(&reusable, &dispatch, true).is_err_and(|e| e.contains("workflow_call")));
+
+        // Empty workflow with no jobs cannot be implicitly dispatched.
+        let mut empty = push_only;
+        empty.jobs.clear();
+        assert!(matches_manual(&empty, &dispatch, true).is_err_and(|e| e.contains("no jobs")));
     }
 }

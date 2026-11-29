@@ -25,6 +25,7 @@ use std::collections::{BTreeMap, VecDeque};
 
 use serde::{Deserialize, Serialize};
 
+use super::eclass::TrustDomain;
 use super::trust::Domain;
 
 /// How long a lease lives past its last renewal: a runner renews every quarter of it.
@@ -68,9 +69,27 @@ pub struct Lease {
     pub id: String,
     pub key: String,
     pub domain: Domain,
+    /// Optional scoped [`TrustDomain`] label (`trusted:<branch>`, `pr:<id>`, …) for AD-2
+    /// branch/PR isolation; omitted for unscoped [`Flight::ask`] callers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<String>,
     pub holder: Holder,
     pub since: i64,
     pub renewed: i64,
+}
+
+/// Event-driven wakeup emitted when an in-flight lease ends (AD-2): names the next queued
+/// same-domain waiter (if the predecessor failed) and every waiter/reader to notify immediately
+/// without polling.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Wakeup {
+    pub key: String,
+    pub domain: Domain,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<String>,
+    pub next_executor: Option<Holder>,
+    pub queued: Vec<Holder>,
+    pub readers: Vec<Holder>,
 }
 
 /// What an ask gets.
@@ -105,7 +124,7 @@ impl Slot {
 /// The table of steps in flight.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Flight {
-    slots: BTreeMap<(String, Domain), Slot>,
+    slots: BTreeMap<(String, Domain, Option<String>), Slot>,
     /// Leases made, for their ids.
     seq: u64,
 }
@@ -120,7 +139,7 @@ impl Flight {
         if let Some(n) = lease.id.rsplit('-').next().and_then(|n| n.parse::<u64>().ok()) {
             self.seq = self.seq.max(n);
         }
-        let slot = self.slots.entry((lease.key.clone(), lease.domain.clone())).or_default();
+        let slot = self.slots.entry((lease.key.clone(), lease.domain.clone(), lease.scope.clone())).or_default();
         slot.lease = Some(lease);
     }
 
@@ -141,7 +160,7 @@ impl Flight {
             return Answer::Alone;
         }
         // Its own domain first: a lease it holds, or one another holds.
-        let own = (key.to_owned(), domain.clone());
+        let own = (key.to_owned(), domain.clone(), None);
         if let Some(slot) = self.slots.get_mut(&own)
             && let Some(l) = &slot.lease
         {
@@ -153,11 +172,11 @@ impl Flight {
             return Answer::Wait { holder, domain: domain.clone(), since, ahead, turn: false };
         }
         // Then an execution of a domain above it that it may read.
-        let above: Option<(String, Domain)> = self
+        let above: Option<(String, Domain, Option<String>)> = self
             .slots
             .iter()
-            .filter(|((k, d), s)| k == key && d != domain && s.lease.is_some() && domain.may_read(d))
-            .max_by_key(|((_, d), _)| d.clone() == Domain::Trusted)
+            .filter(|((k, d, s), slot)| k == key && s.is_none() && d != domain && slot.lease.is_some() && domain.may_read(d))
+            .max_by_key(|((_, d, _), _)| d.clone() == Domain::Trusted)
             .map(|(k, _)| k.clone());
         if let Some(at) = above
             && let Some(slot) = self.slots.get_mut(&at)
@@ -189,7 +208,81 @@ impl Flight {
                 }
                 self.seq += 1;
                 let id = format!("lease-{}", self.seq);
-                slot.lease = Some(Lease { id: id.clone(), key: key.to_owned(), domain: domain.clone(), holder: who.clone(), since: now, renewed: now });
+                slot.lease = Some(Lease { id: id.clone(), key: key.to_owned(), domain: domain.clone(), scope: None, holder: who.clone(), since: now, renewed: now });
+                Answer::Execute { lease: id }
+            }
+        }
+    }
+
+    /// Scoped single-flight ask enforcing [`TrustDomain`] (`trusted:<branch>` vs `pr:<id>`)
+    /// isolation (AD-2, W24-R21, W28-R74): untrusted PR legs may wait on an in-flight trusted
+    /// execution of the same key, while trusted legs never wait on untrusted PRs and distinct PRs
+    /// or branches never coalesce leases. Protected legs always run [`Answer::Alone`].
+    pub fn ask_scoped(&mut self, key: &str, trust: &TrustDomain, who: &Holder, now: i64) -> Answer {
+        self.expire(now);
+        let base = trust.base();
+        if base.needs_two_runners() {
+            return Answer::Alone;
+        }
+        let scope_label = trust.label();
+        let own = (key.to_owned(), base.clone(), Some(scope_label.clone()));
+        if let Some(slot) = self.slots.get_mut(&own)
+            && let Some(l) = &slot.lease
+        {
+            if l.holder.same(who) {
+                return Answer::Execute { lease: l.id.clone() };
+            }
+            let (holder, since) = (l.holder.clone(), l.since);
+            let ahead = Self::queue_up(&mut slot.queue, who, now);
+            return Answer::Wait { holder, domain: base, since, ahead, turn: false };
+        }
+        // Check if a strictly readable higher-trust execution of `key` is already in flight.
+        let above: Option<(String, Domain, Option<String>)> = self
+            .slots
+            .iter()
+            .filter(|((k, d, s), slot)| {
+                if k != key || slot.lease.is_none() || (d == &base && s.as_deref() == Some(scope_label.as_str())) {
+                    return false;
+                }
+                let writer = s.as_deref().and_then(|lbl| TrustDomain::parse(lbl).ok()).unwrap_or_else(|| match d {
+                    Domain::Protected => TrustDomain::Protected,
+                    Domain::Trusted => TrustDomain::Trusted(String::new()),
+                    Domain::Untrusted => TrustDomain::Untrusted(String::new()),
+                    Domain::Person(p) => TrustDomain::Person(p.clone()),
+                });
+                trust.may_read_eclass(&writer)
+            })
+            .max_by_key(|((_, d, _), _)| d.clone() == Domain::Trusted)
+            .map(|(k, _)| k.clone());
+        if let Some(at) = above
+            && let Some(slot) = self.slots.get_mut(&at)
+            && let Some(l) = &slot.lease
+        {
+            let (holder, since) = (l.holder.clone(), l.since);
+            match slot.readers.iter_mut().find(|(h, _)| h.same(who)) {
+                Some(r) => r.1 = now,
+                None => slot.readers.push((who.clone(), now)),
+            }
+            let ahead = self.slots.get(&own).and_then(|s| s.queue.iter().position(|(h, _)| h.same(who))).unwrap_or(0);
+            return Answer::Wait { holder, domain: at.1, since, ahead, turn: false };
+        }
+        let slot = self.slots.entry(own).or_default();
+        if let Some(r) = slot.readers.iter().position(|(h, _)| h.same(who)) {
+            slot.readers.remove(r);
+        }
+        match slot.queue.front() {
+            Some((first, _)) if !first.same(who) => {
+                let first = first.clone();
+                let ahead = Self::queue_up(&mut slot.queue, who, now);
+                Answer::Wait { holder: first, domain: base, since: now, ahead, turn: true }
+            }
+            _ => {
+                if slot.queue.front().is_some_and(|(h, _)| h.same(who)) {
+                    slot.queue.pop_front();
+                }
+                self.seq += 1;
+                let id = format!("lease-{}", self.seq);
+                slot.lease = Some(Lease { id: id.clone(), key: key.to_owned(), domain: base, scope: Some(scope_label), holder: who.clone(), since: now, renewed: now });
                 Answer::Execute { lease: id }
             }
         }
@@ -226,10 +319,23 @@ impl Flight {
     /// The holder of `lease` is done with it, however its step ended (a success recorded first):
     /// the lease it let go, if it held one.
     pub fn end(&mut self, lease: &str, now: i64) -> Option<Lease> {
-        let slot = self.slots.values_mut().find(|s| s.lease.as_ref().is_some_and(|l| l.id == lease))?;
-        let gone = slot.lease.take();
+        self.end_and_wake(lease, now).map(|(gone, _)| gone)
+    }
+
+    /// Event-driven release of `lease` (AD-2): drops the lease, prunes expired waiters, and
+    /// returns both the released [`Lease`] and the exact [`Wakeup`] describing every queued waiter
+    /// and cross-domain reader to notify immediately (eliminating polling loops).
+    pub fn end_and_wake(&mut self, lease: &str, now: i64) -> Option<(Lease, Wakeup)> {
+        let key_slot = self.slots.iter().find(|(_, s)| s.lease.as_ref().is_some_and(|l| l.id == lease)).map(|(k, _)| k.clone())?;
+        let gone = self.slots.get_mut(&key_slot)?.lease.take()?;
         self.expire(now);
-        gone
+        let (queued, readers) = match self.slots.get(&key_slot) {
+            Some(slot) => (slot.queue.iter().map(|(h, _)| h.clone()).collect::<Vec<_>>(), slot.readers.iter().map(|(h, _)| h.clone()).collect::<Vec<_>>()),
+            None => (Vec::new(), Vec::new()),
+        };
+        let next_executor = queued.first().cloned();
+        let wakeup = Wakeup { key: gone.key.clone(), domain: gone.domain.clone(), scope: gone.scope.clone(), next_executor, queued, readers };
+        Some((gone, wakeup))
     }
 
     /// `who` stopped waiting or executing (its leg ended): it leaves every queue, and lets go any
@@ -480,5 +586,42 @@ mod tests {
             assert!(!lease.is_empty(), "{leg}: {mine:?}");
             f.end(&lease, 22 + n as i64);
         }
+    }
+
+    /// AD-2 / CI-W1-C: scoped single-flight enforces `TrustDomain` (`Trusted(branch)` vs
+    /// `Untrusted(pr)`) isolation and emits event-driven [`Wakeup`]s on lease completion.
+    #[test]
+    fn ad2_scoped_flight_isolation_and_event_driven_wakeup() -> Result<(), String> {
+        let main = TrustDomain::trusted("main")?;
+        let feat = TrustDomain::trusted("feat")?;
+        let pr42 = TrustDomain::untrusted("42")?;
+        let pr43 = TrustDomain::untrusted("43")?;
+
+        let mut f = Flight::new();
+        let l_main = lease_of(&f.ask_scoped("k", &main, &who("main-1", 0), 0)).ok_or("main lease")?;
+        // Same branch queues behind main-1.
+        let main2 = f.ask_scoped("k", &main, &who("main-2", 0), 10);
+        assert!(matches!(&main2, Answer::Wait { holder, ahead: 0, .. } if holder.leg == "main-1"));
+        // Untrusted PR waits on trusted:main (reads go down only).
+        let pr43_wait = f.ask_scoped("k", &pr43, &who("pr43-1", 0), 20);
+        assert!(matches!(&pr43_wait, Answer::Wait { domain: Domain::Trusted, holder, .. } if holder.leg == "main-1"));
+        // Distinct trusted branch does not share main's execution.
+        assert!(lease_of(&f.ask_scoped("k", &feat, &who("feat-1", 0), 30)).is_some());
+        // Protected never shares.
+        assert_eq!(f.ask_scoped("k", &TrustDomain::Protected, &who("prot", 0), 35), Answer::Alone);
+
+        // Event-driven wakeup names both the next same-branch waiter and the waiting PR reader.
+        let (gone, wake) = f.end_and_wake(&l_main, 40).ok_or("wakeup")?;
+        assert_eq!(gone.scope.as_deref(), Some("trusted:main"));
+        assert_eq!(wake.next_executor.as_ref().map(|h| h.leg.as_str()), Some("main-2"));
+        assert_eq!(wake.queued.iter().map(|h| h.leg.as_str()).collect::<Vec<_>>(), vec!["main-2"]);
+        assert_eq!(wake.readers.iter().map(|h| h.leg.as_str()).collect::<Vec<_>>(), vec!["pr43-1"]);
+
+        // Distinct PRs never share leases, and trusted never waits on an untrusted PR.
+        let mut g = Flight::new();
+        assert!(lease_of(&g.ask_scoped("k", &pr42, &who("pr42-1", 0), 0)).is_some());
+        assert!(lease_of(&g.ask_scoped("k", &pr43, &who("pr43-1", 0), 1)).is_some(), "distinct PRs stay isolated");
+        assert!(lease_of(&g.ask_scoped("k", &main, &who("main-1", 0), 2)).is_some(), "trusted never waits on untrusted PR");
+        Ok(())
     }
 }

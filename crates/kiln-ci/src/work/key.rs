@@ -98,6 +98,115 @@ pub enum Read {
 /// What a unit read, path by path (R04).
 pub type PathSet = BTreeMap<String, Read>;
 
+/// What a unit was seen to write at one path through Slates VFS tracing (AD-2, W24-R04): captures
+/// every created, modified, or removed path — including `.gitignore`d outputs that `git status`
+/// never sees.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Write {
+    /// A file written, by its post-execution content digest.
+    File(String),
+    /// A folder created or mutated, by its post-execution listing digest.
+    Dir(String),
+    /// A path removed by the unit.
+    Removed,
+}
+
+/// What a unit wrote, path by path (AD-2).
+pub type WriteSet = BTreeMap<String, Write>;
+
+/// Exact read/write pathsets observed by Slates VFS during a unit's execution (AD-2, W24-R04):
+/// pure deterministic data with zero `.gitignore` blindspots.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct VfsTrace {
+    /// Pre-execution state of every path read or probed (including `.gitignore`d files).
+    pub reads: PathSet,
+    /// Post-execution state of every path written, created, or removed (including `.gitignore`d
+    /// outputs).
+    pub writes: WriteSet,
+}
+
+impl VfsTrace {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Normalizes a VFS-observed path into canonical `/`-separated form without leading `./` or
+    /// duplicate slashes.
+    pub fn normalize_path(path: &str) -> String {
+        let trimmed = path.trim();
+        let leading_slash = trimmed.starts_with('/');
+        let mut parts: Vec<&str> = Vec::new();
+        for seg in trimmed.split('/') {
+            if seg.is_empty() || seg == "." {
+                continue;
+            }
+            parts.push(seg);
+        }
+        if parts.is_empty() {
+            return if leading_slash { "/".to_owned() } else { ".".to_owned() };
+        }
+        let joined = parts.join("/");
+        if leading_slash { format!("/{joined}") } else { joined }
+    }
+
+    /// Records a pre-execution read observation. If the path was already created/written earlier
+    /// within the same unit (and never previously read), the self-produced read is not recorded as
+    /// an external input; if read twice, the first pre-execution observation stands.
+    pub fn record_read(&mut self, path: impl AsRef<str>, read: Read) {
+        let p = Self::normalize_path(path.as_ref());
+        if self.writes.contains_key(&p) {
+            return;
+        }
+        self.reads.entry(p).or_insert(read);
+    }
+
+    /// Records a post-execution write observation (creating, modifying, or removing a path).
+    pub fn record_write(&mut self, path: impl AsRef<str>, write: Write) {
+        let p = Self::normalize_path(path.as_ref());
+        self.writes.insert(p, write);
+    }
+
+    /// Merges a sequential downstream trace `other` into `self`: reads of paths already written by
+    /// `self` stay internal, external reads keep their first observation, and writes take `other`'s
+    /// final post-execution state.
+    pub fn merge(&mut self, other: VfsTrace) {
+        for (p, r) in other.reads {
+            if !self.writes.contains_key(&p) {
+                self.reads.entry(p).or_insert(r);
+            }
+        }
+        for (p, w) in other.writes {
+            self.writes.insert(p, w);
+        }
+    }
+
+    /// Re-probes every observed read path (including `.gitignore`d files) against `now` for phase-2
+    /// strong-key lookup.
+    pub fn reprobe_reads(&self, now: &dyn Fn(&str) -> Read) -> PathSet {
+        self.reads.keys().map(|p| (p.clone(), now(p))).collect()
+    }
+
+    /// Whether every path this trace read still holds the exact digest/state in `now`.
+    pub fn reads_still_match(&self, now: &dyn Fn(&str) -> Read) -> bool {
+        self.reprobe_reads(now) == self.reads
+    }
+
+    /// Canonical `sha256:<hex>` digest over every written/removed path (including `.gitignore`d
+    /// outputs), suitable for output-digest early cutoff (W24-R03, AD-2).
+    pub fn writes_digest(&self) -> String {
+        let mut e = Enc::new("vfs-writes", "");
+        e.writes(1, &self.writes);
+        format!("sha256:{}", e.finish().hex())
+    }
+
+    /// Every path touched (read or written), ignoring `.gitignore`.
+    pub fn all_paths(&self) -> BTreeSet<String> {
+        self.reads.keys().chain(self.writes.keys()).cloned().collect()
+    }
+}
+
 /// A fingerprint.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Key(pub [u8; 32]);
@@ -166,6 +275,44 @@ impl Enc {
         }
     }
 
+    fn reads(&mut self, tag: u8, read: &PathSet) {
+        self.tag(tag);
+        self.len(read.len());
+        for (path, r) in read {
+            self.str(path);
+            match r {
+                Read::File(d) => {
+                    self.tag(1);
+                    self.str(d);
+                }
+                Read::Dir(d) => {
+                    self.tag(2);
+                    self.str(d);
+                }
+                Read::Absent => self.tag(3),
+            }
+        }
+    }
+
+    fn writes(&mut self, tag: u8, writes: &WriteSet) {
+        self.tag(tag);
+        self.len(writes.len());
+        for (path, w) in writes {
+            self.str(path);
+            match w {
+                Write::File(d) => {
+                    self.tag(1);
+                    self.str(d);
+                }
+                Write::Dir(d) => {
+                    self.tag(2);
+                    self.str(d);
+                }
+                Write::Removed => self.tag(3),
+            }
+        }
+    }
+
     fn finish(self) -> Key {
         Key(self.0.finalize().into())
     }
@@ -213,6 +360,24 @@ pub fn strong(weak: &Key, read: &PathSet) -> Key {
         }
     }
     e.finish()
+}
+
+/// A unit's Slates VFS strong key (AD-2, W24-R04): its weak key plus the exact observed read and
+/// write pathsets from Slates VFS tracing, eliminating `.gitignore` blindspots. Any mutation to an
+/// observed `.gitignore`d input or output changes this key deterministically.
+pub fn strong_vfs(weak: &Key, trace: &VfsTrace) -> Key {
+    let mut e = Enc::new("strong-vfs", "");
+    e.0.update(weak.0);
+    e.reads(1, &trace.reads);
+    e.writes(2, &trace.writes);
+    e.finish()
+}
+
+/// Phase-2 strong lookup key for a recorded [`VfsTrace`]: re-probes every observed read path
+/// (including `.gitignore`d files) against `now` and hashes `(weak, current_reads)` with [`strong`].
+pub fn strong_reads(weak: &Key, trace: &VfsTrace, now: &dyn Fn(&str) -> Read) -> Key {
+    let reprobed = trace.reprobe_reads(now);
+    strong(weak, &reprobed)
 }
 
 /// Whether a variable is one kiln sets per run (its ids, attempts, tokens, paths), which a key
@@ -429,5 +594,85 @@ mod tests {
         let leg = Unit { kind: Kind::Leg, ..plan.clone() };
         assert_ne!(weak(&plan), weak(&leg));
         assert_eq!(serde_json::to_string(&Kind::Plan).ok().as_deref(), Some("\"plan\""));
+    }
+
+    /// AD-2 / CI-W1-C: Slates VFS observed read/write pathsets eliminate `.gitignore` blindspots:
+    /// mutating a `.gitignore`d input or output always invalidates the strong key, self-produced
+    /// writes do not pollute external reads, and two-phase lookup re-probes `.gitignore`d paths.
+    #[test]
+    fn ad2_slates_vfs_gitignored_path_invalidates_strong_key() -> Result<(), serde_json::Error> {
+        let u = Unit {
+            kind: Kind::Step,
+            definition: "cargo build".into(),
+            secrets: BTreeSet::new(),
+            env: BTreeMap::new(),
+            platform: Platform { os: "linux".into(), arch: "amd64".into(), ..Platform::default() },
+            inputs: BTreeMap::from([("src/lib.rs".into(), "tree:1".into())]),
+            upstream: BTreeMap::new(),
+            trust: "trusted:main".into(),
+        };
+        let w = weak(&u);
+        let mut t1 = VfsTrace::new();
+        t1.record_read("./src/lib.rs", Read::File("sha256:src1".into()));
+        // `.gitignore`d generated codegen file read by the step (invisible to `git status`).
+        t1.record_read("target/codegen/.gitignored_schema.rs", Read::File("sha256:gen1".into()));
+        t1.record_read(".env.local", Read::Absent);
+        // `.gitignore`d output written by the step.
+        t1.record_write("./dist/.gitignored_bundle.js", Write::File("sha256:out1".into()));
+        // Reading back its own freshly written output must not register as an external input read.
+        t1.record_read("dist/.gitignored_bundle.js", Read::File("sha256:out1".into()));
+        assert!(!t1.reads.contains_key("dist/.gitignored_bundle.js"));
+        assert!(t1.reads.contains_key("src/lib.rs"));
+
+        let k1 = strong_vfs(&w, &t1);
+        assert_ne!(k1, w, "strong-vfs is its own domain");
+        assert_ne!(k1, strong(&w, &t1.reads), "strong-vfs separates reads+writes from reads-only");
+
+        // Mutating the `.gitignore`d input file invalidates the strong key (0 stale hits).
+        let mut t_in = t1.clone();
+        t_in.reads.insert("target/codegen/.gitignored_schema.rs".into(), Read::File("sha256:gen2".into()));
+        assert_ne!(k1, strong_vfs(&w, &t_in), "mutated .gitignore'd input must invalidate strong key");
+
+        // Creating a previously absent `.gitignore`d probe (`.env.local`) invalidates the strong key.
+        let mut t_env = t1.clone();
+        t_env.reads.insert(".env.local".into(), Read::File("sha256:secret-override".into()));
+        assert_ne!(k1, strong_vfs(&w, &t_env), "newly present .gitignore'd probe must invalidate strong key");
+
+        // Mutating a `.gitignore`d output changes both `strong_vfs` and `writes_digest`.
+        let mut t_out = t1.clone();
+        t_out.record_write("dist/.gitignored_bundle.js", Write::File("sha256:out2".into()));
+        assert_ne!(k1, strong_vfs(&w, &t_out), "mutated .gitignore'd output must invalidate strong key");
+        assert_ne!(t1.writes_digest(), t_out.writes_digest());
+
+        // Phase-2 lookup re-probes `.gitignore`d read paths against the live workspace state.
+        let unchanged = |p: &str| t1.reads.get(p).cloned().unwrap_or(Read::Absent);
+        assert!(t1.reads_still_match(&unchanged));
+        assert_eq!(strong_reads(&w, &t1, &unchanged), strong(&w, &t1.reads));
+
+        let mutated = |p: &str| {
+            if p == "target/codegen/.gitignored_schema.rs" {
+                Read::File("sha256:gen2".into())
+            } else {
+                t1.reads.get(p).cloned().unwrap_or(Read::Absent)
+            }
+        };
+        assert!(!t1.reads_still_match(&mutated));
+        assert_ne!(strong_reads(&w, &t1, &mutated), strong_reads(&w, &t1, &unchanged));
+
+        // Sequential merge keeps earlier external reads and drops reads of earlier writes.
+        let mut downstream = VfsTrace::new();
+        downstream.record_read("dist/.gitignored_bundle.js", Read::File("sha256:out1".into()));
+        downstream.record_read("target/codegen/.extra_ignored", Read::File("sha256:extra".into()));
+        downstream.record_write("dist/final.tar", Write::File("sha256:final".into()));
+        let mut merged = t1.clone();
+        merged.merge(downstream);
+        assert!(!merged.reads.contains_key("dist/.gitignored_bundle.js"));
+        assert!(merged.reads.contains_key("target/codegen/.extra_ignored"));
+        assert!(merged.writes.contains_key("dist/final.tar"));
+
+        // JSON round-trip preserves exact strong key.
+        let back: VfsTrace = serde_json::from_str(&serde_json::to_string(&t1)?)?;
+        assert_eq!(strong_vfs(&w, &back), k1);
+        Ok(())
     }
 }

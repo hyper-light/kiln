@@ -35,13 +35,182 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 
 use super::key::{self, Key, Kind, Unit};
+use super::trust::Domain;
+use super::verify::Verdict;
 
-/// Whether lookups in `reader`'s trust domain may use what `writer`'s wrote (W24-R21): a domain's
-/// own entries, and for untrusted and person scopes trusted ones too. Trusted reads only trusted.
-/// Protected reads only protected: the trusted results a protected unit may take are those two
-/// runners produced alike (Decision 4), which a class doesn't show.
+fn valid_scope_id(id: &str) -> bool {
+    !id.is_empty() && id.chars().all(|c| !c.is_control() && !c.is_whitespace() && c != '|')
+}
+
+/// Scoped trust domain for e-classes, single-flight, and transactional CoW caches (AD-2, W24-R21):
+/// refines [`super::trust::Domain`] with branch and pull-request partitioning (`trusted:<branch>`
+/// vs `pr:<id>`). Untrusted PR legs may read trusted entries via throwaway clones and can NEVER
+/// write back into trusted domains.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub enum TrustDomain {
+    /// Protected release/deploy domain (`protected`).
+    Protected,
+    /// Trusted branch domain (`trusted:<branch>`, or global `trusted` when branch is empty).
+    Trusted(String),
+    /// Untrusted pull-request / fork domain (`pr:<id>`, or global `untrusted` when id is empty).
+    Untrusted(String),
+    /// One person's own agent/local domain (`person:<id>`).
+    Person(String),
+}
+
+impl TrustDomain {
+    /// Constructs a trusted branch domain (`trusted:<branch>`, or global `trusted` if empty).
+    pub fn trusted(branch: impl Into<String>) -> Result<Self, String> {
+        let b = branch.into();
+        if !b.is_empty() && !valid_scope_id(&b) {
+            return Err(format!("`trusted:{b}`: branch name cannot contain spaces, controls or `|`"));
+        }
+        Ok(TrustDomain::Trusted(b))
+    }
+
+    /// Constructs an untrusted PR/fork domain (`pr:<id>`, or global `untrusted` if empty).
+    pub fn untrusted(pr: impl Into<String>) -> Result<Self, String> {
+        let id = pr.into();
+        if !id.is_empty() && !valid_scope_id(&id) {
+            return Err(format!("`pr:{id}`: PR id cannot contain spaces, controls or `|`"));
+        }
+        Ok(TrustDomain::Untrusted(id))
+    }
+
+    /// Constructs a person's domain (`person:<id>`), reusing [`Domain::parse`].
+    pub fn person(id: impl Into<String>) -> Result<Self, String> {
+        let id = id.into();
+        match Domain::parse(&format!("person:{id}"))? {
+            Domain::Person(p) => Ok(TrustDomain::Person(p)),
+            _ => Err(format!("`person:{id}`: invalid person domain")),
+        }
+    }
+
+    /// Parses `protected`, `trusted`, `trusted:<branch>`, `untrusted`, `pr:<id>`, or `person:<id>`.
+    pub fn parse(s: &str) -> Result<Self, String> {
+        match s {
+            "protected" => Ok(TrustDomain::Protected),
+            "trusted" => Ok(TrustDomain::Trusted(String::new())),
+            "untrusted" => Ok(TrustDomain::Untrusted(String::new())),
+            _ => {
+                if let Some(branch) = s.strip_prefix("trusted:") {
+                    if valid_scope_id(branch) {
+                        return Ok(TrustDomain::Trusted(branch.to_owned()));
+                    }
+                    return Err(format!("`{s}`: a trusted branch domain is `trusted:<branch>` without spaces or `|`"));
+                }
+                if let Some(pr) = s.strip_prefix("pr:") {
+                    if valid_scope_id(pr) {
+                        return Ok(TrustDomain::Untrusted(pr.to_owned()));
+                    }
+                    return Err(format!("`{s}`: an untrusted PR domain is `pr:<id>` without spaces or `|`"));
+                }
+                match Domain::parse(s)? {
+                    Domain::Person(id) => Ok(TrustDomain::Person(id)),
+                    Domain::Protected => Ok(TrustDomain::Protected),
+                    Domain::Trusted => Ok(TrustDomain::Trusted(String::new())),
+                    Domain::Untrusted => Ok(TrustDomain::Untrusted(String::new())),
+                }
+            }
+        }
+    }
+
+    /// Maps this scoped domain onto [`super::trust::Domain`], reusing W24-R21's base trust lattice.
+    pub fn base(&self) -> Domain {
+        match self {
+            TrustDomain::Protected => Domain::Protected,
+            TrustDomain::Trusted(_) => Domain::Trusted,
+            TrustDomain::Untrusted(_) => Domain::Untrusted,
+            TrustDomain::Person(id) => Domain::Person(id.clone()),
+        }
+    }
+
+    /// Canonical string representation (`trusted:main`, `pr:43`, `protected`, `person:ada`, …).
+    pub fn label(&self) -> String {
+        match self {
+            TrustDomain::Protected => "protected".to_owned(),
+            TrustDomain::Trusted(b) if b.is_empty() => "trusted".to_owned(),
+            TrustDomain::Trusted(b) => format!("trusted:{b}"),
+            TrustDomain::Untrusted(pr) if pr.is_empty() => "untrusted".to_owned(),
+            TrustDomain::Untrusted(pr) => format!("pr:{pr}"),
+            TrustDomain::Person(id) => format!("person:{id}"),
+        }
+    }
+
+    /// Whether a reader in `self` may read cache/CoW snapshots owned by `writer` (reusing
+    /// [`Domain::may_read`] with strict branch/PR partitioning).
+    pub fn may_read(&self, writer: &TrustDomain) -> bool {
+        if self == writer {
+            return true;
+        }
+        if !self.base().may_read(&writer.base()) {
+            return false;
+        }
+        match (self, writer) {
+            // Two different named trusted branches are isolated; global `"trusted"` flows into any branch.
+            (TrustDomain::Trusted(_), TrustDomain::Trusted(w)) => w.is_empty(),
+            // Untrusted PRs and persons never read each other's caches.
+            (TrustDomain::Untrusted(_), TrustDomain::Untrusted(_)) => false,
+            (TrustDomain::Person(_), TrustDomain::Person(_)) => false,
+            // Downward reads (Protected -> Trusted -> Untrusted/Person) are allowed via throwaway clone.
+            _ => true,
+        }
+    }
+
+    /// Whether e-class lookups in `self` may admit entries written by `writer` (matching [`reads`]:
+    /// protected e-classes admit only protected entries).
+    pub fn may_read_eclass(&self, writer: &TrustDomain) -> bool {
+        reads(&self.label(), &writer.label())
+    }
+
+    /// Whether an actor in `self` may write/promote into `target` (reusing [`Domain::may_write`]):
+    /// writes stay strictly within the exact same domain. Untrusted PRs can NEVER write to trusted.
+    pub fn may_write(&self, target: &TrustDomain) -> bool {
+        self.base().may_write(&target.base()) && self == target
+    }
+
+    /// Whether reading `source` from `self` must use a throwaway CoW clone with writeback disabled
+    /// (e.g., an untrusted PR reading a trusted branch's cache).
+    pub fn requires_throwaway_clone(&self, source: &TrustDomain) -> bool {
+        self != source && self.may_read(source)
+    }
+}
+
+impl std::fmt::Display for TrustDomain {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.label())
+    }
+}
+
+impl TryFrom<String> for TrustDomain {
+    type Error = String;
+    fn try_from(s: String) -> Result<Self, String> {
+        TrustDomain::parse(&s)
+    }
+}
+
+impl From<TrustDomain> for String {
+    fn from(d: TrustDomain) -> String {
+        d.label()
+    }
+}
+
+/// Whether lookups in `reader`'s trust domain may use what `writer`'s wrote (W24-R21, AD-2): a
+/// domain's own entries, and for untrusted (`untrusted`, `pr:<id>`) and `person:<id>` scopes,
+/// trusted entries (`trusted`, `trusted:<branch>`) too; `trusted:<branch>` also reads global
+/// `trusted`. Trusted never reads untrusted or person entries; distinct branches and distinct PRs
+/// never cross-contaminate; protected reads only protected (Decision 4).
 pub fn reads(reader: &str, writer: &str) -> bool {
-    reader == writer || (writer == "trusted" && (reader == "untrusted" || reader.starts_with("person:")))
+    if reader == writer {
+        return true;
+    }
+    let writer_trusted = writer == "trusted" || writer.strip_prefix("trusted:").is_some_and(valid_scope_id);
+    let reader_lower = reader == "untrusted" || reader.strip_prefix("pr:").is_some_and(valid_scope_id) || reader.strip_prefix("person:").is_some_and(valid_scope_id);
+    if writer_trusted && reader_lower {
+        return true;
+    }
+    writer == "trusted" && reader.strip_prefix("trusted:").is_some_and(valid_scope_id)
 }
 
 /// What an upstream value that names a unit by its key starts with.
@@ -180,9 +349,9 @@ impl Member {
     }
 
     /// How a unit that names it as an upstream unit takes it by class ([`ClassId::rep`]): not at
-    /// all once a split has quarantined it.
+    /// all once a split has quarantined it or marked it nondeterministic (early cutoff off, R03).
     pub fn rep(&self) -> Option<String> {
-        (!self.quarantined).then(|| self.class.rep())
+        self.claimable().then(|| self.class.rep())
     }
 
     /// Whether a lookup may take a result through it by class (W24-R30): it takes claims, and its
@@ -554,6 +723,108 @@ impl EGraph {
     pub fn split(&mut self, at: &Key, observed: Option<&str>) -> Result<BTreeSet<Key>, Refused> {
         split(self, at, observed)
     }
+
+    /// An empty e-graph scoped to `domain` (AD-2, W24-R21).
+    pub fn for_domain(domain: &TrustDomain) -> EGraph {
+        EGraph::new(&domain.label())
+    }
+
+    /// Records what `key`'s unit produced in `writer`'s [`TrustDomain`]. Refuses cross-domain
+    /// writes that violate [`reads`] (e.g. an untrusted PR attempting to enter a trusted branch's
+    /// e-graph).
+    pub fn record_domain(&mut self, key: Key, writer: &TrustDomain, produced: &str) -> Result<ClassId, Refused> {
+        self.record(key, &writer.label(), produced)
+    }
+
+    /// Resolves output-digest early cutoff for `unit` (AD-2, W24-R03, W24-R30): when an upstream
+    /// unit missed cache and re-executed producing a byte-identical output digest, `unit`'s
+    /// canonical key matches the already-recorded class and downstream execution is skipped
+    /// cleanly. Quarantined or nondeterministic units and upstream classes never trigger a skip.
+    pub fn early_cutoff(&self, unit: &Unit, rules: &Rules) -> Cutoff {
+        let own = key::weak(unit);
+        if self.members.get(&own).is_some_and(|m| !m.claimable()) {
+            return Cutoff::Execute { canonical_key: own };
+        }
+        // If any upstream unit referenced by key is quarantined/nondeterministic, never cut off.
+        for value in unit.upstream.values() {
+            if let Some(up) = reference(value)
+                && self.members.get(&up).is_some_and(|m| !m.claimable())
+            {
+                return Cutoff::Execute { canonical_key: own };
+            }
+        }
+        let c = canonical(unit, rules, &|k| self.rep(k));
+        let by_class = match &c.why {
+            Why::Canonical { by_class, .. } => by_class.clone(),
+            Why::Claim(_) => Vec::new(),
+        };
+        if let Some(m) = self.members.get(&c.key)
+            && m.serves()
+            && let Some(output_digest) = m.class.output()
+        {
+            return Cutoff::Skip { canonical_key: c.key, output_digest: output_digest.to_owned(), matched_key: c.key, by_class };
+        }
+        for (term_key, term_unit) in &self.terms {
+            let Some(m) = self.members.get(term_key) else { continue };
+            if !m.serves() {
+                continue;
+            }
+            let Some(output_digest) = m.class.output() else { continue };
+            if canonical(term_unit, rules, &|k| self.rep(k)).key == c.key {
+                return Cutoff::Skip { canonical_key: c.key, output_digest: output_digest.to_owned(), matched_key: *term_key, by_class };
+            }
+        }
+        Cutoff::Execute { canonical_key: c.key }
+    }
+
+    /// Applies a stochastic verification [`Verdict`] to `at` (AD-2, W24-R23, W24-R30): when the
+    /// verdict quarantines, splits `at`'s class and its entire downstream lineage deterministically
+    /// and marks `at` nondeterministic when the verdict says so (turning early cutoff off for it).
+    pub fn apply_verdict(&mut self, at: &Key, observed: Option<&str>, verdict: &Verdict) -> Result<BTreeSet<Key>, Refused> {
+        if !verdict.quarantines() {
+            return Ok(BTreeSet::new());
+        }
+        let quarantined = self.split(at, observed)?;
+        if verdict.nondeterministic()
+            && let Some(m) = self.members.get(at).cloned()
+            && !m.nondeterministic
+        {
+            let mut updated = m;
+            updated.quarantined = true;
+            updated.nondeterministic = true;
+            updated.produced = None;
+            let old = updated.class.clone();
+            let pending = ClassId::Pending(*at);
+            updated.class = pending.clone();
+            if old != pending {
+                if let Some(set) = self.classes.get_mut(&old) {
+                    set.remove(at);
+                    if set.is_empty() {
+                        self.classes.remove(&old);
+                    }
+                }
+                self.classes.entry(pending).or_default().insert(*at);
+            }
+            self.members.insert(*at, updated);
+        }
+        Ok(quarantined)
+    }
+}
+
+/// What output-digest early cutoff decides for a downstream unit (AD-2, W24-R03, W24-R30).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Cutoff {
+    /// Upstream outputs match an existing verified class: skip executing this unit and reuse
+    /// `output_digest`.
+    Skip {
+        canonical_key: Key,
+        output_digest: String,
+        matched_key: Key,
+        by_class: Vec<String>,
+    },
+    /// No verified class-based match (cold miss, different upstream outputs, quarantined, or
+    /// nondeterministic): execute the unit.
+    Execute { canonical_key: Key },
 }
 
 impl Classes for EGraph {
@@ -1566,6 +1837,104 @@ mod tests {
         assert_ne!(d, output_digest("success", Some(0), &BTreeMap::new(), &[]));
         assert_ne!(d, output_digest("success", Some(0), &outputs, &["sha256:r".to_owned()]));
         assert!(!digest_ok("") && !digest_ok("a|b") && !digest_ok(&refer(&x)));
+        Ok(())
+    }
+
+    /// AD-2 / CI-W1-C: strict `TrustDomain` (`Trusted(branch)` vs `Untrusted(pr)`) isolation:
+    /// untrusted PRs read trusted branches via throwaway clones and can NEVER write back into
+    /// trusted domains; distinct PRs and distinct trusted branches do not cross-contaminate.
+    #[test]
+    fn ad2_trust_domain_branch_and_pr_isolation() -> Result<(), String> {
+        let main = TrustDomain::trusted("main")?;
+        let feat = TrustDomain::trusted("feat")?;
+        let pr42 = TrustDomain::untrusted("42")?;
+        let pr43 = TrustDomain::untrusted("43")?;
+        let ada = TrustDomain::person("ada")?;
+        let prot = TrustDomain::Protected;
+
+        for d in [&main, &feat, &pr42, &pr43, &ada, &prot] {
+            assert_eq!(TrustDomain::parse(&d.label())?, *d);
+        }
+        assert_eq!(main.base(), Domain::Trusted);
+        assert_eq!(pr43.base(), Domain::Untrusted);
+
+        // Untrusted PR reads trusted branch via throwaway clone, NEVER writes back.
+        assert!(pr43.may_read(&main) && pr43.may_read_eclass(&main));
+        assert!(pr43.requires_throwaway_clone(&main));
+        assert!(!pr43.may_write(&main) && !pr43.may_write(&prot));
+        assert!(!main.may_read(&pr43) && !main.may_read_eclass(&pr43));
+
+        // Distinct PRs and distinct trusted branches stay isolated.
+        assert!(!pr42.may_read(&pr43) && !pr43.may_read(&pr42));
+        assert!(!main.may_read(&feat) && !feat.may_read(&main));
+        assert!(!main.requires_throwaway_clone(&main) && main.may_write(&main));
+
+        // EGraph enforces trust domain admission on `trusted:main` vs `pr:43`.
+        let mut g_main = EGraph::for_domain(&main);
+        g_main.record_domain(k(1), &main, &out(1)).map_err(|e| e.to_string())?;
+        assert!(matches!(g_main.record_domain(k(2), &pr43, &out(1)), Err(Refused::Domain { .. })));
+        assert!(matches!(g_main.record_domain(k(3), &feat, &out(1)), Err(Refused::Domain { .. })));
+
+        // Untrusted PR e-graph can read `trusted:main` alongside its own entries.
+        let mut g_pr = EGraph::for_domain(&pr43);
+        g_pr.record_domain(k(1), &main, &out(1)).map_err(|e| e.to_string())?;
+        g_pr.record_domain(k(2), &pr43, &out(1)).map_err(|e| e.to_string())?;
+        assert!(g_pr.same(&k(1), &k(2)));
+        assert!(matches!(g_pr.record_domain(k(3), &pr42, &out(1)), Err(Refused::Domain { .. })));
+        Ok(())
+    }
+
+    /// AD-2 / CI-W1-C: output-digest early cutoff skips downstream ops when an upstream cache miss
+    /// re-executes and produces a byte-identical output digest; stochastic mismatch quarantine
+    /// immediately disables early cutoff for the entry and its lineage.
+    #[test]
+    fn ad2_early_cutoff_skips_downstream_and_quarantine_disables_it() -> Result<(), Refused> {
+        let rules = Rules::default();
+        let main = TrustDomain::Trusted("main".into());
+        let mut g = EGraph::for_domain(&main);
+
+        // Run 1: upstream compiles v1 and produces `out(1)`; downstream links against it and produces `out(9)`.
+        let up_v1 = Unit { trust: main.label(), ..unit("rustc src/lib.rs # v1", &[]) };
+        let k_up1 = g.add_term(&main.label(), &up_v1)?;
+        g.record_domain(k_up1, &main, &out(1))?;
+
+        let down_v1 = Unit { trust: main.label(), ..unit("cargo test", &[("compile", refer(&k_up1))]) };
+        let k_down1 = g.add_term(&main.label(), &down_v1)?;
+        g.record_domain(k_down1, &main, &out(9))?;
+        assert!(g.rebuild(&rules).is_empty());
+
+        // Run 2: comment-only edit in upstream -> NEW weak key (upstream cache miss!).
+        // Upstream re-executes and produces the BYTE-IDENTICAL output digest `out(1)`.
+        let up_v2 = Unit { trust: main.label(), ..unit("rustc src/lib.rs # comment-only edit", &[]) };
+        let k_up2 = g.add_term(&main.label(), &up_v2)?;
+        assert_ne!(k_up1, k_up2, "upstream key changed (miss)");
+        g.record_domain(k_up2, &main, &out(1))?;
+
+        // Downstream over `k_up2` hits early cutoff cleanly -> Skip!
+        let down_v2 = Unit { trust: main.label(), ..unit("cargo test", &[("compile", refer(&k_up2))]) };
+        match g.early_cutoff(&down_v2, &rules) {
+            Cutoff::Skip { output_digest, matched_key, by_class, .. } => {
+                assert_eq!(output_digest, out(9));
+                assert_eq!(matched_key, k_down1);
+                assert_eq!(by_class, vec!["compile".to_owned()]);
+            }
+            other => return Err(Refused::Digest(format!("expected early-cutoff skip, got {other:?}"))),
+        }
+
+        // Run 3: upstream produces a DIFFERENT output digest `out(2)` -> downstream MUST execute.
+        let up_v3 = Unit { trust: main.label(), ..unit("rustc src/lib.rs # real logic change", &[]) };
+        let k_up3 = g.add_term(&main.label(), &up_v3)?;
+        g.record_domain(k_up3, &main, &out(2))?;
+        let down_v3 = Unit { trust: main.label(), ..unit("cargo test", &[("compile", refer(&k_up3))]) };
+        assert!(matches!(g.early_cutoff(&down_v3, &rules), Cutoff::Execute { .. }));
+
+        // Stochastic verification catches nondeterminism on `k_up2` -> quarantines class + lineage
+        // and turns early cutoff off immediately.
+        let verdict = Verdict::Nondeterministic { names: vec!["rlib".into()] };
+        let q = g.apply_verdict(&k_up2, Some(&out(7)), &verdict)?;
+        assert!(q.contains(&k_up2));
+        assert!(g.member(&k_up2).is_some_and(|m| m.quarantined && m.nondeterministic));
+        assert!(matches!(g.early_cutoff(&down_v2, &rules), Cutoff::Execute { .. }), "quarantined/nondeterministic upstream must never trigger early cutoff");
         Ok(())
     }
 }

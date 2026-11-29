@@ -22,7 +22,10 @@
 //! - [`seal`]: what runners sign of a result and the server countersigns, and what readers make
 //!   of it (W24-R22).
 //! - [`verify`]: which hits are run again, what that says of an entry, and its lineage (W24-R23).
+//! - [`cow`]: transactional copy-on-write caches: keys, promotion policies, lifecycle and
+//!   lease-pinned hybrid prefetch (AD-2).
 
+pub mod cow;
 pub mod eclass;
 pub mod evict;
 pub mod flight;

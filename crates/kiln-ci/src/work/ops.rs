@@ -29,6 +29,8 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 
+use super::cow::{CowCacheKey, CowError, CowPromotionPolicy, MaterializationMode};
+use super::eclass::{Cutoff, EGraph, Rules, TrustDomain};
 use super::key::{self, Key, Kind, Unit};
 
 pub mod dockerfile;
@@ -201,6 +203,21 @@ pub enum Sharing {
     Shared,
     Private,
     Locked,
+    /// Transactional copy-on-write snapshot with atomic CAS-LWW promotion on exit 0 (AD-2).
+    CowLww,
+    /// Transactional copy-on-write snapshot with append-only deterministic union merge (AD-2).
+    CowUnion,
+}
+
+impl Sharing {
+    /// Returns the CoW promotion policy when this sharing mode uses transactional CoW snapshots.
+    pub fn cow_policy(self) -> Option<CowPromotionPolicy> {
+        match self {
+            Sharing::CowLww => Some(CowPromotionPolicy::CasLww),
+            Sharing::CowUnion => Some(CowPromotionPolicy::AppendUnion),
+            Sharing::Shared | Sharing::Private | Sharing::Locked => None,
+        }
+    }
 }
 
 /// A mount of an [`Exec`].
@@ -229,6 +246,26 @@ pub enum MountKind {
     Secret { id: String, env: Option<String>, required: bool, mode: Option<u32>, uid: Option<u32>, gid: Option<u32> },
     /// An SSH agent's socket, by id; at the builder's own path when the target is empty.
     Ssh { id: String, required: bool, mode: Option<u32>, uid: Option<u32>, gid: Option<u32> },
+    /// A transactional copy-on-write cache volume (AD-2): forked on start, verified on exit 0,
+    /// promoted atomically by `policy` on trusted legs, and discarded on crash, non-zero exit, or
+    /// untrusted legs.
+    CowCache {
+        id: String,
+        toolchain_digest: String,
+        policy: CowPromotionPolicy,
+        prefetch: MaterializationMode,
+        readonly: bool,
+    },
+}
+
+/// A validated transactional CoW cache binding extracted from an [`Exec`] mount (AD-2).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CowBinding {
+    pub target: String,
+    pub key: CowCacheKey,
+    pub policy: CowPromotionPolicy,
+    pub prefetch: MaterializationMode,
+    pub readonly: bool,
 }
 
 /// A process run over a tree (its input `rootfs`, or an empty one), whose output is that tree as
@@ -262,6 +299,29 @@ impl Exec {
                 _ => None,
             })
             .collect()
+    }
+
+    /// Extracts validated transactional CoW cache bindings from this exec's mounts (both
+    /// [`MountKind::CowCache`] and [`MountKind::Cache`] with [`Sharing::CowLww`] or
+    /// [`Sharing::CowUnion`]), rejecting unsupported targets such as `darwin/amd64` (AD-2).
+    pub fn cow_bindings(&self, repo: &str, lane: &str, default_toolchain_digest: &str) -> Result<Vec<CowBinding>, CowError> {
+        let mut out = Vec::new();
+        for m in &self.mounts {
+            match &m.kind {
+                MountKind::CowCache { id, toolchain_digest, policy, prefetch, readonly } => {
+                    let key = CowCacheKey::new(repo, lane, &self.platform.os, &self.platform.arch, toolchain_digest, id)?;
+                    out.push(CowBinding { target: m.target.clone(), key, policy: *policy, prefetch: *prefetch, readonly: *readonly });
+                }
+                MountKind::Cache { id, sharing, readonly, .. } => {
+                    if let Some(policy) = sharing.cow_policy() {
+                        let key = CowCacheKey::new(repo, lane, &self.platform.os, &self.platform.arch, default_toolchain_digest, id)?;
+                        out.push(CowBinding { target: m.target.clone(), key, policy, prefetch: MaterializationMode::HybridPrefetch, readonly: *readonly });
+                    }
+                }
+                MountKind::Bind { .. } | MountKind::Tmpfs { .. } | MountKind::Secret { .. } | MountKind::Ssh { .. } => {}
+            }
+        }
+        Ok(out)
     }
 }
 
@@ -543,6 +603,8 @@ fn mount_text(m: &Mount) -> String {
                 Sharing::Shared => "shared",
                 Sharing::Private => "private",
                 Sharing::Locked => "locked",
+                Sharing::CowLww => "cow_lww",
+                Sharing::CowUnion => "cow_union",
             })
             .s("source", source)
             .n("readonly", readonly)
@@ -552,6 +614,9 @@ fn mount_text(m: &Mount) -> String {
         MountKind::Tmpfs { size } => Text::new("tmpfs").on("size", *size),
         MountKind::Secret { id, env, required, mode, uid, gid } => Text::new("secret").s("id", id).o("env", env.as_deref()).n("required", required).on("mode", *mode).on("uid", *uid).on("gid", *gid),
         MountKind::Ssh { id, required, mode, uid, gid } => Text::new("ssh").s("id", id).n("required", required).on("mode", *mode).on("uid", *uid).on("gid", *gid),
+        MountKind::CowCache { id, toolchain_digest, policy, prefetch, readonly } => {
+            Text::new("cow_cache").s("id", id).s("toolchain_digest", toolchain_digest).s("policy", policy.as_str()).s("prefetch", prefetch.as_str()).n("readonly", readonly)
+        }
     };
     t.s("target", &m.target).0
 }
@@ -901,5 +966,156 @@ impl Graph {
     /// Every node's weak key, with what `digest` knows of their inputs.
     pub fn keys(&self, digest: impl Fn(&Input) -> Option<String>) -> BTreeMap<NodeId, Key> {
         self.nodes.keys().filter_map(|id| self.key(id, &digest).map(|k| (*id, k))).collect()
+    }
+
+    /// Node `id` as a W24 unit scoped to `domain` (AD-2, W24-R21).
+    pub fn unit_in_domain(&self, id: &NodeId, domain: &TrustDomain, digest: impl Fn(&Input) -> Option<String>) -> Option<Unit> {
+        let mut u = self.unit(id, digest)?;
+        u.trust = domain.label();
+        Some(u)
+    }
+
+    /// Resolves output-digest early cutoff for node `id` in `egraph` (AD-2, W24-R03, W24-R30):
+    /// when an upstream node misses cache and re-executes producing a byte-identical output digest,
+    /// `digest` supplies that digest (or `eclass::refer(&upstream_key)`), and `egraph.early_cutoff`
+    /// returns [`Cutoff::Skip`] so this downstream op is skipped cleanly.
+    pub fn early_cutoff(&self, id: &NodeId, domain: &TrustDomain, egraph: &EGraph, rules: &Rules, digest: impl Fn(&Input) -> Option<String>) -> Option<Cutoff> {
+        let u = self.unit_in_domain(id, domain, digest)?;
+        Some(egraph.early_cutoff(&u, rules))
+    }
+}
+
+#[cfg(test)]
+mod cow_and_cutoff_tests {
+    use super::*;
+    use crate::work::eclass::{self, Refused};
+
+    fn linux_exec(cmd: &str, mounts: Vec<Mount>) -> Op {
+        Op::Exec(Exec {
+            command: Command::Argv(vec!["/bin/sh".into(), "-c".into(), cmd.into()]),
+            env: BTreeMap::new(),
+            cwd: "/work".into(),
+            user: String::new(),
+            mounts,
+            network: Network::None,
+            security: Security::Sandbox,
+            platform: Platform::new("linux", "amd64", ""),
+            proxy: BTreeMap::new(),
+        })
+    }
+
+    /// AD-2 / CI-W1-C: `work::ops` CoW cache bindings encode canonically into node/weak keys,
+    /// extract validated `CowCacheKey`s, and reject `darwin/amd64`.
+    #[test]
+    fn ad2_ops_cow_cache_bindings_canonical_and_validated() -> Result<(), String> {
+        let cow_mount = Mount {
+            target: "/work/target".into(),
+            kind: MountKind::CowCache {
+                id: "rust-target".into(),
+                toolchain_digest: "sha256:rustc-1.91".into(),
+                policy: CowPromotionPolicy::CasLww,
+                prefetch: MaterializationMode::HybridPrefetch,
+                readonly: false,
+            },
+        };
+        let cargo_mount = Mount {
+            target: "/cargo".into(),
+            kind: MountKind::Cache {
+                id: "cargo-home".into(),
+                sharing: Sharing::CowUnion,
+                source: String::new(),
+                readonly: false,
+                mode: None,
+                uid: None,
+                gid: None,
+            },
+        };
+        let op1 = linux_exec("cargo build", vec![cow_mount.clone(), cargo_mount]);
+        let op2 = linux_exec(
+            "cargo build",
+            vec![Mount {
+                target: "/work/target".into(),
+                kind: MountKind::CowCache {
+                    id: "rust-target".into(),
+                    toolchain_digest: "sha256:rustc-1.92".into(),
+                    policy: CowPromotionPolicy::CasLww,
+                    prefetch: MaterializationMode::HybridPrefetch,
+                    readonly: false,
+                },
+            }],
+        );
+        assert_ne!(op1.canonical(), op2.canonical(), "toolchain digest enters canonical op text");
+        assert_ne!(Graph::id_of(&op1, &[]), Graph::id_of(&op2, &[]));
+
+        if let Op::Exec(e) = &op1 {
+            let bindings = e.cow_bindings("acme/app", "ci#rust", "sha256:default-tc").map_err(|err| err.to_string())?;
+            assert_eq!(bindings.len(), 2);
+            assert_eq!(bindings.first().map(|b| (b.policy, b.key.cache_id.as_str())), Some((CowPromotionPolicy::CasLww, "rust-target")));
+            assert_eq!(bindings.get(1).map(|b| (b.policy, b.key.cache_id.as_str())), Some((CowPromotionPolicy::AppendUnion, "cargo-home")));
+        }
+
+        // Unsupported `darwin/amd64` exec is rejected when extracting CoW bindings.
+        let bad_exec = Exec {
+            command: Command::Argv(vec!["cargo".into()]),
+            env: BTreeMap::new(),
+            cwd: "/".into(),
+            user: String::new(),
+            mounts: vec![cow_mount],
+            network: Network::None,
+            security: Security::Sandbox,
+            platform: Platform::new("darwin", "amd64", ""),
+            proxy: BTreeMap::new(),
+        };
+        assert!(matches!(bad_exec.cow_bindings("acme/app", "ci#rust", "sha256:tc"), Err(CowError::UnsupportedPlatform { .. })));
+        Ok(())
+    }
+
+    /// AD-2 / CI-W1-C: output-digest early cutoff across `work::ops::Graph` skips downstream
+    /// operations cleanly when an upstream miss produces a byte-identical output digest.
+    #[test]
+    fn ad2_ops_graph_early_cutoff_skips_downstream_on_identical_digest() -> Result<(), String> {
+        let main = TrustDomain::trusted("main")?;
+        let rules = Rules::default();
+        let mut eg = EGraph::for_domain(&main);
+
+        let mut g = Graph::new();
+        let src_v1 = g.add(Op::Local(Local { name: "src-v1".into(), include: Vec::new(), exclude: Vec::new() }), Vec::new()).map_err(|e| e.to_string())?;
+        let build_v1 = g.add(linux_exec("rustc src/lib.rs", Vec::new()), vec![Input::new("rootfs", src_v1)]).map_err(|e| e.to_string())?;
+        let test_v1 = g.add(linux_exec("cargo test", Vec::new()), vec![Input::new("rootfs", build_v1)]).map_err(|e| e.to_string())?;
+
+        // Run 1 records build_v1 -> sha256:bin-same and test_v1 -> sha256:test-pass.
+        let u_build1 = g.unit_in_domain(&build_v1, &main, |_| None).ok_or("build_v1")?;
+        let k_build1 = eg.add_term(&main.label(), &u_build1).map_err(|e: Refused| e.to_string())?;
+        eg.record_domain(k_build1, &main, "sha256:bin-same").map_err(|e| e.to_string())?;
+
+        let u_test1 = g.unit_in_domain(&test_v1, &main, |i| (i.node == build_v1).then(|| eclass::refer(&k_build1))).ok_or("test_v1")?;
+        let k_test1 = eg.add_term(&main.label(), &u_test1).map_err(|e: Refused| e.to_string())?;
+        eg.record_domain(k_test1, &main, "sha256:test-pass").map_err(|e| e.to_string())?;
+        assert!(eg.rebuild(&rules).is_empty());
+
+        // Run 2: source changed (comment-only), so build_v2 is a NEW node & cache miss,
+        // yet re-executing build_v2 produces byte-identical `sha256:bin-same`.
+        let src_v2 = g.add(Op::Local(Local { name: "src-v2".into(), include: Vec::new(), exclude: Vec::new() }), Vec::new()).map_err(|e| e.to_string())?;
+        let build_v2 = g.add(linux_exec("rustc src/lib.rs", Vec::new()), vec![Input::new("rootfs", src_v2)]).map_err(|e| e.to_string())?;
+        let test_v2 = g.add(linux_exec("cargo test", Vec::new()), vec![Input::new("rootfs", build_v2)]).map_err(|e| e.to_string())?;
+        assert_ne!(build_v1, build_v2);
+        assert_ne!(test_v1, test_v2);
+
+        let u_build2 = g.unit_in_domain(&build_v2, &main, |_| None).ok_or("build_v2")?;
+        let k_build2 = eg.add_term(&main.label(), &u_build2).map_err(|e: Refused| e.to_string())?;
+        eg.record_domain(k_build2, &main, "sha256:bin-same").map_err(|e| e.to_string())?;
+
+        // Early cutoff resolves `test_v2` via `k_build2`'s class (`sha256:bin-same`) -> Skip!
+        let cutoff = g.early_cutoff(&test_v2, &main, &eg, &rules, |i| (i.node == build_v2).then(|| eclass::refer(&k_build2))).ok_or("test_v2")?;
+        assert!(matches!(cutoff, Cutoff::Skip { ref output_digest, matched_key, .. } if output_digest == "sha256:test-pass" && matched_key == k_test1), "{cutoff:?}");
+
+        // Direct output digest lookup (without `refer`) also hits early cutoff identically.
+        let direct = g.early_cutoff(&test_v2, &main, &eg, &rules, |i| (i.node == build_v2).then(|| "sha256:bin-same".to_owned())).ok_or("test_v2")?;
+        assert!(matches!(direct, Cutoff::Skip { ref output_digest, .. } if output_digest == "sha256:test-pass"), "{direct:?}");
+
+        // Different upstream digest -> Execute.
+        let changed = g.early_cutoff(&test_v2, &main, &eg, &rules, |i| (i.node == build_v2).then(|| "sha256:bin-different".to_owned())).ok_or("test_v2")?;
+        assert!(matches!(changed, Cutoff::Execute { .. }), "{changed:?}");
+        Ok(())
     }
 }
