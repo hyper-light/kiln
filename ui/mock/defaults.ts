@@ -83,16 +83,14 @@ export const defaultMeta = (): Pick<Meta, "efforts" | "controls" | "hooks"> => (
   hooks: [],
 });
 
-/** A runner as `GET /api/agents` lists it, its counts and flags at their start, its kiln the
- *  server's (`full`, none behind). */
-export const defaultRunner = (): Pick<Agent, "running" | "busy" | "draining" | "sample" | "terminal" | "outpost" | "skew"> => ({
+/** A runner as `GET /api/agents` lists it, its counts and flags at their start. */
+export const defaultRunner = (): Pick<Agent, "running" | "busy" | "draining" | "sample" | "terminal" | "outpost"> => ({
   running: [],
   busy: 0,
   draining: false,
   sample: null,
   terminal: true,
   outpost: false,
-  skew: { standing: "full", behind: 0 },
 });
 
 /**

@@ -540,9 +540,6 @@ pub struct AgentLive {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
     pub link: Option<crate::instances::RunnerLink>,
-    /// How far its (newest process's) kiln is behind the server's (`crate::skew`): to be upgraded,
-    /// it takes no new work.
-    pub skew: crate::skew::Skew,
     /// A record that can't be proven to be any machine (docs/machines.md, "Records that are stale"):
     /// not connected, known by a name, and its runner never said its machine id. kiln neither
     /// folds nor forgets it on its own; it's shown as stale, for a person to forget.
@@ -1694,7 +1691,6 @@ impl Hub {
                     instances: vec![],
                     transport: None,
                     link: None,
-                    skew: crate::skew::Skew::default(),
                     stale: false,
                 },
             })
@@ -4341,8 +4337,6 @@ impl Hub {
                     self.instances.update(|i| i.said_link(peer, link.clone()));
                 }
                 if let Some(k) = f.kiln.clone() {
-                    // How far behind the server's kiln it is: to be upgraded, it takes no new work.
-                    self.skew_check(agent, peer, Some(k.commit.clone()));
                     crate::fleet::remember(self, &k.build, &k.target, &k.commit);
                     self.instances.update(|i| i.set_kiln(peer, k.clone()));
                     self.updates.late_by_commit(self, agent);
@@ -4790,7 +4784,6 @@ impl Hub {
             instances: Vec::new(),
             transport: None,
             link: None,
-            skew: crate::skew::Skew::default(),
             stale: false,
         };
         let prev = self.agents.load().get(&name).map(|a| AgentLive::clone(a));
@@ -5677,7 +5670,7 @@ impl Hub {
         let target = crate::ci::dispatch::target_use(&self.cfg.ci.scheduler);
         let found = g
             .values()
-            .filter(|a| a.connected && !a.draining && !a.exclusive && a.skew.takes_work())
+            .filter(|a| a.connected && !a.draining && !a.exclusive)
             .filter(|a| a.ephemeral || built.contains(&a.name))
             .filter(|a| !a.running.contains(&job.id))
             .filter(|a| {
@@ -5722,7 +5715,6 @@ impl Hub {
         a.connected
             && !a.draining
             && !a.exclusive
-            && a.skew.takes_work()
             && a.dedicated_job.is_none()
             && (a.ephemeral || self.runner_built(&a.name))
             && job.labels.iter().all(|l| carries(&a.labels, &a.os, &a.arch, &a.name, l))
@@ -6817,7 +6809,6 @@ pub(crate) mod tests {
             instances: Vec::new(),
             transport: None,
             link: None,
-            skew: crate::skew::Skew::default(),
             stale: false,
         }
     }
@@ -8544,6 +8535,178 @@ pub(crate) mod tests {
             r.back(t0, Duration::from_micros(7_002_000), Duration::from_micros(2_000), 0);
             r.failed(t0, u64::MAX);
             anyhow::ensure!(r.deadline() == Some(t0 + Duration::from_micros(7_002_000)), "{:?}", r.deadline().map(|d| d - t0));
+            Ok(())
+        })
+    }
+
+    /// A runner reporting an ancestor commit more than 1000 commits behind the release branch tip
+    /// stays connected (never receives `ServerMsg::Refused`), remains eligible for CI jobs,
+    /// agent sessions, and terminals, and can still upgrade to the newest build.
+    #[test]
+    fn runner_over_1000_commits_behind_stays_connected_runs_work_and_upgrades() -> anyhow::Result<()> {
+        use std::io::Write as _;
+        use std::process::{Command, Stdio};
+
+        let repo_dir = tempfile::tempdir()?;
+        let empty_cfg = repo_dir.path().join("empty.gitconfig");
+        std::fs::write(&empty_cfg, "")?;
+        let git = |args: &[&str]| -> anyhow::Result<String> {
+            let out = Command::new("git")
+                .args(args)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", &empty_cfg)
+                .output()?;
+            anyhow::ensure!(out.status.success(), "git {args:?} failed: {}", String::from_utf8_lossy(&out.stderr));
+            Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
+        };
+        let repo_path = repo_dir.path().join("release.git").to_string_lossy().into_owned();
+        git(&["init", "--bare", &repo_path])?;
+
+        // Build 1,050 linear commits on refs/heads/main so commit 1 is 1,049 commits behind HEAD.
+        let mut child = Command::new("git")
+            .args(["-C", &repo_path, "fast-import", "--quiet"])
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", &empty_cfg)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        if let Some(mut stdin) = child.stdin.take() {
+            for i in 1..=1_050u32 {
+                let msg = format!("c{i}\n");
+                write!(
+                    stdin,
+                    "commit refs/heads/main\nmark :{i}\ncommitter Kiln <kiln@example.com> {} +0000\ndata {}\n{msg}",
+                    1_700_000_000u64 + u64::from(i),
+                    msg.len()
+                )?;
+                if i > 1 {
+                    writeln!(stdin, "from :{}", i - 1)?;
+                }
+            }
+            writeln!(stdin, "done")?;
+        }
+        let import = child.wait_with_output()?;
+        anyhow::ensure!(import.status.success(), "git fast-import failed: {}", String::from_utf8_lossy(&import.stderr));
+
+        let head = git(&["-C", &repo_path, "rev-parse", "refs/heads/main"])?;
+        let ancestor = git(&["-C", &repo_path, "rev-list", "--max-parents=0", "refs/heads/main"])?;
+        let behind: u32 = git(&["-C", &repo_path, "rev-list", "--first-parent", "--count", &format!("{ancestor}..{head}")])?.parse()?;
+        anyhow::ensure!(behind > 1000, "expected >1000 commits behind, got {behind}");
+
+        crate::rt::block_on(async move {
+            let hub = scratch_hub_with(|c| c.terminal.enabled = true).await?;
+            hub.store
+                .upsert_repo(crate::store::Repo {
+                    id: "release-repo".into(),
+                    name: hub.cfg.updates.release_repo.clone(),
+                    clone_url: repo_path.clone(),
+                    branches: vec!["main".into()],
+                    poll_seconds: 60,
+                    enabled: true,
+                    created_at: 0,
+                    last_polled_at: None,
+                    last_error: None,
+                    mode: "upstream".into(),
+                    default_branch: Some("main".into()),
+                    mirror: None,
+                })
+                .await?;
+
+            join_runner(&hub, 1, "old", 0);
+            join_runner(&hub, 2, "new", 0);
+            hub.change_agent("old", |a| {
+                a.slots = 2;
+                a.labels = vec!["old-only".into()];
+            });
+            hub.instances.update(|i| {
+                i.set_build(1, "oldbuild1234".into(), proto::CAP_REACH | proto::CAP_UPGRADE | proto::CAP_TAKEOVER);
+                i.set_build(2, "newbuild5678".into(), proto::CAP_REACH | proto::CAP_UPGRADE | proto::CAP_TAKEOVER);
+            });
+
+            let facts_for = |commit: &str, build: &str| kiln_ci::facts::RunnerFacts {
+                os: "linux".into(),
+                arch: "x86_64".into(),
+                kiln: Some(kiln_ci::facts::KilnFacts {
+                    commit: commit.to_owned(),
+                    build: build.to_owned(),
+                    version: "0.2.0".into(),
+                    target: "x86_64-unknown-linux-musl".into(),
+                    checkout: None,
+                }),
+                ..Default::default()
+            };
+            hear(&hub, 1, proto::LANE_CONTROL, &AgentMsg::Facts { json: serde_json::to_string(&facts_for(&ancestor, "oldbuild1234"))? }).await?;
+            hear(&hub, 2, proto::LANE_CONTROL, &AgentMsg::Facts { json: serde_json::to_string(&facts_for(&head, "newbuild5678"))? }).await?;
+
+            // 1. Stays connected and is never refused for commit distance.
+            let old_live = hub.agents.load().get("old").cloned().ok_or_else(|| anyhow::anyhow!("old runner missing"))?;
+            anyhow::ensure!(old_live.connected && old_live.slots == 2, "old runner must stay connected with full slots");
+            anyhow::ensure!(
+                crate::fleet::reported(&hub, "old").is_some_and(|k| k.commit == ancestor),
+                "old runner's reported commit must be remembered"
+            );
+            anyhow::ensure!(
+                !hub.sent.lock().iter().any(|(p, m)| *p == 1 && matches!(m, ServerMsg::Refused { .. })),
+                "runner >1000 commits behind must not receive ServerMsg::Refused"
+            );
+
+            // 2. Runs CI jobs (both pick_agent and fast_member accept it).
+            let planned = crate::pipeline::plan(&crate::pipeline::parse("name: ci\njobs:\n  only:\n    runs-on: [old-only]\n    steps: [{run: echo ok}]\n")?, &crate::pipeline::Context::default())?;
+            let run = crate::store::Run {
+                id: "run-old".into(),
+                repo_id: "release-repo".into(),
+                repo_name: hub.cfg.updates.release_repo.clone(),
+                number: 1,
+                pipeline: "ci".into(),
+                event: "push".into(),
+                branch: "main".into(),
+                sha: head.clone(),
+                message: String::new(),
+                author: String::new(),
+                status: Status::Queued,
+                created_at: 0,
+                started_at: None,
+                finished_at: None,
+                error: None,
+                concurrency_group: None,
+            };
+            hub.store.create_run(run, planned).await?;
+            let job = hub.store.scheduling(10).await?.queued.into_iter().next().ok_or_else(|| anyhow::anyhow!("queued job missing"))?;
+            anyhow::ensure!(hub.pick_agent(&job).as_deref() == Some("old"), "pick_agent must select old runner");
+            anyhow::ensure!(hub.fast_member(&job, &old_live), "fast_member must include old runner");
+
+            // 3. Runs agent sessions.
+            let spec = crate::harness::session::Spec { kind: "claude".into(), ..Default::default() };
+            let opened = hub.harness.open_as(&hub, "agent:old", spec, 1, &[]).await?;
+            let session = opened.first().ok_or_else(|| anyhow::anyhow!("agent session did not open on old runner"))?;
+            anyhow::ensure!(session.target == "agent:old", "expected target agent:old, got {}", session.target);
+            anyhow::ensure!(hub.harness.info(&session.id).is_some_and(|i| i.target == "agent:old"), "opened session must be tracked in harness registry");
+
+            // 4. Runs terminals.
+            let term = crate::termsess::open_agent(&hub, "old".into(), None, 80, 24);
+            anyhow::ensure!(term.info().target == "agent:old", "terminal must open on old runner");
+
+            // 5. Can still be upgraded to the newest release commit.
+            let target = crate::fleet::refresh(&hub).await.ok_or_else(|| anyhow::anyhow!("fleet target not resolved"))?;
+            anyhow::ensure!(target.commit == head, "expected fleet target {head}, got {}", target.commit);
+            let old_info = crate::updates::runners(&hub).await.into_iter().find(|r| r.name == "old").ok_or_else(|| anyhow::anyhow!("old runner missing from updates"))?;
+            anyhow::ensure!(old_info.standing == Some(crate::fleet::Standing::Behind) && !old_info.up_to_date, "old runner should stand Behind: {old_info:?}");
+            let mut elf = vec![0u8; 2 << 20];
+            if let Some(magic) = elf.get_mut(..4) {
+                magic.copy_from_slice(b"\x7fELF");
+            }
+            let mut arriving = crate::updates::Arriving::new(&crate::updates::arriving_dir(&hub))?;
+            arriving.write(&elf)?;
+            let bin = crate::updates::keep_built(&hub, "x86_64-unknown-linux-musl", &arriving.done()?, "new", &head).await?;
+            match crate::fleet::plan(&hub, &old_info, &target).await {
+                crate::fleet::Plan::Download(planned_bin) => anyhow::ensure!(planned_bin.build == bin.build, "expected download of newest build"),
+                other => anyhow::bail!("expected Plan::Download for old runner, got {other:?}"),
+            }
+            let upgrade_job = crate::updates::upgrade_with(&hub, &old_info, &bin, "test").await?;
+            anyhow::ensure!(upgrade_job.target == "old" && upgrade_job.to_build.as_deref() == Some(bin.build.as_str()), "upgrade job must start for old runner");
+
+            hub.shutdown.cancel();
             Ok(())
         })
     }

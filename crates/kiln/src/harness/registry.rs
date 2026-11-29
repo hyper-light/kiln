@@ -4695,12 +4695,6 @@ impl Registry {
         // judged by beside its mode now. One restarted, moved or taken up keeps the one it was first given; a start
         // asked of kiln arrives with none (`api::as_asked`), so it is its mode's.
         spec.launched = Some(spec.launched_level());
-        // A machine whose kiln is to be upgraded takes no new agent (`crate::skew`).
-        if let Location::Machine(m) = &loc
-            && let Some(why) = hub.skew_holds(m)
-        {
-            anyhow::bail!("{why}");
-        }
         // Placed by kiln's balancer however it's started, as `agents.start` places one: its microVM's own
         // needs asked of the machine picked, each opened under its own claim there, which holds its room
         // from its start to its end (kiln plan 01a1cd8e862e7169a074db3d5fa33f3d step 32).

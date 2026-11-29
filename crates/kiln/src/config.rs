@@ -1111,14 +1111,14 @@ pub struct Updates {
     pub wait_for_jobs_minutes: u64,
     /// Minutes a machine has to build kiln itself, install included.
     pub build_minutes: u64,
-    /// Version skew (`crate::skew`): a runner on the server's commit or one of this many release
-    /// branch commits before it (its first parents) does everything. System → Updates can change
-    /// it, and the one below.
-    pub skew_full: u32,
-    /// Version skew: a runner on one of this many commits before the server's, past `skew_full`,
-    /// connects to be upgraded and takes no new work until it is; further behind, it's refused.
-    /// Never less than `skew_full`.
-    pub skew_upgrade: u32,
+    /// Deprecated and ignored: kept so existing `kiln.toml` files pass `deny_unknown_fields` on boot.
+    #[doc(hidden)]
+    #[serde(default, skip_serializing)]
+    pub skew_full: Option<u32>,
+    /// Deprecated and ignored: kept so existing `kiln.toml` files pass `deny_unknown_fields` on boot.
+    #[doc(hidden)]
+    #[serde(default, skip_serializing)]
+    pub skew_upgrade: Option<u32>,
 }
 
 impl Default for Updates {
@@ -1133,9 +1133,8 @@ impl Default for Updates {
             upgrade_minutes: 15,
             wait_for_jobs_minutes: 6 * 60,
             build_minutes: 60,
-            // About three days of main, and about a month: a runner a day behind does everything.
-            skew_full: 100,
-            skew_upgrade: 1000,
+            skew_full: None,
+            skew_upgrade: None,
         }
     }
 }
@@ -1213,6 +1212,30 @@ mod reach_tests {
         anyhow::ensure!(toml::from_str::<Config>("[capacity]\nkeeper_port = 4433\n").is_err(), "an unknown key is an error");
         let said = toml::to_string(&Capacity::default())?;
         anyhow::ensure!(said.trim().is_empty(), "{said}");
+        Ok(())
+    }
+
+    /// Legacy `[updates] skew_full` and `skew_upgrade` keys in `kiln.toml` remain accepted under
+    /// `deny_unknown_fields` so existing deployments still boot, while never being serialized out.
+    #[test]
+    fn legacy_updates_skew_keys_load_cleanly_and_do_not_serialize() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("kiln.toml");
+        std::fs::write(&path, "[updates]\naccept = false\nskew_full = 100\nskew_upgrade = 1000\n")?;
+        let cfg = Config::load(&path)?;
+        anyhow::ensure!(!cfg.updates.accept, "live [updates] keys still parse beside legacy skew keys");
+        let serialized = toml::to_string(&cfg.updates)?;
+        anyhow::ensure!(
+            !serialized.contains("skew_full") && !serialized.contains("skew_upgrade"),
+            "retired skew keys must not be serialized: {serialized}"
+        );
+        let effective = toml::Value::try_from(&cfg)?;
+        let updates_tbl = effective.get("updates").and_then(toml::Value::as_table).ok_or_else(|| anyhow::anyhow!("missing [updates] table"))?;
+        anyhow::ensure!(
+            !updates_tbl.contains_key("skew_full") && !updates_tbl.contains_key("skew_upgrade"),
+            "effective config must omit retired skew keys: {updates_tbl:?}"
+        );
+        anyhow::ensure!(toml::from_str::<Config>("[updates]\nstill_unknown = 42\n").is_err(), "unknown [updates] keys must still be refused");
         Ok(())
     }
 }

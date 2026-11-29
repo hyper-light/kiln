@@ -1965,7 +1965,7 @@ impl Dispatch {
         let Some(a) = self.hub.agents.load().get(agent).cloned() else { return };
         // Drained by its operator, it stays so whatever else changed (W05-R35); undrained, this is
         // its undrain.
-        let r = RunnerIn { id: agent.to_owned(), view: runner_view(&self.hub, &a), slots: work_slots(&a), capacity: self.capacity_of(&a), executor: self.hosted_executor(agent, a.ephemeral), draining: a.draining };
+        let r = RunnerIn { id: agent.to_owned(), view: runner_view(&self.hub, &a), slots: a.slots, capacity: self.capacity_of(&a), executor: self.hosted_executor(agent, a.ephemeral), draining: a.draining };
         let cmds = self.sched.handle(Input::RunnerChanged(Box::new(r)), now_ms());
         Box::pin(self.commands(cmds)).await;
     }
@@ -1999,7 +1999,7 @@ impl Dispatch {
         }
         // The hub keeps at least 1 for runners that take jobs; 0 (an outpost) takes no legs.
         // Back, it takes work again, unless its operator drained it (W05-R35).
-        let r = RunnerIn { id: agent.to_owned(), view, slots: work_slots(&a), capacity: self.capacity_of(&a), executor: self.hosted_executor(agent, a.ephemeral), draining: a.draining };
+        let r = RunnerIn { id: agent.to_owned(), view, slots: a.slots, capacity: self.capacity_of(&a), executor: self.hosted_executor(agent, a.ephemeral), draining: a.draining };
         let mut cmds = self.sched.handle(Input::RunnerUp(Box::new(r)), now_ms());
         cmds.extend(self.lose(gone, "the runner lost it").await);
         Box::pin(self.commands(cmds)).await;
@@ -4647,12 +4647,6 @@ fn graphql_of(api: &str) -> String {
         Some(base) => format!("{base}/graphql"),
         None => format!("{}/graphql", api.trim_end_matches('/')),
     }
-}
-
-/// The slots a runner offers legs: none while its kiln is to be upgraded (`crate::skew`), as an
-/// outpost offers none.
-fn work_slots(a: &crate::hub::AgentLive) -> u32 {
-    if a.skew.takes_work() { a.slots } else { 0 }
 }
 
 /// `[ci.scheduler] target_use` as placement takes it (W05): a person's share within (0, 1]; else,

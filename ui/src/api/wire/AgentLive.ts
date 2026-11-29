@@ -7,7 +7,6 @@ import type { NetDrop } from "./NetDrop";
 import type { RefusedMessages } from "./RefusedMessages";
 import type { RunnerFacts } from "./RunnerFacts";
 import type { RunnerLink } from "./RunnerLink";
-import type { Skew } from "./Skew";
 import type { Transport } from "./Transport";
 
 export type AgentLive = { name: string, 
@@ -53,11 +52,6 @@ transport?: Transport,
  * (kiln plan 01a1cd8e862e7169a074db3d5fa33f3d, step 34).
  */
 link?: RunnerLink, 
-/**
- * How far its (newest process's) kiln is behind the server's (`crate::skew`): to be upgraded,
- * it takes no new work.
- */
-skew: Skew, 
 /**
  * A record that can't be proven to be any machine (docs/machines.md, "Records that are stale"):
  * not connected, known by a name, and its runner never said its machine id. kiln neither

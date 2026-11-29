@@ -830,9 +830,6 @@ async fn authorized(hub: Arc<Hub>, caller: crate::authz::Caller, req: Request, m
         (&Method::PUT, ["api", "updates", "policy"]) => boxed(|| set_policies(&hub, req)).await,
         (&Method::PUT, ["api", "updates", "waits"]) => boxed(|| set_waits(&hub, req)).await,
         (&Method::DELETE, ["api", "updates", "waits"]) => boxed(|| reset_waits(&hub)).await,
-        (&Method::GET, ["api", "updates", "skew"]) => Ok(srv::json(StatusCode::OK, &boxed(|| skew_view(&hub)).await)),
-        (&Method::PUT, ["api", "updates", "skew"]) => boxed(|| set_skew(&hub, req)).await,
-        (&Method::DELETE, ["api", "updates", "skew"]) => boxed(|| reset_skew(&hub)).await,
         (&Method::POST, ["api", "updates", "server"]) => boxed(|| upgrade_server(&hub, req)).await,
         (&Method::POST, ["api", "updates", "binaries"]) => boxed(|| upload_binary(&hub, &q, req)).await,
         (&Method::DELETE, ["api", "updates", "binaries", target]) => boxed(|| delete_binary(&hub, target)).await,
@@ -5529,38 +5526,8 @@ async fn updates_overview(hub: &Arc<Hub>, force: bool) -> Response {
                 "config": crate::updates::Waits::of(&hub.cfg.updates),
                 "changed": crate::updates::waits_changed(hub).await,
             },
-            "skew": skew_view(hub).await,
         }),
     )
-}
-
-/// `GET /api/updates/skew`: the version-skew tolerances (`crate::skew`), kiln.toml's beside
-/// them, the commits each takes (the server's first), and where each connected runner stands.
-async fn skew_view(hub: &Hub) -> serde_json::Value {
-    let now = crate::skew::tolerance(hub).await;
-    let runners: Vec<serde_json::Value> =
-        hub.agents.load().values().filter(|a| a.connected && !a.ephemeral).map(|a| json!({ "name": a.name, "skew": a.skew })).collect();
-    json!({
-        "now": now,
-        "config": crate::skew::Tolerance::of(&hub.cfg.updates),
-        "changed": crate::skew::changed(hub).await,
-        "most": crate::skew::MOST,
-        "server": COMMIT,
-        "commits": crate::skew::window(hub, now).await,
-        "runners": runners,
-    })
-}
-
-/// `PUT /api/updates/skew` `{"full": 100, "upgrade": 1000}`: how many commits behind the server's a
-/// runner may be and do everything, or connect to be upgraded; every connected runner is weighed
-/// again (kiln.toml's `[updates]` says until then).
-async fn set_skew(hub: &Arc<Hub>, req: Request) -> R {
-    let t: crate::skew::Tolerance = srv::body_json(req.into_body(), JSON_LIMIT).await.map_err(|e| err(StatusCode::BAD_REQUEST, format!("{e:#}")))?;
-    t.check().map_err(|e| err(StatusCode::BAD_REQUEST, format!("{e:#}")))?;
-    crate::skew::set(hub, Some(t)).await.map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")))?;
-    hub.store.audit("admin".into(), "upgrade.skew".into(), format!("full within {} commits, upgrade within {}", t.full, t.upgrade)).await;
-    hub.emit(&crate::wire::events::ServerEvent::Updates);
-    Ok(srv::status(StatusCode::NO_CONTENT))
 }
 
 /// `GET /api/updates/jobs/{id}`: the upgrade, and, a runner's blue/green one, its replant's record
@@ -5576,14 +5543,6 @@ async fn update_job(hub: &Arc<Hub>, j: crate::updates::Job) -> R {
         }
     }
     Ok(srv::json(StatusCode::OK, &v))
-}
-
-/// `DELETE /api/updates/skew`: back to what kiln.toml says.
-async fn reset_skew(hub: &Arc<Hub>) -> R {
-    crate::skew::set(hub, None).await.map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")))?;
-    hub.store.audit("admin".into(), "upgrade.skew".into(), "as kiln.toml says".to_owned()).await;
-    hub.emit(&crate::wire::events::ServerEvent::Updates);
-    Ok(srv::status(StatusCode::NO_CONTENT))
 }
 
 /// The pipeline that builds kiln for every platform (`[updates]`), and its latest run.
@@ -6232,10 +6191,6 @@ async fn create_terminal(hub: &Arc<Hub>, req: Request) -> R {
             if !hub.agents.load().get(machine).is_some_and(|a| a.connected) {
                 return Err(err(StatusCode::CONFLICT, format!("{} is not connected", hub.shown(machine))));
             }
-            // Its kiln is to be upgraded: no new terminal (`crate::skew`).
-            if let Some(why) = hub.skew_holds(machine) {
-                return Err(err(StatusCode::CONFLICT, why));
-            }
             hub.store.audit("admin".into(), "terminal.open".into(), t.target.clone()).await;
             crate::termsess::open_agent(hub, machine.to_owned(), t.cmd, cols, rows)
         }
@@ -6366,11 +6321,6 @@ async fn terminal_attach(hub: Arc<Hub>, existing: Option<String>, target: String
             if let Some((job, machine)) = target.strip_prefix("leg:").and_then(|t| t.split_once('@')) {
                 crate::termsess::open_leg(&hub, machine.to_owned(), job, cols, rows)
             } else if let Some(machine) = target.strip_prefix("agent:") {
-                // Its kiln is to be upgraded: no new terminal (`crate::skew`).
-                if let Some(why) = hub.skew_holds(machine) {
-                    tx.send(ws::text(TerminalDown::Error { message: why.to_string() }.text())).await?;
-                    return Ok(());
-                }
                 crate::termsess::open_agent(&hub, machine.to_owned(), cmd, cols, rows)
             } else {
                 match crate::termsess::open_local(&hub, cmd, cols, rows) {
@@ -12345,6 +12295,57 @@ mod tests {
             const FINISH: u64 = 2;
             let fixed = |costs: &Costs| costs.iter().find(|(p, _, _)| *p == "/healthz").map_or(u64::MAX, |(_, m, _)| m.blocks);
             anyhow::ensure!(fixed(&one) <= 16 + FINISH + 2 && fixed(&two) <= 13 + FINISH + 2, "the serve path's own: {} allocations over HTTP/1.1, {} over HTTP/2", fixed(&one), fixed(&two));
+            Ok(())
+        })
+    }
+
+    /// Retired `/api/updates/skew` endpoints and `"skew"` response keys are gone, and
+    /// terminals open on a connected runner without any commit-distance skew gate.
+    #[test]
+    fn retired_skew_endpoints_are_gone_and_terminals_open_on_older_runners() -> anyhow::Result<()> {
+        use crate::http::server::Handler as _;
+        crate::rt::block_on(async {
+            let hub = crate::hub::tests::scratch_hub_with(|c| c.terminal.enabled = true).await?;
+            crate::hub::tests::join_runner(&hub, 1, "old", 0);
+            let api = Arc::new(Api { hub: Arc::clone(&hub) });
+
+            let req = |method: Method, path: &str| -> anyhow::Result<Request> {
+                Ok(http::Request::builder()
+                    .method(method)
+                    .uri(path)
+                    .header(header::AUTHORIZATION, "Bearer test-admin-token")
+                    .header(header::ACCEPT_ENCODING, "identity")
+                    .body(srv::Incoming::empty())?)
+            };
+
+            // GET /api/updates omits the retired "skew" key.
+            let r = Arc::clone(&api).handle(req(Method::GET, "/api/updates")?).await;
+            anyhow::ensure!(r.status() == StatusCode::OK, "GET /api/updates: {}", r.status());
+            let updates: serde_json::Value = serde_json::from_slice(&body_of(r).await?)?;
+            anyhow::ensure!(updates.get("skew").is_none(), "GET /api/updates must omit skew: {updates}");
+
+            // GET /api/agents omits the retired "skew" field on AgentLive.
+            let r = Arc::clone(&api).handle(req(Method::GET, "/api/agents")?).await;
+            anyhow::ensure!(r.status() == StatusCode::OK, "GET /api/agents: {}", r.status());
+            let agents: Vec<serde_json::Value> = serde_json::from_slice(&body_of(r).await?)?;
+            anyhow::ensure!(agents.iter().any(|a| a.get("name") == Some(&json!("old"))), "old runner must be listed: {agents:?}");
+            anyhow::ensure!(agents.iter().all(|a| a.get("skew").is_none()), "GET /api/agents must omit skew: {agents:?}");
+
+            // GET / PUT / DELETE /api/updates/skew are gone (404 Not Found).
+            for method in [Method::GET, Method::PUT, Method::DELETE] {
+                let r = Arc::clone(&api).handle(req(method.clone(), "/api/updates/skew")?).await;
+                anyhow::ensure!(r.status() == StatusCode::NOT_FOUND, "{method} /api/updates/skew expected 404, got {}", r.status());
+            }
+
+            // A terminal opens on the connected runner without any skew refusal.
+            let term = crate::termsess::open_agent(&hub, "old".into(), None, 120, 40);
+            anyhow::ensure!(term.info().target == "agent:old", "terminal must open on old runner");
+            let r = Arc::clone(&api).handle(req(Method::GET, "/api/terminal/sessions")?).await;
+            anyhow::ensure!(r.status() == StatusCode::OK, "GET /api/terminal/sessions: {}", r.status());
+            let sessions: Vec<serde_json::Value> = serde_json::from_slice(&body_of(r).await?)?;
+            anyhow::ensure!(sessions.iter().any(|s| s.get("id") == Some(&json!(term.id))), "opened terminal must be listed: {sessions:?}");
+
+            hub.shutdown.cancel();
             Ok(())
         })
     }
