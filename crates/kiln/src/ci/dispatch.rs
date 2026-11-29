@@ -4674,6 +4674,48 @@ pub(crate) fn sample_of(s: &crate::metrics::HostSample, facts: Option<&kiln_ci::
     }
 }
 
+/// Test probe for CI v2 dispatch (`runner_up` + `runner_facts`): feeds `agent`'s live record into
+/// a real [`Dispatch`] and verifies `RunnerIn.slots == expected_slots` (never zeroed) by checking
+/// route room and placing `expected_slots + 1` legs routed exclusively to `label`.
+#[cfg(test)]
+pub(crate) async fn probe_runner_slots_and_placement(hub: &Arc<Hub>, agent: &str, label: &str, expected_slots: u32) -> anyhow::Result<()> {
+    let mut d = tests::dispatcher(hub);
+    d.handle(Msg::RunnerUp { agent: agent.to_owned(), running: Vec::new() }).await;
+    d.handle(Msg::RunnerFacts { agent: agent.to_owned() }).await;
+
+    let route = LegRoute { labels: vec![label.to_owned()], caps: u64::from(CAP_CI2), ..LegRoute::default() };
+    let (_, runners) = d.sched.explain_route(&route);
+    let explained = runners.iter().find(|r| r.runner == agent).ok_or_else(|| anyhow::anyhow!("runner {agent} missing from CI v2 scheduler"))?;
+    anyhow::ensure!(
+        explained.connected && explained.eligible && explained.room,
+        "runner {agent} must be connected, eligible, and have room in CI v2 scheduler: {explained:?}"
+    );
+
+    let mut assigned = 0u32;
+    let total = expected_slots.saturating_add(1);
+    for i in 0..total {
+        let leg = LegIn {
+            id: format!("ci2-{agent}-{i}"),
+            run: format!("run-{agent}"),
+            repo: hub.cfg.updates.release_repo.clone(),
+            route: route.clone(),
+            ..LegIn::default()
+        };
+        let cmds = d.sched.handle(Input::LegQueued(Box::new(leg)), now_ms());
+        for cmd in cmds {
+            if let Command::Assign { runner, .. } = cmd {
+                anyhow::ensure!(runner == agent, "expected CI v2 placement on {agent}, got {runner}");
+                assigned = assigned.saturating_add(1);
+            }
+        }
+    }
+    anyhow::ensure!(
+        assigned == expected_slots,
+        "CI v2 scheduler must keep full RunnerIn.slots ({expected_slots}) for {agent}, placed {assigned}"
+    );
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     /// W05-R23 (HEFT's upward rank): legs ready together go to the scheduler critical path first.
@@ -4859,7 +4901,7 @@ mod tests {
     }
 
     /// A dispatcher on `hub`, with no runs yet: what a test drives a grant's ends through.
-    fn dispatcher(hub: &std::sync::Arc<crate::hub::Hub>) -> super::Dispatch {
+    pub(super) fn dispatcher(hub: &std::sync::Arc<crate::hub::Hub>) -> super::Dispatch {
         super::Dispatch {
             hub: std::sync::Arc::clone(hub),
             sched: kiln_ci::sched::Scheduler::new(kiln_ci::sched::Config::default()),

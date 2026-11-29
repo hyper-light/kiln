@@ -995,6 +995,14 @@ impl Config {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Config::default(),
             Err(e) => return Err(e).with_context(|| format!("read {}", path.display())),
         };
+        if cfg.updates.skew_full.is_some() || cfg.updates.skew_upgrade.is_some() {
+            tracing::warn!(
+                path = %path.display(),
+                skew_full = cfg.updates.skew_full.is_some(),
+                skew_upgrade = cfg.updates.skew_upgrade.is_some(),
+                "[updates] skew_full/skew_upgrade are deprecated and ignored (runner commit-behind skew gating was retired); remove them with `kiln config unset`"
+            );
+        }
         if let Some(v) = std::env::var_os("KILN_DATA_DIR") {
             cfg.server.data_dir = PathBuf::from(v);
         }
@@ -1224,6 +1232,14 @@ mod reach_tests {
         std::fs::write(&path, "[updates]\naccept = false\nskew_full = 100\nskew_upgrade = 1000\n")?;
         let cfg = Config::load(&path)?;
         anyhow::ensure!(!cfg.updates.accept, "live [updates] keys still parse beside legacy skew keys");
+        anyhow::ensure!(
+            cfg.updates.skew_full == Some(100) && cfg.updates.skew_upgrade == Some(1000),
+            "legacy skew values should parse when present so deprecation warning fires"
+        );
+        anyhow::ensure!(
+            Config::default().updates.skew_full.is_none() && Config::default().updates.skew_upgrade.is_none(),
+            "default config must leave retired skew keys unset"
+        );
         let serialized = toml::to_string(&cfg.updates)?;
         anyhow::ensure!(
             !serialized.contains("skew_full") && !serialized.contains("skew_upgrade"),
