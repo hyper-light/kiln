@@ -139,7 +139,7 @@ impl Host {
         saved.journal = None;
         saved.mail_bound = false;
         saved.local_mail = None;
-        self.move_in_plain(saved, handed, None)?;
+        self.move_in_plain(saved, handed, None, !self.is_held())?;
         self.save_checked()?;
         if let Some(manifest) = &manifest { self.clear_native_fence(manifest, Role::Source).map_err(anyhow::Error::msg)?; }
         Ok(())
@@ -289,7 +289,7 @@ impl Host {
         Ok(NativeImport { saved, handed, input: Some(input), _guard: Some(guard), _charge: header_charge })
     }
 
-    pub(crate) async fn move_in_prepared(&self, prepared: NativeImport) -> anyhow::Result<()> {
+    pub(crate) async fn move_in_prepared(&self, prepared: NativeImport, stop_outlived: bool) -> anyhow::Result<()> {
         let NativeImport { mut saved, mut handed, input, _guard, _charge } = prepared;
         if self.is_closed_committed(&saved.id) {
             tracing::info!(session = %saved.id, "refusing move_in_prepared for session with durable close tombstone");
@@ -304,7 +304,7 @@ impl Host {
             if let Some(handed) = &mut handed { handed.core.transfer_epoch(manifest.source_epoch, manifest.destination_epoch).map_err(anyhow::Error::msg)?; }
         }
         let id = saved.id.clone();
-        self.move_in_plain(saved, handed, input)?;
+        self.move_in_plain(saved, handed, input, stop_outlived)?;
         self.save_checked()?;
         if let (Some(inbox), Some(manifest)) = (&self.inbox, manifest) {
             let mut state = inbox.transfer(&id).await?.ok_or_else(|| anyhow::anyhow!("native handover recovery metadata disappeared"))?;

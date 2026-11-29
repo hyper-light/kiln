@@ -163,6 +163,10 @@ pub struct Saved {
     local_mail: Option<transfer::NativeReceipt>,
     #[serde(skip)]
     native_guard: Option<Arc<futures::lock::OwnedMutexGuard<()>>>,
+    /// Non-detachable harness PID preserved by [`Host::move_out_signing`] so ZERO live processes
+    /// are killed before supervisor promotion commits; stopped & reaped on promotion or rollback.
+    #[serde(skip)]
+    deferred_stop_pid: Option<u32>,
 }
 
 impl Saved {
@@ -173,6 +177,9 @@ impl Saved {
     pub(crate) fn mail_manifest(&self) -> Option<&super::mail::TransferManifest> { self.mail.as_ref() }
     pub(crate) fn journal(&self) -> Option<&Arc<std::fs::File>> { self.journal.as_ref() }
     pub(crate) fn attach_journal(&mut self, file: std::fs::File) { self.journal = Some(Arc::new(file)); }
+    pub(crate) fn deferred_stop_pid(&self) -> Option<u32> { self.deferred_stop_pid }
+    pub(crate) fn set_deferred_stop_pid(&mut self, pid: Option<u32>) { self.deferred_stop_pid = pid; }
+    pub(crate) fn take_deferred_stop_pid(&mut self) -> Option<u32> { self.deferred_stop_pid.take() }
 }
 
 /// What became of an End ([`Host::end`]).
@@ -449,6 +456,7 @@ fn record(s: &Session) -> Saved {
         mail_bound: false,
         local_mail: None,
         native_guard: None,
+        deferred_stop_pid: None,
     }
 }
 
@@ -3646,14 +3654,12 @@ impl Host {
         self.handed_over.store(true, Ordering::Release);
         let mut out = Vec::new();
         for (s, h) in handed {
-            if h.is_none()
-                && let Some(pid) = s.pid.lock().take()
-            {
-                stop_process(pid);
-                #[cfg(unix)]
-                let _ = crate::os::try_reap(pid);
-            }
+            // ZERO pre-promotion kills (Redteam-1): preserve any non-detachable harness PID on
+            // `Saved` so `agent.rs` stops & reaps it ONLY after `sup.promote` commits (or during
+            // rollback when the session is skipped/restarted).
+            let deferred_stop_pid = if h.is_none() { s.pid.lock().take() } else { None };
             let mut rec = record(&s);
+            rec.deferred_stop_pid = deferred_stop_pid;
             rec.native_guard = guards.remove(&s.id);
             if let Some(Some((manifest, journal, bound))) = exports.remove(&s.id) {
                 rec.mail = Some(manifest);
@@ -3691,7 +3697,7 @@ impl Host {
             if handed.is_some() {
                 let rec = record(&session);
                 self.sessions.lock().remove(&session.id);
-                if self.move_in_plain(rec, handed, None).is_err() { failure.get_or_insert("a prepared native process could not resume; its accepted journal remains retained".to_owned()); }
+                if self.move_in_plain(rec, handed, None, true).is_err() { failure.get_or_insert("a prepared native process could not resume; its accepted journal remains retained".to_owned()); }
             } else { session.resume_taking(); }
         }
         match failure { Some(why) => Err(why), None => Ok(()) }
@@ -3707,7 +3713,7 @@ impl Host {
             return self.restore_native_source(rec, handed).await;
         }
         let prepared = self.prepare_native_import(rec, handed).await.map_err(anyhow::Error::msg)?;
-        self.move_in_prepared(prepared).await
+        self.move_in_prepared(prepared, !self.is_held()).await
     }
 
     /// True when the local conversation store OR per-machine `closed-sessions.log` already holds a
@@ -3766,7 +3772,7 @@ impl Host {
         }
     }
 
-    fn move_in_plain(&self, rec: Saved, handed: Option<Box<session::Handed>>, input: Option<super::admission::Input>) -> anyhow::Result<()> {
+    fn move_in_plain(&self, rec: Saved, handed: Option<Box<session::Handed>>, input: Option<super::admission::Input>, stop_outlived: bool) -> anyhow::Result<()> {
         if self.is_closed_committed(&rec.id) {
             tracing::info!(session = %rec.id, "refusing move_in for session with durable close tombstone");
             if let Some(h) = handed {
@@ -3785,9 +3791,15 @@ impl Host {
                 Ok(())
             }
             None => {
-                let outlived = super::survivors::alive(&rec.harness.iter().cloned().collect::<Vec<_>>());
-                if !outlived.is_empty() {
-                    super::survivors::stop(&outlived.iter().map(|r| r.pid).collect::<Vec<_>>());
+                // ZERO pre-promotion kills (Rev-RT-Tidy P1): during blue/green pre-promotion
+                // import (`take_session` passes `stop_outlived = false`, and green's `Host` is
+                // held), blue still owns the live harness process and stops/reaps it strictly
+                // AFTER `sup.promote` commits (or during `roll_back`).
+                if stop_outlived && !self.is_held() {
+                    let outlived = super::survivors::alive(&rec.harness.iter().cloned().collect::<Vec<_>>());
+                    if !outlived.is_empty() {
+                        super::survivors::stop(&outlived.iter().map(|r| r.pid).collect::<Vec<_>>());
+                    }
                 }
                 // Also by the process groups and sessions what it was seen running made (macOS hides Apple programs' marks).
                 let known = HashMap::from([(rec.id.clone(), rec.harness.iter().chain(&rec.ran).cloned().collect())]);
@@ -4770,6 +4782,40 @@ pub(crate) fn stop_process(pid: u32) {
 #[cfg(windows)]
 pub(crate) fn stop_process(pid: u32) {
     crate::os::proc::taskkill_tree(pid);
+}
+
+/// Stop a harness process group and reap its PID on Unix so no zombie lingers (including children
+/// that ignored `SIGTERM` and were terminated asynchronously by `SIGKILL`).
+pub(crate) fn stop_and_reap_process(pid: u32) {
+    stop_process(pid);
+    #[cfg(unix)]
+    {
+        let end = std::time::Instant::now() + Duration::from_secs(3);
+        let mut pause = Duration::from_millis(1);
+        loop {
+            match crate::os::try_reap(pid) {
+                Ok(Some(_)) => return,
+                Err(e) if e.raw_os_error() == Some(nix::libc::ECHILD) => {
+                    if !crate::os::pid_alive(pid) {
+                        return;
+                    }
+                }
+                Ok(None) | Err(_) => {
+                    if !crate::os::pid_alive(pid)
+                        && (!matches!(crate::os::try_reap(pid), Ok(None)) || !crate::os::is_zombie(pid))
+                    {
+                        return;
+                    }
+                }
+            }
+            if std::time::Instant::now() >= end {
+                let _ = crate::os::try_reap(pid);
+                return;
+            }
+            std::thread::sleep(pause);
+            pause = super::survivors::next_look(pause);
+        }
+    }
 }
 
 /// The working directory and environment of a shell (by pid), to start an agent in.
@@ -8430,5 +8476,90 @@ while True:
             assert_eq!(after.first().map(|s| s.id.as_str()), Some("bg-keep"));
             Ok(())
         })
+    }
+
+    /// Redteam-1 (P3): `Host::move_out_signing` must NOT kill a non-detachable session's live PID
+    /// before supervisor promotion commits; it preserves the PID on `Saved` (skipped by serde) so
+    /// promotion/rollback stops & reaps it at the exact commit/rollback boundary.
+    #[cfg(unix)]
+    #[test]
+    fn rt1_move_out_signing_defers_non_detachable_pid_without_pre_promotion_kill() -> anyhow::Result<()> {
+        use std::os::unix::process::CommandExt as _;
+        struct ChildGuard(Option<u32>);
+        impl Drop for ChildGuard {
+            fn drop(&mut self) {
+                if let Some(pid) = self.0.take() {
+                    stop_and_reap_process(pid);
+                }
+            }
+        }
+        crate::rt::block_on(async {
+            let dir = tempfile::tempdir()?;
+            let (tx, _rx) = async_channel::unbounded();
+            let host = Host::with_clock(tx, Some(dir.path().join("harness.json")), Limits::default(), Arc::new(SimClock::new()));
+            host.open(Some("non-detach".into()), no_harness(dir.path()))?;
+            let child = std::process::Command::new("sleep").arg("60").process_group(0).spawn()?;
+            let pid = child.id();
+            let mut guard = ChildGuard(Some(pid));
+            let session = host.get("non-detach").ok_or_else(|| anyhow::anyhow!("missing session"))?;
+            *session.pid.lock() = Some(pid);
+            drop(session);
+
+            let moved = host.move_out_signing(false, None).await.map_err(anyhow::Error::msg)?;
+            anyhow::ensure!(moved.len() == 1, "expected 1 exported session");
+            let (mut rec, handed, _) = moved.into_iter().next().ok_or_else(|| anyhow::anyhow!("missing exported tuple"))?;
+            assert!(handed.is_none(), "non-detachable session should have handed=None");
+            assert_eq!(rec.deferred_stop_pid(), Some(pid), "non-detachable PID must be preserved on Saved for post-promotion stop");
+            assert!(crate::os::pid_alive(pid), "move_out_signing must NOT kill live PID before promotion commits");
+            let wire = serde_json::to_string(&rec)?;
+            assert!(!wire.contains("deferred_stop_pid"), "deferred_stop_pid must stay internal (#[serde(skip)])");
+
+            // Post-promotion stop & reap cleanly terminates and reaps the deferred PID.
+            let deferred = rec.take_deferred_stop_pid().ok_or_else(|| anyhow::anyhow!("missing deferred pid"))?;
+            assert_eq!(deferred, pid);
+            assert!(rec.deferred_stop_pid().is_none());
+            stop_and_reap_process(deferred);
+            guard.0 = None;
+            assert!(!crate::os::pid_alive(pid), "post-promotion stop_and_reap_process must terminate deferred PID");
+            Ok(())
+        })
+    }
+
+    /// Rev-RT-Tidy (P2): `stop_and_reap_process` must wait for and reap a child that ignores
+    /// `SIGTERM` and is killed asynchronously by `SIGKILL`, leaving neither a live process nor a zombie.
+    #[cfg(unix)]
+    #[test]
+    fn rt_tidy_stop_and_reap_process_reaps_sigterm_ignoring_child_without_zombie() -> anyhow::Result<()> {
+        use std::io::{BufRead as _, BufReader};
+        use std::os::unix::process::CommandExt as _;
+        use std::process::{Command, Stdio};
+
+        struct ChildGuard(Option<u32>);
+        impl Drop for ChildGuard {
+            fn drop(&mut self) {
+                if let Some(pid) = self.0.take() {
+                    stop_and_reap_process(pid);
+                }
+            }
+        }
+
+        let mut child = Command::new("sh")
+            .args(["-c", "trap '' TERM; printf 'ready\\n'; sleep 60"])
+            .stdout(Stdio::piped())
+            .process_group(0)
+            .spawn()?;
+        let pid = child.id();
+        let mut guard = ChildGuard(Some(pid));
+        let stdout = child.stdout.take().ok_or_else(|| anyhow::anyhow!("missing child stdout"))?;
+        let mut line = String::new();
+        BufReader::new(stdout).read_line(&mut line)?;
+        anyhow::ensure!(line.trim() == "ready", "child did not install SIGTERM trap: {line:?}");
+        drop(child);
+
+        stop_and_reap_process(pid);
+        guard.0 = None;
+        assert!(!crate::os::is_zombie(pid), "SIGKILL-terminated child must be reaped immediately without lingering as zombie");
+        assert!(!crate::os::pid_alive(pid), "SIGKILL-terminated child must not remain alive");
+        Ok(())
     }
 }

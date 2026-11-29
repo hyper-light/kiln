@@ -216,7 +216,7 @@ impl Host {
         // ordinary restore path read its current snapshot.
         if state.phase == Phase::Active {
             let saved = self.native_active_record(&state.manifest.session)?;
-            self.move_in_plain(saved, None, None).map_err(|_| "the current durable active native record could not be restored".to_owned())?;
+            self.move_in_plain(saved, None, None, !self.is_held()).map_err(|_| "the current durable active native record could not be restored".to_owned())?;
             self.clear_native_fence(&state.manifest, state.role)?;
             return Ok(Recovered::Complete);
         }

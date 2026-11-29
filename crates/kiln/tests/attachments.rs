@@ -198,12 +198,23 @@ fn multimedia_and_photo_attachments_under_load_do_not_hang_thread() -> anyhow::R
     let ack = v.wait_ack("m-photo", Duration::from_secs(15));
     anyhow::ensure!(ack.as_ref().and_then(|a| a.get("outcome")) == Some(&json!("accepted")), "photo send failed: {ack:?}");
 
-    // 4) 4 MiB inline base64 photo (WS fallback path)
-    let inline_png = synthetic_png(4 << 20, 0x5A);
+    // 4) 256 KiB inline base64 photo (WS fallback path within W20's 512 KiB FRAME budget)
+    let inline_png = synthetic_png(256 << 10, 0x5A);
     let inline_b64 = base64::engine::general_purpose::STANDARD.encode(&inline_png);
     v.command("m-inline", &json!({"type": "send", "id": "m-inline", "text": "inline photo", "mode": "queue", "attachments": [{"name": "inline.png", "mime": "image/png", "data_base64": inline_b64}]}))?;
     let ack = v.wait_ack("m-inline", Duration::from_secs(15));
     anyhow::ensure!(ack.as_ref().and_then(|a| a.get("outcome")) == Some(&json!("accepted")), "inline photo send failed: {ack:?}");
+
+    // 4b) Oversized inline base64 photo (>512 KiB FRAME budget) must be cleanly refused without hanging subsequent sends.
+    let oversized_png = synthetic_png(512 << 10, 0x6B);
+    let oversized_b64 = base64::engine::general_purpose::STANDARD.encode(&oversized_png);
+    v.command("m-inline-oversized", &json!({"type": "send", "id": "m-inline-oversized", "text": "too large inline", "mode": "queue", "attachments": [{"name": "oversized.png", "mime": "image/png", "data_base64": oversized_b64}]}))?;
+    let nack = v.wait_ack("m-inline-oversized", Duration::from_secs(15));
+    anyhow::ensure!(
+        nack.as_ref().and_then(|a| a.get("t")) == Some(&json!("nack"))
+            && nack.as_ref().and_then(|a| a.get("code")) == Some(&json!("mail_refused")),
+        "oversized inline photo must be cleanly nacked with mail_refused: {nack:?}"
+    );
 
     // 5) Follow-up plain text message must answer promptly, never hang behind queued photos.
     v.command("m-follow", &json!({"type": "send", "id": "m-follow", "text": "follow-up check", "mode": "queue", "attachments": []}))?;
@@ -227,6 +238,7 @@ fn multimedia_and_photo_attachments_under_load_do_not_hang_thread() -> anyhow::R
 
     let find = |uuid: &str| received.iter().find(|r| r.get("uuid").and_then(Value::as_str) == Some(uuid));
     anyhow::ensure!(find("m-follow").is_some(), "fake-claude did not receive all messages");
+    anyhow::ensure!(find("m-inline-oversized").is_none(), "oversized inline photo must not reach harness");
 
     // Verify uploaded and inline photos arrived as exact base64 image blocks on Claude's stdin.
     let b64 = base64::engine::general_purpose::STANDARD;
