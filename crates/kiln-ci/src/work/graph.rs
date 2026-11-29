@@ -56,11 +56,11 @@ impl Ecosystem {
         }
     }
 
-    /// The ecosystem `affected()` names, in any case: `pnpm` and `yarn` are `npm`.
+    /// The ecosystem `affected()` names, in any case: `pnpm`, `yarn` and `bun` are `npm`.
     pub fn parse(name: &str) -> Option<Ecosystem> {
         Some(match name.trim().to_ascii_lowercase().as_str() {
             "cargo" => Ecosystem::Cargo,
-            "npm" | "pnpm" | "yarn" => Ecosystem::Npm,
+            "npm" | "pnpm" | "yarn" | "bun" => Ecosystem::Npm,
             "uv" => Ecosystem::Uv,
             "go" => Ecosystem::Go,
             _ => return None,
@@ -77,15 +77,30 @@ impl Ecosystem {
         }
     }
 
-    /// The files at the root that every package of the root's workspace depends on: the
+    /// The files at a workspace's root that every package of that workspace depends on: the
     /// workspace's manifests and lockfiles.
     fn root_files(self) -> &'static [&'static str] {
         match self {
             Ecosystem::Cargo => &["Cargo.toml", "Cargo.lock"],
-            Ecosystem::Npm => &["package.json", "pnpm-workspace.yaml", "package-lock.json", "npm-shrinkwrap.json", "pnpm-lock.yaml", "yarn.lock"],
+            Ecosystem::Npm => &["package.json", "pnpm-workspace.yaml", "package-lock.json", "npm-shrinkwrap.json", "pnpm-lock.yaml", "yarn.lock", "bun.lock", "bun.lockb"],
             Ecosystem::Uv => &["pyproject.toml", "uv.lock"],
             Ecosystem::Go => &["go.work", "go.work.sum"],
         }
+    }
+
+    /// Whether `base_name` is a lockfile eligible for package-level lockfile slicing (AD-3, CI-W1-B).
+    fn is_lockfile(self, base_name: &str) -> bool {
+        match self {
+            Ecosystem::Cargo => base_name == "Cargo.lock",
+            Ecosystem::Npm => matches!(base_name, "package-lock.json" | "npm-shrinkwrap.json" | "pnpm-lock.yaml" | "yarn.lock" | "bun.lock" | "bun.lockb"),
+            Ecosystem::Uv => base_name == "uv.lock",
+            Ecosystem::Go => matches!(base_name, "go.work.sum" | "go.sum"),
+        }
+    }
+
+    /// Workspace manifests and lockfiles scoped inside folder `dir` (`""` for repo root).
+    fn workspace_files_in(self, dir: &str) -> Vec<String> {
+        self.root_files().iter().map(|f| file(dir, f)).collect()
     }
 }
 
@@ -108,8 +123,8 @@ pub struct Package {
     /// local code a member depends on from outside the workspace.
     pub member: bool,
     /// The folder of the workspace whose root manifest it inherits from: `Some("")` for the
-    /// root's, a deeper one for a Cargo package of a workspace of its own (a vendored one), `None`
-    /// for one in no workspace.
+    /// root's, a deeper one for a nested subproject or vendored workspace, `None` for one in no
+    /// workspace.
     pub workspace: Option<String>,
     /// The packages of its ecosystem it depends on, by name.
     pub deps: BTreeSet<String>,
@@ -117,12 +132,11 @@ pub struct Package {
 
 impl Package {
     /// The files every package of its workspace reads besides its folder's (as [`affected`] has
-    /// them): the root workspace's manifests and lockfiles, a deeper workspace's manifest, none
-    /// outside a workspace. The land queue's units read them (docs/ci.md W28-R100).
+    /// them): its workspace's manifests and lockfiles (root or nested), none outside a workspace.
+    /// The land queue's units read them (docs/ci.md W28-R100).
     pub fn workspace_files(&self) -> Vec<String> {
         match self.workspace.as_deref() {
-            Some("") => self.ecosystem.root_files().iter().map(|f| (*f).to_owned()).collect(),
-            Some(w) => vec![file(w, self.ecosystem.manifest())],
+            Some(w) => self.ecosystem.workspace_files_in(w),
             None => Vec::new(),
         }
     }
@@ -194,70 +208,440 @@ pub fn read(files: &dyn Fn(&str) -> Option<String>, paths: &[String]) -> Graph {
     Graph { packages, problems }
 }
 
+/// Before/after text of a changed lockfile for package-level lockfile slicing (AD-3, CI-W1-B).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LockfileDiff<'a> {
+    /// Repository-relative path of the lockfile (e.g. `"Cargo.lock"`, `"ui/pnpm-lock.yaml"`).
+    pub path: &'a str,
+    pub before: Option<&'a str>,
+    pub after: Option<&'a str>,
+}
+
 /// The packages of `ecosystem` that a change to `changed` (files, by their paths from the root)
-/// can affect (W24-R17), sorted: each file's package (the one whose folder holds it most closely)
-/// and every package that depends on one of those, transitively. Members only: local code outside
-/// the workspace passes its changes on to the members that depend on it, but isn't listed.
+/// can affect (W24-R17, AD-3), sorted: each file's package (the one whose folder holds it most
+/// closely) and every package that depends on one of those, transitively. Members only: local
+/// code outside the workspace passes its changes on to the members that depend on it, but isn't
+/// listed.
 ///
-/// A file in no package (docs, CI files) affects none, except a workspace's manifest or lockfile:
-/// as no manifest says what of those a package reads, a change to one affects every package of the
-/// workspace. That is conservative: a version bump in `Cargo.lock` affects every crate, though only
-/// those that depend on the bumped crate could change. Those files are the root's `Cargo.toml` and
-/// `Cargo.lock`; `package.json`, `pnpm-workspace.yaml`, `package-lock.json`,
-/// `npm-shrinkwrap.json`, `pnpm-lock.yaml` and `yarn.lock`; `pyproject.toml` and `uv.lock`;
-/// `go.work` and `go.work.sum`; and the root manifest of a deeper Cargo workspace, for its packages.
+/// Subproject workspaces are strictly isolated: editing a nested subproject's manifest or lockfile
+/// (e.g. `ui/pnpm-lock.yaml`, `ml/uv.lock`, `services/api/go.sum`) invalidates ONLY that
+/// subproject's workspace members, never unrelated workspaces or ecosystems. For intra-workspace
+/// dependency-level lockfile slicing across a shared lockfile (`Cargo.lock`, `pnpm-lock.yaml`,
+/// `package-lock.json`, `uv.lock`), pass before/after lockfile texts to [`affected_sliced`].
 ///
 /// A graph with problems in `ecosystem` may be missing some of its packages or dependencies: check
 /// [`Graph::problems_of`] first, as `affected()` in expressions does.
 pub fn affected(graph: &Graph, ecosystem: Ecosystem, changed: &[String]) -> BTreeSet<String> {
+    affected_sliced(graph, ecosystem, changed, &[])
+}
+
+/// Package-level lockfile-sliced affected calculation (AD-3, CI-W1-B): like [`affected`], except
+/// whenever a changed workspace lockfile (`Cargo.lock`, `pnpm-lock.yaml`, `package-lock.json`,
+/// `uv.lock`) has both `before` and `after` contents in `lockfiles`, ONLY the workspace members
+/// whose transitive lockfile dependency graph actually changed (plus their reverse dependents in
+/// `graph`) are invalidated. Falls back conservatively to all members of that workspace if a
+/// lockfile diff is missing, unparseable, or modifies a virtual root importer.
+pub fn affected_sliced(graph: &Graph, ecosystem: Ecosystem, changed: &[String], lockfiles: &[LockfileDiff<'_>]) -> BTreeSet<String> {
     let packages: Vec<&Package> = graph.of(ecosystem).collect();
-    let by_dir: BTreeMap<&str, &Package> = packages.iter().map(|p| (p.dir.as_str(), *p)).collect();
-    // A workspace's manifests and lockfiles, each with the workspace's folder.
-    let mut shared: BTreeMap<String, &str> = BTreeMap::new();
-    for w in packages.iter().filter_map(|p| p.workspace.as_deref()) {
-        if w.is_empty() {
-            shared.extend(ecosystem.root_files().iter().map(|f| ((*f).to_owned(), w)));
-        } else {
-            shared.insert(file(w, ecosystem.manifest()), w);
+    if packages.is_empty() {
+        return BTreeSet::new();
+    }
+    let by_dir: BTreeMap<&str, usize> = packages.iter().enumerate().map(|(i, p)| (p.dir.as_str(), i)).collect();
+    // Each workspace's manifests and lockfiles: path -> (workspace_dir, is_lockfile).
+    let mut shared: BTreeMap<String, (&str, bool)> = BTreeMap::new();
+    let workspaces: BTreeSet<&str> = packages.iter().filter_map(|p| p.workspace.as_deref()).collect();
+    for w in workspaces {
+        for base in ecosystem.root_files() {
+            shared.insert(file(w, base), (w, ecosystem.is_lockfile(base)));
         }
     }
-    let mut hit: BTreeSet<&str> = BTreeSet::new();
-    for f in changed {
-        let f = f.trim_start_matches("./");
-        if let Some(&w) = shared.get(f) {
-            hit.extend(packages.iter().filter(|p| p.workspace.as_deref() == Some(w)).map(|p| p.name.as_str()));
+    let diffs: BTreeMap<&str, &LockfileDiff<'_>> = lockfiles.iter().map(|d| (d.path.trim_start_matches("./"), d)).collect();
+    // Non-empty package/workspace roots owned by OTHER ecosystems in this polyglot repo: a file
+    // inside a deeper foreign-ecosystem subproject (e.g. `ui/pnpm-lock.yaml`) belongs to that
+    // subproject, not to a shallower enclosing package (e.g. a root Cargo `[package]` at `""`).
+    let other_roots: BTreeSet<&str> = graph
+        .packages
+        .iter()
+        .filter(|p| p.ecosystem != ecosystem)
+        .flat_map(|p| {
+            let dir = (!p.dir.is_empty()).then_some(p.dir.as_str());
+            let ws = p.workspace.as_deref().filter(|w| !w.is_empty());
+            dir.into_iter().chain(ws)
+        })
+        .collect();
+
+    let mut hit: BTreeSet<usize> = BTreeSet::new();
+    for raw in changed {
+        let f = raw.trim_start_matches("./");
+        let mut sliced_lockfile_handled = false;
+        if let Some(&(w, is_lock)) = shared.get(f) {
+            if is_lock
+                && let Some(diff) = diffs.get(f)
+                && let Some(sliced) = slice_lockfile(ecosystem, w, f, diff, &packages)
+            {
+                hit.extend(sliced);
+                sliced_lockfile_handled = true;
+            } else {
+                hit.extend(packages.iter().enumerate().filter(|(_, p)| p.workspace.as_deref() == Some(w)).map(|(i, _)| i));
+            }
         }
-        if let Some(p) = owner(&by_dir, f) {
-            hit.insert(&p.name);
+        if !sliced_lockfile_handled
+            && let Some(idx) = owner_idx(&by_dir, f)
+            && let Some(pkg) = packages.get(idx)
+        {
+            let shadowed_by_other_eco = other_roots.iter().any(|&other| {
+                other.len() > pkg.dir.len() && under(&pkg.dir, other) && under(other, f)
+            });
+            if !shadowed_by_other_eco {
+                hit.insert(idx);
+            }
         }
     }
-    let mut dependents: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
-    for p in &packages {
-        for d in &p.deps {
-            dependents.entry(d.as_str()).or_default().push(&p.name);
+
+    // Workspace-scoped reverse-dependency closure (non-member local path deps link across workspaces).
+    let mut dependents: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    for (idx, p) in packages.iter().enumerate() {
+        for dep_name in &p.deps {
+            for (dep_idx, dep_pkg) in packages.iter().enumerate() {
+                if dep_pkg.name == *dep_name && (dep_pkg.workspace == p.workspace || !dep_pkg.member) {
+                    dependents.entry(dep_idx).or_default().push(idx);
+                }
+            }
         }
     }
-    let mut todo: Vec<&str> = hit.iter().copied().collect();
+    let mut todo: Vec<usize> = hit.iter().copied().collect();
     while let Some(n) = todo.pop() {
-        for &d in dependents.get(n).into_iter().flatten() {
+        for &d in dependents.get(&n).into_iter().flatten() {
             if hit.insert(d) {
                 todo.push(d);
             }
         }
     }
-    packages.iter().filter(|p| p.member && hit.contains(p.name.as_str())).map(|p| p.name.clone()).collect()
+    packages
+        .iter()
+        .enumerate()
+        .filter(|(i, p)| p.member && hit.contains(i))
+        .map(|(_, p)| p.name.clone())
+        .collect()
 }
 
-/// The package whose folder holds file `path` most closely.
-fn owner<'g>(by_dir: &BTreeMap<&str, &'g Package>, path: &str) -> Option<&'g Package> {
+/// Computes affected packages across every ecosystem in `graph`, preserving strict cross-ecosystem
+/// and per-subproject lockfile isolation (AD-3, CI-W1-B).
+pub fn affected_all(graph: &Graph, changed: &[String], lockfiles: &[LockfileDiff<'_>]) -> BTreeMap<Ecosystem, BTreeSet<String>> {
+    let mut out = BTreeMap::new();
+    for eco in [Ecosystem::Cargo, Ecosystem::Npm, Ecosystem::Uv, Ecosystem::Go] {
+        let set = affected_sliced(graph, eco, changed, lockfiles);
+        if !set.is_empty() {
+            out.insert(eco, set);
+        }
+    }
+    out
+}
+
+/// The package index whose folder holds file `path` most closely.
+fn owner_idx(by_dir: &BTreeMap<&str, usize>, path: &str) -> Option<usize> {
     let mut at = path;
     while let Some((up, _)) = at.rsplit_once('/') {
-        if let Some(&p) = by_dir.get(up) {
-            return Some(p);
+        if let Some(&idx) = by_dir.get(up) {
+            return Some(idx);
         }
         at = up;
     }
     by_dir.get("").copied()
+}
+
+// ------------------------------------------------------------------ package-level lockfile slicing
+
+fn slice_lockfile(ecosystem: Ecosystem, workspace: &str, path: &str, diff: &LockfileDiff<'_>, packages: &[&Package]) -> Option<Vec<usize>> {
+    let (before, after) = (diff.before?, diff.after?);
+    let base = path.rsplit('/').next().unwrap_or(path);
+    match (ecosystem, base) {
+        (Ecosystem::Cargo, "Cargo.lock") => slice_cargo_lock(workspace, before, after, packages),
+        (Ecosystem::Npm, "pnpm-lock.yaml") => slice_pnpm_lock(workspace, before, after, packages),
+        (Ecosystem::Npm, "package-lock.json" | "npm-shrinkwrap.json") => slice_npm_lock(workspace, before, after, packages),
+        (Ecosystem::Uv, "uv.lock") => slice_uv_lock(workspace, before, after, packages),
+        _ => None,
+    }
+}
+
+/// Canonical per-package signature parsed from `Cargo.lock`: name -> sorted entries of
+/// `(version, source, checksum, sorted_deps)`.
+type CargoLockMap = BTreeMap<String, Vec<(String, String, String, Vec<String>)>>;
+
+fn parse_cargo_lock(text: &str) -> Option<(CargoLockMap, BTreeMap<String, BTreeSet<String>>)> {
+    let doc: toml::Table = text.parse().ok()?;
+    let pkgs = doc.get("package")?.as_array()?;
+    let mut map: CargoLockMap = BTreeMap::new();
+    let mut rev: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for entry in pkgs {
+        let Some(t) = entry.as_table() else { continue };
+        let Some(name) = t.get("name").and_then(toml::Value::as_str) else { continue };
+        let version = t.get("version").and_then(toml::Value::as_str).unwrap_or_default().to_owned();
+        let source = t.get("source").and_then(toml::Value::as_str).unwrap_or_default().to_owned();
+        let checksum = t.get("checksum").and_then(toml::Value::as_str).unwrap_or_default().to_owned();
+        let mut deps: Vec<String> = t
+            .get("dependencies")
+            .and_then(toml::Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(toml::Value::as_str)
+            .map(str::to_owned)
+            .collect();
+        deps.sort();
+        for dep in &deps {
+            if let Some(dep_name) = dep.split_whitespace().next() {
+                rev.entry(dep_name.to_owned()).or_default().insert(name.to_owned());
+            }
+        }
+        map.entry(name.to_owned()).or_default().push((version, source, checksum, deps));
+    }
+    for entries in map.values_mut() {
+        entries.sort();
+    }
+    Some((map, rev))
+}
+
+fn slice_cargo_lock(workspace: &str, before: &str, after: &str, packages: &[&Package]) -> Option<Vec<usize>> {
+    let (b_map, b_rev) = parse_cargo_lock(before)?;
+    let (a_map, a_rev) = parse_cargo_lock(after)?;
+    let mut changed_names: BTreeSet<String> = BTreeSet::new();
+    for k in b_map.keys().chain(a_map.keys()) {
+        if b_map.get(k) != a_map.get(k) {
+            changed_names.insert(k.clone());
+        }
+    }
+    let reached = reverse_closure_names(changed_names, &b_rev, &a_rev);
+    let indices = packages
+        .iter()
+        .enumerate()
+        .filter(|(_, p)| p.workspace.as_deref() == Some(workspace) && reached.contains(&p.name))
+        .map(|(i, _)| i)
+        .collect();
+    Some(indices)
+}
+
+fn parse_pnpm_lock(text: &str) -> Option<(BTreeMap<String, serde_yaml::Value>, BTreeMap<String, serde_yaml::Value>, BTreeMap<String, BTreeSet<String>>)> {
+    let doc: serde_yaml::Value = serde_yaml::from_str(text).ok()?;
+    let importers_map = doc.get("importers")?.as_mapping()?;
+    let mut importers = BTreeMap::new();
+    let mut rev: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for (k, v) in importers_map {
+        let Some(imp_dir) = k.as_str() else { continue };
+        importers.insert(imp_dir.to_owned(), v.clone());
+        // Link each importer's dependencies to normalized package names.
+        for section in ["dependencies", "devDependencies", "optionalDependencies", "peerDependencies"] {
+            if let Some(deps) = v.get(section).and_then(serde_yaml::Value::as_mapping) {
+                for (dep_k, _) in deps {
+                    if let Some(dep_name) = dep_k.as_str() {
+                        rev.entry(dep_name.to_owned()).or_default().insert(format!("importer:{imp_dir}"));
+                    }
+                }
+            }
+        }
+    }
+    let mut pkgs: BTreeMap<String, serde_yaml::Value> = BTreeMap::new();
+    for top in ["packages", "snapshots"] {
+        if let Some(m) = doc.get(top).and_then(serde_yaml::Value::as_mapping) {
+            for (k, v) in m {
+                let Some(key) = k.as_str() else { continue };
+                let pkg_name = pnpm_pkg_name(key);
+                pkgs.insert(format!("{top}:{key}"), v.clone());
+                for section in ["dependencies", "optionalDependencies"] {
+                    if let Some(deps) = v.get(section).and_then(serde_yaml::Value::as_mapping) {
+                        for (dep_k, _) in deps {
+                            if let Some(dep_name) = dep_k.as_str() {
+                                rev.entry(dep_name.to_owned()).or_default().insert(pkg_name.clone());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Some((importers, pkgs, rev))
+}
+
+fn pnpm_pkg_name(raw: &str) -> String {
+    let clean = raw.split('(').next().unwrap_or(raw).trim_start_matches('/');
+    if let Some(at) = clean.get(1..).and_then(|s| s.find('@')).map(|i| i + 1) {
+        clean.get(..at).unwrap_or(clean).to_owned()
+    } else {
+        clean.to_owned()
+    }
+}
+
+fn slice_pnpm_lock(workspace: &str, before: &str, after: &str, packages: &[&Package]) -> Option<Vec<usize>> {
+    let (b_imp, b_pkgs, b_rev) = parse_pnpm_lock(before)?;
+    let (a_imp, a_pkgs, a_rev) = parse_pnpm_lock(after)?;
+    let mut seeds: BTreeSet<String> = BTreeSet::new();
+    for imp in b_imp.keys().chain(a_imp.keys()) {
+        if b_imp.get(imp) != a_imp.get(imp) {
+            seeds.insert(format!("importer:{imp}"));
+        }
+    }
+    for k in b_pkgs.keys().chain(a_pkgs.keys()) {
+        if b_pkgs.get(k) != a_pkgs.get(k)
+            && let Some((_, raw)) = k.split_once(':')
+        {
+            seeds.insert(pnpm_pkg_name(raw));
+        }
+    }
+    let reached = reverse_closure_names(seeds, &b_rev, &a_rev);
+    let mut hit_dirs: BTreeSet<String> = BTreeSet::new();
+    for item in &reached {
+        if let Some(imp) = item.strip_prefix("importer:") {
+            let full_dir = join(workspace, imp)?;
+            hit_dirs.insert(full_dir);
+        }
+    }
+    // If the virtual workspace root importer itself changed and is not a member package, fall back conservatively.
+    if hit_dirs.contains(workspace) && !packages.iter().any(|p| p.workspace.as_deref() == Some(workspace) && p.dir == workspace) {
+        return None;
+    }
+    let indices = packages
+        .iter()
+        .enumerate()
+        .filter(|(_, p)| p.workspace.as_deref() == Some(workspace) && hit_dirs.contains(&p.dir))
+        .map(|(i, _)| i)
+        .collect();
+    Some(indices)
+}
+
+fn parse_npm_lock(text: &str) -> Option<(BTreeMap<String, Json>, BTreeMap<String, BTreeSet<String>>)> {
+    let doc: Json = serde_json::from_str(text).ok()?;
+    let pkgs_obj = doc.get("packages")?.as_object()?;
+    let mut pkgs: BTreeMap<String, Json> = BTreeMap::new();
+    let mut rev: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for (k, v) in pkgs_obj {
+        pkgs.insert(k.clone(), v.clone());
+        let owner_token = if k.contains("node_modules/") {
+            let name = k.rsplit_once("node_modules/").map_or(k.as_str(), |(_, n)| n);
+            format!("pkg:{name}")
+        } else {
+            format!("ws:{k}")
+        };
+        for section in ["dependencies", "devDependencies", "optionalDependencies", "peerDependencies"] {
+            if let Some(deps) = v.get(section).and_then(Json::as_object) {
+                for dep_name in deps.keys() {
+                    rev.entry(format!("pkg:{dep_name}")).or_default().insert(owner_token.clone());
+                }
+            }
+        }
+    }
+    Some((pkgs, rev))
+}
+
+fn slice_npm_lock(workspace: &str, before: &str, after: &str, packages: &[&Package]) -> Option<Vec<usize>> {
+    let (b_pkgs, b_rev) = parse_npm_lock(before)?;
+    let (a_pkgs, a_rev) = parse_npm_lock(after)?;
+    let mut seeds: BTreeSet<String> = BTreeSet::new();
+    for k in b_pkgs.keys().chain(a_pkgs.keys()) {
+        if b_pkgs.get(k) != a_pkgs.get(k) {
+            if let Some((_, name)) = k.rsplit_once("node_modules/") {
+                seeds.insert(format!("pkg:{name}"));
+            } else {
+                seeds.insert(format!("ws:{k}"));
+            }
+        }
+    }
+    let reached = reverse_closure_names(seeds, &b_rev, &a_rev);
+    let mut hit_dirs: BTreeSet<String> = BTreeSet::new();
+    for item in &reached {
+        if let Some(ws_rel) = item.strip_prefix("ws:") {
+            let full_dir = join(workspace, ws_rel)?;
+            hit_dirs.insert(full_dir);
+        }
+    }
+    if hit_dirs.contains(workspace) && !packages.iter().any(|p| p.workspace.as_deref() == Some(workspace) && p.dir == workspace) {
+        return None;
+    }
+    let indices = packages
+        .iter()
+        .enumerate()
+        .filter(|(_, p)| p.workspace.as_deref() == Some(workspace) && hit_dirs.contains(&p.dir))
+        .map(|(i, _)| i)
+        .collect();
+    Some(indices)
+}
+
+fn parse_uv_lock(text: &str) -> Option<(BTreeMap<String, Vec<String>>, BTreeMap<String, BTreeSet<String>>)> {
+    let doc: toml::Table = text.parse().ok()?;
+    let pkgs = doc.get("package")?.as_array()?;
+    let mut sigs: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut rev: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for entry in pkgs {
+        let Some(t) = entry.as_table() else { continue };
+        let Some(raw_name) = t.get("name").and_then(toml::Value::as_str) else { continue };
+        let name = pep503(raw_name);
+        sigs.entry(name.clone()).or_default().push(entry.to_string());
+        for field in ["dependencies", "dev-dependencies", "optional-dependencies"] {
+            if let Some(val) = t.get(field) {
+                collect_uv_lock_dep_names(val, &name, &mut rev);
+            }
+        }
+    }
+    for v in sigs.values_mut() {
+        v.sort();
+    }
+    Some((sigs, rev))
+}
+
+fn collect_uv_lock_dep_names(val: &toml::Value, importer: &str, rev: &mut BTreeMap<String, BTreeSet<String>>) {
+    match val {
+        toml::Value::Array(items) => {
+            for item in items {
+                if let Some(dep_name) = item.get("name").and_then(toml::Value::as_str) {
+                    rev.entry(pep503(dep_name)).or_default().insert(importer.to_owned());
+                }
+            }
+        }
+        toml::Value::Table(groups) => {
+            for group_val in groups.values() {
+                collect_uv_lock_dep_names(group_val, importer, rev);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn slice_uv_lock(workspace: &str, before: &str, after: &str, packages: &[&Package]) -> Option<Vec<usize>> {
+    let (b_sigs, b_rev) = parse_uv_lock(before)?;
+    let (a_sigs, a_rev) = parse_uv_lock(after)?;
+    let mut seeds: BTreeSet<String> = BTreeSet::new();
+    for k in b_sigs.keys().chain(a_sigs.keys()) {
+        if b_sigs.get(k) != a_sigs.get(k) {
+            seeds.insert(k.clone());
+        }
+    }
+    let reached = reverse_closure_names(seeds, &b_rev, &a_rev);
+    let indices = packages
+        .iter()
+        .enumerate()
+        .filter(|(_, p)| p.workspace.as_deref() == Some(workspace) && reached.contains(&pep503(&p.name)))
+        .map(|(i, _)| i)
+        .collect();
+    Some(indices)
+}
+
+fn reverse_closure_names(
+    seeds: BTreeSet<String>,
+    rev_a: &BTreeMap<String, BTreeSet<String>>,
+    rev_b: &BTreeMap<String, BTreeSet<String>>,
+) -> BTreeSet<String> {
+    let mut seen = seeds;
+    let mut todo: Vec<String> = seen.iter().cloned().collect();
+    while let Some(cur) = todo.pop() {
+        for map in [rev_a, rev_b] {
+            if let Some(importers) = map.get(&cur) {
+                for imp in importers {
+                    if seen.insert(imp.clone()) {
+                        todo.push(imp.clone());
+                    }
+                }
+            }
+        }
+    }
+    seen
 }
 
 // ------------------------------------------------------------------ reading
@@ -455,44 +839,79 @@ fn cargo_deps(doc: &toml::Table) -> Vec<(&str, &toml::Value, bool)> {
     out
 }
 
-/// The root's Cargo workspace.
+/// Top-most nested workspace root folders holding any manifest in `names`, excluding vendored
+/// and dependency trees (used when the repository root itself has no manifest for that ecosystem,
+/// AD-3 / CI-W1-B).
+fn nested_roots(tree: &Tree<'_>, names: &[&str]) -> Vec<String> {
+    let mut dirs: Vec<String> = Vec::new();
+    for name in names {
+        for d in tree.dirs(name) {
+            if d.is_empty() || d.split('/').any(|seg| matches!(seg, "vendor" | "third_party" | "node_modules" | ".git" | "target")) {
+                continue;
+            }
+            dirs.push(d.to_owned());
+        }
+    }
+    dirs.sort_by(|a, b| a.matches('/').count().cmp(&b.matches('/').count()).then_with(|| a.cmp(b)));
+    dirs.dedup();
+    let mut roots: Vec<String> = Vec::new();
+    for d in dirs {
+        if !roots.iter().any(|r| under(r, &d)) {
+            roots.push(d);
+        }
+    }
+    roots
+}
+
+/// Every Cargo workspace in the tree: the root's when `Cargo.toml` is at root, else every
+/// top-most nested Cargo workspace root (AD-3).
 fn cargo(tree: &Tree<'_>, problems: &mut Vec<Problem>) -> Vec<Package> {
+    if tree.manifests.contains("Cargo.toml") {
+        cargo_at(tree, "", problems)
+    } else {
+        nested_roots(tree, &["Cargo.toml"]).into_iter().flat_map(|r| cargo_at(tree, &r, problems)).collect()
+    }
+}
+
+/// One Cargo workspace rooted at `root_dir` (`""` for repo root).
+fn cargo_at(tree: &Tree<'_>, root_dir: &str, problems: &mut Vec<Problem>) -> Vec<Package> {
     let eco = Ecosystem::Cargo;
-    let Some(root) = root_manifest(eco, "Cargo.toml", tree.toml("Cargo.toml"), problems) else { return Vec::new() };
+    let root_path = file(root_dir, "Cargo.toml");
+    let Some(root) = root_manifest(eco, &root_path, tree.toml(&root_path), problems) else { return Vec::new() };
     // `[patch.<source>]`: a package, by its name, read from a folder instead.
     let mut patches: BTreeMap<String, String> = BTreeMap::new();
     for (name, spec) in root.get("patch").and_then(toml::Value::as_table).into_iter().flat_map(|t| t.values()).filter_map(toml::Value::as_table).flatten() {
-        if let Some(dir) = spec.get("path").and_then(toml::Value::as_str).and_then(|p| join("", p)) {
+        if let Some(dir) = spec.get("path").and_then(toml::Value::as_str).and_then(|p| join(root_dir, p)) {
             patches.insert(spec.get("package").and_then(toml::Value::as_str).unwrap_or(name).to_owned(), dir);
         }
     }
     let top = CargoRoot::of(&root);
     let mut queue = Queue::default();
     if root.contains_key("package") {
-        queue.add(true, String::new(), "Cargo.toml");
+        queue.add(true, root_dir.to_owned(), &root_path);
     }
     if let Some(t) = &top {
         for m in &t.members {
             if is_glob(m) {
-                for d in tree.dirs("Cargo.toml").filter(|d| glob(m, d) && !t.excludes(d)) {
-                    queue.add(true, d.to_owned(), "Cargo.toml");
+                for d in tree.dirs("Cargo.toml").filter(|d| under(root_dir, d) && glob(m, relative(root_dir, d)) && !t.excludes(relative(root_dir, d))) {
+                    queue.add(true, d.to_owned(), &root_path);
                 }
-            } else if let Some(d) = join("", m) {
-                queue.add(true, d, "Cargo.toml");
+            } else if let Some(d) = join(root_dir, m) {
+                queue.add(true, d, &root_path);
             }
         }
     }
-    let mut roots: BTreeMap<String, Option<CargoRoot>> = BTreeMap::from([(String::new(), top)]);
+    let mut roots: BTreeMap<String, Option<CargoRoot>> = BTreeMap::from([(root_dir.to_owned(), top)]);
     let mut raws = Vec::new();
     while let Some((dir, from, member)) = queue.next() {
         let path = file(&dir, "Cargo.toml");
-        let got = if dir.is_empty() { Ok(Some(root.clone())) } else { tree.toml(&path) };
+        let got = if dir == root_dir { Ok(Some(root.clone())) } else { tree.toml(&path) };
         let Some(doc) = manifest(eco, got, &path, &dir, &from, problems) else { continue };
         let Some(name) = doc.get("package").and_then(|p| p.get("name")).and_then(toml::Value::as_str).map(str::to_owned) else {
             problems.push(Problem::new(eco, &path, "has no `[package]` `name`"));
             continue;
         };
-        let workspace = if member { Some(String::new()) } else { cargo_root(tree, &dir, &doc, &mut roots, problems) };
+        let workspace = if member { Some(root_dir.to_owned()) } else { cargo_root(tree, &dir, &doc, &mut roots, problems) };
         let mut dirs = Vec::new();
         for (key, spec, dev) in cargo_deps(&doc) {
             // Cargo builds a dev-dependency only for a member.
@@ -521,7 +940,12 @@ fn cargo(tree: &Tree<'_>, problems: &mut Vec<Problem>) -> Vec<Package> {
             // Outside the repository, or itself.
             let Some(target) = target.filter(|t| *t != dir) else { continue };
             // A member's path dependency is a member too, unless `exclude` keeps it out.
-            let joins = member && by_path && roots.get("").and_then(Option::as_ref).is_some_and(|top| !top.excludes(&target));
+            let joins = member
+                && by_path
+                && roots
+                    .get(root_dir)
+                    .and_then(Option::as_ref)
+                    .is_some_and(|top| !under(root_dir, &target) || !top.excludes(relative(root_dir, &target)));
             queue.add(joins, target.clone(), &path);
             dirs.push(target);
         }
@@ -561,13 +985,25 @@ fn cargo_load(tree: &Tree<'_>, dir: &str, roots: &mut BTreeMap<String, Option<Ca
     roots.get(dir).is_some_and(Option::is_some)
 }
 
-// ------------------------------------------------------------------ npm, pnpm and yarn
+// ------------------------------------------------------------------ npm, pnpm, yarn and bun
 
-/// The root's npm, pnpm or yarn workspace.
+/// Every npm/pnpm/yarn/bun workspace in the tree: the root's when `package.json` or
+/// `pnpm-workspace.yaml` is at root, else every top-most nested JS/TS root (AD-3).
 fn npm(tree: &Tree<'_>, problems: &mut Vec<Problem>) -> Vec<Package> {
+    if tree.manifests.contains("package.json") || tree.manifests.contains("pnpm-workspace.yaml") {
+        npm_at(tree, "", problems)
+    } else {
+        nested_roots(tree, &["package.json", "pnpm-workspace.yaml"]).into_iter().flat_map(|r| npm_at(tree, &r, problems)).collect()
+    }
+}
+
+/// One npm, pnpm, yarn or bun workspace rooted at `root_dir` (`""` for repo root).
+fn npm_at(tree: &Tree<'_>, root_dir: &str, problems: &mut Vec<Problem>) -> Vec<Package> {
     let eco = Ecosystem::Npm;
-    let root = root_manifest(eco, "package.json", tree.json("package.json"), problems);
-    let pnpm = root_manifest(eco, "pnpm-workspace.yaml", tree.yaml("pnpm-workspace.yaml"), problems);
+    let pkg_path = file(root_dir, "package.json");
+    let pnpm_path = file(root_dir, "pnpm-workspace.yaml");
+    let root = root_manifest(eco, &pkg_path, tree.json(&pkg_path), problems);
+    let pnpm = root_manifest(eco, &pnpm_path, tree.yaml(&pnpm_path), problems);
     let mut patterns: Option<Vec<String>> = None;
     if let Some(w) = root.as_ref().and_then(|r| r.get("workspaces")) {
         // A list, or yarn's `{ packages: [...] }`.
@@ -580,44 +1016,61 @@ fn npm(tree: &Tree<'_>, problems: &mut Vec<Problem>) -> Vec<Package> {
     let members: Vec<String> = match &patterns {
         Some(patterns) => {
             let (exclude, include): (Vec<&String>, Vec<&String>) = patterns.iter().partition(|p| p.starts_with('!'));
-            let kept = |d: &str| !d.is_empty() && include.iter().any(|p| glob(p, d)) && !exclude.iter().any(|p| glob(p.trim_start_matches('!'), d));
+            let kept = |d: &str| {
+                if !under(root_dir, d) {
+                    return false;
+                }
+                let rel = relative(root_dir, d);
+                !rel.is_empty() && include.iter().any(|p| glob(p, rel)) && !exclude.iter().any(|p| glob(p.trim_start_matches('!'), rel))
+            };
             tree.dirs("package.json").filter(|d| kept(d)).map(str::to_owned).collect()
         }
-        None if root.is_some() => vec![String::new()],
+        None if root.is_some() => vec![root_dir.to_owned()],
         None => Vec::new(),
     };
     let mut raws = Vec::new();
     for dir in members {
         let path = file(&dir, "package.json");
-        let got = if dir.is_empty() { Ok(root.clone()) } else { tree.json(&path) };
-        let Some(doc) = manifest(eco, got, &path, &dir, "package.json", problems) else { continue };
+        let got = if dir == root_dir { Ok(root.clone()) } else { tree.json(&path) };
+        let Some(doc) = manifest(eco, got, &path, &dir, &pkg_path, problems) else { continue };
         let name = doc.get("name").and_then(Json::as_str).filter(|n| !n.is_empty()).unwrap_or(shown(&dir)).to_owned();
         let names = ["dependencies", "devDependencies", "peerDependencies", "optionalDependencies"].iter().filter_map(|k| doc.get(*k).and_then(Json::as_object)).flat_map(|deps| deps.keys().cloned()).collect();
-        raws.push(Raw { package: Package { name, ecosystem: eco, dir, member: true, workspace: Some(String::new()), deps: BTreeSet::new() }, dirs: Vec::new(), names });
+        raws.push(Raw { package: Package { name, ecosystem: eco, dir, member: true, workspace: Some(root_dir.to_owned()), deps: BTreeSet::new() }, dirs: Vec::new(), names });
     }
     link(eco, raws)
 }
 
 // ------------------------------------------------------------------ uv
 
-/// The root's uv workspace.
+/// Every uv workspace in the tree: the root's when `pyproject.toml` is at root, else every
+/// top-most nested Python root (AD-3).
 fn uv(tree: &Tree<'_>, problems: &mut Vec<Problem>) -> Vec<Package> {
+    if tree.manifests.contains("pyproject.toml") {
+        uv_at(tree, "", problems)
+    } else {
+        nested_roots(tree, &["pyproject.toml"]).into_iter().flat_map(|r| uv_at(tree, &r, problems)).collect()
+    }
+}
+
+/// One uv workspace rooted at `root_dir` (`""` for repo root).
+fn uv_at(tree: &Tree<'_>, root_dir: &str, problems: &mut Vec<Problem>) -> Vec<Package> {
     let eco = Ecosystem::Uv;
-    let Some(root) = root_manifest(eco, "pyproject.toml", tree.toml("pyproject.toml"), problems) else { return Vec::new() };
+    let root_path = file(root_dir, "pyproject.toml");
+    let Some(root) = root_manifest(eco, &root_path, tree.toml(&root_path), problems) else { return Vec::new() };
     let mut queue = Queue::default();
     if root.contains_key("project") {
-        queue.add(true, String::new(), "pyproject.toml");
+        queue.add(true, root_dir.to_owned(), &root_path);
     }
     if let Some(ws) = root.get("tool").and_then(|t| t.get("uv")).and_then(|u| u.get("workspace")) {
         let exclude = strings(ws.get("exclude"));
-        let kept = |d: &str| !exclude.iter().any(|e| glob(e, d));
+        let kept = |rel: &str| !exclude.iter().any(|e| glob(e, rel));
         for m in strings(ws.get("members")) {
             if is_glob(&m) {
-                for d in tree.dirs("pyproject.toml").filter(|d| glob(&m, d) && kept(d)) {
-                    queue.add(true, d.to_owned(), "pyproject.toml");
+                for d in tree.dirs("pyproject.toml").filter(|d| under(root_dir, d) && glob(&m, relative(root_dir, d)) && kept(relative(root_dir, d))) {
+                    queue.add(true, d.to_owned(), &root_path);
                 }
-            } else if let Some(d) = join("", &m).filter(|d| kept(d)) {
-                queue.add(true, d, "pyproject.toml");
+            } else if let Some(d) = join(root_dir, &m).filter(|d| kept(relative(root_dir, d))) {
+                queue.add(true, d, &root_path);
             }
         }
     }
@@ -625,7 +1078,7 @@ fn uv(tree: &Tree<'_>, problems: &mut Vec<Problem>) -> Vec<Package> {
     let mut raws = Vec::new();
     while let Some((dir, from, member)) = queue.next() {
         let path = file(&dir, "pyproject.toml");
-        let got = if dir.is_empty() { Ok(Some(root.clone())) } else { tree.toml(&path) };
+        let got = if dir == root_dir { Ok(Some(root.clone())) } else { tree.toml(&path) };
         let Some(doc) = manifest(eco, got, &path, &dir, &from, problems) else { continue };
         let Some(name) = doc.get("project").and_then(|p| p.get("name")).and_then(toml::Value::as_str).map(str::to_owned) else {
             problems.push(Problem::new(eco, &path, "has no `[project]` `name`"));
@@ -637,7 +1090,7 @@ fn uv(tree: &Tree<'_>, problems: &mut Vec<Problem>) -> Vec<Package> {
             // Its own source, else (for a member) the root's, from the folder that declares it.
             let source = match own.get(&req) {
                 Some(s) => Some((*s, dir.as_str())),
-                None if member => root_sources.get(&req).map(|s| (*s, "")),
+                None if member => root_sources.get(&req).map(|s| (*s, root_dir)),
                 None => None,
             };
             let Some((spec, at)) = source else { continue };
@@ -649,7 +1102,7 @@ fn uv(tree: &Tree<'_>, problems: &mut Vec<Problem>) -> Vec<Package> {
                 dirs.push(d);
             }
         }
-        raws.push(Raw { package: Package { name, ecosystem: eco, dir, member, workspace: member.then(String::new), deps: BTreeSet::new() }, dirs, names });
+        raws.push(Raw { package: Package { name, ecosystem: eco, dir, member, workspace: member.then(|| root_dir.to_owned()), deps: BTreeSet::new() }, dirs, names });
     }
     link(eco, raws)
 }
@@ -686,31 +1139,43 @@ fn requirement(req: &str) -> Option<String> {
 
 // ------------------------------------------------------------------ Go
 
-/// The root's Go workspace: `go.work`'s modules, else the root's module.
+/// Every Go workspace/module in the tree: the root's when `go.work` or `go.mod` is at root, else
+/// every top-most nested Go root (AD-3).
 fn go(tree: &Tree<'_>, problems: &mut Vec<Problem>) -> Vec<Package> {
+    if tree.manifests.contains("go.work") || tree.manifests.contains("go.mod") {
+        go_at(tree, "", problems)
+    } else {
+        nested_roots(tree, &["go.work", "go.mod"]).into_iter().flat_map(|r| go_at(tree, &r, problems)).collect()
+    }
+}
+
+/// One Go workspace/module rooted at `root_dir` (`""` for repo root).
+fn go_at(tree: &Tree<'_>, root_dir: &str, problems: &mut Vec<Problem>) -> Vec<Package> {
     let eco = Ecosystem::Go;
+    let work_path = file(root_dir, "go.work");
+    let mod_path = file(root_dir, "go.mod");
     let mut queue = Queue::default();
     // `go.work`'s local `replace`s, which every module of the workspace builds with.
     let mut shared = Vec::new();
-    match root_manifest(eco, "go.work", tree.text("go.work"), problems) {
+    match root_manifest(eco, &work_path, tree.text(&work_path), problems) {
         Some(work) => {
             for (verb, args) in directives(&work) {
                 match verb.as_str() {
                     "use" => {
-                        if let Some(d) = args.first().and_then(|p| join("", p)) {
-                            queue.add(true, d, "go.work");
+                        if let Some(d) = args.first().and_then(|p| join(root_dir, p)) {
+                            queue.add(true, d, &work_path);
                         }
                     }
-                    "replace" => shared.extend(local_replacement(&args).and_then(|p| join("", p))),
+                    "replace" => shared.extend(local_replacement(&args).and_then(|p| join(root_dir, p))),
                     _ => {}
                 }
             }
         }
         None => {
-            if root_manifest(eco, "go.mod", tree.text("go.mod"), problems).is_none() {
+            if root_manifest(eco, &mod_path, tree.text(&mod_path), problems).is_none() {
                 return Vec::new();
             }
-            queue.add(true, String::new(), "go.mod");
+            queue.add(true, root_dir.to_owned(), &mod_path);
         }
     }
     let mut raws = Vec::new();
@@ -737,7 +1202,7 @@ fn go(tree: &Tree<'_>, problems: &mut Vec<Problem>) -> Vec<Package> {
         for d in &dirs {
             queue.add(false, d.clone(), &path);
         }
-        raws.push(Raw { package: Package { name, ecosystem: eco, dir, member, workspace: member.then(String::new), deps: BTreeSet::new() }, dirs, names });
+        raws.push(Raw { package: Package { name, ecosystem: eco, dir, member, workspace: member.then(|| root_dir.to_owned()), deps: BTreeSet::new() }, dirs, names });
     }
     link(eco, raws)
 }
@@ -1377,5 +1842,235 @@ mod tests {
         assert!(hit(&g, Ecosystem::Cargo, &["crates/kiln-rt/src/lib.rs"]).contains(&"kiln-http".to_owned()));
         assert!(!hit(&g, Ecosystem::Cargo, &["vendor/hyper-raft/crates/hyper-rt/src/lib.rs"]).contains(&"kiln-http".to_owned()));
         Ok(())
+    }
+
+    /// AD-3 / CI-W1-B: multi-root polyglot repo discovers nested JS/Python/Go subprojects beside a
+    /// root Cargo workspace and strictly isolates lockfile/manifest invalidation per subproject.
+    #[test]
+    fn ad3_polyglot_multi_root_lockfile_isolation() {
+        let g = graph(&[
+            ("Cargo.toml", "[workspace]\nmembers = [\"crates/*\"]\n"),
+            ("Cargo.lock", "version = 4\n"),
+            ("crates/core/Cargo.toml", "[package]\nname = \"core\"\n"),
+            ("crates/api/Cargo.toml", "[package]\nname = \"api\"\n[dependencies]\ncore = { path = \"../core\" }\n"),
+            ("crates/cli/Cargo.toml", "[package]\nname = \"cli\"\n[dependencies]\napi = { path = \"../api\" }\n"),
+            ("ui/package.json", "{\"name\": \"kiln-ui\"}"),
+            ("ui/pnpm-lock.yaml", "lockfileVersion: '9.0'\n"),
+            ("docs/package.json", "{\"name\": \"kiln-docs\"}"),
+            ("docs/package-lock.json", "{\"lockfileVersion\": 3}"),
+            ("ml/pyproject.toml", "[project]\nname = \"ml-core\"\n"),
+            ("ml/uv.lock", "version = 1\n"),
+            ("services/auth/go.mod", "module example.com/auth\n"),
+            ("services/auth/go.sum", ""),
+        ]);
+        assert!(g.problems.is_empty(), "{:?}", g.problems);
+        assert_eq!(members(&g, Ecosystem::Cargo), ["api", "cli", "core"]);
+        assert_eq!(members(&g, Ecosystem::Npm), ["kiln-docs", "kiln-ui"]);
+        assert_eq!(members(&g, Ecosystem::Uv), ["ml-core"]);
+        assert_eq!(members(&g, Ecosystem::Go), ["example.com/auth"]);
+        assert_eq!(Ecosystem::parse("bun"), Some(Ecosystem::Npm));
+
+        // Editing ui/pnpm-lock.yaml or ui/package.json invalidates ONLY kiln-ui!
+        for ui_file in ["ui/pnpm-lock.yaml", "ui/package.json"] {
+            let all = affected_all(&g, &[ui_file.to_owned()], &[]);
+            assert_eq!(all.len(), 1, "{ui_file}: {all:?}");
+            assert_eq!(all.get(&Ecosystem::Npm), Some(&BTreeSet::from(["kiln-ui".to_owned()])));
+            assert_eq!(hit(&g, Ecosystem::Cargo, &[ui_file]), Vec::<String>::new());
+            assert_eq!(hit(&g, Ecosystem::Uv, &[ui_file]), Vec::<String>::new());
+            assert_eq!(hit(&g, Ecosystem::Go, &[ui_file]), Vec::<String>::new());
+        }
+
+        // Editing ml/uv.lock invalidates ONLY ml-core.
+        let ml_all = affected_all(&g, &["ml/uv.lock".to_owned()], &[]);
+        assert_eq!(ml_all.get(&Ecosystem::Uv), Some(&BTreeSet::from(["ml-core".to_owned()])));
+        assert_eq!(ml_all.len(), 1);
+
+        // Editing crates/api/src/lib.rs invalidates ONLY api + its reverse dependent cli.
+        let api_all = affected_all(&g, &["crates/api/src/lib.rs".to_owned()], &[]);
+        assert_eq!(api_all.get(&Ecosystem::Cargo), Some(&BTreeSet::from(["api".to_owned(), "cli".to_owned()])));
+        assert_eq!(api_all.len(), 1);
+    }
+
+    /// AD-3 / CI-W1-B: package-level Cargo.lock diff slicing invalidates ONLY the crates that
+    /// depend on the bumped dependency + their reverse dependents, NOT unrelated workspace crates.
+    #[test]
+    fn ad3_cargo_lock_package_level_slicing() {
+        let g = graph(CARGO);
+        let lock_before = r#"
+version = 4
+
+[[package]]
+name = "core"
+version = "0.1.0"
+
+[[package]]
+name = "api"
+version = "0.1.0"
+dependencies = ["core", "serde 1.0.200"]
+
+[[package]]
+name = "cli"
+version = "0.1.0"
+dependencies = ["api"]
+
+[[package]]
+name = "gen"
+version = "0.1.0"
+dependencies = ["core"]
+
+[[package]]
+name = "serde"
+version = "1.0.200"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "aaaa"
+"#;
+        let lock_after = lock_before.replace("1.0.200", "1.0.201").replace("aaaa", "bbbb");
+        let diff = [LockfileDiff { path: "Cargo.lock", before: Some(lock_before), after: Some(&lock_after) }];
+        let sliced: Vec<String> = affected_sliced(&g, Ecosystem::Cargo, &["Cargo.lock".to_owned()], &diff).into_iter().collect();
+        assert_eq!(sliced, ["api", "cli"], "bumping serde must invalidate only api and its dependent cli, not core/gen/testkit");
+
+        // Unparseable diff falls back conservatively to every workspace member.
+        let broken_diff = [LockfileDiff { path: "Cargo.lock", before: Some("[[bad"), after: Some(&lock_after) }];
+        let fallback: Vec<String> = affected_sliced(&g, Ecosystem::Cargo, &["Cargo.lock".to_owned()], &broken_diff).into_iter().collect();
+        assert_eq!(fallback, ["api", "cli", "core", "gen", "testkit"]);
+    }
+
+    /// AD-3 / CI-W1-B: package-level pnpm-lock.yaml, package-lock.json, and uv.lock slicing.
+    #[test]
+    fn ad3_pnpm_npm_uv_lock_package_level_slicing() {
+        // 1. pnpm-lock.yaml workspace slicing
+        let pnpm_g = graph(&[
+            ("package.json", "{\"name\": \"mono\", \"private\": true}"),
+            ("pnpm-workspace.yaml", "packages:\n  - 'packages/*'\n  - 'apps/*'\n"),
+            ("packages/utils/package.json", "{\"name\": \"@acme/utils\"}"),
+            ("packages/ui/package.json", "{\"name\": \"@acme/ui\", \"dependencies\": {\"react\": \"^18\", \"@acme/utils\": \"workspace:*\"}}"),
+            ("apps/web/package.json", "{\"name\": \"web\", \"dependencies\": {\"@acme/ui\": \"workspace:*\"}}"),
+        ]);
+        let pnpm_before = r#"
+lockfileVersion: '9.0'
+importers:
+  .: {}
+  packages/utils: {}
+  packages/ui:
+    dependencies:
+      react:
+        specifier: ^18
+        version: 18.2.0
+  apps/web:
+    dependencies:
+      '@acme/ui':
+        specifier: workspace:*
+        version: link:../../packages/ui
+packages:
+  react@18.2.0:
+    resolution: {integrity: sha512-old}
+"#;
+        let pnpm_after = pnpm_before.replace("18.2.0", "18.3.1").replace("sha512-old", "sha512-new");
+        let pnpm_diff = [LockfileDiff { path: "pnpm-lock.yaml", before: Some(pnpm_before), after: Some(&pnpm_after) }];
+        let pnpm_hit: Vec<String> = affected_sliced(&pnpm_g, Ecosystem::Npm, &["pnpm-lock.yaml".to_owned()], &pnpm_diff).into_iter().collect();
+        assert_eq!(pnpm_hit, ["@acme/ui", "web"], "bumping react affects @acme/ui and dependent web, NOT @acme/utils");
+
+        // 2. package-lock.json v3 slicing
+        let npm_g = graph(&[
+            ("package.json", "{\"name\": \"mono\", \"workspaces\": [\"packages/*\"]}"),
+            ("packages/a/package.json", "{\"name\": \"a\", \"dependencies\": {\"lodash\": \"^4\"}}"),
+            ("packages/b/package.json", "{\"name\": \"b\"}"),
+        ]);
+        let npm_before = r#"{
+            "lockfileVersion": 3,
+            "packages": {
+                "": {"name": "mono"},
+                "packages/a": {"name": "a", "dependencies": {"lodash": "^4"}},
+                "packages/b": {"name": "b"},
+                "node_modules/lodash": {"version": "4.17.20", "integrity": "sha512-old"}
+            }
+        }"#;
+        let npm_after = npm_before.replace("4.17.20", "4.17.21").replace("sha512-old", "sha512-new");
+        let npm_diff = [LockfileDiff { path: "package-lock.json", before: Some(npm_before), after: Some(&npm_after) }];
+        let npm_hit: Vec<String> = affected_sliced(&npm_g, Ecosystem::Npm, &["package-lock.json".to_owned()], &npm_diff).into_iter().collect();
+        assert_eq!(npm_hit, ["a"], "bumping lodash affects only package a, not b");
+
+        // 3. uv.lock workspace slicing
+        let uv_g = graph(&[
+            ("pyproject.toml", "[tool.uv.workspace]\nmembers = [\"packages/*\"]\n"),
+            ("packages/train/pyproject.toml", "[project]\nname = \"ml-train\"\ndependencies = [\"numpy>=2\"]\n"),
+            ("packages/utils/pyproject.toml", "[project]\nname = \"ml-utils\"\n"),
+        ]);
+        let uv_before = r#"
+version = 1
+
+[[package]]
+name = "ml-train"
+version = "0.1.0"
+dependencies = [{ name = "numpy" }]
+
+[[package]]
+name = "ml-utils"
+version = "0.1.0"
+
+[[package]]
+name = "numpy"
+version = "2.0.0"
+"#;
+        let uv_after = uv_before.replace("2.0.0", "2.1.0");
+        let uv_diff = [LockfileDiff { path: "uv.lock", before: Some(uv_before), after: Some(&uv_after) }];
+        let uv_hit: Vec<String> = affected_sliced(&uv_g, Ecosystem::Uv, &["uv.lock".to_owned()], &uv_diff).into_iter().collect();
+        assert_eq!(uv_hit, ["ml-train"], "bumping numpy affects only ml-train, not ml-utils");
+
+        // 4. Nested pnpm workspace (`ui/pnpm-lock.yaml`) beside root Cargo workspace:
+        //    bumping a dep inside `ui/pnpm-lock.yaml` affects ONLY `ui/packages/web`, NOT `ui/packages/shared`, NOT Cargo!
+        let nested_g = graph(&[
+            ("Cargo.toml", "[package]\nname = \"root-bin\"\n[workspace]\nmembers = [\"sub\"]\n"),
+            ("sub/Cargo.toml", "[package]\nname = \"sub\"\n"),
+            ("ui/package.json", "{\"name\": \"ui-mono\", \"private\": true}"),
+            ("ui/pnpm-workspace.yaml", "packages:\n  - 'packages/*'\n"),
+            ("ui/packages/shared/package.json", "{\"name\": \"@ui/shared\"}"),
+            ("ui/packages/web/package.json", "{\"name\": \"@ui/web\", \"dependencies\": {\"vite\": \"^6\", \"@ui/shared\": \"workspace:*\"}}"),
+        ]);
+        let nested_pnpm_before = r#"
+lockfileVersion: '9.0'
+importers:
+  .: {}
+  packages/shared: {}
+  packages/web:
+    dependencies:
+      vite:
+        specifier: ^6
+        version: 6.0.0
+packages:
+  vite@6.0.0:
+    resolution: {integrity: sha512-v600}
+"#;
+        let nested_pnpm_after = nested_pnpm_before.replace("6.0.0", "6.1.0").replace("sha512-v600", "sha512-v610");
+        let nested_diff = [LockfileDiff { path: "ui/pnpm-lock.yaml", before: Some(nested_pnpm_before), after: Some(&nested_pnpm_after) }];
+        let nested_all = affected_all(&nested_g, &["ui/pnpm-lock.yaml".to_owned()], &nested_diff);
+        assert_eq!(nested_all.len(), 1, "{nested_all:?}");
+        assert_eq!(nested_all.get(&Ecosystem::Npm), Some(&BTreeSet::from(["@ui/web".to_owned()])));
+
+        // And Cargo root `[package]` is NOT spuriously invalidated when Cargo.lock only bumps `sub`'s dep.
+        let root_cargo_before = r#"
+version = 4
+
+[[package]]
+name = "root-bin"
+version = "0.1.0"
+
+[[package]]
+name = "sub"
+version = "0.1.0"
+dependencies = ["tiny 0.1.0"]
+
+[[package]]
+name = "tiny"
+version = "0.1.0"
+checksum = "1111"
+"#;
+        let root_cargo_after = root_cargo_before.replace("0.1.0", "0.2.0").replace("1111", "2222");
+        // Restore root-bin and sub versions so only tiny changed!
+        let root_cargo_after = root_cargo_after
+            .replacen("0.2.0", "0.1.0", 2);
+        let cargo_diff = [LockfileDiff { path: "Cargo.lock", before: Some(root_cargo_before), after: Some(&root_cargo_after) }];
+        let cargo_sliced: Vec<String> = affected_sliced(&nested_g, Ecosystem::Cargo, &["Cargo.lock".to_owned()], &cargo_diff).into_iter().collect();
+        assert_eq!(cargo_sliced, ["sub"], "root-bin must not be invalidated when only sub's Cargo.lock dep changed");
     }
 }

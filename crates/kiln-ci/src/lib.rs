@@ -77,6 +77,7 @@ pub mod pipelines;
 pub mod place;
 pub mod plan;
 pub mod policy;
+pub mod polyglot;
 pub mod pools;
 pub mod releases;
 pub mod protect;

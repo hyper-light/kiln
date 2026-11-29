@@ -86,20 +86,26 @@ pub const STARTERS: &[(&str, &str)] = &[
     ("blank", include_str!("../tests/fixtures/gha/starter-workflows/ci_blank.yml")),
 ];
 
-/// What a repository is, by its paths (the first a file at its root says, else Other).
+/// What a repository is, by its paths: delegates to [`crate::polyglot::detect_paths`] (AD-3,
+/// CI-W1-B) and returns the primary [`Stack`] summary for callers that expect a single badge.
 pub fn detect(paths: &[&str]) -> Stack {
-    let has = |name: &str| paths.contains(&name);
-    if has("Cargo.toml") {
-        Stack::Rust
-    } else if has("package.json") {
-        Stack::Node
-    } else if has("go.mod") {
-        Stack::Go
-    } else if has("pyproject.toml") || has("requirements.txt") || has("setup.py") {
-        Stack::Python
-    } else {
-        Stack::Other
-    }
+    use crate::polyglot::Ecosystem;
+    let plan = crate::polyglot::detect_paths(paths);
+    let pick = |only_root: bool| -> Option<Stack> {
+        let has = |eco: Ecosystem| plan.subprojects.iter().any(|s| (!only_root || s.root_dir.is_empty()) && s.ecosystem == eco);
+        if has(Ecosystem::Rust) {
+            Some(Stack::Rust)
+        } else if has(Ecosystem::JavaScript) {
+            Some(Stack::Node)
+        } else if has(Ecosystem::Go) {
+            Some(Stack::Go)
+        } else if has(Ecosystem::Python) {
+            Some(Stack::Python)
+        } else {
+            None
+        }
+    };
+    pick(true).or_else(|| pick(false)).unwrap_or(Stack::Other)
 }
 
 /// A name New takes: letters, digits, `-` and `_`, 64 at the most.
@@ -120,48 +126,90 @@ pub fn path_of(kind: Kind, dialect: Dialect, name: &str) -> String {
     }
 }
 
-/// The commands a workflow's steps run for what the repository is, after its checkout.
-fn commands_for(stack: Stack) -> &'static [&'static str] {
-    match stack {
-        Stack::Rust => &["cargo build --locked", "cargo test --locked"],
-        Stack::Node => &["npm ci", "npm test"],
-        Stack::Go => &["go build ./...", "go test ./..."],
-        Stack::Python => &["pip install -r requirements.txt", "python -m pytest"],
-        Stack::Other => &["echo \"it runs\""],
+/// Commands for a detected subproject on the preferred target (delegated from [`crate::polyglot`]).
+fn subproject_commands(sub: &crate::polyglot::Subproject) -> Vec<String> {
+    let spec = sub
+        .targets
+        .iter()
+        .find(|t| t.target == crate::polyglot::TargetPlatform::LinuxAmd64)
+        .or_else(|| sub.targets.first());
+    match spec {
+        Some(s) if !s.commands.is_empty() => s.commands.iter().map(|c| c.run.clone()).collect(),
+        _ => vec!["echo \"it runs\"".to_owned()],
     }
 }
 
-/// The steps a workflow starts with for what the repository is.
-fn steps_for(stack: Stack, kiln: bool) -> String {
-    let checkout = if kiln { "      - uses: kiln/checkout@v1\n" } else { "      - uses: actions/checkout@v4\n" };
-    let rest: String = commands_for(stack).iter().map(|c| format!("      - run: {c}\n")).collect();
-    format!("{checkout}{rest}")
-}
-
-/// A kiln workflow written in TypeScript (W29-R27): the YAML one's triggers, job and steps, made by
-/// `@kiln/sdk`'s calls.
-fn program(name: &str, stack: Stack, branch: &str) -> String {
+/// A kiln workflow written in TypeScript (W29-R27): the YAML one's triggers, jobs and steps, made
+/// by `@kiln/sdk`'s calls, delegating project detection to [`crate::polyglot`].
+fn program(name: &str, plan: &crate::polyglot::DetectedPlan, branch: &str) -> String {
     let q = |s: &str| serde_json::to_string(s).unwrap_or_default();
-    let steps: Vec<String> = std::iter::once("step({ uses: \"kiln/checkout@v1\" })".to_owned()).chain(commands_for(stack).iter().map(|c| format!("step({{ run: {} }})", q(c)))).collect();
+    let jobs_src: Vec<String> = if plan.subprojects.len() <= 1 {
+        let cmds = plan.subprojects.first().map(subproject_commands).unwrap_or_else(|| vec!["echo \"it runs\"".to_owned()]);
+        let wd = plan.subprojects.first().map(|s| s.root_dir.as_str()).unwrap_or_default();
+        let steps: Vec<String> = std::iter::once("step({ uses: \"kiln/checkout@v1\" })".to_owned())
+            .chain(cmds.iter().map(|c| {
+                if wd.is_empty() {
+                    format!("step({{ run: {} }})", q(c))
+                } else {
+                    format!("step({{ run: {}, \"working-directory\": {} }})", q(c), q(wd))
+                }
+            }))
+            .collect();
+        vec![format!(
+            "    {}: job({{\n      \"runs-on\": [\"baremetal\"],\n      steps: [\n        {},\n      ],\n    }})",
+            q(name),
+            steps.join(",\n        ")
+        )]
+    } else {
+        plan.subprojects
+            .iter()
+            .map(|sub| {
+                let cmds = subproject_commands(sub);
+                let steps: Vec<String> = std::iter::once("step({ uses: \"kiln/checkout@v1\" })".to_owned())
+                    .chain(cmds.iter().map(|c| {
+                        if sub.root_dir.is_empty() {
+                            format!("step({{ run: {} }})", q(c))
+                        } else {
+                            format!("step({{ run: {}, \"working-directory\": {} }})", q(c), q(&sub.root_dir))
+                        }
+                    }))
+                    .collect();
+                format!(
+                    "    {}: job({{\n      \"runs-on\": [\"baremetal\"],\n      steps: [\n        {},\n      ],\n    }})",
+                    q(&sub.id),
+                    steps.join(",\n        ")
+                )
+            })
+            .collect()
+    };
     format!(
-        "// {name}: a kiln workflow in TypeScript (docs/ci.md W29-R27). Pipelines shows the YAML it makes.\nimport {{ workflow, job, step }} from \"@kiln/sdk\";\n\nexport default workflow({{\n  name: {},\n  on: {{ push: {{ branches: [{}] }} }},\n  jobs: {{\n    {}: job({{\n      \"runs-on\": [\"baremetal\"],\n      steps: [\n        {},\n      ],\n    }}),\n  }},\n}});\n",
+        "// {name}: a kiln workflow in TypeScript (docs/ci.md W29-R27). Pipelines shows the YAML it makes.\nimport {{ workflow, job, step }} from \"@kiln/sdk\";\n\nexport default workflow({{\n  name: {},\n  on: {{ push: {{ branches: [{}] }} }},\n  jobs: {{\n{},\n  }},\n}});\n",
         q(name),
         q(branch),
-        q(name),
-        steps.join(",\n        ")
+        jobs_src.join(",\n")
     )
 }
 
-/// A workflow's or reusable workflow's YAML.
-fn workflow(kind: Kind, dialect: Dialect, name: &str, stack: Stack, branch: &str) -> String {
-    let kiln = dialect == Dialect::Kiln;
-    let on = match kind {
-        Kind::Reusable => "on:\n  workflow_call:\n    inputs:\n      target:\n        type: string\n        default: main\n".to_owned(),
-        _ if kiln => format!("on:\n  push:\n    branches: [{branch}]\n"),
-        _ => format!("on:\n  push:\n    branches: [{branch}]\n  workflow_dispatch:\n"),
+/// A workflow's or reusable workflow's YAML, delegated to [`crate::polyglot::scaffold_yaml_with`].
+fn workflow(kind: Kind, dialect: Dialect, name: &str, plan: &crate::polyglot::DetectedPlan, branch: &str) -> String {
+    let opts = crate::polyglot::ScaffoldOptions {
+        name: name.to_owned(),
+        branch: branch.to_owned(),
+        dialect: if dialect == Dialect::Kiln { crate::polyglot::ScaffoldDialect::Kiln } else { crate::polyglot::ScaffoldDialect::Gha },
+        reusable: kind == Kind::Reusable,
     };
-    let runs_on = if kiln { "[baremetal]" } else { "ubuntu-latest" };
-    format!("name: {name}\n{on}jobs:\n  {name}:\n    runs-on: {runs_on}\n    steps:\n{}", steps_for(stack, kiln))
+    crate::polyglot::scaffold_yaml_with(plan, &opts)
+}
+
+fn empty_plan(branch: &str) -> crate::polyglot::DetectedPlan {
+    crate::polyglot::DetectedPlan {
+        default_branch: branch.to_owned(),
+        targets: crate::polyglot::TargetPlatform::ALL.to_vec(),
+        subprojects: Vec::new(),
+        toolchains: Vec::new(),
+        pruned: Vec::new(),
+        notes: Vec::new(),
+    }
 }
 
 /// An action's files: its `action.yml`, and what its kind runs.
@@ -222,8 +270,11 @@ pub fn scaffold(kind: Kind, dialect: Dialect, name: &str, start: Start<'_>, path
         return match (kind, start) {
             (Kind::Reusable, _) => Err("a reusable workflow is YAML, the file its callers read: make it in kiln's or GitHub's dialect".to_owned()),
             (_, Start::Copy(_) | Start::Starter(_)) => Err("a copy or a starter is YAML: start a TypeScript workflow blank or recommended".to_owned()),
-            (_, Start::Recommended) => Ok(vec![File { path, text: program(name, detect(paths), branch) }]),
-            (_, Start::Blank) => Ok(vec![File { path, text: program(name, Stack::Other, branch) }]),
+            (_, Start::Recommended) => {
+                let plan = crate::polyglot::detect_paths(paths);
+                Ok(vec![File { path, text: program(name, &plan, branch) }])
+            }
+            (_, Start::Blank) => Ok(vec![File { path, text: program(name, &empty_plan(branch), branch) }]),
         };
     }
     match start {
@@ -236,8 +287,11 @@ pub fn scaffold(kind: Kind, dialect: Dialect, name: &str, start: Start<'_>, path
             let text = STARTERS.iter().find(|(l, _)| *l == lang).map(|(_, t)| *t).ok_or_else(|| format!("no starter for `{lang}`: {}", STARTERS.iter().map(|(l, _)| *l).collect::<Vec<_>>().join(", ")))?;
             Ok(vec![File { path, text: copied(&text.replace("$default-branch", branch), name) }])
         }
-        Start::Recommended => Ok(vec![File { path, text: workflow(kind, dialect, name, detect(paths), branch) }]),
-        Start::Blank => Ok(vec![File { path, text: workflow(kind, dialect, name, Stack::Other, branch) }]),
+        Start::Recommended => {
+            let plan = crate::polyglot::detect_paths(paths);
+            Ok(vec![File { path, text: workflow(kind, dialect, name, &plan, branch) }])
+        }
+        Start::Blank => Ok(vec![File { path, text: workflow(kind, dialect, name, &empty_plan(branch), branch) }]),
     }
 }
 
@@ -319,5 +373,23 @@ mod tests {
         assert_eq!(copied("on: push\n", "c"), "name: c\non: push\n");
         assert!(scaffold(Kind::Workflow, Dialect::Gha, "a b", Start::Blank, &[], "main").is_err());
         assert!(scaffold(Kind::Workflow, Dialect::Gha, "x", Start::Starter("cobol"), &[], "main").is_err());
+    }
+
+    /// AD-3 / CI-W1-B: `scaffold` delegates polyglot multi-root detection & YAML synthesis to
+    /// `crate::polyglot` and round-trips cleanly through `crate::wf::parse_workflow`.
+    #[test]
+    fn ad3_scaffold_delegates_multi_root_polyglot_to_valid_yaml() {
+        let paths = ["Cargo.toml", "Cargo.lock", "ui/package.json", "ui/pnpm-lock.yaml", "ml/pyproject.toml", "ml/uv.lock", "native/CMakeLists.txt"];
+        let files = scaffold(Kind::Workflow, Dialect::Kiln, "ci", Start::Recommended, &paths, "main").unwrap_or_default();
+        assert_eq!(files.len(), 1);
+        let Some(f) = files.first() else { return };
+        assert_eq!(f.path, ".kiln/ci.yaml");
+        for expected in ["cargo test --locked", "pnpm install --frozen-lockfile", "uv sync --frozen", "cmake --build build", "working-directory: ui", "working-directory: ml", "working-directory: native"] {
+            assert!(f.text.contains(expected), "missing `{expected}` in:\n{}", f.text);
+        }
+        let (wf, diags) = crate::wf::parse_workflow(&f.path, &f.text, crate::expr::Dialect::Kiln);
+        let errors: Vec<String> = diags.iter().filter(|d| d.is_error()).map(|d| d.render(&f.path)).collect();
+        assert!(errors.is_empty(), "parse errors: {errors:?}\n{}", f.text);
+        assert_eq!(wf.map(|w| w.jobs.len()), Some(4));
     }
 }
