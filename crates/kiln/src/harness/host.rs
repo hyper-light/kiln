@@ -3697,7 +3697,7 @@ impl Host {
             if handed.is_some() {
                 let rec = record(&session);
                 self.sessions.lock().remove(&session.id);
-                if self.move_in_plain(rec, handed, None).is_err() { failure.get_or_insert("a prepared native process could not resume; its accepted journal remains retained".to_owned()); }
+                if self.move_in_plain(rec, handed, None, true).is_err() { failure.get_or_insert("a prepared native process could not resume; its accepted journal remains retained".to_owned()); }
             } else { session.resume_taking(); }
         }
         match failure { Some(why) => Err(why), None => Ok(()) }
@@ -3713,7 +3713,7 @@ impl Host {
             return self.restore_native_source(rec, handed).await;
         }
         let prepared = self.prepare_native_import(rec, handed).await.map_err(anyhow::Error::msg)?;
-        self.move_in_prepared(prepared).await
+        self.move_in_prepared(prepared, !self.is_held()).await
     }
 
     /// True when the local conversation store OR per-machine `closed-sessions.log` already holds a
@@ -3772,7 +3772,7 @@ impl Host {
         }
     }
 
-    fn move_in_plain(&self, rec: Saved, handed: Option<Box<session::Handed>>, input: Option<super::admission::Input>) -> anyhow::Result<()> {
+    fn move_in_plain(&self, rec: Saved, handed: Option<Box<session::Handed>>, input: Option<super::admission::Input>, stop_outlived: bool) -> anyhow::Result<()> {
         if self.is_closed_committed(&rec.id) {
             tracing::info!(session = %rec.id, "refusing move_in for session with durable close tombstone");
             if let Some(h) = handed {
@@ -3791,9 +3791,15 @@ impl Host {
                 Ok(())
             }
             None => {
-                let outlived = super::survivors::alive(&rec.harness.iter().cloned().collect::<Vec<_>>());
-                if !outlived.is_empty() {
-                    super::survivors::stop(&outlived.iter().map(|r| r.pid).collect::<Vec<_>>());
+                // ZERO pre-promotion kills (Rev-RT-Tidy P1): during blue/green pre-promotion
+                // import (`take_session` passes `stop_outlived = false`, and green's `Host` is
+                // held), blue still owns the live harness process and stops/reaps it strictly
+                // AFTER `sup.promote` commits (or during `roll_back`).
+                if stop_outlived && !self.is_held() {
+                    let outlived = super::survivors::alive(&rec.harness.iter().cloned().collect::<Vec<_>>());
+                    if !outlived.is_empty() {
+                        super::survivors::stop(&outlived.iter().map(|r| r.pid).collect::<Vec<_>>());
+                    }
                 }
                 // Also by the process groups and sessions what it was seen running made (macOS hides Apple programs' marks).
                 let known = HashMap::from([(rec.id.clone(), rec.harness.iter().chain(&rec.ran).cloned().collect())]);
@@ -4778,11 +4784,38 @@ pub(crate) fn stop_process(pid: u32) {
     crate::os::proc::taskkill_tree(pid);
 }
 
-/// Stop a harness process group and reap its PID on Unix so no zombie lingers.
+/// Stop a harness process group and reap its PID on Unix so no zombie lingers (including children
+/// that ignored `SIGTERM` and were terminated asynchronously by `SIGKILL`).
 pub(crate) fn stop_and_reap_process(pid: u32) {
     stop_process(pid);
     #[cfg(unix)]
-    let _ = crate::os::try_reap(pid);
+    {
+        let end = std::time::Instant::now() + Duration::from_secs(3);
+        let mut pause = Duration::from_millis(1);
+        loop {
+            match crate::os::try_reap(pid) {
+                Ok(Some(_)) => return,
+                Err(e) if e.raw_os_error() == Some(nix::libc::ECHILD) => {
+                    if !crate::os::pid_alive(pid) {
+                        return;
+                    }
+                }
+                Ok(None) | Err(_) => {
+                    if !crate::os::pid_alive(pid)
+                        && (!matches!(crate::os::try_reap(pid), Ok(None)) || !crate::os::is_zombie(pid))
+                    {
+                        return;
+                    }
+                }
+            }
+            if std::time::Instant::now() >= end {
+                let _ = crate::os::try_reap(pid);
+                return;
+            }
+            std::thread::sleep(pause);
+            pause = super::survivors::next_look(pause);
+        }
+    }
 }
 
 /// The working directory and environment of a shell (by pid), to start an agent in.
@@ -8490,5 +8523,43 @@ while True:
             assert!(!crate::os::pid_alive(pid), "post-promotion stop_and_reap_process must terminate deferred PID");
             Ok(())
         })
+    }
+
+    /// Rev-RT-Tidy (P2): `stop_and_reap_process` must wait for and reap a child that ignores
+    /// `SIGTERM` and is killed asynchronously by `SIGKILL`, leaving neither a live process nor a zombie.
+    #[cfg(unix)]
+    #[test]
+    fn rt_tidy_stop_and_reap_process_reaps_sigterm_ignoring_child_without_zombie() -> anyhow::Result<()> {
+        use std::io::{BufRead as _, BufReader};
+        use std::os::unix::process::CommandExt as _;
+        use std::process::{Command, Stdio};
+
+        struct ChildGuard(Option<u32>);
+        impl Drop for ChildGuard {
+            fn drop(&mut self) {
+                if let Some(pid) = self.0.take() {
+                    stop_and_reap_process(pid);
+                }
+            }
+        }
+
+        let mut child = Command::new("sh")
+            .args(["-c", "trap '' TERM; printf 'ready\\n'; sleep 60"])
+            .stdout(Stdio::piped())
+            .process_group(0)
+            .spawn()?;
+        let pid = child.id();
+        let mut guard = ChildGuard(Some(pid));
+        let stdout = child.stdout.take().ok_or_else(|| anyhow::anyhow!("missing child stdout"))?;
+        let mut line = String::new();
+        BufReader::new(stdout).read_line(&mut line)?;
+        anyhow::ensure!(line.trim() == "ready", "child did not install SIGTERM trap: {line:?}");
+        drop(child);
+
+        stop_and_reap_process(pid);
+        guard.0 = None;
+        assert!(!crate::os::is_zombie(pid), "SIGKILL-terminated child must be reaped immediately without lingering as zombie");
+        assert!(!crate::os::pid_alive(pid), "SIGKILL-terminated child must not remain alive");
+        Ok(())
     }
 }

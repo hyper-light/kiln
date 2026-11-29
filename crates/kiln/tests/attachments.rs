@@ -238,6 +238,7 @@ fn multimedia_and_photo_attachments_under_load_do_not_hang_thread() -> anyhow::R
 
     let find = |uuid: &str| received.iter().find(|r| r.get("uuid").and_then(Value::as_str) == Some(uuid));
     anyhow::ensure!(find("m-follow").is_some(), "fake-claude did not receive all messages");
+    anyhow::ensure!(find("m-inline-oversized").is_none(), "oversized inline photo must not reach harness");
 
     // Verify uploaded and inline photos arrived as exact base64 image blocks on Claude's stdin.
     let b64 = base64::engine::general_purpose::STANDARD;

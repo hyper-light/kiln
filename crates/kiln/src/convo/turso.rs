@@ -2466,12 +2466,25 @@ impl Engine for Turso {
                 return Ok(false);
             }
             if !matches!(r.get_value(4), Value::Null) {
-                anyhow::ensure!(u(r, 4) == epoch, "inbox transaction belongs to ownership epoch {}, current is {epoch}", u(r, 4));
+                let row_epoch = u(r, 4);
+                if row_epoch != epoch {
+                    if !out_rows.is_empty() {
+                        stop_early = true;
+                        return Ok(false);
+                    }
+                    anyhow::bail!("inbox transaction belongs to ownership epoch {row_epoch}, current is {epoch}");
+                }
             }
             let row = Self::outbox_row(session, r)?;
+            let isolated = matches!(&row, Row::Closed { .. } | Row::Machine { .. });
+            let next_cur_bytes = cur_bytes.saturating_add(row.bytes());
+            if !out_rows.is_empty() && (isolated || out_bytes.saturating_add(next_cur_bytes) > max_bytes) {
+                stop_early = true;
+                return Ok(false);
+            }
             cur_rev = Some(rev);
-            cur_bytes = cur_bytes.saturating_add(row.bytes());
-            cur_isolated |= matches!(&row, Row::Closed { .. } | Row::Machine { .. });
+            cur_bytes = next_cur_bytes;
+            cur_isolated |= isolated;
             cur_rows.push(row);
             Ok(true)
         })?;
@@ -3166,10 +3179,13 @@ mod tests {
         }
         // 2. A close row must be isolated in its own batch so Raft's `is_close_only` stays exact.
         t.journal_raft_rows("s", Some(0), &[Row::Closed { session: "s".into(), at: 99 }], false)?;
-        // 3. A multi-row transaction after close that exceeds a tight byte budget must never split.
+        // 3. A small rev followed by a multi-row transaction that exceeds a tight byte budget:
+        //    the small rev returns first (early-stopping on lookahead overflow), then the oversized
+        //    multi-row rev is delivered whole without splitting.
+        t.journal_raft_rows("s", Some(0), &super::super::rows::of("s", &said("small", 6, "ok"), 6), false)?;
         let big_rows = vec![
-            super::super::rows::of("s", &said("big1", 6, &"x".repeat(400)), 6).into_iter().next().ok_or_else(|| anyhow::anyhow!("missing row"))?,
-            super::super::rows::of("s", &said("big2", 7, &"y".repeat(400)), 7).into_iter().next().ok_or_else(|| anyhow::anyhow!("missing row"))?,
+            super::super::rows::of("s", &said("big1", 7, &"x".repeat(400)), 7).into_iter().next().ok_or_else(|| anyhow::anyhow!("missing row"))?,
+            super::super::rows::of("s", &said("big2", 8, &"y".repeat(400)), 8).into_iter().next().ok_or_else(|| anyhow::anyhow!("missing row"))?,
         ];
         t.journal_raft_rows("s", Some(0), &big_rows, false)?;
 
@@ -3190,10 +3206,16 @@ mod tests {
         assert!(matches!(batch2.first(), Some(Row::Closed { at: 99, .. })));
         t.confirm_inbox_through("s", rev2)?;
 
-        // Third batch: tight byte budget (100 bytes < single rev size) still delivers the whole 2-row rev intact.
-        let (rev3, batch3) = t.next_inbox_batch("s", 0, tip, 100)?.ok_or_else(|| anyhow::anyhow!("expected batch3"))?;
-        assert_eq!(batch3.len(), 2, "an oversized single rev must never be split across batches");
+        // Third batch: budget fits `small` (rev 7) but overflows on lookahead into `big_rows` (rev 8),
+        // so `small` returns alone without splitting `big_rows`.
+        let (rev3, batch3) = t.next_inbox_batch("s", 0, tip, 300)?.ok_or_else(|| anyhow::anyhow!("expected batch3"))?;
+        assert_eq!(batch3.len(), 1, "lookahead overflow must return only the prior whole rev");
         t.confirm_inbox_through("s", rev3)?;
+
+        // Fourth batch: tight byte budget (100 bytes < single rev size) still delivers the whole 2-row rev intact.
+        let (rev4, batch4) = t.next_inbox_batch("s", 0, tip, 100)?.ok_or_else(|| anyhow::anyhow!("expected batch4"))?;
+        assert_eq!(batch4.len(), 2, "an oversized single rev must never be split across batches");
+        t.confirm_inbox_through("s", rev4)?;
 
         assert!(t.next_inbox_batch("s", 0, tip, 64 << 10)?.is_none());
         assert!(t.pending_inbox_sessions()?.is_empty());

@@ -1143,6 +1143,9 @@ struct Moving {
     /// The new build is ready and things are being handed to it: what the server opens here
     /// meanwhile is held for it too.
     handing: bool,
+    /// Blue entered draining for this upgrade/rollback (`Bg::Ready`, `Bg::RollbackAuthorized`,
+    /// or `Moving::fence`) and must NOT clear `draining` on `ServerMsg::Welcome` reconnects.
+    draining: bool,
     /// Permanently fenced after rollback could not recover custody: keeps `moving` occupied (so
     /// concurrent upgrades stay blocked and session deferral stays active) while refusing any
     /// subsequent command immediately instead of buffering into `held` forever.
@@ -1169,6 +1172,7 @@ struct Moving {
 
 impl Moving {
     fn fence(&mut self, why: &'static str, harness_operations: &mut HarnessOperations) {
+        self.draining = true;
         self.fenced_why = Some(why);
         refuse_held_wires(std::mem::take(&mut self.held), why, harness_operations);
     }
@@ -2523,10 +2527,22 @@ fn is_leaving(retiring: bool, moving: Option<&Moving>) -> bool {
     retiring || moving.is_some_and(|m| m.handing || m.fenced_why.is_some())
 }
 
-/// Whether `ServerMsg::Welcome` may clear `draining` (Redteam-R4): reconnecting while permanently
-/// fenced after an unkillable-green rollback must keep `draining = true`.
+/// Whether `ServerMsg::Welcome` may clear `draining` (Redteam-R4 / Rev-RT-Tidy P2): reconnecting
+/// while draining for an active handover (`Bg::Ready`/`mv.handing`), waiting on stopped-green
+/// store recovery, or permanently fenced must keep `draining = true`.
 fn welcome_clears_draining(ephemeral: bool, retiring: bool, moving: Option<&Moving>) -> bool {
-    !ephemeral && !retiring && !moving.is_some_and(|m| m.fenced_why.is_some())
+    !ephemeral && !retiring && !moving.is_some_and(|m| m.handing || m.stopped_green || m.fenced_why.is_some() || m.draining)
+}
+
+/// Whether this runner must report `Drain(true)` to placement (`reach`) right now.
+fn is_draining_now(draining: bool, upgrade_pending: bool, retiring: bool, moving: Option<&Moving>) -> bool {
+    draining || upgrade_pending || retiring || moving.is_some_and(|m| m.fenced_why.is_some() || m.draining)
+}
+
+/// Deduplicate PIDs across post-promotion stop phases (`stop_after_promote` and `close_pids`) so
+/// the same PID is never stopped & reaped twice (preventing a PID-reuse kill hazard).
+fn unique_new_pids(pids: impl IntoIterator<Item = u32>, already_stopped: &mut std::collections::HashSet<u32>) -> Vec<u32> {
+    pids.into_iter().filter(|&pid| pid != 0 && already_stopped.insert(pid)).collect()
 }
 
 /// (The runner being upgraded, blue/green.) Whether a server frame goes on to the new build.
@@ -2648,7 +2664,9 @@ async fn take_session(
     if let Some(handed) = &mut prepared.handed {
         attach_transfer_handles(handed, handles)?;
     }
-    taken(h.move_in_prepared(prepared).await.map_err(|e| format!("{e:#}")))
+    // ZERO pre-promotion kills (Rev-RT-Tidy P1): green imports pre-promotion with
+    // `stop_outlived = false` so blue's live harness stays untouched until `sup.promote` commits.
+    taken(h.move_in_prepared(prepared, false).await.map_err(|e| format!("{e:#}")))
 }
 
 /// W27-R08: bind the untrusted hand-on to this retained timeline before building its receipt.
@@ -3747,9 +3765,9 @@ async fn run_node_inner(o: Opts, shutdown: Shutdown, embedded: Option<Arc<crate:
             marks.took(crate::wire::fan::session_loop(k), n);
             shared.deferral.taken(k);
         }
-        // Draining, an upgrade pending or retiring, as the last event left it: its admission told
-        // once it changes (an event, not a timer).
-        let drain_now = draining || upgrade_pending || retiring;
+        // Draining, an upgrade pending, retiring, or fenced, as the last event left it: its
+        // admission told once it changes (an event, not a timer).
+        let drain_now = is_draining_now(draining, upgrade_pending, retiring, moving.as_ref());
         if drain_now != drain_said
             && let Some(r) = &reach
         {
@@ -4020,12 +4038,14 @@ async fn run_node_inner(o: Opts, shutdown: Shutdown, embedded: Option<Arc<crate:
                         if let Some(mv) = moving.as_mut() {
                             mv.fence("native destination committed custody; source remains fenced", &mut harness_operations);
                         }
+                        draining = true;
                         own.msg(AgentMsg::UpgradeDone { job, ok: false, error: Some("the native destination committed custody; the failed promotion needs reconciliation and the source remains fenced".into()) }).await;
                     }
                     Err(error) => {
                         if let Some(mv) = moving.as_mut() {
                             mv.fence("native ownership uncertain; source remains fenced", &mut harness_operations);
                         }
+                        draining = true;
                         own.msg(AgentMsg::UpgradeDone { job, ok: false, error: Some(format!("native ownership is uncertain; both retained owners stay fenced: {error}")) }).await;
                     }
                 }
@@ -4154,6 +4174,7 @@ async fn run_node_inner(o: Opts, shutdown: Shutdown, embedded: Option<Arc<crate:
                                     root,
                                     healthy: Some(healthy),
                                     handing: false,
+                                    draining: false,
                                     fenced_why: None,
                                     items: Vec::new(),
                                     held: Vec::new(),
@@ -4181,9 +4202,10 @@ async fn run_node_inner(o: Opts, shutdown: Shutdown, embedded: Option<Arc<crate:
                         }
                     }
                     Bg::Ready(ready) => {
-                        if moving.as_ref().is_some_and(|mv| mv.fenced_why.is_none()) {
+                        if let Some(mv) = moving.as_mut().filter(|mv| mv.fenced_why.is_none()) {
                             // Part 3: immediately enter Draining BEFORE preparing handover so
                             // reach stops placing new work while active turns quiesce cleanly.
+                            mv.draining = true;
                             draining = true;
                             if let Some(r) = &reach {
                                 r.feed(crate::reach::node::In::Drain(true)).await;
@@ -4499,11 +4521,14 @@ async fn run_node_inner(o: Opts, shutdown: Shutdown, embedded: Option<Arc<crate:
                         match promoted {
                             Ok(()) => {
                                 // Only NOW that `sup.promote` has committed, stop any fallback
-                                // processes that were not handed over running.
+                                // processes that were not handed over running (deduplicated across
+                                // `stop_after_promote` and `close_pids` to eliminate PID-reuse double kills).
+                                let mut stopped_pids = std::collections::HashSet::new();
                                 stop_after_promote.append(&mut mv.stop_after_promote);
-                                if !stop_after_promote.is_empty() {
+                                let to_stop = unique_new_pids(stop_after_promote, &mut stopped_pids);
+                                if !to_stop.is_empty() {
                                     let _ = crate::rt::blocking(move || {
-                                        for pid in stop_after_promote {
+                                        for pid in to_stop {
                                             crate::harness::host::stop_and_reap_process(pid);
                                         }
                                     })
@@ -4571,9 +4596,10 @@ async fn run_node_inner(o: Opts, shutdown: Shutdown, embedded: Option<Arc<crate:
                                         }
                                     }
                                 }
-                                if !close_pids.is_empty() {
+                                let close_to_stop = unique_new_pids(close_pids, &mut stopped_pids);
+                                if !close_to_stop.is_empty() {
                                     let _ = crate::rt::blocking(move || {
-                                        for pid in close_pids {
+                                        for pid in close_to_stop {
                                             crate::harness::host::stop_and_reap_process(pid);
                                         }
                                     })
@@ -4761,6 +4787,7 @@ async fn run_node_inner(o: Opts, shutdown: Shutdown, embedded: Option<Arc<crate:
                             let (mut rb_problems, back, wal_ready, custody_ready) = roll_back(&mut mv, &why, harness.as_ref(), &mut terms, &term_tx, &o.state_dir).await;
                             if !custody_ready {
                                 if let Some(host) = &harness { host.hold(true); }
+                                mv.draining = true;
                                 draining = true;
                                 let reason = rb_problems.join("; ");
                                 if mv.stopped_green {
@@ -10044,6 +10071,7 @@ mod native_handover_tests {
                 root: tracing::Span::none(),
                 healthy: None,
                 handing: true,
+                draining: false,
                 fenced_why: None,
                 items: vec![Item::Session { record: Box::new(saved), kept: None }],
                 held: Vec::new(),
@@ -10130,6 +10158,7 @@ mod native_handover_tests {
                 root: tracing::Span::none(),
                 healthy: None,
                 handing: true,
+                draining: false,
                 fenced_why: None,
                 items,
                 held: Vec::new(),
@@ -10233,6 +10262,7 @@ mod native_handover_tests {
                 root: tracing::Span::none(),
                 healthy: None,
                 handing: true,
+                draining: false,
                 fenced_why: None,
                 items: Vec::new(),
                 held: Vec::new(),
@@ -10384,6 +10414,7 @@ mod native_handover_tests {
                 root: tracing::Span::none(),
                 healthy: None,
                 handing: true,
+                draining: false,
                 fenced_why: None,
                 items: Vec::new(),
                 held: Vec::new(),
@@ -10534,6 +10565,7 @@ mod native_handover_tests {
                 root: tracing::Span::none(),
                 healthy: None,
                 handing: true,
+                draining: false,
                 fenced_why: None,
                 items: Vec::new(),
                 held: Vec::new(),
@@ -10631,10 +10663,11 @@ mod native_handover_tests {
         })
     }
 
-    /// Redteam-R4 (P3): a runner permanently fenced after a pre-handover unkillable-green rollback
-    /// (`handing == false`, `fenced_why.is_some()`) must treat itself as leaving (`goes_on` catches
-    /// new `HarnessOpen` / `TermOpen` so they are refused rather than opened locally) AND must keep
-    /// `draining = true` across `ServerMsg::Welcome` reconnects.
+    /// Redteam-R4 (P3) + Rev-RT-Tidy (P2): a runner draining for `Bg::Ready`, actively handing over
+    /// (`mv.handing`), waiting on stopped-green store recovery (`mv.stopped_green`), or permanently
+    /// fenced (`NativePrepared::Rollback` or unkillable-green rollback) must NEVER clear `draining`
+    /// on `ServerMsg::Welcome` reconnects, must report `is_draining_now == true`, and while fenced
+    /// must refuse new `HarnessOpen` / `TermOpen` instead of opening them locally.
     #[test]
     fn pre_handover_fenced_runner_refuses_new_opens_and_keeps_draining_on_welcome() -> anyhow::Result<()> {
         use crate::wire::channel::Refusal;
@@ -10649,6 +10682,7 @@ mod native_handover_tests {
             root: tracing::Span::none(),
             healthy: None,
             handing: false,
+            draining: false,
             fenced_why: None,
             items: Vec::new(),
             held: Vec::new(),
@@ -10662,17 +10696,36 @@ mod native_handover_tests {
         let open_harness = ServerMsg::HarnessOpen { session: "new-sess".into(), json: "{}".into() };
         let open_term = ServerMsg::TermOpen { session: "new-term".into(), cols: 80, rows: 24, command: None };
 
-        // Before fencing (green still starting, `handing == false`), new opens stay local and Welcome clears draining.
+        // Before `Bg::Ready` (green still starting), new opens stay local and Welcome clears draining.
         assert!(!is_leaving(false, Some(&mv)));
+        assert!(!is_draining_now(false, false, false, Some(&mv)));
         assert!(goes_on(&open_harness, &moved, is_leaving(false, Some(&mv))).is_none());
         assert!(goes_on(&open_term, &moved, is_leaving(false, Some(&mv))).is_none());
         assert!(welcome_clears_draining(false, false, Some(&mv)));
 
-        // Permanently fenced pre-handover (`handing` is still `false`, `fenced_why` is `Some`):
-        let fence_why = "rollback kept this runner fenced";
+        // Case 1: `Bg::Ready` sets `mv.draining = true` while preparing handover -> Welcome keeps draining.
+        mv.draining = true;
+        assert!(!welcome_clears_draining(false, false, Some(&mv)), "Welcome must not un-drain during Bg::Ready preparation");
+        assert!(is_draining_now(false, false, false, Some(&mv)));
+        mv.draining = false;
+
+        // Case 2: active handover (`mv.handing == true`) -> Welcome keeps draining.
+        mv.handing = true;
+        assert!(!welcome_clears_draining(false, false, Some(&mv)), "Welcome must not un-drain during active handover");
+        mv.handing = false;
+
+        // Case 3: stopped-green store-recovery retry (`mv.stopped_green == true`) -> Welcome keeps draining.
+        mv.stopped_green = true;
+        assert!(!welcome_clears_draining(false, false, Some(&mv)), "Welcome must not un-drain during stopped-green store recovery");
+        mv.stopped_green = false;
+
+        // Case 4: permanently fenced pre-handover / `NativePrepared::Rollback` (`handing == false`, `fenced_why.is_some()`):
+        let fence_why = "native destination committed custody; source remains fenced";
         mv.fence(fence_why, &mut ops);
         assert!(!mv.handing);
+        assert!(mv.draining, "Moving::fence must mark mv.draining = true");
         assert!(is_leaving(false, Some(&mv)));
+        assert!(is_draining_now(false, false, false, Some(&mv)), "drain_now must stay true while fenced even if local draining were false");
         assert_eq!(
             goes_on(&open_harness, &moved, is_leaving(false, Some(&mv))),
             Some(crate::instances::Owned::Agent("new-sess".into())),
@@ -10762,6 +10815,7 @@ mod native_handover_tests {
                 root: tracing::Span::none(),
                 healthy: None,
                 handing: true,
+                draining: false,
                 fenced_why: None,
                 items,
                 held: Vec::new(),
@@ -10784,5 +10838,115 @@ mod native_handover_tests {
             assert!(host.get("rb-closed").is_none(), "closed session must remain closed on rollback");
             Ok(())
         })
+    }
+
+    /// Rev-RT-Tidy (P1): when blue exports a session whose live harness is tracked in `s.ran.lock().0`
+    /// (`Saved.harness`), green's pre-promotion `take_session(..., handed: None)` MUST NOT kill blue's
+    /// live harness via `survivors::stop`; blue retains the live PID until promotion or rollback.
+    #[cfg(unix)]
+    #[test]
+    fn rt_tidy_green_take_session_preserves_blues_live_harness_pre_promotion() -> anyhow::Result<()> {
+        use std::os::unix::process::CommandExt as _;
+        use crate::harness::host::{Host, Limits};
+        use crate::harness::session::Spec;
+
+        struct ChildGuard(Option<u32>);
+        impl Drop for ChildGuard {
+            fn drop(&mut self) {
+                if let Some(pid) = self.0.take() {
+                    crate::harness::host::stop_and_reap_process(pid);
+                }
+            }
+        }
+
+        crate::rt::block_on(async {
+            let dir = tempfile::tempdir()?;
+            let state_dir = dir.path().join("state");
+            let blue_dir = dir.path().join("blue");
+            let green_dir = dir.path().join("green");
+            std::fs::create_dir_all(&state_dir)?;
+            std::fs::create_dir_all(&blue_dir)?;
+            std::fs::create_dir_all(&green_dir)?;
+
+            let (tx_b, _rx_b) = crate::memory::queue::unbounded::<crate::harness::session::Taken>(&crate::memory::owners::CHANNELS);
+            let (tx_g, _rx_g) = crate::memory::queue::unbounded::<crate::harness::session::Taken>(&crate::memory::owners::CHANNELS);
+            let blue = Host::keeping_in(tx_b, Some(blue_dir.join("harness.json")), Limits::default(), crate::rt::clock(), None);
+            let green = Host::keeping_in(tx_g, Some(green_dir.join("harness.json")), Limits::default(), crate::rt::clock(), None);
+            green.hold(true);
+
+            let spec = Spec {
+                kind: "claude".into(),
+                cwd: Some(dir.path().to_string_lossy().into_owned()),
+                program: Some(dir.path().join("no-provider").to_string_lossy().into_owned()),
+                ..Spec::default()
+            };
+            blue.open(Some("prepromo-live".into()), spec)?;
+
+            let child = std::process::Command::new("sleep").arg("60").process_group(0).spawn()?;
+            let pid = child.id();
+            let mut guard = ChildGuard(Some(pid));
+
+            // Populate `s.ran.lock().0` with the real OS `Ran` record (`Host::note`'s exact path)
+            // so `survivors::alive(&rec.harness)` WOULD match and kill `pid` unless suppressed!
+            let scanned = crate::harness::survivors::scan_known(&[("prepromo-live".to_owned(), Some(pid))], &HashMap::new());
+            let ran = scanned
+                .get("prepromo-live")
+                .and_then(|s| s.harness.clone())
+                .ok_or_else(|| anyhow::anyhow!("survivors::scan_known did not find live child pid {pid}"))?;
+            anyhow::ensure!(
+                !crate::harness::survivors::alive(std::slice::from_ref(&ran)).is_empty(),
+                "precondition: survivors::alive must recognize test child pid {pid}"
+            );
+            if let Some(s) = blue.get("prepromo-live") {
+                *s.pid.lock() = Some(pid);
+                s.ran.lock().0 = Some(ran);
+            }
+
+            let exported = blue.move_out_signing(false, None).await.map_err(anyhow::Error::msg)?;
+            let (mut rec, handed, _) = exported.into_iter().next().ok_or_else(|| anyhow::anyhow!("missing exported session"))?;
+            assert!(handed.is_none());
+            assert_eq!(rec.deferred_stop_pid(), Some(pid));
+
+            // Green imports the session via `take_session` BEFORE promotion (with `handed: None`):
+            // blue's live harness MUST stay alive!
+            take_session(Some(&green), &state_dir, "prepromo-live", rec.clone(), None, None, Vec::new())
+                .await
+                .map_err(anyhow::Error::msg)?;
+            assert!(green.get("prepromo-live").is_some(), "green should stage imported session");
+            assert!(
+                crate::os::pid_alive(pid),
+                "green pre-promotion take_session must NOT kill blue's live harness PID via survivors::stop"
+            );
+
+            // Only once promotion commits (or rollback executes) does blue stop & reap the deferred PID.
+            let deferred = rec.take_deferred_stop_pid().ok_or_else(|| anyhow::anyhow!("missing deferred pid"))?;
+            crate::harness::host::stop_and_reap_process(deferred);
+            guard.0 = None;
+            assert!(!crate::os::is_zombie(pid) && !crate::os::pid_alive(pid));
+            Ok(())
+        })
+    }
+
+    /// Rev-RT-Tidy (P2): deduplicating `stop_after_promote` and `close_pids` ensures a detachable
+    /// session whose live handover is refused AND whose `handed: None` retry is refused while closed
+    /// during handover is stopped & reaped ONCE (never twice, preventing PID-reuse kills).
+    #[test]
+    fn rt_tidy_post_promote_stop_deduplicates_refused_live_and_closed_session_pids() {
+        let mut stopped_pids = std::collections::HashSet::new();
+        // Live handover refusal pushed PID 42001 to `stop_after_promote`; duplicate entry or
+        // `mv.stop_after_promote` also contains 42001 + non-detachable PID 42002.
+        let stop_after_promote = vec![42001, 42002, 42001, 0];
+        let phase1 = unique_new_pids(stop_after_promote, &mut stopped_pids);
+        assert_eq!(phase1, vec![42001, 42002], "phase 1 must stop each non-zero PID at most once");
+
+        // Refused retry was also closed during handover (`close_pids` includes 42001 again),
+        // alongside a distinct skipped+closed session PID 42003.
+        let close_pids = vec![42001, 42003, 42003, 42002];
+        let phase2 = unique_new_pids(close_pids, &mut stopped_pids);
+        assert_eq!(
+            phase2,
+            vec![42003],
+            "phase 2 must skip PIDs already stopped & reaped in stop_after_promote and deduplicate new close_pids"
+        );
     }
 }

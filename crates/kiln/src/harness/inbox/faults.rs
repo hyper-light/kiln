@@ -966,23 +966,48 @@ fn a_hand_over_whose_decision_can_t_be_written_is_neither_taken_nor_refused() ->
         // siblings, make `state` read-only while keeping the pre-created lock file usable so
         // `Handovers::locked()` and `locked.decided()` succeed and the failure hits `locked.decide()`
         // (falling back to a blocking directory at `handovers-decided.json` when running as root).
-        let as_root = nix::unistd::geteuid().is_root();
-        let blocked = state.join("handovers-decided.json");
-        if as_root {
-            std::fs::create_dir_all(&blocked)?;
+        struct Unblock {
+            state: std::path::PathBuf,
+            blocked: std::path::PathBuf,
+            as_root: bool,
+            active: bool,
+        }
+        impl Unblock {
+            fn restore(&mut self) {
+                if !self.active {
+                    return;
+                }
+                self.active = false;
+                if self.as_root {
+                    let _ = std::fs::remove_dir(&self.blocked);
+                } else {
+                    use std::os::unix::fs::PermissionsExt as _;
+                    let _ = std::fs::set_permissions(&self.state, std::fs::Permissions::from_mode(0o755));
+                }
+            }
+        }
+        impl Drop for Unblock {
+            fn drop(&mut self) {
+                self.restore();
+            }
+        }
+        let mut unblock = Unblock {
+            state: state.clone(),
+            blocked: state.join("handovers-decided.json"),
+            as_root: nix::unistd::geteuid().is_root(),
+            active: false,
+        };
+        if unblock.as_root {
+            std::fs::create_dir_all(&unblock.blocked)?;
         } else {
             use std::os::unix::fs::PermissionsExt as _;
             std::fs::File::create(state.join("handovers-taken.lock"))?;
             std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o555))?;
         }
+        unblock.active = true;
         let said = newer.adopt("box-a", &handed("s1", "a1", &program, &cwd)?);
         crate::rt::sleep(Duration::from_millis(1000)).await;
-        if as_root {
-            let _ = std::fs::remove_dir(&blocked);
-        } else {
-            use std::os::unix::fs::PermissionsExt as _;
-            let _ = std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o755));
-        }
+        unblock.restore();
         anyhow::ensure!(
             said.as_ref().is_err_and(|e| !e.starts_with(crate::reach::node::NOT_TAKEN) && !e.starts_with(TAKEN_ELSEWHERE)) && newer.get("s1").is_none() && prompts(&heard).is_empty(),
             "its decision unwritable, it answered {said:?}; s1 here: {}; prompts {:?}",
