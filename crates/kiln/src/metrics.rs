@@ -1168,6 +1168,100 @@ fn render_convo_raft(o: &mut String) {
     let _ = writeln!(o, "kiln_convo_raft_snapshots_built_total {}", m.snapshots_built.get());
 }
 
+/// Segmented rotating conversation WAL metrics (`crate::convo::wal`).
+pub struct ConvoWalMetrics {
+    pub segments: Gauge,
+    pub total_bytes: Gauge,
+    pub live_bytes: Gauge,
+    pub active_segment_id: Gauge,
+    pub min_live_segment_id: Gauge,
+    pub groups: Gauge,
+    pub open_sealed_readers: Gauge,
+    pub read_cache_bytes: Gauge,
+    pub rotations: CounterVec,
+    pub flushes: Counter,
+    pub frames_written: Counter,
+    pub bytes_written: Counter,
+    pub gc_relocations: Counter,
+    pub gc_segments_deleted: Counter,
+    pub gc_bytes_reclaimed: Counter,
+    pub read_cache_hits: Counter,
+    pub read_cache_misses: Counter,
+    pub flush_seconds: Histogram,
+}
+
+pub fn convo_wal() -> &'static ConvoWalMetrics {
+    static M: OnceLock<ConvoWalMetrics> = OnceLock::new();
+    M.get_or_init(|| {
+        let rotations = CounterVec::new(&["reason"]);
+        rotations.add(&["size"], 0);
+        rotations.add(&["age"], 0);
+        ConvoWalMetrics {
+            segments: Gauge::default(),
+            total_bytes: Gauge::default(),
+            live_bytes: Gauge::default(),
+            active_segment_id: Gauge::default(),
+            min_live_segment_id: Gauge::default(),
+            groups: Gauge::default(),
+            open_sealed_readers: Gauge::default(),
+            read_cache_bytes: Gauge::default(),
+            rotations,
+            flushes: Counter::default(),
+            frames_written: Counter::default(),
+            bytes_written: Counter::default(),
+            gc_relocations: Counter::default(),
+            gc_segments_deleted: Counter::default(),
+            gc_bytes_reclaimed: Counter::default(),
+            read_cache_hits: Counter::default(),
+            read_cache_misses: Counter::default(),
+            flush_seconds: Histogram::new(DELIVERY_BUCKETS),
+        }
+    })
+}
+
+fn render_convo_wal(o: &mut String) {
+    let m = convo_wal();
+    let help = |o: &mut String, name: &str, kind: &str, h: &str| {
+        let _ = writeln!(o, "# HELP {name} {h}\n# TYPE {name} {kind}");
+    };
+    help(o, "kiln_convo_wal_segments", "gauge", "Number of conversation WAL segment files currently on disk.");
+    let _ = writeln!(o, "kiln_convo_wal_segments {}", m.segments.get());
+    help(o, "kiln_convo_wal_total_bytes", "gauge", "Total bytes across all conversation WAL segments on disk.");
+    let _ = writeln!(o, "kiln_convo_wal_total_bytes {}", m.total_bytes.get());
+    help(o, "kiln_convo_wal_live_bytes", "gauge", "Estimated live bytes across all conversation WAL segments.");
+    let _ = writeln!(o, "kiln_convo_wal_live_bytes {}", m.live_bytes.get());
+    help(o, "kiln_convo_wal_active_segment_id", "gauge", "Segment ID of the currently active conversation WAL segment.");
+    let _ = writeln!(o, "kiln_convo_wal_active_segment_id {}", m.active_segment_id.get());
+    help(o, "kiln_convo_wal_min_live_segment_id", "gauge", "Durable GC watermark segment ID below which sealed segments are reclaimable.");
+    let _ = writeln!(o, "kiln_convo_wal_min_live_segment_id {}", m.min_live_segment_id.get());
+    help(o, "kiln_convo_wal_groups", "gauge", "Live conversation Raft groups tracked in the segmented WAL.");
+    let _ = writeln!(o, "kiln_convo_wal_groups {}", m.groups.get());
+    help(o, "kiln_convo_wal_open_sealed_readers", "gauge", "Open read-only file handles currently cached for sealed WAL segments.");
+    let _ = writeln!(o, "kiln_convo_wal_open_sealed_readers {}", m.open_sealed_readers.get());
+    help(o, "kiln_convo_wal_read_cache_bytes", "gauge", "Current bytes held in the shared conversation WAL LRU read cache.");
+    let _ = writeln!(o, "kiln_convo_wal_read_cache_bytes {}", m.read_cache_bytes.get());
+    help(o, "kiln_convo_wal_rotations_total", "counter", "Conversation WAL segment rotations by reason (size, age).");
+    m.rotations.render(o, "kiln_convo_wal_rotations_total");
+    help(o, "kiln_convo_wal_flushes_total", "counter", "Conversation WAL group-commit fsync flushes.");
+    let _ = writeln!(o, "kiln_convo_wal_flushes_total {}", m.flushes.get());
+    help(o, "kiln_convo_wal_frames_written_total", "counter", "Framed KWF1 records written to conversation WAL segments.");
+    let _ = writeln!(o, "kiln_convo_wal_frames_written_total {}", m.frames_written.get());
+    help(o, "kiln_convo_wal_bytes_written_total", "counter", "Total bytes written to conversation WAL segments.");
+    let _ = writeln!(o, "kiln_convo_wal_bytes_written_total {}", m.bytes_written.get());
+    help(o, "kiln_convo_wal_gc_relocations_total", "counter", "Sparse-tail copy-forward GC relocation frames written.");
+    let _ = writeln!(o, "kiln_convo_wal_gc_relocations_total {}", m.gc_relocations.get());
+    help(o, "kiln_convo_wal_gc_segments_deleted_total", "counter", "Sealed conversation WAL segments reclaimed and deleted.");
+    let _ = writeln!(o, "kiln_convo_wal_gc_segments_deleted_total {}", m.gc_segments_deleted.get());
+    help(o, "kiln_convo_wal_gc_bytes_reclaimed_total", "counter", "Bytes reclaimed by deleting sealed conversation WAL segments.");
+    let _ = writeln!(o, "kiln_convo_wal_gc_bytes_reclaimed_total {}", m.gc_bytes_reclaimed.get());
+    help(o, "kiln_convo_wal_read_cache_hits_total", "counter", "Conversation WAL shared LRU read cache hits.");
+    let _ = writeln!(o, "kiln_convo_wal_read_cache_hits_total {}", m.read_cache_hits.get());
+    help(o, "kiln_convo_wal_read_cache_misses_total", "counter", "Conversation WAL shared LRU read cache misses.");
+    let _ = writeln!(o, "kiln_convo_wal_read_cache_misses_total {}", m.read_cache_misses.get());
+    help(o, "kiln_convo_wal_flush_seconds", "histogram", "Conversation WAL frame write + sync_data latency.");
+    m.flush_seconds.render(o, "kiln_convo_wal_flush_seconds", "");
+}
+
 /// The `kiln_events_*` families, in the exposition.
 fn render_events(o: &mut String) {
     let m = events();
@@ -1508,6 +1602,14 @@ mod tests {
         }
     }
 
+    #[test]
+    fn convo_wal_rotations_series_render_before_any_rotation() {
+        let text = render();
+        assert!(text.contains("# TYPE kiln_convo_wal_rotations_total counter\n"), "{text}");
+        assert!(text.contains("kiln_convo_wal_rotations_total{reason=\"size\"} "), "{text}");
+        assert!(text.contains("kiln_convo_wal_rotations_total{reason=\"age\"} "), "{text}");
+    }
+
     /// CP-M2's counters (docs/agents.md, "Metrics"): every series is there before anything is
     /// counted, at 0, under the help and type the table gives, and in the server's exposition.
     #[test]
@@ -1827,6 +1929,7 @@ pub fn render() -> String {
     render_blobs(&mut o);
     render_bus(&mut o);
     render_convo_raft(&mut o);
+    render_convo_wal(&mut o);
     render_events(&mut o);
     render_net(&mut o);
     render_wire(&mut o);

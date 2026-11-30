@@ -91,7 +91,7 @@ const KEEP_BYTES: u64 = 2 << 20;
 /// Whether a group's log is due to be compacted: by the thesis's rule weighed against its last
 /// image, at the latest once it holds half of what the log retains for a group, and at once when
 /// it is stalled for room.
-pub fn due<M: hyper_durable::StateMachine, B: hyper_durable::Budget>(r: &hyper_durable::Replica<Store, M, B>, since: u64) -> bool {
+pub fn due<L: hyper_durable::LogStore, M: hyper_durable::StateMachine, B: hyper_durable::Budget>(r: &hyper_durable::Replica<L, M, B>, since: u64) -> bool {
     r.is_stalled()
         || r.compaction_due(hyper_durable::Compaction { expansion: 4 })
         || r.applied().index.saturating_sub(since) >= CADENCE_ENTRIES / 2
@@ -101,7 +101,7 @@ pub fn due<M: hyper_durable::StateMachine, B: hyper_durable::Budget>(r: &hyper_d
 /// How many applied entries a compaction keeps for copies a little behind (`since`: where the log
 /// was last compacted to): as many as fit [`KEEP_BYTES`] at the entries' mean size, none when the
 /// group is stalled for room, then they take an image.
-pub fn keep<M: hyper_durable::StateMachine, B: hyper_durable::Budget>(r: &hyper_durable::Replica<Store, M, B>, since: u64) -> u64 {
+pub fn keep<L: hyper_durable::LogStore, M: hyper_durable::StateMachine, B: hyper_durable::Budget>(r: &hyper_durable::Replica<L, M, B>, since: u64) -> u64 {
     if r.is_stalled() {
         return 0;
     }

@@ -2046,6 +2046,21 @@ fn take_stores_back(g: &Given, problems: &mut Vec<String>) -> Option<crate::conv
     Some(st)
 }
 
+/// Resolve the conversation Raft segmented WAL configuration for a standalone runner or node:
+/// loads `[conversations.wal]` (with `KILN_CONVO_WAL_*` overrides) from `config_path` when
+/// provided (`kiln agent --config` / `kiln node --config`), falling back to environment defaults
+/// only when no config file was given.
+fn load_convo_wal_config(config_path: Option<&std::path::Path>) -> anyhow::Result<crate::convo::wal::WalConfig> {
+    let convo_wal = match config_path {
+        Some(path) => crate::config::Config::load(path)
+            .with_context(|| format!("loading [conversations.wal] from {}", path.display()))?
+            .conversations
+            .wal,
+        None => crate::config::ConvoWal::from_env_defaults()?,
+    };
+    convo_wal.to_wal_config()
+}
+
 /// Open a runner's WAL-backed per-session conversation Raft manager in `wal_dir` (`own_dir/convo-raft`,
 /// following `conversations.db`) off the async shard so WAL replay never stalls runner startup,
 /// publish it globally, start its outgoing replication loop, and start its automatic failover
@@ -2055,6 +2070,7 @@ async fn open_convo_raft(
     name: String,
     wal_dir: PathBuf,
     state_dir: PathBuf,
+    config_path: Option<PathBuf>,
     restore: bool,
     convo: Option<crate::convo::store::Store>,
     harness: Option<Arc<crate::harness::host::Host>>,
@@ -2075,7 +2091,8 @@ async fn open_convo_raft(
             let ca=std::fs::read_to_string(state_dir.join("ca.pem"))?;
             Some(crate::fleet::sessions::Routes::open(&peer_dir,&me,&crate::join::pem_der(&ca)?)?)
         } else {None};
-        let manager=crate::convo::raft::Manager::open_for_host(&me, &dir, convo, crate::fleet::session_policy(&state_dir)?, executable)?;
+        let wal_cfg = load_convo_wal_config(config_path.as_deref())?;
+        let manager=crate::convo::raft::Manager::open_for_host_with_wal(&me, &dir, convo, crate::fleet::session_policy(&state_dir)?, executable, wal_cfg)?;
         // A joined member needs its authenticated roster before it can certify a new session.
         // A bootstrap runs its embedded agent with the fleet manager opened by the server.
         if state_dir.join("session-node.pem").try_exists()? { manager.require_fleet_roster(); }
@@ -3911,7 +3928,7 @@ async fn run_node_inner(o: Opts, shutdown: Shutdown, embedded: Option<Arc<crate:
     #[cfg_attr(not(unix), allow(unused_mut, unused_variables))]
     let (mut convo_raft, mut convo_raft_stop): (Option<Arc<crate::convo::raft::Manager>>, Option<crate::rt::Shutdown>) =
         if !o.ephemeral && !o.outpost && convo_held.is_some() && convo.is_some() && take_over_pending.is_none() {
-            match open_convo_raft(name.clone(), own_dir.join("convo-raft"), o.state_dir.clone(), true, convo.clone(), harness.clone(), Arc::clone(&upstream_raft_name), own.0.clone(), reach.clone(), shutdown.clone()).await {
+            match open_convo_raft(name.clone(), own_dir.join("convo-raft"), o.state_dir.clone(), o.config.clone(), true, convo.clone(), harness.clone(), Arc::clone(&upstream_raft_name), own.0.clone(), reach.clone(), shutdown.clone()).await {
                 Some((mgr, stop)) => (Some(mgr), Some(stop)),
                 None => anyhow::bail!("could not acquire the session WAL at {} for node {name}", own_dir.join("convo-raft").display()),
             }
@@ -5132,7 +5149,7 @@ async fn run_node_inner(o: Opts, shutdown: Shutdown, embedded: Option<Arc<crate:
                             wal.exists()
                         };
                         if convo_raft.is_some() || moving.is_some() || retiring || convo.is_none() || !wal_matches { continue; }
-                        match open_convo_raft(name.clone(), wal, o.state_dir.clone(), false, convo.clone(), harness.clone(), upstream_raft_name.clone(), own.0.clone(), reach.clone(), shutdown.clone()).await {
+                        match open_convo_raft(name.clone(), wal, o.state_dir.clone(), o.config.clone(), false, convo.clone(), harness.clone(), upstream_raft_name.clone(), own.0.clone(), reach.clone(), shutdown.clone()).await {
                             Some((mgr, stop)) => {
                                 (convo_raft, convo_raft_stop) = (Some(mgr), Some(stop));
                                 if let Some(host) = &harness { host.hold(false); }
@@ -5197,7 +5214,7 @@ async fn run_node_inner(o: Opts, shutdown: Shutdown, embedded: Option<Arc<crate:
                             if wal_ready && convo_held.is_some() && convo.is_some() && convo_raft.is_none() {
                                 let wal = own_dir.join("convo-raft");
                                 match std::fs::metadata(&wal) {
-                                    Ok(meta) => match open_convo_raft(name.clone(), wal, o.state_dir.clone(), false, convo.clone(), harness.clone(), upstream_raft_name.clone(), own.0.clone(), reach.clone(), shutdown.clone()).await {
+                                    Ok(meta) => match open_convo_raft(name.clone(), wal, o.state_dir.clone(), o.config.clone(), false, convo.clone(), harness.clone(), upstream_raft_name.clone(), own.0.clone(), reach.clone(), shutdown.clone()).await {
                                         Some((mgr, stop)) => { (convo_raft, convo_raft_stop) = (Some(mgr), Some(stop)); }
                                         None => {
                                             rb_problems.push("restored conversation WAL is unavailable, reopening will retry".into());
@@ -5327,7 +5344,7 @@ async fn run_node_inner(o: Opts, shutdown: Shutdown, embedded: Option<Arc<crate:
                             && convo_held.is_some()
                             && convo.is_some()
                             && convo_raft.is_none()
-                            && let Some((mgr, stop)) = open_convo_raft(name.clone(), own_dir.join("convo-raft"), o.state_dir.clone(), false, convo.clone(), harness.clone(), Arc::clone(&upstream_raft_name), own.0.clone(), reach.clone(), shutdown.clone()).await
+                            && let Some((mgr, stop)) = open_convo_raft(name.clone(), own_dir.join("convo-raft"), o.state_dir.clone(), o.config.clone(), false, convo.clone(), harness.clone(), Arc::clone(&upstream_raft_name), own.0.clone(), reach.clone(), shutdown.clone()).await
                         {
                             (convo_raft, convo_raft_stop) = (Some(mgr), Some(stop));
                         }
@@ -11704,5 +11721,45 @@ mod native_handover_tests {
             mgr.shutdown();
             Ok(())
         })
+    }
+
+    /// Rev-Convo-WAL (#7): standalone runner (`kiln agent --config` / `kiln node --config`)
+    /// must load `[conversations.wal]` overrides from `kiln.toml` when a config file is passed,
+    /// and fall back to default/env settings when `None`.
+    #[test]
+    fn standalone_runner_loads_conversations_wal_from_kiln_toml() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let cfg_path = dir.path().join("kiln.toml");
+        std::fs::write(
+            &cfg_path,
+            r#"
+[conversations.wal]
+rotate_max_bytes = "64MiB"
+rotate_max_age = "12h"
+compact_sparse_percent = 25
+max_open_sealed_readers = 8
+soft_disk_target_bytes = "4GiB"
+read_cache_bytes = "32MiB"
+"#,
+        )?;
+        let loaded = load_convo_wal_config(Some(&cfg_path))?;
+        anyhow::ensure!(loaded.rotate_max_bytes == 64 << 20);
+        anyhow::ensure!(loaded.rotate_max_age == Duration::from_secs(12 * 3600));
+        anyhow::ensure!(loaded.compact_sparse_percent == 25);
+        anyhow::ensure!(loaded.max_open_sealed_readers == 8);
+        anyhow::ensure!(loaded.soft_disk_target_bytes == 4 << 30);
+        anyhow::ensure!(loaded.read_cache_bytes == 32 << 20);
+
+        let fallback = load_convo_wal_config(None)?;
+        anyhow::ensure!(fallback.rotate_max_bytes == crate::convo::wal::DEFAULT_ROTATE_MAX_BYTES);
+        anyhow::ensure!(fallback.rotate_max_age == crate::convo::wal::DEFAULT_ROTATE_MAX_AGE);
+
+        let bad_path = dir.path().join("bad.toml");
+        std::fs::write(&bad_path, "[conversations.wal]\ncompact_sparse_percent = 99\n")?;
+        anyhow::ensure!(
+            load_convo_wal_config(Some(&bad_path)).is_err(),
+            "invalid [conversations.wal] in kiln.toml must fail loudly instead of silently falling back"
+        );
+        Ok(())
     }
 }

@@ -1,13 +1,13 @@
 //! Per-session/conversation Raft replication (`proto::feature::CONVO_RAFT`): every agent session
-//! owns an independent `hyper-raft` consensus group backed by mandatory durable sharded
-//! `hyper-log` write-ahead logs (`convo-raft-000.log`, `convo-raft-001.log`, … via
-//! `hyper_durable::GroupStore`) whose **initial leader is the node where the session starts and
+//! owns an independent `hyper-raft` consensus group backed by the mandatory durable segmented
+//! rotating WAL (`<dir>/segments/wal-{id:020}.seg` via [`super::wal::ConvoWal`] implementing
+//! [`hyper_durable::LogStore`]) whose **initial leader is the node where the session starts and
 //! runs** (never necessarily the node whose UI opened it — e.g. opening the UI on `laptop-a:7070`
 //! and starting a session on `laptop-b` elects `laptop-b` as that conversation's Raft leader).
 //!
 //! All conversation writes (`Row::Session`, `Event`, `Reset`, `Closed`, `Record`, `RecordReset`,
 //! `Machine`, `Inbox`) proposed on the owning leader are split/chunked to fit the WAL frame budget,
-//! persisted to `convo-raft-*.log`, committed through `hyper-raft`, and replicated across every
+//! persisted to `<dir>/segments/wal-*.seg`, committed through `hyper-raft`, and replicated across every
 //! connected node in the fleet (over direct P2P `hyper-quic` links first, falling back to relayed
 //! reach links and `LANE_CONVO`).
 //!
@@ -35,8 +35,8 @@ use anyhow::Context as _;
 use base64::Engine as _;
 use hyper_block::buf::Alignment;
 use hyper_block::file::{CachingRequest, DeviceFile};
-use hyper_durable::{ENTRY_OVERHEAD, EntryRef, Fatal, GroupStore, LogStore as _, Output, Point, Replica, ReplicaError, Settings, StateMachine, Bytes};
-use hyper_log::{Config as LogConfig, Facts, Log, LogError, LogOpener};
+use hyper_durable::{ENTRY_OVERHEAD, EntryRef, Fatal, LogStore as _, Output, Point, Replica, ReplicaError, Settings, StateMachine, Bytes};
+use hyper_log::{Config as LogConfig, Facts, Log, Recovery as LegacyRecovery};
 use hyper_raft::proto::{ConfChangeSingle, ConfChangeTransition, ConfChangeType, ConfChangeV2, ConfState, EntryType, Message, MessageType};
 use hyper_raft::wire::Record as _;
 use kiln_seams::Spawn as _;
@@ -101,8 +101,8 @@ const MIN_VOTERS: usize = 3;
 const WIRE_CHUNK_MAGIC: [u8; 4] = *b"KRC1";
 const WIRE_CHUNK_HDR: usize = 20;
 
-type ConvoLog = Log<DeviceFile>;
-type ConvoStore = GroupStore<DeviceFile>;
+type LegacyConvoLog = Log<DeviceFile>;
+type ConvoStore = super::wal::WalGroupHandle;
 type SessionReplica = Replica<ConvoStore, ConvoMachine, Bytes>;
 
 static NEXT_CHUNK_ID: AtomicU64 = AtomicU64::new(1);
@@ -1086,7 +1086,7 @@ fn default_true() -> bool {
 
 /// A terminal image's durable consensus identity. It can reconstitute a compacted
 /// WAL slot so a member enrolled after closure can still catch up.
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 struct TerminalGroup {
     session: String,
     index: u64,
@@ -1097,6 +1097,17 @@ struct TerminalGroup {
     can_serve_late: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     genesis: Option<[u8; 32]>,
+    /// Unreachable or forgotten/removed peers that had not confirmed `close_idx` before retirement:
+    /// preserved so any returning stale RPC receives `KRT1` (and triggers terminal restore when
+    /// eligible) without re-spawning or committing divergent entries.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    unconfirmed_members: Vec<u64>,
+}
+
+impl TerminalGroup {
+    fn recognizes(&self, peer: u64) -> bool {
+        self.members.contains(&peer) || self.unconfirmed_members.contains(&peer)
+    }
 }
 
 fn krt1_context(genesis: Option<[u8; 32]>) -> Vec<u8> {
@@ -1169,10 +1180,10 @@ fn liveness_path_rto(liveness: &crate::liveness::Shared, peer: u64) -> Duration 
         .unwrap_or(RTO_UNMEASURED)
 }
 
-/// Durable per-session state machine checkpoint kept beside `convo-raft-*.log` so restarts recover
-/// exact `(durable_point, configuration, epoch, leader_name, applied_session, closed_at_index)`
-/// both before and after WAL compaction. Holds lightweight metadata only — conversation rows live
-/// durably in `Store` (fsynced before advancing `durable`).
+/// Durable per-session state machine checkpoint kept in `meta.db` beside `segments/wal-*.seg` so
+/// restarts recover exact `(durable_point, configuration, epoch, leader_name, applied_session,
+/// closed_at_index)` both before and after WAL compaction. Holds lightweight metadata only —
+/// conversation rows live durably in `Store` (fsynced before advancing `durable`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct SavedConvo {
     #[serde(default,skip_serializing_if="Option::is_none")]
@@ -1225,6 +1236,10 @@ struct SavedConvo {
     applied_session: Option<AppliedSession>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     in_flight_parts: BTreeMap<u64, InFlightPart>,
+    /// Members removed via F-02 `RemoveNode` (persisted append-only so restarts before retirement
+    /// still preserve them in `TerminalGroup::unconfirmed_members`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    removed_members: Vec<u64>,
 }
 
 struct SnapshotJob {
@@ -1576,7 +1591,7 @@ fn valid_row(row: &Row, session: &str, leader: &str, epoch: u64) -> bool {
 
 
 /// Per-session state machine backed by this node's local Turso conversation [`Store`] and a tiny
-/// metadata checkpoint file beside `convo-raft-*.log`.
+/// metadata checkpoint stored in `meta.db` beside `segments/wal-*.seg`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 enum FoundingBarrier {
     #[default]
@@ -1630,6 +1645,8 @@ struct ConvoMachine {
     applied_session: Option<AppliedSession>,
     /// Multi-part chunks currently being reassembled for single rows exceeding `ENTRY_DATA_MAX`.
     in_flight_parts: BTreeMap<u64, InFlightPart>,
+    /// Members removed via `ConfChangeType::RemoveNode` (persisted in `SavedConvo`).
+    removed_members: BTreeSet<u64>,
     /// Pre-built snapshot image produced off the shared owner thread, swapped in O(1) inside `image()`.
     prepared_image: Option<(Point, ConfState, Vec<u8>)>,
     #[cfg(test)]
@@ -1750,6 +1767,7 @@ impl ConvoMachine {
                 applied_session: saved.applied_session,
 
                 in_flight_parts: saved.in_flight_parts,
+                removed_members: saved.removed_members.into_iter().collect(),
                 prepared_image: None,
                 #[cfg(test)]
                 fail_next_persist: Arc::new(AtomicBool::new(false)),
@@ -1794,13 +1812,14 @@ impl ConvoMachine {
             applied_session: None,
 
             in_flight_parts: BTreeMap::new(),
+            removed_members: BTreeSet::new(),
             prepared_image: None,
             #[cfg(test)]
             fail_next_persist: Arc::new(AtomicBool::new(false)),
         };
         if persist_initial {
             // Persist initial configuration at Point(0, 0) so uncompacted crash recovery knows the
-            // exact initial ConfState before replaying committed entries from convo-raft-*.log.
+            // exact initial ConfState before replaying committed entries from segments/wal-*.seg.
             machine.save_checkpoint().map_err(|e| anyhow::anyhow!("{e}"))?;
         }
         Ok(machine)
@@ -2044,8 +2063,22 @@ impl ConvoMachine {
                 .to_conf_state()
         })()
         .map_err(|_| Fatal("invalid reconstructed conversation electorate"))?;
+        self.record_conf_change_removals(&change);
         self.configuration = adjusted;
         Ok(())
+    }
+
+    fn record_conf_change_removals(&mut self, change: &ConfChangeV2) {
+        for single in &change.changes {
+            match single.change_type {
+                ConfChangeType::RemoveNode => {
+                    self.removed_members.insert(single.node_id);
+                }
+                ConfChangeType::AddNode | ConfChangeType::AddLearnerNode => {
+                    self.removed_members.remove(&single.node_id);
+                }
+            }
+        }
     }
 
     fn snapshot_spec(&self) -> anyhow::Result<SnapshotSpec> {
@@ -2099,6 +2132,7 @@ impl ConvoMachine {
             applied_session: self.applied_session.clone(),
 
             in_flight_parts: self.in_flight_parts.clone(),
+            removed_members: self.removed_members.iter().copied().collect(),
         };
         serde_json::to_vec(&saved).map_err(|_| Fatal("conversation Raft checkpoint failed to encode"))
     }
@@ -2517,8 +2551,9 @@ impl StateMachine for ConvoMachine {
         }
     }
 
-    fn apply_change(&mut self, at: Point, _change: &ConfChangeV2, configuration: &ConfState) -> Result<(), Fatal> {
+    fn apply_change(&mut self, at: Point, change: &ConfChangeV2, configuration: &ConfState) -> Result<(), Fatal> {
         self.applied = at;
+        self.record_conf_change_removals(change);
         self.configuration = configuration.clone();
         Ok(())
     }
@@ -2732,7 +2767,7 @@ fn encode_wire_part(id: u64, part: u32, total: u32, chunk: &[u8]) -> Vec<u8> {
     frame
 }
 
-fn wal_config(align: Alignment, max_groups: usize) -> anyhow::Result<LogConfig> {
+fn legacy_wal_config(align: Alignment, max_groups: usize) -> anyhow::Result<LogConfig> {
     let cache_bytes = WAL_CACHE_BYTES.min(u64::try_from(max_groups).unwrap_or(1).saturating_mul(APPEND_MAX));
     LogConfig::derive(&Facts {
         align,
@@ -2746,27 +2781,277 @@ fn wal_config(align: Alignment, max_groups: usize) -> anyhow::Result<LogConfig> 
         uncommitted_bytes: UNCOMMITTED_BYTES,
         cache_bytes,
     })
-    .map_err(|e| anyhow::anyhow!("conversation Raft WAL settings: {e:?}"))
+    .map_err(|e| anyhow::anyhow!("legacy conversation Raft WAL settings: {e:?}"))
 }
 
-fn open_wal_shard(dir: &Path, shard: u32, max_groups: usize) -> anyhow::Result<ConvoLog> {
+fn open_legacy_wal_shard_existing(dir: &Path, shard: u32, max_groups: usize) -> anyhow::Result<(LegacyConvoLog, LegacyRecovery)> {
+    let path = shard_path(dir, shard);
+    let align = Alignment::new(WAL_BLOCK).map_err(|e| anyhow::anyhow!("WAL block alignment: {e:?}"))?;
+    let file = DeviceFile::open(&path, true, CachingRequest::PreferDirect, align)
+        .map_err(|e| anyhow::anyhow!("opening legacy {}: {e:?}", path.display()))?;
+    let cfg = legacy_wal_config(file.layout_block(), max_groups)?;
+    let log_id = shard_log_id(shard);
+    Log::open(file, cfg, log_id)
+        .map_err(|e| anyhow::anyhow!("opening legacy conversation Raft WAL at {}: {e:?}", path.display()))
+}
+
+#[cfg(test)]
+fn create_legacy_wal_shard_for_test(dir: &Path, shard: u32, max_groups: usize) -> anyhow::Result<LegacyConvoLog> {
     let path = shard_path(dir, shard);
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
     }
-    let fresh = std::fs::metadata(&path).map_or(true, |m| m.len() == 0);
     let align = Alignment::new(WAL_BLOCK).map_err(|e| anyhow::anyhow!("WAL block alignment: {e:?}"))?;
     let file = DeviceFile::open(&path, true, CachingRequest::PreferDirect, align)
-        .map_err(|e| anyhow::anyhow!("opening {}: {e:?}", path.display()))?;
-    let cfg = wal_config(file.layout_block(), max_groups)?;
-    let log_id = shard_log_id(shard);
-    if fresh {
-        Log::create(file, cfg, log_id).map_err(|e| anyhow::anyhow!("creating conversation Raft WAL at {}: {e:?}", path.display()))
-    } else {
-        Log::open(file, cfg, log_id)
-            .map(|(log, _)| log)
-            .map_err(|e| anyhow::anyhow!("opening conversation Raft WAL at {}: {e:?}", path.display()))
+        .map_err(|e| anyhow::anyhow!("creating legacy {}: {e:?}", path.display()))?;
+    let cfg = legacy_wal_config(file.layout_block(), max_groups)?;
+    Log::create(file, cfg, shard_log_id(shard))
+        .map_err(|e| anyhow::anyhow!("creating legacy conversation Raft WAL at {}: {e:?}", path.display()))
+}
+
+fn discover_legacy_wal_shards(dir: &Path) -> anyhow::Result<Vec<(u32, PathBuf)>> {
+    let mut out = Vec::new();
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        let Some(name) = entry.file_name().to_str().map(str::to_owned) else { continue };
+        let Some(rest) = name.strip_prefix("convo-raft-").and_then(|s| s.strip_suffix(".log")) else {
+            continue;
+        };
+        if !rest.is_empty()
+            && rest.bytes().all(|b| b.is_ascii_digit())
+            && let Ok(shard) = rest.parse::<u32>()
+        {
+            out.push((shard, entry.path()));
+        }
     }
+    out.sort_unstable_by_key(|(s, _)| *s);
+    Ok(out)
+}
+
+fn migrate_legacy_hyper_logs(
+    dir: &Path,
+    legacy_files: &[(u32, PathBuf)],
+    wal_config: &super::wal::WalConfig,
+    legacy_max_groups: usize,
+    meta: &MetaStore,
+) -> anyhow::Result<Arc<super::wal::ConvoWal>> {
+    // Query authoritative `(shard -> live gids)` from `session_slots` BEFORE reading legacy
+    // `convo-raft-NNN.log` shards so orphaned/stale copies left on other shards never overwrite
+    // or corrupt a live group's Raft log.
+    let authoritative_slots = meta.all_slots()?;
+    let mut live_by_shard: HashMap<u32, HashSet<u128>> = HashMap::new();
+    for slot in authoritative_slots.values() {
+        live_by_shard.entry(slot.shard).or_default().insert(slot.gid);
+    }
+
+    // Wipe any partial `segments/` left by an interrupted prior migration attempt.
+    let segments_dir = dir.join("segments");
+    if segments_dir.try_exists()? {
+        std::fs::remove_dir_all(&segments_dir)
+            .with_context(|| format!("wiping partial segmented WAL directory {}", segments_dir.display()))?;
+        crate::blobs::chunks::sync_dir(dir)?;
+    }
+
+    let wal = super::wal::ConvoWal::open(dir, wal_config.clone())
+        .with_context(|| format!("opening segmented conversation WAL in {} for legacy migration", dir.display()))?;
+
+    let mut migrated_groups = 0usize;
+    let mut skipped_orphans = 0usize;
+    let migrate_res = (|| -> anyhow::Result<()> {
+        for (shard, path) in legacy_files {
+            let file_len = std::fs::metadata(path).map_or(0, |m| m.len());
+            if file_len == 0 {
+                continue;
+            }
+            let Some(live_gids) = live_by_shard.get(shard).filter(|s| !s.is_empty()) else {
+                tracing::warn!(
+                    shard,
+                    path = %path.display(),
+                    "skipping legacy convo WAL shard with no authoritative entries in session_slots"
+                );
+                continue;
+            };
+            let (log, recovery) = match open_legacy_wal_shard_existing(dir, *shard, legacy_max_groups) {
+                Ok(v) => v,
+                Err(_) if legacy_max_groups != SHARD_GROUPS => open_legacy_wal_shard_existing(dir, *shard, SHARD_GROUPS)?,
+                Err(e) => return Err(e),
+            };
+
+            let damaged_set: HashSet<u128> = recovery.damaged.iter().copied().collect();
+            let mut live_damaged_ops: Vec<super::wal::WalOp> = Vec::new();
+            for &gid in &recovery.damaged {
+                if live_gids.contains(&gid) {
+                    live_damaged_ops.push(super::wal::WalOp::MarkDamaged { gid });
+                } else {
+                    skipped_orphans = skipped_orphans.saturating_add(1);
+                    tracing::warn!(
+                        shard,
+                        gid = %format_args!("{gid:032x}"),
+                        "skipping orphaned damaged group in legacy convo WAL shard not present in session_slots"
+                    );
+                }
+            }
+            if !live_damaged_ops.is_empty() {
+                wal.write_migration_batch(live_damaged_ops)
+                    .map_err(|e| anyhow::anyhow!("migrating damaged groups from shard {shard}: {e}"))?;
+            }
+
+            let groups = log
+                .groups()
+                .map_err(|e| anyhow::anyhow!("listing legacy WAL shard {shard} groups: {e:?}"))?;
+            for gid in groups {
+                if !live_gids.contains(&gid) {
+                    skipped_orphans = skipped_orphans.saturating_add(1);
+                    tracing::warn!(
+                        shard,
+                        gid = %format_args!("{gid:032x}"),
+                        "skipping orphaned group in legacy convo WAL shard not present in session_slots"
+                    );
+                    continue;
+                }
+                if damaged_set.contains(&gid) {
+                    continue;
+                }
+                let Some(view) = log
+                    .view(gid)
+                    .map_err(|e| anyhow::anyhow!("reading legacy WAL view for {gid:032x} in shard {shard}: {e:?}"))?
+                else {
+                    continue;
+                };
+                let start = super::wal::WirePoint { index: view.start.index, term: view.start.term };
+                let hard_state = view.hard_state.map(|h| super::wal::WireHardState {
+                    term: h.term,
+                    vote: h.vote,
+                    commit: h.commit,
+                    held_index: h.held.map_or(0, |p| p.index),
+                    held_term: h.held.map_or(0, |p| p.term),
+                });
+                let mut proposals = Vec::with_capacity(view.proposals.len());
+                for p in &view.proposals {
+                    let decoded = hyper_durable::decode_entry(p.index, p.term, &p.bytes).ok_or_else(|| {
+                        anyhow::anyhow!("decoding legacy proposal at index {} for {gid:032x}", p.index)
+                    })?;
+                    proposals.push(super::wal::WireEntry {
+                        index: decoded.index,
+                        term: decoded.term,
+                        kind: decoded.kind.byte(),
+                        context: decoded.context.to_vec(),
+                        data: decoded.data.to_vec(),
+                    });
+                }
+                let health = match view.uncertain {
+                    Some(mark) => super::wal::WireHealth::Marked(super::wal::WirePoint {
+                        index: mark.index,
+                        term: mark.term,
+                    }),
+                    None => super::wal::WireHealth::Whole,
+                };
+                let released = view.released;
+                let mut cursor = view.start.index.saturating_add(1);
+                if cursor > view.last {
+                    wal.write_migration_batch(vec![super::wal::WalOp::RelocateGroupState {
+                        gid,
+                        start,
+                        hard_state,
+                        proposals,
+                        released,
+                        health,
+                        relocate_state: true,
+                        entries: Vec::new(),
+                    }])
+                    .map_err(|e| anyhow::anyhow!("migrating legacy state-only group {gid:032x}: {e}"))?;
+                } else {
+                    let mut first_chunk = true;
+                    while cursor <= view.last {
+                        let page_entries = log
+                            .entries(gid, cursor, view.last.saturating_add(1), 2 << 20)
+                            .map_err(|e| {
+                                anyhow::anyhow!(
+                                    "reading legacy WAL entries [{cursor}..={}] for {gid:032x}: {e:?}",
+                                    view.last
+                                )
+                            })?;
+                        anyhow::ensure!(
+                            !page_entries.is_empty(),
+                            "legacy WAL shard {shard} returned empty page at index {cursor} for {gid:032x}"
+                        );
+                        let mut wire_entries = Vec::with_capacity(page_entries.len());
+                        for (offset, e) in page_entries.iter().enumerate() {
+                            let idx = cursor.saturating_add(u64::try_from(offset).unwrap_or(0));
+                            let decoded = hyper_durable::decode_entry(idx, e.term, &e.bytes).ok_or_else(|| {
+                                anyhow::anyhow!("decoding legacy entry at index {idx} for {gid:032x}")
+                            })?;
+                            wire_entries.push(super::wal::WireEntry {
+                                index: decoded.index,
+                                term: decoded.term,
+                                kind: decoded.kind.byte(),
+                                context: decoded.context.to_vec(),
+                                data: decoded.data.to_vec(),
+                            });
+                        }
+                        cursor = cursor.saturating_add(u64::try_from(wire_entries.len()).unwrap_or(0));
+                        wal.write_migration_batch(vec![super::wal::WalOp::RelocateGroupState {
+                            gid,
+                            start,
+                            hard_state: if first_chunk { hard_state } else { None },
+                            proposals: if first_chunk { std::mem::take(&mut proposals) } else { Vec::new() },
+                            released,
+                            health,
+                            relocate_state: first_chunk,
+                            entries: wire_entries,
+                        }])
+                        .map_err(|e| anyhow::anyhow!("migrating legacy group {gid:032x} chunk: {e}"))?;
+                        first_chunk = false;
+                    }
+                }
+                migrated_groups = migrated_groups.saturating_add(1);
+            }
+            // Explicitly drop legacy `hyper_log::Log` handle (stopping its threads and closing its
+            // OS file descriptor) strictly BEFORE unlinking any legacy `.log` files!
+            drop(log);
+        }
+        // Validate strict log contiguity across EVERY migrated group BEFORE committing
+        // `meta.commit_wal_migration()` or unlinking legacy `.log` files!
+        wal.verify_all_groups_contiguous()
+            .map_err(|e| anyhow::anyhow!("migrated segmented WAL failed contiguity check: {e}"))?;
+        wal.sync_all_and_dir()
+            .map_err(|e| anyhow::anyhow!("syncing migrated segmented WAL: {e}"))?;
+        Ok(())
+    })();
+
+    if let Err(e) = migrate_res {
+        wal.shutdown();
+        return Err(e);
+    }
+
+    // Atomically flip `session_slots.shard = 0` and `meta_kv['wal_format'] = 'segmented-v1'`.
+    if let Err(e) = meta.commit_wal_migration() {
+        wal.shutdown();
+        return Err(e);
+    }
+
+    // All legacy `hyper_log` handles are already dropped and metadata committed: unlink legacy `.log` files.
+    let mut unlinked = false;
+    for (_, path) in legacy_files {
+        match std::fs::remove_file(path) {
+            Ok(()) => unlinked = true,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                tracing::warn!(path = %path.display(), error = %e, "could not unlink migrated legacy convo WAL file");
+            }
+        }
+    }
+    if unlinked {
+        crate::blobs::chunks::sync_dir(dir)?;
+    }
+    tracing::info!(
+        dir = %dir.display(),
+        legacy_shards = legacy_files.len(),
+        migrated_groups,
+        skipped_orphans,
+        "migrated legacy hyper-log conversation WAL shards to segmented-v1"
+    );
+    Ok(wal)
 }
 
 pub(crate) fn raft_settings(id: u64, depth: usize) -> anyhow::Result<Settings> {
@@ -2975,14 +3260,7 @@ impl ShardArenas {
     }
 }
 
-struct WalShardEntry {
-    log: ConvoLog,
-    opener: LogOpener<DeviceFile>,
-    claimed: usize,
-}
-
 struct WalPoolState {
-    shards: BTreeMap<u32, WalShardEntry>,
     session_slots: BTreeMap<String, SessionSlot>,
     terminal: BTreeMap<String, TerminalGroup>,
     pending_closes: BTreeMap<String, i64>,
@@ -3164,6 +3442,37 @@ impl MetaStore {
         }
     }
 
+    fn kv_get(&self, key: &str) -> anyhow::Result<Option<String>> {
+        use rusqlite::OptionalExtension as _;
+        let guard = self.conn.lock();
+        let conn = guard.as_ref().context("conversation Raft metadata store is closed")?;
+        let val = conn
+            .prepare_cached("SELECT v FROM meta_kv WHERE k = ?1")?
+            .query_row([key], |r| r.get(0))
+            .optional()?;
+        Ok(val)
+    }
+
+    fn commit_wal_migration(&self) -> anyhow::Result<()> {
+        let guard = self.conn.lock();
+        let conn = guard.as_ref().context("conversation Raft metadata store is closed")?;
+        conn.execute_batch("BEGIN IMMEDIATE")?;
+        let res = (|| -> anyhow::Result<()> {
+            conn.execute("UPDATE session_slots SET shard = 0", [])?;
+            conn.execute(
+                "INSERT OR REPLACE INTO meta_kv (k, v) VALUES ('wal_format', 'segmented-v1')",
+                [],
+            )?;
+            conn.execute_batch("COMMIT")?;
+            Ok(())
+        })();
+        if let Err(e) = res {
+            let _ = conn.execute_batch("ROLLBACK");
+            return Err(e);
+        }
+        Ok(())
+    }
+
     fn all_slots(&self) -> anyhow::Result<BTreeMap<String, SessionSlot>> {
         let guard = self.conn.lock();
         let conn = guard.as_ref().context("conversation Raft metadata store is closed")?;
@@ -3268,24 +3577,61 @@ impl Drop for MetaStore {
     }
 }
 
-/// Cold-path WAL shard pool shared across conversation Raft shard worker threads.
+/// Cold-path segmented WAL pool shared across conversation Raft shard worker threads.
 /// Never locked on hot `Step`/`Propose`/`Drive` paths: only touched on group open, reopen,
 /// retirement, terminal restore, and namespace inventory/freeze.
 struct WalPool {
     dir: PathBuf,
-    shard_groups: usize,
+    wal: Arc<super::wal::ConvoWal>,
     meta: Arc<MetaStore>,
     state: Mutex<WalPoolState>,
 }
 
 impl WalPool {
-    fn open(dir: PathBuf, shard_groups: usize) -> anyhow::Result<(Arc<Self>, BTreeMap<String, SessionSlot>)> {
+    fn open(
+        dir: PathBuf,
+        wal_config: super::wal::WalConfig,
+        legacy_max_groups: usize,
+    ) -> anyhow::Result<(Arc<Self>, BTreeMap<String, SessionSlot>)> {
         std::fs::create_dir_all(dir.join("state")).with_context(|| format!("creating {}", dir.join("state").display()))?;
         let archive_dir = dir.join("archive");
         std::fs::create_dir_all(&archive_dir)?;
         std::fs::create_dir_all(dir.join("incoming"))?;
         crate::blobs::chunks::sync_dir(&dir)?;
         let meta = Arc::new(MetaStore::open(&dir)?);
+
+        let wal_format = meta.kv_get("wal_format")?;
+        let legacy_files = discover_legacy_wal_shards(&dir)?;
+        let wal = if wal_format.as_deref() != Some("segmented-v1") && !legacy_files.is_empty() {
+            migrate_legacy_hyper_logs(&dir, &legacy_files, &wal_config, legacy_max_groups, &meta)?
+        } else {
+            if wal_format.as_deref() == Some("segmented-v1") && !legacy_files.is_empty() {
+                // Prior migration committed meta_kv before unlinking legacy `.log` files: finish cleanup.
+                let mut unlinked = false;
+                for (_, path) in &legacy_files {
+                    match std::fs::remove_file(path) {
+                        Ok(()) => unlinked = true,
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(e) => {
+                            tracing::warn!(path = %path.display(), error = %e, "could not unlink leftover legacy convo WAL file");
+                        }
+                    }
+                }
+                if unlinked {
+                    crate::blobs::chunks::sync_dir(&dir)?;
+                }
+            }
+            let wal = super::wal::ConvoWal::open(&dir, wal_config)
+                .with_context(|| format!("opening segmented conversation WAL in {}", dir.display()))?;
+            if wal_format.as_deref() != Some("segmented-v1")
+                && let Err(e) = meta.commit_wal_migration()
+            {
+                wal.shutdown();
+                return Err(e);
+            }
+            wal
+        };
+
         let persisted_slots = meta.all_slots()?;
         let mut terminal = BTreeMap::new();
         for entry in std::fs::read_dir(&archive_dir)? {
@@ -3312,22 +3658,11 @@ impl WalPool {
             }
         };
         pending_closes.retain(|s, _| !terminal.contains_key(s));
-        let mut needed_shards: BTreeSet<u32> = BTreeSet::new();
-        for slot in persisted_slots.values() {
-            needed_shards.insert(slot.shard);
-        }
-        let mut shards = BTreeMap::new();
-        for shard in needed_shards {
-            let log = open_wal_shard(&dir, shard, shard_groups)?;
-            let opener = log.opener();
-            shards.insert(shard, WalShardEntry { log, opener, claimed: 0 });
-        }
         let pool = Arc::new(Self {
             dir,
-            shard_groups,
+            wal,
             meta,
             state: Mutex::new(WalPoolState {
-                shards,
                 session_slots: persisted_slots.clone(),
                 terminal,
                 pending_closes,
@@ -3391,51 +3726,38 @@ impl WalPool {
 
     fn claim_new_group(&self, session: &str) -> anyhow::Result<(SessionSlot, ConvoStore)> {
         let gid = group_id(session);
-        let mut st = self.state.lock();
-        let shard_ids: Vec<u32> = st.shards.keys().copied().collect();
-        for shard_id in shard_ids {
-            let Some(ws) = st.shards.get_mut(&shard_id) else { continue };
-            if ws.claimed >= self.shard_groups {
-                continue;
-            }
-            match GroupStore::claim(&ws.log, gid) {
-                Ok(gs) => {
-                    ws.claimed = ws.claimed.saturating_add(1);
-                    return Ok((SessionSlot { shard: shard_id, gid }, gs));
-                }
-                Err(hyper_durable::ClaimError::Log(LogError::TooManyGroups(_))) => {
-                    ws.claimed = self.shard_groups;
-                    continue;
-                }
-                Err(e) => return Err(anyhow::anyhow!("claiming WAL group {gid} on shard {shard_id} for {session}: {e:?}")),
-            }
-        }
-        let next_shard = st.shards.keys().next_back().map_or(0, |last| last.saturating_add(1));
-        let log = open_wal_shard(&self.dir, next_shard, self.shard_groups)?;
-        let opener = log.opener();
-        let gs = GroupStore::claim(&log, gid).map_err(|e| anyhow::anyhow!("claiming WAL group {gid} on new shard {next_shard} for {session}: {e:?}"))?;
-        st.shards.insert(next_shard, WalShardEntry { log, opener, claimed: 1 });
-        Ok((SessionSlot { shard: next_shard, gid }, gs))
+        let gs = self
+            .wal
+            .claim(gid)
+            .map_err(|e| anyhow::anyhow!("claiming segmented WAL group {gid:032x} for {session}: {e}"))?;
+        Ok((SessionSlot { shard: 0, gid }, gs))
     }
 
     fn claim_existing(&self, session: &str, slot: SessionSlot) -> anyhow::Result<ConvoStore> {
-        let mut st = self.state.lock();
-        let ws = st.shards.get_mut(&slot.shard).ok_or_else(|| anyhow::anyhow!("missing WAL shard {} for {session}", slot.shard))?;
-        let gs = GroupStore::claim(&ws.log, slot.gid)
-            .map_err(|e| anyhow::anyhow!("claiming WAL group {} on shard {} for {session}: {e:?}", slot.gid, slot.shard))?;
-        ws.claimed = ws.claimed.saturating_add(1);
-        st.session_slots.insert(session.to_owned(), slot);
+        let gs = self
+            .wal
+            .claim(slot.gid)
+            .map_err(|e| anyhow::anyhow!("claiming segmented WAL group {:032x} for {session}: {e}", slot.gid))?;
+        self.state.lock().session_slots.insert(session.to_owned(), SessionSlot { shard: 0, gid: slot.gid });
         Ok(gs)
     }
 
-    fn opener_for_shard(&self, wal_shard: u32) -> Option<LogOpener<DeviceFile>> {
-        self.state.lock().shards.get(&wal_shard).map(|ws| ws.opener.clone())
+    fn claim_for_repair(&self, gid: u128) -> anyhow::Result<ConvoStore> {
+        self.wal
+            .claim(gid)
+            .map_err(|e| anyhow::anyhow!("claiming repair WAL group {gid:032x}: {e}"))
     }
 
-    fn release_claim(&self, wal_shard: u32) {
-        if let Some(ws) = self.state.lock().shards.get_mut(&wal_shard) {
-            ws.claimed = ws.claimed.saturating_sub(1);
-        }
+    fn remove_group(&self, gid: u128) -> anyhow::Result<()> {
+        self.wal
+            .remove_group(gid)
+            .map_err(|e| anyhow::anyhow!("removing WAL group {gid:032x}: {e}"))
+    }
+
+    fn release_claim(&self, _wal_shard: u32) {}
+
+    fn wal_stats(&self) -> super::wal::WalStats {
+        self.wal.stats()
     }
 
     fn meta(&self) -> Arc<MetaStore> {
@@ -3475,7 +3797,7 @@ impl WalPool {
         Ok(())
     }
 
-    fn commit_retirement(&self, session: &str, slot: SessionSlot, record: TerminalGroup) -> anyhow::Result<Option<LogOpener<DeviceFile>>> {
+    fn commit_retirement(&self, session: &str, slot: SessionSlot, record: TerminalGroup) -> anyhow::Result<()> {
         let mut st = self.state.lock();
         st.session_slots.remove(session);
         if let Err(e) = self.meta.remove_slot(session) {
@@ -3488,7 +3810,7 @@ impl WalPool {
         {
             tracing::warn!(%session, error = %format!("{e:#}"), "pruning retired pending conversation Raft close failed");
         }
-        Ok(st.shards.get(&slot.shard).map(|ws| ws.opener.clone()))
+        Ok(())
     }
 
     fn slot_of(&self, session: &str) -> Option<SessionSlot> {
@@ -3542,11 +3864,11 @@ impl WalPool {
 
     #[cfg(test)]
     fn wal_shard_count(&self) -> usize {
-        self.state.lock().shards.len()
+        self.wal.stats().segments
     }
 
     fn close_all(&self) {
-        self.state.lock().shards.clear();
+        self.wal.shutdown();
         self.meta.close();
     }
 }
@@ -3624,6 +3946,7 @@ enum Input {
     SetPeerV3(u64, bool),
     SetPeerExecutor(String, bool),
     PeerUnreachable(String),
+    ForgetPeer(String),
     ReportSnapshot {
         session: String,
         peer_name: String,
@@ -3734,6 +4057,13 @@ struct ObservedBefore {
     learners_len: usize,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ChangeKind {
+    AddLearner,
+    PromoteVoter,
+    RemoveNode,
+}
+
 struct SessionGroup {
     handle: ArenaHandle,
     membership: super::liveness::Membership,
@@ -3769,8 +4099,11 @@ struct SessionGroup {
     v2_suffix: bool,
     v3_suffix: bool,
     wanted_learners: BTreeSet<u64>,
-    /// In-flight membership change: `(member_id, promoting_to_voter, started_at)`.
-    changing: Option<(u64, bool, Instant)>,
+    /// Peers removed from this group via `ConfChangeType::RemoveNode` so `TerminalGroup` keeps
+    /// recognizing them for anti-resurrection `KRT1` replies after retirement.
+    removed_members: BTreeSet<u64>,
+    /// In-flight membership change: `(member_id, kind, started_at)`.
+    changing: Option<(u64, ChangeKind, Instant)>,
     /// Queued proposals awaiting leader election, WAL window, or stall recovery (oversized rows
     /// are lazily chunked per Raft term and reset cleanly on term change or `reopen_fenced`).
     pending_proposals: VecDeque<PendingProposal>,
@@ -3803,9 +4136,13 @@ struct SessionGroup {
     /// Set on groups reopened from WAL so we wait until committed WAL entries finish replaying
     /// before checking whether this node is still the sole voter and campaigning.
     needs_restart_campaign: bool,
-    /// Authenticated `KRT1` commit index received from a voting leader/member so followers retire
-    /// once `closed_at_index` commits and applies locally instead of campaigning forever.
-    retire_noticed: Option<u64>,
+    /// F-02: Set when a closed multi-voter group is restored from its terminal archive to catch up
+    /// a returning/late member; stays armed (without blocking `flush()`) until `membership.timed()`
+    /// becomes true, then triggers `replica.campaign()` if no leader has emerged yet.
+    needs_terminal_campaign: bool,
+    /// Authenticated `KRT1` `(term, commit)` received from a voting leader/member so followers
+    /// retire once `closed_at_index` commits and applies locally instead of campaigning forever.
+    retire_noticed: Option<(u64, u64)>,
     /// Peers that have already confirmed terminal retirement via `KRT1` (counted as caught up).
     retired_peers: BTreeSet<u64>,
     /// Whether the leader has already issued an immediate commit heartbeat after applying close.
@@ -4300,6 +4637,9 @@ struct ShardOwner {
     local_exec: bool,
     /// Peers currently reported unreachable so closed-session retirement never wedges on dead nodes.
     unreachable_peers: BTreeSet<u64>,
+    /// Peers definitively removed from fleet enrollment (`Manager::forget_member`): `reconcile_learners`
+    /// removes them via `ConfChangeType::RemoveNode` and `retire_closed_groups` never blocks on them.
+    forgotten_peers: BTreeSet<u64>,
     /// Reopen attempts of each fenced group since it last committed cleanly: one fenced again
     /// before that is held rather than reopened in a loop.
     reopen_attempts: HashMap<String, u32>,
@@ -4405,6 +4745,7 @@ impl ShardOwner {
             executors: BTreeMap::from([(my_id, local_exec)]),
             local_exec,
             unreachable_peers: BTreeSet::new(),
+            forgotten_peers: BTreeSet::new(),
             reopen_attempts: HashMap::new(),
             reopen_held: HashSet::new(),
             recovering: HashMap::new(),
@@ -4521,6 +4862,7 @@ impl ShardOwner {
         };
         let handed_over = replica.handed_over();
         let reopened_closed = replica.machine().closed_at_index.is_some();
+        let restored_removed = replica.machine().removed_members.clone();
         let handle = match self.arenas.insert(session.to_owned(), replica) {
             Ok(h) => h,
             Err(e) => {
@@ -4533,6 +4875,7 @@ impl ShardOwner {
         }
         self.repair_requests.remove(session);
         let recovered = self.recovering.remove(session).unwrap_or_default();
+        let needs_terminal_campaign = reopened_closed && !recovered.wanted_learners.is_empty();
         self.dirty_sessions.insert(session.to_owned());
         self.scheduled.insert(session.to_owned());
         self.groups.insert(
@@ -4568,6 +4911,7 @@ impl ShardOwner {
                 v2_suffix,
                 v3_suffix,
                 wanted_learners: recovered.wanted_learners,
+                removed_members: restored_removed,
                 changing: None,
                 pending_proposals: recovered.pending,
                 credits: recovered.credits,
@@ -4583,6 +4927,7 @@ impl ShardOwner {
                 #[cfg(test)]
                 compact_waiters: recovered.compact_waiters,
                 needs_restart_campaign: true,
+                needs_terminal_campaign,
                 retire_noticed: None,
                 retired_peers: BTreeSet::new(),
                 retire_beat_sent: false,
@@ -4821,7 +5166,12 @@ impl ShardOwner {
         self.wal_pool.release_claim(slot.shard);
         restored?;
         self.wal_pool.record_slot(session, slot)?;
-        self.recovering.entry(session.to_owned()).or_default().wanted_learners.extend(self.peers.keys().copied().filter(|id| !record.members.contains(id)));
+        self.recovering.entry(session.to_owned()).or_default().wanted_learners.extend(
+            self.peers
+                .keys()
+                .copied()
+                .filter(|id| !record.members.contains(id) && !self.forgotten_peers.contains(id) && !self.unreachable_peers.contains(id)),
+        );
         if let Err(e) = self.reopen_persisted(session, slot) {
             self.reopen_attempts.insert(session.to_owned(), 1);
             self.reopen_held.insert(session.to_owned());
@@ -4846,25 +5196,77 @@ impl ShardOwner {
         let term = replica.term();
         let genesis = replica.machine().genesis.as_ref().map(|g| g.digest);
         let close_commit = replica.machine().closed_at_index.unwrap_or(at.index).max(at.index);
-        let notify_peers: Vec<(u64, String)> = if was_leader {
+        let notify_peers: Vec<(u64, String, bool)> = if was_leader {
+            let tracker = replica.core().raft.tracker();
             conf.voters
                 .iter()
                 .chain(&conf.learners)
                 .copied()
                 .filter(|&id| id != self.my_id)
-                .filter_map(|id| self.peers.get(&id).map(|name| (id, name.clone())))
+                .filter_map(|id| {
+                    let name = self.peers.get(&id)?.clone();
+                    let matched = tracker.get(id).map_or(0, |p| p.matched).min(at.index);
+                    // Only emit a commit `MsgHeartbeat` to peers whose Raft progress tracker proves
+                    // they replicated this leader's log through `at.index`; lagging peers get only
+                    // `KRT1` so `handle_heartbeat` can never commit divergent entries or fence.
+                    let send_hb = at.index > 0 && matched >= at.index;
+                    Some((id, name, send_hb))
+                })
                 .collect()
         } else {
             Vec::new()
+        };
+        let (members, unconfirmed_members): (Vec<u64>, Vec<u64>) = if was_leader {
+            let tracker = replica.core().raft.tracker();
+            let mut confirmed = Vec::new();
+            let mut unconfirmed = BTreeSet::new();
+            for id in conf.voters.iter().chain(&conf.learners).copied() {
+                if id == self.my_id
+                    || group.retired_peers.contains(&id)
+                    || tracker.get(id).is_some_and(|p| p.committed_index >= close_commit)
+                {
+                    confirmed.push(id);
+                } else {
+                    unconfirmed.insert(id);
+                }
+            }
+            for id in group.removed_members.iter().chain(&replica.machine().removed_members).copied() {
+                if !confirmed.contains(&id) {
+                    unconfirmed.insert(id);
+                }
+            }
+            (confirmed, unconfirmed.into_iter().collect())
+        } else {
+            let mut confirmed = Vec::new();
+            let mut unconfirmed = BTreeSet::new();
+            for id in conf.voters.iter().chain(&conf.learners).copied() {
+                if id == self.my_id
+                    || group.retired_peers.contains(&id)
+                    || (!self.unreachable_peers.contains(&id)
+                        && !self.forgotten_peers.contains(&id)
+                        && !group.membership.lost(id))
+                {
+                    confirmed.push(id);
+                } else {
+                    unconfirmed.insert(id);
+                }
+            }
+            for id in group.removed_members.iter().chain(&replica.machine().removed_members).copied() {
+                if !confirmed.contains(&id) {
+                    unconfirmed.insert(id);
+                }
+            }
+            (confirmed, unconfirmed.into_iter().collect())
         };
         let record = TerminalGroup {
             session: session.to_owned(),
             index: at.index,
             term: at.term,
             hard: view.hard_state.encode_to_vec(),
-            members: conf.voters.iter().chain(&conf.learners).copied().collect(),
+            members,
             can_serve_late: was_leader || conf.voters.contains(&self.my_id),
             genesis,
+            unconfirmed_members,
         };
         // Durability barrier: before retiring and removing the Raft WAL group, force an
         // F_FULLFSYNC Turso commit + passive checkpoint on `Row::Closed` so no prior
@@ -4884,31 +5286,30 @@ impl ShardOwner {
             self.closed.insert(session.to_owned());
             return;
         }
-        let opener = match self.wal_pool.commit_retirement(session, slot, record) {
-            Ok(opener) => opener,
-            Err(e) => {
-                tracing::warn!(%session, %e, "saving terminal WAL slot release failed");
-                self.closed.insert(session.to_owned());
-                return;
-            }
-        };
-        // Broadcast commit heartbeat + authenticated `KRT1` retirement notice (bound to term,
-        // commit index, and genesis digest) to every member before dropping the leader group so
-        // followers commit `Row::Closed` and retire cleanly instead of campaigning forever.
+        if let Err(e) = self.wal_pool.commit_retirement(session, slot, record) {
+            tracing::warn!(%session, %e, "saving terminal WAL slot release failed");
+            self.closed.insert(session.to_owned());
+            return;
+        }
+        // Broadcast authenticated `KRT1` retirement notice (and commit `MsgHeartbeat` ONLY for
+        // peers whose `matched >= at.index`) before dropping the leader group so caught-up
+        // followers commit `Row::Closed` and retire cleanly without endangering lagging peers.
         let krt1_ctx = krt1_context(genesis);
-        for (peer_id, peer_name) in notify_peers {
-            let mut hb = hyper_raft::proto::message(peer_id, MessageType::MsgHeartbeat);
-            hb.from = self.my_id;
-            hb.term = term;
-            hb.commit = at.index;
-            let _ = self.out_tx.try_send(Outgoing {
-                session: session.to_owned(),
-                to_id: peer_id,
-                to_name: peer_name.clone(),
-                bytes: hb.encode_to_vec(),
-                is_snapshot: false,
-                snapshot_last: false,
-            });
+        for (peer_id, peer_name, send_hb) in notify_peers {
+            if send_hb {
+                let mut hb = hyper_raft::proto::message(peer_id, MessageType::MsgHeartbeat);
+                hb.from = self.my_id;
+                hb.term = term;
+                hb.commit = at.index;
+                let _ = self.out_tx.try_send(Outgoing {
+                    session: session.to_owned(),
+                    to_id: peer_id,
+                    to_name: peer_name.clone(),
+                    bytes: hb.encode_to_vec(),
+                    is_snapshot: false,
+                    snapshot_last: false,
+                });
+            }
             let mut notice = hyper_raft::proto::message(peer_id, MessageType::MsgHeartbeatResponse);
             notice.from = self.my_id;
             notice.term = term;
@@ -4931,10 +5332,8 @@ impl ShardOwner {
         }
         let old_replica = self.arenas.remove(old.handle);
         drop(old_replica);
-        if let Some(opener) = opener
-            && let Err(e) = GroupStore::remove(&opener, slot.gid)
-        {
-            tracing::warn!(%session, shard = slot.shard, gid = slot.gid, error = ?e, "removing retired conversation WAL group failed");
+        if let Err(e) = self.wal_pool.remove_group(slot.gid) {
+            tracing::warn!(%session, shard = slot.shard, gid = slot.gid, error = %e, "removing retired conversation WAL group failed");
         }
         self.wal_pool.release_claim(slot.shard);
         if self.transfers.remove(session).is_some() {
@@ -4958,15 +5357,15 @@ impl ShardOwner {
         to_id: u64,
         to_name: &str,
         req_term: u64,
-        req_index: u64,
+        verified_commit_hb: bool,
         record: &TerminalGroup,
     ) {
         let term = req_term.max(record.term);
-        if req_index > 0 {
+        if verified_commit_hb && record.index > 0 {
             let mut hb = hyper_raft::proto::message(to_id, MessageType::MsgHeartbeat);
             hb.from = self.my_id;
             hb.term = term;
-            hb.commit = record.index.min(req_index);
+            hb.commit = record.index;
             let _ = self.out_tx.try_send(Outgoing {
                 session: session.to_owned(),
                 to_id,
@@ -5007,7 +5406,7 @@ impl ShardOwner {
             let Some(close_idx) = replica.machine().closed_at_index else {
                 // Follower/learner received an authenticated `KRT1` before `MsgHeartbeat` advanced
                 // commit (e.g., dropped commit heartbeat): probe reachable voters so the active
-                // leader beats or a `TerminalGroup` replies `MsgHeartbeat` + `KRT1`.
+                // leader beats or a `TerminalGroup` verifies `(index, log_term)` before advancing commit.
                 if !replica.is_leader() && sg.retire_noticed.is_some() && replica.fenced().is_none() {
                     if sg.retire_retry.is_none_or(|at| now_ns >= at) {
                         let conf = replica.configuration();
@@ -5023,6 +5422,7 @@ impl ShardOwner {
                                 .collect()
                         };
                         let last_idx = replica.core().raft.log().last_index().unwrap_or(0);
+                        let last_log_term = replica.core().raft.log().term(last_idx).unwrap_or(0);
                         let commit = replica.durable_commit();
                         let term = replica.term();
                         let ctx = krtq_context(replica.machine().genesis.as_ref().map(|g| g.digest));
@@ -5032,6 +5432,7 @@ impl ShardOwner {
                             probe.from = self.my_id;
                             probe.term = term;
                             probe.index = last_idx;
+                            probe.log_term = last_log_term;
                             probe.commit = commit;
                             probe.context.clone_from(&ctx);
                             let _ = self.out_tx.try_send(Outgoing {
@@ -5058,10 +5459,18 @@ impl ShardOwner {
                 }
                 continue;
             };
+            // Only block retirement on `wanted_learners` while leading or electing after terminal
+            // restore (`leader() == 0`); once another elected leader takes over, it owns catching
+            // up remaining members and will only emit `KRT1` in its term after they commit close.
+            let has_reachable_wanted_learner = (replica.is_leader() || replica.leader() == 0)
+                && sg
+                    .wanted_learners
+                    .iter()
+                    .any(|id| !self.unreachable_peers.contains(id) && !self.forgotten_peers.contains(id));
             if replica.fenced().is_some()
                 || !replica.machine().in_flight_parts.is_empty()
                 || sg.writes_out > 0
-                || sg.snapshot_building || sg.compacting || sg.changing.is_some() || !sg.wanted_learners.is_empty()
+                || sg.snapshot_building || sg.compacting || sg.changing.is_some() || has_reachable_wanted_learner
                 || !replica.configuration().voters_outgoing.is_empty()
                 || !sg.pending_proposals.is_empty()
                 || !sg.credits.is_empty()
@@ -5089,23 +5498,48 @@ impl ShardOwner {
             let ready_to_retire = if replica.is_leader() {
                 let conf = replica.configuration();
                 let tracker = replica.core().raft.tracker();
-                // Retire ONLY when every configured peer (voter or learner) has durably committed
-                // through `target_idx` (`p.committed_index >= target_idx`, NOT merely `matched`)
-                // or already confirmed terminal retirement via `KRT1`.
-                let mut all_committed = true;
+                // F-02: Require durable `close_idx`/`target_idx` commit on a **voter majority**
+                // PLUS **all currently reachable active members** (never wedging fleet-wide
+                // retirement forever on a forgotten, dead, or unreachable peer; compact
+                // `KRT1`/archive/Turso tombstones immediately retire any returning stale peer).
+                let quorum = (conf.voters.len().max(1) / 2).saturating_add(1);
+                let mut committed_voters = usize::from(conf.voters.contains(&self.my_id));
+                let mut all_reachable_committed = true;
                 let mut reachable_unconfirmed_rto: Option<Duration> = None;
-                for id in conf.voters.iter().chain(conf.learners.iter()).copied().filter(|&id| id != self.my_id) {
+                for &id in &conf.voters {
+                    if id == self.my_id {
+                        continue;
+                    }
                     let committed = sg.retired_peers.contains(&id)
                         || tracker.get(id).is_some_and(|p| p.committed_index >= target_idx);
-                    if !committed {
-                        all_committed = false;
-                        if !self.unreachable_peers.contains(&id) {
-                            let rto = liveness_path_rto(&self.liveness, id);
-                            reachable_unconfirmed_rto = Some(reachable_unconfirmed_rto.map_or(rto, |cur| cur.max(rto)));
-                        }
+                    if committed {
+                        committed_voters = committed_voters.saturating_add(1);
+                    } else if !self.unreachable_peers.contains(&id)
+                        && !self.forgotten_peers.contains(&id)
+                        && !sg.membership.lost(id)
+                    {
+                        all_reachable_committed = false;
+                        let rto = liveness_path_rto(&self.liveness, id);
+                        reachable_unconfirmed_rto = Some(reachable_unconfirmed_rto.map_or(rto, |cur| cur.max(rto)));
                     }
                 }
-                if all_committed {
+                for &id in &conf.learners {
+                    if id == self.my_id {
+                        continue;
+                    }
+                    let committed = sg.retired_peers.contains(&id)
+                        || tracker.get(id).is_some_and(|p| p.committed_index >= target_idx);
+                    if !committed
+                        && !self.unreachable_peers.contains(&id)
+                        && !self.forgotten_peers.contains(&id)
+                        && !sg.membership.lost(id)
+                    {
+                        all_reachable_committed = false;
+                        let rto = liveness_path_rto(&self.liveness, id);
+                        reachable_unconfirmed_rto = Some(reachable_unconfirmed_rto.map_or(rto, |cur| cur.max(rto)));
+                    }
+                }
+                if committed_voters >= quorum && all_reachable_committed {
                     sg.retire_retry = None;
                     true
                 } else {
@@ -5123,9 +5557,13 @@ impl ShardOwner {
                     }
                     false
                 }
-            } else if sg.retire_noticed.is_some_and(|commit| commit >= close_idx) {
+            } else if sg
+                .retire_noticed
+                .is_some_and(|(noticed_term, commit)| noticed_term >= replica.term() && commit >= close_idx)
+            {
                 // Followers & learners retire once `closed_at_index` is durably committed and
-                // applied locally AND an authenticated voter/leader `KRT1` confirms >= `close_idx`.
+                // applied locally AND an authenticated voter/leader `KRT1` confirms >= `close_idx`
+                // in at least the current term.
                 sg.retire_retry = None;
                 true
             } else {
@@ -5146,6 +5584,7 @@ impl ShardOwner {
                             .collect()
                     };
                     let last_idx = replica.core().raft.log().last_index().unwrap_or(target_idx);
+                    let last_log_term = replica.core().raft.log().term(last_idx).unwrap_or(0);
                     let commit = replica.durable_commit();
                     let term = replica.term();
                     let ctx = krtq_context(replica.machine().genesis.as_ref().map(|g| g.digest));
@@ -5155,6 +5594,7 @@ impl ShardOwner {
                         probe.from = self.my_id;
                         probe.term = term;
                         probe.index = last_idx;
+                        probe.log_term = last_log_term;
                         probe.commit = commit;
                         probe.context.clone_from(&ctx);
                         let _ = self.out_tx.try_send(Outgoing {
@@ -5826,9 +6266,12 @@ impl ShardOwner {
                 for name in names {
                     if name.is_empty() || name == self.me { continue; }
                     let id = node_id(&name);
+                    if self.shared.lock().enrolled.contains(&id) {
+                        self.forgotten_peers.remove(&id);
+                    }
                     let new = self.announced.insert(id);
                     let returned = self.unreachable_peers.remove(&id);
-                    if new {
+                    if (new || returned) && !self.forgotten_peers.contains(&id) {
                         self.terminal_pending.extend(self.wal_pool.terminal_missing_member_for_shard(id, self.shard_idx, self.num_shards));
                     }
                     if returned { returned_ids.push(id); }
@@ -5854,7 +6297,7 @@ impl ShardOwner {
                         }
                         let conf = replica.configuration();
                         if replica.is_leader() || conf.voters.as_slice() == [self.my_id] || replica.machine().closed_at_index.is_some() {
-                            sg.wanted_learners.extend(arrivals.iter().copied().filter(|id| !conf.learners.contains(id) && !conf.voters.contains(id)));
+                            sg.wanted_learners.extend(arrivals.iter().copied().filter(|id| !conf.learners.contains(id) && !conf.voters.contains(id) && !self.forgotten_peers.contains(id)));
                             self.scheduled.insert(session.clone());
                         }
                         if replica.machine().closed_at_index.is_some() || sg.retire_noticed.is_some() {
@@ -5918,6 +6361,31 @@ impl ShardOwner {
                 }
                 self.scheduled.extend(self.transfers.iter().filter(|(_, (target, _))| *target == pid).map(|(id, _)| id.clone()));
                 self.scheduled.extend(self.groups.iter().filter(|(_, sg)| sg.waits()).map(|(id, _)| id.clone()));
+                for (session, sg) in &self.groups {
+                    if self.arenas.get(sg.handle).is_some_and(|r| r.machine().closed_at_index.is_some()) {
+                        self.closed.insert(session.clone());
+                        self.scheduled.insert(session.clone());
+                    }
+                }
+            }
+            Input::ForgetPeer(peer_name) => {
+                let pid = node_id(&peer_name);
+                if pid == self.my_id {
+                    return true;
+                }
+                self.forgotten_peers.insert(pid);
+                for (session, sg) in &mut self.groups {
+                    sg.wanted_learners.remove(&pid);
+                    let Some(replica) = self.arenas.get(sg.handle) else { continue };
+                    let conf = replica.configuration();
+                    if conf.learners.contains(&pid) || conf.voters.contains(&pid) {
+                        self.scheduled.insert(session.clone());
+                    }
+                    if replica.machine().closed_at_index.is_some() {
+                        self.closed.insert(session.clone());
+                        self.scheduled.insert(session.clone());
+                    }
+                }
             }
             Input::ReportSnapshot { session, peer_name, arrived } => {
                 let pid = node_id(&peer_name);
@@ -6404,8 +6872,7 @@ impl ShardOwner {
         let saved: SavedConvo = serde_json::from_slice(&self.wal_pool.load_checkpoint_bytes(slot.gid)?)?;
         let conf = ConfState::from(&saved.conf);
         anyhow::ensure!(saved.session == session && (conf.voters.contains(&msg.from) || conf.voters_outgoing.contains(&msg.from)), "peer is not a saved session voter");
-        let opener = self.wal_pool.opener_for_shard(slot.shard).context("repair WAL is unavailable")?;
-        let mut log = GroupStore::claim(&opener, slot.gid).map_err(|e| anyhow::anyhow!("claiming repair WAL: {e:?}"))?;
+        let mut log = self.wal_pool.claim_for_repair(slot.gid)?;
         let view = log.view()?;
         anyhow::ensure!(msg.term >= view.hard_state.term, "stale repair sender term");
         if requesting {
@@ -6580,16 +7047,37 @@ impl ShardOwner {
                         self.closed.insert(session.clone());
                     }
                 } else if !is_probe && is_voter && msg.commit > 0 && close_idx.is_none_or(|idx| msg.commit >= idx) {
-                    sg.retire_noticed = Some(sg.retire_noticed.map_or(msg.commit, |prev| prev.max(msg.commit)));
+                    if close_idx.is_some_and(|idx| msg.commit >= idx) {
+                        sg.retired_peers.insert(expected_id);
+                    }
+                    sg.retire_noticed = Some(sg.retire_noticed.map_or(
+                        (msg.term, msg.commit),
+                        |(prev_term, prev_commit)| (prev_term.max(msg.term), prev_commit.max(msg.commit)),
+                    ));
                     // Insert unconditionally so even when `close_idx == None` (dropped commit
                     // heartbeat), `retire_closed_groups` actively probes for commit advance.
                     self.closed.insert(session.clone());
                 }
                 self.scheduled.insert(session);
             } else if is_probe
-                && let Some(record) = self.wal_pool.terminal_get(&session).filter(|r| r.members.contains(&expected_id))
+                && let Some(record) = self.wal_pool.terminal_get(&session).filter(|r| r.recognizes(expected_id))
             {
-                self.send_terminal_retirement_notice(&session, expected_id, &from_node, msg.term, msg.index, &record);
+                // Raft Log Matching guarantees identical log prefix through `record.index` ONLY
+                // when BOTH `msg.index == record.index` AND `msg.log_term == record.term`. Never
+                // emit a synthetic commit `MsgHeartbeat` otherwise, and trigger terminal restore
+                // whenever either index or term differs (e.g. a partitioned former leader holding
+                // divergent uncommitted entries at the same or higher index with an older term).
+                let log_matches_terminal = msg.index == record.index && msg.log_term == record.term;
+                if record.can_serve_late
+                    && !log_matches_terminal
+                    && !record.members.contains(&expected_id)
+                    && !self.forgotten_peers.contains(&expected_id)
+                    && !self.unreachable_peers.contains(&expected_id)
+                {
+                    self.terminal_pending.insert(session.clone());
+                }
+                let verified_commit_hb = log_matches_terminal && msg.index > msg.commit && record.index > 0;
+                self.send_terminal_retirement_notice(&session, expected_id, &from_node, msg.term, verified_commit_hb, &record);
             }
             return;
         }
@@ -6628,13 +7116,21 @@ impl ShardOwner {
                         self.scheduled.insert(session);
                     }
                 }
-            } else if let Some(record) = self.wal_pool.terminal_get(&session).filter(|r| r.members.contains(&expected_id)) {
-                self.send_terminal_retirement_notice(&session, expected_id, &from_node, msg.term, msg.index, &record);
+            } else if let Some(record) = self.wal_pool.terminal_get(&session).filter(|r| r.recognizes(expected_id)) {
+                self.send_terminal_retirement_notice(&session, expected_id, &from_node, msg.term, false, &record);
             }
             return;
         }
         if self.executors.get(&expected_id) == Some(&false)
-            && matches!(msg.msg_type, MessageType::MsgRequestVote | MessageType::MsgRequestPreVote) { return; }
+            && matches!(msg.msg_type, MessageType::MsgRequestVote | MessageType::MsgRequestPreVote)
+        {
+            if !self.groups.contains_key(&session)
+                && let Some(record) = self.wal_pool.terminal_get(&session).filter(|r| r.recognizes(expected_id))
+            {
+                self.send_terminal_retirement_notice(&session, expected_id, &from_node, msg.term, false, &record);
+            }
+            return;
+        }
         if msg.msg_type == MessageType::MsgTimeoutNow
             && self.groups.get(&session).is_none_or(|g| {
                 self.arenas.get(g.handle).is_none_or(|r| r.configuration().voters.as_slice() != [self.my_id] && !g.membership.timed())
@@ -6661,17 +7157,27 @@ impl ShardOwner {
                 return;
             }
             if !self.peer_may_initiate(&session, &from_node, &msg) {
-                // Reply with BOTH commit `MsgHeartbeat` (when peer log index is known) AND
-                // authenticated `KRT1` retired notice ONLY when this node holds a durable
+                // Reply with authenticated `KRT1` retired notice ONLY when this node holds a durable
                 // `TerminalGroup` archive listing `expected_id` as a member — and never reply to
                 // an already-retired peer's own final commit heartbeat (`commit >= record.index`).
+                // Never emit a synthetic commit `MsgHeartbeat` here (only verified `KRTQ` probes
+                // carrying matching `(index, log_term)` may advance a peer's commit safely).
                 let terminal = self.wal_pool.terminal_get(&session);
                 let already_terminal_hb = msg.msg_type == MessageType::MsgHeartbeat
                     && terminal.as_ref().is_some_and(|r| msg.commit >= r.index);
                 if !already_terminal_hb
-                    && let Some(record) = terminal.as_ref().filter(|r| r.members.contains(&expected_id))
+                    && let Some(record) = terminal.as_ref().filter(|r| r.recognizes(expected_id))
                 {
-                    self.send_terminal_retirement_notice(&session, expected_id, &from_node, msg.term, msg.index, record);
+                    let log_matches_terminal = msg.index == record.index && msg.log_term == record.term;
+                    if record.can_serve_late
+                        && !log_matches_terminal
+                        && !record.members.contains(&expected_id)
+                        && !self.forgotten_peers.contains(&expected_id)
+                        && !self.unreachable_peers.contains(&expected_id)
+                    {
+                        self.terminal_pending.insert(session.clone());
+                    }
+                    self.send_terminal_retirement_notice(&session, expected_id, &from_node, msg.term, false, record);
                 }
                 tracing::warn!(%session, from = %from_node, msg_type = ?msg.msg_type, retired = terminal.is_some(), "refused unsolicited convo Raft group creation violating local custody");
                 return;
@@ -6945,7 +7451,11 @@ impl ShardOwner {
             let wanted_learners = if founding.is_some() {
                 anyhow::ensure!(self.local_exec && replica.configuration().voters.as_slice() == [self.my_id], "selected founder must be its group's executable sole voter");
                 replica.campaign()?;
-                self.peers.keys().copied().filter(|id| *id != self.my_id).collect()
+                self.peers
+                    .keys()
+                    .copied()
+                    .filter(|id| *id != self.my_id && !self.forgotten_peers.contains(id))
+                    .collect()
             } else {
                 BTreeSet::new()
             };
@@ -6965,6 +7475,7 @@ impl ShardOwner {
         }
         let handed_over = replica.handed_over();
         let reopened_closed = replica.machine().closed_at_index.is_some();
+        let restored_removed = replica.machine().removed_members.clone();
         let handle = match self.arenas.insert(session.to_owned(), replica) {
             Ok(h) => h,
             Err(e) => {
@@ -7010,6 +7521,7 @@ impl ShardOwner {
                 v2_suffix: false,
                 v3_suffix: false,
                 wanted_learners,
+                removed_members: restored_removed,
                 changing: None,
                 pending_proposals: VecDeque::new(),
                 credits: HashMap::new(),
@@ -7025,6 +7537,7 @@ impl ShardOwner {
                 #[cfg(test)]
                 compact_waiters: Vec::new(),
                 needs_restart_campaign: false,
+                needs_terminal_campaign: false,
                 retire_noticed: None,
                 retired_peers: BTreeSet::new(),
                 retire_beat_sent: false,
@@ -7203,7 +7716,9 @@ impl ShardOwner {
                 // The first measurement can release an unarmed election or retry.
                 // Recalibration leaves ordinary idle groups parked.
                 let next = sg.membership.election();
-                if previous != next && (previous.is_none() || next.is_none() || sg.changing.is_some()) {
+                if (previous != next && (previous.is_none() || next.is_none() || sg.changing.is_some()))
+                    || (sg.needs_terminal_campaign && next.is_some())
+                {
                     self.scheduled.insert(id.clone());
                 }
             }
@@ -7573,17 +8088,36 @@ impl ShardOwner {
             }
             let mut mutated = false;
             // Only campaign a reopened group AFTER committed WAL entries finish replaying so
-            // any committed leadership transfer / conf change in `convo-raft-*.log` is honored.
+            // any committed leadership transfer / conf change in `segments/wal-*.seg` is honored.
             if sg.needs_restart_campaign && sg.writes_out == 0 {
                 sg.needs_restart_campaign = false;
                 if self.local_exec
                     && !replica.is_leader()
-                    && (replica.configuration().voters.as_slice() == [self.my_id]
-                        || (sg.membership.timed()
-                            && replica.machine().closed_at_index.is_some()
-                            && !sg.wanted_learners.is_empty()
-                            && replica.configuration().voters.contains(&self.my_id)))
+                    && replica.configuration().voters.as_slice() == [self.my_id]
                 {
+                    let _ = replica.campaign();
+                    mutated = true;
+                }
+            }
+            // F-02: A closed multi-voter group restored from its compact terminal archive to catch
+            // up a returning/late member may attach fresh liveness pairs (`!membership.timed()`).
+            // Keep `needs_terminal_campaign` armed (without blocking `flush()`) until liveness
+            // timing arrives, then immediately campaign if no leader has emerged yet.
+            if sg.needs_terminal_campaign && sg.writes_out == 0 {
+                let has_reachable_target = sg
+                    .wanted_learners
+                    .iter()
+                    .any(|id| !self.unreachable_peers.contains(id) && !self.forgotten_peers.contains(id));
+                if replica.is_leader()
+                    || replica.leader() != 0
+                    || replica.machine().closed_at_index.is_none()
+                    || !has_reachable_target
+                    || !self.local_exec
+                    || !replica.configuration().voters.contains(&self.my_id)
+                {
+                    sg.needs_terminal_campaign = false;
+                } else if sg.membership.timed() {
+                    sg.needs_terminal_campaign = false;
                     let _ = replica.campaign();
                     mutated = true;
                 }
@@ -7997,7 +8531,7 @@ impl ShardOwner {
                     continue;
                 }
                 let failover = replica.machine().policy.unwrap_or_default().auto_failover && sg.genesis_quorum(replica, self.my_id);
-                let (proposed_change, learner_joined) = reconcile_learners(sg, replica, &self.unreachable_peers, &self.v2_peers, &self.v3_peers, &self.executors, failover);
+                let (proposed_change, learner_joined) = reconcile_learners(sg, replica, &self.unreachable_peers, &self.forgotten_peers, &self.v2_peers, &self.v3_peers, &self.executors, failover);
                 if proposed_change {
                     mutated = true;
                 }
@@ -8137,7 +8671,7 @@ impl ShardOwner {
                         && replica.configuration().learners.contains(&target_id)
                         && replica.change(Vec::new(), &conf_change(target_id, ConfChangeType::AddNode)).is_ok()
                     {
-                        sg.changing = Some((target_id, true, Instant::now()));
+                        sg.changing = Some((target_id, ChangeKind::PromoteVoter, Instant::now()));
                         mutated = true;
                     }
                 }
@@ -8637,7 +9171,7 @@ fn build_failover_claim_rows(session: &str, new_leader: &str, new_epoch: u64, pr
 
 /// Manages all per-session/conversation `hyper-raft` groups on this node across
 /// `N = usize::from(crate::rt::profile().shards).max(1)` DRR shard worker threads, backed by
-/// mandatory durable sharded `hyper-log` WAL files (`<dir>/convo-raft-NNN.log`).
+/// the mandatory durable segmented rotating WAL (`<dir>/segments/wal-{id:020}.seg`).
 pub struct Manager {
     live: Arc<crate::liveness::Shared>,
     names: Arc<parking_lot::RwLock<NameAdmission>>,
@@ -8656,7 +9190,7 @@ pub struct Manager {
     shutdown_lock: Mutex<()>,
     threads: Mutex<Vec<JoinHandle<()>>>,
     // Released ONLY after every shard worker thread has joined and `wal_pool.close_all()`
-    // has closed every `convo-raft-*.log` file descriptor.
+    // has shut down `ConvoWal` and closed every `segments/wal-*.seg` file descriptor.
     wal_lock: Mutex<Option<std::fs::File>>,
     shared: Arc<Mutex<Shared>>,
     out_rx: crate::memory::queue::Receiver<Outgoing>,
@@ -8692,7 +9226,7 @@ impl Drop for ClearFreezing<'_> {
 
 impl Manager {
     /// Open (or create) a WAL-backed conversation Raft manager for node `me` in `dir`
-    /// (`<dir>/convo-raft-NNN.log`), backed by its local conversation `store`, with default policy
+    /// (`<dir>/segments/wal-*.seg`), backed by its local conversation `store`, with default policy
     /// (automatic multi-voter failover enabled on fleets with `>= 3` eligible executors).
     pub fn open(me: impl Into<String>, dir: &Path, store: Option<Store>) -> anyhow::Result<Arc<Self>> {
         Self::open_with_policy(me, dir, store, Policy::default())
@@ -8712,25 +9246,52 @@ impl Manager {
     /// Open (or create) a WAL-backed conversation Raft manager with an explicit replication and
     /// failover [`Policy`].
     pub fn open_with_policy(me: impl Into<String>, dir: &Path, store: Option<Store>, policy: Policy) -> anyhow::Result<Arc<Self>> {
-        Self::open_with_options(me, dir, store, SHARD_GROUPS, policy, true, !cfg!(test), Self::default_worker_shards())
+        Self::open_with_options(me, dir, store, SHARD_GROUPS, policy, true, !cfg!(test), Self::default_worker_shards(), super::wal::WalConfig::default())
     }
 
     pub fn open_for_host(me: impl Into<String>, dir: &Path, store: Option<Store>, policy: Policy, executable: bool) -> anyhow::Result<Arc<Self>> {
-        Self::open_with_options(me, dir, store, SHARD_GROUPS, policy, executable, true, Self::default_worker_shards())
+        Self::open_for_host_with_wal(me, dir, store, policy, executable, super::wal::WalConfig::default())
+    }
+
+    /// Open (or create) a host conversation Raft manager with explicit segmented WAL settings.
+    pub fn open_for_host_with_wal(
+        me: impl Into<String>,
+        dir: &Path,
+        store: Option<Store>,
+        policy: Policy,
+        executable: bool,
+        wal_config: super::wal::WalConfig,
+    ) -> anyhow::Result<Arc<Self>> {
+        Self::open_with_options(me, dir, store, SHARD_GROUPS, policy, executable, true, Self::default_worker_shards(), wal_config)
     }
 
     #[cfg(test)]
-    fn open_with_shard_groups(me: impl Into<String>, dir: &Path, store: Option<Store>, shard_groups: usize) -> anyhow::Result<Arc<Self>> {
-        Self::open_with_options(me, dir, store, shard_groups, Policy::default(), true, false, Self::default_worker_shards())
+    fn open_with_wal_config(me: impl Into<String>, dir: &Path, store: Option<Store>, wal_config: super::wal::WalConfig) -> anyhow::Result<Arc<Self>> {
+        Self::open_with_options(me, dir, store, SHARD_GROUPS, Policy::default(), true, false, Self::default_worker_shards(), wal_config)
     }
 
     #[cfg(test)]
     fn open_with_worker_shards(me: impl Into<String>, dir: &Path, store: Option<Store>, worker_shards: usize) -> anyhow::Result<Arc<Self>> {
-        Self::open_with_options(me, dir, store, SHARD_GROUPS, Policy::default(), true, false, worker_shards.max(1))
+        Self::open_with_options(me, dir, store, SHARD_GROUPS, Policy::default(), true, false, worker_shards.max(1), super::wal::WalConfig::default())
+    }
+
+    /// Runtime statistics snapshot for the underlying segmented conversation WAL.
+    pub fn wal_stats(&self) -> super::wal::WalStats {
+        self.wal_pool.wal_stats()
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn open_with_options(me: impl Into<String>, dir: &Path, store: Option<Store>, shard_groups: usize, policy: Policy, executable: bool, require_names: bool, num_shards: usize) -> anyhow::Result<Arc<Self>> {
+    fn open_with_options(
+        me: impl Into<String>,
+        dir: &Path,
+        store: Option<Store>,
+        legacy_shard_groups: usize,
+        policy: Policy,
+        executable: bool,
+        require_names: bool,
+        num_shards: usize,
+        wal_config: super::wal::WalConfig,
+    ) -> anyhow::Result<Arc<Self>> {
         anyhow::ensure!(store.is_some(), "conversation Raft requires an open conversation store");
         let me = me.into();
         let my_id = node_id(&me);
@@ -8755,7 +9316,7 @@ impl Manager {
             Err(e) => return Err(e.into()),
         }
 
-        let (wal_pool, persisted_slots) = WalPool::open(dir.clone(), shard_groups)?;
+        let (wal_pool, persisted_slots) = WalPool::open(dir.clone(), wal_config, legacy_shard_groups)?;
         let snapshot_budget = Arc::new(SnapshotBudget::new());
 
         let (out_tx, out_rx) = crate::memory::queue::bounded(&crate::memory::owners::CHANNELS, crate::memory::room::share());
@@ -8994,8 +9555,9 @@ impl Manager {
 
     /// Cleanly stop all `kiln-convo-raft-*` shard worker threads (closing admission first,
     /// draining already-queued proposals and transfers under an RTO-bounded deadline, joining
-    /// every shard thread, closing all `convo-raft-*.log` files, and ONLY THEN releasing
-    /// `.wal-owner.lock`). Idempotent and serialized across concurrent callers; also called on [`Drop`].
+    /// every shard thread, shutting down `ConvoWal` and closing all `segments/wal-*.seg` files,
+    /// and ONLY THEN releasing `.wal-owner.lock`). Idempotent and serialized across concurrent
+    /// callers; also called on [`Drop`].
     pub fn shutdown(&self) {
         let _shutdown_guard = self.shutdown_lock.lock();
         {
@@ -9224,9 +9786,14 @@ impl Manager {
         self.shared.lock().enrolled.extend(names.into_iter().filter(|name| !name.is_empty()).map(node_id));
     }
 
-    /// Definitive enrollment removal only. Existing sessions retain their original electorate.
+    /// Definitive enrollment removal: removes forgotten learners via `ConfChangeType::RemoveNode`
+    /// in `reconcile_learners` and unblocks closed-session retirement without wedging on dead nodes.
     pub fn forget_member(&self, peer: &str) {
-        self.shared.lock().enrolled.remove(&node_id(peer));
+        let pid = node_id(peer);
+        self.shared.lock().enrolled.remove(&pid);
+        if pid != self.my_id {
+            self.broadcast(|| Input::ForgetPeer(peer.to_owned()));
+        }
         self.peer_unreachable(peer);
         self.set_peer_executor(peer, false);
     }
@@ -9376,7 +9943,7 @@ impl Manager {
 
     /// Start (or take leadership of) `session`'s Raft group on THIS node — called on the runner
     /// where the session is actually started/opened. Persists the election and `initial_rows` to
-    /// `convo-raft-*.log`, elects THIS node as the session's initial Raft leader, and replicates to
+    /// `segments/wal-*.seg`, elects THIS node as the session's initial Raft leader, and replicates to
     /// all known connected fleet peers.
     pub fn open_leader(&self, session: &str, epoch: u64, initial_rows: Vec<Row>) -> anyhow::Result<GroupStatus> {
         self.open_leader_with_seed(session, epoch, initial_rows, Vec::new())
@@ -9396,7 +9963,7 @@ impl Manager {
     }
 
     /// Propose new conversation rows for `session` on its leader (split up front to WAL entry
-    /// bounds and queued for persistence to `convo-raft-*.log`). Returns an immediate error if
+    /// bounds and queued for persistence to `segments/wal-*.seg`). Returns an immediate error if
     /// shutting down, over queued memory bound, stale ownership epoch, non-leader/non-voter, or
     /// encoding fails.
     pub fn propose(&self, session: &str, epoch: u64, rows: Vec<Row>) -> anyhow::Result<()> {
@@ -9899,10 +10466,12 @@ fn settle_committed_tags(session: &str, sg: &mut SessionGroup, replica: &Session
 ///    can be included even while temporarily partitioned when a majority already holds the log.
 ///
 /// Returns `(proposed_conf_change, member_just_committed)`.
+#[allow(clippy::too_many_arguments)]
 fn reconcile_learners(
     sg: &mut SessionGroup,
     replica: &mut SessionReplica,
     unreachable_peers: &BTreeSet<u64>,
+    forgotten_peers: &BTreeSet<u64>,
     v2_peers: &BTreeSet<u64>,
     v3_peers: &BTreeSet<u64>,
     executors: &BTreeMap<u64, bool>,
@@ -9913,29 +10482,66 @@ fn reconcile_learners(
     }
     let conf = replica.configuration();
     let mut joined = false;
-    if let Some((member, promoting, at)) = sg.changing {
-        let done = if promoting {
-            conf.voters.contains(&member)
-        } else {
-            conf.learners.contains(&member) || conf.learners_next.contains(&member)
+    if let Some((member, kind, at)) = sg.changing {
+        let done = match kind {
+            ChangeKind::PromoteVoter => conf.voters.contains(&member),
+            ChangeKind::AddLearner => conf.learners.contains(&member) || conf.learners_next.contains(&member),
+            ChangeKind::RemoveNode => {
+                !conf.learners.contains(&member) && !conf.learners_next.contains(&member) && !conf.voters.contains(&member)
+            }
         };
         if !done && sg.membership.election().is_none_or(|span| at.elapsed() < span) {
             return (false, false);
         }
-        joined = done;
+        joined = done && kind != ChangeKind::RemoveNode;
         sg.changing = None;
     }
+    // Demote any voter whose executor capability was explicitly withdrawn (including forgotten voters
+    // in multi-voter groups, which are then removed as learners on the next reconciliation round).
     if conf.voters_outgoing.is_empty() && conf.voters.len() > 1 && let Some(member) = conf.voters.iter().copied().find(|m| executors.get(m) == Some(&false)) {
         let mut changes = vec![ConfChangeSingle { change_type: ConfChangeType::AddLearnerNode, node_id: member }];
-        if let Some(replacement) = conf.learners.iter().copied().find(|m| executors.get(m) == Some(&true) && !unreachable_peers.contains(m) && replica.caught_up(*m)) {
+        if let Some(replacement) = conf.learners.iter().copied().find(|m| executors.get(m) == Some(&true) && !unreachable_peers.contains(m) && !forgotten_peers.contains(m) && replica.caught_up(*m)) {
             changes.push(ConfChangeSingle { change_type: ConfChangeType::AddNode, node_id: replacement });
         }
         let reconfigure = ConfChangeV2 { transition: ConfChangeTransition::Implicit, changes, context: Vec::new() };
         if replica.change(Vec::new(), &reconfigure).is_ok() {
-            sg.changing = Some((member, false, Instant::now()));
+            sg.changing = Some((member, ChangeKind::AddLearner, Instant::now()));
             return (true, joined);
         }
         return (false, joined);
+    }
+    // F-02: Remove forgotten peers lingering in `conf.learners` via `ConfChangeType::RemoveNode`
+    // instead of leaving dead peers in the configuration forever.
+    if conf.voters_outgoing.is_empty() {
+        let learners_to_remove: Vec<u64> = conf
+            .learners
+            .iter()
+            .copied()
+            .filter(|m| forgotten_peers.contains(m))
+            .collect();
+        if let Some(&first) = learners_to_remove.first() {
+            let batch = ConfChangeV2 {
+                transition: ConfChangeTransition::Auto,
+                changes: learners_to_remove
+                    .iter()
+                    .map(|&node_id| ConfChangeSingle { change_type: ConfChangeType::RemoveNode, node_id })
+                    .collect(),
+                context: Vec::new(),
+            };
+            if replica.change(Vec::new(), &batch).is_ok() {
+                sg.removed_members.extend(learners_to_remove.iter().copied());
+                sg.changing = Some((first, ChangeKind::RemoveNode, Instant::now()));
+                return (true, joined);
+            }
+            if learners_to_remove.len() > 1
+                && replica.change(Vec::new(), &conf_change(first, ConfChangeType::RemoveNode)).is_ok()
+            {
+                sg.removed_members.insert(first);
+                sg.changing = Some((first, ChangeKind::RemoveNode, Instant::now()));
+                return (true, joined);
+            }
+            return (false, joined);
+        }
     }
     // Phase 1: add all eligible missing peers as learners in ONE `ConfChangeV2` batch
     // (a single learner uses `Transition::Simple`; 2+ learners use `ConfChangeTransition::Auto`
@@ -9943,13 +10549,13 @@ fn reconcile_learners(
     // of N serial single-learner additions; falls back to single-learner add if refused).
     let needs_v2 = sg.v2_suffix || replica.machine().chunked_through > sg.compacted || sg.pending_proposals.iter().any(PendingProposal::needs_chunking);
     let needs_v3 = sg.v3_suffix || replica.machine().v3_through > sg.compacted;
-    sg.wanted_learners.retain(|m| !conf.learners.contains(m) && !conf.voters.contains(m));
+    sg.wanted_learners.retain(|m| !conf.learners.contains(m) && !conf.voters.contains(m) && !forgotten_peers.contains(m));
     if conf.voters_outgoing.is_empty() {
         let learners_to_add: Vec<u64> = sg
             .wanted_learners
             .iter()
             .copied()
-            .filter(|m| (!needs_v2 || v2_peers.contains(m)) && (!needs_v3 || v3_peers.contains(m)) && !unreachable_peers.contains(m))
+            .filter(|m| (!needs_v2 || v2_peers.contains(m)) && (!needs_v3 || v3_peers.contains(m)) && !unreachable_peers.contains(m) && !forgotten_peers.contains(m))
             .collect();
         if let Some(&first) = learners_to_add.first() {
             let batch = ConfChangeV2 {
@@ -9963,7 +10569,7 @@ fn reconcile_learners(
             if replica.change(Vec::new(), &batch).is_ok()
                 || (learners_to_add.len() > 1 && replica.change(Vec::new(), &conf_change(first, ConfChangeType::AddLearnerNode)).is_ok())
             {
-                sg.changing = Some((first, false, Instant::now()));
+                sg.changing = Some((first, ChangeKind::AddLearner, Instant::now()));
                 return (true, joined);
             }
             return (false, joined);
@@ -9974,18 +10580,19 @@ fn reconcile_learners(
     let target = replica.machine().policy.unwrap_or_default().voters();
     if auto_failover && conf.voters_outgoing.is_empty() && conf.voters.len() < target {
         let needed = target - conf.voters.len();
-        let ready = |m: &u64| executors.get(m) == Some(&true) && !unreachable_peers.contains(m) && replica.caught_up(*m);
+        let ready = |m: &u64| executors.get(m) == Some(&true) && !unreachable_peers.contains(m) && !forgotten_peers.contains(m) && replica.caught_up(*m);
         let learners = || conf.learners.iter().copied().filter(|m| ready(m)).take(needed);
         let machine = replica.machine();
         // The caller has already checked the founding quorum's durable witnesses.
         // Raft must also be able to commit under the incoming session voter configuration.
-        let current = conf.voters.iter().filter(|v| **v == replica.leader() || (!unreachable_peers.contains(v) && replica.caught_up(**v))).count();
+        let current = conf.voters.iter().filter(|v| **v == replica.leader() || (!unreachable_peers.contains(v) && !forgotten_peers.contains(v) && replica.caught_up(**v))).count();
         let enrolled = || machine.genesis.as_ref()
             .filter(|g| !g.members.is_empty() && machine.founding_index.is_some() && current + learners().count() > target / 2)
             .into_iter().flat_map(|g| g.members.iter().copied())
             .filter(|v| {
                 !conf.voters.contains(v)
                     && !learners().any(|c| c == *v)
+                    && !forgotten_peers.contains(v)
                     && executors.get(v) == Some(&true)
                     && (!needs_v2 || unreachable_peers.contains(v) || v2_peers.contains(v))
                     && (!needs_v3 || unreachable_peers.contains(v) || v3_peers.contains(v))
@@ -9995,7 +10602,7 @@ fn reconcile_learners(
             let changes = candidates().map(|node_id| ConfChangeSingle { change_type: ConfChangeType::AddNode, node_id }).collect();
             let change = ConfChangeV2 { transition: ConfChangeTransition::Auto, changes, context: Vec::new() };
             if replica.change(Vec::new(), &change).is_ok() {
-                sg.changing = Some((first, true, Instant::now()));
+                sg.changing = Some((first, ChangeKind::PromoteVoter, Instant::now()));
                 return (true, joined);
             }
         }
@@ -10482,6 +11089,7 @@ mod tests {
                     }
                     let mut beat = Beats::default();
                     let mut disk_changed = false;
+                    let mut timed_peers = Vec::new();
                     let next = mgr
                         .live
                         .with(|l| {
@@ -10491,7 +11099,14 @@ mod tests {
                                 l.on_durable(hyper_liveness::Write::Liveness, start, now);
                             }
                             for (from, stamp, data) in packets {
-                                let _ = l.on_heartbeat(from, &data, stamp, &mut beat);
+                                let unmeasured = l.round_trip(from).is_none_or(|r| r.samples() == 0);
+                                let old_cfg = l.report(from).map(|r| r.configurations);
+                                if l.on_heartbeat(from, &data, stamp, &mut beat).is_ok()
+                                    && ((unmeasured && l.round_trip(from).is_some_and(|r| r.samples() > 0))
+                                        || old_cfg != l.report(from).map(|r| r.configurations))
+                                {
+                                    timed_peers.push(from);
+                                }
                             }
                             if let Some(due) = l.wake()
                                 && now >= due
@@ -10512,6 +11127,9 @@ mod tests {
                     }
                     for c in beat.changes {
                         mgr.live.notify(crate::liveness::Event::Change(c));
+                    }
+                    for peer in timed_peers {
+                        mgr.live.notify(crate::liveness::Event::Timing(peer));
                     }
                     for (to, data) in beat.messages {
                         if broken.contains(&(id,to)) {continue;}
@@ -10555,6 +11173,8 @@ mod tests {
                                     r.freshness.is_some()
                                         && r.judged
                                         && l.flush_tail().is_some()
+                                        && (broken.contains(&(m.my_id, other.my_id))
+                                            || l.round_trip(other.my_id).is_some_and(|rt| rt.samples() > 0))
                                         && matches!(l.trust(other.my_id), Some(hyper_timing::Trust::Trusted { .. }))
                                 })
                             }) == Some(true)
@@ -11221,7 +11841,7 @@ mod tests {
     #[test]
     fn wal_persists_entries_and_recovers_into_real_store_after_node_restart() -> anyhow::Result<()> {
         let wal_dir = tempfile::tempdir()?;
-        let wal_path = shard_path(wal_dir.path(), 0);
+        let wal_path = crate::convo::wal::segment_path(&wal_dir.path().join("segments"), 1);
         let (_sdir1, store_1) = crate::convo::store::scratch()?;
 
         let committed_before = {
@@ -11232,7 +11852,7 @@ mod tests {
             anyhow::ensure!(mgr.flush(HANG), "WAL flush timed out");
             let st2 = mgr.status("sess-wal").ok_or_else(|| anyhow::anyhow!("missing status before restart"))?;
             anyhow::ensure!(st2.applied > st.applied, "second entry must advance applied in WAL: {st2:?}");
-            anyhow::ensure!(wal_path.exists() && std::fs::metadata(&wal_path)?.len() > 0, "convo-raft-000.log must exist on disk");
+            anyhow::ensure!(wal_path.exists() && std::fs::metadata(&wal_path)?.len() > crate::convo::wal::SEGMENT_HEADER_LEN, "wal-00000000000000000001.seg must exist on disk");
             let applied = st2.applied;
             mgr.shutdown();
             anyhow::ensure!(mgr.threads.lock().is_empty() && mgr.wal_lock.lock().is_none(), "all shard worker threads must be joined and WAL lock released before restart");
@@ -11398,33 +12018,38 @@ mod tests {
         Ok(())
     }
 
-    /// Verifies that exceeding one WAL shard's group limit automatically opens a new WAL shard
-    /// without evicting any live led session, and recovers all shards into a real `Store` on restart.
+    /// Verifies that the segmented rotating WAL grows seamlessly across multiple segments without
+    /// evicting any live led session, and recovers all segments into a real `Store` on restart.
     #[test]
     fn sharded_wal_grows_across_shards_without_evicting_active_sessions() -> anyhow::Result<()> {
         let wal_dir = tempfile::tempdir()?;
         let (_sdir1, store_1) = crate::convo::store::scratch()?;
+        let wal_cfg = crate::convo::wal::WalConfig {
+            rotate_max_bytes: 4096,
+            ..crate::convo::wal::WalConfig::default()
+        };
         {
-            let mgr = Manager::open_with_shard_groups("laptop-b", wal_dir.path(), Some(store_1), 2)?;
+            let mgr = Manager::open_with_wal_config("laptop-b", wal_dir.path(), Some(store_1), wal_cfg.clone())?;
+            let pad = "w".repeat(2500);
             for i in 1..=5u64 {
                 let s = format!("sess-{i}");
-                let st = mgr.open_leader(&s, 1, vec![user_event(&s, 1, &format!("work-{i}"))])?;
+                let st = mgr.open_leader(&s, 1, vec![user_event(&s, 1, &format!("work-{i}-{pad}"))])?;
                 anyhow::ensure!(st.is_leader && st.applied >= 2, "{s} must commit to WAL: {st:?}");
             }
             anyhow::ensure!(mgr.flush(HANG));
-            let shards = mgr.shared.lock().shard_count;
-            anyhow::ensure!(shards >= 3, "5 live sessions across 2-group shards must span >= 3 WAL shards, got {shards}");
+            let segments = mgr.wal_stats().segments;
+            anyhow::ensure!(segments >= 3, "5 live sessions with 4 KiB segment rotation must span >= 3 WAL segments, got {segments}");
             anyhow::ensure!(mgr.all_status().len() == 5, "zero live sessions may be evicted");
             mgr.shutdown();
         }
         let (_sdir2, store_2) = crate::convo::store::scratch()?;
-        let reopened = Manager::open_with_shard_groups("laptop-b", wal_dir.path(), Some(store_2.clone()), 2)?;
+        let reopened = Manager::open_with_wal_config("laptop-b", wal_dir.path(), Some(store_2.clone()), wal_cfg)?;
         anyhow::ensure!(reopened.flush(HANG));
         store_2.sync()?;
-        anyhow::ensure!(reopened.all_status().len() == 5, "all 5 sessions across 3 WAL shards must recover after restart");
+        anyhow::ensure!(reopened.all_status().len() == 5, "all 5 sessions across WAL segments must recover after restart");
         for i in 1..=5u64 {
             let s = format!("sess-{i}");
-            let st = reopened.status(&s).ok_or_else(|| anyhow::anyhow!("missing {s} after multi-shard restart"))?;
+            let st = reopened.status(&s).ok_or_else(|| anyhow::anyhow!("missing {s} after multi-segment restart"))?;
             anyhow::ensure!(st.is_leader && st.epoch == 2, "{s} must commit a new custody epoch: {st:?}");
             anyhow::ensure!(store_2.kept(&s, 10)?.is_some_and(|k| k.events.len() == 1), "{s} must replay into real Store");
         }
@@ -11608,7 +12233,9 @@ mod tests {
         Ok(())
     }
 
-    /// Retain the committed close until an offline member catches up.
+    /// F-02: a permanently offline/unreachable peer must NOT wedge closed-session WAL retirement
+    /// forever once a voter majority + all reachable active members commit `Row::Closed`; compact
+    /// `TerminalGroup` archive + Turso close tombstones stay durable to reject any returning copy.
     #[test]
     fn closed_session_retains_its_wal_for_an_offline_member() -> anyhow::Result<()> {
         let fleet = Fleet::new(&["laptop-a", "laptop-b"])?;
@@ -11635,7 +12262,19 @@ mod tests {
         fleet.mgr("laptop-b")?.propose("sess-retire-dead", 1, vec![closed])?;
         fleet.settle()?;
 
-        anyhow::ensure!(fleet.mgr("laptop-b")?.status("sess-retire-dead").is_some(), "offline member must still be able to recover the close from its leader");
+        anyhow::ensure!(
+            fleet.mgr("laptop-b")?.status("sess-retire-dead").is_none(),
+            "F-02: permanently unreachable peer must not wedge closed-session retirement forever"
+        );
+        fleet.store("laptop-b")?.sync()?;
+        anyhow::ensure!(
+            fleet.store("laptop-b")?.is_closed_committed("sess-retire-dead")?,
+            "durable Turso close tombstone must persist after retirement"
+        );
+        anyhow::ensure!(
+            fleet.mgr("laptop-b")?.wal_pool.has_terminal("sess-retire-dead"),
+            "compact TerminalGroup archive must persist for anti-resurrection"
+        );
         Ok(())
     }
 
@@ -12979,7 +13618,10 @@ mod tests {
                 }
                 m.drive_due();
             }
-            thread::sleep(TEST_POLL);
+            // Pump faster than `dr-a`'s simulated-detector `shutdown_drain_bound()` (~20ms) so
+            // `MoveIntent` + `MsgTimeoutNow` round trips complete before `dr-a`'s drain expires
+            // even on real-disk filesystems (APFS/NTFS/ext4) where `sync_data` exceeds one loop pass.
+            thread::sleep(Duration::from_millis(2));
         }
         let accepted = match accepted {
             Some(res) => res,
@@ -14176,6 +14818,768 @@ mod tests {
         let writer = a.clone();
         fleet.while_pumping(move || writer.propose_sync(sid, 1, vec![user_event(sid, 2, "still owner")]))?;
         fleet.settle()?;
+        Ok(())
+    }
+
+    /// Zero-downtime lossless migration from legacy `convo-raft-000.log` + `convo-raft-001.log`
+    /// shards into kiln's segmented rotating WAL: preserves entries, hard state, `Health::Marked`,
+    /// proposals, and `released`, commits `wal_format = 'segmented-v1'` + `session_slots.shard = 0`
+    /// atomically in `MetaStore`, unlinks legacy `.log` files after dropping handles, and recovers
+    /// cleanly from a simulated crash mid-migration (wiping partial `segments/` and retrying).
+    #[test]
+    fn convo_wal_legacy_hyper_log_lossless_migration_and_crash_retry() -> anyhow::Result<()> {
+        let wal_dir = tempfile::tempdir()?;
+        let gid_a = group_id("sess-legacy-a");
+        let gid_b = group_id("sess-legacy-b");
+        let gid_marked = group_id("sess-legacy-marked");
+
+        let make_legacy_entry = |index: u64, term: u64, text: &str| -> anyhow::Result<hyper_log::Entry> {
+            let e = hyper_raft::proto::Entry {
+                entry_type: EntryType::EntryNormal,
+                term,
+                index,
+                data: text.as_bytes().to_vec(),
+                context: b"legacy-ctx".to_vec(),
+            };
+            let bytes = hyper_durable::encode_entry(&e).context("encoding legacy entry")?;
+            Ok(hyper_log::Entry { term, bytes })
+        };
+
+        // 1. Create real legacy `convo-raft-000.log` (shard 0) with `gid_a` (start, entries,
+        //    hard_state, proposals, released) and `convo-raft-001.log` (shard 1) with `gid_b`
+        //    plus `gid_marked` whose final frame is corrupted to induce genuine `Health::Marked`.
+        {
+            let log0 = create_legacy_wal_shard_for_test(wal_dir.path(), 0, SHARD_GROUPS)?;
+            let p_entry = hyper_raft::proto::Entry {
+                entry_type: EntryType::EntryNormal,
+                term: 2,
+                index: 15,
+                data: b"fast-track-proposal".to_vec(),
+                context: b"pctx".to_vec(),
+            };
+            let p_bytes = hyper_durable::encode_entry(&p_entry).context("encoding proposal")?;
+            log0.write(
+                gid_a,
+                hyper_log::Update {
+                    start: Some(hyper_log::Start { index: 10, term: 2 }),
+                    entries: Some(hyper_log::Entries {
+                        first: 11,
+                        entries: vec![
+                            make_legacy_entry(11, 2, "legacy-a-11")?,
+                            make_legacy_entry(12, 2, "legacy-a-12")?,
+                        ],
+                    }),
+                    hard_state: Some(hyper_log::HardState { term: 3, vote: 1, commit: 12, held: None }),
+                    proposals: vec![hyper_log::Proposal { index: 15, term: 2, bytes: p_bytes }],
+                    released: Some(8),
+                    remove: false,
+                },
+            )
+            .map_err(|e| anyhow::anyhow!("writing legacy shard 0: {e:?}"))?;
+            drop(log0);
+
+            let log1 = create_legacy_wal_shard_for_test(wal_dir.path(), 1, SHARD_GROUPS)?;
+            let seg_bytes = log1.config().segment_bytes;
+            log1.write(
+                gid_b,
+                hyper_log::Update {
+                    entries: Some(hyper_log::Entries {
+                        first: 1,
+                        entries: vec![make_legacy_entry(1, 1, "legacy-b-1")?],
+                    }),
+                    hard_state: Some(hyper_log::HardState { term: 1, vote: 2, commit: 1, held: None }),
+                    ..Default::default()
+                },
+            )
+            .map_err(|e| anyhow::anyhow!("writing legacy shard 1 gid_b: {e:?}"))?;
+            log1.write(
+                gid_marked,
+                hyper_log::Update {
+                    entries: Some(hyper_log::Entries {
+                        first: 1,
+                        entries: vec![make_legacy_entry(1, 1, "marked-1")?, make_legacy_entry(2, 1, "marked-2")?],
+                    }),
+                    hard_state: Some(hyper_log::HardState { term: 1, vote: 1, commit: 2, held: None }),
+                    ..Default::default()
+                },
+            )
+            .map_err(|e| anyhow::anyhow!("writing legacy shard 1 gid_marked frame 1: {e:?}"))?;
+            // Final frame on shard 1: update `gid_marked` with index 3 + term 2 vote; then flip a
+            // bit in that last frame block while keeping the persist record intact so `hyper_log`
+            // restores `gid_marked` with `view.uncertain = Some(Start { index: 3, term: 2 })`!
+            log1.write(
+                gid_marked,
+                hyper_log::Update {
+                    entries: Some(hyper_log::Entries {
+                        first: 3,
+                        entries: vec![make_legacy_entry(3, 2, "marked-3-lost")?],
+                    }),
+                    hard_state: Some(hyper_log::HardState { term: 2, vote: 1, commit: 2, held: None }),
+                    ..Default::default()
+                },
+            )
+            .map_err(|e| anyhow::anyhow!("writing legacy shard 1 gid_marked frame 2: {e:?}"))?;
+            drop(log1);
+
+            // Corrupt the last written frame block (offset = seg_bytes + 4 * block) of shard 1:
+            // slot 0 has: [0]=header, [1]=empty init frame, [2]=gid_b, [3]=gid_marked(1..=2), [4]=gid_marked(3).
+            let path1 = shard_path(wal_dir.path(), 1);
+            let mut raw = std::fs::read(&path1)?;
+            let target_off = usize::try_from(seg_bytes.saturating_add(4 * u64::try_from(WAL_BLOCK).unwrap_or(4096)).saturating_add(64))
+                .context("offset overflow")?;
+            if let Some(byte) = raw.get_mut(target_off) {
+                *byte ^= 0x04;
+            }
+            std::fs::write(&path1, raw)?;
+        }
+
+        // Seed `meta.db` with legacy multi-shard `session_slots` (shard 0 and shard 1) and NO `wal_format`.
+        {
+            let meta = MetaStore::open(wal_dir.path())?;
+            meta.record_slot("sess-legacy-a", SessionSlot { shard: 0, gid: gid_a })?;
+            meta.record_slot("sess-legacy-b", SessionSlot { shard: 1, gid: gid_b })?;
+            meta.record_slot("sess-legacy-marked", SessionSlot { shard: 1, gid: gid_marked })?;
+            meta.close();
+        }
+
+        // 2. Simulate crash mid-migration: plant a corrupt partial `segments/` directory before
+        //    `wal_format = 'segmented-v1'` was committed; `WalPool::open` must wipe it and retry cleanly!
+        let partial_segs = wal_dir.path().join("segments");
+        std::fs::create_dir_all(&partial_segs)?;
+        std::fs::write(partial_segs.join("wal-00000000000000000001.seg"), b"corrupt partial migration")?;
+
+        let (pool, slots) = WalPool::open(wal_dir.path().to_path_buf(), crate::convo::wal::WalConfig::default(), SHARD_GROUPS)?;
+        // Legacy `.log` files must be unlinked after migration committed!
+        anyhow::ensure!(!shard_path(wal_dir.path(), 0).exists(), "convo-raft-000.log must be unlinked after migration");
+        anyhow::ensure!(!shard_path(wal_dir.path(), 1).exists(), "convo-raft-001.log must be unlinked after migration");
+        anyhow::ensure!(pool.meta.kv_get("wal_format")?.as_deref() == Some("segmented-v1"), "meta_kv wal_format must be segmented-v1");
+        anyhow::ensure!(
+            slots.values().all(|s| s.shard == 0) && slots.len() == 3,
+            "all migrated session_slots must have shard = 0: {slots:?}"
+        );
+
+        // Verify all 3 migrated groups directly through `WalGroupHandle` (`LogStore`).
+        {
+            let ha = pool.wal.claim(gid_a)?;
+            let va = ha.view().map_err(|e| anyhow::anyhow!("{e}"))?;
+            anyhow::ensure!(va.start == Point { index: 10, term: 2 } && va.last == 12 && va.hard_state.term == 3 && va.hard_state.commit == 12 && va.health == hyper_durable::Health::Whole);
+            anyhow::ensure!(ha.released().map_err(|e| anyhow::anyhow!("{e:?}"))? == 8);
+            let mut ea = Vec::new();
+            ha.entries(11, 13, u64::MAX, &mut ea).map_err(|e| anyhow::anyhow!("{e:?}"))?;
+            anyhow::ensure!(ea.len() == 2 && ea.first().is_some_and(|e| e.data == b"legacy-a-11") && ea.get(1).is_some_and(|e| e.data == b"legacy-a-12"));
+            let mut pa = Vec::new();
+            ha.proposals(&mut pa).map_err(|e| anyhow::anyhow!("{e:?}"))?;
+            anyhow::ensure!(pa.len() == 1 && pa.first().is_some_and(|p| p.index == 15 && p.data == b"fast-track-proposal"));
+
+            let hb = pool.wal.claim(gid_b)?;
+            let vb = hb.view().map_err(|e| anyhow::anyhow!("{e}"))?;
+            anyhow::ensure!(vb.last == 1 && vb.hard_state.vote == 2);
+            let mut eb = Vec::new();
+            hb.entries(1, 2, u64::MAX, &mut eb).map_err(|e| anyhow::anyhow!("{e:?}"))?;
+            anyhow::ensure!(eb.first().is_some_and(|e| e.data == b"legacy-b-1"));
+
+            let hm = pool.wal.claim(gid_marked)?;
+            let vm = hm.view().map_err(|e| anyhow::anyhow!("{e}"))?;
+            anyhow::ensure!(
+                vm.last == 2 && vm.hard_state.term == 2 && vm.health == hyper_durable::Health::Marked(Point { index: 3, term: 2 }),
+                "Health::Marked must survive legacy migration verbatim: {vm:?}"
+            );
+        }
+        pool.close_all();
+
+        // 3. Reopen the migrated segmented WAL and confirm `Health::Marked`, proposals, `released`,
+        //    and all entries persist across segmented WAL restarts!
+        let (pool2, _) = WalPool::open(wal_dir.path().to_path_buf(), crate::convo::wal::WalConfig::default(), SHARD_GROUPS)?;
+        let hm2 = pool2.wal.claim(gid_marked)?;
+        let vm2 = hm2.view().map_err(|e| anyhow::anyhow!("{e}"))?;
+        anyhow::ensure!(
+            vm2.health == hyper_durable::Health::Marked(Point { index: 3, term: 2 }),
+            "Health::Marked must persist across segmented WAL reopen: {vm2:?}"
+        );
+        let ha2 = pool2.wal.claim(gid_a)?;
+        anyhow::ensure!(ha2.released().map_err(|e| anyhow::anyhow!("{e:?}"))? == 8);
+        let mut pa2 = Vec::new();
+        ha2.proposals(&mut pa2).map_err(|e| anyhow::anyhow!("{e:?}"))?;
+        anyhow::ensure!(pa2.len() == 1 && pa2.first().is_some_and(|p| p.index == 15));
+        drop(hm2);
+        drop(ha2);
+        pool2.close_all();
+        Ok(())
+    }
+
+    /// Verifies `Manager::shutdown()` joins the WAL writer thread, drops every active and sealed
+    /// segment handle, closes `meta.db`, and releases `.wal-owner.lock` in strict order so an
+    /// immediate `move_wal_dir_checked` (Windows & Unix blue/green handover) succeeds cleanly.
+    #[test]
+    fn convo_wal_shutdown_then_move_wal_dir_checked_succeeds_cleanly() -> anyhow::Result<()> {
+        let root = tempfile::tempdir()?;
+        let wal_a = root.path().join("convo-raft-a");
+        let wal_b = root.path().join("convo-raft-b");
+        let (_sdir, store) = crate::convo::store::scratch()?;
+        let wal_cfg = crate::convo::wal::WalConfig {
+            rotate_max_bytes: 4096,
+            ..crate::convo::wal::WalConfig::default()
+        };
+        let mgr = Manager::open_with_wal_config("laptop-a", &wal_a, Some(store.clone()), wal_cfg.clone())?;
+        let pad = "m".repeat(2500);
+        for i in 1..=4u64 {
+            let s = format!("sess-move-{i}");
+            mgr.open_leader(&s, 1, vec![user_event(&s, 1, &format!("payload-{i}-{pad}"))])?;
+        }
+        anyhow::ensure!(mgr.flush(HANG));
+        anyhow::ensure!(mgr.wal_stats().segments >= 2, "expected multiple segments before move");
+
+        // Call `shutdown()` while `mgr` Arc is STILL alive, then immediately move directory!
+        mgr.shutdown();
+        anyhow::ensure!(mgr.wal_stats().open_sealed_readers == 0, "all sealed reader handles must drop on shutdown");
+        move_wal_dir_checked(&wal_a, &wal_b, true)?;
+        drop(mgr);
+
+        let reopened = Manager::open_with_wal_config("laptop-a", &wal_b, Some(store.clone()), wal_cfg)?;
+        anyhow::ensure!(reopened.flush(HANG));
+        anyhow::ensure!(reopened.all_status().len() == 4, "all 4 sessions must recover after move_wal_dir_checked");
+        reopened.shutdown();
+        Ok(())
+    }
+
+    /// F-02: `forget_member()` emits `ConfChangeType::RemoveNode` inside `reconcile_learners` for
+    /// forgotten learners, and `retire_closed_groups` unblocks retirement once a voter majority +
+    /// all currently reachable active members commit `close_idx` while preserving anti-resurrection
+    /// `KRT1`/archive/Turso tombstones so any returning stale peer retires cleanly without resurrecting.
+    #[test]
+    fn f02_dead_peer_forget_emits_remove_node_and_unblocks_closed_session_retirement() -> anyhow::Result<()> {
+        // Part 1: 2-node cluster (`node-a` voter leader, `node-b` learner): `forget_member("node-b")`
+        // must emit `ConfChangeType::RemoveNode` removing `node-b` from `conf.learners`, unblock
+        // close retirement immediately, and reject stale RPCs from `node-b` with `KRT1`.
+        {
+            let fleet = Fleet::new(&["f02-a", "f02-b"])?;
+            let sess = "sess-f02-learner";
+            let open = Row::Session {
+                session: sess.into(),
+                info: Some(format!(r#"{{"id":"{sess}","target":"agent:f02-a"}}"#)),
+                meta: None,
+                state: None,
+                changes: None,
+                epoch: Some(1),
+                open: true,
+                at: 1_000,
+            };
+            fleet.store("f02-a")?.put(vec![open.clone()]);
+            fleet.open("f02-a", sess, 1, vec![open, user_event(sess, 1, "hello")])?;
+            fleet.settle()?;
+            let st_before = fleet.mgr("f02-a")?.status(sess).context("missing sess before forget")?;
+            anyhow::ensure!(
+                st_before.learners.contains(&node_id("f02-b")),
+                "f02-b must be an active learner before forget_member: {st_before:?}"
+            );
+
+            // Permanently forget `f02-b`: `reconcile_learners` must emit `RemoveNode` and remove it!
+            fleet.mgr("f02-a")?.forget_member("f02-b");
+            let deadline = Instant::now() + HANG;
+            loop {
+                let _ = fleet.mgr("f02-a")?.flush(Duration::from_millis(50));
+                let st = fleet.mgr("f02-a")?.status(sess).context("missing sess while removing learner")?;
+                if !st.learners.contains(&node_id("f02-b")) {
+                    break;
+                }
+                anyhow::ensure!(Instant::now() < deadline, "forget_member must emit RemoveNode to drop forgotten learner: {st:?}");
+                thread::sleep(Duration::from_millis(10));
+            }
+
+            // Close session with `f02-b` completely disconnected: `f02-a` must retire immediately!
+            fleet.mgr("f02-a")?.propose(sess, 1, vec![Row::Closed { session: sess.into(), at: 2_000 }])?;
+            let deadline = Instant::now() + HANG;
+            loop {
+                let _ = fleet.mgr("f02-a")?.flush(Duration::from_millis(50));
+                if fleet.mgr("f02-a")?.status(sess).is_none() {
+                    break;
+                }
+                anyhow::ensure!(Instant::now() < deadline, "closed session must retire after forgotten learner removal");
+                thread::sleep(Duration::from_millis(10));
+            }
+            fleet.store("f02-a")?.sync()?;
+            anyhow::ensure!(fleet.store("f02-a")?.is_closed_committed(sess)?, "Turso close tombstone must persist");
+
+            // Drain old outgoing messages, then deliver a stale RPC from forgotten `f02-b`:
+            // `f02-a` MUST NOT resurrect the session AND must emit a `KRT1` notice!
+            let out_rx = fleet.mgr("f02-a")?.outgoing();
+            while out_rx.try_recv().is_ok() {}
+            let stale_probe = Message {
+                msg_type: MessageType::MsgRequestPreVote,
+                to: node_id("f02-a"),
+                from: node_id("f02-b"),
+                term: 50,
+                index: 2,
+                ..Default::default()
+            };
+            fleet.mgr("f02-a")?.step("f02-b", sess, &stale_probe.encode_to_vec())?;
+            anyhow::ensure!(fleet.mgr("f02-a")?.flush(HANG));
+            anyhow::ensure!(fleet.mgr("f02-a")?.status(sess).is_none(), "stale forgotten peer must never resurrect retired session");
+            let mut saw_krt1 = false;
+            while let Ok(msg) = out_rx.try_recv() {
+                if msg.to_name == "f02-b"
+                    && let Ok(m) = Message::decode(&msg.bytes)
+                    && m.msg_type == MessageType::MsgHeartbeatResponse
+                    && is_krt1_context(&m.context)
+                {
+                    saw_krt1 = true;
+                }
+            }
+            anyhow::ensure!(saw_krt1, "retired TerminalGroup must answer returning forgotten peer with KRT1");
+        }
+
+        // Part 2: 3-node voter quorum (`q-a`, `q-b`, `q-c`): kill/disconnect `q-c` (`peer_unreachable`),
+        // close session on `q-a`: voter majority (`q-a` + `q-b`, 2/3) + all reachable active members
+        // commit `close_idx` -> BOTH `q-a` and `q-b` retire without wedging on dead `q-c`, AND when
+        // `q-c` later reconnects it commits `Row::Closed` and retires cleanly without resurrection!
+        {
+            let fleet = Fleet::new(&["q-a", "q-b", "q-c"])?;
+            let sess = "sess-f02-quorum-dead-peer";
+            let open = Row::Session {
+                session: sess.into(),
+                info: Some(format!(r#"{{"id":"{sess}","target":"agent:q-a"}}"#)),
+                meta: None,
+                state: None,
+                changes: None,
+                epoch: Some(1),
+                open: true,
+                at: 1_000,
+            };
+            fleet.store("q-a")?.put(vec![open.clone()]);
+            fleet.open("q-a", sess, 1, vec![open, user_event(sess, 1, "quorum-msg")])?;
+            fleet.settle()?;
+            fleet.detector_partition(&[], false)?;
+            fleet.settle()?;
+            let st0 = fleet.mgr("q-a")?.status(sess).context("missing 3-node group")?;
+            anyhow::ensure!(st0.voters.len() == 3, "expected 3 voters before partition: {st0:?}");
+
+            // Disconnect `q-c` completely from `q-a` and `q-b`.
+            fleet.mgr("q-a")?.peer_unreachable("q-c");
+            fleet.mgr("q-b")?.peer_unreachable("q-c");
+            fleet.mgr("q-a")?.propose(sess, 1, vec![Row::Closed { session: sess.into(), at: 3_000 }])?;
+
+            // Deliver traffic ONLY between `q-a` and `q-b` (dropping all traffic to/from `q-c`).
+            let deadline = Instant::now() + HANG;
+            loop {
+                for n in ["q-a", "q-b"] {
+                    flushed(fleet.mgr(n)?)?;
+                    let rx = fleet.mgr(n)?.outgoing();
+                    while let Ok(msg) = rx.try_recv() {
+                        if msg.to_name == "q-a" || msg.to_name == "q-b" {
+                            fleet.mgr(&msg.to_name)?.step(n, &msg.session, &msg.bytes)?;
+                        }
+                    }
+                }
+                let a_retired = fleet.mgr("q-a")?.status(sess).is_none();
+                let b_retired = fleet.mgr("q-b")?.status(sess).is_none();
+                if a_retired && b_retired {
+                    break;
+                }
+                anyhow::ensure!(
+                    Instant::now() < deadline,
+                    "voter majority (q-a + q-b) must retire closed session without waiting for dead q-c (a_retired={a_retired}, b_retired={b_retired})"
+                );
+                thread::sleep(Duration::from_millis(10));
+            }
+            fleet.store("q-a")?.sync()?;
+            fleet.store("q-b")?.sync()?;
+            anyhow::ensure!(fleet.store("q-a")?.is_closed_committed(sess)?);
+            anyhow::ensure!(fleet.store("q-b")?.is_closed_committed(sess)?);
+
+            // Reconnect stale `q-c`: `q-a` restores its compact terminal archive, calibrates
+            // liveness for the re-attached pairs (simulating the production UDP detector), elects
+            // with `q-c`, streams the closed snapshot, and retires cleanly with `q-b`/`q-c`!
+            // Leave `q-b` retired (`st_b = None`) until `q-a` + `q-c` settle via `register_peers`
+            // on `q-a` only, exercising single-restored-voter election + `KRT1` from retired `q-b`!
+            fleet.mgr("q-a")?.register_peers(["q-c"]);
+            flushed(fleet.mgr("q-a")?)?;
+            fleet.detector_partition(&[], false)?;
+            let deadline = Instant::now() + Duration::from_secs(30);
+            loop {
+                fleet.settle()?;
+                let _ = fleet.store("q-c")?.sync();
+                let c_closed = fleet.store("q-c")?.is_closed_committed(sess)?;
+                let st_a = fleet.mgr("q-a")?.status(sess);
+                let st_b = fleet.mgr("q-b")?.status(sess);
+                let st_c = fleet.mgr("q-c")?.status(sess);
+                if c_closed && st_a.is_none() && st_b.is_none() && st_c.is_none() {
+                    break;
+                }
+                anyhow::ensure!(
+                    Instant::now() < deadline,
+                    "reconnected stale peer q-c must close and retire cleanly (c_closed={c_closed}, st_a={st_a:?}, st_b={st_b:?}, st_c={st_c:?})"
+                );
+                thread::sleep(Duration::from_millis(15));
+            }
+        }
+        Ok(())
+    }
+
+    /// P0 Raft State Machine Safety regression: a partitioned former leader `div-c` holding
+    /// divergent uncommitted Term-1 entries at `index == record.index` (with older `log_term`)
+    /// MUST NEVER receive a synthetic commit `MsgHeartbeat` from a retired `TerminalGroup` on
+    /// `KRTQ`/Vote, MUST NEVER commit/project its divergent Term-1 entries, and MUST cleanly catch
+    /// up via restored terminal snapshot/append to commit `Row::Closed` and retire!
+    #[test]
+    fn p0_divergent_former_leader_never_commits_stale_term_entries_on_krtq_and_retires_cleanly() -> anyhow::Result<()> {
+        let fleet = Fleet::new_with_policy(&["div-a", "div-b", "div-c"], Policy { auto_failover: true, faults: Some(1) })?;
+        let sess = "sess-p0-divergent-krtq";
+        let open = Row::Session {
+            session: sess.into(),
+            info: Some(format!(r#"{{"id":"{sess}","target":"agent:div-c"}}"#)),
+            meta: None,
+            state: None,
+            changes: None,
+            epoch: Some(1),
+            open: true,
+            at: 1_000,
+        };
+        fleet.store("div-c")?.put(vec![open.clone()]);
+        fleet.open("div-c", sess, 1, vec![open, user_event(sess, 1, "common-base")])?;
+        fleet.settle()?;
+        fleet.detector_partition(&[], false)?;
+        fleet.settle()?;
+
+        let st0 = fleet.mgr("div-c")?.status(sess).context("missing initial group on div-c")?;
+        anyhow::ensure!(
+            st0.voters.len() == 3 && st0.is_leader,
+            "expected div-c as initial 3-voter leader: {st0:?}"
+        );
+        let commit_base = st0.applied;
+        let term1 = st0.term;
+
+        // Partition `div-c` and propose 2 divergent uncommitted entries on former leader `div-c`
+        // (matching the exact `no-op + Row::Closed` index count `{div-a, div-b}` will commit in
+        // Term 2 so `div-c` lands on `last_index == record.index && log_term == term1 < record.term`!).
+        fleet.mgr("div-c")?.propose(sess, 1, vec![user_event(sess, 2, "DIVERGENT-TERM1-A")])?;
+        fleet.mgr("div-c")?.propose(sess, 1, vec![user_event(sess, 3, "DIVERGENT-TERM1-B")])?;
+        flushed(fleet.mgr("div-c")?)?;
+        // Drop all outgoing Raft messages from `div-c` so these 2 entries remain strictly local & uncommitted!
+        while fleet.mgr("div-c")?.outgoing().try_recv().is_ok() {}
+        let st_c_part = fleet.mgr("div-c")?.status(sess).context("missing partitioned div-c")?;
+        anyhow::ensure!(
+            st_c_part.applied == commit_base && st_c_part.term == term1,
+            "divergent Term-1 entries on div-c must remain uncommitted during partition: {st_c_part:?}"
+        );
+
+        // Surviving majority `{div-a, div-b}` marks `div-c` unreachable, elects Term 2, commits
+        // `Row::Closed`, and BOTH retire cleanly via F-02!
+        fleet.mgr("div-a")?.peer_unreachable("div-c");
+        fleet.mgr("div-b")?.peer_unreachable("div-c");
+        fleet.mgr("div-a")?.propose_close(sess, 5_000)?;
+        fleet.detector_partition(&["div-c"], true)?;
+        let deadline = Instant::now() + HANG;
+        loop {
+            fleet.settle_except(&["div-c"])?;
+            let a_retired = fleet.mgr("div-a")?.status(sess).is_none();
+            let b_retired = fleet.mgr("div-b")?.status(sess).is_none();
+            if a_retired && b_retired {
+                break;
+            }
+            anyhow::ensure!(
+                Instant::now() < deadline,
+                "majority {{div-a, div-b}} must commit Row::Closed and retire without div-c (a={a_retired}, b={b_retired})"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+        let record = fleet
+            .mgr("div-a")?
+            .wal_pool
+            .terminal_get(sess)
+            .context("div-a must persist TerminalGroup archive")?;
+        anyhow::ensure!(
+            record.term > term1 && record.index >= commit_base.saturating_add(2),
+            "terminal archive must be at higher term ({} > {term1}) and index >= {}: {record:?}",
+            record.term,
+            commit_base.saturating_add(2)
+        );
+
+        // Directly verify retired `div-b` (still keeping `div-c` unreachable so `div-b` does NOT
+        // immediately restore) answers a divergent `KRTQ(index == record.index, log_term == term1,
+        // commit == commit_base)` with `KRT1` ONLY and ZERO synthetic `MsgHeartbeat`!
+        let b_out = fleet.mgr("div-b")?.outgoing();
+        while b_out.try_recv().is_ok() {}
+        let mut divergent_krtq = hyper_raft::proto::message(node_id("div-b"), MessageType::MsgHeartbeatResponse);
+        divergent_krtq.from = node_id("div-c");
+        divergent_krtq.term = term1;
+        divergent_krtq.index = record.index;
+        divergent_krtq.log_term = term1;
+        divergent_krtq.commit = commit_base;
+        divergent_krtq.context = krtq_context(record.genesis);
+        fleet.mgr("div-b")?.step("div-c", sess, &divergent_krtq.encode_to_vec())?;
+        flushed(fleet.mgr("div-b")?)?;
+        let mut saw_krt1 = false;
+        while let Ok(out) = b_out.try_recv() {
+            if out.to_name == "div-c"
+                && let Ok(m) = Message::decode(&out.bytes)
+            {
+                anyhow::ensure!(
+                    m.msg_type != MessageType::MsgHeartbeat,
+                    "P0 violation: retired TerminalGroup emitted synthetic MsgHeartbeat on mismatched log_term KRTQ: {m:?}"
+                );
+                if m.msg_type == MessageType::MsgHeartbeatResponse && is_krt1_context(&m.context) {
+                    saw_krt1 = true;
+                }
+            }
+        }
+        anyhow::ensure!(saw_krt1, "retired TerminalGroup must still answer mismatched KRTQ with KRT1");
+
+        // Now heal partition between `div-a` and `div-c`: `div-c` sends Vote / `KRTQ`, `div-a`
+        // restores from terminal archive, overwrites `div-c`'s divergent uncommitted Term-1 suffix
+        // via snapshot/append, commits `Row::Closed` on `div-c`, and all 3 retire cleanly!
+        fleet.mgr("div-a")?.register_peers(["div-c"]);
+        flushed(fleet.mgr("div-a")?)?;
+        fleet.detector_partition(&[], false)?;
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            fleet.settle()?;
+            let _ = fleet.store("div-c")?.sync();
+            let c_closed = fleet.store("div-c")?.is_closed_committed(sess)?;
+            let st_a = fleet.mgr("div-a")?.status(sess);
+            let st_b = fleet.mgr("div-b")?.status(sess);
+            let st_c = fleet.mgr("div-c")?.status(sess);
+            if c_closed && st_a.is_none() && st_b.is_none() && st_c.is_none() {
+                break;
+            }
+            anyhow::ensure!(
+                Instant::now() < deadline,
+                "divergent former leader div-c must catch up and retire cleanly (c_closed={c_closed}, st_a={st_a:?}, st_b={st_b:?}, st_c={st_c:?})"
+            );
+            thread::sleep(Duration::from_millis(15));
+        }
+
+        // State Machine Safety assertion: `div-c` MUST have committed `common-base` + `Row::Closed`
+        // and MUST NEVER have committed or projected its divergent Term-1 entries!
+        fleet.store("div-c")?.sync()?;
+        anyhow::ensure!(fleet.store("div-c")?.is_closed_committed(sess)?);
+        let kept_c = fleet.store("div-c")?.kept(sess, 20)?.context("missing kept session on div-c")?;
+        anyhow::ensure!(
+            kept_c.events.iter().any(|e| e.text == "common-base"),
+            "div-c must preserve committed common-base event: {:?}",
+            kept_c.events
+        );
+        anyhow::ensure!(
+            kept_c
+                .events
+                .iter()
+                .all(|e| e.text != "DIVERGENT-TERM1-A" && e.text != "DIVERGENT-TERM1-B"),
+            "P0 State Machine Safety violation: divergent uncommitted Term-1 entries were committed on div-c: {:?}",
+            kept_c.events
+        );
+        Ok(())
+    }
+
+    /// P1 legacy multi-shard migration regression: when shard 0 holds live `(gid=G, start=40,
+    /// entries 41..=50, term=5)` registered in `session_slots` and shard 1 holds an orphaned stale
+    /// copy `(gid=G, start=0, entries 1..=10, term=1)`, migration MUST consult `MetaStore::all_slots()`,
+    /// preserve shard-0 live state, skip shard-1 orphans, validate contiguity, and reopen cleanly!
+    #[test]
+    fn convo_wal_legacy_migration_ignores_orphaned_shard_copies_and_validates_contiguity() -> anyhow::Result<()> {
+        let wal_dir = tempfile::tempdir()?;
+        let gid_live = group_id("sess-live-shard0");
+        let gid_orphan_only = group_id("sess-orphan-only-shard1");
+
+        let make_legacy_entry = |index: u64, term: u64, payload: &str| -> anyhow::Result<hyper_log::Entry> {
+            let e = hyper_raft::proto::Entry {
+                entry_type: EntryType::EntryNormal,
+                term,
+                index,
+                data: payload.as_bytes().to_vec(),
+                context: Vec::new(),
+            };
+            let bytes = hyper_durable::encode_entry(&e).context("encoding legacy entry")?;
+            Ok(hyper_log::Entry { term, bytes })
+        };
+
+        // Shard 0: authoritative live `(gid_live, start=(40, 5), entries 41..=50, term=5)`.
+        {
+            let log0 = create_legacy_wal_shard_for_test(wal_dir.path(), 0, SHARD_GROUPS)?;
+            let mut entries = Vec::new();
+            for i in 41..=50u64 {
+                entries.push(make_legacy_entry(i, 5, &format!("live-shard0-{i}"))?);
+            }
+            log0.write(
+                gid_live,
+                hyper_log::Update {
+                    start: Some(hyper_log::Start { index: 40, term: 5 }),
+                    entries: Some(hyper_log::Entries { first: 41, entries }),
+                    hard_state: Some(hyper_log::HardState { term: 5, vote: 1, commit: 50, held: None }),
+                    ..Default::default()
+                },
+            )
+            .map_err(|e| anyhow::anyhow!("writing legacy shard 0 live group: {e:?}"))?;
+            drop(log0);
+        }
+
+        // Shard 1: orphaned stale copy of `gid_live` (`start=(0, 0), entries 1..=10, term=1`) +
+        // completely orphaned `gid_orphan_only` NOT registered in `session_slots`.
+        {
+            let log1 = create_legacy_wal_shard_for_test(wal_dir.path(), 1, SHARD_GROUPS)?;
+            let mut stale_entries = Vec::new();
+            for i in 1..=10u64 {
+                stale_entries.push(make_legacy_entry(i, 1, &format!("orphan-shard1-{i}"))?);
+            }
+            log1.write(
+                gid_live,
+                hyper_log::Update {
+                    start: Some(hyper_log::Start { index: 0, term: 0 }),
+                    entries: Some(hyper_log::Entries { first: 1, entries: stale_entries }),
+                    hard_state: Some(hyper_log::HardState { term: 1, vote: 9, commit: 10, held: None }),
+                    ..Default::default()
+                },
+            )
+            .map_err(|e| anyhow::anyhow!("writing legacy shard 1 orphan copy: {e:?}"))?;
+            log1.write(
+                gid_orphan_only,
+                hyper_log::Update {
+                    entries: Some(hyper_log::Entries {
+                        first: 1,
+                        entries: vec![make_legacy_entry(1, 1, "unregistered-orphan")?],
+                    }),
+                    ..Default::default()
+                },
+            )
+            .map_err(|e| anyhow::anyhow!("writing legacy shard 1 unregistered orphan: {e:?}"))?;
+            drop(log1);
+        }
+
+        // Register ONLY `("sess-live-shard0", shard=0, gid=gid_live)` in `MetaStore`.
+        {
+            let meta = MetaStore::open(wal_dir.path())?;
+            meta.record_slot("sess-live-shard0", SessionSlot { shard: 0, gid: gid_live })?;
+            meta.close();
+        }
+
+        // Migrate and verify live shard-0 state survived intact with zero corruption!
+        let (pool, slots) = WalPool::open(wal_dir.path().to_path_buf(), crate::convo::wal::WalConfig::default(), SHARD_GROUPS)?;
+        anyhow::ensure!(slots.len() == 1 && slots.get("sess-live-shard0").is_some_and(|s| s.shard == 0 && s.gid == gid_live));
+        anyhow::ensure!(!shard_path(wal_dir.path(), 0).exists() && !shard_path(wal_dir.path(), 1).exists());
+        {
+            let h = pool.wal.claim(gid_live)?;
+            let v = h.view().map_err(|e| anyhow::anyhow!("{e}"))?;
+            anyhow::ensure!(
+                v.start == Point { index: 40, term: 5 }
+                    && v.last == 50
+                    && v.hard_state.term == 5
+                    && v.hard_state.commit == 50,
+                "migration must preserve live shard-0 state without orphan corruption: {v:?}"
+            );
+            let mut entries = Vec::new();
+            h.entries(41, 51, u64::MAX, &mut entries).map_err(|e| anyhow::anyhow!("{e:?}"))?;
+            anyhow::ensure!(
+                entries.len() == 10
+                    && entries.first().is_some_and(|e| e.index == 41 && e.term == 5 && e.data == b"live-shard0-41")
+                    && entries.last().is_some_and(|e| e.index == 50 && e.term == 5 && e.data == b"live-shard0-50"),
+                "unexpected migrated entries: {entries:?}"
+            );
+            // Orphan-only group must NOT have been migrated into the segmented WAL.
+            let ho = pool.wal.claim(gid_orphan_only)?;
+            anyhow::ensure!(ho.view().map_err(|e| anyhow::anyhow!("{e}"))?.last == 0, "orphaned group must not be migrated");
+        }
+        pool.close_all();
+
+        // Reopen segmented WAL cleanly from disk to verify full contiguity recovery passes!
+        let (pool2, _) = WalPool::open(wal_dir.path().to_path_buf(), crate::convo::wal::WalConfig::default(), SHARD_GROUPS)?;
+        let h2 = pool2.wal.claim(gid_live)?;
+        let v2 = h2.view().map_err(|e| anyhow::anyhow!("{e}"))?;
+        anyhow::ensure!(v2.start == Point { index: 40, term: 5 } && v2.last == 50 && v2.hard_state.term == 5);
+        drop(h2);
+        pool2.close_all();
+        Ok(())
+    }
+
+    /// P3 regression: `removed_members` persists in `SavedConvo` across restarts so F-02
+    /// `RemoveNode` removals survive a crash before retirement and remain in `unconfirmed_members`.
+    #[test]
+    fn f02_removed_members_persists_in_saved_convo_across_restart() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let wal_dir = dir.path().join("wal");
+        let (_store_dir, store) = crate::convo::store::scratch()?;
+        let sess = "sess-f02-removed-persist";
+        let open = Row::Session {
+            session: sess.into(),
+            info: Some(format!(r#"{{"id":"{sess}","target":"agent:rem-a"}}"#)),
+            meta: None,
+            state: None,
+            changes: None,
+            epoch: Some(1),
+            open: true,
+            at: 1_000,
+        };
+        store.put(vec![open.clone()]);
+
+        // Open on sole voter `rem-a` first (so `open_leader` completes immediately without needing
+        // a remote peer transport), then register `rem-b` so it joins as a learner, then forget
+        // `rem-b` so `rem-a` commits `RemoveNode(rem-b)` and persists `removed_members`.
+        let mgr_a = Manager::open_with_wal_config("rem-a", &wal_dir, Some(store.clone()), crate::convo::wal::WalConfig::default())?;
+        mgr_a.open_leader(sess, 1, vec![open, user_event(sess, 1, "before-remove")])?;
+        mgr_a.register_peers(["rem-b"]);
+        mgr_a.mark_peer_v2("rem-b");
+        mgr_a.set_peer_v3(node_id("rem-b"), true);
+        let deadline = Instant::now() + HANG;
+        loop {
+            flushed(&mgr_a)?;
+            if mgr_a.status(sess).is_some_and(|s| s.learners.contains(&node_id("rem-b"))) {
+                break;
+            }
+            anyhow::ensure!(Instant::now() < deadline, "rem-b must join as learner");
+            thread::sleep(Duration::from_millis(10));
+        }
+
+        mgr_a.forget_member("rem-b");
+        let deadline = Instant::now() + HANG;
+        loop {
+            flushed(&mgr_a)?;
+            if mgr_a.status(sess).is_some_and(|s| !s.learners.contains(&node_id("rem-b"))) {
+                break;
+            }
+            anyhow::ensure!(Instant::now() < deadline, "RemoveNode(rem-b) must commit");
+            thread::sleep(Duration::from_millis(10));
+        }
+        // Trigger a checkpoint save before shutdown by committing one more row and shutting down cleanly.
+        mgr_a.propose(sess, 1, vec![user_event(sess, 2, "after-remove")])?;
+        flushed(&mgr_a)?;
+        mgr_a.shutdown();
+
+        // Reopen `rem-a` from disk, close and retire the session, and verify `TerminalGroup`
+        // STILL recognizes `rem-b` via persisted `removed_members` -> `unconfirmed_members`!
+        let mgr_a2 = Manager::open_with_wal_config("rem-a", &wal_dir, Some(store), crate::convo::wal::WalConfig::default())?;
+        let deadline = Instant::now() + HANG;
+        let cur_epoch = loop {
+            flushed(&mgr_a2)?;
+            if let Some(st) = mgr_a2.status(sess)
+                && st.is_leader
+            {
+                break st.epoch;
+            }
+            anyhow::ensure!(Instant::now() < deadline, "reopened rem-a must elect leader");
+            thread::sleep(Duration::from_millis(10));
+        };
+        mgr_a2.propose(sess, cur_epoch, vec![Row::Closed { session: sess.into(), at: 2_000 }])?;
+        let deadline = Instant::now() + HANG;
+        loop {
+            flushed(&mgr_a2)?;
+            if mgr_a2.status(sess).is_none() {
+                break;
+            }
+            anyhow::ensure!(Instant::now() < deadline, "reopened rem-a must retire closed session");
+            thread::sleep(Duration::from_millis(10));
+        }
+        let record = mgr_a2
+            .wal_pool
+            .terminal_get(sess)
+            .context("missing terminal archive after reopened retirement")?;
+        anyhow::ensure!(
+            record.unconfirmed_members.contains(&node_id("rem-b")) && record.recognizes(node_id("rem-b")),
+            "persisted removed_members must survive restart and populate TerminalGroup::unconfirmed_members: {record:?}"
+        );
+        let saved: SavedConvo = serde_json::from_slice(&mgr_a2.wal_pool.load_checkpoint_bytes(group_id(sess))?)?;
+        anyhow::ensure!(
+            saved.removed_members.contains(&node_id("rem-b")),
+            "SavedConvo checkpoint must persist removed_members: {:?}",
+            saved.removed_members
+        );
+        mgr_a2.shutdown();
         Ok(())
     }
 }

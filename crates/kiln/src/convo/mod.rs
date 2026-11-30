@@ -28,6 +28,7 @@ pub mod store;
 pub mod telemetry;
 pub mod transport;
 pub mod turso;
+pub mod wal;
 
 /// The store file in a machine's state folder.
 pub const FILE: &str = "conversations.db";

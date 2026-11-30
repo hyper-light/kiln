@@ -1002,10 +1002,196 @@ pub struct Conversations {
     /// while the store has nothing else to do, then put in its place. Runners and mirrors compact
     /// theirs.
     pub compact: bool,
+    /// Segmented rotating conversation Raft WAL settings (`[conversations.wal]`).
+    pub wal: ConvoWal,
     /// No conversation store for this server: tests that don't use one (`KILN_CONVERSATIONS=off`
     /// does it for a whole process). Never read from a config file.
     #[serde(skip)]
     pub off: bool,
+}
+
+/// `[conversations.wal]`: kiln-native segmented rotating conversation Raft WAL settings.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ConvoWal {
+    /// Maximum active segment size before rotation (default: 2 GiB, min: 4096 bytes).
+    /// Accepts integer bytes or human strings like `"2GiB"`, `"64MiB"`.
+    #[serde(deserialize_with = "deserialize_wal_byte_size")]
+    pub rotate_max_bytes: u64,
+    /// Maximum active segment age before rotation (default: `"24h"`).
+    /// Supports `ms`, `s`, `m`, `h`, and `d` duration strings.
+    pub rotate_max_age: String,
+    /// Copy-forward compact oldest sealed segment when live bytes <= this percent of its size
+    /// (default: 15, range: 1..=95).
+    pub compact_sparse_percent: u8,
+    /// Maximum simultaneously open read handles for sealed segments (default: 16, min: 1).
+    pub max_open_sealed_readers: usize,
+    /// Optional soft disk target across all WAL segments (default: 0 = disabled). Never stalls
+    /// writes; when exceeded triggers aggressive sparse copy-forward GC.
+    #[serde(deserialize_with = "deserialize_wal_byte_size")]
+    pub soft_disk_target_bytes: u64,
+    /// Dynamically shared in-memory LRU read cache across active groups (default: 64 MiB).
+    #[serde(deserialize_with = "deserialize_wal_byte_size")]
+    pub read_cache_bytes: u64,
+}
+
+impl Default for ConvoWal {
+    fn default() -> Self {
+        Self {
+            rotate_max_bytes: crate::convo::wal::DEFAULT_ROTATE_MAX_BYTES,
+            rotate_max_age: "24h".to_owned(),
+            compact_sparse_percent: crate::convo::wal::DEFAULT_COMPACT_SPARSE_PERCENT,
+            max_open_sealed_readers: crate::convo::wal::DEFAULT_MAX_OPEN_SEALED_READERS,
+            soft_disk_target_bytes: crate::convo::wal::DEFAULT_SOFT_DISK_TARGET_BYTES,
+            read_cache_bytes: crate::convo::wal::DEFAULT_READ_CACHE_BYTES,
+        }
+    }
+}
+
+/// Parse an unsigned byte size given as plain integer bytes or with a unit suffix
+/// (`B`, `K`/`KB`/`KiB`, `M`/`MB`/`MiB`, `G`/`GB`/`GiB`, `T`/`TB`/`TiB`, binary powers of 1024).
+pub fn parse_wal_byte_size(raw: &str) -> anyhow::Result<u64> {
+    let s = raw.trim();
+    anyhow::ensure!(!s.is_empty(), "empty byte size");
+    let lower = s.to_ascii_lowercase();
+    let (num_str, mult): (&str, u64) = if let Some(n) = lower.strip_suffix("tib").or_else(|| lower.strip_suffix("tb")).or_else(|| lower.strip_suffix('t')) {
+        (n, 1u64 << 40)
+    } else if let Some(n) = lower.strip_suffix("gib").or_else(|| lower.strip_suffix("gb")).or_else(|| lower.strip_suffix('g')) {
+        (n, 1u64 << 30)
+    } else if let Some(n) = lower.strip_suffix("mib").or_else(|| lower.strip_suffix("mb")).or_else(|| lower.strip_suffix('m')) {
+        (n, 1u64 << 20)
+    } else if let Some(n) = lower.strip_suffix("kib").or_else(|| lower.strip_suffix("kb")).or_else(|| lower.strip_suffix('k')) {
+        (n, 1u64 << 10)
+    } else if let Some(n) = lower.strip_suffix('b') {
+        (n, 1)
+    } else {
+        (lower.as_str(), 1)
+    };
+    let num_str = num_str.trim();
+    anyhow::ensure!(
+        !num_str.is_empty() && num_str.bytes().all(|b| b.is_ascii_digit()),
+        "invalid byte size `{raw}` (expected non-negative integer bytes or unit like `2GiB`, `64MiB`)"
+    );
+    let n: u64 = num_str.parse().with_context(|| format!("byte size `{raw}` overflows u64"))?;
+    n.checked_mul(mult).ok_or_else(|| anyhow::anyhow!("byte size `{raw}` overflows u64"))
+}
+
+/// Parse a positive WAL rotation duration string supporting `ms`, `s`, `m`, `h`, and `d`.
+pub fn parse_wal_duration(raw: &str) -> anyhow::Result<std::time::Duration> {
+    let s = raw.trim();
+    anyhow::ensure!(!s.is_empty(), "empty duration");
+    let lower = s.to_ascii_lowercase();
+    let (num_str, unit_ms): (&str, u64) = if let Some(n) = lower.strip_suffix("ms") {
+        (n, 1)
+    } else if let Some(n) = lower.strip_suffix('s') {
+        (n, 1_000)
+    } else if let Some(n) = lower.strip_suffix('m') {
+        (n, 60_000)
+    } else if let Some(n) = lower.strip_suffix('h') {
+        (n, 3_600_000)
+    } else if let Some(n) = lower.strip_suffix('d') {
+        (n, 86_400_000)
+    } else {
+        anyhow::bail!("invalid WAL duration `{raw}` (expected suffix `ms`, `s`, `m`, `h`, or `d`)");
+    };
+    let num_str = num_str.trim();
+    anyhow::ensure!(
+        !num_str.is_empty() && num_str.bytes().all(|b| b.is_ascii_digit()),
+        "invalid WAL duration `{raw}`"
+    );
+    let n: u64 = num_str.parse().with_context(|| format!("WAL duration `{raw}` overflows u64"))?;
+    anyhow::ensure!(n > 0, "WAL duration `{raw}` must be greater than zero");
+    let total_ms = n.checked_mul(unit_ms).ok_or_else(|| anyhow::anyhow!("WAL duration `{raw}` overflows u64"))?;
+    Ok(std::time::Duration::from_millis(total_ms))
+}
+
+fn deserialize_wal_byte_size<'de, D>(deserializer: D) -> Result<u64, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    struct Visitor;
+    impl serde::de::Visitor<'_> for Visitor {
+        type Value = u64;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a non-negative integer byte count or human byte string like \"2GiB\" or \"64MiB\"")
+        }
+
+        fn visit_u64<E: serde::de::Error>(self, v: u64) -> Result<Self::Value, E> {
+            Ok(v)
+        }
+
+        fn visit_i64<E: serde::de::Error>(self, v: i64) -> Result<Self::Value, E> {
+            u64::try_from(v).map_err(|_| E::custom(format!("negative byte size {v}")))
+        }
+
+        fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+            parse_wal_byte_size(v).map_err(E::custom)
+        }
+    }
+    deserializer.deserialize_any(Visitor)
+}
+
+impl ConvoWal {
+    /// Construct default `[conversations.wal]` settings with `KILN_CONVO_WAL_*` environment overrides
+    /// applied and validated (used by standalone runners that do not load a server `kiln.toml`).
+    pub fn from_env_defaults() -> anyhow::Result<Self> {
+        let mut wal = Self::default();
+        wal.apply_env()?;
+        let _ = wal.to_wal_config()?;
+        Ok(wal)
+    }
+
+    /// Apply `KILN_CONVO_WAL_*` environment overrides onto `self`.
+    pub fn apply_env(&mut self) -> anyhow::Result<()> {
+        self.apply_env_with(|key| std::env::var(key).ok())
+    }
+
+    fn apply_env_with(&mut self, lookup: impl Fn(&str) -> Option<String>) -> anyhow::Result<()> {
+        if let Some(v) = lookup("KILN_CONVO_WAL_ROTATE_MAX_BYTES") {
+            self.rotate_max_bytes = parse_wal_byte_size(&v).context("KILN_CONVO_WAL_ROTATE_MAX_BYTES")?;
+        }
+        if let Some(v) = lookup("KILN_CONVO_WAL_ROTATE_MAX_AGE") {
+            let _ = parse_wal_duration(&v).context("KILN_CONVO_WAL_ROTATE_MAX_AGE")?;
+            self.rotate_max_age = v.trim().to_owned();
+        }
+        if let Some(v) = lookup("KILN_CONVO_WAL_COMPACT_SPARSE_PERCENT") {
+            self.compact_sparse_percent = v
+                .trim()
+                .parse::<u8>()
+                .with_context(|| format!("KILN_CONVO_WAL_COMPACT_SPARSE_PERCENT={v}: expected integer 1..=95"))?;
+        }
+        if let Some(v) = lookup("KILN_CONVO_WAL_MAX_OPEN_SEALED_READERS") {
+            self.max_open_sealed_readers = v
+                .trim()
+                .parse::<usize>()
+                .with_context(|| format!("KILN_CONVO_WAL_MAX_OPEN_SEALED_READERS={v}: expected positive integer"))?;
+        }
+        if let Some(v) = lookup("KILN_CONVO_WAL_SOFT_DISK_TARGET_BYTES") {
+            self.soft_disk_target_bytes = parse_wal_byte_size(&v).context("KILN_CONVO_WAL_SOFT_DISK_TARGET_BYTES")?;
+        }
+        if let Some(v) = lookup("KILN_CONVO_WAL_READ_CACHE_BYTES") {
+            self.read_cache_bytes = parse_wal_byte_size(&v).context("KILN_CONVO_WAL_READ_CACHE_BYTES")?;
+        }
+        Ok(())
+    }
+
+    /// Validate and convert into a runtime [`crate::convo::wal::WalConfig`].
+    pub fn to_wal_config(&self) -> anyhow::Result<crate::convo::wal::WalConfig> {
+        let rotate_max_age = parse_wal_duration(&self.rotate_max_age)
+            .with_context(|| format!("[conversations.wal] rotate_max_age = {:?}", self.rotate_max_age))?;
+        let cfg = crate::convo::wal::WalConfig {
+            rotate_max_bytes: self.rotate_max_bytes,
+            rotate_max_age,
+            compact_sparse_percent: self.compact_sparse_percent,
+            max_open_sealed_readers: self.max_open_sealed_readers,
+            soft_disk_target_bytes: self.soft_disk_target_bytes,
+            read_cache_bytes: self.read_cache_bytes,
+            clock: crate::convo::wal::system_clock(),
+        };
+        cfg.validate().map_err(|e| anyhow::anyhow!("[conversations.wal] {e}"))?;
+        Ok(cfg)
+    }
 }
 
 /// `[sched]`: the engine that places work (docs/needs.md §21).
@@ -1415,7 +1601,7 @@ impl Default for Observe {
 
 impl Default for Conversations {
     fn default() -> Self {
-        Self { mirrors: 1, mirror_on: Vec::new(), keep_closed_days: 30, keep_archived_days: 365, compact: true, off: false }
+        Self { mirrors: 1, mirror_on: Vec::new(), keep_closed_days: 30, keep_archived_days: 365, compact: true, wal: ConvoWal::default(), off: false }
     }
 }
 
@@ -1521,6 +1707,8 @@ impl Config {
             cfg.agent_auto_recover = parsed;
             cfg.agent.auto_recover = (!parsed).then_some(false);
         }
+        cfg.conversations.wal.apply_env()?;
+        let _ = cfg.conversations.wal.to_wal_config()?;
         Ok(cfg)
     }
 
@@ -1861,6 +2049,80 @@ mod reach_tests {
         for bad in ["", "   ", "maybe", "2", "disabled", "enabled"] {
             anyhow::ensure!(parse_auto_recover_env(bad).is_err(), "{bad:?} must be rejected explicitly");
         }
+        Ok(())
+    }
+
+    #[test]
+    fn conversations_wal_defaults_validation_and_env_overrides() -> anyhow::Result<()> {
+        // 1. Defaults match 2 GiB, 24h, 15%, 16 sealed readers, 0 soft disk target, 64 MiB read cache.
+        let def: Config = toml::from_str("")?;
+        anyhow::ensure!(def.conversations.wal.rotate_max_bytes == 2_147_483_648);
+        anyhow::ensure!(def.conversations.wal.rotate_max_age == "24h");
+        anyhow::ensure!(def.conversations.wal.compact_sparse_percent == 15);
+        anyhow::ensure!(def.conversations.wal.max_open_sealed_readers == 16);
+        anyhow::ensure!(def.conversations.wal.soft_disk_target_bytes == 0);
+        anyhow::ensure!(def.conversations.wal.read_cache_bytes == 67_108_864);
+        let rt_def = def.conversations.wal.to_wal_config()?;
+        anyhow::ensure!(rt_def.rotate_max_bytes == 2_147_483_648 && rt_def.rotate_max_age == std::time::Duration::from_secs(86_400));
+
+        // 2. Human-readable byte strings and duration suffixes parse cleanly in TOML.
+        let custom: Config = toml::from_str(
+            "[conversations.wal]\nrotate_max_bytes = \"64MiB\"\nrotate_max_age = \"15m\"\ncompact_sparse_percent = 25\nmax_open_sealed_readers = 8\nsoft_disk_target_bytes = \"4GiB\"\nread_cache_bytes = \"32MiB\"\n",
+        )?;
+        let rt_custom = custom.conversations.wal.to_wal_config()?;
+        anyhow::ensure!(rt_custom.rotate_max_bytes == 64 * 1024 * 1024);
+        anyhow::ensure!(rt_custom.rotate_max_age == std::time::Duration::from_secs(900));
+        anyhow::ensure!(rt_custom.compact_sparse_percent == 25);
+        anyhow::ensure!(rt_custom.max_open_sealed_readers == 8);
+        anyhow::ensure!(rt_custom.soft_disk_target_bytes == 4 * 1024 * 1024 * 1024);
+        anyhow::ensure!(rt_custom.read_cache_bytes == 32 * 1024 * 1024);
+
+        // Also supports integer bytes and `ms`/`s`/`d` durations.
+        let int_cfg: Config = toml::from_str("[conversations.wal]\nrotate_max_bytes = 4096\nrotate_max_age = \"100ms\"\n")?;
+        let rt_int = int_cfg.conversations.wal.to_wal_config()?;
+        anyhow::ensure!(rt_int.rotate_max_bytes == 4096 && rt_int.rotate_max_age == std::time::Duration::from_millis(100));
+
+        // 3. Invalid TOML values fail loudly inside `Config::load` (never silently swallowed).
+        for bad_toml in [
+            "[conversations.wal]\nrotate_max_bytes = 2048\n",
+            "[conversations.wal]\nrotate_max_bytes = \"bogus\"\n",
+            "[conversations.wal]\nrotate_max_age = \"0s\"\n",
+            "[conversations.wal]\nrotate_max_age = \"24w\"\n",
+            "[conversations.wal]\ncompact_sparse_percent = 0\n",
+            "[conversations.wal]\ncompact_sparse_percent = 96\n",
+            "[conversations.wal]\nmax_open_sealed_readers = 0\n",
+            "[conversations.wal]\nunknown_wal_key = true\n",
+        ] {
+            let dir = tempfile::tempdir()?;
+            let p = dir.path().join("kiln.toml");
+            std::fs::write(&p, bad_toml)?;
+            anyhow::ensure!(Config::load(&p).is_err(), "invalid [conversations.wal] must fail Config::load: {bad_toml}");
+        }
+
+        // 4. `KILN_CONVO_WAL_*` env overrides apply and validate loudly.
+        let mut wal = ConvoWal::default();
+        let env = std::collections::HashMap::from([
+            ("KILN_CONVO_WAL_ROTATE_MAX_BYTES", "128MiB"),
+            ("KILN_CONVO_WAL_ROTATE_MAX_AGE", "7d"),
+            ("KILN_CONVO_WAL_COMPACT_SPARSE_PERCENT", "30"),
+            ("KILN_CONVO_WAL_MAX_OPEN_SEALED_READERS", "32"),
+            ("KILN_CONVO_WAL_SOFT_DISK_TARGET_BYTES", "10GiB"),
+            ("KILN_CONVO_WAL_READ_CACHE_BYTES", "16MiB"),
+        ]);
+        wal.apply_env_with(|k| env.get(k).map(|s| (*s).to_owned()))?;
+        let rt_env = wal.to_wal_config()?;
+        anyhow::ensure!(rt_env.rotate_max_bytes == 128 << 20);
+        anyhow::ensure!(rt_env.rotate_max_age == std::time::Duration::from_secs(7 * 86_400));
+        anyhow::ensure!(rt_env.compact_sparse_percent == 30);
+        anyhow::ensure!(rt_env.max_open_sealed_readers == 32);
+        anyhow::ensure!(rt_env.soft_disk_target_bytes == 10 << 30);
+        anyhow::ensure!(rt_env.read_cache_bytes == 16 << 20);
+
+        let mut bad_wal = ConvoWal::default();
+        anyhow::ensure!(
+            bad_wal.apply_env_with(|k| (k == "KILN_CONVO_WAL_ROTATE_MAX_AGE").then(|| "nope".to_owned())).is_err(),
+            "invalid KILN_CONVO_WAL_ROTATE_MAX_AGE must return error"
+        );
         Ok(())
     }
 }
