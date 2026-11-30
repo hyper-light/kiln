@@ -637,17 +637,76 @@ async fn scope_of(hub: &Hub, q: &std::collections::HashMap<String, String>) -> R
     Ok((scope, text))
 }
 
+async fn provider_config_target(hub: &Hub, scope: &Scope) -> Result<Option<(Repo, kiln_seams::ci_provider::ConfigScope)>, super::Fail> {
+    let internal = |e: anyhow::Error| fail(http::StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}"));
+    let (repo_id, cfg_scope) = match scope.kind {
+        ScopeKind::Repository => (scope.id.clone(), kiln_seams::ci_provider::ConfigScope::Repository),
+        ScopeKind::Environment => {
+            let Some((rid, env)) = scope.id.split_once(':') else { return Ok(None) };
+            (rid.to_owned(), kiln_seams::ci_provider::ConfigScope::Environment { name: env.to_owned() })
+        }
+        _ => return Ok(None),
+    };
+    let Some(repo) = hub.store.repos().await.map_err(internal)?.into_iter().find(|r| r.id == repo_id) else {
+        return Ok(None);
+    };
+    if !super::providers::github_actions_enabled(hub, &repo).await {
+        return Ok(None);
+    }
+    Ok(Some((repo, cfg_scope)))
+}
+
 /// `/api/ci/secrets…` and `/api/ci/variables…`, behind the console's auth. Reads never carry a
 /// secret's value.
-pub async fn route(hub: &Hub, method: &http::Method, rest: &[&str], q: &std::collections::HashMap<String, String>, body: kiln_http::Incoming) -> Result<crate::http::server::Response, super::Fail> {
+pub async fn route(hub: &std::sync::Arc<Hub>, method: &http::Method, rest: &[&str], q: &std::collections::HashMap<String, String>, body: kiln_http::Incoming) -> Result<crate::http::server::Response, super::Fail> {
+    use crate::http::server as srv;
+    use http::{Method, StatusCode};
+    let v = if matches!(*method, Method::PUT | Method::POST | Method::PATCH) {
+        srv::body_json(body, rules::MAX_SECRET * 2 + 1024).await.map_err(|e| fail(StatusCode::BAD_REQUEST, format!("{e:#}")))?
+    } else {
+        serde_json::Value::Null
+    };
+    route_value(hub, method, rest, q, v).await
+}
+
+/// [`route`] with the JSON body already read (used by `ci::api::outside` so federated GitHub
+/// Actions secrets/variables calls run off the router stack).
+pub async fn route_value(hub: &std::sync::Arc<Hub>, method: &http::Method, rest: &[&str], q: &std::collections::HashMap<String, String>, body: serde_json::Value) -> Result<crate::http::server::Response, super::Fail> {
     use crate::http::server as srv;
     use http::{Method, StatusCode};
     let internal = |e: anyhow::Error| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}"));
+    let want_provider = q.get("provider").map(String::as_str).filter(|s| !s.is_empty());
     match (method, rest) {
         (&Method::GET, ["secrets"]) => {
             let (scope, text) = scope_of(hub, q).await?;
-            let list = list(hub, &scope).await.map_err(internal)?;
-            Ok(srv::json(StatusCode::OK, &serde_json::json!({ "scope": text, "secrets": list })))
+            let target = provider_config_target(hub, &scope).await?;
+            let (use_kiln, use_gha) = match (&target, want_provider) {
+                (Some((repo, _)), Some(p)) => (p == super::providers::KILN && super::providers::kiln_runs(hub, repo).await, p == super::providers::GITHUB_ACTIONS),
+                (Some((repo, _)), None) => (super::providers::kiln_runs(hub, repo).await, true),
+                (None, _) => (true, false),
+            };
+            let mut out: Vec<serde_json::Value> = if use_kiln {
+                list(hub, &scope)
+                    .await
+                    .map_err(internal)?
+                    .into_iter()
+                    .map(|m| serde_json::to_value(m).unwrap_or(serde_json::Value::Null))
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            if use_gha
+                && let Some((repo, cfg_scope)) = target
+            {
+                let mut seen: std::collections::HashSet<String> = out.iter().filter_map(|v| v.get("name").and_then(serde_json::Value::as_str).map(str::to_ascii_uppercase)).collect();
+                for m in super::providers::list_secrets(hub, &repo, cfg_scope).await? {
+                    let up = m.name.to_ascii_uppercase();
+                    if seen.insert(up) {
+                        out.push(serde_json::json!({ "name": m.name, "updated_at": m.updated_at, "last_used_at": serde_json::Value::Null, "broker": serde_json::Value::Null, "provider": super::providers::GITHUB_ACTIONS }));
+                    }
+                }
+            }
+            Ok(srv::json(StatusCode::OK, &serde_json::json!({ "scope": text, "secrets": out })))
         }
         (&Method::POST, ["secrets", "rotate"]) => {
             let n = rotate(hub).await.map_err(internal)?;
@@ -656,14 +715,30 @@ pub async fn route(hub: &Hub, method: &http::Method, rest: &[&str], q: &std::col
         }
         (&Method::PUT, ["secrets", name]) => {
             let (scope, text) = scope_of(hub, q).await?;
-            let v: SecretBody = srv::body_json(body, rules::MAX_SECRET * 2 + 1024).await.map_err(|e| fail(StatusCode::BAD_REQUEST, format!("{e:#}")))?;
+            let v: SecretBody = serde_json::from_value(body).map_err(|e| fail(StatusCode::BAD_REQUEST, format!("{e:#}")))?;
+            let target = provider_config_target(hub, &scope).await?;
+            let (use_kiln, use_gha) = match (&target, want_provider) {
+                (Some((_, _)), Some(p)) => (p == super::providers::KILN, p == super::providers::GITHUB_ACTIONS),
+                (Some((repo, _)), None) => (super::providers::kiln_runs(hub, repo).await, true),
+                (None, _) => (true, false),
+            };
             let detail = match (&v.value, &v.from) {
                 (Some(value), None) => {
-                    set(hub, &scope, name, value, "admin").await.map_err(|e| fail(StatusCode::UNPROCESSABLE_ENTITY, e))?;
+                    if use_gha
+                        && let Some((repo, cfg_scope)) = target
+                    {
+                        super::providers::set_secret(hub, &repo, cfg_scope, name, value).await?;
+                    }
+                    if use_kiln {
+                        set(hub, &scope, name, value, "admin").await.map_err(|e| fail(StatusCode::UNPROCESSABLE_ENTITY, e))?;
+                    }
                     format!("{} in {text}", name.to_ascii_uppercase())
                 }
                 // W09-R08: brokered, its value made at leg start.
                 (None, Some(from)) => {
+                    if !use_kiln {
+                        return Err(fail(StatusCode::BAD_REQUEST, "brokered secrets (`from`) are only supported on KilnCI"));
+                    }
                     set_brokered(hub, &scope, name, from, "admin").await.map_err(|e| fail(StatusCode::UNPROCESSABLE_ENTITY, e))?;
                     format!("{} in {text}, from {}", name.to_ascii_uppercase(), from.trim())
                 }
@@ -674,7 +749,26 @@ pub async fn route(hub: &Hub, method: &http::Method, rest: &[&str], q: &std::col
         }
         (&Method::DELETE, ["secrets", name]) => {
             let (scope, text) = scope_of(hub, q).await?;
-            if !delete(hub, &scope, name).await.map_err(internal)? {
+            let target = provider_config_target(hub, &scope).await?;
+            let (use_kiln, use_gha) = match (&target, want_provider) {
+                (Some((_, _)), Some(p)) => (p == super::providers::KILN, p == super::providers::GITHUB_ACTIONS),
+                (Some((repo, _)), None) => (super::providers::kiln_runs(hub, repo).await, true),
+                (None, _) => (true, false),
+            };
+            let mut deleted = false;
+            if use_kiln {
+                deleted |= delete(hub, &scope, name).await.map_err(internal)?;
+            }
+            if use_gha
+                && let Some((repo, cfg_scope)) = target
+            {
+                match super::providers::delete_secret(hub, &repo, cfg_scope, name).await {
+                    Ok(()) => deleted = true,
+                    Err((StatusCode::NOT_FOUND, _)) if deleted => {}
+                    Err(e) => return Err(e),
+                }
+            }
+            if !deleted {
                 return Err(fail(StatusCode::NOT_FOUND, format!("no secret {} in {text}", name.to_ascii_uppercase())));
             }
             hub.store.audit("admin".into(), "ci.secret.delete".into(), format!("{} in {text}", name.to_ascii_uppercase())).await;
@@ -682,19 +776,77 @@ pub async fn route(hub: &Hub, method: &http::Method, rest: &[&str], q: &std::col
         }
         (&Method::GET, ["variables"]) => {
             let (scope, text) = scope_of(hub, q).await?;
-            let list = list_vars(hub, &scope).await.map_err(internal)?;
-            Ok(srv::json(StatusCode::OK, &serde_json::json!({ "scope": text, "variables": list })))
+            let target = provider_config_target(hub, &scope).await?;
+            let (use_kiln, use_gha) = match (&target, want_provider) {
+                (Some((repo, _)), Some(p)) => (p == super::providers::KILN && super::providers::kiln_runs(hub, repo).await, p == super::providers::GITHUB_ACTIONS),
+                (Some((repo, _)), None) => (super::providers::kiln_runs(hub, repo).await, true),
+                (None, _) => (true, false),
+            };
+            let mut out: Vec<serde_json::Value> = if use_kiln {
+                list_vars(hub, &scope)
+                    .await
+                    .map_err(internal)?
+                    .into_iter()
+                    .map(|v| serde_json::json!({ "name": v.name, "value": v.value, "updated_at": v.updated_at }))
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            if use_gha
+                && let Some((repo, cfg_scope)) = target
+            {
+                let mut seen: std::collections::HashSet<String> = out.iter().filter_map(|v| v.get("name").and_then(serde_json::Value::as_str).map(str::to_ascii_uppercase)).collect();
+                for v in super::providers::list_variables(hub, &repo, cfg_scope).await? {
+                    let up = v.name.to_ascii_uppercase();
+                    if seen.insert(up) {
+                        out.push(serde_json::json!({ "name": v.name, "value": v.value, "updated_at": v.updated_at, "provider": super::providers::GITHUB_ACTIONS }));
+                    }
+                }
+            }
+            Ok(srv::json(StatusCode::OK, &serde_json::json!({ "scope": text, "variables": out })))
         }
         (&Method::PUT, ["variables", name]) => {
             let (scope, text) = scope_of(hub, q).await?;
-            let v: Value = srv::body_json(body, rules::MAX_VARIABLE * 2 + 1024).await.map_err(|e| fail(StatusCode::BAD_REQUEST, format!("{e:#}")))?;
-            set_var(hub, &scope, name, &v.value, "admin").await.map_err(|e| fail(StatusCode::UNPROCESSABLE_ENTITY, e))?;
+            let v: Value = serde_json::from_value(body).map_err(|e| fail(StatusCode::BAD_REQUEST, format!("{e:#}")))?;
+            let target = provider_config_target(hub, &scope).await?;
+            let (use_kiln, use_gha) = match (&target, want_provider) {
+                (Some((_, _)), Some(p)) => (p == super::providers::KILN, p == super::providers::GITHUB_ACTIONS),
+                (Some((repo, _)), None) => (super::providers::kiln_runs(hub, repo).await, true),
+                (None, _) => (true, false),
+            };
+            if use_gha
+                && let Some((repo, cfg_scope)) = target
+            {
+                super::providers::set_variable(hub, &repo, cfg_scope, name, &v.value).await?;
+            }
+            if use_kiln {
+                set_var(hub, &scope, name, &v.value, "admin").await.map_err(|e| fail(StatusCode::UNPROCESSABLE_ENTITY, e))?;
+            }
             hub.store.audit("admin".into(), "ci.variable.set".into(), format!("{} in {text}", name.to_ascii_uppercase())).await;
             Ok(srv::status(StatusCode::NO_CONTENT))
         }
         (&Method::DELETE, ["variables", name]) => {
             let (scope, text) = scope_of(hub, q).await?;
-            if !delete_var(hub, &scope, name).await.map_err(internal)? {
+            let target = provider_config_target(hub, &scope).await?;
+            let (use_kiln, use_gha) = match (&target, want_provider) {
+                (Some((_, _)), Some(p)) => (p == super::providers::KILN, p == super::providers::GITHUB_ACTIONS),
+                (Some((repo, _)), None) => (super::providers::kiln_runs(hub, repo).await, true),
+                (None, _) => (true, false),
+            };
+            let mut deleted = false;
+            if use_kiln {
+                deleted |= delete_var(hub, &scope, name).await.map_err(internal)?;
+            }
+            if use_gha
+                && let Some((repo, cfg_scope)) = target
+            {
+                match super::providers::delete_variable(hub, &repo, cfg_scope, name).await {
+                    Ok(()) => deleted = true,
+                    Err((StatusCode::NOT_FOUND, _)) if deleted => {}
+                    Err(e) => return Err(e),
+                }
+            }
+            if !deleted {
                 return Err(fail(StatusCode::NOT_FOUND, format!("no variable {} in {text}", name.to_ascii_uppercase())));
             }
             hub.store.audit("admin".into(), "ci.variable.delete".into(), format!("{} in {text}", name.to_ascii_uppercase())).await;

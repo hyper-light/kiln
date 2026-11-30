@@ -83,9 +83,9 @@ pub async fn webhook(hub: &Arc<Hub>, req: Request) -> Result<Response, Fail> {
     Ok(srv::status(StatusCode::ACCEPTED))
 }
 
-/// A commit's v2 runs, each rerun on its own: sought on `runs_repo_sha` rather than found among every
-/// v2 run of the repository on `runs_lane` (the DB query audit, 2026-11-06).
-const RUNS_OF: &str = "SELECT id FROM runs INDEXED BY runs_repo_sha WHERE repo_id = ?1 AND sha = ?2 AND workflow_id IS NOT NULL";
+/// A commit's v2 KilnCI runs, each rerun on its own: sought on `runs_repo_sha` rather than found among every
+/// v2 run of the repository on `runs_lane` (the DB query audit, 2026-11-06; AD-4 excludes external providers).
+const RUNS_OF: &str = "SELECT id FROM runs INDEXED BY runs_repo_sha WHERE repo_id = ?1 AND sha = ?2 AND workflow_id IS NOT NULL AND provider = 'kiln'";
 
 /// KilnCI's runs of GitHub's repository `full` at `sha`.
 async fn runs_of(hub: &Hub, full: &str, sha: &str) -> Vec<String> {
@@ -118,12 +118,13 @@ fn manifest(hub: &Hub) -> Value {
         "callback_urls": [format!("{base}/api/auth/github/callback")],
         "public": false,
         // `administration`: release repositories made in an organization (docs/deploy-api.md §7).
+        // `secrets`, `actions_variables`, `environments`, `deployment_review`: AD-4 GitHub Actions REST 2026-03-10 parity.
         "default_permissions": {
             "checks": "write", "statuses": "write", "contents": "write", "pull_requests": "write", "issues": "write",
             "actions": "write", "deployments": "write", "metadata": "read", "members": "read", "workflows": "write",
-            "administration": "write",
+            "administration": "write", "secrets": "write", "actions_variables": "write", "environments": "write",
         },
-        "default_events": ["push", "pull_request", "pull_request_review", "pull_request_review_comment", "issue_comment", "check_run", "check_suite", "create", "delete", "release", "workflow_run", "workflow_job"],
+        "default_events": ["push", "pull_request", "pull_request_review", "pull_request_review_comment", "issue_comment", "check_run", "check_suite", "create", "delete", "release", "workflow_run", "workflow_job", "deployment_review"],
     })
 }
 
@@ -163,7 +164,7 @@ pub async fn callback(hub: &Arc<Hub>, req: &Request) -> Result<Response, Fail> {
     // Asking GitHub needs no App yet: the code is the credential.
     let api = hub.cfg.ci.github.api_url.trim_end_matches('/').to_owned();
     let client = crate::http::client::github().map_err(fail)?;
-    let resp = client.request(Method::Post, &format!("{api}/app-manifests/{code}/conversions")).header("Accept", "application/vnd.github+json").header("User-Agent", "kiln").send().await.map_err(fail)?;
+    let resp = client.request(Method::Post, &format!("{api}/app-manifests/{code}/conversions")).header("Accept", "application/vnd.github+json").header("X-GitHub-Api-Version", github::API_VERSION).header("User-Agent", "kiln").send().await.map_err(fail)?;
     let status = resp.status();
     let made: Value = resp.json(1 << 20).await.map_err(fail)?;
     if status != 201 {
@@ -221,6 +222,24 @@ mod tests {
                 .await?;
             assert_eq!(got, ["a", "b", "c", "d", "h"].map(str::to_owned).into_iter().collect(), "v2 runs of acme/app at s: not e (another commit), f (v1), g (another repository)");
             assert!(plan.contains("runs_repo_sha") && !plan.contains("runs_lane"), "{plan}");
+            Ok(())
+        })
+    }
+
+    /// AD-4: GitHub App manifest requests `secrets: write`, `actions_variables: write`,
+    /// `environments: write`, and `deployment_review` webhook event.
+    #[test]
+    fn ad4_github_app_manifest_includes_2026_03_10_permissions_and_deployment_review() -> anyhow::Result<()> {
+        crate::rt::block_on(async {
+            let hub = crate::hub::tests::scratch_hub().await?;
+            let m = manifest(&hub);
+            assert_eq!(m.pointer("/default_permissions/secrets"), Some(&json!("write")));
+            assert_eq!(m.pointer("/default_permissions/actions_variables"), Some(&json!("write")));
+            assert_eq!(m.pointer("/default_permissions/environments"), Some(&json!("write")));
+            let events: Vec<&str> = m.pointer("/default_events").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).collect();
+            assert!(events.contains(&"deployment_review"), "missing deployment_review in {events:?}");
+            assert!(events.contains(&"workflow_run"));
+            assert!(events.contains(&"workflow_job"));
             Ok(())
         })
     }

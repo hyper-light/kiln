@@ -797,9 +797,11 @@ async fn used_by(hub: &Hub, repo: &Repo, path: &str, action: bool) -> (kiln_ci::
     (access, used)
 }
 
-/// Whether a workflow runs by hand: it has `workflow_dispatch` (kiln's `manual` reads as it).
+/// Whether a workflow runs by hand (Bugbash #5): `workflow_dispatch` (kiln's `manual` reads as
+/// it), or implicit manual dispatch for non-Kiln push/PR workflows via `matches_manual(..., true)`.
 fn runs_by_hand(l: Option<&crate::ci::load::Loaded>) -> bool {
-    l.and_then(|l| l.workflow.as_ref()).is_some_and(|w| w.on.iter().any(|t| t.event == "workflow_dispatch"))
+    let probe = kiln_ci::trigger::Event { name: "workflow_dispatch".into(), ..kiln_ci::trigger::Event::default() };
+    l.and_then(|l| l.workflow.as_ref()).is_some_and(|w| kiln_ci::trigger::matcher::matches_manual(w, &probe, true).is_ok())
 }
 
 /// A draft's pane (`draft=`, W29-R10): its file at the draft's head, its head's DRAFT mark, and
@@ -1157,8 +1159,15 @@ pub async fn act(hub: &Arc<Hub>, caller: &crate::authz::Caller, body: &Value) ->
             if verb == "ready" { crate::ci::pipeline_drafts::ready(hub, caller, &repo, &mut d).await? } else { crate::ci::pipeline_drafts::discard(hub, caller, &repo, &mut d).await? }
         }
         "run" => {
-            // kiln's update draft runs by the hand of whoever may submit to its repository (pl-7).
-            if let Some(d) = update_draft(hub, &repo.name, path, body).await? {
+            // Bugbash #9: explicit `run_draft: false` (or boolean `draft: false`) ALWAYS runs the
+            // published workflow without being shadowed by an open draft, while keeping string
+            // `draft?: string` for update/lock draft IDs and preserving backward-compat when omitted.
+            let explicit_draft = body.get("run_draft").and_then(Value::as_bool).or_else(|| body.get("draft").and_then(Value::as_bool));
+            // kiln's update draft runs by the hand of whoever may submit to its repository (pl-7),
+            // unless the caller explicitly asked to run the published workflow (`run_draft: false`).
+            if explicit_draft != Some(false)
+                && let Some(d) = update_draft(hub, &repo.name, path, body).await?
+            {
                 if !caller.can("diffs.submit", &scope) {
                     return Err((StatusCode::FORBIDDEN, format!("running kiln's update draft of {path} needs `diffs.submit` on {}", repo.name)));
                 }
@@ -1169,10 +1178,15 @@ pub async fn act(hub: &Arc<Hub>, caller: &crate::authz::Caller, body: &Value) ->
                 heard(&repo.name);
                 return Ok(srv::json(StatusCode::OK, &out));
             }
-            // The caller's draft of the file runs as their test; else the published workflow, by
-            // hand (W29-R14).
-            let (author, _) = crate::ci::diffs::author_of(&caller.name, Some(caller.kind));
-            let drafted = crate::ci::pipeline_drafts::open_for(hub, &repo.name, path, &author).await.map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")))?.is_some();
+            // The caller's draft of the file runs as their test (when `run_draft` is omitted or
+            // `true`); explicit `run_draft: false` runs the published workflow by hand (W29-R14).
+            let drafted = match explicit_draft {
+                Some(flag) => flag,
+                None => {
+                    let (author, _) = crate::ci::diffs::author_of(&caller.name, Some(caller.kind));
+                    crate::ci::pipeline_drafts::open_for(hub, &repo.name, path, &author).await.map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")))?.is_some()
+                }
+            };
             let mut ask = body.clone();
             if let Some(o) = ask.as_object_mut() {
                 o.insert("workflow".into(), Value::String(path.to_owned()));
@@ -1251,5 +1265,99 @@ mod tests {
         assert_eq!(together(&["succeeded".into(), "failed".into()]), (Some(Outcome::Failed), false));
         assert_eq!(together(&["succeeded".into(), "queued".into()]), (Some(Outcome::Passed), true));
         assert_eq!(together(&[]), (None, false));
+    }
+
+    /// Bugbash #9: `run_draft: false` (and boolean `draft: false`) ALWAYS runs the published
+    /// workflow without being shadowed by an open draft, while preserving string `draft?: string`
+    /// for update/lock draft lookup and backward-compat when `run_draft` is omitted.
+    #[test]
+    fn bugbash_09_run_draft_false_runs_published_workflow_without_draft_shadowing() -> anyhow::Result<()> {
+        use http_body_util::BodyExt as _;
+        use serde_json::json;
+        crate::rt::block_on(async {
+            let hub = crate::hub::tests::scratch_hub_with(|cfg| cfg.ci.enabled = true).await?;
+            crate::ci::dispatch::spawn(Arc::clone(&hub));
+            struct Stop(Arc<Hub>);
+            impl Drop for Stop {
+                fn drop(&mut self) {
+                    self.0.shutdown.cancel();
+                }
+            }
+            let _stop = Stop(Arc::clone(&hub));
+            let path = crate::ci::hosting::create(&hub, "acme/bb9-draft", "main", None).await?;
+            let bare = path.to_string_lossy().into_owned();
+            let dir = tempfile::tempdir()?;
+            let work = dir.path().join("work");
+            let w = work.to_string_lossy().into_owned();
+            let wf_path = ".github/workflows/ci.yml";
+            let wf_yaml = "name: CI\non: [push]\njobs:\n  build:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo published\n";
+            crate::gitops::run_git(&hub, &["init", "-q", "-b", "main", &w], crate::gitops::LS_REMOTE_TIMEOUT).await?;
+            std::fs::create_dir_all(work.join(".github/workflows"))?;
+            std::fs::write(work.join(wf_path), wf_yaml)?;
+            crate::gitops::run_git(&hub, &["-C", &w, "-c", "user.name=T", "-c", "user.email=t@x", "-c", "commit.gpgsign=false", "add", "."], crate::gitops::LS_REMOTE_TIMEOUT).await?;
+            crate::gitops::run_git(&hub, &["-C", &w, "-c", "user.name=T", "-c", "user.email=t@x", "-c", "commit.gpgsign=false", "commit", "-qm", "add ci"], crate::gitops::LS_REMOTE_TIMEOUT).await?;
+            crate::gitops::run_git(&hub, &["-C", &w, "push", "-q", &bare, "main"], crate::gitops::LS_REMOTE_TIMEOUT).await?;
+            let repo = hub
+                .store
+                .upsert_repo(Repo {
+                    id: crate::util::new_id(),
+                    name: "acme/bb9-draft".into(),
+                    clone_url: bare,
+                    branches: Vec::new(),
+                    poll_seconds: 60,
+                    enabled: true,
+                    created_at: crate::util::now_unix(),
+                    last_polled_at: None,
+                    last_error: None,
+                    mode: "native".into(),
+                    default_branch: Some("main".into()),
+                    mirror: None,
+                })
+                .await?;
+            let caller = crate::authz::Caller::owner();
+
+            // Open a draft owned by the caller for the exact same workflow path!
+            let (author, _) = crate::ci::diffs::author_of(&caller.name, Some(caller.kind));
+            let now = crate::util::now_unix();
+            let draft = crate::ci::pipeline_drafts::Draft {
+                id: crate::util::new_id(),
+                repo: repo.name.clone(),
+                path: wf_path.to_owned(),
+                author,
+                title: "broken draft".into(),
+                kind: "diff".into(),
+                branch: None,
+                head: None,
+                number: None,
+                name: None,
+                url: None,
+                change: Some("missing-change-id".into()),
+                state: "draft".into(),
+                created_at: now,
+                updated_at: now,
+            };
+            crate::ci::pipeline_drafts::put(&hub, &draft).await?;
+
+            // 1) Explicit `run_draft: false` bypasses the open draft and dispatches the published workflow!
+            let resp = act(&hub, &caller, &json!({ "repo": repo.name, "path": wf_path, "verb": "run", "run_draft": false }))
+                .await
+                .map_err(|(s, m)| anyhow::anyhow!("run_draft=false failed: {s}: {m}"))?;
+            assert_eq!(resp.status(), StatusCode::OK);
+            let v: Value = serde_json::from_slice(&resp.into_body().collect().await?.to_bytes())?;
+            assert_eq!(v.get("dispatched"), Some(&json!(true)));
+
+            // 2) Explicit boolean `draft: false` also runs the published workflow!
+            let resp2 = act(&hub, &caller, &json!({ "repo": repo.name, "path": wf_path, "verb": "run", "draft": false }))
+                .await
+                .map_err(|(s, m)| anyhow::anyhow!("draft=false failed: {s}: {m}"))?;
+            assert_eq!(resp2.status(), StatusCode::OK);
+
+            // 3) Omitted `run_draft` preserves legacy open-draft lookup (attempts to run the open draft,
+            // failing on its intentionally missing diff rather than silently bypassing it!).
+            let legacy = act(&hub, &caller, &json!({ "repo": repo.name, "path": wf_path, "verb": "run" })).await;
+            assert!(legacy.is_err(), "omitted run_draft should still target the caller's open draft");
+
+            Ok(())
+        })
     }
 }

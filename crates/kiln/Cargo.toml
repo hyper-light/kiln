@@ -168,6 +168,10 @@ crc32fast = "1.5.2"
 # cosign's encrypted key files (docs/ci.md W18-R02): scrypt, then NaCl's secretbox.
 scrypt = { version = "0.11", default-features = false }
 crypto_secretbox = "0.1"
+# LibSodium crypto_box_seal for GitHub Actions secrets (AD-4): BLAKE2b-192 nonce + HSalsa20 key derivation
+# paired with aws-lc-rs X25519 and crypto_secretbox XSalsa20-Poly1305 (both already in Cargo.lock).
+blake2 = "0.11.0"
+salsa20 = "0.10.2"
 # 9.1 at least: it refuses the streams that set off CVE-2026-111497 in the C decoder browsers
 # use (docs/http.md "The UI's files"; goal 8 of the browser protocol program, plan 01a1a832ebfd
 # step 5's deltas are Brotli too). The build-dependency below is the same version.

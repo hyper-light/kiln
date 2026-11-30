@@ -31,6 +31,9 @@ use crate::store::Repo;
 const B64URL: base64::engine::GeneralPurpose = base64::engine::general_purpose::URL_SAFE_NO_PAD;
 const B64: base64::engine::GeneralPurpose = base64::engine::general_purpose::STANDARD;
 
+/// Unified GitHub REST API version across all kiln GitHub clients (AD-4).
+pub const API_VERSION: &str = "2026-03-10";
+
 /// The App.
 pub struct App {
     pub id: u64,
@@ -193,7 +196,7 @@ impl App {
     pub async fn call(&self, method: Method, path: &str, auth: Auth<'_>, body: Option<&Value>) -> anyhow::Result<(u16, Value)> {
         let client = crate::http::client::github()?;
         let url = if path.starts_with("http://") || path.starts_with("https://") { path.to_owned() } else { format!("{}{path}", self.api) };
-        let mut req = client.request(method, &url).header("Accept", "application/vnd.github+json").header("X-GitHub-Api-Version", "2022-11-28").header("User-Agent", "kiln").timeout(Duration::from_secs(30));
+        let mut req = client.request(method, &url).header("Accept", "application/vnd.github+json").header("X-GitHub-Api-Version", API_VERSION).header("User-Agent", "kiln").timeout(Duration::from_secs(30));
         req = match auth {
             Auth::App => req.bearer(&self.jwt()?),
             Auth::Token(t) => req.bearer(t),
@@ -214,7 +217,7 @@ impl App {
     pub async fn get_if(&self, path: &str, token: &str, etag: Option<&str>) -> anyhow::Result<(u16, Option<String>, Value)> {
         let client = crate::http::client::github()?;
         let url = if path.starts_with("http://") || path.starts_with("https://") { path.to_owned() } else { format!("{}{path}", self.api) };
-        let req = client.request(Method::Get, &url).header("Accept", "application/vnd.github+json").header("X-GitHub-Api-Version", "2022-11-28").header("User-Agent", "kiln").bearer(token);
+        let req = client.request(Method::Get, &url).header("Accept", "application/vnd.github+json").header("X-GitHub-Api-Version", API_VERSION).header("User-Agent", "kiln").bearer(token);
         super::mirror::send_if(req, etag).await.with_context(|| format!("GitHub: {url}"))
     }
 
@@ -696,8 +699,10 @@ pub async fn report(hub: &Hub, run_id: &str) -> anyhow::Result<()> {
         .store
         .call(move |c| {
             // A draft's run, by its author's hand, reports nothing to its change (docs/ci.md W29-R14).
+            // AD-4: only KilnCI runs (`provider = 'kiln'`) post Check Runs — never duplicate Check Runs
+            // for GitHub Actions' own runs.
             Ok(c.query_row(
-                "SELECT repo_id, sha, pipeline, COALESCE(run_name, pipeline), status, conclusion, workflow_id, attempt FROM runs WHERE id = ?1 AND draft IS NULL",
+                "SELECT repo_id, sha, pipeline, COALESCE(run_name, pipeline), status, conclusion, workflow_id, attempt FROM runs WHERE id = ?1 AND draft IS NULL AND provider = 'kiln'",
                 [&id],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?)),
             )
@@ -994,6 +999,54 @@ mod tests {
             assert_eq!(fake.sent("PATCH", "/repos/acme/kit/git/refs/tags/v1").first().and_then(|b| b.get("sha")), Some(&json!(sha)));
             let release = fake.sent("POST", "/repos/acme/kit/releases");
             assert_eq!(release.first().map(|b| (b.get("tag_name"), b.get("prerelease"))), Some((Some(&json!("v1.1.0")), Some(&json!(false)))), "{release:?}");
+            Ok(())
+        })
+    }
+
+    /// AD-4: `report()` filters `AND provider = 'kiln'` so GitHub Actions' own runs never generate
+    /// duplicate Check Runs back on GitHub.
+    #[test]
+    fn ad4_report_skips_github_actions_runs_zero_duplicate_check_runs() -> anyhow::Result<()> {
+        crate::rt::block_on(async {
+            let hub = crate::hub::tests::scratch_hub().await?;
+            let repo = hub
+                .store
+                .upsert_repo(Repo {
+                    id: "r-gha-chk".into(),
+                    name: "acme/app".into(),
+                    clone_url: "https://github.com/acme/app.git".into(),
+                    branches: vec![],
+                    poll_seconds: 60,
+                    enabled: true,
+                    created_at: 0,
+                    last_polled_at: None,
+                    last_error: None,
+                    mode: "upstream".into(),
+                    default_branch: None,
+                    mirror: None,
+                })
+                .await?;
+            let rid = repo.id.clone();
+            hub.store
+                .call(move |c| {
+                    c.execute(
+                        "INSERT INTO runs (id, repo_id, number, pipeline, event, branch, sha, status, created_at, workflow_id, provider, external_id)
+                         VALUES ('gha-run-1', ?1, 1, 'CI', 'push', 'main', 'deadbeef', 'completed', 100, '.github/workflows/ci.yml', 'github-actions', '9999')",
+                        [&rid],
+                    )?;
+                    Ok(())
+                })
+                .await?;
+            // Install a dummy App pointing at an unreachable endpoint: if `report` attempted any
+            // GitHub API call for a `github-actions` run, it would fail!
+            let kp = KeyPair::generate(aws_lc_rs::rsa::KeySize::Rsa2048).map_err(|_| anyhow!("keygen"))?;
+            let der = aws_lc_rs::encoding::AsDer::<aws_lc_rs::encoding::Pkcs8V1Der>::as_der(&kp).map_err(|_| anyhow!("der"))?;
+            let pem = format!("-----BEGIN PRIVATE KEY-----\n{}\n-----END PRIVATE KEY-----\n", B64.encode(der.as_ref()));
+            keep(&hub, &json!({ "id": 77, "pem": pem, "slug": "kiln-test" })).await?;
+            report(&hub, "gha-run-1").await?;
+            let checks: i64 = hub.store.read(|c| Ok(c.query_row("SELECT COUNT(*) FROM github_checks", [], |r| r.get(0))?)).await?;
+            assert_eq!(checks, 0, "GHA runs must produce 0 duplicate Check Runs");
+            forget();
             Ok(())
         })
     }

@@ -432,7 +432,7 @@ pub async fn graph_json(store: &crate::store::Store, id: &str, attempt: Option<i
 }
 
 /// `GET /api/ci/runs/:id/annotations`, `/summary`, `/artifacts`.
-pub async fn part(hub: &Hub, id: &str, which: &str, q: &HashMap<String, String>) -> Result<Response, Fail> {
+pub async fn part(hub: &std::sync::Arc<Hub>, id: &str, which: &str, q: &HashMap<String, String>) -> Result<Response, Fail> {
     run_json(&hub.store, id).await?;
     // Another provider's run (W23-R01): its artifacts, from the provider.
     if which == "artifacts"
@@ -498,23 +498,54 @@ fn lock_annotations(warnings: Option<&str>) -> Vec<Value> {
 }
 
 /// `GET /api/ci/runs/:id/pending`: the deployments a run waits for a review of, whichever provider.
-pub async fn pending(hub: &Hub, id: &str) -> Result<Response, Fail> {
+pub async fn pending(hub: &std::sync::Arc<Hub>, id: &str) -> Result<Response, Fail> {
+    pending_as(hub, id, None).await
+}
+
+/// [`pending`] evaluated with the authenticated `caller` so providers report `can_approve` accurately.
+pub async fn pending_as(hub: &std::sync::Arc<Hub>, id: &str, caller: Option<&crate::authz::Caller>) -> Result<Response, Fail> {
     run_json(&hub.store, id).await?;
     if let Some((repo, provider, ext)) = super::providers::of_run(hub, id).await.map_err(internal)? {
-        let list = super::providers::pending(hub, &repo, &provider, &ext).await?;
+        let list = super::providers::pending(hub, &repo, &provider, &ext, caller).await?;
         return Ok(srv::json(StatusCode::OK, &json!({ "provider": provider, "pending": list })));
     }
     let list: Vec<Value> = super::environments::waiting(hub, id).await.map_err(internal)?.into_iter().map(|e| json!({ "environment": e })).collect();
     Ok(srv::json(StatusCode::OK, &json!({ "provider": super::providers::KILN, "pending": list })))
 }
 
-/// `GET /api/ci/runs/:id/artifacts/:artifact/download`: an artifact's archive, whichever provider
-/// (KilnCI's: a short-lived link to its blob).
-pub async fn download(hub: &Hub, id: &str, artifact: &str) -> Result<Response, Fail> {
+/// `GET /api/ci/runs/:id/artifacts/:artifact/download`: an artifact's archive, streamed with
+/// bounded memory for external providers (zero multi-GiB RAM buffering, AD-4) or via short-lived
+/// blob redirect for KilnCI.
+pub async fn download(hub: &std::sync::Arc<Hub>, id: &str, artifact: &str) -> Result<Response, Fail> {
     run_json(&hub.store, id).await?;
     if let Some((repo, provider, ext)) = super::providers::of_run(hub, id).await.map_err(internal)? {
-        let bytes = super::providers::artifact(hub, &repo, &provider, &ext, artifact).await?;
-        return Ok(srv::response(StatusCode::OK, "application/zip", srv::full(bytes)));
+        let mut stream = super::providers::download_artifact(hub, &repo, &provider, &ext, artifact).await?;
+        let content_type = stream.content_type().unwrap_or("application/zip").to_owned();
+        let content_len = stream.size_hint();
+        let (tx, rx) = crate::memory::queue::places::<crate::blobs::io::StreamChunk>(&crate::memory::owners::CHANNELS, 4);
+        crate::rt::spawn(async move {
+            loop {
+                match stream.next_chunk(kiln_seams::ci_provider::CHUNK_MAX).await {
+                    Ok(Some(chunk)) => {
+                        if tx.send(crate::blobs::io::StreamChunk(Ok(bytes::Bytes::from(chunk)))).await.is_err() {
+                            break;
+                        }
+                    }
+                    Ok(None) => break,
+                    Err(e) => {
+                        let _ = tx.send(crate::blobs::io::StreamChunk(Err(std::io::Error::other(e.to_string())))).await;
+                        break;
+                    }
+                }
+            }
+        });
+        let frames = futures::StreamExt::map(rx, |crate::blobs::io::StreamChunk(res)| res.map(http_body::Frame::data));
+        let body = http_body_util::BodyExt::boxed(http_body_util::StreamBody::new(frames));
+        let mut resp = srv::response(StatusCode::OK, &content_type, body);
+        if let Some(len) = content_len {
+            resp = srv::with_header(resp, http::header::CONTENT_LENGTH, &len.to_string());
+        }
+        return Ok(resp);
     }
     let (run, aid) = (id.to_owned(), artifact.parse::<i64>().map_err(|_| (StatusCode::NOT_FOUND, "no such artifact".to_owned()))?);
     let found: Option<(bool, Option<i64>)> = hub
@@ -533,12 +564,39 @@ pub async fn download(hub: &Hub, id: &str, artifact: &str) -> Result<Response, F
     }
 }
 
+/// `DELETE /api/ci/runs/:id/artifacts/:artifact` (AD-4): deletes a run's artifact on its provider
+/// or in KilnCI.
+pub async fn delete_artifact(hub: &std::sync::Arc<Hub>, id: &str, artifact: &str, by: &str) -> Result<Response, Fail> {
+    run_json(&hub.store, id).await?;
+    if let Some((repo, provider, ext)) = super::providers::of_run(hub, id).await.map_err(internal)? {
+        super::providers::delete_artifact(hub, &repo, &provider, &ext, artifact).await?;
+        hub.store.audit(by.to_owned(), "ci.artifact.delete".into(), format!("{provider} run {id} artifact {artifact}")).await;
+        return Ok(srv::status(StatusCode::NO_CONTENT));
+    }
+    let (run, aid) = (id.to_owned(), artifact.parse::<i64>().map_err(|_| (StatusCode::NOT_FOUND, "no such artifact".to_owned()))?);
+    let deleted = hub
+        .store
+        .call(move |c| Ok(c.execute("DELETE FROM ci_artifacts WHERE id = ?1 AND run_id = ?2", params![aid, run])?))
+        .await
+        .map_err(internal)?;
+    if deleted == 0 {
+        return Err(missing("no such artifact"));
+    }
+    hub.store.audit(by.to_owned(), "ci.artifact.delete".into(), format!("run {id} artifact {aid}")).await;
+    Ok(srv::status(StatusCode::NO_CONTENT))
+}
+
 /// `POST /api/ci/runs/:id/cancel`.
 pub async fn cancel(hub: &Hub, id: &str) -> Result<Response, Fail> {
+    cancel_with(hub, id, false).await
+}
+
+/// `POST /api/ci/runs/:id/cancel { force?: true }` (AD-4): cancels or force-cancels a run.
+pub async fn cancel_with(hub: &Hub, id: &str, force: bool) -> Result<Response, Fail> {
     run_json(&hub.store, id).await?;
-    // Another provider's run (W23): its provider cancels it.
+    // Another provider's run (W23 / AD-4): its provider cancels (or force-cancels) it.
     if let Some((repo, provider, ext)) = super::providers::of_run(hub, id).await.map_err(internal)? {
-        let v = super::providers::cancel(hub, &repo, &provider, &ext).await?;
+        let v = super::providers::cancel(hub, &repo, &provider, &ext, force).await?;
         return Ok(srv::json(StatusCode::ACCEPTED, &v));
     }
     hub.cancel_run(id, "cancelled from the API").await.map_err(internal)?;
@@ -555,10 +613,12 @@ pub async fn rerun(hub: &std::sync::Arc<Hub>, id: &str, body: &Value, by: &str, 
 /// W29-R25: draft writes use the authenticated principal; a webhook's actor name is no grant.
 pub async fn rerun_as(hub: &std::sync::Arc<Hub>, id: &str, body: &Value, caller: Option<&crate::authz::Caller>, by: &str, agent: Option<&str>) -> Result<Response, Fail> {
     use super::dispatch::RerunMode;
-    // Another provider's run (W23): its provider reruns it.
+    let debug = body.get("debug").or_else(|| body.get("enable_debug_logging")).and_then(Value::as_bool).unwrap_or(false);
+    // Another provider's run (W23 / AD-4): its provider reruns it, mapping `jobs.key` -> external id
+    // and forwarding `enable_debug_logging`.
     if let Some((repo, provider, ext)) = super::providers::of_run(hub, id).await.map_err(internal)? {
         let mode = body.get("mode").and_then(Value::as_str).unwrap_or("all");
-        let v = super::providers::rerun(hub, &repo, &provider, &ext, mode, body.get("job").and_then(Value::as_str)).await?;
+        let v = super::providers::rerun(hub, &repo, &provider, &ext, mode, body.get("job").and_then(Value::as_str), debug).await?;
         return Ok(srv::json(StatusCode::CREATED, &v));
     }
     let mode = match body.get("mode").and_then(Value::as_str).unwrap_or("all") {
@@ -581,7 +641,6 @@ pub async fn rerun_as(hub: &std::sync::Arc<Hub>, id: &str, body: &Value, caller:
     if !hub.ci.enabled() {
         return Err((StatusCode::CONFLICT, "the CI engine is off ([ci] enabled)".to_owned()));
     }
-    let debug = body.get("debug").and_then(Value::as_bool).unwrap_or(false);
     // "Re-run and keep if it fails" (W17-R02): `keep_failed: true` (30 minutes) or minutes.
     let keep_failed = match body.get("keep_failed") {
         Some(Value::Bool(true)) => Some(30),
@@ -792,15 +851,16 @@ pub async fn exec(hub: &std::sync::Arc<Hub>, id: &str, body: &Value, caller: Opt
     Ok(srv::json(StatusCode::OK, &json!({ "output": output, "exit_code": code, "timed_out": timed_out, "truncated": truncated })))
 }
 
-/// `GET /api/ci/legs/:id/logs?step=&from=`: from byte `from` on, for a follower.
-pub async fn logs(hub: &Hub, id: &str, q: &HashMap<String, String>) -> Result<Response, Fail> {
-    let step = q.get("step").and_then(|v| v.parse().ok()).unwrap_or(0);
+/// `GET /api/ci/legs/:id/logs?step=&from=`: from byte `from` on, for a follower (AD-4: parses
+/// GitHub Actions `##[group]` step slices when `?step=` is requested).
+pub async fn logs(hub: &std::sync::Arc<Hub>, id: &str, q: &HashMap<String, String>) -> Result<Response, Fail> {
+    let step_opt: Option<usize> = q.get("step").and_then(|v| v.parse().ok());
+    let step: u32 = step_opt.and_then(|s| u32::try_from(s).ok()).unwrap_or(0);
     let from: usize = q.get("from").and_then(|v| v.parse().ok()).unwrap_or(0);
-    // Another provider's leg (W23): its log, read from the provider.
+    // Another provider's leg (W23 / AD-4): its per-step parsed log slice, read from the provider.
     if let Some((repo, provider, run, job)) = super::providers::of_leg(hub, id).await.map_err(internal)? {
-        let text = super::providers::logs(hub, &repo, &provider, &run, &job).await?;
-        let data = text.into_bytes();
-        let data = if from == 0 { data } else { data.get(from..).map(<[u8]>::to_vec).unwrap_or_default() };
+        let slice = super::providers::step_log_slice(hub, &repo, &provider, &run, &job, step_opt).await?;
+        let data = if from == 0 { slice.bytes } else { slice.bytes.get(from..).map(<[u8]>::to_vec).unwrap_or_default() };
         return Ok(srv::response(StatusCode::OK, "text/plain; charset=utf-8", srv::full(data)));
     }
     let mut data = hub.logs.read(id, step).await;
@@ -827,29 +887,71 @@ pub async fn routing(hub: &Hub, id: &str) -> Result<Response, Fail> {
     Ok(srv::json(StatusCode::OK, &v))
 }
 
-/// `GET /api/ci/repos/:repo/caches`, and `DELETE …/caches/:id`.
-pub async fn caches(hub: &Hub, repo: &str, delete: Option<&str>) -> Result<Response, Fail> {
+/// `GET /api/ci/repos/:repo/caches`, and `DELETE …/caches/:id` (AD-4: federates with GitHub
+/// Actions caches list / usage / delete when enabled for the repository).
+pub async fn caches(hub: &std::sync::Arc<Hub>, repo: &str, delete: Option<&str>) -> Result<Response, Fail> {
     let r = hub.store.repos().await.map_err(internal)?.into_iter().find(|r| r.id == repo || r.name == repo).ok_or_else(|| missing(format!("no repository `{repo}`")))?;
-    let repo_id = r.id;
+    let gha = super::providers::github_actions_enabled(hub, &r).await;
+    let kiln = super::providers::kiln_runs(hub, &r).await;
+    let repo_id = r.id.clone();
     if let Some(id) = delete {
-        let Ok(id) = id.parse::<i64>() else { return Err(missing("no such cache")) };
-        let n = hub.store.call(move |c| Ok(c.execute("DELETE FROM ci_caches WHERE id = ?1 AND repo_id = ?2", params![id, repo_id])?)).await.map_err(internal)?;
-        return if n > 0 { Ok(srv::status(StatusCode::NO_CONTENT)) } else { Err(missing("no such cache")) };
+        if kiln
+            && let Ok(num_id) = id.parse::<i64>()
+        {
+            let rid = repo_id.clone();
+            let n = hub.store.call(move |c| Ok(c.execute("DELETE FROM ci_caches WHERE id = ?1 AND repo_id = ?2", params![num_id, rid])?)).await.map_err(internal)?;
+            if n > 0 {
+                return Ok(srv::status(StatusCode::NO_CONTENT));
+            }
+        }
+        if gha {
+            super::providers::delete_cache(hub, &r, id).await?;
+            return Ok(srv::status(StatusCode::NO_CONTENT));
+        }
+        return Err(missing("no such cache"));
     }
-    let rows = hub
-        .store
-        .read(move |c| {
-            let mut st = c.prepare("SELECT id, scope, key, version, size, created_at, last_used_at, object IS NOT NULL FROM ci_caches WHERE repo_id = ?1 ORDER BY COALESCE(last_used_at, created_at) DESC")?;
-            let rows = st.query_map([&repo_id], |r| {
-                Ok(json!({ "id": r.get::<_, i64>(0)?, "ref": r.get::<_, String>(1)?, "key": r.get::<_, String>(2)?, "version": r.get::<_, String>(3)?, "size_in_bytes": r.get::<_, Option<i64>>(4)?,
-                           "created_at": r.get::<_, i64>(5)?, "last_accessed_at": r.get::<_, Option<i64>>(6)?, "ready": r.get::<_, bool>(7)? }))
-            })?;
-            Ok(rows.collect::<Result<Vec<_>, _>>()?)
-        })
-        .await
-        .map_err(internal)?;
-    let total: i64 = rows.iter().filter_map(|c| c.get("size_in_bytes").and_then(Value::as_i64)).sum();
-    Ok(srv::json(StatusCode::OK, &json!({ "total_count": rows.len(), "total_size_in_bytes": total, "caches": rows })))
+
+    let mut rows: Vec<Value> = if kiln {
+        hub.store
+            .read(move |c| {
+                let mut st = c.prepare("SELECT id, scope, key, version, size, created_at, last_used_at, object IS NOT NULL FROM ci_caches WHERE repo_id = ?1 ORDER BY COALESCE(last_used_at, created_at) DESC")?;
+                let rows = st.query_map([&repo_id], |r| {
+                    Ok(json!({ "id": r.get::<_, i64>(0)?, "ref": r.get::<_, String>(1)?, "key": r.get::<_, String>(2)?, "version": r.get::<_, String>(3)?, "size_in_bytes": r.get::<_, Option<i64>>(4)?,
+                               "created_at": r.get::<_, i64>(5)?, "last_accessed_at": r.get::<_, Option<i64>>(6)?, "ready": r.get::<_, bool>(7)?, "provider": super::providers::KILN }))
+                })?;
+                Ok(rows.collect::<Result<Vec<_>, _>>()?)
+            })
+            .await
+            .map_err(internal)?
+    } else {
+        Vec::new()
+    };
+
+    let mut total_size: i64 = rows.iter().filter_map(|c| c.get("size_in_bytes").and_then(Value::as_i64)).sum();
+    if gha {
+        let (gha_list, usage) = super::providers::list_caches(hub, &r).await?;
+        let mut gha_sum: i64 = 0;
+        for c in gha_list {
+            let size_i = i64::try_from(c.size_bytes).unwrap_or(i64::MAX);
+            gha_sum = gha_sum.saturating_add(size_i);
+            let id_val = c.external_id.parse::<i64>().map_or_else(|_| Value::String(c.external_id.clone()), Value::from);
+            rows.push(json!({
+                "id": id_val,
+                "ref": c.git_ref,
+                "key": c.key,
+                "version": c.version,
+                "size_in_bytes": size_i,
+                "created_at": c.created_at,
+                "last_accessed_at": c.last_accessed_at,
+                "ready": true,
+                "provider": super::providers::GITHUB_ACTIONS,
+            }));
+        }
+        let gha_bytes = usage.map_or(gha_sum, |u| i64::try_from(u.active_caches_size_bytes).unwrap_or(gha_sum));
+        total_size = total_size.saturating_add(gha_bytes);
+    }
+
+    Ok(srv::json(StatusCode::OK, &json!({ "total_count": rows.len(), "total_size_in_bytes": total_size, "caches": rows })))
 }
 
 #[cfg(test)]
