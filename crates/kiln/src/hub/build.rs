@@ -243,18 +243,42 @@ mod tests {
     }
 
     /// Goal 9, plan 01a1a87b2cec step 3: walking a large queue in turns (`rt::Turns`) yields the
-    /// shard so concurrent tasks run between iterations instead of starving behind a single poll;
+    /// shard so a competing task on the same shard makes progress before the loop finishes;
     /// `Hub::scheduler_loop` has retired v1 `schedule_once` and keeps only v2 lifecycle checks.
     #[test]
     fn g9_s3_the_schedulers_queue_is_walked_in_turns() -> anyhow::Result<()> {
         crate::rt::block_on(async {
+            let (ran, stop) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicBool::new(false)));
+            let other = {
+                let (ran, stop) = (Arc::clone(&ran), Arc::clone(&stop));
+                crate::rt::spawn(async move {
+                    while !stop.load(Ordering::SeqCst) {
+                        ran.fetch_add(1, Ordering::SeqCst);
+                        hyper_rt::futures::yield_now().await;
+                    }
+                })
+            };
+            let quantum = Duration::from_nanos(hyper_rt::futures::step_budget_ns().unwrap_or(crate::rt::STEP_BUDGET_NS));
             let mut turns = crate::rt::Turns::new();
             let mut walked = 0usize;
-            for _ in 0..1000 {
+            let mut progressed_midway = false;
+            for i in 0..1000 {
+                if i % 200 == 0 {
+                    let began = Instant::now();
+                    while began.elapsed() <= quantum {
+                        std::hint::spin_loop();
+                    }
+                }
                 turns.end().await;
                 walked += 1;
+                if walked < 1000 && ran.load(Ordering::SeqCst) > 0 {
+                    progressed_midway = true;
+                }
             }
+            stop.store(true, Ordering::SeqCst);
+            let _ = other.await;
             anyhow::ensure!(walked == 1000, "walked {walked}");
+            anyhow::ensure!(progressed_midway, "competing task on the same shard never ran before the 1,000 turns finished (ran={})", ran.load(Ordering::SeqCst));
             let code = include_str!("../hub.rs").split("\n#[cfg(test)]\npub(crate) mod tests {").next().unwrap_or_default();
             anyhow::ensure!(!code.contains("async fn schedule_once("), "v1 schedule_once must be retired from hub.rs");
             Ok(())

@@ -134,9 +134,9 @@ fn facts_meet(requires: &[String], facts: Option<&kiln_ci::facts::RunnerFacts>, 
     requires.iter().all(|r| kiln_ci::sched::routing::Constraint::parse(r).is_ok_and(|c| c.eval(f, labels)))
 }
 
-/// Why runner `a` can't take a job of `labels` (`runs-on`) and `requires` whatever its load, as
-/// [`Hub::pick_agent`] places it: each label it lacks, and each constraint its facts don't meet
-/// ([`meets`]). Empty: it can. Where a retry may ask the job to run (docs/ci.md W05-R28).
+/// Why runner `a` can't take a job of `labels` (`runs-on`) and `requires` whatever its load:
+/// each label it lacks, and each constraint its facts don't meet. Empty: it can.
+#[cfg(test)]
 pub(crate) fn cannot_take(labels: &[String], requires: &[String], a: &AgentLive) -> Vec<String> {
     let mut why: Vec<String> = labels.iter().filter(|l| !carries(&a.labels, &a.os, &a.arch, &a.name, l)).map(|l| format!("lacks the label {l}")).collect();
     match a.facts.as_deref() {

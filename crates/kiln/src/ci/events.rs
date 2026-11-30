@@ -391,13 +391,24 @@ fn refused(status: http::StatusCode, message: impl Into<String>) -> Refused {
     Refused { status, message: message.into() }
 }
 
-/// The full ref and commit `r` names: a branch, a tag, or a `refs/…` name.
+/// The full canonical ref (`refs/...`) and commit `r` names: a branch, a tag, `HEAD`, or a
+/// `refs/…` name.
 ///
-/// Bugbash #1: checks tracked `store.refs` first, then falls back to the local mirror / native git
-/// directory and `git ls-remote` so newly registered repositories can be triggered before their
-/// first poll completes.
+/// Bugbash #1: validates `r` before invoking git (`--end-of-options`), checks tracked `store.refs`
+/// first, then falls back to the local mirror / native git directory and `git ls-remote` so newly
+/// registered repositories can be triggered before their first poll completes — always returning a
+/// canonical `refs/...` ref name (never a DWIM short name).
 pub(crate) async fn named_ref(hub: &Hub, repo: &Repo, r: &str) -> Result<(String, String), Refused> {
-    let candidates = [r.to_owned(), format!("refs/heads/{r}"), format!("refs/tags/{r}")];
+    if r != "HEAD" && !super::load::ref_ok(r) {
+        return Err(refused(http::StatusCode::UNPROCESSABLE_ENTITY, format!("Invalid ref: {r}")));
+    }
+    let candidates: Vec<String> = if r == "HEAD" {
+        Vec::new()
+    } else if r.starts_with("refs/") {
+        vec![r.to_owned()]
+    } else {
+        vec![format!("refs/heads/{r}"), format!("refs/tags/{r}")]
+    };
     let refs: std::collections::HashMap<String, String> = hub.store.refs(repo.id.clone()).await.map_err(|e| refused(http::StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")))?.into_iter().collect();
     if r == "HEAD"
         && let Some(head) = refs.get("HEAD->")
@@ -413,21 +424,25 @@ pub(crate) async fn named_ref(hub: &Hub, repo: &Repo, r: &str) -> Result<(String
     let dir = gitops::git_dir(hub, repo);
     if dir.join("HEAD").exists() {
         let dir_s = dir.to_string_lossy();
-        for full in &candidates {
-            if let Ok(o) = gitops::run_git(hub, &["-C", &dir_s, "rev-parse", "--verify", "--quiet", &format!("{full}^{{commit}}")], LS_REMOTE_TIMEOUT).await {
+        let local_candidates: Vec<String> = if r == "HEAD" {
+            let sym = gitops::run_git(hub, &["-C", &dir_s, "symbolic-ref", "--quiet", "HEAD"], LS_REMOTE_TIMEOUT)
+                .await
+                .ok()
+                .map(|h| String::from_utf8_lossy(&h).trim().to_owned())
+                .filter(|h| h.starts_with("refs/"));
+            match sym {
+                Some(h) => vec![h],
+                None => vec!["HEAD".to_owned()],
+            }
+        } else {
+            candidates.clone()
+        };
+        for full in &local_candidates {
+            let spec = format!("{full}^{{commit}}");
+            if let Ok(o) = gitops::run_git(hub, &["-C", &dir_s, "rev-parse", "--verify", "--quiet", "--end-of-options", &spec], LS_REMOTE_TIMEOUT).await {
                 let sha = String::from_utf8_lossy(&o).trim().to_owned();
                 if matches!(sha.len(), 40 | 64) && sha.bytes().all(|b| b.is_ascii_hexdigit()) {
-                    let resolved = if full == "HEAD" {
-                        gitops::run_git(hub, &["-C", &dir_s, "symbolic-ref", "--quiet", "HEAD"], LS_REMOTE_TIMEOUT)
-                            .await
-                            .ok()
-                            .map(|h| String::from_utf8_lossy(&h).trim().to_owned())
-                            .filter(|h| !h.is_empty())
-                            .unwrap_or_else(|| full.clone())
-                    } else {
-                        full.clone()
-                    };
-                    return Ok((resolved, sha));
+                    return Ok((full.clone(), sha));
                 }
             }
         }
@@ -825,5 +840,73 @@ pub async fn workflow_run(hub: &Hub, repo: &Repo, action: &str, run: &context::R
                 tracing::warn!(repo = %repo.name, workflow = %l.path, event = %ev.name, error = %format!("{err:#}"), "workflow_run");
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Bugbash #1: `named_ref` always returns canonical `refs/heads/...` / `refs/tags/...`
+    /// names (never DWIM short names) from local mirrors AND `ls_remote`, and rejects flag
+    /// injections and revspec suffixes like `-flag`, `main~1`, and `HEAD^`.
+    #[test]
+    fn bugbash_01_named_ref_returns_canonical_refs_and_rejects_unvalidated_revspecs() -> anyhow::Result<()> {
+        crate::rt::block_on(async {
+            let hub = crate::hub::tests::scratch_hub().await?;
+            let dir = tempfile::tempdir()?;
+            let (origin, work) = (dir.path().join("origin.git"), dir.path().join("work"));
+            let o = origin.to_string_lossy().into_owned();
+            let w = work.to_string_lossy().into_owned();
+            gitops::run_git(&hub, &["init", "-q", "--bare", "-b", "main", &o], LS_REMOTE_TIMEOUT).await?;
+            gitops::run_git(&hub, &["init", "-q", "-b", "main", &w], LS_REMOTE_TIMEOUT).await?;
+            std::fs::write(work.join("a.txt"), "one\n")?;
+            gitops::run_git(&hub, &["-C", &w, "-c", "user.name=T", "-c", "user.email=t@x", "-c", "commit.gpgsign=false", "add", "."], LS_REMOTE_TIMEOUT).await?;
+            gitops::run_git(&hub, &["-C", &w, "-c", "user.name=T", "-c", "user.email=t@x", "-c", "commit.gpgsign=false", "commit", "-qm", "c1"], LS_REMOTE_TIMEOUT).await?;
+            std::fs::write(work.join("a.txt"), "two\n")?;
+            gitops::run_git(&hub, &["-C", &w, "-c", "user.name=T", "-c", "user.email=t@x", "-c", "commit.gpgsign=false", "add", "."], LS_REMOTE_TIMEOUT).await?;
+            gitops::run_git(&hub, &["-C", &w, "-c", "user.name=T", "-c", "user.email=t@x", "-c", "commit.gpgsign=false", "commit", "-qm", "c2"], LS_REMOTE_TIMEOUT).await?;
+            gitops::run_git(&hub, &["-C", &w, "-c", "user.name=T", "-c", "user.email=t@x", "-c", "commit.gpgsign=false", "tag", "-a", "v1.0", "-m", "release"], LS_REMOTE_TIMEOUT).await?;
+            gitops::run_git(&hub, &["-C", &w, "push", "-q", &o, "main", "v1.0"], LS_REMOTE_TIMEOUT).await?;
+            let head = String::from_utf8_lossy(&gitops::run_git(&hub, &["-C", &w, "rev-parse", "HEAD"], LS_REMOTE_TIMEOUT).await?).trim().to_owned();
+
+            let repo = hub
+                .store
+                .upsert_repo(Repo {
+                    id: crate::util::new_id(),
+                    name: "acme/named-ref".into(),
+                    clone_url: o.clone(),
+                    branches: Vec::new(),
+                    poll_seconds: 60,
+                    enabled: true,
+                    created_at: crate::util::now_unix(),
+                    last_polled_at: None,
+                    last_error: None,
+                    mode: "upstream".into(),
+                    default_branch: None,
+                    mirror: None,
+                })
+                .await?;
+
+            // Tier 3 (`ls_remote` fallback before mirror exists): canonical refs for branch, annotated tag, and HEAD.
+            assert_eq!(named_ref(&hub, &repo, "main").await.map_err(|e| anyhow::anyhow!("{e:?}"))?, ("refs/heads/main".into(), head.clone()));
+            assert_eq!(named_ref(&hub, &repo, "v1.0").await.map_err(|e| anyhow::anyhow!("{e:?}"))?, ("refs/tags/v1.0".into(), head.clone()));
+            assert_eq!(named_ref(&hub, &repo, "HEAD").await.map_err(|e| anyhow::anyhow!("{e:?}"))?, ("refs/heads/main".into(), head.clone()));
+
+            // Tier 2 (local mirror fallback, with empty `store.refs`): MUST still return canonical `refs/...` (never DWIM `"main"` / `"v1.0"`).
+            gitops::sync_mirror(&hub, &repo).await?;
+            assert!(hub.store.refs(repo.id.clone()).await?.is_empty());
+            assert_eq!(named_ref(&hub, &repo, "main").await.map_err(|e| anyhow::anyhow!("{e:?}"))?, ("refs/heads/main".into(), head.clone()));
+            assert_eq!(named_ref(&hub, &repo, "v1.0").await.map_err(|e| anyhow::anyhow!("{e:?}"))?, ("refs/tags/v1.0".into(), head.clone()));
+            assert_eq!(named_ref(&hub, &repo, "refs/heads/main").await.map_err(|e| anyhow::anyhow!("{e:?}"))?, ("refs/heads/main".into(), head.clone()));
+            assert_eq!(named_ref(&hub, &repo, "HEAD").await.map_err(|e| anyhow::anyhow!("{e:?}"))?, ("refs/heads/main".into(), head));
+
+            // Invalid flag / revspec inputs are rejected with 422 before hitting git.
+            for bad in ["-flag", "--verify", "main~1", "HEAD^", "main..HEAD", ""] {
+                let err = named_ref(&hub, &repo, bad).await.err().ok_or_else(|| anyhow::anyhow!("expected error for `{bad}`"))?;
+                assert_eq!(err.status, http::StatusCode::UNPROCESSABLE_ENTITY, "bad ref `{bad}`: {err:?}");
+            }
+            Ok(())
+        })
     }
 }

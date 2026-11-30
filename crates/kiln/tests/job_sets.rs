@@ -1,10 +1,10 @@
-//! W26-R21 (docs/ci.md): any set of a run's jobs run again or stopped, over HTTP, on both engines,
-//! on a server whose jobs no runner can take (they wait in the queue, and nothing else moves them):
-//! a `.kiln/` pipeline's (v1) through `POST /api/runs/:id/cancel` and `/retry` with `jobs`, and a
-//! GitHub workflow's legs through `POST /api/ci/runs/:id/cancel` with `jobs` and `/rerun` with
-//! `{ mode: "set", jobs }`. Each job named answers what became of it; the jobs that need a
-//! cancelled one are skipped as "dependency cancelled" and the run's others go on; and without
-//! `jobs`, both endpoints do what they did before.
+//! W26-R21 (docs/ci.md): any set of a run's legs run again or stopped, over HTTP, on a server
+//! whose jobs no runner can take (they wait in the queue, and nothing else moves them): a
+//! `.kiln/` workflow's run through `POST /api/runs/:id/cancel` and `/retry` with `jobs` (and
+//! without `jobs`, Bugbash #10 unified rerun), and a GitHub workflow's legs through
+//! `POST /api/ci/runs/:id/cancel` with `jobs` and `/rerun` with `{ mode: "set", jobs }`. Each leg
+//! named answers what became of it; the legs that need a cancelled one are skipped and the run's
+//! others go on; and without `jobs`, both endpoints act on the whole run.
 
 #![cfg(unix)]
 
@@ -57,7 +57,7 @@ fn text<'a>(v: &'a Value, k: &str) -> &'a str {
     v.get(k).and_then(Value::as_str).unwrap_or_default()
 }
 
-/// A run's jobs (v1's `jobs`, the engine's `legs`) by key: (id, status, error).
+/// A run's legs (`jobs` or `legs`) by key: (id, status, error).
 fn by_key(list: Option<&Vec<Value>>) -> std::collections::HashMap<String, (String, String, String)> {
     list.into_iter().flatten().map(|j| (text(j, "key").to_owned(), (text(j, "id").to_owned(), text(j, "status").to_owned(), text(j, "error").to_owned()))).collect()
 }
@@ -120,7 +120,7 @@ fn w26_r21_any_set_of_a_runs_jobs_run_again_or_stopped_on_both_engines() -> anyh
     let (st, v) = post(&s, &format!("/api/runs/{run}/cancel"), &json!({ "jobs": [a, "nope"] }))?;
     anyhow::ensure!(st == 200, "cancel with jobs: {st} {v}");
     anyhow::ensure!(said(&v, &a, "cancelled") == (true, String::new()), "{v}");
-    anyhow::ensure!(said(&v, "nope", "cancelled") == (false, "not a job of this run".to_owned()), "{v}");
+    anyhow::ensure!(said(&v, "nope", "cancelled") == (false, "not a leg of this run".to_owned()), "{v}");
     until(&s, 60, "a cancelled, b skipped, c still queued", || {
         let now = v1(&s)?;
         let ok = now.get("a").is_some_and(|j| j.1 == "cancelled") && now.get("b").is_some_and(|j| j.1 == "skipped") && now.get("c").is_some_and(|j| j.1 == "queued");
@@ -133,10 +133,12 @@ fn w26_r21_any_set_of_a_runs_jobs_run_again_or_stopped_on_both_engines() -> anyh
     // Without `jobs`: the whole run cancelled (204), then retried via unified rerun (201, attempt 2).
     let (st, _) = http(s.port, "POST", &format!("/api/runs/{run}/cancel"), &s.admin, None)?;
     anyhow::ensure!(st == 204, "cancel without jobs: {st}");
-    until(&s, 60, "all jobs cancelled or skipped", || {
-        let now = v1(&s)?;
-        let ok = now.values().all(|j| j.1 == "cancelled" || j.1 == "skipped");
-        Ok(if ok { Ok(()) } else { Err(format!("{now:?}")) })
+    until(&s, 60, "run cancelled with all jobs terminal", || {
+        let r = get(&s, &format!("/api/runs/{run}"))?;
+        let status = r.get("run").map_or_else(|| text(&r, "status").to_owned(), |x| text(x, "status").to_owned());
+        let now = by_key(r.get("jobs").and_then(Value::as_array));
+        let ok = status == "cancelled" && !now.is_empty() && now.values().all(|j| j.1 == "cancelled" || j.1 == "skipped");
+        Ok(if ok { Ok(()) } else { Err(format!("status={status} jobs={now:?}")) })
     })?;
     let (st, v) = post(&s, &format!("/api/runs/{run}/retry"), &json!({}))?;
     anyhow::ensure!(st == 201 && v.get("attempt").and_then(Value::as_u64) == Some(2), "unified retry without jobs: {st} {v}");

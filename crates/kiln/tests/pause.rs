@@ -1,12 +1,13 @@
-//! W26-R22 (docs/ci.md): Pause freezes a running job where it runs and Resume lets it go on, over
-//! HTTP, on a server with a runner of its own (`local`, which says it can freeze a job: Unix). A
-//! `.kiln/` pipeline's job (v1) and a GitHub workflow's leg (the engine's) each count ten seconds,
-//! a tick a second, into a file. Paused, each reads paused, its step's processes are frozen (their
-//! cgroup's `cgroup.freeze` says 1, or, with no cgroup to write, they're stopped) and no tick
-//! comes; resumed, each runs on and finishes. The leg's step may take 15 s: paused 12 s of its run,
-//! it passes after more than that all told, its time limit stopped while it was paused. A job
-//! waiting for the one it needs, paused, isn't dispatched once that one ends, until it's resumed;
-//! one that has ended can't be paused, and says so.
+//! W26-R22 (docs/ci.md): Pause freezes a running leg where it runs and Resume lets it go on, over
+//! HTTP, on a server with a runner of its own (`local`, 2 slots, which says it can freeze a leg:
+//! Unix). A `.kiln/` workflow's leg (`first`) and a GitHub workflow's leg (`slow`) each count ten
+//! seconds, a tick a second, into a file. Paused, each reads paused, its step's processes are
+//! frozen (their cgroup's `cgroup.freeze` says 1, or, with no cgroup to write, they're stopped)
+//! and no tick comes; resumed, each runs on and finishes. `slow`'s step may take 15 s: paused
+//! 12 s of its run, it passes after more than that all told, its time limit stopped while it was
+//! paused. A third workflow's leg (`then`), queued while both slots are held and paused while it
+//! waits, isn't dispatched once both slots free up, until it's resumed; one that has ended can't
+//! be paused, and says so.
 
 #![cfg(unix)]
 
@@ -59,12 +60,12 @@ fn text<'a>(v: &'a Value, k: &str) -> &'a str {
     v.get(k).and_then(Value::as_str).unwrap_or_default()
 }
 
-/// A run's jobs (v1's `jobs`, the engine's `legs`) by key.
+/// A run's legs (`jobs` or `legs`) by key.
 fn by_key(list: Option<&Vec<Value>>) -> std::collections::HashMap<String, Value> {
     list.into_iter().flatten().map(|j| (text(j, "key").to_owned(), j.clone())).collect()
 }
 
-/// The answer's word for job `id`, from `{ jobs: [{ job, <field>, why? }] }`.
+/// The answer's word for leg `id`, from `{ jobs: [{ job, <field>, why? }] }`.
 fn said(v: &Value, id: &str, field: &str) -> (bool, String) {
     let one = v.get("jobs").and_then(Value::as_array).and_then(|a| a.iter().find(|j| text(j, "job") == id)).cloned().unwrap_or_default();
     (one.get(field).and_then(Value::as_bool).unwrap_or(false), text(&one, "why").to_owned())
@@ -74,16 +75,17 @@ fn ticks(marks: &Path, name: &str) -> usize {
     std::fs::read_to_string(marks.join(name)).map(|t| t.lines().filter(|l| l.starts_with("tick")).count()).unwrap_or(0)
 }
 
-/// How job `id`'s step processes stand: each one's cgroup freezer (`freeze=1`: frozen) where it
-/// has a cgroup of its job's, else its state (`state=T`: stopped). Found by the job's id in their
-/// environment: v1's `KILN_JOB_ID`, the engine's `KILN_LEG`.
+/// How leg `id`'s step processes stand: on Linux, each one's cgroup freezer (`freeze=1`: frozen)
+/// where it has a cgroup of its leg's, else its `/proc/<pid>/stat` (`state=T`: stopped); on
+/// macOS/BSD, its `ps` state (`state=T`: stopped). Found by `KILN_LEG={id}` in their environment.
+#[cfg(target_os = "linux")]
 fn frozen_state(id: &str) -> Vec<(u32, String)> {
-    let marks = [format!("KILN_JOB_ID={id}"), format!("KILN_LEG={id}")];
+    let mark = format!("KILN_LEG={id}");
     let mut out = Vec::new();
     for e in std::fs::read_dir("/proc").into_iter().flatten().flatten() {
         let Ok(pid) = e.file_name().to_string_lossy().parse::<u32>() else { continue };
         let Ok(env) = std::fs::read(format!("/proc/{pid}/environ")) else { continue };
-        if !env.split(|b| *b == 0).any(|v| marks.iter().any(|m| v == m.as_bytes())) {
+        if !env.split(|b| *b == 0).any(|v| v == mark.as_bytes()) {
             continue;
         }
         let cgroup = std::fs::read_to_string(format!("/proc/{pid}/cgroup")).unwrap_or_default();
@@ -99,6 +101,24 @@ fn frozen_state(id: &str) -> Vec<(u32, String)> {
     out
 }
 
+#[cfg(not(target_os = "linux"))]
+fn frozen_state(id: &str) -> Vec<(u32, String)> {
+    let mark = format!("KILN_LEG={id}");
+    let Ok(o) = Command::new("ps").args(["-x", "-o", "pid=,stat="]).output() else { return Vec::new() };
+    let mut out = Vec::new();
+    for line in String::from_utf8_lossy(&o.stdout).lines() {
+        let mut cols = line.split_whitespace();
+        let (Some(pid_s), Some(stat)) = (cols.next(), cols.next()) else { continue };
+        let Ok(pid) = pid_s.parse::<u32>() else { continue };
+        if !kiln::os::metrics::process_has_env(pid, &mark) {
+            continue;
+        }
+        let state = if stat.contains('T') { "state=T".to_owned() } else { format!("state={stat}") };
+        out.push((pid, state));
+    }
+    out
+}
+
 #[test]
 fn w26_r22_a_running_job_paused_is_frozen_in_place_and_goes_on_when_resumed() -> anyhow::Result<()> {
     let tmp = tempfile::tempdir()?;
@@ -107,7 +127,7 @@ fn w26_r22_a_running_job_paused_is_frozen_in_place_and_goes_on_when_resumed() ->
     let marks = dir.join("marks");
     std::fs::create_dir_all(&repo)?;
     std::fs::create_dir_all(&marks)?;
-    // The first commit runs nothing: the pipelines come with the second, so each runs once.
+    // The first commit runs nothing: the workflows come with the second, so each runs once.
     std::fs::write(repo.join("README.md"), "pause\n")?;
     git(&repo, &["init", "-q", "-b", "main"])?;
     git(&repo, &["add", "."])?;
@@ -118,22 +138,32 @@ fn w26_r22_a_running_job_paused_is_frozen_in_place_and_goes_on_when_resumed() ->
     std::fs::write(
         repo.join(".kiln/pipeline.yaml"),
         format!(
-            "name: v1\non:\n  push:\n    branches: [main]\njobs:\n  first:\n    runs-on: [self-hosted, local]\n    steps: [{{run: '{}'}}]\n  then:\n    needs: [first]\n    runs-on: [self-hosted, local]\n    steps: [{{run: 'echo then >> {}'}}]\n",
-            count("v1"),
+            "name: kiln-wf\non:\n  push:\n    branches: [main]\njobs:\n  first:\n    runs-on: [self-hosted, local]\n    steps: [{{run: '{}'}}]\n",
+            count("kiln")
+        ),
+    )?;
+    std::fs::write(
+        repo.join(".kiln/after.yaml"),
+        format!(
+            "name: after\non: workflow_dispatch\njobs:\n  then:\n    runs-on: [self-hosted, local]\n    steps: [{{run: 'echo then >> {}'}}]\n",
             marks.join("then").display()
         ),
     )?;
     std::fs::write(repo.join(".github/workflows/v2.yml"), format!("name: v2\non: push\njobs:\n  slow:\n    runs-on: [self-hosted, local]\n    steps:\n      - run: '{}'\n        timeout-minutes: 0.25\n", count("v2")))?;
     let extra = format!("[[repos]]\nname = \"acme/pause\"\nclone_url = \"file://{}\"\nbranches = [\"main\"]\npoll_seconds = 1\n", repo.display());
-    let s = start(dir, &Options { agent: true, ci: "github_workflows = \"on\"", extra: &extra })?;
-    until(&s, 120, "the repository's first poll", || {
-        let (_, repos) = http(s.port, "GET", "/api/repos", &s.admin, None)?;
-        Ok(if repos.contains("acme/pause") && !repos.contains("\"last_polled_at\":null") { Ok(()) } else { Err(repos) })
+    let s = start(dir, &Options { agent: true, ci: "", extra: &extra })?;
+    let repo_id = until(&s, 120, "the repository's first poll", || {
+        let repos = get(&s, "/api/repos")?;
+        let found = repos.as_array().into_iter().flatten().find(|r| text(r, "name") == "acme/pause" && r.get("last_polled_at").is_some_and(Value::is_i64));
+        Ok(match found {
+            Some(r) => Ok(text(r, "id").to_owned()),
+            None => Err(repos.to_string()),
+        })
     })?;
     git(&repo, &["add", "."])?;
     git(&repo, &["commit", "-qm", "go"])?;
 
-    // Both counting: v1's first and the engine's slow, two ticks in at least.
+    // Both counting: `.kiln/`'s `first` and `.github/workflows/`'s `slow` occupy both slots on `local`.
     let runs = |pipeline: &'static str| {
         let s = &s;
         move || -> anyhow::Result<Option<String>> {
@@ -142,28 +172,45 @@ fn w26_r22_a_running_job_paused_is_frozen_in_place_and_goes_on_when_resumed() ->
             Ok(list.iter().find(|r| text(r, "pipeline") == pipeline).map(|r| text(r, "id").to_owned()))
         }
     };
-    let (v1_run, v2_run) = until(&s, 180, "both runs counting", || {
-        let (a, b) = (runs("v1")()?, runs("v2")()?);
+    let (kiln_run, v2_run) = until(&s, 180, "both runs counting", || {
+        let (a, b) = (runs("kiln-wf")()?, runs("v2")()?);
         Ok(match (a, b) {
-            (Some(a), Some(b)) if ticks(&marks, "v1") >= 2 && ticks(&marks, "v2") >= 2 => Ok((a, b)),
-            other => Err(format!("{other:?}, ticks {} and {}", ticks(&marks, "v1"), ticks(&marks, "v2"))),
+            (Some(a), Some(b)) if ticks(&marks, "kiln") >= 2 && ticks(&marks, "v2") >= 2 => Ok((a, b)),
+            other => Err(format!("{other:?}, ticks {} and {}", ticks(&marks, "kiln"), ticks(&marks, "v2"))),
         })
     })?;
-    let v1 = |s: &Server| -> anyhow::Result<std::collections::HashMap<String, Value>> { Ok(by_key(get(s, &format!("/api/runs/{v1_run}"))?.get("jobs").and_then(Value::as_array))) };
+    let kiln_jobs = |s: &Server| -> anyhow::Result<std::collections::HashMap<String, Value>> { Ok(by_key(get(s, &format!("/api/runs/{kiln_run}"))?.get("jobs").and_then(Value::as_array))) };
     let v2 = |s: &Server| -> anyhow::Result<std::collections::HashMap<String, Value>> { Ok(by_key(get(s, &format!("/api/ci/runs/{v2_run}"))?.get("legs").and_then(Value::as_array))) };
-    let jobs = v1(&s)?;
-    let (first, then) = (jobs.get("first").map(|j| text(j, "id").to_owned()).unwrap_or_default(), jobs.get("then").map(|j| text(j, "id").to_owned()).unwrap_or_default());
+    let first = kiln_jobs(&s)?.get("first").map(|j| text(j, "id").to_owned()).unwrap_or_default();
     let slow = v2(&s)?.get("slow").map(|j| text(j, "id").to_owned()).unwrap_or_default();
-    anyhow::ensure!(!first.is_empty() && !then.is_empty() && !slow.is_empty(), "{jobs:?}");
+    anyhow::ensure!(!first.is_empty() && !slow.is_empty(), "first={first} slow={slow}");
 
-    // Pause both running ones, and the one waiting for first.
-    let (st, v) = post(&s, &format!("/api/runs/{v1_run}/pause"), &json!({ "jobs": [first, then] }))?;
-    anyhow::ensure!(st == 200 && said(&v, &first, "paused").0 && said(&v, &then, "paused").0, "v1 pause: {st} {v}");
+    // Pause both running legs while they hold both of `local`'s slots.
+    let (st, v) = post(&s, &format!("/api/runs/{kiln_run}/pause"), &json!({ "jobs": [first] }))?;
+    anyhow::ensure!(st == 200 && said(&v, &first, "paused").0, "kiln pause: {st} {v}");
     let (st, v) = post(&s, &format!("/api/runs/{v2_run}/pause"), &json!({ "jobs": [slow] }))?;
     anyhow::ensure!(st == 200 && said(&v, &slow, "paused").0, "the engine's pause: {st} {v}");
     let paused_at = Instant::now();
-    anyhow::ensure!(v1(&s)?.get("first").is_some_and(|j| j.get("paused_at").is_some_and(Value::is_i64) && text(j, "status") == "running"), "first reads paused, running: {:?}", v1(&s)?.get("first"));
+    anyhow::ensure!(kiln_jobs(&s)?.get("first").is_some_and(|j| j.get("paused_at").is_some_and(Value::is_i64) && text(j, "status") == "running"), "first reads paused, running: {:?}", kiln_jobs(&s)?.get("first"));
     anyhow::ensure!(v2(&s)?.get("slow").is_some_and(|j| j.get("paused_at").is_some_and(Value::is_i64)), "slow reads paused: {:?}", v2(&s)?.get("slow"));
+
+    // While both slots are occupied by paused `first` and `slow`, dispatch `after` so `then` queues
+    // immediately, then pause `then` while it waits in the queue.
+    let (st, triggered) = post(&s, &format!("/api/repos/{repo_id}/trigger"), &json!({ "pipeline": "after" }))?;
+    anyhow::ensure!(st == 200, "trigger after: {st} {triggered}");
+    let after_run = triggered.as_array().and_then(|a| a.first()).map(|r| text(r, "id").to_owned()).unwrap_or_default();
+    anyhow::ensure!(!after_run.is_empty(), "trigger returned no run: {triggered}");
+    let after_jobs = |s: &Server| -> anyhow::Result<std::collections::HashMap<String, Value>> { Ok(by_key(get(s, &format!("/api/runs/{after_run}"))?.get("jobs").and_then(Value::as_array))) };
+    let then = until(&s, 60, "then queued behind occupied slots", || {
+        let jobs = after_jobs(&s)?;
+        Ok(match jobs.get("then") {
+            Some(j) if text(j, "status") == "queued" => Ok(text(j, "id").to_owned()),
+            other => Err(format!("{other:?}")),
+        })
+    })?;
+    let (st, v) = post(&s, &format!("/api/runs/{after_run}/pause"), &json!({ "jobs": [then] }))?;
+    anyhow::ensure!(st == 200 && said(&v, &then, "paused").0, "pause queued then: {st} {v}");
+
     // Frozen where they run: their processes' cgroups (or the processes themselves) say so, and no
     // tick comes while they are.
     for id in [&first, &slow] {
@@ -171,44 +218,45 @@ fn w26_r22_a_running_job_paused_is_frozen_in_place_and_goes_on_when_resumed() ->
         let ps = Command::new("ps").args(["-eo", "pid,stat,args"]).output().map(|o| String::from_utf8_lossy(&o.stdout).lines().filter(|l| l.contains(&*marks.to_string_lossy())).collect::<Vec<_>>().join("\n")).unwrap_or_default();
         anyhow::ensure!(!state.is_empty() && state.iter().all(|(_, s)| s == "freeze=1" || s == "state=T"), "job {id}'s processes frozen: {state:?}\n{ps}");
     }
-    let (a, b) = (ticks(&marks, "v1"), ticks(&marks, "v2"));
+    let (a, b) = (ticks(&marks, "kiln"), ticks(&marks, "v2"));
     std::thread::sleep(Duration::from_secs(4));
-    anyhow::ensure!((ticks(&marks, "v1"), ticks(&marks, "v2")) == (a, b), "no tick while paused: {a} and {b} became {} and {}", ticks(&marks, "v1"), ticks(&marks, "v2"));
+    anyhow::ensure!((ticks(&marks, "kiln"), ticks(&marks, "v2")) == (a, b), "no tick while paused: {a} and {b} became {} and {}", ticks(&marks, "kiln"), ticks(&marks, "v2"));
     // Paused again: nothing changes.
     let (_, v) = post(&s, &format!("/api/runs/{v2_run}/pause"), &json!({ "jobs": [slow] }))?;
     anyhow::ensure!(said(&v, &slow, "paused").0, "{v}");
     // 12 s paused in all, past what's left of slow's 15 s.
     std::thread::sleep(Duration::from_secs(12).saturating_sub(paused_at.elapsed()));
 
-    let (st, v) = post(&s, &format!("/api/runs/{v1_run}/resume"), &json!({ "jobs": [first] }))?;
-    anyhow::ensure!(st == 200 && said(&v, &first, "resumed").0, "v1 resume: {st} {v}");
+    let (st, v) = post(&s, &format!("/api/runs/{kiln_run}/resume"), &json!({ "jobs": [first] }))?;
+    anyhow::ensure!(st == 200 && said(&v, &first, "resumed").0, "kiln resume: {st} {v}");
     let (st, v) = post(&s, &format!("/api/runs/{v2_run}/resume"), &json!({ "jobs": [slow] }))?;
     anyhow::ensure!(st == 200 && said(&v, &slow, "resumed").0, "the engine's resume: {st} {v}");
-    anyhow::ensure!(v1(&s)?.get("first").is_some_and(|j| j.get("paused_at").is_none()), "first no longer reads paused");
+    anyhow::ensure!(kiln_jobs(&s)?.get("first").is_some_and(|j| j.get("paused_at").is_none()), "first no longer reads paused");
     // Both run on and finish: slow passes though its step took longer than 15 s all told.
     until(&s, 60, "first and slow to finish", || {
-        let (f, sl) = (v1(&s)?.get("first").cloned().unwrap_or_default(), v2(&s)?.get("slow").cloned().unwrap_or_default());
+        let (f, sl) = (kiln_jobs(&s)?.get("first").cloned().unwrap_or_default(), v2(&s)?.get("slow").cloned().unwrap_or_default());
         let done = text(&f, "status") == "succeeded" && (text(&sl, "conclusion") == "success" || text(&sl, "status") == "succeeded");
         Ok(if done { Ok(()) } else { Err(format!("first {f}, slow {sl}")) })
     })?;
-    anyhow::ensure!((ticks(&marks, "v1"), ticks(&marks, "v2")) == (10, 10), "every tick came");
+    anyhow::ensure!((ticks(&marks, "kiln"), ticks(&marks, "v2")) == (10, 10), "every tick came");
     anyhow::ensure!(paused_at.elapsed() + Duration::from_secs(2) > Duration::from_secs(15), "slow ran past its 15 s, paused");
 
-    // then, paused while it waited, isn't dispatched though first is done; resumed, it runs.
+    // `then`, paused while it waited in the queue, isn't dispatched though both slots are free;
+    // resumed, it runs and succeeds.
     std::thread::sleep(Duration::from_secs(4));
-    let t = v1(&s)?.get("then").cloned().unwrap_or_default();
+    let t = after_jobs(&s)?.get("then").cloned().unwrap_or_default();
     anyhow::ensure!(text(&t, "status") == "queued" && t.get("paused_at").is_some_and(Value::is_i64) && !marks.join("then").exists(), "then waits, paused: {t}");
-    let (st, v) = post(&s, &format!("/api/runs/{v1_run}/resume"), &json!({ "jobs": [then] }))?;
+    let (st, v) = post(&s, &format!("/api/runs/{after_run}/resume"), &json!({ "jobs": [then] }))?;
     anyhow::ensure!(st == 200 && said(&v, &then, "resumed").0, "{st} {v}");
     until(&s, 60, "then to run once resumed", || {
-        let t = v1(&s)?.get("then").cloned().unwrap_or_default();
+        let t = after_jobs(&s)?.get("then").cloned().unwrap_or_default();
         Ok(if text(&t, "status") == "succeeded" && marks.join("then").exists() { Ok(()) } else { Err(t.to_string()) })
     })?;
-    // A job that has ended can't be paused, and says so.
-    let (_, v) = post(&s, &format!("/api/runs/{v1_run}/pause"), &json!({ "jobs": [first] }))?;
+    // A leg that has ended can't be paused, and says so.
+    let (_, v) = post(&s, &format!("/api/runs/{kiln_run}/pause"), &json!({ "jobs": [first] }))?;
     anyhow::ensure!(!said(&v, &first, "paused").0 && said(&v, &first, "paused").1.contains("has ended"), "{v}");
     // Without jobs named: a bad request.
-    let (st, _) = post(&s, &format!("/api/runs/{v1_run}/pause"), &json!({}))?;
+    let (st, _) = post(&s, &format!("/api/runs/{kiln_run}/pause"), &json!({}))?;
     anyhow::ensure!(st == 400, "pause with no jobs: {st}");
     Ok(())
 }

@@ -2049,8 +2049,10 @@ impl Store {
 
     pub async fn repo_polled(&self, id: String, error: Option<String>) -> anyhow::Result<()> {
         self.call(move |c| {
+            // Only advance `last_polled_at` on a successful poll so a failed first poll does not
+            // forfeit bounded initial-register behavior on the next successful poll (Bugbash #3).
             c.execute(
-                "UPDATE repos SET last_polled_at = ?2, last_error = ?3 WHERE id = ?1",
+                "UPDATE repos SET last_polled_at = CASE WHEN ?3 IS NULL THEN ?2 ELSE last_polled_at END, last_error = ?3 WHERE id = ?1",
                 params![id, crate::util::now_unix(), error],
             )?;
             Ok(())

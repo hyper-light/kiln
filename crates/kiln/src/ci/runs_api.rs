@@ -567,6 +567,20 @@ pub async fn rerun_as(hub: &std::sync::Arc<Hub>, id: &str, body: &Value, caller:
         "job" => RerunMode::Job(body.get("job").and_then(Value::as_str).filter(|j| !j.is_empty()).ok_or_else(|| (StatusCode::BAD_REQUEST, "mode `job` names a `job`".to_owned()))?.to_owned()),
         other => return Err((StatusCode::BAD_REQUEST, format!("rerun mode `{other}`: `all`, `failed` or `job`"))),
     };
+    let run_id = id.to_owned();
+    let kind: Option<bool> = hub
+        .store
+        .read(move |c| Ok(c.query_row("SELECT workflow_id IS NOT NULL FROM runs WHERE id = ?1", [&run_id], |r| r.get::<_, bool>(0)).optional()?))
+        .await
+        .map_err(internal)?;
+    match kind {
+        None => return Err(missing("no such run")),
+        Some(false) => return Err((StatusCode::CONFLICT, "legacy CI v1 runs are retired".to_owned())),
+        Some(true) => {}
+    }
+    if !hub.ci.enabled() {
+        return Err((StatusCode::CONFLICT, "the CI engine is off ([ci] enabled)".to_owned()));
+    }
     let debug = body.get("debug").and_then(Value::as_bool).unwrap_or(false);
     // "Re-run and keep if it fails" (W17-R02): `keep_failed: true` (30 minutes) or minutes.
     let keep_failed = match body.get("keep_failed") {
@@ -919,5 +933,59 @@ mod tests {
         assert_eq!(w.get("class").and_then(Value::as_str), Some("sha256:1a2b3c4d5e6f7a8b"));
         let own = reused_report(Some("l1".into()), Some("r1".into()), Some(12), None, None, None).map(|w| through(w, None)).unwrap_or_default();
         assert_eq!(own.get("summary").and_then(Value::as_str), Some("reused from run #12"), "{own}");
+    }
+
+    /// Bugbash #10 / P3: `rerun_as` returns 404 for missing runs, 409 for retired legacy v1
+    /// rows (`workflow_id IS NULL`), and 409 immediately when the CI engine is off instead of
+    /// timing out with 504.
+    #[test]
+    fn rerun_as_returns_404_for_missing_run_and_409_when_engine_off_or_legacy_v1() -> anyhow::Result<()> {
+        crate::rt::block_on(async {
+            let hub = crate::hub::tests::scratch_hub().await?;
+            // Dispatcher NOT spawned -> `hub.ci.enabled() == false`.
+            let repo = hub
+                .store
+                .upsert_repo(crate::store::Repo {
+                    id: "r-rerun".into(),
+                    name: "acme/rerun".into(),
+                    clone_url: "https://example.com/acme/rerun.git".into(),
+                    branches: Vec::new(),
+                    poll_seconds: 60,
+                    enabled: true,
+                    created_at: 0,
+                    last_polled_at: None,
+                    last_error: None,
+                    mode: "upstream".into(),
+                    default_branch: None,
+                    mirror: None,
+                })
+                .await?;
+            let repo_id = repo.id.clone();
+            hub.store
+                .call(move |c| {
+                    c.execute(
+                        "INSERT INTO runs (id, repo_id, number, pipeline, event, branch, sha, status, created_at, workflow_id) VALUES ('v1-run', ?1, 1, 'old', 'push', 'main', 'aaa', 'failed', 1, NULL)",
+                        [&repo_id],
+                    )?;
+                    c.execute(
+                        "INSERT INTO runs (id, repo_id, number, pipeline, event, branch, sha, status, created_at, workflow_id) VALUES ('ci-run', ?1, 2, 'ci', 'push', 'main', 'bbb', 'failed', 2, '.github/workflows/ci.yml')",
+                        [&repo_id],
+                    )?;
+                    Ok(())
+                })
+                .await?;
+
+            let missing_err = rerun_as(&hub, "does-not-exist", &json!({}), None, "admin", None).await.err().ok_or_else(|| anyhow::anyhow!("expected 404"))?;
+            assert_eq!(missing_err.0, StatusCode::NOT_FOUND, "{missing_err:?}");
+
+            let v1_err = rerun_as(&hub, "v1-run", &json!({}), None, "admin", None).await.err().ok_or_else(|| anyhow::anyhow!("expected 409 for legacy v1"))?;
+            assert_eq!(v1_err.0, StatusCode::CONFLICT, "{v1_err:?}");
+            assert!(v1_err.1.contains("legacy CI v1"), "{v1_err:?}");
+
+            let off_err = rerun_as(&hub, "ci-run", &json!({}), None, "admin", None).await.err().ok_or_else(|| anyhow::anyhow!("expected 409 when engine off"))?;
+            assert_eq!(off_err.0, StatusCode::CONFLICT, "{off_err:?}");
+            assert!(off_err.1.contains("engine is off"), "{off_err:?}");
+            Ok(())
+        })
     }
 }

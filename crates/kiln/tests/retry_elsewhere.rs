@@ -1,8 +1,8 @@
-//! W05-AC12 (docs/ci.md W05-R28): a finished job run again elsewhere, or on a runner named, end
-//! to end on a server with two runners carrying the same label: a `.kiln/` pipeline's job (v1)
-//! and a leg of the CI engine's, each failing wherever it runs. Retried elsewhere, each runs on
-//! the other runner; retried on a runner named, on that one; the runners each could run on are
-//! listed with the one it ran on; and what can't be asked is refused, saying why.
+//! W05-AC12 (docs/ci.md W05-R28): a finished leg run again elsewhere, or on a runner named, end
+//! to end on a server with two runners carrying the same label, failing wherever it runs. Retried
+//! elsewhere, it runs on the other runner; retried on a runner named (via `ci.legs.retry`), on
+//! that one; the runners it could run on are listed with the one it ran on; and what can't be
+//! asked is refused, saying why.
 
 #![cfg(unix)]
 

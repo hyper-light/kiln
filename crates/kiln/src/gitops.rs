@@ -4,8 +4,8 @@
 //!   call per org every `discover_seconds`).
 //! * Polling uses `git ls-remote`, which costs no API quota and needs no token, and sees branches,
 //!   tags and pull-request heads (`refs/pull/N/head`).
-//! * Pipelines are read from a local bare mirror with `git show <sha>:.kiln/<file>`; the same mirror
-//!   serves source tarballs to Kubernetes job pods so they need neither git nor GitHub access.
+//! * Workflows are read from a local bare mirror (`.github/workflows/*` and `.kiln/*`) with
+//!   `git show <sha>:<path>`, and the same mirror serves commit metadata and diffs to the CI engine.
 //! * Git never prompts: `GIT_TERMINAL_PROMPT=0`, so a private repo without credentials fails fast
 //!   and visibly instead of hanging on a password prompt.
 
@@ -271,15 +271,18 @@ pub async fn trigger(hub: &Hub, repo: &Repo, t: Trigger) -> anyhow::Result<Vec<R
 
 /// Poll one repository: diff refs against what we last saw and trigger runs for movement.
 ///
-/// Bugbash #3: when a brand-new repository is first registered (no prior tracked refs AND never
-/// polled before), record all remote refs and trigger a bounded initial run on its default branch
-/// only (at most 1 ref). Existing repositories that already hold tracked refs or were polled
-/// before never flood on restart or upgrade.
+/// Bugbash #3:
+/// - Phase 1 persists ALL remote refs (`HEAD->` and every branch/tag/PR ref) into SQLite *before*
+///   any `trigger()` runs, so a mid-poll clone error or server restart can never leave half-seeded
+///   refs that flood on the next poll.
+/// - When `known` is empty, NEVER flood: trigger at most `initial_ref` (default branch, 1 ref max)
+///   for a brand-new repository (`repo.last_polled_at.is_none()`), and trigger 0 refs when
+///   silently adopting a moved remote URL (`repo.last_polled_at.is_some()`).
 pub async fn poll_repo(hub: &Hub, repo: &Repo) -> anyhow::Result<usize> {
     let remote = ls_remote(hub, &repo.clone_url).await?;
     let known: HashMap<String, String> = hub.store.refs(repo.id.clone()).await?.into_iter().collect();
-    let initial_register = known.is_empty() && repo.last_polled_at.is_none();
-    let initial_ref = initial_register
+    let initial_empty = known.is_empty();
+    let initial_ref = (initial_empty && repo.last_polled_at.is_none())
         .then(|| {
             remote
                 .get("HEAD->")
@@ -295,7 +298,7 @@ pub async fn poll_repo(hub: &Hub, repo: &Repo) -> anyhow::Result<usize> {
                 .or_else(|| remote.contains_key("refs/heads/master").then(|| "refs/heads/master".to_owned()))
         })
         .flatten();
-    let mut triggered = 0;
+    let mut pending: Vec<Trigger> = Vec::new();
     for (name, sha) in &remote {
         if name == "HEAD->" {
             hub.store.set_ref(repo.id.clone(), name.clone(), sha.clone()).await?;
@@ -309,8 +312,8 @@ pub async fn poll_repo(hub: &Hub, repo: &Repo) -> anyhow::Result<usize> {
         if !hub.store.advance_ref(repo.id.clone(), name.clone(), sha.clone()).await? {
             continue;
         }
-        if initial_register && initial_ref.as_deref() != Some(name.as_str()) {
-            continue; // brand-new repo: record all refs, trigger default branch only (1 ref max)
+        if initial_empty && initial_ref.as_deref() != Some(name.as_str()) {
+            continue; // empty `known`: never flood (1 default branch for brand-new repos, 0 on URL move)
         }
         let (event, branch) = if let Some(b) = name.strip_prefix("refs/heads/") {
             if !repo.branches.is_empty() && !repo.branches.iter().any(|p| crate::ci::resources::glob_match(p, b)) {
@@ -327,12 +330,11 @@ pub async fn poll_repo(hub: &Hub, repo: &Repo) -> anyhow::Result<usize> {
         } else {
             continue;
         };
-        let runs = trigger(
-            hub,
-            repo,
-            Trigger { event, branch, sha: sha.clone(), before: old.cloned(), pipeline: None, payload: None },
-        )
-        .await?;
+        pending.push(Trigger { event, branch, sha: sha.clone(), before: old.cloned(), pipeline: None, payload: None });
+    }
+    let mut triggered = 0;
+    for t in pending {
+        let runs = trigger(hub, repo, t).await?;
         triggered += runs.len();
     }
     Ok(triggered)
@@ -1220,6 +1222,175 @@ mod tests {
             let runs = hub.store.runs(Some(repo.id.clone()), 10, None).await?;
             assert_eq!(runs.len(), 2);
             assert_eq!(runs.first().map(|r| r.branch.as_str()), Some("dev"));
+            Ok(())
+        })
+    }
+
+    /// Helper: create a local bare origin with `main`, `dev`, `feature` branches + tag `v1.0.0`,
+    /// each carrying `.github/workflows/ci.yml` (`on: push`).
+    async fn make_multi_ref_origin(hub: &Hub, dir: &std::path::Path) -> anyhow::Result<String> {
+        let (origin, work) = (dir.join("origin.git"), dir.join("work"));
+        let o = origin.to_string_lossy().into_owned();
+        run_git(hub, &["init", "-q", "--bare", "-b", "main", &o], LS_REMOTE_TIMEOUT).await?;
+        run_git(hub, &["init", "-q", "-b", "main", &work.to_string_lossy()], LS_REMOTE_TIMEOUT).await?;
+        std::fs::create_dir_all(work.join(".github/workflows"))?;
+        std::fs::write(
+            work.join(".github/workflows/ci.yml"),
+            "name: ci\non: push\njobs:\n  ok:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo ok\n",
+        )?;
+        git_at(hub, &work, &["add", "."]).await?;
+        git_at(hub, &work, &["commit", "-qm", "main-1"]).await?;
+        git_at(hub, &work, &["push", "-q", &o, "main"]).await?;
+        for b in ["dev", "feature"] {
+            git_at(hub, &work, &["checkout", "-qb", b]).await?;
+            std::fs::write(work.join(format!("{b}.txt")), format!("{b}\n"))?;
+            git_at(hub, &work, &["add", "."]).await?;
+            git_at(hub, &work, &["commit", "-qm", &format!("{b}-1")]).await?;
+            git_at(hub, &work, &["push", "-q", &o, b]).await?;
+        }
+        git_at(hub, &work, &["tag", "v1.0.0"]).await?;
+        git_at(hub, &work, &["push", "-q", &o, "v1.0.0"]).await?;
+        Ok(o)
+    }
+
+    /// Bugbash #3 Path A: a failed first poll records `last_error` without advancing
+    /// `last_polled_at`, so the subsequent successful poll still triggers ONLY the default branch
+    /// (1 run, never flooding every branch/tag).
+    #[test]
+    fn bugbash_03_failed_first_poll_does_not_flood_on_next_success() -> anyhow::Result<()> {
+        crate::rt::block_on(async {
+            let hub = crate::hub::tests::scratch_hub().await?;
+            crate::ci::dispatch::spawn(Arc::clone(&hub));
+            let _stop = StopHub(Arc::clone(&hub));
+            let dir = tempfile::tempdir()?;
+            let o = make_multi_ref_origin(&hub, dir.path()).await?;
+            let repo = hub
+                .store
+                .upsert_repo(Repo {
+                    id: crate::util::new_id(),
+                    name: "acme/failed-first-poll".into(),
+                    clone_url: o.clone(),
+                    branches: Vec::new(),
+                    poll_seconds: 60,
+                    enabled: true,
+                    created_at: crate::util::now_unix(),
+                    last_polled_at: None,
+                    last_error: None,
+                    mode: "upstream".into(),
+                    default_branch: None,
+                    mirror: None,
+                })
+                .await?;
+            // Simulate a failed first poll via `repo_polled(id, Some(err))`.
+            hub.store.repo_polled(repo.id.clone(), Some("temporary DNS failure".into())).await?;
+            let reloaded = hub.store.repos().await?.into_iter().find(|r| r.id == repo.id).ok_or_else(|| anyhow::anyhow!("repo missing"))?;
+            assert!(reloaded.last_polled_at.is_none(), "failed first poll must not set last_polled_at");
+            assert_eq!(reloaded.last_error.as_deref(), Some("temporary DNS failure"));
+            // Next successful poll triggers ONLY the default branch (1 run, no flood).
+            let triggered = poll_repo(&hub, &reloaded).await?;
+            assert_eq!(triggered, 1, "subsequent successful poll must trigger default branch only");
+            hub.store.repo_polled(repo.id.clone(), None).await?;
+            let after = hub.store.repos().await?.into_iter().find(|r| r.id == repo.id).ok_or_else(|| anyhow::anyhow!("repo missing"))?;
+            assert!(after.last_polled_at.is_some() && after.last_error.is_none());
+            let runs = hub.store.runs(Some(repo.id.clone()), 10, None).await?;
+            assert_eq!(runs.len(), 1);
+            assert_eq!(runs.first().map(|r| r.branch.as_str()), Some("main"));
+            Ok(())
+        })
+    }
+
+    /// Bugbash #3 Path B: when a repository's remote URL moves (`Store::upsert_repo` clears
+    /// `refs` while preserving `last_polled_at`), the next poll silently adopts ALL refs on the
+    /// new remote with 0 runs triggered.
+    #[test]
+    fn bugbash_03_url_move_adopts_new_remote_silently_with_zero_runs() -> anyhow::Result<()> {
+        crate::rt::block_on(async {
+            let hub = crate::hub::tests::scratch_hub().await?;
+            crate::ci::dispatch::spawn(Arc::clone(&hub));
+            let _stop = StopHub(Arc::clone(&hub));
+            let dir1 = tempfile::tempdir()?;
+            let dir2 = tempfile::tempdir()?;
+            let o1 = make_multi_ref_origin(&hub, dir1.path()).await?;
+            let o2 = make_multi_ref_origin(&hub, dir2.path()).await?;
+            let repo = hub
+                .store
+                .upsert_repo(Repo {
+                    id: crate::util::new_id(),
+                    name: "acme/moved-repo".into(),
+                    clone_url: o1,
+                    branches: Vec::new(),
+                    poll_seconds: 60,
+                    enabled: true,
+                    created_at: crate::util::now_unix(),
+                    last_polled_at: None,
+                    last_error: None,
+                    mode: "upstream".into(),
+                    default_branch: None,
+                    mirror: None,
+                })
+                .await?;
+            assert_eq!(poll_repo(&hub, &repo).await?, 1);
+            hub.store.repo_polled(repo.id.clone(), None).await?;
+            // Move URL: `upsert_repo` clears `refs` and keeps `last_polled_at`.
+            hub.store.upsert_repo(Repo { clone_url: o2, ..repo.clone() }).await?;
+            let moved = hub.store.repos().await?.into_iter().find(|r| r.id == repo.id).ok_or_else(|| anyhow::anyhow!("moved repo missing"))?;
+            assert!(moved.last_polled_at.is_some());
+            assert!(hub.store.refs(moved.id.clone()).await?.is_empty());
+            // Next poll silently adopts all refs on the new remote with 0 runs triggered.
+            assert_eq!(poll_repo(&hub, &moved).await?, 0, "URL move must adopt new remote silently without flooding");
+            let stored: HashMap<String, String> = hub.store.refs(moved.id.clone()).await?.into_iter().collect();
+            for want in ["HEAD->", "refs/heads/main", "refs/heads/dev", "refs/heads/feature", "refs/tags/v1.0.0"] {
+                assert!(stored.contains_key(want), "missing adopted ref {want}: {stored:?}");
+            }
+            assert_eq!(hub.store.runs(Some(moved.id.clone()), 10, None).await?.len(), 1, "only original initial run exists");
+            Ok(())
+        })
+    }
+
+    /// Bugbash #3 Path C: `poll_repo` persists ALL remote refs into SQLite BEFORE invoking
+    /// `trigger()`, so a trigger/clone failure mid-poll cannot leave half-seeded refs that flood
+    /// on the subsequent poll.
+    #[test]
+    fn bugbash_03_poll_repo_persists_all_refs_before_trigger_runs() -> anyhow::Result<()> {
+        crate::rt::block_on(async {
+            let hub = crate::hub::tests::scratch_hub().await?;
+            crate::ci::dispatch::spawn(Arc::clone(&hub));
+            let _stop = StopHub(Arc::clone(&hub));
+            let dir = tempfile::tempdir()?;
+            let o = make_multi_ref_origin(&hub, dir.path()).await?;
+            let repo = hub
+                .store
+                .upsert_repo(Repo {
+                    id: crate::util::new_id(),
+                    name: "acme/mid-poll-fail".into(),
+                    clone_url: o,
+                    branches: Vec::new(),
+                    poll_seconds: 60,
+                    enabled: true,
+                    created_at: crate::util::now_unix(),
+                    last_polled_at: None,
+                    last_error: None,
+                    mode: "upstream".into(),
+                    default_branch: None,
+                    mirror: None,
+                })
+                .await?;
+            // Block mirror creation with a regular file so `ls_remote` succeeds, Phase 1 persists
+            // every ref, and Phase 2 (`trigger` -> `sync_mirror`) fails.
+            let mirror = mirror_path(&hub, &repo.name);
+            if let Some(p) = mirror.parent() {
+                std::fs::create_dir_all(p)?;
+            }
+            std::fs::write(&mirror, b"not-a-directory")?;
+            assert!(poll_repo(&hub, &repo).await.is_err(), "blocked mirror must fail trigger phase");
+            // Every remote ref is ALREADY persisted despite trigger failing.
+            let stored: HashMap<String, String> = hub.store.refs(repo.id.clone()).await?.into_iter().collect();
+            for want in ["HEAD->", "refs/heads/main", "refs/heads/dev", "refs/heads/feature", "refs/tags/v1.0.0"] {
+                assert!(stored.contains_key(want), "ref {want} must be persisted before trigger runs: {stored:?}");
+            }
+            // Removing the blocker and polling again must trigger 0 runs (never flood!).
+            std::fs::remove_file(&mirror)?;
+            assert_eq!(poll_repo(&hub, &repo).await?, 0, "subsequent poll must not flood after mid-poll failure");
             Ok(())
         })
     }
