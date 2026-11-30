@@ -228,10 +228,7 @@ test("nextReconnectDelay enforces bounded exponential backoff and stops on inten
   for (const code of [1000, 1002, 1008, 1009, 4401, 4403, 4404]) {
     assert.equal(nextReconnectDelay(0, code, { everOpened: true }), null, `close code ${code} must not reconnect`);
   }
-  for (const status of [401, 403, 404]) {
-    assert.equal(nextReconnectDelay(0, 1006, { httpStatus: status }), null, `HTTP ${status} must not reconnect`);
-  }
-  // Unopened handshake failures cap tightly at 2 retries.
+  // Unopened handshake failures (401/403/404 masked as 1006 by browsers) cap tightly at 2 retries.
   assert.equal(nextReconnectDelay(0, 1006, { everOpened: false }), 500);
   assert.equal(nextReconnectDelay(1, 1006, { everOpened: false }), 1000);
   assert.equal(nextReconnectDelay(2, 1006, { everOpened: false }), null);
@@ -303,29 +300,40 @@ await test("Viewing wires iceServers, Trickle ICE, ICE restart with WS fallback,
   assert.equal(pc.remoteDescription?.sdp, "v=0\r\na=answer\r\n");
   assert.equal(pc.addedCandidates.length, 1);
 
-  // First video frame renders -> WebRTC becomes active playing path.
+  // First video frame renders -> WebRTC becomes active playing path and suppresses WS chunks.
   frameCb?.();
   assert.equal(paths.at(-1), "webrtc");
+  assert.deepEqual(ws1.parsed().at(-1), { webrtc: { playing: true } });
 
-  // First two ICE failures trigger in-place `createOffer({ iceRestart: true })`.
+  // First two ICE failures replace the RTCPeerConnection cleanly (matching server peer-replacement
+  // semantics so DTLS never deadlocks) AND re-send `{ webrtc: { playing: true } }` once media
+  // resumes (preventing permanent duplicate RTP + WS streaming).
   pc.emitIceState("failed");
   await flush();
-  assert.equal(pc.offersCreated.length, 2);
-  assert.deepEqual(pc.offersCreated[1], { iceRestart: true });
+  assert.equal(pc.closed, true, "old PC must be closed on ICE restart");
+  assert.equal(FakePeerConnection.all.length, 2, "ICE restart must construct a fresh RTCPeerConnection");
+  const pc2 = FakePeerConnection.all.at(-1)!;
+  assert.equal(pc2.offersCreated.length, 1);
   ws1.frame({ webrtc: { answer: "v=0\r\na=restart-answer-1\r\n" } });
   await flush();
+  assert.equal(pc2.remoteDescription?.sdp, "v=0\r\na=restart-answer-1\r\n");
+  frameCb?.();
+  assert.deepEqual(ws1.parsed().at(-1), { webrtc: { playing: true } }, "restarted PC must re-send playing:true");
 
-  pc.emitIceState("failed");
+  pc2.emitIceState("failed");
   await flush();
-  assert.equal(pc.offersCreated.length, 3);
-  assert.deepEqual(pc.offersCreated[2], { iceRestart: true });
+  assert.equal(pc2.closed, true);
+  assert.equal(FakePeerConnection.all.length, 3, "second ICE restart must construct a fresh RTCPeerConnection");
+  const pc3 = FakePeerConnection.all.at(-1)!;
   ws1.frame({ webrtc: { answer: "v=0\r\na=restart-answer-2\r\n" } });
   await flush();
+  frameCb?.();
+  assert.deepEqual(ws1.parsed().at(-1), { webrtc: { playing: true } }, "second restarted PC must re-send playing:true");
 
   // Third failure exhausts ICE restart budget -> clean fallback to WS streaming!
-  pc.emitIceState("failed");
+  pc3.emitIceState("failed");
   await flush();
-  assert.equal(pc.closed, true);
+  assert.equal(pc3.closed, true);
   assert.equal(paths.at(-1), "socket");
   assert.deepEqual(ws1.parsed().at(-1), { webrtc: { playing: false, close: true } });
 
@@ -340,10 +348,110 @@ await test("Viewing wires iceServers, Trickle ICE, ICE restart with WS fallback,
   const ws2 = FakeWebSocket.all.at(-1)!;
   ws2.open();
 
-  // Intentional close stops future reconnects cleanly.
-  v.close();
+  // Server-ended `closed` event preserves its reason and is NOT overwritten when WS subsequently closes.
+  const statusCountBefore = statuses.length;
+  ws2.frame({ closed: { why: "tab closed" } });
+  ws2.drop(1000);
+  assert.equal(statuses.length, statusCountBefore, "server-ended close must not overwrite event status");
   assert.equal(v.closed, true);
-  assert.equal(ws2.closedWith, 1000);
+});
+
+await test("Viewing.close() freezes final video frame asynchronously via freezeAndDispose without clobbering newer owner", async () => {
+  FakeWebSocket.all = [];
+  FakePeerConnection.all = [];
+  const transferred: unknown[] = [];
+  const closedBms: unknown[] = [];
+  const bitmapCtx = {
+    transferFromImageBitmap: (bm: unknown) => transferred.push(bm),
+  };
+  const canvas = {
+    width: 0,
+    height: 0,
+    getContext: (kind: string) => (kind === "bitmaprenderer" ? bitmapCtx : null),
+  } as unknown as HTMLCanvasElement;
+  let frameCb: (() => void) | null = null;
+  const player = {
+    videoWidth: 1280,
+    videoHeight: 720,
+    muted: true,
+    srcObject: null as unknown,
+    play: async () => undefined,
+    addEventListener: () => undefined,
+    removeEventListener: () => undefined,
+    requestVideoFrameCallback: (cb: () => void) => {
+      frameCb = cb;
+      return 1;
+    },
+  } as unknown as HTMLVideoElement;
+
+  const pendingBitmaps: ((bm: ImageBitmap) => void)[] = [];
+  const origIBRC = (globalThis as Record<string, unknown>).ImageBitmapRenderingContext;
+  const origCreateIB = (globalThis as Record<string, unknown>).createImageBitmap;
+  (globalThis as Record<string, unknown>).ImageBitmapRenderingContext = class {};
+  (globalThis as Record<string, unknown>).createImageBitmap = () =>
+    new Promise<ImageBitmap>((resolve) => {
+      pendingBitmaps.push(resolve);
+    });
+  try {
+    const v1 = new Viewing(streamWsUrl("s1", "st-freeze"), canvas, player, null, {
+      open: () => undefined,
+      status: () => undefined,
+      event: () => undefined,
+      fps: () => undefined,
+      path: () => undefined,
+    });
+    const ws = FakeWebSocket.all.at(-1)!;
+    ws.open();
+    ws.frame({ webrtc: { can: true } });
+    await flush();
+    ws.frame({ webrtc: { answer: "v=0\r\na=ok\r\n" } });
+    await flush();
+    frameCb?.();
+    assert.equal(transferred.at(-1), null, "canvas cleared while WebRTC plays");
+
+    // Closing v1 freezes the final frame asynchronously via freezeAndDispose (NOT canceled by dispose).
+    v1.close();
+    assert.equal(pendingBitmaps.length, 1, "Viewing.close() must start async createImageBitmap(player)");
+    const bm1 = { id: "final-1", close: () => closedBms.push("final-1") } as unknown as ImageBitmap;
+    pendingBitmaps.shift()?.(bm1);
+    await flush();
+    assert.equal(transferred.at(-1), bm1, "transferFromImageBitmap must still succeed after Viewing.close()");
+    assert.equal(canvas.width, 1280);
+    assert.equal(canvas.height, 720);
+
+    // If a newer Viewing mounts on the SAME canvas before the old close's bitmap resolves, the old
+    // bitmap is closed instead of clobbering the newer Viewing's canvas.
+    const v2 = new Viewing(streamWsUrl("s1", "st-freeze-2"), canvas, player, null, {
+      open: () => undefined,
+      status: () => undefined,
+      event: () => undefined,
+      fps: () => undefined,
+      path: () => undefined,
+    });
+    const ws2 = FakeWebSocket.all.at(-1)!;
+    ws2.open();
+    ws2.frame({ webrtc: { can: true } });
+    await flush();
+    frameCb?.();
+    v2.close();
+    assert.equal(pendingBitmaps.length, 1);
+    // Mount v3 on the same canvas BEFORE v2's freeze bitmap resolves.
+    const v3 = new Viewing(streamWsUrl("s1", "st-freeze-3"), canvas, player, null, {
+      open: () => undefined,
+      status: () => undefined,
+      event: () => undefined,
+      fps: () => undefined,
+      path: () => undefined,
+    });
+    const bmStale = { id: "stale-2", close: () => closedBms.push("stale-2") } as unknown as ImageBitmap;
+    pendingBitmaps.shift()?.(bmStale);
+    await flush();
+    assert.deepEqual(closedBms, ["stale-2"], "stale freeze bitmap must be closed when a newer Viewing owns the canvas");
+    v3.close();
+  } finally {
+    (globalThis as Record<string, unknown>).ImageBitmapRenderingContext = origIBRC;
+    (globalThis as Record<string, unknown>).createImageBitmap = origCreateIB;
+  }
 });
 
 await test("FramePresenter uses zero-copy ImageBitmapRenderingContext with coalescing and falls back to cached 2D", async () => {

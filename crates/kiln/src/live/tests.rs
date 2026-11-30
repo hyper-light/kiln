@@ -107,3 +107,18 @@ fn bp_g3_s2_a_read_runs_through_the_apis_routes() -> anyhow::Result<()> {
         Ok(())
     })
 }
+
+#[test]
+fn origin_ok_fails_closed_on_non_utf8_origin_header() -> anyhow::Result<()> {
+    crate::rt::block_on(async {
+        let hub = crate::hub::tests::scratch_hub().await?;
+        let absent = http::Request::builder().uri("/api/live").header(http::header::HOST, "kiln.example").body(kiln_http::Incoming::empty())?;
+        anyhow::ensure!(super::origin_ok(&hub, &absent), "absent Origin is allowed for non-browser callers");
+        let bad_val = http::HeaderValue::from_bytes(&[b'h', b't', b't', b'p', 0xff])?;
+        let non_utf8 = http::Request::builder().uri("/api/live").header(http::header::HOST, "kiln.example").header(http::header::ORIGIN, bad_val).body(kiln_http::Incoming::empty())?;
+        anyhow::ensure!(!super::origin_ok(&hub, &non_utf8), "non-UTF8 Origin header must fail closed");
+        let good = http::Request::builder().uri("/api/live").header(http::header::HOST, "kiln.example").header(http::header::ORIGIN, "https://kiln.example").body(kiln_http::Incoming::empty())?;
+        anyhow::ensure!(super::origin_ok(&hub, &good), "matching Host Origin must pass");
+        Ok(())
+    })
+}

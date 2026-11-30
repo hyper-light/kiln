@@ -10,6 +10,9 @@
 const streams = new Map();
 const textEncoder = new TextEncoder();
 const WS_MAX_BUFFERED = 8 * 1024 * 1024;
+const WS_MAX_FRAME = 16 * 1024 * 1024;
+const SCRATCH_INIT = 64 * 1024;
+const SCRATCH_KEEP_MAX = 4 * 1024 * 1024;
 const out = (id, kind, flags, ts, data) => {
   try {
     globalThis.kilnOut(`${id} ${kind} ${flags} ${Math.round(ts)} ${data}`);
@@ -56,8 +59,12 @@ class Stream {
     this.shift = 0;
     this.lastTs = -1;
     // Single reusable growing scratch buffer for binary loopback WS framing (`header[12] + payload`).
-    this.scratch = new Uint8Array(64 * 1024);
+    this.scratch = new Uint8Array(SCRATCH_INIT);
     this.scratchView = new DataView(this.scratch.buffer);
+    this.bweBitrate = null;
+    this.bitrateSeq = 0;
+    this.lastVideoConfig = null;
+    this.lastAudioConfig = null;
     this.ws = null;
     this.connectWs(opts.ws);
     this.counted();
@@ -68,6 +75,14 @@ class Stream {
     try {
       const ws = new WebSocket(url);
       ws.binaryType = "arraybuffer";
+      ws.onopen = () => {
+        if (this.ws !== ws) return;
+        // Resend latest decoder configs and request a fresh keyframe once the binary WS opens so
+        // the WS transport is strictly self-contained ahead of subsequent delta frames.
+        if (this.lastVideoConfig) this.sendJson("c", "-", 0, this.lastVideoConfig);
+        if (this.lastAudioConfig) this.sendJson("c", "a", 0, this.lastAudioConfig);
+        this.forceKey = true;
+      };
       ws.onclose = () => {
         if (this.ws === ws) this.ws = null;
       };
@@ -90,6 +105,13 @@ class Stream {
     return this.scratch;
   }
 
+  maybeShrinkScratch() {
+    if (this.scratch.byteLength > SCRATCH_KEEP_MAX) {
+      this.scratch = new Uint8Array(SCRATCH_INIT);
+      this.scratchView = new DataView(this.scratch.buffer);
+    }
+  }
+
   writeHeader(kind, flags, ts) {
     this.scratch[0] = kind.charCodeAt(0);
     this.scratch[1] = flags.charCodeAt(0);
@@ -100,21 +122,22 @@ class Stream {
 
   // Send an EncodedVideoChunk / EncodedAudioChunk over the loopback binary WS directly from
   // WebCodecs into the reused scratch buffer (zero Base64, zero V8 string allocation, zero CDP JSON);
-  // automatically falls back to `kilnOut` when the WS is not open.
+  // automatically falls back to `kilnOut` when the WS is not open or the frame exceeds 16 MiB.
   sendChunk(kind, flags, ts, c) {
     const ws = this.ws;
-    if (ws && ws.readyState === WebSocket.OPEN) {
+    const need = 12 + c.byteLength;
+    if (ws && ws.readyState === WebSocket.OPEN && need <= WS_MAX_FRAME) {
       if (ws.bufferedAmount > WS_MAX_BUFFERED) {
         if (kind === "v" && flags !== "k") {
           this.counts.dropped++;
           return;
         }
       }
-      const need = 12 + c.byteLength;
       const buf = this.ensureScratch(need);
       this.writeHeader(kind, flags, ts);
       c.copyTo(buf.subarray(12, need));
       ws.send(buf.subarray(0, need));
+      this.maybeShrinkScratch();
       return;
     }
     out(this.id, kind, flags, ts, chunkData(c));
@@ -123,18 +146,23 @@ class Stream {
   // Send a JSON config or event frame on the same transport as media chunks so configs stay
   // strictly ordered ahead of subsequent encoded chunks.
   sendJson(kind, flags, ts, obj) {
+    if (kind === "c") {
+      if (flags === "a") this.lastAudioConfig = obj;
+      else this.lastVideoConfig = obj;
+    }
     const json = JSON.stringify(obj);
+    const bytes = textEncoder.encode(json);
+    const need = 12 + bytes.byteLength;
     const ws = this.ws;
-    if (ws && ws.readyState === WebSocket.OPEN) {
-      const bytes = textEncoder.encode(json);
-      const need = 12 + bytes.byteLength;
+    if (ws && ws.readyState === WebSocket.OPEN && need <= WS_MAX_FRAME) {
       const buf = this.ensureScratch(need);
       this.writeHeader(kind, flags, ts);
       buf.set(bytes, 12);
       ws.send(buf.subarray(0, need));
+      this.maybeShrinkScratch();
       return;
     }
-    out(this.id, kind, flags, ts, b64(textEncoder.encode(json)));
+    out(this.id, kind, flags, ts, b64(bytes));
   }
 
   // Its counts from now (`kiln.stats`): pictures taken, encoded and let go, key frames, bytes,
@@ -147,10 +175,11 @@ class Stream {
   }
 
   // Bits a second for pictures this size at its rate: what it asked for, else about a tenth of
-  // a bit a pixel (a page's flat colours and text take far less than video), from 2 to 25 Mb/s.
+  // a bit a pixel (a page's flat colours and text take far less than video), from 2 to 25 Mb/s,
+  // capped by any active WebRTC BWE target (`this.bweBitrate`) without overwriting `opts.asked`.
   bitrateFor(w, h) {
-    if (this.opts.asked) return this.opts.bitrate;
-    return Math.round(Math.min(25_000_000, Math.max(2_000_000, w * h * (this.opts.framerate || 60) * 0.1)));
+    const base = this.opts.asked ? this.opts.bitrate : Math.round(Math.min(25_000_000, Math.max(2_000_000, w * h * (this.opts.framerate || 60) * 0.1)));
+    return this.bweBitrate !== null ? Math.min(base, this.bweBitrate) : base;
   }
 
   codecFor(w, h) {
@@ -166,18 +195,47 @@ class Stream {
     return { codec, width: w, height: h, framerate: this.opts.framerate || 60, latencyMode: "realtime", hardwareAcceleration: "no-preference", ...(codec.startsWith("avc1") ? { avc: { format: "annexb" } } : {}) };
   }
 
-  // Dynamically update target bitrate on the running VideoEncoder (driven by WebRTC BWE).
+  // Dynamically update target bitrate on the running VideoEncoder and stillEnc (driven by WebRTC
+  // BWE); passing `null` clears the BWE cap back to the stream's natural bitrate.
   setBitrate(bps) {
-    const clamped = Math.round(Math.min(25_000_000, Math.max(250_000, Number(bps) || 4_000_000)));
-    this.opts.bitrate = clamped;
-    this.opts.asked = true;
+    if (bps === null || bps === undefined) {
+      this.bweBitrate = null;
+    } else {
+      const n = Number(bps);
+      if (!Number.isFinite(n)) return;
+      this.bweBitrate = Math.round(Math.min(25_000_000, Math.max(250_000, n)));
+    }
     if (!this.size || !this.enc || this.enc.state !== "configured" || this.configuring) return;
     const [w, h] = this.size;
-    try {
-      this.enc.configure({ ...this.encoderBase(w, h), bitrate: clamped, bitrateMode: "variable" });
-    } catch {
-      // Next reconfigure picks up this.opts.bitrate.
-    }
+    const target = this.bitrateFor(w, h);
+    const base = this.encoderBase(w, h);
+    const live = { ...base, bitrate: target, bitrateMode: "variable" };
+    const still = { ...base, bitrate: Math.min(25_000_000, target * 2), latencyMode: "quality" };
+    const seq = ++this.bitrateSeq;
+    void VideoEncoder.isConfigSupported(live)
+      .then((ok) => {
+        if (!ok.supported || seq !== this.bitrateSeq || this.configuring || !this.size || this.size[0] !== w || this.size[1] !== h) return;
+        if (this.enc && this.enc.state === "configured") {
+          try {
+            this.enc.configure(live);
+          } catch {
+            // Next reconfigure picks up this.bweBitrate.
+          }
+        }
+        if (this.stillEnc && this.stillEnc.state === "configured") {
+          void VideoEncoder.isConfigSupported(still)
+            .then((sok) => {
+              if (!sok.supported || seq !== this.bitrateSeq || this.configuring || !this.stillEnc || this.stillEnc.state !== "configured") return;
+              try {
+                this.stillEnc.configure(still);
+              } catch {
+                // Keep previous stillEnc configuration.
+              }
+            })
+            .catch(() => {});
+        }
+      })
+      .catch(() => {});
   }
 
   async configure(width, height) {
@@ -490,12 +548,17 @@ chrome.runtime.onMessage.addListener((m, _sender, reply) => {
   }
   if (m.kind === "pushed") {
     (async () => {
+      let s = null;
       try {
-        const s = new Pushed(m.stream, m.opts || {});
+        s = new Pushed(m.stream, m.opts || {});
         streams.set(m.stream, s);
         await s.start();
         reply({ ok: true, size: s.size, audio: false });
       } catch (e) {
+        if (s) {
+          s.stop();
+          streams.delete(m.stream);
+        }
         reply({ ok: false, error: String(e) });
       }
     })();
@@ -503,13 +566,18 @@ chrome.runtime.onMessage.addListener((m, _sender, reply) => {
   }
   if (m.kind !== "start") return;
   (async () => {
+    let s = null;
     try {
       const o = m.opts || {};
-      const s = new Stream(m.stream, await tab(m.mediaId, o), o);
+      s = new Stream(m.stream, await tab(m.mediaId, o), o);
       streams.set(m.stream, s);
       await s.start();
       reply({ ok: true, size: s.size, audio: Boolean(s.audio) });
     } catch (e) {
+      if (s) {
+        s.stop();
+        streams.delete(m.stream);
+      }
       reply({ ok: false, error: String(e) });
     }
   })();

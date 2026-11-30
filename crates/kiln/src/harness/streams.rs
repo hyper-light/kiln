@@ -86,6 +86,48 @@ pub struct Live {
     /// The size its viewer last asked for: asked again as it opens (one asked while its runner was
     /// still setting it up wasn't heard).
     resized: Mutex<Option<Value>>,
+    /// Per-viewer WebRTC BWE target bitrate estimates (bps) and last forwarded aggregate target,
+    /// so multiple viewers on one stream share the bounded minimum instead of fighting.
+    bitrates: Mutex<BitrateAgg>,
+}
+
+/// Multi-viewer BWE aggregator: computes the bounded minimum across active WebRTC viewers and
+/// throttles redundant updates (minimum 15% change unless switching to/from cleared state).
+#[derive(Default)]
+struct BitrateAgg {
+    by_viewer: HashMap<u64, u64>,
+    sent: Option<u64>,
+}
+
+impl BitrateAgg {
+    const MIN_BPS: u64 = 250_000;
+    const MAX_BPS: u64 = 25_000_000;
+
+    /// Update (or remove on `None`) one viewer's BWE estimate. Returns `Some(target_bps)` when the
+    /// aggregate target changed meaningfully (or `Some(0)`? No: `Some(Some(bps))` to set, `Some(None)`
+    /// to clear BWE cap when the last WebRTC viewer drops).
+    fn update(&mut self, viewer: u64, bps: Option<u64>) -> Option<Option<u64>> {
+        match bps {
+            Some(v) => {
+                self.by_viewer.insert(viewer, v.clamp(Self::MIN_BPS, Self::MAX_BPS));
+            }
+            None => {
+                self.by_viewer.remove(&viewer)?;
+            }
+        }
+        let next = self.by_viewer.values().copied().min();
+        let changed = match (self.sent, next) {
+            (None, None) => false,
+            (Some(_), None) | (None, Some(_)) => true,
+            (Some(prev), Some(cur)) => cur.abs_diff(prev).saturating_mul(100) >= prev.saturating_mul(15),
+        };
+        if changed {
+            self.sent = next;
+            Some(next)
+        } else {
+            None
+        }
+    }
 }
 
 #[derive(Default)]
@@ -215,6 +257,7 @@ impl Relay {
             said: Mutex::default(),
             unwatched: AtomicI64::new(crate::util::now_ms()),
             resized: Mutex::default(),
+            bitrates: Mutex::default(),
         });
         self.live.lock().insert(id.clone(), live.clone());
         // A live command (`crate::wire::commands`): refused at once while its runner is away, and
@@ -339,8 +382,12 @@ impl Relay {
             v.is_empty()
         };
         if empty {
+            live.bitrates.lock().by_viewer.clear();
+            live.bitrates.lock().sent = None;
             live.unwatched.store(crate::util::now_ms(), Ordering::Relaxed);
             live.control(hub, &json!({"pause": true})).await;
+        } else {
+            live.set_viewer_bitrate(hub, viewer, None).await;
         }
     }
 
@@ -554,6 +601,16 @@ impl Live {
         viewers.retain(|(_, tx)| !matches!(tx.try_send(ToViewer::Chunk(data.clone())), Err(async_channel::TrySendError::Closed(_))));
     }
 
+    /// Update or clear one viewer's WebRTC BWE target bitrate, forwarding the bounded minimum
+    /// across all active WebRTC viewers to the runner only when it shifts meaningfully.
+    pub async fn set_viewer_bitrate(&self, hub: &Hub, viewer: u64, bps: Option<u64>) {
+        let Some(next) = self.bitrates.lock().update(viewer, bps) else { return };
+        match next {
+            Some(target) => self.control(hub, &json!({"bitrate": target})).await,
+            None => self.control(hub, &json!({"bitrate": Value::Null})).await,
+        }
+    }
+
     /// What a viewer asks of the stream, to its runner.
     pub async fn control(&self, hub: &Hub, c: &Value) {
         if let Some(r) = c.get("resize") {
@@ -719,7 +776,26 @@ mod tests {
             said: Mutex::default(),
             unwatched: AtomicI64::new(0),
             resized: Mutex::default(),
+            bitrates: Mutex::default(),
         })
+    }
+
+    #[test]
+    fn multi_viewer_bwe_tracks_bounded_min_and_recovers_when_slow_viewer_leaves() {
+        let mut agg = BitrateAgg::default();
+        // Fast viewer joins at 10 Mb/s.
+        assert_eq!(agg.update(1, Some(10_000_000)), Some(Some(10_000_000)));
+        // Slow viewer joins at 2 Mb/s -> aggregate drops to min (2 Mb/s).
+        assert_eq!(agg.update(2, Some(2_000_000)), Some(Some(2_000_000)));
+        // Fast viewer rises to 15 Mb/s -> min is still 2 Mb/s (no fighting!).
+        assert_eq!(agg.update(1, Some(15_000_000)), None);
+        // Slow viewer leaves -> aggregate recovers to fast viewer's 15 Mb/s.
+        assert_eq!(agg.update(2, None), Some(Some(15_000_000)));
+        // Last WebRTC viewer leaves -> clears BWE cap (`None`).
+        assert_eq!(agg.update(1, None), Some(None));
+        // Values are clamped to [MIN_BPS, MAX_BPS].
+        assert_eq!(agg.update(3, Some(50_000)), Some(Some(BitrateAgg::MIN_BPS)));
+        assert_eq!(agg.update(3, Some(100_000_000)), Some(Some(BitrateAgg::MAX_BPS)));
     }
 
     #[test]

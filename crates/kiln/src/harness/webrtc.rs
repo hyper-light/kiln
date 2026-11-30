@@ -70,9 +70,13 @@ const MOST_AT_ONCE: u32 = 256;
 /// Maximum SCTP DataChannel buffered bytes before applying backpressure (drop outbound message).
 const DC_MAX_BUFFERED: usize = 65_536;
 /// Maximum accepted inbound SCTP DataChannel message size (bytes).
-const DC_MAX_INBOUND: usize = 65_536;
+pub const DC_MAX_INBOUND: usize = 65_536;
 /// Maximum reusable reassembly buffer retained on a peer (bytes); larger frames shrink back.
 const REASSEMBLE_KEEP_MAX: usize = 4 << 20;
+/// Hard ceiling on total bytes accepted for a single multi-part frame reassembly (16 MiB).
+const MAX_REASSEMBLE_BYTES: usize = 16 << 20;
+/// Maximum age of an incomplete multi-part frame before discarding it.
+const REASSEMBLE_TTL: Duration = Duration::from_secs(2);
 /// Best-effort OS socket receive/send buffer target for WebRTC UDP sockets.
 const UDP_BUF_BYTES: usize = 4 << 20;
 /// Maximum distinct remote socket addresses tracked per peer (NAT rebinding cap).
@@ -95,6 +99,8 @@ pub enum Said {
     Bitrate(u64),
     /// Incoming message on a viewer-opened reliable ordered SCTP DataChannel.
     DataChannel { binary: bool, data: Bytes },
+    /// Incoming DataChannel message exceeded [`DC_MAX_INBOUND`] and was refused.
+    DataChannelOversized(usize),
     /// It's gone, and why.
     Gone(String),
 }
@@ -379,6 +385,7 @@ fn parse(d: &[u8]) -> Option<Chunk<'_>> {
 struct Reassembly {
     kind: u8,
     ts: i64,
+    started: Instant,
     parts: Vec<Option<Bytes>>,
     received: usize,
     total_len: usize,
@@ -499,7 +506,7 @@ impl Peering {
             self.gone("");
             return false;
         }
-        if !self.connected && now.saturating_duration_since(self.began) > CONNECT_WITHIN {
+        if !self.connected && now.saturating_duration_since(self.began) >= CONNECT_WITHIN {
             self.gone("it didn't connect: this server's WebRTC port isn't reachable from the viewer");
             return false;
         }
@@ -681,6 +688,8 @@ impl Peering {
             Event::ChannelData(cd) => {
                 if cd.data.len() <= DC_MAX_INBOUND {
                     self.say(Said::DataChannel { binary: cd.binary, data: Bytes::from(cd.data) });
+                } else {
+                    self.say(Said::DataChannelOversized(cd.data.len()));
                 }
             }
             Event::ChannelClose(cid) => {
@@ -716,7 +725,7 @@ impl Peering {
         let Some(c) = parse(&data) else { return };
         let (kind, flags, ts, part, parts) = (c.kind, c.flags, c.ts, c.part, c.parts);
         if parts > 1 {
-            if !self.assemble_piece(kind, ts, part, parts, data.slice(12..)) {
+            if !self.assemble_piece(kind, ts, part, parts, data.slice(12..), now) {
                 return;
             }
             // Take scratch temporarily to avoid borrow conflicts while dispatching.
@@ -727,6 +736,10 @@ impl Peering {
                 self.reassemble_buf = Vec::new();
             }
         } else {
+            // A fresh single-part frame supersedes any stale partial frame of the same kind.
+            if self.pieces.as_ref().is_some_and(|r| r.kind == kind) {
+                self.pieces = None;
+            }
             self.dispatch_payload(kind, flags, ts, c.bytes, now);
         }
     }
@@ -747,27 +760,35 @@ impl Peering {
     }
 
     /// Collect one part zero-copy as a `Bytes` slice; when every part has arrived, copy once
-    /// into `self.reassemble_buf` with exact pre-sized capacity and return `true`.
-    fn assemble_piece(&mut self, kind: u8, ts: i64, part: u8, parts_count: u8, payload: Bytes) -> bool {
+    /// into `self.reassemble_buf` with exact pre-sized capacity and return `true`. Enforces
+    /// [`MAX_REASSEMBLE_BYTES`] and [`REASSEMBLE_TTL`] so stalled/oversized frames cannot grow
+    /// memory unboundedly.
+    fn assemble_piece(&mut self, kind: u8, ts: i64, part: u8, parts_count: u8, payload: Bytes, now: Instant) -> bool {
         let n = usize::from(parts_count);
         let idx = usize::from(part);
-        if idx >= n || n == 0 {
+        if idx >= n || n == 0 || payload.len() > MAX_REASSEMBLE_BYTES {
+            self.pieces = None;
             return false;
         }
-        let same = self.pieces.as_ref().is_some_and(|r| r.kind == kind && r.ts == ts && r.parts.len() == n);
+        let same = self
+            .pieces
+            .as_ref()
+            .is_some_and(|r| r.kind == kind && r.ts == ts && r.parts.len() == n && now.saturating_duration_since(r.started) <= REASSEMBLE_TTL);
         if !same {
-            self.pieces = Some(Reassembly { kind, ts, parts: vec![None; n], received: 0, total_len: 0 });
+            self.pieces = Some(Reassembly { kind, ts, started: now, parts: vec![None; n], received: 0, total_len: 0 });
         }
         let Some(r) = self.pieces.as_mut() else { return false };
         let Some(slot) = r.parts.get_mut(idx) else { return false };
-        if let Some(old) = slot.replace(payload) {
-            r.total_len = r.total_len.saturating_sub(old.len());
-        } else {
+        let old_len = slot.as_ref().map_or(0, Bytes::len);
+        let next_total = r.total_len.saturating_sub(old_len).saturating_add(payload.len());
+        if next_total > MAX_REASSEMBLE_BYTES {
+            self.pieces = None;
+            return false;
+        }
+        if slot.replace(payload).is_none() {
             r.received = r.received.saturating_add(1);
         }
-        if let Some(cur) = slot.as_ref() {
-            r.total_len = r.total_len.saturating_add(cur.len());
-        }
+        r.total_len = next_total;
         if r.received < n {
             return false;
         }
@@ -842,30 +863,25 @@ impl Peering {
     }
 }
 
-/// Bind a non-blocking UDP socket with best-effort 2-4 MiB receive/send buffers across Linux,
-/// macOS, and Windows (falling back cleanly to `UdpSocket::bind` on simulation drivers).
+/// Bind a non-blocking UDP socket with `SIO_UDP_CONNRESET = FALSE` on Windows (via `hyper-rt`'s
+/// `UdpSocket::bind` -> `netsys::dgram_socket`), `IPV6_V6ONLY`, `IP_DONTFRAGMENT`, and best-effort
+/// 2-4 MiB receive/send buffers across Linux, macOS, and Windows (safe, zero `unsafe`).
 fn bind_udp(addr: SocketAddr) -> anyhow::Result<UdpSocket> {
-    let domain = if addr.is_ipv4() { socket2::Domain::IPV4 } else { socket2::Domain::IPV6 };
-    let sock = socket2::Socket::new(domain, socket2::Type::DGRAM, Some(socket2::Protocol::UDP)).map_err(|e| anyhow::anyhow!("create UDP socket for {addr}: {e}"))?;
-    if addr.is_ipv6() {
-        let _ = sock.set_only_v6(true);
-    }
-    if sock.set_recv_buffer_size(UDP_BUF_BYTES).is_err() {
-        let _ = sock.set_recv_buffer_size(UDP_BUF_BYTES / 2);
-    }
-    if sock.set_send_buffer_size(UDP_BUF_BYTES).is_err() {
-        let _ = sock.set_send_buffer_size(UDP_BUF_BYTES / 2);
-    }
-    sock.set_nonblocking(true).map_err(|e| anyhow::anyhow!("nonblocking UDP socket for {addr}: {e}"))?;
-    sock.bind(&addr.into()).map_err(|e| anyhow::anyhow!("bind {addr} for WebRTC: {e}"))?;
-    let std_sock: std::net::UdpSocket = sock.into();
-    let udp = match UdpSocket::adopt(std_sock.into()) {
-        Ok(u) => u,
-        Err(_) => UdpSocket::bind(addr).map_err(|e| anyhow::anyhow!("bind {addr} for WebRTC: {e}"))?,
-    };
-    // On Linux with CAP_NET_ADMIN, also attempt SO_RCVBUFFORCE via hyper-rt's helper.
+    let udp = UdpSocket::bind(addr).map_err(|e| anyhow::anyhow!("bind {addr} for WebRTC: {e}"))?;
+    // Sets SO_RCVBUFFORCE (Linux with CAP_NET_ADMIN) or SO_RCVBUF (Linux/macOS/Windows) with halving.
     let _ = udp.set_recv_buffer_bytes(UDP_BUF_BYTES);
-    Ok(udp)
+    // Tune SO_SNDBUF on the same OS handle without releasing the port or resetting Windows'
+    // SIO_UDP_CONNRESET flag (only fails on the simulation driver, where we re-bind cleanly).
+    match udp.into_owned() {
+        Ok(owned) => {
+            let sock = socket2::SockRef::from(&owned);
+            if sock.set_send_buffer_size(UDP_BUF_BYTES).is_err() {
+                let _ = sock.set_send_buffer_size(UDP_BUF_BYTES / 2);
+            }
+            UdpSocket::adopt(owned).map_err(|e| anyhow::anyhow!("adopt {addr} for WebRTC: {e}"))
+        }
+        Err(_) => UdpSocket::bind(addr).map_err(|e| anyhow::anyhow!("bind {addr} for WebRTC: {e}")),
+    }
 }
 
 /// One bound UDP socket and the advertised candidate `SocketAddr` packets arriving on it map to.
@@ -926,17 +942,25 @@ impl SocketSet {
         }
     }
 
+    fn has_pending(&self) -> bool {
+        !self.pending_read.is_empty()
+    }
+
+    fn take_pending(&mut self) -> Vec<usize> {
+        let mut out = Vec::with_capacity(self.pending_read.len());
+        while let Some(idx) = self.pending_read.pop_front() {
+            if let Some(flag) = self.in_pending.get_mut(idx) {
+                *flag = false;
+            }
+            out.push(idx);
+        }
+        out
+    }
+
     /// Wait until at least one UDP socket is readable, returning the indices of ready sockets.
     async fn next_readable(&mut self) -> Vec<usize> {
         if !self.pending_read.is_empty() {
-            let mut out = Vec::with_capacity(self.pending_read.len());
-            while let Some(idx) = self.pending_read.pop_front() {
-                if let Some(flag) = self.in_pending.get_mut(idx) {
-                    *flag = false;
-                }
-                out.push(idx);
-            }
-            return out;
+            return self.take_pending();
         }
         std::future::poll_fn(|cx| self.poll_ready(cx)).await
     }
@@ -1080,9 +1104,10 @@ async fn bind_sockets(advertise: &[String], bind: SocketAddr) -> anyhow::Result<
 
     let explicit = !advertise.iter().all(|a| a.trim().is_empty());
     if explicit {
-        // Explicit `webrtc_advertise`: try binding every advertised IP directly (same family) if a fixed
-        // port is known; if any advertised address is non-local (NAT/public IP), fall back cleanly to
-        // a single wildcard socket carrying all advertised candidates.
+        // Explicit `webrtc_advertise`: try binding each advertised local IP at `bind.port()` (never
+        // the external NAT-mapped port `c.port()`) while keeping `candidate: *c`. If any advertised
+        // address is non-local (NAT/public IP) or shares a local IP with multiple external ports,
+        // fall back cleanly to a single wildcard socket carrying all advertised candidates.
         if bind.port() != 0 {
             let cands = resolve_advertise(advertise, bind.port()).await;
             anyhow::ensure!(!cands.is_empty(), "WebRTC has no address viewers reach it at: set [server] webrtc_advertise");
@@ -1093,7 +1118,8 @@ async fn bind_sockets(advertise: &[String], bind: SocketAddr) -> anyhow::Result<
                     all_local = false;
                     break;
                 }
-                match bind_udp(*c) {
+                let local_target = SocketAddr::new(c.ip(), bind.port());
+                match bind_udp(local_target) {
                     Ok(socket) => {
                         let local = socket.local_addr().map_err(|e| anyhow::anyhow!("{e}"))?;
                         bound.push(BoundSocket { socket, local, candidate: *c });
@@ -1191,6 +1217,9 @@ struct Peers {
     by_ufrag: HashMap<String, usize>,
     dirty: VecDeque<usize>,
     timers: BinaryHeap<Reverse<(Instant, usize, u64)>>,
+    /// Global monotonic generation counter so reused slab slots can never collide with stale
+    /// tombstones left behind in `timers` by an earlier peer (ABA-free).
+    next_timer_gen: u64,
 }
 
 enum Next {
@@ -1214,6 +1243,7 @@ impl Peers {
             by_ufrag: HashMap::new(),
             dirty: VecDeque::new(),
             timers: BinaryHeap::new(),
+            next_timer_gen: 1,
         }
     }
 
@@ -1227,10 +1257,12 @@ impl Peers {
     }
 
     fn schedule_timer(&mut self, slot: usize) {
+        let gen_id = self.next_timer_gen;
+        self.next_timer_gen = self.next_timer_gen.wrapping_add(1).max(1);
         let Some(p) = self.slots.get_mut(slot).and_then(Option::as_mut) else { return };
-        p.timer_gen = p.timer_gen.wrapping_add(1);
+        p.timer_gen = gen_id;
         let deadline = p.next_deadline();
-        self.timers.push(Reverse((deadline, slot, p.timer_gen)));
+        self.timers.push(Reverse((deadline, slot, gen_id)));
         // Compact tombstones whenever the heap exceeds 4x active peers so memory stays O(active).
         if self.timers.len() > self.active.max(16).saturating_mul(4) {
             self.compact_timers();
@@ -1301,6 +1333,18 @@ impl Peers {
         if self.by_addr.get(&from) == Some(&slot) {
             return;
         }
+        // Never allow an address rebind to hijack a socket address currently owned by another
+        // live, connected peer.
+        if let Some(&old_slot) = self.by_addr.get(&from)
+            && old_slot != slot
+            && self
+                .slots
+                .get(old_slot)
+                .and_then(Option::as_ref)
+                .is_some_and(|old| old.connected && !old.broken && old.disconnected_at.is_none())
+        {
+            return;
+        }
         if let Some(old_slot) = self.by_addr.insert(from, slot)
             && old_slot != slot
             && let Some(old) = self.slots.get_mut(old_slot).and_then(Option::as_mut)
@@ -1320,29 +1364,16 @@ impl Peers {
         }
     }
 
-    /// O(1) packet demux: first `by_addr` (steady state), then STUN `USERNAME` local ufrag
-    /// (first packet & NAT rebinding), falling back cleanly only on rare uncached non-STUN packets.
-    fn demux_slot(&mut self, bytes: &[u8], from: SocketAddr, input: &Input<'_>) -> Option<usize> {
-        if let Some(&slot) = self.by_addr.get(&from) {
-            let mut broke = false;
-            if let Some(p) = self.slots.get_mut(slot).and_then(Option::as_mut)
-                && !p.broken
-            {
-                match contained(|| p.rtc.accepts(input)) {
-                    Some(true) => return Some(slot),
-                    Some(false) => {}
-                    None => {
-                        p.broken = true;
-                        broke = true;
-                    }
-                }
-            }
-            if broke {
-                self.mark_dirty(slot);
-            }
-        }
-
-        if let Some(ufrag) = stun_local_ufrag(bytes)
+    /// Strict O(1) packet demux with zero O(N) fallback scans:
+    /// - STUN packets (`bytes[0] < 4`) route via `by_ufrag` and verify `str0m`'s HMAC-SHA1
+    ///   `MESSAGE-INTEGRITY` (`rtc.accepts(&input)`); returns `(slot, true)` so the caller binds
+    ///   `by_addr` ONLY after `p.input(input)` succeeds on an authenticated STUN packet.
+    /// - Non-STUN packets (DTLS/RTP/RTCP) route strictly via `by_addr` (RFC 8445 ICE-lite peers
+    ///   must complete an authenticated STUN Binding Request from any 5-tuple before DTLS/SRTP);
+    ///   unknown non-STUN junk is dropped in O(1) with zero amplification.
+    fn demux_slot(&mut self, bytes: &[u8], from: SocketAddr, input: &Input<'_>) -> Option<(usize, bool)> {
+        if bytes.first().is_some_and(|b| b & 0xc0 == 0)
+            && let Some(ufrag) = stun_local_ufrag(bytes)
             && let Some(&slot) = self.by_ufrag.get(ufrag)
         {
             let mut accepted = false;
@@ -1360,41 +1391,34 @@ impl Peers {
                 }
             }
             if accepted {
-                self.bind_remote_addr(slot, from);
-                return Some(slot);
+                return Some((slot, true));
+            }
+            if broke {
+                self.mark_dirty(slot);
+            }
+            return None;
+        }
+        // Non-STUN packets (and STUN indications without USERNAME) route strictly via already-authenticated `by_addr`.
+
+        if let Some(&slot) = self.by_addr.get(&from) {
+            let mut broke = false;
+            if let Some(p) = self.slots.get_mut(slot).and_then(Option::as_mut)
+                && !p.broken
+            {
+                match contained(|| p.rtc.accepts(input)) {
+                    Some(true) => return Some((slot, false)),
+                    Some(false) => {}
+                    None => {
+                        p.broken = true;
+                        broke = true;
+                    }
+                }
             }
             if broke {
                 self.mark_dirty(slot);
             }
         }
-
-        // Rare fallback scan when neither O(1) index matched (e.g. non-STUN from secondary pair).
-        let mut found = None;
-        let mut broken_slots = Vec::new();
-        for (slot, entry) in self.slots.iter_mut().enumerate() {
-            let Some(p) = entry.as_mut() else { continue };
-            if p.broken {
-                continue;
-            }
-            match contained(|| p.rtc.accepts(input)) {
-                Some(true) => {
-                    found = Some(slot);
-                    break;
-                }
-                Some(false) => {}
-                None => {
-                    p.broken = true;
-                    broken_slots.push(slot);
-                }
-            }
-        }
-        for s in broken_slots {
-            self.mark_dirty(s);
-        }
-        if let Some(slot) = found {
-            self.bind_remote_addr(slot, from);
-        }
-        found
+        None
     }
 
     fn handle_ctrl(&mut self, c: Ctrl) {
@@ -1450,11 +1474,45 @@ impl Peers {
         let now = Instant::now();
         let Ok(r) = Receive::new(Protocol::Udp, from, to, bytes) else { return };
         let input = Input::Receive(now, r);
-        let Some(slot) = self.demux_slot(bytes, from, &input) else { return };
-        if let Some(p) = self.slots.get_mut(slot).and_then(Option::as_mut) {
+        let Some((slot, bind_after_auth)) = self.demux_slot(bytes, from, &input) else { return };
+        let ok = if let Some(p) = self.slots.get_mut(slot).and_then(Option::as_mut) {
             p.input(input);
+            !p.broken && !p.told_gone
+        } else {
+            false
+        };
+        if bind_after_auth && ok {
+            self.bind_remote_addr(slot, from);
         }
         self.mark_dirty(slot);
+    }
+
+    /// Drain at most [`BATCH`] datagrams from one socket; if the socket is still saturated, mark
+    /// it for the next fair round-robin service pass without starving timers or media.
+    fn drain_socket(&mut self, sock_idx: usize, buf: &mut [u8]) {
+        let mut hit_batch = true;
+        for _ in 0..BATCH {
+            let recv = self.sockets.sockets.get(sock_idx).map(|b| b.socket.try_recv_from(buf));
+            match recv {
+                Some(Ok(Some((n, from)))) => self.received(sock_idx, buf.get(..n).unwrap_or_default(), from),
+                Some(Ok(None)) => {
+                    hit_batch = false;
+                    break;
+                }
+                Some(Err(e)) => {
+                    tracing::debug!(error = %e, "WebRTC's socket");
+                    hit_batch = false;
+                    break;
+                }
+                None => {
+                    hit_batch = false;
+                    break;
+                }
+            }
+        }
+        if hit_batch {
+            self.sockets.mark_more(sock_idx);
+        }
     }
 
     /// Drain only peers marked dirty since the last drain, checking liveness, updating timers,
@@ -1462,6 +1520,9 @@ impl Peers {
     async fn drain_dirty(&mut self, turns: &mut crate::rt::Turns) {
         while let Some(slot) = self.dirty.pop_front() {
             let alive = if let Some(p) = self.slots.get_mut(slot).and_then(Option::as_mut) {
+                if !p.dirty {
+                    continue;
+                }
                 p.dirty = false;
                 p.drain(&self.sockets).await;
                 p.alive(Instant::now())
@@ -1513,11 +1574,50 @@ impl Peers {
         self.timers.clear();
     }
 
+    /// Non-blocking fair progress pass for control, due timers, and media so sustained UDP
+    /// saturation can never starve timers or outbound media chunks. Returns `false` if a channel
+    /// closed and the loop should shut down.
+    fn service_nonblocking(&mut self, ctrl: &crate::memory::queue::Receiver<Ctrl>, media: &crate::memory::queue::Receiver<MediaCmd>) -> bool {
+        for _ in 0..CTRL_BATCH {
+            match ctrl.try_recv() {
+                Ok(c) => self.handle_ctrl(c),
+                Err(async_channel::TryRecvError::Empty) => break,
+                Err(async_channel::TryRecvError::Closed) => return false,
+            }
+        }
+        let now = Instant::now();
+        if self.next_timer().is_some_and(|d| d <= now) {
+            self.fire_due_timers(now);
+        }
+        for _ in 0..MEDIA_BATCH {
+            match media.try_recv() {
+                Ok(m) => self.handle_media(m),
+                Err(async_channel::TryRecvError::Empty) => break,
+                Err(async_channel::TryRecvError::Closed) => return false,
+            }
+        }
+        true
+    }
+
     async fn serve(mut self, ctrl: &crate::memory::queue::Receiver<Ctrl>, media: &crate::memory::queue::Receiver<MediaCmd>, shutdown: crate::rt::Shutdown) -> anyhow::Result<()> {
         let mut buf = vec![0u8; 2048];
         let mut turns = crate::rt::Turns::new();
         loop {
             self.drain_dirty(&mut turns).await;
+            // Saturated UDP burst mode: never re-enter `select_biased!` with `pending_read`
+            // non-empty (which would starve timers and media). Service control, due timers, and
+            // media fairly alongside one bounded UDP batch per pending socket, then yield.
+            if self.sockets.has_pending() {
+                if shutdown.is_cancelled() || !self.service_nonblocking(ctrl, media) {
+                    self.shutdown_all();
+                    return Ok(());
+                }
+                for sock_idx in self.sockets.take_pending() {
+                    self.drain_socket(sock_idx, &mut buf);
+                    turns.end().await;
+                }
+                continue;
+            }
             let due = self.next_timer();
             let next = {
                 let sd = shutdown.cancelled().fuse();
@@ -1540,6 +1640,8 @@ impl Peers {
                     item = m => Next::Media(item.ok()),
                 }
             };
+            // Fresh yield budget after blocking in select_biased! so idle waits never count as busy CPU.
+            turns = crate::rt::Turns::new();
             match next {
                 Next::Shutdown => {
                     self.shutdown_all();
@@ -1560,30 +1662,13 @@ impl Peers {
                 }
                 Next::Readable(idxs) => {
                     for sock_idx in idxs {
-                        let mut hit_batch = true;
-                        for _ in 0..BATCH {
-                            let recv = self.sockets.sockets.get(sock_idx).map(|b| b.socket.try_recv_from(&mut buf));
-                            match recv {
-                                Some(Ok(Some((n, from)))) => self.received(sock_idx, buf.get(..n).unwrap_or_default(), from),
-                                Some(Ok(None)) => {
-                                    hit_batch = false;
-                                    break;
-                                }
-                                Some(Err(e)) => {
-                                    tracing::debug!(error = %e, "WebRTC's socket");
-                                    hit_batch = false;
-                                    break;
-                                }
-                                None => {
-                                    hit_batch = false;
-                                    break;
-                                }
-                            }
-                        }
-                        if hit_batch {
-                            self.sockets.mark_more(sock_idx);
-                        }
+                        self.drain_socket(sock_idx, &mut buf);
                         turns.end().await;
+                    }
+                    // Ensure timers and media still make forward progress under continuous UDP arrivals.
+                    if !self.service_nonblocking(ctrl, media) {
+                        self.shutdown_all();
+                        return Ok(());
                     }
                 }
                 Next::Due => {
@@ -1785,7 +1870,8 @@ mod tests {
     #[test]
     fn zero_copy_reassembly_handles_out_of_order_and_single_pass_join() -> anyhow::Result<()> {
         let crypto = Arc::new(str0m::crypto::from_feature_flags());
-        let on = On::new(vec![SocketAddr::from(([127, 0, 0, 1], 7072))], crypto, Instant::now())?;
+        let t0 = Instant::now();
+        let on = On::new(vec![SocketAddr::from(([127, 0, 0, 1], 7072))], crypto, t0)?;
         let w = Webrtc::default();
         let _ = w.on.set(on);
         let (_peer, _) = w.offer("avc1.42E01f", OFFER)?;
@@ -1793,15 +1879,27 @@ mod tests {
         let f2 = Bytes::from(crate::browser::stream::frame(b'v', b'k', 42, 2, 3, b"CCC"));
         let f0 = Bytes::from(crate::browser::stream::frame(b'v', b'k', 42, 0, 3, b"AAAA"));
         let f1 = Bytes::from(crate::browser::stream::frame(b'v', b'k', 42, 1, 3, b"BB"));
-        assert!(!p.assemble_piece(b'v', 42, 2, 3, f2.slice(12..)));
-        assert!(!p.assemble_piece(b'v', 42, 0, 3, f0.slice(12..)));
-        assert!(p.assemble_piece(b'v', 42, 1, 3, f1.slice(12..)));
+        assert!(!p.assemble_piece(b'v', 42, 2, 3, f2.slice(12..), t0));
+        assert!(!p.assemble_piece(b'v', 42, 0, 3, f0.slice(12..), t0));
+        assert!(p.assemble_piece(b'v', 42, 1, 3, f1.slice(12..), t0));
         assert_eq!(p.reassemble_buf.as_slice(), b"AAAABBCCC");
         // Duplicate part before completion does not double-count.
-        assert!(!p.assemble_piece(b'v', 99, 0, 2, Bytes::from_static(b"11")));
-        assert!(!p.assemble_piece(b'v', 99, 0, 2, Bytes::from_static(b"11")));
-        assert!(p.assemble_piece(b'v', 99, 1, 2, Bytes::from_static(b"222")));
+        assert!(!p.assemble_piece(b'v', 99, 0, 2, Bytes::from_static(b"11"), t0));
+        assert!(!p.assemble_piece(b'v', 99, 0, 2, Bytes::from_static(b"11"), t0));
+        assert!(p.assemble_piece(b'v', 99, 1, 2, Bytes::from_static(b"222"), t0));
         assert_eq!(p.reassemble_buf.as_slice(), b"11222");
+        // TTL expiration resets stale incomplete reassembly cleanly.
+        assert!(!p.assemble_piece(b'v', 100, 0, 2, Bytes::from_static(b"stale"), t0));
+        assert!(!p.assemble_piece(b'v', 100, 1, 2, Bytes::from_static(b"late"), t0 + REASSEMBLE_TTL + Duration::from_millis(1)));
+        // Single-part frame of the same kind clears lingering partial reassembly.
+        assert!(p.pieces.is_some());
+        p.chunk(Bytes::from(crate::browser::stream::frame(b'v', b'k', 101, 0, 1, b"single")), t0 + REASSEMBLE_TTL + Duration::from_millis(2));
+        assert!(p.pieces.is_none());
+        // Oversized reassembly past MAX_REASSEMBLE_BYTES is rejected and cleared.
+        let big = Bytes::from(vec![0u8; MAX_REASSEMBLE_BYTES / 2 + 16]);
+        assert!(!p.assemble_piece(b'v', 102, 0, 2, big.clone(), t0));
+        assert!(!p.assemble_piece(b'v', 102, 1, 2, big, t0));
+        assert!(p.pieces.is_none());
         Ok(())
     }
 
@@ -2040,6 +2138,190 @@ mod tests {
             sd.cancel();
             let res = crate::rt::timeout(Duration::from_secs(2), task).await?;
             res.map_err(|_| anyhow::anyhow!("serve task panicked"))??;
+            Ok(())
+        })
+    }
+
+    /// Regression test for slab slot-reuse ABA in the timer wheel: Peer A schedules an early
+    /// deadline on slot 0 and is removed, leaving a tombstone; Peer B reuses slot 0 with a later
+    /// deadline; monotonic `next_timer_gen` guarantees Peer A's tombstone never matches Peer B.
+    #[test]
+    fn slab_slot_reuse_aba_ignores_removed_peer_tombstones() -> anyhow::Result<()> {
+        crate::rt::block_on(async {
+            let sock = bind_udp(SocketAddr::from(([127, 0, 0, 1], 0)))?;
+            let addr = sock.local_addr()?;
+            let crypto = Arc::new(str0m::crypto::from_feature_flags());
+            let t0 = Instant::now();
+            let w = Webrtc::default();
+            let _ = w.on.set(On::new(vec![addr], crypto, t0)?);
+            let mut peers = Peers::new(vec![BoundSocket { socket: sock, local: addr, candidate: addr }], MOST);
+
+            // Peer A gets slot 0 and schedules an already-expired deadline (gen 1).
+            let (_pa, _) = w.offer("avc1.42E01f", OFFER)?;
+            let Ok(Ctrl::Add(mut pa)) = w.ctrl_rx.try_recv() else { anyhow::bail!("missing peer A") };
+            pa.due = t0;
+            peers.add_peer(*pa);
+            peers.schedule_timer(0);
+            let gen_a = peers.slots.first().and_then(Option::as_ref).map(|p| p.timer_gen).unwrap_or(0);
+            // Remove Peer A: leaves `(t0, 0, gen_a)` as a tombstone in `peers.timers`.
+            peers.remove_peer(0);
+
+            // Peer B reuses slot 0 with a far-future deadline and gets a strictly newer generation.
+            let (_pb, _) = w.offer("avc1.42E01f", OFFER)?;
+            let Ok(Ctrl::Add(mut pb)) = w.ctrl_rx.try_recv() else { anyhow::bail!("missing peer B") };
+            let later = t0 + Duration::from_secs(10);
+            pb.due = later;
+            pb.connected = true;
+            peers.add_peer(*pb);
+            peers.dirty.clear();
+            if let Some(p) = peers.slots.first_mut().and_then(Option::as_mut) {
+                p.dirty = false;
+            }
+            peers.schedule_timer(0);
+            let gen_b = peers.slots.first().and_then(Option::as_ref).map(|p| p.timer_gen).unwrap_or(0);
+            anyhow::ensure!(gen_b != gen_a, "reused slot must never collide with old timer_gen ({gen_a} vs {gen_b})");
+
+            // `next_timer()` must pop Peer A's stale tombstone and report Peer B's `later` deadline.
+            anyhow::ensure!(peers.next_timer() == Some(later), "next_timer must skip Peer A's tombstone");
+            // `fire_due_timers(t0 + 1s)` must NOT wake or mark Peer B dirty.
+            peers.fire_due_timers(t0 + Duration::from_secs(1));
+            anyhow::ensure!(peers.dirty.is_empty(), "Peer B must not be woken by Peer A's expired tombstone");
+            peers.shutdown_all();
+            Ok(())
+        })
+    }
+
+    /// Sustained UDP bursts past `BATCH` must never starve due timers or outbound media chunks.
+    #[test]
+    fn sustained_udp_traffic_does_not_starve_timers_or_media() -> anyhow::Result<()> {
+        crate::rt::block_on(async {
+            let srv_sock = bind_udp(SocketAddr::from(([127, 0, 0, 1], 0)))?;
+            let srv_addr = srv_sock.local_addr()?;
+            let flood_sock = bind_udp(SocketAddr::from(([127, 0, 0, 1], 0)))?;
+            let crypto = Arc::new(str0m::crypto::from_feature_flags());
+            let w = Arc::new(Webrtc::default());
+            let _ = w.on.set(On::new(vec![srv_addr], crypto, Instant::now())?);
+            let sd = crate::rt::Shutdown::new();
+            let peers = Peers::new(vec![BoundSocket { socket: srv_sock, local: srv_addr, candidate: srv_addr }], MOST);
+
+            let w_loop = Arc::clone(&w);
+            let sd_loop = sd.clone();
+            let srv_task = crate::rt::spawn_spread_joined(async move { peers.serve(&w_loop.ctrl_rx, &w_loop.media_rx, sd_loop).await });
+
+            // Pre-saturate the server UDP socket past `BATCH` and keep blasting continuously.
+            let junk = [0x80u8; 64];
+            for _ in 0..(BATCH * 2) {
+                let _ = flood_sock.try_send_to(&junk, srv_addr);
+            }
+            let stop_flood = crate::rt::Shutdown::new();
+            let sf = stop_flood.clone();
+            let flood_task = crate::rt::spawn_spread_joined(async move {
+                while !sf.is_cancelled() {
+                    for _ in 0..(BATCH * 2) {
+                        let _ = flood_sock.try_send_to(&junk, srv_addr);
+                    }
+                    crate::rt::maybe_yield().await;
+                }
+            });
+
+            // Now add a peer whose connect deadline expires in 300ms and queue 64 media chunks
+            // right into the active UDP flood: BOTH media draining and timer expiration must make
+            // prompt progress without starvation.
+            let (peer, _) = w.offer("avc1.42E01f", OFFER)?;
+            let Ok(Ctrl::Add(mut p)) = w.ctrl_rx.try_recv() else { anyhow::bail!("missing peer") };
+            p.began = Instant::now() - (CONNECT_WITHIN - Duration::from_millis(300));
+            let _ = w.ctrl_tx.try_send(Ctrl::Add(p));
+            for i in 0..64i64 {
+                peer.chunk(&Bytes::from(crate::browser::stream::frame(b'v', b'k', i, 0, 1, b"frame")));
+            }
+
+            let got = crate::rt::timeout(Duration::from_secs(3), peer.said.recv()).await??;
+            anyhow::ensure!(matches!(got, Said::Gone(_)), "expected timer-driven Gone under UDP flood, got {got:?}");
+            let drain_deadline = Instant::now() + Duration::from_secs(2);
+            while !w.media_rx.is_empty() && Instant::now() < drain_deadline {
+                crate::rt::sleep_until(Instant::now() + Duration::from_millis(10)).await;
+            }
+            anyhow::ensure!(w.media_rx.is_empty(), "media queue must not be starved under sustained UDP bursts");
+
+            stop_flood.cancel();
+            sd.cancel();
+            let _ = crate::rt::timeout(Duration::from_secs(2), flood_task).await;
+            let _ = crate::rt::timeout(Duration::from_secs(2), srv_task).await;
+            Ok(())
+        })
+    }
+
+    /// Explicit `webrtc_advertise` with an external NAT-mapped port must still bind `bind.port()`
+    /// locally while advertising the external candidate address.
+    #[test]
+    fn bind_sockets_binds_local_port_while_advertising_external_port() -> anyhow::Result<()> {
+        crate::rt::block_on(async {
+            // Try a small non-ephemeral port range so we never race with parallel tests' port-0 binds.
+            let mut bound_pair = None;
+            for local_port in 27_072u16..27_172 {
+                let external_port = local_port.saturating_add(10_000);
+                let adv = vec![format!("127.0.0.1:{external_port}")];
+                if let Ok((bound, cands)) = bind_sockets(&adv, SocketAddr::from(([0, 0, 0, 0], local_port))).await {
+                    bound_pair = Some((local_port, external_port, bound, cands));
+                    break;
+                }
+            }
+            let (local_port, external_port, bound, cands) = bound_pair.ok_or_else(|| anyhow::anyhow!("no free test port in 27072..27172"))?;
+            anyhow::ensure!(bound.len() == 1, "expected 1 bound socket, got {}", bound.len());
+            let first = bound.first().ok_or_else(|| anyhow::anyhow!("missing bound socket"))?;
+            anyhow::ensure!(first.local.port() == local_port, "must bind local port {local_port}, got {}", first.local);
+            anyhow::ensure!(first.candidate == SocketAddr::from(([127, 0, 0, 1], external_port)), "candidate must advertise external port, got {}", first.candidate);
+            anyhow::ensure!(cands == vec![SocketAddr::from(([127, 0, 0, 1], external_port))]);
+            Ok(())
+        })
+    }
+
+    /// Forged STUN packets (valid local_ufrag, invalid MESSAGE-INTEGRITY) and unknown non-STUN UDP
+    /// junk must be dropped in O(1) without inserting into `by_addr` or hijacking a live peer.
+    #[test]
+    fn unknown_non_stun_and_forged_stun_never_scan_or_hijack_by_addr() -> anyhow::Result<()> {
+        crate::rt::block_on(async {
+            let sock = bind_udp(SocketAddr::from(([127, 0, 0, 1], 0)))?;
+            let addr = sock.local_addr()?;
+            let crypto = Arc::new(str0m::crypto::from_feature_flags());
+            let w = Webrtc::default();
+            let _ = w.on.set(On::new(vec![addr], crypto, Instant::now())?);
+            let mut peers = Peers::new(vec![BoundSocket { socket: sock, local: addr, candidate: addr }], MOST);
+
+            let (_p0, _) = w.offer("avc1.42E01f", OFFER)?;
+            let Ok(Ctrl::Add(mut p0)) = w.ctrl_rx.try_recv() else { anyhow::bail!("missing peer 0") };
+            let ufrag0 = p0.local_ufrag.clone();
+            p0.connected = true;
+            peers.add_peer(*p0);
+            let legit_from = SocketAddr::from(([127, 0, 0, 1], 40001));
+            peers.bind_remote_addr(0, legit_from);
+
+            let (_p1, _) = w.offer("avc1.42E01f", OFFER)?;
+            let Ok(Ctrl::Add(p1)) = w.ctrl_rx.try_recv() else { anyhow::bail!("missing peer 1") };
+            let ufrag1 = p1.local_ufrag.clone();
+            peers.add_peer(*p1);
+
+            // 1. Unknown non-STUN RTP/DTLS junk from an attacker IP is dropped in O(1).
+            let attacker = SocketAddr::from(([127, 0, 0, 1], 49999));
+            peers.received(0, &[0x80u8; 48], attacker);
+            peers.received(0, &[22u8; 48], attacker);
+            anyhow::ensure!(!peers.by_addr.contains_key(&attacker), "unknown non-STUN junk must never bind by_addr");
+
+            // 2. Forged STUN Binding Request carrying valid local_ufrag0/ufrag1 without valid HMAC-SHA1
+            //    MESSAGE-INTEGRITY is rejected and never populates or overwrites `by_addr`.
+            let forged_for_p0 = stun_binding_with_username(&format!("{ufrag0}:abcd"));
+            peers.received(0, &forged_for_p0, attacker);
+            anyhow::ensure!(!peers.by_addr.contains_key(&attacker), "forged STUN must never bind by_addr");
+
+            let forged_for_p1 = stun_binding_with_username(&format!("{ufrag1}:abcd"));
+            peers.received(0, &forged_for_p1, legit_from);
+            anyhow::ensure!(peers.by_addr.get(&legit_from) == Some(&0), "forged STUN must never hijack live peer 0's by_addr");
+
+            // 3. Even direct `bind_remote_addr` cannot steal an active connected peer's address.
+            peers.bind_remote_addr(1, legit_from);
+            anyhow::ensure!(peers.by_addr.get(&legit_from) == Some(&0), "live connected peer must not lose by_addr ownership");
+
+            peers.shutdown_all();
             Ok(())
         })
     }
