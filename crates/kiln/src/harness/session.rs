@@ -6058,6 +6058,8 @@ struct EarlyAdapterStart {
     mode: String,
     inventory: super::model::Inventory,
     control_values: std::collections::BTreeMap<String, serde_json::Value>,
+    harness_status: Vec<super::model::StatusItem>,
+    effects: Vec<super::core::Effect>,
     writes: Vec<String>,
     write_images: Vec<super::core::PendingImage>,
 }
@@ -6155,6 +6157,41 @@ fn cancel_deferred_ctls(ctls: impl IntoIterator<Item = Ctl>) {
     }
 }
 
+/// On spawn failure (when the session stays alive to restart), answers and drops only ephemeral /
+/// oneshot control waiters (`OwnedControl`, `ArchiveQuiet`, `HandOver`, `Hook`, etc.) while
+/// retaining `Ctl::Cmd` entries in exact arrival order (matching `carry` retention across restarts).
+fn retain_cmd_deferred_ctls(deferred_ctl: &mut std::collections::VecDeque<Ctl>) {
+    let mut kept = std::collections::VecDeque::new();
+    for ctl in deferred_ctl.drain(..) {
+        match ctl {
+            Ctl::Cmd(_) => kept.push_back(ctl),
+            other => cancel_deferred_ctls(std::iter::once(other)),
+        }
+    }
+    *deferred_ctl = kept;
+}
+
+/// On `Command::Reset`, strips pending user messages (`Send` / `SkillRun`) from `deferred_ctl`
+/// and clears `staged_queue_ids` so cancelled messages are never resurrected after reset while
+/// non-message driver controls remain intact in arrival order.
+fn strip_messages_from_deferred_ctls(
+    deferred_ctl: &mut std::collections::VecDeque<Ctl>,
+    staged_queue_ids: &mut std::collections::HashSet<String>,
+) {
+    let mut kept = std::collections::VecDeque::new();
+    for ctl in deferred_ctl.drain(..) {
+        match ctl {
+            Ctl::Cmd(c) if is_message(&c) => {}
+            Ctl::OwnedControl { command, reply, .. } if is_message(&command) => {
+                let _ = reply.send(false);
+            }
+            other => kept.push_back(other),
+        }
+    }
+    *deferred_ctl = kept;
+    staged_queue_ids.clear();
+}
+
 /// Sends ONLY read-only adapter initialization control frames (e.g. Claude/Codex/ACP `initialize`,
 /// Pi `get_state`) to a freshly spawned process before Raft founding commits. Runs `adapter.start`
 /// against a detached scratch `Core` so `s.core` is NEVER mutated before `SnapshotOutcome::Ready`
@@ -6198,9 +6235,41 @@ async fn start_adapter_early(s: &Session, adapter: &mut super::kinds::Adapter, s
         mode: scratch.state.mode,
         inventory: scratch.state.inventory,
         control_values: scratch.state.control_values,
+        harness_status: scratch.state.harness_status,
+        effects: scratch.effects,
         writes: held,
         write_images: held_images,
     }
+}
+
+/// Merges the detached [`EarlyAdapterStart`] state into `core` once Raft founding has committed
+/// (`SnapshotOutcome::Ready`), preserving metadata, controls, initial `harness_status` (Codex),
+/// startup `effects` (e.g. Pi `--version`), and any held writes + images identically to a direct
+/// `adapter.start(&mut core)`.
+fn apply_early_adapter_start(core: &mut Core, early: EarlyAdapterStart) {
+    core.meta = early.meta;
+    core.touch_meta();
+    core.state.mode = early.mode;
+    core.state.inventory = early.inventory;
+    core.state.control_values = early.control_values;
+    if !early.harness_status.is_empty() {
+        core.state.harness_status = early.harness_status;
+    }
+    core.effects.extend(early.effects);
+    let (mut existing_writes, mut combined) = core.take_writes_with_images();
+    let base_idx = existing_writes.len();
+    existing_writes.extend(early.writes);
+    core.writes = existing_writes;
+    if !early.write_images.is_empty() {
+        combined.extend(early.write_images.into_iter().map(|mut img| {
+            img.write_idx = img.write_idx.saturating_add(base_idx);
+            img
+        }));
+    }
+    if !combined.is_empty() {
+        core.restore_write_images(combined);
+    }
+    core.touch_state();
 }
 
 /// Whether a brand-new local host session can safely overlap its strictly read-only CLI spawn and
@@ -6244,6 +6313,9 @@ async fn launch_local_host_readonly(
     let mut adapter = kind.adapter_in(&spec, host_homes.as_deref());
     let servers = super::kinds::acp_servers(&spec, &s.id);
     adapter.offer_mcp(servers);
+    if cancelled.load(std::sync::atomic::Ordering::Acquire) {
+        return (spec, adapter, Err(anyhow::anyhow!("session launch cancelled")), Vec::new(), None, launching);
+    }
     let user = super::agentenv::refresh().await;
     if cancelled.load(std::sync::atomic::Ordering::Acquire) {
         return (spec, adapter, Err(anyhow::anyhow!("session launch cancelled")), user.vars, None, launching);
@@ -6783,11 +6855,14 @@ async fn drive(s: Arc<Session>, kind: &'static Kind, ctl_rx: crate::memory::queu
         }
         if let Some(Arrived::End { let_go, archived }) = early_end {
             launch_cancel.store(true, std::sync::atomic::Ordering::Release);
-            cancel_deferred_ctls(pre_found_ctl.into_iter().flatten());
-            cancel_deferred_ctls(deferred_ctl.drain(..));
             if let Some(pre) = early_done.take() {
                 kill_unprompted_child(&s.id, pre.spawned, pre.run_dir).await;
+            } else if !futures::future::FusedFuture::is_terminated(&launch_fut) {
+                let (_, _, spawned, _, run_dir, _) = launch_fut.await;
+                kill_unprompted_child(&s.id, spawned, run_dir).await;
             }
+            cancel_deferred_ctls(pre_found_ctl.into_iter().flatten());
+            cancel_deferred_ctls(deferred_ctl.drain(..));
             if let_go {
                 (files.release)(&s.id);
             } else if archived {
@@ -6800,11 +6875,14 @@ async fn drive(s: Arc<Session>, kind: &'static Kind, ctl_rx: crate::memory::queu
         }
         if founding_done != Some(SnapshotOutcome::Ready) || s.fencing.load(std::sync::atomic::Ordering::Acquire) {
             launch_cancel.store(true, std::sync::atomic::Ordering::Release);
-            cancel_deferred_ctls(pre_found_ctl.into_iter().flatten());
-            cancel_deferred_ctls(deferred_ctl.drain(..));
             if let Some(pre) = early_done.take() {
                 kill_unprompted_child(&s.id, pre.spawned, pre.run_dir).await;
+            } else if !futures::future::FusedFuture::is_terminated(&launch_fut) {
+                let (_, _, spawned, _, run_dir, _) = launch_fut.await;
+                kill_unprompted_child(&s.id, spawned, run_dir).await;
             }
+            cancel_deferred_ctls(pre_found_ctl.into_iter().flatten());
+            cancel_deferred_ctls(deferred_ctl.drain(..));
             on_change();
             return;
         }
@@ -7095,6 +7173,11 @@ async fn drive(s: Arc<Session>, kind: &'static Kind, ctl_rx: crate::memory::queu
                         // Its workspace readied before anything of its harness reads its folder, by the one path every start
                         // takes (`workspace::prepare`): mounted again where it says (one that moved here with it waits for its new
                         // owner to answer, K4), or made anew where its volume is gone, which its session keeps from then on.
+                        let blocked = if blocked.is_none() && launch_cancel_inner.load(std::sync::atomic::Ordering::Acquire) {
+                            Some("session launch cancelled".to_owned())
+                        } else {
+                            blocked
+                        };
                         let blocked = match blocked {
                             None => {
                                 let volume = |spec: &Spec| spec.workspace.as_ref().and_then(|w| w.made.as_ref()).map(|m| m.volume.clone());
@@ -7123,13 +7206,28 @@ async fn drive(s: Arc<Session>, kind: &'static Kind, ctl_rx: crate::memory::queu
                             }
                             other => other,
                         };
+                        let blocked = if blocked.is_none() && launch_cancel_inner.load(std::sync::atomic::Ordering::Acquire) {
+                            Some("session launch cancelled".to_owned())
+                        } else {
+                            blocked
+                        };
                         // What it needs before it starts (kiln's MCP server in Antigravity's own config).
                         if blocked.is_none() && !isolated && spec.container.is_none() {
                             kind.prepare(&spec).await;
                         }
+                        let blocked = if blocked.is_none() && launch_cancel_inner.load(std::sync::atomic::Ordering::Acquire) {
+                            Some("session launch cancelled".to_owned())
+                        } else {
+                            blocked
+                        };
                         // Antigravity on this machine: found, its private profile made ready and its BROWSER helper checked, with a
                         // run folder of its own (agy-t3code A1-A9).
                         let agy = if blocked.is_none() && !isolated && spec.container.is_none() && kind.id == "antigravity" { Some(super::agy_launch::ready(&spec).await) } else { None };
+                        let blocked = if blocked.is_none() && launch_cancel_inner.load(std::sync::atomic::Ordering::Acquire) {
+                            Some("session launch cancelled".to_owned())
+                        } else {
+                            blocked
+                        };
                         let mut run_dir = None;
                         let spawned = match blocked {
                             Some(why) => Err(anyhow::anyhow!(why)),
@@ -7194,6 +7292,10 @@ async fn drive(s: Arc<Session>, kind: &'static Kind, ctl_rx: crate::memory::queu
                             ctl = ctl_rx.recv().fuse() => {
                                 if let Some(Arrived::End { let_go, archived }) = stage_starting_ctl(&s, &sink, &files, ctl.ok(), &mut carry, &mut deferred_ctl, &mut staged_queue_ids, &mut pending_move_isolation).await {
                                     launch_cancel.store(true, std::sync::atomic::Ordering::Release);
+                                    if !futures::future::FusedFuture::is_terminated(&launch_fut) {
+                                        let (_, _, spawned, run_dir) = launch_fut.await;
+                                        kill_unprompted_child(&s.id, spawned, run_dir).await;
+                                    }
                                     cancel_deferred_ctls(deferred_ctl.drain(..));
                                     if let_go {
                                         (files.release)(&s.id);
@@ -7223,7 +7325,7 @@ async fn drive(s: Arc<Session>, kind: &'static Kind, ctl_rx: crate::memory::queu
         match spawned {
             Err(e) => {
                 error = Some(format!("{e:#}"));
-                cancel_deferred_ctls(deferred_ctl.drain(..));
+                retain_cmd_deferred_ctls(&mut deferred_ctl);
                 if let Some(dir) = run_dir.take() {
                     dir.remove().await;
                 }
@@ -7277,25 +7379,7 @@ async fn drive(s: Arc<Session>, kind: &'static Kind, ctl_rx: crate::memory::queu
                     core.set_status(Status::Starting);
                     core.touch_state();
                     if let Some(early) = early_start {
-                        core.meta = early.meta;
-                        core.touch_meta();
-                        core.state.mode = early.mode;
-                        core.state.inventory = early.inventory;
-                        core.state.control_values = early.control_values;
-                        let (mut existing_writes, mut combined) = core.take_writes_with_images();
-                        let base_idx = existing_writes.len();
-                        existing_writes.extend(early.writes);
-                        core.writes = existing_writes;
-                        if !early.write_images.is_empty() {
-                            combined.extend(early.write_images.into_iter().map(|mut img| {
-                                img.write_idx = img.write_idx.saturating_add(base_idx);
-                                img
-                            }));
-                        }
-                        if !combined.is_empty() {
-                            core.restore_write_images(combined);
-                        }
-                        core.touch_state();
+                        apply_early_adapter_start(&mut core, early);
                     } else {
                         adapter.start(&mut core);
                     }
@@ -7753,7 +7837,7 @@ async fn drive(s: Arc<Session>, kind: &'static Kind, ctl_rx: crate::memory::queu
                         Ev::Ctl(Some(Ctl::Promotion)) => progress_promotion(&s, &files).await,
                         Ev::InputBudget => { if publish_input_budget(&s) && promotion_pending(&s) { progress_promotion(&s, &files).await; } },
                         Ev::PromotionJournal => progress_promotion(&s, &files).await,
-                        Ev::Ctl(Some(Ctl::ArchiveQuiet(reply))) => {let _=reply.send(s.archive_quiet_now(!carry.is_empty() || !for_room.is_empty() || moving.is_some() || switching.is_some() || reloading));},
+                        Ev::Ctl(Some(Ctl::ArchiveQuiet(reply))) => {let _=reply.send(s.archive_quiet_now(!carry.is_empty() || !deferred_ctl.is_empty() || !for_room.is_empty() || moving.is_some() || switching.is_some() || reloading));},
                         Ev::Ctl(Some(Ctl::Epoch(e))) => raise_epoch(&s, &files, e).await,
                         // Its harness's hook asks before a tool call: the adapter answers, at once or
                         // once a person lets the call go.
@@ -7783,6 +7867,7 @@ async fn drive(s: Arc<Session>, kind: &'static Kind, ctl_rx: crate::memory::queu
                                 s.ended_run(None, p.boundary());
                                 // What its adapter held goes with its record, in its queue.
                                 adapter.let_go(&mut s.core.lock());
+                                cancel_deferred_ctls(deferred_ctl.drain(..));
                                 let _ = reply.send(Ok(None));
                                 return;
                             };
@@ -7819,6 +7904,7 @@ async fn drive(s: Arc<Session>, kind: &'static Kind, ctl_rx: crate::memory::queu
                             *s.pid.lock() = None;
                             use base64::Engine as _;
                             let partial = base64::engine::general_purpose::STANDARD.encode(&buf);
+                            cancel_deferred_ctls(deferred_ctl.drain(..));
                             let _ = reply.send(Ok(Some(Box::new(Handed { kind: kind.id.to_owned(), process, core, adapter: adapter.freeze(), partial }))));
                             return;
                         }
@@ -7867,7 +7953,10 @@ async fn drive(s: Arc<Session>, kind: &'static Kind, ctl_rx: crate::memory::queu
                                     held.wait_ended().await;
                                 } else {
                                     while let Err(e) = p.stop_fenced().await {
-                                        if !retry_provider_fence(&s, &ctl_rx, e).await { return; }
+                                        if !retry_provider_fence(&s, &ctl_rx, e).await {
+                                            cancel_deferred_ctls(deferred_ctl.drain(..));
+                                            return;
+                                        }
                                     }
                                 }
                             } else if agy_group.is_some() {
@@ -7888,10 +7977,14 @@ async fn drive(s: Arc<Session>, kind: &'static Kind, ctl_rx: crate::memory::queu
                             if let Some(g) = group {
                                 if fenced {
                                     while let Err(e) = end_fenced_group(&g).await {
-                                        if !retry_provider_fence(&s, &ctl_rx, e).await { return; }
+                                        if !retry_provider_fence(&s, &ctl_rx, e).await {
+                                            cancel_deferred_ctls(deferred_ctl.drain(..));
+                                            return;
+                                        }
                                     }
                                 } else { end_group(g, Duration::from_millis(3500)); }
                             }
+                            cancel_deferred_ctls(deferred_ctl.drain(..));
                             if matches!(ctl, Some(Ctl::LetGo)) {
                                 tracing::info!(session = %s.id, "agent session went on on another machine; this one lets go of it");
                                 (files.release)(&s.id);
@@ -8184,6 +8277,7 @@ async fn drive(s: Arc<Session>, kind: &'static Kind, ctl_rx: crate::memory::queu
                         in_place = false;
                         carry.retain(|c| !is_message(c));
                         for_room.retain(|c| !is_message(c));
+                        strip_messages_from_deferred_ctls(&mut deferred_ctl, &mut staged_queue_ids);
                         flush(&s, &sink, None).await;
                         on_change();
                     }
@@ -8379,6 +8473,7 @@ async fn drive(s: Arc<Session>, kind: &'static Kind, ctl_rx: crate::memory::queu
                         in_place = false;
                         carry.retain(|c| !is_message(c));
                         for_room.retain(|c| !is_message(c));
+                        strip_messages_from_deferred_ctls(&mut deferred_ctl, &mut staged_queue_ids);
                         flush(&s, &sink, None).await;
                         on_change();
                         if s.core.lock().has_room() {
@@ -8581,7 +8676,7 @@ async fn drive(s: Arc<Session>, kind: &'static Kind, ctl_rx: crate::memory::queu
                 Ev::Ctl(Some(Ctl::Promotion)) => progress_promotion(&s, &files).await,
                 Ev::InputBudget => { if publish_input_budget(&s) && promotion_pending(&s) { progress_promotion(&s, &files).await; } },
                         Ev::PromotionJournal => progress_promotion(&s, &files).await,
-                Ev::Ctl(Some(Ctl::ArchiveQuiet(reply))) => {let _=reply.send(s.archive_quiet_now(start_asked || !carry.is_empty() || !for_room.is_empty() || moving.is_some() || switching.is_some() || reloading));},
+                Ev::Ctl(Some(Ctl::ArchiveQuiet(reply))) => {let _=reply.send(s.archive_quiet_now(start_asked || !carry.is_empty() || !deferred_ctl.is_empty() || !for_room.is_empty() || moving.is_some() || switching.is_some() || reloading));},
                 Ev::Ctl(Some(Ctl::Epoch(e))) => raise_epoch(&s, &files, e).await,
                 Ev::Ctl(ctl @ (Some(Ctl::Close | Ctl::Archive | Ctl::LetGo) | None)) => {
                     s.stop_owned_reach(None);
@@ -8598,10 +8693,14 @@ async fn drive(s: Arc<Session>, kind: &'static Kind, ctl_rx: crate::memory::queu
                     if let Some(g) = crate::os::contain::Group::existing(&s.id).filter(|_| ran_here || !matches!(ctl, Some(Ctl::LetGo))) {
                         if s.fencing.load(Ordering::Acquire) {
                             while let Err(e) = end_fenced_group(&g).await {
-                                if !retry_provider_fence(&s, &ctl_rx, e).await { return; }
+                                if !retry_provider_fence(&s, &ctl_rx, e).await {
+                                    cancel_deferred_ctls(deferred_ctl.drain(..));
+                                    return;
+                                }
                             }
                         } else { end_group(g, Duration::ZERO); }
                     }
+                    cancel_deferred_ctls(deferred_ctl.drain(..));
                     if matches!(ctl, Some(Ctl::LetGo)) {
                         tracing::info!(session = %s.id, "agent session went on on another machine; this one lets go of it");
                         (files.release)(&s.id);
@@ -11330,6 +11429,200 @@ mod move_note_tests {
             assert!(sent.iter().all(|l| !l.contains("secret opening prompt")), "prompts/native_input must NEVER be sent before founding commits: {sent:?}");
             assert_eq!(session.core.lock().meta.modes.len(), meta_before.modes.len(), "start_adapter_early must NOT mutate s.core before founding commits");
             assert!(!early.meta.modes.is_empty(), "EarlyAdapterStart must capture adapter metadata for post-founding commit");
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn start_latency_start_adapter_early_preserves_pi_effects_and_codex_harness_status() -> anyhow::Result<()> {
+        crate::rt::block_on(async {
+            // 1. Pi: `adapter.start` pushes `Effect::Run { args: ["--version"] }` — must NOT mutate
+            //    `s.core` before founding and MUST merge into `core.effects` via `apply_early_adapter_start`.
+            let pi_kind = Kind::get("pi").ok_or_else(|| anyhow::anyhow!("missing pi kind"))?;
+            let pi_spec = Spec { kind: "pi".into(), cwd: Some("/tmp".into()), ..Spec::default() };
+            let (pi_session, _files) = test_session_fixture("start-early-pi", pi_kind, pi_spec.clone());
+            let mut pi_adapter = pi_kind.adapter_in(&pi_spec, None);
+            let (pi_tx, _pi_rx) = crate::memory::queue::unbounded(&crate::memory::owners::CHANNELS);
+            let pi_early = start_adapter_early(&pi_session, &mut pi_adapter, &pi_tx).await;
+            assert!(pi_session.core.lock().effects.is_empty(), "start_adapter_early must NOT mutate s.core.effects before founding");
+            assert!(
+                pi_early.effects.iter().any(|e| matches!(e, crate::harness::core::Effect::Run { args, .. } if args == &["--version"])),
+                "EarlyAdapterStart must capture Pi's startup --version effect: {:?}",
+                pi_early.effects
+            );
+            {
+                let mut core = pi_session.core.lock();
+                apply_early_adapter_start(&mut core, pi_early);
+                assert!(
+                    core.effects.iter().any(|e| matches!(e, crate::harness::core::Effect::Run { args, .. } if args == &["--version"])),
+                    "apply_early_adapter_start must merge Pi's startup effects into core.effects"
+                );
+            }
+
+            // 2. Codex: `adapter.start` populates `meta`, `control_values`, and initial `harness_status` —
+            //    `start_adapter_early` + `apply_early_adapter_start` must match direct `adapter.start(&mut core)`.
+            let codex_kind = Kind::get("codex").ok_or_else(|| anyhow::anyhow!("missing codex kind"))?;
+            let codex_spec = Spec { kind: "codex".into(), cwd: Some("/tmp".into()), ..Spec::default() };
+            let (codex_session, _files2) = test_session_fixture("start-early-codex", codex_kind, codex_spec.clone());
+            let mut ref_core = Core::new();
+            {
+                let c = codex_session.core.lock();
+                ref_core.session_id.clone_from(&c.session_id);
+                ref_core.harness.clone_from(&c.harness);
+                ref_core.meta = c.meta.clone();
+                ref_core.state = c.state.clone();
+            }
+            let mut ref_adapter = codex_kind.adapter_in(&codex_spec, None);
+            ref_adapter.start(&mut ref_core);
+
+            let mut early_adapter = codex_kind.adapter_in(&codex_spec, None);
+            let (cx_tx, _cx_rx) = crate::memory::queue::unbounded(&crate::memory::owners::CHANNELS);
+            let mut codex_early = start_adapter_early(&codex_session, &mut early_adapter, &cx_tx).await;
+            // Also verify non-empty `harness_status` propagation explicitly even if default Codex has none on this host.
+            if codex_early.harness_status.is_empty() {
+                let sample = crate::harness::model::StatusItem { group: "Runtime".into(), label: "Sandbox".into(), value: "workspace-write".into(), tone: None };
+                codex_early.harness_status.push(sample.clone());
+                ref_core.state.harness_status.push(sample);
+            }
+            assert!(codex_session.core.lock().state.harness_status.is_empty(), "start_adapter_early must NOT mutate s.core.state.harness_status before founding");
+            {
+                let mut core = codex_session.core.lock();
+                apply_early_adapter_start(&mut core, codex_early);
+                assert_eq!(core.state.harness_status, ref_core.state.harness_status, "apply_early_adapter_start must preserve harness_status identically");
+                assert_eq!(core.state.control_values, ref_core.state.control_values, "apply_early_adapter_start must preserve control_values identically");
+                assert_eq!(core.state.mode, ref_core.state.mode, "apply_early_adapter_start must preserve mode identically");
+            }
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn start_latency_deferred_ctl_retains_cmds_on_spawn_err_strips_messages_on_reset_and_blocks_archive_quiet() -> anyhow::Result<()> {
+        crate::rt::block_on(async {
+            let kind = Kind::get("claude").ok_or_else(|| anyhow::anyhow!("missing claude kind"))?;
+            let spec = Spec { kind: "claude".into(), cwd: Some("/tmp".into()), ..Spec::default() };
+            let (session, _files) = test_session_fixture("start-deferred-edges", kind, spec);
+            session.core.lock().set_status(Status::Idle);
+
+            let mut deferred = std::collections::VecDeque::new();
+            let mut staged = std::collections::HashSet::from(["m-staged".to_owned()]);
+            let (owned_tx, mut owned_rx) = futures::channel::oneshot::channel();
+            let (quiet_tx, mut quiet_rx) = futures::channel::oneshot::channel();
+            let (hand_tx, mut hand_rx) = futures::channel::oneshot::channel();
+            let (hook_tx, mut hook_rx) = futures::channel::oneshot::channel();
+
+            deferred.push_back(Ctl::Cmd(Box::new(Command::SetMode { mode: "plan".into() })));
+            deferred.push_back(Ctl::OwnedControl {
+                manager: std::sync::Weak::new(),
+                epoch: session.epoch(),
+                command: Box::new(Command::PauseAt { percent: Some(85) }),
+                reply: owned_tx,
+            });
+            deferred.push_back(Ctl::ArchiveQuiet(quiet_tx));
+            deferred.push_back(Ctl::HandOver(hand_tx));
+            deferred.push_back(Ctl::Hook(serde_json::json!({"tool": "bash"}), hook_tx));
+            deferred.push_back(Ctl::Cmd(Box::new(Command::Send {
+                id: "m-staged".into(),
+                text: "queued msg".into(),
+                mode: Default::default(),
+                attachments: Vec::new(),
+                overrides: None,
+                reply_to: None,
+                task: None,
+            })));
+            deferred.push_back(Ctl::Cmd(Box::new(Command::SkillRun {
+                name: "review".into(),
+                args: None,
+                id: Some("sk-1".into()),
+                mode: Default::default(),
+            })));
+            deferred.push_back(Ctl::Cmd(Box::new(Command::PauseAt { percent: Some(90) })));
+
+            // `ArchiveQuiet` must treat non-empty `deferred_ctl` as pending work (not quiet).
+            assert!(!session.archive_quiet_now(!deferred.is_empty()), "non-empty deferred_ctl must block ArchiveQuiet");
+
+            // On spawn `Err(e)`: ephemeral/oneshot waiters answer negatively & drop, while `Ctl::Cmd` entries stay in exact order.
+            retain_cmd_deferred_ctls(&mut deferred);
+            assert_eq!(owned_rx.try_recv()?, Some(false));
+            assert_eq!(quiet_rx.try_recv()?, Some(false));
+            assert!(matches!(hand_rx.try_recv()?, Some(Ok(None))));
+            assert_eq!(hook_rx.try_recv()?, Some(serde_json::json!({})));
+            assert_eq!(deferred.len(), 4, "all 4 Ctl::Cmd entries must survive spawn failure in arrival order");
+
+            // On `Reset`: message commands (`Send` + `SkillRun`) strip out and `staged_queue_ids` clears,
+            // while non-message controls (`SetMode`, `PauseAt`) remain in arrival order.
+            strip_messages_from_deferred_ctls(&mut deferred, &mut staged);
+            assert!(staged.is_empty(), "Reset must clear staged_queue_ids");
+            assert_eq!(deferred.len(), 2, "Reset must strip Send and SkillRun while preserving non-message controls");
+            assert!(matches!(deferred.pop_front(), Some(Ctl::Cmd(c)) if matches!(*c, Command::SetMode { ref mode } if mode == "plan")));
+            assert!(matches!(deferred.pop_front(), Some(Ctl::Cmd(c)) if matches!(*c, Command::PauseAt { percent: Some(90) })));
+            assert!(session.archive_quiet_now(!deferred.is_empty()), "once deferred_ctl drains, idle session is archive-quiet");
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn start_latency_abort_launch_awaits_cancel_and_fences_spawned_child() -> anyhow::Result<()> {
+        crate::rt::block_on(async {
+            // 1. Pre-cancelled `spawn_duplex_cancellable` refuses before spawning any process.
+            let pre_cancelled = Arc::new(std::sync::atomic::AtomicBool::new(true));
+            let bogus = std::process::Command::new("/nonexistent/kiln-never-spawned");
+            let pre_res = spawn_duplex_cancellable("start-abort-pre".into(), bogus, pre_cancelled).await;
+            assert!(pre_res.is_err(), "pre-cancelled spawn_duplex_cancellable must fail without spawning");
+
+            // 2. Synchronous abort path: even if `launch_fut` spawns a long-lived child right as
+            //    `launch_cancel` flips true, setting `launch_cancel` + awaiting `launch_fut.await` +
+            //    `kill_unprompted_child` guarantees the child is synchronously reaped before return.
+            let sid = format!("start-abort-live-{}", std::process::id());
+            let launch_cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let cancel_inner = Arc::clone(&launch_cancel);
+            let (spawned_pid_tx, spawned_pid_rx) = futures::channel::oneshot::channel();
+            let (release_tx, release_rx) = futures::channel::oneshot::channel::<()>();
+            let sid_inner = sid.clone();
+            let launch_fut = async move {
+                #[cfg(unix)]
+                let mut cmd = {
+                    let mut c = std::process::Command::new("sleep");
+                    c.arg("30");
+                    c
+                };
+                #[cfg(windows)]
+                let mut cmd = {
+                    let mut c = std::process::Command::new("cmd");
+                    c.args(["/C", "ping -n 30 127.0.0.1 >nul"]);
+                    c
+                };
+                cmd.env(crate::harness::survivors::MARK, &sid_inner);
+                let spawned = spawn_duplex_cancellable(sid_inner.clone(), cmd, Arc::clone(&cancel_inner)).await;
+                if let Ok(ref p) = spawned {
+                    let _ = spawned_pid_tx.send(p.host_pid());
+                }
+                let _ = release_rx.await;
+                if cancel_inner.load(std::sync::atomic::Ordering::Acquire) {
+                    kill_unprompted_child(&sid_inner, spawned, None).await;
+                    return Err(anyhow::anyhow!("session launch cancelled"));
+                }
+                spawned
+            }
+            .fuse();
+            futures::pin_mut!(launch_fut);
+
+            let pid = futures::select_biased! {
+                _ = launch_fut => anyhow::bail!("launch_fut should wait on release_rx while child is alive"),
+                got = spawned_pid_rx.fuse() => got?,
+            };
+            let host_pid = pid.ok_or_else(|| anyhow::anyhow!("spawned child missing host pid"))?;
+            assert!(crate::os::pid_alive(host_pid), "child should be alive before abort");
+
+            // Mirror overlapped / non-overlapped abort: flip `launch_cancel`, release in-flight
+            // future, synchronously await `launch_fut.await` + `kill_unprompted_child`.
+            launch_cancel.store(true, std::sync::atomic::Ordering::Release);
+            let _ = release_tx.send(());
+            if !futures::future::FusedFuture::is_terminated(&launch_fut) {
+                let res = launch_fut.await;
+                kill_unprompted_child(&sid, res, None).await;
+            }
+            assert!(!crate::os::pid_alive(host_pid), "synchronous launch_fut.await + kill_unprompted_child must reap the child before returning");
             Ok(())
         })
     }
