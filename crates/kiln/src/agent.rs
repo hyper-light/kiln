@@ -1897,7 +1897,8 @@ async fn open_convo_raft(
             let ca=std::fs::read_to_string(state_dir.join("ca.pem"))?;
             Some(crate::fleet::sessions::Routes::open(&peer_dir,&me,&crate::join::pem_der(&ca)?)?)
         } else {None};
-        let manager=crate::convo::raft::Manager::open_for_host(&me, &dir, convo, crate::fleet::session_policy(&state_dir)?, executable)?;
+        let wal_cfg = crate::config::ConvoWal::from_env_defaults()?.to_wal_config()?;
+        let manager=crate::convo::raft::Manager::open_for_host_with_wal(&me, &dir, convo, crate::fleet::session_policy(&state_dir)?, executable, wal_cfg)?;
         // A joined member needs its authenticated roster before it can certify a new session.
         // A bootstrap runs its embedded agent with the fleet manager opened by the server.
         if state_dir.join("session-node.pem").try_exists()? { manager.require_fleet_roster(); }

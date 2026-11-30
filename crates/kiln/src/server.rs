@@ -217,6 +217,7 @@ async fn run_inner(cfg: Config, shutdown: Shutdown) -> anyhow::Result<()> {
     if !cfg.ci.local && !cfg.conversations.off {
         let store = hub.harness.convo.clone().context("the configured session store is unavailable")?;
         let wal = cfg.data("convo-raft");
+        let wal_cfg = cfg.conversations.wal.to_wal_config()?;
         let db = store.clone();
         let state_dir = cfg.server.data_dir.clone();
         let executable = cfg.terminal.enabled;
@@ -240,7 +241,7 @@ async fn run_inner(cfg: Config, shutdown: Shutdown) -> anyhow::Result<()> {
             };
             db.enable_inbox_for(&name)?;
             let peers = crate::fleet::sessions::Routes::open(&reach_dir, &name, &fleet_ca)?;
-            let manager = crate::convo::raft::Manager::open_for_host(name, &wal, Some(db), crate::fleet::session_policy(&state_dir)?, executable)?;
+            let manager = crate::convo::raft::Manager::open_for_host_with_wal(name, &wal, Some(db), crate::fleet::session_policy(&state_dir)?, executable, wal_cfg)?;
             peers.restore(&manager)?;
             Ok(manager)
         }).await??;
