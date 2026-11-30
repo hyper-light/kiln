@@ -2,21 +2,201 @@
  * leaves behind (summaries, annotations, artifacts, the actions it pinned). */
 import * as React from "react";
 import { RotateCcw, Square } from "lucide-react";
-import { ci, reviewOf, waitSentence, type CiAnnotation, type CiFlow, type CiMetric, type CiRunDetail, type CiTest, type RerunMode } from "@/api/ci";
+import {
+  ci,
+  reviewOf,
+  waitSentence,
+  type CiAnnotation,
+  type CiArtifact,
+  type CiCacheMeta,
+  type CiCacheStatus,
+  type CiFlow,
+  type CiGraph,
+  type CiLeg,
+  type CiMetric,
+  type CiPendingDeployment,
+  type CiRunDetail,
+  type CiTest,
+  type RerunMode,
+} from "@/api/ci";
+import type { Run, ServerEvent, Status } from "@/api/types";
 import { Button } from "@/components/ui/button";
 import { Confirm, Panel, SelectField, TextField } from "@/components/ui/misc";
+import { useAuth } from "@/lib/auth";
 import { labelOf, useLabels } from "@/lib/data";
 import { Link } from "@/lib/router";
 import { toast } from "@/components/ui/toast";
 import { useActions, useHold } from "@/lib/action";
-import { formatBytes, formatDuration, shortIds } from "@/lib/format";
+import { formatBytes, formatDuration, isActive, isTerminal, shortIds } from "@/lib/format";
 import { invalidate, preload, useSuspenseResource, type ResourceOptions } from "@/lib/resource";
 import { cn } from "@/lib/utils";
 import { DataFlow } from "./flow";
 
-/** The data flow's values come as legs end: it's read again as the run moves; another run's moving
- * changes nothing here (W21-R15: it read every run's events as its own). */
-const flowOpts = (id: string): ResourceOptions<CiFlow> => ({ on: ["run"], pollMs: 30_000, apply: (d, ev) => (ev.type === "run" && ev.run.id !== id ? d : undefined) });
+/** Subscribe any resource scoped to run `id` to WS `run` and `job` events for that run alone (Bugbash #7). */
+export function runResourceOpts(id: string, pollMs?: number): Pick<ResourceOptions, "on" | "relevant" | "pollMs"> {
+  return {
+    on: ["run", "job"],
+    relevant: (ev) => (ev.type === "run" && ev.run.id === id) || (ev.type === "job" && ev.job.run_id === id),
+    ...(pollMs ? { pollMs } : {}),
+  };
+}
+
+/** Map a live WS `Status` to its normalized CI conclusion without waiting on a refetch. */
+export function conclusionForStatus(status: string, current: string | null): string | null {
+  if (status === "succeeded") return "success";
+  if (status === "failed") return "failure";
+  if (status === "cancelled") return "cancelled";
+  if (status === "skipped") return "skipped";
+  if (status === "timed_out") return "timed_out";
+  if (status === "queued" || status === "pending" || status === "running") return null;
+  return current;
+}
+
+/** Whether a CI run is still active (shows Cancel rather than Rerun), derived from live run & leg state (Bugbash #7). */
+export function isCiRunActive(detail: CiRunDetail, liveRun?: Pick<Run, "status" | "finished_at"> | null): boolean {
+  const status = liveRun?.status ?? detail.run.status;
+  const finished = liveRun ? liveRun.finished_at : detail.run.finished_at;
+  if (isTerminal(status as Status)) return false;
+  if (finished != null) return false;
+  if (isActive(status as Status)) return true;
+  return detail.legs.some((l) => isActive(l.status as Status));
+}
+
+/** Patch `CiRunDetail` in place from a live WS `run` or `job` event so Cancel/Rerun flip without waiting on SQLite polling (Bugbash #7). */
+export function applyCiRunEvent(detail: CiRunDetail | null, ev: ServerEvent, runId: string): CiRunDetail | null {
+  if (!detail) return detail;
+  if (ev.type === "run" && ev.run.id === runId) {
+    const nextConclusion = conclusionForStatus(ev.run.status, detail.run.conclusion);
+    return {
+      ...detail,
+      run: {
+        ...detail.run,
+        status: ev.run.status,
+        conclusion: nextConclusion,
+        started_at: ev.run.started_at,
+        finished_at: ev.run.finished_at,
+        error: ev.run.error,
+      },
+    };
+  }
+  if (ev.type === "job" && ev.job.run_id === runId) {
+    const idx = detail.legs.findIndex((l) => l.id === ev.job.id);
+    if (idx === -1) return detail;
+    const prev = detail.legs[idx]!;
+    const updated: CiLeg = {
+      ...prev,
+      status: ev.job.status,
+      conclusion: conclusionForStatus(ev.job.status, prev.conclusion),
+      runner: ev.job.agent,
+      executor: ev.job.executor,
+      attempt: ev.job.attempt,
+      queued_at: ev.job.queued_at,
+      started_at: ev.job.started_at,
+      finished_at: ev.job.finished_at,
+      exit_code: ev.job.exit_code,
+      error: ev.job.error,
+      wait_reason: isTerminal(ev.job.status) ? null : prev.wait_reason,
+    };
+    const legs = detail.legs.slice();
+    legs[idx] = updated;
+    return { ...detail, legs };
+  }
+  return detail;
+}
+
+/** Patch `CiGraph` in place from a live WS `job` event (Bugbash #7). */
+export function applyCiGraphEvent(graph: CiGraph, ev: ServerEvent, runId: string): CiGraph {
+  if (ev.type !== "job" || ev.job.run_id !== runId) return graph;
+  let changed = false;
+  const nodes = graph.nodes.map((node) => {
+    const idx = node.legs.findIndex((l) => l.id === ev.job.id);
+    if (idx === -1) return node;
+    changed = true;
+    const prev = node.legs[idx]!;
+    const legs = node.legs.slice();
+    legs[idx] = {
+      ...prev,
+      status: ev.job.status,
+      conclusion: conclusionForStatus(ev.job.status, prev.conclusion),
+      wait_reason: isTerminal(ev.job.status) ? null : prev.wait_reason,
+    };
+    const started_at = ev.job.started_at !== null && (node.started_at === null || ev.job.started_at < node.started_at) ? ev.job.started_at : node.started_at;
+    const finished_at = ev.job.finished_at !== null && (node.finished_at === null || ev.job.finished_at > node.finished_at) ? ev.job.finished_at : node.finished_at;
+    return { ...node, legs, started_at, finished_at };
+  });
+  return changed ? { ...graph, nodes } : graph;
+}
+
+export interface CacheBadgeInfo {
+  kind: CiCacheStatus;
+  label: string;
+  title: string;
+}
+
+/** Normalized provider-agnostic cache explainability badge for a leg or step. */
+export function cacheBadgeOf(meta: (CiCacheMeta & { reused_from?: string | null; work?: (CiCacheMeta & { summary?: string | null }) | null }) | null | undefined): CacheBadgeInfo | null {
+  if (!meta) return null;
+  const status = meta.cache_status ?? meta.work?.cache_status ?? null;
+  const reason = meta.cache_reason ?? meta.work?.cache_reason ?? meta.work?.summary ?? null;
+  if (meta.quarantined === true || meta.work?.quarantined === true || status === "quarantined") {
+    return { kind: "quarantined", label: "Quarantined", title: reason ?? "Excluded from cache reuse after nondeterminism verification mismatch" };
+  }
+  if (meta.early_cutoff === true || meta.work?.early_cutoff === true || status === "cutoff") {
+    return { kind: "cutoff", label: "Early cutoff", title: reason ?? "Output digest matched prior run; downstream work skipped" };
+  }
+  if (status === "hit" || meta.cache_hit === true || meta.work?.cache_hit === true || Boolean(meta.reused_from)) {
+    return { kind: "hit", label: "Cache hit", title: reason ?? "Reused verified cached result" };
+  }
+  if (status === "miss") {
+    return { kind: "miss", label: "Cache miss", title: reason ?? "Executed fresh; no matching verified cache entry" };
+  }
+  return null;
+}
+
+const CACHE_BADGE_TONE: Record<CiCacheStatus, string> = {
+  hit: "border-[#3c635c] bg-[#13221f] text-[#b8d9d2]",
+  cutoff: "border-[#465b75] bg-[#141d28] text-[#a6c4ed]",
+  quarantined: "border-[#6b4d34] bg-[#241a12] text-[#e0b87a]",
+  miss: "border-[#2c313b] bg-[#121418] text-[#93a1b4]",
+};
+
+/** Inline explainability badge for leg/step cache hit, early cutoff, miss, or nondeterminism quarantine. */
+export function CacheBadge({
+  meta,
+  className,
+}: {
+  meta: (CiCacheMeta & { reused_from?: string | null; work?: (CiCacheMeta & { summary?: string | null }) | null }) | null | undefined;
+  className?: string;
+}) {
+  const badge = cacheBadgeOf(meta);
+  if (!badge) return null;
+  return (
+    <span
+      data-cache-status={badge.kind}
+      title={badge.title}
+      className={cn("inline-flex shrink-0 items-center rounded-full border px-2 py-0.5 font-mono text-[9.5px] tracking-[0.04em] uppercase", CACHE_BADGE_TONE[badge.kind], className)}
+    >
+      {badge.label}
+    </span>
+  );
+}
+
+/** Merge normalized pending deployments from `/pending`, inline `pending_deployments`, and leg `wait_reason`. */
+export function pendingEnvsOf(detail: CiRunDetail, pending?: readonly CiPendingDeployment[]): CiPendingDeployment[] {
+  const byEnv = new Map<string, CiPendingDeployment>();
+  for (const item of [...(pending ?? []), ...(detail.pending_deployments ?? [])]) {
+    if (!item.environment) continue;
+    const prev = byEnv.get(item.environment);
+    byEnv.set(item.environment, prev ? { ...prev, ...item } : item);
+  }
+  for (const leg of detail.legs) {
+    const env = reviewOf(leg.wait_reason);
+    if (env && !byEnv.has(env)) byEnv.set(env, { environment: env });
+  }
+  return [...byEnv.values()];
+}
+
+const flowOpts = (id: string): ResourceOptions<CiFlow> => runResourceOpts(id, 30_000);
 
 const Markdown = React.lazy(() => import("@/lib/markdown").then((m) => ({ default: m.MarkdownBody })));
 const TerminalSession = React.lazy(() => import("@/views/terminal/session").then((m) => ({ default: m.TerminalSession })));
@@ -71,10 +251,23 @@ export function CompareLink({ detail }: { detail: CiRunDetail }) {
 }
 
 /** Rerun (all, failed, one job; with debug logging) and Cancel, where the run's header is. */
-export function CiRunActions({ detail, jobs }: { detail: CiRunDetail; jobs: string[] }) {
+export function CiRunActions({
+  detail,
+  liveRun,
+  jobs,
+  pending,
+}: {
+  detail: CiRunDetail;
+  liveRun?: Pick<Run, "status" | "finished_at"> | null;
+  jobs: string[];
+  /** Normalized pending deployments when already supplied (otherwise read live via `/pending`). */
+  pending?: CiPendingDeployment[];
+}) {
   const { run } = detail;
-  const active = !run.finished_at && run.status !== "succeeded" && run.status !== "failed" && run.status !== "cancelled";
-  const failed = detail.legs.some((l) => l.conclusion === "failure" || l.conclusion === "cancelled" || l.conclusion === "timed_out");
+  const active = isCiRunActive(detail, liveRun);
+  const failed = detail.legs.some(
+    (l) => l.conclusion === "failure" || l.conclusion === "cancelled" || l.conclusion === "timed_out" || l.status === "failed" || l.status === "cancelled" || l.status === "timed_out",
+  );
   const [mode, setMode] = React.useState<string>(failed ? "failed" : "all");
   const [debug, setDebug] = React.useState(false);
   const [keepFailed, setKeepFailed] = React.useState(false);
@@ -101,8 +294,14 @@ export function CiRunActions({ detail, jobs }: { detail: CiRunDetail; jobs: stri
     return (
       <div className="flex flex-col items-start gap-3 md:items-end">
         <RunApproval detail={detail} />
-        <DeployReview detail={detail} />
-        <Button variant="danger" aria-expanded={confirm} onClick={() => setConfirm(!confirm)}>
+        {pending !== undefined ? (
+          <DeployReview detail={detail} pending={pending} />
+        ) : (
+          <React.Suspense fallback={<DeployReview detail={detail} />}>
+            <LiveDeployReview detail={detail} />
+          </React.Suspense>
+        )}
+        <Button variant="danger" aria-expanded={confirm} pending={going("cancel") && !confirm} disabled={going("cancel")} onClick={() => setConfirm(!confirm)}>
           <Square /> Cancel
         </Button>
         {confirm && (
@@ -111,7 +310,7 @@ export function CiRunActions({ detail, jobs }: { detail: CiRunDetail; jobs: stri
             tone="danger"
             actions={
               <>
-                <Button size="xs" variant="danger" pending={going("cancel")} onClick={() => go("cancel", () => ci.cancel(run.id), "Run cancelled")}>
+                <Button size="xs" variant="danger" pending={going("cancel")} disabled={going("cancel")} onClick={() => go("cancel", () => ci.cancel(run.id), "Cancellation requested")}>
                   Cancel run
                 </Button>
                 <Button size="xs" variant="ghost" onClick={() => setConfirm(false)}>
@@ -129,10 +328,11 @@ export function CiRunActions({ detail, jobs }: { detail: CiRunDetail; jobs: stri
   }
 
   const options = [...(failed ? [{ value: "failed", label: "Failed jobs" }] : []), { value: "all", label: "All jobs" }, ...jobs.map((j) => ({ value: `job:${j}`, label: `Job: ${j}` }))];
-  const [m, job] = mode.startsWith("job:") ? (["job", mode.slice(4)] as const) : ([mode as RerunMode, null] as const);
+  const effectiveMode = options.some((o) => o.value === mode) ? mode : failed ? "failed" : "all";
+  const [m, job] = effectiveMode.startsWith("job:") ? (["job", effectiveMode.slice(4)] as const) : ([effectiveMode as RerunMode, null] as const);
   return (
     <div className="flex flex-wrap items-center gap-2 md:justify-end">
-      <SelectField label="What to rerun" hideLabel value={mode} onChange={setMode} options={options} className="w-48" />
+      <SelectField label="What to rerun" hideLabel value={effectiveMode} onChange={setMode} options={options} className="w-48" />
       <label htmlFor={debugId} className="inline-flex min-h-9 items-center gap-2 text-[12.5px] text-[#b0b4be]">
         <input id={debugId} type="checkbox" className="check" checked={debug} onChange={(e) => setDebug(e.target.checked)} />
         Debug logging
@@ -194,10 +394,19 @@ function RunApproval({ detail }: { detail: CiRunDetail }) {
   );
 }
 
-/** The deployments a run waits on a review for, decided in place in one step (W15-R04). */
-function DeployReview({ detail }: { detail: CiRunDetail }) {
+/** Reads normalized pending deployments from `/api/ci/runs/:id/pending` live on WS `run`/`job` events. */
+function LiveDeployReview({ detail }: { detail: CiRunDetail }) {
+  const id = detail.run.id;
+  const pending = useSuspenseResource(`ci-run/${id}/pending`, (s) => ci.pending(id, s).catch(() => ({ pending: [] as CiPendingDeployment[] })), runResourceOpts(id)).data.pending;
+  return <DeployReview detail={detail} pending={pending} />;
+}
+
+/** The deployments a run waits on a review for, decided in place in one step (W15-R04, provider-agnostic). */
+export function DeployReview({ detail, pending }: { detail: CiRunDetail; pending?: readonly CiPendingDeployment[] }) {
   const { run } = detail;
-  const envs = [...new Set(detail.legs.map((l) => reviewOf(l.wait_reason)).filter((e): e is string => !!e))];
+  const items = pendingEnvsOf(detail, pending);
+  const envs = items.map((p) => p.environment);
+  const canApprove = items.some((p) => p.can_approve !== false);
   const [comment, setComment] = React.useState("");
   // One decision, as the run's approval is.
   const decision = useHold("Review failed");
@@ -208,7 +417,7 @@ function DeployReview({ detail }: { detail: CiRunDetail }) {
       invalidate(`run/${run.id}`);
       invalidate(`ci-run/${run.id}`);
     });
-  const hold = (state: Answer) => ({ pending: decision.doing(state), disabled: decision.held(state) });
+  const hold = (state: Answer) => ({ pending: decision.doing(state), disabled: !canApprove || decision.held(state) });
   if (envs.length === 0) return null;
   const label = `Review the deployment to ${envs.join(", ")}`;
   return (
@@ -227,8 +436,75 @@ function DeployReview({ detail }: { detail: CiRunDetail }) {
       }
     >
       <p className="font-medium text-[#e4e5e7]">{`Waiting for a review to deploy to ${envs.join(", ")}`}</p>
+      {!canApprove && <p className="text-[12px] text-[#a6b2c6]">Waiting on required reviewers with approval permission.</p>}
       <TextField label="Comment" placeholder="Optional" value={comment} onChange={(e) => setComment(e.target.value)} />
     </Confirm>
+  );
+}
+
+/** Run artifacts with direct download links and inline delete when authorized (provider-agnostic). */
+export function ArtifactsPanel({ runId, artifacts, canDelete }: { runId: string; artifacts: CiArtifact[]; canDelete?: boolean }) {
+  const me = useAuth((s) => (s.kind === "authed" ? s.me : null));
+  const allowDelete = canDelete ?? (!me?.can || Boolean(me.can["artifacts.write"]));
+  const [confirmId, setConfirmId] = React.useState<number | null>(null);
+  const [remove, removing] = useActions(async (_key: string, artifact: CiArtifact) => {
+    try {
+      await ci.deleteArtifact(runId, artifact.id);
+      toast({ title: `Deleted artifact ${artifact.name}`, tone: "info" });
+      invalidate(`ci-run/${runId}/artifacts`);
+    } finally {
+      setConfirmId((cur) => (cur === artifact.id ? null : cur));
+    }
+  }, "Could not delete artifact");
+
+  if (artifacts.length === 0) return null;
+  return (
+    <Panel eyebrow={`Artifacts · ${artifacts.length}`} title="Artifacts" bodyClassName="px-0 pb-1">
+      <ul className="row-list">
+        {artifacts.map((a) => {
+          const idKey = String(a.id);
+          const asking = confirmId === a.id;
+          return (
+            <li key={a.id} className="flex min-h-11 flex-wrap items-center gap-x-4 gap-y-1 px-5 py-2">
+              <span className="min-w-0 flex-1 truncate text-[13px] text-[#d4dde8]" title={a.digest ? `${a.name} (${a.digest})` : a.name}>
+                {a.name}
+              </span>
+              <span className="font-mono text-[11px] text-[#93a1b4] tabular-nums">{formatBytes(a.size)}</span>
+              <span className={cn("font-mono text-[10px]", a.expired ? "text-[#d1aaad]" : "text-[#7f8a9a]")}>
+                {a.expired ? "expired" : a.expires_at ? `kept until ${new Date(a.expires_at * 1000).toLocaleDateString()}` : "kept"}
+              </span>
+              <span className="inline-flex items-center gap-2">
+                {!a.expired && (
+                  <a
+                    href={ci.artifactDownloadUrl(runId, a.id)}
+                    download={a.name}
+                    aria-label={`Download ${a.name}`}
+                    className="inline-flex min-h-8 items-center font-mono text-[11px] text-[#b8d9d2] hover:text-white"
+                  >
+                    Download
+                  </a>
+                )}
+                {allowDelete &&
+                  (asking ? (
+                    <>
+                      <Button size="xs" variant="danger" pending={removing(idKey)} onClick={() => remove(idKey, a)}>
+                        Delete
+                      </Button>
+                      <Button size="xs" variant="ghost" onClick={() => setConfirmId(null)}>
+                        Keep
+                      </Button>
+                    </>
+                  ) : (
+                    <Button size="xs" variant="ghost" aria-label={`Delete ${a.name}`} onClick={() => setConfirmId(a.id)}>
+                      Delete
+                    </Button>
+                  ))}
+              </span>
+            </li>
+          );
+        })}
+      </ul>
+    </Panel>
   );
 }
 
@@ -236,18 +512,19 @@ function DeployReview({ detail }: { detail: CiRunDetail }) {
 export function CiRunParts({ detail, attempt }: { detail: CiRunDetail; attempt: number | undefined }) {
   const id = detail.run.id;
   const a = attempt ?? "";
+  const liveOpts = runResourceOpts(id);
   // Each read below suspends before the next would start: fetched at once instead.
-  preload(`ci-run/${id}/summary/${a}`, (s) => ci.summaries(id, attempt, s));
-  preload(`ci-run/${id}/annotations/${a}`, (s) => ci.annotations(id, attempt, s));
-  preload(`ci-run/${id}/artifacts`, (s) => ci.artifacts(id, s));
-  preload(`ci-run/${id}/tests/${a}`, (s) => ci.tests(id, attempt, s));
-  preload(`ci-run/${id}/metrics`, (s) => ci.metrics(id, s));
+  preload(`ci-run/${id}/summary/${a}`, (s) => ci.summaries(id, attempt, s), liveOpts);
+  preload(`ci-run/${id}/annotations/${a}`, (s) => ci.annotations(id, attempt, s), liveOpts);
+  preload(`ci-run/${id}/artifacts`, (s) => ci.artifacts(id, s), liveOpts);
+  preload(`ci-run/${id}/tests/${a}`, (s) => ci.tests(id, attempt, s), liveOpts);
+  preload(`ci-run/${id}/metrics`, (s) => ci.metrics(id, s), liveOpts);
   preload(`ci-run/${id}/flow/${a}`, (s) => ci.flow(id, attempt, s), flowOpts(id));
-  const summaries = useSuspenseResource(`ci-run/${id}/summary/${a}`, (s) => ci.summaries(id, attempt, s)).data.summaries;
-  const annotations = useSuspenseResource(`ci-run/${id}/annotations/${a}`, (s) => ci.annotations(id, attempt, s)).data.annotations;
-  const artifacts = useSuspenseResource(`ci-run/${id}/artifacts`, (s) => ci.artifacts(id, s)).data.artifacts;
-  const tests = useSuspenseResource(`ci-run/${id}/tests/${a}`, (s) => ci.tests(id, attempt, s)).data;
-  const metrics = useSuspenseResource(`ci-run/${id}/metrics`, (s) => ci.metrics(id, s)).data.metrics;
+  const summaries = useSuspenseResource(`ci-run/${id}/summary/${a}`, (s) => ci.summaries(id, attempt, s), liveOpts).data.summaries;
+  const annotations = useSuspenseResource(`ci-run/${id}/annotations/${a}`, (s) => ci.annotations(id, attempt, s), liveOpts).data.annotations;
+  const artifacts = useSuspenseResource(`ci-run/${id}/artifacts`, (s) => ci.artifacts(id, s), liveOpts).data.artifacts;
+  const tests = useSuspenseResource(`ci-run/${id}/tests/${a}`, (s) => ci.tests(id, attempt, s), liveOpts).data;
+  const metrics = useSuspenseResource(`ci-run/${id}/metrics`, (s) => ci.metrics(id, s), liveOpts).data.metrics;
   const flow = useSuspenseResource(`ci-run/${id}/flow/${a}`, (s) => ci.flow(id, attempt, s), flowOpts(id)).data;
   return (
     <div className="mt-6 flex flex-col gap-4">
@@ -268,21 +545,7 @@ export function CiRunParts({ detail, attempt }: { detail: CiRunDetail; attempt: 
         </Panel>
       )}
       {annotations.length > 0 && <Annotations list={annotations} />}
-      {artifacts.length > 0 && (
-        <Panel eyebrow={`Artifacts · ${artifacts.length}`} title="Artifacts" bodyClassName="px-0 pb-1">
-          <ul className="row-list">
-            {artifacts.map((a) => (
-              <li key={a.id} className="flex min-h-11 flex-wrap items-center gap-x-4 gap-y-1 px-5 py-2">
-                <span className="min-w-0 flex-1 truncate text-[13px] text-[#d4dde8]">{a.name}</span>
-                <span className="font-mono text-[11px] text-[#93a1b4] tabular-nums">{formatBytes(a.size)}</span>
-                <span className={cn("font-mono text-[10px]", a.expired ? "text-[#d1aaad]" : "text-[#7f8a9a]")}>
-                  {a.expired ? "expired" : a.expires_at ? `kept until ${new Date(a.expires_at * 1000).toLocaleDateString()}` : "kept"}
-                </span>
-              </li>
-            ))}
-          </ul>
-        </Panel>
-      )}
+      <ArtifactsPanel runId={id} artifacts={artifacts} />
       {flow.outputs.length + flow.exports.length > 0 && <DataFlow flow={flow} run={id} />}
       {detail.actions.length > 0 && (
         <Panel
@@ -542,6 +805,7 @@ export function CiLegExtras({
   status,
   reused,
   keptUntil,
+  leg,
 }: {
   runId: string;
   attempt: number | undefined;
@@ -550,11 +814,21 @@ export function CiLegExtras({
   /** The leg whose result it took over, and that leg's run. */
   reused: { leg: string; run: string | null; number: number | null } | null;
   keptUntil?: number | null;
+  leg?: CiLeg | null;
 }) {
-  const annotations = useSuspenseResource(`ci-run/${runId}/annotations/${attempt ?? ""}`, (s) => ci.annotations(runId, attempt, s)).data.annotations.filter((a) => a.leg === legId);
+  const annotations = useSuspenseResource(`ci-run/${runId}/annotations/${attempt ?? ""}`, (s) => ci.annotations(runId, attempt, s), runResourceOpts(runId)).data.annotations.filter(
+    (a) => a.leg === legId,
+  );
+  const cacheBadge = cacheBadgeOf(leg);
   return (
     <div className="border-t border-[#28313d]">
       <LegDebug runId={runId} legId={legId} running={status === "running"} keptUntil={keptUntil ?? null} />
+      {cacheBadge && (
+        <div className="flex flex-wrap items-center gap-2.5 border-b border-[#1d2128] px-5 py-2.5">
+          <CacheBadge meta={leg} />
+          <span className="font-mono text-[11px] text-[#a6b2c6]">{cacheBadge.title}</span>
+        </div>
+      )}
       {reused && (reused.run === null || reused.run === runId) && <p className="px-5 py-3 font-mono text-[11px] text-[#a6b2c6]">Kept from the last attempt: this rerun didn't run it again.</p>}
       {reused && reused.run !== null && reused.run !== runId && (
         <p className="px-5 py-3 font-mono text-[11px] text-[#a6b2c6]">

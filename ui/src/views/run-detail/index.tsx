@@ -2,7 +2,7 @@ import * as React from "react";
 import { Link, useNavigate, useParams, useSearchParams } from "@/lib/router";
 import { ChevronRight, GitBranch, RotateCcw, Square, User, Workflow } from "lucide-react";
 import { api } from "@/api/client";
-import { ci, ciRun, waitSentence, type CiRunDetail } from "@/api/ci";
+import { ci, ciRun, waitSentence, type CiCacheMeta, type CiGraph, type CiRunDetail } from "@/api/ci";
 import { useServerEvents } from "@/api/events";
 import type { Job, RunDetail as RunData, Status, Step } from "@/api/types";
 import { useWindowedBox } from "@/lib/virtual";
@@ -19,11 +19,24 @@ import { labelOf, upsert, useLabels } from "@/lib/data";
 import { placementWords } from "@/api/retry";
 import { absoluteTime, firstLine, formatBytes, formatDuration, isActive, isTerminal, shortIds, shortSha, spanSeconds } from "@/lib/format";
 import { errorMessage, useNow } from "@/lib/hooks";
-import { invalidate, preload, useSuspenseResource } from "@/lib/resource";
+import { change, invalidate, preload, useResourceData, useSuspenseResource } from "@/lib/resource";
 import { cn } from "@/lib/utils";
 import { IncidentCard } from "@/views/attach/card";
 import { EventIcon, LiveDuration, RelTime } from "../shared";
-import { AttemptSelect, CiLegExtras, CiRunActions, CiRunParts, CompareLink, criticalKeys, EditWorkflowLink, WorkflowInsightsLink } from "./ci";
+import {
+  applyCiGraphEvent,
+  applyCiRunEvent,
+  AttemptSelect,
+  CacheBadge,
+  CiLegExtras,
+  CiRunActions,
+  CiRunParts,
+  CompareLink,
+  criticalKeys,
+  EditWorkflowLink,
+  runResourceOpts,
+  WorkflowInsightsLink,
+} from "./ci";
 import { JobDag } from "./dag";
 import { MissingTools } from "./missing-tools";
 import { JobRetry } from "./retry";
@@ -64,14 +77,19 @@ function RunBody({ id }: { id: string }) {
   // A CI run's attempt (docs/ci.md W05-R17): the latest unless the URL names one.
   const [search, setSearch] = useSearchParams();
   const asked = Number(search.get("attempt")) || undefined;
+  const runKey = `run/${id}/${asked ?? ""}`;
+  const ciKey = `ci-run/${id}/${asked ?? ""}`;
+  const graphKey = `ci-run/${id}/graph/${asked ?? ""}`;
+  const liveOpts = runResourceOpts(id);
   // The run, the engine's view of it and its graph, fetched at once (each read below suspends
-  // before the next would start): the graph shows without a fallback first (W21-AC03).
-  preload(`run/${id}/${asked ?? ""}`, (s) => readRun(id, s, asked));
-  preload(`ci-run/${id}/${asked ?? ""}`, (s) => ciRun(id, asked, s));
-  preload(`ci-run/${id}/graph/${asked ?? ""}`, (s) => ci.graph(id, asked, s));
-  const res = useSuspenseResource(`run/${id}/${asked ?? ""}`, (s) => readRun(id, s, asked));
-  // The CI engine's view of the run; null for v1 pipelines.
-  const ciRes = useSuspenseResource(`ci-run/${id}/${asked ?? ""}`, (s) => ciRun(id, asked, s));
+  // before the next would start): the graph shows without a fallback first (W21-AC03) and all
+  // stay live on WS `run`/`job` events (Bugbash #7).
+  preload(runKey, (s) => readRun(id, s, asked), liveOpts);
+  preload(ciKey, (s) => ciRun(id, asked, s), liveOpts);
+  preload(graphKey, (s) => ci.graph(id, asked, s), liveOpts);
+  const res = useSuspenseResource(runKey, (s) => readRun(id, s, asked), liveOpts);
+  // The CI engine's view of the run; null for legacy/non-engine runs.
+  const ciRes = useSuspenseResource(ciKey, (s) => ciRun(id, asked, s), liveOpts);
   const ciDetail = ciRes.data;
   const [confirm, setConfirm] = React.useState<null | "cancel" | "retry-all">(null);
   // One change to the run at a time (W21-R15): the press that sent it says it's on its way (its
@@ -84,6 +102,7 @@ function RunBody({ id }: { id: string }) {
         await fn();
         toast({ title: ok, tone: "info" });
         invalidate(`run/${id}`);
+        invalidate(`ci-run/${id}`);
         invalidate("runs/");
       } finally {
         setConfirm((c) => (c === key ? null : c));
@@ -93,9 +112,20 @@ function RunBody({ id }: { id: string }) {
   const [firstPick, setFirstPick] = React.useState(() => (res.data ? pickDefaultJob(res.data.jobs)?.id : undefined));
   if (firstPick === undefined && res.data?.jobs.length) setFirstPick(pickDefaultJob(res.data.jobs)?.id);
 
+  // Live WS reactivity (Bugbash #7): patch `res`, `ciRes`, and `graph` in place via `change` so
+  // Cancel flips to Rerun immediately and never flickers back over an in-flight pre-cancel GET.
   useServerEvents(["run", "job"], (ev) => {
-    if (ev.type === "run" && ev.run.id === id) res.setData((d) => (d ? { ...d, run: ev.run } : d));
-    if (ev.type === "job" && ev.job.run_id === id) res.setData((d) => (d ? { ...d, jobs: upsert(d.jobs, { ...ev.job, spec: d.jobs.find((j) => j.id === ev.job.id)?.spec }, (j) => j.id, false) } : d));
+    const viewingLatest = asked === undefined || asked === ciRes.data?.run.attempt;
+    if (!viewingLatest) return;
+    if (ev.type === "run" && ev.run.id === id) {
+      res.change((d) => (d ? { ...d, run: ev.run } : d));
+      ciRes.change((d) => applyCiRunEvent(d, ev, id));
+    }
+    if (ev.type === "job" && ev.job.run_id === id) {
+      res.change((d) => (d ? { ...d, jobs: upsert(d.jobs, { ...ev.job, spec: d.jobs.find((j) => j.id === ev.job.id)?.spec }, (j) => j.id, false) } : d));
+      ciRes.change((d) => applyCiRunEvent(d, ev, id));
+      change<CiGraph>(graphKey, (g) => applyCiGraphEvent(g, ev, id));
+    }
   });
 
   if (!res.data) {
@@ -187,7 +217,9 @@ function RunBody({ id }: { id: string }) {
               <WorkflowInsightsLink detail={ciDetail} />
               <CompareLink detail={ciDetail} />
             </div>
-            {shownAttempt === ciDetail.run.attempt && <CiRunActions detail={ciDetail} jobs={[...new Set(ciDetail.legs.map((l) => (l.job ?? "").split("/")[0] ?? "").filter((j) => j !== ""))]} />}
+            {shownAttempt === ciDetail.run.attempt && (
+              <CiRunActions detail={ciDetail} liveRun={run} jobs={[...new Set(ciDetail.legs.map((l) => (l.job ?? "").split("/")[0] ?? "").filter((j) => j !== ""))]} />
+            )}
           </div>
         ) : (
           <div className="flex flex-col items-start gap-3 md:items-end">
@@ -355,11 +387,23 @@ function CiDag({
   selected: string | null;
   onSelect: (id: string) => void;
 }) {
-  const graph = useSuspenseResource(`ci-run/${detail.run.id}/graph/${attempt ?? ""}`, (s) => ci.graph(detail.run.id, attempt, s)).data;
+  const graph = useSuspenseResource(`ci-run/${detail.run.id}/graph/${attempt ?? ""}`, (s) => ci.graph(detail.run.id, attempt, s), runResourceOpts(detail.run.id)).data;
   const critical = React.useMemo(() => criticalKeys(detail, graph.critical_path), [detail, graph]);
   // Runners in the waits are named by their labels: the notes change as those do.
   const labels = useLabels();
-  const notes = React.useMemo(() => new Map(detail.legs.map((l) => [l.id, { wait: l.status === "queued" ? waitSentence(l.wait_reason, labels) : null, reused: !!l.reused_from }])), [detail, labels]);
+  const notes = React.useMemo(
+    () =>
+      new Map(
+        detail.legs.map((l) => [
+          l.id,
+          {
+            wait: l.status === "queued" ? waitSentence(l.wait_reason, labels) : null,
+            reused: Boolean(l.reused_from || l.cache_hit || l.early_cutoff || l.cache_status === "hit" || l.cache_status === "cutoff"),
+          },
+        ]),
+      ),
+    [detail, labels],
+  );
   return <JobDag jobs={jobs} selected={selected} onSelect={onSelect} critical={critical} notes={notes} plan={graph.jobs} finished={finished} />;
 }
 
@@ -417,6 +461,12 @@ function JobPanel({ job, ciDetail, attempt, onJobPatch }: { job: Job; ciDetail: 
   const now = useNow();
   // The job as planned (its steps' commands), read once.
   const planned = useSuspenseResource(`job/${job.id}`, (s) => api.job(job.id, s)).data;
+  const legDetail = useResourceData({
+    key: `ci-leg/${job.id}/detail`,
+    fetch: (s) => (ciDetail ? ci.legDetail(job.id, s) : Promise.resolve({ attempts: [], outputs: {}, steps: [] })),
+  });
+  const ciLeg = ciDetail?.legs.find((x) => x.id === job.id) ?? null;
+  const stepMetaByIdx = React.useMemo(() => new Map((legDetail?.steps ?? []).map((st) => [st.idx, st])), [legDetail?.steps]);
   const spec = job.spec ?? planned.spec;
   const [specOpen, setSpecOpen] = React.useState(false);
   // `?step=` (a log search's hit) opens that step too.
@@ -442,6 +492,7 @@ function JobPanel({ job, ciDetail, attempt, onJobPatch }: { job: Job; ciDetail: 
           <h2 className="panel-title flex items-center gap-2.5">
             <StatusDot status={job.status} />
             <span className="truncate">{job.display}</span>
+            <CacheBadge meta={ciLeg} />
           </h2>
           {job.error && <p className="mt-2 font-mono text-[11px] text-[#d1aaad]">{job.error}</p>}
         </div>
@@ -499,11 +550,9 @@ function JobPanel({ job, ciDetail, attempt, onJobPatch }: { job: Job; ciDetail: 
             attempt={attempt}
             legId={job.id}
             status={job.status}
-            reused={(() => {
-              const l = ciDetail.legs.find((x) => x.id === job.id);
-              return l?.reused_from ? { leg: l.reused_from, run: l.reused_run ?? null, number: l.reused_number ?? null } : null;
-            })()}
-            keptUntil={ciDetail.legs.find((l) => l.id === job.id)?.kept_until}
+            reused={ciLeg?.reused_from ? { leg: ciLeg.reused_from, run: ciLeg.reused_run ?? null, number: ciLeg.reused_number ?? null } : null}
+            keptUntil={ciLeg?.kept_until}
+            leg={ciLeg}
           />
         </Loadable>
       )}
@@ -518,6 +567,7 @@ function JobPanel({ job, ciDetail, attempt, onJobPatch }: { job: Job; ciDetail: 
             position={i + 1}
             jobId={job.id}
             step={s}
+            cacheMeta={stepMetaByIdx.get(s.idx) ?? (s as Step & Partial<CiCacheMeta>)}
             open={open.has(s.idx)}
             onToggle={() => {
               const n = new Set(open);
@@ -614,6 +664,7 @@ function StepRow({
   position,
   jobId,
   step,
+  cacheMeta,
   open,
   onToggle,
   onStepStatus,
@@ -624,6 +675,7 @@ function StepRow({
   position: number;
   jobId: string;
   step: Step;
+  cacheMeta?: CiCacheMeta | null;
   open: boolean;
   onToggle: () => void;
   onStepStatus: (idx: number, s: Status) => void;
@@ -642,6 +694,7 @@ function StepRow({
         <StatusDot status={step.status} />
         <span className="font-mono text-[10px] text-[#6d7078]">{String(position).padStart(2, "0")}</span>
         <span className="min-w-0 flex-1 truncate text-[13px] text-[#d4dde8]">{step.name}</span>
+        <CacheBadge meta={cacheMeta} />
         {step.exit_code !== null && step.exit_code !== 0 && <span className="font-mono text-[10px] text-[#d1aaad]">exit {step.exit_code}</span>}
         <span className={cn("font-mono text-[11px] tabular-nums", step.status === "running" ? "text-[#d8d0f2]" : "text-[#93a1b4]")}>{dur === null ? "—" : formatDuration(dur)}</span>
       </button>

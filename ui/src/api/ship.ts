@@ -375,6 +375,8 @@ export interface ShipPipelineAct {
   dry?: boolean;
   /** A draft by its id: kiln's update draft, the repository's (W29-R22); Accept's lock-change draft (W29-R25). */
   draft?: string;
+  /** Explicit boolean for `verb: "run"` so running a published workflow (`false`) is never shadowed by an open draft (`true` only when running a draft; Bugbash #9). */
+  run_draft?: boolean;
   /** Accept's (W29-R25): the exact head and the hash of the evidence read. */
   head?: string;
   evidence_sha256?: string;

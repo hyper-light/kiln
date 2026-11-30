@@ -15,12 +15,12 @@ import { SHIP_ROWS } from "@/api/ship-first";
 import { Button } from "@/components/ui/button";
 import { FacetBox, type Chosen } from "@/components/ui/facet-box";
 import { Loadable, Loading } from "@/components/ui/loading";
-import { EmptyState, PageIntro } from "@/components/ui/misc";
+import { EmptyState, PageIntro, SelectField, TextField } from "@/components/ui/misc";
 import { JourneyStrip, StatusGlyph } from "@/components/ui/status-glyph";
 import { toast } from "@/components/ui/toast";
-import { useActions } from "@/lib/action";
+import { useAction, useActions } from "@/lib/action";
 import { errorMessage } from "@/lib/hooks";
-import { useNavigate, useSearchParams } from "@/lib/router";
+import { Link, useNavigate, useSearchParams } from "@/lib/router";
 import { invalidate, useSuspenseResource } from "@/lib/resource";
 import { browserSigns } from "@/lib/signing";
 import { warm } from "@/lib/data";
@@ -31,7 +31,6 @@ import { ShipViews } from "./views";
 import { Stands } from "@/views/harness/stands";
 import { Shimmer } from "@/views/harness/signals";
 import { whoSaid } from "@/api/review";
-import { SelectField } from "@/components/ui/misc";
 import { useGlide, useListHold } from "@/lib/list-hold";
 import { ShipCommitsSlot, type Narrow } from "./commits";
 import { warmReview } from "./review/warm";
@@ -70,20 +69,190 @@ const rowKey = (it: Item) => it.head.repo;
 /** The stands under way, whose word shimmers as Mission control's working agents' do (f-ship's). */
 const UNDER_WAY = new Set(["landing", "checking", "building", "shipping", "replanting"]);
 
+type ShipCiMode = "run" | "init";
+
 export default function ShipPage() {
+  const [ciMode, setCiMode] = React.useState<ShipCiMode | null>(null);
   return (
     <div className="container-console page ship">
       <title>Ship · kiln</title>
-      <PageIntro index={2} label="Ship" title="Ship." lead="Every commit and change on its way from review to production, and what it needs of you." />
+      <PageIntro
+        index={2}
+        label="Ship"
+        title="Ship."
+        lead="Every commit and change on its way from review to production, and what it needs of you."
+        actions={
+          <>
+            <Button size="sm" variant="primary" aria-expanded={ciMode === "run"} onClick={() => setCiMode((m) => (m === "run" ? null : "run"))}>
+              Run workflow
+            </Button>
+            <Button size="sm" variant="secondary" aria-expanded={ciMode === "init"} onClick={() => setCiMode((m) => (m === "init" ? null : "init"))}>
+              Initialize CI
+            </Button>
+          </>
+        }
+      />
       <ShipViews />
+      {ciMode && (
+        <Loadable label={ciMode === "run" ? "Loading workflows" : "Loading repositories"} fallback={<Loading label="Loading repositories" block />}>
+          <ShipCiPanel mode={ciMode} onMode={setCiMode} onClose={() => setCiMode(null)} />
+        </Loadable>
+      )}
       <Loadable label="Loading commits">
-        <ShipList />
+        <ShipList onOpenCi={setCiMode} />
       </Loadable>
     </div>
   );
 }
 
-function ShipList() {
+/** Inline Run workflow & Initialize CI panel on `/ship` (Bugbash #4); lazily imports CI client only when opened. */
+function ShipCiPanel({ mode, onMode, onClose }: { mode: ShipCiMode; onMode: (m: ShipCiMode) => void; onClose: () => void }) {
+  const navigate = useNavigate();
+  const repos = useSuspenseResource("repos/", (s) => import("@/api/client").then((m) => m.api.repos(s))).data;
+  const [repo, setRepo] = React.useState(repos[0]?.name ?? "");
+  const chosenRepo = repo || repos[0]?.name || "";
+  const [gitRef, setGitRef] = React.useState("");
+  const [workflow, setWorkflow] = React.useState("");
+  const [note, setNote] = React.useState<{ tone?: "error"; text: string; link?: { to: string; label: string } } | null>(null);
+
+  const [submit, busy] = useAction(
+    async () => {
+      if (!chosenRepo) return;
+      setNote(null);
+      const { ci } = await import("@/api/ci");
+      if (mode === "init") {
+        const res = await ci.initRepo(chosenRepo, { branch: gitRef.trim() || undefined });
+        const roots = res.roots.map((r) => r.ecosystem).join(", ");
+        toast({ title: `Initialized CI for ${chosenRepo}`, description: `Created ${res.path}`, tone: "info" });
+        invalidate(`ci-workflows/${chosenRepo}`);
+        invalidate("ship/pipelines");
+        setWorkflow(res.path);
+        setNote({
+          text: `Created ${res.path}${roots ? ` (${roots})` : ""}${res.branch ? ` on ${res.branch}` : ""}.`,
+          link: { to: `/workflows?repo=${encodeURIComponent(chosenRepo)}&path=${encodeURIComponent(res.path)}`, label: "Open in Workflows" },
+        });
+        return;
+      }
+      const wf = workflow.trim();
+      if (!wf) {
+        const repoObj = repos.find((r) => r.name === chosenRepo);
+        if (!repoObj) return;
+        const { api } = await import("@/api/client");
+        const runs = await api.triggerRepo(repoObj.id, { branch: gitRef.trim() || undefined });
+        invalidate("ship/");
+        invalidate("runs/");
+        const first = runs[0];
+        if (first) {
+          await navigate(`/runs/${encodeURIComponent(first.id)}`);
+          return;
+        }
+        setNote({ text: `No workflow of ${chosenRepo} matched that branch. Initialize CI to scaffold .kiln/ci.yaml.` });
+        return;
+      }
+      const res = (await ci.dispatch(chosenRepo, { workflow: wf, ref: gitRef.trim() || undefined })) as { id?: string; run?: string } | null | undefined;
+      invalidate("ship/");
+      invalidate("runs/");
+      const runId = res?.run ?? res?.id;
+      toast({ title: `Dispatched ${wf}`, description: chosenRepo, tone: "info" });
+      if (runId) {
+        await navigate(`/runs/${encodeURIComponent(runId)}`);
+      } else {
+        setNote({ text: `Dispatched ${wf} on ${chosenRepo}${gitRef.trim() ? ` (${gitRef.trim()})` : ""}.`, link: { to: "/ship/pipelines", label: "Open Pipelines" } });
+      }
+    },
+    (e) => setNote({ tone: "error", text: errorMessage(e) }),
+  );
+
+  if (repos.length === 0) {
+    return (
+      <div className="mb-5 flex flex-wrap items-center justify-between gap-3 rounded-md border border-white/10 bg-[#0b0c0e] p-4 text-[13px] text-[#aab3c1]">
+        <span>No repositories registered yet. Add or register a local repository first.</span>
+        <div className="flex gap-2">
+          <Button asChild size="xs" variant="primary">
+            <Link to="/repos">Open Repositories</Link>
+          </Button>
+          <Button size="xs" variant="ghost" onClick={onClose}>
+            Close
+          </Button>
+        </div>
+      </div>
+    );
+  }
+
+  return (
+    <form
+      aria-label={mode === "run" ? "Run a workflow" : "Initialize CI"}
+      className="mb-5 space-y-3 rounded-md border border-white/10 bg-[#0b0c0e] p-4"
+      onSubmit={(e) => {
+        e.preventDefault();
+        submit();
+      }}
+    >
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <span className="font-mono text-[11px] tracking-[0.06em] text-[#b8d9d2] uppercase">{mode === "run" ? "Run workflow" : "Initialize CI"}</span>
+        <div className="flex gap-2">
+          <Button size="xs" type="button" variant="ghost" onClick={() => onMode(mode === "run" ? "init" : "run")}>
+            {mode === "run" ? "Initialize CI instead" : "Run workflow instead"}
+          </Button>
+          <Button size="xs" type="button" variant="ghost" onClick={onClose}>
+            Close
+          </Button>
+        </div>
+      </div>
+      <div className="grid gap-3 sm:grid-cols-3">
+        <SelectField
+          label="Repository"
+          value={chosenRepo}
+          onChange={(v) => {
+            setRepo(v);
+            setWorkflow("");
+            setNote(null);
+          }}
+          options={repos.map((r) => ({ value: r.name, label: r.name }))}
+        />
+        <TextField label="Branch or ref (optional)" value={gitRef} onChange={(e) => setGitRef(e.target.value)} placeholder="default branch" />
+        {mode === "run" && chosenRepo && (
+          <Loadable label="workflows" fallback={<TextField label="Workflow (optional)" value={workflow} onChange={(e) => setWorkflow(e.target.value)} placeholder=".kiln/ci.yaml" />}>
+            <ShipWorkflowField repo={chosenRepo} gitRef={gitRef.trim()} value={workflow} onChange={setWorkflow} />
+          </Loadable>
+        )}
+      </div>
+      {note && (
+        <p role="status" className={`font-mono text-[12px] ${note.tone === "error" ? "text-[#d1aaad]" : "text-[#b8d9d2]"}`}>
+          {note.text}{" "}
+          {note.link && (
+            <Link to={note.link.to} className="text-link">
+              {note.link.label}
+            </Link>
+          )}
+        </p>
+      )}
+      <div className="flex flex-wrap gap-2">
+        <Button size="sm" type="submit" variant="primary" disabled={!chosenRepo} pending={busy}>
+          {mode === "run" ? "Run workflow" : "Initialize CI"}
+        </Button>
+      </div>
+    </form>
+  );
+}
+
+function ShipWorkflowField({ repo, gitRef, value, onChange }: { repo: string; gitRef: string; value: string; onChange: (v: string) => void }) {
+  const list = useSuspenseResource(`ci-workflows/${repo}/${gitRef}`, (s) => import("@/api/ci").then((m) => m.ci.workflows(repo, gitRef, s).catch(() => ({ ref: gitRef, sha: "", workflows: [] })))).data
+    .workflows;
+  if (list.length === 0) {
+    return <TextField label="Workflow (optional)" value={value} onChange={(e) => onChange(e.target.value)} placeholder=".kiln/ci.yaml" />;
+  }
+  return (
+    <SelectField
+      label="Workflow"
+      value={value}
+      onChange={onChange}
+      options={[{ value: "", label: "All matching workflows" }, ...list.map((w) => ({ value: w.path, label: w.name && w.name !== w.path ? `${w.name} (${w.path})` : w.path }))]}
+    />
+  );
+}
+
+function ShipList({ onOpenCi }: { onOpenCi: (mode: ShipCiMode) => void }) {
   const [params, setParams] = useSearchParams();
   const sort = sortOf(params.get("sort"));
   const chosen: Chosen = Object.fromEntries(FACET_KEYS.map((k): [string, string[]] => [k, (params.get(k) ?? "").split(",").filter(Boolean)]).filter(([, v]) => v.length > 0));
@@ -210,7 +379,21 @@ function ShipList() {
       </div>
       <Pace pace={kept.pace} />
       {items.length === 0 ? (
-        <EmptyState title="No commits yet">Commits show here from their first push: their runs, their review, their way to production.</EmptyState>
+        <EmptyState
+          title="No commits yet"
+          action={
+            <div className="flex flex-wrap justify-center gap-2">
+              <Button size="sm" variant="primary" onClick={() => onOpenCi("run")}>
+                Run workflow
+              </Button>
+              <Button size="sm" variant="secondary" onClick={() => onOpenCi("init")}>
+                Initialize CI
+              </Button>
+            </div>
+          }
+        >
+          Commits show here from their first push: their runs, their review, their way to production.
+        </EmptyState>
       ) : (
         <ul
           className="ship-list"

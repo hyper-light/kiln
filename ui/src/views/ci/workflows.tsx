@@ -9,20 +9,21 @@
 import * as React from "react";
 import { Download } from "lucide-react";
 import { api } from "@/api/client";
-import { ci, type CiCatalogEntry, type CiMatrix, type CiOutline, type CiPreview, type CiSave } from "@/api/ci";
+import { ci, type CiCatalogEntry, type CiInitResult, type CiMatrix, type CiOutline, type CiPreview, type CiSave } from "@/api/ci";
 import { Button } from "@/components/ui/button";
 import { Hold } from "@/components/ui/hold";
 import { Segmented } from "@/components/ui/tabs";
 import { Loadable } from "@/components/ui/loading";
 import { CopyButton, Crumbs, EmptyState, Panel, SelectField, TextField } from "@/components/ui/misc";
+import { toast } from "@/components/ui/toast";
 import { labelOf, useLabels } from "@/lib/data";
 import { Link, useSearchParams } from "@/lib/router";
 import { unifiedPatch } from "@/lib/patch";
 import { describe, keysAt, siblingValue, yamlSpot, type Schema } from "@/lib/yaml-spot";
 import { placed } from "@/lib/diagnostics";
-import { sendingProps, useHold } from "@/lib/action";
+import { sendingProps, useAction, useHold } from "@/lib/action";
 import { errorMessage } from "@/lib/hooks";
-import { useSuspenseResource } from "@/lib/resource";
+import { invalidate, useSuspenseResource } from "@/lib/resource";
 import type { CompletionContext, CompletionResult, Diagnostic } from "@/components/code/editor";
 import { ScopeSecrets } from "@/views/settings-ci";
 import { FlowView } from "@/views/ci/flow-view";
@@ -35,21 +36,55 @@ const EVENTS = ["push", "pull_request", "workflow_dispatch", "schedule"];
 /** GitHub's hosted labels, offered after `runs-on:` beside the runners' own. */
 const HOSTED = ["ubuntu-latest", "ubuntu-24.04", "ubuntu-22.04", "ubuntu-24.04-arm", "macos-latest", "macos-15", "windows-latest", "windows-2025", "self-hosted"];
 
+/** Format detected project roots returned by `POST /api/ci/repos/:repo/init` into a short readable summary. */
+export function initRootsSummary(res: CiInitResult): string {
+  if (!res.roots.length) return `Created ${res.path}`;
+  const roots = res.roots.map((r) => `${r.ecosystem}${r.package_manager ? ` (${r.package_manager})` : ""}${r.root && r.root !== "." ? ` at ${r.root}` : ""}`).join(", ");
+  return `Created ${res.path} for ${roots}`;
+}
+
 export default function Workflows() {
   const [search, setSearch] = useSearchParams();
   const repo = search.get("repo") ?? "";
   const path = search.get("path") ?? "";
   const ref = search.get("ref") ?? "";
   const set = (next: Record<string, string>) => setSearch(Object.fromEntries(Object.entries({ repo, path, ref, ...next }).filter(([, v]) => v !== "")), { replace: true });
+  const [initResult, setInitResult] = React.useState<{ repo: string; res: CiInitResult } | null>(null);
+  const [initErr, setInitErr] = React.useState<string | null>(null);
+  const [initCi, initializing] = useAction(
+    async () => {
+      if (!repo) return;
+      setInitErr(null);
+      const res = await ci.initRepo(repo, { branch: ref.trim() || undefined });
+      setInitResult({ repo, res });
+      toast({ title: initRootsSummary(res), tone: "info" });
+      invalidate(`ci-workflows/${repo}`);
+      invalidate("ship/pipelines");
+      set({ path: res.path, ...(res.branch ? { ref: res.branch } : {}) });
+    },
+    (e) => setInitErr(errorMessage(e)),
+  );
   return (
     <div className="container-console page">
       <title>{path ? `${path.split("/").pop()} · Workflows · kiln` : "Workflows · kiln"}</title>
       <Crumbs index={2} items={[{ label: "Runs", to: "/runs" }, { label: "Workflows" }]} />
       <h1 className="mt-5 text-[clamp(26px,3vw,40px)] leading-[1.1] font-[450] tracking-[-0.04em]">Workflows</h1>
-      <p className="mt-3 max-w-2xl text-[14px] leading-[1.7] text-[#b0b4be]">Edit a workflow and see, as you type, what it would run and where.</p>
+      <p className="mt-3 max-w-2xl text-[14px] leading-[1.7] text-[#b0b4be]">Initialize CI, run workflows by hand, or edit a workflow and see what it would run and where.</p>
       <Loadable label="the repositories" fallback={<Hold height={64} className="mt-6" />}>
-        <Picker repo={repo} path={path} gitRef={ref} onChange={set} />
+        <Picker repo={repo} path={path} gitRef={ref} onChange={set} onInit={repo ? initCi : undefined} initializing={initializing} />
       </Loadable>
+      {initErr && (
+        <p role="alert" className="mt-3 font-mono text-[12px] text-[#d1aaad]">
+          Initialize CI failed: {initErr}
+        </p>
+      )}
+      {initResult && initResult.repo === repo && (
+        <p role="status" className="mt-3 font-mono text-[12px] text-[#b8d9d2]">
+          {initRootsSummary(initResult.res)}
+          {initResult.res.branch ? ` on ${initResult.res.branch}` : ""}
+          {initResult.res.sha ? ` (${initResult.res.sha.slice(0, 7)})` : ""}.
+        </p>
+      )}
       {repo && path ? (
         <>
           <Loadable label="the workflow" fallback={<Hold height={420} className="mt-6" />}>
@@ -66,14 +101,39 @@ export default function Workflows() {
         </>
       ) : (
         <div className="mt-8">
-          <EmptyState title="Choose a workflow.">Pick a repository and one of its workflows to edit it.</EmptyState>
+          <EmptyState
+            title={repo ? "Choose or initialize a workflow." : "Choose a workflow."}
+            action={
+              repo ? (
+                <Button size="sm" variant="primary" pending={initializing} onClick={initCi}>
+                  Initialize CI
+                </Button>
+              ) : undefined
+            }
+          >
+            {repo ? `Pick one of ${repo}'s workflows above, or initialize CI to detect project roots and scaffold .kiln/ci.yaml.` : "Pick a repository and one of its workflows to edit or run it."}
+          </EmptyState>
         </div>
       )}
     </div>
   );
 }
 
-function Picker({ repo, path, gitRef, onChange }: { repo: string; path: string; gitRef: string; onChange: (next: Record<string, string>) => void }) {
+function Picker({
+  repo,
+  path,
+  gitRef,
+  onChange,
+  onInit,
+  initializing,
+}: {
+  repo: string;
+  path: string;
+  gitRef: string;
+  onChange: (next: Record<string, string>) => void;
+  onInit?: () => void;
+  initializing: boolean;
+}) {
   const repos = useSuspenseResource("repos/", (s) => api.repos(s)).data;
   const [branch, setBranch] = React.useState(gitRef);
   return (
@@ -104,6 +164,11 @@ function Picker({ repo, path, gitRef, onChange }: { repo: string; path: string; 
         <Loadable label="the workflows" fallback={<Hold height={40} className="w-72" />}>
           <WorkflowSelect repo={repo} gitRef={gitRef} path={path} onChange={(p) => onChange({ path: p })} />
         </Loadable>
+      )}
+      {onInit && (
+        <Button size="sm" variant="secondary" pending={initializing} onClick={onInit}>
+          Initialize CI
+        </Button>
       )}
     </div>
   );
@@ -358,6 +423,31 @@ function WorkflowFile({ repo, path, gitRef }: { repo: string; path: string; gitR
     URL.revokeObjectURL(url);
   };
 
+  // Direct manual workflow dispatch from `/workflows` (Bugbash #4), with inline inputs when declared.
+  const inputNames = file.outline?.inputs ?? [];
+  const [runOpen, setRunOpen] = React.useState(false);
+  const [runRef, setRunRef] = React.useState(gitRef || file.ref || "");
+  const [runInputs, setRunInputs] = React.useState<Record<string, string>>({});
+  const [runNote, setRunNote] = React.useState<{ tone?: "error"; text: string; runId?: string } | null>(null);
+  const [dispatchWorkflow, dispatching] = useAction(
+    async () => {
+      setRunNote(null);
+      const inputs = Object.fromEntries(Object.entries(runInputs).filter(([, v]) => v !== ""));
+      const res = (await ci.dispatch(repo, {
+        workflow: path,
+        ref: runRef.trim() || undefined,
+        ...(Object.keys(inputs).length ? { inputs } : {}),
+      })) as { id?: string; run?: string } | null | undefined;
+      const runId = res?.run ?? res?.id;
+      setRunOpen(false);
+      setRunNote({ text: `Dispatched ${path}${runRef.trim() ? ` on ${runRef.trim()}` : ""}.`, runId });
+      toast({ title: `Dispatched ${path}`, tone: "info" });
+      invalidate("ship/");
+      invalidate("runs/");
+    },
+    (e) => setRunNote({ tone: "error", text: errorMessage(e) }),
+  );
+
   return (
     <div className="mt-6 grid gap-4 xl:grid-cols-[minmax(0,1.35fr)_minmax(0,1fr)]">
       <Panel
@@ -365,6 +455,17 @@ function WorkflowFile({ repo, path, gitRef }: { repo: string; path: string; gitR
         title={path}
         actions={
           <>
+            {!isAction && (
+              <Button
+                size="xs"
+                variant="primary"
+                pending={dispatching && !runOpen}
+                aria-expanded={inputNames.length > 0 ? runOpen : undefined}
+                onClick={() => (inputNames.length > 0 ? setRunOpen((o) => !o) : dispatchWorkflow())}
+              >
+                Run workflow
+              </Button>
+            )}
             <CopyButton text={text} label="Copy" />
             <Button size="xs" variant="ghost" onClick={download}>
               <Download /> Download
@@ -376,6 +477,45 @@ function WorkflowFile({ repo, path, gitRef }: { repo: string; path: string; gitR
           counts && (counts.errors || counts.warnings ? `${counts.errors} error${counts.errors === 1 ? "" : "s"}, ${counts.warnings} warning${counts.warnings === 1 ? "" : "s"}` : "No problems.")
         }
       >
+        {!isAction && runOpen && (
+          <form
+            aria-label={`Run ${path}`}
+            className="mx-5 mt-1 mb-3 space-y-2.5 rounded-md border border-white/10 bg-[#0b0c0e] p-3"
+            onSubmit={(e) => {
+              e.preventDefault();
+              dispatchWorkflow();
+            }}
+          >
+            <div className="grid gap-2.5 sm:grid-cols-2">
+              <TextField label="Branch, tag or commit" value={runRef} onChange={(e) => setRunRef(e.target.value)} placeholder={file.ref || "default branch"} />
+              {inputNames.map((name) => (
+                <TextField key={name} label={name} value={runInputs[name] ?? ""} onChange={(e) => setRunInputs((m) => ({ ...m, [name]: e.target.value }))} />
+              ))}
+            </div>
+            <div className="flex items-center gap-2">
+              <Button size="xs" type="submit" variant="primary" pending={dispatching}>
+                Start run
+              </Button>
+              <Button size="xs" type="button" variant="ghost" onClick={() => setRunOpen(false)}>
+                Cancel
+              </Button>
+            </div>
+          </form>
+        )}
+        {runNote && (
+          <p role="status" className={`mx-5 mt-1 mb-2 font-mono text-[11.5px] ${runNote.tone === "error" ? "text-[#d1aaad]" : "text-[#b8d9d2]"}`}>
+            {runNote.text}{" "}
+            {runNote.runId ? (
+              <Link to={`/runs/${encodeURIComponent(runNote.runId)}`} className="text-link">
+                Open run
+              </Link>
+            ) : (
+              <Link to="/ship" className="text-link">
+                View in Ship
+              </Link>
+            )}
+          </p>
+        )}
         <Segmented
           label="View"
           value={view}

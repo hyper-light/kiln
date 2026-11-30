@@ -2,10 +2,55 @@
 import { ApiError, request } from "./client";
 import { pinnedSentence, type Retried, type RetryOptions } from "./retry";
 import { labelOf, type Labels } from "@/lib/data";
+import { apiPath } from "@/lib/peer-base";
 import type { Schema } from "@/lib/yaml-spot";
 
 const enc = encodeURIComponent;
 const at = (attempt?: number) => (attempt ? `?attempt=${attempt}` : "");
+
+/** Normalized cache explainability state reported on a leg or step, independent of CI provider. */
+export type CiCacheStatus = "hit" | "cutoff" | "miss" | "quarantined";
+
+export interface CiCacheMeta {
+  cache_status?: CiCacheStatus | string | null;
+  cache_hit?: boolean | null;
+  early_cutoff?: boolean | null;
+  quarantined?: boolean | null;
+  cache_reason?: string | null;
+}
+
+/** A pending deployment waiting for environment approval on a run (normalized across providers). */
+export interface CiPendingDeployment {
+  environment: string;
+  environment_id?: number | null;
+  wait_timer?: number | null;
+  can_approve?: boolean | null;
+  reviewers?: string[];
+}
+
+/** A detected project root returned by `POST /api/ci/repos/:repo/init`. */
+export interface CiInitRoot {
+  root: string;
+  ecosystem: string;
+  package_manager?: string;
+}
+
+/** Result of initializing CI for a repository (`POST /api/ci/repos/:repo/init`). */
+export interface CiInitResult {
+  path: string;
+  sha?: string;
+  branch?: string;
+  content: string;
+  roots: CiInitRoot[];
+}
+
+export interface CiLegStep extends CiCacheMeta {
+  idx: number;
+  name: string;
+  action: string | null;
+  status: string;
+  conclusion: string | null;
+}
 
 export interface CiRun {
   id: string;
@@ -31,9 +76,12 @@ export interface CiRun {
    * `approved` or `rejected`. */
   approval?: "required" | "approved" | "rejected" | null;
   approved_by?: string | null;
+  provider?: string;
+  external_url?: string | null;
+  external_number?: number | null;
 }
 
-export interface CiLeg {
+export interface CiLeg extends CiCacheMeta {
   id: string;
   key: string;
   name: string | null;
@@ -58,6 +106,8 @@ export interface CiLeg {
   reused_number?: number | null;
   /** A failed leg kept to look into, until when (W17-R02). */
   kept_until?: number | null;
+  /** Normalized reuse/cache work report (W24-R28). */
+  work?: ({ how?: unknown; summary?: string | null; saved_s?: number | null; class?: string | null } & CiCacheMeta) | null;
 }
 
 /** One attempt of a leg (W05-R14's retries): how it ended, why (its failure class), and where it ran. */
@@ -80,9 +130,11 @@ export interface CiRunDetail {
   legs: CiLeg[];
   /** What the run pinned when it started (W07-R02). */
   actions: { uses: string; repo: string | null; sha: string | null }[];
+  /** Pending environment deployments awaiting review, when included inline. */
+  pending_deployments?: CiPendingDeployment[];
 }
 
-export interface CiGraphLeg {
+export interface CiGraphLeg extends CiCacheMeta {
   id: string;
   key: string;
   name: string | null;
@@ -789,6 +841,16 @@ export const ci = {
     request<{ annotations: CiAnnotation[] }>("GET", `/api/ci/runs/${enc(id)}/annotations${at(attempt)}`, undefined, { signal }),
   summaries: (id: string, attempt: number | undefined, signal?: AbortSignal) => request<{ summaries: CiSummary[] }>("GET", `/api/ci/runs/${enc(id)}/summary${at(attempt)}`, undefined, { signal }),
   artifacts: (id: string, signal?: AbortSignal) => request<{ artifacts: CiArtifact[] }>("GET", `/api/ci/runs/${enc(id)}/artifacts`, undefined, { signal }),
+  /** Direct download URL for an artifact archive (normalized across providers). */
+  artifactDownloadUrl: (id: string, aid: number | string) => apiPath(`/api/ci/runs/${enc(id)}/artifacts/${enc(String(aid))}/download`),
+  /** Delete a finalized artifact from a run (`artifacts.write`). */
+  deleteArtifact: (id: string, aid: number | string) => request<void>("DELETE", `/api/ci/runs/${enc(id)}/artifacts/${enc(String(aid))}`),
+  /** Pending environment deployments awaiting review for a run (normalized across providers). */
+  pending: (id: string, signal?: AbortSignal) => request<{ pending: CiPendingDeployment[] }>("GET", `/api/ci/runs/${enc(id)}/pending`, undefined, { signal }),
+  /** Manually dispatch a workflow on a repository (Bugbash #4). */
+  dispatch: (repo: string, body: { workflow: string; ref?: string; inputs?: Record<string, unknown>; provider?: string }) => request<unknown>("POST", `/api/ci/repos/${enc(repo)}/dispatch`, body),
+  /** Initialize CI for a repository by scaffolding a detected workflow (Bugbash #4). */
+  initRepo: (repo: string, body?: { branch?: string; dry?: boolean }) => request<CiInitResult>("POST", `/api/ci/repos/${enc(repo)}/init`, body ?? {}),
   /** The run's benchmark metrics (W16-R07). */
   metrics: (id: string, signal?: AbortSignal) => request<{ metrics: CiMetric[] }>("GET", `/api/ci/runs/${enc(id)}/metrics`, undefined, { signal }),
   /** A repository's tests over `days` (W16-R03): the most failing, the slowest, or the flaky. */
@@ -883,13 +945,7 @@ export const ci = {
   retryLeg: (leg: string, body: { runner?: string; elsewhere?: boolean }) => request<Retried>("POST", `/api/ci/legs/${enc(leg)}/retry`, body),
   routing: (leg: string, signal?: AbortSignal) => request<CiRouting>("GET", `/api/ci/legs/${enc(leg)}/routing`, undefined, { signal }),
   /** A leg's attempts, oldest first, each with its failure class, and its outputs (W21-R05). */
-  legDetail: (leg: string, signal?: AbortSignal) =>
-    request<{ attempts: CiAttempt[]; outputs: Record<string, string>; steps?: { idx: number; name: string; action: string | null; status: string; conclusion: string | null }[] }>(
-      "GET",
-      `/api/ci/legs/${enc(leg)}`,
-      undefined,
-      { signal },
-    ),
+  legDetail: (leg: string, signal?: AbortSignal) => request<{ attempts: CiAttempt[]; outputs: Record<string, string>; steps?: CiLegStep[] }>("GET", `/api/ci/legs/${enc(leg)}`, undefined, { signal }),
   /** An action as its editor has it, run once with `inputs` on what `runs_on` names (W21-R07's "Try it"). */
   tryAction: (repo: string, body: { path: string; content: string; ref?: string; inputs: Record<string, string>; runs_on: string }) =>
     request<{ run: string; sha: string; trusted: boolean }>("POST", `/api/ci/repos/${enc(repo)}/actions/try`, body),
@@ -933,6 +989,9 @@ export const ci = {
   preview: (body: { repo: string; ref?: string; sha?: string; path?: string; content?: string; overlay?: string; event?: string | { name: string; inputs?: Record<string, string> } }) =>
     request<CiPreview>("POST", `/api/ci/plan-preview`, body),
 };
+
+/** Alias for callers importing `ciApi`. */
+export const ciApi = ci;
 
 /** How a leg or job concluded, as the status dots know it. */
 export function ciState(status: string, conclusion: string | null): string {
