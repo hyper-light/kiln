@@ -38,16 +38,18 @@ export const KILN_THEME: ITheme = {
 export const TERM_FONT = '"Geist Mono Variable", ui-monospace, "SFMono-Regular", "JetBrains Mono", Menlo, Consolas, monospace';
 
 let fontReady: Promise<unknown> | null = null;
-/** Wait for Geist Mono so xterm measures cells with the real glyph metrics. */
+/**
+ * Wait briefly for Geist Mono so xterm measures cells with the real glyph metrics.
+ * Fast-paths immediately when the font is already loaded, and never blocks WebSocket dialing
+ * (`session.tsx` dials in parallel and re-measures on `document.fonts` `loadingdone`).
+ */
 export function ensureFont(): Promise<unknown> {
+  if (typeof document === "undefined" || !("fonts" in document)) return Promise.resolve();
+  if (document.fonts.check(`13px "Geist Mono Variable"`)) return Promise.resolve();
   if (!fontReady) {
-    fontReady = Promise.race([
-      Promise.all([
-        document.fonts.load(`13px "Geist Mono Variable"`),
-        document.fonts.load(`bold 13px "Geist Mono Variable"`),
-      ]),
-      new Promise((r) => setTimeout(r, 1500)),
-    ]).catch(() => undefined);
+    fontReady = Promise.race([Promise.all([document.fonts.load(`13px "Geist Mono Variable"`), document.fonts.load(`bold 13px "Geist Mono Variable"`)]), new Promise((r) => setTimeout(r, 500))]).catch(
+      () => undefined,
+    );
   }
   return fontReady;
 }

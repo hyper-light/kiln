@@ -117,6 +117,9 @@ pub fn class_of(method: &Method, path: &str, headers: &HeaderMap) -> Class {
     if background(method, path, &seg, seg.get(..count).unwrap_or(&[]), person) {
         return Class::Background;
     }
+    if terminal_ws(path) {
+        return Class::Critical;
+    }
     if git(path) {
         return Class::Normal;
     }
@@ -127,6 +130,27 @@ pub fn class_of(method: &Method, path: &str, headers: &HeaderMap) -> Class {
         (true, false) if person => Class::Critical,
         _ => Class::Normal,
     }
+}
+
+/// Interactive terminal WebSocket paths (`/api/terminal/ws` and `/api/ci/legs/:id/terminal`,
+/// including peer-forwarded `/.kiln-peer/<slug>/...`): always Critical and never shed.
+fn terminal_ws(path: &str) -> bool {
+    let mut segs = path.split('/').filter(|s| !s.is_empty());
+    let mut s0 = segs.next().unwrap_or("");
+    let mut s1 = segs.next().unwrap_or("");
+    let mut s2 = segs.next().unwrap_or("");
+    let mut s3 = segs.next().unwrap_or("");
+    let mut s4 = segs.next().unwrap_or("");
+    if s0 == ".kiln-peer" && !s1.is_empty() && s1 != "enter" {
+        s0 = s2;
+        s1 = s3;
+        s2 = s4;
+        s3 = segs.next().unwrap_or("");
+        s4 = segs.next().unwrap_or("");
+    }
+    segs.next().is_none()
+        && matches!((s0, s1, s2, s3, s4), ("api", "terminal", "ws", "", "") | ("api", "ci", "legs", _, "terminal"))
+        && (s1 == "terminal" || !s3.is_empty())
 }
 
 /// Whether the request carries a person's session (the cookie a browser holds) and no token.
@@ -897,9 +921,13 @@ fn answer(class: Class, delay_ns: u64, calm_ns: u64, pool: Option<usize>) -> Res
 }
 
 /// Endpoints that must never receive HTTP 503 overload shedding: all conversation creation,
-/// command, event, WebSocket, live/events feed, conversation ops, MCP, runner tunnel/enrollment,
-/// and binary download/update routes (including when forwarded under `/.kiln-peer/<slug>/`).
+/// command, event, WebSocket, live/events feed, interactive terminal, conversation ops, MCP,
+/// runner tunnel/enrollment, and binary download/update routes (including when forwarded under
+/// `/.kiln-peer/<slug>/`).
 pub fn never_shed(path: &str) -> bool {
+    if terminal_ws(path) {
+        return true;
+    }
     let mut segs = path.split('/').filter(|s| !s.is_empty());
     let mut s0 = segs.next().unwrap_or("");
     let mut s1 = segs.next().unwrap_or("");
@@ -911,7 +939,7 @@ pub fn never_shed(path: &str) -> bool {
     }
     matches!(
         (s0, s1, s2),
-        ("api", "harness" | "convo" | "mcp" | "updates" | "live" | "events", _)
+        ("api", "harness" | "convo" | "mcp" | "updates" | "live" | "events" | "terminal", _)
             | ("api", "agents", "" | "tunnel" | "enroll" | "instance" | "rekey")
             | ("dl", "kiln", _)
     ) || (s0 == "api"
@@ -1754,6 +1782,46 @@ mod tests {
         }
         let api_req = request(Method::GET, "/api/runs", &token)?;
         assert_eq!(decision(&api_req), Some(StatusCode::SERVICE_UNAVAILABLE), "non-exempt API route should still shed at level 2");
+        Ok(())
+    }
+
+    /// Interactive terminal creation and WebSocket attach routes (direct, CI leg, and peer-forwarded)
+    /// must classify as `Class::Critical`, be exempt in `never_shed`, and never receive HTTP 503
+    /// even when overload shedding is enabled at maximum level 2.
+    #[test]
+    fn terminal_ws_and_leg_terminal_endpoints_are_critical_and_never_shed() -> anyhow::Result<()> {
+        let ws_paths = [
+            "/api/terminal/ws",
+            "/api/ci/legs/leg-123/terminal",
+            "/.kiln-peer/peer-a/api/terminal/ws",
+            "/.kiln-peer/peer-a/api/ci/legs/leg-123/terminal",
+        ];
+        let headers = [("upgrade", "websocket"), ("authorization", "Bearer kiln_pat_x")];
+        for path in ws_paths {
+            let req = request(Method::GET, path, &headers)?;
+            assert_eq!(class_of(req.method(), req.uri().path(), req.headers()), Class::Critical, "{path} must be Class::Critical");
+            assert!(never_shed(path), "{path} must be exempt in never_shed");
+            assert!(shed_request(&req).is_none(), "{path} must never shed");
+            assert!(!sheds(2, Class::Critical));
+        }
+        // Terminal REST creation/listing routes are also never shed.
+        for (method, path) in [
+            (Method::POST, "/api/terminal"),
+            (Method::GET, "/api/terminal"),
+            (Method::POST, "/.kiln-peer/peer-a/api/terminal"),
+        ] {
+            let req = request(method.clone(), path, &[("authorization", "Bearer kiln_pat_x")])?;
+            assert!(never_shed(path), "{method} {path} must be exempt in never_shed");
+            assert!(shed_request(&req).is_none(), "{method} {path} must never shed");
+        }
+        // Trailing garbage segments must NOT match `terminal_ws`.
+        for extra in [
+            "/api/terminal/ws/extra",
+            "/api/ci/legs/leg-123/terminal/extra",
+            "/.kiln-peer/peer-a/api/ci/legs/leg-123/terminal/extra",
+        ] {
+            assert!(!terminal_ws(extra), "{extra} must not match terminal_ws");
+        }
         Ok(())
     }
 }

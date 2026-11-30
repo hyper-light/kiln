@@ -20,13 +20,50 @@ export interface AttachOrder {
   shown(id: string): void;
 }
 
-export function attachOrder(): AttachOrder {
+/**
+ * Maximum time any single tab may hold the global attach turn before its turn is automatically
+ * released so a stalled tab can never head-of-line block tabs 2..N.
+ */
+export const MAX_ATTACH_TURN_MS = 1500;
+
+export function attachOrder(maxTurnMs = MAX_ATTACH_TURN_MS): AttachOrder {
   const waiting: { id: string; go: () => void }[] = [];
   const attaching = new Set<string>();
+  const timers = new Map<string, ReturnType<typeof setTimeout>>();
   let looking = false;
+
+  const clearTimer = (id: string) => {
+    const timer = timers.get(id);
+    if (timer !== undefined) {
+      clearTimeout(timer);
+      timers.delete(id);
+    }
+  };
+
+  const release = (id: string) => {
+    clearTimer(id);
+    if (attaching.delete(id)) next();
+  };
+
   const start = (id: string, go: () => void) => {
+    clearTimer(id);
     attaching.add(id);
-    go();
+    if (maxTurnMs > 0) {
+      const timer = setTimeout(() => release(id), maxTurnMs);
+      // Do not keep Node test processes alive on an uncompleted turn timer.
+      const maybeHandle: unknown = timer;
+      if (typeof maybeHandle === "object" && maybeHandle !== null) {
+        const unref: unknown = Reflect.get(maybeHandle, "unref");
+        if (typeof unref === "function") unref.call(maybeHandle);
+      }
+      timers.set(id, timer);
+    }
+    try {
+      go();
+    } catch (err) {
+      release(id);
+      throw err;
+    }
   };
   /** The first waiting goes, if nothing is attaching. Looked at once the task's asks are all in: views made together ask together. */
   const next = () => {
@@ -42,7 +79,7 @@ export function attachOrder(): AttachOrder {
   const leave = (id: string) => {
     const at = waiting.findIndex((w) => w.id === id);
     if (at >= 0) waiting.splice(at, 1);
-    if (attaching.delete(id)) next();
+    release(id);
   };
   return {
     ask(id, inView, go) {
@@ -55,7 +92,7 @@ export function attachOrder(): AttachOrder {
       return () => leave(id);
     },
     done(id) {
-      if (attaching.delete(id)) next();
+      release(id);
     },
     shown(id) {
       const at = waiting.findIndex((w) => w.id === id);

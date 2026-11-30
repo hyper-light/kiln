@@ -4,7 +4,7 @@ import { readFrame } from "@/api/frames";
 import type { TerminalControlFrame, TerminalSessionInfo, TerminalUp } from "@/api/types";
 import type { UnreadFrame } from "@/api/wire";
 import { createTerminal, ensureFont, TERM_FONT, type KilnTerminal } from "@/components/terminal/xterm-setup";
-import { terminalsAttach } from "./attach-order";
+import { terminalsAttach, type AttachOrder } from "./attach-order";
 import { copyText, readClipboard } from "./clipboard";
 import { unanswered } from "./replies";
 
@@ -13,11 +13,501 @@ const TERMINAL_FRAMES = { session: true, missing: true, reconnect: true, size: t
 
 export type SessionState =
   | { kind: "connecting" }
+  /** Received the server `session` frame; waiting for runner PTY readiness / first real byte. */
+  | { kind: "starting"; stalled?: boolean; reason?: string }
   | { kind: "open" }
   /** Lost the connection; the shell keeps running and this view reattaches on its own. */
-  | { kind: "reconnecting"; attempt: number }
+  | { kind: "reconnecting"; attempt: number; reason?: string }
   | { kind: "exited"; code: number | null }
   | { kind: "error"; message: string };
+
+/** Bounded timeout while the WebSocket is `CONNECTING` or waiting for the server's `session` frame. */
+export const CONNECT_TIMEOUT_MS = 10_000;
+/** Bounded timeout after `session` while waiting for the runner PTY's first output byte. */
+export const STARTING_TIMEOUT_MS = 8_000;
+/** Flush threshold for coalescing high-rate output chunks per animation frame. */
+export const WRITE_COALESCE_MAX_BYTES = 64 * 1024;
+
+/**
+ * Returns true when a replay payload is empty or only the server's 4-byte attribute reset (`\x1b[0m`),
+ * meaning the runner PTY has not produced its first byte yet.
+ */
+export function isEmptyResetReplay(bytes: Uint8Array): boolean {
+  return bytes.length === 0 || (bytes.length === 4 && bytes[0] === 0x1b && bytes[1] === 0x5b && bytes[2] === 0x30 && bytes[3] === 0x6d);
+}
+
+/**
+ * Classifies permanent HTTP/WebSocket refusal close codes (`4401`, `4403`, `4404`, `1008`, `44xx`,
+ * or auth/permission close reasons) so the client stops reconnecting and surfaces an actionable error.
+ */
+export function permanentCloseReason(code: number, reason?: string): string | null {
+  const clean = reason?.trim() || "";
+  if (code === 4401) return clean || "Authentication required to open terminal (4401)";
+  if (code === 4403) return clean || "Permission denied for this terminal (4403)";
+  if (code === 4404) return clean || "Terminal session or target not found (4404)";
+  if (code === 1008) return clean || "Terminal connection refused by server policy (1008)";
+  if (code >= 4400 && code < 4500) return clean || `Terminal connection refused (${code})`;
+  if (clean && /unauthori[sz]ed|forbidden|auth.*refus|permission denied|terminal disabled|origin isn't/i.test(clean)) return clean;
+  return null;
+}
+
+export type FrameHandle = { kind: "raf" | "timeout"; id: number };
+
+export interface WriteBatcher {
+  push(bytes: Uint8Array): void;
+  flush(): void;
+  clear(): void;
+}
+
+/**
+ * Coalesces high-rate terminal output bursts into one `term.write` per animation frame (or immediately
+ * once `maxBytes` accumulate) to avoid parser/layout thrash without introducing `useEffect`.
+ */
+export function createWriteBatcher<H = FrameHandle>(
+  write: (bytes: Uint8Array) => void,
+  scheduleFlush: (cb: () => void) => H,
+  cancelFlush: (handle: H) => void,
+  maxBytes = WRITE_COALESCE_MAX_BYTES,
+): WriteBatcher {
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  let scheduled: H | null = null;
+
+  const flush = () => {
+    if (scheduled !== null) {
+      const h = scheduled;
+      scheduled = null;
+      cancelFlush(h);
+    }
+    if (chunks.length === 0) return;
+    if (chunks.length === 1) {
+      const single = chunks[0];
+      chunks.length = 0;
+      total = 0;
+      if (single) write(single);
+      return;
+    }
+    const merged = new Uint8Array(total);
+    let offset = 0;
+    for (const c of chunks) {
+      merged.set(c, offset);
+      offset += c.length;
+    }
+    chunks.length = 0;
+    total = 0;
+    write(merged);
+  };
+
+  return {
+    push(bytes) {
+      if (bytes.length === 0) return;
+      chunks.push(bytes);
+      total += bytes.length;
+      if (total >= maxBytes) {
+        flush();
+        return;
+      }
+      if (scheduled === null) scheduled = scheduleFlush(flush);
+    },
+    flush,
+    clear() {
+      if (scheduled !== null) {
+        const h = scheduled;
+        scheduled = null;
+        cancelFlush(h);
+      }
+      chunks.length = 0;
+      total = 0;
+    },
+  };
+}
+
+export interface TerminalSink {
+  write: (data: string | Uint8Array, onDone?: () => void) => void;
+  reset: () => void;
+  focus: () => void;
+}
+
+export interface SocketLike {
+  readonly readyState: number;
+  binaryType: string;
+  onmessage: ((ev: { data: unknown }) => void) | null;
+  onclose: ((ev: { code?: number; reason?: string }) => void) | null;
+  send(data: string | Uint8Array<ArrayBuffer>): void;
+  close(): void;
+}
+
+export interface TerminalConnectionOptions {
+  tabId: string;
+  target: string;
+  getSessionId: () => string | null;
+  setSessionId: (id: string) => void;
+  getEndpoint: () => string | undefined;
+  isActive: () => boolean;
+  initialSize: () => Size;
+  onState: (state: SessionState) => void;
+  onSession: (info: TerminalSessionInfo) => void;
+  onSize: (size: Size) => void;
+  onClosed: () => void;
+  onAheadChange?: (ahead: boolean, readingPart: boolean) => void;
+  onReadyForClaim?: () => void;
+  attachOrder?: AttachOrder;
+  createSocket?: (url: string) => SocketLike;
+  buildUrl?: (path: string) => string;
+  setTimer?: (fn: () => void, ms: number) => number;
+  clearTimer?: (id: number) => void;
+  scheduleFrame?: (cb: () => void) => FrameHandle;
+  cancelFrame?: (handle: FrameHandle) => void;
+  connectTimeoutMs?: number;
+  startingTimeoutMs?: number;
+  wsOpenState?: number;
+  wsClosedState?: number;
+}
+
+export interface TerminalConnection {
+  stop: () => void;
+  kick: () => void;
+  send: (data: string | Uint8Array<ArrayBuffer>) => void;
+  isOpen: () => boolean;
+  attachTerminal: (sink: TerminalSink) => void;
+}
+
+type BufferedOp = { kind: "reset" } | { kind: "write"; data: string | Uint8Array; onDone?: () => void } | { kind: "focus" };
+
+/**
+ * Pure WebSocket lifecycle controller for a terminal tab:
+ * - dials immediately (in parallel with `ensureFont()`), buffering early writes until xterm mounts,
+ * - enforces bounded `CONNECT_TIMEOUT_MS` (10 s) pre-`session` and `STARTING_TIMEOUT_MS` (8 s) pre-first-byte,
+ * - distinguishes `"starting"` from `"open"`,
+ * - stops reconnecting on permanent refusal close codes (`4401`, `4403`, `4404`, `1008`, `44xx`),
+ * - coalesces high-rate streaming writes via `createWriteBatcher`.
+ */
+export function createTerminalConnection(opts: TerminalConnectionOptions): TerminalConnection {
+  const order = opts.attachOrder ?? terminalsAttach;
+  const openState = opts.wsOpenState ?? (typeof WebSocket !== "undefined" ? WebSocket.OPEN : 1);
+  const closedState = opts.wsClosedState ?? (typeof WebSocket !== "undefined" ? WebSocket.CLOSED : 3);
+  const connectTimeoutMs = opts.connectTimeoutMs ?? CONNECT_TIMEOUT_MS;
+  const startingTimeoutMs = opts.startingTimeoutMs ?? STARTING_TIMEOUT_MS;
+  const setTimer = opts.setTimer ?? ((fn, ms) => window.setTimeout(fn, ms));
+  const clearTimer = opts.clearTimer ?? ((id) => window.clearTimeout(id));
+  const buildUrl = opts.buildUrl ?? wsUrl;
+  const createSocket =
+    opts.createSocket ??
+    ((url: string) => {
+      const sock = new WebSocket(url);
+      return sock as unknown as SocketLike;
+    });
+  const scheduleFrame =
+    opts.scheduleFrame ??
+    ((cb: () => void): FrameHandle => {
+      if (typeof requestAnimationFrame === "function" && opts.isActive() && (typeof document === "undefined" || document.visibilityState === "visible")) {
+        return { kind: "raf", id: requestAnimationFrame(cb) };
+      }
+      return { kind: "timeout", id: setTimer(cb, 16) };
+    });
+  const cancelFrame =
+    opts.cancelFrame ??
+    ((handle: FrameHandle) => {
+      if (handle.kind === "raf") {
+        if (typeof cancelAnimationFrame === "function") cancelAnimationFrame(handle.id);
+      } else {
+        clearTimer(handle.id);
+      }
+    });
+
+  let stopped = false;
+  let ended = false;
+  let attempt = 0;
+  let retryTimer = 0;
+  let connectTimer = 0;
+  let startingTimer = 0;
+  let ws: SocketLike | null = null;
+  let leaveTurn: (() => void) | null = null;
+  let sink: TerminalSink | null = null;
+  const earlyOps: BufferedOp[] = [];
+
+  const emitWrite = (data: string | Uint8Array, onDone?: () => void) => {
+    if (sink) sink.write(data, onDone);
+    else earlyOps.push({ kind: "write", data, onDone });
+  };
+  const emitReset = () => {
+    if (sink) sink.reset();
+    else earlyOps.push({ kind: "reset" });
+  };
+  const emitFocus = () => {
+    if (sink) sink.focus();
+    else earlyOps.push({ kind: "focus" });
+  };
+
+  const batcher = createWriteBatcher((bytes) => emitWrite(bytes), scheduleFrame, cancelFrame);
+
+  const clearTimers = () => {
+    if (connectTimer) {
+      clearTimer(connectTimer);
+      connectTimer = 0;
+    }
+    if (startingTimer) {
+      clearTimer(startingTimer);
+      startingTimer = 0;
+    }
+  };
+
+  const turnOver = () => order.done(opts.tabId);
+
+  const schedule = (fast = false, reason?: string) => {
+    if (stopped || ended) return;
+    if (retryTimer) clearTimer(retryTimer);
+    const delay = fast ? 150 : (BACKOFF_MS[Math.min(attempt, BACKOFF_MS.length - 1)] ?? 4000);
+    attempt += 1;
+    opts.onState({ kind: "reconnecting", attempt, reason });
+    retryTimer = setTimer(connect, delay);
+  };
+
+  /** Detach `sock`, release its attach turn, close it, and schedule exactly one reconnect. */
+  const closeAndSchedule = (sock: SocketLike, fast: boolean, reason?: string) => {
+    if (ws !== sock) return;
+    ws = null;
+    clearTimers();
+    batcher.flush();
+    opts.onAheadChange?.(false, false);
+    turnOver();
+    sock.close();
+    schedule(fast, reason);
+  };
+
+  function connect() {
+    if (stopped || ended) return;
+    leaveTurn = order.ask(opts.tabId, opts.isActive, attach);
+  }
+
+  function attach() {
+    if (stopped || ended) return;
+    clearTimers();
+    batcher.clear();
+    const params = new URLSearchParams();
+    const existing = opts.getSessionId();
+    const reattach = existing !== null;
+    if (existing) params.set("session", existing);
+    else {
+      const d = opts.initialSize();
+      params.set("target", opts.target);
+      params.set("cols", String(d.cols));
+      params.set("rows", String(d.rows));
+    }
+    // The session's screen ahead of its replay, where it has a replay worth that (a server that doesn't know this sends the replay alone).
+    params.set("first", "screen");
+    const sock = createSocket(buildUrl(`${opts.getEndpoint() ?? "/api/terminal/ws"}?${params}`));
+    sock.binaryType = "arraybuffer";
+    ws = sock;
+    if (!reattach) opts.onState({ kind: "connecting" });
+
+    let coming: "screen" | "replay" | "output" = "output";
+    let replayed = false;
+    let opened = false;
+    let gotSession = false;
+
+    const markOpen = () => {
+      if (opened) return;
+      opened = true;
+      if (startingTimer) {
+        clearTimer(startingTimer);
+        startingTimer = 0;
+      }
+      opts.onState({ kind: "open" });
+    };
+
+    const armStartingTimeout = () => {
+      if (startingTimer) clearTimer(startingTimer);
+      startingTimer = setTimer(() => {
+        startingTimer = 0;
+        if (stopped || ended || ws !== sock || opened) return;
+        opts.onState({
+          kind: "starting",
+          stalled: true,
+          reason: `Waiting for runner PTY (no output after ${Math.round(startingTimeoutMs / 1000)}s)`,
+        });
+      }, startingTimeoutMs);
+    };
+
+    // Bounded pre-`session` connect timeout: detach and schedule immediately so a stalled
+    // CONNECTING socket that delays or skips `onclose` never stalls reconnection.
+    connectTimer = setTimer(() => {
+      connectTimer = 0;
+      if (stopped || ended || ws !== sock || gotSession) return;
+      closeAndSchedule(sock, false, `Connection timed out after ${Math.round(connectTimeoutMs / 1000)}s`);
+    }, connectTimeoutMs);
+
+    sock.onmessage = (ev) => {
+      if (ws !== sock) return;
+      if (typeof ev.data !== "string") {
+        const bytes = ev.data instanceof Uint8Array ? ev.data : new Uint8Array(ev.data as ArrayBuffer);
+        if (coming === "screen") {
+          coming = "replay";
+          markOpen();
+          batcher.flush();
+          emitWrite(fromFresh(bytes), () => {
+            if (ws === sock) opts.onAheadChange?.(true, false);
+          });
+        } else if (coming === "replay") {
+          coming = "output";
+          replayed = true;
+          markOpen();
+          batcher.flush();
+          emitWrite(fromFresh(bytes), () => {
+            turnOver();
+            if (ws !== sock) return;
+            opts.onAheadChange?.(false, false);
+            opts.onReadyForClaim?.();
+          });
+        } else if (!replayed) {
+          replayed = true;
+          if (!isEmptyResetReplay(bytes)) {
+            markOpen();
+            batcher.flush();
+            emitWrite(bytes, turnOver);
+          } else {
+            // Empty server reset prefix (`\x1b[0m`) on a brand-new session: release attach turn
+            // immediately, but stay in `"starting"` until the runner PTY sends its first real byte.
+            turnOver();
+            if (bytes.length > 0) emitWrite(bytes);
+          }
+        } else {
+          markOpen();
+          batcher.push(bytes);
+        }
+        return;
+      }
+      // Applied only when it reads as one of the socket's frames; else the server, which sent it, is told.
+      const read = readFrame<TerminalControlFrame>(ev.data, "type", TERMINAL_FRAMES);
+      if ("unread" in read) {
+        if (sock.readyState === openState) sock.send(JSON.stringify(read.unread satisfies UnreadFrame));
+        return;
+      }
+      const msg = read.frame;
+      if (connectTimer && msg.type !== "refused") {
+        clearTimer(connectTimer);
+        connectTimer = 0;
+      }
+      switch (msg.type) {
+        case "refused":
+          return;
+        case "session": {
+          gotSession = true;
+          opts.setSessionId(msg.session.id);
+          opts.onSession(msg.session);
+          coming = msg.screen ? "screen" : "output";
+          opts.onAheadChange?.(msg.screen === true, msg.screen === true);
+          if (reattach && !msg.screen) {
+            batcher.clear();
+            emitReset();
+          }
+          opts.onSize({ cols: msg.session.cols, rows: msg.session.rows });
+          attempt = 0;
+          opts.onState({ kind: "starting" });
+          armStartingTimeout();
+          if (opts.isActive()) {
+            if (!msg.screen) opts.onReadyForClaim?.();
+            emitFocus();
+          }
+          return;
+        }
+        case "size":
+          opts.onSize({ cols: msg.cols, rows: msg.rows });
+          return;
+        case "missing":
+          closeAndSchedule(sock, false, "Session not ready yet on server");
+          return;
+        case "reconnect":
+          closeAndSchedule(sock, true, "Runner reconnecting");
+          return;
+        case "exit":
+          clearTimers();
+          batcher.flush();
+          ended = true;
+          opts.onState({ kind: "exited", code: msg.code ?? null });
+          emitWrite(`\r\n\x1b[2m\x1b[38;2;151;153;159m[process exited${msg.code !== null && msg.code !== undefined ? ` with code ${msg.code}` : ""}]\x1b[0m\r\n`);
+          return;
+        case "error":
+          clearTimers();
+          batcher.flush();
+          ended = true;
+          if (msg.message === "session closed") {
+            opts.onClosed();
+            return;
+          }
+          opts.onState({ kind: "error", message: msg.message });
+          emitWrite(`\r\n\x1b[38;2;209;170;173m[error] ${msg.message}\x1b[0m\r\n`);
+          return;
+      }
+    };
+
+    sock.onclose = (ev) => {
+      if (ws !== sock) return;
+      ws = null;
+      clearTimers();
+      batcher.flush();
+      opts.onAheadChange?.(false, false);
+      turnOver();
+      if (stopped || ended) return;
+      const permanent = permanentCloseReason(ev?.code ?? 0, ev?.reason);
+      if (permanent) {
+        ended = true;
+        opts.onState({ kind: "error", message: permanent });
+        emitWrite(`\r\n\x1b[38;2;209;170;173m[error] ${permanent}\x1b[0m\r\n`);
+        return;
+      }
+      const why = ev?.reason?.trim() || undefined;
+      schedule(false, why);
+    };
+  }
+
+  connect();
+
+  return {
+    stop() {
+      stopped = true;
+      if (retryTimer) {
+        clearTimer(retryTimer);
+        retryTimer = 0;
+      }
+      clearTimers();
+      batcher.clear();
+      leaveTurn?.();
+      leaveTurn = null;
+      const cur = ws;
+      ws = null;
+      opts.onAheadChange?.(false, false);
+      cur?.close();
+    },
+    kick() {
+      if (!stopped && !ended && (!ws || ws.readyState === closedState)) {
+        if (retryTimer) {
+          clearTimer(retryTimer);
+          retryTimer = 0;
+        }
+        attempt = 0;
+        connect();
+      }
+    },
+    send(data) {
+      if (ws?.readyState === openState) ws.send(data);
+    },
+    isOpen() {
+      return ws?.readyState === openState;
+    },
+    attachTerminal(nextSink) {
+      sink = nextSink;
+      if (earlyOps.length > 0) {
+        const pending = earlyOps.splice(0, earlyOps.length);
+        for (const op of pending) {
+          if (op.kind === "reset") nextSink.reset();
+          else if (op.kind === "focus") nextSink.focus();
+          else nextSink.write(op.data, op.onDone);
+        }
+      }
+    },
+  };
+}
 
 export interface SessionHandle {
   reconnect: () => void;
@@ -116,10 +606,11 @@ const TerminalSessionView = React.forwardRef<SessionHandle, Props>(function Term
 ) {
   const hostRef = React.useRef<HTMLDivElement>(null);
   const kRef = React.useRef<KilnTerminal | null>(null);
-  const wsRef = React.useRef<WebSocket | null>(null);
   const sessionRef = React.useRef<string | null>(sessionId);
-  /** The connection to the session: started once the terminal exists, again on reconnect(). */
-  const connRef = React.useRef<{ stop: () => void } | null>(null);
+  /** The connection to the session: started immediately in parallel with `ensureFont()`, again on reconnect(). */
+  const connRef = React.useRef<TerminalConnection | null>(null);
+  /** Inline diagnostic notice when startup stalls past 8s or connection times out (cleared on open/exit/error). */
+  const [notice, setNotice] = React.useState<{ text: string; retryable: boolean } | null>(null);
   // Everything handlers read lives in refs: handlers never go stale and nothing re-renders for them.
   const live = React.useRef({ tabId, endpoint, active, fontSize, copyOnSelect, deviceKeyboard, onState, onTitle, onSession, onClosed, onGesture, onRenderer });
   live.current = { tabId, endpoint, active, fontSize, copyOnSelect, deviceKeyboard, onState, onTitle, onSession, onClosed, onGesture, onRenderer };
@@ -159,12 +650,12 @@ const TerminalSessionView = React.forwardRef<SessionHandle, Props>(function Term
     sendTimer.current = 0;
     const d = pendingSize.current;
     pendingSize.current = null;
-    const ws = wsRef.current;
-    if (!d || ws?.readyState !== WebSocket.OPEN) return;
+    const conn = connRef.current;
+    if (!d || !conn?.isOpen()) return;
     const cur = sessionSize.current;
     if (cur && cur.cols === d.cols && cur.rows === d.rows) return;
     sessionSize.current = d;
-    ws.send(JSON.stringify({ type: "resize", cols: d.cols, rows: d.rows } satisfies TerminalUp));
+    conn.send(JSON.stringify({ type: "resize", cols: d.cols, rows: d.rows } satisfies TerminalUp));
   }, []);
 
   /**
@@ -242,11 +733,11 @@ const TerminalSessionView = React.forwardRef<SessionHandle, Props>(function Term
 
   const sendBytes = React.useCallback(
     (data: string | Uint8Array<ArrayBuffer>) => {
-      const ws = wsRef.current;
-      if (ws?.readyState !== WebSocket.OPEN) return;
+      const conn = connRef.current;
+      if (!conn?.isOpen()) return;
       // Typing here makes this the device in use (tmux's "latest" sizing): take the size back.
       if (live.current.active) claim(false, true);
-      ws.send(typeof data === "string" ? encoder.encode(data) : data);
+      conn.send(typeof data === "string" ? encoder.encode(data) : data);
     },
     [claim],
   );
@@ -262,195 +753,94 @@ const TerminalSessionView = React.forwardRef<SessionHandle, Props>(function Term
     ta.setAttribute("spellcheck", "false");
   }, []);
 
-  /* ---- websocket: attach, and reattach whenever it drops ---- */
-  const startConnection = React.useCallback(() => {
+  /** Estimate initial cell dimensions even before xterm mounts (parallel font + WS dial). */
+  const estimateInitialSize = React.useCallback((): Size => {
+    const d = measure();
+    if (d) return d;
     const k = kRef.current;
-    if (!k) return;
+    if (k) return { cols: k.term.cols, rows: k.term.rows };
+    const host = hostRef.current;
+    if (host && host.clientWidth >= 20 && host.clientHeight >= 20) {
+      const font = Math.max(MIN_FONT, live.current.fontSize);
+      return {
+        cols: Math.max(2, Math.floor(host.clientWidth / (font * 0.62))),
+        rows: Math.max(2, Math.floor(host.clientHeight / (font * 1.25))),
+      };
+    }
+    return { cols: 120, rows: 40 };
+  }, [measure]);
+
+  const makeSink = React.useCallback(
+    (k: KilnTerminal): TerminalSink => ({
+      write: (data, onDone) => k.term.write(data, onDone),
+      reset: () => k.term.reset(),
+      focus: () => k.term.focus(),
+    }),
+    [],
+  );
+
+  /* ---- websocket: dial immediately (in parallel with ensureFont), reattach on transient drop ---- */
+  const startConnection = React.useCallback(() => {
     connRef.current?.stop();
-    const term = k.term;
-    let stopped = false;
-    let ended = false;
-    let attempt = 0;
-    let timer = 0;
-    let ws: WebSocket | null = null;
-    /** Its place in the terminals' order given up, or its turn. */
-    let leaveTurn: (() => void) | null = null;
-    const turnOver = () => terminalsAttach.done(live.current.tabId);
-
-    const schedule = (fast = false) => {
-      if (stopped || ended) return;
-      window.clearTimeout(timer);
-      const delay = fast ? 150 : (BACKOFF_MS[Math.min(attempt, BACKOFF_MS.length - 1)] ?? 4000);
-      attempt += 1;
-      live.current.onState(live.current.tabId, { kind: "reconnecting", attempt });
-      timer = window.setTimeout(connect, delay);
-    };
-
-    /** Attaches when it's this view's turn: at once when it's the one in view. */
-    function connect() {
-      if (stopped || ended) return;
-      leaveTurn = terminalsAttach.ask(live.current.tabId, () => live.current.active, attach);
-    }
-
-    function attach() {
-      if (stopped || ended) return;
-      const params = new URLSearchParams();
-      const reattach = sessionRef.current !== null;
-      if (sessionRef.current) params.set("session", sessionRef.current);
-      else {
-        const d = measure();
-        params.set("target", target);
-        params.set("cols", String(d?.cols ?? term.cols));
-        params.set("rows", String(d?.rows ?? term.rows));
-      }
-      // The session's screen ahead of its replay, where it has a replay worth that (a server that doesn't know this sends the replay alone).
-      params.set("first", "screen");
-      const sock = new WebSocket(wsUrl(`${live.current.endpoint ?? "/api/terminal/ws"}?${params}`));
-      sock.binaryType = "arraybuffer";
-      ws = sock;
-      wsRef.current = sock;
-      if (!reattach) live.current.onState(live.current.tabId, { kind: "connecting" });
-      /** What this socket's next binary message is: the part that draws the session's screen and then its replay, when its `session` frame said so; else output. */
-      let coming: "screen" | "replay" | "output" = "output";
-      /** Its replay hasn't come: with no screen ahead of it, it's the first of the socket's output. */
-      let replayed = false;
-
-      sock.onmessage = (ev) => {
-        if (typeof ev.data !== "string") {
-          const bytes = new Uint8Array(ev.data as ArrayBuffer);
-          if (coming === "screen") {
-            // In place of whatever is showing, at the session's size, which it was made for.
-            coming = "replay";
-            term.write(fromFresh(bytes), () => {
-              if (wsRef.current === sock) readingPart.current = false;
-            });
-          } else if (coming === "replay") {
-            // The session from nothing, ending on the screen that's showing. Once it's drawn this view takes
-            // its own size, as after any replay.
-            coming = "output";
-            replayed = true;
-            term.write(fromFresh(bytes), () => {
-              turnOver();
-              if (wsRef.current !== sock) return;
-              aheadOfReplay.current = false;
-              if (live.current.active) requestAnimationFrame(() => claim(true, true));
-            });
-          } else if (!replayed) {
-            // The replay, drawn: the next terminal's turn.
-            replayed = true;
-            term.write(bytes, turnOver);
-          } else term.write(bytes);
-          return;
+    setNotice(null);
+    const conn = createTerminalConnection({
+      tabId: live.current.tabId,
+      target,
+      getSessionId: () => sessionRef.current,
+      setSessionId: (id) => {
+        sessionRef.current = id;
+      },
+      getEndpoint: () => live.current.endpoint,
+      isActive: () => live.current.active,
+      initialSize: estimateInitialSize,
+      onState: (st) => {
+        if (st.kind === "starting" && st.stalled) {
+          setNotice({ text: st.reason ?? "Waiting for runner PTY…", retryable: true });
+        } else if (st.kind === "reconnecting" && st.reason) {
+          setNotice({ text: `${st.reason} · reconnecting (attempt ${st.attempt})`, retryable: true });
+        } else if (st.kind === "open" || st.kind === "exited" || st.kind === "error") {
+          setNotice(null);
         }
-        // Applied only when it reads as one of the socket's frames; else the server, which sent it, is told.
-        const read = readFrame<TerminalControlFrame>(ev.data, "type", TERMINAL_FRAMES);
-        if ("unread" in read) {
-          if (sock.readyState === WebSocket.OPEN) sock.send(JSON.stringify(read.unread satisfies UnreadFrame));
-          return;
-        }
-        const msg = read.frame;
-        switch (msg.type) {
-          case "refused":
-            // What the server couldn't read of what this view sent: noted there, on the runner's page.
-            return;
-          case "session": {
-            sessionRef.current = msg.session.id;
-            live.current.onSession(live.current.tabId, msg.session);
-            // The replay that follows repaints the session from scratch, at the session's size. A screen
-            // sent ahead of it takes the place of what's showing as it's drawn, not before.
-            coming = msg.screen ? "screen" : "output";
-            aheadOfReplay.current = msg.screen === true;
-            readingPart.current = msg.screen === true;
-            if (reattach && !msg.screen) term.reset();
-            sessionSize.current = { cols: msg.session.cols, rows: msg.session.rows };
-            follow();
-            attempt = 0;
-            live.current.onState(live.current.tabId, { kind: "open" });
-            if (live.current.active) {
-              // After the replay is drawn (behind a screen sent ahead of it: once it's in): the program then redraws for this view's size.
-              if (!msg.screen) requestAnimationFrame(() => claim(true, true));
-              term.focus();
-            }
-            return;
-          }
-          case "size":
-            // The device in use (maybe this one) set the session's size.
-            sessionSize.current = { cols: msg.cols, rows: msg.rows };
-            follow();
-            return;
-          case "missing":
-            // Its machine is reconnecting (or the server just restarted): keep trying.
-            schedule();
-            sock.close();
-            return;
-          case "reconnect":
-            schedule(true);
-            sock.close();
-            return;
-          case "exit":
-            ended = true;
-            live.current.onState(live.current.tabId, { kind: "exited", code: msg.code ?? null });
-            term.write(`\r\n\x1b[2m\x1b[38;2;151;153;159m[process exited${msg.code !== null && msg.code !== undefined ? ` with code ${msg.code}` : ""}]\x1b[0m\r\n`);
-            return;
-          case "error":
-            ended = true;
-            if (msg.message === "session closed") {
-              // Ended on purpose (here or on another device): the tab goes everywhere.
-              live.current.onClosed(live.current.tabId);
-              return;
-            }
-            live.current.onState(live.current.tabId, { kind: "error", message: msg.message });
-            term.write(`\r\n\x1b[38;2;209;170;173m[error] ${msg.message}\x1b[0m\r\n`);
-            return;
-        }
-      };
-      sock.onclose = () => {
-        turnOver();
-        if (wsRef.current === sock) {
-          wsRef.current = null;
-          // A replay that never came: the view is its own again, and the next attach draws the session whole.
-          aheadOfReplay.current = false;
-          readingPart.current = false;
-        }
-        if (stopped || ended) return;
-        schedule();
-      };
-    }
+        live.current.onState(live.current.tabId, st);
+      },
+      onSession: (info) => live.current.onSession(live.current.tabId, info),
+      onSize: (size) => {
+        sessionSize.current = size;
+        follow();
+      },
+      onClosed: () => live.current.onClosed(live.current.tabId),
+      onAheadChange: (ahead, reading) => {
+        aheadOfReplay.current = ahead;
+        readingPart.current = reading;
+      },
+      onReadyForClaim: () => {
+        if (live.current.active) requestAnimationFrame(() => claim(true, true));
+      },
+    });
+    if (kRef.current) conn.attachTerminal(makeSink(kRef.current));
 
-    // Back to the page or the network: retry at once instead of waiting out the backoff, and
-    // picking the device up again makes it the one in use.
-    const kick = () => {
-      if (!stopped && !ended && (!ws || ws.readyState === WebSocket.CLOSED)) {
-        window.clearTimeout(timer);
-        attempt = 0;
-        connect();
-      }
-    };
+    const onOnline = () => conn.kick();
     const onVisible = () => {
       if (document.visibilityState !== "visible") return;
-      kick();
+      conn.kick();
       if (live.current.active) claim(true, true);
     };
-    window.addEventListener("online", kick);
+    window.addEventListener("online", onOnline);
     document.addEventListener("visibilitychange", onVisible);
 
-    connect();
-    connRef.current = {
+    const wrapped: TerminalConnection = {
       stop: () => {
-        stopped = true;
-        window.clearTimeout(timer);
-        window.removeEventListener("online", kick);
+        window.removeEventListener("online", onOnline);
         document.removeEventListener("visibilitychange", onVisible);
-        leaveTurn?.();
-        if (wsRef.current === ws) {
-          wsRef.current = null;
-          aheadOfReplay.current = false;
-          readingPart.current = false;
-        }
-        ws?.close();
+        conn.stop();
       },
+      kick: () => conn.kick(),
+      send: (d) => conn.send(d),
+      isOpen: () => conn.isOpen(),
+      attachTerminal: (s) => conn.attachTerminal(s),
     };
-  }, [measure, follow, claim, target]);
+    connRef.current = wrapped;
+  }, [estimateInitialSize, follow, claim, makeSink, target]);
 
   /* ---- terminal instance: created with its element, gone with it ---- */
   const hostEl = React.useCallback((host: HTMLDivElement | null) => {
@@ -461,6 +851,10 @@ const TerminalSessionView = React.forwardRef<SessionHandle, Props>(function Term
     const subs: { dispose(): void }[] = [];
     let titleTimer = 0;
     let pendingTitle: string | null = null;
+
+    // Dial WebSocket immediately in parallel with font loading so slow webfont loads never delay
+    // connecting; early bytes buffer inside `connRef.current` until xterm mounts below.
+    startConnection();
 
     void ensureFont().then(() => {
       if (disposed) return;
@@ -517,7 +911,7 @@ const TerminalSessionView = React.forwardRef<SessionHandle, Props>(function Term
 
       // A web font that lands after the first measurement (slow phone link) leaves cells sized for
       // the fallback font and glyphs overlapping: measure again once it arrives.
-      if (!document.fonts.check(`13px "Geist Mono Variable"`)) {
+      if (typeof document !== "undefined" && "fonts" in document && !document.fonts.check(`13px "Geist Mono Variable"`)) {
         const remeasure = () => {
           const t = kRef.current?.term;
           if (!t) return;
@@ -529,9 +923,11 @@ const TerminalSessionView = React.forwardRef<SessionHandle, Props>(function Term
         subs.push({ dispose: () => document.fonts.removeEventListener("loadingdone", remeasure) });
       }
 
-      // The terminal exists: set up its keyboard, connect, and take the size if this view is in use.
+      // The terminal exists: apply keyboard mode, attach to the already-dialing connection
+      // (flushing any buffered early replay/output bytes), and take the size if in use.
       applyInputMode();
-      startConnection();
+      follow();
+      connRef.current?.attachTerminal(makeSink(k));
       if (live.current.active)
         requestAnimationFrame(() => {
           claim(true, true);
@@ -702,8 +1098,6 @@ const TerminalSessionView = React.forwardRef<SessionHandle, Props>(function Term
       subs.forEach((s) => s.dispose());
       connRef.current?.stop();
       connRef.current = null;
-      wsRef.current?.close();
-      wsRef.current = null;
       k?.dispose();
       kRef.current = null;
       hostRef.current = null;
@@ -745,23 +1139,23 @@ const TerminalSessionView = React.forwardRef<SessionHandle, Props>(function Term
     [fontSize, layout],
   );
 
+  const reconnectFresh = React.useCallback(() => {
+    // A fresh session on the same target (the old one ended or stalled starting).
+    const k = kRef.current;
+    if (k) {
+      k.term.reset();
+      k.term.clear();
+    }
+    sessionRef.current = null;
+    sessionSize.current = null;
+    connRef.current?.stop();
+    startConnection();
+  }, [startConnection]);
+
   React.useImperativeHandle(
     ref,
     () => ({
-      reconnect: () => {
-        // A fresh session on the same target (the old one ended).
-        const k = kRef.current;
-        if (k) {
-          k.term.reset();
-          k.term.clear();
-        }
-        sessionRef.current = null;
-        sessionSize.current = null;
-        connRef.current?.stop();
-        wsRef.current?.close();
-        wsRef.current = null;
-        startConnection();
-      },
+      reconnect: reconnectFresh,
       focus: () => kRef.current?.term.focus(),
       clear: () => kRef.current?.term.clear(),
       copySelection: async () => {
@@ -801,12 +1195,22 @@ const TerminalSessionView = React.forwardRef<SessionHandle, Props>(function Term
       },
       appCursor: () => kRef.current?.term.modes.applicationCursorKeysMode ?? false,
     }),
-    [sendBytes, startConnection],
+    [sendBytes, reconnectFresh],
   );
 
   // Hidden views are display:none, which also pauses xterm's rendering for them.
   return (
-    <div ref={activeSync} className="term-host" data-terminal style={active ? undefined : { display: "none" }} aria-hidden={!active}>
+    <div ref={activeSync} className="term-host relative" data-terminal style={active ? undefined : { display: "none" }} aria-hidden={!active}>
+      {notice && active && (
+        <div role="status" className="flex items-center justify-between gap-3 border-b border-white/10 bg-[#111215] px-3 py-1.5 font-mono text-[11px] text-[#c9cbd1]">
+          <span className="truncate">{notice.text}</span>
+          {notice.retryable && (
+            <button type="button" onClick={reconnectFresh} className="shrink-0 rounded border border-white/15 px-2 py-0.5 text-[10px] tracking-[0.06em] text-white uppercase hover:bg-white/10">
+              Retry
+            </button>
+          )}
+        </div>
+      )}
       <div ref={hostEl} className="h-full w-full" />
       <span ref={keyboardSync} hidden />
       <span ref={fontSync} hidden />

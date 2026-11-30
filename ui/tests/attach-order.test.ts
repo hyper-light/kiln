@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { attachOrder } from "../src/views/terminal/attach-order.ts";
+import { attachOrder, MAX_ATTACH_TURN_MS } from "../src/views/terminal/attach-order.ts";
 
 /** Everything queued for after this task has run. */
 const settled = () => new Promise<void>((resolve) => setTimeout(resolve, 0));
@@ -103,4 +103,56 @@ test("W21-R02 a terminal that leaves gives up its place, or its turn", async () 
   o.done("d");
   await settled();
   assert.deepEqual(went, ["a", "c", "e", "d"]);
+});
+
+test("W21-R02 a stalled tab auto-releases its turn after maxTurnMs so tabs 2..N are never deadlocked", async () => {
+  assert.equal(MAX_ATTACH_TURN_MS, 1500, "default turn cap is 1500ms");
+  const went: string[] = [];
+  const o = attachOrder(25);
+  const inView = new Set<string>(["tab-1"]);
+  o.ask(
+    "tab-1",
+    () => inView.has("tab-1"),
+    () => went.push("tab-1"),
+  );
+  o.ask(
+    "tab-2",
+    () => inView.has("tab-2"),
+    () => went.push("tab-2"),
+  );
+  o.ask(
+    "tab-3",
+    () => inView.has("tab-3"),
+    () => went.push("tab-3"),
+  );
+  assert.deepEqual(went, ["tab-1"]);
+  // tab-1 stalls forever (never calls o.done("tab-1")); tab-2 must auto-advance after maxTurnMs.
+  await new Promise((r) => setTimeout(r, 45));
+  assert.deepEqual(went, ["tab-1", "tab-2"], "tab-2 proceeded after tab-1 turn timed out");
+  // tab-2 finishes promptly -> tab-3 goes immediately without waiting for another timeout.
+  o.done("tab-2");
+  await settled();
+  assert.deepEqual(went, ["tab-1", "tab-2", "tab-3"]);
+});
+
+test("W21-R02 an error thrown inside go() releases the turn so waiting tabs proceed", async () => {
+  const went: string[] = [];
+  const o = attachOrder(500);
+  assert.throws(() => {
+    o.ask(
+      "bad",
+      () => true,
+      () => {
+        went.push("bad");
+        throw new Error("dial failed");
+      },
+    );
+  }, /dial failed/);
+  o.ask(
+    "next",
+    () => false,
+    () => went.push("next"),
+  );
+  await settled();
+  assert.deepEqual(went, ["bad", "next"]);
 });
