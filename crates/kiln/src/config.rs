@@ -325,6 +325,41 @@ impl Default for Cluster {
     }
 }
 
+/// A STUN or TURN ICE server advertised to stream viewers (`[server] webrtc_ice_servers`).
+#[derive(Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields)]
+pub struct WebrtcIceServer {
+    pub urls: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub username: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credential: Option<String>,
+}
+
+impl std::fmt::Debug for WebrtcIceServer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WebrtcIceServer")
+            .field("urls", &self.urls)
+            .field("username", &self.username)
+            .field("credential", &self.credential.as_ref().map(|_| "***"))
+            .finish()
+    }
+}
+
+/// Parse `KILN_WEBRTC_ICE_SERVERS`: empty clears, a JSON array parses full STUN/TURN server
+/// entries (erroring loudly on malformed JSON), otherwise a comma-separated list of STUN URLs.
+fn parse_webrtc_ice_servers_env(raw: &str) -> anyhow::Result<Vec<WebrtcIceServer>> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(Vec::new());
+    }
+    if trimmed.starts_with('[') {
+        return serde_json::from_str::<Vec<WebrtcIceServer>>(trimmed).context("KILN_WEBRTC_ICE_SERVERS: invalid JSON array");
+    }
+    let urls: Vec<String> = trimmed.split(',').map(str::trim).filter(|u| !u.is_empty()).map(str::to_owned).collect();
+    Ok(if urls.is_empty() { Vec::new() } else { vec![WebrtcIceServer { urls, username: None, credential: None }] })
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Server {
@@ -359,6 +394,10 @@ pub struct Server {
     /// itself: a forwarded or NATed port, a host's Tailscale address. Empty: `webrtc_addr`, or (on
     /// every address) each LAN address of this machine at its port.
     pub webrtc_advertise: Vec<String>,
+    /// Optional STUN/TURN ICE servers advertised to stream viewers alongside `{"webrtc": {"can": true}}`
+    /// so browsers behind NAT can gather reflexive/relayed candidates (`KILN_WEBRTC_ICE_SERVERS`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub webrtc_ice_servers: Vec<WebrtcIceServer>,
     /// The HTTP/3 WebTransport door (goal 4, docs/http.md "HTTP/3"): the UDP address it listens
     /// on, as `0.0.0.0:7443`. Unset (the default), there is no door and no socket is bound.
     pub h3_addr: Option<String>,
@@ -830,6 +869,7 @@ impl Default for Server {
             pages_url: None,
             webrtc_addr: None,
             webrtc_advertise: Vec::new(),
+            webrtc_ice_servers: Vec::new(),
             h3_addr: None,
             h3_advertise: None,
             h3_cert: None,
@@ -1035,6 +1075,9 @@ impl Config {
         }
         if let Ok(v) = std::env::var("KILN_WEBRTC_ADVERTISE") {
             cfg.server.webrtc_advertise = v.split(',').map(str::trim).filter(|a| !a.is_empty()).map(str::to_owned).collect();
+        }
+        if let Ok(v) = std::env::var("KILN_WEBRTC_ICE_SERVERS") {
+            cfg.server.webrtc_ice_servers = parse_webrtc_ice_servers_env(&v)?;
         }
         // `[server] shed`, as a lab's server takes its settings (`kiln-lab ab --env-b KILN_SHED=1`).
         if let Ok(v) = std::env::var("KILN_SHED") {
@@ -1252,6 +1295,32 @@ mod reach_tests {
             "effective config must omit retired skew keys: {updates_tbl:?}"
         );
         anyhow::ensure!(toml::from_str::<Config>("[updates]\nstill_unknown = 42\n").is_err(), "unknown [updates] keys must still be refused");
+        Ok(())
+    }
+
+    #[test]
+    fn webrtc_ice_servers_parse_cleanly_and_default_empty() -> anyhow::Result<()> {
+        let def: Config = toml::from_str("")?;
+        anyhow::ensure!(def.server.webrtc_ice_servers.is_empty());
+        let parsed: Config = toml::from_str(
+            "[[server.webrtc_ice_servers]]\nurls = [\"stun:stun.example:3478\"]\n[[server.webrtc_ice_servers]]\nurls = [\"turn:turn.example:3478\"]\nusername = \"u\"\ncredential = \"top-secret-turn-pw\"\n",
+        )?;
+        anyhow::ensure!(parsed.server.webrtc_ice_servers.len() == 2);
+        anyhow::ensure!(parsed.server.webrtc_ice_servers.first().is_some_and(|s| s.urls == ["stun:stun.example:3478"] && s.username.is_none()));
+        anyhow::ensure!(parsed.server.webrtc_ice_servers.get(1).is_some_and(|s| s.username.as_deref() == Some("u") && s.credential.as_deref() == Some("top-secret-turn-pw")));
+        // Debug formatting must never leak TURN credentials.
+        let dbg = format!("{:?}", parsed.server.webrtc_ice_servers);
+        anyhow::ensure!(!dbg.contains("top-secret-turn-pw"), "Debug leaked TURN credential: {dbg}");
+        anyhow::ensure!(dbg.contains("***"), "Debug should indicate masked credential: {dbg}");
+        // Env helper parses JSON arrays and comma-separated URLs, and rejects malformed JSON loudly.
+        let ok_json = parse_webrtc_ice_servers_env(r#"[{"urls":["turn:t.example:3478"],"username":"u","credential":"s"}]"#)?;
+        anyhow::ensure!(ok_json.len() == 1 && ok_json.first().is_some_and(|s| s.credential.as_deref() == Some("s")));
+        let ok_csv = parse_webrtc_ice_servers_env("stun:a.example:3478, stun:b.example:3478")?;
+        anyhow::ensure!(ok_csv.len() == 1 && ok_csv.first().is_some_and(|s| s.urls == ["stun:a.example:3478", "stun:b.example:3478"]));
+        let bad = parse_webrtc_ice_servers_env(r#"[{"urls":["turn:t"],"credential":"secret-should-not-echo"#);
+        anyhow::ensure!(bad.is_err(), "malformed KILN_WEBRTC_ICE_SERVERS JSON must return an error");
+        let err_msg = format!("{:#}", bad.err().unwrap_or_else(|| anyhow::anyhow!("none")));
+        anyhow::ensure!(!err_msg.contains("secret-should-not-echo"), "error must not echo credential: {err_msg}");
         Ok(())
     }
 }

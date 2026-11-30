@@ -195,6 +195,14 @@ pub struct Stream {
     /// doesn't while it records: what an agent does with nobody looking is recorded too).
     recording: Mutex<Option<Arc<super::record::Recording>>>,
     paused: std::sync::atomic::AtomicBool,
+    /// Shuts down the per-stream loopback binary capture WebSocket listener/connection on close/drop.
+    ingest_shutdown: crate::rt::Shutdown,
+}
+
+impl Drop for Stream {
+    fn drop(&mut self) {
+        self.ingest_shutdown.cancel();
+    }
 }
 
 /// What a stream's page is: a Chromium tab (captured as its compositor draws it) and the others
@@ -453,10 +461,15 @@ impl Streams {
         }
         let chrome = tab.as_i64().ok_or_else(|| anyhow::anyhow!("the capture extension doesn't see the stream's tab"))?;
         s.outs.lock().insert(id.to_owned(), outs.chunks.clone());
+        let ingest = CaptureIngest::start(id.to_owned(), outs.chunks.clone()).ok();
+        let mut ingest_guard = IngestGuard(ingest.as_ref().map(|i| i.shutdown.clone()));
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
         let (pw, ph) = ((f64::from(width) * scale).round() as u32, (f64::from(height) * scale).round() as u32);
         // Its bitrate as it asked, else as its size and rate want (`bitrateFor`).
-        let opts = json!({"width": pw, "height": ph, "framerate": 60, "bitrate": spec.bitrate.unwrap_or(4_000_000), "asked": spec.bitrate.is_some(), "codec": spec.codec.clone().unwrap_or_else(|| "h264".to_owned())});
+        let mut opts = json!({"width": pw, "height": ph, "framerate": 60, "bitrate": spec.bitrate.unwrap_or(4_000_000), "asked": spec.bitrate.is_some(), "codec": spec.codec.clone().unwrap_or_else(|| "h264".to_owned())});
+        if let (Some(o), Some(ing)) = (opts.as_object_mut(), &ingest) {
+            o.insert("ws".into(), json!(ing.url));
+        }
         let started = super::evaluate(&s.browser.cdp, &s.worker, &format!("kiln.capture({tab}, {}, {opts})", json!(id))).await?;
         if started.get("ok").and_then(Value::as_bool) != Some(true) {
             s.outs.lock().remove(id);
@@ -471,7 +484,8 @@ impl Streams {
         page.before_load(FOCUS).await?;
         let ((inputs, queued), (controls, ordered)) = (inputs(), controls());
         let first = page.target().to_owned();
-        let stream = Arc::new(Stream::new(id, spec, s.clone(), Surface::Tab(Tabs::new(page, chrome)), device, (inputs, controls), out.clone(), dir, (width, height, scale, mobile)));
+        let ingest_shutdown = ingest_guard.take().unwrap_or_default();
+        let stream = Arc::new(Stream::new(id, spec, s.clone(), Surface::Tab(Tabs::new(page, chrome)), device, (inputs, controls), out.clone(), dir, (width, height, scale, mobile), ingest_shutdown));
         crate::rt::spawn(watch(stream.clone(), first));
         crate::rt::spawn(apply(Arc::downgrade(&stream), queued));
         crate::rt::spawn(controlled(Arc::downgrade(&stream), ordered));
@@ -505,9 +519,14 @@ impl Streams {
             page.agent(agent).await;
         }
         enc.outs.lock().insert(id.to_owned(), outs.chunks.clone());
+        let ingest = CaptureIngest::start(id.to_owned(), outs.chunks.clone()).ok();
+        let mut ingest_guard = IngestGuard(ingest.as_ref().map(|i| i.shutdown.clone()));
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
         let (pw, ph) = ((f64::from(width) * scale).round() as u32, (f64::from(height) * scale).round() as u32);
-        let opts = json!({"width": pw, "height": ph, "framerate": 30, "bitrate": spec.bitrate.unwrap_or(4_000_000), "asked": spec.bitrate.is_some(), "codec": spec.codec.clone().unwrap_or_else(|| "h264".to_owned())});
+        let mut opts = json!({"width": pw, "height": ph, "framerate": 30, "bitrate": spec.bitrate.unwrap_or(4_000_000), "asked": spec.bitrate.is_some(), "codec": spec.codec.clone().unwrap_or_else(|| "h264".to_owned())});
+        if let (Some(o), Some(ing)) = (opts.as_object_mut(), &ingest) {
+            o.insert("ws".into(), json!(ing.url));
+        }
         let started = match super::evaluate(&enc.browser.cdp, &enc.worker, &format!("kiln.pushed({}, {opts})", json!(id))).await {
             Ok(v) if v.get("ok").and_then(Value::as_bool) == Some(true) => v,
             other => {
@@ -519,7 +538,8 @@ impl Streams {
         drop(started);
         self.listen(&enc).await?;
         let ((inputs, queued), (controls, ordered)) = (inputs(), controls());
-        let stream = Arc::new(Stream::new(id, spec, enc, Surface::Driven(page), device, (inputs, controls), out.clone(), dir, window));
+        let ingest_shutdown = ingest_guard.take().unwrap_or_default();
+        let stream = Arc::new(Stream::new(id, spec, enc, Surface::Driven(page), device, (inputs, controls), out.clone(), dir, window, ingest_shutdown));
         crate::rt::spawn(said(stream.clone(), out.clone()));
         crate::rt::spawn(pump(Arc::downgrade(&stream)));
         crate::rt::spawn(apply(Arc::downgrade(&stream), queued));
@@ -582,6 +602,8 @@ impl Streams {
     #[allow(clippy::disallowed_methods)] // (e) a browser kept IDLE_BROWSER after its last viewer: a deadline
     pub async fn close(&self, id: &str) {
         let Some(s) = self.open.lock().remove(id) else { return };
+        // Immediately tear down the per-stream loopback capture WebSocket.
+        s.ingest_shutdown.cancel();
         // A recording of it is finished first (and its viewers told where it is).
         if s.recording.lock().is_some()
             && let Err(e) = s.record_stop().await
@@ -877,6 +899,348 @@ async fn act_one(s: &Stream, verb: &str, arg: &Value) -> anyhow::Result<Option<V
         }
         other => anyhow::bail!("use_live doesn't do {other:?}"),
     })
+}
+
+/// Cancels a `CaptureIngest` shutdown token if `open` / `open_driven` fails before transferring
+/// ownership into `Stream`.
+struct IngestGuard(Option<crate::rt::Shutdown>);
+
+impl IngestGuard {
+    fn take(&mut self) -> Option<crate::rt::Shutdown> {
+        self.0.take()
+    }
+}
+
+impl Drop for IngestGuard {
+    fn drop(&mut self) {
+        if let Some(sd) = self.0.take() {
+            sd.cancel();
+        }
+    }
+}
+
+/// Ephemeral loopback-only authenticated binary WebSocket server for a single browser stream:
+/// receives raw `[header(12) | payload]` WebCodecs chunks directly from `offscreen.js` with zero
+/// Base64 encoding, zero V8 string allocation, zero CDP JSON parsing, and zero `permessage-deflate`.
+struct CaptureIngest {
+    url: String,
+    shutdown: crate::rt::Shutdown,
+}
+
+impl CaptureIngest {
+    fn start(stream_id: String, out: async_channel::Sender<Out>) -> anyhow::Result<Self> {
+        let listener = hyper_rt::tcp::TcpListener::bind(std::net::SocketAddr::from(([127, 0, 0, 1], 0)), 8).map_err(|e| anyhow::anyhow!("bind capture loopback WS: {e}"))?;
+        let port = listener.local_addr().map_err(|e| anyhow::anyhow!("capture loopback local_addr: {e}"))?.port();
+        let secret = hex::encode(rand::random::<[u8; 32]>());
+        let url = format!("ws://127.0.0.1:{port}/?t={secret}");
+        let shutdown = crate::rt::Shutdown::new();
+        crate::rt::spawn(serve_capture_ws(listener, stream_id, secret, out, shutdown.clone()));
+        Ok(Self { url, shutdown })
+    }
+}
+
+/// Prepends bytes read past the HTTP upgrade header ahead of the underlying `AsyncRead` stream so
+/// pipelined WebSocket frames sent immediately after the handshake are never lost.
+struct PrefixedIo<I> {
+    head: Vec<u8>,
+    pos: usize,
+    inner: I,
+}
+
+impl<I: futures::io::AsyncRead + Unpin> futures::io::AsyncRead for PrefixedIo<I> {
+    fn poll_read(self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>, buf: &mut [u8]) -> std::task::Poll<std::io::Result<usize>> {
+        let this = self.get_mut();
+        if this.pos < this.head.len() {
+            let rem = this.head.get(this.pos..).unwrap_or_default();
+            let n = rem.len().min(buf.len());
+            if let (Some(dst), Some(src)) = (buf.get_mut(..n), rem.get(..n)) {
+                dst.copy_from_slice(src);
+            }
+            this.pos = this.pos.saturating_add(n);
+            return std::task::Poll::Ready(Ok(n));
+        }
+        std::pin::Pin::new(&mut this.inner).poll_read(cx, buf)
+    }
+}
+
+impl<I: futures::io::AsyncWrite + Unpin> futures::io::AsyncWrite for PrefixedIo<I> {
+    fn poll_write(self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>, buf: &[u8]) -> std::task::Poll<std::io::Result<usize>> {
+        std::pin::Pin::new(&mut self.get_mut().inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.get_mut().inner).poll_flush(cx)
+    }
+
+    fn poll_close(self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.get_mut().inner).poll_close(cx)
+    }
+}
+
+/// Extract token from `/?t=<secret>` query string or `Sec-WebSocket-Protocol: kiln-cap.<secret>`.
+/// Returns `(token, echoed_subprotocol)` so RFC 6455 §4.2.2 subprotocol negotiation echoes
+/// `Sec-WebSocket-Protocol` when authenticated via subprotocol.
+fn extract_capture_token<'a>(target: &'a str, protocol_header: Option<&'a str>) -> Option<(&'a str, Option<&'a str>)> {
+    if let Some((_, query)) = target.split_once('?') {
+        for pair in query.split('&') {
+            if let Some(tok) = pair.strip_prefix("t=") {
+                return Some((tok, None));
+            }
+        }
+    }
+    if let Some(proto) = protocol_header {
+        for item in proto.split(',') {
+            let trimmed = item.trim();
+            if let Some(tok) = trimmed.strip_prefix("kiln-cap.") {
+                return Some((tok, Some(trimmed)));
+            }
+        }
+    }
+    None
+}
+
+/// Validate `Origin` header on the loopback capture ingest WebSocket: browser web pages always
+/// send an unforgeable `Origin`, so any present `Origin` must be kiln's own capture extension
+/// (`chrome-extension://<EXTENSION_ID>`). Non-browser local clients may omit `Origin`.
+fn capture_origin_ok(origin: Option<&str>) -> bool {
+    let Some(raw) = origin else { return true };
+    let expected = format!("chrome-extension://{EXTENSION_ID}");
+    raw.trim().eq_ignore_ascii_case(&expected)
+}
+
+/// Perform the plain RFC 6455 WebSocket handshake (NO `permessage-deflate`) with constant-time
+/// per-stream token authentication, extension `Origin` enforcement, and a single 2s total deadline
+/// selectable against `shutdown`. Returns `Ok(Some(extra_bytes))` on valid upgrade, `Ok(None)`
+/// after writing a 403/400 refusal on invalid auth/request.
+async fn accept_capture_handshake(
+    tcp: &mut hyper_rt::tcp::TcpStream,
+    secret: &str,
+    stop_hs: &crate::rt::Shutdown,
+    stop_main: &crate::rt::Shutdown,
+) -> anyhow::Result<Option<Vec<u8>>> {
+    use futures::FutureExt as _;
+    const MAX_HEAD: usize = 8192;
+    const HANDSHAKE_DEADLINE: Duration = Duration::from_secs(2);
+    let deadline = std::time::Instant::now() + HANDSHAKE_DEADLINE;
+    let mut head = Vec::with_capacity(512);
+    let mut chunk = [0u8; 1024];
+    let header_end = loop {
+        if let Some(pos) = head.windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos + 4;
+        }
+        if head.len() >= MAX_HEAD {
+            let _ = tcp.write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
+            return Ok(None);
+        }
+        let read_res = {
+            let s1 = stop_hs.cancelled().fuse();
+            let s2 = stop_main.cancelled().fuse();
+            let dl = crate::rt::sleep_until(deadline).fuse();
+            let rd = tcp.read(&mut chunk).fuse();
+            futures::pin_mut!(s1, s2, dl, rd);
+            futures::select_biased! {
+                () = s1 => return Ok(None),
+                () = s2 => return Ok(None),
+                () = dl => return Ok(None),
+                r = rd => r,
+            }
+        };
+        let n = match read_res {
+            Ok(n) if n > 0 => n,
+            _ => return Ok(None),
+        };
+        head.extend_from_slice(chunk.get(..n).unwrap_or_default());
+    };
+    let head_str = match std::str::from_utf8(head.get(..header_end).unwrap_or_default()) {
+        Ok(s) => s,
+        Err(_) => {
+            let _ = tcp.write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
+            return Ok(None);
+        }
+    };
+    let mut lines = head_str.split("\r\n");
+    let req_line = lines.next().unwrap_or("");
+    let mut parts = req_line.split_whitespace();
+    let (method, target) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""));
+    let (mut has_upgrade, mut has_conn_upgrade, mut version_ok, mut key, mut proto) = (false, false, false, None::<&str>, None::<&str>);
+    let (mut origin, mut dup_origin) = (None::<&str>, false);
+    for line in lines {
+        let Some((name, val)) = line.split_once(':') else { continue };
+        let (name, val) = (name.trim(), val.trim());
+        if name.eq_ignore_ascii_case("upgrade") && val.eq_ignore_ascii_case("websocket") {
+            has_upgrade = true;
+        } else if name.eq_ignore_ascii_case("connection") && val.split(',').any(|t| t.trim().eq_ignore_ascii_case("upgrade")) {
+            has_conn_upgrade = true;
+        } else if name.eq_ignore_ascii_case("sec-websocket-version") && val == "13" {
+            version_ok = true;
+        } else if name.eq_ignore_ascii_case("sec-websocket-key") && !val.is_empty() {
+            key = Some(val);
+        } else if name.eq_ignore_ascii_case("sec-websocket-protocol") {
+            proto = Some(val);
+        } else if name.eq_ignore_ascii_case("origin") {
+            if origin.is_some() {
+                dup_origin = true;
+            } else {
+                origin = Some(val);
+            }
+        }
+    }
+    if dup_origin || !capture_origin_ok(origin) {
+        let _ = tcp.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
+        return Ok(None);
+    }
+    let matched = extract_capture_token(target, proto).filter(|(got, _)| crate::util::ct_eq(got.as_bytes(), secret.as_bytes()));
+    let Some((_, echoed_proto)) = matched else {
+        let _ = tcp.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
+        return Ok(None);
+    };
+    let Some(key) = key.filter(|_| method == "GET" && has_upgrade && has_conn_upgrade && version_ok) else {
+        let _ = tcp.write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
+        return Ok(None);
+    };
+    let accept = tungstenite::handshake::derive_accept_key(key.as_bytes());
+    // Plain RFC 6455 upgrade: deliberately omits `Sec-WebSocket-Extensions` (no permessage-deflate);
+    // echoes `Sec-WebSocket-Protocol` when authenticated via subprotocol.
+    let resp = match echoed_proto {
+        Some(p) => format!("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\nSec-WebSocket-Protocol: {p}\r\n\r\n"),
+        None => format!("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"),
+    };
+    tcp.write_all(resp.as_bytes()).await.map_err(|e| anyhow::anyhow!("capture WS 101 write: {e}"))?;
+    Ok(Some(head.get(header_end..).unwrap_or_default().to_vec()))
+}
+
+/// Dispatch one raw binary capture frame (`[kind, flags, ts(be64), part, parts, payload...]`)
+/// directly to the stream's recording and output channel. Single-part media frames (`<= PART`)
+/// are forwarded zero-copy; larger frames and events reuse [`chunk`] identically to the legacy
+/// Base64 CDP path.
+fn dispatch_binary_frame(stream: &str, mut raw: Vec<u8>, out: &async_channel::Sender<Out>) -> bool {
+    if raw.len() < 12 {
+        return false;
+    }
+    let (Some(&kind), Some(&flags), Some(ts_bytes)) = (raw.first(), raw.get(1), raw.get(2..10)) else { return false };
+    let Ok(ts_arr) = <[u8; 8]>::try_from(ts_bytes) else { return false };
+    let ts = i64::from_be_bytes(ts_arr);
+    let payload_len = raw.len().saturating_sub(12);
+    let recording = streams().open.lock().get(stream).and_then(|s| s.recording.lock().clone());
+    if let Some(r) = recording {
+        r.chunk(kind, flags, ts, raw.get(12..).unwrap_or_default());
+    }
+    if kind != b'e' && payload_len <= PART {
+        if let Some(p) = raw.get_mut(10) {
+            *p = 0;
+        }
+        if let Some(n) = raw.get_mut(11) {
+            *n = 1;
+        }
+        let _ = out.try_send(Out::Frame { stream: stream.to_owned(), data: raw });
+        return true;
+    }
+    let Some(msgs) = chunk(stream, kind, flags, ts, raw.get(12..).unwrap_or_default()) else { return false };
+    for m in msgs {
+        let _ = out.try_send(m);
+    }
+    true
+}
+
+/// Single-connection authenticated loopback binary WebSocket task for one stream.
+/// Handshakes run concurrently up to `MAX_CONCURRENT_HANDSHAKES` with a 2s total deadline each so
+/// slowloris or repeated unauthenticated loopback probes can never block or kill the listener
+/// before `offscreen.js` upgrades.
+async fn serve_capture_ws(listener: hyper_rt::tcp::TcpListener, stream_id: String, secret: String, out: async_channel::Sender<Out>, shutdown: crate::rt::Shutdown) {
+    use futures::{FutureExt as _, StreamExt as _};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    const MAX_CONCURRENT_HANDSHAKES: usize = 8;
+    const MAX_WS_FRAME: usize = 16 << 20;
+
+    struct SlotGuard(Arc<AtomicUsize>);
+    impl Drop for SlotGuard {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+
+    let in_flight = Arc::new(AtomicUsize::new(0));
+    let hs_stop = crate::rt::Shutdown::new();
+    let (win_tx, win_rx) = async_channel::bounded::<(hyper_rt::tcp::TcpStream, Vec<u8>)>(1);
+    let secret = Arc::new(secret);
+
+    let (tcp, extra) = loop {
+        enum Ev {
+            Stop,
+            Won(Option<(hyper_rt::tcp::TcpStream, Vec<u8>)>),
+            Accepted(Result<hyper_rt::tcp::TcpStream, hyper_rt::RtError>),
+        }
+        let ev = {
+            let sd = shutdown.cancelled().fuse();
+            let won = win_rx.recv().fuse();
+            let acc = listener.accept().fuse();
+            futures::pin_mut!(sd, won, acc);
+            futures::select_biased! {
+                () = sd => Ev::Stop,
+                w = won => Ev::Won(w.ok()),
+                r = acc => Ev::Accepted(r),
+            }
+        };
+        match ev {
+            Ev::Stop | Ev::Won(None) => {
+                hs_stop.cancel();
+                return;
+            }
+            Ev::Won(Some(pair)) => {
+                hs_stop.cancel();
+                break pair;
+            }
+            Ev::Accepted(Err(_)) => {
+                hs_stop.cancel();
+                return;
+            }
+            Ev::Accepted(Ok(mut tcp)) => {
+                if !tcp.peer_addr().is_ok_and(|p| p.ip().is_loopback()) {
+                    continue;
+                }
+                if in_flight.fetch_add(1, Ordering::AcqRel) >= MAX_CONCURRENT_HANDSHAKES {
+                    in_flight.fetch_sub(1, Ordering::AcqRel);
+                    continue;
+                }
+                let guard = SlotGuard(Arc::clone(&in_flight));
+                let sec = Arc::clone(&secret);
+                let stop_hs = hs_stop.clone();
+                let stop_main = shutdown.clone();
+                let wtx = win_tx.clone();
+                crate::rt::spawn(async move {
+                    let _guard = guard;
+                    if let Ok(Some(extra)) = accept_capture_handshake(&mut tcp, &sec, &stop_hs, &stop_main).await {
+                        let _ = wtx.try_send((tcp, extra));
+                    }
+                });
+            }
+        }
+    };
+    // Single-connection bound: drop the listener immediately so no second client can connect.
+    drop(listener);
+    drop(win_tx);
+    drop(win_rx);
+    let io = PrefixedIo { head: extra, pos: 0, inner: crate::http::io::TcpIo::new(tcp) };
+    let cfg = tungstenite::protocol::WebSocketConfig::default().max_message_size(Some(MAX_WS_FRAME)).max_frame_size(Some(MAX_WS_FRAME));
+    let mut ws = async_tungstenite::WebSocketStream::from_raw_socket(io, tungstenite::protocol::Role::Server, Some(cfg)).await;
+    loop {
+        let next = {
+            let sd = shutdown.cancelled().fuse();
+            let msg = ws.next().fuse();
+            futures::pin_mut!(sd, msg);
+            futures::select_biased! {
+                () = sd => None,
+                m = msg => m,
+            }
+        };
+        match next {
+            Some(Ok(tungstenite::Message::Binary(b))) => {
+                dispatch_binary_frame(&stream_id, b.into(), &out);
+            }
+            Some(Ok(tungstenite::Message::Ping(_) | tungstenite::Message::Pong(_) | tungstenite::Message::Frame(_))) => {}
+            Some(Ok(tungstenite::Message::Text(_) | tungstenite::Message::Close(_))) | Some(Err(_)) | None => break,
+        }
+    }
 }
 
 /// A chunk from the extension (`<stream> <kind> <flags> <timestamp> <base64>`): its stream, kind,
@@ -1317,7 +1681,7 @@ fn punctuation(c: char) -> Option<i64> {
 
 impl Stream {
     #[allow(clippy::too_many_arguments)]
-    fn new(id: &str, spec: &Spec, streamer: Arc<Streamer>, page: Surface, device: Option<super::devices::Device>, (inputs, controls): (crate::memory::queue::Sender<Vec<Input>>, crate::memory::queue::Sender<Value>), out: async_channel::Sender<Out>, dir: &Path, window: (u32, u32, f64, bool)) -> Self {
+    fn new(id: &str, spec: &Spec, streamer: Arc<Streamer>, page: Surface, device: Option<super::devices::Device>, (inputs, controls): (crate::memory::queue::Sender<Vec<Input>>, crate::memory::queue::Sender<Value>), out: async_channel::Sender<Out>, dir: &Path, window: (u32, u32, f64, bool), ingest_shutdown: crate::rt::Shutdown) -> Self {
         let (width, height, scale, mobile) = window;
         Self {
             id: id.to_owned(),
@@ -1336,6 +1700,7 @@ impl Stream {
             viewport: Mutex::new(json!({"width": width, "height": height, "scale": scale, "mobile": mobile})),
             recording: Mutex::default(),
             paused: std::sync::atomic::AtomicBool::new(false),
+            ingest_shutdown,
         }
     }
 
@@ -1710,6 +2075,16 @@ impl Stream {
         if c.get("keyframe").and_then(Value::as_bool) == Some(true) {
             super::evaluate(cdp, &off, &format!("kiln.keyframe({id})")).await?;
         }
+        // BWE / viewer target bitrate adjustment -> offscreen VideoEncoder dynamic reconfigure
+        // (`null` clears the BWE cap back to the stream's natural bitrate).
+        if let Some(val) = c.get("bitrate") {
+            if let Some(bps) = val.as_u64() {
+                let bps = bps.clamp(250_000, 25_000_000);
+                super::evaluate(cdp, &off, &format!("kiln.bitrate({id}, {bps})")).await?;
+            } else if val.is_null() {
+                super::evaluate(cdp, &off, &format!("kiln.bitrate({id}, null)")).await?;
+            }
+        }
         // What's selected, for its viewer's clipboard (at most a megabyte of it).
         if c.get("copy").and_then(Value::as_bool) == Some(true) {
             let text: String = self.page.eval(SELECTED).await?.as_str().unwrap_or("").chars().take(1 << 20).collect();
@@ -1812,6 +2187,115 @@ mod tests {
         assert_eq!((last.first(), last.get(1), last.get(10), last.get(11)), (Some(&b'v'), Some(&b'k'), Some(&2), Some(&3)));
         assert_eq!(i64::from_be_bytes(last.get(2..10).and_then(|b| b.try_into().ok()).unwrap_or_default()), 1234);
         Ok(())
+    }
+
+    #[test]
+    fn loopback_capture_ws_authenticates_enforces_single_conn_and_decodes_identically_to_base64() -> anyhow::Result<()> {
+        crate::rt::block_on(async {
+            let (tx, rx) = async_channel::bounded::<Out>(32);
+            let ingest = CaptureIngest::start("s-bin".into(), tx)?;
+            anyhow::ensure!(ingest.url.starts_with("ws://127.0.0.1:") && ingest.url.contains("/?t="), "url: {}", ingest.url);
+            let uri: http::Uri = ingest.url.parse()?;
+            let port = uri.port_u16().ok_or_else(|| anyhow::anyhow!("missing port"))?;
+            let tls = crate::http::tls::ClientTls::new(crate::http::client::Roots::WebPki, None)?;
+
+            // Missing token, wrong token, and untrusted web Origin (even with valid token!) must 403.
+            let missing = crate::http::ws::connect(&tls, &format!("ws://127.0.0.1:{port}/"), 1 << 20).await;
+            anyhow::ensure!(missing.is_err_and(|e| format!("{e:#}").contains("403")), "missing token must 403");
+            let wrong = crate::http::ws::connect(&tls, &format!("ws://127.0.0.1:{port}/?t=deadbeef"), 1 << 20).await;
+            anyhow::ensure!(wrong.is_err_and(|e| format!("{e:#}").contains("403")), "wrong token must 403");
+            let evil_origin = crate::http::ws::connect_with(&tls, &ingest.url, &[("origin", "https://evil.example")], 1 << 20).await;
+            anyhow::ensure!(evil_origin.is_err_and(|e| format!("{e:#}").contains("403")), "untrusted web Origin must 403 even with valid token");
+
+            // >16 unauthenticated probes + a slowloris open TCP connection must NOT kill or block
+            // the listener before the legitimate extension connects!
+            let _slowloris = hyper_rt::tcp::TcpStream::connect(std::net::SocketAddr::from(([127, 0, 0, 1], port))).await?;
+            for _ in 0..20 {
+                let probe = crate::http::ws::connect(&tls, &format!("ws://127.0.0.1:{port}/?t=bad"), 1 << 20).await;
+                anyhow::ensure!(probe.is_err());
+            }
+
+            // Valid token with extension Origin connects cleanly and declines permessage-deflate.
+            let ext_origin = format!("chrome-extension://{EXTENSION_ID}");
+            let mut ws = crate::http::ws::connect_with(
+                &tls,
+                &ingest.url,
+                &[("origin", ext_origin.as_str()), ("sec-websocket-extensions", "permessage-deflate")],
+                16 << 20,
+            )
+            .await?;
+
+            // Single-connection bound: a second client with the same valid token is refused because
+            // the listener closed immediately after accepting the authenticated offscreen document.
+            let second = crate::rt::timeout(Duration::from_secs(2), crate::http::ws::connect(&tls, &ingest.url, 1 << 20)).await;
+            anyhow::ensure!(matches!(second, Ok(Err(_))), "second connection must be refused after listener closes");
+
+            // 1. Small single-part video keyframe: binary WS output matches legacy Base64 parse+chunk byte-for-byte.
+            let payload = b"annexb-nal-unit-payload";
+            let raw_small = frame(b'v', b'k', 987_654, 0, 1, payload);
+            ws.send(tungstenite::Message::binary(raw_small.clone())).await?;
+            let got = crate::rt::timeout(Duration::from_secs(2), rx.recv()).await??;
+            let legacy_b64 = base64::engine::general_purpose::STANDARD.encode(payload);
+            let (ls, lk, lf, lt, lb) = parse(&format!("s-bin v k 987654 {legacy_b64}")).ok_or_else(|| anyhow::anyhow!("legacy parse failed"))?;
+            let legacy_out = chunk(&ls, lk, lf, lt, &lb).ok_or_else(|| anyhow::anyhow!("legacy chunk failed"))?;
+            match (got, legacy_out.first()) {
+                (Out::Frame { stream, data }, Some(Out::Frame { stream: ls2, data: ld })) => {
+                    anyhow::ensure!(stream == *ls2 && data == *ld, "binary WS frame diverged from legacy path");
+                }
+                other => anyhow::bail!("unexpected output: {other:?}"),
+            }
+
+            // 2. Oversized (> PART) multi-part frame splits identically to legacy Base64 path.
+            let big = vec![0x5au8; PART + 42];
+            let raw_big = frame(b'v', b'k', 555_555, 0, 1, &big);
+            ws.send(tungstenite::Message::binary(raw_big)).await?;
+            let p0 = crate::rt::timeout(Duration::from_secs(2), rx.recv()).await??;
+            let p1 = crate::rt::timeout(Duration::from_secs(2), rx.recv()).await??;
+            let legacy_big = chunk("s-bin", b'v', b'k', 555_555, &big).ok_or_else(|| anyhow::anyhow!("legacy big chunk failed"))?;
+            anyhow::ensure!(legacy_big.len() == 2);
+            for (got_part, exp_part) in [(p0, legacy_big.first()), (p1, legacy_big.get(1))] {
+                match (got_part, exp_part) {
+                    (Out::Frame { stream: s1, data: d1 }, Some(Out::Frame { stream: s2, data: d2 })) => {
+                        anyhow::ensure!(s1 == *s2 && d1 == *d2, "multi-part binary frame diverged");
+                    }
+                    other => anyhow::bail!("unexpected multi-part output: {other:?}"),
+                }
+            }
+
+            // 3. Error event (`b'e'`) emits `Out::Event` identically.
+            let ev_raw = frame(b'e', b'-', 0, 0, 1, br#"{"error":"boom"}"#);
+            ws.send(tungstenite::Message::binary(ev_raw)).await?;
+            let ev_got = crate::rt::timeout(Duration::from_secs(2), rx.recv()).await??;
+            anyhow::ensure!(matches!(ev_got, Out::Event { ref stream, ref json } if stream == "s-bin" && json == r#"{"error":"boom"}"#));
+
+            // 4. Shutdown tears down the server task cleanly.
+            ingest.shutdown.cancel();
+
+            // 5. Subprotocol authentication (`Sec-WebSocket-Protocol: kiln-cap.<secret>`) echoes
+            //    the accepted subprotocol in the 101 response per RFC 6455 §4.2.2.
+            let (tx2, _rx2) = async_channel::bounded::<Out>(8);
+            let ingest2 = CaptureIngest::start("s-proto".into(), tx2)?;
+            let uri2: http::Uri = ingest2.url.parse()?;
+            let port2 = uri2.port_u16().ok_or_else(|| anyhow::anyhow!("missing port2"))?;
+            let secret2 = uri2.query().and_then(|q| q.strip_prefix("t=")).ok_or_else(|| anyhow::anyhow!("missing secret2"))?;
+            let proto_val = format!("kiln-cap.{secret2}");
+            let raw_tcp = hyper_rt::tcp::TcpStream::connect(std::net::SocketAddr::from(([127, 0, 0, 1], port2))).await?;
+            let req = format!(
+                "GET / HTTP/1.1\r\nHost: 127.0.0.1:{port2}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Protocol: {proto_val}\r\nOrigin: chrome-extension://{EXTENSION_ID}\r\n\r\n"
+            );
+            raw_tcp.write_all(req.as_bytes()).await?;
+            let mut resp_buf = [0u8; 512];
+            let n = crate::rt::timeout(Duration::from_secs(2), raw_tcp.read(&mut resp_buf)).await??;
+            let resp_txt = std::str::from_utf8(resp_buf.get(..n).unwrap_or_default())?;
+            anyhow::ensure!(resp_txt.starts_with("HTTP/1.1 101 "), "expected 101, got: {resp_txt}");
+            anyhow::ensure!(
+                resp_txt.contains(&format!("Sec-WebSocket-Protocol: {proto_val}\r\n")),
+                "101 must echo accepted subprotocol: {resp_txt}"
+            );
+            anyhow::ensure!(!resp_txt.to_ascii_lowercase().contains("permessage-deflate"), "101 must omit permessage-deflate: {resp_txt}");
+            ingest2.shutdown.cancel();
+            Ok(())
+        })
     }
 
     /// The real thing: the pinned browser with kiln's extension, a page captured and encoded,

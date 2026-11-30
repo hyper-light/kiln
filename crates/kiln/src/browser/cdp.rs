@@ -15,6 +15,9 @@ use serde_json::{Value, json};
 
 /// A command the browser doesn't answer in this long is given up on.
 const ANSWER: Duration = Duration::from_secs(60);
+/// Maximum outbound CDP commands buffered ahead of the browser writer so a wedged browser can
+/// never OOM the runner.
+const OUTBOUND_CAP: usize = 1024;
 
 /// Something the browser said of its own accord: a page loaded, a console line, a frame.
 #[derive(Debug, Clone)]
@@ -45,7 +48,7 @@ impl Cdp {
     #[cfg(unix)]
     pub fn over_pipe(to: std::fs::File, from: std::fs::File) -> anyhow::Result<Arc<Self>> {
         use std::io::{BufRead as _, Write as _};
-        let (out, to_send) = async_channel::unbounded::<String>();
+        let (out, to_send) = async_channel::bounded::<String>(OUTBOUND_CAP);
         let cdp = Self::new(out);
         std::thread::Builder::new().name("kiln-browser-out".into()).spawn(move || {
             let mut w = std::io::BufWriter::new(to);
@@ -85,7 +88,7 @@ impl Cdp {
         // A screenshot of a tall page comes as one message.
         let ws = client.websocket(url, 256 << 20).await?;
         let (mut sink, mut stream) = ws.split();
-        let (out, to_send) = async_channel::unbounded::<String>();
+        let (out, to_send) = async_channel::bounded::<String>(OUTBOUND_CAP);
         let cdp = Self::new(out);
         crate::rt::spawn(async move {
             while let Ok(m) = to_send.recv().await {
@@ -137,7 +140,8 @@ impl Cdp {
     }
 
     fn lost(&self) {
-        self.gone.store(true, Ordering::Relaxed);
+        self.gone.store(true, Ordering::Release);
+        self.out.close();
         for (_, tx) in self.pending.lock().drain() {
             let _ = tx.send(Err("the browser went away".to_owned()));
         }
@@ -146,7 +150,7 @@ impl Cdp {
 
     /// Whether the browser's socket is still there.
     pub fn alive(&self) -> bool {
-        !self.gone.load(Ordering::Relaxed)
+        !self.gone.load(Ordering::Acquire)
     }
 
     /// A command, to the browser (`session` none) or to a page's session; its result.
@@ -159,9 +163,20 @@ impl Cdp {
         };
         let (tx, rx) = futures::channel::oneshot::channel();
         self.pending.lock().insert(id, tx);
-        if self.out.send(msg.to_string()).await.is_err() {
+        if !self.alive() {
             self.pending.lock().remove(&id);
             anyhow::bail!("the browser went away");
+        }
+        match crate::rt::timeout(ANSWER, self.out.send(msg.to_string())).await {
+            Ok(Ok(())) => {}
+            Ok(Err(_)) => {
+                self.pending.lock().remove(&id);
+                anyhow::bail!("the browser went away");
+            }
+            Err(_) => {
+                self.pending.lock().remove(&id);
+                anyhow::bail!("{method}: the browser stopped reading commands (outbound queue full)");
+            }
         }
         match crate::rt::timeout(ANSWER, rx).await {
             Ok(Ok(Ok(v))) => Ok(v),
@@ -185,5 +200,44 @@ impl Cdp {
     /// pages' sessions.
     pub fn listen_browser(&self) -> async_channel::Receiver<Event> {
         self.listen(Some(""))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn outbound_channel_is_bounded_and_lost_wakes_blocked_call_immediately() -> anyhow::Result<()> {
+        crate::rt::block_on(async {
+            let (out, _rx) = async_channel::bounded::<String>(OUTBOUND_CAP);
+            let cdp = Cdp::new(out);
+            for i in 0..OUTBOUND_CAP {
+                anyhow::ensure!(cdp.out.try_send(format!("{i}")).is_ok(), "slot {i} should fit");
+            }
+            anyhow::ensure!(
+                matches!(cdp.out.try_send("overflow".into()), Err(async_channel::TrySendError::Full(_))),
+                "outbound queue must apply backpressure past OUTBOUND_CAP={OUTBOUND_CAP}"
+            );
+            anyhow::ensure!(cdp.out.len() == OUTBOUND_CAP);
+
+            // Start a call while the outbound channel is completely full; calling `lost()` must
+            // close `out` and wake the caller immediately (well under the 60s timeout), cleaning
+            // up `pending`.
+            let cdp_call = Arc::clone(&cdp);
+            let (done_tx, done_rx) = futures::channel::oneshot::channel();
+            crate::rt::spawn(async move {
+                let _ = done_tx.send(cdp_call.call(None, "Page.navigate", json!({})).await);
+            });
+            crate::rt::sleep_until(std::time::Instant::now() + Duration::from_millis(20)).await;
+            let started = std::time::Instant::now();
+            cdp.lost();
+            let res = crate::rt::timeout(Duration::from_secs(2), done_rx).await.map_err(|_| anyhow::anyhow!("call hung after lost()"))??;
+            anyhow::ensure!(res.is_err(), "call must fail when browser goes away");
+            anyhow::ensure!(started.elapsed() < Duration::from_secs(2), "lost() must wake blocked send promptly");
+            anyhow::ensure!(cdp.pending.lock().is_empty(), "pending map must not leak entries after lost()");
+            anyhow::ensure!(!cdp.alive());
+            Ok(())
+        })
     }
 }

@@ -3900,16 +3900,31 @@ fn system_json(hub: &Hub) -> serde_json::Value {
     v
 }
 
-async fn system(hub: &Hub) -> Response {
-    let path = hub.cfg.data("crash.log");
-    let crash = crate::rt::blocking(move || std::fs::read_to_string(path).unwrap_or_default()).await.unwrap_or_default();
-    let lines: Vec<&str> = crash.lines().rev().take(200).collect();
-    let mut cfg = serde_json::to_value(&*hub.cfg).unwrap_or_default();
+/// Redact sensitive secrets and TURN ICE credentials from serialized config before returning it
+/// from `GET /api/system` (readable by non-owner viewer roles).
+fn redact_config_for_system(cfg: &mut serde_json::Value) {
     if let Some(s) = cfg.get_mut("secrets").and_then(|s| s.as_object_mut()) {
         for v in s.values_mut() {
             *v = json!("***");
         }
     }
+    if let Some(servers) = cfg.get_mut("server").and_then(|s| s.get_mut("webrtc_ice_servers")).and_then(|s| s.as_array_mut()) {
+        for server in servers {
+            if let Some(cred) = server.get_mut("credential")
+                && !cred.is_null()
+            {
+                *cred = json!("***");
+            }
+        }
+    }
+}
+
+async fn system(hub: &Hub) -> Response {
+    let path = hub.cfg.data("crash.log");
+    let crash = crate::rt::blocking(move || std::fs::read_to_string(path).unwrap_or_default()).await.unwrap_or_default();
+    let lines: Vec<&str> = crash.lines().rev().take(200).collect();
+    let mut cfg = serde_json::to_value(&*hub.cfg).unwrap_or_default();
+    redact_config_for_system(&mut cfg);
     let mut v = system_json(hub);
     if let Some(o) = v.as_object_mut() {
         o.insert("crash_log".into(), json!(lines));
@@ -8111,17 +8126,30 @@ async fn page_seen(hub: &Arc<Hub>, session: &str, page: &str, req: Request) -> R
 /// (text, JSON); it sends `{"input": [...]}` (what its person does) and `{"control": {...}}`
 /// (resize, pause, keyframe, go, reload, back, forward).
 ///
-/// With the server's WebRTC on (`crate::harness::webrtc`) it's told `{"webrtc": {"can": true}}`,
-/// and may send `{"webrtc": {"offer": sdp}}`, answered `{"webrtc": {"answer": sdp}}` (or
-/// `{"error"}`); once its peer shows the stream it sends `{"webrtc": {"playing": true}}` and the
-/// chunks go to the peer alone, until it says `{"playing": false}` or `{"close": true}`, or the
-/// peer goes (`{"webrtc": {"gone": why}}`).
+/// With the server's WebRTC on (`crate::harness::webrtc`) it's told `{"webrtc": {"can": true}}`
+/// (plus optional `iceServers`), and may send `{"webrtc": {"offer": sdp}}` (answered
+/// `{"webrtc": {"answer": sdp}}` or `{"error"}`) and Trickle ICE `{"webrtc": {"candidate": ...}}`;
+/// once its peer shows the stream it sends `{"webrtc": {"playing": true}}` and the chunks go to
+/// the peer alone, until it says `{"playing": false}` or `{"close": true}`, or the peer goes
+/// (`{"webrtc": {"gone": why}}`).
 fn stream_ws(hub: Arc<Hub>, id: &str, sid: &str, req: Request) -> R {
+    if !crate::live::origin_ok(&hub, &req) {
+        return Err(err(StatusCode::FORBIDDEN, "this page's origin isn't the server's own"));
+    }
     let me = person(&req);
     let live = hub.harness.streams.get(sid).filter(|l| l.session == id && l.for_whom(me.as_deref())).ok_or_else(|| err(StatusCode::NOT_FOUND, "no such stream"))?;
+    // Keep kernel unsent backlog tight on video/control sockets where offered (`http/server.rs`
+    // sets 128 KiB on accept; narrow to 32 KiB here when per-socket control is present).
+    if let Some(ctrl) = req.extensions().get::<Arc<crate::live::Control>>()
+        && let Some(opts) = &ctrl.socket
+    {
+        let _ = opts.set_notsent_lowat(32 << 10);
+    }
     // What it can't read shows on its agent's page.
     let sock = ui::Socket::of(Wire::StreamUp, Wire::StreamDown, &caller_name(&req), Some(Page::Session(id.to_owned())));
-    let (resp, upgrade) = ws::accept_limited(req, 1 << 20).map_err(|r| ApiError(r.status, r.reason.into()))?;
+    // Plain WebSocket without `permessage-deflate`: chunks are already H.264/VP8/VP9/AV1/Opus
+    // compressed, so zlib level-6 would burn 20x-50x CPU and expose RFC 7692 CRIME side-channels.
+    let (resp, upgrade) = ws::accept_limited_plain(req, 1 << 20).map_err(|r| ApiError(r.status, r.reason.into()))?;
     crate::rt::spawn(async move {
         let Ok(socket) = upgrade.await else { return };
         if let Err(e) = stream_view(hub, live, socket, sock).await {
@@ -8131,29 +8159,72 @@ fn stream_ws(hub: Arc<Hub>, id: &str, sid: &str, req: Request) -> R {
     Ok(resp)
 }
 
+/// Parse and apply an inbound viewer `StreamUp` text frame (shared by WebSocket and optional
+/// WebRTC SCTP DataChannel so `note_told` / `note_refused` / `StreamDown::Refused` parity holds).
+async fn apply_stream_up(
+    hub: &Hub,
+    live: &crate::harness::streams::Live,
+    tx: &mut ws::Sender,
+    sock: &ui::Socket,
+    text: &str,
+) -> anyhow::Result<Option<ui::StreamUp>> {
+    match ui::stream_up(text) {
+        Ok(Up::Frame(up)) => {
+            if let Some(events) = up.input.as_ref() {
+                live.input(hub, &serde_json::Value::Array(events.clone())).await;
+            }
+            if let Some(c) = up.control.as_ref() {
+                live.control(hub, &serde_json::Value::Object(c.clone())).await;
+            }
+            Ok(Some(up))
+        }
+        Ok(Up::Unread(f)) => {
+            hub.note_told(sock, &f).await;
+            Ok(None)
+        }
+        Err(refused) => {
+            hub.note_refused(sock, &refused).await;
+            tx.send(ws::text(StreamDown::Refused { refused }.text())).await?;
+            Ok(None)
+        }
+    }
+}
+
 async fn stream_view(hub: Arc<Hub>, live: Arc<crate::harness::streams::Live>, socket: ws::WebSocket, sock: ui::Socket) -> anyhow::Result<()> {
     use crate::harness::streams::ToViewer;
     use crate::harness::webrtc::{Peer, Said};
     use futures::FutureExt as _;
     /// A key frame asked for a peer's loss at most this often.
     const KEY_EVERY: std::time::Duration = std::time::Duration::from_millis(500);
+    /// Forward BWE bitrate feedback to the runner at most once per second and on >=15% deltas.
+    const BITRATE_EVERY: std::time::Duration = std::time::Duration::from_secs(1);
     enum Next {
         Socket(Option<Result<Message, tungstenite::Error>>),
         Said(Option<Said>),
         Stream(Result<ToViewer, async_channel::RecvError>),
     }
-    let (mut tx, mut rx) = socket.split();
+    let (mut tx, rx) = socket.split();
+    let mut rx = ws::Gated::new(rx);
     let rtc = &hub.harness.webrtc;
     // Said first, before joining (which waits on the stream's runner): a viewer that can show the
-    // stream only over WebRTC knows at once whether it can.
+    // stream only over WebRTC knows at once whether it can (plus any configured STUN/TURN servers).
     if rtc.on() {
-        tx.send(ws::text(StreamDown::Webrtc { webrtc: WebrtcDown::Can(true) }.text())).await?;
+        let ice_servers: Vec<ui::WebrtcIceServer> = hub
+            .cfg
+            .server
+            .webrtc_ice_servers
+            .iter()
+            .filter(|s| !s.urls.is_empty())
+            .map(|s| ui::WebrtcIceServer { urls: s.urls.clone(), username: s.username.clone(), credential: s.credential.clone() })
+            .collect();
+        tx.send(ws::text(StreamDown::Webrtc { webrtc: WebrtcDown::can(true, ice_servers) }.text())).await?;
     }
     let (me, from_stream) = hub.harness.streams.join(&hub, &live).await;
     // The viewer's WebRTC peer, and whether it shows the stream (its chunks then go there alone).
     let mut peer: Option<Peer> = None;
     let mut playing = false;
     let mut keyed: Option<std::time::Instant> = None;
+    let mut last_bitrate: Option<(u64, std::time::Instant)> = None;
     let r: anyhow::Result<()> = async {
         loop {
             let next = {
@@ -8171,17 +8242,17 @@ async fn stream_view(hub: Arc<Hub>, live: Arc<crate::harness::streams::Live>, so
             };
             match next {
                 Next::Socket(m) => {
-                    let read = match ui::came(m) {
-                        Came::Text(t) => match ui::stream_up(t.as_str()) {
-                            Ok(Up::Frame(up)) => Ok(up),
-                            // A frame that came down that the page couldn't read: noted.
-                            Ok(Up::Unread(f)) => {
-                                hub.note_told(&sock, &f).await;
-                                continue;
-                            }
-                            Err(r) => Err(r),
-                        },
-                        Came::Binary(_) => Err(ui::Refused::binary()),
+                    let up = match ui::came(m) {
+                        Came::Text(t) => {
+                            let Some(up) = apply_stream_up(&hub, &live, &mut tx, &sock, t.as_str()).await? else { continue };
+                            up
+                        }
+                        Came::Binary(_) => {
+                            let refused = ui::Refused::binary();
+                            hub.note_refused(&sock, &refused).await;
+                            tx.send(ws::text(StreamDown::Refused { refused }.text())).await?;
+                            continue;
+                        }
                         Came::Control => continue,
                         Came::Gone => return Ok(()),
                         Came::Ends { close, refused } => {
@@ -8190,34 +8261,27 @@ async fn stream_view(hub: Arc<Hub>, live: Arc<crate::harness::streams::Live>, so
                             return Ok(());
                         }
                     };
-                    let up = match read {
-                        Ok(up) => up,
-                        Err(refused) => {
-                            hub.note_refused(&sock, &refused).await;
-                            tx.send(ws::text(StreamDown::Refused { refused }.text())).await?;
-                            continue;
-                        }
-                    };
-                    if let Some(events) = up.input {
-                        live.input(&hub, &serde_json::Value::Array(events)).await;
-                    }
-                    if let Some(c) = up.control {
-                        live.control(&hub, &serde_json::Value::Object(c)).await;
-                    }
                     let Some(w) = up.webrtc else { continue };
                     let was = playing;
                     if let Some(sdp) = w.offer.as_deref() {
                         // A new peer, in place of one there was.
                         peer = None;
                         playing = false;
+                        last_bitrate = None;
+                        live.set_viewer_bitrate(&hub, me, None).await;
                         let webrtc = match rtc.offer(&live.codec(), sdp) {
                             Ok((p, answer)) => {
                                 peer = Some(p);
-                                WebrtcDown::Answer(answer)
+                                WebrtcDown::answer(answer)
                             }
-                            Err(e) => WebrtcDown::Error(format!("{e:#}")),
+                            Err(e) => WebrtcDown::error(format!("{e:#}")),
                         };
                         tx.send(ws::text(StreamDown::Webrtc { webrtc }.text())).await?;
+                    }
+                    if let Some(cand) = w.candidate
+                        && let Some(p) = &peer
+                    {
+                        let _ = p.add_remote_candidate(cand.sdp_mid, cand.candidate);
                     }
                     if let Some(on) = w.playing {
                         playing = on && peer.is_some();
@@ -8225,6 +8289,8 @@ async fn stream_view(hub: Arc<Hub>, live: Arc<crate::harness::streams::Live>, so
                     if w.close == Some(true) {
                         peer = None;
                         playing = false;
+                        last_bitrate = None;
+                        live.set_viewer_bitrate(&hub, me, None).await;
                     }
                     // Back on this socket: its decoder starts again from a key frame.
                     if was && !playing {
@@ -8242,17 +8308,50 @@ async fn stream_view(hub: Arc<Hub>, live: Arc<crate::harness::streams::Live>, so
                         live.control(&hub, &serde_json::json!({"keyframe": true})).await;
                     }
                 }
+                Next::Said(Some(Said::Bitrate(bps))) => {
+                    let now = std::time::Instant::now();
+                    let send = match last_bitrate {
+                        None => true,
+                        Some((prev, at)) => now.saturating_duration_since(at) >= BITRATE_EVERY && bps.abs_diff(prev).saturating_mul(100) >= prev.saturating_mul(15),
+                    };
+                    if send {
+                        last_bitrate = Some((bps, now));
+                        live.set_viewer_bitrate(&hub, me, Some(bps)).await;
+                    }
+                }
+                Next::Said(Some(Said::DataChannel { binary: false, data })) => match std::str::from_utf8(&data) {
+                    Ok(text) => {
+                        let _ = apply_stream_up(&hub, &live, &mut tx, &sock, text).await?;
+                    }
+                    Err(e) => {
+                        let refused = ui::Refused::malformed("datachannel", format!("not UTF-8: {e}"));
+                        hub.note_refused(&sock, &refused).await;
+                        tx.send(ws::text(StreamDown::Refused { refused }.text())).await?;
+                    }
+                },
+                Next::Said(Some(Said::DataChannel { binary: true, .. })) => {
+                    let refused = ui::Refused::binary();
+                    hub.note_refused(&sock, &refused).await;
+                    tx.send(ws::text(StreamDown::Refused { refused }.text())).await?;
+                }
+                Next::Said(Some(Said::DataChannelOversized(len))) => {
+                    let refused = ui::Refused::malformed("datachannel", format!("{len} bytes exceeds the {} byte limit", crate::harness::webrtc::DC_MAX_INBOUND));
+                    hub.note_refused(&sock, &refused).await;
+                    tx.send(ws::text(StreamDown::Refused { refused }.text())).await?;
+                }
                 Next::Said(gone) => {
                     let why = match gone {
                         Some(Said::Gone(why)) => why,
                         _ => "WebRTC stopped on this server".to_owned(),
                     };
                     peer = None;
+                    last_bitrate = None;
+                    live.set_viewer_bitrate(&hub, me, None).await;
                     if playing {
                         playing = false;
                         live.control(&hub, &serde_json::json!({"keyframe": true})).await;
                     }
-                    tx.send(ws::text(StreamDown::Webrtc { webrtc: WebrtcDown::Gone(why) }.text())).await?;
+                    tx.send(ws::text(StreamDown::Webrtc { webrtc: WebrtcDown::gone(why) }.text())).await?;
                 }
                 Next::Stream(Ok(ToViewer::Chunk(b))) => {
                     if let Some(p) = &peer {
@@ -8263,7 +8362,15 @@ async fn stream_view(hub: Arc<Hub>, live: Arc<crate::harness::streams::Live>, so
                     }
                 }
                 Next::Stream(Ok(ToViewer::Event(e))) => tx.send(ws::text(e)).await?,
-                Next::Stream(Err(_)) => return Ok(()),
+                Next::Stream(Err(_)) => {
+                    let _ = tx
+                        .close(Some(tungstenite::protocol::CloseFrame {
+                            code: tungstenite::protocol::frame::coding::CloseCode::Normal,
+                            reason: "".into(),
+                        }))
+                        .await;
+                    return Ok(());
+                }
             }
         }
     }
@@ -12904,5 +13011,35 @@ mod tests {
             hub.shutdown.cancel();
             Ok(())
         })
+    }
+
+    #[test]
+    fn system_config_redacts_turn_credentials_and_secrets() -> anyhow::Result<()> {
+        let mut cfg = crate::config::Config::default();
+        cfg.secrets.insert("k".into(), "plain-secret".into());
+        cfg.server.webrtc_ice_servers = vec![
+            crate::config::WebrtcIceServer { urls: vec!["stun:stun.example:3478".into()], username: None, credential: None },
+            crate::config::WebrtcIceServer {
+                urls: vec!["turn:turn.example:3478".into()],
+                username: Some("turn-user".into()),
+                credential: Some("turn-super-secret".into()),
+            },
+        ];
+        let mut val = serde_json::to_value(&cfg)?;
+        redact_config_for_system(&mut val);
+        let serialized = val.to_string();
+        anyhow::ensure!(!serialized.contains("plain-secret"), "secrets must be redacted");
+        anyhow::ensure!(!serialized.contains("turn-super-secret"), "TURN credentials must be redacted in /api/system");
+        let servers = val.pointer("/server/webrtc_ice_servers").and_then(serde_json::Value::as_array).ok_or_else(|| anyhow::anyhow!("missing webrtc_ice_servers"))?;
+        anyhow::ensure!(servers.first().and_then(|s| s.get("credential")).is_none(), "STUN entry without credential stays clean");
+        anyhow::ensure!(
+            servers.get(1).and_then(|s| s.get("credential")).and_then(serde_json::Value::as_str) == Some("***"),
+            "TURN entry credential must be masked as ***"
+        );
+        anyhow::ensure!(
+            servers.get(1).and_then(|s| s.get("username")).and_then(serde_json::Value::as_str) == Some("turn-user"),
+            "TURN username remains visible"
+        );
+        Ok(())
     }
 }

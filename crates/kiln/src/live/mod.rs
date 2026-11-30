@@ -393,7 +393,8 @@ pub fn sockets(hub: &Hub, caller: &crate::authz::Caller) -> Response {
 /// `Host`), its public URL, or a front door's name. No `Origin` is a client that isn't a browser
 /// (it can say anything anyway); a browser always sends one with a WebSocket.
 pub fn origin_ok(hub: &Hub, req: &Request) -> bool {
-    let Some(origin) = req.headers().get(header::ORIGIN).and_then(|v| v.to_str().ok()) else { return true };
+    let Some(raw) = req.headers().get(header::ORIGIN) else { return true };
+    let Ok(origin) = raw.to_str() else { return false };
     let origin = origin.trim().trim_end_matches('/');
     let Some((scheme, authority)) = origin.split_once("://") else { return false };
     if !matches!(scheme, "http" | "https") {

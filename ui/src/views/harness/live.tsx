@@ -23,6 +23,7 @@ import { SelectField } from "@/components/ui/misc";
 import { sendingProps, useAction } from "@/lib/action";
 import { formatBytes } from "@/lib/format";
 import { errorMessage } from "@/lib/hooks";
+import { apiPath } from "@/lib/peer-base";
 import { useSuspenseResource } from "@/lib/resource";
 import { copyLater } from "@/views/terminal/clipboard";
 import { duration } from "./derive";
@@ -66,13 +67,284 @@ function cantShow(rtc?: "off" | "missed"): string {
     : "At a plain http:// address this browser shows live pages only over WebRTC (an iPhone needs iOS 17.1 or later for more), and WebRTC couldn't reach this kiln's server from here: its UDP port may be blocked between you. Open kiln over https, or let that port through (docs/previews.md, “WebRTC”).";
 }
 
+/** Build the live stream WebSocket URL, honoring `/.kiln-peer/<slug>/` peer bases via `apiPath`. */
+export function streamWsUrl(session: string, id: string, loc: Pick<Location, "protocol" | "host"> = location): string {
+  const proto = loc.protocol === "https:" ? "wss:" : "ws:";
+  const path = apiPath(`/api/harness/sessions/${encodeURIComponent(session)}/streams/${encodeURIComponent(id)}/ws`);
+  return `${proto}//${loc.host}${path}`;
+}
+
+const PARTS_MAX_AGE_MS = 2000;
+const PARTS_MAX_ENTRIES = 8;
+
+/** Bounded, age-evicting multi-part frame reassembler: drops incomplete frames older than 2s and
+ *  caps simultaneous partial frames at 8 so packet loss never leaks memory in `this.parts`. */
+export class PartsAssembler {
+  private entries = new Map<string, { parts: (Uint8Array | undefined)[]; received: number; bytes: number; at: number }>();
+
+  get size(): number {
+    return this.entries.size;
+  }
+
+  clear(): void {
+    this.entries.clear();
+  }
+
+  evict(now = performance.now()): void {
+    for (const [k, v] of this.entries) {
+      if (now - v.at > PARTS_MAX_AGE_MS) this.entries.delete(k);
+    }
+  }
+
+  push(kind: string, ts: number, part: number, parts: number, data: Uint8Array, now = performance.now()): Uint8Array | null {
+    if (parts <= 1 || part < 0 || part >= parts) return null;
+    this.evict(now);
+    const key = `${kind}:${ts}`;
+    let entry = this.entries.get(key);
+    if (!entry || entry.parts.length !== parts) {
+      this.entries.delete(key);
+      while (this.entries.size >= PARTS_MAX_ENTRIES) {
+        const oldest = this.entries.keys().next().value;
+        if (oldest === undefined) break;
+        this.entries.delete(oldest);
+      }
+      entry = { parts: new Array<Uint8Array | undefined>(parts), received: 0, bytes: 0, at: now };
+      this.entries.set(key, entry);
+    }
+    const prev = entry.parts[part];
+    if (prev) entry.bytes -= prev.length;
+    else entry.received++;
+    entry.parts[part] = data;
+    entry.bytes += data.length;
+    entry.at = now;
+    if (entry.received < parts) return null;
+    this.entries.delete(key);
+    const out = new Uint8Array(entry.bytes);
+    let offset = 0;
+    for (const piece of entry.parts) {
+      if (!piece) return null;
+      out.set(piece, offset);
+      offset += piece.length;
+    }
+    return out;
+  }
+}
+
+/** Bounded exponential-backoff delays (ms) for dropped stream WebSockets. */
+export const STREAM_RECONNECT_DELAYS_MS = [500, 1000, 2000, 4000, 8000, 15000] as const;
+const NO_RECONNECT_CLOSE_CODES = new Set([1000, 1002, 1003, 1008, 1009, 4401, 4403, 4404]);
+
+/** Next reconnect delay (ms) for a dropped stream WebSocket, or `null` when it should stop
+ *  (intentional close, server-ended stream, auth/not-found close code, or retry budget exhausted). */
+export function nextReconnectDelay(attempt: number, closeCode: number, opts: { closed?: boolean; serverEnded?: boolean; everOpened?: boolean } = {}): number | null {
+  if (opts.closed || opts.serverEnded) return null;
+  if (NO_RECONNECT_CLOSE_CODES.has(closeCode)) return null;
+  // Browsers mask HTTP 401/403/404 WS rejections as 1006 without firing `onopen`: cap unopened tries tightly.
+  if (opts.everOpened === false && attempt >= 2) return null;
+  if (attempt < 0 || attempt >= STREAM_RECONNECT_DELAYS_MS.length) return null;
+  return STREAM_RECONNECT_DELAYS_MS[attempt] ?? null;
+}
+
+/** Decide how to react to a WebRTC ICE / connection state transition. */
+export function iceActionForState(
+  state: RTCIceConnectionState | RTCPeerConnectionState,
+  ctx: { playing: boolean; restarts: number; maxRestarts?: number },
+): "clear" | "schedule-restart" | "restart-now" | "fallback" | "none" {
+  const max = ctx.maxRestarts ?? 2;
+  if (state === "connected" || state === "completed") return "clear";
+  if (state === "disconnected") return ctx.playing && ctx.restarts < max ? "schedule-restart" : "none";
+  if (state === "failed") return ctx.playing && ctx.restarts < max ? "restart-now" : "fallback";
+  if (state === "closed") return "fallback";
+  return "none";
+}
+
+let nextPresenterOwner = 1;
+const canvasOwners = new WeakMap<HTMLCanvasElement, number>();
+
+/** GPU-friendly WebCodecs frame presenter: prefers zero-copy `ImageBitmapRenderingContext`
+ *  (`transferFromImageBitmap`) with latest-frame coalescing so the decoder pool never stalls,
+ *  falling back cleanly to a cached 2D context for Safari/WebKit edge cases and headless/test DOMs. */
+export class FramePresenter {
+  private bitmapCtx: ImageBitmapRenderingContext | null = null;
+  private ctx2d: CanvasRenderingContext2D | null = null;
+  private inFlight = false;
+  private pending: { frame: VideoFrame; onDrawn: () => void } | null = null;
+  private seq = 0;
+  private disposed = false;
+  private ownerId: number;
+
+  constructor(private canvas: HTMLCanvasElement) {
+    this.ownerId = nextPresenterOwner++;
+    canvasOwners.set(canvas, this.ownerId);
+    if (typeof createImageBitmap === "function" && typeof ImageBitmapRenderingContext !== "undefined") {
+      try {
+        const ctx = canvas.getContext("bitmaprenderer");
+        if (ctx) this.bitmapCtx = ctx;
+      } catch {
+        this.bitmapCtx = null;
+      }
+    }
+    if (!this.bitmapCtx) {
+      this.ctx2d = canvas.getContext("2d", { desynchronized: true }) ?? canvas.getContext("2d");
+    }
+  }
+
+  get mode(): "bitmaprenderer" | "2d" | "none" {
+    return this.bitmapCtx ? "bitmaprenderer" : this.ctx2d ? "2d" : "none";
+  }
+
+  present(frame: VideoFrame, onDrawn: () => void): void {
+    if (this.disposed) {
+      frame.close();
+      return;
+    }
+    if (!this.bitmapCtx) {
+      const c = this.canvas;
+      if (c.width !== frame.displayWidth || c.height !== frame.displayHeight) {
+        c.width = frame.displayWidth;
+        c.height = frame.displayHeight;
+      }
+      this.ctx2d?.drawImage(frame, 0, 0, c.width, c.height);
+      frame.close();
+      onDrawn();
+      return;
+    }
+    if (this.inFlight) {
+      // Coalesce: keep only the newest decoded frame so hardware decoder pools never stall.
+      this.pending?.frame.close();
+      this.pending = { frame, onDrawn };
+      return;
+    }
+    this.flushBitmap(frame, onDrawn);
+  }
+
+  private flushBitmap(frame: VideoFrame, onDrawn: () => void): void {
+    const bitmapCtx = this.bitmapCtx;
+    if (!bitmapCtx || this.disposed) {
+      frame.close();
+      return;
+    }
+    this.inFlight = true;
+    const seq = this.seq;
+    const w = frame.displayWidth;
+    const h = frame.displayHeight;
+    void createImageBitmap(frame)
+      .then(
+        (bm) => {
+          frame.close();
+          if (seq === this.seq && !this.disposed) {
+            if (this.canvas.width !== w || this.canvas.height !== h) {
+              this.canvas.width = w;
+              this.canvas.height = h;
+            }
+            bitmapCtx.transferFromImageBitmap(bm);
+            onDrawn();
+          } else {
+            bm.close();
+          }
+        },
+        () => {
+          try {
+            frame.close();
+          } catch {
+            // Already closed.
+          }
+        },
+      )
+      .finally(() => {
+        this.inFlight = false;
+        const next = this.pending;
+        this.pending = null;
+        if (next && !this.disposed) this.flushBitmap(next.frame, next.onDrawn);
+        else if (next) next.frame.close();
+      });
+  }
+
+  clear(): void {
+    this.seq++;
+    if (this.pending) {
+      this.pending.frame.close();
+      this.pending = null;
+    }
+    if (this.bitmapCtx) this.bitmapCtx.transferFromImageBitmap(null);
+    else this.ctx2d?.clearRect(0, 0, this.canvas.width, this.canvas.height);
+  }
+
+  private ensureCanvasSize(w: number, h: number): void {
+    if (w > 0 && h > 0 && (this.canvas.width === 0 || this.canvas.height === 0)) {
+      this.canvas.width = w;
+      this.canvas.height = h;
+    }
+  }
+
+  freezeVideo(v: HTMLVideoElement): void {
+    if (v.videoWidth <= 0) return;
+    const w = v.videoWidth;
+    const h = v.videoHeight;
+    if (this.bitmapCtx) {
+      const bitmapCtx = this.bitmapCtx;
+      const seq = ++this.seq;
+      const ownerId = this.ownerId;
+      void createImageBitmap(v)
+        .then((bm) => {
+          if (seq === this.seq && !this.disposed && canvasOwners.get(this.canvas) === ownerId) {
+            this.ensureCanvasSize(w, h);
+            bitmapCtx.transferFromImageBitmap(bm);
+          } else {
+            bm.close();
+          }
+        })
+        .catch(() => undefined);
+    } else {
+      this.ensureCanvasSize(w, h);
+      this.ctx2d?.drawImage(v, 0, 0, this.canvas.width, this.canvas.height);
+    }
+  }
+
+  /** Cancel queued live frames and freeze the last frame of `v` (if provided) onto the canvas even
+   *  after disposal, guarding against a newer `Viewing` taking ownership of the same canvas. */
+  freezeAndDispose(v: HTMLVideoElement | null): void {
+    this.disposed = true;
+    const seq = ++this.seq;
+    if (this.pending) {
+      this.pending.frame.close();
+      this.pending = null;
+    }
+    if (!v || v.videoWidth <= 0) return;
+    const w = v.videoWidth;
+    const h = v.videoHeight;
+    if (this.bitmapCtx) {
+      const bitmapCtx = this.bitmapCtx;
+      const ownerId = this.ownerId;
+      void createImageBitmap(v)
+        .then((bm) => {
+          if (seq === this.seq && canvasOwners.get(this.canvas) === ownerId) {
+            this.ensureCanvasSize(w, h);
+            bitmapCtx.transferFromImageBitmap(bm);
+          } else {
+            bm.close();
+          }
+        })
+        .catch(() => undefined);
+    } else {
+      this.ensureCanvasSize(w, h);
+      this.ctx2d?.drawImage(v, 0, 0, this.canvas.width, this.canvas.height);
+    }
+  }
+
+  dispose(): void {
+    this.freezeAndDispose(null);
+  }
+}
+
 /** One viewing of a stream: its socket, its decoders, what it draws; its WebRTC peer, when the
  *  server has WebRTC (`rtc`: its picture plays in `player`, under the canvas, which is clear then).
  *  With no WebCodecs, its socket's pictures play in `sourced` (under `player`) through Media Source. */
-class Viewing {
-  private ws: WebSocket;
+export class Viewing {
+  private ws!: WebSocket;
   private video: VideoDecoder | null = null;
   private source: SourcePlayer | null = null;
+  private presenter: FramePresenter;
   /** The size its pictures are coded at (its decoder's configuration says it). */
   private coded = { width: 0, height: 0 };
   /** Whether the canvas has a picture drawn on it (over what plays under it). */
@@ -81,12 +353,20 @@ class Viewing {
   private ctx: AudioContext | null = null;
   private playAt = 0;
   private needKey = true;
-  private parts = new Map<string, Uint8Array[]>();
+  private parts = new PartsAssembler();
   private frames = 0;
   private counted = performance.now();
   private pc: RTCPeerConnection | null = null;
   private rtc = false;
   private rtcWait: ReturnType<typeof setTimeout> | undefined;
+  private iceServers: RTCIceServer[] = [];
+  private iceRestarts = 0;
+  private iceRestarting = false;
+  private iceRestartTimer: ReturnType<typeof setTimeout> | undefined;
+  private reconnectAttempt = 0;
+  private reconnectTimer: ReturnType<typeof setTimeout> | undefined;
+  private everOpened = false;
+  private serverEnded = false;
   /** Whether anything came yet: a server with WebRTC says so first, before anything else. */
   private heard = false;
   /** With WebRTC the one way: one try again once a peer that played goes. */
@@ -95,7 +375,7 @@ class Viewing {
   closed = false;
 
   constructor(
-    url: string,
+    private url: string,
     private canvas: HTMLCanvasElement,
     private player: HTMLVideoElement | null,
     private sourced: HTMLVideoElement | null,
@@ -107,10 +387,25 @@ class Viewing {
       path: (p: "webrtc" | "socket" | "source") => void;
     },
   ) {
-    this.ws = new WebSocket(url);
-    this.ws.binaryType = "arraybuffer";
-    this.ws.onopen = () => this.on.open();
-    this.ws.onmessage = (m) => {
+    this.presenter = new FramePresenter(canvas);
+    this.openSocket();
+  }
+
+  private openSocket() {
+    const ws = new WebSocket(this.url);
+    ws.binaryType = "arraybuffer";
+    this.ws = ws;
+    ws.onopen = () => {
+      if (this.ws !== ws || this.closed) return;
+      this.everOpened = true;
+      this.reconnectAttempt = 0;
+      this.heard = false;
+      this.parts.clear();
+      this.needKey = true;
+      this.on.open();
+    };
+    ws.onmessage = (m) => {
+      if (this.ws !== ws || this.closed) return;
       // A server with WebRTC says so in its first word, however long its runner takes: anything
       // else first, and it has none (all a browser with no WebCodecs could show it with).
       const first = !this.heard;
@@ -119,8 +414,26 @@ class Viewing {
       if (typeof m.data === "string") this.event(m.data);
       else this.chunk(m.data as ArrayBuffer);
     };
-    this.ws.onclose = (e) => {
-      if (!this.closed) this.on.status("ended", e.code === 1000 ? "" : "The connection to it was lost.");
+    ws.onclose = (e) => {
+      if (this.ws !== ws) return;
+      if (this.closed) return;
+      this.unpeer(false);
+      this.parts.clear();
+      const delay = nextReconnectDelay(this.reconnectAttempt, e.code, {
+        closed: this.closed,
+        serverEnded: this.serverEnded,
+        everOpened: this.everOpened,
+      });
+      if (delay !== null) {
+        this.reconnectAttempt++;
+        this.on.status("connecting", "");
+        this.reconnectTimer = setTimeout(() => {
+          this.reconnectTimer = undefined;
+          if (!this.closed) this.openSocket();
+        }, delay);
+        return;
+      }
+      if (!this.serverEnded) this.on.status("ended", e.code === 1000 ? "" : "The connection to it was lost.");
       this.closed = true;
     };
   }
@@ -149,16 +462,18 @@ class Viewing {
 
   close() {
     this.closed = true;
-    this.unpeer(false);
+    clearTimeout(this.reconnectTimer);
+    this.reconnectTimer = undefined;
+    this.parts.clear();
+    // Snapshot the final video frame BEFORE tearing down `player.srcObject` / `source` so
+    // async `createImageBitmap(v)` completes and persists the last picture after disposal.
+    const freezeTarget = this.rtc && this.player && this.player.videoWidth > 0 ? this.player : this.source && this.sourced && this.sourced.videoWidth > 0 && !this.painted ? this.sourced : null;
+    this.presenter.freezeAndDispose(freezeTarget);
+    if (freezeTarget) this.painted = true;
+    this.unpeer(false, true);
     this.ws.close(1000);
     for (const d of [this.video, this.audio]) if (d && d.state !== "closed") d.close();
     void this.ctx?.close();
-    // Its last picture stays.
-    const v = this.sourced;
-    if (this.source && v && v.videoWidth > 0 && !this.painted) {
-      this.canvas.getContext("2d")?.drawImage(v, 0, 0, this.canvas.width, this.canvas.height);
-      this.painted = true;
-    }
     this.source?.close();
     this.source = null;
   }
@@ -173,23 +488,41 @@ class Viewing {
     if ("refused" in e) return;
     // The server's WebRTC, or what the stream's runner said (one of `StreamSaid`'s kinds).
     const w = (e as { webrtc?: WebrtcDown }).webrtc;
-    if (!w) return this.on.event(e as Record<string, unknown>);
-    if ("can" in w && w.can) void this.offer();
-    else if ("answer" in w && this.pc) this.pc.setRemoteDescription({ type: "answer", sdp: w.answer }).catch(() => this.unpeer(true));
-    else if ("error" in w || "gone" in w) this.unpeer(false);
+    if (!w) {
+      const rec = e as Record<string, unknown>;
+      if ("closed" in rec || "error" in rec) this.serverEnded = true;
+      return this.on.event(rec);
+    }
+    if (w.can) {
+      if (Array.isArray(w.iceServers)) this.iceServers = w.iceServers;
+      void this.offer();
+    } else if (typeof w.answer === "string" && this.pc) {
+      this.iceRestarting = false;
+      this.pc.setRemoteDescription({ type: "answer", sdp: w.answer }).catch(() => this.unpeer(true));
+    } else if (w.candidate && this.pc) {
+      void this.pc.addIceCandidate(w.candidate).catch(() => undefined);
+    } else if (typeof w.error === "string" || typeof w.gone === "string") {
+      this.unpeer(false);
+    }
   }
 
   /** A peer offered to the server: the picture and sound come over it once it plays. */
-  private async offer() {
+  private async offer(isRestart = false) {
     const player = this.player;
-    if (!rtcs || !player || this.pc || this.closed || (rtcMisses >= 2 && !rtcOnly)) return;
+    if (!rtcs || !player || this.pc || this.closed || (!isRestart && rtcMisses >= 2 && !rtcOnly)) return;
     let pc: RTCPeerConnection;
     try {
-      pc = new RTCPeerConnection({ bundlePolicy: "max-bundle", rtcpMuxPolicy: "require" });
+      const cfg: RTCConfiguration = { bundlePolicy: "max-bundle", rtcpMuxPolicy: "require", ...(this.iceServers.length ? { iceServers: this.iceServers } : {}) };
+      pc = new RTCPeerConnection(cfg);
     } catch {
+      this.iceRestarting = false;
       return;
     }
     this.pc = pc;
+    if (!isRestart) {
+      this.iceRestarts = 0;
+      this.iceRestarting = false;
+    }
     pc.addTransceiver("video", { direction: "recvonly" });
     pc.addTransceiver("audio", { direction: "recvonly" });
     const media = new MediaStream();
@@ -217,20 +550,89 @@ class Viewing {
         })
         .catch(() => undefined);
     };
-    pc.onconnectionstatechange = () => {
-      if (this.pc === pc && (pc.connectionState === "failed" || pc.connectionState === "closed")) this.unpeer(true);
+    pc.onicecandidate = (e) => {
+      if (this.pc !== pc || this.closed || !e.candidate?.candidate) return;
+      this.send({
+        webrtc: {
+          candidate: {
+            candidate: e.candidate.candidate,
+            ...(e.candidate.sdpMid != null ? { sdpMid: e.candidate.sdpMid } : {}),
+            ...(e.candidate.sdpMLineIndex != null ? { sdpMLineIndex: e.candidate.sdpMLineIndex } : {}),
+          },
+        },
+      });
     };
+    const onState = (state: RTCIceConnectionState | RTCPeerConnectionState) => {
+      if (this.pc !== pc || this.closed) return;
+      const act = iceActionForState(state, { playing: this.rtc, restarts: this.iceRestarts });
+      if (act === "clear") {
+        clearTimeout(this.iceRestartTimer);
+        this.iceRestartTimer = undefined;
+        this.iceRestarts = 0;
+        this.iceRestarting = false;
+      } else if (act === "schedule-restart") {
+        if (!this.iceRestartTimer && !this.iceRestarting) {
+          this.iceRestartTimer = setTimeout(() => {
+            this.iceRestartTimer = undefined;
+            void this.restartIce(pc);
+          }, 1500);
+        }
+      } else if (act === "restart-now") {
+        clearTimeout(this.iceRestartTimer);
+        this.iceRestartTimer = undefined;
+        void this.restartIce(pc);
+      } else if (act === "fallback") {
+        this.unpeer(true);
+      }
+    };
+    pc.oniceconnectionstatechange = () => onState(pc.iceConnectionState);
+    pc.onconnectionstatechange = () => onState(pc.connectionState);
     this.watch(pc, player);
     // It plays soon or not at all (this server's port out of reach): the socket goes on either way.
     this.rtcWait = setTimeout(() => {
-      if (this.pc === pc && !this.rtc) this.unpeer(true);
+      if (this.pc === pc && !this.rtc) {
+        this.iceRestarting = false;
+        this.unpeer(true);
+      }
     }, 10_000);
     try {
       await pc.setLocalDescription(await pc.createOffer());
       if (this.pc === pc) this.send({ webrtc: { offer: pc.localDescription?.sdp } });
     } catch {
-      if (this.pc === pc) this.unpeer(false);
+      this.iceRestarting = false;
+      if (this.pc === pc) this.unpeer(isRestart);
     }
+  }
+
+  /** Replace the peer with a fresh `RTCPeerConnection` on transient disconnect/failure so DTLS
+   *  re-handshakes cleanly against the server's new `str0m` peer (`api.rs` replaces the peer and
+   *  resets `playing = false` on every offer) and `shown()` re-sends `{ webrtc: { playing: true } }`
+   *  once media resumes, preventing duplicate RTP + WS streaming. */
+  private async restartIce(pc: RTCPeerConnection) {
+    if (this.pc !== pc || this.closed || this.iceRestarting) return;
+    if (!this.rtc || this.iceRestarts >= 2) {
+      this.unpeer(true);
+      return;
+    }
+    const nextAttempt = this.iceRestarts + 1;
+    clearTimeout(this.rtcWait);
+    clearTimeout(this.iceRestartTimer);
+    this.iceRestartTimer = undefined;
+    this.pc = null;
+    pc.close();
+    this.rtc = false;
+    this.needKey = true;
+    const v = this.player;
+    if (v) {
+      if (v.videoWidth > 0) {
+        this.presenter.freezeVideo(v);
+        this.painted = true;
+      }
+      v.srcObject = null;
+    }
+    this.iceRestarts = nextAttempt;
+    this.iceRestarting = true;
+    await this.offer(true);
   }
 
   /** Its pictures as they're shown: the first makes it what's seen here; each is counted. */
@@ -261,10 +663,11 @@ class Viewing {
     if (!this.rtc) {
       this.rtc = true;
       this.retried = false;
+      this.iceRestarting = false;
       rtcMisses = 0;
       clearTimeout(this.rtcWait);
       this.send({ webrtc: { playing: true } });
-      c.getContext("2d")?.clearRect(0, 0, c.width, c.height);
+      this.presenter.clear();
       this.painted = false;
       this.on.path("webrtc");
     }
@@ -277,19 +680,23 @@ class Viewing {
 
   /** WebRTC gone, or never there: the socket's pictures are drawn here again (`tell`: the server's
    *  told, when it didn't say so itself). */
-  private unpeer(tell: boolean) {
+  private unpeer(tell: boolean, skipFreeze = false) {
     const pc = this.pc;
     if (!pc) return;
     this.pc = null;
     clearTimeout(this.rtcWait);
+    clearTimeout(this.iceRestartTimer);
+    this.iceRestartTimer = undefined;
+    this.iceRestarts = 0;
+    this.iceRestarting = false;
     pc.close();
     const was = this.rtc;
     this.rtc = false;
     const v = this.player;
     if (v) {
       // Its last picture stays until the socket's first.
-      if (was && v.videoWidth > 0) {
-        this.canvas.getContext("2d")?.drawImage(v, 0, 0, this.canvas.width, this.canvas.height);
+      if (!skipFreeze && was && v.videoWidth > 0) {
+        this.presenter.freezeVideo(v);
         this.painted = true;
       }
       v.srcObject = null;
@@ -320,19 +727,9 @@ class Viewing {
     if (!c) return;
     let data = c.data;
     if (c.parts > 1) {
-      const key = `${c.kind}${c.ts}`;
-      const got = this.parts.get(key) ?? [];
-      got[c.part] = data;
-      this.parts.set(key, got);
-      if (got.filter(Boolean).length < c.parts) return;
-      this.parts.delete(key);
-      const n = got.reduce((s, x) => s + x.length, 0);
-      data = new Uint8Array(n);
-      let o = 0;
-      for (const x of got) {
-        data.set(x, o);
-        o += x.length;
-      }
+      const joined = this.parts.push(c.kind, c.ts, c.part, c.parts, data);
+      if (!joined) return;
+      data = joined;
     }
     if (c.kind === "c") {
       const cfg = JSON.parse(new TextDecoder().decode(data)) as { codec: string; codedWidth?: number; codedHeight?: number; sampleRate?: number; numberOfChannels?: number; description?: string };
@@ -379,7 +776,7 @@ class Viewing {
       if (!this.rtc && v.videoWidth > 0) {
         const c = this.canvas;
         if (this.painted) {
-          c.getContext("2d")?.clearRect(0, 0, c.width, c.height);
+          this.presenter.clear();
           this.painted = false;
         }
         if (c.width !== v.videoWidth || c.height !== v.videoHeight) {
@@ -435,18 +832,14 @@ class Viewing {
   }
 
   private draw(f: VideoFrame) {
-    const c = this.canvas;
     if (this.rtc) {
       f.close();
       return;
     }
-    if (c.width !== f.displayWidth || c.height !== f.displayHeight) {
-      c.width = f.displayWidth;
-      c.height = f.displayHeight;
-    }
-    c.getContext("2d")?.drawImage(f, 0, 0, c.width, c.height);
-    f.close();
-    this.count(1);
+    this.presenter.present(f, () => {
+      this.painted = true;
+      this.count(1);
+    });
   }
 
   /** Pictures shown, said each second as a rate. */
@@ -637,8 +1030,7 @@ export function Live({ stream: first, ev, onClose }: { stream: LiveStream; ev: s
     const c = canvas.current;
     if (!c || !(decodes || sources || rtcs) || viewing.current) return;
     const s = live.current.stream;
-    const proto = location.protocol === "https:" ? "wss:" : "ws:";
-    const v = new Viewing(`${proto}//${location.host}/api/harness/sessions/${encodeURIComponent(s.session)}/streams/${s.id}/ws`, c, player.current, sourced.current, {
+    const v = new Viewing(streamWsUrl(s.session, s.id), c, player.current, sourced.current, {
       // Its size first, before anything done in it: the page lays out at this frame's.
       open: () => {
         resize();
@@ -915,7 +1307,7 @@ export function Live({ stream: first, ev, onClose }: { stream: LiveStream; ev: s
   // Start it again says it's on its way (W21-R15); not reaching the server says so where the page was.
   const [startAgain, startingAgain] = useAction(
     async () => {
-      const r = await fetch(`/api/harness/sessions/${encodeURIComponent(stream.session)}/streams`, {
+      const r = await fetch(apiPath(`/api/harness/sessions/${encodeURIComponent(stream.session)}/streams`), {
         method: "POST",
         headers: { "content-type": "application/json" },
         body: JSON.stringify({

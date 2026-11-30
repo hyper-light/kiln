@@ -143,11 +143,15 @@ page appears in the conversation, live.
   GitHub's diff scrolled at 57 pictures a second against 33; 1440p at 48 against 13).
   `KILN_BROWSER_GPU=0` in the runner's environment keeps it on the processor, and
   `KILN_BROWSER_FLAGS` gives the browser more flags of the machine's own.
-- **Relayed by the server.** Chunks go up the runner's stream lane (`LANE_STREAM`, runners with
-  `CAP_STREAM`) and out to each viewer's socket. A viewer that joins gets the decoders'
-  configuration and a fresh key frame at once. One too slow for a chunk loses it, and the next key
-  frame mends it. With nobody looking, the stream pauses: nothing is captured, encoded or sent.
-  After ten minutes unwatched it closes.
+- **Relayed by the server.** On the agent's machine, the capture extension sends raw binary
+  WebCodecs chunks directly to the runner over an ephemeral per-stream authenticated loopback
+  WebSocket (`127.0.0.1:0`, single-connection, constant-time 256-bit token, extension `Origin`
+  check, no `permessage-deflate`, automatic `kilnOut` CDP fallback). Chunks go up the runner's
+  stream lane (`LANE_STREAM`, runners with `CAP_STREAM`) and out to each viewer's plain WebSocket
+  (no `permessage-deflate`, `Origin`-checked, `TCP_NOTSENT_LOWAT`-tuned). A viewer that joins gets
+  the decoders' configuration and a fresh key frame at once. One too slow for a chunk loses it, and
+  the next key frame mends it. With nobody looking, the stream pauses: nothing is captured, encoded
+  or sent. After ten minutes unwatched it closes.
 - **Over WebRTC when it can.** With `[server] webrtc_addr` set, the server is each viewer's WebRTC
   peer and sends the stream's chunks to it as RTP, as they were encoded. Until the peer plays, and
   again if it goes, the pictures come over the viewer's socket; its events and what's done in it
@@ -203,20 +207,29 @@ socket (WebCodecs) otherwise. Nothing changes for the page or its runner: the se
 - **Turned on** with `[server] webrtc_addr`, a UDP address such as `0.0.0.0:7072`
   (`KILN_WEBRTC_ADDR`). Viewers are told to reach it at `webrtc_advertise`, a list of `host:port`s
   (`KILN_WEBRTC_ADVERTISE`, comma-separated): a forwarded or NATed port, or a Tailscale address.
-  Without it they're told the bound address, or, bound on every address, each LAN address of the
-  machine at the bound port. Unset, there's no WebRTC and viewers stay on their sockets.
-- **One port, every viewer.** A viewer's socket offers a peer connection (receive-only video and
-  audio). The server answers as an ICE-lite peer, with a host candidate at each address viewers
-  are told of, and drives every peer from one loop on one UDP socket. The offer and answer go over
-  the viewer's socket, which only its person (or one they share the conversation with) has.
-- **As it was encoded.** H.264 goes out on the payload type the viewer offered for it in fragments
-  (packetization mode 1), constrained baseline first; VP8, VP9 and AV1 go on theirs, and the sound
-  as Opus. Nothing is decoded or encoded again. A picture's media time is when it's sent, so a
-  still frame sent again sharp shows at once, and each picture says it's to be shown as it comes
-  (playout delay 0): a browser otherwise holds one back now and then to smooth a video's pace,
-  which a page that changes when it does hasn't. What a viewer loses is sent again (NACK). Past that
-  (PLI), a key frame is asked of the runner, and nothing more of the picture goes to that viewer
-  until it comes.
+  Without it they're told the bound address, or, bound on every address, each LAN, Tailscale/VPN,
+  and loopback address of the machine — bound as one dedicated UDP socket per local interface so
+  multi-homed ICE sees each datagram's exact local destination. Optional STUN/TURN servers may be
+  configured via `[[server.webrtc_ice_servers]]` (or `KILN_WEBRTC_ICE_SERVERS` JSON/CSV) and are
+  advertised alongside `can: true` (TURN credentials are redacted from `Debug` and `/api/system`).
+  Unset, there's no WebRTC and viewers stay on their sockets.
+- **One loop, up to 1024 viewers.** A viewer's socket offers a peer connection (receive-only video
+  and audio, plus Trickle ICE candidates and optional reliable ordered SCTP DataChannel). The server
+  answers as an ICE-lite peer with a rotating DTLS certificate (12-hour rotation), routes packets in
+  O(1) by authenticated remote address and STUN `USERNAME` local ufrag, and drives all peers from
+  one event-driven loop with a dirty-peer queue and timer wheel (zero wakeups when idle). A 5-second
+  ICE disconnect grace window lets STUN consent freshness or peer replacement recover before tearing
+  down. The offer, answer, and candidates go over the viewer's socket, which only its person (or one
+  they share the conversation with) has.
+- **As it was encoded, paced by TWCC BWE.** H.264 goes out on the payload type the viewer offered
+  for it in fragments (packetization mode 1), constrained baseline first; VP8, VP9 and AV1 go on
+  theirs, and the sound as Opus. Nothing is decoded or encoded again. A picture's media time is when
+  it's sent, so a still frame sent again sharp shows at once, and each picture says it's to be shown
+  as it comes (playout delay 0): a browser otherwise holds one back now and then to smooth a video's
+  pace, which a page that changes when it does hasn't. Transport-wide congestion control (`BWE`)
+  paces egress and feeds the bounded minimum estimate across active viewers back to the runner's
+  `VideoEncoder`. What a viewer loses is sent again (NACK). Past that (PLI), a key frame is asked of
+  the runner, and nothing more of the picture goes to that viewer until it comes.
 - **The socket stays.** The first picture comes over it, while the peer connects. Once the peer
   plays, the viewer says so and its pictures go to the peer alone (its canvas, which takes taps
   and keys, is clear over WebRTC's video). If the peer doesn't play within ten seconds (the
