@@ -178,6 +178,15 @@ pub enum Msg {
         run: String,
         reason: String,
     },
+    /// Bugbash #8: a runner answered `Refusal::Unknown` to `ServerMsg::Stop`/`ServerMsg::Cancel`
+    /// for a leg it no longer holds; reconcile that attempt as `Outcome::Cancelled`.
+    CancelUnknown {
+        agent: String,
+        leg: String,
+        attempt: u32,
+        fence: Fence,
+        why: String,
+    },
     /// Some of a run's legs cancelled by their ids, the run going on (docs/ci.md W26-R21): each
     /// leg and whether it was, or why not. Answered once, on a one-shot (goal 4, plan 01a1a59c2a9c step
     /// 5: an async-channel's wait took event-listener's `Mutex`, the dispatcher's shard and its caller's).
@@ -260,6 +269,7 @@ impl crate::memory::queue::Weigh for Msg {
             Msg::Event { agent, leg, event, .. } => agent.len().saturating_add(leg.len()).saturating_add(size_of::<crate::proto::JobEvent>()).saturating_add(json_bytes(event)),
             Msg::Finished { agent, result, .. } => agent.len().saturating_add(json_bytes(result)),
             Msg::CancelLegs { run, legs, reason, .. } => run.len().saturating_add(names(legs)).saturating_add(reason.len()),
+            Msg::CancelUnknown { agent, leg, why, .. } => agent.len().saturating_add(leg.len()).saturating_add(why.len()),
             Msg::Executor { agent, said } => agent.len().saturating_add(json_bytes(said)),
             Msg::WorkState { agent, state } => agent.len().saturating_add(size_of::<kiln_ci::work::slots::WorkState>()).saturating_add(json_bytes(state)),
             Msg::Warm { agent, held, .. } => agent.len().saturating_add(size_of::<kiln_ci::sched::warm::Held>()).saturating_add(json_bytes(held)),
@@ -409,9 +419,11 @@ fn dockerless_pod(sched: &Scheduler, r: &RunSt, spec: &LegSpec, route: &LegRoute
     })
 }
 
-/// KCI4033, KCI4034 (W29-R29, R30): a leg with a microVM action's step fails as it's queued when no
-/// runner of this kiln has the executor that action needs, naming the action and the executor: a
-/// Firecracker action's, or a Shards action's, which none has until Hex's shards executor is there.
+/// KCI4033 (W29-R29) & AD-3 Shards capability check (W29-R30): a leg with a microVM action step
+/// fails at queue time only when no connected runner advertises the required executor
+/// (`executors has firecracker` or `executors has shards`). Shards-capable Linux (`amd64`/`arm64`)
+/// runners dispatch Shards actions cleanly without `KCI4034`; non-Shards hosts receive a clear
+/// capability-mismatch diagnostic.
 fn microvm_unrunnable(sched: &Scheduler, r: &RunSt, spec: &LegSpec) -> Option<String> {
     fn each<'a>(steps: &'a [kiln_ci::wf::ir::Step], out: &mut Vec<&'a str>) {
         for s in steps {
@@ -433,7 +445,9 @@ fn microvm_unrunnable(sched: &Scheduler, r: &RunSt, spec: &LegSpec) -> Option<St
                 continue;
             }
             return Some(if needs == wire::SHARDS {
-                format!("KCI4034: `{u}` is a Shards action, and no machine runs shards microVMs yet (docs/ci.md W29-R30).")
+                format!(
+                    "Shards action `{u}` requires a Linux (amd64/arm64) runner with the carried `shards` microVM executor (KVM + Slates virtio-fs); no connected runner advertises `executors has shards` (AD-3, docs/ci.md W29-R30)."
+                )
             } else {
                 format!("KCI4033: `{u}` is a Firecracker action, and no runner of this kiln has the `firecracker` executor (KVM, Firecracker and its guest kernel: `kiln runner setup firecracker`). Each of its calls is a microVM of its own (docs/ci.md W29-R29).")
             });
@@ -1218,6 +1232,20 @@ fn runner_view(hub: &Hub, a: &crate::hub::AgentLive) -> RunnerView {
     if caps & u64::from(crate::proto::CAP_FIRECRACKER) == 0 {
         facts.executors.remove("firecracker");
     }
+    // AD-3: carried Shards CI microVMs run on Linux (amd64/arm64) with KVM + Slates virtio-fs;
+    // advertise `executors has shards` when a Linux runner reports usable microVM isolation, and
+    // never advertise Linux Shards CI microVMs on macOS/Windows runners.
+    if facts.os == "linux"
+        && matches!(facts.arch.as_str(), "x86_64" | "aarch64")
+        && (facts.virt.microvm || facts.isolation.as_ref().is_some_and(|i| i.available))
+    {
+        facts.executors.entry("shards".to_owned()).or_insert_with(|| kiln_ci::facts::Executor {
+            version: None,
+            details: [("hypervisor".to_owned(), "KVM".to_owned()), ("virtiofs".to_owned(), "slates".to_owned())].into(),
+        });
+    } else if !facts.os.is_empty() && facts.os != "linux" {
+        facts.executors.remove("shards");
+    }
     facts.executors.entry("host".to_owned()).or_default();
     RunnerView { name: a.name.clone(), label: a.label.clone(), labels: a.labels.clone(), pool: None, facts, caps }
 }
@@ -1789,6 +1817,7 @@ impl Dispatch {
                 noted
             }
             Msg::Cancel { run, reason } => self.cancel_run(&run, &reason).await,
+            Msg::CancelUnknown { agent, leg, attempt, fence, why } => self.cancel_unknown(&agent, &leg, attempt, fence, &why).await,
             Msg::CancelLegs { run, legs, reason, reply } => match self.cancel_legs(&run, &legs, &reason).await {
                 Ok(each) => {
                     let _ = reply.send(each);
@@ -3080,9 +3109,27 @@ impl Dispatch {
                         let msg = if self.hub.runner_wide_caps(&agent) & CAP_LEASES != 0 && fence != Fence::default() {
                             ServerMsg::Stop { grant: crate::proto::Grant::of(&leg, attempt, fence), reason }
                         } else {
-                            ServerMsg::Cancel { job: leg, reason }
+                            ServerMsg::Cancel { job: leg.clone(), reason }
                         };
-                        self.hub.command_start(&agent, &msg).await.log_when_answered(crate::hub::LOG_WITHIN);
+                        let pending = self.hub.command_start(&agent, &msg).await;
+                        // Bugbash #8: if a runner replies `Refusal::Unknown` to Cancel/Stop, it no
+                        // longer holds that leg; feed `Outcome::Cancelled` back to the scheduler so
+                        // the leg never remains stuck in `Assigned`/`Running`.
+                        if let Some(answer) = pending.at_once().cloned() {
+                            if let crate::wire::commands::Answer::Refused { code: crate::wire::channel::Refusal::Unknown, why } = answer
+                                && let Err(e) = self.cancel_unknown(&agent, &leg, attempt, fence, &why).await
+                            {
+                                tracing::warn!(leg, runner = %agent, error = %format!("{e:#}"), "reconciling Refusal::Unknown on cancel failed");
+                            }
+                        } else {
+                            let hub = Arc::clone(&self.hub);
+                            crate::rt::spawn(async move {
+                                let answer = pending.answer(crate::hub::LOG_WITHIN).await;
+                                if let crate::wire::commands::Answer::Refused { code: crate::wire::channel::Refusal::Unknown, why } = answer {
+                                    hub.ci.send(Msg::CancelUnknown { agent, leg, attempt, fence, why });
+                                }
+                            });
+                        }
                     }
                     Ok(())
                 }
@@ -4028,8 +4075,50 @@ impl Dispatch {
         self.actions(&l.run, acts).await
     }
 
+    /// Bugbash #8: reconciles a leg whose runner answered `Refusal::Unknown` to a cancel/stop
+    /// command (meaning the runner no longer holds that grant/attempt) by releasing its slot and
+    /// feeding `Input::AttemptFinished(..., Outcome::Cancelled)` back to the scheduler.
+    async fn cancel_unknown(&mut self, agent: &str, leg: &str, attempt: u32, fence: Fence, why: &str) -> anyhow::Result<()> {
+        let Some((gone, matches_current)) = self
+            .legs
+            .get(leg)
+            .map(|l| (l.gone, l.agent.as_deref() == Some(agent) && l.attempt == attempt && l.fence == fence))
+        else {
+            return Ok(());
+        };
+        if !matches_current {
+            return Ok(());
+        }
+        tracing::info!(leg, runner = agent, attempt, why, "runner answered Refusal::Unknown to cancel; transitioning leg to Cancelled (Bugbash #8)");
+        self.hub.release_slot(agent, leg);
+        if gone {
+            self.forget_gone(leg, attempt).await;
+            return Ok(());
+        }
+        if let Some(l) = self.legs.get_mut(leg) {
+            l.agent = None;
+        }
+        self.regrant(leg, None).await;
+        let end = runs::AttemptEnd {
+            conclusion: "cancelled",
+            class: None,
+            exit_code: None,
+            error: Some(format!("cancelled: runner no longer held leg ({why})")),
+            peak_rss: None,
+            cpu_seconds: None,
+        };
+        let _ = runs::attempt_finished(&self.hub, leg, attempt, (fence != Fence::default()).then_some(fence), end).await;
+        let cmds = self.sched.handle(Input::AttemptFinished { leg: leg.to_owned(), attempt, outcome: Outcome::Cancelled }, now_ms());
+        if let Some(cmds) = self.after(cmds) {
+            Box::pin(self.commands(cmds)).await;
+        }
+        Ok(())
+    }
+
     async fn cancel_run(&mut self, run: &str, reason: &str) -> anyhow::Result<()> {
-        let Some(r) = self.runs.get_mut(run) else { return Ok(()) };
+        let Some(r) = self.runs.get_mut(run) else {
+            return self.cancel_orphaned_run(run, reason).await;
+        };
         if r.held.is_some() {
             // It never started: it ends here.
             r.held = None;
@@ -4058,28 +4147,135 @@ impl Dispatch {
         Ok(())
     }
 
-    /// Some of a run's legs cancelled by their ids, the run going on (docs/ci.md W26-R21): each
-    /// one of the run that hasn't finished goes to its plan by its key, logged so a restart cancels
-    /// it again; the others say why not.
-    async fn cancel_legs(&mut self, run: &str, ids: &[String], reason: &str) -> anyhow::Result<Vec<(String, Result<(), String>)>> {
-        let (run_owned, wanted) = (run.to_owned(), ids.to_vec());
-        let rows: Vec<(String, String, String)> = self
+    /// Bugbash #11: cancels an engine run whose in-memory state is no longer held by the
+    /// dispatcher (e.g., orphaned non-terminal SQLite rows left after a restart/crash),
+    /// transitioning all non-terminal rows (`pending`/`queued`/`running`) to `cancelled` and
+    /// emitting `hub.emit_job` + `hub.emit_run`.
+    async fn cancel_orphaned_run(&mut self, run: &str, reason: &str) -> anyhow::Result<()> {
+        let run_owned = run.to_owned();
+        let (run_status, open_jobs): (Option<String>, Vec<(String, String, Option<String>)>) = self
             .hub
             .store
             .call(move |c| {
-                let mut st = c.prepare("SELECT id, key, status FROM jobs WHERE run_id = ?1 AND id IN (SELECT value FROM json_each(?2))")?;
-                let rows = st.query_map(rusqlite::params![run_owned, serde_json::to_string(&wanted).unwrap_or_default()], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+                let run_status: Option<String> = c
+                    .query_row("SELECT status FROM runs WHERE id = ?1", [&run_owned], |r| r.get(0))
+                    .optional()?;
+                let mut st = c.prepare(
+                    "SELECT id, status, agent FROM jobs WHERE run_id = ?1 AND status IN ('pending', 'queued', 'running') ORDER BY rowid",
+                )?;
+                let open_jobs = st
+                    .query_map([&run_owned], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+                    .collect::<Result<Vec<_>, _>>()?;
+                Ok((run_status, open_jobs))
+            })
+            .await?;
+
+        let run_non_terminal = run_status.as_deref().is_some_and(|s| !Status::parse(s).is_terminal());
+        if open_jobs.is_empty() && !run_non_terminal {
+            return Ok(());
+        }
+
+        for (leg_id, status, agent) in &open_jobs {
+            runs::finish_leg(&self.hub, leg_id, Status::Cancelled, "cancelled", None, Some(reason.to_owned()), None).await?;
+            if status == "running"
+                && let Some(agent) = agent
+            {
+                self.hub
+                    .command_start(agent, &ServerMsg::Cancel { job: leg_id.clone(), reason: reason.to_owned() })
+                    .await
+                    .log_when_answered(crate::hub::LOG_WITHIN);
+                self.hub.release_slot(agent, leg_id);
+            }
+            self.hub.logs.finish(leg_id);
+            self.hub.ci.drop_legs([leg_id.as_str()]);
+            self.legs.remove(leg_id);
+            self.held.remove(leg_id);
+            self.hub.emit_job(leg_id).await;
+        }
+
+        if run_non_terminal {
+            runs::finish_run(&self.hub, run, Status::Cancelled, "cancelled", Some(reason.to_owned()), false).await?;
+        }
+        self.hub.ci.drop_run(run);
+        self.hub.emit_run(run).await;
+        Ok(())
+    }
+
+    /// Bugbash #11: cancels specific orphaned non-terminal SQLite engine legs when the dispatcher
+    /// no longer holds an in-memory `RunSt` for `run`.
+    async fn cancel_orphaned_legs(
+        &mut self,
+        run: &str,
+        targets: &[(String, String, Option<String>)],
+        reason: &str,
+        each: Vec<(String, Result<(), String>)>,
+    ) -> anyhow::Result<Vec<(String, Result<(), String>)>> {
+        for (leg_id, status, agent) in targets {
+            runs::finish_leg(&self.hub, leg_id, Status::Cancelled, "cancelled", None, Some(reason.to_owned()), None).await?;
+            if status == "running"
+                && let Some(agent) = agent
+            {
+                self.hub
+                    .command_start(agent, &ServerMsg::Cancel { job: leg_id.clone(), reason: reason.to_owned() })
+                    .await
+                    .log_when_answered(crate::hub::LOG_WITHIN);
+                self.hub.release_slot(agent, leg_id);
+            }
+            self.hub.logs.finish(leg_id);
+            self.hub.ci.drop_legs([leg_id.as_str()]);
+            self.legs.remove(leg_id);
+            self.held.remove(leg_id);
+            self.hub.emit_job(leg_id).await;
+        }
+        let run_owned = run.to_owned();
+        let (run_status, remaining_open): (Option<String>, bool) = self
+            .hub
+            .store
+            .call(move |c| {
+                let run_status: Option<String> = c
+                    .query_row("SELECT status FROM runs WHERE id = ?1", [&run_owned], |r| r.get(0))
+                    .optional()?;
+                let remaining_open: bool = c.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM jobs WHERE run_id = ?1 AND status IN ('pending', 'queued', 'running'))",
+                    [&run_owned],
+                    |r| r.get(0),
+                )?;
+                Ok((run_status, remaining_open))
+            })
+            .await?;
+        if !remaining_open && run_status.as_deref().is_some_and(|s| !Status::parse(s).is_terminal()) {
+            runs::finish_run(&self.hub, run, Status::Cancelled, "cancelled", Some(reason.to_owned()), false).await?;
+            self.hub.ci.drop_run(run);
+        }
+        self.hub.emit_run(run).await;
+        Ok(each)
+    }
+
+    /// Some of a run's legs cancelled by their ids, the run going on (docs/ci.md W26-R21): each
+    /// one of the run that hasn't finished goes to its plan by its key, logged so a restart cancels
+    /// it again; orphaned non-terminal SQLite rows without in-memory state are transitioned cleanly
+    /// to `cancelled` (Bugbash #11); the others say why not.
+    async fn cancel_legs(&mut self, run: &str, ids: &[String], reason: &str) -> anyhow::Result<Vec<(String, Result<(), String>)>> {
+        let (run_owned, wanted) = (run.to_owned(), ids.to_vec());
+        let rows: Vec<(String, String, String, Option<String>)> = self
+            .hub
+            .store
+            .call(move |c| {
+                let mut st = c.prepare("SELECT id, key, status, agent FROM jobs WHERE run_id = ?1 AND id IN (SELECT value FROM json_each(?2))")?;
+                let rows = st.query_map(rusqlite::params![run_owned, serde_json::to_string(&wanted).unwrap_or_default()], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
                 Ok(rows.collect::<Result<Vec<_>, _>>()?)
             })
             .await?;
         let mut each = Vec::new();
         let mut keys = Vec::new();
+        let mut orphan_targets = Vec::new();
         for id in ids {
             match rows.iter().find(|(r, ..)| r == id) {
                 None => each.push((id.clone(), Err("not a leg of this run".to_owned()))),
-                Some((_, key, status)) if crate::store::Status::parse(status).is_terminal() => each.push((id.clone(), Err(format!("`{key}` already finished: it's {status}")))),
-                Some((_, key, _)) => {
+                Some((_, key, status, _)) if crate::store::Status::parse(status).is_terminal() => each.push((id.clone(), Err(format!("`{key}` already finished: it's {status}")))),
+                Some((_, key, status, agent)) => {
                     keys.push(key.clone());
+                    orphan_targets.push((id.clone(), status.clone(), agent.clone()));
                     each.push((id.clone(), Ok(())));
                 }
             }
@@ -4088,7 +4284,7 @@ impl Dispatch {
             return Ok(each);
         }
         let Some(r) = self.runs.get_mut(run) else {
-            return Ok(ids.iter().map(|i| (i.clone(), Err("the run isn't going: nothing of it can be cancelled".to_owned()))).collect());
+            return self.cancel_orphaned_legs(run, &orphan_targets, reason, each).await;
         };
         r.seq += 1;
         let seq = r.seq;
@@ -5799,6 +5995,279 @@ mod tests {
                 d.sched.headroom("early-hot")
             );
             assert!(!d.synthesized_headroom_sample.contains("early-hot"), "synthesized sample tracking must clear on recovery");
+
+            hub.shutdown.cancel();
+            Ok(())
+        })
+    }
+
+    /// AD-3 / W29-R30: Shards actions dispatch cleanly onto Shards-capable Linux runners without
+    /// `KCI4034`, and cleanly report capability mismatch on non-Shards hosts (e.g. macOS ARM64).
+    #[test]
+    fn ad3_shards_ci_leg_dispatches_on_shards_linux_runner_and_reports_mismatch_elsewhere() -> anyhow::Result<()> {
+        crate::rt::block_on(async {
+            let hub = crate::hub::tests::scratch_hub().await?;
+            let (wf, diags) = kiln_ci::wf::parse_workflow(
+                ".kiln/ci.yaml",
+                "on: push\njobs:\n  build:\n    runs-on: [baremetal]\n    steps:\n      - uses: acme/shards-step@v1\n",
+                kiln_ci::expr::Dialect::Kiln,
+            );
+            let wf = std::sync::Arc::new(wf.ok_or_else(|| anyhow::anyhow!("{diags:?}"))?);
+            hub.store
+                .call(|c| Ok(c.execute_batch("INSERT INTO repos (id, name, clone_url, created_at) VALUES ('r-shards', 'acme/shards', '', 0)")?))
+                .await?;
+            let repo = hub.store.repos().await?.into_iter().find(|r| r.id == "r-shards").ok_or_else(|| anyhow::anyhow!("missing repo"))?;
+
+            let mut action = kiln_ci::wire::ActionRef { repo: "acme/shards-step".into(), sha: "deadbeef".into(), ..Default::default() };
+            action.requires.push(kiln_ci::wire::SHARDS.to_owned());
+            let mut actions = std::collections::BTreeMap::new();
+            actions.insert("acme/shards-step@v1".to_owned(), action);
+
+            let mut d = dispatcher(&hub);
+            // Connect a non-Shards host (macOS ARM64).
+            let mut mac = crate::hub::tests::live_runner("mac-arm64", "macos", "aarch64");
+            mac.labels = vec!["baremetal".into()];
+            mac.slots = 4;
+            mac.facts = Some(Box::new(kiln_ci::facts::RunnerFacts {
+                os: "macos".into(),
+                arch: "aarch64".into(),
+                ..Default::default()
+            }));
+            hub.put_agent(mac);
+            d.handle(super::Msg::RunnerUp { agent: "mac-arm64".into(), running: Vec::new() }).await;
+
+            let frozen = |sha: &str| super::super::locks::Frozen {
+                version: 1,
+                repository: repo.name.clone(),
+                path: ".kiln/ci.yaml".into(),
+                commit: sha.to_owned(),
+                root_locked: false,
+                scopes: std::collections::BTreeMap::from([(
+                    format!("{}/.kiln/ci.yaml@{sha}", repo.name.to_ascii_lowercase()),
+                    super::super::locks::Scope {
+                        repository: repo.name.clone(),
+                        path: ".kiln/ci.yaml".into(),
+                        commit: sha.to_owned(),
+                        locked: false,
+                        actions: actions.clone(),
+                        execution: std::collections::BTreeMap::new(),
+                    },
+                )]),
+                files: std::collections::HashMap::new(),
+                warnings: Vec::new(),
+            };
+
+            // Start a run with only the non-Shards host connected: must fail with a clear
+            // capability mismatch (never the retired "no machine runs shards microVMs yet" KCI4034).
+            let (tx1, rx1) = crate::memory::queue::answer();
+            let start1 = super::Start {
+                repo: repo.clone(),
+                event: kiln_ci::trigger::Event { name: "push".into(), sha: "1111111".into(), git_ref: "refs/heads/main".into(), trusted: true, ..Default::default() },
+                path: ".kiln/ci.yaml".into(),
+                workflow: std::sync::Arc::clone(&wf),
+                message: "shards test".into(),
+                author: "ada".into(),
+                actions: actions.clone(),
+                inputs: serde_json::Value::Null,
+                given: super::Given { reply: Some(tx1), ..Default::default() },
+            };
+            d.start(start1, Ok(frozen("1111111"))).await?;
+            let run1 = rx1.recv().await?;
+            assert_eq!(stands(&hub, &run1).await?, stand("failed", Some("failure"), true, &["failed"]));
+            let run1_id = run1.clone();
+            let err_text: Option<String> = hub
+                .store
+                .call(move |c| Ok(c.query_row("SELECT error FROM jobs WHERE run_id = ?1 LIMIT 1", [&run1_id], |r| r.get(0))?))
+                .await?;
+            let err_msg = err_text.unwrap_or_default();
+            assert!(!err_msg.contains("KCI4034"), "retired KCI4034 must not be emitted: {err_msg}");
+            assert!(err_msg.contains("executors has shards"), "expected clear capability mismatch: {err_msg}");
+
+            // Now connect a Shards-capable Linux amd64 runner (`virt.microvm = true`).
+            let mut linux = crate::hub::tests::live_runner("linux-shards", "linux", "x86_64");
+            linux.labels = vec!["baremetal".into()];
+            linux.slots = 4;
+            linux.facts = Some(Box::new(kiln_ci::facts::RunnerFacts {
+                os: "linux".into(),
+                arch: "x86_64".into(),
+                virt: kiln_ci::facts::Virt { kvm: true, microvm: true, ..Default::default() },
+                ..Default::default()
+            }));
+            let view = super::runner_view(&hub, &linux);
+            assert!(view.facts.executors.contains_key("shards"), "Shards-capable Linux runner must advertise shards executor");
+            hub.put_agent(linux);
+            d.handle(super::Msg::RunnerUp { agent: "linux-shards".into(), running: Vec::new() }).await;
+
+            // Start a second run: must pass microvm_unrunnable without KCI4034 and dispatch cleanly!
+            let (tx2, rx2) = crate::memory::queue::answer();
+            let frozen2 = frozen("2222222");
+            let start2 = super::Start {
+                repo,
+                event: kiln_ci::trigger::Event { name: "push".into(), sha: "2222222".into(), git_ref: "refs/heads/main".into(), trusted: true, ..Default::default() },
+                path: ".kiln/ci.yaml".into(),
+                workflow: wf,
+                message: "shards test 2".into(),
+                author: "ada".into(),
+                actions,
+                inputs: serde_json::Value::Null,
+                given: super::Given { reply: Some(tx2), ..Default::default() },
+            };
+            d.start(start2, Ok(frozen2)).await?;
+            let run2 = rx2.recv().await?;
+            let (status, conclusion, done, leg_statuses) = stands(&hub, &run2).await?;
+            assert!(!done, "Shards leg must dispatch rather than failing at queue time: ({status}, {conclusion:?}, {leg_statuses:?})");
+            assert_ne!(status, "failed", "Shards leg must not fail with KCI4034");
+            assert!(d.legs.values().any(|l| l.run == run2), "Shards leg must be tracked by dispatcher");
+
+            hub.shutdown.cancel();
+            Ok(())
+        })
+    }
+
+    /// Bugbash #8: when a runner answers `Refusal::Unknown` to `Command::Cancel` (no longer holds
+    /// the leg), the dispatcher feeds `Input::AttemptFinished(..., Outcome::Cancelled)` back to the
+    /// scheduler instead of leaving the leg stuck in `Assigned`/`Running`.
+    #[test]
+    fn bb08_cancel_refusal_unknown_transitions_leg_to_cancelled() -> anyhow::Result<()> {
+        use kiln_ci::sched::Fence;
+        crate::rt::block_on(async {
+            let hub = crate::hub::tests::scratch_hub().await?;
+            let (repo, model) = workflow_in(&hub, "on: push\njobs:\n  build:\n    runs-on: linux\n    steps:\n      - run: echo hi\n").await?;
+            made(&hub, &repo, &model, "R-BB8").await?;
+            let mut d = dispatcher(&hub);
+
+            // Restore the run so its leg is queued, then register a Linux runner so it's assigned.
+            let mut linux = crate::hub::tests::live_runner("runner-bb8", "linux", "x86_64");
+            linux.labels = vec!["linux".into()];
+            linux.slots = 2;
+            linux.facts = Some(Box::new(kiln_ci::facts::RunnerFacts {
+                os: "linux".into(),
+                arch: "x86_64".into(),
+                ..Default::default()
+            }));
+            hub.put_agent(linux);
+            d.handle(super::Msg::RunnerUp { agent: "runner-bb8".into(), running: Vec::new() }).await;
+            d.restore().await?;
+
+            // Simulate the leg actively assigned on `runner-bb8` under fence (epoch=1, n=7).
+            let leg_id = d.legs.keys().next().cloned().ok_or_else(|| anyhow::anyhow!("no leg created"))?;
+            let fence = Fence { epoch: 1, n: 7 };
+            let route = kiln_ci::sched::routing::LegRoute { labels: vec!["linux".into()], ..Default::default() };
+            let li = kiln_ci::sched::LegIn { id: leg_id.clone(), run: "R-BB8".into(), repo: "acme/x".into(), route, ..Default::default() };
+            d.sched.handle(kiln_ci::sched::Input::LegRunning { leg: Box::new(li), runner: "runner-bb8".into(), attempt: 1, fence }, super::now_ms());
+            if let Some(l) = d.legs.get_mut(&leg_id) {
+                l.agent = Some("runner-bb8".into());
+                l.attempt = 1;
+                l.fence = fence;
+            }
+            hub.ci.grant(&leg_id, Some(("runner-bb8".into(), 1, fence)));
+            hub.change_agent("runner-bb8", |a| {
+                a.running.push(leg_id.clone());
+                a.busy = 1;
+            });
+
+            // Cancel the run: scheduler marks leg Cancelling and emits Command::Cancel; leg stays live
+            // awaiting runner confirmation.
+            d.handle(super::Msg::Cancel { run: "R-BB8".into(), reason: "user cancel".into() }).await;
+            assert!(d.legs.contains_key(&leg_id), "leg awaits runner confirmation after Cancel");
+
+            // Stale CancelUnknown with mismatched attempt/fence is safely ignored.
+            d.handle(super::Msg::CancelUnknown {
+                agent: "runner-bb8".into(),
+                leg: leg_id.clone(),
+                attempt: 99,
+                fence,
+                why: "stale".into(),
+            })
+            .await;
+            assert!(d.legs.contains_key(&leg_id), "mismatched attempt must not cancel active grant");
+
+            // Matching Refusal::Unknown from runner immediately feeds AttemptFinished(Cancelled) ->
+            // settles both leg and run to `cancelled` and releases the runner's slot!
+            d.handle(super::Msg::CancelUnknown {
+                agent: "runner-bb8".into(),
+                leg: leg_id.clone(),
+                attempt: 1,
+                fence,
+                why: "no such grant".into(),
+            })
+            .await;
+            assert!(!d.legs.contains_key(&leg_id), "leg must settle out of dispatcher after Refusal::Unknown");
+            assert_eq!(stands(&hub, "R-BB8").await?, stand("cancelled", Some("cancelled"), true, &["cancelled"]));
+            assert_eq!(hub.agents.load().get("runner-bb8").map(|a| a.busy), Some(0), "runner slot released");
+
+            hub.shutdown.cancel();
+            Ok(())
+        })
+    }
+
+    /// Bugbash #11: cancelling an orphaned run (`Msg::Cancel`) or orphaned legs (`Msg::CancelLegs`)
+    /// whose in-memory state is no longer held by the dispatcher cleanly transitions non-terminal
+    /// SQLite engine rows (`pending`/`queued`/`running`) to `cancelled` and emits `job` + `run` WS
+    /// events instead of silently ignoring or erroring.
+    #[test]
+    fn bb11_orphaned_non_terminal_engine_rows_cancel_cleanly_with_ws_events() -> anyhow::Result<()> {
+        crate::rt::block_on(async {
+            let hub = crate::hub::tests::scratch_hub().await?;
+            let (repo, model) = workflow_in(&hub, "on: push\njobs:\n  a:\n    runs-on: linux\n    steps:\n      - run: echo a\n  b:\n    runs-on: linux\n    steps:\n      - run: echo b\n").await?;
+
+            // Orphaned run #1: present in SQLite (runs + ci_plans + pending/queued/running jobs),
+            // completely absent from `d.runs`.
+            made(&hub, &repo, &model, "ORPHAN-RUN-1").await?;
+            hub.store
+                .call(|c| {
+                    c.execute_batch(
+                        "INSERT INTO jobs (id, run_id, key, display, status, labels, needs, spec, attempt, queued_at, run_attempt) VALUES
+                           ('leg-o1-p', 'ORPHAN-RUN-1', 'a', 'a', 'pending', '[]', '[]', '{}', 1, 1, 1),
+                           ('leg-o1-q', 'ORPHAN-RUN-1', 'b', 'b', 'queued', '[]', '[]', '{}', 1, 1, 1),
+                           ('leg-o1-r', 'ORPHAN-RUN-1', 'c', 'c', 'running', '[]', '[]', '{}', 1, 1, 1);
+                         UPDATE runs SET status = 'running' WHERE id = 'ORPHAN-RUN-1';",
+                    )?;
+                    Ok(())
+                })
+                .await?;
+
+            let mut d = dispatcher(&hub);
+            assert!(!d.runs.contains_key("ORPHAN-RUN-1"), "no in-memory RunSt for orphaned run");
+            let from1 = hub.feed.head();
+            d.handle(super::Msg::Cancel { run: "ORPHAN-RUN-1".into(), reason: "orphan cleanup".into() }).await;
+
+            assert_eq!(stands(&hub, "ORPHAN-RUN-1").await?, stand("cancelled", Some("cancelled"), true, &["cancelled", "cancelled", "cancelled"]));
+            let emitted1: Vec<String> = hub.feed.kept().into_iter().filter(|f| f.seq > from1).map(|f| f.text.to_string()).collect();
+            for leg in ["leg-o1-p", "leg-o1-q", "leg-o1-r"] {
+                assert!(emitted1.iter().any(|t| t.contains("\"type\":\"job\"") && t.contains(leg)), "missing WS job event for {leg}: {emitted1:?}");
+            }
+            assert!(emitted1.iter().any(|t| t.contains("\"type\":\"run\"") && t.contains("ORPHAN-RUN-1")), "missing WS run event: {emitted1:?}");
+
+            // Orphaned run #2: test `Msg::CancelLegs` on orphaned SQLite engine legs.
+            made(&hub, &repo, &model, "ORPHAN-RUN-2").await?;
+            hub.store
+                .call(|c| {
+                    c.execute_batch(
+                        "INSERT INTO jobs (id, run_id, key, display, status, labels, needs, spec, attempt, queued_at, run_attempt) VALUES
+                           ('leg-o2-1', 'ORPHAN-RUN-2', 'a', 'a', 'queued', '[]', '[]', '{}', 1, 1, 1),
+                           ('leg-o2-2', 'ORPHAN-RUN-2', 'b', 'b', 'succeeded', '[]', '[]', '{}', 1, 1, 1);
+                         UPDATE runs SET status = 'running' WHERE id = 'ORPHAN-RUN-2';",
+                    )?;
+                    Ok(())
+                })
+                .await?;
+            let from2 = hub.feed.head();
+            let (tx, rx) = hyper_rt::sync::oneshot().map_err(|e| anyhow::anyhow!("{e}"))?;
+            d.handle(super::Msg::CancelLegs {
+                run: "ORPHAN-RUN-2".into(),
+                legs: vec!["leg-o2-1".into(), "leg-o2-2".into()],
+                reason: "cancel orphaned leg".into(),
+                reply: tx,
+            })
+            .await;
+            let results = rx.await.map_err(|_| anyhow::anyhow!("no reply"))?;
+            assert_eq!(results.first().map(|(id, r)| (id.as_str(), r.is_ok())), Some(("leg-o2-1", true)), "orphaned non-terminal leg must cancel cleanly: {results:?}");
+            assert_eq!(results.get(1).map(|(id, r)| (id.as_str(), r.is_err())), Some(("leg-o2-2", true)), "already-finished leg still reports terminal");
+            assert_eq!(stands(&hub, "ORPHAN-RUN-2").await?, stand("cancelled", Some("cancelled"), true, &["cancelled", "succeeded"]));
+            let emitted2: Vec<String> = hub.feed.kept().into_iter().filter(|f| f.seq > from2).map(|f| f.text.to_string()).collect();
+            assert!(emitted2.iter().any(|t| t.contains("\"type\":\"job\"") && t.contains("leg-o2-1")), "missing WS job event: {emitted2:?}");
+            assert!(emitted2.iter().any(|t| t.contains("\"type\":\"run\"") && t.contains("ORPHAN-RUN-2")), "missing WS run event: {emitted2:?}");
 
             hub.shutdown.cancel();
             Ok(())
