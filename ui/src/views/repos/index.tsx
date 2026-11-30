@@ -12,6 +12,7 @@ import * as React from "react";
 import { Link, useSearchParams } from "@/lib/router";
 import { AlertTriangle, ArrowUpRight, FolderSync, HardDriveDownload, Play, Plus, RefreshCw, ScanSearch, GitBranch, Trash2 } from "lucide-react";
 import { WatchedBy } from "@/views/attach/here";
+import { ci } from "@/api/ci";
 import { api } from "@/api/client";
 import type { PlaceMachine, PlacesView, PlaceTask, Repo, SyncView } from "@/api/types";
 import { Button } from "@/components/ui/button";
@@ -29,7 +30,7 @@ import { errorMessage, useLocalStorage } from "@/lib/hooks";
 import { invalidate } from "@/lib/resource";
 import { RelTime } from "../shared";
 import { DOT, NewRepo, RepoBlock } from "../sync";
-import { AddRepoForm, DeleteRepo, type Notice, RunForm } from "./forms";
+import { AddRepoForm, DeleteRepo, inferredRepoSpec, InitCiForm, type Notice, RunForm } from "./forms";
 import { DEFAULT_VIEW, type Entry, type ListView, SORTS, type SortId, browseUrl, dimsOf, entriesOf, facetsOf, isActive, isFiltered, machinesOf, matches, sortEntries, tildeOf } from "./model";
 import { PlaceList, TaskList, taskLine } from "./places";
 import { PutForm, type PutMode } from "./put";
@@ -46,7 +47,7 @@ export const syncRes: Res<SyncView> = { key: "sync", fetch: (s) => api.sync(s), 
 export const placesRes: Res<PlacesView> = { key: "places", fetch: (s) => api.places(s), opts: { pollMs: 15_000, on: ["places"] } };
 
 /** What is open under a repository's row. */
-type Panel = { key: string; what: "details" | PutMode | "run" | "delete" };
+type Panel = { key: string; what: "details" | PutMode | "run" | "init" | "delete" };
 
 /** Machines shown in a row before "+N". */
 const CHIPS = 3;
@@ -171,6 +172,37 @@ function ReposBody() {
     }
   });
 
+  // 1-click registration (+ optional Initialize CI) for discovered local repos (Bugbash #4).
+  const [registerLocal, registering] = useActions(async (_: string, entry: Entry, initAfter: boolean) => {
+    setNotice(null);
+    let added: Repo;
+    try {
+      added = await api.addRepo(inferredRepoSpec(entry));
+    } catch (err) {
+      setNotice({ tone: "fail", text: `Could not register ${entry.name}: ${errorMessage(err)}` });
+      return;
+    }
+    const freshPlaces = await api.places().catch(() => null);
+    repos.setData((l) => [...l.filter((x) => x.id !== added.id), added]);
+    if (freshPlaces) places.setData(() => freshPlaces);
+    else places.reload();
+    invalidate("repos/");
+    const nextKey = freshPlaces?.repos.find((x) => x.built === added.id)?.key ?? `built:${added.id}`;
+    if (initAfter) {
+      try {
+        const res = await ci.initRepo(added.name, { branch: added.branches[0] });
+        invalidate(`ci-workflows/${added.name}`);
+        invalidate("ship/pipelines");
+        setNotice({ tone: "ok", text: `Registered ${added.name} and initialized CI (${res.path}).` });
+      } catch (err) {
+        setNotice({ tone: "fail", text: `Registered ${added.name} for CI, but Initialize CI failed: ${errorMessage(err)}` });
+      }
+    } else {
+      setNotice({ tone: "ok", text: `Registered ${added.name} for CI.` });
+    }
+    setOpen({ key: nextKey, what: "details" });
+  });
+
   const started = (tasks: PlaceTask[], e: Entry) => {
     const first = tasks[0];
     if (first) setNotice({ tone: "ok", text: `${taskLine(first)}${tasks.length > 1 ? ` and ${tasks.length - 1} more` : ""}: under way for ${e.name}.` });
@@ -207,6 +239,7 @@ function ReposBody() {
         <AddRepoForm
           onAdded={(r) => {
             repos.setData((l) => [...l, r]);
+            invalidate("repos/");
             set({ add: null });
             setNotice({ tone: "ok", text: `${r.name} added; its first poll is on its way.` });
             places.reload();
@@ -295,10 +328,12 @@ function ReposBody() {
                   machines={machines}
                   open={open?.key === e.key ? open.what : null}
                   polling={e.built ? polling(e.built.id) : false}
+                  registering={registering(`${e.key}:false`) || registering(`${e.key}:true`)}
                   onToggle={(what) => toggle(e.key, what)}
                   onPoll={() => {
                     if (e.built) poll(e.built.id, e.built);
                   }}
+                  onRegister={() => registerLocal(`${e.key}:false`, e, false)}
                 >
                   {open?.key === e.key && (
                     <Details
@@ -306,12 +341,15 @@ function ReposBody() {
                       machines={machines}
                       machineNames={machineNames}
                       panel={open.what}
+                      registering={(initAfter) => registering(`${e.key}:${initAfter}`)}
+                      onRegister={(initAfter) => registerLocal(`${e.key}:${initAfter}`, e, initAfter)}
                       onPanel={(what) => setOpen({ key: e.key, what })}
                       onClose={() => setOpen(null)}
                       onStarted={(t) => started(t, e)}
                       onNotice={setNotice}
                       onDeleted={() => {
                         repos.setData((l) => l.filter((x) => x.id !== e.built?.id));
+                        invalidate("repos/");
                         setOpen(null);
                         setNotice({ tone: "ok", text: `${e.name} deleted.` });
                         places.reload();
@@ -407,16 +445,20 @@ function Row({
   machines,
   open,
   polling,
+  registering,
   onToggle,
   onPoll,
+  onRegister,
   children,
 }: {
   entry: Entry;
   machines: Map<string, PlaceMachine>;
   open: Panel["what"] | null;
   polling: boolean;
+  registering: boolean;
   onToggle: (what: Panel["what"]) => void;
   onPoll: () => void;
+  onRegister: () => void;
   children: React.ReactNode;
 }) {
   useLabels();
@@ -505,9 +547,23 @@ function Row({
               </Tip>
             )}
             {r && (
-              <Tip content="Start a run">
-                <button className="icon-btn" data-variant="bare" data-size="sm" aria-label={`Start a run of ${r.name}`} aria-expanded={open === "run"} onClick={() => onToggle("run")}>
+              <Tip content="Run workflow">
+                <button className="icon-btn" data-variant="bare" data-size="sm" aria-label={`Run workflow of ${r.name}`} aria-expanded={open === "run"} onClick={() => onToggle("run")}>
                   <Play size={14} />
+                </button>
+              </Tip>
+            )}
+            {r && (
+              <Tip content="Initialize CI">
+                <button className="icon-btn" data-variant="bare" data-size="sm" aria-label={`Initialize CI for ${r.name}`} aria-expanded={open === "init"} onClick={() => onToggle("init")}>
+                  <Plus size={14} />
+                </button>
+              </Tip>
+            )}
+            {!r && (
+              <Tip content="Register for CI">
+                <button className="icon-btn" data-variant="bare" data-size="sm" aria-label={`Register ${e.name} for CI`} {...sendingProps(registering)} onClick={onRegister}>
+                  <Plus size={14} />
                 </button>
               </Tip>
             )}
@@ -555,6 +611,8 @@ function Details({
   machines,
   machineNames,
   panel,
+  registering,
+  onRegister,
   onPanel,
   onClose,
   onStarted,
@@ -568,6 +626,8 @@ function Details({
   machines: Map<string, PlaceMachine>;
   machineNames: string[];
   panel: Panel["what"];
+  registering: (initAfter: boolean) => boolean;
+  onRegister: (initAfter: boolean) => void;
   onPanel: (what: Panel["what"]) => void;
   onClose: () => void;
   onStarted: (tasks: PlaceTask[]) => void;
@@ -588,6 +648,28 @@ function Details({
           <p className="repo-details-origin">{e.origin ?? (e.key.startsWith("here:") ? "no remote: it is on one machine alone" : e.key)}</p>
         </div>
         <div className="repo-actions">
+          {r ? (
+            <>
+              <Button size="xs" variant="primary" aria-pressed={panel === "run"} onClick={() => onPanel(panel === "run" ? "details" : "run")}>
+                <Play /> Run workflow
+              </Button>
+              <Button size="xs" variant="secondary" aria-pressed={panel === "init"} onClick={() => onPanel(panel === "init" ? "details" : "init")}>
+                <Plus /> Initialize CI
+              </Button>
+              <Button size="xs" variant="secondary" asChild>
+                <Link to={`/workflows?repo=${encodeURIComponent(r.name)}`}>Workflows</Link>
+              </Button>
+            </>
+          ) : (
+            <>
+              <Button size="xs" variant="primary" pending={registering(true)} disabled={registering(false)} onClick={() => onRegister(true)}>
+                <Plus /> Register &amp; Initialize CI
+              </Button>
+              <Button size="xs" variant="secondary" pending={registering(false)} disabled={registering(true)} onClick={() => onRegister(false)}>
+                <Plus /> Register for CI
+              </Button>
+            </>
+          )}
           <Button size="xs" variant="secondary" aria-pressed={panel === "clone"} title="Clone it to machines" onClick={() => onPanel(panel === "clone" ? "details" : "clone")}>
             Clone
           </Button>
@@ -606,8 +688,17 @@ function Details({
           </Button>
         </div>
       </div>
+      {!r && (
+        <div className="flex flex-wrap items-center justify-between gap-3 rounded-md border border-white/10 bg-[#0b0c0e] px-3.5 py-2.5">
+          <p className="text-[12.5px] text-[#aab3c1]">
+            Discovered on your machines and not yet registered for CI. Register it in one click as <span className="font-mono text-[#e4e5e7]">{inferredRepoSpec(e).name}</span> to run workflows or
+            scaffold <span className="font-mono text-[#e4e5e7]">.kiln/ci.yaml</span>.
+          </p>
+        </div>
+      )}
       {(panel === "clone" || panel === "sync") && <PutForm key={panel} entry={e} machines={[...machines.values()]} mode={panel} onStarted={onStarted} onCancel={() => onPanel("details")} />}
-      {panel === "run" && r && <RunForm repo={r} onCancel={() => onPanel("details")} onNotice={onNotice} />}
+      {panel === "run" && r && <RunForm repo={r} onCancel={() => onPanel("details")} onNotice={onNotice} onInit={() => onPanel("init")} />}
+      {panel === "init" && r && <InitCiForm repo={r} onCancel={() => onPanel("details")} onNotice={onNotice} onRun={() => onPanel("run")} />}
       {panel === "delete" && r && <DeleteRepo repo={r} onCancel={() => onPanel("details")} onDeleted={onDeleted} />}
       <TaskList tasks={e.tasks} machines={machines} onChange={onChange} />
       {r && <WatchedBy on={`repo:${r.name}`} watches={(on) => on === `repo:${r.name}` || on.startsWith(`workflow:${r.name}:`) || on.startsWith(`environment:${r.name}:`)} />}

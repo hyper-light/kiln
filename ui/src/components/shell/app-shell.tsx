@@ -42,6 +42,7 @@ export const NAV: { to: string; label: string; end?: boolean; also?: readonly st
   { to: "/", label: "Overview", end: true },
   // Ship where Runs and Deployments were: their pages are its views, and keep their addresses.
   { to: "/ship", label: "Ship", also: ["/runs", "/deployments"] },
+  { to: "/workflows", label: "Workflows" },
   { to: "/repos", label: "Repos" },
   { to: "/runners", label: "Runners" },
   { to: "/agents", label: "Agents" },

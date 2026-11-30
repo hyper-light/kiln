@@ -84,6 +84,12 @@ export default function LogViewer({
       let gotAny = false;
       let growRaf = 0;
       const subs: { dispose(): void }[] = [];
+      setEnded(false);
+      setFollow(true);
+      followRef.current = true;
+      setMatches(null);
+      setRows(MIN_ROWS);
+      if (!bare) setBytes(0);
 
       // The box grows with the log up to MAX_ROWS (the observer below fits the terminal to it).
       const grow = (k: KilnTerminal) => {
@@ -127,8 +133,9 @@ export default function LogViewer({
         );
 
         const put = (data: Uint8Array | string) => {
-          total += typeof data === "string" ? data.length : data.byteLength;
-          gotAny = true;
+          const len = typeof data === "string" ? data.length : data.byteLength;
+          total += len;
+          if (len > 0) gotAny = true;
           k.term.write(data, () => grow(k));
           if (!bare) setBytes(total);
         };
@@ -264,7 +271,8 @@ export default function LogViewer({
             .jobLogs(jobId, stepN)
             .then((text) => {
               if (disposed || gotAny) return;
-              write(text);
+              if (text) write(text);
+              else k.term.write("\x1b[38;2;151;153;159m(no output)\x1b[0m");
               setEnded(true);
             })
             .catch(() => {

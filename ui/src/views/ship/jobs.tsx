@@ -16,6 +16,7 @@ import { labelOf, useLabels } from "@/lib/data";
 import { formatDuration } from "@/lib/format";
 import { errorMessage, useMediaQuery } from "@/lib/hooks";
 import { useSuspenseResource } from "@/lib/resource";
+import { Link } from "@/lib/router";
 import { SectionHead } from "./head";
 
 /** The cards: the journey's six stages after Review (Review is Files' to show). */
@@ -220,6 +221,14 @@ export function JobsPane({ commit, output }: { commit: ShipCommit; output: (pick
       <SectionHead label="Jobs" />
       <div className="jp">
         {strip(true)}
+        {lanes.length === 0 && (
+          <p className="px-4 py-3 font-mono text-[12px] text-[#8c8f98]">
+            No CI jobs recorded for this commit yet.{" "}
+            <Link to={`/workflows?repo=${encodeURIComponent(commit.repo)}&ref=${encodeURIComponent(commit.branch)}`} className="text-link">
+              Run workflow
+            </Link>
+          </p>
+        )}
         <div className="jp-body">
           <ol className="jp-list" aria-label="Jobs by stage">
             {stations.map((g) => (

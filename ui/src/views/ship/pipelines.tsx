@@ -10,7 +10,7 @@
 import * as React from "react";
 import { ChevronDown, FileText, Minus, Plus, Tag } from "lucide-react";
 import { ci, type CiDiagnostic, type CiPreview, type CiSchedule } from "@/api/ci";
-import { ApiError } from "@/api/client";
+import { api, ApiError } from "@/api/client";
 import {
   shipApi,
   type ShipPipelineAct,
@@ -26,11 +26,14 @@ import {
 } from "@/api/ship";
 import type { Diagnostic } from "@/components/code/editor";
 import { Toks } from "@/components/code/highlighted";
+import { Button } from "@/components/ui/button";
 import { FacetBox, type Chosen } from "@/components/ui/facet-box";
 import { Loadable, Loading } from "@/components/ui/loading";
-import { EmptyState, PageIntro } from "@/components/ui/misc";
+import { EmptyState, PageIntro, SelectField } from "@/components/ui/misc";
 import { JourneyStrip, StatusGlyph } from "@/components/ui/status-glyph";
 import { GLYPHS, PIPELINE_STAGES, type GlyphState, type Pip } from "@/components/ui/status-glyph-spec";
+import { toast } from "@/components/ui/toast";
+import { useAction, useActions } from "@/lib/action";
 import { errorMessage, useMediaQuery } from "@/lib/hooks";
 import { changesIn, lineDiff } from "@/lib/line-diff";
 import { jobsOf, planDiff, planLines, whereWords, type PlanDiff, type PlanJob, type PlanLine } from "@/lib/plan-diff";
@@ -73,6 +76,25 @@ const DIALECT_WORD: Record<string, string> = { gha: "GitHub's", kiln: "kiln's", 
 
 /** A code workflow (W29-R27): `.kiln/<name>.ts` or `.js`, the workflow its program makes. */
 const isCode = (path: string) => /^\.kiln\/[^/]+\.(ts|js)$/.test(path);
+
+/**
+ * Build the `POST /api/ship/pipelines` body for `verb: "run"` with an explicit `run_draft` boolean
+ * (Bugbash #9): `false` when triggering a published workflow (preventing silent draft shadowing),
+ * and `true` (with `draft`) only when explicitly running a draft.
+ */
+export function pipelineRunAct(opts: { repo: string; path: string; draftId?: string | null; event?: string | null; inputs?: Record<string, unknown>; ref?: string }): ShipPipelineAct {
+  const isDraft = Boolean(opts.draftId);
+  return {
+    repo: opts.repo,
+    path: opts.path,
+    verb: "run",
+    run_draft: isDraft,
+    ...(opts.draftId ? { draft: opts.draftId } : {}),
+    ...(isDraft && opts.event ? { event: opts.event } : {}),
+    ...(opts.inputs && Object.keys(opts.inputs).length ? { inputs: opts.inputs } : {}),
+    ...(!isDraft && opts.ref ? { ref: opts.ref } : {}),
+  };
+}
 
 export default function ShipPipelinesPage() {
   return (
@@ -135,6 +157,23 @@ function PipelinesList() {
   const isOpen = (p: ShipPipelineRepo, r: ShipPipelineRow) => openRepo === p.repo && openPath === r.path && (openDraft ?? null) === (r.draft?.id ?? null);
   const open = (p: ShipPipelineRepo, r: ShipPipelineRow | null, o: boolean) =>
     set(o && r ? { repo: p.repo, path: r.path, draft: r.draft?.id ?? null, new: null } : o ? { repo: p.repo, path: null, draft: null, new: "1" } : { repo: null, path: null, draft: null, new: null });
+  const [initRepo, initializing] = useActions(async (_key: string, repoName: string) => {
+    const res = await ci.initRepo(repoName);
+    toast({ title: `Initialized CI for ${repoName}`, description: `Created ${res.path}`, tone: "info" });
+    invalidate(`ci-workflows/${repoName}`);
+    invalidate("ship/pipelines");
+  }, "Initialize CI failed");
+  const [quickRun, running] = useActions(async (_key: string, p: ShipPipelineRepo, r: ShipPipelineRow) => {
+    try {
+      await shipApi.pipelinesAct(pipelineRunAct({ repo: p.repo, path: r.path, draftId: r.draft?.id ?? null, ref: r.ref }));
+      toast({ title: `Started ${r.name}`, description: `${p.repo} · ${r.draft ? "draft" : r.ref}`, tone: "info" });
+      invalidate("ship/");
+      invalidate("runs/");
+    } catch (e) {
+      open(p, r, true);
+      throw e;
+    }
+  }, "Could not run workflow");
   return (
     <>
       <FacetBox
@@ -153,21 +192,73 @@ function PipelinesList() {
             <React.Fragment key={p.repo}>
               <li className="dp-proj">
                 <span>{p.repo}</span>
-                <span data-needs={p.needs || undefined}>{p.say}</span>
+                <span className="inline-flex items-center gap-3" data-needs={p.needs || undefined}>
+                  <span>{p.say}</span>
+                  <Button size="xs" variant="ghost" pending={initializing(p.repo)} onClick={() => initRepo(p.repo, p.repo)}>
+                    <Plus /> Initialize CI
+                  </Button>
+                </span>
               </li>
               {p.rows.map((r) => (
-                <PipelineRow key={rowKey(r)} repo={p} row={r} open={isOpen(p, r)} landed={landed === `${p.repo}:${r.path}`} onOpen={(o) => open(p, r, o)} />
+                <PipelineRow
+                  key={rowKey(r)}
+                  repo={p}
+                  row={r}
+                  open={isOpen(p, r)}
+                  landed={landed === `${p.repo}:${r.path}`}
+                  running={running(rowKey(r))}
+                  onRun={() => quickRun(rowKey(r), p, r)}
+                  onOpen={(o) => open(p, r, o)}
+                />
               ))}
               <NewRow repo={p} open={openRepo === p.repo && params.get("new") === "1"} onOpen={(o) => open(p, null, o)} />
             </React.Fragment>
           ))}
         </ul>
       ) : (
-        <EmptyState title={pairs.length ? "No workflow or action is one of those" : "No repository you may read has a workflow or action yet"}>
-          {pairs.length ? "Find by another repository, name, kind or stand." : "A workflow is a file in .github/workflows or .kiln; an action a folder with its action.yml."}
+        <EmptyState
+          title={pairs.length ? "No workflow or action is one of those" : "No repository you may read has a workflow or action yet"}
+          action={
+            pairs.length ? undefined : (
+              <Loadable label="repositories" fallback={null}>
+                <EmptyInitBar />
+              </Loadable>
+            )
+          }
+        >
+          {pairs.length ? "Find by another repository, name, kind or stand." : "A workflow is a file in .github/workflows or .kiln; initialize CI on a repository below to scaffold one."}
         </EmptyState>
       )}
     </>
+  );
+}
+
+/** Inline Initialize CI bar shown when no workflows exist yet on `/ship/pipelines` (Bugbash #4). */
+function EmptyInitBar() {
+  const repos = useSuspenseResource("repos", (s) => api.repos(s), { pollMs: 30_000 }).data;
+  const [selected, setSelected] = React.useState(repos[0]?.name ?? "");
+  const repo = selected || repos[0]?.name || "";
+  const [init, initializing] = useAction(async () => {
+    if (!repo) return;
+    const res = await ci.initRepo(repo);
+    toast({ title: `Initialized CI for ${repo}`, description: `Created ${res.path}`, tone: "info" });
+    invalidate(`ci-workflows/${repo}`);
+    invalidate("ship/pipelines");
+  }, "Initialize CI failed");
+  if (repos.length === 0) {
+    return (
+      <Button asChild size="sm" variant="secondary">
+        <Link to="/repos">Add a repository</Link>
+      </Button>
+    );
+  }
+  return (
+    <div className="flex flex-wrap items-end justify-center gap-2">
+      <SelectField label="Repository" hideLabel value={repo} onChange={setSelected} options={repos.map((r) => ({ value: r.name, label: r.name }))} className="w-56 text-left" />
+      <Button size="sm" variant="primary" pending={initializing} disabled={!repo} onClick={init}>
+        <Plus /> Initialize CI
+      </Button>
+    </div>
   );
 }
 
@@ -211,11 +302,33 @@ export function DraftMark() {
   );
 }
 
-/** A workflow or action as Ship's row: its name, its stand and line, its pips, who changed it and when, where it is. No buttons but to open it. */
-function PipelineRow({ repo, row, open, landed, onOpen }: { repo: ShipPipelineRepo; row: ShipPipelineRow; open: boolean; landed: boolean; onOpen: (open: boolean) => void }) {
+/** Whether a Ship Pipelines row can be run directly (W29-R14: published reusable workflows are only called by others). */
+export function isPipelineRunnable(row: Pick<ShipPipelineRow, "kind" | "draft">): boolean {
+  return row.kind === "workflow" || (row.kind === "reusable" && Boolean(row.draft));
+}
+
+/** A workflow or action as Ship's row: its name, its stand and line, its pips, who changed it and when, where it is, plus direct Run workflow for runnable workflows. */
+export function PipelineRow({
+  repo,
+  row,
+  open,
+  landed,
+  running,
+  onRun,
+  onOpen,
+}: {
+  repo: ShipPipelineRepo;
+  row: ShipPipelineRow;
+  open: boolean;
+  landed: boolean;
+  running: boolean;
+  onRun: () => void;
+  onOpen: (open: boolean) => void;
+}) {
   // Typed in and not saved: the row says so, as a draft does (W29-R10's Not saved), with how much it changes and its plan once checked (pl-3).
   const [notSaved, setNotSaved] = React.useState(() => unsaved.has(row.key) || unsaved.has(overlayKey(row.key)));
   const [typedLine, setTypedLine] = React.useState<string | null>(null);
+  const runnable = isPipelineRunnable(row);
   return (
     <li className="ship-row dp-row ppl-row" data-stand={row.stand} data-key={row.key} ref={landed ? intoView : undefined}>
       <div className="ship-r">
@@ -252,7 +365,13 @@ function PipelineRow({ repo, row, open, landed, onOpen }: { repo: ShipPipelineRe
             <span className="ship-sha">{row.commit.slice(0, 7)}</span>
           </span>
         </span>
-        <span className="ship-acts" aria-hidden="true" />
+        <span className="ship-acts" aria-hidden={!runnable || undefined}>
+          {runnable ? (
+            <Button size="xs" variant="secondary" pending={running} aria-label={`Run workflow ${row.name}`} onClick={onRun}>
+              Run
+            </Button>
+          ) : null}
+        </span>
         <button type="button" className="ship-go" aria-expanded={open} aria-label={`${open ? "Close" : "Open"} ${row.name}`} onClick={() => onOpen(!open)}>
           <ChevronDown size={16} />
         </button>
@@ -1038,11 +1157,11 @@ function PipelinePane({ repo, row, onChanged, onLine }: { repo: ShipPipelineRepo
   )
     .filter(Boolean)
     .join(" · ");
-  const act = async (body: Omit<ShipPipelineAct, "repo" | "path">, done: React.ReactNode): Promise<boolean> => {
+  const act = async (body: Omit<ShipPipelineAct, "repo" | "path"> & Partial<Pick<ShipPipelineAct, "repo" | "path">>, done: React.ReactNode): Promise<boolean> => {
     setBusy(true);
     setRelease(null);
     try {
-      await shipApi.pipelinesAct({ repo: repo.repo, path: h.path, ...body });
+      await shipApi.pipelinesAct({ ...body, repo: body.repo ?? repo.repo, path: body.path ?? h.path });
       setSaid({ text: done, refused: false });
       return true;
     } catch (e) {
@@ -1104,7 +1223,14 @@ function PipelinePane({ repo, row, onChanged, onLine }: { repo: ShipPipelineRepo
     );
     setAsking(null);
     void act(
-      { verb: "run", ...draftId, ...(h.draft && event ? { event } : {}), ...(runInputs.length ? { inputs } : {}) },
+      pipelineRunAct({
+        repo: repo.repo,
+        path: h.path,
+        draftId: h.draft?.id ?? null,
+        event,
+        inputs: runInputs.length ? inputs : undefined,
+        ref: h.draft ? undefined : h.ref,
+      }),
       <>
         Running <b>{h.title}</b> by hand{runInputs.length ? ` with ${runInputs.map((i) => `${i.name} ${String(inputs[i.name])}`).join(", ")}` : ""}:{" "}
         <Link to={`/ship/${repo.repo}/${h.commit}`}>its jobs</Link> show as it starts.
