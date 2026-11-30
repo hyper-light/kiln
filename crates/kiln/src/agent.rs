@@ -2276,6 +2276,61 @@ pub(crate) async fn verify_inbox_answer(mgr: Option<&Arc<crate::convo::raft::Man
     }
 }
 
+/// Classification of errors encountered by [`drive_session_ownership`] (F-07): unconfirmable
+/// single-copy/quorum failures and missing server authority park waiting on lifecycle events
+/// instead of spinning in a 5-minute WARN retry loop.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum OwnershipErrorKind {
+    FencingPending,
+    Unconfirmable,
+    NeedsServerAuthority,
+    Transient,
+}
+
+pub(crate) fn classify_ownership_error(err: &anyhow::Error) -> OwnershipErrorKind {
+    if err.downcast_ref::<crate::harness::inbox::fencing::Pending>().is_some() {
+        return OwnershipErrorKind::FencingPending;
+    }
+    if err.downcast_ref::<crate::convo::raft::Unconfirmable>().is_some() {
+        return OwnershipErrorKind::Unconfirmable;
+    }
+    if err.downcast_ref::<crate::harness::host::NeedsServerAuthority>().is_some() {
+        return OwnershipErrorKind::NeedsServerAuthority;
+    }
+    let text = format!("{err:#}");
+    if text.contains("no member remains to hold its copy")
+        || text.contains("no quorum")
+        || text.contains("single-copy")
+    {
+        return OwnershipErrorKind::Unconfirmable;
+    }
+    OwnershipErrorKind::Transient
+}
+
+/// Blocker #8: only park an `Unconfirmable` / `NeedsServerAuthority` session when no peer joined
+/// while the attempt was in flight (`attempted_peer_gen == current_peer_gen`).
+fn should_park_unconfirmable(attempted_peer_gen: u64, current_peer_gen: u64) -> bool {
+    attempted_peer_gen == current_peer_gen
+}
+
+/// Exponential retry backoff with ±25% deterministic spread (`[0.75, 1.25] * base`).
+pub(crate) fn jittered_backoff(attempts: i64, salt: u64) -> Duration {
+    let base = crate::events::backoff(attempts);
+    let base_ms = u64::try_from(base.as_millis()).unwrap_or(u64::MAX);
+    let factor = 750u64.saturating_add(salt % 501);
+    let jittered_ms = base_ms.saturating_mul(factor) / 1000;
+    Duration::from_millis(jittered_ms.max(1))
+}
+
+fn retry_salt(session: &str, attempts: i64) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    for b in session.as_bytes() {
+        h ^= u64::from(*b);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h ^ u64::from_ne_bytes(attempts.to_ne_bytes()) ^ u64::try_from(crate::util::now_ms()).unwrap_or(0)
+}
+
 /// Reconcile on startup and on changes of custody, including an election won again by the same node.
 /// Store the retry intent in the committed group and the pending transactions in SQLite so a crash
 /// between either write and its notification needs no special replay event.
@@ -2283,18 +2338,41 @@ pub(crate) fn drive_session_ownership(mgr: Arc<crate::convo::raft::Manager>, sto
     #[derive(Clone, Copy, PartialEq, Eq, Hash)]
     enum Work { Custody, Outbox }
 
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum WorkOutcome { Active, Prune }
+
+    fn prune_session(
+        id: &str,
+        failures: &mut HashMap<(String, Work), i64>,
+        retry_after: &mut HashMap<(String, Work), Instant>,
+        parked_unconfirmable: &mut std::collections::HashSet<(String, Work)>,
+        logged_parked: &mut std::collections::HashSet<(String, Work)>,
+    ) {
+        for work in [Work::Custody, Work::Outbox] {
+            let key = (id.to_owned(), work);
+            failures.remove(&key);
+            retry_after.remove(&key);
+            parked_unconfirmable.remove(&key);
+            logged_parked.remove(&key);
+        }
+    }
+
     crate::rt::spawn(async move {
         let changed = mgr.changed();
         let writes = store.watch_outbox();
         let transitions = mgr.failover_events();
         let mut roles = changed.listen().fuse();
+        let mut last_peer_gen = mgr.peer_generation();
         let mut scan_outbox = true;
         let mut queued: std::collections::HashSet<_> = mgr.watch_custody().into_iter().map(|id| (id, Work::Custody)).collect();
-        queued.extend(host.pending_owner_fences().into_iter().map(|id|(id,Work::Custody)));
-        let writable=store.watch();
-        let mut parked_fences=crate::harness::inbox::fencing::RetryWaits::default();
+        queued.extend(host.pending_owner_fences().into_iter().map(|id| (id, Work::Custody)));
+        let writable = store.watch();
+        let mut parked_fences = crate::harness::inbox::fencing::RetryWaits::default();
         let mut busy = std::collections::HashSet::new();
         let mut failures = HashMap::<(String, Work), i64>::new();
+        let mut retry_after = HashMap::<(String, Work), Instant>::new();
+        let mut parked_unconfirmable = std::collections::HashSet::<(String, Work)>::new();
+        let mut logged_parked = std::collections::HashSet::<(String, Work)>::new();
         let mut running = futures::stream::FuturesUnordered::new();
         let mut scan_error = None;
         loop {
@@ -2310,7 +2388,7 @@ pub(crate) fn drive_session_ownership(mgr: Arc<crate::convo::raft::Manager>, sto
                         tracing::warn!(?error, "could not list pending session transactions");
                         let (tries, _) = scan_error.unwrap_or((0i64, Instant::now()));
                         let tries = tries.saturating_add(1);
-                        scan_error = Some((tries, Instant::now() + crate::events::backoff(tries)));
+                        scan_error = Some((tries, Instant::now() + jittered_backoff(tries, retry_salt("scan_outbox", tries))));
                     }
                 }
                 scan_outbox = false;
@@ -2324,26 +2402,27 @@ pub(crate) fn drive_session_ownership(mgr: Arc<crate::convo::raft::Manager>, sto
                 .filter(|(_, work)| matches!(work, Work::Outbox))
                 .map(|(id, _)| id.clone())
                 .collect();
-            // Remember changes received during a running operation. Only that session waits for
-            // its earlier work. A provider taking time to stop cannot hold up another's fencing.
+            // Never sleep inside `running` while holding `key` in `busy` (F-07): transient retry
+            // deadlines live in `retry_after` and race directly against `roles` / `transitions`
+            // in `select!` below so peer reconnect or ownership changes wake recovery immediately!
             queued.retain(|key| {
                 if matches!(key.1, Work::Custody) && (scan_error.is_some() || outbox_pending.contains(&key.0)) {
                     return true;
                 }
                 if !busy.insert(key.clone()) { return true; }
+                retry_after.remove(key);
                 let (mgr, db, host, key, authority) = (mgr.clone(), store.clone(), host.clone(), key.clone(), authority.clone());
-                let attempts = failures.get(&key).copied().unwrap_or_default();
-                if key.1==Work::Custody {parked_fences.ownership(&key.0);}
-                let attempted_at=db.grown();
+                if key.1 == Work::Custody { parked_fences.ownership(&key.0); }
+                let attempted_at = db.grown();
+                let attempted_peer_gen = mgr.peer_generation();
                 running.push(async move {
-                    if attempts > 0 { crate::rt::sleep_until(Instant::now() + crate::events::backoff(attempts)).await; }
                     let (id, work) = &key;
-                    let result: anyhow::Result<()> = async {
-                        let state=mgr.status(id);
-                        if matches!(work,Work::Custody) && let Some(epoch)=host.pending_owner_epoch(id) {
-                            host.fence_stale_owner(id,epoch).await?;
+                    let result: anyhow::Result<WorkOutcome> = async {
+                        let state = mgr.status(id);
+                        if matches!(work, Work::Custody) && let Some(epoch) = host.pending_owner_epoch(id) {
+                            host.fence_stale_owner(id, epoch).await?;
                         }
-                        let Some(s)=state else {
+                        let Some(s) = state else {
                             // Retirement or WAL recovery can unpublish a managed group while its
                             // old provider is still alive. It must never become a legacy writer.
                             if matches!(work, Work::Custody) && let Some(provider) = host.get(id) {
@@ -2353,101 +2432,186 @@ pub(crate) fn drive_session_ownership(mgr: Arc<crate::convo::raft::Manager>, sto
                                     host.fence_stale_owner(id, provider.epoch()).await?;
                                 }
                             }
-                            return Ok(());
+                            return Ok(WorkOutcome::Prune);
                         };
                         if s.closed {
                             if matches!(work, Work::Custody) && let Some(provider) = host.get(id) {
                                 host.fence_stale_owner(id, provider.epoch()).await?;
                             }
-                            return Ok(());
+                            return Ok(WorkOutcome::Prune);
                         }
                         if !s.founded {
                             if s.recovering && matches!(work, Work::Custody) && let Some(provider) = host.get(id) {
                                 host.fence_stale_owner(id, provider.epoch()).await?;
                             }
-                            return Ok(());
+                            return Ok(WorkOutcome::Active);
                         }
 
-                        if s.execution_held && s.owner.as_deref()==Some(&s.node) && host.get(id).is_none_or(|h|h.epoch()==s.epoch) {
+                        if s.execution_held && s.owner.as_deref() == Some(&s.node) && host.get(id).is_none_or(|h| h.epoch() == s.epoch) {
                             // An incumbent keeps its provider and local journal. No new provider,
                             // proposal or acceptance is authorized while durability is held.
-                            return Ok(());
+                            return Ok(WorkOutcome::Active);
                         }
                         let local = owns_session(&mgr, id, s.epoch);
                         match work {
                             Work::Outbox if local => {
                                 drain_session(&mgr, &db, id, s.epoch, false).await?;
+                                Ok(WorkOutcome::Active)
                             }
                             Work::Custody if local => {
-                                let (chk_db, chk_id) = (db.clone(), id.to_owned());
-                                if matches!(crate::rt::blocking(move || chk_db.is_closed(&chk_id)).await, Ok(Ok(true))) {
+                                let (chk_db, chk_dir, chk_id) = (db.clone(), host.state_dir(), id.to_owned());
+                                let closed_locally = matches!(
+                                    crate::rt::blocking(move || crate::convo::resume::is_durably_closed_on_disk(&chk_db, chk_dir.as_deref(), &chk_id)).await,
+                                    Ok(Ok(true))
+                                );
+                                if closed_locally {
                                     if let Some(provider) = host.get(id) {
                                         host.fence_stale_owner(id, provider.epoch()).await?;
                                     }
-                                    // Local SQLite holds a durable `Row::Closed` tombstone while
-                                    // Raft `s.closed` is still false (e.g. closed while transiently
-                                    // non-leader or during blue/green handover): commit `Row::Closed`
-                                    // into Raft now that this node owns leadership so every peer learns!
+                                    // Local disk holds a durable close tombstone while Raft `s.closed`
+                                    // is still false: commit `Row::Closed` into Raft now that this node
+                                    // owns leadership so every peer learns!
                                     let (mgr_c, cid, epoch) = (mgr.clone(), id.to_owned(), s.epoch);
                                     crate::rt::blocking(move || {
                                         mgr_c.propose_sync(&cid, epoch, vec![crate::convo::rows::Row::Closed { session: cid.clone(), at: crate::util::now_ms() }])
                                     })
                                     .await??;
-                                    return Ok(());
+                                    return Ok(WorkOutcome::Prune);
                                 }
                                 if host.get(id).is_none_or(|h| h.epoch() != s.epoch) || (s.native_move_digest.is_some() && !s.native_move_ready) {
                                     Box::pin(host.resume_from_failover(id, s.epoch, &db, &mgr, authority.as_ref().and_then(std::sync::Weak::upgrade).as_deref())).await?;
                                 }
+                                Ok(WorkOutcome::Active)
                             }
                             Work::Custody => {
                                 let until = host.get(id).map_or(s.epoch, |h| s.epoch.max(h.epoch()));
                                 host.fence_stale_owner(id, until).await?;
+                                Ok(WorkOutcome::Prune)
                             }
-                            Work::Outbox => {}
+                            Work::Outbox => Ok(WorkOutcome::Prune),
                         }
-                        Ok(())
                     }.await;
-                    (key, result,attempted_at)
+                    (key, result, attempted_at, attempted_peer_gen)
                 });
                 false
             });
+            let next_retry = retry_after.values().copied().min();
             // A busy session can continuously publish status while another is waiting to be fenced.
-            // Give ready custody, outbox and completion work the same chance to run.
+            // Give ready custody, outbox, transient retry timers, and completion work the same chance to run.
             futures::select! {
                 () = stop.cancelled().fuse() => return,
                 () = parent.cancelled().fuse() => return,
                 () = roles => {
                     roles = changed.listen().fuse();
+                    let new_peer_gen = mgr.peer_generation();
+                    let peer_joined = new_peer_gen != last_peer_gen;
+                    last_peer_gen = new_peer_gen;
+                    if peer_joined {
+                        for key in parked_unconfirmable.drain() {
+                            queued.insert(key);
+                        }
+                        for (key, _) in retry_after.drain() {
+                            queued.insert(key);
+                        }
+                    }
                     let ids = mgr.take_custody_changes().unwrap_or_else(|| {
                         let mut ids = mgr.watch_custody();
                         ids.extend(host.session_ids());
                         ids
                     });
                     for id in ids {
-                        queued.insert((id.clone(), Work::Custody));
-                        queued.insert((id, Work::Outbox));
+                        if mgr.is_closed_or_terminal(&id) {
+                            prune_session(&id, &mut failures, &mut retry_after, &mut parked_unconfirmable, &mut logged_parked);
+                            if host.get(&id).is_some() {
+                                queued.insert((id, Work::Custody));
+                            }
+                            continue;
+                        }
+                        for work in [Work::Custody, Work::Outbox] {
+                            let k = (id.clone(), work);
+                            parked_unconfirmable.remove(&k);
+                            retry_after.remove(&k);
+                            queued.insert(k);
+                        }
                     }
                 }
                 ev = transitions.recv().fuse() => match ev {
-                    Ok(crate::convo::raft::FailoverEvent::Claimed { session, .. } | crate::convo::raft::FailoverEvent::LostLeadership { session, .. }) => { queued.insert((session, Work::Custody)); }
+                    Ok(crate::convo::raft::FailoverEvent::Claimed { session, .. }) => {
+                        for work in [Work::Custody, Work::Outbox] {
+                            let k = (session.clone(), work);
+                            parked_unconfirmable.remove(&k);
+                            retry_after.remove(&k);
+                        }
+                        queued.insert((session, Work::Custody));
+                    }
+                    Ok(crate::convo::raft::FailoverEvent::LostLeadership { session, .. }) => {
+                        prune_session(&session, &mut failures, &mut retry_after, &mut parked_unconfirmable, &mut logged_parked);
+                        queued.insert((session, Work::Custody));
+                    }
                     Err(_) => return,
                 },
-                done = async { if running.is_empty() { futures::future::pending().await } else { running.next().await } }.fuse() => if let Some((key, result,attempted_at)) = done {
+                done = async { if running.is_empty() { futures::future::pending().await } else { running.next().await } }.fuse() => if let Some((key, result, attempted_at, attempted_peer_gen)) = done {
                     busy.remove(&key);
-                    if let Err(e)=&result && e.downcast_ref::<crate::harness::inbox::fencing::Pending>().is_some() {
-                        failures.remove(&key);
-                        if store.grown()!=attempted_at {queued.insert(key);}
-                        else if !queued.contains(&key) {parked_fences.park(key.0,attempted_at);}
-                    } else if let Err(e) = result {
-                        tracing::warn!(session=%key.0, error=%format!("{e:#}"), "session work will retry");
-                        let tries = failures.entry(key.clone()).or_default();
-                        *tries = tries.saturating_add(1);
-                        queued.insert(key);
-                    } else { failures.remove(&key); }
+                    match result {
+                        Ok(WorkOutcome::Prune) => {
+                            prune_session(&key.0, &mut failures, &mut retry_after, &mut parked_unconfirmable, &mut logged_parked);
+                        }
+                        Ok(WorkOutcome::Active) => {
+                            failures.remove(&key);
+                            retry_after.remove(&key);
+                            parked_unconfirmable.remove(&key);
+                            logged_parked.remove(&key);
+                        }
+                        Err(e) => match classify_ownership_error(&e) {
+                            OwnershipErrorKind::FencingPending => {
+                                failures.remove(&key);
+                                retry_after.remove(&key);
+                                if store.grown() != attempted_at { queued.insert(key); }
+                                else if !queued.contains(&key) { parked_fences.park(key.0, attempted_at); }
+                            }
+                            kind @ (OwnershipErrorKind::Unconfirmable | OwnershipErrorKind::NeedsServerAuthority) => {
+                                failures.remove(&key);
+                                retry_after.remove(&key);
+                                // Blocker #8: if a peer joined/reconnected while this attempt was
+                                // in flight (`peer_generation` advanced), re-queue immediately so
+                                // the wakeup is never lost in `parked_unconfirmable`.
+                                if !should_park_unconfirmable(attempted_peer_gen, mgr.peer_generation()) {
+                                    queued.insert(key);
+                                } else {
+                                    if !queued.contains(&key) {
+                                        parked_unconfirmable.insert(key.clone());
+                                    }
+                                    if logged_parked.insert(key.clone()) {
+                                        tracing::warn!(session = %key.0, ?kind, error = %format!("{e:#}"), "session work parked until peer reconnect or authority update");
+                                    }
+                                }
+                            }
+                            OwnershipErrorKind::Transient => {
+                                let tries = failures.entry(key.clone()).or_default();
+                                *tries = tries.saturating_add(1);
+                                let delay = jittered_backoff(*tries, retry_salt(&key.0, *tries));
+                                tracing::warn!(session = %key.0, attempts = *tries, retry_ms = delay.as_millis(), error = %format!("{e:#}"), "session work will retry");
+                                if !queued.contains(&key) {
+                                    retry_after.insert(key, Instant::now() + delay);
+                                }
+                            }
+                        }
+                    }
                 },
-                () = async {if parked_fences.is_empty(){futures::future::pending().await}else{writable.notified().await}}.fuse() => {
-                    let now=store.grown();
-                    parked_fences.writable(now,|id| {queued.insert((id,Work::Custody));});
+                () = async {
+                    if let Some(deadline) = next_retry { crate::rt::sleep_until(deadline).await; }
+                    else { futures::future::pending().await }
+                }.fuse() => {
+                    let now = Instant::now();
+                    let due: Vec<_> = retry_after.iter().filter(|(_, deadline)| **deadline <= now).map(|(k, _)| k.clone()).collect();
+                    for key in due {
+                        retry_after.remove(&key);
+                        queued.insert(key);
+                    }
+                }
+                () = async { if parked_fences.is_empty() { futures::future::pending().await } else { writable.notified().await } }.fuse() => {
+                    let now = store.grown();
+                    parked_fences.writable(now, |id| { queued.insert((id, Work::Custody)); });
                 }
                 () = writes.notified().fuse() => queued.extend(store.take_changed_outbox().into_iter().map(|id| (id, Work::Outbox))),
                 () = async {
@@ -2790,6 +2954,7 @@ fn harness_host(sink: impl Into<crate::harness::session::Sink>, state_dir: &std:
         }
     }
     h.keep_homes(home::root(state_dir));
+    h.set_auto_recover(crate::harness::session::auto_recover_enabled());
     h
 }
 
@@ -3552,6 +3717,8 @@ async fn run_node_inner(o: Opts, shutdown: Shutdown, embedded: Option<Arc<crate:
     // read again as it changes.
     let mut limit_asked = crate::harness::limit::kept(&o.state_dir);
     let mut limit_config = o.declared.max_agent_sessions;
+    // Blocker #2: synchronize standalone runner `[agent] auto_recover` & `KILN_AGENT_AUTO_RECOVER`.
+    crate::harness::session::set_auto_recover_enabled(crate::config::effective_auto_recover(o.declared.auto_recover));
     // What the server was told this machine holds, on this connection; and whether it takes that.
     let mut limit_said: Option<crate::harness::limit::Held> = None;
     let mut server_limit = false;
@@ -3797,6 +3964,7 @@ async fn run_node_inner(o: Opts, shutdown: Shutdown, embedded: Option<Arc<crate:
             convo: embedded.as_ref().and_then(|h| h.harness.convo.clone()).or_else(|| convo.clone()),
             // Resolved dynamically via unified `convo::raft::global()`.
             convo_raft: embedded.as_ref().and_then(|_| crate::convo::raft::global()),
+            ..Default::default()
         };
         crate::frontdoor::replica::set_local_node(Some(ln.clone()));
         // Handle inbound P2P routed harness sends arriving over direct `hyper-quic` (or relayed reach).
@@ -8086,14 +8254,27 @@ async fn run_node_inner(o: Opts, shutdown: Shutdown, embedded: Option<Arc<crate:
             // server at once. A config that can't be read now (a change half written) keeps the
             // last one read: the write that finishes it is another change.
             Ev::Config => {
-                if let (Some(h), Some(path)) = (&harness, o.config.clone()) {
-                    let read = crate::rt::blocking(move || crate::harness::limit::configured(&path)).await.ok().flatten();
-                    if let Some(config) = read.filter(|c| *c != limit_config) {
+                if let Some(path) = o.config.clone() {
+                    let (read, auto_recover_read) = crate::rt::blocking(move || {
+                        (crate::harness::limit::configured(&path), crate::runner::probe::Declared::auto_recover_from_file(&path))
+                    })
+                    .await
+                    .unwrap_or((None, None));
+                    if let Some(h) = &harness
+                        && let Some(config) = read.filter(|c| *c != limit_config)
+                    {
                         if let Some(n) = config.filter(|n| crate::harness::limit::valid(*n).is_err()) {
                             tracing::warn!(max_agent_sessions = n, "[agent] max_agent_sessions is from 1 to {}: passed over", crate::harness::limit::MAX);
                         }
                         limit_config = config;
                         hold_agent_limit(h, crate::harness::limit::held(limit_asked, limit_config), &mut limit_said, server_limit && welcomed, &own).await;
+                    }
+                    if let Some(declared_auto) = auto_recover_read {
+                        let eff = crate::config::effective_auto_recover(declared_auto);
+                        crate::harness::session::set_auto_recover_enabled(eff);
+                        if let Some(h) = &harness {
+                            h.set_auto_recover(eff);
+                        }
                     }
                 }
                 if connected && !o.ephemeral && !o.outpost {
@@ -11471,6 +11652,56 @@ mod native_handover_tests {
                 .map_err(|_| anyhow::anyhow!("late async replay timed out"))??;
             anyhow::ensure!(sid2 == "s1" && late_id == replay2_id);
             anyhow::ensure!(take_matching_term_replay(&mut term_replaying, &sid2, late_id).is_none());
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn f07_ownership_error_classification_jitter_and_peer_wake() -> anyhow::Result<()> {
+        // 1. Error classification separates unconfirmable/authority errors from transient errors.
+        let pending_err: anyhow::Error = crate::harness::inbox::fencing::Pending("disk full".into()).into();
+        assert_eq!(classify_ownership_error(&pending_err), OwnershipErrorKind::FencingPending);
+
+        let unconf_err: anyhow::Error = crate::convo::raft::Unconfirmable("no member remains to hold its copy".into()).into();
+        assert_eq!(classify_ownership_error(&unconf_err), OwnershipErrorKind::Unconfirmable);
+
+        let msg_unconf = anyhow::anyhow!("proposal blocked: no member remains to hold its copy");
+        assert_eq!(classify_ownership_error(&msg_unconf), OwnershipErrorKind::Unconfirmable);
+
+        let auth_err: anyhow::Error = crate::harness::host::NeedsServerAuthority { session: "s".into(), what: "agentenv" }.into();
+        assert_eq!(classify_ownership_error(&auth_err), OwnershipErrorKind::NeedsServerAuthority);
+
+        let transient = anyhow::anyhow!("temporary io hiccup");
+        assert_eq!(classify_ownership_error(&transient), OwnershipErrorKind::Transient);
+
+        // 2. ±25% jitter stays strictly bounded within [0.75 * base, 1.25 * base].
+        for attempts in 1..=10 {
+            let base_ms = u64::try_from(crate::events::backoff(attempts).as_millis()).unwrap_or(u64::MAX);
+            let min_ms = (base_ms.saturating_mul(750) / 1000).max(1);
+            let max_ms = (base_ms.saturating_mul(1250) / 1000).max(1);
+            for salt in [0u64, 1, 250, 500, 9999] {
+                let d_ms = u64::try_from(jittered_backoff(attempts, salt).as_millis()).unwrap_or(u64::MAX);
+                anyhow::ensure!(d_ms >= min_ms && d_ms <= max_ms, "attempt {attempts} salt {salt}: {d_ms}ms outside [{min_ms}, {max_ms}]");
+            }
+        }
+
+        // 3. Peer registration increments `peer_generation()` and notifies `mgr.changed()` immediately.
+        crate::rt::block_on(async {
+            let wal = tempfile::tempdir()?;
+            let (_sdir, store) = crate::convo::store::scratch()?;
+            let mgr = crate::convo::raft::Manager::open("node-f07", wal.path(), Some(store))?;
+            let before = mgr.peer_generation();
+            let changed = mgr.changed();
+            let listen = changed.listen();
+            mgr.register_peers(["peer-rejoined"]);
+            crate::rt::timeout(Duration::from_secs(5), listen).await?;
+            let after = mgr.peer_generation();
+            anyhow::ensure!(after > before, "peer registration must increment peer_generation ({before} -> {after})");
+            // Blocker #8: advancing `peer_generation` while an attempt is in flight MUST NOT park
+            // the session in `parked_unconfirmable`; equal generations park cleanly.
+            anyhow::ensure!(should_park_unconfirmable(before, before), "unchanged peer_generation parks");
+            anyhow::ensure!(!should_park_unconfirmable(before, after), "advanced peer_generation must re-queue instead of parking");
+            mgr.shutdown();
             Ok(())
         })
     }

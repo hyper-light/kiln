@@ -2646,7 +2646,13 @@ impl Admission {
             _ => return None,
         };
         let (s, _) = self.new_probe(o, token, ask, predicted, now);
-        let fence = self.next_fence();
+        // Match `owner::fast_fence(kernel, epoch)` when placed through the fast-start kernel so
+        // `Held::Running { fence }` agrees with the `Claim.fence` issued to the session/agent.
+        let fence = if kernel == lb::Handle::NONE {
+            self.next_fence()
+        } else {
+            Fence { epoch: u64::from(epoch), n: (1 << 63) | (u64::from(kernel.generation) << 32) | u64::from(kernel.slot) }
+        };
         if let Some(p) = self.get_mut(s) {
             p.state = State::Running { fence, from: now };
             p.fast = Some((kernel, at));

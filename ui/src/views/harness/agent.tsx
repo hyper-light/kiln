@@ -944,8 +944,9 @@ function Dock({
   const { rows, picks, pick, to, toMarks, sendTo, clearTo } = useSubagentPicks(store, id, info ?? undefined, task);
   const harnessSession = useSession(store, (s) => s.state?.harness_session ?? s.info?.harness_session);
   const [moving, setMoving] = React.useState(false);
-  // Says it's on its way while it goes over HTTP (its socket reconnecting), and a press meanwhile does nothing.
-  const [restart, restarting] = useAction(() => send({ type: "restart" }));
+  // Goes through unified `POST /api/harness/agents/:id/restart` so crashed/disappeared sessions and
+  // Raft ownership limbo recover in place in the matching host or microVM engine.
+  const [restart, restarting] = useAction(() => harnessApi.command(id, { type: "restart" }), "Couldn't restart");
   return (
     <div className="hx-dock" ref={liftNotices} onPointerDown={keepTyping} onMouseDown={keepTyping}>
       <ActivityLine store={store} onOpenTask={onOpenTask} kiln={kiln} inThread={task} rows={rows} picks={picks} onPick={pick} />
@@ -966,6 +967,13 @@ function Dock({
             </Button>
           </div>
           {moving && info && <MoveDialog agent={{ ...info, status }} onClose={() => setMoving(false)} />}
+        </div>
+      ) : status === "crashed" ? (
+        <div className="hx-exited" role="alert">
+          <span className="hx-dim">{exit?.error ?? "Its harness stopped unexpectedly while its machine was connected."}</span>
+          <Button size="sm" variant="secondary" pending={restarting} onClick={restart}>
+            <RotateCcw /> Restart
+          </Button>
         </div>
       ) : status === "exited" ? (
         <div className="hx-exited">

@@ -86,7 +86,7 @@ const BARRIERS: &[&str] = &["Hello", "Machine", "Instance", "Build", "Caps", "Ha
 /// Its variants that read what its runner's sessions said (where one runs, its epoch, its holder): word of a
 /// frame it couldn't read, about a session it holds; an identity it asks for one (answered at once once the
 /// session's Open is taken); custody it records; an agent's ask of kiln's operations.
-const READERS: &[&str] = &["Unread", "Identity", "Custody", "ReachAsk"];
+const READERS: &[&str] = &["Unread", "Identity", "Custody", "ReachAsk", "HarnessForward"];
 
 /// Its variants that neither change what a session's update is judged by nor read what its updates said:
 /// telemetry, jobs and their output, terminals, upgrades, answers to the server's questions, sync, reach and
@@ -149,7 +149,7 @@ const PLAIN: &[&str] = &[
     "SkillFile",
     "Prebuilt",
     "RunnerRole",
-    "HarnessForward",
+    "HarnessRouteReceipt",
 ];
 
 /// `AgentMsg`'s variants that are a session's update, or may carry one: a `Harness` message, and the

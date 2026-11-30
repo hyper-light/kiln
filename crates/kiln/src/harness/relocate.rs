@@ -73,27 +73,96 @@ pub async fn start(hub: &Arc<Hub>, id: &str, to: &str, now: bool, kind: Option<S
 }
 
 /// A crashed session (`Status::Crashed`) resumed in place: a fresh harness process on its own
-/// machine, under its own id, continuing its conversation the way its harness does
-/// (`super::moving`: Claude Code its own transcript, Codex a thread of its conversation's items,
-/// the rest its conversation in words), so its plans and goal stack stay its own; then each of
-/// its subagents that crashed with it, still its children. One that ended or errored stays so.
+/// machine (or the server itself for `Location::Local`), under its own id, continuing its
+/// conversation the way its harness does (`super::moving`: Claude Code its own transcript, Codex a
+/// thread of its conversation's items, the rest its conversation in words), so its plans and goal
+/// stack stay its own; then each of its subagents that crashed with it, still its children. One
+/// that ended or errored stays so.
 pub async fn resume(hub: &Arc<Hub>, id: &str) -> Result<serde_json::Value, String> {
+    if hub.harness.is_durably_closed_or_archived(hub, id).await {
+        return Err("cannot restart or resume a closed or archived session".into());
+    }
     let all = hub.harness.list();
     let info = all.iter().find(|i| i.id == id).ok_or_else(|| "no such agent".to_owned())?;
     if info.status != super::model::Status::Crashed {
         return Err(format!("only a crashed agent is resumed in place: this one is {}", super::wait::stand(info)));
     }
-    let Some(Location::Machine(machine)) = hub.harness.location(id) else { return Err("it runs on no machine".into()) };
-    let resumed = start_one(hub, id, &machine, true, None, None).await?;
-    say(hub, id, &resumed_how(&info.kind)).await;
-    let mut children = Vec::new();
-    for c in all.iter().filter(|c| c.parent.as_deref() == Some(id) && c.status == super::model::Status::Crashed) {
-        match start_one(hub, &c.id, &machine, true, None, None).await {
-            Ok(_) => children.push(c.id.clone()),
-            Err(e) => say(hub, &c.id, &format!("Couldn't resume with its agent: {e}")).await,
+    match hub.harness.location(id) {
+        Some(Location::Local) => {
+            if info.isolation.is_some() && hub.harness.local.microvm().is_none() {
+                return Err(crate::sandbox::NO_MICROVM.to_owned());
+            }
+            hub.harness.resume_local(hub, id, Some(info.cwd.clone())).await?;
+            let resumed = serde_json::json!({ "moving": "local", "from_store": true });
+            say(hub, id, &resumed_how(&info.kind)).await;
+            let mut children = Vec::new();
+            for c in all.iter().filter(|c| c.parent.as_deref() == Some(id) && c.status == super::model::Status::Crashed) {
+                match hub.harness.resume_local(hub, &c.id, Some(c.cwd.clone())).await {
+                    Ok(()) => children.push(c.id.clone()),
+                    Err(e) => say(hub, &c.id, &format!("Couldn't resume with its agent: {e}")).await,
+                }
+            }
+            Ok(serde_json::json!({ "resumed": resumed, "subagents": children }))
         }
+        Some(Location::Machine(machine)) => {
+            let resumed = start_one(hub, id, &machine, true, None, None).await?;
+            say(hub, id, &resumed_how(&info.kind)).await;
+            let mut children = Vec::new();
+            for c in all.iter().filter(|c| c.parent.as_deref() == Some(id) && c.status == super::model::Status::Crashed) {
+                match start_one(hub, &c.id, &machine, true, None, None).await {
+                    Ok(_) => children.push(c.id.clone()),
+                    Err(e) => say(hub, &c.id, &format!("Couldn't resume with its agent: {e}")).await,
+                }
+            }
+            Ok(serde_json::json!({ "resumed": resumed, "subagents": children }))
+        }
+        None => Err("it runs on no machine".into()),
     }
-    Ok(serde_json::json!({ "resumed": resumed, "subagents": children }))
+}
+
+/// Explicit manual recovery of a session whose harness is missing/disappeared or whose Raft
+/// ownership is in limbo (`agents.restart` / `sessions.restart` fallback). Starts a fresh harness
+/// in the exact matching host or microVM engine, preserving conversation history, workspace, and
+/// monotonic epoch (`E -> E+1`), while refusing closed or archived sessions.
+pub async fn resume_lost(hub: &Arc<Hub>, id: &str) -> Result<serde_json::Value, String> {
+    if hub.harness.is_durably_closed_or_archived(hub, id).await {
+        return Err("cannot restart or resume a closed or archived session".into());
+    }
+    let all = hub.harness.list();
+    let info = all.iter().find(|i| i.id == id).ok_or_else(|| "no such agent".to_owned())?;
+    match hub.harness.location(id) {
+        Some(Location::Local) => {
+            if info.isolation.is_some() && hub.harness.local.microvm().is_none() {
+                return Err(crate::sandbox::NO_MICROVM.to_owned());
+            }
+            hub.harness.resume_local(hub, id, Some(info.cwd.clone())).await?;
+            let resumed = serde_json::json!({ "moving": "local", "from_store": true });
+            say(hub, id, &resumed_how(&info.kind)).await;
+            let mut children = Vec::new();
+            for c in all.iter().filter(|c| c.parent.as_deref() == Some(id) && c.status == super::model::Status::Crashed) {
+                match hub.harness.resume_local(hub, &c.id, Some(c.cwd.clone())).await {
+                    Ok(()) => children.push(c.id.clone()),
+                    Err(e) => say(hub, &c.id, &format!("Couldn't resume with its agent: {e}")).await,
+                }
+            }
+            Ok(serde_json::json!({ "resumed": resumed, "subagents": children }))
+        }
+        Some(Location::Machine(machine)) => {
+            check_in_place_capable(hub, &machine, info)?;
+            hub.harness.resume_on_lost(hub, id, &machine, Some(info.cwd.clone())).await?;
+            let resumed = serde_json::json!({ "moving": machine, "from_store": true });
+            say(hub, id, &resumed_how(&info.kind)).await;
+            let mut children = Vec::new();
+            for c in all.iter().filter(|c| c.parent.as_deref() == Some(id) && c.status == super::model::Status::Crashed) {
+                match start_one(hub, &c.id, &machine, true, None, None).await {
+                    Ok(_) => children.push(c.id.clone()),
+                    Err(e) => say(hub, &c.id, &format!("Couldn't resume with its agent: {e}")).await,
+                }
+            }
+            Ok(serde_json::json!({ "resumed": resumed, "subagents": children }))
+        }
+        None => Err("it runs on no machine".into()),
+    }
 }
 
 /// What a crashed session of harness `kind` is resumed as, in its timeline: in its own conversation
@@ -122,8 +191,30 @@ fn isolated_capable(hub: &Hub, to: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Check that runner `to` can run session `info` in place without downgrading microVM isolation.
+fn check_in_place_capable(hub: &Hub, to: &str, info: &super::session::Info) -> Result<(), String> {
+    let named = super::kinds::Kind::get(&info.kind).map_or_else(|| info.kind.clone(), |k| k.name.to_owned());
+    if let Some(isolation) = info.isolation.as_ref() {
+        isolated_capable(hub, to)?;
+        let has_image = isolation.image.as_deref().is_some_and(|img| img.starts_with(crate::sandbox::isolated::KEPT))
+            || crate::agentfiles::builtin::ALL.iter().any(|b| b.harness == info.kind);
+        if !has_image {
+            return Err(format!("kiln ships no Agentfile for {named}: choose one of yours"));
+        }
+    } else {
+        let installed = hub.harness.kinds().get(&format!("agent:{to}")).is_some_and(|ks| ks.iter().any(|k| k.id == info.kind && k.available));
+        if !installed {
+            return Err(format!("{named} is not installed on {}", hub.shown(to)));
+        }
+    }
+    Ok(())
+}
+
 /// [`start`], for session `id` alone.
 async fn start_one(hub: &Arc<Hub>, id: &str, to: &str, now: bool, kind: Option<String>, model: Option<String>) -> Result<serde_json::Value, String> {
+    if hub.harness.is_durably_closed_or_archived(hub, id).await {
+        return Err("cannot restart or resume a closed or archived session".into());
+    }
     let to = to.strip_prefix("agent:").unwrap_or(to).to_owned();
     let info = hub.harness.list().into_iter().find(|i| i.id == id).ok_or_else(|| "no such agent".to_owned())?;
     let location = hub.harness.location(id);
@@ -134,9 +225,10 @@ async fn start_one(hub: &Arc<Hub>, id: &str, to: &str, now: bool, kind: Option<S
         _ => return Err("the kiln server keeps the agents it runs once they've started: only one whose harness never started there moves".into()),
     };
     // Crashed (its harness gone with the runner process that held it, its machine up: Amphora,
-    // 2026-11-12 21:12:49Z): it goes on there again, under its own id, from the server's copy of
-    // its conversation, as one whose machine is away does on another.
+    // 2026-11-12 21:12:49Z): verify capability & isolation (NEVER downgrade microVM to host!), then
+    // resume in place from the server's copy of its conversation.
     if from == to && info.status == super::model::Status::Crashed && kind.is_none() {
+        check_in_place_capable(hub, &to, &info)?;
         hub.harness.resume_on(hub, id, &to, Some(info.cwd.clone())).await?;
         return Ok(serde_json::json!({ "moving": to, "from_store": true }));
     }

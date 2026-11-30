@@ -2218,7 +2218,7 @@ mod tests {
     /// own (a file, a socket of its own, what it's about to send), each named here.
     #[test]
     fn no_handler_reads_a_payload_of_its_own() {
-        const OWN: [(&str, &str); 11] = [
+        const OWN: [(&str, &str); 18] = [
             ("serde_json::from_slice(&json).ok()?", "a session handed back by this machine's newer build, on a socket of its own"),
             ("serde_json::from_value(cut_value(v, budget))", "its own event, cut to fit a frame before it's sent"),
             ("let handed: Vec<HandedTerm> = match serde_json::from_slice(&raw)", "terminals the runner before it handed over, in a file"),
@@ -2230,6 +2230,13 @@ mod tests {
             ("Some((k.strip_prefix(\"topo/link/\")?.to_owned(), serde_json::from_str(&v).ok()?))", "the fleet's link history its store kept (LB08)"),
             ("self.store.kv_get(\"topo/codrops\".to_owned()).await.ok().flatten().and_then(|v| serde_json::from_str(&v).ok())", "the fleet's co-drops its store kept (LB08)"),
             ("serde_json::from_reader::<_, ArchivedWorkspace>(std::io::BufReader::new(file))", "the workspace its own archived agents' records name, in files of its own (docs/agentic.md W3)"),
+            ("let name_cursor = raw.get(\"session_names\").filter(|_| names_capable).cloned().and_then(|c| serde_json::from_value(c).ok());", "ReachAsk::Directory optional cursor already parsed by wire::payload"),
+            ("let inventory=raw.get(\"legacy_name_inventory\").cloned().and_then(|v|serde_json::from_value::<crate::fleet::charter::InventoryPage>(v).ok());", "ReachAsk::Directory optional charter inventory page already parsed by wire::payload"),
+            ("let renewal=raw.get(\"renew_session_grant\").cloned().and_then(|v|serde_json::from_value::<crate::fleet::sessions::Renewal>(v).ok()).map(|r|(agent.to_owned(),r));", "ReachAsk::Directory optional session grant renewal already parsed by wire::payload"),
+            (".and_then(|(json, _)| serde_json::from_slice::<crate::harness::session::Handed>(&json).ok().map(|hd| hd.process.pid))", "blue/green local handover SCM-socket payload on this machine's own socket"),
+            ("&& let Ok(hd) = serde_json::from_slice::<crate::harness::session::Handed>(&json)", "blue/green local handover SCM-socket payload on this machine's own socket"),
+            ("let saved: Vec<SessionId> = serde_json::from_reader(std::io::BufReader::new(file))?;", "its own saved sessions file on disk"),
+            ("let pkg: super::moving::Package = serde_json::from_slice(&bytes)?;", "a staged raft-move package read back from this machine's own files_dir"),
         ];
         const READS: [&str; 7] = ["serde_json::from_str", "serde_json::from_slice", "serde_json::from_value", "serde_json::from_reader", "feed::decode(", "learner::decode(", "wire::decode("];
         let sources = [("hub.rs", include_str!("../hub.rs")), ("agent.rs", include_str!("../agent.rs")), ("harness/host.rs", include_str!("../harness/host.rs"))];

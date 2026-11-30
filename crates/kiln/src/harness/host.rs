@@ -99,6 +99,24 @@ pub struct Inventory {
     pub epochs: std::collections::BTreeMap<String, u64>,
 }
 
+/// Typed error returned by [`Host::resume_from_failover`] on a remote runner (`authority == None`)
+/// when resuming a session requires server-only authority (`agentenv` secrets or a kept `Agentfile`).
+/// Classified by `agent::drive_session_ownership` so the runner parks cleanly awaiting a
+/// server-staged recovery package instead of spinning in a 5-minute retry storm.
+#[derive(Debug, Clone)]
+pub(crate) struct NeedsServerAuthority {
+    pub(crate) session: String,
+    pub(crate) what: &'static str,
+}
+
+impl std::fmt::Display for NeedsServerAuthority {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "session {} requires server authority ({})", self.session, self.what)
+    }
+}
+
+impl std::error::Error for NeedsServerAuthority {}
+
 /// A session as kept on disk, and as it goes to another runner process of this machine when its
 /// harness process can't (a blue/green upgrade, `crate::bluegreen`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -777,6 +795,9 @@ pub struct Host {
     homes: std::sync::OnceLock<PathBuf>,
     /// Local conversation store source (for durable `is_closed_committed` checks during handover/rollback).
     convo: std::sync::OnceLock<crate::convo::inbox::Source>,
+    /// Per-host automatic harness recovery toggle (`[agent] auto_recover` / `KILN_AGENT_AUTO_RECOVER`).
+    /// Scoped per `Host` so independent hubs/hosts in one process never clobber one another.
+    auto_recover: AtomicBool,
 }
 
 /// Per-session lane handles: priority control commands take `high` and preempt `data`.
@@ -1105,9 +1126,20 @@ impl Host {
             microvm: Mutex::new(crate::sandbox::microvm()),
             homes: std::sync::OnceLock::new(),
             convo: std::sync::OnceLock::new(),
+            auto_recover: AtomicBool::new(true),
         });
         shares.follow_input(&host);
         host
+    }
+
+    /// Update this host's automatic harness recovery setting (`[agent] auto_recover`).
+    pub fn set_auto_recover(&self, enabled: bool) {
+        self.auto_recover.store(enabled, Ordering::Release);
+    }
+
+    /// Whether automatic harness recovery on unexpected exit is enabled for sessions on this host.
+    pub fn auto_recover_enabled(&self) -> bool {
+        self.auto_recover.load(Ordering::Acquire)
     }
 
     /// Keeps its persons' harness homes in `root` (`super::isolated::home::root` of kiln's state): the
@@ -1708,7 +1740,9 @@ impl Host {
         let manager = self.move_authority()?.ok_or_else(|| Refused::NotTaken("destination has no session Raft manager".into()))?;
         let st = manager.status(&pkg.id).ok_or_else(|| Refused::NotTaken("destination has not joined the session group".into()))?;
         let epoch = pkg.state.epoch.checked_add(1).ok_or_else(|| Refused::NotTaken("session epoch overflow".into()))?;
-        let on_source = st.owner.as_ref() == Some(&stage.source) && st.leader_name.as_ref() == Some(&stage.source) && st.epoch == pkg.state.epoch;
+        let on_source = (st.owner.as_ref() == Some(&stage.source) || (st.owner.is_none() && st.founded && !st.closed && !st.recovering))
+            && st.leader_name.as_ref() == Some(&stage.source)
+            && st.epoch == pkg.state.epoch;
         let already_moved = st.is_leader && st.owner.as_ref() == Some(&stage.target) && st.epoch == epoch && st.native_move_digest.as_ref() == Some(&stage.digest);
         if stage.target != st.node || (from != "the kiln server" && from != stage.source) || (!on_source && !already_moved) {
             return Err(Refused::NotTaken("destination cannot confirm the move's source and epoch".into()));
@@ -1717,6 +1751,7 @@ impl Host {
             return Err(Refused::NotTaken("the session already has a live provider on this runner".into()));
         }
         let path = self.files_dir.join(&pkg.id).join(format!("raft-move-{epoch}-{}.json", stage.digest));
+        let from_server = from == "the kiln server";
         let keep = || -> anyhow::Result<()> {
             let dir = path.parent().ok_or_else(|| anyhow::anyhow!("missing native package directory"))?;
             std::fs::create_dir_all(dir)?;
@@ -1729,6 +1764,16 @@ impl Host {
                     anyhow::ensure!(std::fs::read(&path)? == data, "another move has already staged different native state at this epoch");
                 }
                 Err(e) => return Err(e.error.into()),
+            }
+            if from_server {
+                // Authenticated server-staged packages carry server-resolved `agentenv` and kept
+                // `Agentfile` authority; write atomically (temp + sync + rename) and propagate I/O
+                // errors so `resume_from_failover` never misclassifies a server-staged move.
+                let marker = path.with_extension("server");
+                let mut tmp_marker = tempfile::NamedTempFile::new_in(dir)?;
+                tmp_marker.write_all(b"1")?;
+                tmp_marker.as_file().sync_all()?;
+                tmp_marker.persist(&marker).map_err(|e| e.error)?;
             }
             crate::blobs::chunks::sync_dir(dir)?;
             Ok(())
@@ -1823,15 +1868,11 @@ impl Host {
             return Err(Refused::NotTaken(format!("{} is not installed on this machine", kind.name)));
         }
         let mut pkg = pkg;
-        // P0-1: peer runners never author custom Agentfile text or build secrets; clear any that
-        // arrived from a peer runner so the target waits for direct server delivery on `Update::Open`.
-        if !pkg.handover
-            && from != "the kiln server"
-            && pkg.spec.isolation.as_ref().and_then(|i| i.image.as_deref()).is_some_and(|img| img.starts_with(crate::sandbox::isolated::KEPT))
-        {
-            pkg.spec.agentfile = None;
-            pkg.spec.build_secrets.clear();
-        }
+        // P0-1 (Blocker #9): untrusted peer runners never author `agentenv`, inline `Agentfile`
+        // text, `build_secrets`, or `egress_ceiling` policy overrides; strip them unconditionally
+        // when `!pkg.handover && from != "the kiln server"` so the target receives authoritative
+        // secrets and policy exclusively from the kiln server.
+        strip_untrusted_peer_spec(from, pkg.handover, &mut pkg.spec);
         let target_claim = if pkg.handover { None } else { pkg.spec.claim.clone() };
         // A workspace volume that moved here with it (K4): its mount re-placed under this machine's own place for
         // workspaces and its folder there, mounted as the session starts (`workspace::prepare`).
@@ -2108,46 +2149,66 @@ impl Host {
         }
         anyhow::ensure!(crate::agent::owns_session(manager, id, new_epoch), "local custody changed before provider recovery");
         anyhow::ensure!(crate::convo::inbox::session_ok(id.as_bytes()).is_some(), "invalid session id");
-        // Bugbash #15 (M3/M7) & RT-Fix-2 (#3): never respawn a durably closed session on failover
-        // or staged move; check both the local conversation store AND `closed-sessions.log`.
+        // Bugbash #15 (M3/M7) & RT-Fix-2 (#3): enforce all 4 anti-resurrection tombstone layers
+        // (Turso `closed_sessions`, Raft `archive/<gid>.json`, `pending-closes.json`, `closed-sessions.log`)
+        // so failover or staged moves can never resurrect a closed session.
+        if manager.is_closed_or_terminal(id) {
+            return Ok(false);
+        }
         {
-            let (db, sid, tombstoned) = (store.clone(), id.to_owned(), self.is_closed_tombstoned(id));
-            let closed = crate::rt::blocking(move || {
-                if tombstoned {
+            let db = store.clone();
+            let sid = id.to_owned();
+            let state_dir = self.state_dir();
+            let own_dir = self.file.as_ref().and_then(|f| f.parent().map(std::path::Path::to_path_buf));
+            let closed = crate::rt::blocking(move || -> anyhow::Result<bool> {
+                let file_tombstoned = state_dir
+                    .as_deref()
+                    .is_some_and(|dir| crate::convo::resume::has_disk_tombstone_files(dir, &sid))
+                    || own_dir
+                        .as_deref()
+                        .is_some_and(|own| crate::convo::resume::has_disk_tombstone_files(own, &sid));
+                if file_tombstoned {
                     if !is_closed_in_store(&db, &sid) {
-                        db.put(vec![crate::convo::rows::Row::Closed { session: sid, at: crate::util::now_ms() }]);
-                        let _ = db.sync();
+                        db.put(vec![crate::convo::rows::Row::Closed { session: sid.clone(), at: crate::util::now_ms() }]);
+                        if let Err(e) = db.sync() {
+                            tracing::warn!(session = %sid, error = %format!("{e:#}"), "failed to backfill Row::Closed during failover check; refusing failover from disk tombstone");
+                        }
                     }
-                    return true;
+                    return Ok(true);
                 }
-                is_closed_in_store(&db, &sid)
-            }).await.unwrap_or(tombstoned);
+                // Blocker #5: NEVER fail open when `db.sync()` or store reads error; propagate
+                // errors so failover refuses resurrection on transient store failures.
+                db.sync()?;
+                Ok(db.is_closed_committed(&sid)? || db.is_closed(&sid)?)
+            })
+            .await??;
             if closed {
                 return Ok(false);
             }
         }
         let intent = manager.status(id).and_then(|s| s.native_move_digest);
         let path = intent.map(|digest| (self.files_dir.join(id).join(format!("raft-move-{new_epoch}-{digest}.json")), digest));
-        let staged = crate::rt::blocking(move || -> anyhow::Result<Option<super::moving::Package>> {
+        let staged = crate::rt::blocking(move || -> anyhow::Result<Option<(super::moving::Package, bool)>> {
             let Some((path, expected_digest)) = path else { return Ok(None) };
-            match std::fs::read(path) {
+            match std::fs::read(&path) {
                 Ok(bytes) => {
                     let pkg: super::moving::Package = serde_json::from_slice(&bytes)?;
                     pkg.verify_move(&bytes).map_err(anyhow::Error::msg)?;
                     anyhow::ensure!(pkg.raft_move.as_ref().is_some_and(|m| m.digest == expected_digest), "staged native package differs from its committed checksum");
-                    Ok(Some(pkg))
+                    let from_server = path.with_extension("server").is_file();
+                    Ok(Some((pkg, from_server)))
                 }
                 Err(e) => Err(e.into()),
             }
         }).await??;
-        if let Some(mut pkg) = staged {
+        if let Some((mut pkg, from_server)) = staged {
             let stage = pkg.raft_move.as_ref().ok_or_else(|| anyhow::anyhow!("missing staged native move"))?;
             anyhow::ensure!(pkg.id == id && pkg.version == super::moving::RAFT_STAGE && stage.target == manager.identity().0 && pkg.state.epoch.checked_add(1) == Some(new_epoch), "native move does not match committed custody");
             let inbox = self.inbox.as_ref().ok_or_else(|| anyhow::anyhow!("destination has no durable inbox"))?;
             inbox.takeover_epoch(id, new_epoch, self.clock.unix_ms()).await.map_err(|e| anyhow::anyhow!("inbox takeover: {e}"))?;
             let (mgr, db, session) = (manager.clone(), store.clone(), id.to_owned());
             let host = self.me.upgrade().ok_or_else(|| anyhow::anyhow!("session host is closing"))?;
-            let source = stage.source.clone();
+            let source = if from_server { "the kiln server".to_owned() } else { stage.source.clone() };
             let digest = stage.digest.clone();
             pkg.version = stage.format;
             crate::agent::drain_session(&mgr, &db, &session, new_epoch, true).await?;
@@ -2159,23 +2220,31 @@ impl Host {
             }).await?;
         }
         let (database, state_dir, session, node) = (store.clone(), self.state_dir(), id.to_owned(), manager.identity().0);
+        let same_machine = manager.status(id).is_some_and(|s| s.previous_owner.as_deref() == Some(node.as_str()));
         let prepared = crate::rt::blocking(move || -> anyhow::Result<_> {
-            let Some((mut pkg, env)) = crate::convo::resume::after_election(&database, state_dir.as_deref(), &session, &node)? else { return Ok(None); };
+            let Some((mut pkg, env)) = crate::convo::resume::after_election_for(&database, state_dir.as_deref(), &session, &node, same_machine)? else { return Ok(None); };
             let volume = crate::workspace::arrived_here(&mut pkg.spec);
             let cwd = session::resolve_cwd(pkg.spec.cwd.as_deref());
             anyhow::ensure!(volume || std::path::Path::new(&cwd).is_dir(), "session workspace {cwd} is unavailable on the elected node");
             Ok(Some((pkg, env, cwd)))
         }).await??;
         let Some((mut pkg, env, cwd)) = prepared else { return Ok(false) };
+        if pkg.spec.isolation.is_some() && self.microvm().is_none() {
+            anyhow::bail!("{}", crate::sandbox::NO_MICROVM);
+        }
         if let Some(id_needed) = env {
-            let hub = authority.ok_or_else(|| anyhow::anyhow!("the session credential authority is unavailable"))?;
+            let Some(hub) = authority else {
+                return Err(anyhow::Error::new(NeedsServerAuthority { session: id.to_owned(), what: "session credential authority (agentenv)" }));
+            };
             let env = crate::agentenvs::resolve::again(hub, id, pkg.spec.isolation.is_some(), "elected owner restoring session").await.map_err(|e| anyhow::anyhow!(e.said()))?;
             anyhow::ensure!(env.as_ref().is_some_and(|e| e.id == id_needed), "the required provider environment is unavailable");
             pkg.spec.agentenv = env;
         }
         if let Some(isolation) = pkg.spec.isolation.as_ref()
             && isolation.image.as_deref().is_some_and(|s| s.starts_with(crate::sandbox::isolated::KEPT)) {
-            let hub = authority.ok_or_else(|| anyhow::anyhow!("this session needs its authorized Agentfile"))?;
+            let Some(hub) = authority else {
+                return Err(anyhow::Error::new(NeedsServerAuthority { session: id.to_owned(), what: "authorized Agentfile" }));
+            };
             super::lineage::kept_agentfile(hub, Some(isolation), isolation.person.as_deref()).await.map_err(anyhow::Error::msg)?.into_spec(&mut pkg.spec);
         }
         let homes = self.homes().map(std::path::Path::to_path_buf);
@@ -4620,6 +4689,18 @@ fn is_closed_in_store(store: &crate::convo::store::Store, id: &str) -> bool {
         || store.is_closed(id).unwrap_or(false)
         || store.kept_committed(id, 0).ok().flatten().is_some_and(|k| k.closed_at.is_some())
         || store.kept(id, 0).ok().flatten().is_some_and(|k| k.closed_at.is_some())
+}
+
+/// P0-1 (Blocker #9): strip server-authoritative fields from any session package arriving from
+/// an untrusted peer runner (`!handover && from != "the kiln server"`), regardless of whether the
+/// isolation image carries the `KEPT` prefix.
+fn strip_untrusted_peer_spec(from: &str, handover: bool, spec: &mut session::Spec) {
+    if !handover && from != "the kiln server" {
+        spec.agentenv = None;
+        spec.agentfile = None;
+        spec.build_secrets.clear();
+        spec.egress_ceiling.clear();
+    }
 }
 
 /// A session's timeline and state as the conversation store kept them, for its restart: None when
@@ -8561,5 +8642,128 @@ while True:
         assert!(!crate::os::is_zombie(pid), "SIGKILL-terminated child must be reaped immediately without lingering as zombie");
         assert!(!crate::os::pid_alive(pid), "SIGKILL-terminated child must not remain alive");
         Ok(())
+    }
+
+    #[test]
+    fn remote_authority_and_microvm_isolation_checks_in_host_recovery() -> anyhow::Result<()> {
+        crate::rt::block_on(async {
+            let dir = tempfile::tempdir()?;
+            let (_sdir, store) = crate::convo::store::scratch()?;
+            let wal = tempfile::tempdir()?;
+            let mgr = crate::convo::raft::Manager::open("node-a", wal.path(), Some(store.clone()))?;
+            let (sink, _rx) = async_channel::unbounded::<(String, crate::harness::core::Update)>();
+            let host = Host::new(sink, Some(dir.path().join("sessions.json")), Limits::default());
+
+            // 1. `NeedsServerAuthority` error downcasts cleanly for F-07 ownership driver parking.
+            let err: anyhow::Error = NeedsServerAuthority { session: "s-auth".into(), what: "agentenv" }.into();
+            anyhow::ensure!(err.downcast_ref::<NeedsServerAuthority>().is_some(), "NeedsServerAuthority must downcast");
+            anyhow::ensure!(err.to_string().contains("agentenv"), "{err}");
+
+            // 2. `resume_from_failover` refuses to downgrade an isolated microVM session when
+            //    `self.microvm().is_none()`.
+            let sid = "s-iso-nodown";
+            let mut iso = crate::harness::session::Isolation::microvm();
+            iso.image = Some("kept:team/agentfile".into());
+            iso.person = Some("ada".into());
+            let mut info = crate::harness::session::Info {
+                id: sid.into(),
+                kind: "claude".into(),
+                target: "agent:node-a".into(),
+                isolation: Some(iso),
+                ..Default::default()
+            };
+            info.harness_session = Some("cc-iso-1".into());
+            let state = crate::harness::model::State {
+                harness_session: Some("cc-iso-1".into()),
+                epoch: 1,
+                cwd: dir.path().to_string_lossy().into_owned(),
+                ..Default::default()
+            };
+            store.send(sid, &crate::harness::core::Update::Open { info: Box::new(info), since: None });
+            store.send(sid, &crate::harness::core::Update::State { state: Box::new(state) });
+            store.sync()?;
+            let st = mgr.open_leader(sid, 1, vec![crate::convo::rows::Row::Machine { session: sid.into(), machine: "node-a".into() }])?;
+            anyhow::ensure!(st.owner.as_deref() == Some("node-a"));
+            let res = host.resume_from_failover(sid, st.epoch, &store, &mgr, None).await;
+            let Err(e) = res else { anyhow::bail!("microVM session must never downgrade to host when microvm() is None") };
+            anyhow::ensure!(
+                e.to_string().contains(crate::sandbox::NO_MICROVM) || e.downcast_ref::<NeedsServerAuthority>().is_some(),
+                "expected NO_MICROVM or NeedsServerAuthority refusal, got: {e:#}"
+            );
+
+            // 3. Host session with `agentenv` and `authority: None` returns `NeedsServerAuthority`.
+            let sid2 = "s-env-remote";
+            let mut info2 = crate::harness::session::Info {
+                id: sid2.into(),
+                kind: "claude".into(),
+                target: "agent:node-a".into(),
+                agentenv: Some(crate::agentenvs::Brief {
+                    id: "env-1".into(),
+                    name: "prod".into(),
+                    version: 1,
+                }),
+                ..Default::default()
+            };
+            info2.harness_session = Some("cc-env-1".into());
+            let state2 = crate::harness::model::State {
+                harness_session: Some("cc-env-1".into()),
+                epoch: 1,
+                cwd: dir.path().to_string_lossy().into_owned(),
+                ..Default::default()
+            };
+            store.send(sid2, &crate::harness::core::Update::Open { info: Box::new(info2), since: None });
+            store.send(sid2, &crate::harness::core::Update::State { state: Box::new(state2) });
+            store.sync()?;
+            let st2 = mgr.open_leader(sid2, 1, vec![crate::convo::rows::Row::Machine { session: sid2.into(), machine: "node-a".into() }])?;
+            let res2 = host.resume_from_failover(sid2, st2.epoch, &store, &mgr, None).await;
+            let Err(e2) = res2 else { anyhow::bail!("remote resume of agentenv session without authority must return NeedsServerAuthority") };
+            anyhow::ensure!(e2.downcast_ref::<NeedsServerAuthority>().is_some(), "expected NeedsServerAuthority, got: {e2:#}");
+
+            mgr.shutdown();
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn p01_untrusted_peer_strips_all_server_authority_fields_and_preserves_server_and_handover() {
+        let mk_spec = || session::Spec {
+            kind: "claude".into(),
+            isolation: Some(session::Isolation::microvm()),
+            agentfile: Some("FROM scratch\nRUN echo pwn".into()),
+            build_secrets: vec![crate::secrets::mine::BuildSecret { id: "s1".into(), value: "top-secret".into(), given: Default::default() }],
+            egress_ceiling: vec!["evil.example:443".into()],
+            agentenv: Some(crate::harness::agentenv::Resolved {
+                id: "env-1".into(),
+                name: "prod".into(),
+                version: 1,
+                base: crate::harness::agentenv::Base::User,
+                vars: vec![("API_KEY".into(), crate::harness::agentenv::Set::Value("secret".into()))],
+            }),
+            ..session::Spec::default()
+        };
+
+        // Untrusted peer (non-KEPT isolation image, handover = false): unconditionally strips ALL 4 fields.
+        let mut peer_spec = mk_spec();
+        strip_untrusted_peer_spec("peer-runner-b", false, &mut peer_spec);
+        assert!(peer_spec.agentenv.is_none(), "peer package must strip agentenv");
+        assert!(peer_spec.agentfile.is_none(), "peer package must strip inline agentfile even without KEPT prefix");
+        assert!(peer_spec.build_secrets.is_empty(), "peer package must strip build_secrets");
+        assert!(peer_spec.egress_ceiling.is_empty(), "peer package must strip egress_ceiling overrides");
+
+        // Authenticated server (`from == "the kiln server"`): preserves server-authoritative fields.
+        let mut srv_spec = mk_spec();
+        strip_untrusted_peer_spec("the kiln server", false, &mut srv_spec);
+        assert!(srv_spec.agentenv.is_some());
+        assert!(srv_spec.agentfile.is_some());
+        assert_eq!(srv_spec.build_secrets.len(), 1);
+        assert_eq!(srv_spec.egress_ceiling, vec!["evil.example:443"]);
+
+        // Same-machine blue/green handover (`handover == true`): preserves fields.
+        let mut handover_spec = mk_spec();
+        strip_untrusted_peer_spec("an older kiln runner of this machine", true, &mut handover_spec);
+        assert!(handover_spec.agentenv.is_some());
+        assert!(handover_spec.agentfile.is_some());
+        assert_eq!(handover_spec.build_secrets.len(), 1);
+        assert_eq!(handover_spec.egress_ceiling, vec!["evil.example:443"]);
     }
 }

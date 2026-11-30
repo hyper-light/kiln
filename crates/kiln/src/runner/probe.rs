@@ -34,6 +34,10 @@ pub struct Declared {
     /// run in no container, and its facts say so.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub container_image: Option<String>,
+    /// Whether automatic recovery of crashed/missing agent harnesses is enabled on this runner
+    /// (`[agent] auto_recover`, default `true` when unset).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_recover: Option<bool>,
 }
 
 impl Declared {
@@ -42,6 +46,17 @@ impl Declared {
         let Ok(text) = std::fs::read_to_string(path) else { return Declared::default() };
         let Ok(table) = text.parse::<toml::Table>() else { return Declared::default() };
         table.get("agent").cloned().and_then(|a| a.try_into().ok()).unwrap_or_default()
+    }
+
+    /// Read `[agent] auto_recover` from `path`, returning `None` when the file is unreadable or
+    /// invalid TOML (e.g. half-written during live reload) so callers retain the previous value.
+    pub fn auto_recover_from_file(path: &Path) -> Option<Option<bool>> {
+        let text = std::fs::read_to_string(path).ok()?;
+        let table = text.parse::<toml::Table>().ok()?;
+        match table.get("agent") {
+            Some(a) => a.clone().try_into::<Declared>().ok().map(|d| d.auto_recover),
+            None => Some(None),
+        }
     }
 }
 
@@ -689,6 +704,23 @@ mod tests {
         std::fs::write(&path, "[agent]\nmax_agent_sessions = 128\n\n[agent.facts]\nlocation = \"rack-2\"\n")?;
         let d = Declared::from_file(&path);
         assert_eq!((d.max_agent_sessions, d.facts.get("location").map(String::as_str)), (Some(128), Some("rack-2")));
+        // Blocker #2: `[agent] auto_recover = false` must parse cleanly alongside every other
+        // `[agent]` field without triggering `deny_unknown_fields` and wiping runner config.
+        std::fs::write(
+            &path,
+            "[agent]\nauto_recover = false\ncache_max = \"20G\"\nmax_agent_sessions = 64\ncontainer_image = \"ghcr.io/org/agents:1\"\n\n[agent.facts]\nlocation = \"rack-3\"\n\n[agent.probes]\ncuda = \"nvcc --version\"\n",
+        )?;
+        let d = Declared::from_file(&path);
+        assert_eq!(d.auto_recover, Some(false));
+        assert_eq!(d.cache_max.as_deref(), Some("20G"));
+        assert_eq!(d.max_agent_sessions, Some(64));
+        assert_eq!(d.container_image.as_deref(), Some("ghcr.io/org/agents:1"));
+        assert_eq!(d.facts.get("location").map(String::as_str), Some("rack-3"));
+        assert_eq!(d.probes.get("cuda").map(String::as_str), Some("nvcc --version"));
+        assert_eq!(Declared::auto_recover_from_file(&path), Some(Some(false)));
+        // Half-written/unparseable TOML returns None so live Ev::Config keeps prior value.
+        std::fs::write(&path, "[agent\nauto_recover = ")?;
+        assert_eq!(Declared::auto_recover_from_file(&path), None);
         Ok(())
     }
 

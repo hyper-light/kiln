@@ -45,6 +45,11 @@ export interface OrganizeItem {
   opens?: boolean;
 }
 
+/** Whether the agent's actions menu should offer Restart (`exited` or `crashed` / disappeared harness). */
+export function canRestartAgent(status: AgentInfo["status"]): boolean {
+  return status === "exited" || status === "crashed";
+}
+
 /**
  * `after.onGone`: it's gone (ended or removed); `after.onFailed`: its Remove didn't go (the server kept it, why given), said where it's shown instead of in a toast.
  * `after.reset`: its menu offers Reset (the agent's page), done as it's chosen.
@@ -173,7 +178,7 @@ export function useAgentActions(
         going: naming,
       },
       { label: "Stop the current turn", onSelect: stopTurn, hidden: a.status !== "running" && a.status !== "waiting", going: stoppingTurn },
-      { label: "Restart", onSelect: restart, hidden: live, going: restarting },
+      { label: "Restart", onSelect: restart, hidden: !canRestartAgent(a.status), going: restarting },
       // Mission control's composer, filled in as it runs: its harness, machine, folder, permissions and model (new-agent-draft.ts).
       {
         label: "Duplicate",

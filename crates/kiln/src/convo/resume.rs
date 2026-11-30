@@ -125,11 +125,12 @@ pub fn package_for(store: &Store, id: &str, from: &str, cwd: Option<&str>, shown
 #[derive(Clone, Copy)]
 enum ResumeMode {
     Carry { in_place: bool },
-    Elected,
+    Elected { in_place: bool },
 }
 
-/// [`package_for`], additionally checking `state_dir`'s durable `closed-sessions.log` tombstone
-/// so blue/green crash recovery can never resurrect a closed session from a stale store.
+/// [`package_for`], additionally checking `state_dir`'s durable close tombstones
+/// (`closed-sessions.log`, `convo-raft/archive/<gid>.json`, `convo-raft/pending-closes.json`)
+/// so crash recovery and manual restarts can never resurrect a closed session.
 pub(crate) fn package_for_in(
     store: &Store,
     state_dir: Option<&std::path::Path>,
@@ -143,8 +144,124 @@ pub(crate) fn package_for_in(
 }
 
 /// The inbox already lives at the destination. Recover the provider without re-importing messages.
+/// Preserves `in_place = true` when resuming on the same machine so `Carry::Native` succeeds cleanly.
+#[cfg(test)]
 pub(crate) fn after_election(store: &Store, state_dir: Option<&std::path::Path>, id: &str, node: &str) -> anyhow::Result<Option<(Package, Option<String>)>> {
-    build_package(store, state_dir, id, node, None, (node, node), ResumeMode::Elected)
+    after_election_for(store, state_dir, id, node, false)
+}
+
+/// [`after_election`], accepting an explicit same-machine hint (e.g. from Raft `previous_owner`)
+/// alongside `Info::target` so native same-machine recovery works even before `Info::target` was rewritten.
+pub(crate) fn after_election_for(store: &Store, state_dir: Option<&std::path::Path>, id: &str, node: &str, hint_in_place: bool) -> anyhow::Result<Option<(Package, Option<String>)>> {
+    build_package(store, state_dir, id, node, None, (node, node), ResumeMode::Elected { in_place: hint_in_place })
+}
+
+/// Fast read-only check of file-based anti-resurrection layers under `state_dir`:
+/// `closed-sessions.log`, `convo-raft/archive/<gid>.json`, `convo-raft/pending-closes.json`,
+/// and direct `archive/` / `pending-closes.json` when `state_dir` is itself a WAL directory.
+pub(crate) fn has_disk_tombstone_files(state_dir: &std::path::Path, id: &str) -> bool {
+    crate::bluegreen::is_closed_tombstone(state_dir, id)
+        || crate::convo::raft::has_durable_close_on_disk(&state_dir.join("convo-raft"), id)
+        || crate::convo::raft::has_durable_close_on_disk(state_dir, id)
+}
+
+/// Bulk-load session IDs from `closed-sessions.log` and `pending-closes.json` under `state_dir`
+/// in a single pass (used for startup tombstone cache warmup and batch inventory filtering).
+pub(crate) fn load_disk_tombstone_ids(state_dir: &std::path::Path) -> std::collections::HashSet<String> {
+    let mut ids = std::collections::HashSet::new();
+    let log_path = state_dir.join("closed-sessions.log");
+    if log_path.exists() {
+        let _shared_lock = std::fs::File::open(state_dir.join("closed-sessions.lock")).ok().inspect(|lf| {
+            let _ = lf.lock_shared();
+        });
+        if let Ok(text) = std::fs::read_to_string(&log_path) {
+            for line in text.lines() {
+                if let Some(id) = line.split_whitespace().next().filter(|s| !s.is_empty()) {
+                    ids.insert(id.to_owned());
+                }
+            }
+        }
+    }
+    for pending in [state_dir.join("convo-raft").join("pending-closes.json"), state_dir.join("pending-closes.json")] {
+        if let Ok(bytes) = std::fs::read(&pending)
+            && let Ok(map) = serde_json::from_slice::<std::collections::BTreeMap<String, i64>>(&bytes)
+        {
+            ids.extend(map.into_keys());
+        }
+    }
+    ids
+}
+
+/// Batch 4-layer anti-resurrection check for `HarnessInventory`: syncs `store` at most ONCE,
+/// parses `closed-sessions.log` and `pending-closes.json` at most ONCE, checks `archive/<gid>.json`
+/// and `store.is_closed_committed`, and queues any missing `Row::Closed` backfills in a single put
+/// without N× `store.sync()` WAL amplification (Blocker #11).
+pub(crate) fn filter_durably_closed_batch(
+    store: Option<&Store>,
+    state_dir: &std::path::Path,
+    ids: &[String],
+) -> anyhow::Result<Vec<String>> {
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let bulk_disk = load_disk_tombstone_ids(state_dir);
+    let raft_archive = state_dir.join("convo-raft").join("archive");
+    let direct_archive = state_dir.join("archive");
+    let synced = store.map(|st| st.sync()).transpose().is_ok();
+    let mut closed = Vec::new();
+    let mut backfill = Vec::new();
+    let now = crate::util::now_ms();
+    for id in ids {
+        let gid = crate::convo::raft::group_id(id);
+        let archive_name = format!("{gid:032x}.json");
+        let on_disk = bulk_disk.contains(id)
+            || raft_archive.join(&archive_name).is_file()
+            || direct_archive.join(&archive_name).is_file();
+        if on_disk {
+            closed.push(id.clone());
+            if let Some(st) = store
+                && !st.is_closed_committed(id).unwrap_or(false)
+            {
+                backfill.push(super::rows::Row::Closed { session: id.clone(), at: now });
+            }
+            continue;
+        }
+        if let Some(st) = store {
+            let in_store = if synced {
+                st.is_closed_committed(id)?
+            } else {
+                st.is_closed_committed(id)? || st.is_closed(id)?
+            };
+            if in_store {
+                closed.push(id.clone());
+            }
+        }
+    }
+    if !backfill.is_empty()
+        && let Some(st) = store
+    {
+        st.put(backfill);
+    }
+    Ok(closed)
+}
+
+/// 4-layer anti-resurrection tombstone check for `id` given `store` and optional `state_dir`:
+/// (1) Turso `closed_sessions`, (2) `archive/<gid>.json`, (3) `pending-closes.json`, (4) `closed-sessions.log`.
+/// Never fails open: any file tombstone returns `Ok(true)` even if best-effort `store.sync()` fails;
+/// store read errors propagate as `Err` so callers fail closed.
+pub(crate) fn is_durably_closed_on_disk(store: &Store, state_dir: Option<&std::path::Path>, id: &str) -> anyhow::Result<bool> {
+    if let Some(dir) = state_dir
+        && has_disk_tombstone_files(dir, id)
+    {
+        if !store.is_closed_committed(id).unwrap_or(false) {
+            store.put(vec![super::rows::Row::Closed { session: id.to_owned(), at: crate::util::now_ms() }]);
+            if let Err(e) = store.sync() {
+                tracing::warn!(session = %id, error = %format!("{e:#}"), "failed to backfill Row::Closed into conversation store; treating session as durably closed from disk tombstone");
+            }
+        }
+        return Ok(true);
+    }
+    Ok(store.is_closed_committed(id)? || store.is_closed(id)?)
 }
 
 fn build_package(
@@ -156,26 +273,33 @@ fn build_package(
     shown: (&str, &str),
     mode: ResumeMode,
 ) -> anyhow::Result<Option<(Package, Option<String>)>> {
-    let (in_place, elected) = match mode {
-        ResumeMode::Carry { in_place } => (in_place, false),
-        ResumeMode::Elected => (false, true),
-    };
+    let elected = matches!(mode, ResumeMode::Elected { .. });
+    // Check file-based tombstones before syncing so disk-tombstoned sessions are refused even if
+    // the store writer is transiently busy, then sync once and fail closed on any store error.
+    if let Some(dir) = state_dir
+        && has_disk_tombstone_files(dir, id)
+    {
+        let _ = is_durably_closed_on_disk(store, Some(dir), id);
+        return Ok(None);
+    }
     // Ensure queued writes are committed once, then run all large transcript/event reads on the
     // concurrent `TursoRead` thread so resuming a huge conversation never stalls the writer.
     store.sync()?;
-    if state_dir.is_some_and(|dir| crate::bluegreen::is_closed_tombstone(dir, id)) {
-        if !store.is_closed_committed(id).unwrap_or(false) {
-            store.put(vec![super::rows::Row::Closed { session: id.to_owned(), at: crate::util::now_ms() }]);
-            store.sync()?;
-        }
-        return Ok(None);
-    }
-    if store.is_closed_committed(id)? || store.is_closed(id)? {
+    if is_durably_closed_on_disk(store, state_dir, id)? {
         return Ok(None);
     }
     let kept = store.kept_committed(id, MAX_EVENTS)?.ok_or_else(|| anyhow::anyhow!("the server's store has nothing of this session"))?;
     if kept.closed_at.is_some() { return Ok(None); }
     let info: Info = serde_json::from_str(kept.info.as_deref().ok_or_else(|| anyhow::anyhow!("missing session information"))?)?;
+    let in_place = match mode {
+        ResumeMode::Carry { in_place } => in_place,
+        ResumeMode::Elected { in_place: hint } => {
+            let origin = info.target.trim();
+            let target_machine = origin.strip_prefix("agent:").unwrap_or(origin);
+            let same_by_target = !target_machine.is_empty() && target_machine == from;
+            hint || same_by_target
+        }
+    };
     let state: State = match kept.state.as_deref() {
         Some(raw) => serde_json::from_str(raw)?,
         None if !elected => State::default(),
@@ -458,6 +582,115 @@ mod tests {
         // `package_for_in` must likewise return an error.
         let err = package_for_in(&store, Some(state_dir.path()), "s-bg-closed", "box", None, ("box", "box"), true);
         assert!(err.is_err(), "package_for_in must refuse closed tombstone");
+        Ok(())
+    }
+
+    #[test]
+    fn elected_same_machine_preserves_in_place_carry_native() -> anyhow::Result<()> {
+        let (_d, store) = crate::convo::store::scratch()?;
+        let mut i = info("claude", Some("cc-native-1"))?;
+        i.target = "agent:box-a".into();
+        store.send("s-same", &Update::Open { info: Box::new(i), since: None });
+        store.send("s-same", &Update::State { state: Box::new(State { harness_session: Some("cc-native-1".into()), epoch: 1, ..State::default() }) });
+        store.put(vec![Row::Record(Box::new(RecordRow {
+            session: "s-same".into(),
+            source: "cc-native-1".into(),
+            n: 0,
+            end: 10,
+            line: r#"{"type":"assistant","message":"hi"}"#.into(),
+            kept: None,
+        }))]);
+        store.sync()?;
+
+        // Same machine via info.target == "agent:box-a": must preserve `in_place = true` -> `Carry::Native`.
+        let (same_pkg, _) = after_election(&store, None, "s-same", "box-a")?.ok_or_else(|| anyhow::anyhow!("expected same-machine package"))?;
+        anyhow::ensure!(
+            matches!(&same_pkg.carry, Carry::Native { session, .. } if session == "cc-native-1"),
+            "same-machine elected resume must use Carry::Native, got {:?}",
+            same_pkg.carry
+        );
+
+        // Explicit `hint_in_place = true` also preserves `Carry::Native`.
+        let (hint_pkg, _) = after_election_for(&store, None, "s-same", "box-other", true)?.ok_or_else(|| anyhow::anyhow!("expected hinted in-place package"))?;
+        anyhow::ensure!(
+            matches!(&hint_pkg.carry, Carry::Native { session, .. } if session == "cc-native-1"),
+            "hint_in_place elected resume must use Carry::Native, got {:?}",
+            hint_pkg.carry
+        );
+
+        // Different machine with no hint: carries transcript (`Carry::Claude`), NOT `Carry::Native`.
+        let (other_pkg, _) = after_election(&store, None, "s-same", "box-other")?.ok_or_else(|| anyhow::anyhow!("expected cross-machine package"))?;
+        anyhow::ensure!(
+            !matches!(other_pkg.carry, Carry::Native { .. }),
+            "cross-machine elected resume must not use Carry::Native, got {:?}",
+            other_pkg.carry
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn four_layer_anti_resurrection_blocks_resume_across_all_tombstone_layers() -> anyhow::Result<()> {
+        // Layer 1: Turso `closed_sessions`
+        {
+            let (_d, store) = crate::convo::store::scratch()?;
+            store.send("s-l1", &Update::Open { info: Box::new(info("claude", Some("c1"))?), since: None });
+            store.put(vec![Row::Closed { session: "s-l1".into(), at: 1 }]);
+            store.sync()?;
+            anyhow::ensure!(is_durably_closed_on_disk(&store, None, "s-l1")?);
+            anyhow::ensure!(after_election(&store, None, "s-l1", "box")?.is_none());
+        }
+        // Layer 2: `convo-raft/archive/<gid>.json`
+        {
+            let (_d, store) = crate::convo::store::scratch()?;
+            let state = tempfile::tempdir()?;
+            store.send("s-l2", &Update::Open { info: Box::new(info("claude", Some("c2"))?), since: None });
+            store.sync()?;
+            let arch = state.path().join("convo-raft").join("archive");
+            std::fs::create_dir_all(&arch)?;
+            let gid = crate::convo::raft::group_id("s-l2");
+            std::fs::write(arch.join(format!("{gid:032x}.json")), b"{}")?;
+            anyhow::ensure!(is_durably_closed_on_disk(&store, Some(state.path()), "s-l2")?);
+            anyhow::ensure!(after_election(&store, Some(state.path()), "s-l2", "box")?.is_none());
+        }
+        // Layer 3: `convo-raft/pending-closes.json`
+        {
+            let (_d, store) = crate::convo::store::scratch()?;
+            let state = tempfile::tempdir()?;
+            store.send("s-l3", &Update::Open { info: Box::new(info("claude", Some("c3"))?), since: None });
+            store.sync()?;
+            let raft_dir = state.path().join("convo-raft");
+            std::fs::create_dir_all(&raft_dir)?;
+            std::fs::write(raft_dir.join("pending-closes.json"), r#"{"s-l3": 99}"#)?;
+            anyhow::ensure!(is_durably_closed_on_disk(&store, Some(state.path()), "s-l3")?);
+            anyhow::ensure!(after_election(&store, Some(state.path()), "s-l3", "box")?.is_none());
+        }
+        // Layer 4: `closed-sessions.log`
+        {
+            let (_d, store) = crate::convo::store::scratch()?;
+            let state = tempfile::tempdir()?;
+            store.send("s-l4", &Update::Open { info: Box::new(info("claude", Some("c4"))?), since: None });
+            store.sync()?;
+            crate::bluegreen::record_closed_tombstone(state.path(), "s-l4")?;
+            anyhow::ensure!(is_durably_closed_on_disk(&store, Some(state.path()), "s-l4")?);
+            anyhow::ensure!(after_election(&store, Some(state.path()), "s-l4", "box")?.is_none());
+        }
+        // Batch filter (Blocker #11): single sync + single file read catches all 4 layers and skips live IDs.
+        {
+            let (_d, store) = crate::convo::store::scratch()?;
+            let state = tempfile::tempdir()?;
+            store.put(vec![Row::Closed { session: "b-l1".into(), at: 1 }]);
+            let arch = state.path().join("convo-raft").join("archive");
+            std::fs::create_dir_all(&arch)?;
+            std::fs::write(arch.join(format!("{:032x}.json", crate::convo::raft::group_id("b-l2"))), b"{}")?;
+            std::fs::write(state.path().join("convo-raft").join("pending-closes.json"), r#"{"b-l3": 99}"#)?;
+            crate::bluegreen::record_closed_tombstone(state.path(), "b-l4")?;
+            let ids = vec!["b-l1".into(), "b-l2".into(), "b-l3".into(), "b-l4".into(), "b-live".into()];
+            let found = filter_durably_closed_batch(Some(&store), state.path(), &ids)?;
+            anyhow::ensure!(
+                found == vec!["b-l1".to_owned(), "b-l2".to_owned(), "b-l3".to_owned(), "b-l4".to_owned()],
+                "batch filter must catch all 4 layers without flagging live session: {found:?}"
+            );
+        }
         Ok(())
     }
 }
