@@ -25,6 +25,11 @@ const PROBE_DIR_PREFIX: &str = "kiln-devin-models-";
 #[cfg_attr(test, allow(dead_code))]
 const STALE_DIR_AGE: Duration = Duration::from_secs(60);
 
+/// Minimum interval between binary `mtime` re-stats once catalog warmup has already completed
+/// (or while in failure backoff), preventing per-request `stat` overhead while still noticing
+/// Devin binary upgrades automatically within a minute.
+const RECHECK_INTERVAL: Duration = Duration::from_secs(60);
+
 #[derive(Default)]
 struct Warmup {
     running: bool,
@@ -32,6 +37,7 @@ struct Warmup {
     failures: u32,
     retry_at: Option<Instant>,
     binary_mtime: Option<SystemTime>,
+    last_checked: Option<Instant>,
 }
 
 impl Warmup {
@@ -41,6 +47,7 @@ impl Warmup {
         if self.running {
             return false;
         }
+        self.last_checked = Some(now);
         if binary_mtime.is_some() && self.binary_mtime.is_some() && binary_mtime != self.binary_mtime {
             self.done = false;
             self.failures = 0;
@@ -65,6 +72,7 @@ impl Warmup {
 
     fn finish(&mut self, now: Instant, success: bool) {
         self.running = false;
+        self.last_checked = Some(now);
         if success {
             self.done = true;
             self.failures = 0;
@@ -77,10 +85,16 @@ impl Warmup {
     }
 
     /// Fast lock-only pre-check to avoid spawning redundant blocking `which`/`stat` calls while a
-    /// probe is already running or has already completed discovery.
-    #[cfg(not(test))]
-    fn skip_check(&self) -> bool {
-        self.running || self.done
+    /// probe is already running or was checked within [`RECHECK_INTERVAL`] (still re-checking
+    /// binary `mtime` every 60s when `done == true` so upgrading Devin refreshes models automatically).
+    fn skip_check(&self, now: Instant) -> bool {
+        if self.running {
+            return true;
+        }
+        if self.done || self.retry_at.is_some_and(|at| now < at) {
+            return self.last_checked.is_some_and(|at| now.saturating_duration_since(at) < RECHECK_INTERVAL);
+        }
+        false
     }
 }
 
@@ -138,7 +152,7 @@ fn warm_devin() {
             }
         });
     });
-    if STATE.lock().skip_check() || CHECKING.swap(true, Ordering::AcqRel) {
+    if STATE.lock().skip_check(Instant::now()) || CHECKING.swap(true, Ordering::AcqRel) {
         return;
     }
     /// The slowest answer a Devin catalog has given in this process, ms, plus one (none: no answer yet):
@@ -593,9 +607,13 @@ mod tests {
         let mtime2 = Some(SystemTime::UNIX_EPOCH + Duration::from_secs(2000));
         assert!(state.begin(now + Duration::from_secs(1), mtime2), "mtime change must immediately reset failure backoff");
         state.finish(now + Duration::from_secs(2), true);
-        assert!(!state.begin(now + Duration::from_secs(10), mtime2), "completed warmup stays done for same binary");
+        // Debounces re-stat for 60s after completion, then re-checks mtime so binary upgrades refresh automatically.
+        assert!(state.skip_check(now + Duration::from_secs(61)), "must debounce stat within 60s after finish");
+        assert!(!state.skip_check(now + Duration::from_secs(62)), "must allow mtime re-check after 60s even when done");
+        assert!(!state.begin(now + Duration::from_secs(62), mtime2), "unchanged binary stays done after re-check");
+        assert!(state.skip_check(now + Duration::from_secs(121)), "re-check updates debounce timestamp");
         let mtime3 = Some(SystemTime::UNIX_EPOCH + Duration::from_secs(3000));
-        assert!(state.begin(now + Duration::from_secs(11), mtime3), "new binary mtime must trigger fresh discovery even after success");
+        assert!(state.begin(now + Duration::from_secs(122), mtime3), "new binary mtime must trigger fresh discovery even after success");
     }
 
     /// Regression: startup sweep removes stale `kiln-devin-models-*` temp directories only when

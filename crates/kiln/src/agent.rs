@@ -671,25 +671,80 @@ async fn recv_fair_stream(
     }
 }
 
-/// Schedules an off-shard `Session::attach_async` snapshot for `id` (at most one in flight per
-/// terminal session) so `vt100` replay builds never block the runner shard.
+/// Post-snapshot `AgentMsg::TermOutput` frames buffered while an off-shard `TermReplay` picture
+/// builds, preventing both gen-0 `seq = 1` stream corruption and silent mid-replay byte loss.
+#[derive(Default)]
+struct TermReplayBuf {
+    pending: Vec<bytes::Bytes>,
+    bytes: usize,
+    overflowed: bool,
+}
+
+impl TermReplayBuf {
+    fn push(&mut self, encoded: bytes::Bytes) {
+        if self.overflowed {
+            return;
+        }
+        if self.bytes.saturating_add(encoded.len()) <= crate::wire::uplink::ROOM {
+            self.bytes = self.bytes.saturating_add(encoded.len());
+            self.pending.push(encoded);
+        } else {
+            self.overflowed = true;
+            self.pending.clear();
+            self.bytes = 0;
+        }
+    }
+}
+
+/// Captures a synchronous point-in-time snapshot (`Bytes` refcount clones only, zero `vt100` work
+/// on the shard) and spawns ONLY `ReplaySnapshot::build_replay()` off-shard (at most one in flight
+/// per terminal session). Output arriving before completion buffers into `replaying[id]`.
 fn schedule_term_replay(
     id: &str,
     state: &Arc<crate::termsess::Session>,
-    replaying: &mut std::collections::HashSet<String>,
+    replaying: &mut HashMap<String, TermReplayBuf>,
     tx: &crate::memory::queue::Sender<(String, Vec<u8>)>,
 ) {
-    if !replaying.insert(id.to_owned()) {
+    if replaying.contains_key(id) {
         return;
     }
-    let state = Arc::clone(state);
+    let snapshot = state.snapshot_for_replay();
+    replaying.insert(id.to_owned(), TermReplayBuf::default());
     let session = id.to_owned();
     let tx = tx.clone();
     crate::rt::spawn(async move {
-        let a = state.attach_async().await;
-        state.detach();
-        let _ = tx.send((session, a.replay)).await;
+        let replay = snapshot.build_replay().await;
+        let _ = tx.send((session, replay)).await;
     });
+}
+
+/// Applies a completed off-shard `TermReplay`: starts the next stream generation with the replay
+/// picture and flushes every post-snapshot `TermOutput` buffered in `buf` in exact FIFO order (or
+/// schedules a fresh snapshot if `buf` overflowed `ROOM`). Returns `true` if frames were queued.
+fn finish_term_replay(
+    session: String,
+    replay: Vec<u8>,
+    buf: TermReplayBuf,
+    state: &Arc<crate::termsess::Session>,
+    updates: &mut crate::wire::uplink::Updates,
+    term_replaying: &mut HashMap<String, TermReplayBuf>,
+    term_replay_tx: &crate::memory::queue::Sender<(String, Vec<u8>)>,
+) -> bool {
+    if buf.overflowed {
+        schedule_term_replay(&session, state, term_replaying, term_replay_tx);
+        return false;
+    }
+    let key = crate::wire::uplink::terminal_key(&session);
+    updates.start(&key);
+    if let Ok(b) = proto::encode(&AgentMsg::TermReplay { session, data: replay }) {
+        updates.picture(&key, b);
+    }
+    for b in buf.pending {
+        if !updates.push(&key, b) {
+            break;
+        }
+    }
+    true
 }
 
 enum HarnessApplied {
@@ -3321,7 +3376,7 @@ async fn run_node_inner(o: Opts, shutdown: Shutdown, embedded: Option<Arc<crate:
     let mut term_opening: HashMap<String, (u16, u16)> = HashMap::new();
     let (term_ready_tx, term_ready_rx) = crate::memory::queue::places::<TermSpawned>(&crate::memory::owners::CHANNELS, 128);
     let (term_replay_tx, term_replay_rx) = crate::memory::queue::places::<(String, Vec<u8>)>(&crate::memory::owners::CHANNELS, 128);
-    let mut term_replaying: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut term_replaying: HashMap<String, TermReplayBuf> = HashMap::new();
     let (term_tx, term_rx) = crate::memory::queue::places::<(String, PtyOut)>(&crate::memory::owners::CHANNELS, 1024);
     // Rotating turn index across streaming channels (`own_rx`, `term_rx`, `harness_rx`, `up_rx`).
     let mut stream_turn: u8 = 0;
@@ -5592,6 +5647,11 @@ async fn run_node_inner(o: Opts, shutdown: Shutdown, embedded: Option<Arc<crate:
                 leases.away();
                 // The channel's items in flight go again once the server says what it has, and
                 // the server's from what this side says it has: the session loops' too (runner-fan).
+                // Abort any in-flight off-shard terminal replays and re-mark their streams stale so
+                // reconnect builds a fresh up-to-date replay cleanly.
+                for session in term_replaying.drain().map(|(s, _)| s) {
+                    updates.mark_stale(&crate::wire::uplink::terminal_key(&session));
+                }
                 updates.down();
                 wire_in.down();
                 shared.link.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
@@ -7528,16 +7588,17 @@ async fn run_node_inner(o: Opts, shutdown: Shutdown, embedded: Option<Arc<crate:
                 }
             }
             Ev::TermReplayed(session, replay) => {
-                term_replaying.remove(&session);
-                if !terms.contains_key(&session) || !updates_on {
+                let Some(buf) = term_replaying.remove(&session) else {
+                    continue;
+                };
+                let Some((_, state)) = terms.get(&session) else {
+                    continue;
+                };
+                if !updates_on {
                     continue;
                 }
-                let key = crate::wire::uplink::terminal_key(&session);
-                updates.start(&key);
-                if let Ok(b) = proto::encode(&AgentMsg::TermReplay { session, data: replay }) {
-                    updates.picture(&key, b);
-                }
-                if connected && welcomed {
+                let queued = finish_term_replay(session, replay, buf, state, &mut updates, &mut term_replaying, &term_replay_tx);
+                if queued && connected && welcomed {
                     let behind = !own_rx.is_empty() || !taken.is_empty();
                     flush_updates_now(&mut updates, &own, behind, |data| send_term(&net, delay_line.as_ref(), data)).await;
                 }
@@ -7551,6 +7612,17 @@ async fn run_node_inner(o: Opts, shutdown: Shutdown, embedded: Option<Arc<crate:
                             continue;
                         };
                         state.output(&data);
+                        if updates_on
+                            && let Some(buf) = term_replaying.get_mut(&session)
+                        {
+                            // Buffer post-snapshot output until `Ev::TermReplayed` starts the next
+                            // generation with the replay picture, preventing both gen-0 `seq = 1`
+                            // corruption and silent mid-replay byte loss.
+                            if let Ok(encoded) = proto::encode(&AgentMsg::TermOutput { session, data }) {
+                                buf.push(bytes::Bytes::from(encoded));
+                            }
+                            continue;
+                        }
                         AgentMsg::TermOutput { session, data }
                     }
                     PtyOut::Exit(code) => {
@@ -8472,7 +8544,7 @@ fn restart_updates(
     updates: &mut crate::wire::uplink::Updates,
     host: Option<&Arc<crate::harness::host::Host>>,
     terms: &HashMap<String, (PtySession, Arc<crate::termsess::Session>)>,
-    term_replaying: &mut std::collections::HashSet<String>,
+    term_replaying: &mut HashMap<String, TermReplayBuf>,
     term_replay_tx: &crate::memory::queue::Sender<(String, Vec<u8>)>,
     kept: &HashMap<String, proto::KeptSession>,
     sent: &mut SentChanges,
@@ -11219,6 +11291,70 @@ mod native_handover_tests {
                 (seen_own, seen_term, seen_harness, seen_up) == (1, 1, 1, 1),
                 "expected exact 1:1:1:1 fair rotation, got own={seen_own} term={seen_term} harness={seen_harness} up={seen_up}"
             );
+            Ok(())
+        })
+    }
+
+    /// Regression (Round-2 P1 #1): `TermOutput` arriving while an off-shard `TermReplay` builds
+    /// must buffer in `term_replaying` (zero pushes onto the dropped gen-0 stream, zero lost or
+    /// duplicated bytes), and flush in exact FIFO order on gen-1 right after the `TermReplay` picture.
+    #[test]
+    fn term_async_replay_preserves_mid_replay_output_without_gen0_corruption() -> anyhow::Result<()> {
+        crate::rt::block_on(async {
+            let base = Instant::now();
+            let mut updates = crate::wire::uplink::Updates::with("boot1", 64, std::time::Duration::from_secs(10));
+            let rx = crate::wire::channel::Receiver::new();
+            let key = crate::wire::uplink::terminal_key("s1");
+            updates.start(&key);
+            updates.on_frame(rx.have());
+
+            // Saturate gen 0 past 64 B so `t:s1` becomes stale and its pending items are dropped.
+            while updates.push(&key, bytes::Bytes::from_static(b"0123456789abcdef")) {}
+            anyhow::ensure!(updates.take_stale() == vec![key.clone()]);
+
+            // Create session with initial content `"before\r\n"`, then schedule async replay
+            // (captures synchronous snapshot right now).
+            let state = crate::termsess::Session::detached("s1".into(), "agent".into(), None, 80, 24);
+            state.output(b"before\r\n");
+            let (replay_tx, replay_rx) = crate::memory::queue::places::<(String, Vec<u8>)>(&crate::memory::owners::CHANNELS, 8);
+            let mut term_replaying: HashMap<String, TermReplayBuf> = HashMap::new();
+            schedule_term_replay("s1", &state, &mut term_replaying, &replay_tx);
+
+            // Mid-replay output arrives BEFORE `Ev::TermReplayed` runs!
+            for chunk in [b"mid-1\r\n".as_slice(), b"mid-2\r\n".as_slice()] {
+                state.output(chunk);
+                let encoded = proto::encode(&AgentMsg::TermOutput { session: "s1".into(), data: chunk.to_vec() })?;
+                if let Some(buf) = term_replaying.get_mut("s1") {
+                    buf.push(bytes::Bytes::from(encoded));
+                }
+            }
+            // Nothing was pushed onto the old gen-0 stream while replay was in flight!
+            anyhow::ensure!(updates.poll_items(base).is_empty(), "must not emit gen-0 items while async replay is in flight");
+
+            // Async replay completes -> starts gen 1 with `TermReplay` picture + buffered FIFO outputs.
+            let (sid, replay) = crate::rt::timeout(Duration::from_secs(5), replay_rx.recv())
+                .await
+                .map_err(|_| anyhow::anyhow!("async replay timed out"))??;
+            anyhow::ensure!(sid == "s1");
+            let buf = term_replaying.remove("s1").ok_or_else(|| anyhow::anyhow!("missing replay buffer"))?;
+            anyhow::ensure!(finish_term_replay(sid, replay, buf, &state, &mut updates, &mut term_replaying, &replay_tx));
+
+            let items = updates.poll_items(base);
+            anyhow::ensure!(items.len() == 3, "expected 1 TermReplay picture + 2 buffered TermOutputs, got {}", items.len());
+            anyhow::ensure!(items.iter().all(|it| it.stream == "t:s1#boot1.1"), "all items must go on gen 1: {:?}", items.iter().map(|i| &i.stream).collect::<Vec<_>>());
+            let decoded: Vec<AgentMsg> = items
+                .iter()
+                .map(|it| proto::read_agent(&it.body).map_err(|e| anyhow::anyhow!("{}", e.why("AgentMsg"))))
+                .collect::<Result<_, _>>()?;
+            match decoded.as_slice() {
+                [AgentMsg::TermReplay { data: r, .. }, AgentMsg::TermOutput { data: m1, .. }, AgentMsg::TermOutput { data: m2, .. }] => {
+                    let r_str = String::from_utf8_lossy(r);
+                    anyhow::ensure!(r_str.contains("before\r\n"), "snapshot missing pre-replay bytes: {r_str:?}");
+                    anyhow::ensure!(!r_str.contains("mid-1"), "snapshot must not duplicate post-snapshot mid-1 bytes: {r_str:?}");
+                    anyhow::ensure!(m1 == b"mid-1\r\n" && m2 == b"mid-2\r\n", "buffered outputs out of order: {m1:?} {m2:?}");
+                }
+                other => anyhow::bail!("unexpected decoded sequence: {other:?}"),
+            }
             Ok(())
         })
     }

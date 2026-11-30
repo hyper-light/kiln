@@ -353,7 +353,7 @@ struct Exit {
 
 #[derive(Clone)]
 enum BacklogEntry {
-    Data { bytes: Bytes, modes_after: ModeFlags },
+    Data(Bytes),
     Resize { cols: u16, rows: u16 },
 }
 
@@ -363,8 +363,9 @@ struct State {
     /// Terminal dimensions at the beginning of `backlog`, updated when trimmed past a `Resize`.
     init_cols: u16,
     init_rows: u16,
-    /// Persistent DEC/xterm modes active at the beginning of `backlog`.
-    modes_at_front: ModeFlags,
+    /// Persistent streaming scanner at the front (trim frontier) of `backlog` so escape sequences
+    /// split across adjacent `BacklogEntry::Data` chunks never lose mode/alt-screen transitions.
+    front_scanner: TermScanner,
     /// Allocated lazily ONLY when trimming backlog bytes while `alt_screen` is active, preserving
     /// static rows of long-running full-screen TUIs (`vim`/`htop`/`tmux`/Claude Code) past 256 KiB.
     /// Dropped as soon as the trimmed frontier leaves `alt_screen`.
@@ -389,12 +390,40 @@ struct AttachSnapshot {
     saw_esc: bool,
 }
 
+/// Synchronous point-in-time replay snapshot (cloned `Bytes` refcounts only, zero `vt100` work on
+/// the shard) whose `vt100` replay bytes can be built asynchronously off-shard via [`Self::build_replay`].
+pub struct ReplaySnapshot {
+    snapshot: AttachSnapshot,
+    #[cfg(test)]
+    vt100_builds: Arc<std::sync::atomic::AtomicU64>,
+}
+
+impl ReplaySnapshot {
+    /// Materialises replay bytes inline for small plain-text sessions or off-shard on
+    /// `crate::rt::blocking` for escaped / large backlogs.
+    pub async fn build_replay(self) -> Vec<u8> {
+        let needs_blocking = self.snapshot.needs_blocking();
+        let run = move || {
+            #[cfg(test)]
+            let (replay, _) = self.snapshot.build(false, &self.vt100_builds);
+            #[cfg(not(test))]
+            let (replay, _) = self.snapshot.build(false);
+            replay
+        };
+        if needs_blocking {
+            crate::rt::blocking(run).await.unwrap_or_else(|_| crate::termpart::RESET.to_vec())
+        } else {
+            run()
+        }
+    }
+}
+
 impl AttachSnapshot {
     fn total_data(&self) -> usize {
         self.entries
             .iter()
             .map(|e| match e {
-                BacklogEntry::Data { bytes, .. } => bytes.len(),
+                BacklogEntry::Data(bytes) => bytes.len(),
                 BacklogEntry::Resize { .. } => 0,
             })
             .sum()
@@ -415,7 +444,7 @@ impl AttachSnapshot {
         if !self.saw_esc && self.modes_at_front == ModeFlags::default() && self.alt_front_base.is_none() {
             let mut bytes = Vec::with_capacity(total_data);
             for e in &self.entries {
-                if let BacklogEntry::Data { bytes: chunk, .. } = e {
+                if let BacklogEntry::Data(chunk) = e {
                     bytes.extend_from_slice(chunk);
                 }
             }
@@ -441,7 +470,7 @@ impl AttachSnapshot {
         }
         for e in &self.entries {
             match e {
-                BacklogEntry::Data { bytes, .. } => parser.process(bytes),
+                BacklogEntry::Data(bytes) => parser.process(bytes),
                 BacklogEntry::Resize { cols, rows } => parser.screen_mut().set_size(*rows, *cols),
             }
         }
@@ -462,7 +491,7 @@ impl AttachSnapshot {
             // at a line boundary so the replay never opens mid escape sequence.
             let mut bytes = Vec::with_capacity(total_data);
             for e in &self.entries {
-                if let BacklogEntry::Data { bytes: chunk, .. } = e {
+                if let BacklogEntry::Data(chunk) = e {
                     bytes.extend_from_slice(chunk);
                 }
             }
@@ -586,7 +615,7 @@ impl Session {
                 backlog_bytes: 0,
                 init_cols: cols,
                 init_rows: rows,
-                modes_at_front: ModeFlags::default(),
+                front_scanner: TermScanner::default(),
                 alt_front_parser: None,
                 trimmed: false,
                 cols,
@@ -702,11 +731,12 @@ impl Session {
         let mut st = self.state.lock();
         st.scanner.scan(&data);
         if !data.is_empty() {
-            let modes_after = st.scanner.modes;
             st.backlog_bytes = st.backlog_bytes.saturating_add(data.len());
-            st.backlog.push_back(BacklogEntry::Data { bytes: data.clone(), modes_after });
+            st.backlog.push_back(BacklogEntry::Data(data.clone()));
             let mut excess = st.backlog_bytes.saturating_sub(BACKLOG_BYTES);
-            while excess > 0 {
+            let mut finish_esc = !matches!(st.front_scanner.state, ScanState::Ground);
+            let mut esc_budget = if finish_esc { 256usize } else { 0usize };
+            while excess > 0 || (finish_esc && esc_budget > 0) {
                 match st.backlog.pop_front() {
                     Some(BacklogEntry::Resize { cols, rows }) => {
                         st.init_cols = cols;
@@ -715,55 +745,60 @@ impl Session {
                             p.screen_mut().set_size(rows, cols);
                         }
                     }
-                    Some(BacklogEntry::Data { bytes, modes_after }) => {
+                    Some(BacklogEntry::Data(bytes)) => {
                         st.trimmed = true;
-                        let evict_alt = |st: &mut State, evicted: &[u8], next_modes: ModeFlags| {
-                            if st.alt_front_parser.is_none() && (st.modes_at_front.alt_screen() || next_modes.alt_screen()) {
-                                let mut p = Box::new(vt100::Parser::new(st.init_rows, st.init_cols, 0));
-                                let prefix = st.modes_at_front.emit_prefix();
-                                if !prefix.is_empty() {
-                                    p.process(&prefix);
+                        let prev_modes = st.front_scanner.modes;
+                        let mut cut = if excess > 0 { bytes.len().min(excess) } else { 0 };
+                        if cut > 0 {
+                            st.front_scanner.scan(bytes.get(..cut).unwrap_or_default());
+                            excess = excess.saturating_sub(cut);
+                        }
+                        // Advance trim cleanly past any in-progress ESC / CSI / OSC sequence (even
+                        // when split across two adjacent `BacklogEntry::Data` chunks) so a mode
+                        // switch like `\x1b[?1049h` is never bisected across the trim frontier.
+                        if !matches!(st.front_scanner.state, ScanState::Ground) {
+                            let budget = if finish_esc && cut == 0 { esc_budget } else { 256 };
+                            let limit = bytes.len().min(cut.saturating_add(budget));
+                            let start = cut;
+                            while cut < limit && !matches!(st.front_scanner.state, ScanState::Ground) {
+                                if let Some(&b) = bytes.get(cut) {
+                                    st.front_scanner.step(b);
+                                    cut = cut.saturating_add(1);
+                                } else {
+                                    break;
                                 }
-                                st.alt_front_parser = Some(p);
                             }
-                            if let Some(p) = st.alt_front_parser.as_deref_mut() {
-                                p.process(evicted);
+                            let consumed = cut.saturating_sub(start);
+                            if !matches!(st.front_scanner.state, ScanState::Ground) && cut == bytes.len() {
+                                finish_esc = true;
+                                esc_budget = budget.saturating_sub(consumed);
+                            } else {
+                                finish_esc = false;
+                                esc_budget = 0;
                             }
-                            st.modes_at_front = next_modes;
-                            if !st.modes_at_front.alt_screen() {
-                                st.alt_front_parser = None;
-                            }
-                        };
-                        if bytes.len() <= excess {
-                            excess = excess.saturating_sub(bytes.len());
-                            st.backlog_bytes = st.backlog_bytes.saturating_sub(bytes.len());
-                            evict_alt(&mut st, &bytes, modes_after);
                         } else {
-                            let mut prefix_scan = TermScanner { modes: st.modes_at_front, ..TermScanner::default() };
-                            let mut cut = excess;
-                            prefix_scan.scan(bytes.get(..cut).unwrap_or_default());
-                            // Advance trim past any in-progress ESC / CSI / OSC sequence so a mode
-                            // switch like `\x1b[?1049h` is never bisected across the trim boundary.
-                            if !matches!(prefix_scan.state, ScanState::Ground) {
-                                let limit = bytes.len().min(cut.saturating_add(256));
-                                while cut < limit && !matches!(prefix_scan.state, ScanState::Ground) {
-                                    if let Some(&b) = bytes.get(cut) {
-                                        prefix_scan.step(b);
-                                        cut = cut.saturating_add(1);
-                                    } else {
-                                        break;
-                                    }
-                                }
+                            finish_esc = false;
+                            esc_budget = 0;
+                        }
+                        let evicted = bytes.get(..cut).unwrap_or_default();
+                        let next_modes = st.front_scanner.modes;
+                        if st.alt_front_parser.is_none() && (prev_modes.alt_screen() || next_modes.alt_screen()) {
+                            let mut p = Box::new(vt100::Parser::new(st.init_rows, st.init_cols, 0));
+                            let prefix = prev_modes.emit_prefix();
+                            if !prefix.is_empty() {
+                                p.process(&prefix);
                             }
-                            let evicted = bytes.get(..cut).unwrap_or_default();
-                            let next_modes = if cut >= bytes.len() { modes_after } else { prefix_scan.modes };
-                            evict_alt(&mut st, evicted, next_modes);
-                            st.backlog_bytes = st.backlog_bytes.saturating_sub(cut);
-                            if cut < bytes.len() {
-                                let kept = bytes.slice(cut..);
-                                st.backlog.push_front(BacklogEntry::Data { bytes: kept, modes_after });
-                            }
-                            excess = 0;
+                            st.alt_front_parser = Some(p);
+                        }
+                        if let Some(p) = st.alt_front_parser.as_deref_mut() {
+                            p.process(evicted);
+                        }
+                        if !next_modes.alt_screen() {
+                            st.alt_front_parser = None;
+                        }
+                        st.backlog_bytes = st.backlog_bytes.saturating_sub(cut);
+                        if cut < bytes.len() {
+                            st.backlog.push_front(BacklogEntry::Data(bytes.slice(cut..)));
                         }
                     }
                     None => break,
@@ -808,27 +843,44 @@ impl Session {
         self.join(true)
     }
 
-    fn take_snapshot(&self) -> (AttachSnapshot, Option<(Option<i32>, Option<String>)>, crate::memory::ring::Subscription<Frame>) {
-        let st = self.state.lock();
-        self.attached.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-        self.touch();
+    fn build_snapshot(st: &State) -> AttachSnapshot {
         let alt_front_base = st.alt_front_parser.as_deref().map(|p| {
             let sc = p.screen();
             let mut b = sc.state_formatted();
             b.extend(sc.cursor_state_formatted());
             b
         });
-        let snapshot = AttachSnapshot {
+        AttachSnapshot {
             entries: st.backlog.iter().cloned().collect(),
             init_cols: st.init_cols,
             init_rows: st.init_rows,
             cols: st.cols,
             rows: st.rows,
-            modes_at_front: st.modes_at_front,
+            modes_at_front: st.front_scanner.modes,
             alt_front_base,
             trimmed: st.trimmed,
             saw_esc: st.scanner.saw_esc,
-        };
+        }
+    }
+
+    /// Captures a synchronous point-in-time snapshot (cloning only `Bytes` refcounts, zero `vt100`
+    /// work) so the runner control loop can capture an exact boundary before offloading `vt100`
+    /// materialisation via [`ReplaySnapshot::build_replay`].
+    pub fn snapshot_for_replay(&self) -> ReplaySnapshot {
+        let st = self.state.lock();
+        let snapshot = Self::build_snapshot(&st);
+        ReplaySnapshot {
+            snapshot,
+            #[cfg(test)]
+            vt100_builds: Arc::clone(&self.vt100_builds),
+        }
+    }
+
+    fn take_snapshot(&self) -> (AttachSnapshot, Option<(Option<i32>, Option<String>)>, crate::memory::ring::Subscription<Frame>) {
+        let st = self.state.lock();
+        self.attached.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        self.touch();
+        let snapshot = Self::build_snapshot(&st);
         let ended = self.ended().map(|e| (e.code, e.error));
         let live = self.out.subscribe();
         (snapshot, ended, live)
@@ -2184,6 +2236,30 @@ mod tests {
         v3.process(&att3.replay);
         assert!(v3.screen().alternate_screen(), "bisected \\x1b[?1049h at trim cut must keep alt_screen intact");
         assert!(v3.screen().contents().contains("BISECT-SAFE"), "content after bisected escape must survive:\n{}", v3.screen().contents());
+
+        // 4. Escape sequence split across TWO separate `BacklogEntry::Data` chunks right at the
+        // 256 KiB trim frontier still preserves `alt_screen` via persistent `front_scanner`.
+        let (split, _in4) = Session::new("local".into(), None, 80, 24);
+        let mut c1 = vec![b'a'; 100];
+        c1.extend_from_slice(b"\x1b[?104"); // 6 bytes, ends mid-CSI!
+        let c1_len = c1.len(); // 106 bytes
+        let c2 = Bytes::from_static(b"9h\x1b[1;1HSPLIT-OK"); // completes `\x1b[?1049h`!
+        let c2_len = c2.len();
+        split.output_bytes(Bytes::from(c1));
+        split.output_bytes(c2);
+        let need4 = BACKLOG_BYTES - (c1_len + c2_len) + c1_len; // exact excess == c1_len (106)!
+        let mut filler4 = Vec::with_capacity(need4);
+        while filler4.len() + row20.len() <= need4 {
+            filler4.extend_from_slice(row20.as_bytes());
+        }
+        let rem4 = need4.saturating_sub(filler4.len());
+        filler4.extend(std::iter::repeat_n(b' ', rem4));
+        split.output_bytes(Bytes::from(filler4));
+        let att4 = split.attach();
+        let mut v4 = vt100::Parser::new(24, 80, 0);
+        v4.process(&att4.replay);
+        assert!(v4.screen().alternate_screen(), "escape split across two chunks at trim frontier must keep alt_screen intact");
+        assert!(v4.screen().contents().contains("SPLIT-OK"), "content after split escape must survive:\n{}", v4.screen().contents());
         Ok(())
     }
 }

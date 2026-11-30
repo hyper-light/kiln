@@ -6767,8 +6767,8 @@ async fn terminal_attach(hub: Arc<Hub>, existing: Option<String>, target: String
                             return Ok(());
                         }
                         Some(NextLive::Overflowed) => {
-                            // This viewer fell behind; repaint it from the session's state.
-                            let a = session.attach();
+                            // This viewer fell behind; repaint it off-shard from the session's state.
+                            let a = session.attach_async().await;
                             session.detach();
                             tx.send(ws::binary(a.replay)).await?;
                         }

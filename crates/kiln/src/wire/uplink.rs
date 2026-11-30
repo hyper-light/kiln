@@ -130,6 +130,15 @@ impl Updates {
         self.stale.contains(key)
     }
 
+    /// Re-marks a started stream as stale (e.g., if an off-shard async replay was aborted by a
+    /// disconnect before it could push its picture) so the next reconnect restarts it cleanly.
+    pub fn mark_stale(&mut self, key: &str) {
+        if self.started(key) {
+            self.stale.insert(key.to_owned());
+            self.pictured.remove(key);
+        }
+    }
+
     /// Whether the dedicated terminal pool (`t:*`) currently has backlog room below `term_total`.
     pub fn term_has_room(&self) -> bool {
         self.tx.backlog_where(is_terminal_key) < self.term_total

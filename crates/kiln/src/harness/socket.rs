@@ -441,7 +441,7 @@ fn is_private_owned_dir(dir: &std::path::Path) -> bool {
 pub(crate) fn socket_dirs() -> Vec<PathBuf> {
     let uid = crate::os::uid();
     let mut dirs = Vec::new();
-    if let Some(r) = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from).filter(|d| is_private_owned_dir(d)) {
+    if let Some(r) = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from).filter(|d| d.is_dir()) {
         let k = r.join("kiln");
         if is_private_owned_dir(&k) {
             dirs.push(k);
