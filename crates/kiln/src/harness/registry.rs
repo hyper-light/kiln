@@ -5237,9 +5237,9 @@ impl Registry {
         // needs asked of the machine picked, each opened under its own claim there, which holds its room
         // from its start to its end (kiln plan 01a1cd8e862e7169a074db3d5fa33f3d step 32).
         if spec.isolation.is_some() && spec.claim.is_none() {
-            return self.open_placed(hub, target, &loc, spec, count, ids).await;
+            return Box::pin(self.open_placed(hub, target, &loc, spec, count, ids)).await;
         }
-        self.open_at(hub, &loc, spec, count, ids).await
+        Box::pin(self.open_at(hub, &loc, spec, count, ids)).await
     }
 
     /// [`Registry::open_as`]'s start of `count` sessions of `spec` at `loc`, once it's checked.
@@ -5265,7 +5265,7 @@ impl Registry {
         } else {
             None
         };
-        let outcome = self.open_admitted(hub, loc, spec, count, ids, &conflicts).await;
+        let outcome = Box::pin(self.open_admitted(hub, loc, spec, count, ids, &conflicts)).await;
         if let Some((outbox,actor,key,digest,_admission))=budget {
             let (confirmed,refused)=match &outcome {
                 Ok(infos)=>(crate::api::started_slots(hub, infos),Vec::new()),
@@ -5318,7 +5318,7 @@ impl Registry {
             }
             return if confirmed.len() == count { Ok(confirmed) } else { Err(StartSlots(rows).into()) };
         }
-        self.open_slots(hub, loc, spec, count, ids).await
+        Box::pin(self.open_slots(hub, loc, spec, count, ids)).await
     }
 
     async fn open_slots(&self, hub: &Hub, loc: &Location, spec: Spec, count: usize, ids: &[String]) -> anyhow::Result<Vec<Info>> {
@@ -5425,7 +5425,7 @@ impl Registry {
                     }
                     // A workspace of its own first: a volume over its folder, mounted, its folder in it.
                     let id = ids.get(i).cloned().unwrap_or_else(crate::util::new_id);
-                    crate::workspace::prepare(&mut spec, &id).await.map_err(|e| e.context("its workspace"))?;
+                    Box::pin(crate::workspace::prepare(&mut spec, &id)).await.map_err(|e| e.context("its workspace"))?;
                     let made = crate::workspace::made_alone(&spec);
                     let request = spec.start_request.clone();
                     let s = match self.local.open_with_creation(Some(id.clone()), spec) {

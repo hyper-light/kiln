@@ -71,13 +71,13 @@ unsafe extern "system" {
         name: *const u16,
         desired_access: u32,
         share_mode: u32,
-        security_attributes: *const SecurityAttributes,
+        security_attributes: *mut c_void,
         creation_disposition: u32,
         flags_and_attributes: u32,
         template_file: *mut c_void,
     ) -> *mut c_void;
     fn CreateEventW(
-        event_attributes: *const c_void,
+        event_attributes: *mut c_void,
         manual_reset: i32,
         initial_state: i32,
         name: *const u16,
@@ -106,7 +106,7 @@ unsafe extern "system" {
     ) -> i32;
     fn WriteFile(
         file: *mut c_void,
-        buffer: *mut c_void,
+        buffer: *const c_void,
         to_write: u32,
         written: *mut u32,
         overlapped: *mut Overlapped,
@@ -327,7 +327,7 @@ unsafe impl Sync for WinEvent {}
 impl WinEvent {
     fn new_manual_reset() -> io::Result<Self> {
         // SAFETY: null security attrs and name; manual-reset = 1, initial state = nonsignaled.
-        let h = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
+        let h = unsafe { CreateEventW(std::ptr::null_mut(), 1, 0, std::ptr::null()) };
         if h.is_null() {
             return Err(io::Error::last_os_error());
         }
@@ -417,7 +417,7 @@ fn connect_pipe_client(path: &Path, wait_ms: u32, overlapped: bool) -> io::Resul
     let not_found_deadline = now + Duration::from_millis(u64::from(wait_ms.min(2_000)));
     loop {
         // SAFETY: valid NUL-terminated UTF-16 pipe path.
-        let h = unsafe { CreateFileW(wide.as_ptr(), GENERIC_READ | GENERIC_WRITE, 0, std::ptr::null(), OPEN_EXISTING, flags, std::ptr::null_mut()) };
+        let h = unsafe { CreateFileW(wide.as_ptr(), GENERIC_READ | GENERIC_WRITE, 0, std::ptr::null_mut(), OPEN_EXISTING, flags, std::ptr::null_mut()) };
         if h != INVALID_HANDLE_VALUE && !h.is_null() {
             // SAFETY: valid newly opened handle owned solely here.
             return Ok(unsafe { OwnedHandle::from_raw_handle(h.cast()) });

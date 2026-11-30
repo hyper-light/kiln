@@ -64,7 +64,6 @@ pub(crate) struct LegacyProof {
 }
 
 impl LegacyProof {
-    #[cfg(any(unix, test))]
     pub(crate) fn of(session: &str, from: u64, events: &[Event], hand_on: Option<&Value>) -> Result<Self, String> {
         let to = from.checked_add(1).ok_or_else(|| "the legacy handover epoch cannot advance".to_owned())?;
         let proof = Self { hand_on: hand_on.map(Value::to_string), subject: timeline(session, from, events) };
@@ -92,7 +91,6 @@ impl LegacyProof {
         Ok(())
     }
 
-    #[cfg(unix)]
     fn receipt(&self, epoch: u64) -> Option<Receipt> {
         let hand_on = self.hand_on.as_ref()?;
         let bundle: Value = crate::wire::payload(crate::wire::unread::Wire::RunnerPayload, "LegacyHandOn", hand_on).ok()?;
@@ -102,7 +100,6 @@ impl LegacyProof {
 }
 
 /// Restores only the existing receipt waiter from its authoritative durable Head phase.
-#[cfg(unix)]
 pub(crate) fn legacy_waiting(session: &str, promotion: &crate::harness::inbox::Promotion) -> Result<(), String> {
     use crate::harness::inbox::PromotionPhase;
     promotion.proof.validate(session, promotion.from_epoch, promotion.to_epoch)?;
@@ -138,7 +135,6 @@ pub(crate) fn legacy_completed(session: &str, to: u64) {
 }
 
 /// A queued request may start only while this exact transition still awaits its certificate.
-#[cfg(unix)]
 pub(crate) fn legacy_identity_pending(session: &str, to: u64) -> bool {
     STATE.lock().waiting.get(&(session.to_owned(), to)).is_some_and(|waiting| !waiting.held && waiting.transition == EpochTransition::DurablePromotion)
 }
@@ -926,7 +922,6 @@ pub fn role(org: &str, machine: &str) -> Subject {
 /// identity: kept to send to the server, and given to the new build, which answers it with its
 /// receipt ([`role_taken`]). None when this process holds no certified identity, or (logged) its
 /// signature failed.
-#[cfg(unix)]
 pub fn role_hand_on(to: &str) -> Option<String> {
     use kiln_ci::identity::chain::{Actor, Identity};
     let by = identity::uri("runner")?;
@@ -949,7 +944,6 @@ pub fn role_hand_on(to: &str) -> Option<String> {
 /// (A blue/green upgrade's new build.) The machine's runner role, handed to this process by the one
 /// it took over from (`hand_on`, its bundle as JSON): answered with this process's receipt, signed
 /// as its runner identity once that's certified ([`role_due`]), both sent to the server.
-#[cfg(unix)]
 pub fn role_taken(hand_on: &str) {
     let Ok(h) = serde_json::from_str::<Value>(hand_on) else {
         tracing::warn!(target: "kiln.custody", "the runner role's hand-on from the runner taken over from can't be read: no receipt signed");

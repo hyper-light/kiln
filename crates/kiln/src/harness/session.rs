@@ -2178,6 +2178,7 @@ impl Session {
         let _ = self.ctl.try_send(Ctl::Close);
     }
 
+    #[cfg_attr(not(any(unix, test)), allow(dead_code))]
     pub(crate) async fn publish_owned_change(&self)->Result<(),String>{
         self.ctl.send(Ctl::OwnedChanged).await.map_err(|_|"the owning session stopped publishing state".to_owned())
     }
@@ -3098,7 +3099,7 @@ fn begin(id: String, mut spec: Spec, kind: &'static Kind, mut core: Core, sink: 
     // (`crate::proc::spawn_duplex_in_pool`, from this task).
     crate::rt::spawn_owner(super::host::owner_shard(&s.id), async move {
         let id = run.id.clone();
-        if let Err(p) = std::panic::AssertUnwindSafe(drive(Arc::clone(&run), kind, ctl_rx, sink.clone(), on_change, files, items, adopt)).catch_unwind().await {
+        if let Err(p) = std::panic::AssertUnwindSafe(Box::pin(drive(Arc::clone(&run), kind, ctl_rx, sink.clone(), on_change, files, items, adopt))).catch_unwind().await {
             tracing::error!(session = %id, panic = %crate::sup::panic_message(p.as_ref()), "agent session task panicked");
         }
         // Gone, however it ended (it said `Closed`, went on elsewhere or panicked): the last it hands on.
@@ -6866,9 +6867,8 @@ async fn drive(s: Arc<Session>, kind: &'static Kind, ctl_rx: crate::memory::queu
     if can_overlap_readonly_launch(&s, kind, handed, frozen, &carried) {
         let early_spec = s.spec.lock().clone();
         let launch_cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let founding_fut = send_snapshot_updates(&sink, &s, stored, initial_snapshot).fuse();
-        let launch_fut = launch_local_host_readonly(&s, kind, &files, early_spec, Arc::clone(&launch_cancel)).fuse();
-        futures::pin_mut!(founding_fut, launch_fut);
+        let mut founding_fut = Box::pin(send_snapshot_updates(&sink, &s, stored, initial_snapshot)).fuse();
+        let mut launch_fut = Box::pin(launch_local_host_readonly(&s, kind, &files, early_spec, Arc::clone(&launch_cancel))).fuse();
         let mut founding_done: Option<SnapshotOutcome> = None;
         let mut early_done: Option<Prelaunched> = None;
         let mut pre_found_ctl: Vec<Option<Ctl>> = Vec::new();
@@ -6911,7 +6911,7 @@ async fn drive(s: Arc<Session>, kind: &'static Kind, ctl_rx: crate::memory::queu
                     .fuse();
                     futures::pin_mut!(out_fut, err_fut);
                     futures::select_biased! {
-                        outcome = founding_fut => BootEv::Founded(outcome),
+                        outcome = &mut founding_fut => BootEv::Founded(outcome),
                         chunk = out_fut => BootEv::Out(chunk),
                         chunk = err_fut => BootEv::Err(chunk),
                         ctl = ctl_rx.recv().fuse() => BootEv::Ctl(ctl.ok()),
@@ -6919,8 +6919,8 @@ async fn drive(s: Arc<Session>, kind: &'static Kind, ctl_rx: crate::memory::queu
                 }
                 _ => {
                     futures::select_biased! {
-                        outcome = founding_fut => BootEv::Founded(outcome),
-                        launched = launch_fut => BootEv::Launched(Box::new(launched)),
+                        outcome = &mut founding_fut => BootEv::Founded(outcome),
+                        launched = &mut launch_fut => BootEv::Launched(Box::new(launched)),
                         ctl = ctl_rx.recv().fuse() => BootEv::Ctl(ctl.ok()),
                     }
                 }
@@ -6930,7 +6930,7 @@ async fn drive(s: Arc<Session>, kind: &'static Kind, ctl_rx: crate::memory::queu
                     founding_done = Some(outcome);
                     if outcome == SnapshotOutcome::Ready {
                         for ctl in pre_found_ctl.drain(..) {
-                            if let Some(end) = stage_starting_ctl(&s, &sink, &files, ctl, &mut carry, &mut deferred_ctl, &mut staged_queue_ids, &mut pending_move_isolation).await {
+                            if let Some(end) = Box::pin(stage_starting_ctl(&s, &sink, &files, ctl, &mut carry, &mut deferred_ctl, &mut staged_queue_ids, &mut pending_move_isolation)).await {
                                 early_end = Some(end);
                                 break;
                             }
@@ -6945,7 +6945,7 @@ async fn drive(s: Arc<Session>, kind: &'static Kind, ctl_rx: crate::memory::queu
                     let early_start = if founding_done.is_none()
                         && let Ok(p) = &mut spawned
                     {
-                        Some(start_adapter_early(&s, &mut adapter, &p.stdin).await)
+                        Some(Box::pin(start_adapter_early(&s, &mut adapter, &p.stdin)).await)
                     } else {
                         None
                     };
@@ -6992,7 +6992,7 @@ async fn drive(s: Arc<Session>, kind: &'static Kind, ctl_rx: crate::memory::queu
                 }
                 BootEv::Ctl(ctl) => {
                     if founding_done == Some(SnapshotOutcome::Ready) {
-                        if let Some(end) = stage_starting_ctl(&s, &sink, &files, ctl, &mut carry, &mut deferred_ctl, &mut staged_queue_ids, &mut pending_move_isolation).await {
+                        if let Some(end) = Box::pin(stage_starting_ctl(&s, &sink, &files, ctl, &mut carry, &mut deferred_ctl, &mut staged_queue_ids, &mut pending_move_isolation)).await {
                             early_end = Some(end);
                         }
                     } else {
@@ -7011,12 +7011,12 @@ async fn drive(s: Arc<Session>, kind: &'static Kind, ctl_rx: crate::memory::queu
             launch_cancel.store(true, std::sync::atomic::Ordering::Release);
             if let Some(pre) = early_done.take() {
                 if !let_go || pre.spawned.is_ok() || pre.run_dir.is_some() {
-                    kill_unprompted_child(&s.id, pre.spawned, pre.run_dir).await;
+                    Box::pin(kill_unprompted_child(&s.id, pre.spawned, pre.run_dir)).await;
                 }
             } else if !futures::future::FusedFuture::is_terminated(&launch_fut) {
-                let (_, _, spawned, _, run_dir, _) = launch_fut.await;
+                let (_, _, spawned, _, run_dir, _) = (&mut launch_fut).await;
                 if !let_go || spawned.is_ok() || run_dir.is_some() {
-                    kill_unprompted_child(&s.id, spawned, run_dir).await;
+                    Box::pin(kill_unprompted_child(&s.id, spawned, run_dir)).await;
                 }
             }
             cancel_deferred_ctls(pre_found_ctl.into_iter().flatten());
@@ -7034,13 +7034,14 @@ async fn drive(s: Arc<Session>, kind: &'static Kind, ctl_rx: crate::memory::queu
         if founding_done != Some(SnapshotOutcome::Ready) || s.fencing.load(std::sync::atomic::Ordering::Acquire) {
             launch_cancel.store(true, std::sync::atomic::Ordering::Release);
             if let Some(pre) = early_done.take() {
-                kill_unprompted_child(&s.id, pre.spawned, pre.run_dir).await;
+                Box::pin(kill_unprompted_child(&s.id, pre.spawned, pre.run_dir)).await;
             } else if !futures::future::FusedFuture::is_terminated(&launch_fut) {
-                let (_, _, spawned, _, run_dir, _) = launch_fut.await;
-                kill_unprompted_child(&s.id, spawned, run_dir).await;
+                let (_, _, spawned, _, run_dir, _) = (&mut launch_fut).await;
+                Box::pin(kill_unprompted_child(&s.id, spawned, run_dir)).await;
             }
             cancel_deferred_ctls(pre_found_ctl.into_iter().flatten());
             cancel_deferred_ctls(deferred_ctl.drain(..));
+            (files.release)(&s.id);
             on_change();
             return;
         }
@@ -7054,7 +7055,8 @@ async fn drive(s: Arc<Session>, kind: &'static Kind, ctl_rx: crate::memory::queu
         let prune_dir = files.dir.clone();
         let _ = crate::rt::blocking(move || super::components::prune(&prune_dir, None)).await;
         prelaunched = early_done;
-    } else if send_snapshot_updates(&sink, &s, stored, initial_snapshot).await == SnapshotOutcome::Fenced {
+    } else if Box::pin(send_snapshot_updates(&sink, &s, stored, initial_snapshot)).await == SnapshotOutcome::Fenced {
+        (files.release)(&s.id);
         on_change();
         return;
     }
@@ -7082,7 +7084,7 @@ async fn drive(s: Arc<Session>, kind: &'static Kind, ctl_rx: crate::memory::queu
     let arriving = s.core.lock().state.arriving.clone();
     if let Some(mark) = arriving {
         let span = tracing::info_span!(target: "kiln.sync", "move.files", repo = tracing::field::Empty, session = %s.id, result = tracing::field::Empty);
-        let arrived = files_in(&s, &sink, &mark, &ctl_rx, &mut carry, &mut pending_move_isolation, &files).instrument(span.clone()).await;
+        let arrived = Box::pin(files_in(&s, &sink, &mark, &ctl_rx, &mut carry, &mut pending_move_isolation, &files)).instrument(span.clone()).await;
         span.record("result", if arrived == Arrived::GoOn { "ok" } else { "ended" });
         drop(span);
         if let Arrived::End { let_go, archived } = arrived {
@@ -7112,7 +7114,7 @@ async fn drive(s: Arc<Session>, kind: &'static Kind, ctl_rx: crate::memory::queu
         sp.isolation.as_ref().and_then(|i| i.image.as_deref()).is_some_and(|img| img.starts_with(crate::sandbox::isolated::KEPT)) && sp.agentfile.is_none()
     };
     if needs_kept_agentfile {
-        let arrived = wait_move_isolation(&s, &sink, &ctl_rx, &mut carry, &mut pending_move_isolation, &files).await;
+        let arrived = Box::pin(wait_move_isolation(&s, &sink, &ctl_rx, &mut carry, &mut pending_move_isolation, &files)).await;
         if let Arrived::End { let_go, archived } = arrived {
             if let_go {
                 (files.release)(&s.id);
@@ -7186,7 +7188,7 @@ async fn drive(s: Arc<Session>, kind: &'static Kind, ctl_rx: crate::memory::queu
             // hasn't taken go with it in its queue, and the rest it was told waits for the move.
             let held = gather(&s, &ctl_rx, &mut carry);
             let span = tracing::info_span!(target: "kiln.sync", "move", repo = tracing::field::Empty, machine = %mv.to, session = %s.id, result = tracing::field::Empty);
-            let handed = hand_over(&s, kind, &mv, &files).instrument(span.clone()).await;
+            let handed = Box::pin(hand_over(&s, kind, &mv, &files)).instrument(span.clone()).await;
             let result = if handed.is_ok() { "ok" } else { "failed" };
             span.record("result", result);
             drop(span);
@@ -7219,7 +7221,7 @@ async fn drive(s: Arc<Session>, kind: &'static Kind, ctl_rx: crate::memory::queu
             first = false;
         }
         if let Some(sw) = switching.take() {
-            if let Some((to, carried)) = carry_over(&s, kind, sw, std::mem::take(&mut left), &sink).await {
+            if let Some((to, carried)) = Box::pin(carry_over(&s, kind, sw, std::mem::take(&mut left), &sink)).await {
                 kind = to;
                 seed = carried;
                 *s.carried.lock() = seed.clone();
@@ -7274,7 +7276,7 @@ async fn drive(s: Arc<Session>, kind: &'static Kind, ctl_rx: crate::memory::queu
                     let swap_in = swap_from.take();
                     let launch_cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
                     let launch_cancel_inner = Arc::clone(&launch_cancel);
-                    let launch_fut = async {
+                    let mut launch_fut = Box::pin(async {
                         // The components a person swapped in: laid in its microVM, or its harness run from where kiln installed it.
                         lay_components(&s, &files, kind, &mut spec).await;
                         let host_homes = files.host.as_ref().and_then(std::sync::Weak::upgrade).and_then(|h| h.homes().map(std::path::Path::to_path_buf));
@@ -7443,21 +7445,20 @@ async fn drive(s: Arc<Session>, kind: &'static Kind, ctl_rx: crate::memory::queu
                             return (spec, adapter, Err(anyhow::anyhow!("session launch cancelled")), None);
                         }
                         (spec, adapter, spawned, run_dir)
-                    }
+                    })
                     .fuse();
-                    futures::pin_mut!(launch_fut);
                     // Drain `ctl_rx` while launching so accepted messages appear as `queued`
                     // immediately instead of sitting invisible until the CLI finishes booting.
                     let (spec, adapter, spawned, run_dir) = loop {
                         futures::select_biased! {
-                            done = launch_fut => break done,
+                            done = &mut launch_fut => break done,
                             ctl = ctl_rx.recv().fuse() => {
-                                if let Some(Arrived::End { let_go, archived }) = stage_starting_ctl(&s, &sink, &files, ctl.ok(), &mut carry, &mut deferred_ctl, &mut staged_queue_ids, &mut pending_move_isolation).await {
+                                if let Some(Arrived::End { let_go, archived }) = Box::pin(stage_starting_ctl(&s, &sink, &files, ctl.ok(), &mut carry, &mut deferred_ctl, &mut staged_queue_ids, &mut pending_move_isolation)).await {
                                     launch_cancel.store(true, std::sync::atomic::Ordering::Release);
                                     if !futures::future::FusedFuture::is_terminated(&launch_fut) {
-                                        let (_, _, spawned, run_dir) = launch_fut.await;
+                                        let (_, _, spawned, run_dir) = (&mut launch_fut).await;
                                         if !let_go || spawned.is_ok() || run_dir.is_some() {
-                                            kill_unprompted_child(&s.id, spawned, run_dir).await;
+                                            Box::pin(kill_unprompted_child(&s.id, spawned, run_dir)).await;
                                         }
                                     }
                                     cancel_deferred_ctls(deferred_ctl.drain(..));
@@ -8661,17 +8662,29 @@ async fn drive(s: Arc<Session>, kind: &'static Kind, ctl_rx: crate::memory::queu
                     None => futures::future::pending::<()>().await,
                 }
             };
-            let ev = futures::select_biased! {
-                c = ctl_rx.recv().fuse() => Ev::Ctl(c.ok()),
-                () = input_budget(&s).fuse() => Ev::InputBudget,
-                        () = promotion_journal(&s).fuse() => Ev::PromotionJournal,
-                f = fx_rx.recv().fuse() => Ev::Fx(f.ok()),
-                (gone, now) = super::agy_account::gone(on_account, account_seen).fuse() => Ev::AccountGone(gone, now),
-                () = wake.fuse() => {
-                    again_at = None;
-                    account_wait = false;
-                    woke = true;
-                    Ev::Ctl(Some(Ctl::Cmd(Box::new(Command::Restart))))
+            let ev = if let Some(c) = deferred_ctl.pop_front() {
+                if let Ctl::Cmd(boxed) = &c
+                    && let Command::Send { id, task: None, .. } = &**boxed
+                    && staged_queue_ids.remove(id)
+                {
+                    let mut core = s.core.lock();
+                    core.state.queue.retain(|q| q.id != *id);
+                    core.touch_state();
+                }
+                Ev::Ctl(Some(c))
+            } else {
+                futures::select_biased! {
+                    c = ctl_rx.recv().fuse() => Ev::Ctl(c.ok()),
+                    () = input_budget(&s).fuse() => Ev::InputBudget,
+                            () = promotion_journal(&s).fuse() => Ev::PromotionJournal,
+                    f = fx_rx.recv().fuse() => Ev::Fx(f.ok()),
+                    (gone, now) = super::agy_account::gone(on_account, account_seen).fuse() => Ev::AccountGone(gone, now),
+                    () = wake.fuse() => {
+                        again_at = None;
+                        account_wait = false;
+                        woke = true;
+                        Ev::Ctl(Some(Ctl::Cmd(Box::new(Command::Restart))))
+                    }
                 }
             };
             // A start asked for: kiln's own, its wait over, or a person's (a restart, a message),

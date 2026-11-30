@@ -365,7 +365,10 @@ impl HexVms {
                     .spawn(move || {
                         let mut buf = Vec::new();
                         if let Some(fd) = pipe {
+                            #[cfg(unix)]
                             let file = std::fs::File::from(fd);
+                            #[cfg(windows)]
+                            let file = hex_api::OwnedStream::from(fd);
                             let _ = file.take(u64::try_from(cap).unwrap_or(u64::MAX)).read_to_end(&mut buf);
                         }
                         buf

@@ -338,6 +338,7 @@ pub(super) fn private_dirs(dir: &Path) -> anyhow::Result<()> {
 pub(super) fn temp_dir(parent: &Path, prefix: &str) -> std::io::Result<PathBuf> {
     for _ in 0..62 * 62 * 62 {
         let dir = parent.join(plan::temp_name(prefix, rand::random()));
+        #[cfg_attr(not(unix), allow(unused_mut))]
         let mut builder = std::fs::DirBuilder::new();
         #[cfg(unix)]
         std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);

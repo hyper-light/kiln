@@ -1848,7 +1848,7 @@ pub async fn start(hub: &Hub, by: &Starter, ask: Ask) -> Result<Vec<Info>, Refus
     let person = by.asker.as_ref().and_then(person_of).or_else(|| by.opener.clone());
     let fresh = ask.helper.is_none() && ask.resume.as_deref().is_none_or(|r| r.trim().is_empty()) && ask.ids().is_empty();
     let (Some(person), Some(definition)) = (person.filter(|_| fresh), ask.definition.clone()) else {
-        return start_as(hub, by, ask, |_| {}).await;
+        return Box::pin(start_as(hub, by, ask, |_| {})).await;
     };
     let count = ask.count.unwrap_or(1);
     if count==0 {return Err(bad("count must be positive"));}
@@ -2338,7 +2338,7 @@ async fn start_as(hub: &Hub, by: &Starter, ask: Ask, tune: impl FnOnce(&mut Spec
             at += n;
             continue;
         }
-        match hub.harness.open_as(hub, t, spec, n, ids).await {
+        match Box::pin(hub.harness.open_as(hub, t, spec, n, ids)).await {
             Ok(i) => {
                 placed_on.extend(i.iter().map(|i| (i.id.clone(), t.clone())));
                 infos.extend(i);
