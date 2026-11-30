@@ -2215,8 +2215,11 @@ impl ConvoWal {
 
     /// Claim exclusive handle for Raft group `gid`.
     pub fn claim(&self, gid: u128) -> Result<WalGroupHandle, WalError> {
+        if self.shared.closed.load(Ordering::Acquire) {
+            return Err(WalError::Closed);
+        }
         let mut core = self.shared.core.write();
-        if core.closed {
+        if self.shared.closed.load(Ordering::Acquire) || core.closed {
             return Err(WalError::Closed);
         }
         if let Some(ref why) = core.fenced {
@@ -3657,13 +3660,26 @@ impl LogStore for WalGroupHandle {
         if self.fenced {
             return Err(Fault::Failed("the log is fenced"));
         }
+        if self.shared.closed.load(Ordering::Acquire) {
+            return Err(Fault::Failed("the log is closed"));
+        }
         // Drain any earlier in-flight writes in strict order first.
         while let Some(front) = self.pending.pop_front() {
             let res = front.ticket.wait();
+            if self.refused_behind {
+                if self.pending.is_empty() {
+                    self.refused_behind = false;
+                }
+                return Err(Fault::Behind);
+            }
             match res {
                 Ok(()) => self.visible.apply(&front.write),
                 Err(fault) => {
-                    if !fault.changed_nothing() {
+                    if fault.changed_nothing() {
+                        if !self.pending.is_empty() {
+                            self.refused_behind = true;
+                        }
+                    } else {
                         self.fenced = true;
                     }
                     return Err(fault);

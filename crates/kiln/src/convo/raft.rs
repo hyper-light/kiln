@@ -3972,9 +3972,13 @@ struct SessionGroup {
     /// Set on groups reopened from WAL so we wait until committed WAL entries finish replaying
     /// before checking whether this node is still the sole voter and campaigning.
     needs_restart_campaign: bool,
-    /// Authenticated `KRT1` commit index received from a voting leader/member so followers retire
-    /// once `closed_at_index` commits and applies locally instead of campaigning forever.
-    retire_noticed: Option<u64>,
+    /// F-02: Set when a closed multi-voter group is restored from its terminal archive to catch up
+    /// a returning/late member; stays armed (without blocking `flush()`) until `membership.timed()`
+    /// becomes true, then triggers `replica.campaign()` if no leader has emerged yet.
+    needs_terminal_campaign: bool,
+    /// Authenticated `KRT1` `(term, commit)` received from a voting leader/member so followers
+    /// retire once `closed_at_index` commits and applies locally instead of campaigning forever.
+    retire_noticed: Option<(u64, u64)>,
     /// Peers that have already confirmed terminal retirement via `KRT1` (counted as caught up).
     retired_peers: BTreeSet<u64>,
     /// Whether the leader has already issued an immediate commit heartbeat after applying close.
@@ -4699,6 +4703,7 @@ impl ShardOwner {
         }
         self.repair_requests.remove(session);
         let recovered = self.recovering.remove(session).unwrap_or_default();
+        let needs_terminal_campaign = reopened_closed && !recovered.wanted_learners.is_empty();
         self.dirty_sessions.insert(session.to_owned());
         self.scheduled.insert(session.to_owned());
         self.groups.insert(
@@ -4749,6 +4754,7 @@ impl ShardOwner {
                 #[cfg(test)]
                 compact_waiters: recovered.compact_waiters,
                 needs_restart_campaign: true,
+                needs_terminal_campaign,
                 retire_noticed: None,
                 retired_peers: BTreeSet::new(),
                 retire_beat_sent: false,
@@ -5045,9 +5051,22 @@ impl ShardOwner {
             unconfirmed.extend(group.removed_members.iter().copied());
             (confirmed, unconfirmed.into_iter().collect())
         } else {
-            let confirmed: Vec<u64> = conf.voters.iter().chain(&conf.learners).copied().collect();
-            let unconfirmed: Vec<u64> = group.removed_members.iter().copied().collect();
-            (confirmed, unconfirmed)
+            let mut confirmed = Vec::new();
+            let mut unconfirmed = BTreeSet::new();
+            for id in conf.voters.iter().chain(&conf.learners).copied() {
+                if id == self.my_id
+                    || group.retired_peers.contains(&id)
+                    || (!self.unreachable_peers.contains(&id)
+                        && !self.forgotten_peers.contains(&id)
+                        && !group.membership.lost(id))
+                {
+                    confirmed.push(id);
+                } else {
+                    unconfirmed.insert(id);
+                }
+            }
+            unconfirmed.extend(group.removed_members.iter().copied());
+            (confirmed, unconfirmed.into_iter().collect())
         };
         let record = TerminalGroup {
             session: session.to_owned(),
@@ -5248,10 +5267,14 @@ impl ShardOwner {
                 }
                 continue;
             };
-            let has_reachable_wanted_learner = sg
-                .wanted_learners
-                .iter()
-                .any(|id| !self.unreachable_peers.contains(id) && !self.forgotten_peers.contains(id));
+            // Only block retirement on `wanted_learners` while leading or electing after terminal
+            // restore (`leader() == 0`); once another elected leader takes over, it owns catching
+            // up remaining members and will only emit `KRT1` in its term after they commit close.
+            let has_reachable_wanted_learner = (replica.is_leader() || replica.leader() == 0)
+                && sg
+                    .wanted_learners
+                    .iter()
+                    .any(|id| !self.unreachable_peers.contains(id) && !self.forgotten_peers.contains(id));
             if replica.fenced().is_some()
                 || !replica.machine().in_flight_parts.is_empty()
                 || sg.writes_out > 0
@@ -5342,9 +5365,13 @@ impl ShardOwner {
                     }
                     false
                 }
-            } else if sg.retire_noticed.is_some_and(|commit| commit >= close_idx) {
+            } else if sg
+                .retire_noticed
+                .is_some_and(|(noticed_term, commit)| noticed_term >= replica.term() && commit >= close_idx)
+            {
                 // Followers & learners retire once `closed_at_index` is durably committed and
-                // applied locally AND an authenticated voter/leader `KRT1` confirms >= `close_idx`.
+                // applied locally AND an authenticated voter/leader `KRT1` confirms >= `close_idx`
+                // in at least the current term.
                 sg.retire_retry = None;
                 true
             } else {
@@ -6764,7 +6791,13 @@ impl ShardOwner {
                         self.closed.insert(session.clone());
                     }
                 } else if !is_probe && is_voter && msg.commit > 0 && close_idx.is_none_or(|idx| msg.commit >= idx) {
-                    sg.retire_noticed = Some(sg.retire_noticed.map_or(msg.commit, |prev| prev.max(msg.commit)));
+                    if close_idx.is_some_and(|idx| msg.commit >= idx) {
+                        sg.retired_peers.insert(expected_id);
+                    }
+                    sg.retire_noticed = Some(sg.retire_noticed.map_or(
+                        (msg.term, msg.commit),
+                        |(prev_term, prev_commit)| (prev_term.max(msg.term), prev_commit.max(msg.commit)),
+                    ));
                     // Insert unconditionally so even when `close_idx == None` (dropped commit
                     // heartbeat), `retire_closed_groups` actively probes for commit advance.
                     self.closed.insert(session.clone());
@@ -6773,7 +6806,16 @@ impl ShardOwner {
             } else if is_probe
                 && let Some(record) = self.wal_pool.terminal_get(&session).filter(|r| r.recognizes(expected_id))
             {
-                self.send_terminal_retirement_notice(&session, expected_id, &from_node, msg.term, Some(msg.index), &record);
+                if record.can_serve_late
+                    && msg.index < record.index
+                    && !record.members.contains(&expected_id)
+                    && !self.forgotten_peers.contains(&expected_id)
+                    && !self.unreachable_peers.contains(&expected_id)
+                {
+                    self.terminal_pending.insert(session.clone());
+                }
+                let hb_index = (msg.index > msg.commit && msg.index > 0).then_some(msg.index);
+                self.send_terminal_retirement_notice(&session, expected_id, &from_node, msg.term, hb_index, &record);
             }
             return;
         }
@@ -6813,7 +6855,8 @@ impl ShardOwner {
                     }
                 }
             } else if let Some(record) = self.wal_pool.terminal_get(&session).filter(|r| r.recognizes(expected_id)) {
-                self.send_terminal_retirement_notice(&session, expected_id, &from_node, msg.term, Some(msg.index), &record);
+                let hb_index = (msg.index > msg.commit && msg.index > 0).then_some(msg.index);
+                self.send_terminal_retirement_notice(&session, expected_id, &from_node, msg.term, hb_index, &record);
             }
             return;
         }
@@ -6856,19 +6899,33 @@ impl ShardOwner {
                 // Reply with authenticated `KRT1` retired notice ONLY when this node holds a durable
                 // `TerminalGroup` archive listing `expected_id` as a member — and never reply to
                 // an already-retired peer's own final commit heartbeat (`commit >= record.index`).
-                // Omit synthetic `MsgHeartbeat` on Vote/PreVote/Append so a retired peer never
-                // impersonates a leader and aborts a restored terminal voter's catch-up election.
+                // Omit synthetic `MsgHeartbeat` on Vote/PreVote/Append (would impersonate a leader
+                // and abort a restored voter's catch-up election), on ordinary `MsgHeartbeatResponse`
+                // (would ping-pong forever with a lagging peer), or when `msg.index <= msg.commit`
+                // (cannot advance commit when the peer has no uncommitted entries).
                 let terminal = self.wal_pool.terminal_get(&session);
                 let already_terminal_hb = msg.msg_type == MessageType::MsgHeartbeat
                     && terminal.as_ref().is_some_and(|r| msg.commit >= r.index);
                 if !already_terminal_hb
                     && let Some(record) = terminal.as_ref().filter(|r| r.recognizes(expected_id))
                 {
+                    if record.can_serve_late
+                        && msg.index < record.index
+                        && !record.members.contains(&expected_id)
+                        && !self.forgotten_peers.contains(&expected_id)
+                        && !self.unreachable_peers.contains(&expected_id)
+                    {
+                        self.terminal_pending.insert(session.clone());
+                    }
                     let hb_index = (!matches!(
                         msg.msg_type,
-                        MessageType::MsgRequestVote | MessageType::MsgRequestPreVote | MessageType::MsgAppend
-                    ))
-                    .then_some(msg.index);
+                        MessageType::MsgRequestVote
+                            | MessageType::MsgRequestPreVote
+                            | MessageType::MsgAppend
+                            | MessageType::MsgHeartbeatResponse
+                    ) && msg.index > msg.commit
+                        && msg.index > 0)
+                        .then_some(msg.index);
                     self.send_terminal_retirement_notice(&session, expected_id, &from_node, msg.term, hb_index, record);
                 }
                 tracing::warn!(%session, from = %from_node, msg_type = ?msg.msg_type, retired = terminal.is_some(), "refused unsolicited convo Raft group creation violating local custody");
@@ -7227,6 +7284,7 @@ impl ShardOwner {
                 #[cfg(test)]
                 compact_waiters: Vec::new(),
                 needs_restart_campaign: false,
+                needs_terminal_campaign: false,
                 retire_noticed: None,
                 retired_peers: BTreeSet::new(),
                 retire_beat_sent: false,
@@ -7400,7 +7458,9 @@ impl ShardOwner {
                 // The first measurement can release an unarmed election or retry.
                 // Recalibration leaves ordinary idle groups parked.
                 let next = sg.membership.election();
-                if previous != next && (previous.is_none() || next.is_none() || sg.changing.is_some()) {
+                if (previous != next && (previous.is_none() || next.is_none() || sg.changing.is_some()))
+                    || (sg.needs_terminal_campaign && next.is_some())
+                {
                     self.scheduled.insert(id.clone());
                 }
             }
@@ -7775,12 +7835,31 @@ impl ShardOwner {
                 sg.needs_restart_campaign = false;
                 if self.local_exec
                     && !replica.is_leader()
-                    && (replica.configuration().voters.as_slice() == [self.my_id]
-                        || (sg.membership.timed()
-                            && replica.machine().closed_at_index.is_some()
-                            && !sg.wanted_learners.is_empty()
-                            && replica.configuration().voters.contains(&self.my_id)))
+                    && replica.configuration().voters.as_slice() == [self.my_id]
                 {
+                    let _ = replica.campaign();
+                    mutated = true;
+                }
+            }
+            // F-02: A closed multi-voter group restored from its compact terminal archive to catch
+            // up a returning/late member may attach fresh liveness pairs (`!membership.timed()`).
+            // Keep `needs_terminal_campaign` armed (without blocking `flush()`) until liveness
+            // timing arrives, then immediately campaign if no leader has emerged yet.
+            if sg.needs_terminal_campaign && sg.writes_out == 0 {
+                let has_reachable_target = sg
+                    .wanted_learners
+                    .iter()
+                    .any(|id| !self.unreachable_peers.contains(id) && !self.forgotten_peers.contains(id));
+                if replica.is_leader()
+                    || replica.leader() != 0
+                    || replica.machine().closed_at_index.is_none()
+                    || !has_reachable_target
+                    || !self.local_exec
+                    || !replica.configuration().voters.contains(&self.my_id)
+                {
+                    sg.needs_terminal_campaign = false;
+                } else if sg.membership.timed() {
+                    sg.needs_terminal_campaign = false;
                     let _ = replica.campaign();
                     mutated = true;
                 }
@@ -10637,6 +10716,7 @@ mod tests {
                     }
                     let mut beat = Beats::default();
                     let mut disk_changed = false;
+                    let mut timed_peers = Vec::new();
                     let next = mgr
                         .live
                         .with(|l| {
@@ -10646,7 +10726,14 @@ mod tests {
                                 l.on_durable(hyper_liveness::Write::Liveness, start, now);
                             }
                             for (from, stamp, data) in packets {
-                                let _ = l.on_heartbeat(from, &data, stamp, &mut beat);
+                                let unmeasured = l.round_trip(from).is_none_or(|r| r.samples() == 0);
+                                let old_cfg = l.report(from).map(|r| r.configurations);
+                                if l.on_heartbeat(from, &data, stamp, &mut beat).is_ok()
+                                    && ((unmeasured && l.round_trip(from).is_some_and(|r| r.samples() > 0))
+                                        || old_cfg != l.report(from).map(|r| r.configurations))
+                                {
+                                    timed_peers.push(from);
+                                }
                             }
                             if let Some(due) = l.wake()
                                 && now >= due
@@ -10667,6 +10754,9 @@ mod tests {
                     }
                     for c in beat.changes {
                         mgr.live.notify(crate::liveness::Event::Change(c));
+                    }
+                    for peer in timed_peers {
+                        mgr.live.notify(crate::liveness::Event::Timing(peer));
                     }
                     for (to, data) in beat.messages {
                         if broken.contains(&(id,to)) {continue;}
@@ -10710,6 +10800,8 @@ mod tests {
                                     r.freshness.is_some()
                                         && r.judged
                                         && l.flush_tail().is_some()
+                                        && (broken.contains(&(m.my_id, other.my_id))
+                                            || l.round_trip(other.my_id).is_some_and(|rt| rt.samples() > 0))
                                         && matches!(l.trust(other.my_id), Some(hyper_timing::Trust::Trusted { .. }))
                                 })
                             }) == Some(true)
@@ -14424,8 +14516,9 @@ mod tests {
             // Reconnect stale `q-c`: `q-a` restores its compact terminal archive, calibrates
             // liveness for the re-attached pairs (simulating the production UDP detector), elects
             // with `q-c`, streams the closed snapshot, and retires cleanly with `q-b`/`q-c`!
+            // Leave `q-b` retired (`st_b = None`) until `q-a` + `q-c` settle via `register_peers`
+            // on `q-a` only, exercising single-restored-voter election + `KRT1` from retired `q-b`!
             fleet.mgr("q-a")?.register_peers(["q-c"]);
-            fleet.mgr("q-b")?.register_peers(["q-c"]);
             flushed(fleet.mgr("q-a")?)?;
             fleet.detector_partition(&[], false)?;
             let deadline = Instant::now() + Duration::from_secs(30);
