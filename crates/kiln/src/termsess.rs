@@ -748,18 +748,15 @@ impl Session {
                     Some(BacklogEntry::Data(bytes)) => {
                         st.trimmed = true;
                         let prev_modes = st.front_scanner.modes;
-                        let mut cut = if excess > 0 { bytes.len().min(excess) } else { 0 };
-                        if cut > 0 {
-                            st.front_scanner.scan(bytes.get(..cut).unwrap_or_default());
-                            excess = excess.saturating_sub(cut);
-                        }
-                        // Advance trim cleanly past any in-progress ESC / CSI / OSC sequence (even
-                        // when split across two adjacent `BacklogEntry::Data` chunks) so a mode
-                        // switch like `\x1b[?1049h` is never bisected across the trim frontier.
+                        let mut cut = 0usize;
+                        let mut esc_tail_len = 0usize;
+                        let mut tail_modes = prev_modes;
+                        // If the previous evicted chunk ended mid-escape, finish that escape
+                        // sequence first so we know its exact byte boundary (`esc_tail_len`) and
+                        // resulting modes (`tail_modes`) before scanning any further bytes.
                         if !matches!(st.front_scanner.state, ScanState::Ground) {
-                            let budget = if finish_esc && cut == 0 { esc_budget } else { 256 };
-                            let limit = bytes.len().min(cut.saturating_add(budget));
-                            let start = cut;
+                            let budget = if finish_esc { esc_budget } else { 256 };
+                            let limit = bytes.len().min(budget);
                             while cut < limit && !matches!(st.front_scanner.state, ScanState::Ground) {
                                 if let Some(&b) = bytes.get(cut) {
                                     st.front_scanner.step(b);
@@ -768,10 +765,12 @@ impl Session {
                                     break;
                                 }
                             }
-                            let consumed = cut.saturating_sub(start);
+                            esc_tail_len = cut;
+                            tail_modes = st.front_scanner.modes;
+                            excess = excess.saturating_sub(cut);
                             if !matches!(st.front_scanner.state, ScanState::Ground) && cut == bytes.len() {
                                 finish_esc = true;
-                                esc_budget = budget.saturating_sub(consumed);
+                                esc_budget = budget.saturating_sub(cut);
                             } else {
                                 finish_esc = false;
                                 esc_budget = 0;
@@ -780,18 +779,59 @@ impl Session {
                             finish_esc = false;
                             esc_budget = 0;
                         }
+                        if excess > 0 && cut < bytes.len() {
+                            let extra = bytes.len().saturating_sub(cut).min(excess);
+                            let start = cut;
+                            cut = cut.saturating_add(extra);
+                            st.front_scanner.scan(bytes.get(start..cut).unwrap_or_default());
+                            excess = excess.saturating_sub(extra);
+                            // Advance trim cleanly past any in-progress ESC / CSI / OSC sequence
+                            // started inside this chunk so a mode switch like `\x1b[?1049h` is
+                            // never bisected across the trim frontier.
+                            if !matches!(st.front_scanner.state, ScanState::Ground) {
+                                let budget = 256usize;
+                                let limit = bytes.len().min(cut.saturating_add(budget));
+                                let esc_start = cut;
+                                while cut < limit && !matches!(st.front_scanner.state, ScanState::Ground) {
+                                    if let Some(&b) = bytes.get(cut) {
+                                        st.front_scanner.step(b);
+                                        cut = cut.saturating_add(1);
+                                    } else {
+                                        break;
+                                    }
+                                }
+                                let consumed = cut.saturating_sub(esc_start);
+                                if !matches!(st.front_scanner.state, ScanState::Ground) && cut == bytes.len() {
+                                    finish_esc = true;
+                                    esc_budget = budget.saturating_sub(consumed);
+                                }
+                            }
+                        }
                         let evicted = bytes.get(..cut).unwrap_or_default();
                         let next_modes = st.front_scanner.modes;
-                        if st.alt_front_parser.is_none() && (prev_modes.alt_screen() || next_modes.alt_screen()) {
+                        let mut created_parser = false;
+                        if st.alt_front_parser.is_none() && (prev_modes.alt_screen() || tail_modes.alt_screen() || next_modes.alt_screen()) {
                             let mut p = Box::new(vt100::Parser::new(st.init_rows, st.init_cols, 0));
-                            let prefix = prev_modes.emit_prefix();
+                            // A freshly created parser never saw the prior chunk's opening `\x1b`,
+                            // so seed it with `tail_modes` (post-continuation-tail) and skip the
+                            // orphan escape tail `evicted[..esc_tail_len]` below so literal tail
+                            // bytes (e.g. `"9h"`) are never painted onto row 1.
+                            let prefix = tail_modes.emit_prefix();
                             if !prefix.is_empty() {
                                 p.process(&prefix);
                             }
                             st.alt_front_parser = Some(p);
+                            created_parser = true;
                         }
                         if let Some(p) = st.alt_front_parser.as_deref_mut() {
-                            p.process(evicted);
+                            let feed = if created_parser && esc_tail_len > 0 {
+                                evicted.get(esc_tail_len..).unwrap_or_default()
+                            } else {
+                                evicted
+                            };
+                            if !feed.is_empty() {
+                                p.process(feed);
+                            }
                         }
                         if !next_modes.alt_screen() {
                             st.alt_front_parser = None;
@@ -2238,15 +2278,17 @@ mod tests {
         assert!(v3.screen().contents().contains("BISECT-SAFE"), "content after bisected escape must survive:\n{}", v3.screen().contents());
 
         // 4. Escape sequence split across TWO separate `BacklogEntry::Data` chunks right at the
-        // 256 KiB trim frontier still preserves `alt_screen` via persistent `front_scanner`.
+        // 256 KiB trim frontier still preserves `alt_screen` via persistent `front_scanner` AND
+        // never leaks the partial continuation tail `"9h"` onto row 1 (write `SPLIT-OK` on row 2
+        // so any leaked `"9h"` on row 1 remains visible and fails the assertion).
         let (split, _in4) = Session::new("local".into(), None, 80, 24);
         let mut c1 = vec![b'a'; 100];
         c1.extend_from_slice(b"\x1b[?104"); // 6 bytes, ends mid-CSI!
         let c1_len = c1.len(); // 106 bytes
-        let c2 = Bytes::from_static(b"9h\x1b[1;1HSPLIT-OK"); // completes `\x1b[?1049h`!
+        let c2 = Bytes::from_static(b"9h\x1b[2;1HSPLIT-OK"); // completes `\x1b[?1049h`, paints row 2!
         let c2_len = c2.len();
-        split.output_bytes(Bytes::from(c1));
-        split.output_bytes(c2);
+        split.output_bytes(Bytes::from(c1.clone()));
+        split.output_bytes(c2.clone());
         let need4 = BACKLOG_BYTES - (c1_len + c2_len) + c1_len; // exact excess == c1_len (106)!
         let mut filler4 = Vec::with_capacity(need4);
         while filler4.len() + row20.len() <= need4 {
@@ -2258,8 +2300,31 @@ mod tests {
         let att4 = split.attach();
         let mut v4 = vt100::Parser::new(24, 80, 0);
         v4.process(&att4.replay);
+        let contents4 = v4.screen().contents();
         assert!(v4.screen().alternate_screen(), "escape split across two chunks at trim frontier must keep alt_screen intact");
-        assert!(v4.screen().contents().contains("SPLIT-OK"), "content after split escape must survive:\n{}", v4.screen().contents());
+        assert!(contents4.contains("SPLIT-OK"), "content after split escape must survive:\n{contents4}");
+        assert!(!contents4.contains("9h"), "split-escape continuation tail must never leak onto row 1:\n{contents4}");
+
+        // 5. Same split escape where trim excess ALSO evicts part of chunk 2 (`9h\x1b[2;1HSPLIT-OK`)
+        // into `alt_front_parser` in the same trim pass: row 2 banner survives and `"9h"` never leaks.
+        let (split_deep, _in5) = Session::new("local".into(), None, 80, 24);
+        split_deep.output_bytes(Bytes::from(c1));
+        split_deep.output_bytes(c2);
+        let need5 = BACKLOG_BYTES + 128; // evicts all of c1 AND all of c2 into alt_front_parser!
+        let mut filler5 = Vec::with_capacity(need5);
+        while filler5.len() + row20.len() <= need5 {
+            filler5.extend_from_slice(row20.as_bytes());
+        }
+        let rem5 = need5.saturating_sub(filler5.len());
+        filler5.extend(std::iter::repeat_n(b' ', rem5));
+        split_deep.output_bytes(Bytes::from(filler5));
+        let att5 = split_deep.attach();
+        let mut v5 = vt100::Parser::new(24, 80, 0);
+        v5.process(&att5.replay);
+        let contents5 = v5.screen().contents();
+        assert!(v5.screen().alternate_screen(), "deep-trimmed split escape must stay in alt_screen");
+        assert!(contents5.contains("SPLIT-OK"), "content evicted from chunk 2 after split escape must survive:\n{contents5}");
+        assert!(!contents5.contains("9h"), "split-escape tail must never leak when chunk 2 is also evicted:\n{contents5}");
         Ok(())
     }
 }

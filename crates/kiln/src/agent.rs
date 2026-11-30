@@ -539,8 +539,10 @@ enum Ev {
     Term(String, PtyOut),
     /// Result of an off-shard `terminal::spawn_with` / `spawn_at` for `TermOpen` / `JobTerminalOpen`.
     TermSpawned(TermSpawned),
-    /// Result of an off-shard `Session::attach_async` building a `TermReplay` picture for `updates`.
-    TermReplayed(String, Vec<u8>),
+    /// Result of an off-shard `ReplaySnapshot::build_replay` building a `TermReplay` picture for
+    /// `updates`, tagged with its monotonic replay nonce so stale completions after disconnect or
+    /// abort are ignored.
+    TermReplayed(String, u64, Vec<u8>),
     Up(Up),
     /// A session's update, and when its session handed it on: when this runner took it in (goal 10, plan
     /// 01a1a87b2dae step 5).
@@ -671,16 +673,28 @@ async fn recv_fair_stream(
     }
 }
 
+/// Monotonic nonce generator for off-shard terminal replay tasks so a slow aborted replay from
+/// before a disconnect/reconnect can never match a newer replay's buffer.
+static NEXT_TERM_REPLAY_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+fn next_term_replay_id() -> u64 {
+    NEXT_TERM_REPLAY_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Post-snapshot `AgentMsg::TermOutput` frames buffered while an off-shard `TermReplay` picture
 /// builds, preventing both gen-0 `seq = 1` stream corruption and silent mid-replay byte loss.
-#[derive(Default)]
 struct TermReplayBuf {
+    id: u64,
     pending: Vec<bytes::Bytes>,
     bytes: usize,
     overflowed: bool,
 }
 
 impl TermReplayBuf {
+    fn new(id: u64) -> Self {
+        Self { id, pending: Vec::new(), bytes: 0, overflowed: false }
+    }
+
     fn push(&mut self, encoded: bytes::Bytes) {
         if self.overflowed {
             return;
@@ -696,6 +710,20 @@ impl TermReplayBuf {
     }
 }
 
+/// Removes and returns `replaying[session]` ONLY if its monotonic nonce matches `replay_id`,
+/// leaving any newer in-flight replay buffer untouched.
+fn take_matching_term_replay(
+    replaying: &mut HashMap<String, TermReplayBuf>,
+    session: &str,
+    replay_id: u64,
+) -> Option<TermReplayBuf> {
+    if replaying.get(session).is_some_and(|b| b.id == replay_id) {
+        replaying.remove(session)
+    } else {
+        None
+    }
+}
+
 /// Captures a synchronous point-in-time snapshot (`Bytes` refcount clones only, zero `vt100` work
 /// on the shard) and spawns ONLY `ReplaySnapshot::build_replay()` off-shard (at most one in flight
 /// per terminal session). Output arriving before completion buffers into `replaying[id]`.
@@ -703,18 +731,19 @@ fn schedule_term_replay(
     id: &str,
     state: &Arc<crate::termsess::Session>,
     replaying: &mut HashMap<String, TermReplayBuf>,
-    tx: &crate::memory::queue::Sender<(String, Vec<u8>)>,
+    tx: &crate::memory::queue::Sender<(String, u64, Vec<u8>)>,
 ) {
     if replaying.contains_key(id) {
         return;
     }
     let snapshot = state.snapshot_for_replay();
-    replaying.insert(id.to_owned(), TermReplayBuf::default());
+    let replay_id = next_term_replay_id();
+    replaying.insert(id.to_owned(), TermReplayBuf::new(replay_id));
     let session = id.to_owned();
     let tx = tx.clone();
     crate::rt::spawn(async move {
         let replay = snapshot.build_replay().await;
-        let _ = tx.send((session, replay)).await;
+        let _ = tx.send((session, replay_id, replay)).await;
     });
 }
 
@@ -728,7 +757,7 @@ fn finish_term_replay(
     state: &Arc<crate::termsess::Session>,
     updates: &mut crate::wire::uplink::Updates,
     term_replaying: &mut HashMap<String, TermReplayBuf>,
-    term_replay_tx: &crate::memory::queue::Sender<(String, Vec<u8>)>,
+    term_replay_tx: &crate::memory::queue::Sender<(String, u64, Vec<u8>)>,
 ) -> bool {
     if buf.overflowed {
         schedule_term_replay(&session, state, term_replaying, term_replay_tx);
@@ -3375,7 +3404,7 @@ async fn run_node_inner(o: Opts, shutdown: Shutdown, embedded: Option<Arc<crate:
     // Sessions currently spawning their PTY off-shard (`SHARE_FS`), holding their latest requested size.
     let mut term_opening: HashMap<String, (u16, u16)> = HashMap::new();
     let (term_ready_tx, term_ready_rx) = crate::memory::queue::places::<TermSpawned>(&crate::memory::owners::CHANNELS, 128);
-    let (term_replay_tx, term_replay_rx) = crate::memory::queue::places::<(String, Vec<u8>)>(&crate::memory::owners::CHANNELS, 128);
+    let (term_replay_tx, term_replay_rx) = crate::memory::queue::places::<(String, u64, Vec<u8>)>(&crate::memory::owners::CHANNELS, 128);
     let mut term_replaying: HashMap<String, TermReplayBuf> = HashMap::new();
     let (term_tx, term_rx) = crate::memory::queue::places::<(String, PtyOut)>(&crate::memory::owners::CHANNELS, 1024);
     // Rotating turn index across streaming channels (`own_rx`, `term_rx`, `harness_rx`, `up_rx`).
@@ -4046,7 +4075,7 @@ async fn run_node_inner(o: Opts, shutdown: Shutdown, embedded: Option<Arc<crate:
             d = deferred_rx.recv().fuse() => match d { Ok((k, n, data)) => Ev::Deferred(k, n, data), Err(_) => Ev::Watchdog },
             r = done_rx.recv().fuse() => match r { Ok(r) => Ev::Done(r), Err(_) => Ev::Watchdog },
             s = term_ready_rx.recv().fuse() => match s { Ok(s) => Ev::TermSpawned(s), Err(_) => Ev::Watchdog },
-            r = term_replay_rx.recv().fuse() => match r { Ok((s, data)) => Ev::TermReplayed(s, data), Err(_) => Ev::Watchdog },
+            r = term_replay_rx.recv().fuse() => match r { Ok((s, id, data)) => Ev::TermReplayed(s, id, data), Err(_) => Ev::Watchdog },
             () = renew_alarm.rung().fuse() => Ev::Renew,
             () = stop_alarm.rung().fuse() => Ev::Lease,
             // Protocol, liveness, retransmission, gap repair, and background wakeups sit strictly
@@ -7587,8 +7616,8 @@ async fn run_node_inner(o: Opts, shutdown: Shutdown, embedded: Option<Arc<crate:
                     }
                 }
             }
-            Ev::TermReplayed(session, replay) => {
-                let Some(buf) = term_replaying.remove(&session) else {
+            Ev::TermReplayed(session, replay_id, replay) => {
+                let Some(buf) = take_matching_term_replay(&mut term_replaying, &session, replay_id) else {
                     continue;
                 };
                 let Some((_, state)) = terms.get(&session) else {
@@ -7605,7 +7634,7 @@ async fn run_node_inner(o: Opts, shutdown: Shutdown, embedded: Option<Arc<crate:
             }
             Ev::Term(session, out) => {
                 stream_turn = stream_turn.wrapping_add(1) & 3;
-                let msg = match out {
+                let (msg, was_replaying) = match out {
                     PtyOut::Data(data) => {
                         // Drop queued output for a terminal already closed via `ServerMsg::TermClose`.
                         let Some((_, state)) = terms.get(&session) else {
@@ -7623,14 +7652,14 @@ async fn run_node_inner(o: Opts, shutdown: Shutdown, embedded: Option<Arc<crate:
                             }
                             continue;
                         }
-                        AgentMsg::TermOutput { session, data }
+                        (AgentMsg::TermOutput { session, data }, false)
                     }
                     PtyOut::Exit(code) => {
                         if terms.remove(&session).is_none() {
                             continue;
                         }
-                        term_replaying.remove(&session);
-                        AgentMsg::TermExit { session, code, error: None }
+                        let was_replaying = term_replaying.remove(&session).is_some();
+                        (AgentMsg::TermExit { session, code, error: None }, was_replaying)
                     }
                 };
                 if updates_on {
@@ -7640,7 +7669,13 @@ async fn run_node_inner(o: Opts, shutdown: Shutdown, embedded: Option<Arc<crate:
                         AgentMsg::TermOutput { session, .. } => (crate::wire::uplink::terminal_key(session), false),
                         _ => (String::new(), false),
                     };
-                    if !updates.started(&key) {
+                    if was_replaying {
+                        // The previous generation went stale and its off-shard replay was aborted by
+                        // exit: mark the stream stale so `updates.push` returns `false` and `TermExit`
+                        // immediately starts the next generation with `TermExit` as its picture instead
+                        // of recreating the dropped previous generation at `seq = 1`.
+                        updates.mark_stale(&key);
+                    } else if !updates.started(&key) {
                         updates.start(&key);
                     }
                     let encoded = proto::encode(&msg).ok().map(bytes::Bytes::from);
@@ -8545,7 +8580,7 @@ fn restart_updates(
     host: Option<&Arc<crate::harness::host::Host>>,
     terms: &HashMap<String, (PtySession, Arc<crate::termsess::Session>)>,
     term_replaying: &mut HashMap<String, TermReplayBuf>,
-    term_replay_tx: &crate::memory::queue::Sender<(String, Vec<u8>)>,
+    term_replay_tx: &crate::memory::queue::Sender<(String, u64, Vec<u8>)>,
     kept: &HashMap<String, proto::KeptSession>,
     sent: &mut SentChanges,
 ) -> Option<ReplayOf> {
@@ -11295,9 +11330,15 @@ mod native_handover_tests {
         })
     }
 
-    /// Regression (Round-2 P1 #1): `TermOutput` arriving while an off-shard `TermReplay` builds
-    /// must buffer in `term_replaying` (zero pushes onto the dropped gen-0 stream, zero lost or
-    /// duplicated bytes), and flush in exact FIFO order on gen-1 right after the `TermReplay` picture.
+    /// Regression (Round-2 P1 #1 + Round-3 P2 #1 + P3 #1):
+    /// 1. `TermOutput` arriving while an off-shard `TermReplay` builds buffers in `term_replaying`
+    ///    (zero pushes onto the dropped gen-0 stream, zero lost or duplicated bytes), and flushes
+    ///    in exact FIFO order on gen-1 right after the `TermReplay` picture.
+    /// 2. Stale `Ev::TermReplayed` completions with an older monotonic nonce are ignored without
+    ///    disturbing a newer replay's buffer.
+    /// 3. `PtyOut::Exit` arriving while an async replay is in flight marks the stream stale before
+    ///    pushing so `TermExit` advances to gen+1 as its picture instead of recreating the dropped
+    ///    previous generation at `seq = 1`.
     #[test]
     fn term_async_replay_preserves_mid_replay_output_without_gen0_corruption() -> anyhow::Result<()> {
         crate::rt::block_on(async {
@@ -11316,7 +11357,7 @@ mod native_handover_tests {
             // (captures synchronous snapshot right now).
             let state = crate::termsess::Session::detached("s1".into(), "agent".into(), None, 80, 24);
             state.output(b"before\r\n");
-            let (replay_tx, replay_rx) = crate::memory::queue::places::<(String, Vec<u8>)>(&crate::memory::owners::CHANNELS, 8);
+            let (replay_tx, replay_rx) = crate::memory::queue::places::<(String, u64, Vec<u8>)>(&crate::memory::owners::CHANNELS, 8);
             let mut term_replaying: HashMap<String, TermReplayBuf> = HashMap::new();
             schedule_term_replay("s1", &state, &mut term_replaying, &replay_tx);
 
@@ -11331,12 +11372,19 @@ mod native_handover_tests {
             // Nothing was pushed onto the old gen-0 stream while replay was in flight!
             anyhow::ensure!(updates.poll_items(base).is_empty(), "must not emit gen-0 items while async replay is in flight");
 
-            // Async replay completes -> starts gen 1 with `TermReplay` picture + buffered FIFO outputs.
-            let (sid, replay) = crate::rt::timeout(Duration::from_secs(5), replay_rx.recv())
+            // Async replay completes -> verify wrong nonce is ignored without removing the buffer,
+            // then matching nonce starts gen 1 with `TermReplay` picture + buffered FIFO outputs.
+            let (sid, replay_id, replay) = crate::rt::timeout(Duration::from_secs(5), replay_rx.recv())
                 .await
                 .map_err(|_| anyhow::anyhow!("async replay timed out"))??;
             anyhow::ensure!(sid == "s1");
-            let buf = term_replaying.remove("s1").ok_or_else(|| anyhow::anyhow!("missing replay buffer"))?;
+            anyhow::ensure!(
+                take_matching_term_replay(&mut term_replaying, "s1", replay_id.wrapping_sub(1)).is_none(),
+                "stale replay nonce must not match active replay buffer"
+            );
+            anyhow::ensure!(term_replaying.contains_key("s1"), "stale nonce must leave active buffer intact");
+            let buf = take_matching_term_replay(&mut term_replaying, "s1", replay_id)
+                .ok_or_else(|| anyhow::anyhow!("missing replay buffer for matching nonce"))?;
             anyhow::ensure!(finish_term_replay(sid, replay, buf, &state, &mut updates, &mut term_replaying, &replay_tx));
 
             let items = updates.poll_items(base);
@@ -11355,6 +11403,57 @@ mod native_handover_tests {
                 }
                 other => anyhow::bail!("unexpected decoded sequence: {other:?}"),
             }
+
+            // Simulate server ACKing gen 1's picture, then overflowing gen 1 -> schedules replay #2
+            // (with a strictly larger nonce).
+            updates.on_frame(crate::wire::channel::Frame::Ack(crate::wire::channel::Has {
+                stream: Arc::from("t:s1#boot1.1"),
+                upto: 3,
+                nacks: Vec::new(),
+            }));
+            while updates.push(&key, bytes::Bytes::from_static(b"0123456789abcdef")) {}
+            anyhow::ensure!(updates.take_stale() == vec![key.clone()]);
+            schedule_term_replay("s1", &state, &mut term_replaying, &replay_tx);
+            let replay2_id = term_replaying.get("s1").map(|b| b.id).ok_or_else(|| anyhow::anyhow!("missing replay #2"))?;
+            anyhow::ensure!(replay2_id > replay_id, "replay nonces must increase monotonically: {replay2_id} <= {replay_id}");
+
+            // Round-3 P2 #1: `PtyOut::Exit(Some(0))` arrives while replay #2 is still in flight!
+            // `Ev::Term` removes `term_replaying`, sees `was_replaying == true`, calls `mark_stale`,
+            // so `push` returns `false` and `TermExit` immediately advances to gen 2 (`t:s1#boot1.2`)
+            // as its picture instead of recreating dropped gen 1 at `seq = 1`.
+            let was_replaying = term_replaying.remove("s1").is_some();
+            anyhow::ensure!(was_replaying);
+            updates.mark_stale(&key);
+            let exit_msg = AgentMsg::TermExit { session: "s1".into(), code: Some(0), error: None };
+            let encoded_exit = bytes::Bytes::from(proto::encode(&exit_msg)?);
+            anyhow::ensure!(
+                !updates.push(&key, encoded_exit.clone()),
+                "mark_stale must prevent TermExit from recreating dropped gen 1 at seq = 1"
+            );
+            updates.start(&key);
+            anyhow::ensure!(updates.picture(&key, encoded_exit));
+            updates.closing(&key);
+
+            let exit_items = updates.poll_items(base);
+            anyhow::ensure!(exit_items.len() == 1, "expected 1 TermExit picture on gen 2, got {}", exit_items.len());
+            let exit_item = exit_items.first().ok_or_else(|| anyhow::anyhow!("missing exit item"))?;
+            anyhow::ensure!(
+                exit_item.stream == "t:s1#boot1.2",
+                "TermExit during in-flight replay must advance to gen 2, got {}",
+                exit_item.stream
+            );
+            let decoded_exit = proto::read_agent(&exit_item.body).map_err(|e| anyhow::anyhow!("{}", e.why("AgentMsg")))?;
+            anyhow::ensure!(
+                matches!(decoded_exit, AgentMsg::TermExit { ref session, code: Some(0), error: None } if session == "s1"),
+                "expected TermExit(Some(0)), got {decoded_exit:?}"
+            );
+
+            // Late completion of aborted replay #2 is ignored cleanly.
+            let (sid2, late_id, _late_replay) = crate::rt::timeout(Duration::from_secs(5), replay_rx.recv())
+                .await
+                .map_err(|_| anyhow::anyhow!("late async replay timed out"))??;
+            anyhow::ensure!(sid2 == "s1" && late_id == replay2_id);
+            anyhow::ensure!(take_matching_term_replay(&mut term_replaying, &sid2, late_id).is_none());
             Ok(())
         })
     }
