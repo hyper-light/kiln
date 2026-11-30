@@ -586,9 +586,10 @@ impl Asks {
 }
 
 /// Where a container engine's socket is made as it starts (and goes as it stops): the folders, and
-/// the sockets' names. On macOS, `/var/run` is NOT watched broadly (system daemons mutate it
-/// constantly) unless `DOCKER_HOST` explicitly points there; Docker Desktop (`~/.docker/run`) and
-/// Colima (`~/.colima/default`) socket dirs are watched instead.
+/// the sockets' names. On macOS, `/var/run` (protected from FSEvents idle storms by
+/// `ROOT_STRUCTURAL_FLAGS` in `os/watch_macos.rs`), `~/.docker/run`, and `~/.colima/default` are
+/// registered unconditionally so Docker Desktop, OrbStack, Rancher, Lima, and Colima hot-detection
+/// all work even when installed or started after the runner boots.
 fn engine_sockets(home: &Path) -> (Vec<PathBuf>, Vec<String>) {
     let xdg = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from).filter(|p| p.is_absolute());
     let docker_host = std::env::var("DOCKER_HOST").ok();
@@ -600,16 +601,7 @@ fn engine_sockets_for(home: &Path, is_macos: bool, is_windows: bool, xdg: Option
         return (Vec::new(), Vec::new());
     }
     let mut dirs = if is_macos {
-        let mut d = Vec::new();
-        let docker_run = home.join(".docker").join("run");
-        let colima = home.join(".colima").join("default");
-        if docker_run.exists() || !colima.exists() {
-            d.push(docker_run);
-        }
-        if colima.exists() {
-            d.push(colima);
-        }
-        d
+        vec![PathBuf::from("/var/run"), home.join(".docker").join("run"), home.join(".colima").join("default")]
     } else {
         vec![PathBuf::from("/var/run"), PathBuf::from("/run"), PathBuf::from("/run/podman"), home.join(".docker").join("run"), home.join(".colima").join("default")]
     };
@@ -821,22 +813,24 @@ mod gpu_publisher_handoff_tests {
         assert_eq!(wrong, 0, "exactly one publisher must own the request after its predecessor finishes");
     }
 
-    /// Regression (macOS FSEvents wake storm): on macOS, do not watch `/var/run` broadly unless
-    /// `DOCKER_HOST` explicitly points there; watch `~/.docker/run` / Colima socket dir instead.
+    /// macOS watches `/var/run` (guarded against idle wake storms by `ROOT_STRUCTURAL_FLAGS`),
+    /// `~/.docker/run`, and `~/.colima/default` unconditionally so OrbStack/Rancher/Lima/Colima
+    /// hot-detection works even before those dirs exist on disk.
     #[test]
-    fn macos_engine_sockets_does_not_watch_var_run_unless_docker_host_points_there() -> anyhow::Result<()> {
+    fn macos_engine_sockets_watches_var_run_docker_and_colima_unconditionally() -> anyhow::Result<()> {
         let home = tempfile::tempdir()?;
+        let docker_run = home.path().join(".docker").join("run");
         let colima = home.path().join(".colima").join("default");
-        std::fs::create_dir_all(&colima)?;
 
         let (dirs_default, names_default) = engine_sockets_for(home.path(), true, false, None, None);
-        anyhow::ensure!(!dirs_default.contains(&PathBuf::from("/var/run")), "macOS must not watch /var/run by default: {dirs_default:?}");
-        anyhow::ensure!(dirs_default.contains(&colima), "macOS should watch Colima socket dir when present: {dirs_default:?}");
+        anyhow::ensure!(dirs_default.contains(&PathBuf::from("/var/run")), "macOS should watch /var/run for OrbStack/Rancher/Docker symlink: {dirs_default:?}");
+        anyhow::ensure!(dirs_default.contains(&docker_run), "macOS should watch ~/.docker/run unconditionally: {dirs_default:?}");
+        anyhow::ensure!(dirs_default.contains(&colima), "macOS should watch ~/.colima/default unconditionally: {dirs_default:?}");
         anyhow::ensure!(names_default.iter().any(|n| n == "docker.sock"));
 
-        let (dirs_explicit, names_explicit) = engine_sockets_for(home.path(), true, false, None, Some("unix:///var/run/docker.sock"));
-        anyhow::ensure!(dirs_explicit.contains(&PathBuf::from("/var/run")), "explicit DOCKER_HOST=unix:///var/run/docker.sock should be watched");
-        anyhow::ensure!(names_explicit.iter().any(|n| n == "docker.sock"));
+        let (dirs_explicit, names_explicit) = engine_sockets_for(home.path(), true, false, None, Some("unix:///custom/dir/custom.sock"));
+        anyhow::ensure!(dirs_explicit.contains(&PathBuf::from("/custom/dir")));
+        anyhow::ensure!(names_explicit.iter().any(|n| n == "custom.sock"));
         Ok(())
     }
 }

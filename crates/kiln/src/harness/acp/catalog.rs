@@ -76,30 +76,36 @@ impl Warmup {
         }
     }
 
-    /// Fast lock-only pre-check to avoid spawning redundant blocking `stat()` calls while a probe
-    /// is already running.
+    /// Fast lock-only pre-check to avoid spawning redundant blocking `which`/`stat` calls while a
+    /// probe is already running or has already completed discovery.
     #[cfg(not(test))]
-    fn is_running(&self) -> bool {
-        self.running
+    fn skip_check(&self) -> bool {
+        self.running || self.done
     }
 }
 
 /// Removes stale `kiln-devin-models-*` directories left behind in `dir` by crashed/killed prior
-/// probes whose modification time is at least `min_age` old. Returns how many were removed.
+/// probes. Directories carrying an owner PID (`kiln-devin-models-<pid>-<nonce>`) are only removed
+/// when that owner PID is no longer alive (never deleting an active concurrent probe's dir); legacy
+/// dirs without a PID prefix fall back to `age >= min_age`. Returns how many were removed.
 fn sweep_stale_dirs(dir: &Path, min_age: Duration) -> usize {
     let mut removed = 0;
     for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
         let name = entry.file_name();
-        if !name.to_string_lossy().starts_with(PROBE_DIR_PREFIX) {
+        let name_str = name.to_string_lossy();
+        let Some(rest) = name_str.strip_prefix(PROBE_DIR_PREFIX) else {
             continue;
-        }
+        };
         let path = entry.path();
         let Ok(meta) = std::fs::symlink_metadata(&path) else { continue };
         if !meta.is_dir() {
             continue;
         }
-        let old = meta.modified().ok().and_then(|m| m.elapsed().ok()).is_some_and(|age| age >= min_age);
-        if old && std::fs::remove_dir_all(&path).is_ok() {
+        let removable = match rest.split_once('-').and_then(|(p, _)| p.parse::<u32>().ok()) {
+            Some(owner_pid) => !crate::os::pid_alive(owner_pid),
+            None => meta.modified().ok().and_then(|m| m.elapsed().ok()).is_some_and(|age| age >= min_age),
+        };
+        if removable && std::fs::remove_dir_all(&path).is_ok() {
             removed += 1;
         }
     }
@@ -132,7 +138,7 @@ fn warm_devin() {
             }
         });
     });
-    if STATE.lock().is_running() || CHECKING.swap(true, Ordering::AcqRel) {
+    if STATE.lock().skip_check() || CHECKING.swap(true, Ordering::AcqRel) {
         return;
     }
     /// The slowest answer a Devin catalog has given in this process, ms, plus one (none: no answer yet):
@@ -198,7 +204,7 @@ impl std::error::Error for Ended {}
 /// later word stalled is kept. Its whole session had a fixed 20 s deadline, and the tests' stand-in 200 ms,
 /// which a loaded machine's stand-in outran before its first write (adas-mac-studio-3.local, 2026-11-13).
 async fn discover(program: PathBuf, slowest: &AtomicU64, user_config: &Path) -> anyhow::Result<Vec<ModelOption>> {
-    let dir = std::env::temp_dir().join(format!("{PROBE_DIR_PREFIX}{}", crate::util::new_id()));
+    let dir = std::env::temp_dir().join(format!("{PROBE_DIR_PREFIX}{}-{}", std::process::id(), crate::util::new_id()));
     let result = async {
         let (dir_setup, user_cfg) = (dir.clone(), user_config.to_path_buf());
         let config = crate::rt::blocking(move || -> anyhow::Result<PathBuf> {
@@ -592,24 +598,31 @@ mod tests {
         assert!(state.begin(now + Duration::from_secs(11), mtime3), "new binary mtime must trigger fresh discovery even after success");
     }
 
-    /// Regression: startup sweep removes stale `kiln-devin-models-*` temp directories while leaving
-    /// unrelated directories and fresh directories intact.
+    /// Regression: startup sweep removes stale `kiln-devin-models-*` temp directories only when
+    /// their owner PID is dead (or legacy dir past `min_age`), never deleting an active concurrent
+    /// probe's directory or unrelated directories.
     #[test]
     fn sweep_stale_dirs_removes_only_old_devin_catalog_dirs() -> anyhow::Result<()> {
         let root = tempfile::tempdir()?;
-        let stale = root.path().join("kiln-devin-models-stale");
+        let live_pid = root.path().join(format!("{PROBE_DIR_PREFIX}{}-live", std::process::id()));
+        let dead_pid = root.path().join(format!("{PROBE_DIR_PREFIX}99999999-dead"));
+        let legacy = root.path().join("kiln-devin-models-legacy");
         let unrelated = root.path().join("other-dir");
-        std::fs::create_dir(&stale)?;
-        std::fs::write(stale.join("config.json"), b"{}")?;
-        std::fs::create_dir(&unrelated)?;
+        for d in [&live_pid, &dead_pid, &legacy, &unrelated] {
+            std::fs::create_dir(d)?;
+            std::fs::write(d.join("config.json"), b"{}")?;
+        }
 
-        // With a high age threshold, nothing fresh is removed.
-        assert_eq!(sweep_stale_dirs(root.path(), Duration::from_secs(3600)), 0);
-        assert!(stale.exists() && unrelated.exists());
+        // High age threshold: dead-PID dir IS swept, live-PID, fresh legacy, and unrelated survive.
+        assert_eq!(sweep_stale_dirs(root.path(), Duration::from_secs(3600)), 1);
+        assert!(!dead_pid.exists(), "dead-PID probe dir should be swept immediately");
+        assert!(live_pid.exists(), "active probe dir owned by live PID must NEVER be deleted");
+        assert!(legacy.exists() && unrelated.exists());
 
-        // Once past threshold (Duration::ZERO), only `kiln-devin-models-*` is swept.
+        // Even with Duration::ZERO, live-PID dir is STILL protected while legacy is swept.
         assert_eq!(sweep_stale_dirs(root.path(), Duration::ZERO), 1);
-        assert!(!stale.exists(), "stale devin probe dir should be removed");
+        assert!(live_pid.exists(), "live-PID dir stays protected regardless of min_age");
+        assert!(!legacy.exists(), "legacy dir past min_age should be removed");
         assert!(unrelated.exists(), "unrelated dir must never be touched");
         Ok(())
     }

@@ -97,7 +97,12 @@ fn pump(fd: &Arc<OwnedFd>, out: &crate::memory::queue::Sender<PtyOut>, input: cr
                         r = read_chunk(fd_ref, &mut buf).fuse() => r,
                     };
                     let Ok(Some(n)) = read else { break };
-                    if out.send(PtyOut::Data(buf.get(..n).map(<[u8]>::to_vec).unwrap_or_default())).await.is_err() {
+                    let chunk = PtyOut::Data(buf.get(..n).map(<[u8]>::to_vec).unwrap_or_default());
+                    let sent = futures::select_biased! {
+                        () = stop_r.cancelled().fuse() => break,
+                        r = out.send(chunk).fuse() => r,
+                    };
+                    if sent.is_err() {
                         break;
                     }
                 }

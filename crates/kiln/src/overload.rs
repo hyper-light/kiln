@@ -117,11 +117,11 @@ pub fn class_of(method: &Method, path: &str, headers: &HeaderMap) -> Class {
     if background(method, path, &seg, seg.get(..count).unwrap_or(&[]), person) {
         return Class::Background;
     }
-    if git(path) {
-        return Class::Normal;
-    }
     if terminal_ws(path) {
         return Class::Critical;
+    }
+    if git(path) {
+        return Class::Normal;
     }
     match (seg[0] == "api", read) {
         // A person's pages, and the shell the sign-in page needs: what a browser loads.
@@ -148,7 +148,9 @@ fn terminal_ws(path: &str) -> bool {
         s3 = segs.next().unwrap_or("");
         s4 = segs.next().unwrap_or("");
     }
-    matches!((s0, s1, s2, s3, s4), ("api", "terminal", "ws", "", "") | ("api", "ci", "legs", _, "terminal")) && (s1 == "terminal" || !s3.is_empty())
+    segs.next().is_none()
+        && matches!((s0, s1, s2, s3, s4), ("api", "terminal", "ws", "", "") | ("api", "ci", "legs", _, "terminal"))
+        && (s1 == "terminal" || !s3.is_empty())
 }
 
 /// Whether the request carries a person's session (the cookie a browser holds) and no token.
@@ -1811,6 +1813,14 @@ mod tests {
             let req = request(method.clone(), path, &[("authorization", "Bearer kiln_pat_x")])?;
             assert!(never_shed(path), "{method} {path} must be exempt in never_shed");
             assert!(shed_request(&req).is_none(), "{method} {path} must never shed");
+        }
+        // Trailing garbage segments must NOT match `terminal_ws`.
+        for extra in [
+            "/api/terminal/ws/extra",
+            "/api/ci/legs/leg-123/terminal/extra",
+            "/.kiln-peer/peer-a/api/ci/legs/leg-123/terminal/extra",
+        ] {
+            assert!(!terminal_ws(extra), "{extra} must not match terminal_ws");
         }
         Ok(())
     }

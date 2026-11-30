@@ -537,8 +537,10 @@ enum Ev {
     Watchdog,
     Redial,
     Term(String, PtyOut),
-    /// Result of an off-shard `terminal::spawn_with` for `ServerMsg::TermOpen`.
+    /// Result of an off-shard `terminal::spawn_with` / `spawn_at` for `TermOpen` / `JobTerminalOpen`.
     TermSpawned(TermSpawned),
+    /// Result of an off-shard `Session::attach_async` building a `TermReplay` picture for `updates`.
+    TermReplayed(String, Vec<u8>),
     Up(Up),
     /// A session's update, and when its session handed it on: when this runner took it in (goal 10, plan
     /// 01a1a87b2dae step 5).
@@ -557,9 +559,10 @@ enum Ev {
     /// A blue/green upgrade step done off the loop (`crate::bluegreen`).
     Bg(Bg),
     /// A server frame about something another runner process of this machine handed over (or a
-    /// rollback took back), handled as if the server had sent it here; optional `done` fires once
-    /// processed so green can emit synchronous `Frame::ForwardAck`.
-    Forwarded(Vec<u8>, Option<futures::channel::oneshot::Sender<()>>),
+    /// rollback took back), or a deferred leg shell wait (`from_again = true`), handled as if the
+    /// server had sent it here; optional `done` fires once processed so green can emit synchronous
+    /// `Frame::ForwardAck`.
+    Forwarded(Vec<u8>, Option<futures::channel::oneshot::Sender<()>>, bool),
     /// A server frame buffered in [`Moving::held`] during a blue/green handover and replayed
     /// locally on blue after rollback, preserving its pending reliable-wire reply token.
     Replayed(HeldWire),
@@ -587,7 +590,7 @@ fn in_kind(ev: &Ev) -> crate::route_latency::InKind {
     use crate::route_latency::InKind;
     match ev {
         Ev::Net(Some(NetEvent::Frame { kind, lane, data, .. })) => crate::wire::fan::peek_server(*kind, *lane, data).1,
-        Ev::Forwarded(data, _) | Ev::Deferred(_, _, data) => crate::wire::fan::peek_server(Kind::Control, LANE_CONTROL, data).1,
+        Ev::Forwarded(data, _, _) | Ev::Deferred(_, _, data) => crate::wire::fan::peek_server(Kind::Control, LANE_CONTROL, data).1,
         Ev::Replayed(held) => crate::wire::fan::peek_server(Kind::Control, LANE_CONTROL, &held.data).1,
         Ev::Routed(r) => match &r.ev {
             NetEvent::Frame { kind, lane, data, .. } => crate::wire::fan::peek_server(*kind, *lane, data).1,
@@ -600,13 +603,93 @@ fn in_kind(ev: &Ev) -> crate::route_latency::InKind {
     }
 }
 
-/// Result of spawning a terminal PTY off-shard for `ServerMsg::TermOpen`.
+/// Maximum total early `TermInput` bytes buffered per session while its PTY spawns or waits for a
+/// CI leg shell, bounding memory if a viewer pastes megabytes before spawn finishes.
+const EARLY_TERM_INPUT_CAP: usize = 64 * 1024;
+
+fn push_early_term_input(buf: &mut Vec<Vec<u8>>, data: Vec<u8>) {
+    let used: usize = buf.iter().map(Vec::len).sum();
+    let room = EARLY_TERM_INPUT_CAP.saturating_sub(used);
+    if room == 0 || data.is_empty() {
+        return;
+    }
+    if data.len() <= room {
+        buf.push(data);
+    } else if let Some(prefix) = data.get(..room) {
+        buf.push(prefix.to_vec());
+    }
+}
+
+/// Result of spawning a terminal PTY off-shard for `TermOpen`, `JobTerminalOpen`, or `JobExec`.
 struct TermSpawned {
     session: String,
+    target: String,
     command: Option<String>,
     cols: u16,
     rows: u16,
+    masks: Vec<String>,
     result: Result<(PtySession, crate::memory::queue::Receiver<PtyOut>), String>,
+}
+
+/// Fair 4-way rotating receive across the runner's streaming channels (`own_rx`, `term_rx`,
+/// `harness_rx`, `up_rx`), evaluated strictly BELOW protocol/liveness/control arms so neither a
+/// terminal flood (`yes`) nor heavy harness/Raft traffic can starve the other or starve QUIC
+/// retransmission, gap repair, heartbeats, or leg wakeups.
+async fn recv_fair_stream(
+    turn: u8,
+    own_rx: &crate::memory::queue::Receiver<Up>,
+    term_rx: &crate::memory::queue::Receiver<(String, PtyOut)>,
+    harness_rx: &crate::memory::queue::Receiver<crate::harness::session::Taken>,
+    up_rx: &crate::memory::queue::Receiver<Up>,
+) -> Ev {
+    use futures::FutureExt as _;
+    match turn & 3 {
+        0 => futures::select_biased! {
+            up = own_rx.recv().fuse() => match up { Ok(u) => Ev::Up(u), Err(_) => Ev::Watchdog },
+            t = term_rx.recv().fuse() => match t { Ok((s, out)) => Ev::Term(s, out), Err(_) => Ev::Watchdog },
+            h = harness_rx.recv().fuse() => match h { Ok(t) => Ev::Harness(t.session, t.update, t.at), Err(_) => Ev::Watchdog },
+            up = up_rx.recv().fuse() => match up { Ok(u) => Ev::Up(u), Err(_) => Ev::Watchdog },
+        },
+        1 => futures::select_biased! {
+            t = term_rx.recv().fuse() => match t { Ok((s, out)) => Ev::Term(s, out), Err(_) => Ev::Watchdog },
+            h = harness_rx.recv().fuse() => match h { Ok(t) => Ev::Harness(t.session, t.update, t.at), Err(_) => Ev::Watchdog },
+            up = up_rx.recv().fuse() => match up { Ok(u) => Ev::Up(u), Err(_) => Ev::Watchdog },
+            up = own_rx.recv().fuse() => match up { Ok(u) => Ev::Up(u), Err(_) => Ev::Watchdog },
+        },
+        2 => futures::select_biased! {
+            h = harness_rx.recv().fuse() => match h { Ok(t) => Ev::Harness(t.session, t.update, t.at), Err(_) => Ev::Watchdog },
+            up = up_rx.recv().fuse() => match up { Ok(u) => Ev::Up(u), Err(_) => Ev::Watchdog },
+            up = own_rx.recv().fuse() => match up { Ok(u) => Ev::Up(u), Err(_) => Ev::Watchdog },
+            t = term_rx.recv().fuse() => match t { Ok((s, out)) => Ev::Term(s, out), Err(_) => Ev::Watchdog },
+        },
+        _ => futures::select_biased! {
+            up = up_rx.recv().fuse() => match up { Ok(u) => Ev::Up(u), Err(_) => Ev::Watchdog },
+            own = own_rx.recv().fuse() => match own { Ok(u) => Ev::Up(u), Err(_) => Ev::Watchdog },
+            t = term_rx.recv().fuse() => match t { Ok((s, out)) => Ev::Term(s, out), Err(_) => Ev::Watchdog },
+            h = harness_rx.recv().fuse() => match h { Ok(t) => Ev::Harness(t.session, t.update, t.at), Err(_) => Ev::Watchdog },
+        },
+    }
+}
+
+/// Schedules an off-shard `Session::attach_async` snapshot for `id` (at most one in flight per
+/// terminal session) so `vt100` replay builds never block the runner shard.
+fn schedule_term_replay(
+    id: &str,
+    state: &Arc<crate::termsess::Session>,
+    replaying: &mut std::collections::HashSet<String>,
+    tx: &crate::memory::queue::Sender<(String, Vec<u8>)>,
+) {
+    if !replaying.insert(id.to_owned()) {
+        return;
+    }
+    let state = Arc::clone(state);
+    let session = id.to_owned();
+    let tx = tx.clone();
+    crate::rt::spawn(async move {
+        let a = state.attach_async().await;
+        state.detach();
+        let _ = tx.send((session, a.replay)).await;
+    });
 }
 
 enum HarnessApplied {
@@ -3237,10 +3320,11 @@ async fn run_node_inner(o: Opts, shutdown: Shutdown, embedded: Option<Arc<crate:
     // Sessions currently spawning their PTY off-shard (`SHARE_FS`), holding their latest requested size.
     let mut term_opening: HashMap<String, (u16, u16)> = HashMap::new();
     let (term_ready_tx, term_ready_rx) = crate::memory::queue::places::<TermSpawned>(&crate::memory::owners::CHANNELS, 128);
+    let (term_replay_tx, term_replay_rx) = crate::memory::queue::places::<(String, Vec<u8>)>(&crate::memory::owners::CHANNELS, 128);
+    let mut term_replaying: std::collections::HashSet<String> = std::collections::HashSet::new();
     let (term_tx, term_rx) = crate::memory::queue::places::<(String, PtyOut)>(&crate::memory::owners::CHANNELS, 1024);
-    // Alternates turn preference between `term_rx` and `own_rx` so neither moderate Raft/harness
-    // traffic can starve terminal output nor a terminal flood can starve control-plane ACKs.
-    let mut prefer_term = false;
+    // Rotating turn index across streaming channels (`own_rx`, `term_rx`, `harness_rx`, `up_rx`).
+    let mut stream_turn: u8 = 0;
     // Upgrades: a new binary on disk is taken up once no job runs, every terminal handed on so
     // shells survive. On Linux this process re-executes itself (same pid). On macOS, where a
     // process that re-executed itself loses the local network, it hands the terminals to its
@@ -3907,22 +3991,11 @@ async fn run_node_inner(o: Opts, shutdown: Shutdown, embedded: Option<Arc<crate:
             d = deferred_rx.recv().fuse() => match d { Ok((k, n, data)) => Ev::Deferred(k, n, data), Err(_) => Ev::Watchdog },
             r = done_rx.recv().fuse() => match r { Ok(r) => Ev::Done(r), Err(_) => Ev::Watchdog },
             s = term_ready_rx.recv().fuse() => match s { Ok(s) => Ev::TermSpawned(s), Err(_) => Ev::Watchdog },
+            r = term_replay_rx.recv().fuse() => match r { Ok((s, data)) => Ev::TermReplayed(s, data), Err(_) => Ev::Watchdog },
             () = renew_alarm.rung().fuse() => Ev::Renew,
             () = stop_alarm.rung().fuse() => Ev::Lease,
-            // Fairly interleave terminal output with control-plane replies (`own_rx`): elevated
-            // above periodic chores, Raft/convo stats, and harness streams so moderate load never
-            // starves terminal bytes while still letting control-plane ACKs preempt floods.
-            t = async {
-                if prefer_term {
-                    term_rx.recv().await
-                } else {
-                    std::future::pending().await
-                }
-            }.fuse() => match t { Ok((s, out)) => Ev::Term(s, out), Err(_) => Ev::Watchdog },
-            // Control-plane replies (command ACKs/NACKs, lease renewals, session placement answers,
-            // reach offers) preempt streaming telemetry, harness events, and bulk uplinks.
-            up = own_rx.recv().fuse() => match up { Ok(u) => Ev::Up(u), Err(_) => Ev::Watchdog },
-            t = term_rx.recv().fuse() => match t { Ok((s, out)) => Ev::Term(s, out), Err(_) => Ev::Watchdog },
+            // Protocol, liveness, retransmission, gap repair, and background wakeups sit strictly
+            // ABOVE streaming data channels so a terminal or harness flood can never starve them.
             m = recv_queue_opt(reach_said.as_ref()).fuse() => Ev::Up(Up::Reach(m)),
             () = crate::runner::custody::moved_since(custody_seen).fuse() => Ev::Heartbeat,
             () = sleep_until_opt(chores_due).fuse() => Ev::Heartbeat,
@@ -3945,18 +4018,18 @@ async fn run_node_inner(o: Opts, shutdown: Shutdown, embedded: Option<Arc<crate:
             () = sleep_until_opt(wire_in.want_due().filter(|_| connected && server_wire)).fuse() => Ev::Wants,
             () = sleep_until_opt(have_soon.map(|(at, _)| at)).fuse() => Ev::HaveSoon,
             d = recv_opt(delayed.as_ref()).fuse() => match d { Some(due) => Ev::Delayed(due), None => Ev::Watchdog },
-            h = harness_rx.recv().fuse() => match h { Ok(t) => Ev::Harness(t.session, t.update, t.at), Err(_) => Ev::Watchdog },
-            up = up_rx.recv().fuse() => match up { Ok(u) => Ev::Up(u), Err(_) => Ev::Watchdog },
             () = front_door_changed(front_door.as_ref()).fuse() => Ev::FrontDoor,
             () = headroom_changed(headroom.as_ref()).fuse() => Ev::Headroom,
             b = bg_rx.recv().fuse() => match b {
-                Ok(Bg::Forwarded { data, done }) => Ev::Forwarded(data, done),
+                Ok(Bg::Forwarded { data, done }) => Ev::Forwarded(data, done, false),
                 // Unless the terminal was closed meanwhile.
-                Ok(Bg::Again(session, data)) => if shell_waits.contains_key(&session) { Ev::Forwarded(data, None) } else { Ev::Watchdog },
+                Ok(Bg::Again(session, data)) => if shell_waits.contains_key(&session) { Ev::Forwarded(data, None, true) } else { Ev::Watchdog },
                 Ok(b) => Ev::Bg(b),
                 Err(_) => Ev::Watchdog,
             },
             () = sleep_until_opt(retirement_due).fuse() => Ev::Watchdog,
+            // Fairly rotated streaming channels (`own_rx`, `term_rx`, `harness_rx`, `up_rx`).
+            ev = recv_fair_stream(stream_turn, &own_rx, &term_rx, &harness_rx, &up_rx).fuse() => ev,
         };
         // What the fan handed this loop: once the server's earlier frames it may not overtake are taken where they went. A
         // frame a session loop handed this loop meanwhile (blue/green) goes first, this one put back behind it, as each
@@ -4000,7 +4073,7 @@ async fn run_node_inner(o: Opts, shutdown: Shutdown, embedded: Option<Arc<crate:
             }
             Ev::Deferred(k, n, data) => {
                 deferred_n = Some((k, n));
-                Ev::Forwarded(data, None)
+                Ev::Forwarded(data, None, false)
             }
             ev => ev,
         };
@@ -5559,16 +5632,16 @@ async fn run_node_inner(o: Opts, shutdown: Shutdown, embedded: Option<Arc<crate:
                     redials.hold(until);
                 }
             }
-            ev @ (Ev::Net(Some(NetEvent::Frame { .. })) | Ev::Forwarded(_, _) | Ev::Replayed(_)) => {
-                let data = match ev {
-                    Ev::Net(Some(NetEvent::Frame { data, .. })) => data,
-                    Ev::Forwarded(data, done) => {
+            ev @ (Ev::Net(Some(NetEvent::Frame { .. })) | Ev::Forwarded(_, _, _) | Ev::Replayed(_)) => {
+                let (data, from_again) = match ev {
+                    Ev::Net(Some(NetEvent::Frame { data, .. })) => (data, false),
+                    Ev::Forwarded(data, done, again) => {
                         forward_ack_after = done;
-                        data
+                        (data, again)
                     }
                     Ev::Replayed(held) => {
                         answer_after = held.reply.map(|(stream, seq)| PendingWireReply { stream, seq, refusal: None, from_rollback: true });
-                        held.data
+                        (held.data, false)
                     }
                     _ => continue,
                 };
@@ -6428,7 +6501,7 @@ async fn run_node_inner(o: Opts, shutdown: Shutdown, embedded: Option<Arc<crate:
                     // lacks goes; a stream it lost starts over, its snapshot first.
                     ServerMsg::Wire(frame) => {
                         updates.on_frame(frame);
-                        if let Some(of) = restart_updates(&mut updates, harness.as_ref(), &terms, &server_kept, &mut sent_changes)
+                        if let Some(of) = restart_updates(&mut updates, harness.as_ref(), &terms, &mut term_replaying, &term_replay_tx, &server_kept, &mut sent_changes)
                             && proto::feature::speaks(&server_features, proto::feature::MAIL_FLOW)
                         {
                             mail_replay.request_of(harness.as_ref(), of);
@@ -6926,7 +6999,9 @@ async fn run_node_inner(o: Opts, shutdown: Shutdown, embedded: Option<Arc<crate:
                                     Err("timed out opening terminal shell on runner after 10s".to_owned())
                                 }
                             };
-                            let _ = ready_tx.send(TermSpawned { session, command, cols, rows, result }).await;
+                            let _ = ready_tx
+                                .send(TermSpawned { session, target: "agent".into(), command, cols, rows, masks: Vec::new(), result })
+                                .await;
                         });
                     }
                     ServerMsg::TermInput { session, data } => {
@@ -6938,7 +7013,7 @@ async fn run_node_inner(o: Opts, shutdown: Shutdown, embedded: Option<Arc<crate:
                         if let Some((pty, _)) = terms.get(&session) {
                             pty.write(data);
                         } else if let Some(typed) = shell_waits.get_mut(&session) {
-                            typed.push(data);
+                            push_early_term_input(typed, data);
                         }
                     }
                     ServerMsg::TermResize { session, cols, rows } => {
@@ -6958,16 +7033,24 @@ async fn run_node_inner(o: Opts, shutdown: Shutdown, embedded: Option<Arc<crate:
                         if crate::runner::firecracker::to_session(&session, crate::runner::guest::ToGuest::TermAttach { session: session.clone() }) {
                             continue;
                         }
-                        let msg = match terms.get(&session) {
+                        match terms.get(&session) {
                             Some((_, state)) => {
-                                let a = state.attach();
-                                state.detach();
-                                AgentMsg::TermReplay { session, data: a.replay }
+                                // Build the `vt100` replay off-shard so `TermAttach` never stalls the runner loop.
+                                let state = Arc::clone(state);
+                                let up = own.0.clone();
+                                crate::rt::spawn(async move {
+                                    let a = state.attach_async().await;
+                                    state.detach();
+                                    let _ = up.send(Up::Term(AgentMsg::TermReplay { session, data: a.replay })).await;
+                                });
                             }
-                            None if term_opening.contains_key(&session) => AgentMsg::TermReplay { session, data: Vec::new() },
-                            None => AgentMsg::TermExit { session, code: None, error: Some("session no longer exists".into()) },
-                        };
-                        own.0.send(Up::Term(msg)).await.ok();
+                            None if term_opening.contains_key(&session) || shell_waits.contains_key(&session) => {
+                                own.0.send(Up::Term(AgentMsg::TermReplay { session, data: Vec::new() })).await.ok();
+                            }
+                            None => {
+                                own.0.send(Up::Term(AgentMsg::TermExit { session, code: None, error: Some("session no longer exists".into()) })).await.ok();
+                            }
+                        }
                     }
                     ServerMsg::TermClose { session } => {
                         #[cfg(target_os = "linux")]
@@ -6976,7 +7059,11 @@ async fn run_node_inner(o: Opts, shutdown: Shutdown, embedded: Option<Arc<crate:
                         }
                         term_opening.remove(&session);
                         shell_waits.remove(&session);
+                        term_replaying.remove(&session);
                         terms.remove(&session);
+                        if updates_on {
+                            updates.closing(&crate::wire::uplink::terminal_key(&session));
+                        }
                     }
                     ServerMsg::AiTranscript { req, pid } => match &ai {
                         Some(ai) => ai.transcript(req, pid, uplink.0.clone()),
@@ -7246,7 +7333,9 @@ async fn run_node_inner(o: Opts, shutdown: Shutdown, embedded: Option<Arc<crate:
                             own.0.send(Up::Term(AgentMsg::TermExit { session, code: None, error: Some("terminal disabled on this agent".into()) })).await.ok();
                             continue;
                         }
-                        if terms.contains_key(&session) {
+                        if terms.contains_key(&session) || term_opening.contains_key(&session) || (!from_again && shell_waits.contains_key(&session)) {
+                            // Duplicate incoming retry while already open, spawning, or waiting for
+                            // the leg's shell is an idempotent no-op (never kill a starting leg!).
                             continue;
                         }
                         // A leg in a microVM here (W13-R05): its terminal opens in there.
@@ -7257,8 +7346,9 @@ async fn run_node_inner(o: Opts, shutdown: Shutdown, embedded: Option<Arc<crate:
                         let Some(shell) = crate::runner::kept::shell(&job) else {
                             // A leg this runner holds but is still setting up: its shell comes once
                             // its workspace and environment are ready, and the ask is taken again
-                            // then (or after LEG_SHELL_WAIT).
-                            if jobs.contains_key(&job) && !shell_waits.contains_key(&session) {
+                            // then (or after LEG_SHELL_WAIT). Only emit `TermExit` when `Bg::Again`
+                            // fires with no shell or when the leg is no longer running here.
+                            if !from_again && jobs.contains_key(&job) {
                                 shell_waits.insert(session.clone(), Vec::new());
                                 let (again, frame, waiting) = (bg_tx.clone(), data.clone(), session.clone());
                                 crate::rt::spawn(async move {
@@ -7271,29 +7361,41 @@ async fn run_node_inner(o: Opts, shutdown: Shutdown, embedded: Option<Arc<crate:
                             own.0.send(Up::Term(AgentMsg::TermExit { session, code: None, error: Some("the leg isn't running or kept on this runner".into()) })).await.ok();
                             continue;
                         };
-                        let typed = shell_waits.remove(&session).unwrap_or_default();
+                        term_opening.insert(session.clone(), (cols, rows));
+                        shell_waits.entry(session.clone()).or_default();
                         let l = shell.launch(command.as_deref(), o.shell.as_deref());
-                        let env: Vec<(&str, String)> = l.env.iter().map(|(k, v)| (k.as_str(), v.clone())).collect();
-                        match terminal::spawn_at(l.shell.as_deref(), l.command.as_deref(), l.program.as_deref(), l.cwd.as_deref(), cols, rows, &env) {
-                            Ok((pty, rx)) => {
-                                let (tx, s, masked) = (term_tx.clone(), session.clone(), crate::runner::kept::masked(rx, &shell.masks));
-                                crate::rt::spawn(async move {
-                                    while let Ok(out) = masked.recv().await {
-                                        if tx.send((s.clone(), out)).await.is_err() {
-                                            break;
-                                        }
+                        let masks = shell.masks;
+                        let ready_tx = term_ready_tx.clone();
+                        let target = format!("leg:{job}");
+                        crate::rt::spawn(async move {
+                            let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                            let cancel_flag = Arc::clone(&cancelled);
+                            let spawned = crate::rt::timeout(
+                                Duration::from_secs(10),
+                                crate::rt::blocking_in(crate::rt::SHARE_FS, move || {
+                                    let env: Vec<(&str, String)> = l.env.iter().map(|(k, v)| (k.as_str(), v.clone())).collect();
+                                    let res = terminal::spawn_at(l.shell.as_deref(), l.command.as_deref(), l.program.as_deref(), l.cwd.as_deref(), cols, rows, &env);
+                                    if cancel_flag.load(std::sync::atomic::Ordering::Acquire) {
+                                        drop(res);
+                                        return Err(anyhow::anyhow!("leg terminal open timed out"));
                                     }
-                                });
-                                let state = crate::termsess::Session::detached(session.clone(), format!("leg:{job}"), None, cols, rows);
-                                for data in typed {
-                                    pty.write(data);
+                                    res
+                                }),
+                            )
+                            .await;
+                            let result = match spawned {
+                                Ok(Ok(Ok(pair))) => Ok(pair),
+                                Ok(Ok(Err(e))) => Err(format!("{e:#}")),
+                                Ok(Err(e)) => Err(format!("failed to spawn leg terminal: {e:#}")),
+                                Err(_) => {
+                                    cancelled.store(true, std::sync::atomic::Ordering::Release);
+                                    Err("timed out opening leg terminal shell on runner after 10s".to_owned())
                                 }
-                                terms.insert(session, (pty, state));
-                            }
-                            Err(e) => {
-                                own.0.send(Up::Term(AgentMsg::TermExit { session, code: None, error: Some(format!("{e:#}")) })).await.ok();
-                            }
-                        }
+                            };
+                            let _ = ready_tx
+                                .send(TermSpawned { session, target, command: None, cols, rows, masks, result })
+                                .await;
+                        });
                     }
                     // A kept leg let go now, or kept longer (W17-R02).
                     ServerMsg::KeepRelease { job } => {
@@ -7406,6 +7508,7 @@ async fn run_node_inner(o: Opts, shutdown: Shutdown, embedded: Option<Arc<crate:
                         for data in typed {
                             pty.write(data);
                         }
+                        let rx = if spawned.masks.is_empty() { rx } else { crate::runner::kept::masked(rx, &spawned.masks) };
                         let tx = term_tx.clone();
                         let s = spawned.session.clone();
                         crate::rt::spawn(async move {
@@ -7416,7 +7519,7 @@ async fn run_node_inner(o: Opts, shutdown: Shutdown, embedded: Option<Arc<crate:
                                 }
                             }
                         });
-                        let state = crate::termsess::Session::detached(spawned.session.clone(), "agent".into(), spawned.command, cur_cols, cur_rows);
+                        let state = crate::termsess::Session::detached(spawned.session.clone(), spawned.target, spawned.command, cur_cols, cur_rows);
                         terms.insert(spawned.session, (pty, state));
                     }
                     Err(why) => {
@@ -7424,17 +7527,37 @@ async fn run_node_inner(o: Opts, shutdown: Shutdown, embedded: Option<Arc<crate:
                     }
                 }
             }
+            Ev::TermReplayed(session, replay) => {
+                term_replaying.remove(&session);
+                if !terms.contains_key(&session) || !updates_on {
+                    continue;
+                }
+                let key = crate::wire::uplink::terminal_key(&session);
+                updates.start(&key);
+                if let Ok(b) = proto::encode(&AgentMsg::TermReplay { session, data: replay }) {
+                    updates.picture(&key, b);
+                }
+                if connected && welcomed {
+                    let behind = !own_rx.is_empty() || !taken.is_empty();
+                    flush_updates_now(&mut updates, &own, behind, |data| send_term(&net, delay_line.as_ref(), data)).await;
+                }
+            }
             Ev::Term(session, out) => {
-                prefer_term = false;
+                stream_turn = stream_turn.wrapping_add(1) & 3;
                 let msg = match out {
                     PtyOut::Data(data) => {
-                        if let Some((_, state)) = terms.get(&session) {
-                            state.output(&data);
-                        }
+                        // Drop queued output for a terminal already closed via `ServerMsg::TermClose`.
+                        let Some((_, state)) = terms.get(&session) else {
+                            continue;
+                        };
+                        state.output(&data);
                         AgentMsg::TermOutput { session, data }
                     }
                     PtyOut::Exit(code) => {
-                        terms.remove(&session);
+                        if terms.remove(&session).is_none() {
+                            continue;
+                        }
+                        term_replaying.remove(&session);
                         AgentMsg::TermExit { session, code, error: None }
                     }
                 };
@@ -7458,10 +7581,12 @@ async fn run_node_inner(o: Opts, shutdown: Shutdown, embedded: Option<Arc<crate:
                             if let Some(b) = encoded {
                                 updates.picture(&key, b);
                             }
-                        } else if connected && welcomed {
-                            // Stream rejected the push (stale or full): recover immediately with a
-                            // `TermReplay` picture rather than silently dropping all future bytes.
-                            if let Some(of) = restart_updates(&mut updates, harness.as_ref(), &terms, &server_kept, &mut sent_changes)
+                        } else if connected && welcomed && updates.term_has_room() {
+                            // Only schedule coalesced off-shard `TermReplay` recovery when the
+                            // terminal pool actually has room; when another terminal saturates
+                            // `term_total`, wait for server ACKs in `ServerMsg::Wire` rather than
+                            // firing a synchronous 256 KiB replay storm on every chunk.
+                            if let Some(of) = restart_updates(&mut updates, harness.as_ref(), &terms, &mut term_replaying, &term_replay_tx, &server_kept, &mut sent_changes)
                                 && proto::feature::speaks(&server_features, proto::feature::MAIL_FLOW)
                             {
                                 mail_replay.request_of(harness.as_ref(), of);
@@ -7480,7 +7605,7 @@ async fn run_node_inner(o: Opts, shutdown: Shutdown, embedded: Option<Arc<crate:
                 }
             }
             Ev::Up(mut up) => {
-                prefer_term = true;
+                stream_turn = stream_turn.wrapping_add(1) & 3;
                 // A test build's runner behind its jobs (`lag=`): what they send, taken late.
                 if let Some(lag) = chaos.and_then(|c| c.lag)
                     && matches!(up, Up::Log(_) | Up::Msg(AgentMsg::JobEvent { .. } | AgentMsg::StepFinished { .. }))
@@ -7568,6 +7693,7 @@ async fn run_node_inner(o: Opts, shutdown: Shutdown, embedded: Option<Arc<crate:
                 }
             }
             Ev::Harness(session, crate::harness::core::Update::Inbox { mut said }, taken_at) if said.answer.is_ok() && convo.is_some() => {
+                stream_turn = stream_turn.wrapping_add(1) & 3;
                 let (manager, store) = (convo_raft.clone(), convo.clone());
                 harness_operations.push(async move {
                     verify_inbox_answer(manager.as_ref(), store.as_ref(), &session, &mut said).await;
@@ -7575,6 +7701,7 @@ async fn run_node_inner(o: Opts, shutdown: Shutdown, embedded: Option<Arc<crate:
                 }.boxed());
             }
             Ev::Harness(session, u, taken_at) | Ev::InboxChecked(session, u, taken_at) => {
+                stream_turn = stream_turn.wrapping_add(1) & 3;
                 // Admission/terminal receipts stay in the source journal until acknowledged.
                 // A peer not yet welcomed/negotiated cannot own these events; its next real
                 // connection/feature event replays the journal and current capacity.
@@ -7663,7 +7790,7 @@ async fn run_node_inner(o: Opts, shutdown: Shutdown, embedded: Option<Arc<crate:
                     // the only unanswered one. The existing picture gate still bounds resets;
                     // while disconnected no new snapshot/journal read is made.
                     if connected && welcomed
-                        && let Some(of) = restart_updates(&mut updates, harness.as_ref(), &terms, &server_kept, &mut sent_changes)
+                        && let Some(of) = restart_updates(&mut updates, harness.as_ref(), &terms, &mut term_replaying, &term_replay_tx, &server_kept, &mut sent_changes)
                         && proto::feature::speaks(&server_features, proto::feature::MAIL_FLOW)
                     {
                         mail_replay.request_of(harness.as_ref(), of);
@@ -8345,6 +8472,8 @@ fn restart_updates(
     updates: &mut crate::wire::uplink::Updates,
     host: Option<&Arc<crate::harness::host::Host>>,
     terms: &HashMap<String, (PtySession, Arc<crate::termsess::Session>)>,
+    term_replaying: &mut std::collections::HashSet<String>,
+    term_replay_tx: &crate::memory::queue::Sender<(String, Vec<u8>)>,
     kept: &HashMap<String, proto::KeptSession>,
     sent: &mut SentChanges,
 ) -> Option<ReplayOf> {
@@ -8358,12 +8487,9 @@ fn restart_updates(
         } else if let Some(id) = key.strip_prefix("t:")
             && let Some((_, state)) = terms.get(id)
         {
-            let a = state.attach();
-            state.detach();
-            updates.start(&key);
-            if let Ok(b) = proto::encode(&AgentMsg::TermReplay { session: id.to_owned(), data: a.replay }) {
-                updates.picture(&key, b);
-            }
+            // Materialise `vt100` replay off-shard; `Ev::TermReplayed` starts the next generation
+            // with the picture once ready so the runner shard is never blocked on 256 KiB parses.
+            schedule_term_replay(id, state, term_replaying, term_replay_tx);
         }
     }
     if restarted.is_empty() {
@@ -11044,5 +11170,56 @@ mod native_handover_tests {
             vec![42003],
             "phase 2 must skip PIDs already stopped & reaped in stop_after_promote and deduplicate new close_pids"
         );
+    }
+
+    /// Regression (P1 #1 + P3/P4): `recv_fair_stream` rotates 4-way fairly across `own_rx`,
+    /// `term_rx`, `harness_rx`, and `up_rx` so a `yes` terminal flood can never starve control-plane
+    /// replies or harness/uplink frames (and vice versa), and `push_early_term_input` caps memory at
+    /// `EARLY_TERM_INPUT_CAP` (64 KiB).
+    #[test]
+    fn term_fair_stream_rotation_prevents_starvation_and_early_input_cap_bounds_memory() -> anyhow::Result<()> {
+        let mut early = Vec::new();
+        for _ in 0..100 {
+            push_early_term_input(&mut early, vec![b'x'; 2048]);
+        }
+        let total: usize = early.iter().map(Vec::len).sum();
+        anyhow::ensure!(total == EARLY_TERM_INPUT_CAP, "expected cap {EARLY_TERM_INPUT_CAP}, got {total}");
+
+        crate::rt::block_on(async {
+            let (own_tx, own_rx) = crate::memory::queue::unbounded::<Up>(&crate::memory::owners::CHANNELS);
+            let (term_tx, term_rx) = crate::memory::queue::places::<(String, PtyOut)>(&crate::memory::owners::CHANNELS, 32);
+            let (harness_tx, harness_rx) = crate::memory::queue::unbounded::<crate::harness::session::Taken>(&crate::memory::owners::CHANNELS);
+            let (up_tx, up_rx) = crate::memory::queue::unbounded::<Up>(&crate::memory::owners::CHANNELS);
+
+            for _ in 0..8 {
+                let _ = own_tx.try_send(Up::Msg(AgentMsg::JobStarted { job: "own".into() }));
+                let _ = term_tx.try_send(("t1".into(), PtyOut::Data(b"yes\n".to_vec())));
+                let _ = harness_tx.try_send(crate::harness::session::Taken {
+                    session: "h1".into(),
+                    update: crate::harness::core::Update::Closed,
+                    at: Instant::now(),
+                });
+                let _ = up_tx.try_send(Up::Msg(AgentMsg::JobStarted { job: "up".into() }));
+            }
+
+            let mut seen_own = 0usize;
+            let mut seen_term = 0usize;
+            let mut seen_harness = 0usize;
+            let mut seen_up = 0usize;
+            for turn in 0..4u8 {
+                match recv_fair_stream(turn, &own_rx, &term_rx, &harness_rx, &up_rx).await {
+                    Ev::Up(Up::Msg(AgentMsg::JobStarted { ref job })) if job == "own" => seen_own += 1,
+                    Ev::Up(Up::Msg(AgentMsg::JobStarted { ref job })) if job == "up" => seen_up += 1,
+                    Ev::Term(..) => seen_term += 1,
+                    Ev::Harness(..) => seen_harness += 1,
+                    _ => anyhow::bail!("unexpected event on turn {turn}"),
+                }
+            }
+            anyhow::ensure!(
+                (seen_own, seen_term, seen_harness, seen_up) == (1, 1, 1, 1),
+                "expected exact 1:1:1:1 fair rotation, got own={seen_own} term={seen_term} harness={seen_harness} up={seen_up}"
+            );
+            Ok(())
+        })
     }
 }

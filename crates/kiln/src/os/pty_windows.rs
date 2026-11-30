@@ -39,28 +39,33 @@ unsafe extern "system" fn on_process_exit(context: *mut c_void, _timed_out: u8) 
 }
 
 /// RAII registration for a single process wait handle: unregisters (waiting for any active
-/// callback) and closes the process handle strictly before the `Notify` it references drops.
+/// callback), closes the process handle, and ONLY THEN reclaims the `Arc<Notify>` it handed to
+/// `RegisterWaitForSingleObject` (eliminating `Box` `noalias` UB risk).
 struct ProcessWait {
     wait: usize,
     process: usize,
+    notify_raw: usize,
 }
 
 impl Drop for ProcessWait {
     fn drop(&mut self) {
-        // SAFETY: `self.wait` was registered by `RegisterWaitForSingleObject` and `self.process`
-        // was opened by `OpenProcess`; each is released exactly once.
+        // SAFETY: `self.wait` was registered by `RegisterWaitForSingleObject`, `self.process` was
+        // opened by `OpenProcess`, and `self.notify_raw` came from `Arc::into_raw`; reclaiming the
+        // `Arc` strictly after `UnregisterWaitEx(..., WAIT_FOR_CALLBACKS)` guarantees no callback
+        // is still running or can run again.
         unsafe {
             UnregisterWaitEx(self.wait as *mut c_void, WAIT_FOR_CALLBACKS as *mut c_void);
             CloseHandle(self.process as *mut c_void);
+            drop(Arc::from_raw(self.notify_raw as *const crate::rt::Notify));
         }
     }
 }
 
 /// Event-driven wait for `pid` to exit via the Windows thread pool (`RegisterWaitForSingleObject`).
 /// Returns `true` once the process has signalled or is already gone; `false` if the wait could not
-/// be registered (caller falls back to blocking `child.wait()`).
+/// be registered (caller falls back to `on_thread` `child.wait()`).
 async fn wait_process_exit(pid: u32) -> bool {
-    let notify = Box::new(crate::rt::Notify::new());
+    let notify = Arc::new(crate::rt::Notify::new());
     let guard = {
         // SAFETY: `OpenProcess` with `SYNCHRONIZE` returns a handle or null.
         let process = unsafe { OpenProcess(SYNCHRONIZE, 0, pid) };
@@ -68,15 +73,19 @@ async fn wait_process_exit(pid: u32) -> bool {
             return true;
         }
         let mut wait: *mut c_void = std::ptr::null_mut();
-        let context = std::ptr::from_ref::<crate::rt::Notify>(notify.as_ref()).cast_mut().cast::<c_void>();
-        // SAFETY: `process` is a valid waitable handle; `guard` drops before `notify`, guaranteeing
-        // `UnregisterWaitEx(..., WAIT_FOR_CALLBACKS)` finishes before `notify` is freed.
+        let notify_raw = Arc::into_raw(Arc::clone(&notify));
+        let context = notify_raw.cast_mut().cast::<c_void>();
+        // SAFETY: `process` is a valid waitable handle; `notify_raw` keeps the `Notify` alive until
+        // `ProcessWait::drop` unregisters this wait with `WAIT_FOR_CALLBACKS`.
         if unsafe { RegisterWaitForSingleObject(&raw mut wait, process, on_process_exit, context, INFINITE, WT_EXECUTEONLYONCE) } == 0 {
-            // SAFETY: `process` was just opened above and is not owned by a `ProcessWait`.
-            unsafe { CloseHandle(process) };
+            // SAFETY: registration failed so no callback was scheduled; reclaim both handle and Arc.
+            unsafe {
+                CloseHandle(process);
+                drop(Arc::from_raw(notify_raw));
+            }
             return false;
         }
-        ProcessWait { wait: wait as usize, process: process as usize }
+        ProcessWait { wait: wait as usize, process: process as usize, notify_raw: notify_raw as usize }
     };
     notify.notified().await;
     drop(guard);
@@ -153,7 +162,7 @@ impl PtyIo {
                     if waited && let Ok(Some(st)) = child.try_wait() {
                         i32::try_from(st.exit_code()).ok()
                     } else {
-                        crate::rt::blocking_in(crate::rt::SHARE_FS, move || child.wait())
+                        crate::rt::on_thread("kiln-pty-wait", move || child.wait())
                             .await
                             .ok()
                             .and_then(Result::ok)
@@ -167,10 +176,17 @@ impl PtyIo {
     }
 }
 
-/// Close a pseudoconsole on the shared `SHARE_FS` blocking pool: `ClosePseudoConsole` may wait for
-/// conhost, and using the pool avoids spawning a third OS thread per session teardown.
+/// Close a pseudoconsole off-shard on a dedicated short-lived thread (`crate::rt::on_thread` when
+/// called from a shard, else a spawned thread): `ClosePseudoConsole` may wait for conhost, so it
+/// must neither pin a `SHARE_FS` worker nor drop inline on a shard.
 pub fn close_master(master: Box<dyn MasterPty + Send>) {
-    if let Err(e) = hyper_rt::blocking::run(crate::rt::SHARE_FS, move || drop(master)) {
+    if crate::rt::shard_index().is_some() {
+        crate::rt::spawn(async move {
+            if let Err(e) = crate::rt::on_thread("kiln-pty-close", move || drop(master)).await {
+                tracing::debug!(error = %format!("{e:#}"), "failed to offload PTY master close");
+            }
+        });
+    } else if let Err(e) = std::thread::Builder::new().name("kiln-pty-close".into()).spawn(move || drop(master)) {
         tracing::debug!(error = %e, "closing the PTY inline");
     }
 }

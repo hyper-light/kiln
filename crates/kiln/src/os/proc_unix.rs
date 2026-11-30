@@ -157,17 +157,37 @@ async fn kill_and_reap(child: &mut Child) {
 }
 
 /// Run to completion and capture stdout/stderr, killing the child if it outlives `timeout`.
-/// Offloads `cmd.spawn()` onto `crate::rt::blocking` so spawning subprocesses never stalls a shard.
+/// Offloads `cmd.spawn()` onto `crate::rt::blocking` inside the `timeout` budget with a
+/// cancellation kill/reap guard so spawning subprocesses neither stalls a shard nor leaks a child
+/// if `timeout` fires during spawn.
 pub async fn output(mut cmd: Command, timeout: Duration) -> anyhow::Result<Output> {
+    use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
     let began = std::time::Instant::now();
     cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
-    let mut child = crate::rt::blocking(move || {
-        let child = cmd.spawn().with_context(|| format!("spawn {:?}", cmd.get_program()))?;
-        // Started from a shard, it would run on the shard's core (goal 9, plan 01a1a87b2cec step 4).
-        crate::os::keep_child_off_shards(child.id());
-        Ok::<_, anyhow::Error>(child)
-    })
-    .await??;
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let cancel_flag = Arc::clone(&cancelled);
+    let spawned = crate::rt::timeout(
+        timeout,
+        crate::rt::blocking(move || {
+            let mut child = cmd.spawn().with_context(|| format!("spawn {:?}", cmd.get_program()))?;
+            if cancel_flag.load(Ordering::Acquire) {
+                let _ = child.kill();
+                let _ = child.wait();
+                anyhow::bail!("timed out before spawn finished");
+            }
+            // Started from a shard, it would run on the shard's core (goal 9, plan 01a1a87b2cec step 4).
+            crate::os::keep_child_off_shards(child.id());
+            Ok::<_, anyhow::Error>(child)
+        }),
+    )
+    .await;
+    let mut child = match spawned {
+        Ok(res) => res??,
+        Err(_) => {
+            cancelled.store(true, Ordering::Release);
+            anyhow::bail!("timed out after {timeout:?}")
+        }
+    };
     let out = child.stdout.take().map(OwnedFd::from);
     let err = child.stderr.take().map(OwnedFd::from);
     let left = timeout.saturating_sub(began.elapsed());
@@ -186,58 +206,38 @@ pub async fn output(mut cmd: Command, timeout: Duration) -> anyhow::Result<Outpu
 }
 
 /// Stream a child's stdout (stderr discarded). The stream ends at EOF; if the consumer goes away
-/// first, the child is killed. The child is reaped either way. When invoked on a `hyper-rt` shard,
-/// `cmd.spawn()` runs on `crate::rt::blocking` so spawning never stalls the shard.
+/// first, the child is killed. The child is reaped either way. Spawns before returning so
+/// `ENOENT`/`EACCES` errors are never swallowed into an empty stream.
 pub fn stdout_stream(mut cmd: Command) -> anyhow::Result<crate::memory::queue::Receiver<Bytes>> {
     cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
-    // 16 chunks read ahead of their reader, as the channel it was held, with no lock (goal 5, plan
-    // 01a1a59c2aae).
-    let (tx, rx) = crate::memory::queue::places::<Bytes>(&crate::memory::owners::CHANNELS, 16);
-    if crate::rt::shard_index().is_some() {
-        crate::rt::spawn(async move {
-            let spawned = crate::rt::blocking(move || {
-                let child = cmd.spawn().with_context(|| format!("spawn {:?}", cmd.get_program()))?;
-                crate::os::keep_child_off_shards(child.id());
-                Ok::<_, anyhow::Error>(child)
-            })
-            .await;
-            let mut child = match spawned {
-                Ok(Ok(child)) => child,
-                Ok(Err(e)) | Err(e) => {
-                    tracing::warn!(error = %format!("{e:#}"), "stdout_stream child spawn failed");
-                    return;
-                }
-            };
-            let Some(out_pipe) = child.stdout.take() else {
-                kill_and_reap(&mut child).await;
-                return;
-            };
-            let out = OwnedFd::from(out_pipe);
-            if let Err(e) = nonblocking(&out) {
-                tracing::warn!(error = %e, "stdout_stream nonblocking failed");
-                kill_and_reap(&mut child).await;
-                return;
-            }
-            let mut buf = vec![0u8; CHUNK * 2];
-            let mut consumer_gone = false;
-            while let Ok(Some(n)) = read_chunk(&out, &mut buf).await {
-                if tx.send(Bytes::copy_from_slice(buf.get(..n).unwrap_or_default())).await.is_err() {
-                    consumer_gone = true;
-                    break;
-                }
-            }
-            drop(out);
-            if consumer_gone || crate::rt::timeout(Duration::from_secs(60), wait_child(&mut child)).await.is_err() {
-                kill_and_reap(&mut child).await;
-            }
-        });
-        return Ok(rx);
-    }
     let mut child = cmd.spawn().with_context(|| format!("spawn {:?}", cmd.get_program()))?;
     // Started from a shard, it would run on the shard's core (goal 9, plan 01a1a87b2cec step 4).
     crate::os::keep_child_off_shards(child.id());
     let out = OwnedFd::from(child.stdout.take().context("no stdout pipe")?);
     nonblocking(&out)?;
+    Ok(pump_stdout_stream(child, out))
+}
+
+/// Async [`stdout_stream`] that offloads `cmd.spawn()` onto `crate::rt::blocking` and awaits the
+/// spawn result before returning `Ok(rx)` so shard callers neither stall nor swallow `ENOENT`/`EACCES`.
+#[allow(dead_code)]
+pub async fn stdout_stream_in_pool(mut cmd: Command) -> anyhow::Result<crate::memory::queue::Receiver<Bytes>> {
+    cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
+    let (child, out) = crate::rt::blocking(move || -> anyhow::Result<(Child, OwnedFd)> {
+        let mut child = cmd.spawn().with_context(|| format!("spawn {:?}", cmd.get_program()))?;
+        crate::os::keep_child_off_shards(child.id());
+        let out = OwnedFd::from(child.stdout.take().context("no stdout pipe")?);
+        nonblocking(&out)?;
+        Ok((child, out))
+    })
+    .await??;
+    Ok(pump_stdout_stream(child, out))
+}
+
+fn pump_stdout_stream(mut child: Child, out: OwnedFd) -> crate::memory::queue::Receiver<Bytes> {
+    // 16 chunks read ahead of their reader, as the channel it was held, with no lock (goal 5, plan
+    // 01a1a59c2aae).
+    let (tx, rx) = crate::memory::queue::places::<Bytes>(&crate::memory::owners::CHANNELS, 16);
     crate::rt::spawn(async move {
         let mut buf = vec![0u8; CHUNK * 2];
         let mut consumer_gone = false;
@@ -252,7 +252,7 @@ pub fn stdout_stream(mut cmd: Command) -> anyhow::Result<crate::memory::queue::R
             kill_and_reap(&mut child).await;
         }
     });
-    Ok(rx)
+    rx
 }
 
 /// A running child in its own process group, stdout+stderr merged into one ordered-per-pipe

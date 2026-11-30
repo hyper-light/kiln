@@ -130,6 +130,11 @@ impl Updates {
         self.stale.contains(key)
     }
 
+    /// Whether the dedicated terminal pool (`t:*`) currently has backlog room below `term_total`.
+    pub fn term_has_room(&self) -> bool {
+        self.tx.backlog_where(is_terminal_key) < self.term_total
+    }
+
     /// The stream `key`'s items go on now.
     pub fn stream(&self, key: &str) -> String {
         stream_name(key, &self.boot, self.generation.get(key).copied().unwrap_or(0))
@@ -287,9 +292,23 @@ impl Updates {
         true
     }
 
-    /// The session closed, the terminal exited: its stream ends once what it has left is answered.
+    /// The session closed, the terminal exited: its stream ends immediately if nothing waits to be
+    /// answered, else once what it has left is answered.
     pub fn closing(&mut self, key: &str) {
-        self.closing.insert(key.to_owned());
+        if !self.started(key) {
+            return;
+        }
+        self.stale.remove(key);
+        if self.tx.pending(&self.stream(key)).is_empty() {
+            self.tx.drop_stream(&self.stream(key));
+            self.closing.remove(key);
+            self.generation.remove(key);
+            self.pictured.remove(key);
+            self.held.remove(key);
+            self.in_flight.remove(key);
+        } else {
+            self.closing.insert(key.to_owned());
+        }
     }
 
     /// Keys whose stream has to start over now, each to be started (and its picture pushed) by the
@@ -760,5 +779,10 @@ mod tests {
             u.on_frame(a);
         }
         assert_eq!(u.unanswered(), 0);
+        assert!(u.term_has_room(), "room restored after server ACKs");
+
+        // Closing an idle terminal (`ServerMsg::TermClose`) frees its stream immediately without leaking.
+        u.closing("t:shell-2");
+        assert!(!u.started("t:shell-2"), "idle closed terminal stream must be dropped immediately");
     }
 }

@@ -51,6 +51,8 @@ export function permanentCloseReason(code: number, reason?: string): string | nu
   return null;
 }
 
+export type FrameHandle = { kind: "raf" | "timeout"; id: number };
+
 export interface WriteBatcher {
   push(bytes: Uint8Array): void;
   flush(): void;
@@ -61,20 +63,21 @@ export interface WriteBatcher {
  * Coalesces high-rate terminal output bursts into one `term.write` per animation frame (or immediately
  * once `maxBytes` accumulate) to avoid parser/layout thrash without introducing `useEffect`.
  */
-export function createWriteBatcher(
+export function createWriteBatcher<H = FrameHandle>(
   write: (bytes: Uint8Array) => void,
-  scheduleFlush: (cb: () => void) => number,
-  cancelFlush: (id: number) => void,
+  scheduleFlush: (cb: () => void) => H,
+  cancelFlush: (handle: H) => void,
   maxBytes = WRITE_COALESCE_MAX_BYTES,
 ): WriteBatcher {
   const chunks: Uint8Array[] = [];
   let total = 0;
-  let scheduled = 0;
+  let scheduled: H | null = null;
 
   const flush = () => {
-    if (scheduled) {
-      cancelFlush(scheduled);
-      scheduled = 0;
+    if (scheduled !== null) {
+      const h = scheduled;
+      scheduled = null;
+      cancelFlush(h);
     }
     if (chunks.length === 0) return;
     if (chunks.length === 1) {
@@ -104,13 +107,14 @@ export function createWriteBatcher(
         flush();
         return;
       }
-      if (!scheduled) scheduled = scheduleFlush(flush);
+      if (scheduled === null) scheduled = scheduleFlush(flush);
     },
     flush,
     clear() {
-      if (scheduled) {
-        cancelFlush(scheduled);
-        scheduled = 0;
+      if (scheduled !== null) {
+        const h = scheduled;
+        scheduled = null;
+        cancelFlush(h);
       }
       chunks.length = 0;
       total = 0;
@@ -152,8 +156,8 @@ export interface TerminalConnectionOptions {
   buildUrl?: (path: string) => string;
   setTimer?: (fn: () => void, ms: number) => number;
   clearTimer?: (id: number) => void;
-  scheduleFrame?: (cb: () => void) => number;
-  cancelFrame?: (id: number) => void;
+  scheduleFrame?: (cb: () => void) => FrameHandle;
+  cancelFrame?: (handle: FrameHandle) => void;
   connectTimeoutMs?: number;
   startingTimeoutMs?: number;
   wsOpenState?: number;
@@ -195,17 +199,20 @@ export function createTerminalConnection(opts: TerminalConnectionOptions): Termi
     });
   const scheduleFrame =
     opts.scheduleFrame ??
-    ((cb: () => void) => {
+    ((cb: () => void): FrameHandle => {
       if (typeof requestAnimationFrame === "function" && opts.isActive() && (typeof document === "undefined" || document.visibilityState === "visible")) {
-        return requestAnimationFrame(cb);
+        return { kind: "raf", id: requestAnimationFrame(cb) };
       }
-      return setTimer(cb, 16);
+      return { kind: "timeout", id: setTimer(cb, 16) };
     });
   const cancelFrame =
     opts.cancelFrame ??
-    ((id: number) => {
-      if (typeof cancelAnimationFrame === "function") cancelAnimationFrame(id);
-      clearTimer(id);
+    ((handle: FrameHandle) => {
+      if (handle.kind === "raf") {
+        if (typeof cancelAnimationFrame === "function") cancelAnimationFrame(handle.id);
+      } else {
+        clearTimer(handle.id);
+      }
     });
 
   let stopped = false;
@@ -218,7 +225,6 @@ export function createTerminalConnection(opts: TerminalConnectionOptions): Termi
   let leaveTurn: (() => void) | null = null;
   let sink: TerminalSink | null = null;
   const earlyOps: BufferedOp[] = [];
-  let pendingCloseReason: string | undefined;
 
   const emitWrite = (data: string | Uint8Array, onDone?: () => void) => {
     if (sink) sink.write(data, onDone);
@@ -257,6 +263,18 @@ export function createTerminalConnection(opts: TerminalConnectionOptions): Termi
     retryTimer = setTimer(connect, delay);
   };
 
+  /** Detach `sock`, release its attach turn, close it, and schedule exactly one reconnect. */
+  const closeAndSchedule = (sock: SocketLike, fast: boolean, reason?: string) => {
+    if (ws !== sock) return;
+    ws = null;
+    clearTimers();
+    batcher.flush();
+    opts.onAheadChange?.(false, false);
+    turnOver();
+    sock.close();
+    schedule(fast, reason);
+  };
+
   function connect() {
     if (stopped || ended) return;
     leaveTurn = order.ask(opts.tabId, opts.isActive, attach);
@@ -266,7 +284,6 @@ export function createTerminalConnection(opts: TerminalConnectionOptions): Termi
     if (stopped || ended) return;
     clearTimers();
     batcher.clear();
-    pendingCloseReason = undefined;
     const params = new URLSearchParams();
     const existing = opts.getSessionId();
     const reattach = existing !== null;
@@ -312,13 +329,12 @@ export function createTerminalConnection(opts: TerminalConnectionOptions): Termi
       }, startingTimeoutMs);
     };
 
-    // Bounded pre-`session` connect timeout: abort stalled CONNECTING/handshake sockets cleanly.
+    // Bounded pre-`session` connect timeout: detach and schedule immediately so a stalled
+    // CONNECTING socket that delays or skips `onclose` never stalls reconnection.
     connectTimer = setTimer(() => {
       connectTimer = 0;
       if (stopped || ended || ws !== sock || gotSession) return;
-      pendingCloseReason = `Connection timed out after ${Math.round(connectTimeoutMs / 1000)}s`;
-      turnOver();
-      sock.close();
+      closeAndSchedule(sock, false, `Connection timed out after ${Math.round(connectTimeoutMs / 1000)}s`);
     }, connectTimeoutMs);
 
     sock.onmessage = (ev) => {
@@ -399,14 +415,10 @@ export function createTerminalConnection(opts: TerminalConnectionOptions): Termi
           opts.onSize({ cols: msg.cols, rows: msg.rows });
           return;
         case "missing":
-          clearTimers();
-          schedule(false, "Session not ready yet on server");
-          sock.close();
+          closeAndSchedule(sock, false, "Session not ready yet on server");
           return;
         case "reconnect":
-          clearTimers();
-          schedule(true, "Runner reconnecting");
-          sock.close();
+          closeAndSchedule(sock, true, "Runner reconnecting");
           return;
         case "exit":
           clearTimers();
@@ -430,13 +442,12 @@ export function createTerminalConnection(opts: TerminalConnectionOptions): Termi
     };
 
     sock.onclose = (ev) => {
+      if (ws !== sock) return;
+      ws = null;
+      clearTimers();
+      batcher.flush();
+      opts.onAheadChange?.(false, false);
       turnOver();
-      if (ws === sock) {
-        clearTimers();
-        batcher.flush();
-        ws = null;
-        opts.onAheadChange?.(false, false);
-      }
       if (stopped || ended) return;
       const permanent = permanentCloseReason(ev?.code ?? 0, ev?.reason);
       if (permanent) {
@@ -445,8 +456,7 @@ export function createTerminalConnection(opts: TerminalConnectionOptions): Termi
         emitWrite(`\r\n\x1b[38;2;209;170;173m[error] ${permanent}\x1b[0m\r\n`);
         return;
       }
-      const why = pendingCloseReason ?? (ev?.reason?.trim() || undefined);
-      pendingCloseReason = undefined;
+      const why = ev?.reason?.trim() || undefined;
       schedule(false, why);
     };
   }

@@ -335,8 +335,6 @@ fn peer_pid(_s: &std::os::unix::net::UnixStream) -> Option<u32> {
 /// including NUL; keeping all kiln socket paths `<= 96` bytes leaves safe headroom and prevents
 /// `ENAMETOOLONG` even with long macOS `/var/folders/...` `TMPDIR`s).
 pub(crate) const MAX_SOCKET_PATH: usize = 96;
-/// Byte headroom reserved for per-process `-p<pid>` suffixes in [`own_path`].
-const OWN_SUFFIX_BUDGET: usize = 12;
 
 /// Compact deterministic filename (`{prefix}-{12hex}-{tag}.sock`, 28 bytes) when the readable
 /// socket name would exceed the `sun_path` budget. Preserves `-{tag}.sock` so installed-runner
@@ -416,21 +414,47 @@ fn verified_tmp_dir(_uid: u32) -> Option<PathBuf> {
     None
 }
 
+/// Read-only verification that `dir` is an existing real (non-symlink) directory owned by `euid`
+/// with no group/other permissions (`(st_mode & 0o077) == 0`), preventing local socket hijack via
+/// attacker-owned or symlinked `/tmp/kiln-{uid}` / `temp_dir()/kiln-{uid}` directories.
+#[cfg(unix)]
+fn is_private_owned_dir(dir: &std::path::Path) -> bool {
+    let flags = rustix::fs::OFlags::RDONLY | rustix::fs::OFlags::DIRECTORY | rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::CLOEXEC;
+    let Ok(fd) = rustix::fs::open(dir, flags, rustix::fs::Mode::empty()) else {
+        return false;
+    };
+    let Ok(st) = rustix::fs::fstat(&fd) else {
+        return false;
+    };
+    let euid = nix::unistd::geteuid().as_raw();
+    st.st_uid == euid && (st.st_mode & 0o077) == 0
+}
+
+#[cfg(not(unix))]
+fn is_private_owned_dir(dir: &std::path::Path) -> bool {
+    dir.is_dir()
+}
+
 /// Candidate socket directories in search order (for discovery tools such as `reach::local::find_socket`).
+/// Every `/tmp/kiln-{uid}` and `temp_dir()/kiln-{uid}` candidate is validated read-only via
+/// `O_DIRECTORY | O_NOFOLLOW` + `fstat` (`st_uid == euid`, mode `& 0o077 == 0`).
 pub(crate) fn socket_dirs() -> Vec<PathBuf> {
     let uid = crate::os::uid();
     let mut dirs = Vec::new();
-    if let Some(r) = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from).filter(|d| d.is_dir()) {
-        dirs.push(r.join("kiln"));
+    if let Some(r) = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from).filter(|d| is_private_owned_dir(d)) {
+        let k = r.join("kiln");
+        if is_private_owned_dir(&k) {
+            dirs.push(k);
+        }
     }
     let private = std::env::temp_dir().join(format!("kiln-{uid}"));
-    if !dirs.contains(&private) {
+    if !dirs.contains(&private) && is_private_owned_dir(&private) {
         dirs.push(private);
     }
     #[cfg(unix)]
     {
         let fallback = PathBuf::from(format!("/tmp/kiln-{uid}"));
-        if !dirs.contains(&fallback) {
+        if !dirs.contains(&fallback) && is_private_owned_dir(&fallback) {
             dirs.push(fallback);
         }
     }
@@ -490,17 +514,17 @@ pub(crate) fn path_in(name: &str, home: &std::path::Path, xdg: Option<&std::path
     let tag = tag_of(home);
     let safe: String = name.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' }).take(32).collect();
     let readable = format!("harness-{safe}-{tag}.sock");
-    let preferred_budget = MAX_SOCKET_PATH.saturating_sub(OWN_SUFFIX_BUDGET);
-    // Keep readable names when they fit comfortably (leaving room for `-p<pid>` too); otherwise
-    // hash to a compact 28-byte `h-{12hex}-{tag}.sock` name and fall back to verified `/tmp/kiln-{uid}`
-    // if `temp_dir()` is still too long (e.g. macOS `/var/folders/...`).
+    // Preserve readable machine socket names across rolling upgrades whenever they fit within
+    // `MAX_SOCKET_PATH` (96 B); `own_path()` independently compacts only per-process `-p<pid>`
+    // suffixes when they exceed 96 B. Hash to compact `h-{12hex}-{tag}.sock` (and fall back to
+    // verified `/tmp/kiln-{uid}`) only when the readable path itself exceeds `MAX_SOCKET_PATH`.
     if let Some(p) = xdg.map(|d| d.join("kiln").join(&readable))
-        && p.as_os_str().len() <= preferred_budget
+        && p.as_os_str().len() <= MAX_SOCKET_PATH
     {
         return p;
     }
     let private_readable = temp_dir.join(format!("kiln-{uid}")).join(&readable);
-    if private_readable.as_os_str().len() <= preferred_budget {
+    if private_readable.as_os_str().len() <= MAX_SOCKET_PATH {
         return private_readable;
     }
     let compact = compact_socket_file("h", name, &tag);
@@ -942,6 +966,19 @@ impl Kept {
     /// log.
     pub(crate) fn new(path: PathBuf, take: bool, what: &'static str) -> anyhow::Result<Self> {
         let bound = bind(&path, take)?;
+        Self::from_bound(path, bound, what)
+    }
+
+    /// Async [`Kept::new`]: offloads [`bind`] (including macOS `proc_listpids`/`proc_pidfdinfo`
+    /// probes) onto `crate::rt::blocking` so async callers never stall a `hyper-rt` shard.
+    #[allow(dead_code)]
+    pub(crate) async fn new_async(path: PathBuf, take: bool, what: &'static str) -> anyhow::Result<Self> {
+        let p = path.clone();
+        let bound = crate::rt::blocking(move || bind(&p, take)).await??;
+        Self::from_bound(path, bound, what)
+    }
+
+    fn from_bound(path: PathBuf, bound: Option<(Listening, (u64, u64))>, what: &'static str) -> anyhow::Result<Self> {
         sweep_now_and_then(&path);
         if bound.is_none() {
             tracing::info!(path = %path.display(), "{what}: another kiln process serves this machine's socket, or may; this one serves it once nothing answers there");
@@ -1902,6 +1939,53 @@ mod tests {
         let _live = std::os::unix::net::UnixListener::bind(&live_h)?;
         anyhow::ensure!(sweep(dir.path(), std::time::Duration::ZERO) == 2, "both dead compact sockets must be swept");
         anyhow::ensure!(!dead_h.exists() && !dead_r.exists() && live_h.exists());
+
+        // Regression (P2 #9): readable machine sockets between 85..=96 bytes are NOT unnecessarily
+        // renamed across rolling upgrades; only `own_path()` compacts the per-process `-p<pid>` name.
+        let med_tmpdir = std::path::Path::new("/var/folders/ab/cdefghijklmnopq/T"); // 34 B + /kiln-501 (10 B) + /harness-adas-mac-studio-4b48ed43.sock (39 B) = 83..92 B
+        let upgrade_path = path_in("adas-mac-studio-3", home, None, med_tmpdir, 501, || Some(fallback_tmp.to_path_buf()));
+        anyhow::ensure!(
+            upgrade_path.file_name().is_some_and(|n| n.to_string_lossy().starts_with("harness-adas-mac-studio-3-")),
+            "readable path <= 96 B must not be renamed: {}",
+            upgrade_path.display()
+        );
+        anyhow::ensure!(upgrade_path.as_os_str().len() <= MAX_SOCKET_PATH);
+        let upgrade_own = own_path(&upgrade_path).ok_or_else(|| anyhow::anyhow!("own_path must fit"))?;
+        anyhow::ensure!(upgrade_own.as_os_str().len() <= MAX_SOCKET_PATH);
+        Ok(())
+    }
+
+    /// Regression (P2 #7): `is_private_owned_dir` used by `socket_dirs()` must reject world- or
+    /// group-accessible directories, symlinks (`O_NOFOLLOW`), and non-directories while accepting
+    /// real `0o700` `euid`-owned directories.
+    #[cfg(unix)]
+    #[test]
+    fn socket_dir_validation_rejects_world_writable_and_symlinked_dirs() -> anyhow::Result<()> {
+        use std::os::unix::fs::PermissionsExt as _;
+        let root = tempfile::tempdir()?;
+        let private = root.path().join("private");
+        std::fs::create_dir(&private)?;
+        std::fs::set_permissions(&private, std::fs::Permissions::from_mode(0o700))?;
+        anyhow::ensure!(is_private_owned_dir(&private), "0o700 owned dir must be accepted");
+
+        let world = root.path().join("world");
+        std::fs::create_dir(&world)?;
+        std::fs::set_permissions(&world, std::fs::Permissions::from_mode(0o777))?;
+        anyhow::ensure!(!is_private_owned_dir(&world), "0o777 dir must be rejected");
+
+        let group_rx = root.path().join("group_rx");
+        std::fs::create_dir(&group_rx)?;
+        std::fs::set_permissions(&group_rx, std::fs::Permissions::from_mode(0o750))?;
+        anyhow::ensure!(!is_private_owned_dir(&group_rx), "0o750 group-readable dir must be rejected");
+
+        let link = root.path().join("link");
+        std::os::unix::fs::symlink(&private, &link)?;
+        anyhow::ensure!(!is_private_owned_dir(&link), "symlink to private dir must be rejected via O_NOFOLLOW");
+
+        let file = root.path().join("regular");
+        std::fs::write(&file, b"")?;
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o700))?;
+        anyhow::ensure!(!is_private_owned_dir(&file), "regular file must be rejected via O_DIRECTORY");
         Ok(())
     }
 }

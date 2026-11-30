@@ -88,15 +88,114 @@ pub struct Info {
 const TERM_OPEN_WITHIN: Duration = Duration::from_secs(10);
 /// Bounded timeout for spawning a local PTY shell off-shard.
 const LOCAL_SPAWN_TIMEOUT: Duration = Duration::from_secs(10);
+/// Maximum plain-text backlog size materialized inline on a shard without a blocking-pool hop.
+const INLINE_REPLAY_BYTES: usize = 4096;
 
-/// Fast SIMD-accelerated streaming scanner for OSC 0/2 window titles and alternate-screen transitions.
-/// Avoids running a full `vt100::Parser` on every live output chunk: `vt100` is materialised lazily
-/// only when a viewer attaches.
+/// Persistent DEC/xterm input and screen modes tracked across backlog trim boundaries so a
+/// trimmed shell or full-screen TUI never loses bracketed paste, app cursor, mouse reporting, or
+/// alternate-screen state when reattaching after >256 KiB of output.
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+struct ModeFlags(u16);
+
+impl ModeFlags {
+    const ALT_SCREEN: u16 = 1 << 0;
+    const APP_CURSOR: u16 = 1 << 1;
+    const APP_KEYPAD: u16 = 1 << 2;
+    const MOUSE_X10: u16 = 1 << 3;
+    const MOUSE_NORMAL: u16 = 1 << 4;
+    const MOUSE_BTN: u16 = 1 << 5;
+    const MOUSE_ANY: u16 = 1 << 6;
+    const MOUSE_UTF8: u16 = 1 << 7;
+    const MOUSE_SGR: u16 = 1 << 8;
+    const FOCUS_EVENTS: u16 = 1 << 9;
+    const BRACKETED_PASTE: u16 = 1 << 10;
+    const HIDE_CURSOR: u16 = 1 << 11;
+
+    fn set(&mut self, bit: u16, on: bool) {
+        if on {
+            self.0 |= bit;
+        } else {
+            self.0 &= !bit;
+        }
+    }
+
+    fn has(self, bit: u16) -> bool {
+        (self.0 & bit) != 0
+    }
+
+    fn alt_screen(self) -> bool {
+        self.has(Self::ALT_SCREEN)
+    }
+
+    fn apply_private(&mut self, code: u16, set: bool) {
+        match code {
+            47 | 1047 | 1049 => self.set(Self::ALT_SCREEN, set),
+            1 => self.set(Self::APP_CURSOR, set),
+            9 => self.set(Self::MOUSE_X10, set),
+            1000 => self.set(Self::MOUSE_NORMAL, set),
+            1002 => self.set(Self::MOUSE_BTN, set),
+            1003 => self.set(Self::MOUSE_ANY, set),
+            1004 => self.set(Self::FOCUS_EVENTS, set),
+            1005 => self.set(Self::MOUSE_UTF8, set),
+            1006 => self.set(Self::MOUSE_SGR, set),
+            2004 => self.set(Self::BRACKETED_PASTE, set),
+            25 => self.set(Self::HIDE_CURSOR, !set),
+            _ => {}
+        }
+    }
+
+    /// Emits escape sequences that restore all active modes onto a fresh `vt100::Parser`.
+    fn emit_prefix(self) -> Vec<u8> {
+        let mut out = Vec::new();
+        if self.has(Self::ALT_SCREEN) {
+            out.extend_from_slice(b"\x1b[?1049h");
+        }
+        if self.has(Self::APP_CURSOR) {
+            out.extend_from_slice(b"\x1b[?1h");
+        }
+        if self.has(Self::APP_KEYPAD) {
+            out.extend_from_slice(b"\x1b=");
+        }
+        if self.has(Self::MOUSE_X10) {
+            out.extend_from_slice(b"\x1b[?9h");
+        }
+        if self.has(Self::MOUSE_NORMAL) {
+            out.extend_from_slice(b"\x1b[?1000h");
+        }
+        if self.has(Self::MOUSE_BTN) {
+            out.extend_from_slice(b"\x1b[?1002h");
+        }
+        if self.has(Self::MOUSE_ANY) {
+            out.extend_from_slice(b"\x1b[?1003h");
+        }
+        if self.has(Self::MOUSE_UTF8) {
+            out.extend_from_slice(b"\x1b[?1005h");
+        }
+        if self.has(Self::MOUSE_SGR) {
+            out.extend_from_slice(b"\x1b[?1006h");
+        }
+        if self.has(Self::FOCUS_EVENTS) {
+            out.extend_from_slice(b"\x1b[?1004h");
+        }
+        if self.has(Self::BRACKETED_PASTE) {
+            out.extend_from_slice(b"\x1b[?2004h");
+        }
+        if self.has(Self::HIDE_CURSOR) {
+            out.extend_from_slice(b"\x1b[?25l");
+        }
+        out
+    }
+}
+
+/// Fast SIMD-accelerated streaming scanner for 7-bit ESC (`0x1b`) OSC 0/2 window titles,
+/// alternate-screen transitions, and persistent DEC private input modes. Never interprets raw
+/// UTF-8 continuation bytes (`0x80..=0xBF`, including `0x9B`/`0x9C`/`0x9D` inside symbols like
+/// `✳` or `❯`) as 8-bit C1 controls.
 #[derive(Default)]
 struct TermScanner {
     state: ScanState,
     title: String,
-    alt_screen: bool,
+    modes: ModeFlags,
     saw_esc: bool,
 }
 
@@ -123,14 +222,15 @@ enum ScanState {
 }
 
 impl TermScanner {
-    /// Scans `data`, updating `title`, `alt_screen` and `saw_esc`. Uses `memchr3` in `Ground` state
-    /// so plain output without escapes scans at memory bandwidth.
+    /// Scans `data`, updating `title`, `modes`, and `saw_esc`. Uses SIMD `memchr(0x1b)` in
+    /// `Ground` state so plain UTF-8 output scans at memory bandwidth without ever corrupting
+    /// multi-byte UTF-8 sequences.
     fn scan(&mut self, data: &[u8]) {
         let mut i = 0;
         while i < data.len() {
             if matches!(self.state, ScanState::Ground) {
                 let rest = data.get(i..).unwrap_or_default();
-                let Some(rel) = memchr::memchr3(0x1b, 0x9b, 0x9d, rest) else {
+                let Some(rel) = memchr::memchr(0x1b, rest) else {
                     return;
                 };
                 i = i.saturating_add(rel);
@@ -143,25 +243,18 @@ impl TermScanner {
 
     fn step(&mut self, b: u8) {
         match std::mem::take(&mut self.state) {
-            ScanState::Ground => match b {
-                0x1b => {
+            ScanState::Ground => {
+                if b == 0x1b {
                     self.saw_esc = true;
                     self.state = ScanState::Esc;
                 }
-                0x9b => {
-                    self.saw_esc = true;
-                    self.state = ScanState::Csi { private: false, first: true, param: 0, params: [0; 8], len: 0 };
-                }
-                0x9d => {
-                    self.saw_esc = true;
-                    self.state = ScanState::OscCode { code: 0, saw_digit: false };
-                }
-                _ => {}
-            },
+            }
             ScanState::Esc => match b {
                 b'[' => self.state = ScanState::Csi { private: false, first: true, param: 0, params: [0; 8], len: 0 },
                 b']' => self.state = ScanState::OscCode { code: 0, saw_digit: false },
-                b'c' => self.alt_screen = false,
+                b'=' => self.modes.set(ModeFlags::APP_KEYPAD, true),
+                b'>' => self.modes.set(ModeFlags::APP_KEYPAD, false),
+                b'c' => self.modes = ModeFlags::default(),
                 0x1b => self.state = ScanState::Esc,
                 _ => {}
             },
@@ -187,16 +280,11 @@ impl TermScanner {
                 }
                 0x40..=0x7e => {
                     if private && matches!(b, b'h' | b'l') {
-                        let enter = b == b'h';
-                        let mut hit = matches!(param, 47 | 1047 | 1049);
+                        let set = b == b'h';
                         for p in params.get(..len).unwrap_or_default() {
-                            if matches!(*p, 47 | 1047 | 1049) {
-                                hit = true;
-                            }
+                            self.modes.apply_private(*p, set);
                         }
-                        if hit {
-                            self.alt_screen = enter;
-                        }
+                        self.modes.apply_private(param, set);
                     }
                 }
                 0x1b => self.state = ScanState::Esc,
@@ -215,12 +303,12 @@ impl TermScanner {
                 b';' => {
                     self.state = if saw_digit && (code == 0 || code == 2) { ScanState::OscTitle(Vec::with_capacity(64)) } else { ScanState::OscIgnore };
                 }
-                0x07 | 0x9c => {}
+                0x07 => {}
                 0x1b => self.state = ScanState::Esc,
                 _ => self.state = ScanState::OscIgnore,
             },
             ScanState::OscTitle(mut buf) => match b {
-                0x07 | 0x9c => self.commit_title(&buf),
+                0x07 => self.commit_title(&buf),
                 0x1b => self.state = ScanState::OscTitleEsc(buf),
                 _ => {
                     if buf.len() < 512 {
@@ -237,7 +325,7 @@ impl TermScanner {
                 }
             },
             ScanState::OscIgnore => match b {
-                0x07 | 0x9c => {}
+                0x07 => {}
                 0x1b => self.state = ScanState::OscIgnoreEsc,
                 _ => self.state = ScanState::OscIgnore,
             },
@@ -265,7 +353,7 @@ struct Exit {
 
 #[derive(Clone)]
 enum BacklogEntry {
-    Data { bytes: Bytes, alt_after: bool },
+    Data { bytes: Bytes, modes_after: ModeFlags },
     Resize { cols: u16, rows: u16 },
 }
 
@@ -275,8 +363,12 @@ struct State {
     /// Terminal dimensions at the beginning of `backlog`, updated when trimmed past a `Resize`.
     init_cols: u16,
     init_rows: u16,
-    /// Whether the alternate screen was active at the beginning of `backlog`.
-    alt_at_front: bool,
+    /// Persistent DEC/xterm modes active at the beginning of `backlog`.
+    modes_at_front: ModeFlags,
+    /// Allocated lazily ONLY when trimming backlog bytes while `alt_screen` is active, preserving
+    /// static rows of long-running full-screen TUIs (`vim`/`htop`/`tmux`/Claude Code) past 256 KiB.
+    /// Dropped as soon as the trimmed frontier leaves `alt_screen`.
+    alt_front_parser: Option<Box<vt100::Parser>>,
     /// The backlog has dropped its oldest bytes at least once (replay then starts at a line).
     trimmed: bool,
     cols: u16,
@@ -284,35 +376,43 @@ struct State {
     scanner: TermScanner,
 }
 
-/// Snapshot taken under `Session::state` so lazy `vt100` replay runs lock-free outside the mutex.
+/// Snapshot taken under `Session::state` so lazy `vt100` replay runs lock-free (and off-shard).
 struct AttachSnapshot {
     entries: Vec<BacklogEntry>,
     init_cols: u16,
     init_rows: u16,
     cols: u16,
     rows: u16,
-    alt_at_front: bool,
+    modes_at_front: ModeFlags,
+    alt_front_base: Option<Vec<u8>>,
     trimmed: bool,
     saw_esc: bool,
 }
 
 impl AttachSnapshot {
-    /// Materialises replay bytes (and optional `Ahead` range for screen-first viewers) lazily,
-    /// running `vt100::Parser` only when escape sequences are present in the backlog.
-    fn build(self, screen_first: bool, #[cfg(test)] vt100_builds: &std::sync::atomic::AtomicU64) -> (Vec<u8>, Option<Ahead>) {
-        let mut replay = crate::termpart::RESET.to_vec();
-        let total_data: usize = self
-            .entries
+    fn total_data(&self) -> usize {
+        self.entries
             .iter()
             .map(|e| match e {
                 BacklogEntry::Data { bytes, .. } => bytes.len(),
                 BacklogEntry::Resize { .. } => 0,
             })
-            .sum();
-        if total_data == 0 {
+            .sum()
+    }
+
+    fn needs_blocking(&self) -> bool {
+        self.saw_esc || self.alt_front_base.is_some() || self.total_data() > INLINE_REPLAY_BYTES
+    }
+
+    /// Materialises replay bytes (and optional `Ahead` range for screen-first viewers) lazily,
+    /// running `vt100::Parser` only when escape sequences are present in the backlog.
+    fn build(self, screen_first: bool, #[cfg(test)] vt100_builds: &std::sync::atomic::AtomicU64) -> (Vec<u8>, Option<Ahead>) {
+        let mut replay = crate::termpart::RESET.to_vec();
+        let total_data = self.total_data();
+        if total_data == 0 && self.alt_front_base.is_none() {
             return (replay, None);
         }
-        if !self.saw_esc {
+        if !self.saw_esc && self.modes_at_front == ModeFlags::default() && self.alt_front_base.is_none() {
             let mut bytes = Vec::with_capacity(total_data);
             for e in &self.entries {
                 if let BacklogEntry::Data { bytes: chunk, .. } = e {
@@ -332,8 +432,12 @@ impl AttachSnapshot {
         #[cfg(test)]
         vt100_builds.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let mut parser = vt100::Parser::new(self.init_rows, self.init_cols, 0);
-        if self.alt_at_front {
-            parser.process(b"\x1b[?1049h");
+        let prefix = self.modes_at_front.emit_prefix();
+        if !prefix.is_empty() {
+            parser.process(&prefix);
+        }
+        if let Some(base) = &self.alt_front_base {
+            parser.process(base);
         }
         for e in &self.entries {
             match e {
@@ -347,10 +451,12 @@ impl AttachSnapshot {
         let screen = parser.screen();
         let mut ahead = None;
         if screen.alternate_screen() {
-            // A full-screen program owns the display: repaint it from the emulator.
+            // A full-screen program owns the display: repaint it from the emulator, including its
+            // active input modes (mouse/bracketed-paste/app-cursor).
             replay.extend_from_slice(b"\x1b[?1049h\x1b[H\x1b[2J");
             replay.extend(screen.state_formatted());
             replay.extend(screen.cursor_state_formatted());
+            replay.extend(screen.input_mode_formatted());
         } else {
             // The shell's recent output ends in exactly the live state; once trimmed, start it
             // at a line boundary so the replay never opens mid escape sequence.
@@ -412,7 +518,7 @@ pub struct Session {
     /// Test-only counter verifying `vt100::Parser` is never run during live `output` and only
     /// materialised lazily on attach.
     #[cfg(test)]
-    vt100_builds: std::sync::atomic::AtomicU64,
+    vt100_builds: Arc<std::sync::atomic::AtomicU64>,
 }
 
 /// A size as one word: columns in the high half, rows in the low ([`Session::size`]).
@@ -480,7 +586,8 @@ impl Session {
                 backlog_bytes: 0,
                 init_cols: cols,
                 init_rows: rows,
-                alt_at_front: false,
+                modes_at_front: ModeFlags::default(),
+                alt_front_parser: None,
                 trimmed: false,
                 cols,
                 rows,
@@ -500,7 +607,7 @@ impl Session {
             gap: crate::rt::Notify::new(),
             sweep: std::sync::OnceLock::new(),
             #[cfg(test)]
-            vt100_builds: std::sync::atomic::AtomicU64::new(0),
+            vt100_builds: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         });
         (session, input_rx)
     }
@@ -595,29 +702,67 @@ impl Session {
         let mut st = self.state.lock();
         st.scanner.scan(&data);
         if !data.is_empty() {
-            let alt_after = st.scanner.alt_screen;
+            let modes_after = st.scanner.modes;
             st.backlog_bytes = st.backlog_bytes.saturating_add(data.len());
-            st.backlog.push_back(BacklogEntry::Data { bytes: data.clone(), alt_after });
+            st.backlog.push_back(BacklogEntry::Data { bytes: data.clone(), modes_after });
             let mut excess = st.backlog_bytes.saturating_sub(BACKLOG_BYTES);
             while excess > 0 {
                 match st.backlog.pop_front() {
                     Some(BacklogEntry::Resize { cols, rows }) => {
                         st.init_cols = cols;
                         st.init_rows = rows;
+                        if let Some(p) = st.alt_front_parser.as_deref_mut() {
+                            p.screen_mut().set_size(rows, cols);
+                        }
                     }
-                    Some(BacklogEntry::Data { bytes, alt_after }) => {
+                    Some(BacklogEntry::Data { bytes, modes_after }) => {
                         st.trimmed = true;
+                        let evict_alt = |st: &mut State, evicted: &[u8], next_modes: ModeFlags| {
+                            if st.alt_front_parser.is_none() && (st.modes_at_front.alt_screen() || next_modes.alt_screen()) {
+                                let mut p = Box::new(vt100::Parser::new(st.init_rows, st.init_cols, 0));
+                                let prefix = st.modes_at_front.emit_prefix();
+                                if !prefix.is_empty() {
+                                    p.process(&prefix);
+                                }
+                                st.alt_front_parser = Some(p);
+                            }
+                            if let Some(p) = st.alt_front_parser.as_deref_mut() {
+                                p.process(evicted);
+                            }
+                            st.modes_at_front = next_modes;
+                            if !st.modes_at_front.alt_screen() {
+                                st.alt_front_parser = None;
+                            }
+                        };
                         if bytes.len() <= excess {
                             excess = excess.saturating_sub(bytes.len());
                             st.backlog_bytes = st.backlog_bytes.saturating_sub(bytes.len());
-                            st.alt_at_front = alt_after;
+                            evict_alt(&mut st, &bytes, modes_after);
                         } else {
-                            let mut prefix_scan = TermScanner { alt_screen: st.alt_at_front, ..TermScanner::default() };
-                            prefix_scan.scan(bytes.get(..excess).unwrap_or_default());
-                            st.alt_at_front = prefix_scan.alt_screen;
-                            let kept = bytes.slice(excess..);
-                            st.backlog_bytes = st.backlog_bytes.saturating_sub(excess);
-                            st.backlog.push_front(BacklogEntry::Data { bytes: kept, alt_after });
+                            let mut prefix_scan = TermScanner { modes: st.modes_at_front, ..TermScanner::default() };
+                            let mut cut = excess;
+                            prefix_scan.scan(bytes.get(..cut).unwrap_or_default());
+                            // Advance trim past any in-progress ESC / CSI / OSC sequence so a mode
+                            // switch like `\x1b[?1049h` is never bisected across the trim boundary.
+                            if !matches!(prefix_scan.state, ScanState::Ground) {
+                                let limit = bytes.len().min(cut.saturating_add(256));
+                                while cut < limit && !matches!(prefix_scan.state, ScanState::Ground) {
+                                    if let Some(&b) = bytes.get(cut) {
+                                        prefix_scan.step(b);
+                                        cut = cut.saturating_add(1);
+                                    } else {
+                                        break;
+                                    }
+                                }
+                            }
+                            let evicted = bytes.get(..cut).unwrap_or_default();
+                            let next_modes = if cut >= bytes.len() { modes_after } else { prefix_scan.modes };
+                            evict_alt(&mut st, evicted, next_modes);
+                            st.backlog_bytes = st.backlog_bytes.saturating_sub(cut);
+                            if cut < bytes.len() {
+                                let kept = bytes.slice(cut..);
+                                st.backlog.push_front(BacklogEntry::Data { bytes: kept, modes_after });
+                            }
                             excess = 0;
                         }
                     }
@@ -663,31 +808,76 @@ impl Session {
         self.join(true)
     }
 
-    fn join(&self, screen_first: bool) -> Attachment {
-        let (snapshot, ended, live) = {
-            let st = self.state.lock();
-            self.attached.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-            self.touch();
-            let snapshot = AttachSnapshot {
-                entries: st.backlog.iter().cloned().collect(),
-                init_cols: st.init_cols,
-                init_rows: st.init_rows,
-                cols: st.cols,
-                rows: st.rows,
-                alt_at_front: st.alt_at_front,
-                trimmed: st.trimmed,
-                saw_esc: st.scanner.saw_esc,
-            };
-            let ended = self.ended().map(|e| (e.code, e.error));
-            let live = self.out.subscribe();
-            (snapshot, ended, live)
+    fn take_snapshot(&self) -> (AttachSnapshot, Option<(Option<i32>, Option<String>)>, crate::memory::ring::Subscription<Frame>) {
+        let st = self.state.lock();
+        self.attached.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        self.touch();
+        let alt_front_base = st.alt_front_parser.as_deref().map(|p| {
+            let sc = p.screen();
+            let mut b = sc.state_formatted();
+            b.extend(sc.cursor_state_formatted());
+            b
+        });
+        let snapshot = AttachSnapshot {
+            entries: st.backlog.iter().cloned().collect(),
+            init_cols: st.init_cols,
+            init_rows: st.init_rows,
+            cols: st.cols,
+            rows: st.rows,
+            modes_at_front: st.modes_at_front,
+            alt_front_base,
+            trimmed: st.trimmed,
+            saw_esc: st.scanner.saw_esc,
         };
+        let ended = self.ended().map(|e| (e.code, e.error));
+        let live = self.out.subscribe();
+        (snapshot, ended, live)
+    }
+
+    fn join(&self, screen_first: bool) -> Attachment {
+        let (snapshot, ended, live) = self.take_snapshot();
         // Lazy `vt100` materialisation happens completely outside `self.state` lock.
         #[cfg(test)]
         let (replay, ahead) = snapshot.build(screen_first, &self.vt100_builds);
         #[cfg(not(test))]
         let (replay, ahead) = snapshot.build(screen_first);
         Attachment { ahead, replay, live, ended }
+    }
+
+    /// Async [`Session::attach`]: takes a lock-free snapshot on the shard and offloads `vt100` /
+    /// large replay materialisation onto `crate::rt::blocking` so a 256 KiB backlog never stalls a
+    /// `hyper-rt` shard.
+    pub async fn attach_async(&self) -> Attachment {
+        let (attachment, _) = self.attach_for_ws(false).await;
+        attachment
+    }
+
+    /// Async attach for WebSocket viewers: materialises `replay` (and optional screen-first `ahead`
+    /// part when `screen_first` is true) inline for small plain-text sessions (`<= 4 KiB` without
+    /// escapes) or in a single normal-priority `crate::rt::blocking` call for escaped / large
+    /// backlogs, keeping `vt100` completely off `hyper-rt` shards.
+    pub async fn attach_for_ws(&self, screen_first: bool) -> (Attachment, Option<Vec<u8>>) {
+        let (snapshot, ended, live) = self.take_snapshot();
+        let needs_blocking = snapshot.needs_blocking();
+        #[cfg(test)]
+        let builds = Arc::clone(&self.vt100_builds);
+        let run = move || {
+            #[cfg(test)]
+            let (replay, ahead) = snapshot.build(screen_first, &builds);
+            #[cfg(not(test))]
+            let (replay, ahead) = snapshot.build(screen_first);
+            let screen = ahead.and_then(|a| a.part(&replay));
+            (replay, screen)
+        };
+        let (replay, screen) = if needs_blocking {
+            match crate::rt::blocking(run).await {
+                Ok(pair) => pair,
+                Err(_) => (crate::termpart::RESET.to_vec(), None),
+            }
+        } else {
+            run()
+        };
+        (Attachment { ahead: None, replay, live, ended }, screen)
     }
 
     pub fn detach(&self) {
@@ -1218,6 +1408,8 @@ async fn drive_remote_relay<S, I, A, IF, AF>(
                         }
                     }
                     OpenDecision::Fail(why) => {
+                        // Notify the runner to close the session so a late-spawning PTY is never orphaned.
+                        send_input(ServerMsg::TermClose { session: s.id.clone() }).await;
                         s.finish(None, Some(why));
                         break;
                     }
@@ -1715,8 +1907,10 @@ mod tests {
             let (_out_tx, out_rx) = relay();
             let retry_count = Arc::new(AtomicUsize::new(0));
             let retry_id = Arc::new(OnceLock::<String>::new());
+            let close_sent = Arc::new(OnceLock::<String>::new());
             let retry_count_cb = Arc::clone(&retry_count);
             let retry_id_cb = Arc::clone(&retry_id);
+            let close_sent_cb = Arc::clone(&close_sent);
             let open_msg = ServerMsg::TermOpen { session: s.id.clone(), cols: 80, rows: 24, command: None };
             let initial: OpenFut = Box::pin(async { Answer::Unanswered { why: "first timeout".into() } });
             drive_remote_relay(
@@ -1733,13 +1927,21 @@ mod tests {
                     }
                     Box::pin(async { Answer::Unanswered { why: "second timeout".into() } })
                 },
-                |_| async {},
+                move |msg| {
+                    let close_cb = Arc::clone(&close_sent_cb);
+                    async move {
+                        if let ServerMsg::TermClose { session } = msg {
+                            let _ = close_cb.set(session);
+                        }
+                    }
+                },
                 || async {},
                 |_| {},
             )
             .await;
             anyhow::ensure!(retry_count.load(Ordering::Relaxed) == 1, "expected exactly one retry, got {}", retry_count.load(Ordering::Relaxed));
             anyhow::ensure!(retry_id.get().map(String::as_str) == Some(s.id.as_str()), "retry must reuse idempotent session id, got {:?}", retry_id.get());
+            anyhow::ensure!(close_sent.get().map(String::as_str) == Some(s.id.as_str()), "OpenDecision::Fail must send ServerMsg::TermClose to prevent orphaned runner PTY");
             let ended = s.ended().ok_or_else(|| anyhow::anyhow!("session must end with explicit error on repeated Unanswered"))?;
             anyhow::ensure!(
                 ended.error.as_deref().is_some_and(|e| e.contains("did not answer") && e.contains("second timeout")),
@@ -1883,5 +2085,105 @@ mod tests {
             );
             Ok(())
         })
+    }
+
+    /// Regression (P1 #2): UTF-8 continuation bytes `0x9B`, `0x9C`, `0x9D` (e.g. Claude Code's
+    /// `✳` = `0xE2 0x9C 0xB3`, Starship's `❯` = `0xE2 0x9D 0xAF`, `⛔` = `0xE2 0x9B 0x94`) must
+    /// NEVER be treated as 8-bit C1 controls! Titles must be preserved verbatim and plain UTF-8
+    /// prompts must not trigger `saw_esc` or trap `TermScanner` in `OscIgnore`.
+    #[test]
+    fn term_scanner_preserves_utf8_titles_and_prompts_without_c1_corruption() {
+        // Plain UTF-8 symbols containing 0x9B / 0x9C / 0x9D must not trigger saw_esc or trap state.
+        let mut scanner = TermScanner::default();
+        scanner.scan("❯ ".as_bytes()); // U+276F = E2 9D AF (contains 0x9D)
+        assert!(!scanner.saw_esc, "Starship prompt ❯ must not set saw_esc");
+        assert!(matches!(scanner.state, ScanState::Ground), "❯ must leave scanner in Ground");
+
+        scanner.scan("⛔ ".as_bytes()); // U+26D4 = E2 9B 94 (contains 0x9B)
+        assert!(!scanner.saw_esc, "⛔ (0x9B) must not set saw_esc");
+        assert!(matches!(scanner.state, ScanState::Ground));
+
+        // Claude Code OSC 0 title containing ✳ (U+2733 = E2 9C B3, containing 0x9C!).
+        scanner.scan("\x1b]0;✳ Claude Code\x07".as_bytes());
+        assert_eq!(scanner.title, "✳ Claude Code", "0x9C inside UTF-8 ✳ must not prematurely terminate OSC title");
+        assert!(matches!(scanner.state, ScanState::Ground));
+
+        // ST-terminated OSC 2 title containing both ✳ and ❯.
+        scanner.scan("\x1b]2;✳ ❯ build\x1b\\".as_bytes());
+        assert_eq!(scanner.title, "✳ ❯ build");
+        assert!(matches!(scanner.state, ScanState::Ground));
+
+        // Plain prompt session containing ❯ stays on the zero-vt100 fast path.
+        let (s, _in) = Session::new("local".into(), None, 80, 24);
+        s.output("❯ ls\r\n".as_bytes());
+        let att = s.attach();
+        assert_eq!(s.vt100_builds.load(std::sync::atomic::Ordering::Relaxed), 0, "UTF-8 prompt without ESC must not invoke vt100");
+        assert!(String::from_utf8_lossy(&att.replay).contains("❯ ls"));
+    }
+
+    /// Regression (P2 #6b): trimming past 256 KiB must preserve persistent shell input modes
+    /// (bracketed paste `?2004h`, app cursor `?1h`), advance cleanly past any bisected escape
+    /// sequence (never splitting `\x1b[?1049h`), and preserve top rows of full-screen alt-screen
+    /// TUIs drawn >256 KiB ago.
+    #[test]
+    fn alt_screen_tui_and_input_modes_survive_past_256kib_trim_and_escape_boundary() -> anyhow::Result<()> {
+        // 1. Shell enables bracketed paste + app cursor, then outputs > 300 KiB of plain lines.
+        let (shell, _in) = Session::new("local".into(), None, 80, 24);
+        shell.output(b"\x1b[?2004h\x1b[?1h");
+        let line = Bytes::from(format!("{}\r\n", "x".repeat(1000)));
+        for _ in 0..320 {
+            shell.output_bytes(line.clone());
+        }
+        let att = shell.attach();
+        let replay_str = String::from_utf8_lossy(&att.replay);
+        assert!(replay_str.contains("\x1b[?2004h"), "bracketed paste mode must survive >256 KiB trim");
+        assert!(replay_str.contains("\x1b[?1h"), "app cursor mode must survive >256 KiB trim");
+
+        // 2. Full-screen alt-screen TUI draws a static row 1 banner, then > 300 KiB of partial row-20 updates.
+        let (tui, _in2) = Session::new("local".into(), None, 80, 24);
+        tui.output(b"\x1b[?1049h\x1b[?2004h\x1b[1;1HTOP-BANNER-AT-ROW-1\x1b[20;1Hinitial");
+        let update = Bytes::from(format!("\x1b[20;1H{}\x1b[K", "y".repeat(60)));
+        for _ in 0..5000 {
+            tui.output_bytes(update.clone());
+        }
+        tui.output(b"\x1b[20;1HBOTTOM-LATEST");
+        crate::rt::block_on(async move {
+            let (att_ws, screen) = tui.attach_for_ws(true).await;
+            anyhow::ensure!(screen.is_none(), "alt-screen TUI replay is already the screen");
+            let mut verify = vt100::Parser::new(24, 80, 0);
+            verify.process(&att_ws.replay);
+            let contents = verify.screen().contents();
+            anyhow::ensure!(verify.screen().alternate_screen(), "TUI must still be in alt-screen after >256 KiB");
+            anyhow::ensure!(contents.contains("TOP-BANNER-AT-ROW-1"), "static TUI top row lost past 256 KiB trim:\n{contents}");
+            anyhow::ensure!(contents.contains("BOTTOM-LATEST"), "latest TUI row missing:\n{contents}");
+            anyhow::ensure!(String::from_utf8_lossy(&att_ws.replay).contains("\x1b[?2004h"), "TUI bracketed paste mode lost");
+            Ok(())
+        })?;
+
+        // 3. Trim boundary landing inside `\x1b[?1049h` advances cleanly without bisecting it.
+        let (bisect, _in3) = Session::new("local".into(), None, 80, 24);
+        let mut chunk = vec![b'a'; 100];
+        chunk.extend_from_slice(b"\x1b[?1049h\x1b[1;1HBISECT-SAFE");
+        chunk.extend_from_slice(&[b'b'; 100]);
+        let chunk_len = chunk.len(); // 225 bytes; `\x1b[?1049h` sits at bytes 100..108.
+        bisect.output_bytes(Bytes::from(chunk));
+        // Push exact `BACKLOG_BYTES - chunk_len + 103` bytes of row-20 cursor-addressed updates
+        // so the trim excess is EXACTLY 103 (right in the middle of `\x1b[?1049h`) without scrolling row 1.
+        let need = BACKLOG_BYTES - chunk_len + 103;
+        let mut filler = Vec::with_capacity(need);
+        let row20 = format!("\x1b[20;1H{}", " ".repeat(57)); // 64 bytes, stays on row 20.
+        while filler.len() + row20.len() <= need {
+            filler.extend_from_slice(row20.as_bytes());
+        }
+        let rem = need.saturating_sub(filler.len());
+        filler.extend(std::iter::repeat_n(b' ', rem));
+        assert_eq!(filler.len(), need);
+        bisect.output_bytes(Bytes::from(filler));
+        let att3 = bisect.attach();
+        let mut v3 = vt100::Parser::new(24, 80, 0);
+        v3.process(&att3.replay);
+        assert!(v3.screen().alternate_screen(), "bisected \\x1b[?1049h at trim cut must keep alt_screen intact");
+        assert!(v3.screen().contents().contains("BISECT-SAFE"), "content after bisected escape must survive:\n{}", v3.screen().contents());
+        Ok(())
     }
 }

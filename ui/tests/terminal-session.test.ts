@@ -3,7 +3,7 @@ import { registerHooks } from "node:module";
 import { test } from "node:test";
 import type { TerminalSessionInfo } from "../src/api/types.ts";
 import { attachOrder } from "../src/views/terminal/attach-order.ts";
-import type { SessionState, SocketLike } from "../src/views/terminal/session.tsx";
+import type { FrameHandle, SessionState, SocketLike } from "../src/views/terminal/session.tsx";
 
 const loader = registerHooks({
   load(url, context, nextLoad) {
@@ -29,6 +29,7 @@ class FakeSocket implements SocketLike {
   onclose: ((ev: { code?: number; reason?: string }) => void) | null = null;
   sent: (string | Uint8Array)[] = [];
   closed = false;
+  suppressOnClose = false;
 
   constructor(readonly url: string) {
     FakeSocket.all.push(this);
@@ -54,15 +55,15 @@ class FakeSocket implements SocketLike {
     if (this.closed) return;
     this.closed = true;
     this.readyState = 3;
-    this.onclose?.({ code, reason });
+    if (!this.suppressOnClose) this.onclose?.({ code, reason });
   }
 }
 
 interface FakeClock {
   setTimer: (fn: () => void, ms: number) => number;
   clearTimer: (id: number) => void;
-  scheduleFrame: (cb: () => void) => number;
-  cancelFrame: (id: number) => void;
+  scheduleFrame: (cb: () => void) => FrameHandle;
+  cancelFrame: (handle: FrameHandle) => void;
   advance: (ms: number) => void;
   flushFrames: () => void;
   pendingTimers: () => number;
@@ -70,12 +71,15 @@ interface FakeClock {
 
 function fakeClock(): FakeClock {
   let now = 0;
-  let seq = 1;
+  // Separate ID namespaces both starting at 1, matching real browsers where `setTimeout` and
+  // `requestAnimationFrame` allocate overlapping numeric IDs.
+  let timerSeq = 1;
+  let frameSeq = 1;
   const timers = new Map<number, { at: number; fn: () => void }>();
   const frames = new Map<number, () => void>();
   return {
     setTimer(fn, ms) {
-      const id = seq++;
+      const id = timerSeq++;
       timers.set(id, { at: now + ms, fn });
       return id;
     },
@@ -83,12 +87,13 @@ function fakeClock(): FakeClock {
       timers.delete(id);
     },
     scheduleFrame(cb) {
-      const id = seq++;
+      const id = frameSeq++;
       frames.set(id, cb);
-      return id;
+      return { kind: "raf", id };
     },
-    cancelFrame(id) {
-      frames.delete(id);
+    cancelFrame(handle) {
+      if (handle.kind === "raf") frames.delete(handle.id);
+      else timers.delete(handle.id);
     },
     advance(ms) {
       now += ms;
@@ -366,4 +371,136 @@ test("createWriteBatcher coalesces high-rate bursts into one write per frame and
   batcher.push(new Uint8Array(10).fill(7));
   assert.equal(calls.length, 2, "flushed immediately at maxBytes");
   assert.equal(calls[1]!.length, 20);
+});
+
+test("P1 #4: batcher.flush() with tagged FrameHandle never cancels an active setTimeout sharing numeric ID 1", () => {
+  const clock = fakeClock();
+  let timerFired = false;
+  const tid = clock.setTimer(() => {
+    timerFired = true;
+  }, 50);
+  assert.equal(tid, 1, "setTimeout starts at ID 1");
+
+  const calls: Uint8Array[] = [];
+  const batcher = createWriteBatcher<FrameHandle>((b) => calls.push(b), clock.scheduleFrame, clock.cancelFrame, 16);
+  // First push allocates rAF ID 1 (same numeric ID as `tid`!).
+  batcher.push(new Uint8Array([1, 2, 3]));
+  // Explicit flush cancels rAF ID 1 — must NEVER cancel setTimeout ID 1!
+  batcher.flush();
+  assert.equal(calls.length, 1);
+
+  clock.advance(50);
+  assert.equal(timerFired, true, "unrelated setTimeout ID 1 must still fire after batcher.flush() cancelled rAF ID 1");
+});
+
+test("P2 #5: reconnect and missing messages schedule exactly once, preserving 150ms fast reconnect and notice even when onclose fires", () => {
+  // Case 1: reconnect -> 150ms fast timer, attempt === 1, reason === "Runner reconnecting".
+  FakeSocket.all = [];
+  const clock = fakeClock();
+  const states: SessionState[] = [];
+  let sid: string | null = "s-live";
+  const conn = createTerminalConnection({
+    tabId: "reconn-1",
+    target: "agent:box",
+    getSessionId: () => sid,
+    setSessionId: (id) => {
+      sid = id;
+    },
+    getEndpoint: () => undefined,
+    isActive: () => true,
+    initialSize: () => ({ cols: 120, rows: 40 }),
+    onState: (s) => states.push(s),
+    onSession: () => {},
+    onSize: () => {},
+    onClosed: () => {},
+    attachOrder: attachOrder(5000),
+    createSocket: (url) => new FakeSocket(url),
+    buildUrl: (p) => `ws://localhost${p}`,
+    setTimer: clock.setTimer,
+    clearTimer: clock.clearTimer,
+    scheduleFrame: clock.scheduleFrame,
+    cancelFrame: clock.cancelFrame,
+  });
+  const sock1 = FakeSocket.all[0]!;
+  sock1.open();
+  sock1.emitText({ type: "reconnect" });
+  const reconnStates = states.filter((s) => s.kind === "reconnecting");
+  assert.equal(reconnStates.length, 1, `expected single schedule on reconnect, got ${JSON.stringify(reconnStates)}`);
+  assert.deepEqual(reconnStates[0], { kind: "reconnecting", attempt: 1, reason: "Runner reconnecting" });
+  // Fast 150ms timer MUST dial the replacement socket at 150ms (not overwritten by 500ms slow backoff!).
+  clock.advance(149);
+  assert.equal(FakeSocket.all.length, 1);
+  clock.advance(1);
+  assert.equal(FakeSocket.all.length, 2, "fast 150ms reconnect must fire at 150ms");
+  conn.stop();
+
+  // Case 2: missing -> single schedule, attempt === 1, reason preserved even after sock.close() fires onclose.
+  FakeSocket.all = [];
+  const clock2 = fakeClock();
+  const states2: SessionState[] = [];
+  const conn2 = createTerminalConnection({
+    tabId: "missing-1",
+    target: "agent:box",
+    getSessionId: () => "s-missing",
+    setSessionId: () => {},
+    getEndpoint: () => undefined,
+    isActive: () => true,
+    initialSize: () => ({ cols: 120, rows: 40 }),
+    onState: (s) => states2.push(s),
+    onSession: () => {},
+    onSize: () => {},
+    onClosed: () => {},
+    attachOrder: attachOrder(5000),
+    createSocket: (url) => new FakeSocket(url),
+    buildUrl: (p) => `ws://localhost${p}`,
+    setTimer: clock2.setTimer,
+    clearTimer: clock2.clearTimer,
+    scheduleFrame: clock2.scheduleFrame,
+    cancelFrame: clock2.cancelFrame,
+  });
+  const sock2 = FakeSocket.all[0]!;
+  sock2.open();
+  sock2.emitText({ type: "missing", session: "s-missing" });
+  const missingStates = states2.filter((s) => s.kind === "reconnecting");
+  assert.equal(missingStates.length, 1, `expected single schedule on missing, got ${JSON.stringify(missingStates)}`);
+  assert.deepEqual(missingStates[0], { kind: "reconnecting", attempt: 1, reason: "Session not ready yet on server" });
+  conn2.stop();
+});
+
+test("connect timeout detaches and schedules reconnect immediately even if stalled socket never fires onclose", () => {
+  FakeSocket.all = [];
+  const clock = fakeClock();
+  const states: SessionState[] = [];
+  const conn = createTerminalConnection({
+    tabId: "stall-no-onclose",
+    target: "agent:box",
+    getSessionId: () => null,
+    setSessionId: () => {},
+    getEndpoint: () => undefined,
+    isActive: () => true,
+    initialSize: () => ({ cols: 120, rows: 40 }),
+    onState: (s) => states.push(s),
+    onSession: () => {},
+    onSize: () => {},
+    onClosed: () => {},
+    attachOrder: attachOrder(5000),
+    createSocket: (url) => {
+      const s = new FakeSocket(url);
+      s.suppressOnClose = true;
+      return s;
+    },
+    buildUrl: (p) => `ws://localhost${p}`,
+    setTimer: clock.setTimer,
+    clearTimer: clock.clearTimer,
+    scheduleFrame: clock.scheduleFrame,
+    cancelFrame: clock.cancelFrame,
+  });
+  assert.equal(FakeSocket.all.length, 1);
+  clock.advance(CONNECT_TIMEOUT_MS);
+  assert.equal(FakeSocket.all[0]?.closed, true);
+  assert.deepEqual(states.at(-1), { kind: "reconnecting", attempt: 1, reason: "Connection timed out after 10s" });
+  // Reconnect proceeds immediately on backoff even though onclose never fired on the hung socket.
+  clock.advance(500);
+  assert.equal(FakeSocket.all.length, 2);
+  conn.stop();
 });

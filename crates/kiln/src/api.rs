@@ -6495,11 +6495,12 @@ async fn create_terminal(hub: &Arc<Hub>, req: Request) -> R {
             crate::termsess::open_agent(hub, machine.to_owned(), t.cmd, cols, rows)
         }
         None if t.target == "local" => {
+            let session = crate::termsess::open_local(hub, t.cmd, cols, rows).map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")))?;
             let (store, audit_target) = (hub.store.clone(), t.target.clone());
             crate::rt::spawn(async move {
                 store.audit("admin".into(), "terminal.open".into(), audit_target).await;
             });
-            crate::termsess::open_local(hub, t.cmd, cols, rows).map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")))?
+            session
         }
         None => return Err(err(StatusCode::BAD_REQUEST, "target is \"local\" or \"agent:<machine>\"")),
     };
@@ -6609,8 +6610,6 @@ fn terminal_opening(session: crate::termsess::Info, screen: Option<Vec<u8>>, rep
 
 /// Maximum payload coalesced from immediately ready `Frame::Data` chunks into one WS binary frame.
 const TERMINAL_WS_COALESCE_BYTES: usize = 16 * 1024;
-/// Maximum replay length for computing `attach_screen_first()` inline without a blocking-pool hop.
-const TERMINAL_AHEAD_INLINE_BYTES: usize = 4096;
 
 /// One browser on one session: identity, replay, then live output; input both ways. Closing the
 /// socket only detaches — the shell keeps running for the next attach. What it sends that can't be
@@ -6634,12 +6633,7 @@ async fn terminal_attach(hub: Arc<Hub>, existing: Option<String>, target: String
             }
         },
         None => {
-            // Audit asynchronously so SQLite writer fsync never blocks shell open / `Session` frame.
-            let (store, audit_target) = (hub.store.clone(), target.clone());
-            crate::rt::spawn(async move {
-                store.audit(actor, "terminal.open".into(), audit_target).await;
-            });
-            if let Some((job, machine)) = target.strip_prefix("leg:").and_then(|t| t.split_once('@')) {
+            let opened = if let Some((job, machine)) = target.strip_prefix("leg:").and_then(|t| t.split_once('@')) {
                 crate::termsess::open_leg(&hub, machine.to_owned(), job, cols, rows)
             } else if let Some(machine) = target.strip_prefix("agent:") {
                 crate::termsess::open_agent(&hub, machine.to_owned(), cmd, cols, rows)
@@ -6651,21 +6645,20 @@ async fn terminal_attach(hub: Arc<Hub>, existing: Option<String>, target: String
                         return Ok(());
                     }
                 }
-            }
+            };
+            // Audit asynchronously after open succeeds so SQLite writer fsync never blocks shell open
+            // and failed opens are never logged as opened.
+            let (store, audit_target) = (hub.store.clone(), target.clone());
+            crate::rt::spawn(async move {
+                store.audit(actor, "terminal.open".into(), audit_target).await;
+            });
+            opened
         }
     };
-    let attachment = if screen_first { session.attach_screen_first() } else { session.attach() };
+    // Offloads `vt100` replay + screen-first calculation onto `crate::rt::blocking` for escaped /
+    // large sessions, while inlining small plain-text / brand-new terminals in 0 µs.
+    let (attachment, screen) = session.attach_for_ws(screen_first).await;
     let replay = bytes::Bytes::from(attachment.replay);
-    // Small replays (and brand-new terminals) run inline in 0 µs without a thread-pool hop; large
-    // replays use normal-priority `crate::rt::blocking` instead of `Rank::Below` `compute`.
-    let screen = match attachment.ahead {
-        Some(ahead) if replay.len() <= TERMINAL_AHEAD_INLINE_BYTES => ahead.part(&replay),
-        Some(ahead) => {
-            let replay = replay.clone();
-            crate::rt::blocking(move || ahead.part(&replay)).await.ok().flatten()
-        }
-        None => None,
-    };
     let mut live = attachment.live;
     let result: anyhow::Result<()> = async {
         // Read after subscribing: a resize from here on also arrives as a live size frame.
