@@ -619,9 +619,14 @@ impl Learners {
     }
 
     /// `machine`'s runner holds a replica: it's a learner of the group (added if it's new; stale
-    /// absent learners past [`DEFAULT_ABSENT_TTL`] or overflowing the cluster member ceiling are
-    /// automatically pruned via `ConfChangeType::RemoveNode`). Returns its member id.
+    /// absent learners past [`DEFAULT_ABSENT_TTL`] or inactive learners overflowing the cluster
+    /// member ceiling are automatically pruned via `ConfChangeType::RemoveNode`). Active connected
+    /// runners and P3 voters are NEVER evicted. Returns its member id.
     pub fn announced(&self, group: &Group, machine: &str) -> u64 {
+        self.announced_with_cap(group, machine, super::group::max_members())
+    }
+
+    fn announced_with_cap(&self, group: &Group, machine: &str, max_members: usize) -> u64 {
         let member = super::group::member_of(machine);
         let now = Instant::now();
         self.mark_active(member, now);
@@ -629,20 +634,25 @@ impl Learners {
             m.insert(member, machine.to_owned());
             m.keys().copied().collect()
         });
+        let me = group.id();
         let conf = group.point().1;
+        let voters: std::collections::BTreeSet<u64> = conf.voters.iter().copied().collect();
         let mut wanted: std::collections::BTreeSet<u64> = conf.learners.iter().copied().collect();
+        // Always include non-self P3 voters in `wanted` so learner announcements never strip voters.
+        wanted.extend(conf.voters.iter().copied().filter(|&v| v != me));
         wanted.extend(known);
         wanted.insert(member);
 
-        // Prune permanently-absent learners past DEFAULT_ABSENT_TTL, and if total membership would
-        // exceed `max_members()`, evict oldest-absent / least-recently-seen learners first.
-        let mut pruned = self.select_absent(&wanted, now, DEFAULT_ABSENT_TTL, Some(member));
+        // Prune permanently-absent non-voter learners past DEFAULT_ABSENT_TTL, and if total
+        // non-self membership would exceed `max_members - 1`, evict ONLY absent or unseen-since-boot
+        // non-voter learners.
+        let mut pruned = self.select_absent(&wanted, &voters, now, DEFAULT_ABSENT_TTL, Some(member));
         for id in &pruned {
             wanted.remove(id);
         }
-        let cap = super::group::max_members().saturating_sub(conf.voters.len().max(1));
-        if wanted.len() > cap {
-            let extra = self.select_evictions(&wanted, wanted.len() - cap, Some(member));
+        let max_others = max_members.saturating_sub(1);
+        if wanted.len() > max_others {
+            let extra = self.select_evictions(&wanted, &voters, wanted.len() - max_others, Some(member));
             for id in &extra {
                 wanted.remove(id);
             }
@@ -652,15 +662,29 @@ impl Learners {
             tracing::info!(pruned = pruned.len(), "pruning absent/overflow cluster learners via RemoveNode");
             self.drop_tracking(&pruned);
         }
+        if wanted.len() > max_others && !conf.learners.contains(&member) && !voters.contains(&member) {
+            // Every remaining slot holds an active connected runner or voter: NEVER evict an
+            // active peer! Log a warning and defer enrolling the new learner until a slot frees.
+            tracing::warn!(
+                machine,
+                member,
+                active = wanted.len().saturating_sub(1),
+                cap = max_others,
+                "cluster member ceiling reached with all slots active; deferring learner enrollment"
+            );
+            wanted.remove(&member);
+            self.drop_tracking(&[member]);
+        }
         group.learners(wanted);
         member
     }
 
-    /// Selects learners from `candidates` that have been absent for at least `max_absence` (or
-    /// unseen since server boot for at least `max_absence`), never selecting `keep`.
+    /// Selects non-voter learners from `candidates` that have been absent for at least `max_absence`
+    /// (or unseen since server boot for at least `max_absence`), never selecting `keep` or any voter.
     fn select_absent(
         &self,
         candidates: &std::collections::BTreeSet<u64>,
+        voters: &std::collections::BTreeSet<u64>,
         now: Instant,
         max_absence: Duration,
         keep: Option<u64>,
@@ -672,7 +696,7 @@ impl Learners {
             .iter()
             .copied()
             .filter(|id| {
-                if Some(*id) == keep {
+                if Some(*id) == keep || voters.contains(id) {
                     return false;
                 }
                 if let Some(since) = absent.get(id) {
@@ -684,11 +708,13 @@ impl Learners {
             .collect()
     }
 
-    /// Selects up to `count` least-recently-active learners (preferring explicitly absent ones
-    /// first, then unseen-since-boot, then oldest `seen`), never evicting `keep`.
+    /// Selects up to `count` strictly inactive non-voter learners for eviction when at ceiling:
+    /// explicitly absent learners (`absent_since`, oldest first), then unseen-since-boot learners
+    /// (`!seen.contains_key`). NEVER evicts an active connected runner, a voter, or `keep`.
     fn select_evictions(
         &self,
         candidates: &std::collections::BTreeSet<u64>,
+        voters: &std::collections::BTreeSet<u64>,
         count: usize,
         keep: Option<u64>,
     ) -> Vec<u64> {
@@ -697,14 +723,14 @@ impl Learners {
         let mut ranked: Vec<(u8, Instant, u64)> = candidates
             .iter()
             .copied()
-            .filter(|id| Some(*id) != keep)
-            .map(|id| {
+            .filter(|id| Some(*id) != keep && !voters.contains(id))
+            .filter_map(|id| {
                 if let Some(&since) = absent.get(&id) {
-                    (0, since, id)
-                } else if let Some(&last) = seen.get(&id) {
-                    (2, last, id)
+                    Some((0, since, id))
+                } else if !seen.contains_key(&id) {
+                    Some((1, self.boot_at, id))
                 } else {
-                    (1, self.boot_at, id)
+                    None
                 }
             })
             .collect();
@@ -718,30 +744,35 @@ impl Learners {
         self.forget_member(group, super::group::member_of(machine));
     }
 
-    /// Permanently removes `member` from the cluster Raft configuration via `ConfChangeType::RemoveNode`.
+    /// Permanently removes `member` from the cluster Raft configuration via `ConfChangeType::RemoveNode`,
+    /// preserving all other learners and non-self P3 voters.
     pub fn forget_member(&self, group: &Group, member: u64) {
         self.drop_tracking(&[member]);
+        let me = group.id();
+        let conf = group.point().1;
         let known: Vec<u64> = self.machines.load().keys().copied().collect();
-        let wanted: std::collections::BTreeSet<u64> = group
-            .point()
-            .1
+        let wanted: std::collections::BTreeSet<u64> = conf
             .learners
             .iter()
             .copied()
+            .chain(conf.voters.iter().copied().filter(|&v| v != me))
             .filter(|l| *l != member)
             .chain(known)
             .collect();
         group.learners(wanted);
     }
 
-    /// Prunes learners absent for at least `max_absence` at `now` via `ConfChangeType::RemoveNode`,
-    /// returning the member IDs scheduled for removal.
+    /// Prunes non-voter learners absent for at least `max_absence` at `now` via
+    /// `ConfChangeType::RemoveNode`, preserving all P3 voters and returning the removed member IDs.
     pub fn prune_absent(&self, group: &Group, now: Instant, max_absence: Duration) -> Vec<u64> {
+        let me = group.id();
         let conf = group.point().1;
+        let voters: std::collections::BTreeSet<u64> = conf.voters.iter().copied().collect();
         let known: Vec<u64> = self.machines.load().keys().copied().collect();
         let mut wanted: std::collections::BTreeSet<u64> = conf.learners.iter().copied().collect();
+        wanted.extend(conf.voters.iter().copied().filter(|&v| v != me));
         wanted.extend(known);
-        let pruned = self.select_absent(&wanted, now, max_absence, None);
+        let pruned = self.select_absent(&wanted, &voters, now, max_absence, None);
         if pruned.is_empty() {
             return pruned;
         }
@@ -1138,5 +1169,140 @@ mod tests {
         assert!(learners.machine(absent).is_none());
         assert_eq!(learners.machine(alive).as_deref(), Some("alive-box"));
         Ok(())
+    }
+
+    #[test]
+    fn f03_learners_never_evict_active_connected_runners_at_ceiling() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let server = super::super::Store::open_grouped(&dir.path().join("kiln.db"), &dir.path().join("cluster"))?;
+        let g = server.group().ok_or_else(|| anyhow::anyhow!("missing cluster group"))?;
+        let learners = Learners::default();
+        // Ceiling max_members = 3 -> 1 self voter + at most 2 other members.
+        let a1 = learners.announced_with_cap(g, "active-1", 3);
+        let a2 = learners.announced_with_cap(g, "active-2", 3);
+
+        let wait_conf = |desc: &str, pred: &dyn Fn(&[u64]) -> bool| -> anyhow::Result<()> {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while Instant::now() < deadline {
+                if pred(&g.point().1.learners) {
+                    return Ok(());
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            anyhow::bail!("timed out waiting for {desc}: {:?}", g.point().1.learners)
+        };
+
+        wait_conf("active-1 and active-2 enrolled", &|ls| ls.contains(&a1) && ls.contains(&a2))?;
+        // Direct check: select_evictions must return empty when every candidate is active.
+        let active_set: std::collections::BTreeSet<u64> = [a1, a2].into_iter().collect();
+        let no_voters = std::collections::BTreeSet::new();
+        assert!(learners.select_evictions(&active_set, &no_voters, 2, None).is_empty(), "active runners must never be selected for eviction");
+
+        // Announcing a 3rd active runner at ceiling MUST NOT evict active-1 or active-2.
+        let a3 = learners.announced_with_cap(g, "active-3", 3);
+        std::thread::sleep(Duration::from_millis(100));
+        let conf = g.point().1;
+        assert!(conf.learners.contains(&a1) && conf.learners.contains(&a2), "active runners must stay enrolled: {:?}", conf.learners);
+        assert!(!conf.learners.contains(&a3), "overflow learner must be deferred rather than evicting an active runner");
+
+        // Once active-2 explicitly goes away, announcing active-3 evicts ONLY the absent peer.
+        learners.away(a2);
+        let a3_again = learners.announced_with_cap(g, "active-3", 3);
+        assert_eq!(a3_again, a3);
+        wait_conf("absent active-2 evicted and active-3 enrolled", &|ls| ls.contains(&a1) && !ls.contains(&a2) && ls.contains(&a3))?;
+        Ok(())
+    }
+
+    #[test]
+    fn f03_learners_preserve_p3_non_self_voters_across_announce_forget_and_prune() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let server = super::super::Store::open_grouped(&dir.path().join("kiln.db"), &dir.path().join("cluster"))?;
+        let g = server.group().ok_or_else(|| anyhow::anyhow!("missing cluster group"))?;
+        let fetch: super::super::group::Fetch = {
+            let server = server.clone();
+            Arc::new(move |dest: &Path| {
+                let (s, d) = (server.clone(), dest.to_path_buf());
+                crate::rt::block_on(async move { s.copy_for_learner(d).await })
+            })
+        };
+        let m2 = super::super::group::member_of("voter-2");
+        let m3 = super::super::group::member_of("voter-3");
+        let p2 = Arc::new(Group::learner(&dir.path().join("v2").join("kiln.db"), &dir.path().join("v2").join("cluster"), m2, fetch.clone())?);
+        let p3 = Arc::new(Group::learner(&dir.path().join("v3").join("kiln.db"), &dir.path().join("v3").join("cluster"), m3, fetch)?);
+
+        let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let links = {
+            let (server, p2, p3, done) = (server.clone(), p2.clone(), p3.clone(), done.clone());
+            std::thread::spawn(move || {
+                let Some(g) = server.group() else { return };
+                let peers: [(u64, &Group); 3] = [(g.id(), g), (m2, &p2), (m3, &p3)];
+                while !done.load(std::sync::atomic::Ordering::SeqCst) {
+                    let mut moved = false;
+                    for (_, src) in &peers {
+                        while let Ok((to, bytes)) = src.outgoing().try_recv() {
+                            moved = true;
+                            if let Some((_, dst)) = peers.iter().find(|(id, _)| *id == to) {
+                                let _ = dst.step(&bytes);
+                            }
+                        }
+                    }
+                    if !moved {
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                }
+            })
+        };
+
+        let res = (|| -> anyhow::Result<()> {
+            g.set_multi_voter(true);
+            g.learners([m2, m3].into());
+            let deadline = Instant::now() + Duration::from_secs(15);
+            while g.voters().len() < 3 && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            anyhow::ensure!(g.voters().len() == 3, "expected 3-voter P3 quorum, got {:?}", g.voters());
+
+            let learners = Learners::default();
+            let extra = learners.announced(g, "extra-learner");
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !g.point().1.learners.contains(&extra) && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            anyhow::ensure!(g.point().1.learners.contains(&extra), "extra learner must be enrolled");
+            let voters = g.voters();
+            anyhow::ensure!(voters.contains(&m2) && voters.contains(&m3), "announced() must NEVER strip P3 voters: {voters:?}");
+
+            // Even if a P3 voter is marked away alongside an absent learner, prune_absent MUST
+            // remove only the absent learner and NEVER touch P3 voters.
+            learners.away(m2);
+            learners.away(extra);
+            let pruned = learners.prune_absent(g, Instant::now() + Duration::from_secs(120), Duration::from_secs(60));
+            assert_eq!(pruned, vec![extra], "prune_absent must exclude P3 voters");
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while g.point().1.learners.contains(&extra) && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            let voters = g.voters();
+            anyhow::ensure!(voters.contains(&m2) && voters.contains(&m3), "prune_absent() must NEVER strip P3 voters: {voters:?}");
+
+            // Forgetting an unrelated learner must also preserve all P3 voters.
+            let temp = learners.announced(g, "temp-learner");
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !g.point().1.learners.contains(&temp) && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            learners.forget(g, "temp-learner");
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while g.point().1.learners.contains(&temp) && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            let voters = g.voters();
+            anyhow::ensure!(voters.contains(&m2) && voters.contains(&m3), "forget() must NEVER strip P3 voters: {voters:?}");
+            Ok(())
+        })();
+
+        done.store(true, std::sync::atomic::Ordering::SeqCst);
+        links.join().ok();
+        res
     }
 }

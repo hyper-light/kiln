@@ -16,7 +16,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 
-use super::detect::{MAX_FILE, Setup};
+use super::detect::{Limits, Setup};
 
 /// The longest a package's setup may take here (a Go or Rust build of a skill's tool).
 const SETUP_WITHIN: Duration = Duration::from_secs(30 * 60);
@@ -58,6 +58,26 @@ impl Pkg {
     }
 }
 
+/// Server-configured package limits propagated append-only with a manifest or folder-read request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlaceLimits {
+    pub max_files: usize,
+    pub max_file_bytes: u64,
+    pub max_total_bytes: u64,
+}
+
+impl From<Limits> for PlaceLimits {
+    fn from(l: Limits) -> Self {
+        Self { max_files: l.max_files, max_file_bytes: l.max_file_bytes, max_total_bytes: l.max_total_bytes }
+    }
+}
+
+impl From<PlaceLimits> for Limits {
+    fn from(l: PlaceLimits) -> Self {
+        Self { max_files: l.max_files, max_file_bytes: l.max_file_bytes, max_total_bytes: l.max_total_bytes }
+    }
+}
+
 /// What the server says of this machine: every package, and which of its sessions has which (by
 /// package id, narrowest scope first).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -65,6 +85,17 @@ pub struct Manifest {
     pub packages: Vec<Pkg>,
     #[serde(default)]
     pub sessions: BTreeMap<String, Vec<String>>,
+    /// Append-only: server-configured `[skills]` package ceilings so runners and local placement
+    /// agree with the server when limits are raised.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limits: Option<PlaceLimits>,
+}
+
+impl Manifest {
+    /// Effective limits for receiving files and laying out packages in this manifest.
+    pub fn effective_limits(&self) -> Limits {
+        self.limits.map(Into::into).unwrap_or_default()
+    }
 }
 
 /// A package's state on a machine.
@@ -134,12 +165,18 @@ struct Held {
 pub struct Place {
     root: PathBuf,
     owner: String,
+    limits: Limits,
 }
 
 impl Place {
     /// The skills under `root` that `owner` keeps ("local": the server's own sessions; "runner").
     pub fn new(root: PathBuf, owner: &str) -> Self {
-        Self { root, owner: owner.to_owned() }
+        Self::with_limits(root, owner, Limits::default())
+    }
+
+    /// Like [`Place::new`], using server-propagated `[skills]` ceilings for receiving and laying out.
+    pub fn with_limits(root: PathBuf, owner: &str, limits: Limits) -> Self {
+        Self { root, owner: owner.to_owned(), limits }
     }
 
     fn held(&self, owner: &str) -> Held {
@@ -184,7 +221,7 @@ impl Place {
         if !digest_ok(digest) {
             return Err(std::io::Error::other("not a file's digest"));
         }
-        if offset.saturating_add(data.len() as u64) > MAX_FILE {
+        if offset.saturating_add(data.len() as u64) > self.limits.max_file_bytes {
             return Err(std::io::Error::other("past the most a file may be"));
         }
         let dir = self.root.join("files");
@@ -213,7 +250,7 @@ impl Place {
     /// Lays package `p` out once its files are all here: in a folder made beside it and renamed into
     /// place, so a harness never loads half of one.
     fn lay_out(&self, p: &Pkg) -> Result<PathBuf, String> {
-        if !segment_ok(&p.id) || !segment_ok(&p.name) || p.files.len() > super::source::MAX_FILES || p.files.iter().map(|f| f.size).fold(0u64, u64::saturating_add) > super::detect::MAX_TOTAL {
+        if !segment_ok(&p.id) || !segment_ok(&p.name) || p.files.len() > self.limits.max_files || p.files.iter().map(|f| f.size).fold(0u64, u64::saturating_add) > self.limits.max_total_bytes {
             return Err("invalid package name or size".into());
         }
         let dir = self.pkg_dir(p);
@@ -492,7 +529,7 @@ pub async fn settle(k: std::sync::Arc<dyn Keeper>) {
         let (applied, jobs) = {
             let m = m.clone();
             crate::rt::blocking(move || {
-                let place = Place::new(root(), owner);
+                let place = Place::with_limits(root(), owner, m.effective_limits());
                 let applied = place.apply(&m, &live);
                 (applied, place.to_set_up(&m))
             })
@@ -600,7 +637,7 @@ mod tests {
             setup: Vec::new(),
             needs: Vec::new(),
         };
-        let m = Manifest { packages: vec![p.clone()], sessions: BTreeMap::from([("s1".to_owned(), vec!["p1".to_owned()])]) };
+        let m = Manifest { packages: vec![p.clone()], sessions: BTreeMap::from([("s1".to_owned(), vec!["p1".to_owned()])]), limits: None };
         assert_eq!(place.want(&m).len(), 2);
         let live = BTreeSet::from(["s1".to_owned()]);
         assert_eq!(place.apply(&m, &live).0.first().map(|s| s.state.as_str()), Some("fetching"));
@@ -618,13 +655,13 @@ mod tests {
         assert_eq!(std::fs::read(&linked)?, skill);
         // Again: nothing changes. Taken from the session: its folder empties; uninstalled: gone.
         assert!(place.apply(&m, &live).1.is_empty());
-        let none = Manifest { packages: vec![p], sessions: BTreeMap::new() };
+        let none = Manifest { packages: vec![p], sessions: BTreeMap::new(), limits: None };
         assert_eq!(place.apply(&none, &live).1, ["s1"]);
         assert!(!linked.exists() && d.path().join("sessions/s1").is_dir());
         // Another keeper of this machine's skills (the server's own sessions beside its runner)
         // holding it: it stays until neither does.
         let local = Place::new(d.path().to_path_buf(), "local");
-        local.apply(&Manifest { packages: none.packages.clone(), sessions: BTreeMap::new() }, &BTreeSet::new());
+        local.apply(&Manifest { packages: none.packages.clone(), sessions: BTreeMap::new(), limits: None }, &BTreeSet::new());
         place.apply(&Manifest::default(), &BTreeSet::new());
         assert!(!d.path().join("sessions/s1").exists() && local.pkg_dir(none.packages.first().ok_or_else(|| anyhow::anyhow!("missing package"))?).is_dir());
         local.apply(&Manifest::default(), &BTreeSet::new());
@@ -646,7 +683,7 @@ mod tests {
             FileRef { path: "hooks/hooks.json".into(), sha256: digest(hooks), size: hooks.len() as u64, exec: false },
         ], setup: Vec::new(), needs: Vec::new() };
         let live = BTreeSet::from(["session".to_owned()]);
-        let m = Manifest { packages: vec![p.clone()], sessions: BTreeMap::from([("session".into(), vec!["p".into()])]) };
+        let m = Manifest { packages: vec![p.clone()], sessions: BTreeMap::from([("session".into(), vec!["p".into()])]), limits: None };
         assert_eq!(place.apply(&m, &live).0.first().map(|s| s.state.as_str()), Some("ready"));
         let loaded = d.path().join("sessions/session/package");
         assert!(loaded.join("hooks/hooks.json").exists());
@@ -675,7 +712,7 @@ mod tests {
             setup: vec![Setup { skill: "bench".into(), stack: "Python".into(), command: "uv sync".into() }],
             needs: Vec::new(),
         };
-        let m = Manifest { packages: vec![p.clone()], sessions: BTreeMap::new() };
+        let m = Manifest { packages: vec![p.clone()], sessions: BTreeMap::new(), limits: None };
         assert_eq!(place.apply(&m, &BTreeSet::new()).0.first().map(|s| s.state.clone()), Some("setting-up".into()));
         let jobs = place.to_set_up(&m);
         assert_eq!(jobs.len(), 1);
@@ -685,7 +722,7 @@ mod tests {
         assert_eq!(place.apply(&m, &BTreeSet::new()).0.first().map(|s| (s.state.clone(), s.note.clone())), Some(("failed".into(), "error: no Python".into())));
         assert!(place.to_set_up(&m).is_empty(), "a failed setup isn't run again on its own");
         // An explicit retry of the same commit sets up anew, once.
-        let next = Manifest { packages: vec![Pkg { installed_at: 1, ..p.clone() }], sessions: BTreeMap::new() };
+        let next = Manifest { packages: vec![Pkg { installed_at: 1, ..p.clone() }], sessions: BTreeMap::new(), limits: None };
         place.apply(&next, &BTreeSet::new());
         let jobs = place.to_set_up(&next);
         let (pkg, _, _) = jobs.first().cloned().ok_or_else(|| anyhow::anyhow!("no setup"))?;
@@ -693,11 +730,42 @@ mod tests {
         assert!(place.apply(&next, &BTreeSet::new()).0.first().is_some_and(|s| s.state == "ready" && s.log.contains("Resolved")));
         assert!(place.to_set_up(&next).is_empty());
         // A tool it needs that the machine hasn't: its words are there, and it says what's missing.
-        let needy = Manifest { packages: vec![Pkg { needs: vec!["kiln-no-such-tool".into()], sha: "3".into(), ..p }], sessions: BTreeMap::new() };
+        let needy = Manifest { packages: vec![Pkg { needs: vec!["kiln-no-such-tool".into()], sha: "3".into(), ..p }], sessions: BTreeMap::new(), limits: None };
         assert_eq!(place.apply(&needy, &BTreeSet::new()).0.first().map(|s| (s.state.clone(), s.note.clone())), Some(("needs".into(), "kiln-no-such-tool missing".into())));
         // A path out of its folder is refused.
         let bad = Pkg { id: "b".into(), name: "b".into(), sha: "1".into(), installed_at: 0, files: vec![FileRef { path: "../x".into(), sha256: digest(&md), size: 3, exec: false }], setup: Vec::new(), needs: Vec::new() };
-        assert_eq!(place.apply(&Manifest { packages: vec![bad], sessions: BTreeMap::new() }, &BTreeSet::new()).0.first().map(|s| s.state.clone()), Some("failed".into()));
+        assert_eq!(place.apply(&Manifest { packages: vec![bad], sessions: BTreeMap::new(), limits: None }, &BTreeSet::new()).0.first().map(|s| s.state.clone()), Some("failed".into()));
+        Ok(())
+    }
+
+    #[test]
+    fn w20_r01_manifest_propagates_custom_limits_to_place() -> anyhow::Result<()> {
+        let d = tempfile::tempdir()?;
+        let tight = Limits { max_files: 1, max_file_bytes: 8, max_total_bytes: 8 };
+        let m = Manifest { packages: Vec::new(), sessions: BTreeMap::new(), limits: Some(tight.into()) };
+        let roundtrip: Manifest = serde_json::from_str(&serde_json::to_string(&m)?)?;
+        assert_eq!(roundtrip.effective_limits(), tight);
+        let place = Place::with_limits(d.path().to_path_buf(), "runner", roundtrip.effective_limits());
+        // A 10-byte file exceeds the propagated 8-byte limit.
+        let big = b"0123456789";
+        assert!(place.keep(&digest(big), big).is_err());
+        // An 8-byte file succeeds.
+        let ok = b"01234567";
+        place.keep(&digest(ok), ok)?;
+        // Two files exceed max_files = 1 on lay_out.
+        let p_two = Pkg {
+            id: "p".into(),
+            name: "pkg".into(),
+            sha: "1".into(),
+            installed_at: 0,
+            files: vec![
+                FileRef { path: "a.txt".into(), sha256: digest(ok), size: 4, exec: false },
+                FileRef { path: "b.txt".into(), sha256: digest(ok), size: 4, exec: false },
+            ],
+            setup: Vec::new(),
+            needs: Vec::new(),
+        };
+        assert_eq!(place.apply(&Manifest { packages: vec![p_two], sessions: BTreeMap::new(), limits: Some(tight.into()) }, &BTreeSet::new()).0.first().map(|s| s.state.as_str()), Some("failed"));
         Ok(())
     }
 }

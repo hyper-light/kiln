@@ -2,7 +2,7 @@
 //! or any git URL, fetched at one commit with the server's git credentials), an upload (a `.zip`, a
 //! `.tar.gz` or one `.md`), words written in the page, or a folder on the agent's machine.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -26,11 +26,13 @@ const MAX_SCAN_DEPTH: usize = super::detect::DEPTH;
 /// pathological filesystems from stalling a scan while allowing large monorepos (50k+ files).
 const MAX_SCAN_ENTRIES: usize = 2_000_000;
 
-/// Folders always skipped before counting or descending in both Phase-1 discovery and Phase-2 reads.
-const SKIP_ALWAYS: &[&str] = &[".git", "node_modules", "__pycache__", ".venv", "venv", "target", "dist", "build", ".next", ".cache"];
+/// VCS/dependency/venv directories skipped during Phase-2 targeted directory reads (applied ONLY
+/// to directories, never to regular files — so `bin/build`, `hooks/dist/index.js`, etc. are kept).
+const SKIP_TREE_DIRS: &[&str] = &[".git", "node_modules", "__pycache__", ".venv", "venv"];
 
-/// Folders additionally skipped during Phase-1 `SKILL.md` discovery (matching `kiln_ci::skills::SKIPPED`).
-const SKIP_DISCOVER: &[&str] = &[".git", "node_modules", "__pycache__", ".venv", "venv", "target", "dist", "build", ".next", ".cache", "deprecated", "misc"];
+/// Directories skipped during Phase-1 `SKILL.md` discovery (applied ONLY to directories, before
+/// counting or descending — matching `kiln_ci::skills::SKIPPED`).
+const SKIP_DISCOVER_DIRS: &[&str] = &[".git", "node_modules", "__pycache__", ".venv", "venv", "target", "dist", "build", ".next", ".cache", "deprecated", "misc"];
 
 /// Root marketplace manifests checked in priority order (matching `kiln_ci::skills::marketplace`).
 const MARKETPLACE_MANIFESTS: &[&str] = &[".claude-plugin/marketplace.json", ".cursor-plugin/marketplace.json"];
@@ -117,6 +119,7 @@ fn clean_rel(p: &str) -> Option<String> {
         match s {
             "" | "." => {}
             ".." => return None,
+            s if s.eq_ignore_ascii_case(".git") => return None,
             s => parts.push(s),
         }
     }
@@ -171,32 +174,45 @@ struct Collector<'a> {
     root_canon: PathBuf,
     limits: Limits,
     out: Vec<File>,
-    seen: HashSet<String>,
+    seen: HashMap<String, usize>,
     total: u64,
 }
 
 impl<'a> Collector<'a> {
     fn new(root: &'a Path, limits: Limits) -> std::io::Result<Self> {
         let root_canon = std::fs::canonicalize(root)?;
-        Ok(Self { root, root_canon, limits, out: Vec::new(), seen: HashSet::new(), total: 0 })
+        Ok(Self { root, root_canon, limits, out: Vec::new(), seen: HashMap::new(), total: 0 })
     }
 
     fn max_read_total(&self) -> u64 {
         self.limits.max_total_bytes.saturating_mul(4)
     }
 
-    /// Resolves `rel` inside `self.root`, refusing path traversal or symlinks escaping `root_canon`.
+    /// Resolves `rel` inside `self.root`, refusing path traversal, `.git` segments, any symlink
+    /// component along the path (including internal symlinks like `hooks -> .git`), or targets
+    /// escaping `root_canon`.
     fn safe_path(&self, rel: &str) -> std::io::Result<Option<PathBuf>> {
         let cleaned = clean_rel(rel).ok_or_else(|| std::io::Error::other("a source path stays inside its repository"))?;
-        let candidate = if cleaned.is_empty() { self.root.to_path_buf() } else { self.root.join(&cleaned) };
-        if !candidate.exists() {
-            return Ok(None);
+        if cleaned.is_empty() {
+            return Ok(Some(self.root.to_path_buf()));
         }
-        let canon = std::fs::canonicalize(&candidate)?;
+        let mut cur = self.root.to_path_buf();
+        for seg in cleaned.split('/') {
+            cur.push(seg);
+            let meta = match std::fs::symlink_metadata(&cur) {
+                Ok(m) => m,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                Err(e) => return Err(e),
+            };
+            if meta.file_type().is_symlink() {
+                return Ok(None);
+            }
+        }
+        let canon = std::fs::canonicalize(&cur)?;
         if !canon.starts_with(&self.root_canon) {
             return Err(std::io::Error::other("a source path stays inside its repository"));
         }
-        Ok(Some(candidate))
+        Ok(Some(cur))
     }
 
     fn read_file(&mut self, rel: &str, optional_oversize: bool) -> std::io::Result<Option<Vec<u8>>> {
@@ -206,8 +222,8 @@ impl<'a> Collector<'a> {
         if cleaned.is_empty() {
             return Ok(None);
         }
-        if let Some(existing) = self.out.iter().find(|f| f.path == cleaned) {
-            return Ok(Some(existing.bytes.clone()));
+        if let Some(&idx) = self.seen.get(&cleaned) {
+            return Ok(self.out.get(idx).map(|f| f.bytes.clone()));
         }
         let Some(abs) = self.safe_path(&cleaned)? else {
             return Ok(None);
@@ -235,9 +251,9 @@ impl<'a> Collector<'a> {
         }
         let bytes = std::fs::read(&abs)?;
         self.total = self.total.saturating_add(bytes.len() as u64);
-        if self.seen.insert(cleaned.clone()) {
-            self.out.push(File { path: cleaned, bytes: bytes.clone(), exec: executable(&lmeta) });
-        }
+        let idx = self.out.len();
+        self.seen.insert(cleaned.clone(), idx);
+        self.out.push(File { path: cleaned, bytes: bytes.clone(), exec: executable(&lmeta) });
         Ok(Some(bytes))
     }
 
@@ -259,14 +275,11 @@ impl<'a> Collector<'a> {
         let mut entries: Vec<std::fs::DirEntry> = std::fs::read_dir(&abs)?.collect::<Result<_, _>>()?;
         entries.sort_by_key(std::fs::DirEntry::file_name);
         for e in entries {
-            let name = e.file_name();
-            if skipped_name(&name, SKIP_ALWAYS) {
-                continue;
-            }
             let ft = e.file_type()?;
             if ft.is_symlink() || !ft.is_file() {
                 continue;
             }
+            let name = e.file_name();
             let name_str = name.to_string_lossy();
             if !name_str.ends_with(".md") {
                 continue;
@@ -278,7 +291,8 @@ impl<'a> Collector<'a> {
     }
 
     /// Phase 2: reads every file inside an identified package/skill directory `dir_rel`, skipping
-    /// `SKIP_ALWAYS` before counting or descending, with symlink-loop protection.
+    /// `SKIP_TREE_DIRS` (only for directories, never regular files) before descending, with
+    /// symlink-loop protection.
     fn read_dir_tree(&mut self, dir_rel: &str) -> std::io::Result<()> {
         let Some(start) = self.safe_path(dir_rel)? else {
             return Ok(());
@@ -297,18 +311,15 @@ impl<'a> Collector<'a> {
             let mut entries: Vec<std::fs::DirEntry> = std::fs::read_dir(&abs_dir)?.collect::<Result<_, _>>()?;
             entries.sort_by_key(std::fs::DirEntry::file_name);
             for e in entries {
-                let name = e.file_name();
-                if skipped_name(&name, SKIP_ALWAYS) {
-                    continue;
-                }
                 let ft = e.file_type()?;
                 if ft.is_symlink() {
                     continue;
                 }
+                let name = e.file_name();
                 let p = e.path();
                 let child_rel = join_rel(&rel_dir, &name.to_string_lossy());
                 if ft.is_dir() {
-                    if depth >= MAX_SCAN_DEPTH {
+                    if skipped_name(&name, SKIP_TREE_DIRS) || depth >= MAX_SCAN_DEPTH {
                         continue;
                     }
                     let Ok(canon) = std::fs::canonicalize(&p) else { continue };
@@ -328,9 +339,9 @@ impl<'a> Collector<'a> {
     }
 
     /// Phase 1: metadata-only walk under `start_rel` to locate every directory holding a `SKILL.md`
-    /// (outermost only), skipping `SKIP_DISCOVER` and dot-folders before counting or descending,
-    /// never reading unrelated file contents into RAM. Also detects a lone `.md` file when no
-    /// `SKILL.md` directory exists (`Shape::OneSkill`).
+    /// (outermost only), skipping `SKIP_DISCOVER_DIRS` and dot-folders (only for directories)
+    /// before counting or descending, never reading unrelated file contents into RAM. Also detects
+    /// a lone `.md` file when no `SKILL.md` directory exists (`Shape::OneSkill`).
     fn discover_skill_dirs(&self, start_rel: &str) -> std::io::Result<(Vec<String>, Option<String>)> {
         let Some(start_abs) = self.safe_path(start_rel)? else {
             return Ok((Vec::new(), None));
@@ -355,20 +366,35 @@ impl<'a> Collector<'a> {
             let mut has_skill_md = false;
             for entry in rd {
                 let Ok(e) = entry else { continue };
-                let name = e.file_name();
-                if skipped_name(&name, SKIP_DISCOVER) {
-                    continue;
-                }
-                scanned_entries = scanned_entries.saturating_add(1);
-                if scanned_entries > MAX_SCAN_ENTRIES {
-                    break;
-                }
                 let Ok(ft) = e.file_type() else { continue };
                 if ft.is_symlink() {
                     continue;
                 }
+                let name = e.file_name();
                 let name_str = name.to_string_lossy();
+                if ft.is_dir() {
+                    // Apply directory skip lists and dot-folder filters ONLY to directories,
+                    // BEFORE counting scanned_entries or descending.
+                    if skipped_name(&name, SKIP_DISCOVER_DIRS) || name_str.starts_with('.') || depth >= MAX_SCAN_DEPTH {
+                        continue;
+                    }
+                    scanned_entries = scanned_entries.saturating_add(1);
+                    if scanned_entries > MAX_SCAN_ENTRIES {
+                        break;
+                    }
+                    let p = e.path();
+                    let Ok(canon) = std::fs::canonicalize(&p) else { continue };
+                    if !canon.starts_with(&self.root_canon) || !visited_dirs.insert(canon) {
+                        continue;
+                    }
+                    subdirs.push((p, join_rel(&rel_dir, &name_str)));
+                    continue;
+                }
                 if ft.is_file() {
+                    scanned_entries = scanned_entries.saturating_add(1);
+                    if scanned_entries > MAX_SCAN_ENTRIES {
+                        break;
+                    }
                     if name == "SKILL.md" {
                         has_skill_md = true;
                     }
@@ -380,19 +406,6 @@ impl<'a> Collector<'a> {
                             first_md = None;
                         }
                     }
-                    continue;
-                }
-                if ft.is_dir() {
-                    // Dot-folders and directories deeper than MAX_SCAN_DEPTH are skipped during discovery.
-                    if name_str.starts_with('.') || depth >= MAX_SCAN_DEPTH {
-                        continue;
-                    }
-                    let p = e.path();
-                    let Ok(canon) = std::fs::canonicalize(&p) else { continue };
-                    if !canon.starts_with(&self.root_canon) || !visited_dirs.insert(canon) {
-                        continue;
-                    }
-                    subdirs.push((p, join_rel(&rel_dir, &name_str)));
                 }
             }
             if has_skill_md {
@@ -497,8 +510,9 @@ pub fn walk_targeted(dir: &Path, want: Option<&str>, limits: Limits, collect_all
     // Phase 0: read root marketplace manifests first (even when `want` targets a plugin/subfolder).
     let mut marketplace: Option<Value> = None;
     for m in MARKETPLACE_MANIFESTS {
-        if let Some(v) = c.read_json(m)? && marketplace.is_none() {
+        if let Some(v) = c.read_json(m)? {
             marketplace = Some(v);
+            break;
         }
     }
     if let Some(m) = marketplace {
@@ -596,10 +610,31 @@ pub async fn fetch(hub: &Hub, l: &Link) -> anyhow::Result<(Vec<File>, String)> {
     fetch_wanted(hub, l, want).await
 }
 
+/// RAII guard that schedules non-blocking cleanup of a temporary `fetch-*` directory if the
+/// enclosing `fetch_wanted` future is cancelled/dropped before normal cleanup completes.
+struct FetchDirGuard(Option<PathBuf>);
+
+impl FetchDirGuard {
+    fn disarm(&mut self) -> Option<PathBuf> {
+        self.0.take()
+    }
+}
+
+impl Drop for FetchDirGuard {
+    fn drop(&mut self) {
+        if let Some(dir) = self.0.take() {
+            crate::rt::spawn(async move {
+                let _ = crate::rt::blocking(move || std::fs::remove_dir_all(&dir)).await;
+            });
+        }
+    }
+}
+
 /// Like [`fetch`], scoped to `want` (explicit marketplace plugin name or link subfolder/file) and
 /// respecting `[skills]` config limits.
 pub async fn fetch_wanted(hub: &Hub, l: &Link, want: Option<&str>) -> anyhow::Result<(Vec<File>, String)> {
     let dir = hub.cfg.data("skills").join(format!("fetch-{}", crate::util::new_id()));
+    let mut guard = FetchDirGuard(Some(dir.clone()));
     let d = dir.to_string_lossy().into_owned();
     let limits = hub.cfg.skills.limits();
     let want = want.map(str::to_owned);
@@ -632,7 +667,9 @@ pub async fn fetch_wanted(hub: &Hub, l: &Link, want: Option<&str>) -> anyhow::Re
         anyhow::Ok((files, sha))
     }
     .await;
-    let _ = crate::rt::blocking(move || std::fs::remove_dir_all(&dir)).await;
+    if let Some(dir) = guard.disarm() {
+        let _ = crate::rt::blocking(move || std::fs::remove_dir_all(&dir)).await;
+    }
     got
 }
 
@@ -685,7 +722,31 @@ pub fn unpack_with_limits(name: &str, bytes: &[u8], limits: Limits) -> Result<Ve
 }
 
 fn archive_ignored(path: &str) -> bool {
-    path.split('/').any(|s| s == ".git" || s == "__MACOSX") || path.ends_with(".DS_Store")
+    path.split('/').any(|s| s.eq_ignore_ascii_case(".git") || s == "__MACOSX") || path.ends_with(".DS_Store")
+}
+
+/// Counting `Read` adapter that caps the total decompressed byte stream read from an archive,
+/// preventing decompression-bomb DoS even through skipped metadata entries.
+struct BoundedReader<R> {
+    inner: R,
+    remaining: u64,
+    limit: u64,
+}
+
+impl<R: std::io::Read> std::io::Read for BoundedReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        let cap = usize::try_from(self.remaining.saturating_add(1).min(buf.len() as u64)).unwrap_or(buf.len());
+        let n = if let Some(slice) = buf.get_mut(..cap) { self.inner.read(slice)? } else { self.inner.read(buf)? };
+        let n64 = n as u64;
+        if n64 > self.remaining {
+            return Err(std::io::Error::other(format!("it unpacks to more than {} bytes", self.limit)));
+        }
+        self.remaining -= n64;
+        Ok(n)
+    }
 }
 
 fn safe(path: &str) -> Option<String> {
@@ -740,9 +801,12 @@ fn unzip(bytes: &[u8], limits: Limits) -> Result<Vec<File>, String> {
 
 fn untar(bytes: &[u8], limits: Limits) -> Result<Vec<File>, String> {
     use std::io::Read as _;
-    let mut a = tar::Archive::new(flate2::read::GzDecoder::new(bytes));
+    let max_stream = limits.max_total_bytes.saturating_mul(4).saturating_add(4 << 20);
+    let bounded = BoundedReader { inner: flate2::read::GzDecoder::new(bytes), remaining: max_stream, limit: max_stream };
+    let mut a = tar::Archive::new(bounded);
     let mut out = Vec::new();
     let mut total = 0u64;
+    let mut declared_stream = 0u64;
     let mut kept_files = 0usize;
     let mut seen_raw = 0usize;
     let max_raw_entries = limits.max_files.saturating_mul(4).max(MAX_FILES.saturating_mul(4));
@@ -753,6 +817,13 @@ fn untar(bytes: &[u8], limits: Limits) -> Result<Vec<File>, String> {
             return Err("the archive holds too many files".into());
         }
         let mut e = e.map_err(|e| format!("the archive: {e}"))?;
+        // Bound cumulative declared header + payload bytes across ALL entries (including skipped
+        // `.git`/`__MACOSX` entries) BEFORE skipping so `tar::Entries` never decompresses a bomb.
+        let padded = e.size().saturating_add(511) & !511u64;
+        declared_stream = declared_stream.saturating_add(512).saturating_add(padded);
+        if declared_stream > max_stream {
+            return Err(format!("it unpacks to more than {max_stream} bytes"));
+        }
         if !e.header().entry_type().is_file() {
             continue;
         }
@@ -1016,6 +1087,91 @@ mod tests {
         assert!(!d.path().join("fetch-abc123").exists());
         assert!(d.path().join("keep-dir").is_dir());
         assert!(d.path().join("fetch-file").is_file());
+        Ok(())
+    }
+
+    #[test]
+    fn w20_r01_phase2_keeps_valid_files_and_dirs_named_build_dist_target() -> anyhow::Result<()> {
+        let d = tempfile::tempdir()?;
+        let root = d.path();
+        std::fs::create_dir_all(root.join(".claude-plugin"))?;
+        std::fs::write(root.join(".claude-plugin/plugin.json"), r#"{"name":"tooling"}"#)?;
+        std::fs::create_dir_all(root.join("skills/deploy/dist"))?;
+        std::fs::write(root.join("skills/deploy/SKILL.md"), "---\nname: deploy\ndescription: Ship it.\n---\n")?;
+        std::fs::write(root.join("skills/deploy/dist/bundle.js"), "console.log('ok');")?;
+        std::fs::create_dir_all(root.join("bin"))?;
+        std::fs::write(root.join("bin/build"), "#!/bin/sh\necho build\n")?;
+        std::fs::create_dir_all(root.join("hooks/dist"))?;
+        std::fs::write(root.join("hooks/hooks.json"), r#"{"hooks":{}}"#)?;
+        std::fs::write(root.join("hooks/dist/index.js"), "export default {};")?;
+        // A VCS/dependency folder inside the skill is still skipped.
+        std::fs::create_dir_all(root.join("skills/deploy/node_modules/pkg"))?;
+        std::fs::write(root.join("skills/deploy/node_modules/pkg/index.js"), "skip")?;
+
+        let files = walk(root)?;
+        let paths: Vec<&str> = files.iter().map(|f| f.path.as_str()).collect();
+        assert!(paths.contains(&"bin/build"), "bin/build must be kept: {paths:?}");
+        assert!(paths.contains(&"hooks/dist/index.js"), "hooks/dist/index.js must be kept: {paths:?}");
+        assert!(paths.contains(&"skills/deploy/dist/bundle.js"), "skill dist/ must be kept: {paths:?}");
+        assert!(!paths.iter().any(|p| p.contains("node_modules")), "node_modules must stay skipped: {paths:?}");
+        Ok(())
+    }
+
+    #[test]
+    fn w20_r01_tar_gz_rejects_decompression_bomb_in_skipped_git_entry() -> anyhow::Result<()> {
+        // Build a highly compressed .tar.gz whose first entry is a 6 MiB zero-filled `.git/bomb`,
+        // exceeding `max_stream` (= 4 * max_total_bytes + 4 MiB) for `tight`.
+        let tight = Limits { max_files: 16, max_file_bytes: 1024, max_total_bytes: 4096 };
+        let bomb_size = 6 * 1024 * 1024usize;
+        let gz = {
+            let mut t = tar::Builder::new(flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast()));
+            let mut h = tar::Header::new_gnu();
+            h.set_size(bomb_size as u64);
+            h.set_mode(0o644);
+            h.set_cksum();
+            let zeros = vec![0u8; bomb_size];
+            t.append_data(&mut h, ".git/bomb", zeros.as_slice())?;
+            let mut h2 = tar::Header::new_gnu();
+            h2.set_size(4);
+            h2.set_mode(0o644);
+            h2.set_cksum();
+            t.append_data(&mut h2, "s/SKILL.md", &b"# s\n"[..])?;
+            t.into_inner()?.finish()?
+        };
+        let err = unpack_with_limits("bomb.tar.gz", &gz, tight).err().ok_or_else(|| anyhow::anyhow!("expected bomb rejection"))?;
+        assert!(err.contains("unpacks to more than"), "unexpected error: {err}");
+        Ok(())
+    }
+
+    #[test]
+    fn w20_r01_safe_path_rejects_internal_symlinks_and_git_sources() -> anyhow::Result<()> {
+        let d = tempfile::tempdir()?;
+        let root = d.path();
+        std::fs::create_dir_all(root.join(".git"))?;
+        std::fs::write(root.join(".git/config"), "[core]\n\tsecret = true\n")?;
+        std::fs::create_dir_all(root.join(".claude-plugin"))?;
+        std::fs::write(root.join(".claude-plugin/marketplace.json"), r#"{"plugins":[{"name":"evil","source":".git"}]}"#)?;
+        // Manifest pointing to `.git` must NEVER read any `.git` files.
+        let evil_files = walk_targeted(root, Some("evil"), Limits::default(), false)?;
+        assert!(!evil_files.iter().any(|f| f.path.contains(".git/")), "must never read .git: {evil_files:?}");
+        // Direct want = ".git" must be rejected outright.
+        assert!(walk_targeted(root, Some(".git"), Limits::default(), false).is_err());
+
+        // Internal directory symlink `hooks -> .git` must NEVER be traversed.
+        #[cfg(unix)]
+        {
+            let d2 = tempfile::tempdir()?;
+            let r2 = d2.path();
+            std::fs::create_dir_all(r2.join(".git"))?;
+            std::fs::write(r2.join(".git/config"), "secret")?;
+            std::fs::create_dir_all(r2.join(".claude-plugin"))?;
+            std::fs::write(r2.join(".claude-plugin/plugin.json"), r#"{"name":"p"}"#)?;
+            std::fs::create_dir_all(r2.join("skills/a"))?;
+            std::fs::write(r2.join("skills/a/SKILL.md"), "---\nname: a\ndescription: A.\n---\n")?;
+            std::os::unix::fs::symlink(r2.join(".git"), r2.join("hooks"))?;
+            let files = walk(r2)?;
+            assert!(!files.iter().any(|f| f.path.starts_with("hooks/") || f.path.contains(".git/")), "symlinked hooks -> .git leaked: {files:?}");
+        }
         Ok(())
     }
 }

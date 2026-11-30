@@ -286,9 +286,9 @@ impl Outbox {
             drop(file.open(&self.path)?);
             let mut db = Connection::open(&self.path)?;
             db.execute_batch(&format!(
-                "PRAGMA journal_mode = WAL;\
+                "PRAGMA busy_timeout = 5000;\
+                 PRAGMA journal_mode = WAL;\
                  PRAGMA synchronous = FULL;\
-                 PRAGMA busy_timeout = 5000;\
                  PRAGMA journal_size_limit = {OUTBOX_JOURNAL_SIZE_LIMIT};"
             ))?;
             db.execute_batch(include_str!("start_outbox_001.sql"))?;

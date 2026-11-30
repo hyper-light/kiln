@@ -355,21 +355,25 @@ impl Driver {
         Ok(())
     }
 
-    /// Drops the fenced replica & log handles completely before reopening from disk, swaps the
-    /// live `Data` handle, and re-elects if running as a sole voter.
+    /// Drops the fenced replica & log handles completely before reopening from disk, replays
+    /// committed Raft entries into `fresh_data` (re-electing if running as a sole voter), and
+    /// publishes the live `Data` handle ONLY once replay succeeds.
     fn reopen(&mut self, sole: bool) -> Result<()> {
         self.leader.store(false, std::sync::atomic::Ordering::Relaxed);
         // Drop old replica and log handle FIRST (mandatory on Windows before reopening DeviceFile).
         drop(self.member.take());
         let (replica, log, fresh_data) = open_member(&self.dir, &self.voters, &self.settings)?;
-        *self.data.write() = fresh_data;
         self.member = Some((replica, log));
         self.compact_watermark = 0;
         self.compact_failures = 0;
         self.compact_retry_after = None;
         if sole {
             self.elect_sole()?;
+        } else {
+            self.drive_once()?;
         }
+        // Publish `fresh_data` ONLY after committed Raft entries have been replayed into it.
+        *self.data.write() = fresh_data;
         let is_leader = self.replica().is_some_and(Member::is_leader);
         self.leader.store(is_leader, std::sync::atomic::Ordering::Relaxed);
         #[cfg(test)]
@@ -496,11 +500,19 @@ impl Driver {
         let waker = self.waker.clone();
         let Some((replica, _)) = self.member.as_mut() else { return };
         if !replica.compaction_due(Compaction { expansion: 4 }) {
+            self.compact_retry_after = None;
+            self.compact_failures = 0;
             return;
         }
         let keep = replica.applied().index;
         if keep == 0 {
+            self.compact_retry_after = None;
+            self.compact_failures = 0;
             return;
+        }
+        if keep != self.compact_watermark {
+            self.compact_retry_after = None;
+            self.compact_failures = 0;
         }
         if keep == self.compact_watermark && self.compact_retry_after.is_some_and(|at| Instant::now() < at) {
             return;

@@ -41,7 +41,7 @@
 use std::collections::{BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::task::{Wake, Waker};
 use std::thread::{self, JoinHandle, Thread};
@@ -147,13 +147,29 @@ const REOPEN_MAX: Duration = if cfg!(test) { Duration::from_millis(80) } else { 
 const COMPACT_BASE: Duration = if cfg!(test) { Duration::from_millis(10) } else { Duration::from_secs(5) };
 const COMPACT_MAX: Duration = if cfg!(test) { Duration::from_millis(100) } else { Duration::from_secs(300) };
 
-/// Effective cluster Raft member ceiling (`KILN_CLUSTER_MAX_MEMBERS`, clamped to `[64, 1024]`,
-/// default [`DEFAULT_MAX_MEMBERS`] = 256).
+/// Configured `[cluster] max_members` from `kiln.toml` (`0` = unset; `KILN_CLUSTER_MAX_MEMBERS`
+/// env var still takes precedence when set).
+static CONFIGURED_MAX_MEMBERS: AtomicUsize = AtomicUsize::new(0);
+
+/// Sets the process-wide `[cluster] max_members` ceiling from `kiln.toml` (clamped to `[64, 1024]`).
+pub fn set_configured_max_members(n: usize) {
+    CONFIGURED_MAX_MEMBERS.store(n.clamp(64, 1024), Ordering::Release);
+}
+
+/// Effective cluster Raft member ceiling (`KILN_CLUSTER_MAX_MEMBERS` env > `[cluster] max_members`
+/// > [`DEFAULT_MAX_MEMBERS`] = 256, clamped to `[64, 1024]`).
 pub fn max_members() -> usize {
-    std::env::var("KILN_CLUSTER_MAX_MEMBERS")
-        .ok()
-        .and_then(|v| v.trim().parse::<usize>().ok())
-        .map_or(DEFAULT_MAX_MEMBERS, |n| n.clamp(64, 1024))
+    if let Ok(v) = std::env::var("KILN_CLUSTER_MAX_MEMBERS")
+        && let Ok(n) = v.trim().parse::<usize>()
+    {
+        return n.clamp(64, 1024);
+    }
+    let configured = CONFIGURED_MAX_MEMBERS.load(Ordering::Acquire);
+    if configured > 0 {
+        configured.clamp(64, 1024)
+    } else {
+        DEFAULT_MAX_MEMBERS
+    }
 }
 
 /// Bounded exponential backoff with +/-25% deterministic jitter.
@@ -447,6 +463,7 @@ pub const CLUSTER_MIN_VOTERS: usize = 3;
 
 /// The group: its thread, which owns the log and the replica.
 pub struct Group {
+    id: u64,
     liveness_binding: Mutex<Option<(u64,u64)>>,
     tx: mpsc::SyncSender<Request>,
     thread: Thread,
@@ -455,8 +472,6 @@ pub struct Group {
     seq: Arc<AtomicU64>,
     /// The last entry the group applied: how far the log has taken the writes.
     applied: Arc<AtomicU64>,
-    /// Notified whenever `seq` or `applied` advances, so `Learner::current` wakes immediately without polling.
-    applied_notify: Arc<crate::rt::Notify>,
     /// Lock-free broadcast event woken whenever `seq`, `applied`, or `stopped` changes (safe for
     /// multiple concurrent waiters such as `Learner::current` and `check_log` without permit stealing).
     applied_changed: Arc<crate::rt::Changed>,
@@ -621,7 +636,6 @@ impl Group {
         let (out_tx, outgoing) = crate::memory::queue::unbounded(&crate::memory::owners::CHANNELS);
         let (ready_tx, ready_rx) = mpsc::channel::<Result<(), Opening>>();
         let applied = Arc::new(AtomicU64::new(0));
-        let applied_notify = Arc::new(crate::rt::Notify::new());
         let applied_changed = Arc::new(crate::rt::Changed::new());
         let log_start = Arc::new(AtomicU64::new(0));
         let stopped = Arc::new(Mutex::new(None));
@@ -635,9 +649,8 @@ impl Group {
         .unwrap_or(u64::MAX);
         let lease_window_ns = Arc::new(AtomicU64::new(default_election_ns));
         let (away, log_reads) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)));
-        let (applied2, applied_notify2, applied_changed2, point2, log_start2, stopped2, term2, leading2) = (
+        let (applied2, applied_changed2, point2, log_start2, stopped2, term2, leading2) = (
             applied.clone(),
-            applied_notify.clone(),
             applied_changed.clone(),
             point.clone(),
             log_start.clone(),
@@ -689,7 +702,6 @@ impl Group {
                     broken: None,
                     last_seq,
                     applied: applied2,
-                    applied_notify: applied_notify2,
                     applied_changed: applied_changed2,
                     point: point2,
                     log_start: log_start2,
@@ -724,13 +736,13 @@ impl Group {
             Err(_) => return Err(failed(anyhow::anyhow!("the cluster group didn't start within 60 s"))),
         }
         Ok(Group {
+            id: member,
             liveness_binding: Mutex::default(),
             tx,
             thread,
             join: Some(join),
             seq,
             applied,
-            applied_notify,
             applied_changed,
             point,
             log_start,
@@ -773,9 +785,9 @@ impl Group {
             .map_err(anyhow::Error::msg)
     }
 
-    /// Notifier woken whenever the group's applied index or `seq` advances (eliminates polling in `Learner::current`).
-    pub fn wait_applied(&self) -> Arc<crate::rt::Notify> {
-        Arc::clone(&self.applied_notify)
+    /// This member's Raft node ID (`SERVER = 1` on the server, else the runner's `member_of`).
+    pub fn id(&self) -> u64 {
+        self.id
     }
 
     /// Lock-free broadcast event woken whenever `applied`, `seq`, or `stopped` changes. Safe for
@@ -1161,12 +1173,10 @@ struct Driver {
     compact_retry_after: Option<Instant>,
     /// Why the group can't take writes, once it can't.
     broken: Option<String>,
-    /// Last observed `seq`, so `applied_notify`/`applied_changed` wake on `seq` progress too.
+    /// Last observed `seq`, so `applied_changed` wakes on `seq` progress too.
     last_seq: u64,
     /// The last entry applied, for the store to say.
     applied: Arc<AtomicU64>,
-    /// Woken whenever `applied` or `seq` moves forward.
-    applied_notify: Arc<crate::rt::Notify>,
     /// Broadcast event woken whenever `applied`, `seq`, or `stopped` changes.
     applied_changed: Arc<crate::rt::Changed>,
     /// The last entry applied with its term, and the configuration there (for copies).
@@ -1224,8 +1234,29 @@ impl Driver {
     }
 
     fn notify_progress(&self) {
-        self.applied_notify.notify();
         self.applied_changed.notify();
+    }
+
+    fn apply_bind(&mut self, stream: Arc<crate::liveness::Shared>, bootstrap: u64, answer: mpsc::SyncSender<Result<(), String>>) {
+        self.subscription.take();
+        self.membership.take();
+        // A callback already in flight on the retired subscription can
+        // only write into the old evidence queue.
+        self.evidence = Arc::default();
+        let evidence = self.evidence.clone();
+        let thread = thread::current();
+        self.subscription = Some(stream.subscribe(Arc::new(move |event| {
+            if evidence.lock().push(event) {
+                thread.unpark();
+            }
+        })));
+        let mut membership = crate::convo::liveness::Membership::new(stream, 0, Some((SERVER, bootstrap)), self.server);
+        let result = match self.member.as_mut() {
+            Some((replica, _)) => membership.reconcile(replica, true).map(|_| ()).map_err(|e| e.to_string()),
+            None => Err("cluster replica unavailable".to_owned()),
+        };
+        self.membership = Some(membership);
+        let _ = answer.send(result);
     }
 
     /// Drops the fenced replica & log handles completely before reopening from disk, reusing the
@@ -1235,6 +1266,11 @@ impl Driver {
         self.lease_confirmed_ns.store(0, Ordering::Release);
         // Drop replica BEFORE log handle, closing the file before reopening (mandatory on Windows).
         drop(self.member.take());
+        // W27-R08: if a learner's database copy was unmarked (e.g. after custody divergence or
+        // external tampering), NEVER reopen it as healthy.
+        if self.reopen_ctx.fetch.is_some() && !holds_a_copy(&self.reopen_ctx.db) {
+            bail!("learner database copy is unmarked; refusing to reopen diverged replica");
+        }
         let (mut replica, log, _, _, initial_applied, initial_conf) = open_replica_handles(
             &self.reopen_ctx.db,
             &self.reopen_ctx.dir,
@@ -1270,13 +1306,23 @@ impl Driver {
         Ok(())
     }
 
-    /// Bounded fenced-replica reopen with jittered exponential backoff; returns `false` only after
+    /// Bounded fenced-replica reopen with jittered exponential backoff; returns `Err` only after
     /// exhausting [`MAX_REOPEN_ATTEMPTS`] consecutive failures or on stop request.
     fn recover_from_error(&mut self, err: &anyhow::Error, stopping: &mut Option<Instant>) -> Result<(), String> {
+        // Immediately drop the fenced replica BEFORE entering backoff so incoming `Request::Append`
+        // calls remain safely buffered in `self.held` (instead of draining into a fenced replica
+        // that is about to be discarded) and are proposed in exact `seq` order once reopened.
+        self.leading.store(false, Ordering::Release);
+        self.lease_confirmed_ns.store(0, Ordering::Release);
+        drop(self.member.take());
+        let mut deferred_binds: Vec<(Arc<crate::liveness::Shared>, u64, mpsc::SyncSender<Result<(), String>>)> = Vec::new();
         let mut last_err = format!("{err:#}");
         loop {
             self.reopen_failures = self.reopen_failures.saturating_add(1);
             if self.reopen_failures > MAX_REOPEN_ATTEMPTS {
+                for (_, _, answer) in deferred_binds {
+                    let _ = answer.send(Err(format!("the cluster group stopped during recovery: {last_err}")));
+                }
                 return Err(last_err);
             }
             let delay = jittered_backoff(REOPEN_BASE, REOPEN_MAX, self.reopen_failures - 1, self.now());
@@ -1298,10 +1344,19 @@ impl Driver {
                         Request::ConfirmLease(reply) => {
                             let _ = reply.send(false);
                         }
+                        Request::Bind(stream, bootstrap, answer) => {
+                            deferred_binds.push((stream, bootstrap, answer));
+                        }
+                        Request::CopyAgain(reply) => {
+                            let _ = reply.send(Err("the cluster group is recovering; retry".to_owned()));
+                        }
                         Request::Learners(members) => self.wanted = Some(members),
                         Request::MultiVoter(enabled) => self.multi_voter = enabled,
                         Request::Stop => {
                             *stopping = Some(Instant::now());
+                            for (_, _, answer) in deferred_binds {
+                                let _ = answer.send(Err(format!("the cluster group stopped during recovery: {last_err}")));
+                            }
                             return Err(last_err);
                         }
                         _ => {}
@@ -1315,6 +1370,9 @@ impl Driver {
             match self.reopen() {
                 Ok(()) => {
                     tracing::info!(attempt = self.reopen_failures, "cluster group recovered via fenced replica reopen");
+                    for (stream, bootstrap, answer) in deferred_binds {
+                        self.apply_bind(stream, bootstrap, answer);
+                    }
                     return Ok(());
                 }
                 Err(re) => {
@@ -1346,8 +1404,9 @@ impl Driver {
         let mut stopping: Option<Instant> = None;
         let mut verdicts=Vec::new();
         loop {
-            // A copy a learner couldn't take over entries that came changed: its group stops.
+            // A copy a learner couldn't take over entries that came changed: its group stops fatally.
             let mut failed: Option<anyhow::Error> = None;
+            let mut fatal = false;
             if let Some(m) = &mut self.membership
                 && let Some((replica, _)) = self.member.as_mut()
             {
@@ -1398,23 +1457,7 @@ impl Driver {
                         }
                     }
                     Request::Bind(stream, bootstrap, answer) => {
-                        self.subscription.take();
-                        self.membership.take();
-                        // A callback already in flight on the retired subscription can
-                        // only write into the old evidence queue.
-                        self.evidence = Arc::default();
-                        let evidence = self.evidence.clone();
-                        let thread = thread::current();
-                        self.subscription = Some(stream.subscribe(Arc::new(move |event| {
-                            if evidence.lock().push(event) { thread.unpark(); }
-                        })));
-                        let mut membership = crate::convo::liveness::Membership::new(stream, 0, Some((SERVER,bootstrap)), self.server);
-                        let result = match self.member.as_mut() {
-                            Some((replica, _)) => membership.reconcile(replica, true).map(|_| ()).map_err(|e| e.to_string()),
-                            None => Err("cluster replica unavailable".to_owned()),
-                        };
-                        self.membership = Some(membership);
-                        let _ = answer.send(result);
+                        self.apply_bind(stream, bootstrap, answer);
                     }
                     Request::Beat => {
                         if self.server
@@ -1429,10 +1472,11 @@ impl Driver {
                             Ok(r) => {
                                 let res = r.machine_mut().copy_again("entries that came changed").map_err(|e| e.0.to_owned());
                                 if let Err(why) = &res {
-                                    // What the replica holds isn't what the server logged: it's copied
-                                    // again as its learner starts again.
+                                    // W27-R08: what the replica holds isn't what the server logged.
+                                    // Unmark and stop fatally (never reopen diverged state as healthy).
                                     r.machine_mut().unmark();
                                     failed = Some(anyhow::anyhow!("a checkpoint of the log didn't match what this replica holds, and {why}"));
+                                    fatal = true;
                                 }
                                 res
                             }
@@ -1461,11 +1505,11 @@ impl Driver {
                 }
                 self.leading.store(false, Ordering::Release);
                 self.lease_confirmed_ns.store(0, Ordering::Release);
-                if stopping.is_none() && self.recover_from_error(&e, &mut stopping).is_ok() {
+                if !fatal && stopping.is_none() && self.recover_from_error(&e, &mut stopping).is_ok() {
                     continue;
                 }
                 let reason = format!("{e:#}");
-                tracing::error!(attempts = self.reopen_failures, "the cluster group stopped: {reason}");
+                tracing::error!(attempts = self.reopen_failures, fatal, "the cluster group stopped: {reason}");
                 self.broken = Some(reason.clone());
                 *self.stopped.lock() = Some(reason.clone());
                 self.notify_progress();
@@ -1482,6 +1526,12 @@ impl Driver {
                         }
                         Request::ConfirmLease(reply) => {
                             reply.send(false).ok();
+                        }
+                        Request::Bind(_, _, answer) => {
+                            let _ = answer.send(Err(format!("the cluster group failed: {reason}")));
+                        }
+                        Request::CopyAgain(reply) => {
+                            let _ = reply.send(Err(format!("the cluster group failed: {reason}")));
                         }
                         Request::Stop => return,
                         _ => {}
@@ -1615,7 +1665,13 @@ impl Driver {
         let (since, held, held_bytes) = (applied.saturating_sub(self.since), applied.saturating_sub(log_start), replica.compactable_bytes());
         let due = |image| stalled || since > keep(held, held_bytes, image);
         if !due(self.image) {
+            self.compact_retry_after = None;
+            self.compact_failures = 0;
             return;
+        }
+        if applied != self.compact_watermark {
+            self.compact_retry_after = None;
+            self.compact_failures = 0;
         }
         // Progress watermark + backoff: if compaction at this `applied` index already failed or
         // made no progress, wait out the backoff before trying again so stalled loops never spin.
@@ -1627,6 +1683,8 @@ impl Driver {
             u64::MAX
         });
         if !due(self.image) {
+            self.compact_retry_after = None;
+            self.compact_failures = 0;
             return;
         }
         match replica.compact(keep(held, held_bytes, self.image), now_ns, &waker) {
@@ -3758,6 +3816,74 @@ mod tests {
         until("all 70 learners enrolled past old 64 ceiling", || {
             Ok(g.point().1.learners.len() == members.len())
         })?;
+        Ok(())
+    }
+
+    #[test]
+    fn w27_r08_copy_again_failure_stops_permanently_without_reopen() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let server = Store::open_grouped(&dir.path().join("kiln.db"), &dir.path().join("cluster"))?;
+        set(&server, "k", "v")?;
+        server.flush_group()?;
+        let member = member_of("diverged-runner");
+        let fail_fetch = Arc::new(AtomicBool::new(false));
+        let fetch: Fetch = {
+            let server = server.clone();
+            let fail_fetch = fail_fetch.clone();
+            Arc::new(move |dest: &Path| {
+                if fail_fetch.load(Ordering::Acquire) {
+                    anyhow::bail!("simulated custody fetch outage");
+                }
+                let (s, d) = (server.clone(), dest.to_path_buf());
+                crate::rt::block_on(async move { s.copy_for_learner(d).await })
+            })
+        };
+        let replica = dir.path().join("runner").join("kiln.db");
+        let learner = Group::learner(&replica, &dir.path().join("runner").join("cluster"), member, fetch)?;
+        assert!(holds_a_copy(&replica));
+
+        // Fail the next copy_again: W27-R08 must unmark and permanently stop the learner WITHOUT
+        // attempting `recover_from_error` / `reopen()`.
+        fail_fetch.store(true, Ordering::Release);
+        assert!(learner.copy_again().is_err(), "copy_again must fail when fetch fails");
+        until("diverged learner stops permanently", || Ok(learner.stopped().is_some()))?;
+        assert!(!holds_a_copy(&replica), "failed copy_again must unmark the diverged replica");
+        assert_eq!(learner.reopens.load(Ordering::Acquire), 0, "CopyAgain failure must NOT trigger reopen recovery");
+        Ok(())
+    }
+
+    #[test]
+    fn f04_writes_during_recovery_backoff_are_preserved_in_raft_log() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let server = Store::open_grouped(&dir.path().join("kiln.db"), &dir.path().join("cluster"))?;
+        set(&server, "before", "0")?;
+        server.flush_group()?;
+        let g = server.group().context("grouped")?;
+        let applied_before = g.standing().1;
+
+        // Trigger a transient drive() failure and immediately enqueue writes while driver is
+        // entering / inside recovery backoff.
+        g.inject_drive_failures.store(1, Ordering::Release);
+        g.beat_now();
+        g.thread.unpark();
+        for i in 0..5u32 {
+            set(&server, &format!("during-{i}"), &format!("{i}"))?;
+        }
+
+        until("group reopened cleanly after transient failure", || {
+            Ok(g.inject_drive_failures.load(Ordering::Acquire) == 0 && g.reopens.load(Ordering::Acquire) >= 1 && g.is_leader())
+        })?;
+        server.flush_group()?;
+        let (seq_after, applied_after) = g.standing();
+        assert!(applied_after >= applied_before + 5, "all 5 buffered writes must be proposed and applied into Raft log (before={applied_before}, after={applied_after})");
+        assert!(seq_after >= 6, "seq must include before + 5 writes: {seq_after}");
+
+        // Confirm every write survived and is readable.
+        for i in 0..5u32 {
+            let k = format!("during-{i}");
+            let v: Option<String> = server.now(move |c| Ok(c.query_row("SELECT v FROM kv WHERE k = ?1", [&k], |r| r.get(0)).optional()?))?;
+            assert_eq!(v.as_deref(), Some(format!("{i}").as_str()));
+        }
         Ok(())
     }
 }

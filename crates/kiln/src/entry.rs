@@ -663,14 +663,7 @@ pub fn main() -> ExitCode {
         Cmd::Server | Cmd::Up | Cmd::Node(_) | Cmd::Agent(_) | Cmd::Join(_) | Cmd::Outpost(_) => true,
         _ => false,
     };
-    let log_dest = if owns_log_file {
-        cli.log_file
-            .clone()
-            .or_else(|| logging_cfg.file_path())
-            .map(|path| (path, logging_cfg.rotation().unwrap_or_default()))
-    } else {
-        None
-    };
+    let log_dest = resolve_log_dest(owns_log_file, log_piped_from_env(), cli.log_file.as_deref(), &logging_cfg);
     // `kiln workflow run` runs a server of its own in this process: its logs are the runs', and
     // the server says only what goes wrong unless asked for more. `kiln setup` says what it does
     // itself, the same way.
@@ -771,7 +764,19 @@ async fn real_main(cli: Cli) -> anyhow::Result<()> {
     match cli.cmd {
         Cmd::Server => {
             let cfg = config::Config::load(&config_path)?;
-            kiln::skills::source::sweep_orphaned_fetches(&cfg.data("skills"));
+            kiln::store::group::set_configured_max_members(cfg.cluster.max_members);
+            // Sweep old orphaned `fetch-*` temp dirs (>1h old) asynchronously after initial bind/startup
+            // so active fetches during restart/handoff are never disturbed.
+            let skills_dir = cfg.data("skills");
+            let sweep_shutdown = shutdown.clone();
+            kiln::rt::spawn(async move {
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+                if !sweep_shutdown.sleep_until(deadline).await {
+                    return;
+                }
+                let cutoff = std::time::SystemTime::now().checked_sub(std::time::Duration::from_secs(3600));
+                let _ = kiln::rt::blocking(move || kiln::skills::source::sweep_orphaned_fetches_before(&skills_dir, cutoff)).await;
+            });
             shutdown_on_signals(shutdown.clone());
             // Above what runs beside it (docs/priority.md): its own process on Windows.
             kiln::os::server_first();
@@ -949,7 +954,7 @@ async fn real_main(cli: Cli) -> anyhow::Result<()> {
             } else {
                 cfg.server.data_dir.clone()
             };
-            let log_file = cli.log_file.clone().or_else(|| cfg.logging.file_path());
+            let log_file = cli.log_file.clone().filter(|p| !p.as_os_str().is_empty()).or_else(|| cfg.logging.file_path());
             let mut args = args;
             if cli.config.is_some() {
                 args.insert(0, format!("--config={}", config_path.display()));
@@ -965,7 +970,7 @@ async fn real_main(cli: Cli) -> anyhow::Result<()> {
             if boxed(|| kiln::join::offer_instead_of_server(&config_path, &cfg)).await? {
                 return Ok(());
             }
-            let log_file = cli.log_file.clone().or_else(|| cfg.logging.file_path());
+            let log_file = cli.log_file.clone().filter(|p| !p.as_os_str().is_empty()).or_else(|| cfg.logging.file_path());
             boxed(|| supervise::run(supervise::Options { args: vec!["server".into()], state_dir: cfg.server.data_dir, exe: None, log_file, logging: cfg.logging })).await
         }
         Cmd::Setup(a) => boxed(|| kiln::setup::cli(a)).await,
@@ -1329,6 +1334,29 @@ async fn real_main(cli: Cli) -> anyhow::Result<()> {
     }
 }
 
+fn log_piped_from_env() -> bool {
+    std::env::var(supervise::LOG_PIPED_ENV).ok().is_some_and(|v| {
+        let t = v.trim();
+        !t.is_empty() && !matches!(t, "0" | "false" | "off" | "no")
+    })
+}
+
+fn resolve_log_dest(
+    owns_log_file: bool,
+    piped_to_supervisor: bool,
+    cli_log_file: Option<&std::path::Path>,
+    cfg_logging: &config::Logging,
+) -> Option<(PathBuf, kiln::log_lines::RotationConfig)> {
+    if !owns_log_file || piped_to_supervisor {
+        return None;
+    }
+    let path = cli_log_file
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(std::path::Path::to_path_buf)
+        .or_else(|| cfg_logging.file_path())?;
+    Some((path, cfg_logging.rotation().unwrap_or_default()))
+}
+
 #[cfg(test)]
 mod tests {
     use clap::Parser as _;
@@ -1380,5 +1408,16 @@ mod tests {
         assert_eq!(exe, Some(std::path::PathBuf::from("/usr/local/bin/kiln")));
         assert_eq!(args, ["agent", "--name", "mac"]);
         Ok(())
+    }
+
+    #[test]
+    fn resolve_log_dest_suppresses_child_file_when_piped_and_ignores_empty_cli_path() {
+        let cfg = crate::config::Logging { file: Some("/var/log/kiln/kiln.log".into()), ..crate::config::Logging::default() };
+        // Supervised child with KILN_LOG_PIPED=1 must NEVER open kiln.log directly even if TOML/CLI sets it.
+        assert!(super::resolve_log_dest(true, true, Some(std::path::Path::new("/var/log/kiln/kiln.log")), &cfg).is_none());
+        // Empty CLI path falls back cleanly to configured file path (and returns None if neither is set).
+        let got = super::resolve_log_dest(true, false, Some(std::path::Path::new("")), &cfg);
+        assert_eq!(got.map(|(p, _)| p), Some(std::path::PathBuf::from("/var/log/kiln/kiln.log")));
+        assert!(super::resolve_log_dest(true, false, Some(std::path::Path::new("")), &crate::config::Logging::default()).is_none());
     }
 }

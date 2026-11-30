@@ -1443,7 +1443,11 @@ launchctl bootout "$D/$L.reload""#;
     let me = format!("{label}.reload");
     let path = dir.join(format!("{me}.plist"));
     let log = dir.join("reload.log");
-    let _ = rotate_reload_log(dir, crate::log_lines::RotationConfig::default());
+    let rot = crate::config::Config::load(&crate::config::default_config_path())
+        .ok()
+        .and_then(|c| c.logging.rotation().ok())
+        .unwrap_or_default();
+    let _ = rotate_reload_log(dir, rot);
     let mut env = vec![("D", domain.to_owned()), ("L", label.to_owned()), ("P", plist.display().to_string())];
     if let Some(pid) = stop_first {
         env.push(("SUP", pid.to_string()));

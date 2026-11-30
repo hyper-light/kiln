@@ -53,6 +53,13 @@ pub const DEFAULT_MAX_FILES: usize = 7;
 /// Maximum queued lines drained in one writer batch before flushing and checking log rotation.
 const FLUSH_BATCH: usize = 64;
 
+/// Backoff after a log rotation rename failure so persistent disk/permission errors don't hammer
+/// the filesystem on every line.
+const ROTATE_RETRY_BACKOFF: Duration = if cfg!(test) { Duration::from_millis(50) } else { Duration::from_secs(5) };
+
+/// Minimum interval between stderr notices for repeated log rotation failures.
+const ROTATE_ERR_NOTICE_INTERVAL: Duration = Duration::from_secs(60);
+
 /// Rotation policy for [`RotatingFileWriter`]: rotate when `bytes_written >= max_bytes` OR
 /// `age >= max_age`, whichever comes first (only while `bytes_written > 0`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -81,6 +88,8 @@ pub struct RotatingFileWriter {
     bytes_written: u64,
     opened_mono: Instant,
     opened_wall: SystemTime,
+    rotate_retry_after: Option<Instant>,
+    last_err_notice: Option<Instant>,
 }
 
 impl RotatingFileWriter {
@@ -97,13 +106,21 @@ impl RotatingFileWriter {
         }
         let mut bytes_written = 0u64;
         let mut opened_wall = wall;
+        let mut rotate_retry_after = None;
+        let mut last_err_notice = None;
         if let Ok(meta) = std::fs::metadata(&path) {
             let len = meta.len();
             if len > 0 {
                 let started = meta.created().or_else(|_| meta.modified()).unwrap_or(wall);
                 let age = wall.duration_since(started).unwrap_or(Duration::ZERO);
                 if len >= cfg.max_bytes || age >= cfg.max_age {
-                    let _ = rotate_closed_file(&path, cfg.max_files, wall);
+                    if let Err(e) = rotate_closed_file(&path, cfg.max_files, wall) {
+                        let _ = writeln!(std::io::stderr(), "kiln: startup log rotation failed for {}: {e}", path.display());
+                        bytes_written = len;
+                        opened_wall = started;
+                        rotate_retry_after = Some(mono + ROTATE_RETRY_BACKOFF);
+                        last_err_notice = Some(mono);
+                    }
                 } else {
                     bytes_written = len;
                     opened_wall = started;
@@ -111,7 +128,7 @@ impl RotatingFileWriter {
             }
         }
         let file = OpenOptions::new().create(true).append(true).open(&path)?;
-        Ok(Self { path, cfg, file: Some(file), bytes_written, opened_mono: mono, opened_wall })
+        Ok(Self { path, cfg, file: Some(file), bytes_written, opened_mono: mono, opened_wall, rotate_retry_after, last_err_notice })
     }
 
     pub fn bytes_written(&self) -> u64 {
@@ -132,10 +149,22 @@ impl RotatingFileWriter {
         self.bytes_written > 0 && (self.bytes_written >= self.cfg.max_bytes || self.age_at(mono, wall) >= self.cfg.max_age)
     }
 
+    fn note_rotation_error(&mut self, mono: Instant, err: &std::io::Error) {
+        self.rotate_retry_after = Some(mono + ROTATE_RETRY_BACKOFF);
+        let should_warn = self.last_err_notice.is_none_or(|t| mono.saturating_duration_since(t) >= ROTATE_ERR_NOTICE_INTERVAL);
+        if should_warn {
+            self.last_err_notice = Some(mono);
+            let _ = writeln!(std::io::stderr(), "kiln: log rotation failed for {}: {err}", self.path.display());
+        }
+    }
+
     /// Rotates the active file if `bytes_written > 0` and either size or age threshold is reached.
     /// Returns `Ok(true)` if a rotation occurred.
     pub fn maybe_rotate_at(&mut self, mono: Instant, wall: SystemTime) -> std::io::Result<bool> {
         if !self.should_rotate_at(mono, wall) {
+            return Ok(false);
+        }
+        if self.rotate_retry_after.is_some_and(|until| mono < until) {
             return Ok(false);
         }
         // Flush and DROP the open handle BEFORE renaming (mandatory on Windows).
@@ -143,12 +172,19 @@ impl RotatingFileWriter {
             let _ = f.flush();
             drop(f);
         }
-        rotate_closed_file(&self.path, self.cfg.max_files, wall)?;
+        if let Err(e) = rotate_closed_file(&self.path, self.cfg.max_files, wall) {
+            self.note_rotation_error(mono, &e);
+            if let Ok(reopened) = OpenOptions::new().create(true).append(true).open(&self.path) {
+                self.file = Some(reopened);
+            }
+            return Err(e);
+        }
         let fresh = OpenOptions::new().create(true).append(true).open(&self.path)?;
         self.file = Some(fresh);
         self.bytes_written = 0;
         self.opened_mono = mono;
         self.opened_wall = wall;
+        self.rotate_retry_after = None;
         Ok(true)
     }
 
@@ -212,22 +248,34 @@ pub fn rotate_file_if_needed(path: &Path, cfg: RotationConfig) -> std::io::Resul
     Ok(true)
 }
 
+/// Allocates the next strictly monotonic rotated path `<base>.<stamp>[.<seq>]` in `parent` so
+/// rapid rotations within the same wall-clock second never reuse a pruned low sequence number.
+fn next_rotated_path(parent: &Path, base: &str, stamp: &str) -> PathBuf {
+    let prefix = format!("{base}.");
+    let mut max_seq: Option<u32> = None;
+    if let Ok(rd) = std::fs::read_dir(parent) {
+        for entry in rd.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let Some(suffix) = name.strip_prefix(&prefix) else { continue };
+            let Some((ts, seq)) = parse_rotated_suffix(suffix) else { continue };
+            if ts == stamp {
+                max_seq = Some(max_seq.map_or(seq, |m| m.max(seq)));
+            }
+        }
+    }
+    match max_seq {
+        None => parent.join(format!("{base}.{stamp}")),
+        Some(n) => parent.join(format!("{base}.{stamp}.{}", n.saturating_add(1))),
+    }
+}
+
 /// Renames closed `path` to `<path>.<YYYYMMDD-HHMMSS>[.<seq>]` and prunes oldest rotated files
 /// beyond `max_files` (`0` = keep all).
 fn rotate_closed_file(path: &Path, max_files: usize, wall: SystemTime) -> std::io::Result<PathBuf> {
     let stamp = format_utc_stamp(wall);
     let base = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "kiln.log".to_owned());
     let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
-    let mut target = parent.join(format!("{base}.{stamp}"));
-    if target.exists() {
-        for seq in 1u32..=10_000 {
-            let cand = parent.join(format!("{base}.{stamp}.{seq}"));
-            if !cand.exists() {
-                target = cand;
-                break;
-            }
-        }
-    }
+    let target = next_rotated_path(parent, &base, &stamp);
     match std::fs::rename(path, &target) {
         Ok(()) => {}
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(target),
@@ -740,5 +788,33 @@ mod tests {
         assert_eq!(def.max_files, 7, "default max_files must be 7");
         assert_eq!(format_utc_stamp(UNIX_EPOCH), "19700101-000000");
         assert_eq!(format_utc_stamp(UNIX_EPOCH + Duration::from_secs(1_700_000_000)), "20231114-221320");
+    }
+
+    #[test]
+    fn rotating_writer_same_second_monotonic_seq_keeps_newest_archives() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("kiln.log");
+        let cfg = RotationConfig { max_age: Duration::from_secs(86_400), max_bytes: 16, max_files: 2 };
+        let mono = Instant::now();
+        let wall = UNIX_EPOCH + Duration::from_secs(1_700_000_500);
+        let mut w = RotatingFileWriter::open_at(path.clone(), cfg, mono, wall)?;
+        for round in 1u32..=5 {
+            let line = format!("generation-{round:02}-payload\n");
+            w.write_at(line.as_bytes(), mono, wall)?;
+            w.flush_at(mono, wall)?;
+        }
+        let rotated = rotated_in(dir.path(), "kiln.log");
+        assert_eq!(rotated.len(), 2, "must retain only max_files=2: {rotated:?}");
+        let mut contents: Vec<String> = Vec::new();
+        for name in &rotated {
+            contents.push(std::fs::read_to_string(dir.path().join(name))?);
+        }
+        contents.sort();
+        assert_eq!(
+            contents,
+            vec!["generation-04-payload\n".to_owned(), "generation-05-payload\n".to_owned()],
+            "same-second pruning must preserve newest archives, not delete them: {rotated:?}"
+        );
+        Ok(())
     }
 }

@@ -362,8 +362,8 @@ pub fn read_with_limits(files: &[File], want: Option<&str>, fallback: &str, limi
             let items: Vec<Item> = m.strip_prefix("choose:").and_then(|j| serde_json::from_str(j).ok()).unwrap_or_default();
             return Ok(Read::Choose(items));
         }
-        // A link into a folder of a repository with a marketplace that doesn't name it: the folder.
-        Err(Refusal::NoPlugin(_)) if want.as_deref().is_some_and(|w| tree.within(w).next().is_some()) => None,
+        // A link into a folder or single file of a repository with a marketplace that doesn't name it: use that path.
+        Err(Refusal::NoPlugin(_)) if want.as_deref().is_some_and(|w| tree.within(w).next().is_some() || tree.files.contains_key(w)) => None,
         Err(e) => return Err(e),
     };
     let (root, shape, entry) = match (&picked, &want) {
@@ -770,6 +770,19 @@ mod tests {
         ];
         assert!(matches!(read_with_limits(&two, None, "pkg", tight), Err(Refusal::Bad(m)) if m.contains("file limit")));
         assert!(read_with_limits(&two, None, "pkg", Limits { max_files: 2, ..tight }).is_ok());
+        Ok(())
+    }
+
+    #[test]
+    fn w20_r01_blob_link_to_skill_md_in_marketplace_repo_reads_one_skill() -> anyhow::Result<()> {
+        let files = vec![
+            f(".claude-plugin/marketplace.json", r#"{"plugins":[{"name":"other","source":"plugins/other","description":"Other plugin"}]}"#),
+            f("skills/engineering/tdd/SKILL.md", &skill("tdd", "Test-driven development.")),
+        ];
+        let p = package(read(&files, Some("skills/engineering/tdd/SKILL.md"), "repo"))?;
+        assert_eq!(p.shape, Shape::OneSkill);
+        assert_eq!(p.name, "tdd");
+        assert_eq!(p.files.iter().map(|f| f.path.as_str()).collect::<Vec<_>>(), ["skills/tdd/SKILL.md"]);
         Ok(())
     }
 }

@@ -68,6 +68,11 @@ fn crash_log(dir: &Path, rot: crate::log_lines::RotationConfig, line: &str) {
     }
 }
 
+/// Environment sentinel set by the supervisor whenever it pipes the child's stdout/stderr into
+/// the supervisor's own [`crate::log_lines::RotatingFileWriter`]. Supervised children honor this
+/// sentinel by suppressing direct log-file opening so ONLY ONE process ever opens/rotates `kiln.log`.
+pub const LOG_PIPED_ENV: &str = "KILN_LOG_PIPED";
+
 /// Whether this supervisor pipes its child's stdout/stderr into its own live rotating log writer.
 /// False only for Linux `Takes::InPlace` (where the supervisor re-executes while the child stays
 /// alive, so closing pipe readers on `exec` would SIGPIPE the live child; there the child opens
@@ -76,11 +81,28 @@ pub fn pipes_child_logs(args: &[String]) -> bool {
     takes_upgrade(args) != Takes::InPlace
 }
 
+/// Distinct log file path for a Linux `Takes::InPlace` blue/green candidate process so retiring
+/// and candidate runners never concurrently open and rotate the exact same `kiln.log` file.
+fn candidate_log_path(path: &Path) -> PathBuf {
+    let parent = path.parent().unwrap_or_else(|| Path::new(""));
+    match (path.file_stem(), path.extension()) {
+        (Some(stem), Some(ext)) => parent.join(format!("{}.candidate.{}", stem.to_string_lossy(), ext.to_string_lossy())),
+        (Some(stem), None) => parent.join(format!("{}.candidate", stem.to_string_lossy())),
+        _ => path.with_extension("candidate.log"),
+    }
+}
+
 fn configure_child_stdio(cmd: &mut std::process::Command, log_file: Option<&Path>, pipe_logs: bool) {
     if pipe_logs {
-        cmd.stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).env_remove("KILN_LOG_FILE");
-    } else if let Some(path) = log_file {
-        cmd.env("KILN_LOG_FILE", path);
+        cmd.stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .env_remove("KILN_LOG_FILE")
+            .env(LOG_PIPED_ENV, "1");
+    } else {
+        cmd.env_remove(LOG_PIPED_ENV);
+        if let Some(path) = log_file {
+            cmd.env("KILN_LOG_FILE", path);
+        }
     }
 }
 
@@ -247,6 +269,7 @@ pub fn detach(
         .arg(&log)
         .arg("--")
         .args(args)
+        .env_remove(LOG_PIPED_ENV)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
@@ -591,7 +614,8 @@ pub async fn run(opts: Options) -> anyhow::Result<()> {
                 Ev::CandidateRespawn => {
                     if let Some((_, cmd)) = candidate_respawn.take() {
                         let mut spawn = spawn_cmd(&cmd, generation, ctl_path, &[]);
-                        configure_child_stdio(&mut spawn, opts.log_file.as_deref(), pipe_logs);
+                        let cand_log = (!pipe_logs).then(|| opts.log_file.as_deref().map(candidate_log_path)).flatten();
+                        configure_child_stdio(&mut spawn, cand_log.as_deref(), pipe_logs);
                         match ChildControl::spawn(&mut spawn) {
                             Ok((mut child, fb_control)) => {
                                 if pipe_logs {
@@ -953,7 +977,8 @@ async fn handle(
             }
             let cmd = ChildCmd { exe, args };
             let mut spawn = spawn_cmd(&cmd, generation, ctl, &env);
-            configure_child_stdio(&mut spawn, log_file, pipe_logs);
+            let cand_log = (!pipe_logs).then(|| log_file.map(candidate_log_path)).flatten();
+            configure_child_stdio(&mut spawn, cand_log.as_deref(), pipe_logs);
             match ChildControl::spawn(&mut spawn) {
                 Ok((mut child, control)) => {
                     if pipe_logs {
@@ -1287,23 +1312,32 @@ mod tests {
         for i in 0..8 {
             crash_log(dir.path(), rot, &format!("generation {i} exited unexpectedly with diagnostic payload"));
         }
-        let mut rotated = 0usize;
+        let mut archives = Vec::new();
         for e in std::fs::read_dir(dir.path())?.flatten() {
             let name = e.file_name().to_string_lossy().into_owned();
             if name.starts_with("crash.log.") {
-                rotated += 1;
+                archives.push(e.path());
             }
         }
         assert!(dir.path().join("crash.log").exists(), "active crash.log must remain present");
-        assert!((1..=2).contains(&rotated), "crash.log archives must rotate and prune to max_files=2, got {rotated}");
+        assert_eq!(archives.len(), 2, "crash.log archives must rotate and prune to max_files=2: {archives:?}");
+        let mut combined = std::fs::read_to_string(dir.path().join("crash.log"))?;
+        for a in &archives {
+            combined.push_str(&std::fs::read_to_string(a)?);
+        }
+        assert!(combined.contains("generation 7"), "newest crash generation must be preserved: {combined}");
+        assert!(combined.contains("generation 6"), "recent crash generation must be preserved: {combined}");
+        assert!(!combined.contains("generation 0"), "oldest crash generation must be pruned: {combined}");
         Ok(())
     }
 
     #[test]
-    fn pipes_child_logs_matches_upgrade_strategy() {
+    fn pipes_child_logs_and_candidate_log_path_prevent_dual_writers() {
         let args = |a: &[&str]| a.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
         assert!(pipes_child_logs(&args(&["server"])), "server supervisor always pipes child logs");
         let agent_pipes = cfg!(any(target_os = "macos", windows));
         assert_eq!(pipes_child_logs(&args(&["agent"])), agent_pipes);
+        assert_eq!(candidate_log_path(Path::new("/var/log/kiln/kiln.log")), PathBuf::from("/var/log/kiln/kiln.candidate.log"));
+        assert_eq!(candidate_log_path(Path::new("/var/log/kiln/kilnlog")), PathBuf::from("/var/log/kiln/kilnlog.candidate"));
     }
 }
