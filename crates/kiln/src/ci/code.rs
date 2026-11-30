@@ -159,14 +159,39 @@ fn in_tree(path: &str) -> Option<String> {
 }
 
 /// The entries of `dir` among the sorted `paths`, one level down, a directory's ending in `/`.
+/// Uses binary search (`partition_point`) both to locate `dir`'s prefix and to jump past nested
+/// subdirectories in $O(\log N)$ per direct child.
 pub fn entries(paths: &[String], dir: &str) -> Vec<String> {
     let Some(d) = in_tree(dir) else { return Vec::new() };
     let prefix = if d.is_empty() { String::new() } else { format!("{d}/") };
+    let mut idx = if prefix.is_empty() {
+        0
+    } else {
+        paths.partition_point(|p| p.as_str() < prefix.as_str())
+    };
     let mut out: Vec<String> = Vec::new();
-    for rest in paths.iter().filter_map(|p| p.strip_prefix(prefix.as_str())) {
-        let e = rest.split_once('/').map_or_else(|| format!("{prefix}{rest}"), |(sub, _)| format!("{prefix}{sub}/"));
-        if out.last() != Some(&e) {
-            out.push(e);
+    while let Some(p) = paths.get(idx) {
+        let Some(rest) = p.strip_prefix(prefix.as_str()) else {
+            break;
+        };
+        match rest.split_once('/') {
+            None => {
+                let e = format!("{prefix}{rest}");
+                if out.last() != Some(&e) {
+                    out.push(e);
+                }
+                idx = idx.saturating_add(1);
+            }
+            Some((sub, _)) => {
+                let sub_prefix = format!("{prefix}{sub}/");
+                if out.last() != Some(&sub_prefix) {
+                    out.push(sub_prefix.clone());
+                }
+                let skip = paths
+                    .get(idx..)
+                    .map_or(1, |tail| tail.partition_point(|s| s.starts_with(sub_prefix.as_str())).max(1));
+                idx = idx.saturating_add(skip);
+            }
         }
     }
     out

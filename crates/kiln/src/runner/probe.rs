@@ -97,19 +97,30 @@ async fn output(program: &str, args: &[&str]) -> Option<String> {
 }
 
 /// The tools a runner's facts report when they're on `PATH`: each as its fact names it, the program
-/// and the arguments that print its version.
+/// and the arguments that print its version (W13-R01, AD-3 polyglot parity).
 pub const TOOLS: &[(&str, &str, &[&str])] = &[
     ("git", "git", &["--version"]),
     ("node", "node", &["--version"]),
+    ("pnpm", "pnpm", &["--version"]),
+    ("yarn", "yarn", &["--version"]),
+    ("bun", "bun", &["--version"]),
     ("python3", "python3", &["--version"]),
+    ("uv", "uv", &["--version"]),
     ("cargo", "cargo", &["--version"]),
+    ("sccache", "sccache", &["--version"]),
     ("go", "go", &["version"]),
     ("java", "java", &["-version"]),
+    ("gradle", "gradle", &["--version"]),
+    ("mvn", "mvn", &["--version"]),
     ("dotnet", "dotnet", &["--version"]),
+    ("cmake", "cmake", &["--version"]),
+    ("meson", "meson", &["--version"]),
+    ("zig", "zig", &["version"]),
+    ("swift", "swift", &["--version"]),
+    ("mise", "mise", &["--version"]),
     ("docker", "docker", &["--version"]),
     ("docker buildx", "docker", &["buildx", "version"]),
     ("podman", "podman", &["--version"]),
-    ("shards", "shards", &["--version"]),
     ("firecracker", "firecracker", &["--version"]),
     ("kubectl", "kubectl", &["version", "--client"]),
 ];
@@ -122,10 +133,10 @@ async fn tools() -> BTreeMap<String, String> {
 
 /// The executors this runner can run legs on right now, each probed: the host always; Firecracker
 /// when its microVMs can run here (KVM, Firecracker, its guest kernel and e2fsprogs: W13-R05), with
-/// its version and kernel; Docker (or Podman) when its engine answers, with its version and whether
-/// it runs rootless. shards is reported as a tool until this runner can run legs on it. Docker
-/// isn't one on Windows: a leg in it keeps the host's paths (`C:\…`), which its Linux container
-/// has no place for (a job's own containers still run there).
+/// its version and kernel; carried Shards on Linux (`amd64`/`arm64`) when KVM + carried Shards are
+/// usable (AD-3, W29-R30); Docker (or Podman) when its engine answers, with its version and whether
+/// it runs rootless. Docker isn't one on Windows: a leg in it keeps the host's paths (`C:\…`),
+/// which its Linux container has no place for (a job's own containers still run there).
 async fn executors() -> BTreeMap<String, Executor> {
     let mut out = BTreeMap::new();
     // How each runs its legs beside what matters on the machine, and why not idle where they
@@ -138,7 +149,11 @@ async fn executors() -> BTreeMap<String, Executor> {
         // How its VMMs are confined (W13-R05): a jail of namespaces each, or none here.
         let jail = if m.jail { "namespaces" } else { "none" }.to_owned();
         let version = crate::rt::blocking(move || m.version()).await.ok().flatten();
-        out.insert("firecracker".to_owned(), Executor { version, details: [("kernel".to_owned(), kernel), ("jail".to_owned(), jail), ("priority".to_owned(), priority)].into() });
+        out.insert("firecracker".to_owned(), Executor { version, details: [("kernel".to_owned(), kernel), ("jail".to_owned(), jail), ("priority".to_owned(), priority.clone())].into() });
+    }
+    #[cfg(target_os = "linux")]
+    if let Ok(Some(shards_exec)) = crate::rt::blocking(move || super::shards_ci::executor_fact(priority)).await {
+        out.insert("shards".to_owned(), shards_exec);
     }
     if cfg!(windows) {
         return out;
@@ -734,6 +749,33 @@ mod tests {
         assert_eq!(io_full(""), None);
         if cfg!(target_os = "linux") && std::path::Path::new("/proc/pressure/io").exists() {
             assert!(io_pressure().is_some_and(|p| (0.0..=100.0).contains(&p)), "{:?}", io_pressure());
+        }
+    }
+
+    /// AD-3: runner `TOOLS` probe includes modern polyglot tools and parses each tool's version.
+    #[test]
+    fn ad3_polyglot_tools_probed_and_parsed() {
+        let required = ["pnpm", "yarn", "bun", "uv", "cmake", "meson", "zig", "gradle", "mvn", "swift", "mise", "sccache"];
+        for tool in required {
+            assert!(TOOLS.iter().any(|(name, _, _)| *name == tool), "TOOLS missing polyglot tool `{tool}`");
+        }
+        assert!(!TOOLS.iter().any(|(name, _, _)| *name == "shards"), "carried Shards belongs in executors[\"shards\"], not external PATH TOOLS");
+        let samples = [
+            ("9.12.0\n", Some("9.12.0")),
+            ("4.5.0\n", Some("4.5.0")),
+            ("1.1.34\n", Some("1.1.34")),
+            ("uv 0.5.1 (abc1234 2024-11-12)", Some("0.5.1")),
+            ("cmake version 3.30.5\n", Some("3.30.5")),
+            ("1.6.0\n", Some("1.6.0")),
+            ("0.13.0\n", Some("0.13.0")),
+            ("------------------------------------------------------------\nGradle 8.10.2\n", Some("8.10.2")),
+            ("Apache Maven 3.9.9 (8e8579a8e76da9a9791171968b5f5b8c169c421c)", Some("3.9.9")),
+            ("Apple Swift version 6.0.2 (swiftlang-6.0.2)", Some("6.0.2")),
+            ("2024.11.5 macos-arm64 (2024-11-15)", Some("2024.11.5")),
+            ("sccache 0.8.2\n", Some("0.8.2")),
+        ];
+        for (text, want) in samples {
+            assert_eq!(version_in(text).as_deref(), want, "{text}");
         }
     }
 }

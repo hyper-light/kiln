@@ -60,6 +60,8 @@ enum Run<'a> {
     Container { cli: super::docker::Cli, image: String, entrypoint: Option<String>, args: Vec<String> },
     /// A Firecracker action's call (W29-R29): a microVM of its own, booted by this kiln.
     MicroVm(Box<MicroVmCall>),
+    /// A carried Shards action's call (AD-3, W29-R30): a Shards microVM with Slates virtio-fs.
+    ShardsMicroVm(Box<ShardsCall>),
 }
 
 /// What a Firecracker action's call boots and runs (W29-R29): its image, its entrypoint and
@@ -68,6 +70,19 @@ enum Run<'a> {
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 struct MicroVmCall {
     image: String,
+    entrypoint: Option<String>,
+    args: Vec<String>,
+    cpus: Option<u32>,
+    memory: Option<u64>,
+    egress: Vec<String>,
+}
+
+/// What a carried Shards action's call boots and runs (AD-3, W29-R30): its OCI/Shards image or
+/// Agentfile, entrypoint/member, arguments, microVM size, and default-deny egress hosts.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+struct ShardsCall {
+    image: Option<String>,
+    agentfile: Option<PathBuf>,
     entrypoint: Option<String>,
     args: Vec<String>,
     cpus: Option<u32>,
@@ -2829,9 +2844,9 @@ impl Leg {
     #[allow(clippy::disallowed_methods)] // (e) a step's output flushed every 100 ms, picked
     async fn exec(&self, st: &mut State, idx: u32, what: Run<'_>, wd: &Path, mut env: BTreeMap<String, String>, deadline: Instant) -> anyhow::Result<Ran> {
         let id = crate::util::new_id();
-        let in_job = st.containers.as_ref().and_then(|c| c.job.as_ref()).is_some() && !matches!(what, Run::Container { .. } | Run::MicroVm(_));
+        let in_job = st.containers.as_ref().and_then(|c| c.job.as_ref()).is_some() && !matches!(what, Run::Container { .. } | Run::MicroVm(_) | Run::ShardsMicroVm(_));
         // A test build's OOM killer (W22-AC04): a step on the host, killed so long after it starts.
-        let on_host = st.containers.as_ref().and_then(|c| c.job.as_ref()).is_none() && !matches!(what, Run::Container { .. } | Run::MicroVm(_));
+        let on_host = st.containers.as_ref().and_then(|c| c.job.as_ref()).is_none() && !matches!(what, Run::Container { .. } | Run::MicroVm(_) | Run::ShardsMicroVm(_));
         let oom_after = super::chaos::for_leg(self.a.attempt).and_then(|c| c.oom_after).filter(|_| on_host);
         let (file, body, shell) = match &what {
             Run::Script { script, shell } => {
@@ -2844,7 +2859,7 @@ impl Leg {
                 let (ext, body) = script_file(shell, script);
                 (Some(st.layout.temp.join(format!("{id}{ext}"))), body, shell)
             }
-            Run::Program { .. } | Run::Container { .. } | Run::MicroVm(_) => (None, String::new(), None),
+            Run::Program { .. } | Run::Container { .. } | Run::MicroVm(_) | Run::ShardsMicroVm(_) => (None, String::new(), None),
         };
         let files: Vec<(&str, PathBuf)> = ["GITHUB_ENV", "GITHUB_OUTPUT", "GITHUB_PATH", "GITHUB_STATE", "GITHUB_STEP_SUMMARY", "KILN_OUTPUT_JSON", "KILN_RUN_ENV", "KILN_METRICS"]
             .iter()
@@ -2893,6 +2908,7 @@ impl Leg {
         env.insert("PATH".into(), path);
         let mut container_run: Option<(super::docker::Cli, String, Option<String>, Vec<String>)> = None;
         let mut microvm_run: Option<Box<MicroVmCall>> = None;
+        let mut shards_run: Option<Box<ShardsCall>> = None;
         let (prog, args) = match (what, &file) {
             (Run::Script { .. }, Some(f)) => shell_command(shell, f).map_err(|e| anyhow::anyhow!(e))?,
             (Run::Program { prog, args }, _) => (prog, args),
@@ -2904,8 +2920,17 @@ impl Leg {
                 microvm_run = Some(call);
                 (String::new(), Vec::new())
             }
+            (Run::ShardsMicroVm(call), _) => {
+                shards_run = Some(call);
+                (String::new(), Vec::new())
+            }
             (Run::Script { .. }, None) => anyhow::bail!("no script"),
         };
+        let mut r = Reading { proc: Processor::new(st.allow_unsecure), line: Vec::new(), set_output: BTreeMap::new(), matchers: st.matchers.step(), failed: false, enospc: false };
+        let mut end: Option<End> = None;
+        if let Some(call) = shards_run {
+            end = Some(self.run_shards_in_process(st, idx, *call, &env, deadline, &mut r).await?);
+        } else {
         let job_container = if in_job { st.containers.as_ref().and_then(|c| c.job.as_ref().map(|j| (c.cli.clone(), j.clone()))) } else { None };
         let mut in_container: Option<InContainer> = None;
         let mut cmd = if let Some((cli, image, entrypoint, args)) = container_run {
@@ -2980,9 +3005,7 @@ impl Leg {
         }
         let _pinned = super::cpus::Step::new(&self.a.job_id, running.pgid);
         let mut oom_at = oom_after.map(|d| Instant::now() + d);
-        let mut r = Reading { proc: Processor::new(st.allow_unsecure), line: Vec::new(), set_output: BTreeMap::new(), matchers: st.matchers.step(), failed: false, enospc: false };
         let mut flush = Interval::new(Duration::from_millis(100));
-        let mut end: Option<End> = None;
         let mut output_done = false;
         // A background step's `cancel:` (W06-R17).
         let stop = st.stop.clone();
@@ -3080,6 +3103,7 @@ impl Leg {
                     running.kill_group();
                 }
             }
+        }
         }
         // A last line without its newline is a line still.
         if !r.line.is_empty() {
@@ -4921,8 +4945,64 @@ impl Leg {
                 let call = MicroVmCall { image, entrypoint: action.runs.entrypoint.clone(), args, cpus: action.runs.cpus, memory: action.runs.memory, egress: action.runs.egress.clone() };
                 self.exec(st, idx, Run::MicroVm(Box::new(call)), wd, aenv, deadline).await
             }
-            // W29-R30: until Hex's shards executor is there, no runner runs one.
-            "shards" => anyhow::bail!("KCI4034: `{uses}` is a Shards action, and no machine runs shards microVMs yet (docs/ci.md W29-R30)"),
+            "shards" => {
+                // Carried Shards CI microVM action (AD-3, W29-R30): runs in-process inside kiln's
+                // carried Shards microVM on Linux (amd64/arm64) with Slates CoW workspace over
+                // virtio-fs. Enforces `dependency_locks` across ALL `runs.image` forms and refuses
+                // unlocked local `Agentfile` builds when dependency locks are active.
+                let image = match action.runs.image.clone().filter(|i| !i.trim().is_empty()) {
+                    Some(img) => {
+                        if let Some(locks) = &self.a.dependency_locks {
+                            let (prefix, bare) = if let Some(rest) = img.strip_prefix("docker://") {
+                                ("docker://", rest)
+                            } else if let Some(rest) = img.strip_prefix("shards://") {
+                                ("shards://", rest)
+                            } else {
+                                ("", img.as_str())
+                            };
+                            let pinned = locks.image(bare).map_err(anyhow::Error::msg)?;
+                            Some(format!("{prefix}{pinned}"))
+                        } else {
+                            Some(img)
+                        }
+                    }
+                    None => None,
+                };
+                let agentfile = if image.is_none() {
+                    let candidate = loc.dir.join("Agentfile");
+                    if candidate.is_file() {
+                        anyhow::ensure!(
+                            self.a.dependency_locks.is_none(),
+                            "`{uses}` builds a local Agentfile, which is refused under dependency_locks (pin `runs.image` by digest instead)"
+                        );
+                        Some(candidate)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                anyhow::ensure!(
+                    image.is_some() || agentfile.is_some(),
+                    "`{uses}` is a Shards action and needs `runs.image` or an `Agentfile` in its action directory"
+                );
+                let saved = st.base.clone();
+                st.base.retain(|(k, _)| *k != "inputs");
+                st.base.push(("inputs", str_map(&inputs)));
+                let args: Result<Vec<String>, String> = action.runs.args.iter().map(|t| st.render(t, Site::StepWith, "runs.args")).collect();
+                st.base = saved;
+                let args = args.map_err(anyhow::Error::msg)?;
+                let call = ShardsCall {
+                    image,
+                    agentfile,
+                    entrypoint: action.runs.entrypoint.clone(),
+                    args,
+                    cpus: action.runs.cpus,
+                    memory: action.runs.memory,
+                    egress: action.runs.egress.clone(),
+                };
+                self.exec(st, idx, Run::ShardsMicroVm(Box::new(call)), wd, aenv, deadline).await
+            }
             other => anyhow::bail!("`runs.using: {other}` is no kind of action this runner knows"),
         }
     }
@@ -4982,6 +5062,143 @@ impl Leg {
     #[cfg(not(target_os = "linux"))]
     fn microvm_command(&self, _: &State, _: &str, _: MicroVmCall, _: &BTreeMap<String, String>, _: Instant) -> anyhow::Result<Command> {
         anyhow::bail!("KCI4033: Firecracker actions run on Linux runners with KVM (docs/ci.md W29-R29)")
+    }
+
+    /// Executes a carried Shards CI microVM call **in-process** through the runner's already-held
+    /// `crate::sandbox::microvm()` (AD-3, W29-R30): streams stdout/stderr live into `r` without
+    /// unbounded memory buffering, respects step cancellation / lease-kill / deadline (failing
+    /// immediately if `deadline` has already expired instead of turning 0 into 300s), and lands or
+    /// discards ephemeral Slates CoW overlays cleanly via [`super::shards_ci::ActiveCall::finish`].
+    #[allow(clippy::disallowed_methods)] // live 100 ms log flush interval, matching `exec`
+    async fn run_shards_in_process(
+        &self,
+        st: &mut State,
+        idx: u32,
+        call: ShardsCall,
+        env: &BTreeMap<String, String>,
+        deadline: Instant,
+        r: &mut Reading,
+    ) -> anyhow::Result<End> {
+        use kiln_seams::sandbox::{Exit, Output};
+
+        let now = Instant::now();
+        let eff = super::freeze::effective(&self.a.job_id, deadline);
+        if now >= eff {
+            return Ok(End::TimedOut);
+        }
+        let remaining_secs = eff.saturating_duration_since(now).as_secs().max(1);
+        let l = &st.layout;
+        let map = super::docker::PathMap::new(vec![
+            (l.workspace.clone(), super::shards_ci::GUEST_WORKSPACE.into()),
+            (l.temp.join("_github_home"), super::shards_ci::GUEST_HOME.into()),
+            (l.temp.join("_github_workflow"), super::shards_ci::GUEST_WORKFLOW.into()),
+            (l.commands.clone(), super::shards_ci::GUEST_FILE_COMMANDS.into()),
+            (l.temp.clone(), super::shards_ci::GUEST_RUNNER_TEMP.into()),
+        ]);
+        let mut inner = map.translate_env(env);
+        inner.remove("PATH");
+        inner.insert("HOME".into(), super::shards_ci::GUEST_HOME.into());
+        inner.insert("GITHUB_WORKSPACE".into(), super::shards_ci::GUEST_WORKSPACE.into());
+        let rt = &self.a.runtime;
+        let kiln = [rt.results_url.as_str(), rt.cache_url.as_str(), rt.facade_url.as_str(), rt.api_url.as_str(), rt.graphql_url.as_str()]
+            .into_iter()
+            .chain(rt.id_token_url.as_deref())
+            .filter(|u| !u.is_empty())
+            .map(str::to_owned)
+            .collect();
+        let spec = super::shards_ci::CallSpec {
+            image: call.image,
+            agentfile: call.agentfile,
+            entrypoint: call.entrypoint,
+            args: call.args,
+            env: inner.into_iter().collect(),
+            workspace: l.workspace.clone(),
+            slates_volume: None,
+            temp: l.temp.clone(),
+            commands: l.commands.clone(),
+            cow_mounts: Vec::new(),
+            cpus: call.cpus,
+            memory: call.memory,
+            egress: call.egress,
+            kiln,
+            state_dir: PathBuf::new(),
+            timeout_secs: remaining_secs,
+        };
+        let active = super::shards_ci::start_in_process(spec).await?;
+        let mut flush = Interval::new(Duration::from_millis(100));
+        let stop = st.stop.clone();
+        let stopped = async {
+            match &stop {
+                Some(s) => s.cancelled().await,
+                None => futures::future::pending().await,
+            }
+        }
+        .fuse();
+        futures::pin_mut!(stopped);
+
+        enum Ev {
+            Out(Option<Output>),
+            Flush,
+            Cancel,
+            Kill,
+            Stop,
+            Deadline,
+        }
+
+        // Keep a single `next_out` future across loop iterations: `HexRun::next()` is NOT
+        // cancellation-safe (dropping it on a 100 ms flush tick after it consumes `Said::Ended`
+        // loses the real exit status). Only advance `next_out` after yielding Stdout/Stderr, and
+        // drain `(&mut next_out).await` first on cancel/kill/stop/deadline.
+        let mut next_out = active.run.next().fuse();
+        let end = loop {
+            let cleanup = st.cleanup;
+            let cancelled = std::pin::pin!(async {
+                if cleanup {
+                    futures::future::pending::<()>().await;
+                }
+                self.cancel.cancelled().await;
+            });
+            let killed = std::pin::pin!(self.kill.cancelled());
+            let ev = futures::select_biased! {
+                out = &mut next_out => Ev::Out(out),
+                () = killed.fuse() => Ev::Kill,
+                () = cancelled.fuse() => Ev::Cancel,
+                () = stopped => Ev::Stop,
+                () = crate::rt::sleep_until(super::freeze::effective(&self.a.job_id, deadline)).fuse() => Ev::Deadline,
+                () = flush.tick().fuse() => Ev::Flush,
+            };
+            match ev {
+                Ev::Out(Some(Output::Stdout(b) | Output::Stderr(b))) => {
+                    self.feed(st, idx, r, &b).await;
+                    next_out = active.run.next().fuse();
+                }
+                Ev::Out(Some(Output::Exited(Exit::Code(c)))) => break End::Exit(Some(c)),
+                Ev::Out(Some(Output::Exited(Exit::Killed | Exit::OverLimit(_)))) => break End::Exit(Some(137)),
+                Ev::Out(None) => break End::Exit(None),
+                Ev::Flush => self.partial(st, idx, r).await,
+                Ev::Deadline if Instant::now() < super::freeze::effective(&self.a.job_id, deadline) => {}
+                e @ (Ev::Cancel | Ev::Kill | Ev::Stop | Ev::Deadline) => {
+                    active.run.kill();
+                    let _ = crate::rt::timeout(super::shards_ci::KILL_DRAIN_TIMEOUT, async {
+                        let mut cur = (&mut next_out).await;
+                        while let Some(out) = cur {
+                            match out {
+                                Output::Stdout(b) | Output::Stderr(b) => self.feed(st, idx, r, &b).await,
+                                Output::Exited(_) => break,
+                            }
+                            cur = active.run.next().await;
+                        }
+                    })
+                    .await;
+                    break if matches!(e, Ev::Deadline) { End::TimedOut } else { End::Cancelled };
+                }
+            }
+        };
+        drop(next_out);
+
+        let land = matches!(end, End::Exit(Some(0)));
+        active.finish(land).await?;
+        Ok(end)
     }
 
     /// A composite action (W07-R07): its steps run in this leg, with their own `inputs` and

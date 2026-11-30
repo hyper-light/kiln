@@ -122,6 +122,30 @@ impl GitIgnoreSet {
         false
     }
 
+    /// Returns true if directory `dir` (normalized with `\` -> `/` and leading `./` stripped) or
+    /// any of its ancestor directories is ignored when evaluated with directory semantics
+    /// (`is_dir = true`). Safe for tree-walk pruning with allowlists (`*` + `!ui/`) and
+    /// children-only rules (`dir/**` + `!dir/keep/`).
+    pub fn is_dir_ignored(&self, dir: &str) -> bool {
+        if self.rules.is_empty() {
+            return false;
+        }
+        let Some(norm) = normalize_path(dir) else {
+            return false;
+        };
+        let mut prefix = String::new();
+        for seg in norm.split('/').filter(|s| !s.is_empty()) {
+            if !prefix.is_empty() {
+                prefix.push('/');
+            }
+            prefix.push_str(seg);
+            if self.matches_path(&prefix, true) {
+                return true;
+            }
+        }
+        false
+    }
+
     fn matches_path(&self, path: &str, is_dir: bool) -> bool {
         let mut ignored = false;
         for rule in &self.rules {
@@ -394,4 +418,32 @@ fn match_class(p: &[char], i: usize, c: char) -> Option<(bool, usize)> {
         }
     }
     Some((hit != negated, k + 1 - i))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use super::*;
+
+    #[test]
+    fn ad3_is_dir_ignored_preserves_allowlists_and_children_only_negations() {
+        let mut contents = BTreeMap::new();
+        contents.insert(".gitignore".to_owned(), "*\n!ui/\n!ui/package.json\n".to_owned());
+        let snap = Snapshot::new(Vec::<String>::new(), contents);
+        let ignore = GitIgnoreSet::from_snapshot(&snap);
+        assert!(!ignore.is_dir_ignored("ui"), "* + !ui/ must not prune ui/");
+        assert!(ignore.is_dir_ignored("other"), "* must prune un-negated dir other/");
+        assert!(!ignore.is_ignored("ui/package.json"));
+        assert!(ignore.is_ignored("ui/ignored.txt"));
+
+        let mut contents2 = BTreeMap::new();
+        contents2.insert(".gitignore".to_owned(), "dir/**\n!dir/keep/\n!dir/keep/Cargo.toml\n".to_owned());
+        let snap2 = Snapshot::new(Vec::<String>::new(), contents2);
+        let ignore2 = GitIgnoreSet::from_snapshot(&snap2);
+        assert!(!ignore2.is_dir_ignored("dir"), "dir/** must not prune dir/ itself");
+        assert!(!ignore2.is_dir_ignored("dir/keep"), "!dir/keep/ must not prune dir/keep/");
+        assert!(ignore2.is_dir_ignored("dir/drop"), "dir/** must prune dir/drop/");
+        assert!(!ignore2.is_ignored("dir/keep/Cargo.toml"));
+    }
 }

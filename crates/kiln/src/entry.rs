@@ -128,6 +128,9 @@ enum Cmd {
         #[arg(required = true)]
         files: Vec<PathBuf>,
     },
+    /// Inspect multi-root polyglot detection, affected graph, cache keys, CoW volumes, and 5-target
+    /// execution matrix (`kiln plan --explain`, AD-3).
+    Plan(kiln::ci::cli::PlanArgs),
     /// Print the default configuration.
     DefaultConfig,
     /// Show server health and queue state.
@@ -574,6 +577,12 @@ pub fn main() -> ExitCode {
     if std::env::args().nth(1).as_deref() == Some(kiln::runner::firecracker::CALL_ARG) {
         return kiln::runner::firecracker::call_main(std::env::args_os().nth(2));
     }
+    // A carried Shards CI microVM action's call (AD-3, W29-R30): boots the carried Shards microVM
+    // with Slates CoW workspace over virtio-fs and exits with its status code.
+    #[cfg(target_os = "linux")]
+    if std::env::args().nth(1).as_deref() == Some(kiln::runner::shards_ci::CALL_ARG) {
+        return kiln::runner::shards_ci::call_main(std::env::args_os().nth(2));
+    }
     // Slates' anchor and daemon (docs/agentic.md, W1): kiln carries Slates as a library and is its
     // own Slates executable, so an instance's processes are this binary in Slates' roles
     // (`kiln slates-role --instance <name> anchor`), run by Slates' own main and runtime.
@@ -647,6 +656,19 @@ pub fn main() -> ExitCode {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => {
                 eprintln!("kiln gocacheprog: {e:#}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+    // `kiln plan [--json]` writes pure structured output on stdout (AD-3): dispatch before
+    // `init_tracing` so logs never pollute stdout, and it needs no async runtime.
+    if let Cmd::Plan(a) = &cli.cmd {
+        let mut args = a.clone();
+        args.json |= cli.json;
+        return match kiln::ci::cli::plan(args) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("kiln plan: {e:#}");
                 ExitCode::FAILURE
             }
         };
@@ -1092,6 +1114,10 @@ async fn real_main(cli: Cli) -> anyhow::Result<()> {
             }
             Ok(())
         }
+        Cmd::Plan(mut a) => {
+            a.json |= cli.json;
+            kiln::ci::cli::plan(a)
+        }
         Cmd::DefaultConfig => {
             out(&config::Config::render_default());
             Ok(())
@@ -1433,5 +1459,29 @@ mod tests {
         let got = super::resolve_log_dest(true, false, Some(std::path::Path::new("")), &cfg);
         assert_eq!(got.map(|(p, _)| p), Some(std::path::PathBuf::from("/var/log/kiln/kiln.log")));
         assert!(super::resolve_log_dest(true, false, Some(std::path::Path::new("")), &crate::config::Logging::default()).is_none());
+    }
+
+    #[test]
+    fn ad3_plan_subcommand_parses_flags() -> anyhow::Result<()> {
+        let cli = super::Cli::try_parse_from([
+            "kiln",
+            "plan",
+            "--path",
+            "/repo",
+            "--target",
+            "linux/amd64",
+            "--target",
+            "darwin/arm64",
+            "--changed",
+            "ui/pnpm-lock.yaml",
+            "--explain",
+            "--json",
+        ])?;
+        let super::Cmd::Plan(a) = cli.cmd else { anyhow::bail!("expected Cmd::Plan") };
+        assert_eq!(a.path, std::path::PathBuf::from("/repo"));
+        assert_eq!(a.targets, vec!["linux/amd64", "darwin/arm64"]);
+        assert_eq!(a.changed, vec!["ui/pnpm-lock.yaml"]);
+        assert!(a.explain && a.json);
+        Ok(())
     }
 }

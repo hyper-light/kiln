@@ -1974,3 +1974,497 @@ mod repo_tests {
         assert_eq!(repo_name_of("https://github.com/app"), None);
     }
 }
+
+/// `kiln plan`: deterministic multi-root polyglot build plan and explainability (AD-3).
+#[derive(clap::Args, Debug, Clone)]
+pub struct PlanArgs {
+    /// Repository directory to inspect (default: current directory).
+    #[arg(long, default_value = ".")]
+    pub path: PathBuf,
+    /// Target OS/arch platform(s) (repeatable or comma-separated; defaults to all 5 supported
+    /// targets: linux/amd64, linux/arm64, darwin/arm64, windows/amd64, windows/arm64;
+    /// explicitly rejects darwin/amd64).
+    #[arg(long = "target", value_delimiter = ',')]
+    pub targets: Vec<String>,
+    /// Changed repository-relative file path(s) for affected-graph analysis (repeatable).
+    #[arg(long = "changed", value_delimiter = ',')]
+    pub changed: Vec<String>,
+    /// Print detailed explainability (cache keys, CoW volumes, why-changed, pruned entries,
+    /// 5-target matrix).
+    #[arg(long)]
+    pub explain: bool,
+    /// Print machine-readable JSON output.
+    #[arg(long)]
+    pub json: bool,
+    /// Include synthesized `.kiln/ci.yaml` workflow text.
+    #[arg(long)]
+    pub yaml: bool,
+    /// Maximum directory scan depth from repository root (default: 8).
+    #[arg(long, default_value_t = kiln_ci::polyglot::DEFAULT_MAX_DEPTH)]
+    pub max_depth: usize,
+}
+
+/// Per-subproject why-changed explanation for `kiln plan --explain`.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct AffectedNode {
+    pub id: String,
+    pub root_dir: String,
+    pub affected: bool,
+    pub matched_files: Vec<String>,
+    pub cache_key: String,
+    pub toolchain_digest: String,
+    pub why: Vec<String>,
+}
+
+/// Serializable `work::ops::CowBinding` summary shown by `kiln plan --explain`.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct CowVolumeBindingReport {
+    pub subproject: String,
+    pub target: String,
+    pub cache_id: String,
+    pub mount_path: String,
+    pub lane: String,
+    pub toolchain_digest: String,
+    pub policy: String,
+    pub key_digest: String,
+}
+
+/// Full structured report produced by `kiln plan`.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct PlanReport {
+    pub root: String,
+    pub targets: Vec<String>,
+    pub unsupported_targets: Vec<String>,
+    pub changed_files: Vec<String>,
+    pub affected_subprojects: Vec<String>,
+    pub affected_packages: std::collections::BTreeMap<String, Vec<String>>,
+    pub why_changed: Vec<AffectedNode>,
+    pub cow_bindings: Vec<CowVolumeBindingReport>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub truncated: bool,
+    pub plan: kiln_ci::polyglot::DetectedPlan,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub yaml: Option<String>,
+}
+
+/// Maximum file size read while scanning a local directory for manifests / `.gitignore` (4 MiB).
+const PLAN_MAX_FILE_BYTES: u64 = 4 << 20;
+
+/// Normalizes a `--changed` path (`\` -> `/`, leading `./` stripped).
+fn normalize_changed_path(raw: &str) -> Option<String> {
+    let replaced = raw.trim().replace('\\', "/");
+    let mut trimmed = replaced.as_str();
+    while let Some(rest) = trimmed.strip_prefix("./") {
+        trimmed = rest;
+    }
+    let trimmed = trimmed.trim_start_matches('/');
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+}
+
+/// Scans a local repository directory into a bounded-depth, `.gitignore`-filtered
+/// [`kiln_ci::polyglot::Snapshot`] (zero symlinks followed, zero arbitrary tiny caps).
+/// Returns `(snapshot, truncated)` where `truncated` indicates [`super::load::MAX_SNAPSHOT_ENTRIES`]
+/// was reached. Unreadable nested subdirectories (`depth > 0`) are skipped gracefully; an
+/// unreadable root (`depth == 0`) fails with context.
+fn snapshot_from_dir(root: &std::path::Path, max_depth: usize) -> Result<(kiln_ci::polyglot::Snapshot, bool)> {
+    use std::collections::{BTreeMap, VecDeque};
+    use kiln_ci::polyglot::{DEFAULT_SKIP_DIRS, GitIgnoreSet, Snapshot, VENDOR_DIRS};
+
+    anyhow::ensure!(root.exists(), "`{}` does not exist", root.display());
+    anyhow::ensure!(root.is_dir(), "`{}` is not a directory", root.display());
+
+    let mut paths: Vec<String> = Vec::new();
+    let mut contents: BTreeMap<String, String> = BTreeMap::new();
+    let mut gitignores: BTreeMap<String, String> = BTreeMap::new();
+    let mut ignore = GitIgnoreSet::default();
+    let mut queue: VecDeque<(PathBuf, String, usize)> = VecDeque::new();
+    queue.push_back((root.to_path_buf(), String::new(), 0));
+    let mut seen_entries = 0usize;
+    let mut truncated = false;
+
+    while let Some((abs_dir, rel_dir, depth)) = queue.pop_front() {
+        let dir_iter = match std::fs::read_dir(&abs_dir) {
+            Ok(iter) => iter,
+            Err(e) if depth == 0 => {
+                return Err(e).with_context(|| format!("reading directory `{}`", abs_dir.display()));
+            }
+            Err(_) => continue,
+        };
+        let mut entries: Vec<std::fs::DirEntry> = dir_iter.filter_map(std::result::Result::ok).collect();
+        entries.sort_by_key(std::fs::DirEntry::file_name);
+
+        let mut subdirs: Vec<(PathBuf, String)> = Vec::new();
+        let mut ignore_dirty = false;
+
+        for entry in entries {
+            if seen_entries >= super::load::MAX_SNAPSHOT_ENTRIES {
+                truncated = true;
+                break;
+            }
+            seen_entries = seen_entries.saturating_add(1);
+            let Ok(ft) = entry.file_type() else { continue };
+            if ft.is_symlink() {
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.is_empty() {
+                continue;
+            }
+            let rel = if rel_dir.is_empty() { name.clone() } else { format!("{rel_dir}/{name}") };
+            if ft.is_dir() {
+                if DEFAULT_SKIP_DIRS.contains(&name.as_str()) || VENDOR_DIRS.contains(&name.as_str()) {
+                    continue;
+                }
+                if depth < max_depth {
+                    subdirs.push((entry.path(), rel));
+                }
+            } else if ft.is_file() {
+                if super::load::is_polyglot_content_file(&rel)
+                    && let Ok(meta) = entry.metadata()
+                    && meta.len() <= PLAN_MAX_FILE_BYTES
+                    && let Ok(text) = std::fs::read_to_string(entry.path())
+                {
+                    if name == ".gitignore" {
+                        gitignores.insert(rel.clone(), text.clone());
+                        ignore_dirty = true;
+                    }
+                    contents.insert(rel.clone(), text);
+                }
+                paths.push(rel);
+            }
+        }
+        if ignore_dirty {
+            ignore = GitIgnoreSet::from_snapshot(&Snapshot::new(Vec::<String>::new(), gitignores.clone()));
+        }
+        for (abs_sub, rel_sub) in subdirs {
+            if !ignore.is_dir_ignored(&rel_sub) {
+                queue.push_back((abs_sub, rel_sub, depth.saturating_add(1)));
+            }
+        }
+        if seen_entries >= super::load::MAX_SNAPSHOT_ENTRIES {
+            truncated = true;
+            break;
+        }
+    }
+    Ok((Snapshot::new(paths, contents), truncated))
+}
+
+/// Computes the deterministic [`PlanReport`] for `args`, rejecting Intel macOS (`darwin/amd64`)
+/// with a clear typed diagnostic (AD-3).
+pub fn plan_report(args: &PlanArgs) -> Result<PlanReport> {
+    use std::collections::BTreeMap;
+    use kiln_ci::polyglot::{self, DetectOptions, GitIgnoreSet};
+    use kiln_ci::work::graph::{self, Ecosystem as GraphEcosystem};
+
+    let mut options = if args.targets.is_empty() {
+        DetectOptions::default()
+    } else {
+        let refs: Vec<&str> = args.targets.iter().map(String::as_str).collect();
+        DetectOptions::with_target_strings(&refs).map_err(|e| anyhow::anyhow!("{e}"))?
+    };
+    options.max_depth = args.max_depth;
+
+    let (snapshot, truncated) = snapshot_from_dir(&args.path, args.max_depth)?;
+    let plan = polyglot::detect(&snapshot, &options).map_err(|e| anyhow::anyhow!("{e}"))?;
+
+    let ignore = GitIgnoreSet::from_snapshot(&snapshot);
+    let all_paths: Vec<String> = snapshot.paths().filter(|p| !ignore.is_ignored(p)).map(str::to_owned).collect();
+    let pkg_graph = graph::read(&|p| snapshot.file(p).map(str::to_owned), &all_paths);
+
+    let changed: Vec<String> = args.changed.iter().filter_map(|p| normalize_changed_path(p)).collect();
+
+    let mut affected_packages: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for eco in [GraphEcosystem::Cargo, GraphEcosystem::Npm, GraphEcosystem::Uv, GraphEcosystem::Go] {
+        let names: Vec<String> = if changed.is_empty() {
+            pkg_graph.of(eco).filter(|p| p.member).map(|p| p.name.clone()).collect()
+        } else {
+            graph::affected(&pkg_graph, eco, &changed).into_iter().collect()
+        };
+        if !names.is_empty() {
+            affected_packages.insert(eco.name().to_owned(), names);
+        }
+    }
+
+    let affected_set = if changed.is_empty() {
+        plan.subprojects.iter().map(|s| s.id.clone()).collect::<std::collections::BTreeSet<_>>()
+    } else {
+        plan.affected_subprojects(&changed)
+    };
+
+    let mut why_changed = Vec::with_capacity(plan.subprojects.len());
+    for sub in &plan.subprojects {
+        let is_affected = affected_set.contains(&sub.id);
+        let mut matched_files = Vec::new();
+        let mut why = Vec::new();
+        if changed.is_empty() {
+            why.push("no --changed filter specified; full build scope".to_owned());
+        } else {
+            for f in &changed {
+                let single = plan.affected_subprojects(std::slice::from_ref(f));
+                if single.contains(&sub.id) {
+                    matched_files.push(f.clone());
+                }
+            }
+            if is_affected {
+                why.push(format!("affected by changed file(s): {}", matched_files.join(", ")));
+            } else {
+                why.push("unaffected by changed files (isolated by input_globs)".to_owned());
+            }
+        }
+        why.extend(sub.reasons.iter().cloned());
+        why_changed.push(AffectedNode {
+            id: sub.id.clone(),
+            root_dir: if sub.root_dir.is_empty() { ".".to_owned() } else { sub.root_dir.clone() },
+            affected: is_affected,
+            matched_files,
+            cache_key: sub.cache_key.clone(),
+            toolchain_digest: sub.toolchain_digest.clone(),
+            why,
+        });
+    }
+
+    let repo_label = args
+        .path
+        .canonicalize()
+        .ok()
+        .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+        .filter(|n| !n.trim().is_empty())
+        .unwrap_or_else(|| "local-repo".to_owned());
+    let cow_bindings = super::load::map_plan_cow_bindings(&plan, &repo_label)
+        .map_err(|e| anyhow::anyhow!("CoW binding mapping failed: {e}"))?
+        .into_iter()
+        .map(|(subproject, target, b)| CowVolumeBindingReport {
+            subproject,
+            target: target.oci_slug().to_owned(),
+            cache_id: b.key.cache_id().to_owned(),
+            mount_path: b.target,
+            lane: b.key.lane().to_owned(),
+            toolchain_digest: b.key.toolchain_digest().to_owned(),
+            policy: b.policy.as_str().to_owned(),
+            key_digest: b.key.digest().hex(),
+        })
+        .collect();
+
+    let yaml = args.yaml.then(|| polyglot::scaffold_yaml(&plan));
+    let targets = plan.targets.iter().map(|t| t.oci_slug().to_owned()).collect();
+    let affected_subprojects = affected_set.into_iter().collect();
+
+    Ok(PlanReport {
+        root: args.path.display().to_string(),
+        targets,
+        unsupported_targets: vec!["darwin/amd64 (Intel macOS explicitly unsupported, AD-3)".to_owned()],
+        changed_files: changed,
+        affected_subprojects,
+        affected_packages,
+        why_changed,
+        cow_bindings,
+        truncated,
+        plan,
+        yaml,
+    })
+}
+
+/// Renders [`PlanReport`] as human-readable text or pretty JSON.
+pub fn render_plan(report: &PlanReport, explain: bool, json: bool, include_yaml: bool) -> Result<String> {
+    if json {
+        return Ok(serde_json::to_string_pretty(report)?);
+    }
+    let mut out = String::new();
+    if report.truncated {
+        out.push_str(&format!(
+            "Warning: repository scan reached {} entry limit; some deeper subprojects may be omitted\n",
+            super::load::MAX_SNAPSHOT_ENTRIES
+        ));
+    }
+    if explain {
+        out.push_str(&report.plan.explain());
+    } else {
+        out.push_str(&format!(
+            "Kiln Polyglot Plan: {} subproject(s) across {} target(s) [{}]\n",
+            report.plan.subprojects.len(),
+            report.targets.len(),
+            report.targets.join(", ")
+        ));
+        for sub in &report.plan.subprojects {
+            let root = if sub.root_dir.is_empty() { "." } else { sub.root_dir.as_str() };
+            out.push_str(&format!(
+                "  - {} [{} / {}] at `{}` (cache_key: {})\n",
+                sub.id,
+                sub.ecosystem.as_str(),
+                sub.tool.as_str(),
+                root,
+                sub.cache_key
+            ));
+        }
+    }
+
+    out.push_str(&format!("Unsupported targets: {}\n", report.unsupported_targets.join(", ")));
+
+    if !report.changed_files.is_empty() {
+        out.push_str(&format!("Changed files ({}): {}\n", report.changed_files.len(), report.changed_files.join(", ")));
+    }
+    out.push_str(&format!(
+        "Affected subprojects ({}): {}\n",
+        report.affected_subprojects.len(),
+        if report.affected_subprojects.is_empty() { "(none)".to_owned() } else { report.affected_subprojects.join(", ") }
+    ));
+    if !report.affected_packages.is_empty() {
+        out.push_str("Affected package graph nodes:\n");
+        for (eco, pkgs) in &report.affected_packages {
+            out.push_str(&format!("  - {eco}: {}\n", pkgs.join(", ")));
+        }
+    }
+    if explain {
+        out.push_str("Why-changed & cache keys:\n");
+        for node in &report.why_changed {
+            let status = if node.affected { "AFFECTED" } else { "skipped" };
+            out.push_str(&format!(
+                "  - `{}` ({}) [{}] cache_key={} toolchain_digest={}\n",
+                node.id, node.root_dir, status, node.cache_key, node.toolchain_digest
+            ));
+            for reason in &node.why {
+                out.push_str(&format!("      why: {reason}\n"));
+            }
+        }
+        if !report.cow_bindings.is_empty() {
+            out.push_str(&format!("CoW volume bindings ({}):\n", report.cow_bindings.len()));
+            for b in &report.cow_bindings {
+                let short_key = b.key_digest.get(..12).unwrap_or(&b.key_digest);
+                out.push_str(&format!(
+                    "  - {} [{}] {} -> {} (policy={}, lane={}, key={short_key})\n",
+                    b.subproject, b.target, b.cache_id, b.mount_path, b.policy, b.lane
+                ));
+            }
+        }
+    }
+    if include_yaml
+        && let Some(yaml) = &report.yaml
+    {
+        out.push_str("\n--- .kiln/ci.yaml ---\n");
+        out.push_str(yaml);
+    }
+    Ok(out)
+}
+
+/// Runs `kiln plan` and prints its output to stdout.
+pub fn plan(args: PlanArgs) -> Result<()> {
+    let report = plan_report(&args)?;
+    let rendered = render_plan(&report, args.explain, args.json, args.yaml)?;
+    print!("{rendered}");
+    Ok(())
+}
+
+#[cfg(test)]
+mod plan_tests {
+    use super::*;
+
+    fn write_fixture(root: &std::path::Path, rel: &str, text: &str) -> Result<()> {
+        let p = root.join(rel);
+        if let Some(parent) = p.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(p, text)?;
+        Ok(())
+    }
+
+    /// AD-3: `kiln plan --explain` detects multi-root polyglot subprojects (Rust + pnpm + uv),
+    /// renders human + JSON output with affected graph nodes, cache keys, CoW bindings, and the
+    /// 5-target matrix, and explicitly rejects Intel macOS (`darwin/amd64`).
+    #[test]
+    fn ad3_plan_explain_human_json_and_darwin_amd64_rejection() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path();
+        write_fixture(root, ".gitignore", "ignored_dir/\n")?;
+        write_fixture(root, ".mise.toml", "[tools]\nnode = \"22\"\n")?;
+        write_fixture(root, "Cargo.toml", "[package]\nname = \"backend\"\nversion = \"0.1.0\"\n")?;
+        write_fixture(root, "Cargo.lock", "version = 3\n")?;
+        write_fixture(root, "src/main.rs", "fn main() {}\n")?;
+        write_fixture(root, "ui/package.json", r#"{"name":"web-ui","packageManager":"pnpm@9.12.0","scripts":{"build":"vite build","test":"vitest"}}"#)?;
+        write_fixture(root, "ui/pnpm-lock.yaml", "lockfileVersion: '9.0'\n")?;
+        write_fixture(root, "ui/src/index.ts", "export const x = 1;\n")?;
+        write_fixture(root, "ml/pyproject.toml", "[project]\nname = \"trainer\"\nversion = \"0.1.0\"\n")?;
+        write_fixture(root, "ml/uv.lock", "version = 1\n")?;
+        write_fixture(root, "ignored_dir/Cargo.toml", "[package]\nname = \"ignored\"\nversion = \"0.1.0\"\n")?;
+
+        let args = PlanArgs {
+            path: root.to_path_buf(),
+            targets: Vec::new(),
+            changed: vec!["ui/pnpm-lock.yaml".to_owned()],
+            explain: true,
+            json: false,
+            yaml: true,
+            max_depth: kiln_ci::polyglot::DEFAULT_MAX_DEPTH,
+        };
+        let report = plan_report(&args)?;
+        assert_eq!(
+            report.targets,
+            vec!["linux/amd64", "linux/arm64", "darwin/arm64", "windows/amd64", "windows/arm64"],
+            "expected all 5 first-class targets"
+        );
+        assert_eq!(report.plan.subprojects.len(), 3, "Rust + pnpm + uv detected, ignored_dir skipped");
+        assert_eq!(report.affected_subprojects.len(), 1, "editing ui/pnpm-lock.yaml must isolate to ui only: {:?}", report.affected_subprojects);
+        assert!(report.affected_subprojects.iter().all(|id| id.contains("ui")));
+        assert_eq!(report.affected_packages.get("npm"), Some(&vec!["web-ui".to_owned()]));
+        assert!(!report.affected_packages.contains_key("cargo"), "Rust backend must not be invalidated by ui/pnpm-lock.yaml");
+        assert!(!report.cow_bindings.is_empty());
+
+        let human = render_plan(&report, true, false, true)?;
+        assert!(human.contains("linux/amd64") && human.contains("darwin/arm64") && human.contains("windows/arm64"));
+        assert!(human.contains("darwin/amd64"));
+        assert!(human.contains("cache_key"));
+        assert!(human.contains("CoW volume bindings"));
+        assert!(human.contains("Why-changed"));
+        assert!(human.contains("AFFECTED"));
+        assert!(human.contains("--- .kiln/ci.yaml ---"));
+
+        let json_text = render_plan(&report, true, true, true)?;
+        let parsed: serde_json::Value = serde_json::from_str(&json_text)?;
+        assert_eq!(parsed.get("targets").and_then(|v| v.as_array()).map(Vec::len), Some(5));
+        assert_eq!(parsed.get("affected_subprojects").and_then(|v| v.as_array()).map(Vec::len), Some(1));
+        assert!(parsed.get("cow_bindings").and_then(|v| v.as_array()).is_some_and(|a| !a.is_empty()));
+
+        // Intel macOS (`darwin/amd64` and `x86_64-apple-darwin`) must fail cleanly with exit != 0 diagnostic.
+        for bad in ["darwin/amd64", "x86_64-apple-darwin"] {
+            let bad_args = PlanArgs {
+                path: root.to_path_buf(),
+                targets: vec![bad.to_owned()],
+                changed: Vec::new(),
+                explain: true,
+                json: false,
+                yaml: false,
+                max_depth: kiln_ci::polyglot::DEFAULT_MAX_DEPTH,
+            };
+            let err = plan_report(&bad_args);
+            assert!(err.is_err(), "expected {bad} to be rejected");
+            let msg = format!("{:#}", err.err().unwrap_or_else(|| anyhow::anyhow!("")));
+            assert!(msg.contains("Intel macOS"), "expected clear Intel macOS error for {bad}, got `{msg}`");
+        }
+
+        // Allowlist `.gitignore` (`*` + `!ui/` + `!ui/package.json`) must not prune `ui/`, and
+        // Windows-style `./ui\pnpm-lock.yaml` `--changed` inputs normalize cleanly.
+        let tmp2 = tempfile::tempdir()?;
+        let root2 = tmp2.path();
+        write_fixture(root2, ".gitignore", "*\n!ui/\n!ui/package.json\n!ui/pnpm-lock.yaml\n!ui/src/\n!ui/src/index.ts\n")?;
+        write_fixture(root2, "ui/package.json", r#"{"name":"allow-ui","packageManager":"pnpm@9.12.0","scripts":{"build":"vite build"}}"#)?;
+        write_fixture(root2, "ui/pnpm-lock.yaml", "lockfileVersion: '9.0'\n")?;
+        write_fixture(root2, "ui/src/index.ts", "export const ok = true;\n")?;
+        write_fixture(root2, "ignored_crate/Cargo.toml", "[package]\nname = \"hidden\"\nversion = \"0.1.0\"\n")?;
+
+        let allow_args = PlanArgs {
+            path: root2.to_path_buf(),
+            targets: Vec::new(),
+            changed: vec![r".\ui\pnpm-lock.yaml".to_owned()],
+            explain: true,
+            json: false,
+            yaml: false,
+            max_depth: kiln_ci::polyglot::DEFAULT_MAX_DEPTH,
+        };
+        let allow_report = plan_report(&allow_args)?;
+        assert_eq!(allow_report.plan.subprojects.len(), 1, "expected only allowlisted ui subproject: {:?}", allow_report.plan.subprojects);
+        assert_eq!(allow_report.changed_files, vec!["ui/pnpm-lock.yaml"]);
+        assert_eq!(allow_report.affected_subprojects.len(), 1);
+        assert!(!allow_report.affected_packages.contains_key("cargo"), "ignored_crate/Cargo.toml must not leak into package graph");
+        assert_eq!(allow_report.affected_packages.get("npm"), Some(&vec!["allow-ui".to_owned()]));
+        Ok(())
+    }
+}

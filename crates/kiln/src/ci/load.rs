@@ -9,16 +9,39 @@
 //! the commit to the repository's trunk ([`push_of`]): what pages and schedules read. Each run makes
 //! it again for its own event ([`for_event`]).
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, VecDeque};
 
 use kiln_ci::expr::Dialect;
+use kiln_ci::polyglot::{
+    self, CowPromoteMode, CowVolumeSpec, DEFAULT_MAX_DEPTH, DEFAULT_SKIP_DIRS, DetectOptions, DetectedPlan,
+    GitIgnoreSet, Snapshot, TargetPlatform, VENDOR_DIRS,
+};
 use kiln_ci::wf::diag::StoredDiag;
 use kiln_ci::wf::{self, FileKind, GithubWorkflows, Workflow};
+use kiln_ci::work::cow::{CowError, CowPromotionPolicy, MaterializationMode};
+use kiln_ci::work::ops::{Command as OpsCommand, CowBinding, Exec as OpsExec, Mount as OpsMount, MountKind, Network as OpsNetwork, Security as OpsSecurity};
 use rusqlite::{OptionalExtension, params};
 
 use crate::gitops::{self, LS_REMOTE_TIMEOUT};
 use crate::hub::Hub;
 use crate::store::Repo;
+
+/// Synthetic workflow path used when zero-config polyglot fallback synthesizes a workflow for a
+/// commit containing neither `.kiln/` workflows nor `.github/workflows/*.yml` (AD-3).
+pub const AUTO_POLYGLOT_PATH: &str = ".kiln/auto.yaml";
+
+/// Generous upper bound on visited tree entries during polyglot snapshot collection (prevents
+/// runaway memory on pathological trees without imposing an arbitrary tiny cap).
+pub(crate) const MAX_SNAPSHOT_ENTRIES: usize = 100_000;
+
+/// Zero-config polyglot auto-plan metadata synthesized when a commit declares no explicit
+/// `.kiln/` or `.github/workflows/` files (AD-3).
+#[derive(Debug, Clone)]
+pub struct AutoPlan {
+    pub plan: DetectedPlan,
+    /// Validated `work::ops::CowBinding`s mapped from every detected subproject's [`CowVolumeSpec`]s.
+    pub cow_bindings: Vec<(String, TargetPlatform, CowBinding)>,
+}
 
 /// One workflow of a commit.
 #[derive(Debug, Clone)]
@@ -48,6 +71,8 @@ pub struct Commit {
     pub github_note: String,
     /// Its actions' files (`.github/actions/**/action.yml`, `.kiln/actions/…`), for their editor.
     pub actions: Vec<String>,
+    /// Populated when zero-config polyglot detection synthesized the commit's workflow (AD-3).
+    pub auto_plan: Option<AutoPlan>,
 }
 
 /// Is `r` a ref this module passes to git: a branch, tag, `pull/<n>/head`, `HEAD` or SHA, never
@@ -141,7 +166,7 @@ pub async fn load_from(src: &impl Source, sha: &str, setting: GithubWorkflows, p
     let (run_github, note) = wf::github_workflows_run(setting, has_kiln);
     let overlays: HashMap<String, (String, String)> =
         files.iter().filter_map(|(p, oid, k)| if let FileKind::Overlay { stem } = k { Some((stem.clone(), (p.clone(), oid.clone()))) } else { None }).collect();
-    let mut out = Commit { workflows: Vec::new(), github_run: run_github, github_note: note.to_owned(), actions: Vec::new() };
+    let mut out = Commit { workflows: Vec::new(), github_run: run_github, github_note: note.to_owned(), actions: Vec::new(), auto_plan: None };
     let mut tree = None;
     for (path, oid, kind) in &files {
         if *kind == FileKind::CodeWorkflow {
@@ -200,7 +225,247 @@ pub async fn load_from(src: &impl Source, sha: &str, setting: GithubWorkflows, p
         src.remember(&content_key, &loaded).await?;
         out.workflows.push(loaded);
     }
+    // AD-3 zero-config polyglot fallback: when a commit has NEITHER `.kiln/` workflows NOR
+    // `.github/workflows/*.yml`, synthesize a multi-root polyglot workflow automatically from the
+    // commit's `.gitignore`-filtered tree snapshot (mapping `CowVolumeSpec` onto `work::ops`).
+    if out.workflows.is_empty() {
+        let branch = branch_from_push(push);
+        let auto_key = format!("polyglot:v1:{branch}:{sha}");
+        let repo_name = repo_from_push(push);
+        let t = match &tree {
+            Some(t) => std::sync::Arc::clone(t),
+            None => src.files(sha).await?,
+        };
+        let b = branch.clone();
+        let r = repo_name.clone();
+        let detected = crate::rt::blocking(move || detect_from_tree(t.as_ref(), &b, &r, DEFAULT_MAX_DEPTH)).await?;
+        if let Some(auto_plan) = detected {
+            let loaded = if let Some(hit) = src.cached(AUTO_POLYGLOT_PATH, &auto_key).await? {
+                Loaded { runs: true, ..hit }
+            } else {
+                let yaml = polyglot::scaffold_yaml(&auto_plan.plan);
+                let (workflow, diags) = crate::rt::blocking(move || wf::parse_workflow(AUTO_POLYGLOT_PATH, &yaml, Dialect::Kiln)).await?;
+                let made = Loaded {
+                    path: AUTO_POLYGLOT_PATH.to_owned(),
+                    dialect: Dialect::Kiln,
+                    runs: true,
+                    workflow,
+                    diagnostics: stored(&diags),
+                    program: None,
+                };
+                src.remember(&auto_key, &made).await?;
+                made
+            };
+            out.auto_plan = Some(auto_plan);
+            out.workflows.push(loaded);
+        }
+    }
     Ok(out)
+}
+
+/// Maps a polyglot detector's [`CowPromoteMode`] to [`kiln_ci::work::cow::CowPromotionPolicy`].
+pub fn cow_promotion_policy(mode: CowPromoteMode) -> CowPromotionPolicy {
+    match mode {
+        CowPromoteMode::AppendUnion => CowPromotionPolicy::AppendUnion,
+        CowPromoteMode::CasLww => CowPromotionPolicy::CasLww,
+    }
+}
+
+/// Maps a detector-local [`CowVolumeSpec`] onto a [`kiln_ci::work::ops::Mount`] carrying
+/// [`MountKind::CowCache`].
+pub fn cow_volume_to_mount(spec: &CowVolumeSpec) -> OpsMount {
+    OpsMount {
+        target: spec.mount_path.clone(),
+        kind: MountKind::CowCache {
+            id: spec.cache_id.clone(),
+            toolchain_digest: spec.toolchain_digest.clone(),
+            policy: cow_promotion_policy(spec.promote),
+            prefetch: MaterializationMode::HybridPrefetch,
+            readonly: false,
+        },
+    }
+}
+
+/// Maps every subproject's [`CowVolumeSpec`]s in `plan` onto validated [`CowBinding`]s through
+/// [`kiln_ci::work::ops::Exec::cow_bindings`] across each subproject's target platforms (AD-3).
+pub fn map_plan_cow_bindings(plan: &DetectedPlan, repo: &str) -> Result<Vec<(String, TargetPlatform, CowBinding)>, CowError> {
+    let repo_id = if repo.trim().is_empty() { "repo" } else { repo.trim() };
+    let mut out = Vec::new();
+    for sub in &plan.subprojects {
+        if sub.cow_volumes.is_empty() {
+            continue;
+        }
+        // Group mounts by each volume's declared lane so per-volume lanes are preserved faithfully.
+        let mut by_lane: BTreeMap<&str, Vec<OpsMount>> = BTreeMap::new();
+        for vol in &sub.cow_volumes {
+            let lane = if vol.lane.trim().is_empty() { sub.id.as_str() } else { vol.lane.trim() };
+            by_lane.entry(lane).or_default().push(cow_volume_to_mount(vol));
+        }
+        for target_spec in &sub.targets {
+            for (lane, mounts) in &by_lane {
+                let exec = OpsExec {
+                    command: OpsCommand::Argv(vec![sub.tool.as_str().to_owned()]),
+                    env: BTreeMap::new(),
+                    cwd: if sub.root_dir.is_empty() { ".".to_owned() } else { sub.root_dir.clone() },
+                    user: String::new(),
+                    mounts: mounts.clone(),
+                    network: OpsNetwork::Default,
+                    security: OpsSecurity::Sandbox,
+                    platform: target_spec.target.to_ops_platform(),
+                    proxy: BTreeMap::new(),
+                };
+                let bindings = exec.cow_bindings(repo_id, lane, &sub.toolchain_digest)?;
+                for binding in bindings {
+                    out.push((sub.id.clone(), target_spec.target, binding));
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Whether `path` is a manifest, lockfile, toolchain pin, or `.gitignore` whose text contents
+/// `kiln_ci::polyglot` inspects during detection.
+pub(crate) fn is_polyglot_content_file(path: &str) -> bool {
+    let base = path.rsplit('/').next().unwrap_or(path);
+    matches!(
+        base,
+        ".gitignore"
+            | "Cargo.toml"
+            | "package.json"
+            | "pnpm-workspace.yaml"
+            | "pyproject.toml"
+            | "setup.py"
+            | "setup.cfg"
+            | "requirements.txt"
+            | "go.work"
+            | "go.mod"
+            | "pom.xml"
+            | "build.gradle"
+            | "build.gradle.kts"
+            | "settings.gradle"
+            | "settings.gradle.kts"
+            | "CMakeLists.txt"
+            | "meson.build"
+            | "build.zig"
+            | "build.zig.zon"
+            | "Package.swift"
+            | "Dockerfile"
+            | ".mise.toml"
+            | "mise.toml"
+            | "flake.nix"
+            | "flake.lock"
+            | ".tool-versions"
+            | "rust-toolchain.toml"
+            | "rust-toolchain"
+            | ".nvmrc"
+            | ".node-version"
+            | ".python-version"
+            | ".swift-version"
+            | ".java-version"
+            | ".sdkmanrc"
+            | "global.json"
+    ) || base.ends_with(".csproj")
+        || base.ends_with(".fsproj")
+        || base.ends_with(".vbproj")
+        || base.ends_with(".sln")
+}
+
+/// Builds a bounded-depth, `.gitignore`-aware [`Snapshot`] by walking `tree` without reading
+/// arbitrary source/binary blobs, skipping standard build/VCS/vendor directories.
+pub fn snapshot_from_tree(tree: &dyn super::code::Tree, max_depth: usize) -> Snapshot {
+    let mut paths: Vec<String> = Vec::new();
+    let mut contents: BTreeMap<String, String> = BTreeMap::new();
+    let mut gitignores: BTreeMap<String, String> = BTreeMap::new();
+    let mut ignore = GitIgnoreSet::default();
+    let mut queue: VecDeque<(String, usize)> = VecDeque::new();
+    queue.push_back((String::new(), 0));
+    let mut seen_entries = 0usize;
+
+    while let Some((dir, depth)) = queue.pop_front() {
+        let entries = tree.list(&dir);
+        let mut subdirs = Vec::new();
+        let mut ignore_dirty = false;
+        for entry in entries {
+            if seen_entries >= MAX_SNAPSHOT_ENTRIES {
+                break;
+            }
+            seen_entries = seen_entries.saturating_add(1);
+            if let Some(sub) = entry.strip_suffix('/') {
+                let seg = sub.rsplit('/').next().unwrap_or(sub);
+                if DEFAULT_SKIP_DIRS.contains(&seg) || VENDOR_DIRS.contains(&seg) {
+                    continue;
+                }
+                if depth < max_depth {
+                    subdirs.push(sub.to_owned());
+                }
+            } else {
+                if is_polyglot_content_file(&entry)
+                    && let Some(text) = tree.read(&entry)
+                {
+                    if entry.rsplit('/').next() == Some(".gitignore") {
+                        gitignores.insert(entry.clone(), text.clone());
+                        ignore_dirty = true;
+                    }
+                    contents.insert(entry.clone(), text);
+                }
+                paths.push(entry);
+            }
+        }
+        if ignore_dirty {
+            ignore = GitIgnoreSet::from_snapshot(&Snapshot::new(Vec::<String>::new(), gitignores.clone()));
+        }
+        for sub in subdirs {
+            if !ignore.is_dir_ignored(&sub) {
+                queue.push_back((sub, depth.saturating_add(1)));
+            }
+        }
+        if seen_entries >= MAX_SNAPSHOT_ENTRIES {
+            tracing::warn!(limit = MAX_SNAPSHOT_ENTRIES, "polyglot snapshot walk reached entry cap; deeper subprojects may be truncated");
+            break;
+        }
+    }
+    Snapshot::new(paths, contents)
+}
+
+/// Detects a polyglot [`AutoPlan`] (including mapped `work::ops::CowBinding`s) from a commit's
+/// `tree`, returning `None` if no supported ecosystem manifests are present.
+pub fn detect_from_tree(tree: &dyn super::code::Tree, default_branch: &str, repo_name: &str, max_depth: usize) -> Option<AutoPlan> {
+    let snapshot = snapshot_from_tree(tree, max_depth);
+    let options = DetectOptions {
+        max_depth,
+        default_branch: if default_branch.trim().is_empty() { "main".to_owned() } else { default_branch.trim().to_owned() },
+        ..DetectOptions::default()
+    };
+    let plan = polyglot::detect(&snapshot, &options).ok()?;
+    if plan.subprojects.is_empty() {
+        return None;
+    }
+    let cow_bindings = match map_plan_cow_bindings(&plan, repo_name) {
+        Ok(bindings) => bindings,
+        Err(e) => {
+            tracing::warn!(repo = repo_name, error = %e, "failed to map polyglot CoW volume bindings");
+            Vec::new()
+        }
+    };
+    Some(AutoPlan { plan, cow_bindings })
+}
+
+fn branch_from_push(push: &serde_json::Value) -> String {
+    push.get("ref")
+        .and_then(serde_json::Value::as_str)
+        .and_then(|r| r.strip_prefix("refs/heads/"))
+        .filter(|b| !b.is_empty())
+        .unwrap_or("main")
+        .to_owned()
+}
+
+fn repo_from_push(push: &serde_json::Value) -> String {
+    push.pointer("/repository/full_name")
+        .and_then(serde_json::Value::as_str)
+        .filter(|r| !r.is_empty())
+        .unwrap_or("repo")
+        .to_owned()
 }
 
 /// The server's [`Source`]: the repository's mirror, and `ci_workflows`.
@@ -275,4 +540,202 @@ async fn remember(hub: &Hub, repo: &str, key: &str, l: &Loaded) -> anyhow::Resul
             Ok(())
         })
         .await
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use kiln_ci::polyglot::{Ecosystem, FORBIDDEN_DISTRO_PKG_MANAGERS, ToolKind};
+
+    use super::*;
+
+    struct MemTree {
+        paths: Vec<String>,
+        files: BTreeMap<String, String>,
+    }
+
+    impl MemTree {
+        fn of(entries: &[(&str, &str)]) -> Arc<dyn super::super::code::Tree> {
+            let mut paths: Vec<String> = entries.iter().map(|(p, _)| (*p).to_owned()).collect();
+            paths.sort();
+            let files = entries.iter().map(|(p, c)| ((*p).to_owned(), (*c).to_owned())).collect();
+            Arc::new(Self { paths, files })
+        }
+    }
+
+    impl super::super::code::Tree for MemTree {
+        fn read(&self, path: &str) -> Option<String> {
+            self.files.get(path).cloned()
+        }
+
+        fn list(&self, dir: &str) -> Vec<String> {
+            super::super::code::entries(&self.paths, dir)
+        }
+    }
+
+    struct MemSource {
+        workflow_tree: String,
+        blobs: BTreeMap<String, String>,
+        tree: Arc<dyn super::super::code::Tree>,
+        cache: parking_lot::Mutex<BTreeMap<(String, String), Loaded>>,
+        remembers: AtomicUsize,
+    }
+
+    impl Source for MemSource {
+        async fn tree(&self, _sha: &str) -> anyhow::Result<String> {
+            Ok(self.workflow_tree.clone())
+        }
+
+        async fn blob(&self, oid: &str) -> anyhow::Result<String> {
+            self.blobs.get(oid).cloned().ok_or_else(|| anyhow::anyhow!("missing blob {oid}"))
+        }
+
+        async fn cached(&self, path: &str, key: &str) -> anyhow::Result<Option<Loaded>> {
+            Ok(self.cache.lock().get(&(path.to_owned(), key.to_owned())).cloned())
+        }
+
+        async fn remember(&self, key: &str, l: &Loaded) -> anyhow::Result<()> {
+            self.remembers.fetch_add(1, Ordering::Relaxed);
+            self.cache.lock().insert((l.path.clone(), key.to_owned()), l.clone());
+            Ok(())
+        }
+
+        async fn files(&self, _sha: &str) -> anyhow::Result<Arc<dyn super::super::code::Tree>> {
+            Ok(Arc::clone(&self.tree))
+        }
+    }
+
+    /// AD-3: a multi-root polyglot repo (Rust + pnpm + uv) with ZERO `.kiln/` or
+    /// `.github/workflows/` automatically synthesizes a valid Kiln workflow with all 3 roots,
+    /// `.gitignore` filtering, mapped `work::ops::CowBinding`s, and zero distro package managers.
+    #[test]
+    fn ad3_zero_config_polyglot_auto_plan_multi_root_rust_pnpm_uv() -> anyhow::Result<()> {
+        crate::rt::block_on(async {
+            let tree = MemTree::of(&[
+                (".gitignore", "ignored_pkg/\n"),
+                ("rust-toolchain.toml", "[toolchain]\nchannel = \"1.85.0\"\n"),
+                ("Cargo.toml", "[package]\nname = \"api\"\nversion = \"0.1.0\"\n"),
+                ("Cargo.lock", "version = 3\n"),
+                ("src/main.rs", "fn main() {}\n"),
+                ("ui/package.json", r#"{"name":"web-ui","packageManager":"pnpm@9.12.0","scripts":{"build":"vite build","test":"vitest run"}}"#),
+                ("ui/pnpm-lock.yaml", "lockfileVersion: '9.0'\n"),
+                ("ui/src/app.tsx", "export const App = () => null;\n"),
+                ("ml/pyproject.toml", "[project]\nname = \"trainer\"\nversion = \"0.1.0\"\n"),
+                ("ml/uv.lock", "version = 1\n"),
+                ("ml/train.py", "print('ok')\n"),
+                ("ignored_pkg/Cargo.toml", "[package]\nname = \"ignored\"\nversion = \"0.1.0\"\n"),
+            ]);
+            let src = MemSource {
+                workflow_tree: String::new(),
+                blobs: BTreeMap::new(),
+                tree,
+                cache: parking_lot::Mutex::default(),
+                remembers: AtomicUsize::new(0),
+            };
+            let push = serde_json::json!({ "ref": "refs/heads/main", "repository": { "full_name": "acme/mono" } });
+            let commit = load_from(&src, "0123456789abcdef", GithubWorkflows::On, &push).await?;
+
+            assert_eq!(commit.workflows.len(), 1, "expected 1 auto-synthesized workflow: {:?}", commit.workflows);
+            let auto = commit.workflows.first().ok_or_else(|| anyhow::anyhow!("missing workflow"))?;
+            assert_eq!(auto.path, AUTO_POLYGLOT_PATH);
+            assert_eq!(auto.dialect, Dialect::Kiln);
+            assert!(auto.runs);
+            assert!(!auto.has_errors(), "synthesized workflow must parse cleanly: {:?}", auto.diagnostics);
+
+            let wf = auto.workflow.as_ref().ok_or_else(|| anyhow::anyhow!("missing parsed workflow"))?;
+            assert_eq!(wf.jobs.len(), 3, "expected 3 polyglot jobs (Rust + pnpm + uv), got {:?}", wf.jobs.iter().map(|j| &j.id).collect::<Vec<_>>());
+
+            let plan_meta = commit.auto_plan.as_ref().ok_or_else(|| anyhow::anyhow!("missing AutoPlan metadata"))?;
+            assert_eq!(plan_meta.plan.subprojects.len(), 3);
+            assert!(plan_meta.plan.subprojects.iter().any(|s| s.ecosystem == Ecosystem::Rust && s.root_dir.is_empty()));
+            assert!(plan_meta.plan.subprojects.iter().any(|s| s.tool == ToolKind::Pnpm && s.root_dir == "ui"));
+            assert!(plan_meta.plan.subprojects.iter().any(|s| s.tool == ToolKind::Uv && s.root_dir == "ml"));
+            assert!(
+                !plan_meta.plan.subprojects.iter().any(|s| s.root_dir == "ignored_pkg"),
+                ".gitignore must prune ignored_pkg"
+            );
+
+            // Verify CowVolumeSpec mapped cleanly onto validated work::ops::CowBinding across 5 targets.
+            assert!(!plan_meta.cow_bindings.is_empty(), "expected mapped work::ops CowBindings");
+            assert!(plan_meta.cow_bindings.iter().any(|(_, _, b)| b.policy == CowPromotionPolicy::CasLww));
+            assert!(plan_meta.cow_bindings.iter().any(|(_, _, b)| b.policy == CowPromotionPolicy::AppendUnion));
+            assert!(plan_meta.cow_bindings.iter().all(|(_, t, b)| b.key.os() == t.os() && b.key.arch() == t.arch()));
+
+            // Verify zero distro-specific package managers in synthesized steps.
+            for job in &wf.jobs {
+                for step in &job.steps {
+                    if let Some(run) = &step.run {
+                        let lower = run.src.to_ascii_lowercase();
+                        for bad in FORBIDDEN_DISTRO_PKG_MANAGERS {
+                            assert!(!lower.contains(bad), "forbidden distro pkg manager `{bad}` in `{}`", run.src);
+                        }
+                    }
+                }
+            }
+
+            // Second load on the same branch reuses cached synthesized workflow.
+            let _again = load_from(&src, "0123456789abcdef", GithubWorkflows::On, &push).await?;
+            assert_eq!(src.remembers.load(Ordering::Relaxed), 1, "synthesized workflow should be cached per branch+sha");
+
+            // Loading the same commit SHA on another branch must NOT poison or reuse `main`'s cache key.
+            let feat_push = serde_json::json!({ "ref": "refs/heads/feat/x", "repository": { "full_name": "acme/mono" } });
+            let _feat = load_from(&src, "0123456789abcdef", GithubWorkflows::On, &feat_push).await?;
+            assert_eq!(src.remembers.load(Ordering::Relaxed), 2, "different branch must use a distinct cache key");
+
+            // Allowlist `.gitignore` (`*` + `!ui/` + `!ui/package.json`) must not prune `ui/`.
+            let allow_tree = MemTree::of(&[
+                (".gitignore", "*\n!ui/\n!ui/package.json\n!ui/pnpm-lock.yaml\n"),
+                ("ui/package.json", r#"{"name":"web-ui","packageManager":"pnpm@9.12.0","scripts":{"build":"vite build"}}"#),
+                ("ui/pnpm-lock.yaml", "lockfileVersion: '9.0'\n"),
+                ("hidden/Cargo.toml", "[package]\nname = \"hidden\"\nversion = \"0.1.0\"\n"),
+            ]);
+            let allow_src = MemSource {
+                workflow_tree: String::new(),
+                blobs: BTreeMap::new(),
+                tree: allow_tree,
+                cache: parking_lot::Mutex::default(),
+                remembers: AtomicUsize::new(0),
+            };
+            let allow_commit = load_from(&allow_src, "fedcba9876543210", GithubWorkflows::On, &push).await?;
+            let allow_plan = allow_commit.auto_plan.as_ref().ok_or_else(|| anyhow::anyhow!("allowlisted ui/ must be detected"))?;
+            assert_eq!(allow_plan.plan.subprojects.len(), 1);
+            assert!(allow_plan.plan.subprojects.iter().all(|s| s.root_dir == "ui"));
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn ad3_explicit_workflows_and_empty_commits_stay_intact() -> anyhow::Result<()> {
+        crate::rt::block_on(async {
+            let push = serde_json::json!({ "ref": "refs/heads/main", "repository": { "full_name": "acme/app" } });
+
+            // Explicit .kiln/ci.yaml bypasses zero-config fallback completely.
+            let explicit_src = MemSource {
+                workflow_tree: "100644 blob oid1\t.kiln/ci.yaml\n".to_owned(),
+                blobs: BTreeMap::from([("oid1".to_owned(), "name: explicit\non: { push: {} }\njobs:\n  ok:\n    runs-on: [baremetal]\n    steps:\n      - run: echo ok\n".to_owned())]),
+                tree: MemTree::of(&[(".kiln/ci.yaml", ""), ("Cargo.toml", "[package]\nname = \"x\"\n")]),
+                cache: parking_lot::Mutex::default(),
+                remembers: AtomicUsize::new(0),
+            };
+            let explicit = load_from(&explicit_src, "aaa", GithubWorkflows::On, &push).await?;
+            assert!(explicit.auto_plan.is_none());
+            assert_eq!(explicit.workflows.len(), 1);
+            assert_eq!(explicit.workflows.first().map(|w| w.path.as_str()), Some(".kiln/ci.yaml"));
+
+            // Docs-only commit with no recognized ecosystem manifests synthesizes zero workflows.
+            let docs_src = MemSource {
+                workflow_tree: String::new(),
+                blobs: BTreeMap::new(),
+                tree: MemTree::of(&[("README.md", "# docs only\n")]),
+                cache: parking_lot::Mutex::default(),
+                remembers: AtomicUsize::new(0),
+            };
+            let docs = load_from(&docs_src, "bbb", GithubWorkflows::On, &push).await?;
+            assert!(docs.workflows.is_empty());
+            assert!(docs.auto_plan.is_none());
+            Ok(())
+        })
+    }
 }
