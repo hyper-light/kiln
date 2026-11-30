@@ -932,7 +932,12 @@ pub mod feature {
     /// signed in and which models it has (agy-t3code A26 to A30, A46; [`super::ServerMsg::HarnessAccount`]). A runner
     /// that didn't name it isn't asked: a person is told to upgrade it.
     pub const HARNESS_ACCOUNT: &str = "harness.account";
-    pub const ALL: &[&str] = &[PLACE, LINK_FEATURES, OFFERS, TOLD, SIZES, SESSIONS, PLACE_HEALTH, PLACE_SYNC, FAST, KEEP, PLACE_BUDGET, PLACE_HANDOFF, PLACE_TOKENS, SKILLS, STATE_PAGES, MAIL_FLOW, MAIL_TRANSFER, NATIVE_RESUME, PLACE_KEEPER, HISTORY_VOLUMES, ADOPT_POLICY, PREBUILD, LEASES, VOLUMES, PREBUILD_END, SLATES_MOVE, AGENTENV, VOLUME_EXEC, RUNNER_ROLE, WORKSPACE_HOLD, MAIL_ROUTE, RESET, P2P_MAIL, P2P_REDIRECT, CONVO_RAFT, CONVO_RAFT_V2, CONVO_RAFT_V3, P2P_DATAGRAM_V1, P2P_TRANSPORT_V1, ROUTE_RECEIPT, CONVO_MOVE, CONVO_EXECUTOR, CONVO_NAME_CHARTER, CONVO_LIVENESS, SESSION_STARTS, AUTHORITY_MAIL, HARNESS_INSTALL, HARNESS_ACCOUNT];
+    /// Capability-gated sub-framed peer-to-peer FastCDC CAS chunk transfer over `hyper-transport`
+    /// QUIC (`P2pKind::CasChunk`, sub-framed into `<= 2 MiB` slices with bounded request/retransmit
+    /// recovery and transparent fallback to server `Blobs`; AD-2). Older peers lacking this feature
+    /// never receive `P2pKind::CasChunk` frames during rolling upgrades.
+    pub const P2P_CAS_CHUNKS: &str = "p2p-cas-chunks-v1";
+    pub const ALL: &[&str] = &[PLACE, LINK_FEATURES, OFFERS, TOLD, SIZES, SESSIONS, PLACE_HEALTH, PLACE_SYNC, FAST, KEEP, PLACE_BUDGET, PLACE_HANDOFF, PLACE_TOKENS, SKILLS, STATE_PAGES, MAIL_FLOW, MAIL_TRANSFER, NATIVE_RESUME, PLACE_KEEPER, HISTORY_VOLUMES, ADOPT_POLICY, PREBUILD, LEASES, VOLUMES, PREBUILD_END, SLATES_MOVE, AGENTENV, VOLUME_EXEC, RUNNER_ROLE, WORKSPACE_HOLD, MAIL_ROUTE, RESET, P2P_MAIL, P2P_REDIRECT, CONVO_RAFT, CONVO_RAFT_V2, CONVO_RAFT_V3, P2P_DATAGRAM_V1, P2P_TRANSPORT_V1, ROUTE_RECEIPT, CONVO_MOVE, CONVO_EXECUTOR, CONVO_NAME_CHARTER, CONVO_LIVENESS, SESSION_STARTS, AUTHORITY_MAIL, HARNESS_INSTALL, HARNESS_ACCOUNT, P2P_CAS_CHUNKS];
 
     /// [`ALL`], as a message carries them.
     pub fn for_session_host(executable: bool, detector: bool) -> Vec<String> {

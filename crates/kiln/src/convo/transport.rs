@@ -17,8 +17,9 @@
 //!   empty `Append`) by `(session, RaftMsgClass)`, and routing non-empty appends/snapshots by
 //!   exact path-MTU / frame-size byte budgets.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::net::SocketAddr;
+use std::time::{Duration, Instant};
 
 use hyper_datagram::{LENGTH_BYTES, OVERHEAD_BYTES, PeerId, Plane, Refusal as DatagramRefusal};
 use hyper_raft::wire::{
@@ -92,6 +93,9 @@ pub enum P2pKind {
     HarnessSend = 2,
     RaftData = 3,
     SnapshotBulk = 4,
+    /// Capability-gated (`proto::feature::P2P_CAS_CHUNKS`) sub-framed FastCDC CAS chunk transfer
+    /// carried on [`LANE_SNAPSHOT_BULK`] in `<= 2 MiB` slices (AD-2).
+    CasChunk = 5,
 }
 
 /// Connection orientation surfaced by `Directory::identify`.
@@ -149,7 +153,7 @@ impl Classes for P2pClasses {
             P2pKind::PlaneHello => P2pClass::Control,
             P2pKind::HarnessSend => P2pClass::SessionRpc,
             P2pKind::RaftData => P2pClass::RaftData,
-            P2pKind::SnapshotBulk => P2pClass::SnapshotBulk,
+            P2pKind::SnapshotBulk | P2pKind::CasChunk => P2pClass::SnapshotBulk,
         })
     }
 
@@ -176,6 +180,7 @@ impl Classes for P2pClasses {
             P2pKind::HarnessSend => 2,
             P2pKind::RaftData => 3,
             P2pKind::SnapshotBulk => 4,
+            P2pKind::CasChunk => 5,
         }
     }
 
@@ -185,6 +190,7 @@ impl Classes for P2pClasses {
             2 => Some(P2pKind::HarnessSend),
             3 => Some(P2pKind::RaftData),
             4 => Some(P2pKind::SnapshotBulk),
+            5 => Some(P2pKind::CasChunk),
             _ => None,
         }
     }
@@ -229,11 +235,268 @@ pub struct PeerCaps {
     pub datagram_v1: bool,
     /// Peer speaks `proto::feature::P2P_REDIRECT` (`P2pSendReply::Redirect`, `SESSION_OWNER_QUERY`).
     pub redirect_v1: bool,
+    /// Peer speaks `proto::feature::P2P_CAS_CHUNKS` (`P2pKind::CasChunk` sub-framed FastCDC chunks).
+    pub cas_chunks_v1: bool,
 }
 
 impl Default for PeerCaps {
     fn default() -> Self {
-        Self { transport_v1: true, datagram_v1: true, redirect_v1: false }
+        Self { transport_v1: true, datagram_v1: true, redirect_v1: false, cas_chunks_v1: false }
+    }
+}
+
+// ------------------------------------------------------------------ P2P CAS chunk sub-framing (AD-2)
+
+/// Maximum data bytes per `CasChunkFrame::Slice`: 2 MiB, well below `reach/quic.rs`'s
+/// `MAX_STREAM_PAYLOAD` (4 MiB) so an 8 MiB `cdc::MAX` chunk transfers in 4 bounded slices.
+pub const CAS_SUBFRAME_MAX: usize = 2 << 20;
+/// Maximum encoded wire bytes for any `CasChunkFrame` (2 MiB slice + generous postcard header room,
+/// strictly below `reach/quic.rs`'s `MAX_STREAM_PAYLOAD` = 4 MiB).
+pub const CAS_FRAME_WIRE_MAX: usize = (2 << 20) + (64 << 10);
+/// Maximum sub-frame count for one FastCDC chunk (`cdc::MAX = 8 MiB` needs 4 × 2 MiB).
+pub const CAS_CHUNK_MAX_PARTS: u16 = 16;
+/// Maximum bounded retransmission rounds before falling back transparently to server `Blobs`.
+pub const CAS_MAX_RETRANSMITS: u8 = 3;
+/// Stall interval before requesting missing slices over lossy `P2pClass::SnapshotBulk`.
+pub const CAS_STALL_RETRANSMIT: Duration = Duration::from_millis(600);
+/// Overall transfer deadline before falling back to server `Blobs`.
+pub const CAS_TRANSFER_TIMEOUT: Duration = Duration::from_secs(4);
+
+/// Capability-gated (`P2P_CAS_CHUNKS`) wire frames carried on `LANE_SNAPSHOT_BULK` (`P2pKind::CasChunk`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CasChunkFrame {
+    /// Request a chunk by SHA-256 digest. Empty `want_parts` asks for all slices; non-empty asks
+    /// only for the specific missing slice indices on retransmit.
+    Request {
+        transfer_id: u64,
+        digest: String,
+        want_parts: Vec<u16>,
+    },
+    /// One `<= CAS_SUBFRAME_MAX` (2 MiB) slice of the chunk.
+    Slice {
+        transfer_id: u64,
+        digest: String,
+        part: u16,
+        total_parts: u16,
+        total_bytes: u32,
+        data: Vec<u8>,
+    },
+    /// Peer does not hold the requested chunk locally; requester falls back immediately.
+    NotFound {
+        transfer_id: u64,
+        digest: String,
+    },
+}
+
+/// Encode a `CasChunkFrame` with postcard, enforcing the `CAS_FRAME_WIRE_MAX` bound (`< 4 MiB`).
+pub fn encode_cas_chunk_frame(frame: &CasChunkFrame) -> anyhow::Result<Vec<u8>> {
+    let encoded = postcard::to_allocvec(frame).map_err(|e| anyhow::anyhow!("encode CasChunkFrame: {e}"))?;
+    anyhow::ensure!(
+        encoded.len() <= CAS_FRAME_WIRE_MAX,
+        "CasChunkFrame is {} bytes, exceeding limit {CAS_FRAME_WIRE_MAX}",
+        encoded.len()
+    );
+    Ok(encoded)
+}
+
+/// Decode a `CasChunkFrame` from postcard bytes, validating digest/part bounds.
+pub fn decode_cas_chunk_frame(bytes: &[u8]) -> anyhow::Result<CasChunkFrame> {
+    anyhow::ensure!(bytes.len() <= CAS_FRAME_WIRE_MAX, "CasChunkFrame exceeds {CAS_FRAME_WIRE_MAX} bytes");
+    let frame: CasChunkFrame = postcard::from_bytes(bytes).map_err(|e| anyhow::anyhow!("decode CasChunkFrame: {e}"))?;
+    match &frame {
+        CasChunkFrame::Request { digest, want_parts, .. } => {
+            anyhow::ensure!(is_hex_sha256(digest), "invalid chunk digest in request");
+            anyhow::ensure!(want_parts.len() <= usize::from(CAS_CHUNK_MAX_PARTS), "too many requested parts");
+        }
+        CasChunkFrame::Slice { digest, part, total_parts, total_bytes, data, .. } => {
+            anyhow::ensure!(is_hex_sha256(digest), "invalid chunk digest in slice");
+            anyhow::ensure!(
+                *total_parts > 0 && *total_parts <= CAS_CHUNK_MAX_PARTS && *part < *total_parts,
+                "invalid slice part {part}/{total_parts}"
+            );
+            anyhow::ensure!(
+                *total_bytes > 0 && (*total_bytes as usize) <= kiln_ci::store::cdc::MAX,
+                "invalid total_bytes {total_bytes}"
+            );
+            anyhow::ensure!(!data.is_empty() && data.len() <= CAS_SUBFRAME_MAX, "invalid slice length {}", data.len());
+        }
+        CasChunkFrame::NotFound { digest, .. } => {
+            anyhow::ensure!(is_hex_sha256(digest), "invalid chunk digest in not-found");
+        }
+    }
+    Ok(frame)
+}
+
+fn is_hex_sha256(d: &str) -> bool {
+    d.len() == 64 && d.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+/// Splits a FastCDC chunk (up to `cdc::MAX = 8 MiB`) into `<= CAS_SUBFRAME_MAX` (2 MiB) slices.
+/// When `want_parts` is empty, returns all parts; otherwise returns only the requested missing parts.
+pub fn split_cas_chunk(transfer_id: u64, digest: &str, data: &[u8], want_parts: &[u16]) -> anyhow::Result<Vec<CasChunkFrame>> {
+    anyhow::ensure!(is_hex_sha256(digest), "invalid chunk digest");
+    anyhow::ensure!(!data.is_empty() && data.len() <= kiln_ci::store::cdc::MAX, "chunk size {} out of bounds", data.len());
+    let total_bytes = u32::try_from(data.len()).map_err(|_| anyhow::anyhow!("chunk length exceeds u32"))?;
+    let pieces: Vec<&[u8]> = data.chunks(CAS_SUBFRAME_MAX).collect();
+    let total_parts = u16::try_from(pieces.len()).map_err(|_| anyhow::anyhow!("too many chunk parts"))?;
+    anyhow::ensure!(total_parts > 0 && total_parts <= CAS_CHUNK_MAX_PARTS, "part count {total_parts} exceeds {CAS_CHUNK_MAX_PARTS}");
+
+    let mut out = Vec::new();
+    if want_parts.is_empty() {
+        for (idx, slice) in pieces.into_iter().enumerate() {
+            let part = u16::try_from(idx).map_err(|_| anyhow::anyhow!("part index overflow"))?;
+            out.push(CasChunkFrame::Slice {
+                transfer_id,
+                digest: digest.to_owned(),
+                part,
+                total_parts,
+                total_bytes,
+                data: slice.to_vec(),
+            });
+        }
+    } else {
+        let mut seen = Vec::new();
+        for &part in want_parts {
+            if part < total_parts && !seen.contains(&part) {
+                seen.push(part);
+                if let Some(slice) = pieces.get(usize::from(part)) {
+                    out.push(CasChunkFrame::Slice {
+                        transfer_id,
+                        digest: digest.to_owned(),
+                        part,
+                        total_parts,
+                        total_bytes,
+                        data: slice.to_vec(),
+                    });
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Outcome of feeding a `CasChunkFrame` into [`CasChunkReassembler`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReassemblyStep {
+    NeedMore,
+    Complete(Vec<u8>),
+    Fallback(String),
+}
+
+/// Outcome of polling [`CasChunkReassembler`] for stalled-slice retransmission or timeout fallback.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RetransmitAction {
+    Retry(CasChunkFrame),
+    Fallback(String),
+}
+
+/// Bounded request/retransmit + SHA-256 reassembler for one P2P CAS chunk transfer over lossy
+/// `P2pClass::SnapshotBulk`.
+#[derive(Debug)]
+pub struct CasChunkReassembler {
+    transfer_id: u64,
+    digest: String,
+    expected_parts: Option<u16>,
+    expected_bytes: Option<u32>,
+    parts: BTreeMap<u16, Vec<u8>>,
+    retransmits: u8,
+    max_retransmits: u8,
+    started_at: Instant,
+    last_activity: Instant,
+    timeout: Duration,
+}
+
+impl CasChunkReassembler {
+    pub fn new(transfer_id: u64, digest: String, now: Instant) -> Self {
+        Self::with_limits(transfer_id, digest, now, CAS_MAX_RETRANSMITS, CAS_TRANSFER_TIMEOUT)
+    }
+
+    pub fn with_limits(transfer_id: u64, digest: String, now: Instant, max_retransmits: u8, timeout: Duration) -> Self {
+        Self {
+            transfer_id,
+            digest,
+            expected_parts: None,
+            expected_bytes: None,
+            parts: BTreeMap::new(),
+            retransmits: 0,
+            max_retransmits,
+            started_at: now,
+            last_activity: now,
+            timeout,
+        }
+    }
+
+    pub fn initial_request(&self) -> CasChunkFrame {
+        CasChunkFrame::Request { transfer_id: self.transfer_id, digest: self.digest.clone(), want_parts: Vec::new() }
+    }
+
+    pub fn missing_parts(&self) -> Vec<u16> {
+        let Some(total) = self.expected_parts else { return Vec::new() };
+        (0..total).filter(|p| !self.parts.contains_key(p)).collect()
+    }
+
+    pub fn on_frame(&mut self, frame: CasChunkFrame, now: Instant) -> ReassemblyStep {
+        match frame {
+            CasChunkFrame::NotFound { transfer_id, digest } if transfer_id == self.transfer_id && digest == self.digest => {
+                ReassemblyStep::Fallback("peer does not hold chunk".into())
+            }
+            CasChunkFrame::Slice { transfer_id, digest, part, total_parts, total_bytes, data }
+                if transfer_id == self.transfer_id && digest == self.digest =>
+            {
+                if total_parts == 0 || total_parts > CAS_CHUNK_MAX_PARTS || part >= total_parts || data.is_empty() || data.len() > CAS_SUBFRAME_MAX {
+                    return ReassemblyStep::Fallback("malformed slice bounds".into());
+                }
+                match (self.expected_parts, self.expected_bytes) {
+                    (None, None) => {
+                        self.expected_parts = Some(total_parts);
+                        self.expected_bytes = Some(total_bytes);
+                    }
+                    (Some(ep), Some(eb)) if ep == total_parts && eb == total_bytes => {}
+                    _ => return ReassemblyStep::Fallback("inconsistent slice metadata".into()),
+                }
+                self.last_activity = now;
+                self.parts.entry(part).or_insert(data);
+                if self.parts.len() == usize::from(total_parts) {
+                    let expected_len = usize::try_from(total_bytes).unwrap_or(usize::MAX);
+                    let mut out = Vec::with_capacity(expected_len.min(kiln_ci::store::cdc::MAX));
+                    for idx in 0..total_parts {
+                        let Some(slice) = self.parts.get(&idx) else {
+                            return ReassemblyStep::Fallback("missing slice on completion".into());
+                        };
+                        out.extend_from_slice(slice);
+                    }
+                    if out.len() != expected_len {
+                        return ReassemblyStep::Fallback(format!("reassembled {} bytes, expected {expected_len}", out.len()));
+                    }
+                    let got = crate::util::sha256_hex(&out);
+                    if got != self.digest {
+                        return ReassemblyStep::Fallback(format!("reassembled chunk hashes to {got}, expected {}", self.digest));
+                    }
+                    return ReassemblyStep::Complete(out);
+                }
+                ReassemblyStep::NeedMore
+            }
+            _ => ReassemblyStep::NeedMore,
+        }
+    }
+
+    pub fn poll_retransmit(&mut self, now: Instant, stall_after: Duration) -> Option<RetransmitAction> {
+        if now.saturating_duration_since(self.started_at) >= self.timeout {
+            return Some(RetransmitAction::Fallback("p2p chunk transfer timed out".into()));
+        }
+        if now.saturating_duration_since(self.last_activity) < stall_after {
+            return None;
+        }
+        if self.retransmits >= self.max_retransmits {
+            return Some(RetransmitAction::Fallback("p2p chunk retransmit budget exhausted".into()));
+        }
+        self.retransmits = self.retransmits.saturating_add(1);
+        self.last_activity = now;
+        Some(RetransmitAction::Retry(CasChunkFrame::Request {
+            transfer_id: self.transfer_id,
+            digest: self.digest.clone(),
+            want_parts: self.missing_parts(),
+        }))
     }
 }
 
@@ -1146,6 +1409,83 @@ mod tests {
         });
         assert_eq!(s.sent, 1);
         assert_eq!(snap_seen, 1);
+        Ok(())
+    }
+
+    /// AD-2: Sub-framed (`<= 2 MiB`) transfer + reassembly + drop/retransmit recovery for an 8 MiB
+    /// FastCDC chunk (`cdc::MAX`) under `P2P_CAS_CHUNKS`, plus bounded fallback on timeout/corruption.
+    #[test]
+    fn ad2_p2p_cas_chunk_subframes_8mib_reassembles_and_recovers_dropped_slices() -> anyhow::Result<()> {
+        // Capability gate defaults off so legacy peers never receive unknown `P2pKind::CasChunk`.
+        assert!(!PeerCaps::default().cas_chunks_v1);
+        assert_eq!(P2pClasses::kind_of(P2pClasses::kind_code(P2pKind::CasChunk)), Some(P2pKind::CasChunk));
+        assert_eq!(P2pClasses::class_of(P2pKind::CasChunk, PeerRole::Initiator), Some(P2pClass::SnapshotBulk));
+
+        // Full 8 MiB FastCDC max chunk (`cdc::MAX = 8 << 20`).
+        let payload = kiln_seams::blobs::noise(kiln_ci::store::cdc::MAX, 42);
+        let digest = crate::util::sha256_hex(&payload);
+        let t0 = Instant::now();
+        let mut rx = CasChunkReassembler::new(77, digest.clone(), t0);
+        let req = rx.initial_request();
+        let req_wire = encode_cas_chunk_frame(&req)?;
+        assert!(req_wire.len() < crate::reach::wire::MAX_MESSAGE);
+        assert_eq!(decode_cas_chunk_frame(&req_wire)?, req);
+
+        // Sender splits 8 MiB into 4 slices of <= 2 MiB each, every encoded frame strictly < 4 MiB.
+        let slices = split_cas_chunk(77, &digest, &payload, &[])?;
+        assert_eq!(slices.len(), 4, "8 MiB chunk must split into 4 x 2 MiB slices");
+        let mut wire_slices = Vec::new();
+        for f in &slices {
+            let encoded = encode_cas_chunk_frame(f)?;
+            assert!(encoded.len() <= CAS_FRAME_WIRE_MAX);
+            assert!(encoded.len() < crate::reach::wire::MAX_MESSAGE, "each sub-frame strictly under MAX_STREAM_PAYLOAD (4 MiB)");
+            wire_slices.push(encoded);
+        }
+
+        // Simulate lossy `SnapshotBulk`: deliver parts 0 and 2, drop parts 1 and 3!
+        for idx in [0usize, 2] {
+            let raw = wire_slices.get(idx).ok_or_else(|| anyhow::anyhow!("missing wire slice {idx}"))?;
+            let decoded = decode_cas_chunk_frame(raw)?;
+            assert_eq!(rx.on_frame(decoded, t0 + Duration::from_millis(50)), ReassemblyStep::NeedMore);
+        }
+        assert_eq!(rx.missing_parts(), vec![1, 3]);
+
+        // Advance past stall interval: reassembler requests ONLY missing parts [1, 3].
+        let retry = rx.poll_retransmit(t0 + Duration::from_millis(700), CAS_STALL_RETRANSMIT);
+        let Some(RetransmitAction::Retry(CasChunkFrame::Request { transfer_id: 77, digest: d, want_parts })) = retry else {
+            anyhow::bail!("expected targeted retransmit request, got {retry:?}");
+        };
+        assert_eq!(d, digest);
+        assert_eq!(want_parts, vec![1, 3]);
+
+        // Sender retransmits ONLY parts 1 and 3.
+        let resent = split_cas_chunk(77, &digest, &payload, &want_parts)?;
+        assert_eq!(resent.len(), 2);
+        let mut completed = None;
+        for f in resent {
+            let wire = encode_cas_chunk_frame(&f)?;
+            let decoded = decode_cas_chunk_frame(&wire)?;
+            match rx.on_frame(decoded, t0 + Duration::from_millis(750)) {
+                ReassemblyStep::NeedMore => {}
+                ReassemblyStep::Complete(bytes) => completed = Some(bytes),
+                ReassemblyStep::Fallback(why) => anyhow::bail!("unexpected fallback: {why}"),
+            }
+        }
+        assert_eq!(completed.as_deref(), Some(payload.as_slice()), "8 MiB chunk reassembled byte-for-byte");
+
+        // Exhausting retransmit budget or hitting transfer deadline triggers transparent fallback to server Blobs.
+        let mut stalled = CasChunkReassembler::with_limits(88, digest.clone(), t0, 2, Duration::from_secs(3));
+        assert!(matches!(stalled.poll_retransmit(t0 + Duration::from_millis(700), CAS_STALL_RETRANSMIT), Some(RetransmitAction::Retry(_))));
+        assert!(matches!(stalled.poll_retransmit(t0 + Duration::from_millis(1400), CAS_STALL_RETRANSMIT), Some(RetransmitAction::Retry(_))));
+        assert!(matches!(stalled.poll_retransmit(t0 + Duration::from_millis(2100), CAS_STALL_RETRANSMIT), Some(RetransmitAction::Fallback(_))));
+
+        // Corrupted payload triggers immediate fallback on SHA-256 verification.
+        let mut corrupt_rx = CasChunkReassembler::new(99, digest.clone(), t0);
+        let mut bad_payload = vec![0xAAu8; 4096];
+        let mut bad_slices = split_cas_chunk(99, &digest, &bad_payload, &[])?;
+        bad_payload.clear();
+        let bad = bad_slices.pop().ok_or_else(|| anyhow::anyhow!("expected 1 slice"))?;
+        assert!(matches!(corrupt_rx.on_frame(bad, t0), ReassemblyStep::Fallback(_)));
         Ok(())
     }
 }

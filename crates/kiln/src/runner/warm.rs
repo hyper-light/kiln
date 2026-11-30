@@ -29,7 +29,7 @@
 //!   here, warm or cold (`<lane>/runs.json`, [`ran`]), and the runner tells the server what it
 //!   holds warm ([`state`]) whenever that changed ([`changes`]).
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -38,6 +38,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use kiln_ci::wire::AssignmentV2;
+use kiln_ci::work::cow::{
+    self, ChunkInfo, CowCacheKey, CowPromotionPolicy, CowSnapshot, CowStore, CowTransaction,
+    DiscardReason, LegExit, PrefetchPolicy, TxState, VerifyOutcome,
+};
+use kiln_ci::work::eclass::TrustDomain;
 use kiln_ci::work::reap;
 use kiln_ci::work::slots::{self, Budget, Clones, Disk, Full, LaneOf, Recovery, Slot, State, Take, Why};
 use serde::{Deserialize, Serialize};
@@ -281,7 +286,17 @@ pub fn clones(dir: &Path) -> Clones {
 fn probe(dir: &Path) -> Clones {
     let id = crate::util::new_id();
     let (a, b) = (dir.join(format!(".clone-probe-{id}")), dir.join(format!(".clone-probe-{id}-b")));
-    let cloned = std::fs::write(&a, b"kiln").is_ok() && Command::new("cp").arg("--reflink=always").arg(&a).arg(&b).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|s| s.success());
+    let cloned = std::fs::write(&a, b"kiln").is_ok()
+        && (clone_file_cow(&a, &b).is_ok()
+            || Command::new("cp")
+                .arg("--reflink=always")
+                .arg(&a)
+                .arg(&b)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success()));
     let _ = std::fs::remove_file(&a);
     let _ = std::fs::remove_file(&b);
     if cloned { Clones::Cow } else { Clones::No }
@@ -295,31 +310,255 @@ fn probe(dir: &Path) -> Clones {
     }
 }
 
-/// NTFS has no clones (ReFS's block cloning isn't used yet).
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+/// Windows ReFS probe: tests `FSCTL_DUPLICATE_EXTENTS_TO_FILE` on a small cluster-aligned file.
+/// Returns `Clones::Cow` on ReFS and `Clones::No` on NTFS (where safe copy fallback applies).
+#[cfg(target_os = "windows")]
+fn probe(dir: &Path) -> Clones {
+    let id = crate::util::new_id();
+    let (a, b) = (dir.join(format!(".clone-probe-{id}")), dir.join(format!(".clone-probe-{id}-b")));
+    let cloned = std::fs::write(&a, vec![0x42u8; 64 << 10]).is_ok() && clone_file_cow(&a, &b).is_ok();
+    let _ = std::fs::remove_file(&a);
+    let _ = std::fs::remove_file(&b);
+    if cloned { Clones::Cow } else { Clones::No }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
 fn probe(_dir: &Path) -> Clones {
     Clones::No
 }
 
+/// Native per-file Copy-on-Write reflink primitive (AD-2):
+/// - macOS ARM64 (APFS): `clonefile(src, dst, 0)`
+/// - Linux (btrfs / XFS): `FICLONE` ioctl (`rustix::fs::ioctl_ficlone`)
+/// - Windows (ReFS): `FSCTL_DUPLICATE_EXTENTS_TO_FILE` via Win32 `DeviceIoControl`
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)] // APFS clonefile(2) has no safe wrapper in nix/rustix
+pub fn clone_file_cow(from: &Path, to: &Path) -> std::io::Result<()> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt as _;
+    unsafe extern "C" {
+        fn clonefile(src: *const core::ffi::c_char, dst: *const core::ffi::c_char, flags: u32) -> core::ffi::c_int;
+    }
+    let src = CString::new(from.as_os_str().as_bytes()).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
+    let dst = CString::new(to.as_os_str().as_bytes()).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
+    // SAFETY: `src` and `dst` are valid NUL-terminated C strings alive for the duration of `clonefile`.
+    let rc = unsafe { clonefile(src.as_ptr(), dst.as_ptr(), 0) };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub fn clone_file_cow(from: &Path, to: &Path) -> std::io::Result<()> {
+    let src = File::open(from)?;
+    let dst = std::fs::OpenOptions::new().create_new(true).write(true).open(to)?;
+    if let Err(e) = rustix::fs::ioctl_ficlone(&dst, &src) {
+        drop(dst);
+        let _ = std::fs::remove_file(to);
+        return Err(std::io::Error::from_raw_os_error(e.raw_os_error()));
+    }
+    if let Ok(meta) = src.metadata() {
+        let _ = dst.set_permissions(meta.permissions());
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "windows")]
+#[allow(unsafe_code)] // Win32 DeviceIoControl(FSCTL_DUPLICATE_EXTENTS_TO_FILE) for ReFS block cloning has no safe wrapper
+pub fn clone_file_cow(from: &Path, to: &Path) -> std::io::Result<()> {
+    use std::os::windows::io::AsRawHandle as _;
+    const FSCTL_DUPLICATE_EXTENTS_TO_FILE: u32 = 0x0009_8344;
+    const REFS_CLUSTER_ALIGN: u64 = 64 << 10;
+
+    #[repr(C)]
+    struct DuplicateExtentsData {
+        file_handle: *mut core::ffi::c_void,
+        source_file_offset: i64,
+        target_file_offset: i64,
+        byte_count: i64,
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn DeviceIoControl(
+            h_device: *mut core::ffi::c_void,
+            dw_io_control_code: u32,
+            lp_in_buffer: *const core::ffi::c_void,
+            n_in_buffer_size: u32,
+            lp_out_buffer: *mut core::ffi::c_void,
+            n_out_buffer_size: u32,
+            lp_bytes_returned: *mut u32,
+            lp_overlapped: *mut core::ffi::c_void,
+        ) -> i32;
+    }
+
+    let src = File::open(from)?;
+    let len = src.metadata()?.len();
+    let dst = std::fs::OpenOptions::new().create_new(true).write(true).open(to)?;
+    if len == 0 {
+        return Ok(());
+    }
+    // ReFS `FSCTL_DUPLICATE_EXTENTS_TO_FILE` requires destination size >= aligned byte_count.
+    let aligned = len.div_ceil(REFS_CLUSTER_ALIGN).saturating_mul(REFS_CLUSTER_ALIGN);
+    let Ok(byte_count) = i64::try_from(aligned) else {
+        drop(dst);
+        let _ = std::fs::remove_file(to);
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "file too large for ReFS duplicate extents"));
+    };
+    if let Err(e) = dst.set_len(aligned) {
+        drop(dst);
+        let _ = std::fs::remove_file(to);
+        return Err(e);
+    }
+    let req = DuplicateExtentsData {
+        file_handle: src.as_raw_handle(),
+        source_file_offset: 0,
+        target_file_offset: 0,
+        byte_count,
+    };
+    let mut returned: u32 = 0;
+    // SAFETY: `dst` and `src` handles are open and `req` lives across the synchronous Win32 call.
+    let ok = unsafe {
+        DeviceIoControl(
+            dst.as_raw_handle(),
+            FSCTL_DUPLICATE_EXTENTS_TO_FILE,
+            core::ptr::from_ref(&req).cast::<core::ffi::c_void>(),
+            u32::try_from(core::mem::size_of::<DuplicateExtentsData>()).unwrap_or(0),
+            core::ptr::null_mut(),
+            0,
+            core::ptr::from_mut(&mut returned),
+            core::ptr::null_mut(),
+        )
+    };
+    if ok == 0 {
+        let err = std::io::Error::last_os_error();
+        drop(dst);
+        let _ = std::fs::remove_file(to);
+        return Err(err);
+    }
+    if aligned != len {
+        dst.set_len(len)?;
+    }
+    Ok(())
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+pub fn clone_file_cow(_from: &Path, _to: &Path) -> std::io::Result<()> {
+    Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "CoW reflink unsupported on this OS"))
+}
+
+/// Recursively clones `from` into `to` using native per-file CoW reflinks (`FICLONE`, `clonefile`,
+/// `FSCTL_DUPLICATE_EXTENTS_TO_FILE`), optionally falling back to regular copies when `allow_copy`
+/// is true (e.g., on ext4/NTFS/non-reflink filesystems).
+fn clone_tree_walk(from: &Path, to: &Path, allow_copy: bool) -> std::io::Result<()> {
+    let meta = std::fs::symlink_metadata(from)?;
+    if meta.is_dir() {
+        std::fs::create_dir_all(to)?;
+        for entry in std::fs::read_dir(from)? {
+            let entry = entry?;
+            clone_tree_walk(&entry.path(), &to.join(entry.file_name()), allow_copy)?;
+        }
+        Ok(())
+    } else if meta.file_type().is_symlink() {
+        let target = std::fs::read_link(from)?;
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&target, to)?;
+            Ok(())
+        }
+        #[cfg(windows)]
+        {
+            if from.is_dir() {
+                std::os::windows::fs::symlink_dir(&target, to)
+            } else {
+                std::os::windows::fs::symlink_file(&target, to)
+            }
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = target;
+            Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "symlinks unsupported"))
+        }
+    } else if meta.is_file() {
+        match clone_file_cow(from, to) {
+            Ok(()) => Ok(()),
+            Err(_) if allow_copy => {
+                std::fs::copy(from, to)?;
+                Ok(())
+            }
+            Err(e) => Err(e),
+        }
+    } else {
+        Ok(())
+    }
+}
+
 /// `from` cloned copy-on-write as `to` (which mustn't exist yet), with its modes, links and mtimes:
-/// `cp -a --reflink=always`, or `cp -c -a` on macOS. Never a copy: where the volume can't clone it
-/// fails, and what it began is removed. How long it took.
+/// native APFS `clonefile` on macOS, `cp -a --reflink=always` / `FICLONE` on Linux, ReFS
+/// `FSCTL_DUPLICATE_EXTENTS_TO_FILE` on Windows. Never copies: fails cleanly when the volume can't
+/// clone, removing any partial output. How long it took.
 pub fn clone_tree(from: &Path, to: &Path) -> anyhow::Result<Duration> {
     let started = Instant::now();
-    let mut cp = Command::new("cp");
-    if cfg!(target_os = "macos") {
-        cp.args(["-c", "-a"]);
-    } else {
-        cp.args(["-a", "--reflink=always"]);
-    }
-    let out = cp.arg(from).arg(to).stdin(Stdio::null()).output()?;
-    if !out.status.success() {
-        if to.exists() {
-            super::workspaces::remove(to);
+    #[cfg(target_os = "macos")]
+    {
+        // APFS `clonefile` clones entire directory trees in a single O(1) syscall.
+        if clone_file_cow(from, to).is_ok() {
+            return Ok(started.elapsed());
         }
-        anyhow::bail!("cp: {}", String::from_utf8_lossy(&out.stderr).trim());
+        let out = Command::new("cp").args(["-c", "-a"]).arg(from).arg(to).stdin(Stdio::null()).output()?;
+        if !out.status.success() {
+            if to.exists() {
+                super::workspaces::remove(to);
+            }
+            anyhow::bail!("cp: {}", String::from_utf8_lossy(&out.stderr).trim());
+        }
+        Ok(started.elapsed())
     }
-    Ok(started.elapsed())
+    #[cfg(target_os = "linux")]
+    {
+        let out = Command::new("cp").args(["-a", "--reflink=always"]).arg(from).arg(to).stdin(Stdio::null()).output();
+        match out {
+            Ok(o) if o.status.success() => Ok(started.elapsed()),
+            _ => {
+                if to.exists() {
+                    super::workspaces::remove(to);
+                }
+                if let Err(e) = clone_tree_walk(from, to, false) {
+                    if to.exists() {
+                        super::workspaces::remove(to);
+                    }
+                    anyhow::bail!("FICLONE clone_tree failed: {e}");
+                }
+                Ok(started.elapsed())
+            }
+        }
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        if let Err(e) = clone_tree_walk(from, to, false) {
+            if to.exists() {
+                super::workspaces::remove(to);
+            }
+            anyhow::bail!("CoW clone_tree failed: {e}");
+        }
+        Ok(started.elapsed())
+    }
+}
+
+/// Clones `from` into `to` via native CoW reflink when supported, falling back safely to a regular
+/// recursive copy when the filesystem lacks reflink (ext4, NTFS, etc.; AD-2).
+pub fn clone_tree_or_copy(from: &Path, to: &Path) -> anyhow::Result<(Duration, bool)> {
+    if let Ok(d) = clone_tree(from, to) {
+        return Ok((d, true));
+    }
+    if to.exists() {
+        super::workspaces::remove(to);
+    }
+    let started = Instant::now();
+    clone_tree_walk(from, to, true)?;
+    Ok((started.elapsed(), false))
 }
 
 /// The bytes `dir` holds on its volume: the blocks of its files and folders, links not followed
@@ -1075,6 +1314,268 @@ fn clear_in(ws: &Path, rel: &Path, keep: &[PathBuf]) -> std::io::Result<()> {
     Ok(())
 }
 
+// ------------------------------------------------------------------ Transactional CoW volumes (AD-2)
+
+/// On-disk transactional Copy-on-Write cache manager wiring [`kiln_ci::work::cow`] (`CowCacheKey`,
+/// `CowStore`, `CowTransaction`, `CowPromotionPolicy::{CasLww, AppendUnion}`, `ChunkLeaseTable`,
+/// `PrefetchPolicy`) across APFS `clonefile`, btrfs/XFS `FICLONE`, and ReFS
+/// `FSCTL_DUPLICATE_EXTENTS_TO_FILE` (with safe copy fallback).
+pub struct CowVolumeManager {
+    root: PathBuf,
+    store: parking_lot::Mutex<CowStore>,
+}
+
+/// An active on-disk transactional CoW working tree (`Fork -> Verify -> AtomicPromote | Discard`).
+/// Dropping without calling [`CowVolumeManager::finish`] automatically discards the private working
+/// tree and releases active-leg chunk leases so crashes never leak or corrupt the committed head.
+pub struct DiskCowTx {
+    pub tx: CowTransaction,
+    pub work_dir: PathBuf,
+    pub used_cow: bool,
+    volume_dir: PathBuf,
+    pin_id: String,
+    settled: bool,
+}
+
+impl Drop for DiskCowTx {
+    fn drop(&mut self) {
+        super::cache::release_leg_chunks(&self.pin_id);
+        if !self.settled && self.work_dir.exists() {
+            super::workspaces::remove(&self.work_dir);
+        }
+    }
+}
+
+/// Outcome of finishing a [`DiskCowTx`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CowFinish {
+    pub state: TxState,
+    pub live_dir: PathBuf,
+}
+
+/// Walks `dir` deterministically and hashes every regular file (`rel_path -> "sha256:<hex>"`) for
+/// [`CowPromotionPolicy::AppendUnion`] and [`cow::entries_digest`] verification.
+fn hash_tree_entries(dir: &Path) -> std::io::Result<BTreeMap<String, String>> {
+    let mut out = BTreeMap::new();
+    if !dir.is_dir() {
+        return Ok(out);
+    }
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(cur) = stack.pop() {
+        for e in std::fs::read_dir(&cur)? {
+            let e = e?;
+            let path = e.path();
+            let ft = e.file_type()?;
+            if ft.is_dir() {
+                stack.push(path);
+            } else if ft.is_file() {
+                let rel = path.strip_prefix(dir).unwrap_or(&path).to_string_lossy().replace('\\', "/");
+                let h = crate::sync::blobs::hash_file(&path)?;
+                out.insert(rel, format!("sha256:{h}"));
+            } else if ft.is_symlink() {
+                let rel = path.strip_prefix(dir).unwrap_or(&path).to_string_lossy().replace('\\', "/");
+                let target = std::fs::read_link(&path)?;
+                out.insert(rel, format!("link:{}", target.to_string_lossy()));
+            }
+        }
+    }
+    Ok(out)
+}
+
+impl CowVolumeManager {
+    pub fn new(work_dir: &Path, prefetch: PrefetchPolicy) -> Self {
+        Self { root: work_dir.join("cow"), store: parking_lot::Mutex::new(CowStore::new(prefetch)) }
+    }
+
+    /// Directory for one `(CowCacheKey, owner_domain)` transactional volume.
+    pub fn volume_dir(&self, key: &CowCacheKey, owner_domain: &TrustDomain) -> PathBuf {
+        let dom_hash = short(&crate::util::sha256_hex(owner_domain.label().as_bytes()));
+        self.root.join(short(&key.digest().hex())).join(dom_hash)
+    }
+
+    /// Canonical committed head directory (`live/`) for `(key, owner_domain)`.
+    pub fn live_dir(&self, key: &CowCacheKey, owner_domain: &TrustDomain) -> PathBuf {
+        self.volume_dir(key, owner_domain).join("live")
+    }
+
+    /// Current committed snapshot metadata, if any.
+    pub fn head(&self, key: &CowCacheKey, owner_domain: &TrustDomain) -> Option<CowSnapshot> {
+        self.store.lock().head(key, owner_domain).cloned()
+    }
+
+    /// Whether `chunk_digest` is currently pinned by any active CoW leg at `now_ms`.
+    pub fn is_chunk_pinned(&self, chunk_digest: &str, now_ms: i64) -> bool {
+        let store = self.store.lock();
+        let ttl = store.prefetch_policy().lease_ttl_ms;
+        store.leases().is_pinned(chunk_digest, now_ms, ttl)
+    }
+
+    /// Fork a private CoW working tree from `owner_domain`'s committed head (`live/`), enforcing
+    /// [`TrustDomain`] isolation (`pr:<num>` reads `trusted:<branch>` as a throwaway clone with
+    /// writeback disabled) and pinning active-leg chunks until leg exit.
+    #[allow(clippy::too_many_arguments)]
+    pub fn fork(
+        &self,
+        key: CowCacheKey,
+        owner_domain: TrustDomain,
+        actor_domain: TrustDomain,
+        policy: CowPromotionPolicy,
+        readonly: bool,
+        chunks: &[ChunkInfo],
+        now_ms: i64,
+    ) -> anyhow::Result<DiskCowTx> {
+        let vol_dir = self.volume_dir(&key, &owner_domain);
+        std::fs::create_dir_all(vol_dir.join("tx"))?;
+        let _lock = lock_file(&vol_dir.join(".lock"))?;
+
+        let tx = {
+            let mut store = self.store.lock();
+            store.fork(key, owner_domain, actor_domain, policy, readonly, chunks, now_ms).map_err(|e| anyhow::anyhow!("{e}"))?
+        };
+        let pin_id = format!("cow-{}", tx.id);
+        let pinned: Vec<String> = tx.leased_chunks.iter().cloned().collect();
+        super::cache::pin_leg_chunks(&pin_id, &pinned);
+
+        let live = vol_dir.join("live");
+        let work_dir = vol_dir.join("tx").join(format!("{}-{}", tx.id, crate::util::new_id()));
+        let used_cow = if live.is_dir() {
+            match clone_tree_or_copy(&live, &work_dir) {
+                Ok((_, cow)) => cow,
+                Err(e) => {
+                    super::cache::release_leg_chunks(&pin_id);
+                    let _ = self.store.lock().abort(&mut tx.clone(), DiscardReason::VerificationFailed(format!("fork failed: {e}")));
+                    return Err(e);
+                }
+            }
+        } else {
+            std::fs::create_dir_all(&work_dir)?;
+            false
+        };
+        Ok(DiskCowTx { tx, work_dir, used_cow, volume_dir: vol_dir, pin_id, settled: false })
+    }
+
+    /// Completes a CoW transaction (`Verify -> AtomicPromote(CasLww | AppendUnion)` on exit-0
+    /// trusted/owned legs vs `Discard` on crash, non-zero exit, untrusted throwaway clone, or
+    /// verification failure), releasing active-leg chunk leases unconditionally.
+    pub fn finish(&self, mut disk_tx: DiskCowTx, exit: LegExit, new_chunks: BTreeSet<String>) -> anyhow::Result<CowFinish> {
+        let live = disk_tx.volume_dir.join("live");
+        let _lock = lock_file(&disk_tx.volume_dir.join(".lock"))?;
+
+        let verification = match &exit {
+            LegExit::Exited(0) if disk_tx.tx.may_promote() => match hash_tree_entries(&disk_tx.work_dir) {
+                Ok(entries) => {
+                    let digest = cow::entries_digest(&entries);
+                    VerifyOutcome::Ok { snapshot_digest: digest, added_entries: entries }
+                }
+                Err(e) => VerifyOutcome::Failed(format!("verify tree failed: {e}")),
+            },
+            _ => VerifyOutcome::Ok { snapshot_digest: String::new(), added_entries: BTreeMap::new() },
+        };
+
+        let outcome = {
+            let mut store = self.store.lock();
+            match store.complete(&mut disk_tx.tx, exit, verification, new_chunks) {
+                Ok(state) => state,
+                Err(e) => {
+                    let _ = store.abort(&mut disk_tx.tx, DiscardReason::VerificationFailed(e.to_string()));
+                    disk_tx.tx.state().clone()
+                }
+            }
+        };
+
+        match &outcome {
+            TxState::Promoted { policy, .. } => {
+                match policy {
+                    CowPromotionPolicy::CasLww => {
+                        // Atomic directory swap: move previous `live/` aside into `.trash`, then
+                        // atomically rename `work_dir` -> `live/`.
+                        if live.exists() {
+                            let trash_dir = disk_tx.volume_dir.join(".trash");
+                            let _ = std::fs::create_dir_all(&trash_dir);
+                            let old = trash_dir.join(format!("old-{}", crate::util::new_id()));
+                            if std::fs::rename(&live, &old).is_ok() {
+                                super::workspaces::remove(&old);
+                            } else {
+                                super::workspaces::remove(&live);
+                            }
+                        }
+                        std::fs::rename(&disk_tx.work_dir, &live)?;
+                    }
+                    CowPromotionPolicy::AppendUnion => {
+                        // Merge newly added immutable entries into `live/` without overwriting
+                        // existing committed files, using native CoW reflink where available.
+                        std::fs::create_dir_all(&live)?;
+                        merge_append_union(&disk_tx.work_dir, &live)?;
+                        super::workspaces::remove(&disk_tx.work_dir);
+                    }
+                }
+                if let Some(head) = self.store.lock().head(&disk_tx.tx.key, &disk_tx.tx.owner_domain).cloned() {
+                    let state_path = disk_tx.volume_dir.join("state.json");
+                    let tmp = state_path.with_extension(format!("json.{}", crate::util::new_id()));
+                    std::fs::write(&tmp, serde_json::to_vec(&head)?)?;
+                    std::fs::rename(&tmp, &state_path)?;
+                }
+            }
+            TxState::Discarded(_) | TxState::Forked | TxState::Verified { .. } => {
+                if disk_tx.work_dir.exists() {
+                    super::workspaces::remove(&disk_tx.work_dir);
+                }
+            }
+        }
+
+        disk_tx.settled = true;
+        super::cache::release_leg_chunks(&disk_tx.pin_id);
+        Ok(CowFinish { state: outcome, live_dir: live })
+    }
+
+    /// Sweeps any orphaned uncommitted `tx/` directories left behind by a SIGKILL/power-loss crash
+    /// without ever modifying committed `live/` heads.
+    pub fn recover_orphans(&self) -> usize {
+        let mut swept = 0usize;
+        for key_dir in std::fs::read_dir(&self.root).into_iter().flatten().flatten() {
+            for dom_dir in std::fs::read_dir(key_dir.path()).into_iter().flatten().flatten() {
+                let tx_root = dom_dir.path().join("tx");
+                for entry in std::fs::read_dir(&tx_root).into_iter().flatten().flatten() {
+                    super::workspaces::remove(&entry.path());
+                    swept = swept.saturating_add(1);
+                }
+            }
+        }
+        swept
+    }
+}
+
+/// Copies/reflinks newly added files from `src` into `dst` without overwriting already committed files.
+fn merge_append_union(src: &Path, dst: &Path) -> std::io::Result<()> {
+    for e in std::fs::read_dir(src)? {
+        let e = e?;
+        let from = e.path();
+        let to = dst.join(e.file_name());
+        let ft = e.file_type()?;
+        if ft.is_dir() {
+            std::fs::create_dir_all(&to)?;
+            merge_append_union(&from, &to)?;
+        } else if ft.is_file() && !to.exists() {
+            if clone_file_cow(&from, &to).is_err() {
+                std::fs::copy(&from, &to)?;
+            }
+        } else if ft.is_symlink() && to.symlink_metadata().is_err() {
+            let target = std::fs::read_link(&from)?;
+            #[cfg(unix)]
+            std::os::unix::fs::symlink(target, &to)?;
+            #[cfg(windows)]
+            {
+                if from.is_dir() {
+                    std::os::windows::fs::symlink_dir(target, &to)?;
+                } else {
+                    std::os::windows::fs::symlink_file(target, &to)?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1559,6 +2060,140 @@ mod tests {
             anyhow::ensure!(went.iter().all(|e| matches!(e.rule, "max_age" | "target" | "ceiling" | "floor")), "each eviction names its rule: {went:?}");
         }
         anyhow::ensure!(last.is_some(), "the schedule ran");
+        Ok(())
+    }
+
+    fn test_cow_key(cache_id: &str) -> anyhow::Result<CowCacheKey> {
+        CowCacheKey::new("acme/app", "build", "linux", "amd64", "rustc-1.85", cache_id).map_err(|e| anyhow::anyhow!("{e}"))
+    }
+
+    /// AD-2: Mid-run crash / non-zero CoW discard leaves committed `live/` completely untouched,
+    /// cleans up working trees, and recovers orphan dirs after hard crash.
+    #[test]
+    fn ad2_cow_mid_run_crash_and_nonzero_discard_leaves_live_untouched() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mgr = CowVolumeManager::new(dir.path(), PrefetchPolicy::default());
+        let key = test_cow_key("cargo-target")?;
+        let main = TrustDomain::trusted("main").map_err(|e| anyhow::anyhow!(e))?;
+
+        // Commit generation 1 cleanly.
+        let tx1 = mgr.fork(key.clone(), main.clone(), main.clone(), CowPromotionPolicy::CasLww, false, &[], 1_000)?;
+        std::fs::write(tx1.work_dir.join("app.rlib"), b"good-v1")?;
+        let done1 = mgr.finish(tx1, LegExit::Exited(0), BTreeSet::new())?;
+        assert!(matches!(done1.state, TxState::Promoted { generation: 1, .. }));
+        assert_eq!(std::fs::read(done1.live_dir.join("app.rlib"))?, b"good-v1");
+
+        // Leg 2 modifies working tree then exits non-zero -> discarded; `live/` untouched.
+        let tx2 = mgr.fork(key.clone(), main.clone(), main.clone(), CowPromotionPolicy::CasLww, false, &[], 2_000)?;
+        std::fs::write(tx2.work_dir.join("app.rlib"), b"corrupt-partial")?;
+        std::fs::write(tx2.work_dir.join("half.o"), b"junk")?;
+        let tx2_dir = tx2.work_dir.clone();
+        let done2 = mgr.finish(tx2, LegExit::Exited(101), BTreeSet::new())?;
+        assert!(matches!(done2.state, TxState::Discarded(DiscardReason::NonZeroExit(101))));
+        assert!(!tx2_dir.exists(), "discarded working tree must be removed");
+        assert_eq!(std::fs::read(done1.live_dir.join("app.rlib"))?, b"good-v1");
+        assert!(!done1.live_dir.join("half.o").exists());
+
+        // Leg 3 crashes mid-run -> discarded; `live/` still holds exact v1.
+        let tx3 = mgr.fork(key.clone(), main.clone(), main.clone(), CowPromotionPolicy::CasLww, false, &[], 3_000)?;
+        std::fs::write(tx3.work_dir.join("app.rlib"), b"oom-killed")?;
+        let tx3_dir = tx3.work_dir.clone();
+        let done3 = mgr.finish(tx3, LegExit::Crashed("SIGKILL".into()), BTreeSet::new())?;
+        assert!(matches!(done3.state, TxState::Discarded(DiscardReason::Crash(_))));
+        assert!(!tx3_dir.exists());
+        assert_eq!(std::fs::read(done1.live_dir.join("app.rlib"))?, b"good-v1");
+
+        // Orphan recovery sweeps leftover `tx/` dirs from hard crashes without touching `live/`.
+        let orphan = mgr.volume_dir(&key, &main).join("tx/orphan-crash");
+        std::fs::create_dir_all(&orphan)?;
+        std::fs::write(orphan.join("partial"), b"x")?;
+        assert_eq!(mgr.recover_orphans(), 1);
+        assert!(!orphan.exists());
+        assert_eq!(std::fs::read(done1.live_dir.join("app.rlib"))?, b"good-v1");
+        Ok(())
+    }
+
+    /// AD-2: Concurrent exit-0 promotions under `CasLww` (atomic snapshot swap, zero torn mixes)
+    /// and `AppendUnion` (both concurrent legs' added immutable entries preserved).
+    #[test]
+    fn ad2_cow_concurrent_exit0_cas_lww_and_append_union_promote() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mgr = CowVolumeManager::new(dir.path(), PrefetchPolicy::default());
+        let main = TrustDomain::trusted("main").map_err(|e| anyhow::anyhow!(e))?;
+
+        // 1. CasLww: two concurrent legs fork from gen 1; both exit 0; atomic swap keeps one whole
+        // coherent snapshot (never a half-merged mix) and records `superseded_generation = Some(2)`.
+        let k_lww = test_cow_key("target-lww")?;
+        let seed = mgr.fork(k_lww.clone(), main.clone(), main.clone(), CowPromotionPolicy::CasLww, false, &[], 1_000)?;
+        std::fs::write(seed.work_dir.join("base.txt"), b"v1")?;
+        mgr.finish(seed, LegExit::Exited(0), BTreeSet::new())?;
+
+        let a = mgr.fork(k_lww.clone(), main.clone(), main.clone(), CowPromotionPolicy::CasLww, false, &[], 2_000)?;
+        let b = mgr.fork(k_lww.clone(), main.clone(), main.clone(), CowPromotionPolicy::CasLww, false, &[], 2_001)?;
+        std::fs::write(a.work_dir.join("from_a.txt"), b"A")?;
+        std::fs::write(b.work_dir.join("from_b.txt"), b"B")?;
+        let fa = mgr.finish(a, LegExit::Exited(0), BTreeSet::new())?;
+        let fb = mgr.finish(b, LegExit::Exited(0), BTreeSet::new())?;
+        assert!(matches!(fa.state, TxState::Promoted { generation: 2, superseded_generation: None, .. }));
+        assert!(matches!(fb.state, TxState::Promoted { generation: 3, superseded_generation: Some(2), .. }));
+        assert!(fb.live_dir.join("from_b.txt").is_file() && !fb.live_dir.join("from_a.txt").exists(), "CasLww atomically replaces snapshot whole");
+
+        // 2. AppendUnion: two concurrent legs add disjoint immutable artifacts -> BOTH survive!
+        let k_union = test_cow_key("cargo-registry-union")?;
+        let seed_u = mgr.fork(k_union.clone(), main.clone(), main.clone(), CowPromotionPolicy::AppendUnion, false, &[], 3_000)?;
+        std::fs::write(seed_u.work_dir.join("index.bin"), b"idx")?;
+        mgr.finish(seed_u, LegExit::Exited(0), BTreeSet::new())?;
+
+        let u1 = mgr.fork(k_union.clone(), main.clone(), main.clone(), CowPromotionPolicy::AppendUnion, false, &[], 4_000)?;
+        let u2 = mgr.fork(k_union.clone(), main.clone(), main.clone(), CowPromotionPolicy::AppendUnion, false, &[], 4_001)?;
+        std::fs::write(u1.work_dir.join("serde-1.0.crate"), b"serde-bytes")?;
+        std::fs::write(u2.work_dir.join("sha2-0.11.crate"), b"sha2-bytes")?;
+        let fu1 = mgr.finish(u1, LegExit::Exited(0), BTreeSet::new())?;
+        let fu2 = mgr.finish(u2, LegExit::Exited(0), BTreeSet::new())?;
+        assert!(matches!(fu1.state, TxState::Promoted { generation: 2, .. }));
+        assert!(matches!(fu2.state, TxState::Promoted { generation: 3, .. }));
+        assert_eq!(std::fs::read(fu2.live_dir.join("index.bin"))?, b"idx");
+        assert_eq!(std::fs::read(fu2.live_dir.join("serde-1.0.crate"))?, b"serde-bytes");
+        assert_eq!(std::fs::read(fu2.live_dir.join("sha2-0.11.crate"))?, b"sha2-bytes");
+        Ok(())
+    }
+
+    /// AD-2: Untrusted PR throwaway clone reads `trusted:main` and can NEVER poison `trusted:main`,
+    /// and active-leg chunk leases stay pinned until leg exit.
+    #[test]
+    fn ad2_cow_untrusted_pr_throwaway_clone_and_active_leg_chunk_leases() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mgr = CowVolumeManager::new(dir.path(), PrefetchPolicy::default());
+        let key = test_cow_key("shared-build")?;
+        let main = TrustDomain::trusted("main").map_err(|e| anyhow::anyhow!(e))?;
+        let pr43 = TrustDomain::untrusted("43").map_err(|e| anyhow::anyhow!(e))?;
+        let chunk_d = crate::util::sha256_hex(b"hot-chunk-payload");
+
+        // Trusted main commits live snapshot with chunk metadata.
+        let seed = mgr.fork(key.clone(), main.clone(), main.clone(), CowPromotionPolicy::CasLww, false, &[], 1_000)?;
+        std::fs::write(seed.work_dir.join("lib.rlib"), b"trusted-main-binary")?;
+        let mut chunks = BTreeSet::new();
+        chunks.insert(chunk_d.clone());
+        let done = mgr.finish(seed, LegExit::Exited(0), chunks)?;
+        assert!(matches!(done.state, TxState::Promoted { generation: 1, .. }));
+
+        // Untrusted PR #43 forks from `trusted:main` -> throwaway clone, chunk lease pinned while running.
+        let chunk_info = [ChunkInfo { digest: chunk_d.clone(), bytes: 4096, hot_rank: 0 }];
+        let pr_tx = mgr.fork(key.clone(), main.clone(), pr43, CowPromotionPolicy::CasLww, false, &chunk_info, 2_000)?;
+        assert!(pr_tx.tx.is_throwaway(), "PR reading trusted:main MUST get a throwaway clone");
+        assert!(mgr.is_chunk_pinned(&chunk_d, 2_500), "active leg chunk lease must be pinned mid-run");
+        assert_eq!(std::fs::read(pr_tx.work_dir.join("lib.rlib"))?, b"trusted-main-binary");
+
+        // PR modifies working clone and exits 0 -> MUST discard and NEVER poison `trusted:main`.
+        std::fs::write(pr_tx.work_dir.join("lib.rlib"), b"malicious-backdoor")?;
+        std::fs::write(pr_tx.work_dir.join("evil.sh"), b"rm -rf /")?;
+        let pr_dir = pr_tx.work_dir.clone();
+        let pr_done = mgr.finish(pr_tx, LegExit::Exited(0), BTreeSet::new())?;
+        assert!(matches!(pr_done.state, TxState::Discarded(DiscardReason::UntrustedLeg { .. })));
+        assert!(!pr_dir.exists(), "throwaway clone must be deleted on exit");
+        assert!(!mgr.is_chunk_pinned(&chunk_d, 2_600), "chunk lease must release on leg exit");
+        assert_eq!(std::fs::read(done.live_dir.join("lib.rlib"))?, b"trusted-main-binary");
+        assert!(!done.live_dir.join("evil.sh").exists());
         Ok(())
     }
 }

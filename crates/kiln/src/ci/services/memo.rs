@@ -39,14 +39,16 @@
 //!   as their outputs' digests, looked up and recorded on the ledger's one path, in the leg's own
 //!   trust domain whatever the request says (W24-R29, R21; W25's engine).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
 use http::{Method, StatusCode, header};
-use kiln_ci::work::key::{Key, PathSet, Read, Unit};
-use kiln_ci::work::tests::{self as test_results, Choice};
+use kiln_ci::work::eclass::TrustDomain;
 use kiln_ci::work::flight;
+use kiln_ci::work::key::{Key, PathSet, Read, Unit};
 use kiln_ci::work::memo::{self, Digest, Replay};
+use kiln_ci::work::tests::{self as test_results, Choice};
+use parking_lot::Mutex;
 use rusqlite::{OptionalExtension as _, params};
 use serde::Deserialize;
 use serde_json::json;
@@ -87,6 +89,10 @@ struct LegOf {
     /// Its scope in the ledger: `owner/repo|domain|`.
     scope: String,
     domain: &'static str,
+    /// Scoped trust domain (`trusted:<branch>`, `pr:<num>`, `trusted`, `untrusted`; AD-2).
+    trust_domain: TrustDomain,
+    /// Whether this leg runs on a pull request / diff event (reads trusted via throwaway clone).
+    is_pr: bool,
     attempt: u32,
     runner: String,
     sha: String,
@@ -106,6 +112,19 @@ impl LegOf {
     }
 }
 
+/// Opens the server's [`work::Seal`] (P-256 countersigning key + known runner fingerprints) when
+/// available so recorded entries are countersigned and lookups verify signatures (W24-R22, AD-2).
+fn open_seal(hub: &Hub) -> Option<(&'static crate::ci::attest::Signer, BTreeMap<String, String>)> {
+    let signer = match crate::ci::attest::signer(hub) {
+        Ok(s) => s,
+        Err(e) => {
+            tracing::warn!(error = %format!("{e:#}"), "work ledger signer unavailable; proceeding unsigned");
+            return None;
+        }
+    };
+    Some((signer, work::runner_keys(hub)))
+}
+
 async fn leg_of(hub: &Hub, claims: &token::Claims) -> anyhow::Result<Option<LegOf>> {
     let (leg, run) = (claims.sub.clone(), claims.run.clone());
     let row: Option<(String, String, String, String, i64, String, String, String, String, i64, String, i64, String)> = hub
@@ -123,8 +142,17 @@ async fn leg_of(hub: &Hub, claims: &token::Claims) -> anyhow::Result<Option<LegO
         .await?;
     Ok(row.map(|(id, run, repo, trust, attempt, runner, sha, key, branch, run_attempt, event, number, workflow)| {
         // A diff's own work, as it's reviewed, is untrusted: the land queue never takes it (W24-R20).
-        let domain = crate::ci::reuse::domain(crate::ci::reuse::work_trusted(trust == "trusted", &event));
-        LegOf { scope: work::scope(&repo, domain), id, run, repo, domain, attempt: u32::try_from(attempt).unwrap_or(0), runner, sha, key, branch, run_attempt, number, workflow }
+        let is_pr = matches!(event.as_str(), "diff" | "pull_request" | "pull_request_target");
+        let work_ok = crate::ci::reuse::work_trusted(trust == "trusted", &event);
+        let domain = crate::ci::reuse::domain(work_ok);
+        let trust_domain = if work_ok {
+            TrustDomain::trusted(&branch).unwrap_or_else(|_| TrustDomain::Trusted(String::new()))
+        } else if is_pr && number > 0 {
+            TrustDomain::untrusted(number.to_string()).unwrap_or_else(|_| TrustDomain::Untrusted(String::new()))
+        } else {
+            TrustDomain::Untrusted(String::new())
+        };
+        LegOf { scope: work::scope(&repo, domain), id, run, repo, domain, trust_domain, is_pr, attempt: u32::try_from(attempt).unwrap_or(0), runner, sha, key, branch, run_attempt, number, workflow }
     }))
 }
 
@@ -138,6 +166,7 @@ pub async fn route(hub: &Arc<Hub>, rest: &[&str], req: Request) -> Result<Respon
     match (method, rest) {
         (Method::POST, ["lookup"]) => lookup(hub, &leg, req).await,
         (Method::POST, ["record"]) => record(hub, &leg, req).await,
+        (Method::POST, ["audit"]) => audit_reexec(hub, &leg, req).await,
         (Method::POST, ["wait"]) => wait(hub, &leg, req).await,
         (Method::POST, ["renew"]) => renew(hub, req).await,
         (Method::POST, ["release"]) => release(hub, req).await,
@@ -210,13 +239,18 @@ async fn ops_lookup(hub: &Arc<Hub>, leg: &LegOf, req: Request) -> Result<Respons
     let o: OpIn = srv::body_json(req.into_body(), 16 << 20).await.map_err(bad)?;
     let unit = leg.unit(kiln_ci::work::ops::unit_of(&o.op, o.inputs));
     let scope = leg.scope.clone();
+    let seal_parts = open_seal(hub);
     let found = hub
         .store
         .call(move |c| {
+            let seal = seal_parts.as_ref().and_then(|(s, r)| work::Seal::new(s, r).ok());
             let same = |p: &PathSet| p.clone();
-            let Some(work::Hit { key, recorded, .. }) = work::lookup(c, &scope, &unit, &same)? else { return Ok(None) };
+            let td = work::scope_trust_domain(&scope).unwrap_or(TrustDomain::Trusted(String::new()));
+            let repo = scope.split_once('|').map_or("", |(r, _)| r);
+            let dl = work::lookup_domain(c, seal.as_ref(), repo, &td, None, &unit, &same)?;
+            let Some(work::Hit { key, recorded, .. }) = dl.hit else { return Ok(None) };
             let number: Option<i64> = c.query_row("SELECT number FROM runs WHERE id = ?1", [&recorded.provenance.run], |r| r.get(0)).optional()?;
-            Ok(Some(json!({ "hit": true, "key": key.hex(), "outputs": recorded.outputs, "source": { "run": recorded.provenance.run, "number": number, "leg": recorded.provenance.leg } })))
+            Ok(Some(json!({ "hit": true, "key": key.hex(), "outputs": recorded.outputs, "warning": dl.warning, "source": { "run": recorded.provenance.run, "number": number, "leg": recorded.provenance.leg } })))
         })
         .await
         .map_err(internal)?;
@@ -241,9 +275,11 @@ async fn ops_record(hub: &Arc<Hub>, leg: &LegOf, req: Request) -> Result<Respons
         ..Recorded::default()
     };
     let scope = leg.scope.clone();
+    let seal_parts = open_seal(hub);
     let kept: Result<Key, String> = hub
         .store
         .call(move |c| {
+            let seal = seal_parts.as_ref().and_then(|(s, r)| work::Seal::new(s, r).ok());
             for d in &objects {
                 let stored: bool = c.query_row("SELECT EXISTS(SELECT 1 FROM cas_index WHERE digest = ?1)", [d], |r| r.get(0))?;
                 if !stored {
@@ -251,7 +287,13 @@ async fn ops_record(hub: &Arc<Hub>, leg: &LegOf, req: Request) -> Result<Respons
                 }
             }
             let tx = crate::store::tx(c)?;
-            let key = work::record(&tx, &scope, &unit, &PathSet::new(), &result)?;
+            let key = match work::write(&tx, seal.as_ref(), &scope, &unit, &PathSet::new(), &result)? {
+                work::Written::New(k) | work::Written::Reproduced { strong: k, .. } => k,
+                work::Written::Conflict { strong, comparison, verdict } => {
+                    return Ok(Err(format!("{strong} already holds another result ({comparison:?}): {}", verdict.why())));
+                }
+                work::Written::Refused(why) => return Ok(Err(why)),
+            };
             tx.commit()?;
             Ok(Ok(key))
         })
@@ -293,6 +335,23 @@ struct LookupIn {
     /// A miss is a turn in the table of steps in flight (W28-R72): 201 or 202 rather than 204.
     #[serde(default)]
     flight: bool,
+    /// Optional observed path-set (including `.gitignore`d files) for phase-2 strong-key lookup (AD-2).
+    #[serde(default)]
+    reads: PathSet,
+    /// Explicitly request read-down from trusted domain via throwaway clone for untrusted legs.
+    #[serde(default)]
+    read_trusted: bool,
+}
+
+struct FoundHit {
+    key: Key,
+    rec: Recorded,
+    number: i64,
+    class: Option<String>,
+    throwaway_clone: bool,
+    source_domain: String,
+    warning: Option<String>,
+    nondeterministic: Option<Vec<String>>,
 }
 
 /// What stands for a step's unit: the newest success in the scope, within `max_age`, its leg still
@@ -301,7 +360,7 @@ struct LookupIn {
 async fn lookup(hub: &Arc<Hub>, leg: &LegOf, req: Request) -> Result<Response, Fail> {
     let l: LookupIn = srv::body_json(req.into_body(), 16 << 20).await.map_err(bad)?;
     let unit = leg.unit(l.unit);
-    if let Some(found) = found(hub, leg, &unit, l.max_age).await.map_err(internal)? {
+    if let Some(found) = found(hub, leg, &unit, l.max_age, &l.reads, l.read_trusted).await.map_err(internal)? {
         return hit(hub, leg, l.step, found).await;
     }
     if !l.flight {
@@ -310,56 +369,118 @@ async fn lookup(hub: &Arc<Hub>, leg: &LegOf, req: Request) -> Result<Response, F
     turn(hub, leg, &unit, l.step).await
 }
 
-/// A waiter asks again (W28-R75): held until the ledger has the result, its turn comes, or 20 s
-/// pass (the runner asks again, renewing its place).
-#[allow(clippy::disallowed_methods)] // (e) polls a memo's holder; its release could tell
+/// A waiter asks again (W28-R75; AD-2): event-driven wait on [`crate::rt::Changed`] (zero SQLite
+/// polling!) held until the holder records or releases its lease, its turn comes, or 20 s pass.
 async fn wait(hub: &Arc<Hub>, leg: &LegOf, req: Request) -> Result<Response, Fail> {
     let l: LookupIn = srv::body_json(req.into_body(), 16 << 20).await.map_err(bad)?;
     let unit = leg.unit(l.unit);
+    let fk = flight_key(leg, &unit);
+    let sig = hub.flight.subscribe(&fk);
     let until = std::time::Instant::now() + std::time::Duration::from_secs(20);
     loop {
-        if let Some(found) = found(hub, leg, &unit, l.max_age).await.map_err(internal)? {
+        // Arm the event-driven listener BEFORE checking the ledger/flight table so no wakeup
+        // between check and wait can ever be missed.
+        let listen = sig.listen();
+        if let Some(found) = found(hub, leg, &unit, l.max_age, &l.reads, l.read_trusted).await.map_err(internal)? {
             return hit(hub, leg, l.step, found).await;
         }
         let answer = turn(hub, leg, &unit, l.step).await?;
-        if answer.status() != StatusCode::ACCEPTED || std::time::Instant::now() >= until {
+        let now = std::time::Instant::now();
+        if answer.status() != StatusCode::ACCEPTED || now >= until {
             return Ok(answer);
         }
-        crate::rt::sleep(std::time::Duration::from_millis(500)).await;
+        let remaining = until.saturating_duration_since(now);
+        if crate::rt::timeout(remaining, listen).await.is_err() {
+            // Re-check once at deadline expiry before returning 202.
+            if let Some(found) = found(hub, leg, &unit, l.max_age, &l.reads, l.read_trusted).await.map_err(internal)? {
+                return hit(hub, leg, l.step, found).await;
+            }
+            return Ok(answer);
+        }
     }
 }
 
-/// What stands for a step's unit: the newest success in the scope, within `max_age`, its leg still
-/// kept (a pruned run takes its logs with it), and its files still kept: its tree's `work.object`
-/// not yet due (each file in it is kept at least as long, [`keep_object`]) and in the store.
-async fn found(hub: &Arc<Hub>, leg: &LegOf, unit: &Unit, max_age: Option<u64>) -> anyhow::Result<Option<(Key, Recorded, i64, Option<String>)>> {
+/// What stands for a step's unit: the newest success in the scope (or trusted read-down for PR
+/// legs / `read_trusted`), verified with [`work::Seal`], within `max_age`, its leg still kept,
+/// and its files still kept and in the store.
+async fn found(hub: &Arc<Hub>, leg: &LegOf, unit: &Unit, max_age: Option<u64>, reads: &PathSet, read_trusted: bool) -> anyhow::Result<Option<FoundHit>> {
     let now = crate::util::now_unix();
     let since = now.saturating_sub(i64::try_from(max_age.unwrap_or(memo::MAX_AGE)).unwrap_or(i64::MAX));
-    let (scope, unit) = (leg.scope.clone(), unit.clone());
+    let (repo, scope, domain, branch, is_pr, unit, reads) = (
+        leg.repo.clone(),
+        leg.scope.clone(),
+        leg.domain,
+        leg.branch.clone(),
+        leg.is_pr,
+        unit.clone(),
+        reads.clone(),
+    );
+    let reader_td = if is_pr || read_trusted {
+        leg.trust_domain.clone()
+    } else {
+        TrustDomain::parse(domain).unwrap_or(TrustDomain::Untrusted(String::new()))
+    };
+    let allow_read_down = is_pr || read_trusted;
+    let seal_parts = open_seal(hub);
     hub.store
         .call(move |c| {
-            let same = |p: &PathSet| p.clone();
-            let Some(work::Hit { key, recorded: rec, class, .. }) = work::lookup(c, &scope, &unit, &same)? else { return Ok(None) };
+            let seal = seal_parts.as_ref().and_then(|(s, r)| work::Seal::new(s, r).ok());
+            let probe = |recorded: &PathSet| -> PathSet {
+                if reads.is_empty() {
+                    recorded.clone()
+                } else {
+                    recorded.keys().map(|p| (p.clone(), reads.get(p).cloned().unwrap_or(Read::Absent))).collect()
+                }
+            };
+            let (hit, source_scope, source_domain, throwaway_clone, warning) = if allow_read_down {
+                let dl = work::lookup_domain(c, seal.as_ref(), &repo, &reader_td, Some(&branch), &unit, &probe)?;
+                let Some(h) = dl.hit else { return Ok(None) };
+                let src_lbl = dl.source_domain.as_ref().map_or_else(|| domain.to_owned(), TrustDomain::label);
+                let src_sc = work::scope(&repo, &src_lbl);
+                (h, src_sc, src_lbl, dl.throwaway_clone, dl.warning)
+            } else {
+                // Own-scope lookup, verifying Seal countersignature.
+                let own_td = TrustDomain::parse(domain).unwrap_or(TrustDomain::Untrusted(String::new()));
+                let dl = work::lookup_domain(c, seal.as_ref(), &repo, &own_td, None, &unit, &probe)?;
+                let Some(h) = dl.hit else { return Ok(None) };
+                // Strictly stay in own domain when `allow_read_down` is false.
+                if dl.source_domain.as_ref().is_some_and(|s| s != &own_td) {
+                    return Ok(None);
+                }
+                (h, scope.clone(), domain.to_owned(), false, dl.warning)
+            };
+            let work::Hit { key, recorded: rec, class, nondeterministic, .. } = hit;
             if rec.outcome != "success" || rec.provenance.finished_at < since {
                 return Ok(None);
             }
             if let Some(tree) = rec.outputs.get("files") {
                 let Some(d) = Digest::parse(tree) else { return Ok(None) };
-                let due: Option<i64> = c.query_row("SELECT at FROM work_records WHERE family = ?1 AND key = ?2", params![Family::Object.name(), format!("{scope}{}", d.hash)], |r| r.get(0)).optional()?;
+                let due: Option<i64> = c.query_row("SELECT at FROM work_records WHERE family = ?1 AND key = ?2", params![Family::Object.name(), format!("{source_scope}{}", d.hash)], |r| r.get(0)).optional()?;
                 let stored: bool = c.query_row("SELECT EXISTS(SELECT 1 FROM cas_index WHERE digest = ?1)", [&d.hash], |r| r.get(0))?;
                 if !due.is_some_and(|at| at >= now) || !stored {
                     return Ok(None);
                 }
             }
             let number: Option<i64> = c.query_row("SELECT r.number FROM jobs j JOIN runs r ON r.id = j.run_id WHERE j.id = ?1", [&rec.provenance.leg], |r| r.get(0)).optional()?;
-            Ok(number.map(|n| (key, rec, n, class.map(|b| b.class.rep()))))
+            Ok(number.map(|n| FoundHit {
+                key,
+                rec,
+                number: n,
+                class: class.map(|b| b.class.rep()),
+                throwaway_clone,
+                source_domain,
+                warning,
+                nondeterministic,
+            }))
         })
         .await
 }
 
-/// A hit: the leg's step takes its source's log over, and is told what it left and where from,
-/// and through which class when equivalence found it (W24-R30, R28).
-async fn hit(hub: &Arc<Hub>, leg: &LegOf, step: u32, (key, rec, number, class): (Key, Recorded, i64, Option<String>)) -> Result<Response, Fail> {
+/// A hit: the leg's step takes its source's log over, evaluates the 2% stochastic background audit
+/// draw (AD-2), surfaces any nondeterminism warning, and tells the runner what it left and where
+/// from, plus through which class when equivalence found it (W24-R30, R28).
+async fn hit(hub: &Arc<Hub>, leg: &LegOf, step: u32, found: FoundHit) -> Result<Response, Fail> {
+    let FoundHit { key, rec, number, class, throwaway_clone, source_domain, warning, nondeterministic } = found;
     // A hit through equivalence says so, and counts by layer (W24-R30, R28).
     crate::metrics::global().work_lookups.inc(&["step", if class.is_some() { "class" } else { "hit" }]);
     if class.is_some() {
@@ -371,12 +492,20 @@ async fn hit(hub: &Arc<Hub>, leg: &LegOf, step: u32, (key, rec, number, class): 
         let run = p.run.clone();
         hub.store.call(move |c| Ok(c.query_row("SELECT workflow_id FROM runs WHERE id = ?1", [&run], |r| r.get::<_, Option<String>>(0)).optional()?.flatten())).await.map_err(internal)?
     };
+    let audit_cfg = hub.cfg.ci.work.audit_config().unwrap_or_default();
+    let seed = crate::util::hmac_hex(hub.admin_token.as_bytes(), b"kiln-work-audit-v1");
+    let audit_sample = work::audit_sampled(audit_cfg, seed.as_bytes(), &key, &format!("{}:{}:{}", leg.id, step, leg.attempt), None, None);
     Ok(srv::json(
         StatusCode::OK,
         &json!({
             "key": key.hex(),
             "outputs": rec.outputs,
             "class": class,
+            "throwaway_clone": throwaway_clone,
+            "source_domain": source_domain,
+            "audit_sample": audit_sample,
+            "warning": warning,
+            "nondeterministic": nondeterministic,
             "source": { "run": p.run, "number": number, "workflow": workflow, "leg": p.leg, "step": p.step, "attempt": p.attempt, "runner": p.runner, "commit": p.commit, "finished_at": p.finished_at, "ms": p.ms },
         }),
     ))
@@ -392,11 +521,11 @@ fn holder(leg: &LegOf, step: u32) -> flight::Holder {
     flight::Holder { run: leg.run.clone(), number: leg.number, workflow: leg.workflow.clone(), leg: leg.id.clone(), step, attempt: leg.attempt, runner: leg.runner.clone() }
 }
 
-/// A miss, as a turn in the table of steps in flight (W28-R72 to R74).
+/// A miss, as a turn in the table of steps in flight (W28-R72 to R74; scoped by `TrustDomain`).
 async fn turn(hub: &Arc<Hub>, leg: &LegOf, unit: &Unit, step: u32) -> Result<Response, Fail> {
-    let domain = kiln_ci::work::trust::Domain::parse(leg.domain).map_err(bad)?;
+    let trust = leg.trust_domain.clone();
     let (key, who) = (flight_key(leg, unit), holder(leg, step));
-    let answer = hub.flight.with(hub, move |f, now| f.ask(&key, &domain, &who, now)).await.map_err(internal)?;
+    let answer = hub.flight.with(hub, move |f, now| f.ask_scoped(&key, &trust, &who, now)).await.map_err(internal)?;
     Ok(match answer {
         flight::Answer::Execute { lease } => srv::json(StatusCode::CREATED, &json!({ "lease": lease })),
         flight::Answer::Alone => srv::status(StatusCode::NO_CONTENT),
@@ -421,23 +550,54 @@ async fn renew(hub: &Arc<Hub>, req: Request) -> Result<Response, Fail> {
     Ok(srv::json(StatusCode::OK, &json!({ "held": held })))
 }
 
-/// A lease let go without a success: the next waiter's turn (W28-R73).
+/// A lease let go without a success: wakes waiters immediately via [`crate::rt::Changed`] (AD-2).
 async fn release(hub: &Arc<Hub>, req: Request) -> Result<Response, Fail> {
     let l: LeaseIn = srv::body_json(req.into_body(), 1 << 16).await.map_err(bad)?;
-    let gone = hub.flight.with(hub, move |f, now| f.end(&l.lease, now).is_some()).await.map_err(internal)?;
+    let gone = hub.flight.end_and_notify(hub, l.lease).await.map_err(internal)?.is_some();
     Ok(srv::json(StatusCode::OK, &json!({ "released": gone })))
 }
 
-/// The table of steps in flight (W28-R72 to R74), kept in memory and its leases in SQLite
-/// (`work_flight`), so a restart rebuilds it: their holders renew them or they lapse. One holder at a time,
-/// in the order they came, with no lock (`crate::turn::Baton`; goal 5, plan 01a1a59c2aae, its top goal: each
-/// runner's lease, renewal and release took async-lock's mutex, whose waits are event-listener's).
+/// The table of steps in flight (W28-R72 to R74; AD-2), kept in memory and its leases in SQLite
+/// (`work_flight`), with per-key event-driven [`crate::rt::Changed`] signals waking waiters in
+/// microseconds without polling.
 #[derive(Default)]
 pub struct Flights {
     table: crate::turn::Baton<Option<flight::Flight>>,
+    waiters: Mutex<HashMap<String, Arc<crate::rt::Changed>>>,
 }
 
 impl Flights {
+    /// Returns the event-driven [`crate::rt::Changed`] signal for `key`, creating one if absent.
+    pub fn subscribe(&self, key: &str) -> Arc<crate::rt::Changed> {
+        let mut guard = self.waiters.lock();
+        Arc::clone(guard.entry(key.to_owned()).or_insert_with(|| Arc::new(crate::rt::Changed::new())))
+    }
+
+    /// Wakes every waiter subscribed to `key` and prunes idle signal entries.
+    pub fn notify(&self, key: &str) {
+        let sig = {
+            let mut guard = self.waiters.lock();
+            let s = guard.get(key).cloned();
+            if s.as_ref().is_some_and(|a| Arc::strong_count(a) <= 2) {
+                guard.remove(key);
+            }
+            s
+        };
+        if let Some(s) = sig {
+            s.notify();
+        }
+    }
+
+    /// Ends `lease`, computes its [`flight::Wakeup`], persists lease state, and immediately wakes
+    /// every event-driven waiter on the flight key.
+    async fn end_and_notify(&self, hub: &Hub, lease: String) -> anyhow::Result<Option<flight::Wakeup>> {
+        let wakeup = self.with(hub, move |f, now| f.end_and_wake(&lease, now).map(|(_, w)| w)).await?;
+        if let Some(w) = &wakeup {
+            self.notify(&w.key);
+        }
+        Ok(wakeup)
+    }
+
     /// Runs `op` on the table (loaded once from SQLite), then keeps its leases as they stand.
     async fn with<T>(&self, hub: &Hub, op: impl FnOnce(&mut flight::Flight, i64) -> T) -> anyhow::Result<T> {
         let mut table = self.table.turn().await;
@@ -536,9 +696,29 @@ struct RecordIn {
     max_age: Option<u64>,
     #[serde(default)]
     outputs: BTreeMap<String, String>,
+    /// Observed files read (including `.gitignore`d files) bound into the strong key (AD-2).
+    #[serde(default)]
+    reads: PathSet,
+    /// Optional runner signature list (W24-R22); server countersigns with `Seal`.
+    #[serde(default)]
+    signatures: Vec<String>,
     /// The lease it executed under (W28-R72), let go once its result is kept.
     #[serde(default)]
     lease: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct AuditIn {
+    unit: Unit,
+    step: u32,
+    #[serde(default)]
+    ms: u64,
+    #[serde(default)]
+    outputs: BTreeMap<String, String>,
+    #[serde(default)]
+    reads: PathSet,
+    #[serde(default)]
+    signatures: Vec<String>,
 }
 
 /// An object an entry refers to, kept in the scope until `until` at least: of every result that
@@ -609,12 +789,17 @@ async fn record(hub: &Arc<Hub>, leg: &LegOf, req: Request) -> Result<Response, F
         outputs: r.outputs,
         provenance: Provenance { repo: leg.repo.clone(), run: leg.run.clone(), leg: leg.id.clone(), step: Some(r.step), attempt: leg.attempt, runner: leg.runner.clone(), commit: leg.sha.clone(), ms: r.ms, finished_at: now, ..Provenance::default() },
         domain: leg.domain.to_owned(),
+        signatures: r.signatures,
         ..Recorded::default()
     };
+    let fk = flight_key(leg, &unit);
     let scope = leg.scope.clone();
+    let reads = r.reads;
+    let seal_parts = open_seal(hub);
     let kept: Result<Key, String> = hub
         .store
         .call(move |c| {
+            let seal = seal_parts.as_ref().and_then(|(s, r)| work::Seal::new(s, r).ok());
             let tx = crate::store::tx(c)?;
             for o in &objects {
                 let stored: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM cas_index WHERE digest = ?1)", [o], |r| r.get(0))?;
@@ -622,7 +807,13 @@ async fn record(hub: &Arc<Hub>, leg: &LegOf, req: Request) -> Result<Response, F
                     return Ok(Err(format!("{o} isn't stored: upload it first")));
                 }
             }
-            let key = work::record(&tx, &scope, &unit, &PathSet::new(), &result)?;
+            let key = match work::write(&tx, seal.as_ref(), &scope, &unit, &reads, &result)? {
+                work::Written::New(k) | work::Written::Reproduced { strong: k, .. } => k,
+                work::Written::Conflict { strong, comparison, verdict } => {
+                    return Ok(Err(format!("{strong} already holds another result ({comparison:?}): {}", verdict.why())));
+                }
+                work::Written::Refused(why) => return Ok(Err(why)),
+            };
             for o in &objects {
                 keep_object(&tx, &scope, o, &key, until)?;
             }
@@ -635,12 +826,74 @@ async fn record(hub: &Arc<Hub>, leg: &LegOf, req: Request) -> Result<Response, F
         Ok(k) => k,
         Err(e) => return Ok(msg(StatusCode::BAD_REQUEST, &e)),
     };
-    // Kept first, then the lease goes: its waiters' next lookup is a hit (W28-R72).
+    // Kept first, then the lease goes and event-driven waiters wake immediately (W28-R72; AD-2).
     if let Some(lease) = r.lease {
-        hub.flight.with(hub, move |f, now| f.end(&lease, now)).await.map_err(internal)?;
+        hub.flight.end_and_notify(hub, lease).await.map_err(internal)?;
+    } else {
+        hub.flight.notify(&fk);
     }
     tracing::debug!(leg = %leg.id, step = r.step, key = %key, "a step's result kept for reuse");
     Ok(srv::json(StatusCode::CREATED, &json!({ "key": key.hex() })))
+}
+
+/// Records the outcome of a sampled 2% stochastic background re-execution (AD-2, W24-R23):
+/// verifies or quarantines the entry & e-class lineage and surfaces any nondeterminism warning.
+async fn audit_reexec(hub: &Arc<Hub>, leg: &LegOf, req: Request) -> Result<Response, Fail> {
+    let a: AuditIn = srv::body_json(req.into_body(), 16 << 20).await.map_err(bad)?;
+    let unit = leg.unit(a.unit);
+    let now = crate::util::now_unix();
+    let observed = Recorded {
+        outcome: "success".into(),
+        exit: Some(0),
+        outputs: a.outputs,
+        provenance: Provenance {
+            repo: leg.repo.clone(),
+            run: leg.run.clone(),
+            leg: leg.id.clone(),
+            step: Some(a.step),
+            attempt: leg.attempt,
+            runner: leg.runner.clone(),
+            commit: leg.sha.clone(),
+            ms: a.ms,
+            finished_at: now,
+            ..Provenance::default()
+        },
+        domain: leg.domain.to_owned(),
+        signatures: a.signatures,
+        ..Recorded::default()
+    };
+    let (scope, reads) = (leg.scope.clone(), a.reads);
+    let seal_parts = open_seal(hub);
+    let outcome = hub
+        .store
+        .call(move |c| {
+            let seal = seal_parts.as_ref().and_then(|(s, r)| work::Seal::new(s, r).ok());
+            let probe = |recorded: &PathSet| -> PathSet {
+                if reads.is_empty() {
+                    recorded.clone()
+                } else {
+                    recorded.keys().map(|p| (p.clone(), reads.get(p).cloned().unwrap_or(Read::Absent))).collect()
+                }
+            };
+            let Some(hit) = work::lookup(c, &scope, &unit, &probe)? else {
+                return Ok(None);
+            };
+            let res = work::record_audit(c, seal.as_ref(), &scope, &unit, &reads, &hit, &observed)?;
+            Ok(Some(res))
+        })
+        .await
+        .map_err(internal)?;
+    match outcome {
+        Some(o) => Ok(srv::json(
+            StatusCode::OK,
+            &json!({
+                "quarantined": o.transition.state.is_quarantined(),
+                "warning": o.warning,
+                "quarantined_classes": o.quarantined_classes.iter().map(Key::hex).collect::<Vec<_>>(),
+            }),
+        )),
+        None => Ok(srv::status(StatusCode::NO_CONTENT)),
+    }
 }
 
 #[derive(Deserialize)]
@@ -714,13 +967,37 @@ async fn put_blob(hub: &Arc<Hub>, digest: &str, req: Request) -> Result<Response
     Ok(srv::json(StatusCode::OK, &json!({ "size": obj.size })))
 }
 
-/// An object the scope's entries refer to; anything else isn't there, as far as the leg is told.
+/// An object the scope's entries refer to (or a trusted entry readable via throwaway clone for PR
+/// legs); anything else isn't there, as far as the leg is told.
 async fn get_blob(hub: &Arc<Hub>, leg: &LegOf, digest: &str) -> Result<Response, Fail> {
     if !is_digest(digest) {
         return Ok(msg(StatusCode::NOT_FOUND, "no such object"));
     }
-    let k = format!("{}{digest}", leg.scope);
-    let referred = hub.store.call(move |c| Ok(work::get(c, Family::Object, &k)?.is_some())).await.map_err(internal)?;
+    let mut keys = vec![format!("{}{digest}", leg.scope)];
+    if leg.is_pr {
+        let trusted_branch = TrustDomain::trusted(&leg.branch).ok();
+        if let Some(tb) = trusted_branch
+            && leg.trust_domain.may_read(&tb)
+        {
+            keys.push(format!("{}{digest}", work::scope(&leg.repo, &tb.label())));
+        }
+        let global_trusted = TrustDomain::Trusted(String::new());
+        if leg.trust_domain.may_read(&global_trusted) {
+            keys.push(format!("{}{digest}", work::scope(&leg.repo, &global_trusted.label())));
+        }
+    }
+    let referred = hub
+        .store
+        .call(move |c| {
+            for k in &keys {
+                if work::get(c, Family::Object, k)?.is_some() {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        })
+        .await
+        .map_err(internal)?;
     if !referred {
         return Ok(msg(StatusCode::NOT_FOUND, "no such object"));
     }
@@ -902,6 +1179,83 @@ pub(crate) mod tests {
             let (_, v) = post(&base, &second, "missing", &json!({ "digests": digests })).await?;
             anyhow::ensure!(missing(&v) == 3, "{v}");
             anyhow::ensure!(get(&base, &second, &td.hash).await?.0 == 404, "no longer the scope's");
+            Ok(())
+        })
+    }
+
+    /// AD-2: Event-driven `Changed` single-flight wakeup eliminates the 500 ms SQLite poll — a
+    /// waiter wakes immediately upon holder notification without sleeping on a fixed poll interval.
+    #[test]
+    fn ad2_event_driven_flight_wakeup_eliminates_poll() -> anyhow::Result<()> {
+        crate::rt::block_on(async {
+            let flights = Arc::new(Flights::default());
+            let sig = flights.subscribe("acme/app|deadbeef");
+            let listen = sig.listen();
+            let f2 = Arc::clone(&flights);
+            let notified_at = Arc::new(Mutex::new(None::<std::time::Instant>));
+            let stamp = Arc::clone(&notified_at);
+            crate::rt::spawn(async move {
+                crate::rt::sleep(Duration::from_millis(10)).await;
+                *stamp.lock() = Some(std::time::Instant::now());
+                f2.notify("acme/app|deadbeef");
+            });
+            crate::rt::timeout(Duration::from_secs(5), listen).await.map_err(|_| anyhow::anyhow!("event-driven flight waiter did not wake"))?;
+            let woke_at = std::time::Instant::now();
+            let sent = notified_at.lock().ok_or_else(|| anyhow::anyhow!("notifier timestamp missing"))?;
+            let wake_latency = woke_at.saturating_duration_since(sent);
+            anyhow::ensure!(wake_latency < Duration::from_millis(250), "woke {wake_latency:?} after notify, expected immediate event-driven wakeup");
+            Ok(())
+        })
+    }
+
+    /// AD-2: `Seal` server countersigning rejects tampered ledger rows on lookup (zero sockets).
+    #[test]
+    fn ad2_seal_countersign_rejects_tampered_row() -> anyhow::Result<()> {
+        crate::rt::block_on(async {
+            let dir = tempfile::tempdir()?;
+            let signer = crate::ci::attest::Signer::open(dir.path())?;
+            let runners = BTreeMap::new();
+            let store = crate::store::Store::in_memory()?;
+            let sc = work::scope("acme/app", "trusted");
+            let u = Unit {
+                kind: kiln_ci::work::key::Kind::Step,
+                definition: "cargo check".into(),
+                secrets: BTreeSet::new(),
+                env: BTreeMap::new(),
+                platform: kiln_ci::work::key::Platform::default(),
+                inputs: BTreeMap::new(),
+                upstream: BTreeMap::new(),
+                trust: "trusted".into(),
+            };
+            let rec = Recorded {
+                outcome: "success".into(),
+                exit: Some(0),
+                outputs: BTreeMap::from([("ok".into(), "true".into())]),
+                domain: "trusted".into(),
+                ..Recorded::default()
+            };
+            let _strong = store
+                .call(move |c| {
+                    let s = work::Seal::new(&signer, &runners)?;
+                    let strong = match work::write(c, Some(&s), &sc, &u, &PathSet::new(), &rec)? {
+                        work::Written::New(k) => k,
+                        other => anyhow::bail!("expected New, got {other:?}"),
+                    };
+                    let same = |p: &PathSet| p.clone();
+                    let dl = work::lookup_domain(c, Some(&s), "acme/app", &TrustDomain::Trusted(String::new()), None, &u, &same)?;
+                    anyhow::ensure!(dl.hit.is_some(), "countersigned entry must hit");
+
+                    // Tamper with stored output JSON directly in SQLite -> Seal verification MUST pass over it.
+                    let row_key = format!("{sc}{}", strong.hex());
+                    let raw = work::get(c, Family::Result, &row_key)?.ok_or_else(|| anyhow::anyhow!("missing row"))?;
+                    let mut tampered: Recorded = serde_json::from_slice(&raw)?;
+                    tampered.outputs.insert("ok".into(), "forged".into());
+                    work::put(c, Family::Result, &row_key, &serde_json::to_vec(&tampered)?, 2)?;
+                    let dl2 = work::lookup_domain(c, Some(&s), "acme/app", &TrustDomain::Trusted(String::new()), None, &u, &same)?;
+                    anyhow::ensure!(dl2.hit.is_none(), "tampered entry must be rejected by Seal verification");
+                    Ok(strong)
+                })
+                .await?;
             Ok(())
         })
     }

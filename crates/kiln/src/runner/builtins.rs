@@ -59,7 +59,7 @@ pub const BUILTINS: &[Builtin] = &[
     },
     Builtin {
         name: "cache",
-        description: "Restore a cache, and save it after the job when the job succeeds and the key wasn't hit (W08-R09): the paths kept as content-defined chunks in kiln's store, so a cache that changed by 1 % moves about 1 % of its bytes. With `local`, the runner keeps the chunks it has seen: a restore downloads only those it lacks, a save uploads only those the repository's caches lack. Keys and restore keys work as `actions/cache`'s.",
+        description: "Restore a cache, and save it after the job when the job succeeds and the key wasn't hit (W08-R09; AD-2): the paths kept as tenant-isolated FastCDC content-defined chunks across Local, S3, and Mantle `Blobs` (and sub-framed P2P QUIC peers when available), so a cache that changed by 1 % moves about 1 % of its bytes. With `local`, the runner keeps the chunks it has seen (pinning active-leg chunk leases against mid-run eviction): a restore downloads only those it lacks, a save uploads only those the repository's caches lack. Keys and restore keys work as `actions/cache`'s.",
         inputs: &[
             Input { name: "key", description: "The key it's saved under, and restored by first.", default: None, required: true },
             Input { name: "path", description: "Files and directories, one a line (`~` is the home directory, others the workspace's).", default: None, required: true },

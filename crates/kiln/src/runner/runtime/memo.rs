@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 
 use kiln_ci::wf::ir::Step;
 use kiln_ci::wire::Conclusion;
-use kiln_ci::work::key::{self, Platform, Unit};
+use kiln_ci::work::key::{self, PathSet, Platform, Read, Unit};
 use kiln_ci::work::memo::{self, Definition, Digest, Entry, Facts, Memo, Replay, Tree};
 use serde_json::{Value, json};
 
@@ -104,6 +104,16 @@ pub(super) struct Chain {
     off: Option<String>,
     /// Memo steps that left a result, by their own key, for portable steps' keys (W28-R70).
     earlier: Vec<memo::Earlier>,
+    /// Active leg id whose chunk/object leases are pinned until leg exit (AD-2).
+    pin_id: Option<String>,
+}
+
+impl Drop for Chain {
+    fn drop(&mut self) {
+        if let Some(pin) = self.pin_id.take() {
+            crate::runner::cache::release_leg_chunks(&pin);
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -127,6 +137,8 @@ pub(super) enum Prepared {
 pub(super) struct Keyed {
     /// Its unit, as the server's ledger keys it (W24-R30).
     unit: Unit,
+    /// Observed workspace path-set (including `.gitignore`d files) bound into the strong key (AD-2).
+    reads: PathSet,
     /// The lease it executes under, other legs' identical steps waiting on it (W28-R72), and what
     /// renews it while it runs.
     lease: Option<String>,
@@ -149,6 +161,8 @@ pub(super) struct Hit {
     source: Value,
     /// The class it was found in, when through equivalence rather than its own key (W24-R30).
     class: Option<String>,
+    /// Nondeterminism / audit warning surfaced by the server (AD-2).
+    warning: Option<String>,
 }
 
 /// Renews a lease every quarter of its life while the step runs (W28-R72); dropped, it stops.
@@ -232,12 +246,12 @@ impl Leg {
             } else {
                 match self.memo_key(st, step, &m, env, wd, shell, script, with).await {
                     Err(why) => self.note(idx, &format!("memo: {why}: the step runs")).await,
-                    Ok(unit) => {
+                    Ok((unit, reads)) => {
                         // The ledger keys the unit on its one path (W24-R30); its weak key names it here.
                         let weak = key::weak(&unit);
                         // A miss is a turn among the legs that reach the same step now (W28-R72): one
                         // executes it, the others wait for it (W28-R75), as long as the job may.
-                        let ask = json!({ "unit": unit, "step": idx, "max_age": m.max_age, "flight": true });
+                        let ask = json!({ "unit": unit, "step": idx, "max_age": m.max_age, "flight": true, "reads": reads });
                         let mut answer = self.work_post("lookup", &ask, Duration::from_secs(60)).await;
                         let mut waited: Option<(String, Instant)> = None;
                         while let Ok((202, v)) = &answer {
@@ -265,7 +279,12 @@ impl Leg {
                                 match replay {
                                     Ok(replay) => {
                                         let key = v.get("key").and_then(Value::as_str).unwrap_or_default().to_owned();
-                                        return Prepared::Hit(Box::new(Hit { key, weak: weak.hex(), replay, memo: m, source: v.get("source").cloned().unwrap_or_default(), class: v.get("class").and_then(Value::as_str).map(str::to_owned) }));
+                                        let warning = v.get("warning").and_then(Value::as_str).map(str::to_owned);
+                                        if let Some(tree) = &replay.files {
+                                            let pin = st.memo.pin_id.get_or_insert_with(|| format!("memo-leg-{}", self.a.job_id)).clone();
+                                            crate::runner::cache::pin_leg_chunks(&pin, std::slice::from_ref(&tree.hash));
+                                        }
+                                        return Prepared::Hit(Box::new(Hit { key, weak: weak.hex(), replay, memo: m, source: v.get("source").cloned().unwrap_or_default(), class: v.get("class").and_then(Value::as_str).map(str::to_owned), warning }));
                                     }
                                     Err(e) => self.note(idx, &format!("memo: the recorded result doesn't read ({e}): the step runs")).await,
                                 }
@@ -284,7 +303,7 @@ impl Leg {
                         }
                         if st.memo.off.is_none() {
                             let renewal = lease.clone().map(|l| self.renew_while_running(l));
-                            keyed = Some(Box::new(Keyed { unit, lease, renewal, memo: m, started: Instant::now(), env: st.env.clone(), path: st.path.entries().to_vec(), run_env: st.run_env.len(), masks: st.masks_added.len() }));
+                            keyed = Some(Box::new(Keyed { unit, reads, lease, renewal, memo: m, started: Instant::now(), env: st.env.clone(), path: st.path.entries().to_vec(), run_env: st.run_env.len(), masks: st.masks_added.len() }));
                         }
                     }
                 }
@@ -338,7 +357,7 @@ impl Leg {
     /// trust. Why not, when it can't be keyed: it receives secrets (W24-R05), or its inputs can't be
     /// known.
     #[allow(clippy::too_many_arguments)]
-    async fn memo_key(&self, st: &State, step: &Step, m: &Memo, env: &BTreeMap<String, String>, wd: &Path, shell: Option<&str>, script: Option<&str>, with: &BTreeMap<String, String>) -> Result<Unit, String> {
+    async fn memo_key(&self, st: &State, step: &Step, m: &Memo, env: &BTreeMap<String, String>, wd: &Path, shell: Option<&str>, script: Option<&str>, with: &BTreeMap<String, String>) -> Result<(Unit, PathSet), String> {
         let a = &self.a;
         if !step.kiln.with_secrets.is_empty() || step.uses.as_ref().and_then(|u| a.actions.get(u)).is_some_and(|x| !x.secrets.is_empty()) {
             return Err("it's given secrets, so it isn't reused (W24-R05's `memo.secrets: hmac` isn't built yet)".into());
@@ -405,7 +424,7 @@ impl Leg {
         if let Some(dir) = step.uses.as_deref().and_then(|u| u.strip_prefix("./")).map(|d| d.trim_end_matches('/')).filter(|d| !d.is_empty() && !declared_inputs.is_empty()) {
             declared_inputs.push(dir.to_owned());
         }
-        let inputs = self.memo_inputs(st, &declared_inputs, &m.outputs).await?;
+        let (inputs, reads) = self.memo_inputs(st, &declared_inputs, &m.outputs).await?;
         if m.platform.is_some() {
             // A portable step (W28-R70, R71): its toolchains' identities, at the precision it gives.
             let mut platform = platform;
@@ -418,54 +437,40 @@ impl Leg {
                 platform.toolchains.insert(tool.clone(), id);
             }
             let facts = Facts { definition, env: all, declared, platform, inputs, upstream, trusted: a.trusted };
-            return Ok(memo::portable_unit(&facts, m, &st.memo.earlier));
+            return Ok((memo::portable_unit(&facts, m, &st.memo.earlier), reads));
         }
         let facts = Facts { definition, env: all, declared, platform, inputs, upstream, trusted: a.trusted };
-        Ok(memo::unit(&facts))
+        Ok((memo::unit(&facts), reads))
     }
 
-    /// The step's inputs (W24-R01): its declared paths' git trees at the workspace's `HEAD`, and what
-    /// git sees differ from them in the workspace (what `.gitignore` leaves out it doesn't), memo
-    /// steps' outputs (its own and earlier ones') left out as their digests stand for them; with
-    /// none declared, the whole tree.
-    async fn memo_inputs(&self, st: &State, declared: &[String], own: &[String]) -> Result<BTreeMap<String, String>, String> {
+    /// The step's inputs (W24-R01; AD-2): its declared paths' git trees at `HEAD` PLUS all dirty,
+    /// untracked, AND `.gitignore`d files in scope (eliminating `.gitignore` blindness so mutating a
+    /// `.gitignore`d input/output always invalidates the strong key with zero stale hits). Memo
+    /// steps' outputs (its own and earlier ones') are left out because their digests stand for them.
+    async fn memo_inputs(&self, st: &State, declared: &[String], own: &[String]) -> Result<(BTreeMap<String, String>, PathSet), String> {
         let ws = st.layout.workspace.clone();
         let not_git = "the workspace isn't a git checkout, so its inputs can't be keyed";
         let tree = git_out(&ws, &["rev-parse", "--verify", "--quiet", "HEAD^{tree}"]).await.ok_or(not_git)?;
         let tree = String::from_utf8_lossy(&tree).trim().to_owned();
         let listing = if declared.is_empty() { Vec::new() } else { git_out(&ws, &["ls-tree", "-r", "--full-tree", "HEAD"]).await.ok_or(not_git)? };
-        let status = git_out(&ws, &["status", "--porcelain=v1", "-z", "--untracked-files=all", "--no-renames"]).await.ok_or(not_git)?;
+        // `--ignored=matching` includes `.gitignore`d files so generated/ignored inputs never produce stale hits.
+        let status = git_out(&ws, &["status", "--porcelain=v1", "-z", "--ignored=matching", "--untracked-files=all", "--no-renames"]).await.ok_or(not_git)?;
         let outputs: Vec<String> = st.memo.outputs.iter().chain(own.iter()).cloned().collect();
-        let paths: Vec<String> = status
-            .split(|b| *b == 0)
-            .filter_map(|e| e.get(3..))
-            .filter(|p| !p.is_empty())
-            .map(|p| String::from_utf8_lossy(p).into_owned())
-            .filter(|p| !outputs.iter().any(|o| memo::under(p, o)))
-            .collect();
-        let changed = crate::rt::blocking(move || {
-            paths
-                .into_iter()
-                .map(|p| {
-                    let full = ws.join(&p);
-                    let d = match std::fs::symlink_metadata(&full) {
-                        Ok(meta) if meta.file_type().is_symlink() => std::fs::read_link(&full).map(|t| format!("link {}", t.to_string_lossy())).unwrap_or_else(|_| "-".into()),
-                        Ok(meta) if meta.is_file() => crate::sync::blobs::hash_file(&full).unwrap_or_else(|_| "-".into()),
-                        _ => "-".into(),
-                    };
-                    (p, d)
-                })
-                .collect::<BTreeMap<String, String>>()
-        })
-        .await
-        .map_err(|e| format!("its inputs: {e:#}"))?;
-        memo::inputs(declared, &tree, &String::from_utf8_lossy(&listing), &changed)
+        let declared_owned = declared.to_vec();
+        let listing_str = String::from_utf8_lossy(&listing).into_owned();
+        crate::rt::blocking(move || collect_workspace_inputs(&ws, &declared_owned, &outputs, &tree, &listing_str, &status))
+            .await
+            .map_err(|e| format!("its inputs: {e:#}"))?
     }
 
     /// A hit, replayed (W24-R07): what it left for the steps after it, its files put in place once
     /// one runs; and where it came from, said in its log and as a notice. Its outputs.
     pub(super) async fn memo_replay(&self, st: &mut State, idx: u32, hit: Hit) -> BTreeMap<String, String> {
-        let Hit { key, weak, replay, memo: m, source, class } = hit;
+        let Hit { key, weak, replay, memo: m, source, class, warning } = hit;
+        if let Some(w) = &warning {
+            self.note(idx, &format!("memo: {w}")).await;
+            self.annotate(idx, "warning", w).await;
+        }
         for (k, v) in &replay.env {
             st.env.insert(k.clone(), v.clone());
         }
@@ -575,7 +580,7 @@ impl Leg {
             return;
         }
         let ms = u64::try_from(k.started.elapsed().as_millis()).unwrap_or(u64::MAX);
-        let body = json!({ "unit": k.unit, "step": idx, "ms": ms, "max_age": k.memo.max_age, "outputs": replay.encode(), "lease": k.lease });
+        let body = json!({ "unit": k.unit, "step": idx, "ms": ms, "max_age": k.memo.max_age, "outputs": replay.encode(), "reads": k.reads, "lease": k.lease });
         match self.work_post("record", &body, Duration::from_secs(120)).await {
             Ok((201, _)) => self.note(idx, &format!("memo: kept for reuse (key {})", short(&key::weak(&k.unit).hex()))).await,
             Ok((status, v)) => self.note(idx, &format!("memo: not kept for reuse: the server said HTTP {status}: {}", said(&v))).await,
@@ -831,6 +836,229 @@ fn links(ws: &Path, entries: &[Entry]) -> anyhow::Result<()> {
         std::os::unix::fs::symlink(target, &to)?;
     }
     Ok(())
+}
+
+/// Walks a declared workspace path (file or directory) including `.gitignore`d files (excluding
+/// `.git` and already-digested prior memo `outputs`), appending relative paths to `out`.
+fn collect_declared_disk_paths(ws: &Path, pattern: &str, outputs: &[String], out: &mut BTreeSet<String>) {
+    let clean = pattern.trim().trim_start_matches("./").trim_end_matches('/');
+    if clean.is_empty() || clean.contains(['*', '?', '[']) {
+        return;
+    }
+    let root = ws.join(clean);
+    let Ok(meta) = std::fs::symlink_metadata(&root) else { return };
+    if meta.is_file() || meta.file_type().is_symlink() {
+        let rel = clean.replace('\\', "/");
+        if !outputs.iter().any(|o| memo::under(&rel, o)) {
+            out.insert(rel);
+        }
+        return;
+    }
+    if !meta.is_dir() {
+        return;
+    }
+    let mut stack = vec![root];
+    while let Some(dir) = stack.pop() {
+        for e in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+            let p = e.path();
+            if e.file_name() == ".git" {
+                continue;
+            }
+            let rel = p.strip_prefix(ws).unwrap_or(&p).to_string_lossy().replace('\\', "/");
+            if outputs.iter().any(|o| memo::under(&rel, o)) {
+                continue;
+            }
+            let Ok(ft) = e.file_type() else { continue };
+            if ft.is_dir() {
+                stack.push(p);
+            } else if ft.is_file() || ft.is_symlink() {
+                out.insert(rel);
+            }
+        }
+    }
+}
+
+/// Computes memo inputs and the phase-2 `PathSet` from the git tree/listing,
+/// `git status --ignored=matching`, and a direct disk walk of declared paths, ensuring `.gitignore`d
+/// inputs and outputs always enter both the weak input digest and the strong key (AD-2: zero stale
+/// hits on `.gitignore`d files).
+pub(crate) fn collect_workspace_inputs(
+    ws: &Path,
+    declared: &[String],
+    outputs: &[String],
+    tree: &str,
+    listing: &str,
+    status_z: &[u8],
+) -> Result<(BTreeMap<String, String>, PathSet), String> {
+    let mut dirty_paths: BTreeSet<String> = BTreeSet::new();
+    let mut ignored_paths: BTreeSet<String> = BTreeSet::new();
+    for entry in status_z.split(|b| *b == 0) {
+        let Some(code) = entry.get(..2) else { continue };
+        let Some(raw) = entry.get(3..) else { continue };
+        if raw.is_empty() {
+            continue;
+        }
+        let path = String::from_utf8_lossy(raw).replace('\\', "/");
+        let path = path.trim_end_matches('/').to_owned();
+        if path.is_empty() || path == ".git" || path.starts_with(".git/") || outputs.iter().any(|o| memo::under(&path, o)) {
+            continue;
+        }
+        if code == b"!!" {
+            ignored_paths.insert(path);
+        } else {
+            dirty_paths.insert(path);
+        }
+    }
+    // Also walk explicitly declared non-glob paths on disk so `.gitignore`d files inside them are
+    // always captured even if git elided them.
+    for pat in declared {
+        collect_declared_disk_paths(ws, pat, outputs, &mut ignored_paths);
+    }
+
+    let in_scope = |p: &str| -> bool {
+        if declared.is_empty() {
+            return true;
+        }
+        declared.iter().any(|pat| {
+            let pat = pat.trim().trim_start_matches("./").trim_end_matches('/');
+            if pat.contains(['*', '?', '[']) {
+                crate::ci::resources::glob_match(pat, p)
+            } else {
+                memo::under(p, pat)
+            }
+        })
+    };
+
+    let mut changed: BTreeMap<String, String> = BTreeMap::new();
+    let mut reads: PathSet = PathSet::new();
+    for p in dirty_paths.into_iter().filter(|p| in_scope(p)) {
+        let full = ws.join(&p);
+        let (d, r) = hash_workspace_path(&full);
+        changed.insert(p.clone(), d);
+        reads.insert(p, r);
+    }
+    let has_glob = declared.iter().any(|pat| pat.contains(['*', '?', '[']));
+    for p in ignored_paths {
+        let full = ws.join(&p);
+        if full.is_dir() {
+            if !declared.is_empty() && !in_scope(&p) && !has_glob {
+                continue;
+            }
+            let mut sub = BTreeSet::new();
+            collect_declared_disk_paths(ws, &p, outputs, &mut sub);
+            for sp in sub.into_iter().filter(|sp| in_scope(sp)) {
+                let (d, r) = hash_workspace_path(&ws.join(&sp));
+                changed.insert(sp.clone(), d);
+                reads.insert(sp, r);
+            }
+        } else if in_scope(&p) {
+            let (d, r) = hash_workspace_path(&full);
+            changed.insert(p.clone(), d);
+            reads.insert(p, r);
+        }
+    }
+    let inputs = memo::inputs_with_vfs(declared, tree, listing, &changed, &reads)?;
+    Ok((inputs, reads))
+}
+
+fn hash_workspace_path(full: &Path) -> (String, Read) {
+    match std::fs::symlink_metadata(full) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            let target = std::fs::read_link(full).map(|t| format!("link {}", t.to_string_lossy())).unwrap_or_else(|_| "-".into());
+            let digest = crate::util::sha256_hex(target.as_bytes());
+            (target, Read::File(digest))
+        }
+        Ok(meta) if meta.is_file() => match crate::sync::blobs::hash_file(full) {
+            Ok(h) => (h.clone(), Read::File(h)),
+            Err(_) => ("-".into(), Read::Absent),
+        },
+        _ => ("-".into(), Read::Absent),
+    }
+}
+
+#[cfg(test)]
+mod gitignore_tests {
+    use super::*;
+
+    fn run_git(ws: &Path, args: &[&str]) -> anyhow::Result<Vec<u8>> {
+        let out = Command::new("git")
+            .args(["-c", "user.name=t", "-c", "user.email=t@t", "-C"])
+            .arg(ws)
+            .args(args)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .output()?;
+        anyhow::ensure!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        Ok(out.stdout)
+    }
+
+    /// AD-2: `.gitignore`d input/output strong-key invalidation — mutating a `.gitignore`d file
+    /// (invisible to plain `git status --porcelain`) MUST invalidate both weak input digest and
+    /// strong key (0 stale hits!).
+    #[test]
+    fn ad2_gitignored_input_and_output_strong_key_invalidation_zero_stale_hits() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let ws = dir.path();
+        run_git(ws, &["init", "-q"])?;
+        std::fs::write(ws.join(".gitignore"), "*.gen\nbuild_cache/\n")?;
+        std::fs::create_dir_all(ws.join("src"))?;
+        std::fs::write(ws.join("src/main.rs"), "fn main() {}\n")?;
+        run_git(ws, &["add", ".gitignore", "src/main.rs"])?;
+        run_git(ws, &["commit", "-q", "-m", "init"])?;
+
+        // Write `.gitignore`d input file and `.gitignore`d cached output file.
+        std::fs::write(ws.join("src/generated.gen"), "gen-v1")?;
+        std::fs::create_dir_all(ws.join("build_cache"))?;
+        std::fs::write(ws.join("build_cache/artifact.bin"), "art-v1")?;
+
+        // Confirm plain `git status --porcelain=v1` is completely blind to both `.gitignore`d files!
+        let plain_status = run_git(ws, &["status", "--porcelain=v1", "-z", "--untracked-files=all", "--no-renames"])?;
+        assert!(plain_status.is_empty(), "plain git status must ignore *.gen and build_cache/");
+
+        let tree = String::from_utf8_lossy(&run_git(ws, &["rev-parse", "HEAD^{tree}"])?).trim().to_owned();
+        let listing = String::from_utf8_lossy(&run_git(ws, &["ls-tree", "-r", "--full-tree", "HEAD"])?).into_owned();
+
+        let compute_strong = |declared: &[String]| -> anyhow::Result<key::Key> {
+            let status_z = run_git(ws, &["status", "--porcelain=v1", "-z", "--ignored=matching", "--untracked-files=all", "--no-renames"])?;
+            let (inputs, reads) = collect_workspace_inputs(ws, declared, &[], &tree, &listing, &status_z).map_err(anyhow::Error::msg)?;
+            let unit = Unit {
+                kind: key::Kind::Step,
+                definition: "build".into(),
+                secrets: BTreeSet::new(),
+                env: BTreeMap::new(),
+                platform: Platform::default(),
+                inputs,
+                upstream: BTreeMap::new(),
+                trust: "trusted:main".into(),
+            };
+            Ok(key::strong(&key::weak(&unit), &reads))
+        };
+
+        let k1 = compute_strong(&[])?;
+
+        // Mutate `.gitignore`d input -> MUST invalidate strong key (0 stale hits).
+        std::fs::write(ws.join("src/generated.gen"), "gen-v2")?;
+        let k2 = compute_strong(&[])?;
+        assert_ne!(k1, k2, "mutating a .gitignored input must invalidate strong key");
+
+        // Mutate `.gitignore`d build output -> MUST invalidate strong key too.
+        std::fs::write(ws.join("build_cache/artifact.bin"), "art-v2")?;
+        let k3 = compute_strong(&[])?;
+        assert_ne!(k2, k3, "mutating a .gitignored output must invalidate strong key");
+
+        // Also works with explicitly declared input directory containing `.gitignore`d files.
+        let d_src = vec!["src".to_owned()];
+        let kd1 = compute_strong(&d_src)?;
+        std::fs::write(ws.join("src/generated.gen"), "gen-v3")?;
+        let kd2 = compute_strong(&d_src)?;
+        assert_ne!(kd1, kd2, "mutating a .gitignored file inside declared input dir must invalidate strong key");
+
+        // Restoring original contents yields exact original strong key.
+        std::fs::write(ws.join("src/generated.gen"), "gen-v1")?;
+        std::fs::write(ws.join("build_cache/artifact.bin"), "art-v1")?;
+        assert_eq!(compute_strong(&[])?, k1);
+        Ok(())
+    }
 }
 
 #[cfg(all(test, unix))]

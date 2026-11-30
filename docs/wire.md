@@ -782,6 +782,9 @@ run out, and two lines can't take the same one by accident as they could a bit.
   `harness.account`: the runner signs its machine's Antigravity account in and out itself, as the server asks, and
   says whether it's signed in and which models it has (agy-t3code A26 to A30, A46; `ServerMsg::HarnessAccount`); a
   runner that didn't name it isn't asked: a person is told to upgrade it.
+  `p2p-cas-chunks-v1`: capability-gated sub-framed peer-to-peer FastCDC CAS chunk transfer over `hyper-transport`
+  QUIC (`P2pKind::CasChunk`, sub-framed into `<= 2 MiB` slices with bounded request/retransmit recovery and
+  transparent fallback to server `Blobs`; AD-2); peers that didn't name it never receive `P2pKind::CasChunk` frames.
 
 ## Registry
 

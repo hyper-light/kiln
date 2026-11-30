@@ -486,6 +486,31 @@ impl Handle {
         self.state.peer_caps.load().get(peer).is_some_and(|c| c.redirect_v1)
     }
 
+    /// Whether `peer` advertises `proto::feature::P2P_CAS_CHUNKS` (`p2p-cas-chunks-v1`).
+    pub fn speaks_cas_chunks(&self, peer: &str) -> bool {
+        self.state.peer_caps.load().get(peer).is_some_and(|c| c.cas_chunks_v1)
+    }
+
+    /// Register a local chunk reader so this runner serves FastCDC chunks to peers speaking `P2P_CAS_CHUNKS`.
+    pub fn register_cas_chunk_provider(&self, provider: super::quic::CasChunkProvider) {
+        if let Some(q) = &self.quic {
+            q.set_cas_chunk_provider(provider);
+        }
+    }
+
+    /// Fetch a FastCDC chunk by SHA-256 digest from the first peer speaking `P2P_CAS_CHUNKS` that
+    /// holds it (bounded timeout per peer, transparent `None` fallback to server `Blobs`).
+    pub async fn fetch_cas_chunk(&self, digest: &str, timeout: std::time::Duration) -> Option<Vec<u8>> {
+        let quic = self.quic.as_ref()?;
+        let peers = quic.cas_chunk_peers();
+        for peer in peers.into_iter().take(3) {
+            if let Some(bytes) = quic.fetch_cas_chunk(&peer, digest, timeout).await {
+                return Some(bytes);
+            }
+        }
+        None
+    }
+
     /// Direct `hyper-quic` UDP endpoints advertised by this runner (empty if unbound),
     /// dynamically refreshed so interface/VPN changes propagate without a restart.
     pub fn quic_addrs(&self) -> Vec<String> {
@@ -2391,6 +2416,7 @@ impl Node {
                     transport_v1: crate::proto::feature::speaks(&r.features, crate::proto::feature::P2P_TRANSPORT_V1),
                     datagram_v1: crate::proto::feature::speaks(&r.features, crate::proto::feature::P2P_DATAGRAM_V1),
                     redirect_v1: crate::proto::feature::speaks(&r.features, crate::proto::feature::P2P_REDIRECT),
+                    cas_chunks_v1: crate::proto::feature::speaks(&r.features, crate::proto::feature::P2P_CAS_CHUNKS),
                 },
             );
             if !r.connected {

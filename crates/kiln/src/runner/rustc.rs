@@ -1,31 +1,197 @@
-//! `kiln rustc` (docs/ci.md W24-R09): a `RUSTC_WRAPPER` that gives back rustc's outputs for an
-//! invocation whose inputs are unchanged. cargo runs it as `<wrapper> <rustc> <args>`. What the
-//! invocation is and how it's keyed are `kiln_ci::work::rustc`'s; this runs rustc, hashes files and
-//! keeps entries in a folder of its own (`$KILN_RUSTC_CACHE`, or `~/.cache/kiln/rustc`): under the
-//! weak key, what the last run read; under the strong key, its outputs and what rustc said. A hit
-//! puts the outputs back under the names cargo expects and replays rustc's diagnostics; a miss runs
-//! rustc and keeps a success. `$KILN_RUSTC_LOG`, when set, gets a line for each invocation.
+//! `kiln rustc` (docs/ci.md W24-R09; AD-2): a `RUSTC_WRAPPER` backed by a bounded, content-addressed
+//! local CAS (`$KILN_RUSTC_CACHE`, or `~/.cache/kiln/rustc`, capped by `KILN_RUSTC_CACHE_MAX`,
+//! 16 GiB by default). Outputs are deduplicated by SHA-256 under `blobs/<2>/<2>/<sha256>`, restored
+//! with native CoW reflink (`clone_file_cow`) when supported or safe copy fallback, verified on
+//! read, written atomically (temp+rename), and evicted by value-density (`saved_ms / bytes`) when
+//! over quota. `$KILN_RUSTC_LOG`, when set, gets a line for each invocation.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::ffi::OsString;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
+use std::time::Instant;
 
 use kiln_ci::work::rustc::{self as key, Invocation, Parsed};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 
-/// What the last run of a weak key read: its inputs (paths remapped) and its `env-dep`s.
-#[derive(Debug, Default, Serialize, Deserialize)]
+/// Default bounded disk quota for `kiln rustc` CAS (16 GiB; overridable via `KILN_RUSTC_CACHE_MAX`).
+pub const DEFAULT_RUSTC_CACHE_MAX: u64 = 16 << 30;
+/// Maximum recent path-sets kept per weak key (matches work ledger `PATH_SETS = 8`).
+const MAX_PATH_SETS: usize = 8;
+
+/// What a run of a weak key read: its inputs (paths remapped) and its `env-dep`s.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct Reads {
     inputs: Vec<String>,
     env: BTreeMap<String, Option<String>>,
 }
 
+/// Content-addressed manifest for one strong rustc entry.
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+struct EntryManifest {
+    /// Non-`.d` compiled artifacts: `(filename, sha256_hex)`.
+    blobs: Vec<(String, String)>,
+    /// Remapped `.d` dep-info files stored inline: `(filename, remapped_text)`.
+    dep_files: Vec<(String, String)>,
+    /// Captured stderr diagnostics.
+    stderr: Vec<u8>,
+    /// Total output bytes (for value-density quota eviction).
+    bytes: u64,
+    /// Original compile duration in ms.
+    ms: u64,
+    /// Replay hit counter.
+    hits: u64,
+    /// Last access timestamp (Unix seconds).
+    last_used: i64,
+}
+
 fn sha256_file(path: &Path) -> Option<String> {
     let bytes = std::fs::read(path).ok()?;
     Some(Sha256::digest(&bytes).iter().map(|b| format!("{b:02x}")).collect())
+}
+
+fn write_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let tmp = path.with_extension(format!("tmp.{}", crate::util::new_id()));
+    let res = std::fs::write(&tmp, data).and_then(|()| std::fs::rename(&tmp, path));
+    if res.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    res
+}
+
+fn blob_path(cache_root: &Path, digest: &str) -> PathBuf {
+    cache_root
+        .join("blobs")
+        .join(digest.get(0..2).unwrap_or("00"))
+        .join(digest.get(2..4).unwrap_or("00"))
+        .join(digest)
+}
+
+fn put_cas_blob(cache_root: &Path, src: &Path) -> anyhow::Result<(String, u64)> {
+    let bytes = std::fs::read(src)?;
+    let size = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+    let digest: String = Sha256::digest(&bytes).iter().map(|b| format!("{b:02x}")).collect();
+    let dst = blob_path(cache_root, &digest);
+    if !dst.is_file() {
+        write_atomic(&dst, &bytes)?;
+    }
+    Ok((digest, size))
+}
+
+fn restore_cas_blob(cache_root: &Path, digest: &str, to: &Path) -> anyhow::Result<bool> {
+    let src = blob_path(cache_root, digest);
+    if !src.is_file() {
+        return Ok(false);
+    }
+    // Verify integrity before exposing cached artifact to cargo.
+    if sha256_file(&src).as_deref() != Some(digest) {
+        let _ = std::fs::remove_file(&src);
+        return Ok(false);
+    }
+    if let Some(parent) = to.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let _ = std::fs::remove_file(to);
+    if super::warm::clone_file_cow(&src, to).is_err() {
+        std::fs::copy(&src, to)?;
+    }
+    Ok(true)
+}
+
+fn quota_bytes() -> u64 {
+    std::env::var("KILN_RUSTC_CACHE_MAX")
+        .ok()
+        .and_then(|v| super::cache::parse_size(&v))
+        .unwrap_or(DEFAULT_RUSTC_CACHE_MAX)
+}
+
+/// Enforces bounded disk quota `max_bytes` on the rustc CAS using value-density eviction
+/// (`ms * (hits + 1) / bytes`), then sweeps unreferenced blobs under `blobs/`.
+pub fn enforce_quota(cache_root: &Path, max_bytes: u64) -> usize {
+    let entries_root = cache_root.join("entries");
+    let mut all: Vec<(PathBuf, EntryManifest)> = Vec::new();
+    for weak_dir in std::fs::read_dir(&entries_root).into_iter().flatten().flatten() {
+        if !weak_dir.path().is_dir() {
+            continue;
+        }
+        for file in std::fs::read_dir(weak_dir.path()).into_iter().flatten().flatten() {
+            let p = file.path();
+            if p.extension().and_then(|e| e.to_str()) != Some("json") {
+                continue;
+            }
+            if let Ok(raw) = std::fs::read(&p)
+                && let Ok(m) = serde_json::from_slice::<EntryManifest>(&raw)
+            {
+                all.push((p, m));
+            }
+        }
+    }
+    let mut total: u64 = all.iter().map(|(_, m)| m.bytes).sum();
+    if total <= max_bytes {
+        return 0;
+    }
+    // Lowest value-density (time saved per byte) evicted first, breaking ties by oldest last_used.
+    all.sort_by(|(_, a), (_, b)| {
+        let score = |m: &EntryManifest| -> u128 {
+            let saved = u128::from(m.ms.max(1)).saturating_mul(u128::from(m.hits.saturating_add(1)));
+            saved.saturating_mul(1_000_000) / u128::from(m.bytes.max(1))
+        };
+        score(a).cmp(&score(b)).then_with(|| a.last_used.cmp(&b.last_used))
+    });
+    let mut evicted = 0usize;
+    let mut surviving_blobs: HashSet<String> = HashSet::new();
+    for (path, manifest) in all {
+        if total > max_bytes && std::fs::remove_file(&path).is_ok() {
+            total = total.saturating_sub(manifest.bytes);
+            evicted = evicted.saturating_add(1);
+            continue;
+        }
+        for (_, d) in &manifest.blobs {
+            surviving_blobs.insert(d.clone());
+        }
+    }
+    // Sweep unreferenced CAS blobs once entries are pruned.
+    if evicted > 0 {
+        for a in std::fs::read_dir(cache_root.join("blobs")).into_iter().flatten().flatten() {
+            for b in std::fs::read_dir(a.path()).into_iter().flatten().flatten() {
+                for f in std::fs::read_dir(b.path()).into_iter().flatten().flatten() {
+                    let name = f.file_name().to_string_lossy().to_string();
+                    if !name.ends_with(".tmp") && !surviving_blobs.contains(&name) {
+                        let _ = std::fs::remove_file(f.path());
+                    }
+                }
+            }
+        }
+    }
+    evicted
+}
+
+fn load_reads_list(cache_root: &Path, weak: &str) -> Vec<Reads> {
+    let path = cache_root.join("weak").join(format!("{weak}.json"));
+    if let Ok(raw) = std::fs::read(&path) {
+        if let Ok(list) = serde_json::from_slice::<Vec<Reads>>(&raw) {
+            return list;
+        }
+        if let Ok(one) = serde_json::from_slice::<Reads>(&raw) {
+            return vec![one];
+        }
+    }
+    Vec::new()
+}
+
+fn save_reads_list(cache_root: &Path, weak: &str, latest: Reads) -> std::io::Result<()> {
+    let mut list = load_reads_list(cache_root, weak);
+    list.retain(|r| *r != latest);
+    list.insert(0, latest);
+    list.truncate(MAX_PATH_SETS);
+    let path = cache_root.join("weak").join(format!("{weak}.json"));
+    let bytes = serde_json::to_vec(&list).map_err(std::io::Error::other)?;
+    write_atomic(&path, &bytes)
 }
 
 fn log(line: &str) {
@@ -113,6 +279,33 @@ fn now(inputs: &[String], remaps: &[(String, String)]) -> BTreeMap<String, Strin
     inputs.iter().map(|p| (p.clone(), sha256_file(Path::new(&unmap(p, remaps))).unwrap_or_else(|| "absent".into()))).collect()
 }
 
+fn try_restore_entry(cache_root: &Path, weak: &str, strong: &str, out_dir: &Path, remaps: &[(String, String)]) -> anyhow::Result<Option<Vec<u8>>> {
+    let manifest_path = cache_root.join("entries").join(weak).join(format!("{strong}.json"));
+    let Ok(raw) = std::fs::read(&manifest_path) else { return Ok(None) };
+    let Ok(mut manifest) = serde_json::from_slice::<EntryManifest>(&raw) else {
+        let _ = std::fs::remove_file(&manifest_path);
+        return Ok(None);
+    };
+    for (name, digest) in &manifest.blobs {
+        if !restore_cas_blob(cache_root, digest, &out_dir.join(name))? {
+            return Ok(None);
+        }
+    }
+    for (name, text) in &manifest.dep_files {
+        let mut back = text.clone();
+        for (from, to) in remaps {
+            back = back.replace(&format!("{to}/"), &format!("{from}/"));
+        }
+        std::fs::write(out_dir.join(name), back)?;
+    }
+    manifest.hits = manifest.hits.saturating_add(1);
+    manifest.last_used = crate::util::now_unix();
+    if let Ok(updated) = serde_json::to_vec(&manifest) {
+        let _ = write_atomic(&manifest_path, &updated);
+    }
+    Ok(Some(manifest.stderr))
+}
+
 fn cached(rustc: &OsString, args: &[String], inv: &Invocation, remaps: &[(String, String)]) -> anyhow::Result<ExitCode> {
     let toolchain = Command::new(rustc).arg("-vV").output()?;
     anyhow::ensure!(toolchain.status.success(), "`rustc -vV` failed");
@@ -123,41 +316,23 @@ fn cached(rustc: &OsString, args: &[String], inv: &Invocation, remaps: &[(String
         .map(|(k, v)| (k, map(&v, remaps)))
         .collect();
     let weak = key::weak(&toolchain, inv, &digests, &env);
-    let dir = root().join(&weak);
+    let cache_root = root();
     let stem = format!("{}{}", inv.crate_name, inv.extra_filename);
-    // A hit: what the last run read is as it was.
-    if let Ok(text) = std::fs::read(dir.join("reads.json"))
-        && let Ok(reads) = serde_json::from_slice::<Reads>(&text)
-    {
+
+    // Check up to MAX_PATH_SETS recent path-sets newest-first (zero thrashing across feature sets).
+    for reads in load_reads_list(&cache_root, &weak) {
         let env_now: BTreeMap<String, Option<String>> = reads.env.keys().map(|k| (k.clone(), std::env::var(k).ok().map(|v| map(&v, remaps)))).collect();
         let strong = key::strong(&weak, &now(&reads.inputs, remaps), &env_now);
-        let entry = dir.join(&strong);
-        if entry.join("done").is_file() {
-            for e in std::fs::read_dir(entry.join("files"))? {
-                let e = e?;
-                let name = e.file_name();
-                let to = Path::new(&inv.out_dir).join(&name);
-                if name.to_string_lossy().ends_with(".d") {
-                    let text = std::fs::read_to_string(e.path())?;
-                    let mut back = text.clone();
-                    for (from, to) in remaps {
-                        back = back.replace(&format!("{to}/"), &format!("{from}/"));
-                    }
-                    std::fs::write(&to, back)?;
-                } else {
-                    let _ = std::fs::remove_file(&to);
-                    std::fs::copy(e.path(), &to)?;
-                }
-            }
-            if let Ok(said) = std::fs::read(entry.join("stderr")) {
-                let _ = std::io::stderr().write_all(&said);
-            }
+        if let Some(said) = try_restore_entry(&cache_root, &weak, &strong, Path::new(&inv.out_dir), remaps)? {
+            let _ = std::io::stderr().write_all(&said);
             log(&format!("hit {stem}"));
             return Ok(ExitCode::SUCCESS);
         }
     }
+
     // A miss: rustc runs, its paths remapped as the key's are so its outputs are the same from any
     // checkout or target folder, its diagnostics passed on as they come and kept.
+    let started = Instant::now();
     let mut child = Command::new(rustc).args(args).args(remaps.iter().map(|(from, to)| format!("--remap-path-prefix={from}={to}"))).stderr(Stdio::piped()).spawn()?;
     let mut said = Vec::new();
     if let Some(mut err) = child.stderr.take() {
@@ -173,6 +348,7 @@ fn cached(rustc: &OsString, args: &[String], inv: &Invocation, remaps: &[(String
         }
     }
     let status = child.wait()?;
+    let ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
     log(&format!("miss {stem}"));
     if !status.success() {
         return Ok(code(status.code()));
@@ -185,9 +361,16 @@ fn cached(rustc: &OsString, args: &[String], inv: &Invocation, remaps: &[(String
     let env = dep.env.iter().map(|(k, v)| (k.clone(), v.as_ref().map(|v| map(v, remaps)))).collect();
     let reads = Reads { inputs, env };
     let strong = key::strong(&weak, &now(&reads.inputs, remaps), &reads.env);
-    let entry = dir.join(&strong);
-    let files = entry.join("files");
-    std::fs::create_dir_all(&files)?;
+
+    let mut manifest = EntryManifest {
+        blobs: Vec::new(),
+        dep_files: Vec::new(),
+        stderr: said,
+        bytes: 0,
+        ms: ms.max(1),
+        hits: 0,
+        last_used: crate::util::now_unix(),
+    };
     for e in std::fs::read_dir(&inv.out_dir)? {
         let e = e?;
         let name = e.file_name();
@@ -200,13 +383,87 @@ fn cached(rustc: &OsString, args: &[String], inv: &Invocation, remaps: &[(String
             for (from, to) in remaps {
                 text = text.replace(&format!("{from}/"), &format!("{to}/"));
             }
-            std::fs::write(files.join(&name), text)?;
+            manifest.bytes = manifest.bytes.saturating_add(u64::try_from(text.len()).unwrap_or(0));
+            manifest.dep_files.push((n.into_owned(), text));
         } else {
-            std::fs::copy(e.path(), files.join(&name))?;
+            let (digest, sz) = put_cas_blob(&cache_root, &e.path())?;
+            manifest.bytes = manifest.bytes.saturating_add(sz);
+            manifest.blobs.push((n.into_owned(), digest));
         }
     }
-    std::fs::write(entry.join("stderr"), &said)?;
-    std::fs::write(entry.join("done"), b"")?;
-    std::fs::write(dir.join("reads.json"), serde_json::to_vec(&reads)?)?;
+    let manifest_path = cache_root.join("entries").join(&weak).join(format!("{strong}.json"));
+    write_atomic(&manifest_path, &serde_json::to_vec(&manifest)?)?;
+    save_reads_list(&cache_root, &weak, reads)?;
+    let _ = enforce_quota(&cache_root, quota_bytes());
     Ok(ExitCode::SUCCESS)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// AD-2: Bounded rustc CAS deduplicates identical compiled artifacts, verifies SHA-256 on
+    /// restore, preserves `.d` remapping, and evicts lowest value-density entries + sweeps orphan blobs.
+    #[test]
+    fn ad2_rustc_bounded_cas_dedup_verify_and_value_density_eviction() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let cache = dir.path().join("rustc-cas");
+        let src = dir.path().join("src");
+        let out = dir.path().join("out");
+        std::fs::create_dir_all(&src)?;
+        std::fs::create_dir_all(&out)?;
+
+        // Store two entries sharing one identical `.rlib` blob, plus one expensive entry and one cheap big entry.
+        let rlib = src.join("libfoo.rlib");
+        let big_cheap = src.join("libcheap.rlib");
+        std::fs::write(&rlib, vec![0xABu8; 4096])?;
+        std::fs::write(&big_cheap, vec![0xCDu8; 8192])?;
+
+        let (d_foo, sz_foo) = put_cas_blob(&cache, &rlib)?;
+        let (d_foo2, _) = put_cas_blob(&cache, &rlib)?;
+        assert_eq!(d_foo, d_foo2, "identical artifact deduplicates to one CAS blob");
+        let (d_cheap, sz_cheap) = put_cas_blob(&cache, &big_cheap)?;
+
+        let valuable = EntryManifest {
+            blobs: vec![("libfoo.rlib".into(), d_foo.clone())],
+            dep_files: vec![("foo.d".into(), "/out/libfoo.rlib: /ws/src/lib.rs\n".into())],
+            stderr: b"warning: ok\n".to_vec(),
+            bytes: sz_foo,
+            ms: 12_000,
+            hits: 5,
+            last_used: 100,
+        };
+        let cheap = EntryManifest {
+            blobs: vec![("libcheap.rlib".into(), d_cheap.clone())],
+            dep_files: Vec::new(),
+            stderr: Vec::new(),
+            bytes: sz_cheap,
+            ms: 50,
+            hits: 0,
+            last_used: 200,
+        };
+        write_atomic(&cache.join("entries/w1/s_valuable.json"), &serde_json::to_vec(&valuable)?)?;
+        write_atomic(&cache.join("entries/w2/s_cheap.json"), &serde_json::to_vec(&cheap)?)?;
+
+        // Restore valuable entry and verify remapped `.d` file and bytes.
+        let remaps = vec![(out.to_string_lossy().into_owned(), "/out".into()), (src.to_string_lossy().into_owned(), "/ws".into())];
+        let stderr = try_restore_entry(&cache, "w1", "s_valuable", &out, &remaps)?.ok_or_else(|| anyhow::anyhow!("expected hit"))?;
+        assert_eq!(stderr, b"warning: ok\n");
+        assert_eq!(std::fs::read(out.join("libfoo.rlib"))?, vec![0xABu8; 4096]);
+        assert!(std::fs::read_to_string(out.join("foo.d"))?.contains(&format!("{}/src/lib.rs", src.display())));
+
+        // Quota eviction keeps the high value-density entry (12s * 7 / 4KiB) and evicts the cheap
+        // 8 KiB entry (50ms / 8KiB) EVEN THOUGH the cheap entry has a newer `last_used`, sweeping its blob!
+        let evicted = enforce_quota(&cache, sz_foo + 100);
+        assert_eq!(evicted, 1);
+        assert!(cache.join("entries/w1/s_valuable.json").is_file(), "high value-density entry kept");
+        assert!(!cache.join("entries/w2/s_cheap.json").exists(), "low value-density entry evicted");
+        assert!(blob_path(&cache, &d_foo).is_file(), "referenced blob preserved");
+        assert!(!blob_path(&cache, &d_cheap).exists(), "unreferenced evicted blob swept");
+
+        // Corrupt the remaining CAS blob -> restore detects mismatch and returns None (miss), never corrupt bytes.
+        std::fs::write(blob_path(&cache, &d_foo), b"corrupted")?;
+        assert!(try_restore_entry(&cache, "w1", "s_valuable", &out, &remaps)?.is_none());
+        Ok(())
+    }
 }
