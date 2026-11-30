@@ -229,8 +229,8 @@ pub async fn load_from(src: &impl Source, sha: &str, setting: GithubWorkflows, p
     // `.github/workflows/*.yml`, synthesize a multi-root polyglot workflow automatically from the
     // commit's `.gitignore`-filtered tree snapshot (mapping `CowVolumeSpec` onto `work::ops`).
     if out.workflows.is_empty() {
-        let auto_key = format!("polyglot:{sha}");
         let branch = branch_from_push(push);
+        let auto_key = format!("polyglot:v1:{branch}:{sha}");
         let repo_name = repo_from_push(push);
         let t = match &tree {
             Some(t) => std::sync::Arc::clone(t),
@@ -295,28 +295,29 @@ pub fn map_plan_cow_bindings(plan: &DetectedPlan, repo: &str) -> Result<Vec<(Str
         if sub.cow_volumes.is_empty() {
             continue;
         }
-        let mounts: Vec<OpsMount> = sub.cow_volumes.iter().map(cow_volume_to_mount).collect();
-        let lane = sub
-            .cow_volumes
-            .first()
-            .map(|v| v.lane.as_str())
-            .filter(|l| !l.trim().is_empty())
-            .unwrap_or(sub.id.as_str());
+        // Group mounts by each volume's declared lane so per-volume lanes are preserved faithfully.
+        let mut by_lane: BTreeMap<&str, Vec<OpsMount>> = BTreeMap::new();
+        for vol in &sub.cow_volumes {
+            let lane = if vol.lane.trim().is_empty() { sub.id.as_str() } else { vol.lane.trim() };
+            by_lane.entry(lane).or_default().push(cow_volume_to_mount(vol));
+        }
         for target_spec in &sub.targets {
-            let exec = OpsExec {
-                command: OpsCommand::Argv(vec![sub.tool.as_str().to_owned()]),
-                env: BTreeMap::new(),
-                cwd: if sub.root_dir.is_empty() { ".".to_owned() } else { sub.root_dir.clone() },
-                user: String::new(),
-                mounts: mounts.clone(),
-                network: OpsNetwork::Default,
-                security: OpsSecurity::Sandbox,
-                platform: target_spec.target.to_ops_platform(),
-                proxy: BTreeMap::new(),
-            };
-            let bindings = exec.cow_bindings(repo_id, lane, &sub.toolchain_digest)?;
-            for binding in bindings {
-                out.push((sub.id.clone(), target_spec.target, binding));
+            for (lane, mounts) in &by_lane {
+                let exec = OpsExec {
+                    command: OpsCommand::Argv(vec![sub.tool.as_str().to_owned()]),
+                    env: BTreeMap::new(),
+                    cwd: if sub.root_dir.is_empty() { ".".to_owned() } else { sub.root_dir.clone() },
+                    user: String::new(),
+                    mounts: mounts.clone(),
+                    network: OpsNetwork::Default,
+                    security: OpsSecurity::Sandbox,
+                    platform: target_spec.target.to_ops_platform(),
+                    proxy: BTreeMap::new(),
+                };
+                let bindings = exec.cow_bindings(repo_id, lane, &sub.toolchain_digest)?;
+                for binding in bindings {
+                    out.push((sub.id.clone(), target_spec.target, binding));
+                }
             }
         }
     }
@@ -415,11 +416,12 @@ pub fn snapshot_from_tree(tree: &dyn super::code::Tree, max_depth: usize) -> Sna
             ignore = GitIgnoreSet::from_snapshot(&Snapshot::new(Vec::<String>::new(), gitignores.clone()));
         }
         for sub in subdirs {
-            if !ignore.is_ignored(&format!("{sub}/__probe__")) {
+            if !ignore.is_dir_ignored(&sub) {
                 queue.push_back((sub, depth.saturating_add(1)));
             }
         }
         if seen_entries >= MAX_SNAPSHOT_ENTRIES {
+            tracing::warn!(limit = MAX_SNAPSHOT_ENTRIES, "polyglot snapshot walk reached entry cap; deeper subprojects may be truncated");
             break;
         }
     }
@@ -439,7 +441,13 @@ pub fn detect_from_tree(tree: &dyn super::code::Tree, default_branch: &str, repo
     if plan.subprojects.is_empty() {
         return None;
     }
-    let cow_bindings = map_plan_cow_bindings(&plan, repo_name).unwrap_or_default();
+    let cow_bindings = match map_plan_cow_bindings(&plan, repo_name) {
+        Ok(bindings) => bindings,
+        Err(e) => {
+            tracing::warn!(repo = repo_name, error = %e, "failed to map polyglot CoW volume bindings");
+            Vec::new()
+        }
+    };
     Some(AutoPlan { plan, cow_bindings })
 }
 
@@ -667,9 +675,33 @@ mod tests {
                 }
             }
 
-            // Second load reuses cached synthesized workflow.
+            // Second load on the same branch reuses cached synthesized workflow.
             let _again = load_from(&src, "0123456789abcdef", GithubWorkflows::On, &push).await?;
-            assert_eq!(src.remembers.load(Ordering::Relaxed), 1, "synthesized workflow should be cached per sha");
+            assert_eq!(src.remembers.load(Ordering::Relaxed), 1, "synthesized workflow should be cached per branch+sha");
+
+            // Loading the same commit SHA on another branch must NOT poison or reuse `main`'s cache key.
+            let feat_push = serde_json::json!({ "ref": "refs/heads/feat/x", "repository": { "full_name": "acme/mono" } });
+            let _feat = load_from(&src, "0123456789abcdef", GithubWorkflows::On, &feat_push).await?;
+            assert_eq!(src.remembers.load(Ordering::Relaxed), 2, "different branch must use a distinct cache key");
+
+            // Allowlist `.gitignore` (`*` + `!ui/` + `!ui/package.json`) must not prune `ui/`.
+            let allow_tree = MemTree::of(&[
+                (".gitignore", "*\n!ui/\n!ui/package.json\n!ui/pnpm-lock.yaml\n"),
+                ("ui/package.json", r#"{"name":"web-ui","packageManager":"pnpm@9.12.0","scripts":{"build":"vite build"}}"#),
+                ("ui/pnpm-lock.yaml", "lockfileVersion: '9.0'\n"),
+                ("hidden/Cargo.toml", "[package]\nname = \"hidden\"\nversion = \"0.1.0\"\n"),
+            ]);
+            let allow_src = MemSource {
+                workflow_tree: String::new(),
+                blobs: BTreeMap::new(),
+                tree: allow_tree,
+                cache: parking_lot::Mutex::default(),
+                remembers: AtomicUsize::new(0),
+            };
+            let allow_commit = load_from(&allow_src, "fedcba9876543210", GithubWorkflows::On, &push).await?;
+            let allow_plan = allow_commit.auto_plan.as_ref().ok_or_else(|| anyhow::anyhow!("allowlisted ui/ must be detected"))?;
+            assert_eq!(allow_plan.plan.subprojects.len(), 1);
+            assert!(allow_plan.plan.subprojects.iter().all(|s| s.root_dir == "ui"));
             Ok(())
         })
     }

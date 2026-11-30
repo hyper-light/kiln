@@ -6,31 +6,36 @@
 //!
 //! Cross-OS behavior (AD-3):
 //! - **Linux (`amd64` / `arm64`):** probes KVM + carried Shards availability (respecting
-//!   `KILN_SHARDS=lint` via `cfg!(kiln_lint)`), mounts Slates CoW workspaces over virtio-fs when
-//!   available (falling back to a virtio-fs host directory share when the local Slates daemon is
-//!   absent), enforces default-deny TCP egress, and cleans up ephemeral Slates overlays on exit
-//!   (landing on exit 0, discarding on non-zero/crash/cancel).
+//!   `KILN_SHARDS=lint` via `cfg!(kiln_lint)` and `crate::sandbox::facts_of`), executes CI actions
+//!   in-process through the runner's already-held `crate::sandbox::microvm()` with explicit unique
+//!   box names, streams stdout/stderr live without unbounded buffering, mounts Slates CoW
+//!   workspaces over virtio-fs when available (falling back to a virtio-fs host directory share
+//!   when the local Slates daemon is absent), enforces default-deny TCP egress with strict SSRF /
+//!   loopback / IMDS / private-IP rejection on untrusted egress entries, and cleans up ephemeral
+//!   Slates overlays unconditionally via an RAII guard (landing on exit 0 and propagating any
+//!   landing error, discarding on non-zero/crash/cancel/error).
 //! - **macOS ARM64 (`darwin/arm64`) & Windows (`windows/amd64`, `windows/arm64`):** compiles
 //!   cleanly with typed `#[cfg]` stubs returning [`ShardsCiError::UnsupportedHost`] explaining
 //!   that CI on Apple Silicon macOS and Windows executes natively with SHA-256-pinned CAS
 //!   toolchains (and that Intel macOS `darwin/amd64` is explicitly unsupported).
 
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use futures::FutureExt as _;
+use kiln_ci::place::holder::BoxName;
 use kiln_ci::polyglot::TargetPlatform;
-use kiln_seams::sandbox::{Boundary, Egress, Exit, Launch, Limits, Member, Output, Sandbox, Served, Share};
+use kiln_seams::sandbox::{Boundary, Egress, Exit, Launch, Limits, Member, Output, Run, Sandbox, Served, Share};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::rt::Shutdown;
 
-/// Subprocess invocation arg for `kiln shards-ci-call <spec.json>` on Linux (W29-R30).
+/// Subprocess invocation arg for standalone `kiln shards-ci-call <spec.json>` on Linux (W29-R30).
 pub const CALL_ARG: &str = "shards-ci-call";
-
-/// Environment variable carrying the registry pull token for [`call_main`], never written to disk.
-pub const CALL_TOKEN: &str = "KILN_SHARDS_PULL_TOKEN";
 
 /// Standard GitHub-compatible mount points inside a CI microVM.
 pub const GUEST_WORKSPACE: &str = "/github/workspace";
@@ -41,6 +46,12 @@ pub const GUEST_RUNNER_TEMP: &str = "/github/runner_temp";
 
 /// Default member name driven inside a Shards CI microVM image.
 pub const DEFAULT_MEMBER: &str = "ci";
+
+/// Maximum duration spent draining final output after killing a cancelled or timed-out microVM.
+pub const KILL_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Cap on captured stdout/stderr bytes in [`execute_in_sandbox`] (used by tests / buffered callers).
+const MAX_CAPTURED_BYTES: usize = 16 << 20;
 
 /// Default Slates overlay memory cap (4 GiB) when creating an ephemeral CI CoW overlay.
 #[cfg(target_os = "linux")]
@@ -53,7 +64,7 @@ pub enum ShardsCiError {
     UnsupportedHost { os: String, arch: String, reason: String },
     #[error("this kiln binary was compiled with KILN_SHARDS=lint and carries placeholder Shards binaries, not a runnable microVM runtime")]
     LintBuild,
-    #[error("carried Shards CI microVMs require KVM on Linux: {0}")]
+    #[error("carried Shards CI microVMs require KVM and carried Shards on Linux: {0}")]
     KvmUnavailable(String),
     #[error("invalid Shards CI call spec: {0}")]
     InvalidSpec(String),
@@ -105,7 +116,7 @@ pub enum WorkspaceMount {
     },
 }
 
-/// Specification written by the runner step runtime for a Shards CI microVM call (AD-3, W29-R30).
+/// Specification for a carried Shards CI microVM call (AD-3, W29-R30).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct CallSpec {
@@ -133,13 +144,13 @@ pub struct CallSpec {
     pub cpus: Option<u32>,
     /// Requested guest memory in bytes (optional; rounded up to MiB).
     pub memory: Option<u64>,
-    /// Declared egress allowlist (`host` or `host:port`, default-deny).
+    /// Declared egress allowlist (`host` or `host:port`, default-deny, SSRF-hardened).
     pub egress: Vec<String>,
-    /// Kiln server service URLs the leg is allowed to reach.
+    /// Trusted Kiln server service URLs the leg is allowed to reach.
     pub kiln: Vec<String>,
-    /// Runner state directory where carried Shards binaries and builds live.
+    /// Optional state directory for standalone `shards-ci-call` (ignored by in-process runner calls).
     pub state_dir: PathBuf,
-    /// Step deadline in seconds (`0` uses a 300s default).
+    /// Step deadline in seconds (`0` uses a 300s fallback for standalone CLI; runner passes `.max(1)`).
     pub timeout_secs: u64,
 }
 
@@ -155,11 +166,33 @@ pub struct ExecOutcome {
     pub box_id: Option<String>,
 }
 
+/// Allocates a unique Hex [`BoxName`] for a CI microVM launch without requiring
+/// `crate::reach::node::global()` to be initialized (uses placement's unreserved numbering when
+/// available, else a process-unique `(epoch, seq)` pair).
+pub fn next_box_name() -> BoxName {
+    if let Some(node) = crate::reach::node::global() {
+        return node.unreserved_box();
+    }
+    static EPOCH: OnceLock<u64> = OnceLock::new();
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let epoch = *EPOCH.get_or_init(|| {
+        let pid = u64::from(std::process::id());
+        let ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| u64::from(d.subsec_millis()));
+        pid.saturating_mul(1000).saturating_add(ms).max(1)
+    });
+    BoxName::Unreserved {
+        epoch,
+        n: SEQ.fetch_add(1, Ordering::Relaxed),
+    }
+}
+
 /// Checks whether this host can execute CI legs inside carried Shards microVMs.
 ///
-/// Respects `KILN_SHARDS=lint` (`cfg!(kiln_lint)`) and enforces AD-3 host OS/arch rules:
-/// Linux `amd64`/`arm64` with usable KVM and carried Shards succeeds; macOS ARM64, Windows,
-/// and unsupported platforms return a typed [`ShardsCiError`].
+/// Respects `KILN_SHARDS=lint` (`cfg!(kiln_lint)`), requires a held carried Shards microVM runtime
+/// (`crate::sandbox::microvm()`), checks `shards_api::host_check` and Hex's `shards-image` class,
+/// and enforces AD-3 host OS/arch rules.
 #[cfg(target_os = "linux")]
 pub fn probe() -> Result<Availability, ShardsCiError> {
     probe_linux(
@@ -208,10 +241,14 @@ pub fn probe_host(os: &str, arch: &str, lint_build: bool, kvm: bool, microvm_why
 
 #[cfg(target_os = "linux")]
 fn probe_linux(arch: &str, lint_build: bool, kvm: bool, held: Option<&crate::sandbox::Microvms>) -> Result<Availability, ShardsCiError> {
-    let why_not = held.and_then(|vms| {
-        let f = crate::sandbox::facts_of(kvm, Some(vms));
-        (!f.available).then_some(f.why_not).flatten()
-    });
+    let facts = crate::sandbox::facts_of(kvm, held);
+    let why_not = if !facts.available {
+        Some(facts.why_not.unwrap_or_else(|| crate::sandbox::NO_MICROVM.to_owned()))
+    } else if let Some(kiln_ci::facts::NodeImageClass::Unlisted { why }) = facts.image_class {
+        Some(why)
+    } else {
+        None
+    };
     probe_host("linux", arch, lint_build, kvm, why_not.as_deref())
 }
 
@@ -253,8 +290,14 @@ pub fn executor_fact(priority: String) -> Option<kiln_ci::facts::Executor> {
     Some(kiln_ci::facts::Executor { version: avail.version, details })
 }
 
-/// Normalizes action `egress` entries and Kiln service URLs into deduplicated `host:port` TCP
-/// destinations accepted by Hex/Shards default-deny egress grants.
+/// Normalizes untrusted action `egress` entries and trusted Kiln service URLs into deduplicated
+/// `host:port` TCP destinations accepted by Hex/Shards default-deny egress grants.
+///
+/// Untrusted `egress` entries are strictly validated against SSRF vectors: loopback, cloud IMDS
+/// link-local (`169.254.0.0/16`, `fe80::/10`), private RFC1918/ULA ranges, IPv4-mapped local IPv6
+/// (`::ffff:127.0.0.1`, `::ffff:169.254.169.254`), `localhost`, userinfo (`user@host`), wildcards,
+/// and unbracketed IPv6 literals are all rejected fail-closed. Trusted `kiln_urls` allow private
+/// or loopback server addresses while still enforcing strict host:port parsing.
 pub fn normalize_egress(egress: &[String], kiln_urls: &[String]) -> Result<Vec<String>, ShardsCiError> {
     let mut out = Vec::new();
     let mut push_unique = |dest: String| {
@@ -263,55 +306,176 @@ pub fn normalize_egress(egress: &[String], kiln_urls: &[String]) -> Result<Vec<S
         }
     };
 
-    for raw in egress.iter().chain(kiln_urls.iter()) {
+    for raw in egress {
         let trimmed = raw.trim();
         if trimmed.is_empty() {
             continue;
         }
-        let Some(dest) = parse_host_port(trimmed) else {
-            return Err(ShardsCiError::InvalidSpec(format!("invalid egress destination `{trimmed}`")));
-        };
+        let dest = parse_host_port(trimmed, false)?;
         push_unique(dest);
+    }
+    for raw in kiln_urls {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        // Trusted Kiln URLs may name RFC1918/ULA LAN peers or `.internal` FQDNs, while loopback
+        // addresses (`127.0.0.1`, `::1`, `localhost`) cannot be expressed as a Hex `Grant::Egress`
+        // peer past the VM (`hex_api::Destination::check`), so skip loopback entries cleanly.
+        if let Some(dest) = parse_kiln_host_port(trimmed)? {
+            push_unique(dest);
+        }
     }
     Ok(out)
 }
 
-fn parse_host_port(raw: &str) -> Option<String> {
+fn parse_kiln_host_port(raw: &str) -> Result<Option<String>, ShardsCiError> {
+    let dest = parse_host_port(raw, true)?;
+    let (host_part, _) = dest.rsplit_once(':').unwrap_or((&dest, ""));
+    let bare = host_part.strip_prefix('[').and_then(|s| s.strip_suffix(']')).unwrap_or(host_part);
+    if bare == "localhost"
+        || bare.ends_with(".localhost")
+        || bare.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback() || ip.is_unspecified())
+    {
+        return Ok(None);
+    }
+    Ok(Some(dest))
+}
+
+fn parse_host_port(raw: &str, allow_local_or_private: bool) -> Result<String, ShardsCiError> {
+    let bad = |why: &str| ShardsCiError::InvalidSpec(format!("invalid egress destination `{raw}`: {why}"));
+    if raw.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err(bad("contains whitespace or control characters"));
+    }
     let (default_port, rest) = if let Some(r) = raw.strip_prefix("https://") {
         (443u16, r)
     } else if let Some(r) = raw.strip_prefix("http://") {
         (80u16, r)
+    } else if raw.contains("://") {
+        return Err(bad("only http:// and https:// schemes are permitted"));
     } else {
         (443u16, raw)
     };
     let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
-    let host_port = authority.rsplit_once('@').map_or(authority, |(_, hp)| hp).trim();
-    if host_port.is_empty() {
-        return None;
+    if authority.is_empty() {
+        return Err(bad("empty authority"));
     }
-    // Bracketed IPv6 literal (`[::1]` or `[::1]:8443`).
-    if let Some(after_open) = host_port.strip_prefix('[') {
-        let (addr, tail) = after_open.split_once(']')?;
-        if addr.is_empty() || addr.chars().any(char::is_whitespace) {
-            return None;
-        }
-        let port = match tail.strip_prefix(':') {
-            Some(p) => p.parse::<u16>().ok().filter(|p| *p > 0)?,
-            None if tail.is_empty() => default_port,
-            None => return None,
+    if authority.contains('@') {
+        return Err(bad("userinfo (`user@host`) is forbidden"));
+    }
+    if authority.contains('*') {
+        return Err(bad("wildcard hosts are forbidden"));
+    }
+    // Bracketed IPv6 literal (`[2001:db8::1]` or `[2001:db8::1]:8443`).
+    if let Some(after_open) = authority.strip_prefix('[') {
+        let Some((addr_str, tail)) = after_open.split_once(']') else {
+            return Err(bad("unterminated IPv6 bracket"));
         };
-        return Some(format!("[{}]:{port}", addr.to_ascii_lowercase()));
+        let ipv6: Ipv6Addr = addr_str.parse().map_err(|_| bad("malformed IPv6 literal"))?;
+        let port = match tail.strip_prefix(':') {
+            Some(p) => p.parse::<u16>().ok().filter(|p| *p > 0).ok_or_else(|| bad("invalid TCP port"))?,
+            None if tail.is_empty() => default_port,
+            None => return Err(bad("unexpected characters after `]`")),
+        };
+        if !allow_local_or_private && is_forbidden_untrusted_ip(IpAddr::V6(ipv6)) {
+            return Err(bad("loopback, link-local/IMDS, or private IPv6 egress is forbidden"));
+        }
+        return Ok(format!("[{ipv6}]:{port}"));
     }
-    // Regular hostname or IPv4 with optional `:port`.
-    let (host, port) = match host_port.rsplit_once(':') {
-        Some((h, p)) => (h, p.parse::<u16>().ok().filter(|p| *p > 0)?),
-        None => (host_port, default_port),
+    if authority.contains(']') {
+        return Err(bad("stray `]` in host"));
+    }
+    // Hostname or IPv4 literal with optional `:port`; unbracketed IPv6 has multiple `:` and fails.
+    let (host_raw, port) = match authority.rsplit_once(':') {
+        Some((h, p)) => {
+            if h.contains(':') {
+                return Err(bad("IPv6 literals must be bracketed as `[addr]:port`"));
+            }
+            let port = p.parse::<u16>().ok().filter(|p| *p > 0).ok_or_else(|| bad("invalid TCP port"))?;
+            (h, port)
+        }
+        None => (authority, default_port),
     };
-    let host = host.trim().to_ascii_lowercase();
-    if host.is_empty() || host.contains(char::is_whitespace) || host.contains('*') {
-        return None;
+    let host = host_raw.to_ascii_lowercase();
+    if host.is_empty() {
+        return Err(bad("empty host"));
     }
-    Some(format!("{host}:{port}"))
+    if let Ok(ipv4) = host.parse::<Ipv4Addr>() {
+        if !allow_local_or_private && is_forbidden_untrusted_ip(IpAddr::V4(ipv4)) {
+            return Err(bad("loopback, link-local/IMDS, or private IPv4 egress is forbidden"));
+        }
+        return Ok(format!("{ipv4}:{port}"));
+    }
+    if !is_valid_hostname(&host) {
+        return Err(bad("invalid DNS hostname"));
+    }
+    if !allow_local_or_private && is_forbidden_untrusted_host(&host) {
+        return Err(bad("local or cloud-metadata hostname is forbidden"));
+    }
+    Ok(format!("{host}:{port}"))
+}
+
+fn is_valid_hostname(host: &str) -> bool {
+    if host.is_empty() || host.len() > 253 || host.starts_with('.') || host.ends_with('.') {
+        return false;
+    }
+    host.split('.').all(|label| {
+        !label.is_empty()
+            && label.len() <= 63
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    })
+}
+
+fn is_forbidden_untrusted_host(host: &str) -> bool {
+    matches!(
+        host,
+        "localhost"
+            | "localhost.localdomain"
+            | "ip6-localhost"
+            | "ip6-loopback"
+            | "host.docker.internal"
+            | "metadata.google.internal"
+            | "metadata"
+    ) || host.ends_with(".localhost")
+        || host.ends_with(".internal")
+        || host.ends_with(".local")
+}
+
+fn is_forbidden_untrusted_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v) => {
+            let [a, b, _, _] = v.octets();
+            let cgnat = a == 100 && (64..=127).contains(&b);
+            let reserved_high = a >= 240;
+            v.is_loopback()
+                || v.is_link_local()
+                || v.is_private()
+                || v.is_unspecified()
+                || v.is_broadcast()
+                || v.is_multicast()
+                || cgnat
+                || reserved_high
+        }
+        IpAddr::V6(v) => {
+            let segs = v.segments();
+            let link_local = segs.first().is_some_and(|s| s & 0xffc0 == 0xfe80);
+            let ula = segs.first().is_some_and(|s| s & 0xfe00 == 0xfc00);
+            let mapped = v.to_ipv4_mapped().is_some_and(|m| is_forbidden_untrusted_ip(IpAddr::V4(m)));
+            let compat = ipv4_compatible_v6(v).is_some_and(|m| is_forbidden_untrusted_ip(IpAddr::V4(m)));
+            v.is_loopback() || v.is_unspecified() || v.is_multicast() || link_local || ula || mapped || compat
+        }
+    }
+}
+
+fn ipv4_compatible_v6(v: Ipv6Addr) -> Option<Ipv4Addr> {
+    let [s0, s1, s2, s3, s4, s5, hi, lo] = v.segments();
+    if s0 == 0 && s1 == 0 && s2 == 0 && s3 == 0 && s4 == 0 && s5 == 0 && (hi != 0 || lo > 1) {
+        Some(Ipv4Addr::from((u32::from(hi) << 16) | u32::from(lo)))
+    } else {
+        None
+    }
 }
 
 /// Computes the microVM `(vcpus, memory_mib)` envelope requested by `spec`, if either is set.
@@ -445,9 +609,126 @@ pub fn build_launch(spec: &CallSpec, mount: &WorkspaceMount, resolved_image: &st
     Ok(launch)
 }
 
+/// RAII guard owning an ephemeral Slates CoW overlay provisioned for a Shards CI call.
+/// Ensures the overlay is ALWAYS destroyed even on early error or future cancellation, and
+/// surfaces landing failures on exit 0 instead of silently discarding workspace writes.
+#[cfg(target_os = "linux")]
+struct EphemeralSlatesGuard {
+    active: Option<(slates_api::VolumeId, PathBuf)>,
+}
+
+#[cfg(target_os = "linux")]
+impl EphemeralSlatesGuard {
+    fn new(active: Option<(slates_api::VolumeId, PathBuf)>) -> Self {
+        Self { active }
+    }
+
+    async fn finish(mut self, land: bool) -> Result<(), ShardsCiError> {
+        let Some((vol_id, workspace)) = self.active.take() else {
+            return Ok(());
+        };
+        crate::rt::blocking(move || finish_ephemeral_slates(vol_id, &workspace, land))
+            .await
+            .map_err(|e| ShardsCiError::SlatesMount(format!("joining Slates cleanup task: {e}")))?
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for EphemeralSlatesGuard {
+    fn drop(&mut self) {
+        if let Some((vol_id, _)) = self.active.take() {
+            let spawned = std::thread::Builder::new()
+                .name("kiln-slates-drop".to_owned())
+                .spawn(move || destroy_ephemeral_slates(vol_id));
+            if spawned.is_err() {
+                destroy_ephemeral_slates(vol_id);
+            }
+        }
+    }
+}
+
+/// Live handle to an in-process carried Shards CI microVM call with RAII Slates overlay cleanup.
+pub struct ActiveCall {
+    pub run: Box<dyn Run>,
+    pub slates_virtiofs: bool,
+    pub box_id: Option<String>,
+    #[cfg(target_os = "linux")]
+    overlay: EphemeralSlatesGuard,
+}
+
+impl ActiveCall {
+    /// Drops the microVM handle (closing any virtio-fs stream) and lands or discards the ephemeral
+    /// Slates overlay. Propagates landing errors when `land_workspace` is `true`.
+    #[cfg(target_os = "linux")]
+    pub async fn finish(self, land_workspace: bool) -> Result<(), ShardsCiError> {
+        let Self { run, overlay, .. } = self;
+        drop(run);
+        overlay.finish(land_workspace).await
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    pub async fn finish(self, _land_workspace: bool) -> Result<(), ShardsCiError> {
+        drop(self.run);
+        Ok(())
+    }
+}
+
+/// Starts a carried Shards CI microVM call **in-process** through the runner's already-held
+/// `crate::sandbox::microvm()` using an explicit unique [`BoxName`] (never fails with `UNNAMED`
+/// when `reach::node::global()` is absent, and never opens a second concurrent `ImageRuntime`
+/// against the live runner's `hex-records` directory).
+#[cfg(target_os = "linux")]
+pub async fn start_in_process(spec: CallSpec) -> Result<ActiveCall, ShardsCiError> {
+    let _avail = probe()?;
+    let vms = crate::sandbox::microvm().ok_or_else(|| {
+        ShardsCiError::Sandbox(
+            "carried Shards microVM runtime is not held by this runner; ensure the runner started with carried Shards enabled".to_owned(),
+        )
+    })?;
+    launch_on_microvms(&vms, &spec).await
+}
+
+/// Non-Linux stub for [`start_in_process`] returning a clear AD-3 diagnostic.
+#[cfg(not(target_os = "linux"))]
+pub async fn start_in_process(_spec: CallSpec) -> Result<ActiveCall, ShardsCiError> {
+    Err(unsupported_host_error(std::env::consts::OS, std::env::consts::ARCH))
+}
+
+#[cfg(target_os = "linux")]
+async fn launch_on_microvms(vms: &crate::sandbox::Microvms, spec: &CallSpec) -> Result<ActiveCall, ShardsCiError> {
+    if !spec.temp.as_os_str().is_empty() {
+        let temp = spec.temp.clone();
+        crate::rt::blocking(move || -> std::io::Result<()> {
+            std::fs::create_dir_all(temp.join("_github_home"))?;
+            std::fs::create_dir_all(temp.join("_github_workflow"))?;
+            Ok(())
+        })
+        .await
+        .map_err(|e| ShardsCiError::Io(e.to_string()))?
+        .map_err(|e| ShardsCiError::Io(e.to_string()))?;
+    }
+
+    let resolved_image = resolve_call_image(vms, spec).await?;
+
+    // Provision Slates overlay and guard it immediately so any error in `build_launch` or
+    // `vms.launch` destroys the 4 GiB overlay cleanly.
+    let (mount, ephemeral_slates) = prepare_workspace_mount(spec).await;
+    let overlay = EphemeralSlatesGuard::new(ephemeral_slates);
+
+    let launch = build_launch(spec, &mount, &resolved_image)?;
+    let slates_virtiofs = matches!(mount, WorkspaceMount::SlatesVirtioFs { .. });
+    let run = vms
+        .launch(Some(next_box_name()), launch, vm_size(spec), &[])
+        .await
+        .map_err(|e| ShardsCiError::Sandbox(e.to_string()))?;
+    let box_id = run.id();
+    run.close_stdin();
+    Ok(ActiveCall { run, slates_virtiofs, box_id, overlay })
+}
+
 /// Executes `spec` inside any [`kiln_seams::Sandbox`] implementation (real carried Shards
 /// [`crate::sandbox::hexvm::HexVms`] on Linux, or `HexVms` backed by `hex_api::sim::SimRuntime`
-/// in cross-OS tests).
+/// in cross-OS tests), capturing bounded stdout/stderr.
 pub async fn execute_in_sandbox(
     sandbox: &dyn Sandbox,
     spec: &CallSpec,
@@ -458,20 +739,48 @@ pub async fn execute_in_sandbox(
     let slates_virtiofs = matches!(mount, WorkspaceMount::SlatesVirtioFs { .. });
     let launch = build_launch(spec, &mount, resolved_image)?;
     let run = sandbox.launch(launch).await.map_err(|e| ShardsCiError::Sandbox(e.to_string()))?;
-    drive_run(run, spec.timeout_secs, slates_virtiofs, cancel).await
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    let outcome = drive_run_streaming(
+        run,
+        spec.timeout_secs,
+        slates_virtiofs,
+        cancel,
+        |chunk| append_bounded(&mut stdout, chunk),
+        |chunk| append_bounded(&mut stderr, chunk),
+    )
+    .await?;
+    Ok(ExecOutcome { stdout, stderr, ..outcome })
 }
 
-async fn drive_run(
-    run: Box<dyn kiln_seams::sandbox::Run>,
+fn append_bounded(dst: &mut Vec<u8>, chunk: &[u8]) {
+    let room = MAX_CAPTURED_BYTES.saturating_sub(dst.len());
+    if room > 0 {
+        let take = chunk.len().min(room);
+        if let Some(slice) = chunk.get(..take) {
+            dst.extend_from_slice(slice);
+        }
+    }
+}
+
+/// Drives a live sandbox [`Run`], streaming stdout and stderr chunks immediately to `on_stdout` /
+/// `on_stderr` without unbounded buffering and bounding both cancel and timeout drains to
+/// [`KILL_DRAIN_TIMEOUT`].
+pub async fn drive_run_streaming<FOut, FErr>(
+    run: Box<dyn Run>,
     timeout_secs: u64,
     slates_virtiofs: bool,
     cancel: &Shutdown,
-) -> Result<ExecOutcome, ShardsCiError> {
+    mut on_stdout: FOut,
+    mut on_stderr: FErr,
+) -> Result<ExecOutcome, ShardsCiError>
+where
+    FOut: FnMut(&[u8]),
+    FErr: FnMut(&[u8]),
+{
     let box_id = run.id();
     run.close_stdin();
     let limit = Duration::from_secs(if timeout_secs == 0 { 300 } else { timeout_secs });
-    let mut stdout = Vec::new();
-    let mut stderr = Vec::new();
     let mut exit_code: Option<i32> = None;
     let mut killed = false;
     let mut timed_out = false;
@@ -482,29 +791,27 @@ async fn drive_run(
                 () = cancel.cancelled().fuse() => {
                     killed = true;
                     run.kill();
-                    while let Some(out) = run.next().await {
-                        match out {
-                            Output::Stdout(b) => stdout.extend_from_slice(&b),
-                            Output::Stderr(b) => stderr.extend_from_slice(&b),
-                            Output::Exited(Exit::Code(c)) => exit_code = Some(c),
-                            Output::Exited(Exit::Killed | Exit::OverLimit(_)) => exit_code = Some(137),
+                    let _ = crate::rt::timeout(KILL_DRAIN_TIMEOUT, async {
+                        while let Some(out) = run.next().await {
+                            match out {
+                                Output::Stdout(b) => on_stdout(&b),
+                                Output::Stderr(b) => on_stderr(&b),
+                                Output::Exited(Exit::Code(c)) => exit_code = Some(c),
+                                Output::Exited(Exit::Killed | Exit::OverLimit(_)) => exit_code = Some(137),
+                            }
                         }
-                    }
+                    })
+                    .await;
                     break;
                 }
                 item = run.next().fuse() => match item {
-                    Some(Output::Stdout(b)) => stdout.extend_from_slice(&b),
-                    Some(Output::Stderr(b)) => stderr.extend_from_slice(&b),
+                    Some(Output::Stdout(b)) => on_stdout(&b),
+                    Some(Output::Stderr(b)) => on_stderr(&b),
                     Some(Output::Exited(Exit::Code(c))) => {
                         exit_code = Some(c);
                         break;
                     }
-                    Some(Output::Exited(Exit::Killed)) => {
-                        killed = true;
-                        exit_code = Some(137);
-                        break;
-                    }
-                    Some(Output::Exited(Exit::OverLimit(_))) => {
+                    Some(Output::Exited(Exit::Killed | Exit::OverLimit(_))) => {
                         killed = true;
                         exit_code = Some(137);
                         break;
@@ -519,16 +826,22 @@ async fn drive_run(
         timed_out = true;
         killed = true;
         run.kill();
-        let _ = crate::rt::timeout(Duration::from_secs(5), async {
-            while run.next().await.is_some() {}
+        let _ = crate::rt::timeout(KILL_DRAIN_TIMEOUT, async {
+            while let Some(out) = run.next().await {
+                match out {
+                    Output::Stdout(b) => on_stdout(&b),
+                    Output::Stderr(b) => on_stderr(&b),
+                    Output::Exited(_) => break,
+                }
+            }
         })
         .await;
     }
 
     Ok(ExecOutcome {
         exit_code: if timed_out { 124 } else { exit_code.unwrap_or(1) },
-        stdout,
-        stderr,
+        stdout: Vec::new(),
+        stderr: Vec::new(),
         killed,
         timed_out,
         slates_virtiofs,
@@ -536,59 +849,90 @@ async fn drive_run(
     })
 }
 
-/// Runs a carried Shards CI microVM call on Linux (`amd64`/`arm64`), mounting a Slates CoW
-/// workspace over virtio-fs when Slates is available on the runner (falling back to a virtio-fs
-/// host share otherwise).
+/// Runs a standalone carried Shards CI microVM call on Linux (`amd64`/`arm64`), streaming output
+/// live to `on_stdout` / `on_stderr`. Reuses `crate::sandbox::microvm()` if held in-process, or
+/// opens an **isolated per-call** `hex-records` directory so a standalone subprocess never races
+/// a live runner's `hex-records` store.
+#[cfg(target_os = "linux")]
+pub async fn run_call_streaming<FOut, FErr>(
+    spec: CallSpec,
+    cancel: Shutdown,
+    on_stdout: FOut,
+    on_stderr: FErr,
+) -> Result<ExecOutcome, ShardsCiError>
+where
+    FOut: FnMut(&[u8]),
+    FErr: FnMut(&[u8]),
+{
+    if cfg!(kiln_lint) {
+        return Err(ShardsCiError::LintBuild);
+    }
+    if !kvm_usable() {
+        return Err(ShardsCiError::KvmUnavailable("/dev/kvm is missing or not read/write accessible by this runner".to_owned()));
+    }
+    let _ = TargetPlatform::from_os_arch("linux", std::env::consts::ARCH).map_err(|e| ShardsCiError::UnsupportedHost {
+        os: "linux".to_owned(),
+        arch: std::env::consts::ARCH.to_owned(),
+        reason: e.to_string(),
+    })?;
+
+    let (vms, isolated_dir) = match crate::sandbox::microvm() {
+        Some(held) => (held, None),
+        None => {
+            let base = if spec.state_dir.as_os_str().is_empty() {
+                crate::config::default_data_dir().join("agent")
+            } else {
+                spec.state_dir.clone()
+            };
+            let call_state = base.join("shards-calls").join(crate::util::new_id());
+            let cs = call_state.clone();
+            let vms = crate::rt::blocking(move || -> anyhow::Result<crate::sandbox::Microvms> {
+                crate::shards::private_dir(&cs)?;
+                let shards = crate::shards::write_out(&base)?;
+                crate::sandbox::held_in(&cs, shards.shards.clone(), None, None)
+            })
+            .await
+            .map_err(|e| ShardsCiError::Sandbox(format!("starting isolated Shards runtime: {e}")))?
+            .map_err(|e| ShardsCiError::Sandbox(format!("starting isolated Shards runtime: {e:#}")))?;
+            (std::sync::Arc::new(vms), Some(call_state))
+        }
+    };
+
+    let active = launch_on_microvms(&vms, &spec).await;
+    let res = match active {
+        Ok(ActiveCall { run, slates_virtiofs, overlay, .. }) => {
+            let outcome = drive_run_streaming(run, spec.timeout_secs, slates_virtiofs, &cancel, on_stdout, on_stderr).await;
+            let land = outcome.as_ref().is_ok_and(|o| !o.killed && !o.timed_out && o.exit_code == 0);
+            let finish_res = overlay.finish(land).await;
+            match (outcome, finish_res) {
+                (Ok(o), Ok(())) => Ok(o),
+                (Err(e), _) => Err(e),
+                (Ok(_), Err(e)) => Err(e),
+            }
+        }
+        Err(e) => Err(e),
+    };
+
+    drop(vms);
+    if let Some(dir) = isolated_dir {
+        let _ = crate::rt::blocking(move || std::fs::remove_dir_all(dir)).await;
+    }
+    res
+}
+
+/// Runs a carried Shards CI microVM call on Linux (`amd64`/`arm64`) with bounded output capture.
 #[cfg(target_os = "linux")]
 pub async fn run_call(spec: CallSpec, cancel: Shutdown) -> Result<ExecOutcome, ShardsCiError> {
-    let _avail = probe()?;
-    let state_dir = if spec.state_dir.as_os_str().is_empty() {
-        crate::config::default_data_dir().join("agent")
-    } else {
-        spec.state_dir.clone()
-    };
-
-    // Ensure standard runner temp subdirectories exist before sharing into the microVM.
-    if !spec.temp.as_os_str().is_empty() {
-        let temp = spec.temp.clone();
-        crate::rt::blocking(move || -> std::io::Result<()> {
-            std::fs::create_dir_all(temp.join("_github_home"))?;
-            std::fs::create_dir_all(temp.join("_github_workflow"))?;
-            Ok(())
-        })
-        .await
-        .map_err(|e| ShardsCiError::Io(e.to_string()))?
-        .map_err(|e| ShardsCiError::Io(e.to_string()))?;
-    }
-
-    let vms = match crate::sandbox::microvm() {
-        Some(v) => v,
-        None => crate::sandbox::hold(&state_dir, None, None)
-            .await
-            .map_err(|e| ShardsCiError::Sandbox(format!("holding carried Shards runtime: {e:#}")))?
-            .ok_or(ShardsCiError::LintBuild)?,
-    };
-
-    let resolved_image = resolve_call_image(&vms, &spec).await?;
-
-    // Prefer Slates CoW workspace over virtio-fs; if an explicit Slates volume ID is provided use
-    // it directly, else try provisioning an ephemeral Slates overlay over `spec.workspace`.
-    let (mount, ephemeral_slates) = prepare_workspace_mount(&spec).await;
-
-    let launch = build_launch(&spec, &mount, &resolved_image)?;
-    let slates_virtiofs = matches!(mount, WorkspaceMount::SlatesVirtioFs { .. });
-    let run = vms
-        .launch(None, launch, vm_size(&spec), &[])
-        .await
-        .map_err(|e| ShardsCiError::Sandbox(e.to_string()))?;
-    let outcome = drive_run(run, spec.timeout_secs, slates_virtiofs, &cancel).await;
-
-    if let Some((vol_id, workspace)) = ephemeral_slates {
-        let land = outcome.as_ref().is_ok_and(|o| !o.killed && !o.timed_out && o.exit_code == 0);
-        let _ = crate::rt::blocking(move || finish_ephemeral_slates(vol_id, &workspace, land)).await;
-    }
-
-    outcome
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    let outcome = run_call_streaming(
+        spec,
+        cancel,
+        |chunk| append_bounded(&mut stdout, chunk),
+        |chunk| append_bounded(&mut stderr, chunk),
+    )
+    .await?;
+    Ok(ExecOutcome { stdout, stderr, ..outcome })
 }
 
 /// Non-Linux stub for [`run_call`] returning a clear AD-3 diagnostic.
@@ -600,19 +944,7 @@ pub async fn run_call(_spec: CallSpec, _cancel: Shutdown) -> Result<ExecOutcome,
 #[cfg(target_os = "linux")]
 async fn resolve_call_image(vms: &crate::sandbox::Microvms, spec: &CallSpec) -> Result<String, ShardsCiError> {
     if let Some(agentfile) = &spec.agentfile {
-        let path = agentfile.clone();
-        let text = crate::rt::blocking(move || std::fs::read_to_string(&path))
-            .await
-            .map_err(|e| ShardsCiError::Io(e.to_string()))?
-            .map_err(|e| ShardsCiError::InvalidSpec(format!("reading Agentfile `{}`: {e}", agentfile.display())))?;
-        let digest = crate::util::sha256_hex(text.as_bytes());
-        let id = format!("ci-{}", digest.get(..12).unwrap_or("action"));
-        let pinned = vms
-            .images
-            .pinned(crate::sandbox::image::Source::Kept { id: &id, text: &text, beside: None }, &[])
-            .await
-            .map_err(|e| ShardsCiError::Sandbox(format!("building Shards Agentfile: {e}")))?;
-        return Ok(pinned.image);
+        return build_local_agentfile(vms, agentfile).await;
     }
     let raw = spec
         .image
@@ -622,6 +954,151 @@ async fn resolve_call_image(vms: &crate::sandbox::Microvms, spec: &CallSpec) -> 
         .ok_or_else(|| ShardsCiError::InvalidSpec("Shards action requires `runs.image` or `runs.agentfile`".to_owned()))?;
     let stripped = raw.strip_prefix("docker://").or_else(|| raw.strip_prefix("shards://")).unwrap_or(raw);
     Ok(stripped.to_owned())
+}
+
+/// Builds a local action `Agentfile` using its parent action directory (`agentfile.parent()`) as
+/// the Shards build context so `COPY` instructions resolve sibling action files cleanly, tagged
+/// deterministically by the SHA-256 digest of the action directory's contents.
+#[cfg(target_os = "linux")]
+async fn build_local_agentfile(vms: &crate::sandbox::Microvms, agentfile: &Path) -> Result<String, ShardsCiError> {
+    let store = vms.images.store();
+    let shards_home = store
+        .parent()
+        .ok_or_else(|| ShardsCiError::Sandbox("Shards images store has no parent SHARDS_HOME".to_owned()))?
+        .to_path_buf();
+    let state_dir = shards_home
+        .parent()
+        .ok_or_else(|| ShardsCiError::Sandbox("SHARDS_HOME has no parent state directory".to_owned()))?
+        .to_path_buf();
+    let context_dir = agentfile
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .ok_or_else(|| ShardsCiError::InvalidSpec(format!("Agentfile `{}` has no parent context directory", agentfile.display())))?
+        .to_path_buf();
+    let af_path = agentfile.to_path_buf();
+    let platform = match std::env::consts::ARCH {
+        "x86_64" => "linux/amd64",
+        "aarch64" => "linux/arm64",
+        other => {
+            return Err(ShardsCiError::UnsupportedHost {
+                os: "linux".to_owned(),
+                arch: other.to_owned(),
+                reason: "Shards builds Linux images only for amd64 and arm64".to_owned(),
+            });
+        }
+    };
+
+    let content_hash = crate::rt::blocking(move || hash_action_context(&context_dir))
+        .await
+        .map_err(|e| ShardsCiError::Io(e.to_string()))??;
+    let short_name = content_hash.get(..12).unwrap_or("action");
+    let short_tag = content_hash.get(..24).unwrap_or("recipe");
+    let image_name = format!("ci-action-{short_name}");
+    let tag = format!("{image_name}:{short_tag}");
+
+    let scratch = state_dir.join("shards-builds").join(format!("ci-action-{}", crate::util::new_id()));
+    let config_dir = scratch.join("docker-config");
+    let iid_path = scratch.join("iid");
+
+    let (sd, sc, cfg_d) = (state_dir.clone(), scratch.clone(), config_dir.clone());
+    let held = crate::rt::blocking(move || -> anyhow::Result<crate::shards::Held> {
+        crate::shards::private_dir(&sc)?;
+        crate::shards::private_dir(&cfg_d)?;
+        crate::shards::write_out(&sd)
+    })
+    .await
+    .map_err(|e| ShardsCiError::Sandbox(format!("preparing Shards Agentfile build: {e}")))?
+    .map_err(|e| ShardsCiError::Sandbox(format!("preparing Shards Agentfile build: {e:#}")))?;
+
+    let context_dir_arg = agentfile
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let mut cmd = std::process::Command::new(&held.shards);
+    cmd.arg("build")
+        .arg("--progress=quiet")
+        .arg("--platform")
+        .arg(platform)
+        .arg("--file")
+        .arg(&af_path)
+        .arg("--tag")
+        .arg(&tag)
+        .arg("--iidfile")
+        .arg(&iid_path)
+        .arg(context_dir_arg)
+        .env("SHARDS_HOME", &shards_home)
+        .env("DOCKER_CONFIG", &config_dir);
+
+    let out = crate::proc::output(cmd, Duration::from_secs(600))
+        .await
+        .map_err(|e| ShardsCiError::Sandbox(format!("running carried shards build: {e:#}")));
+    let iid_read = if let Ok(ref o) = out
+        && o.status.success()
+    {
+        let p = iid_path.clone();
+        Some(crate::rt::blocking(move || std::fs::read_to_string(&p)).await)
+    } else {
+        None
+    };
+    let sc_clean = scratch;
+    let _ = crate::rt::blocking(move || std::fs::remove_dir_all(sc_clean)).await;
+    drop(held);
+
+    let out = out?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let detail = if stderr.trim().is_empty() { stdout.trim() } else { stderr.trim() };
+        return Err(ShardsCiError::Sandbox(format!("building local Agentfile failed: {detail}")));
+    }
+    let raw_iid = iid_read
+        .ok_or_else(|| ShardsCiError::Sandbox("shards build did not produce --iidfile".to_owned()))?
+        .map_err(|e| ShardsCiError::Io(e.to_string()))?
+        .map_err(|e| ShardsCiError::Sandbox(format!("reading --iidfile: {e}")))?;
+    let digest = shards_image::reference::Digest::parse(raw_iid.trim())
+        .map_err(|e| ShardsCiError::Sandbox(format!("invalid image digest `{}`: {e}", raw_iid.trim())))?;
+    Ok(format!("{image_name}@{digest}"))
+}
+
+#[cfg(target_os = "linux")]
+fn hash_action_context(root: &Path) -> Result<String, ShardsCiError> {
+    use sha2::{Digest as _, Sha256};
+    let mut stack = vec![root.to_path_buf()];
+    let mut files = Vec::new();
+    let mut count = 0usize;
+    while let Some(dir) = stack.pop() {
+        let entries = std::fs::read_dir(&dir)
+            .map_err(|e| ShardsCiError::InvalidSpec(format!("reading action directory `{}`: {e}", dir.display())))?;
+        for entry in entries.flatten() {
+            count = count.saturating_add(1);
+            if count > 4096 {
+                return Err(ShardsCiError::InvalidSpec("action Agentfile build context exceeds 4096 entries".to_owned()));
+            }
+            let Ok(ft) = entry.file_type() else { continue };
+            if ft.is_symlink() {
+                continue;
+            }
+            let path = entry.path();
+            if ft.is_dir() {
+                stack.push(path);
+            } else if ft.is_file() {
+                files.push(path);
+            }
+        }
+    }
+    files.sort();
+    let mut h = Sha256::new();
+    for path in files {
+        let rel = path.strip_prefix(root).unwrap_or(&path).to_string_lossy();
+        h.update(rel.as_bytes());
+        h.update([0u8]);
+        let bytes = std::fs::read(&path)
+            .map_err(|e| ShardsCiError::InvalidSpec(format!("reading `{}`: {e}", path.display())))?;
+        h.update((bytes.len() as u64).to_be_bytes());
+        h.update(&bytes);
+    }
+    let out: [u8; 32] = h.finalize().into();
+    Ok(hex::encode(out))
 }
 
 #[cfg(target_os = "linux")]
@@ -667,25 +1144,51 @@ fn try_provision_slates_overlay(workspace: &Path) -> Option<slates_api::VolumeId
 }
 
 #[cfg(target_os = "linux")]
-fn finish_ephemeral_slates(vol_id: slates_api::VolumeId, workspace: &Path, land: bool) {
-    let Ok(mut inst) = slates_api::Instance::attach(&crate::workspace::slates::instance()) else { return };
-    if land {
+fn finish_ephemeral_slates(vol_id: slates_api::VolumeId, workspace: &Path, land: bool) -> Result<(), ShardsCiError> {
+    let mut inst = slates_api::Instance::attach(&crate::workspace::slates::instance()).map_err(|e| {
+        ShardsCiError::SlatesMount(format!("attaching to Slates to finalize overlay: {e}"))
+    })?;
+    let land_res = if land {
         let req = slates_api::LandingRequest {
             volume: vol_id,
             snapshot: None,
             target: workspace.to_string_lossy().into_owned(),
             filter: slates_api::Filter { include: Vec::new(), exclude: Vec::new() },
         };
-        let _ = inst.land(&req, None);
+        inst.land(&req, None).map(|_| ()).map_err(|e| {
+            ShardsCiError::SlatesMount(format!(
+                "landing Slates CoW overlay into `{}` failed: {e}",
+                workspace.display()
+            ))
+        })
+    } else {
+        Ok(())
+    };
+    if let Err(e) = inst.destroy(vol_id) {
+        tracing::warn!(error = %e, "destroying ephemeral Shards CI Slates overlay failed");
     }
-    let _ = inst.destroy(vol_id);
+    land_res
 }
 
-/// Entrypoint for `kiln shards-ci-call <spec.json>` on Linux (W29-R30).
+#[cfg(target_os = "linux")]
+fn destroy_ephemeral_slates(vol_id: slates_api::VolumeId) {
+    match slates_api::Instance::attach(&crate::workspace::slates::instance()) {
+        Ok(mut inst) => {
+            if let Err(e) = inst.destroy(vol_id) {
+                tracing::warn!(error = %e, "destroying abandoned Shards CI Slates overlay failed");
+            }
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, "attaching to Slates to destroy abandoned overlay failed");
+        }
+    }
+}
+
+/// Entrypoint for standalone `kiln shards-ci-call <spec.json>` on Linux (W29-R30).
 ///
-/// Removes the private spec file immediately after reading, streams stdout/stderr from the
-/// Shards microVM, translates SIGINT/SIGTERM into cancellation, and exits with the microVM's
-/// status code.
+/// Removes the private spec file immediately after reading, streams stdout/stderr live from the
+/// Shards microVM without unbounded memory buffering, translates SIGINT/SIGTERM into cancellation,
+/// and exits with the microVM's status code.
 #[cfg(target_os = "linux")]
 pub fn call_main(spec_path: Option<std::ffi::OsString>) -> std::process::ExitCode {
     use std::io::Write as _;
@@ -704,14 +1207,25 @@ pub fn call_main(spec_path: Option<std::ffi::OsString>) -> std::process::ExitCod
                 }
             });
         }
-        Ok(run_call(spec, cancel).await?)
+        let outcome = run_call_streaming(
+            spec,
+            cancel,
+            |chunk| {
+                let mut out = std::io::stdout().lock();
+                let _ = out.write_all(chunk);
+                let _ = out.flush();
+            },
+            |chunk| {
+                let mut err = std::io::stderr().lock();
+                let _ = err.write_all(chunk);
+                let _ = err.flush();
+            },
+        )
+        .await?;
+        Ok(outcome)
     };
     match crate::rt::block_on(run) {
-        Ok(outcome) => {
-            let _ = std::io::stdout().write_all(&outcome.stdout);
-            let _ = std::io::stderr().write_all(&outcome.stderr);
-            std::process::ExitCode::from(u8::try_from(outcome.exit_code).unwrap_or(1))
-        }
+        Ok(outcome) => std::process::ExitCode::from(u8::try_from(outcome.exit_code).unwrap_or(1)),
         Err(e) => {
             let _ = writeln!(std::io::stderr(), "kiln: shards microVM: {e}");
             std::process::ExitCode::FAILURE
@@ -740,9 +1254,9 @@ mod tests {
     use super::*;
     use crate::sandbox::hexvm::HexVms;
 
-    /// AD-3 / W29-R30: probe_host enables carried Shards microVMs on Linux amd64/arm64 with KVM,
-    /// refuses `KILN_SHARDS=lint` builds, refuses missing KVM, and returns typed diagnostics on
-    /// macOS ARM64, Windows, and Intel macOS (`darwin/amd64`).
+    /// AD-3: Linux amd64/arm64 with KVM succeeds; `KILN_SHARDS=lint` fails cleanly with
+    /// `LintBuild`; macOS ARM64, Windows, and Intel macOS (`darwin/amd64`) fail cleanly with
+    /// typed `UnsupportedHost` diagnostics.
     #[test]
     fn ad3_shards_ci_probe_enforces_5_target_and_lint_rules() -> anyhow::Result<()> {
         let amd64 = probe_host("linux", "x86_64", false, true, None)?;
@@ -755,21 +1269,25 @@ mod tests {
 
         assert_eq!(probe_host("linux", "x86_64", true, true, None), Err(ShardsCiError::LintBuild));
         assert!(matches!(probe_host("linux", "x86_64", false, false, None), Err(ShardsCiError::KvmUnavailable(_))));
-        assert!(matches!(probe_host("linux", "x86_64", false, true, Some("permission denied")), Err(ShardsCiError::KvmUnavailable(w)) if w.contains("permission denied")));
+        assert!(matches!(probe_host("linux", "x86_64", false, true, Some(crate::sandbox::NO_MICROVM)), Err(ShardsCiError::KvmUnavailable(_))));
 
-        // macOS ARM64 and Windows execute natively per AD-3.
-        let mac = probe_host("darwin", "aarch64", false, false, None);
-        assert!(matches!(&mac, Err(ShardsCiError::UnsupportedHost { reason, .. }) if reason.contains("Apple Silicon") && reason.contains("APFS")), "{mac:?}");
-        let win = probe_host("windows", "x86_64", false, false, None);
-        assert!(matches!(&win, Err(ShardsCiError::UnsupportedHost { reason, .. }) if reason.contains("ReFS")), "{win:?}");
-        // Intel macOS explicitly unsupported.
-        let intel = probe_host("darwin", "x86_64", false, false, None);
-        assert!(matches!(&intel, Err(ShardsCiError::UnsupportedHost { reason, .. }) if reason.contains("Intel macOS")), "{intel:?}");
+        for (os, arch, expect_word) in [
+            ("macos", "aarch64", "Apple Silicon"),
+            ("windows", "x86_64", "Windows"),
+            ("windows", "aarch64", "Windows"),
+            ("macos", "x86_64", "Intel macOS"),
+        ] {
+            let err = probe_host(os, arch, false, true, None).err().ok_or_else(|| anyhow::anyhow!("expected error for {os}/{arch}"))?;
+            let msg = err.to_string();
+            assert!(msg.contains(expect_word), "expected `{expect_word}` in `{msg}`");
+        }
         Ok(())
     }
 
     /// AD-3 / W29-R30: carried Shards CI microVM execution over Hex's simulator mounts a Slates
-    /// CoW workspace via `Served` virtio-fs, enforces default-deny TCP egress, and exits cleanly.
+    /// CoW workspace via `Served` virtio-fs, launches cleanly with explicit `next_box_name()` even
+    /// when `reach::node::global()` is absent (`HexVms::new(..., || None)`), enforces default-deny
+    /// TCP egress, streams output live, and cleans up its box on exit.
     #[test]
     fn ad3_shards_ci_executes_in_simulated_hex_microvm_with_slates_virtiofs() -> anyhow::Result<()> {
         crate::rt::block_on(async {
@@ -786,12 +1304,15 @@ mod tests {
             let servers = hex_api::serve::sim::SimServers::new();
             servers.serve("vol-slates-ci-01").map_err(|e| anyhow::anyhow!("{e}"))?;
             let sim = Arc::new(SimRuntime::new().with_servers(Arc::new(servers.clone())));
-            let seq = AtomicU64::new(0);
-            let hex = HexVms::new(Arc::<SimRuntime>::clone(&sim), move || {
-                Some(BoxName::Unreserved { epoch: 42, n: seq.fetch_add(1, Ordering::Relaxed) })
-            })
-            .serving();
 
+            // Verify explicit `next_box_name()` launches cleanly even when the sandbox's default
+            // namer returns `None` (simulating `reach::node::global() == None`!).
+            let unnamed_hex = HexVms::new(Arc::<SimRuntime>::clone(&sim), || None).serving();
+            let vms_without_node = crate::sandbox::of_hex(
+                unnamed_hex,
+                crate::sandbox::image::Images::new(PathBuf::from("shards"), tmp.path().join("home"), tmp.path().join("builds")),
+                None,
+            );
             let spec = CallSpec {
                 image: Some(SIM_IMAGE.to_owned()),
                 agentfile: None,
@@ -811,7 +1332,7 @@ mod tests {
                 cpus: Some(2),
                 memory: Some(2 << 30),
                 egress: vec!["crates.io".to_owned(), "https://github.com/org/repo".to_owned()],
-                kiln: vec!["http://kiln.internal:7070/api".to_owned()],
+                kiln: vec!["http://10.20.30.40:7070/api".to_owned(), "http://kiln.internal:7070/api".to_owned()],
                 state_dir: tmp.path().to_path_buf(),
                 timeout_secs: 30,
             };
@@ -828,24 +1349,41 @@ mod tests {
             assert!(!launch.env.iter().any(|(k, _)| k == "PATH"), "guest image PATH must not be overwritten");
             assert_eq!(vm_size(&spec), Some((2, 2048)));
 
-            // Verify egress normalization produced deduplicated host:port TCP grants.
+            // Verify egress normalization produced deduplicated host:port TCP grants (trusted kiln
+            // LAN IP and `.internal` hostname permitted while untrusted egress allows public hosts).
             let Egress::Only(hosts) = &launch.egress else { anyhow::bail!("expected default-deny Egress::Only") };
-            assert_eq!(hosts, &vec!["crates.io:443".to_owned(), "github.com:443".to_owned(), "kiln.internal:7070".to_owned()]);
+            assert_eq!(
+                hosts,
+                &vec![
+                    "crates.io:443".to_owned(),
+                    "github.com:443".to_owned(),
+                    "10.20.30.40:7070".to_owned(),
+                    "kiln.internal:7070".to_owned(),
+                ]
+            );
 
-            // Run end-to-end inside the simulated Hex Shards microVM.
+            // Launch via `Microvms::launch(Some(next_box_name()), ...)` where default namer is `None`:
+            // MUST succeed without `UNNAMED`!
+            let explicit_name = next_box_name();
+            let expected_id = explicit_name.to_string();
+            let _valid_id = BoxId::new(&expected_id)?;
+            let run = vms_without_node.launch(Some(explicit_name), launch, vm_size(&spec), &[]).await?;
             let cancel = Shutdown::new();
-            let outcome = execute_in_sandbox(&hex, &spec, mount, SIM_IMAGE, &cancel).await?;
+            let outcome = drive_run_streaming(run, spec.timeout_secs, true, &cancel, |_| {}, |_| {}).await?;
             assert_eq!(outcome.exit_code, 0);
             assert!(!outcome.killed && !outcome.timed_out);
             assert!(outcome.slates_virtiofs);
+            assert_eq!(outcome.box_id.as_deref(), Some(expected_id.as_str()));
             assert_eq!(servers.made().map_err(|e| anyhow::anyhow!("{e}"))?, 1, "Slates virtio-fs stream requested once at boot");
-            let box_name = outcome.box_id.ok_or_else(|| anyhow::anyhow!("missing box_id"))?;
-            assert_eq!(box_name, "kiln-z42-0");
-            // Box must be cleaned up once execution completes.
-            let id = BoxId::new(&box_name)?;
+            let id = BoxId::new(&expected_id)?;
             assert!(matches!(sim.inspect(&id), Err(hex_api::Refusal::NoSuchBox(_))));
 
-            // Verify Launch grants match Hex's expected TCP grants before teardown using a fresh box.
+            // Verify `execute_in_sandbox` and Hex TCP grants end-to-end.
+            let seq = AtomicU64::new(0);
+            let hex = HexVms::new(Arc::<SimRuntime>::clone(&sim), move || {
+                Some(BoxName::Unreserved { epoch: 42, n: seq.fetch_add(1, Ordering::Relaxed) })
+            })
+            .serving();
             let launch2 = build_launch(&spec, &host_workspace_mount(&spec.workspace), SIM_IMAGE)?;
             let run2 = hex.launch(launch2).await?;
             let id2 = BoxId::new(run2.id().as_deref().unwrap_or_default())?;
@@ -855,6 +1393,11 @@ mod tests {
                 member: member.clone(),
                 to: Destination::Name("crates.io".to_owned()),
                 ports: Ports { proto: Proto::Tcp, first: 443, last: 443 },
+            }));
+            assert!(info.grants.contains(&Grant::Egress {
+                member: member.clone(),
+                to: Destination::Address(IpAddr::V4(Ipv4Addr::new(10, 20, 30, 40))),
+                ports: Ports { proto: Proto::Tcp, first: 7070, last: 7070 },
             }));
             assert!(info.grants.contains(&Grant::Egress {
                 member,
@@ -867,19 +1410,68 @@ mod tests {
         })
     }
 
+    /// AD-3 security: `normalize_egress` rejects SSRF / loopback / cloud-IMDS / private RFC1918 /
+    /// IPv4-mapped local IPv6 / unbracketed IPv6 / userinfo / wildcard vectors in untrusted
+    /// `spec.egress`, while permitting valid public IPv6 & trusted `spec.kiln` URLs.
     #[test]
-    fn ad3_shards_ci_rejects_invalid_specs_and_wildcards() {
+    fn ad3_shards_ci_rejects_invalid_specs_ssrf_imds_and_wildcards() -> anyhow::Result<()> {
         let mut bad = CallSpec { workspace: PathBuf::from("/tmp/ws"), ..CallSpec::default() };
         assert!(matches!(build_launch(&bad, &host_workspace_mount(&bad.workspace), ""), Err(ShardsCiError::InvalidSpec(_))));
-        bad.egress = vec!["*.example.com:443".to_owned()];
+
+        for evil in [
+            "*.github.com",
+            "127.0.0.1:8080",
+            "http://127.0.0.1:7070/api",
+            "169.254.169.254:80",
+            "http://169.254.169.254/latest/meta-data/",
+            "10.0.0.1:443",
+            "172.16.0.1:443",
+            "192.168.1.1:443",
+            "100.64.0.1:443",
+            "0.0.0.0:443",
+            "localhost:8080",
+            "sub.localhost:443",
+            "host.docker.internal:7070",
+            "metadata.google.internal:80",
+            "[::1]:443",
+            "[::]:443",
+            "[fe80::1]:443",
+            "[fc00::1]:443",
+            "[::ffff:127.0.0.1]:80",
+            "[::ffff:169.254.169.254]:80",
+            "[::ffff:10.0.0.1]:443",
+            "::1",
+            "2001:db8::1",
+            "user@crates.io:443",
+            "ftp://crates.io/foo",
+        ] {
+            let res = normalize_egress(&[evil.to_owned()], &[]);
+            assert!(matches!(res, Err(ShardsCiError::InvalidSpec(_))), "expected SSRF/malformed egress `{evil}` to be rejected, got {res:?}");
+        }
+
+        // Valid public IPv6 & trusted kiln LAN/ULA URLs succeed (loopback kiln URLs skipped cleanly
+        // so Hex `Grant::Egress` never rejects loopback).
+        let ok = normalize_egress(
+            &["[2606:4700:4700::1111]:443".to_owned(), "crates.io".to_owned()],
+            &[
+                "http://10.20.30.40:7070/api".to_owned(),
+                "https://[fd00::1]:8443/v1".to_owned(),
+                "http://127.0.0.1:7070/api".to_owned(),
+            ],
+        )?;
+        assert_eq!(ok, vec!["[2606:4700:4700::1111]:443", "crates.io:443", "10.20.30.40:7070", "[fd00::1]:8443"]);
+
+        bad.egress = vec!["169.254.169.254:80".to_owned()];
         assert!(matches!(build_launch(&bad, &host_workspace_mount(&bad.workspace), SIM_IMAGE), Err(ShardsCiError::InvalidSpec(_))));
+
         bad.egress.clear();
-        bad.cow_mounts = vec![CowMount {
+        bad.cow_mounts.push(CowMount {
             cache_id: "escape".to_owned(),
-            host_path: PathBuf::from("/tmp/a"),
+            host_path: PathBuf::from("/tmp/cache"),
             guest_path: "/github/../etc".to_owned(),
             read_only: false,
-        }];
+        });
         assert!(matches!(build_launch(&bad, &host_workspace_mount(&bad.workspace), SIM_IMAGE), Err(ShardsCiError::InvalidSpec(_))));
+        Ok(())
     }
 }

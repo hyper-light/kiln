@@ -121,7 +121,6 @@ pub const TOOLS: &[(&str, &str, &[&str])] = &[
     ("docker", "docker", &["--version"]),
     ("docker buildx", "docker", &["buildx", "version"]),
     ("podman", "podman", &["--version"]),
-    ("shards", "shards", &["--version"]),
     ("firecracker", "firecracker", &["--version"]),
     ("kubectl", "kubectl", &["version", "--client"]),
 ];
@@ -760,6 +759,7 @@ mod tests {
         for tool in required {
             assert!(TOOLS.iter().any(|(name, _, _)| *name == tool), "TOOLS missing polyglot tool `{tool}`");
         }
+        assert!(!TOOLS.iter().any(|(name, _, _)| *name == "shards"), "carried Shards belongs in executors[\"shards\"], not external PATH TOOLS");
         let samples = [
             ("9.12.0\n", Some("9.12.0")),
             ("4.5.0\n", Some("4.5.0")),

@@ -660,6 +660,19 @@ pub fn main() -> ExitCode {
             }
         };
     }
+    // `kiln plan [--json]` writes pure structured output on stdout (AD-3): dispatch before
+    // `init_tracing` so logs never pollute stdout, and it needs no async runtime.
+    if let Cmd::Plan(a) = &cli.cmd {
+        let mut args = a.clone();
+        args.json |= cli.json;
+        return match kiln::ci::cli::plan(args) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("kiln plan: {e:#}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     let config_path = cli.config.clone().unwrap_or_else(config::default_config_path);
     let loaded_cfg = config::Config::load(&config_path).ok();
     if let Some(cfg) = &loaded_cfg {

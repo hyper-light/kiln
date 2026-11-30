@@ -21,7 +21,7 @@
 
 use std::collections::BTreeMap;
 use std::io::{Cursor, Read as _, Write as _};
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 
 use kiln_ci::polyglot::{FORBIDDEN_DISTRO_PKG_MANAGERS, TargetPlatform, UnsupportedTarget};
 use kiln_seams::Blobs;
@@ -38,6 +38,29 @@ const READY_MARKER: &str = ".kiln-toolchain.sha256";
 
 /// Maximum extracted single-file size safety guard (2 GiB).
 const MAX_EXTRACT_FILE_BYTES: u64 = 2 << 30;
+
+/// Maximum cumulative extracted size across all entries in one archive (4 GiB).
+const MAX_EXTRACT_TOTAL_BYTES: u64 = 4 << 30;
+
+/// Maximum number of entries allowed in one toolchain archive.
+const MAX_EXTRACT_ENTRIES: usize = 50_000;
+
+#[derive(Debug, Clone, Copy)]
+struct ExtractLimits {
+    max_file_bytes: u64,
+    max_total_bytes: u64,
+    max_entries: usize,
+}
+
+impl Default for ExtractLimits {
+    fn default() -> Self {
+        Self {
+            max_file_bytes: MAX_EXTRACT_FILE_BYTES,
+            max_total_bytes: MAX_EXTRACT_TOTAL_BYTES,
+            max_entries: MAX_EXTRACT_ENTRIES,
+        }
+    }
+}
 
 /// Typed errors returned by the 5-target toolchain resolver and CAS activator.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -167,7 +190,7 @@ impl ToolchainManifest {
             if let ArchiveFormat::RawBinary { executable } = &art.format {
                 validate_executable_name(executable)?;
             }
-            check_no_distro_pkg_managers(&art.url)?;
+            validate_artifact_url(&art.url)?;
             for (k, v) in &art.env {
                 check_no_distro_pkg_managers(k)?;
                 check_no_distro_pkg_managers(v)?;
@@ -336,12 +359,22 @@ pub async fn activate(
         .join(&manifest.version)
         .join(format!("{}-{}", target.os(), target.arch()))
         .join(short_sha);
-    let bin_dir = resolve_bin_dir(&install_dir, &art.bin_subdir);
+    let eff_bin_subdir = effective_bin_subdir(&art.format, &art.bin_subdir);
+    let bin_dir = resolve_bin_dir(&install_dir, &eff_bin_subdir);
     let toolchain_digest = compute_toolchain_digest(target, &[(&manifest.tool, &manifest.version, &expected_sha)]);
 
-    // Reuse an already-verified local activation if its marker matches the exact pinned SHA-256.
+    // Reuse an already-verified local activation if its marker matches the exact pinned SHA-256
+    // and its bin directory exists (checked off the async shard).
     let marker = install_dir.join(READY_MARKER);
-    if std::fs::read_to_string(&marker).is_ok_and(|s| s.trim().eq_ignore_ascii_case(&expected_sha)) {
+    let expected_for_check = expected_sha.clone();
+    let bin_dir_for_check = bin_dir.clone();
+    let reused = crate::rt::blocking(move || {
+        bin_dir_for_check.is_dir()
+            && std::fs::read_to_string(&marker).is_ok_and(|s| s.trim().eq_ignore_ascii_case(&expected_for_check))
+    })
+    .await
+    .map_err(|e| ToolchainError::Io(e.to_string()))?;
+    if reused {
         return Ok(ActivatedToolchain {
             tool: manifest.tool.clone(),
             version: manifest.version.clone(),
@@ -372,7 +405,8 @@ pub async fn activate(
     let format = art.format.clone();
     let target_dir = install_dir.clone();
     let sha_for_marker = verified_sha.clone();
-    crate::rt::blocking(move || extract_atomically(&bytes, &format, &target_dir, &sha_for_marker))
+    let bin_subdir_for_extract = eff_bin_subdir;
+    crate::rt::blocking(move || extract_atomically(&bytes, &format, &bin_subdir_for_extract, &target_dir, &sha_for_marker))
         .await
         .map_err(|e| ToolchainError::Io(e.to_string()))??;
 
@@ -410,6 +444,14 @@ pub async fn activate_all(
     Ok((activated, combined))
 }
 
+fn effective_bin_subdir(format: &ArchiveFormat, bin_subdir: &str) -> String {
+    let trimmed = bin_subdir.trim();
+    match format {
+        ArchiveFormat::RawBinary { .. } if trimmed.is_empty() => "bin".to_owned(),
+        _ => trimmed.to_owned(),
+    }
+}
+
 fn resolve_bin_dir(install_dir: &Path, bin_subdir: &str) -> PathBuf {
     let trimmed = bin_subdir.trim();
     if trimmed.is_empty() || trimmed == "." {
@@ -419,24 +461,38 @@ fn resolve_bin_dir(install_dir: &Path, bin_subdir: &str) -> PathBuf {
     }
 }
 
-fn extract_atomically(bytes: &[u8], format: &ArchiveFormat, target_dir: &Path, verified_sha: &str) -> Result<(), ToolchainError> {
+fn extract_atomically(
+    bytes: &[u8],
+    format: &ArchiveFormat,
+    bin_subdir: &str,
+    target_dir: &Path,
+    verified_sha: &str,
+) -> Result<(), ToolchainError> {
+    extract_atomically_with_limits(bytes, format, bin_subdir, target_dir, verified_sha, ExtractLimits::default())
+}
+
+fn extract_atomically_with_limits(
+    bytes: &[u8],
+    format: &ArchiveFormat,
+    bin_subdir: &str,
+    target_dir: &Path,
+    verified_sha: &str,
+    limits: ExtractLimits,
+) -> Result<(), ToolchainError> {
     let parent = target_dir
         .parent()
         .ok_or_else(|| ToolchainError::Io("toolchain install dir has no parent".to_owned()))?;
     std::fs::create_dir_all(parent).map_err(|e| ToolchainError::Io(format!("creating {}: {e}", parent.display())))?;
 
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.subsec_nanos());
     let name = target_dir.file_name().and_then(|n| n.to_str()).unwrap_or("tc");
-    let staging = parent.join(format!(".{name}.{}.{nanos}", std::process::id()));
-    std::fs::create_dir_all(&staging).map_err(|e| ToolchainError::Io(format!("creating staging {}: {e}", staging.display())))?;
+    let staging = parent.join(format!(".{name}.{}", crate::util::new_id()));
+    std::fs::create_dir(&staging).map_err(|e| ToolchainError::Io(format!("creating staging {}: {e}", staging.display())))?;
 
     let res = (|| -> Result<(), ToolchainError> {
         match format {
-            ArchiveFormat::TarGz => extract_tar_gz(bytes, &staging)?,
-            ArchiveFormat::Zip => extract_zip(bytes, &staging)?,
-            ArchiveFormat::RawBinary { executable } => extract_raw_binary(bytes, executable, &staging)?,
+            ArchiveFormat::TarGz => extract_tar_gz_with_limits(bytes, &staging, limits)?,
+            ArchiveFormat::Zip => extract_zip_with_limits(bytes, &staging, limits)?,
+            ArchiveFormat::RawBinary { executable } => extract_raw_binary(bytes, executable, bin_subdir, &staging)?,
         }
         let mut marker = std::fs::File::create(staging.join(READY_MARKER))
             .map_err(|e| ToolchainError::Io(format!("writing marker: {e}")))?;
@@ -452,32 +508,47 @@ fn extract_atomically(bytes: &[u8], format: &ArchiveFormat, target_dir: &Path, v
         return Err(e);
     }
 
-    if std::fs::rename(&staging, target_dir).is_ok() {
-        return Ok(());
+    match std::fs::rename(&staging, target_dir) {
+        Ok(()) => Ok(()),
+        Err(rename_err) => {
+            // Another concurrent activator may have placed the identical verified SHA already.
+            if std::fs::read_to_string(target_dir.join(READY_MARKER))
+                .is_ok_and(|s| s.trim().eq_ignore_ascii_case(verified_sha))
+            {
+                let _ = std::fs::remove_dir_all(&staging);
+                return Ok(());
+            }
+            // Never destroy an existing `target_dir` (it may belong to a live or concurrent
+            // activation); discard our private staging directory and fail clearly.
+            let _ = std::fs::remove_dir_all(&staging);
+            Err(ToolchainError::Io(format!(
+                "moving staging into {}: {rename_err} (existing target left untouched)",
+                target_dir.display()
+            )))
+        }
     }
-    // Another concurrent activator may have placed the identical verified SHA already.
-    if std::fs::read_to_string(target_dir.join(READY_MARKER))
-        .is_ok_and(|s| s.trim().eq_ignore_ascii_case(verified_sha))
-    {
-        let _ = std::fs::remove_dir_all(&staging);
-        return Ok(());
-    }
-    let _ = std::fs::remove_dir_all(target_dir);
-    if let Err(e) = std::fs::rename(&staging, target_dir) {
-        let _ = std::fs::remove_dir_all(&staging);
-        return Err(ToolchainError::Io(format!("moving staging into {}: {e}", target_dir.display())));
-    }
-    Ok(())
 }
 
-fn extract_tar_gz(bytes: &[u8], dest: &Path) -> Result<(), ToolchainError> {
+fn extract_tar_gz_with_limits(bytes: &[u8], dest: &Path, limits: ExtractLimits) -> Result<(), ToolchainError> {
     let gz = flate2::read::GzDecoder::new(Cursor::new(bytes));
     let mut archive = tar::Archive::new(gz);
     let entries = archive.entries().map_err(|e| ToolchainError::InvalidArchive(format!("tar.gz header: {e}")))?;
+    let mut entry_count = 0usize;
+    let mut total_bytes = 0u64;
     for entry in entries {
         let mut entry = entry.map_err(|e| ToolchainError::InvalidArchive(format!("tar.gz entry: {e}")))?;
+        entry_count = entry_count.saturating_add(1);
+        if entry_count > limits.max_entries {
+            return Err(ToolchainError::InvalidArchive(format!(
+                "tar.gz archive exceeds max entry count ({})",
+                limits.max_entries
+            )));
+        }
         let rel = entry.path().map_err(|e| ToolchainError::InvalidArchive(format!("tar.gz path: {e}")))?.into_owned();
-        let safe_rel = sanitize_archive_path(&rel)?;
+        let rel_str = rel
+            .to_str()
+            .ok_or_else(|| ToolchainError::InvalidArchive(format!("non-UTF-8 tar entry path: `{}`", rel.display())))?;
+        let safe_rel = sanitize_archive_path_str(rel_str)?;
         let out_path = dest.join(&safe_rel);
         let entry_type = entry.header().entry_type();
         if entry_type.is_dir() {
@@ -486,22 +557,34 @@ fn extract_tar_gz(bytes: &[u8], dest: &Path) -> Result<(), ToolchainError> {
         }
         if entry_type.is_symlink() || entry_type.is_hard_link() {
             return Err(ToolchainError::InvalidArchive(format!(
-                "symlinks and hard links are refused in pinned toolchain archives: `{}`",
-                rel.display()
+                "symlinks and hard links are refused in pinned toolchain archives: `{rel_str}`"
             )));
         }
         if !entry_type.is_file() {
-            continue;
+            return Err(ToolchainError::InvalidArchive(format!(
+                "unsupported special tar entry `{rel_str}` (type {entry_type:?}) refused fail-closed"
+            )));
         }
+        let remaining = limits.max_total_bytes.saturating_sub(total_bytes);
+        let cap = remaining.min(limits.max_file_bytes);
         let size = entry.header().size().map_err(|e| ToolchainError::InvalidArchive(format!("tar.gz size: {e}")))?;
-        if size > MAX_EXTRACT_FILE_BYTES {
-            return Err(ToolchainError::InvalidArchive(format!("entry `{}` exceeds max file size", rel.display())));
+        if size > cap {
+            return Err(ToolchainError::InvalidArchive(format!(
+                "entry `{rel_str}` ({size} bytes) exceeds archive extraction limit"
+            )));
         }
         if let Some(p) = out_path.parent() {
             std::fs::create_dir_all(p).map_err(|e| ToolchainError::Io(format!("mkdir {}: {e}", p.display())))?;
         }
         let mut out = std::fs::File::create(&out_path).map_err(|e| ToolchainError::Io(format!("create {}: {e}", out_path.display())))?;
-        std::io::copy(&mut entry, &mut out).map_err(|e| ToolchainError::Io(format!("extract {}: {e}", out_path.display())))?;
+        let mut limited = (&mut entry).take(cap.saturating_add(1));
+        let written = std::io::copy(&mut limited, &mut out).map_err(|e| ToolchainError::Io(format!("extract {}: {e}", out_path.display())))?;
+        if written > cap {
+            return Err(ToolchainError::InvalidArchive(format!(
+                "entry `{rel_str}` exceeded archive extraction limit"
+            )));
+        }
+        total_bytes = total_bytes.saturating_add(written);
         #[cfg(unix)]
         if let Ok(mode) = entry.header().mode() {
             use std::os::unix::fs::PermissionsExt as _;
@@ -512,9 +595,16 @@ fn extract_tar_gz(bytes: &[u8], dest: &Path) -> Result<(), ToolchainError> {
     Ok(())
 }
 
-fn extract_zip(bytes: &[u8], dest: &Path) -> Result<(), ToolchainError> {
+fn extract_zip_with_limits(bytes: &[u8], dest: &Path, limits: ExtractLimits) -> Result<(), ToolchainError> {
     let mut archive = zip::ZipArchive::new(Cursor::new(bytes))
         .map_err(|e| ToolchainError::InvalidArchive(format!("zip header: {e}")))?;
+    if archive.len() > limits.max_entries {
+        return Err(ToolchainError::InvalidArchive(format!(
+            "zip archive exceeds max entry count ({})",
+            limits.max_entries
+        )));
+    }
+    let mut total_bytes = 0u64;
     for i in 0..archive.len() {
         let mut entry = archive.by_index(i).map_err(|e| ToolchainError::InvalidArchive(format!("zip entry {i}: {e}")))?;
         let raw_name = entry
@@ -524,24 +614,27 @@ fn extract_zip(bytes: &[u8], dest: &Path) -> Result<(), ToolchainError> {
         if entry.is_symlink() {
             return Err(ToolchainError::InvalidArchive(format!("symlinks are refused in pinned toolchain archives: `{raw_name}`")));
         }
-        let safe_rel = sanitize_archive_path(Path::new(&raw_name))?;
+        let safe_rel = sanitize_archive_path_str(&raw_name)?;
         let out_path = dest.join(&safe_rel);
         if entry.is_dir() {
             std::fs::create_dir_all(&out_path).map_err(|e| ToolchainError::Io(format!("mkdir {}: {e}", out_path.display())))?;
             continue;
         }
-        if entry.size() > MAX_EXTRACT_FILE_BYTES {
-            return Err(ToolchainError::InvalidArchive(format!("entry `{raw_name}` exceeds max file size")));
+        let remaining = limits.max_total_bytes.saturating_sub(total_bytes);
+        let cap = remaining.min(limits.max_file_bytes);
+        if entry.size() > cap {
+            return Err(ToolchainError::InvalidArchive(format!("entry `{raw_name}` exceeds archive extraction limit")));
         }
         if let Some(p) = out_path.parent() {
             std::fs::create_dir_all(p).map_err(|e| ToolchainError::Io(format!("mkdir {}: {e}", p.display())))?;
         }
         let mut out = std::fs::File::create(&out_path).map_err(|e| ToolchainError::Io(format!("create {}: {e}", out_path.display())))?;
-        let mut limited = (&mut entry).take(MAX_EXTRACT_FILE_BYTES.saturating_add(1));
+        let mut limited = (&mut entry).take(cap.saturating_add(1));
         let written = std::io::copy(&mut limited, &mut out).map_err(|e| ToolchainError::Io(format!("extract {}: {e}", out_path.display())))?;
-        if written > MAX_EXTRACT_FILE_BYTES {
-            return Err(ToolchainError::InvalidArchive(format!("entry `{raw_name}` exceeded max extracted size")));
+        if written > cap {
+            return Err(ToolchainError::InvalidArchive(format!("entry `{raw_name}` exceeded archive extraction limit")));
         }
+        total_bytes = total_bytes.saturating_add(written);
         #[cfg(unix)]
         if let Some(mode) = entry.unix_mode() {
             use std::os::unix::fs::PermissionsExt as _;
@@ -552,9 +645,10 @@ fn extract_zip(bytes: &[u8], dest: &Path) -> Result<(), ToolchainError> {
     Ok(())
 }
 
-fn extract_raw_binary(bytes: &[u8], executable: &str, dest: &Path) -> Result<(), ToolchainError> {
+fn extract_raw_binary(bytes: &[u8], executable: &str, bin_subdir: &str, dest: &Path) -> Result<(), ToolchainError> {
     validate_executable_name(executable)?;
-    let bin = dest.join("bin");
+    validate_rel_subpath(bin_subdir)?;
+    let bin = resolve_bin_dir(dest, if bin_subdir.trim().is_empty() { "bin" } else { bin_subdir.trim() });
     std::fs::create_dir_all(&bin).map_err(|e| ToolchainError::Io(format!("mkdir {}: {e}", bin.display())))?;
     let out_path = bin.join(executable);
     let mut file = std::fs::File::create(&out_path).map_err(|e| ToolchainError::Io(format!("create {}: {e}", out_path.display())))?;
@@ -569,25 +663,32 @@ fn extract_raw_binary(bytes: &[u8], executable: &str, dest: &Path) -> Result<(),
     Ok(())
 }
 
-fn sanitize_archive_path(path: &Path) -> Result<PathBuf, ToolchainError> {
+/// Validates and normalizes an archive entry path uniformly across Linux, macOS, and Windows:
+/// treats both `/` and `\` as path separators so Windows-built ZIPs extract safely everywhere,
+/// and rejects NUL bytes, absolute roots, drive letters/ADS (`:`), and `..` traversal segments.
+fn sanitize_archive_path_str(raw: &str) -> Result<PathBuf, ToolchainError> {
+    if raw.is_empty() || raw.contains('\0') {
+        return Err(ToolchainError::InvalidArchive("empty or NUL-containing archive entry path".to_owned()));
+    }
+    if raw.starts_with('/') || raw.starts_with('\\') {
+        return Err(ToolchainError::InvalidArchive(format!("path traversal refused: `{raw}`")));
+    }
+    let trimmed = raw.trim_end_matches(['/', '\\']);
     let mut clean = PathBuf::new();
-    for comp in path.components() {
-        match comp {
-            Component::Normal(seg) => {
-                let s = seg.to_string_lossy();
-                if s.contains('\\') || s.contains(':') {
-                    return Err(ToolchainError::InvalidArchive(format!("unsafe path segment `{s}`")));
-                }
-                clean.push(seg);
-            }
-            Component::CurDir => {}
-            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
-                return Err(ToolchainError::InvalidArchive(format!("path traversal refused: `{}`", path.display())));
-            }
+    for seg in trimmed.split(['/', '\\']) {
+        if seg.is_empty() || seg == "." {
+            continue;
         }
+        if seg == ".." {
+            return Err(ToolchainError::InvalidArchive(format!("path traversal refused: `{raw}`")));
+        }
+        if seg.contains(':') {
+            return Err(ToolchainError::InvalidArchive(format!("unsafe path segment `{seg}` in `{raw}`")));
+        }
+        clean.push(seg);
     }
     if clean.as_os_str().is_empty() {
-        return Err(ToolchainError::InvalidArchive("empty archive entry path".to_owned()));
+        return Err(ToolchainError::InvalidArchive(format!("empty archive entry path: `{raw}`")));
     }
     Ok(clean)
 }
@@ -637,11 +738,40 @@ fn validate_executable_name(name: &str) -> Result<(), ToolchainError> {
     Ok(())
 }
 
+fn validate_artifact_url(url: &str) -> Result<(), ToolchainError> {
+    let trimmed = url.trim();
+    if trimmed.is_empty() {
+        return Ok(());
+    }
+    if trimmed != url || trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err(ToolchainError::InvalidPin(format!("invalid artifact URL `{url}`")));
+    }
+    if !trimmed.starts_with("https://") {
+        return Err(ToolchainError::InvalidPin(format!("artifact URL `{url}` must use https://")));
+    }
+    Ok(())
+}
+
 fn check_no_distro_pkg_managers(text: &str) -> Result<(), ToolchainError> {
-    let lower = text.to_ascii_lowercase();
-    for forbidden in FORBIDDEN_DISTRO_PKG_MANAGERS {
-        if lower.contains(forbidden) {
-            return Err(ToolchainError::ForbiddenPackageManager(text.to_owned()));
+    for clause in text.split([';', '|', '&', '\n', '\r', '(', ')', '`']) {
+        for raw_tok in clause.split_whitespace() {
+            let tok = raw_tok.trim_matches(['"', '\'']);
+            if tok.is_empty() {
+                continue;
+            }
+            // Skip inline env var assignments like `DEBIAN_FRONTEND=noninteractive`.
+            if tok.contains('=') && !tok.starts_with('/') && !tok.starts_with('.') {
+                continue;
+            }
+            let base = tok.rsplit(['/', '\\']).next().unwrap_or(tok).to_ascii_lowercase();
+            let base = base.strip_suffix(".exe").unwrap_or(&base);
+            if matches!(base, "sudo" | "env" | "command" | "exec" | "nohup") {
+                continue;
+            }
+            if FORBIDDEN_DISTRO_PKG_MANAGERS.iter().any(|f| base == f.trim()) {
+                return Err(ToolchainError::ForbiddenPackageManager(text.to_owned()));
+            }
+            break;
         }
     }
     Ok(())
@@ -771,6 +901,21 @@ mod tests {
             let loaded = load_manifest(&blobs, "uv", "0.5.1").await?;
             assert_eq!(loaded, manifest);
 
+            // RawBinary with empty `bin_subdir` must write into `bin/` and return that exact `bin_dir`.
+            let raw_bytes = b"#!/bin/sh\necho raw\n".to_vec();
+            let raw_manifest = ToolchainManifest::new("zig", "0.14.0").with_artifact(ToolchainArtifact {
+                target: TargetPlatform::LinuxAmd64,
+                url: String::new(),
+                sha256: sha256_hex(&raw_bytes),
+                size: Some(u64::try_from(raw_bytes.len()).unwrap_or(0)),
+                format: ArchiveFormat::RawBinary { executable: "zig".to_owned() },
+                bin_subdir: String::new(),
+                env: BTreeMap::new(),
+            });
+            stage_artifact(&blobs, &raw_manifest, TargetPlatform::LinuxAmd64, raw_bytes).await?;
+            let raw_act = activate(&blobs, &raw_manifest, TargetPlatform::LinuxAmd64, tmp.path()).await?;
+            assert!(raw_act.bin_dir.join("zig").is_file(), "RawBinary executable must exist in returned bin_dir: {}", raw_act.bin_dir.display());
+
             // Fail-closed SHA-256 mismatch on stage_artifact: corrupted bytes are refused before storage.
             let mut bad_bytes = payloads.first().map(|(_, _, d)| d.clone()).unwrap_or_default();
             bad_bytes.push(0xff);
@@ -811,12 +956,68 @@ mod tests {
         assert!(matches!(bad_manifest.validate(), Err(ToolchainError::ForbiddenPackageManager(_))));
         bad_manifest.artifacts.clear();
 
-        // Path traversal in zip archive is rejected before writing.
-        let evil_zip = make_zip(&[("../escape.txt", b"nope")])?;
-        let tmp = tempfile::tempdir()?;
-        let err = extract_atomically(&evil_zip, &ArchiveFormat::Zip, &tmp.path().join("out"), &"b".repeat(64));
-        assert!(matches!(err, Err(ToolchainError::InvalidArchive(ref msg)) if msg.contains("traversal")), "got {err:?}");
-        assert!(!tmp.path().join("escape.txt").exists());
+        // Path traversal in zip archive is rejected before writing (both `/` and `\`).
+        for evil_name in ["../escape.txt", r"..\escape.txt", "/abs.txt", r"C:\evil.exe"] {
+            let evil_zip = make_zip(&[(evil_name, b"nope")])?;
+            let tmp = tempfile::tempdir()?;
+            let err = extract_atomically(&evil_zip, &ArchiveFormat::Zip, "", &tmp.path().join("out"), &"b".repeat(64));
+            assert!(matches!(err, Err(ToolchainError::InvalidArchive(_))), "expected refusal for `{evil_name}`, got {err:?}");
+            assert!(!tmp.path().join("escape.txt").exists());
+        }
+
+        // Cross-OS Windows backslash paths in ZIP extract cleanly without failing on Unix.
+        let win_zip = make_zip(&[(r"bin\uv.exe", b"MZ-win")])?;
+        let tmp_win = tempfile::tempdir()?;
+        extract_atomically(&win_zip, &ArchiveFormat::Zip, "bin", &tmp_win.path().join("out"), &"c".repeat(64))?;
+        assert!(tmp_win.path().join("out").join("bin").join("uv.exe").is_file());
+
+        // Decompression-bomb limits: cumulative total bytes & entry count enforced in BOTH tar.gz and zip.
+        let tight = ExtractLimits { max_file_bytes: 100, max_total_bytes: 150, max_entries: 3 };
+        let two_files = [("a.txt", [b'x'; 90].as_slice()), ("b.txt", [b'y'; 90].as_slice())];
+        let tmp_bomb = tempfile::tempdir()?;
+        let tar_bomb = make_tar_gz(&two_files)?;
+        let err = extract_atomically_with_limits(&tar_bomb, &ArchiveFormat::TarGz, "", &tmp_bomb.path().join("t"), &"d".repeat(64), tight);
+        assert!(matches!(err, Err(ToolchainError::InvalidArchive(ref m)) if m.contains("limit")), "tar total bomb: {err:?}");
+        let zip_bomb = make_zip(&two_files)?;
+        let err = extract_atomically_with_limits(&zip_bomb, &ArchiveFormat::Zip, "", &tmp_bomb.path().join("z"), &"d".repeat(64), tight);
+        assert!(matches!(err, Err(ToolchainError::InvalidArchive(ref m)) if m.contains("limit")), "zip total bomb: {err:?}");
+        let many_zip = make_zip(&[("1", b"a"), ("2", b"a"), ("3", b"a"), ("4", b"a")])?;
+        let err = extract_atomically_with_limits(&many_zip, &ArchiveFormat::Zip, "", &tmp_bomb.path().join("m"), &"d".repeat(64), tight);
+        assert!(matches!(err, Err(ToolchainError::InvalidArchive(ref m)) if m.contains("entry count")), "zip entry bomb: {err:?}");
+
+        // Special tar entries (FIFO) are rejected fail-closed.
+        let mut fifo_gz = GzEncoder::new(Vec::new(), Compression::default());
+        {
+            let mut builder = tar::Builder::new(&mut fifo_gz);
+            let mut hdr = tar::Header::new_gnu();
+            hdr.set_entry_type(tar::EntryType::Fifo);
+            hdr.set_size(0);
+            hdr.set_mode(0o644);
+            hdr.set_cksum();
+            builder.append_data(&mut hdr, "pipe", std::io::empty())?;
+            builder.finish()?;
+        }
+        let fifo_tar = fifo_gz.finish()?;
+        let err = extract_atomically(&fifo_tar, &ArchiveFormat::TarGz, "", &tmp_bomb.path().join("fifo"), &"e".repeat(64));
+        assert!(matches!(err, Err(ToolchainError::InvalidArchive(ref m)) if m.contains("special tar entry")), "fifo tar: {err:?}");
+
+        // Non-destructive race: if target_dir already exists without matching marker, never delete it.
+        let race_dir = tmp_bomb.path().join("existing");
+        std::fs::create_dir_all(&race_dir)?;
+        std::fs::write(race_dir.join("sentinel.txt"), b"keep-me")?;
+        let ok_zip = make_zip(&[("bin/tool", b"ok")])?;
+        let race_err = extract_atomically(&ok_zip, &ArchiveFormat::Zip, "bin", &race_dir, &"f".repeat(64));
+        assert!(race_err.is_err(), "must not overwrite unverified existing target_dir");
+        assert!(race_dir.join("sentinel.txt").is_file(), "existing target_dir contents must stay intact");
+
+        // RawBinary respects custom bin_subdir (and defaults empty bin_subdir to `bin`).
+        let raw_dir = tmp_bomb.path().join("raw-custom");
+        extract_atomically(b"#!/bin/sh\n", &ArchiveFormat::RawBinary { executable: "zig".to_owned() }, "tools/bin", &raw_dir, &"1".repeat(64))?;
+        assert!(raw_dir.join("tools").join("bin").join("zig").is_file());
+
+        // Artifact URL validation: allows legit https URLs even with "homebrew", rejects non-https.
+        validate_artifact_url("https://github.com/homebrew/portable-ruby/releases/download/v1.tar.gz")?;
+        assert!(matches!(validate_artifact_url("http://insecure.example/tool.tgz"), Err(ToolchainError::InvalidPin(_))));
 
         // Order-independent deterministic toolchain_digest.
         let d1 = compute_toolchain_digest(TargetPlatform::DarwinArm64, &[("rust", "1.85.0", &"a".repeat(64)), ("pnpm", "9.12.0", &"b".repeat(64))]);

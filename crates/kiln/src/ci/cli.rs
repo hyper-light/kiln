@@ -2040,6 +2040,8 @@ pub struct PlanReport {
     pub affected_packages: std::collections::BTreeMap<String, Vec<String>>,
     pub why_changed: Vec<AffectedNode>,
     pub cow_bindings: Vec<CowVolumeBindingReport>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub truncated: bool,
     pub plan: kiln_ci::polyglot::DetectedPlan,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub yaml: Option<String>,
@@ -2048,9 +2050,23 @@ pub struct PlanReport {
 /// Maximum file size read while scanning a local directory for manifests / `.gitignore` (4 MiB).
 const PLAN_MAX_FILE_BYTES: u64 = 4 << 20;
 
+/// Normalizes a `--changed` path (`\` -> `/`, leading `./` stripped).
+fn normalize_changed_path(raw: &str) -> Option<String> {
+    let replaced = raw.trim().replace('\\', "/");
+    let mut trimmed = replaced.as_str();
+    while let Some(rest) = trimmed.strip_prefix("./") {
+        trimmed = rest;
+    }
+    let trimmed = trimmed.trim_start_matches('/');
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+}
+
 /// Scans a local repository directory into a bounded-depth, `.gitignore`-filtered
 /// [`kiln_ci::polyglot::Snapshot`] (zero symlinks followed, zero arbitrary tiny caps).
-fn snapshot_from_dir(root: &std::path::Path, max_depth: usize) -> Result<kiln_ci::polyglot::Snapshot> {
+/// Returns `(snapshot, truncated)` where `truncated` indicates [`super::load::MAX_SNAPSHOT_ENTRIES`]
+/// was reached. Unreadable nested subdirectories (`depth > 0`) are skipped gracefully; an
+/// unreadable root (`depth == 0`) fails with context.
+fn snapshot_from_dir(root: &std::path::Path, max_depth: usize) -> Result<(kiln_ci::polyglot::Snapshot, bool)> {
     use std::collections::{BTreeMap, VecDeque};
     use kiln_ci::polyglot::{DEFAULT_SKIP_DIRS, GitIgnoreSet, Snapshot, VENDOR_DIRS};
 
@@ -2064,12 +2080,17 @@ fn snapshot_from_dir(root: &std::path::Path, max_depth: usize) -> Result<kiln_ci
     let mut queue: VecDeque<(PathBuf, String, usize)> = VecDeque::new();
     queue.push_back((root.to_path_buf(), String::new(), 0));
     let mut seen_entries = 0usize;
+    let mut truncated = false;
 
     while let Some((abs_dir, rel_dir, depth)) = queue.pop_front() {
-        let mut entries: Vec<std::fs::DirEntry> = std::fs::read_dir(&abs_dir)
-            .with_context(|| format!("reading directory `{}`", abs_dir.display()))?
-            .filter_map(std::result::Result::ok)
-            .collect();
+        let dir_iter = match std::fs::read_dir(&abs_dir) {
+            Ok(iter) => iter,
+            Err(e) if depth == 0 => {
+                return Err(e).with_context(|| format!("reading directory `{}`", abs_dir.display()));
+            }
+            Err(_) => continue,
+        };
+        let mut entries: Vec<std::fs::DirEntry> = dir_iter.filter_map(std::result::Result::ok).collect();
         entries.sort_by_key(std::fs::DirEntry::file_name);
 
         let mut subdirs: Vec<(PathBuf, String)> = Vec::new();
@@ -2077,6 +2098,7 @@ fn snapshot_from_dir(root: &std::path::Path, max_depth: usize) -> Result<kiln_ci
 
         for entry in entries {
             if seen_entries >= super::load::MAX_SNAPSHOT_ENTRIES {
+                truncated = true;
                 break;
             }
             seen_entries = seen_entries.saturating_add(1);
@@ -2115,22 +2137,23 @@ fn snapshot_from_dir(root: &std::path::Path, max_depth: usize) -> Result<kiln_ci
             ignore = GitIgnoreSet::from_snapshot(&Snapshot::new(Vec::<String>::new(), gitignores.clone()));
         }
         for (abs_sub, rel_sub) in subdirs {
-            if !ignore.is_ignored(&format!("{rel_sub}/__probe__")) {
+            if !ignore.is_dir_ignored(&rel_sub) {
                 queue.push_back((abs_sub, rel_sub, depth.saturating_add(1)));
             }
         }
         if seen_entries >= super::load::MAX_SNAPSHOT_ENTRIES {
+            truncated = true;
             break;
         }
     }
-    Ok(Snapshot::new(paths, contents))
+    Ok((Snapshot::new(paths, contents), truncated))
 }
 
 /// Computes the deterministic [`PlanReport`] for `args`, rejecting Intel macOS (`darwin/amd64`)
 /// with a clear typed diagnostic (AD-3).
 pub fn plan_report(args: &PlanArgs) -> Result<PlanReport> {
     use std::collections::BTreeMap;
-    use kiln_ci::polyglot::{self, DetectOptions};
+    use kiln_ci::polyglot::{self, DetectOptions, GitIgnoreSet};
     use kiln_ci::work::graph::{self, Ecosystem as GraphEcosystem};
 
     let mut options = if args.targets.is_empty() {
@@ -2141,28 +2164,31 @@ pub fn plan_report(args: &PlanArgs) -> Result<PlanReport> {
     };
     options.max_depth = args.max_depth;
 
-    let snapshot = snapshot_from_dir(&args.path, args.max_depth)?;
+    let (snapshot, truncated) = snapshot_from_dir(&args.path, args.max_depth)?;
     let plan = polyglot::detect(&snapshot, &options).map_err(|e| anyhow::anyhow!("{e}"))?;
 
-    let all_paths: Vec<String> = snapshot.paths().map(str::to_owned).collect();
+    let ignore = GitIgnoreSet::from_snapshot(&snapshot);
+    let all_paths: Vec<String> = snapshot.paths().filter(|p| !ignore.is_ignored(p)).map(str::to_owned).collect();
     let pkg_graph = graph::read(&|p| snapshot.file(p).map(str::to_owned), &all_paths);
+
+    let changed: Vec<String> = args.changed.iter().filter_map(|p| normalize_changed_path(p)).collect();
 
     let mut affected_packages: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for eco in [GraphEcosystem::Cargo, GraphEcosystem::Npm, GraphEcosystem::Uv, GraphEcosystem::Go] {
-        let names: Vec<String> = if args.changed.is_empty() {
+        let names: Vec<String> = if changed.is_empty() {
             pkg_graph.of(eco).filter(|p| p.member).map(|p| p.name.clone()).collect()
         } else {
-            graph::affected(&pkg_graph, eco, &args.changed).into_iter().collect()
+            graph::affected(&pkg_graph, eco, &changed).into_iter().collect()
         };
         if !names.is_empty() {
             affected_packages.insert(eco.name().to_owned(), names);
         }
     }
 
-    let affected_set = if args.changed.is_empty() {
+    let affected_set = if changed.is_empty() {
         plan.subprojects.iter().map(|s| s.id.clone()).collect::<std::collections::BTreeSet<_>>()
     } else {
-        plan.affected_subprojects(&args.changed)
+        plan.affected_subprojects(&changed)
     };
 
     let mut why_changed = Vec::with_capacity(plan.subprojects.len());
@@ -2170,10 +2196,10 @@ pub fn plan_report(args: &PlanArgs) -> Result<PlanReport> {
         let is_affected = affected_set.contains(&sub.id);
         let mut matched_files = Vec::new();
         let mut why = Vec::new();
-        if args.changed.is_empty() {
+        if changed.is_empty() {
             why.push("no --changed filter specified; full build scope".to_owned());
         } else {
-            for f in &args.changed {
+            for f in &changed {
                 let single = plan.affected_subprojects(std::slice::from_ref(f));
                 if single.contains(&sub.id) {
                     matched_files.push(f.clone());
@@ -2227,11 +2253,12 @@ pub fn plan_report(args: &PlanArgs) -> Result<PlanReport> {
         root: args.path.display().to_string(),
         targets,
         unsupported_targets: vec!["darwin/amd64 (Intel macOS explicitly unsupported, AD-3)".to_owned()],
-        changed_files: args.changed.clone(),
+        changed_files: changed,
         affected_subprojects,
         affected_packages,
         why_changed,
         cow_bindings,
+        truncated,
         plan,
         yaml,
     })
@@ -2243,6 +2270,12 @@ pub fn render_plan(report: &PlanReport, explain: bool, json: bool, include_yaml:
         return Ok(serde_json::to_string_pretty(report)?);
     }
     let mut out = String::new();
+    if report.truncated {
+        out.push_str(&format!(
+            "Warning: repository scan reached {} entry limit; some deeper subprojects may be omitted\n",
+            super::load::MAX_SNAPSHOT_ENTRIES
+        ));
+    }
     if explain {
         out.push_str(&report.plan.explain());
     } else {
@@ -2406,6 +2439,32 @@ mod plan_tests {
             let msg = format!("{:#}", err.err().unwrap_or_else(|| anyhow::anyhow!("")));
             assert!(msg.contains("Intel macOS"), "expected clear Intel macOS error for {bad}, got `{msg}`");
         }
+
+        // Allowlist `.gitignore` (`*` + `!ui/` + `!ui/package.json`) must not prune `ui/`, and
+        // Windows-style `./ui\pnpm-lock.yaml` `--changed` inputs normalize cleanly.
+        let tmp2 = tempfile::tempdir()?;
+        let root2 = tmp2.path();
+        write_fixture(root2, ".gitignore", "*\n!ui/\n!ui/package.json\n!ui/pnpm-lock.yaml\n!ui/src/\n!ui/src/index.ts\n")?;
+        write_fixture(root2, "ui/package.json", r#"{"name":"allow-ui","packageManager":"pnpm@9.12.0","scripts":{"build":"vite build"}}"#)?;
+        write_fixture(root2, "ui/pnpm-lock.yaml", "lockfileVersion: '9.0'\n")?;
+        write_fixture(root2, "ui/src/index.ts", "export const ok = true;\n")?;
+        write_fixture(root2, "ignored_crate/Cargo.toml", "[package]\nname = \"hidden\"\nversion = \"0.1.0\"\n")?;
+
+        let allow_args = PlanArgs {
+            path: root2.to_path_buf(),
+            targets: Vec::new(),
+            changed: vec![r".\ui\pnpm-lock.yaml".to_owned()],
+            explain: true,
+            json: false,
+            yaml: false,
+            max_depth: kiln_ci::polyglot::DEFAULT_MAX_DEPTH,
+        };
+        let allow_report = plan_report(&allow_args)?;
+        assert_eq!(allow_report.plan.subprojects.len(), 1, "expected only allowlisted ui subproject: {:?}", allow_report.plan.subprojects);
+        assert_eq!(allow_report.changed_files, vec!["ui/pnpm-lock.yaml"]);
+        assert_eq!(allow_report.affected_subprojects.len(), 1);
+        assert!(!allow_report.affected_packages.contains_key("cargo"), "ignored_crate/Cargo.toml must not leak into package graph");
+        assert_eq!(allow_report.affected_packages.get("npm"), Some(&vec!["allow-ui".to_owned()]));
         Ok(())
     }
 }

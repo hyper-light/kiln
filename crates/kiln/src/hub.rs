@@ -5033,8 +5033,10 @@ impl Hub {
     // ------------------------------------------------------------ runs
 
     pub async fn cancel_run(&self, run_id: &str, reason: &str) -> anyhow::Result<()> {
-        // Unified CI runs are cancelled through their plans (emits run + every leg WS update).
-        if self.ci.is_run(run_id) {
+        // Unified CI runs (including orphaned non-terminal SQLite engine rows, Bugbash #11) are
+        // cancelled through the CI dispatcher so `runs`, `jobs`, `steps`, `ci_attempts`,
+        // `ci_plans.done`, tokens, and WS updates all settle atomically.
+        if self.ci.enabled() && (self.ci.is_run(run_id) || self.store.is_engine_run(run_id.to_owned()).await?) {
             self.ci.send(crate::ci::dispatch::Msg::Cancel { run: run_id.to_owned(), reason: reason.to_owned() });
             return Ok(());
         }
@@ -5062,6 +5064,9 @@ impl Hub {
     pub async fn cancel_jobs(&self, run_id: &str, jobs: Vec<String>, reason: &str) -> anyhow::Result<Vec<(String, crate::store::JobCancel)>> {
         use crate::store::JobCancel;
         if self.ci.is_run(run_id) || self.store.is_engine_run(run_id.to_owned()).await? {
+            if !self.ci.enabled() {
+                return Ok(jobs.into_iter().map(|j| (j, JobCancel::Refused("the CI dispatcher is not running".to_owned()))).collect());
+            }
             // Its answer on a one-shot, lock-free (goal 4, plan 01a1a59c2a9c step 5).
             let (tx, rx) = hyper_rt::sync::oneshot().map_err(|e| anyhow::anyhow!("the CI dispatcher's answer can't be waited for: {e}"))?;
             self.ci.send(crate::ci::dispatch::Msg::CancelLegs { run: run_id.to_owned(), legs: jobs, reason: reason.to_owned(), reply: tx });
