@@ -136,8 +136,9 @@ fn git_path(seg: &[&str]) -> bool {
 }
 
 /// `/api/ci/<rest>`, authenticated.
-/// Whether a call may reach other hosts (docs/ci.md W23): a repository's CI providers, a provider's
-/// runs, logs, artifacts and reviews, a host's pull requests.
+/// Whether a call may reach other hosts (docs/ci.md W23, AD-4): a repository's CI providers,
+/// polyglot `init`, workflows list/enable/disable/dispatches, runs, logs, artifacts (download +
+/// delete), caches, environments, secrets/variables, reviews, and a host's pull requests.
 fn reaches_out(method: &Method, rest: &[&str]) -> bool {
     matches!(
         (method, rest),
@@ -145,17 +146,25 @@ fn reaches_out(method: &Method, rest: &[&str]) -> bool {
             | (_, ["repos", _, "providers", "sync" | "workflows"])
             | (&Method::GET, ["repos", _, "commits", _, "checks"])
             | (_, ["repos", _, "pulls", ..])
+            | (&Method::POST, ["repos", _, "init"])
+            | (&Method::GET, ["repos", _, "workflows"])
             | (&Method::POST, ["repos", _, "workflows", .., "dispatches" | "edit"])
+            | (&Method::POST | &Method::PUT, ["repos", _, "workflows", .., "enable" | "disable"])
+            | (&Method::POST, ["repos", _, "dispatch" | "dispatches" | "repository-dispatch"])
+            | (&Method::GET, ["repos", _, "caches"])
+            | (&Method::DELETE, ["repos", _, "caches", _])
             | (&Method::POST, ["repos", _, "releases"])
             | (&Method::POST, ["repos", _, "locks"])
             | (&Method::POST, ["repos", _, "locks", "accept"])
             | (&Method::GET, ["repos", _, "locks", "verify"])
             | (&Method::GET, ["runs", _, "pending" | "artifacts"])
             | (&Method::GET, ["runs", _, "artifacts", _, "download"])
+            | (&Method::DELETE, ["runs", _, "artifacts", _])
             | (&Method::POST, ["runs", _, "cancel" | "rerun" | "approve"])
             | (&Method::POST, ["legs", _, "retry"])
             | (&Method::GET, ["legs", _, "logs"])
-            | (&Method::GET, ["environments"])
+            | (_, ["environments", ..])
+            | (_, ["secrets", ..] | ["variables", ..])
     )
 }
 
@@ -179,7 +188,11 @@ async fn reach_out(hub: &Arc<Hub>, method: Method, rest: &[&str], q: &HashMap<St
     let caller = req.extensions().get::<crate::authz::Caller>().cloned();
     // A workflow's new text is up to 1 MiB (W02-R03), and JSON's escapes on top.
     let limit = if matches!(rest, ["repos", _, "workflows", .., "edit"]) { 2 << 20 } else { 1 << 20 };
-    let body: serde_json::Value = if matches!(method, Method::POST | Method::PUT) { crate::http::server::body_json(req.into_body(), limit).await.map_err(|e| (StatusCode::BAD_REQUEST, format!("{e:#}")))? } else { serde_json::Value::Null };
+    let body: serde_json::Value = if matches!(method, Method::POST | Method::PUT | Method::PATCH) {
+        crate::http::server::body_json(req.into_body(), limit).await.map_err(|e| (StatusCode::BAD_REQUEST, format!("{e:#}")))?
+    } else {
+        serde_json::Value::Null
+    };
     let (hub, rest, q) = (Arc::clone(hub), rest.iter().map(|s| (*s).to_owned()).collect::<Vec<String>>(), q.clone());
     crate::rt::spawn(async move {
         let segs: Vec<&str> = rest.iter().map(String::as_str).collect();
@@ -205,21 +218,35 @@ async fn outside(hub: &Arc<Hub>, method: &Method, rest: &[&str], q: &HashMap<Str
             let caller = caller.cloned().unwrap_or_else(crate::authz::Caller::owner);
             Ok(ok(&super::locks::verify_repo(hub, &caller, repo, q).await?))
         }
+        // AD-4 / CI-W2-A: zero-config polyglot `.kiln/ci.yaml` scaffolding.
+        (&Method::POST, ["repos", repo, "init"]) => {
+            let caller = caller.cloned().unwrap_or_else(crate::authz::Caller::owner);
+            workflows::init(hub, &caller, repo, &body).await
+        }
+        // W02-R02 / AD-4: repository workflows (enriched with GitHub Actions state when enabled).
+        (&Method::GET, ["repos", repo, "workflows"]) => workflows::list(hub, repo, q).await,
         // W02-R12, W21-R06: a workflow's new text, saved as its repository takes it.
         (&Method::POST, ["repos", repo, "workflows", path @ .., "edit"]) => {
             let caller = caller.cloned().unwrap_or_else(crate::authz::Caller::owner);
             Ok(ok(&super::workflows::edit(hub, &caller, repo, &path.join("/"), &body).await?))
         }
+        // AD-4: enable or disable a GitHub Actions workflow.
+        (&Method::POST | &Method::PUT, ["repos", repo, "workflows", path @ .., "enable"]) => workflows::set_enabled(hub, repo, &path.join("/"), true).await,
+        (&Method::POST | &Method::PUT, ["repos", repo, "workflows", path @ .., "disable"]) => workflows::set_enabled(hub, repo, &path.join("/"), false).await,
         // W29-R21: Release by tag, on kiln or on GitHub.
         (&Method::POST, ["repos", repo, "releases"]) => {
             let caller = caller.cloned().unwrap_or_else(crate::authz::Caller::owner);
             Ok(ok(&super::releases::tag(hub, &caller, repo, &body).await?))
         }
         // W23: what a repository's CI runs on, and the rest of the providers' contract (R01).
-        (&Method::GET, ["repos", repo, "providers"]) => Ok(ok(&super::providers::show(hub, repo).await?)),
+        (&Method::GET, ["repos", repo, "providers"]) => {
+            let actor = caller.and_then(|c| c.user.as_deref());
+            Ok(ok(&super::providers::show_for(hub, repo, actor).await?))
+        }
         (&Method::PUT, ["repos", repo, "providers"]) => {
             let by = caller.map_or_else(|| "admin".to_owned(), |c| c.name.clone());
-            Ok(ok(&super::providers::set(hub, repo, &body, &by).await?))
+            let actor = caller.and_then(|c| c.user.as_deref());
+            Ok(ok(&super::providers::set_for(hub, repo, &body, &by, actor).await?))
         }
         (&Method::POST, ["repos", repo, "providers", "sync"]) => Ok(ok(&super::providers::sync_now(hub, repo).await?)),
         (&Method::GET, ["repos", repo, "providers", "workflows"]) => Ok(ok(&super::providers::workflows(hub, repo).await?)),
@@ -234,18 +261,29 @@ async fn outside(hub: &Arc<Hub>, method: &Method, rest: &[&str], q: &HashMap<Str
         (&Method::GET, ["repos", repo, "pulls", n, "fresh"]) => Ok(ok(&super::fresh::pull_state(hub, repo, n).await?)),
         // W23-R06: the host's pull requests (merge requests).
         (_, ["repos", repo, "pulls", tail @ ..]) => crate::githost::pulls::route(hub, method, repo, tail, body, caller).await,
-        // W03-R11: dispatches (another provider's, W23-R01).
+        // W03-R11 / AD-4: workflow_dispatch and repository_dispatch (dual-provider aware).
         (&Method::POST, ["repos", repo, "workflows", path @ .., "dispatches"]) => workflows::dispatch_value(hub, repo, &path.join("/"), body, caller.and_then(crate::authz::Caller::started_by)).await,
-        (&Method::GET, ["runs", id, "pending"]) => super::runs_api::pending(hub, id).await,
+        (&Method::POST, ["repos", repo, "dispatch"]) => workflows::dispatch_named_value(hub, repo, body, caller.and_then(crate::authz::Caller::started_by)).await,
+        (&Method::POST, ["repos", repo, "repository-dispatch"] | ["repos", repo, "dispatches"]) => {
+            workflows::repository_dispatch_value(hub, repo, body, caller.and_then(crate::authz::Caller::started_by)).await
+        }
+        // AD-4: caches list/usage and delete (KilnCI + GitHub Actions).
+        (&Method::GET, ["repos", repo, "caches"]) => super::runs_api::caches(hub, repo, None).await,
+        (&Method::DELETE, ["repos", repo, "caches", id]) => super::runs_api::caches(hub, repo, Some(id)).await,
+        (&Method::GET, ["runs", id, "pending"]) => super::runs_api::pending_as(hub, id, caller).await,
         (&Method::GET, ["runs", id, "artifacts"]) => super::runs_api::part(hub, id, "artifacts", q).await,
         (&Method::GET, ["runs", id, "artifacts", artifact, "download"]) => super::runs_api::download(hub, id, artifact).await,
+        (&Method::DELETE, ["runs", id, "artifacts", artifact]) => super::runs_api::delete_artifact(hub, id, artifact, caller.map_or("admin", |c| c.name.as_str())).await,
         (&Method::POST, ["runs", id, "cancel"]) => match body.get("jobs").and_then(serde_json::Value::as_array).filter(|j| !j.is_empty()) {
             // Some of its jobs (W26-R21), the run going on.
             Some(jobs) => {
                 let ids: Vec<String> = jobs.iter().filter_map(serde_json::Value::as_str).map(str::to_owned).collect();
                 super::retry::cancel_set(hub, id, ids, caller.map_or("admin", |c| c.name.as_str())).await.map(|v| crate::http::server::json(StatusCode::OK, &v))
             }
-            None => super::runs_api::cancel(hub, id).await,
+            None => {
+                let force = body.get("force").and_then(serde_json::Value::as_bool).unwrap_or(false);
+                super::runs_api::cancel_with(hub, id, force).await
+            }
         },
         (&Method::POST, ["runs", id, "rerun"]) if body.get("fresh_actions").and_then(serde_json::Value::as_bool) == Some(true) => super::runs_api::rerun_as(hub, id, &body, caller, caller.map_or("admin", |c| c.name.as_str()), caller.and_then(|c| c.agent.as_deref())).await,
         (&Method::POST, ["runs", id, "rerun"]) => match (body.get("mode").and_then(serde_json::Value::as_str), body.get("jobs").and_then(serde_json::Value::as_array)) {
@@ -261,7 +299,10 @@ async fn outside(hub: &Arc<Hub>, method: &Method, rest: &[&str], q: &HashMap<Str
         // W05-R28: a finished job again, here or elsewhere (another provider's, by its provider).
         (&Method::POST, ["legs", id, "retry"]) => super::retry::retry(hub, id, &body, caller.map_or("admin", |c| c.name.as_str())).await,
         (&Method::GET, ["legs", id, "logs"]) => super::runs_api::logs(hub, id, q).await,
-        (&Method::GET, ["environments"]) => super::environments::route(hub, method, &[], q, body, caller).await,
+        // W15 / AD-4: environments (including `/board`, `?repo=`, `/:name`, deploy, CRUD).
+        (_, ["environments", tail @ ..]) => super::environments::route(hub, method, tail, q, body, caller).await,
+        // W09 / AD-4: secrets (names only; offline `crypto_box_seal` for GitHub Actions) and variables.
+        (_, ["secrets", ..] | ["variables", ..]) => super::secrets::route_value(hub, method, rest, q, body).await,
         _ => Err((StatusCode::NOT_FOUND, "no such route".into())),
     }
 }
@@ -305,7 +346,6 @@ pub async fn route(hub: &Arc<Hub>, rest: &[&str], q: &HashMap<String, String>, r
         (&Method::GET, ["schema", kind]) => workflows::schema(kind),
         // W29-R27: `@kiln/sdk`'s types, for editors.
         (&Method::GET, ["sdk", "kiln.d.ts"]) => workflows::sdk_types(),
-        (&Method::GET, ["repos", repo, "workflows"]) => boxed(|| workflows::list(hub, repo, q)).await,
         (&Method::GET, ["repos", repo, "labels"]) => boxed(|| workflows::labels(hub, repo)).await,
         (&Method::GET, ["repos", repo, "workflows", path @ ..]) => {
             let path = path.join("/");
@@ -332,12 +372,6 @@ pub async fn route(hub: &Arc<Hub>, rest: &[&str], q: &HashMap<String, String>, r
         (_, ["actions", tail @ ..]) => {
             let body: serde_json::Value = if method == Method::PUT || method == Method::POST { boxed(|| crate::http::server::body_json(req.into_body(), 1 << 16)).await.map_err(|e| (StatusCode::BAD_REQUEST, format!("{e:#}")))? } else { serde_json::Value::Null };
             boxed(|| super::actions::route(hub, &method, tail, q, body)).await
-        }
-        // W15: environments, their deployments, and reviews of runs waiting on them.
-        (_, ["environments", tail @ ..]) => {
-            let caller = req.extensions().get::<crate::authz::Caller>().cloned();
-            let body: serde_json::Value = if matches!(method, Method::POST | Method::PUT | Method::PATCH) { boxed(|| crate::http::server::body_json(req.into_body(), 1 << 20)).await.map_err(|e| (StatusCode::BAD_REQUEST, format!("{e:#}")))? } else { serde_json::Value::Null };
-            boxed(|| super::environments::route(hub, &method, tail, q, body, caller.as_ref())).await
         }
         // W13-R11: the runner images kiln built.
         (&Method::GET, ["images"]) => boxed(|| super::images::list(hub, q)).await,
@@ -384,8 +418,6 @@ pub async fn route(hub: &Arc<Hub>, rest: &[&str], q: &HashMap<String, String>, r
             let body: serde_json::Value = boxed(|| crate::http::server::body_json(req.into_body(), 1 << 16)).await.map_err(|e| (StatusCode::BAD_REQUEST, format!("{e:#}")))?;
             boxed(|| super::routing::explain(hub, body)).await
         }
-        // W09: secrets (names only) and variables.
-        (_, ["secrets", ..] | ["variables", ..]) => boxed(|| super::secrets::route(hub, &method, rest, q, req.into_body())).await,
         // W11: integrations, shared by jobs and deployments (docs/cd-targets.md §6, §7.1).
         (_, ["integrations", ..]) => {
             let (hub, method, rest, q, body) = (Arc::clone(hub), method.clone(), owned(rest), q.clone(), req.into_body());
@@ -456,7 +488,6 @@ pub async fn route(hub: &Arc<Hub>, rest: &[&str], q: &HashMap<String, String>, r
             let body: serde_json::Value = boxed(|| crate::http::server::body_json(req.into_body(), 1 << 16)).await.map_err(|e| (StatusCode::BAD_REQUEST, format!("{e:#}")))?;
             boxed(|| super::runs_api::extend(hub, id, &body, &by)).await
         }
-        (&Method::GET, ["repos", repo, "caches"]) => boxed(|| super::runs_api::caches(hub, repo, None)).await,
         // W21-R01: the secret and variable names a workflow sees (names only), for completion.
         (&Method::GET, ["repos", repo, "names"]) => {
             let path = q.get("path").cloned().unwrap_or_default();
@@ -464,17 +495,6 @@ pub async fn route(hub: &Arc<Hub>, rest: &[&str], q: &HashMap<String, String>, r
             let secrets = boxed(|| super::secrets::names_for(hub, &repo, &path, None)).await.map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")))?;
             let vars = boxed(|| super::secrets::vars_for(hub, &repo, &path, None)).await.map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")))?;
             Ok(crate::http::server::json(StatusCode::OK, &serde_json::json!({ "secrets": secrets, "variables": vars.keys().collect::<Vec<_>>() })))
-        }
-        (&Method::DELETE, ["repos", repo, "caches", id]) => boxed(|| super::runs_api::caches(hub, repo, Some(id))).await,
-        // §4.1's names for the dispatches.
-        (&Method::POST, ["repos", repo, "dispatch"]) => {
-            let by = req.extensions().get::<crate::authz::Caller>().and_then(crate::authz::Caller::started_by);
-            boxed(|| workflows::dispatch_named(hub, repo, req.into_body(), by)).await
-        }
-        (&Method::POST, ["repos", repo, "repository-dispatch"] | ["repos", repo, "dispatches"]) => {
-            // W03-R11: dispatches.
-            let by = req.extensions().get::<crate::authz::Caller>().and_then(crate::authz::Caller::started_by);
-            boxed(|| workflows::repository_dispatch(hub, repo, req.into_body(), by)).await
         }
         // W03-R02: inbound webhooks (`/api/ci/hooks/:id` is their call).
         (&Method::GET, ["repos", repo, "hooks"]) => boxed(|| super::inbound::list(hub, repo)).await,

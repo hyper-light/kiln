@@ -485,6 +485,7 @@ pub static ROUTES: &[Rule] = &[
     // The agent it starts is the asker's (`agents.start`), so at most their permissions.
     r("POST", "/api/jobs/*/tools/fix", "runs.rerun", At::Job(2)),
     r("GET", "/api/jobs/*/logs", "logs.read", At::Job(2)),
+    r("GET", "/api/jobs/*/logs/times", "logs.read", At::Job(2)),
     r("GET", "/api/jobs/*/logs/ws", "logs.read", At::Job(2)),
     r("GET", "/api/jobs/*/artifacts", "artifacts.read", At::Job(2)),
     // The CI engine.
@@ -504,6 +505,7 @@ pub static ROUTES: &[Rule] = &[
     r("GET", "/api/ci/runs", "runs.read", At::Anywhere),
     r("GET", "/api/ci/runs/*", "runs.read", At::Run(3)),
     r("GET", "/api/ci/runs/*/artifacts/*/download", "artifacts.read", At::Run(3)),
+    r("DELETE", "/api/ci/runs/*/artifacts/*", "artifacts.write", At::Run(3)),
     r("GET", "/api/ci/runs/*/**", "runs.read", At::Run(3)),
     r("POST", "/api/ci/runs/*/cancel", "runs.cancel", At::Run(3)),
     // Who may review is the environment's to say too: the handler checks its reviewers.
@@ -539,7 +541,14 @@ pub static ROUTES: &[Rule] = &[
     r("POST", "/api/ci/repos/*/locks", "workflows.edit", At::Repo(3)),
     r("POST", "/api/ci/repos/*/locks/accept", "workflows.edit", At::Repo(3)),
     r("DELETE", "/api/ci/repos/*/caches/*", "caches.write", At::Repo(3)),
+    // AD-4 / CI-W2-A: zero-config polyglot CI scaffolding and workflow enable/disable require
+    // `workflows.edit` (placed BEFORE `POST /api/ci/repos/*/**` catch-all).
+    r("POST", "/api/ci/repos/*/init", "workflows.edit", At::Repo(3)),
     r("POST", "/api/ci/repos/*/workflows/**/edit", "workflows.edit", At::Repo(3)),
+    r("POST", "/api/ci/repos/*/workflows/**/enable", "workflows.edit", At::Repo(3)),
+    r("PUT", "/api/ci/repos/*/workflows/**/enable", "workflows.edit", At::Repo(3)),
+    r("POST", "/api/ci/repos/*/workflows/**/disable", "workflows.edit", At::Repo(3)),
+    r("PUT", "/api/ci/repos/*/workflows/**/disable", "workflows.edit", At::Repo(3)),
     // Release by tag lands a tag, as pushing one does (W29-R21).
     r("POST", "/api/ci/repos/*/releases", "diffs.land", At::Repo(3)),
     r("POST", "/api/ci/repos/*/**", "runs.trigger", At::Repo(3)),
@@ -1008,7 +1017,14 @@ mod tests {
             (Method::PUT, "/api/ci/actions/policy", "settings.manage"),
             (Method::POST, "/api/ci/repos/acme%2Fapp/workflows/.github/workflows/ci.yml/dispatches", "runs.trigger"),
             (Method::POST, "/api/ci/repos/acme%2Fapp/workflows/.github/workflows/ci.yml/edit", "workflows.edit"),
+            (Method::POST, "/api/ci/repos/acme%2Fapp/workflows/.github/workflows/ci.yml/enable", "workflows.edit"),
+            (Method::PUT, "/api/ci/repos/acme%2Fapp/workflows/.github/workflows/ci.yml/enable", "workflows.edit"),
+            (Method::POST, "/api/ci/repos/acme%2Fapp/workflows/.github/workflows/ci.yml/disable", "workflows.edit"),
+            (Method::PUT, "/api/ci/repos/acme%2Fapp/workflows/.github/workflows/ci.yml/disable", "workflows.edit"),
+            (Method::POST, "/api/ci/repos/acme%2Fapp/init", "workflows.edit"),
             (Method::POST, "/api/ci/repos/acme%2Fapp/workflows/edit", "runs.trigger"),
+            (Method::DELETE, "/api/ci/runs/r1/artifacts/42", "artifacts.write"),
+            (Method::GET, "/api/jobs/j1/logs/times", "logs.read"),
             (Method::DELETE, "/api/ci/repos/r/caches/9", "caches.write"),
             (Method::DELETE, "/api/updates/binaries/x86_64-linux", "settings.manage"),
             (Method::HEAD, "/api/ci/runs/r1", "runs.read"),

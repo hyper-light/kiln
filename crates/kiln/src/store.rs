@@ -1374,6 +1374,41 @@ fn upstream() -> String {
     "upstream".into()
 }
 
+/// Per-project P2P-federated CI configuration (AD-4), stored in the replicated non-`LOCAL`
+/// `project_ci_config` table (with `repo_ci` kept in sync for backward compatibility).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectCiConfig {
+    pub repo_id: String,
+    pub providers: Vec<String>,
+    pub workflow_precedence: String,
+    pub cache_config: serde_json::Value,
+    pub credential_binding: serde_json::Value,
+    pub updated_at: i64,
+    pub updated_by: String,
+}
+
+impl ProjectCiConfig {
+    pub fn default_for(repo_id: impl Into<String>) -> Self {
+        Self {
+            repo_id: repo_id.into(),
+            providers: vec!["kiln".to_owned()],
+            workflow_precedence: "both".to_owned(),
+            cache_config: serde_json::json!({}),
+            credential_binding: serde_json::json!({}),
+            updated_at: 0,
+            updated_by: String::new(),
+        }
+    }
+}
+
+fn normalize_workflow_precedence(raw: &str) -> String {
+    match raw {
+        "kiln_first" | "kiln-first" => "kiln_first".to_owned(),
+        "github_first" | "github-first" => "github_first".to_owned(),
+        _ => "both".to_owned(),
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
 pub struct Run {
@@ -2012,9 +2047,94 @@ impl Store {
         .await
     }
 
+    /// Reads the canonical per-project CI configuration for `repo_id` (AD-4), falling back to
+    /// legacy `repo_ci` if no `project_ci_config` row exists yet.
+    pub async fn project_ci_config(&self, repo_id: String) -> anyhow::Result<ProjectCiConfig> {
+        self.read(move |c| {
+            let row: Option<(String, String, String, String, i64, String)> = c
+                .query_row(
+                    "SELECT providers, workflow_precedence, cache_config, credential_binding, updated_at, updated_by FROM project_ci_config WHERE repo_id = ?1",
+                    [&repo_id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
+                )
+                .optional()?;
+            if let Some((providers_s, workflow_precedence, cache_s, cred_s, updated_at, updated_by)) = row {
+                let providers = serde_json::from_str::<Vec<String>>(&providers_s)
+                    .ok()
+                    .filter(|l| !l.is_empty())
+                    .unwrap_or_else(|| vec!["kiln".to_owned()]);
+                let cache_config = serde_json::from_str(&cache_s).unwrap_or_else(|_| serde_json::json!({}));
+                let credential_binding = serde_json::from_str(&cred_s).unwrap_or_else(|_| serde_json::json!({}));
+                return Ok(ProjectCiConfig {
+                    repo_id,
+                    providers,
+                    workflow_precedence: normalize_workflow_precedence(&workflow_precedence),
+                    cache_config,
+                    credential_binding,
+                    updated_at,
+                    updated_by,
+                });
+            }
+            let legacy: Option<(String, i64)> = c
+                .query_row("SELECT providers, updated_at FROM repo_ci WHERE repo_id = ?1", [&repo_id], |r| Ok((r.get(0)?, r.get(1)?)))
+                .optional()?;
+            let mut cfg = ProjectCiConfig::default_for(repo_id);
+            if let Some((providers_s, updated_at)) = legacy {
+                if let Ok(list) = serde_json::from_str::<Vec<String>>(&providers_s)
+                    && !list.is_empty()
+                {
+                    cfg.providers = list;
+                }
+                cfg.updated_at = updated_at;
+            }
+            Ok(cfg)
+        })
+        .await
+    }
+
+    /// Writes the canonical per-project CI configuration in one replicated transaction (AD-4),
+    /// keeping `repo_ci` in lockstep so older readers and Cluster Raft learners see identical state.
+    pub async fn set_project_ci_config(&self, cfg: ProjectCiConfig) -> anyhow::Result<()> {
+        self.call(move |c| {
+            let tx = tx(c)?;
+            let providers = serde_json::to_string(&cfg.providers)?;
+            let cache_config = serde_json::to_string(&cfg.cache_config)?;
+            let credential_binding = serde_json::to_string(&cfg.credential_binding)?;
+            let updated_at = if cfg.updated_at > 0 { cfg.updated_at } else { crate::util::now_unix() };
+            let precedence = normalize_workflow_precedence(&cfg.workflow_precedence);
+            tx.execute(
+                "INSERT INTO project_ci_config (repo_id, providers, workflow_precedence, cache_config, credential_binding, updated_at, updated_by)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                 ON CONFLICT(repo_id) DO UPDATE SET
+                   providers = excluded.providers,
+                   workflow_precedence = excluded.workflow_precedence,
+                   cache_config = excluded.cache_config,
+                   credential_binding = excluded.credential_binding,
+                   updated_at = excluded.updated_at,
+                   updated_by = excluded.updated_by",
+                params![cfg.repo_id, providers, precedence, cache_config, credential_binding, updated_at, cfg.updated_by],
+            )?;
+            tx.execute(
+                "INSERT INTO repo_ci (repo_id, providers, updated_at) VALUES (?1, ?2, ?3)
+                 ON CONFLICT(repo_id) DO UPDATE SET providers = excluded.providers, updated_at = excluded.updated_at",
+                params![cfg.repo_id, providers, updated_at],
+            )?;
+            tx.commit()?;
+            Ok(())
+        })
+        .await
+    }
+
     pub async fn delete_repo(&self, id: String) -> anyhow::Result<()> {
         self.call(move |c| {
-            c.execute("DELETE FROM repos WHERE id = ?1 OR name = ?1", [id])?;
+            let tx = tx(c)?;
+            let resolved: Option<String> = tx.query_row("SELECT id FROM repos WHERE id = ?1 OR name = ?1", [&id], |r| r.get(0)).optional()?;
+            tx.execute("DELETE FROM repos WHERE id = ?1 OR name = ?1", [&id])?;
+            if let Some(rid) = resolved {
+                tx.execute("DELETE FROM project_ci_config WHERE repo_id = ?1", [&rid])?;
+                tx.execute("DELETE FROM repo_ci WHERE repo_id = ?1", [&rid])?;
+            }
+            tx.commit()?;
             Ok(())
         })
         .await
@@ -4459,5 +4579,163 @@ mod tests {
             assert_eq!(after, 0, "WAL file must shrink back to 0 bytes after TRUNCATE checkpoint");
             Ok(())
         })
+    }
+
+    /// AD-4: `project_ci_config` migration preserves `SCHEMA_EPOCH = 1`, stays replicated
+    /// (non-`LOCAL`), round-trips canonical per-project CI config, and reads legacy `repo_ci`.
+    #[test]
+    fn ad4_project_ci_config_schema_epoch_1_and_round_trip() -> anyhow::Result<()> {
+        assert_eq!(migrations::SCHEMA_EPOCH, 1);
+        assert!(!LOCAL.contains(&"project_ci_config"));
+        assert!(!LOCAL.contains(&"repo_ci"));
+        crate::rt::block_on(async move {
+            let s = Store::in_memory()?;
+            // Default when absent.
+            let def = s.project_ci_config("r-none".into()).await?;
+            assert_eq!(def.providers, vec!["kiln".to_owned()]);
+            assert_eq!(def.workflow_precedence, "both");
+
+            // Legacy `repo_ci` fallback when `project_ci_config` lacks a row.
+            s.call(|c| {
+                c.execute("INSERT INTO repo_ci (repo_id, providers, updated_at) VALUES ('r-old', '[\"github-actions\"]', 1234)", [])?;
+                Ok(())
+            })
+            .await?;
+            let old = s.project_ci_config("r-old".into()).await?;
+            assert_eq!(old.providers, vec!["github-actions".to_owned()]);
+            assert_eq!(old.updated_at, 1234);
+
+            // Full canonical write updates both `project_ci_config` and `repo_ci`.
+            let want = ProjectCiConfig {
+                repo_id: "r-new".into(),
+                providers: vec!["kiln".into(), "github-actions".into()],
+                workflow_precedence: "kiln_first".into(),
+                cache_config: serde_json::json!({ "ttl_days": 14, "cow": true }),
+                credential_binding: serde_json::json!({ "github": { "kind": "pat", "secret": "GH_PAT" } }),
+                updated_at: 1_795_000_000,
+                updated_by: "user:ada".into(),
+            };
+            s.set_project_ci_config(want.clone()).await?;
+            assert_eq!(s.project_ci_config("r-new".into()).await?, want);
+            // Legacy `"all"` stored in SQLite normalizes cleanly to `"both"`.
+            s.call(|c| {
+                c.execute("UPDATE project_ci_config SET workflow_precedence = 'all' WHERE repo_id = 'r-new'", [])?;
+                Ok(())
+            })
+            .await?;
+            assert_eq!(s.project_ci_config("r-new".into()).await?.workflow_precedence, "both");
+            let legacy_p: String = s
+                .read(|c| Ok(c.query_row("SELECT providers FROM repo_ci WHERE repo_id = 'r-new'", [], |r| r.get(0))?))
+                .await?;
+            assert_eq!(legacy_p, r#"["kiln","github-actions"]"#);
+            Ok(())
+        })
+    }
+
+    /// AD-4: Toggling `github-actions` and per-project CI config on Node A replicates via Cluster
+    /// Raft (`store/capture.rs`) to PeerNode B with zero manual config copy.
+    #[test]
+    fn ad4_two_node_cluster_raft_federates_project_ci_config() -> anyhow::Result<()> {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let dir = tempfile::tempdir()?;
+        let (db_a, logs_a) = (dir.path().join("node-a/kiln.db"), dir.path().join("node-a/cluster"));
+        let node_a = Store::open_grouped(&db_a, &logs_a)?;
+        let member_b = group::member_of("peer-node-b");
+        let group_a = node_a.group().context("node-a cluster group")?;
+        group_a.learners([member_b].into());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !group_a.point().1.learners.contains(&member_b) {
+            anyhow::ensure!(std::time::Instant::now() < deadline, "learner never joined conf");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+
+        let fetch: group::Fetch = {
+            let s = node_a.clone();
+            Arc::new(move |dest: &Path| {
+                let (s, d) = (s.clone(), dest.to_path_buf());
+                crate::rt::block_on(async move { s.copy_for_learner(d).await })
+            })
+        };
+        let replica_b = dir.path().join("node-b/kiln.db");
+        let learner_b = Arc::new(group::Group::learner(&replica_b, &dir.path().join("node-b/cluster"), member_b, fetch)?);
+
+        // Pump Raft frames between Node A (leader) and PeerNode B (learner) on a background thread.
+        let stop = Arc::new(AtomicBool::new(false));
+        let pump = {
+            let a_out = group_a.outgoing();
+            let b_out = learner_b.outgoing();
+            let a_store = node_a.clone();
+            let b_grp = Arc::clone(&learner_b);
+            let stop = Arc::clone(&stop);
+            std::thread::spawn(move || {
+                while !stop.load(Ordering::Relaxed) {
+                    let mut moved = false;
+                    while let Ok((to, bytes)) = a_out.try_recv() {
+                        moved = true;
+                        if to == member_b {
+                            let _ = b_grp.step(&bytes);
+                        }
+                    }
+                    while let Ok((to, bytes)) = b_out.try_recv() {
+                        moved = true;
+                        if to == 1
+                            && let Some(g) = a_store.group()
+                        {
+                            let _ = g.step(&bytes);
+                        }
+                    }
+                    if !moved {
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                    }
+                }
+            })
+        };
+
+        // Write per-project CI config on Node A.
+        let cfg = ProjectCiConfig {
+            repo_id: "repo-fed-1".into(),
+            providers: vec!["kiln".into(), "github-actions".into()],
+            workflow_precedence: "github_first".into(),
+            cache_config: serde_json::json!({ "enabled": true, "ttl_days": 7 }),
+            credential_binding: serde_json::json!({ "github": { "kind": "pat", "secret": "GH_PAT" } }),
+            updated_at: 1_796_000_000,
+            updated_by: "user:ada".into(),
+        };
+        let node_a_write = node_a.clone();
+        let cfg_write = cfg.clone();
+        crate::rt::block_on(async move {
+            node_a_write.set_project_ci_config(cfg_write).await?;
+            Ok::<(), anyhow::Error>(())
+        })?;
+        node_a.flush_group()?;
+
+        // Wait until PeerNode B's SQLite replica holds the replicated `project_ci_config` row.
+        let wait_until = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        let mut replicated: Option<(String, String, String, String, String)> = None;
+        while std::time::Instant::now() < wait_until {
+            if let Ok(conn) = Connection::open_with_flags(&replica_b, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+                && let Ok(Some(row)) = conn
+                    .query_row(
+                        "SELECT providers, workflow_precedence, cache_config, credential_binding, updated_by FROM project_ci_config WHERE repo_id = 'repo-fed-1'",
+                        [],
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+                    )
+                    .optional()
+            {
+                replicated = Some(row);
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        stop.store(true, Ordering::Relaxed);
+        let _ = pump.join();
+
+        let (providers, prec, cache, cred, by) = replicated.ok_or_else(|| anyhow::anyhow!("PeerNode B did not replicate project_ci_config via Cluster Raft"))?;
+        assert_eq!(serde_json::from_str::<Vec<String>>(&providers)?, vec!["kiln".to_owned(), "github-actions".to_owned()]);
+        assert_eq!(prec, "github_first");
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&cache)?, serde_json::json!({ "enabled": true, "ttl_days": 7 }));
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&cred)?, serde_json::json!({ "github": { "kind": "pat", "secret": "GH_PAT" } }));
+        assert_eq!(by, "user:ada");
+        Ok(())
     }
 }

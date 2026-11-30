@@ -857,28 +857,301 @@ fn counts(l: &Loaded) -> (usize, usize) {
     (errors + usize::from(l.workflow.is_none() && errors == 0), l.diagnostics.len() - errors)
 }
 
+fn workflow_state_str(s: kiln_seams::ci_provider::WorkflowState) -> &'static str {
+    match s {
+        kiln_seams::ci_provider::WorkflowState::Active => "active",
+        kiln_seams::ci_provider::WorkflowState::DisabledManually => "disabled_manually",
+        kiln_seams::ci_provider::WorkflowState::DisabledInactivity => "disabled_inactivity",
+        kiln_seams::ci_provider::WorkflowState::DisabledFork => "disabled_fork",
+        kiln_seams::ci_provider::WorkflowState::Deleted => "deleted",
+        kiln_seams::ci_provider::WorkflowState::Unknown => "unknown",
+    }
+}
+
 /// `GET /api/ci/repos/:repo/workflows?ref=`: every workflow at the ref, whether each runs and
-/// why GitHub's do or don't (W02-R02).
-pub async fn list(hub: &Hub, repo: &str, q: &HashMap<String, String>) -> Result<Response, Fail> {
-    let (repo, r, sha) = at_ref(hub, repo, q).await?;
-    let commit = load::load(hub, &repo, &sha).await.map_err(|e| internal(&e))?;
-    let workflows: Vec<serde_json::Value> = commit
-        .workflows
-        .iter()
-        .map(|l| {
-            let (errors, others) = counts(l);
-            json!({
-                "path": l.path,
-                "dialect": l.dialect,
-                "name": l.workflow.as_ref().and_then(|w| w.name.clone()).unwrap_or_else(|| l.path.clone()),
-                "runs": l.runs,
-                "errors": errors,
-                "warnings": others,
-                "outline": l.workflow.as_ref().map(wf::outline),
+/// why GitHub's do or don't (W02-R02), enriched with GitHub Actions workflow state/ids when
+/// GitHub Actions is enabled for the repository (AD-4).
+pub async fn list(hub: &Arc<Hub>, repo: &str, q: &HashMap<String, String>) -> Result<Response, Fail> {
+    match at_ref(hub, repo, q).await {
+        Ok((repo, r, sha)) => {
+            let commit = load::load(hub, &repo, &sha).await.map_err(|e| internal(&e))?;
+            let gha_enabled = super::providers::github_actions_enabled(hub, &repo).await;
+            let remote = if gha_enabled { super::providers::list_workflows(hub, &repo).await.unwrap_or_default() } else { Vec::new() };
+            let mut matched_remote = vec![false; remote.len()];
+            let mut workflows: Vec<serde_json::Value> = commit
+                .workflows
+                .iter()
+                .map(|l| {
+                    let (errors, others) = counts(l);
+                    let mut entry = json!({
+                        "path": l.path,
+                        "dialect": l.dialect,
+                        "name": l.workflow.as_ref().and_then(|w| w.name.clone()).unwrap_or_else(|| l.path.clone()),
+                        "runs": l.runs,
+                        "errors": errors,
+                        "warnings": others,
+                        "outline": l.workflow.as_ref().map(wf::outline),
+                    });
+                    if let Some((idx, rw)) = remote.iter().enumerate().find(|(_, rw)| rw.path == l.path || rw.path.rsplit('/').next() == l.path.rsplit('/').next()) {
+                        if let Some(slot) = matched_remote.get_mut(idx) {
+                            *slot = true;
+                        }
+                        if let Some(o) = entry.as_object_mut() {
+                            o.insert("external_id".into(), json!(rw.external_id));
+                            o.insert("state".into(), json!(workflow_state_str(rw.state)));
+                            o.insert("html_url".into(), json!(rw.html_url));
+                        }
+                    }
+                    entry
+                })
+                .collect();
+            for (idx, rw) in remote.into_iter().enumerate() {
+                if matched_remote.get(idx).copied().unwrap_or(false) {
+                    continue;
+                }
+                workflows.push(json!({
+                    "path": rw.path,
+                    "dialect": "gha",
+                    "name": if rw.name.is_empty() { rw.path.clone() } else { rw.name },
+                    "runs": rw.state == kiln_seams::ci_provider::WorkflowState::Active,
+                    "errors": 0,
+                    "warnings": 0,
+                    "outline": Value::Null,
+                    "external_id": rw.external_id,
+                    "state": workflow_state_str(rw.state),
+                    "html_url": rw.html_url,
+                    "provider": super::providers::GITHUB_ACTIONS,
+                }));
+            }
+            Ok(srv::json(StatusCode::OK, &json!({ "ref": r, "sha": sha, "github": { "run": commit.github_run, "why": commit.github_note }, "workflows": workflows, "actions": commit.actions })))
+        }
+        Err(err) => {
+            let repo = find_repo(hub, repo).await?;
+            if !super::providers::github_actions_enabled(hub, &repo).await {
+                return Err(err);
+            }
+            let remote = super::providers::list_workflows(hub, &repo).await?;
+            let workflows: Vec<Value> = remote
+                .into_iter()
+                .map(|rw| {
+                    json!({
+                        "path": rw.path,
+                        "dialect": "gha",
+                        "name": if rw.name.is_empty() { rw.path.clone() } else { rw.name },
+                        "runs": rw.state == kiln_seams::ci_provider::WorkflowState::Active,
+                        "errors": 0,
+                        "warnings": 0,
+                        "outline": Value::Null,
+                        "external_id": rw.external_id,
+                        "state": workflow_state_str(rw.state),
+                        "html_url": rw.html_url,
+                        "provider": super::providers::GITHUB_ACTIONS,
+                    })
+                })
+                .collect();
+            let branch = super::events::facts(hub, &repo).await.default_branch;
+            Ok(srv::json(StatusCode::OK, &json!({ "ref": branch, "sha": "", "github": { "run": true, "why": "GitHub Actions" }, "workflows": workflows, "actions": [] })))
+        }
+    }
+}
+
+/// `POST /api/ci/repos/:repo/workflows/:path/enable` or `/disable` (AD-4).
+pub async fn set_enabled(hub: &Arc<Hub>, repo_key: &str, path: &str, enabled: bool) -> Result<Response, Fail> {
+    let repo = find_repo(hub, repo_key).await?;
+    super::providers::set_workflow_enabled(hub, &repo, path, enabled).await?;
+    Ok(srv::json(
+        StatusCode::OK,
+        &json!({
+            "repo": repo.name,
+            "workflow": path,
+            "enabled": enabled,
+            "state": if enabled { "active" } else { "disabled_manually" },
+        }),
+    ))
+}
+
+fn should_read_init_blob(path: &str) -> bool {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    matches!(
+        name,
+        "Cargo.toml"
+            | "package.json"
+            | "pnpm-workspace.yaml"
+            | "pyproject.toml"
+            | "setup.py"
+            | "setup.cfg"
+            | "requirements.txt"
+            | "Pipfile"
+            | "go.mod"
+            | "go.work"
+            | "build.zig"
+            | "build.zig.zon"
+            | "pom.xml"
+            | "build.gradle"
+            | "build.gradle.kts"
+            | "settings.gradle"
+            | "settings.gradle.kts"
+            | "Gemfile"
+            | "mix.exs"
+            | "Package.swift"
+            | "CMakeLists.txt"
+            | "Makefile"
+            | "justfile"
+            | ".gitignore"
+            | ".tool-versions"
+            | "mise.toml"
+            | ".mise.toml"
+            | "rust-toolchain.toml"
+            | "rust-toolchain"
+            | ".nvmrc"
+            | ".node-version"
+            | ".python-version"
+            | ".ruby-version"
+            | ".go-version"
+            | "global.json"
+            | "Directory.Build.props"
+            | "flake.nix"
+            | "deno.json"
+            | "deno.jsonc"
+            | "bunfig.toml"
+            | "composer.json"
+            | "pubspec.yaml"
+            | "stack.yaml"
+            | "cabal.project"
+            | "build.sbt"
+            | "deps.edn"
+            | "project.clj"
+            | "rebar.config"
+            | "shard.yml"
+            | "v.mod"
+            | "gleam.toml"
+            | "dune-project"
+            | "turbo.json"
+            | "nx.json"
+            | "lerna.json"
+            | "rush.json"
+    ) || name.ends_with(".csproj")
+        || name.ends_with(".fsproj")
+        || name.ends_with(".sln")
+}
+
+/// `POST /api/ci/repos/:repo/init` (AD-4 / CI-W2-A pinned cross-lane contract):
+/// optional JSON body `{ "branch"?: string, "dry"?: boolean, "force"?: boolean }` (default
+/// `dry: false`, `force: false`). Detects polyglot subprojects via `kiln_ci::polyglot::detect`,
+/// synthesizes `.kiln/ci.yaml` via `kiln_ci::polyglot::scaffold_yaml`, refuses silent overwrites
+/// with `409 Conflict` unless `force: true`, and when `dry: false` commits via existing [`edit`]
+/// (zero bespoke git writer). Returns `201 Created` on commit (`200 OK` on `dry: true`).
+pub async fn init(hub: &Arc<Hub>, caller: &Caller, repo_key: &str, body: &Value) -> Result<Response, Fail> {
+    let repo = find_repo(hub, repo_key).await?;
+    let dry = body.get("dry").and_then(Value::as_bool).unwrap_or(false);
+    let force = body.get("force").and_then(Value::as_bool).unwrap_or(false);
+    let default_branch = super::events::facts(hub, &repo).await.default_branch;
+    let target_branch = body
+        .get("branch")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map_or_else(|| default_branch.clone(), str::to_owned);
+    if !load::ref_ok(&target_branch) || target_branch.starts_with("refs/") || target_branch == "HEAD" {
+        return Err(bad(format!("`{target_branch}` is not a valid branch name")));
+    }
+
+    let tip = match load::resolve(hub, &repo, &target_branch).await.map_err(|e| internal(&e))? {
+        Some(sha) => sha,
+        None => match load::resolve(hub, &repo, &default_branch).await.map_err(|e| internal(&e))? {
+            Some(sha) => sha,
+            None => load::resolve(hub, &repo, "HEAD")
+                .await
+                .map_err(|e| internal(&e))?
+                .ok_or_else(|| (StatusCode::UNPROCESSABLE_ENTITY, format!("{} has no commits yet", repo.name)))?,
+        },
+    };
+
+    let dir = crate::gitops::ensure_commit(hub, &repo, &tip).await.map_err(|e| internal(&e))?;
+    let d = dir.to_string_lossy().into_owned();
+    let listing = crate::gitops::run_git(hub, &["-C", &d, "ls-tree", "-r", "--name-only", &tip], crate::gitops::LS_REMOTE_TIMEOUT)
+        .await
+        .map(|o| String::from_utf8_lossy(&o).into_owned())
+        .unwrap_or_default();
+
+    let paths: Vec<String> = listing.lines().filter(|l| !l.is_empty()).take(50_000).map(str::to_owned).collect();
+    let already_exists = paths.iter().any(|p| p == ".kiln/ci.yaml");
+    let mut contents: std::collections::BTreeMap<String, String> = std::collections::BTreeMap::new();
+    for p in paths.iter().filter(|p| should_read_init_blob(p)).take(128) {
+        if let Ok(text) = load::blob(hub, &repo, &tip, p).await
+            && text.len() <= (256 << 10)
+        {
+            contents.insert(p.clone(), text);
+        }
+    }
+
+    let branch_for_plan = target_branch.clone();
+    let (content, roots) = crate::rt::blocking(move || -> anyhow::Result<(String, Vec<Value>)> {
+        let snapshot = kiln_ci::polyglot::Snapshot::new(paths, contents);
+        let opts = kiln_ci::polyglot::DetectOptions { default_branch: branch_for_plan, ..kiln_ci::polyglot::DetectOptions::default() };
+        let plan = kiln_ci::polyglot::detect(&snapshot, &opts).map_err(|e| anyhow::anyhow!("{e}"))?;
+        let yaml = kiln_ci::polyglot::scaffold_yaml(&plan);
+        let roots: Vec<Value> = plan
+            .subprojects
+            .iter()
+            .map(|sub| {
+                json!({
+                    "root": if sub.root_dir.is_empty() { "." } else { sub.root_dir.as_str() },
+                    "ecosystem": sub.ecosystem.as_str(),
+                    "package_manager": sub.tool.as_str(),
+                })
             })
-        })
-        .collect();
-    Ok(srv::json(StatusCode::OK, &json!({ "ref": r, "sha": sha, "github": { "run": commit.github_run, "why": commit.github_note }, "workflows": workflows, "actions": commit.actions })))
+            .collect();
+        Ok((yaml, roots))
+    })
+    .await
+    .map_err(|e| internal(&e))?
+    .map_err(|e| internal(&e))?;
+
+    if dry {
+        return Ok(srv::json(
+            StatusCode::OK,
+            &json!({
+                "path": ".kiln/ci.yaml",
+                "branch": target_branch,
+                "content": content,
+                "roots": roots,
+            }),
+        ));
+    }
+
+    if already_exists && !force {
+        return Err((
+            StatusCode::CONFLICT,
+            format!(".kiln/ci.yaml already exists on `{target_branch}` in {}; pass `force: true` to overwrite or `dry: true` to preview", repo.name),
+        ));
+    }
+    let (host, _) = saves(hub, &repo).await;
+    if host.is_none() {
+        return Err((
+            StatusCode::CONFLICT,
+            format!("{} has no writable git host configured on this server; configure a forge host or pass `dry: true` to preview `.kiln/ci.yaml`", repo.name),
+        ));
+    }
+
+    // Commit strictly through existing `workflows::edit` (zero bespoke git writer!).
+    let edit_ask = json!({
+        "content": content,
+        "to": "branch",
+        "branch": target_branch,
+        "title": "Initialize Kiln CI (.kiln/ci.yaml)",
+    });
+    let saved = edit(hub, caller, &repo.name, ".kiln/ci.yaml", &edit_ask).await?;
+    let mut out = serde_json::Map::new();
+    out.insert("path".into(), json!(".kiln/ci.yaml"));
+    if let Some(sha) = saved.get("sha").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+        out.insert("sha".into(), json!(sha));
+    }
+    let out_branch = saved.get("branch").and_then(Value::as_str).filter(|s| !s.is_empty()).unwrap_or(&target_branch);
+    out.insert("branch".into(), json!(out_branch));
+    out.insert("content".into(), json!(content));
+    out.insert("roots".into(), Value::Array(roots));
+    Ok(srv::json(StatusCode::CREATED, &Value::Object(out)))
 }
 
 /// `GET /api/ci/repos/:repo/workflows/:path?ref=`: one workflow's source, model and diagnostics;
@@ -944,30 +1217,53 @@ async fn saves(hub: &Hub, repo: &Repo) -> (Option<&'static str>, &'static [&'sta
 
 #[derive(Deserialize)]
 struct DispatchAsk {
-    #[serde(rename = "ref")]
+    #[serde(default, rename = "ref")]
     git_ref: String,
     #[serde(default)]
     inputs: serde_json::Map<String, serde_json::Value>,
+    #[serde(default)]
+    provider: Option<String>,
 }
 
-/// `POST /api/ci/repos/:repo/workflows/<path>/dispatches { ref, inputs }` (W03-R11): GitHub's
-/// `workflow_dispatch`. 204 when the run starts.
-pub async fn dispatch(hub: &Hub, repo: &str, path: &str, body: Incoming, started_by: Option<serde_json::Value>) -> Result<Response, Fail> {
+/// `POST /api/ci/repos/:repo/workflows/<path>/dispatches { ref?, inputs?, provider? }` (W03-R11,
+/// AD-4): GitHub's `workflow_dispatch`. Uses explicit dual-provider semantics: when `provider` is
+/// omitted, fans out to ALL enabled providers; returns `200 OK` with the created run id when an
+/// external provider returned one (`2026-03-10`), else `204 No Content`.
+pub async fn dispatch(hub: &Arc<Hub>, repo: &str, path: &str, body: Incoming, started_by: Option<serde_json::Value>) -> Result<Response, Fail> {
     let v: serde_json::Value = srv::body_json(body, 1 << 20).await.map_err(|e| bad(format!("{e:#}")))?;
     dispatch_value(hub, repo, path, v, started_by).await
 }
 
+async fn resolved_dispatch_ref(hub: &Hub, repo: &Repo, raw: &str) -> String {
+    let trimmed = raw.trim();
+    if !trimmed.is_empty() {
+        return trimmed.to_owned();
+    }
+    let def = super::events::facts(hub, repo).await.default_branch;
+    if def.trim().is_empty() { "HEAD".to_owned() } else { def }
+}
+
 /// [`dispatch`], its body read already.
-pub async fn dispatch_value(hub: &Hub, repo: &str, path: &str, body: serde_json::Value, started_by: Option<serde_json::Value>) -> Result<Response, Fail> {
+pub async fn dispatch_value(hub: &Arc<Hub>, repo: &str, path: &str, body: serde_json::Value, started_by: Option<serde_json::Value>) -> Result<Response, Fail> {
     let repo = find_repo(hub, repo).await?;
     let ask: DispatchAsk = serde_json::from_value(body).map_err(|e| bad(format!("{e}")))?;
-    // A repository whose CI is another provider's (W23-R01): that provider starts it.
-    let inputs = serde_json::Value::Object(ask.inputs.clone());
-    if let Some(started) = super::providers::dispatch(hub, &repo, path, &ask.git_ref, &inputs).await {
-        started?;
-        return Ok(srv::status(StatusCode::NO_CONTENT));
+    let git_ref = resolved_dispatch_ref(hub, &repo, &ask.git_ref).await;
+    // Pre-validate local ref before calling external providers so invalid refs never fire GHA.
+    let selected = super::providers::chosen(hub, &repo).await;
+    let targets = super::providers::select_dispatch_targets(&repo.name, &selected, ask.provider.as_deref())?;
+    if targets.iter().any(|p| p == super::providers::KILN) {
+        let _ = super::events::named_ref(hub, &repo, &git_ref).await.map_err(|r| (r.status, r.message))?;
     }
-    super::events::workflow_dispatch(hub, &repo, &ask.git_ref, path, &ask.inputs, ("kiln", started_by, None)).await.map_err(|r| (r.status, r.message))?;
+    let inputs = serde_json::Value::Object(ask.inputs.clone());
+    let dispatched = super::providers::dispatch_all(hub, &repo, path, &git_ref, &inputs, ask.provider.as_deref()).await?;
+    if dispatched.run_kiln {
+        super::events::workflow_dispatch(hub, &repo, &git_ref, path, &ask.inputs, ("kiln", started_by, None)).await.map_err(|r| (r.status, r.message))?;
+    }
+    let first_id = dispatched.external_runs.iter().find_map(|(_, rid)| rid.clone());
+    if let Some(run_id) = first_id {
+        let ext: Vec<Value> = dispatched.external_runs.iter().map(|(p, r)| json!({ "provider": p, "run_id": r })).collect();
+        return Ok(srv::json(StatusCode::OK, &json!({ "dispatched": true, "run_id": run_id, "external_runs": ext })));
+    }
     Ok(srv::status(StatusCode::NO_CONTENT))
 }
 
@@ -976,33 +1272,40 @@ struct RepoDispatchAsk {
     event_type: String,
     #[serde(default)]
     client_payload: serde_json::Value,
+    #[serde(default)]
+    provider: Option<String>,
 }
 
-/// `POST /api/ci/repos/:repo/dispatches { event_type, client_payload }` (W03-R11): GitHub's
-/// `repository_dispatch`. 204, as GitHub answers, whether or not a workflow listens.
-pub async fn repository_dispatch(hub: &Hub, repo: &str, body: Incoming, started_by: Option<serde_json::Value>) -> Result<Response, Fail> {
+/// `POST /api/ci/repos/:repo/dispatches { event_type, client_payload, provider? }` (W03-R11,
+/// AD-4): GitHub's `repository_dispatch`. 204, as GitHub answers, whether or not a workflow listens.
+pub async fn repository_dispatch(hub: &Arc<Hub>, repo: &str, body: Incoming, started_by: Option<serde_json::Value>) -> Result<Response, Fail> {
     let ask: serde_json::Value = srv::body_json(body, 1 << 20).await.map_err(|e| bad(format!("{e:#}")))?;
     repository_dispatch_value(hub, repo, ask, started_by).await
 }
 
 /// The same, its request already read (`ci.runs.repository_dispatch`).
-pub async fn repository_dispatch_value(hub: &Hub, repo: &str, ask: serde_json::Value, started_by: Option<serde_json::Value>) -> Result<Response, Fail> {
+pub async fn repository_dispatch_value(hub: &Arc<Hub>, repo: &str, ask: serde_json::Value, started_by: Option<serde_json::Value>) -> Result<Response, Fail> {
     let repo = find_repo(hub, repo).await?;
     let ask: RepoDispatchAsk = serde_json::from_value(ask).map_err(|e| bad(format!("{e}")))?;
-    super::events::repository_dispatch(hub, &repo, &ask.event_type, &ask.client_payload, "kiln", started_by).await.map_err(|r| (r.status, r.message))?;
+    let dispatched = super::providers::repository_dispatch_all(hub, &repo, &ask.event_type, &ask.client_payload, ask.provider.as_deref()).await?;
+    if dispatched.run_kiln {
+        super::events::repository_dispatch(hub, &repo, &ask.event_type, &ask.client_payload, "kiln", started_by).await.map_err(|r| (r.status, r.message))?;
+    }
     Ok(srv::status(StatusCode::NO_CONTENT))
 }
 
 #[derive(Deserialize)]
 struct NamedDispatchAsk {
     workflow: String,
-    #[serde(rename = "ref")]
+    #[serde(default, rename = "ref")]
     git_ref: String,
     #[serde(default)]
     inputs: serde_json::Map<String, serde_json::Value>,
+    #[serde(default)]
+    provider: Option<String>,
 }
 
-/// `POST /api/ci/repos/:repo/dispatch { workflow, ref, inputs }` (§4.1's form of the same).
+/// `POST /api/ci/repos/:repo/dispatch { workflow, ref?, inputs?, provider? }` (§4.1's form of the same).
 /// `POST /api/ci/repos/:repo/agent` `{ workflow, ref, inputs }`: kiln's `agent` event (W03-R09),
 /// `agent` (the caller) asking for the run.
 pub async fn agent_run(hub: &Hub, repo: &str, agent: &str, body: Incoming, started_by: Option<serde_json::Value>) -> Result<Response, Fail> {
@@ -1021,10 +1324,32 @@ pub async fn agent_run(hub: &Hub, repo: &str, agent: &str, body: Incoming, start
     Ok(srv::status(StatusCode::NO_CONTENT))
 }
 
-pub async fn dispatch_named(hub: &Hub, repo: &str, body: Incoming, started_by: Option<serde_json::Value>) -> Result<Response, Fail> {
+pub async fn dispatch_named(hub: &Arc<Hub>, repo: &str, body: Incoming, started_by: Option<serde_json::Value>) -> Result<Response, Fail> {
+    let v: serde_json::Value = srv::body_json(body, 1 << 20).await.map_err(|e| bad(format!("{e:#}")))?;
+    dispatch_named_value(hub, repo, v, started_by).await
+}
+
+/// [`dispatch_named`], its request body already parsed.
+pub async fn dispatch_named_value(hub: &Arc<Hub>, repo: &str, body: serde_json::Value, started_by: Option<serde_json::Value>) -> Result<Response, Fail> {
     let repo = find_repo(hub, repo).await?;
-    let ask: NamedDispatchAsk = srv::body_json(body, 1 << 20).await.map_err(|e| bad(format!("{e:#}")))?;
-    super::events::workflow_dispatch(hub, &repo, &ask.git_ref, &ask.workflow, &ask.inputs, ("kiln", started_by, None)).await.map_err(|r| (r.status, r.message))?;
+    let ask: NamedDispatchAsk = serde_json::from_value(body).map_err(|e| bad(format!("{e}")))?;
+    let git_ref = resolved_dispatch_ref(hub, &repo, &ask.git_ref).await;
+    // Pre-validate local ref before calling external providers so invalid refs never fire GHA.
+    let selected = super::providers::chosen(hub, &repo).await;
+    let targets = super::providers::select_dispatch_targets(&repo.name, &selected, ask.provider.as_deref())?;
+    if targets.iter().any(|p| p == super::providers::KILN) {
+        let _ = super::events::named_ref(hub, &repo, &git_ref).await.map_err(|r| (r.status, r.message))?;
+    }
+    let inputs = serde_json::Value::Object(ask.inputs.clone());
+    let dispatched = super::providers::dispatch_all(hub, &repo, &ask.workflow, &git_ref, &inputs, ask.provider.as_deref()).await?;
+    if dispatched.run_kiln {
+        super::events::workflow_dispatch(hub, &repo, &git_ref, &ask.workflow, &ask.inputs, ("kiln", started_by, None)).await.map_err(|r| (r.status, r.message))?;
+    }
+    let first_id = dispatched.external_runs.iter().find_map(|(_, rid)| rid.clone());
+    if let Some(run_id) = first_id {
+        let ext: Vec<Value> = dispatched.external_runs.iter().map(|(p, r)| json!({ "provider": p, "run_id": r })).collect();
+        return Ok(srv::json(StatusCode::OK, &json!({ "dispatched": true, "run_id": run_id, "external_runs": ext })));
+    }
     Ok(srv::status(StatusCode::NO_CONTENT))
 }
 
@@ -1079,5 +1404,96 @@ mod tests {
         assert_eq!(unknown("BAREMETAL, LINUX", std::slice::from_ref(&implicit)), Vec::<String>::new());
         let on_mac = unknown("baremetal, linux", std::slice::from_ref(&mac));
         assert!(on_mac.len() == 1 && on_mac.iter().all(|m| m.contains("`linux`")), "{on_mac:?}");
+    }
+
+    /// AD-4 / CI-W2-A: `POST /api/ci/repos/:repo/init` detects polyglot roots, synthesizes valid
+    /// `.kiln/ci.yaml` (`200 OK` on `dry: true`), and commits via existing `workflows::edit`
+    /// (`201 Created` on `dry: false`).
+    #[test]
+    fn ad4_init_polyglot_dry_and_commit_via_workflows_edit() -> anyhow::Result<()> {
+        use http_body_util::BodyExt as _;
+        crate::rt::block_on(async {
+            let hub = crate::hub::tests::scratch_hub().await?;
+            let path = super::super::hosting::create(&hub, "acme/poly-init", "main", None).await?;
+            let bare = path.to_string_lossy().into_owned();
+            let dir = tempfile::tempdir()?;
+            let work = dir.path().join("work");
+            let w = work.to_string_lossy().into_owned();
+            crate::gitops::run_git(&hub, &["init", "-q", "-b", "main", &w], crate::gitops::LS_REMOTE_TIMEOUT).await?;
+            std::fs::create_dir_all(work.join("src"))?;
+            std::fs::write(work.join("Cargo.toml"), "[package]\nname = \"poly\"\nversion = \"0.1.0\"\nedition = \"2021\"\n")?;
+            std::fs::write(work.join("src/main.rs"), "fn main() {}\n")?;
+            crate::gitops::run_git(&hub, &["-C", &w, "-c", "user.name=T", "-c", "user.email=t@x", "-c", "commit.gpgsign=false", "add", "."], crate::gitops::LS_REMOTE_TIMEOUT).await?;
+            crate::gitops::run_git(&hub, &["-C", &w, "-c", "user.name=T", "-c", "user.email=t@x", "-c", "commit.gpgsign=false", "commit", "-qm", "init"], crate::gitops::LS_REMOTE_TIMEOUT).await?;
+            crate::gitops::run_git(&hub, &["-C", &w, "push", "-q", &bare, "main"], crate::gitops::LS_REMOTE_TIMEOUT).await?;
+            let repo = hub
+                .store
+                .upsert_repo(Repo {
+                    id: crate::util::new_id(),
+                    name: "acme/poly-init".into(),
+                    clone_url: bare,
+                    branches: Vec::new(),
+                    poll_seconds: 60,
+                    enabled: true,
+                    created_at: crate::util::now_unix(),
+                    last_polled_at: None,
+                    last_error: None,
+                    mode: "native".into(),
+                    default_branch: Some("main".into()),
+                    mirror: None,
+                })
+                .await?;
+            let caller = Caller::owner();
+
+            // Dry run returns 200 OK with detected roots & rendered `.kiln/ci.yaml`.
+            let dry_resp = init(&hub, &caller, &repo.name, &json!({ "dry": true })).await.map_err(|(s, m)| anyhow::anyhow!("{s}: {m}"))?;
+            assert_eq!(dry_resp.status(), StatusCode::OK);
+            let dry_bytes = dry_resp.into_body().collect().await?.to_bytes();
+            let dry_json: Value = serde_json::from_slice(&dry_bytes)?;
+            assert_eq!(dry_json.get("path"), Some(&json!(".kiln/ci.yaml")));
+            assert_eq!(dry_json.get("branch"), Some(&json!("main")));
+            let content = dry_json.get("content").and_then(Value::as_str).ok_or_else(|| anyhow::anyhow!("missing content"))?;
+            assert!(content.contains("cargo"), "expected cargo commands in synthesized yaml: {content}");
+            let roots = dry_json.get("roots").and_then(Value::as_array).ok_or_else(|| anyhow::anyhow!("missing roots"))?;
+            assert!(roots.iter().any(|r| r.get("ecosystem") == Some(&json!("rust")) && r.get("root") == Some(&json!("."))));
+
+            // Real commit (`dry: false`) commits via `workflows::edit` and returns 201 Created with sha.
+            let commit_resp = init(&hub, &caller, &repo.name, &json!({})).await.map_err(|(s, m)| anyhow::anyhow!("{s}: {m}"))?;
+            assert_eq!(commit_resp.status(), StatusCode::CREATED);
+            let commit_bytes = commit_resp.into_body().collect().await?.to_bytes();
+            let commit_json: Value = serde_json::from_slice(&commit_bytes)?;
+            assert_eq!(commit_json.get("path"), Some(&json!(".kiln/ci.yaml")));
+            assert_eq!(commit_json.get("branch"), Some(&json!("main")));
+            let sha = commit_json.get("sha").and_then(Value::as_str).ok_or_else(|| anyhow::anyhow!("missing commit sha: {commit_json}"))?;
+            assert_eq!(sha.len(), 40);
+            let committed_blob = load::blob(&hub, &repo, sha, ".kiln/ci.yaml").await?;
+            assert_eq!(committed_blob, content);
+
+            // Second init without `force: true` refuses silent overwrite with 409 Conflict!
+            let dup_err = init(&hub, &caller, &repo.name, &json!({})).await;
+            assert!(matches!(dup_err, Err((StatusCode::CONFLICT, _))), "expected 409 Conflict on existing .kiln/ci.yaml: {dup_err:?}");
+
+            // Dry run still succeeds even when `.kiln/ci.yaml` already exists.
+            let dry_again = init(&hub, &caller, &repo.name, &json!({ "dry": true })).await.map_err(|(s, m)| anyhow::anyhow!("{s}: {m}"))?;
+            assert_eq!(dry_again.status(), StatusCode::OK);
+
+            // Customize `.kiln/ci.yaml`, then verify `force: true` overwrites cleanly with 201 Created.
+            let _ = edit(
+                &hub,
+                &caller,
+                &repo.name,
+                ".kiln/ci.yaml",
+                &json!({ "content": "name: custom\non:\n  push:\njobs:\n  noop:\n    runs-on: linux\n    steps:\n      - run: true\n", "to": "branch", "branch": "main", "title": "custom" }),
+            )
+            .await
+            .map_err(|(s, m)| anyhow::anyhow!("{s}: {m}"))?;
+            let force_resp = init(&hub, &caller, &repo.name, &json!({ "force": true })).await.map_err(|(s, m)| anyhow::anyhow!("{s}: {m}"))?;
+            assert_eq!(force_resp.status(), StatusCode::CREATED);
+            let force_bytes = force_resp.into_body().collect().await?.to_bytes();
+            let force_json: Value = serde_json::from_slice(&force_bytes)?;
+            let force_sha = force_json.get("sha").and_then(Value::as_str).ok_or_else(|| anyhow::anyhow!("missing force commit sha"))?;
+            assert_eq!(load::blob(&hub, &repo, force_sha, ".kiln/ci.yaml").await?, content);
+            Ok(())
+        })
     }
 }

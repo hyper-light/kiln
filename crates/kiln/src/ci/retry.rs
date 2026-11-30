@@ -246,17 +246,30 @@ async fn providers_own(hub: &Hub, run: &str, ids: &[String], word: &str) -> Resu
     Ok(Some(json!({ "kind": "provider", "run": run, "provider": provider, "jobs": jobs })))
 }
 
-/// Jobs of one run run again together (docs/ci.md W26-R21), passed ones too:
-/// - a `.kiln/` pipeline's (v1) in their run, each with the jobs that need it
-///   ([`crate::store::Store::retry_jobs`]);
+/// Jobs of one run run again together (docs/ci.md W26-R21, AD-4), passed ones too:
 /// - legs of the CI engine's as one new attempt of their run, which runs them and what needs
 ///   them again, for real (none takes an earlier result over);
-/// - another provider's: none, each saying that provider runs it.
+/// - another provider's: routed through [`super::providers::rerun`] so GitHub Actions / GitLab /
+///   Bitbucket jobs are retried via their provider API.
 ///
 /// Each job named answers what became of it.
-pub async fn retry_set(hub: &Hub, run: &str, ids: &[String], by: &str) -> Result<Value, Fail> {
-    if let Some(v) = providers_own(hub, run, ids, "again").await? {
-        return Ok(v);
+pub async fn retry_set(hub: &std::sync::Arc<Hub>, run: &str, ids: &[String], by: &str) -> Result<Value, Fail> {
+    if let Some((repo, provider, ext)) = super::providers::of_run(hub, run).await.map_err(internal)? {
+        let mut each = Vec::new();
+        for id in ids {
+            match job_of(hub, id).await {
+                Ok(j) if j.run == run && !j.status.is_terminal() => {
+                    each.push(json!({ "job": id, "again": false, "why": format!("`{}` hasn't finished: it's {}", j.key, j.status.as_str()) }));
+                }
+                Ok(j) if j.run == run => match super::providers::rerun(hub, &repo, &provider, &ext, "job", Some(id), false).await {
+                    Ok(_) => each.push(json!({ "job": id, "again": true })),
+                    Err((_, why)) => each.push(json!({ "job": id, "again": false, "why": why })),
+                },
+                _ => each.push(json!({ "job": id, "again": false, "why": "not a job of this run" })),
+            }
+        }
+        hub.store.audit(by.to_owned(), "ci.runs.retry_jobs".into(), format!("{provider} {run}: {}", ids.join(", "))).await;
+        return Ok(json!({ "kind": "provider", "run": run, "provider": provider, "jobs": each }));
     }
     if hub.ci.is_run(run) || hub.store.is_engine_run(run.to_owned()).await.map_err(internal)? {
         let mut legs = Vec::new();
@@ -289,12 +302,36 @@ pub async fn retry_set(hub: &Hub, run: &str, ids: &[String], by: &str) -> Result
     Ok(json!({ "kind": "pipeline", "run": run, "jobs": each }))
 }
 
-/// Jobs of one run stopped, the run going on (docs/ci.md W26-R21): [`Hub::cancel_jobs`], each
-/// job named answering what became of it. Another provider's run's are its own to stop.
-pub async fn cancel_set(hub: &Hub, run: &str, ids: Vec<String>, by: &str) -> Result<Value, Fail> {
+/// Jobs of one run stopped, the run going on (docs/ci.md W26-R21, AD-4): [`Hub::cancel_jobs`], or
+/// routed to the external provider via [`super::providers::cancel`].
+pub async fn cancel_set(hub: &std::sync::Arc<Hub>, run: &str, ids: Vec<String>, by: &str) -> Result<Value, Fail> {
     use crate::store::JobCancel;
-    if let Some(v) = providers_own(hub, run, &ids, "cancelled").await? {
-        return Ok(v);
+    if let Some((repo, provider, ext)) = super::providers::of_run(hub, run).await.map_err(internal)? {
+        let mut valid = Vec::new();
+        let mut each = Vec::new();
+        for id in &ids {
+            match job_of(hub, id).await {
+                Ok(j) if j.run == run && !j.status.is_terminal() => valid.push(id.clone()),
+                Ok(j) if j.run == run => each.push(json!({ "job": id, "cancelled": false, "why": format!("`{}` already finished ({})", j.key, j.status.as_str()) })),
+                _ => each.push(json!({ "job": id, "cancelled": false, "why": "not a job of this run" })),
+            }
+        }
+        if !valid.is_empty() {
+            match super::providers::cancel(hub, &repo, &provider, &ext, false).await {
+                Ok(_) => {
+                    for id in &valid {
+                        each.push(json!({ "job": id, "cancelled": true }));
+                    }
+                }
+                Err((_, why)) => {
+                    for id in &valid {
+                        each.push(json!({ "job": id, "cancelled": false, "why": why }));
+                    }
+                }
+            }
+        }
+        hub.store.audit(by.to_owned(), "runs.cancel_jobs".into(), format!("{provider} {run}: {}", ids.join(", "))).await;
+        return Ok(json!({ "kind": "provider", "run": run, "provider": provider, "jobs": each }));
     }
     let what = ids.join(", ");
     let each = hub.cancel_jobs(run, ids, &format!("cancelled by {by}")).await.map_err(internal)?;
@@ -335,25 +372,24 @@ pub async fn pause_set(hub: &Hub, run: &str, ids: Vec<String>, paused: bool, by:
     Ok(json!({ "run": run, "jobs": jobs }))
 }
 
-/// `POST /api/ci/legs/:id/retry` with `{ runner?, elsewhere? }` (W05-R28): a finished job again,
-/// on any runner that can run it, on any but the one its last attempt ran on, or on the one
-/// named. A leg of the engine's is a new attempt of its run (the leg, and the jobs that need it,
-/// run for real: none takes an earlier result over); a pipeline's job runs again in its run, with
-/// the jobs that need it; another provider's is rerun by that provider.
-pub async fn retry(hub: &Hub, id: &str, body: &Value, by: &str) -> Result<Response, Fail> {
+/// `POST /api/ci/legs/:id/retry` with `{ runner?, elsewhere?, debug? }` (W05-R28, AD-4): a
+/// finished job again, on any runner that can run it, on any but the one its last attempt ran on,
+/// or on the one named. Another provider's job is rerun by that provider.
+pub async fn retry(hub: &std::sync::Arc<Hub>, id: &str, body: &Value, by: &str) -> Result<Response, Fail> {
     let j = job_of(hub, id).await?;
     if let Some(why) = why_not(hub, &j) {
         return Err(conflict(why));
     }
     let placement = placement_of(hub, id, &j, body).await?;
     let said = said(placement.as_ref(), str::to_owned);
+    let debug = body.get("debug").or_else(|| body.get("enable_debug_logging")).and_then(Value::as_bool).unwrap_or(false);
     match j.kind() {
         "pipeline" => Err(conflict("legacy CI v1 runs are retired")),
         "ci" => {
             let mode = super::dispatch::RerunMode::Leg { job: j.job.clone().unwrap_or_default(), key: j.key.clone() };
             let placed: HashMap<String, Placement> = placement.clone().map(|p| (j.key.clone(), p)).into_iter().collect();
             let (tx, rx) = crate::memory::queue::answer();
-            hub.ci.send(super::dispatch::Msg::Rerun { run: j.run.clone(), mode, debug: false, keep_failed: None, fresh_actions: false, no_reuse: true, cold: false, placed, by: by.to_owned(), agent: None, reply: tx });
+            hub.ci.send(super::dispatch::Msg::Rerun { run: j.run.clone(), mode, debug, keep_failed: None, fresh_actions: false, no_reuse: true, cold: false, placed, by: by.to_owned(), agent: None, reply: tx });
             match crate::rt::timeout(Duration::from_secs(60), rx.recv()).await {
                 Ok(Ok(Ok(attempt))) => {
                     hub.store.audit(by.to_owned(), "ci.legs.retry".into(), format!("{id}{said}")).await;
@@ -365,7 +401,7 @@ pub async fn retry(hub: &Hub, id: &str, body: &Value, by: &str) -> Result<Respon
         }
         provider => {
             let Some((repo, provider, ext, _)) = super::providers::of_leg(hub, id).await.map_err(internal)? else { return Err(conflict(format!("{provider} doesn't know the job"))) };
-            let v = super::providers::rerun(hub, &repo, &provider, &ext, "job", Some(id)).await?;
+            let v = super::providers::rerun(hub, &repo, &provider, &ext, "job", Some(id), debug).await?;
             Ok(srv::json(StatusCode::CREATED, &json!({ "kind": provider, "run": j.run, "rerun": v })))
         }
     }

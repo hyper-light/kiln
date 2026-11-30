@@ -598,7 +598,7 @@ async fn dispatch(hub: &Hub, repo: &Repo, git_ref: &str, which: &str, given: &se
 /// those and what they need. With `draft`, the caller's draft of the workflow's file runs
 /// instead, as its author's test for `event` (`push` unless said): a run of a commit of its own,
 /// marked the draft's ([`super::uploads::draft_run`]).
-pub async fn by_hand(hub: &Hub, caller: &crate::authz::Caller, repo: &Repo, ask: &serde_json::Value) -> Result<serde_json::Value, super::Fail> {
+pub async fn by_hand(hub: &Arc<Hub>, caller: &crate::authz::Caller, repo: &Repo, ask: &serde_json::Value) -> Result<serde_json::Value, super::Fail> {
     use serde_json::Value;
     let text = |k: &str| ask.get(k).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned);
     let which = text("workflow").or_else(|| text("path")).ok_or_else(|| (http::StatusCode::BAD_REQUEST, "`workflow` names the workflow to run".to_owned()))?;
@@ -622,15 +622,59 @@ pub async fn by_hand(hub: &Hub, caller: &crate::authz::Caller, repo: &Repo, ask:
         Some(r) => r,
         None => facts(hub, repo).await.default_branch,
     };
-    let (full_ref, mut sha) = named_ref(hub, repo, &git_ref).await.map_err(|r| (r.status, r.message))?;
-    if let Some(s) = text("sha") {
+    let explicit_sha = if let Some(s) = text("sha") {
         if s.len() != 40 || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err((http::StatusCode::BAD_REQUEST, "`sha` is a commit's 40 hex digits".to_owned()));
         }
-        sha = s;
+        Some(s)
+    } else {
+        None
+    };
+    let target_provider = text("provider");
+    let selected = super::providers::chosen(hub, repo).await;
+    let targets = super::providers::select_dispatch_targets(&repo.name, &selected, target_provider.as_deref())?;
+    // Pre-validate local ref before calling external providers so invalid refs never trigger GHA.
+    let resolved_kiln = if targets.iter().any(|p| p == super::providers::KILN) {
+        let (full_ref, mut sha) = named_ref(hub, repo, &git_ref).await.map_err(|r| (r.status, r.message))?;
+        if let Some(s) = explicit_sha.as_ref() {
+            sha = s.clone();
+        }
+        Some((full_ref, sha))
+    } else {
+        None
+    };
+    let dispatched = super::providers::dispatch_all(hub, repo, &which, &git_ref, &Value::Object(inputs.clone()), target_provider.as_deref()).await?;
+    let ext_json: Vec<Value> = dispatched.external_runs.iter().map(|(p, rid)| serde_json::json!({ "provider": p, "run_id": rid })).collect();
+    if !dispatched.run_kiln {
+        let mut out = serde_json::json!({ "dispatched": true, "ref": git_ref, "external_runs": ext_json });
+        if let Some((p, rid)) = dispatched.external_runs.first()
+            && let Some(o) = out.as_object_mut()
+        {
+            o.insert("provider".into(), Value::String(p.clone()));
+            if let Some(id) = rid {
+                o.insert("run_id".into(), Value::String(id.clone()));
+            }
+        }
+        return Ok(out);
     }
+    let (full_ref, sha) = match resolved_kiln {
+        Some(pair) => pair,
+        None => {
+            let (full_ref, mut sha) = named_ref(hub, repo, &git_ref).await.map_err(|r| (r.status, r.message))?;
+            if let Some(s) = explicit_sha {
+                sha = s;
+            }
+            (full_ref, sha)
+        }
+    };
     dispatch_with(hub, repo, (full_ref, sha.clone()), (&which, &jobs), &inputs, (&caller.name, caller.started_by(), caller.agent.as_deref()), false).await.map_err(|r| (r.status, r.message))?;
-    Ok(serde_json::json!({ "dispatched": true, "ref": git_ref, "sha": sha }))
+    let mut out = serde_json::json!({ "dispatched": true, "ref": git_ref, "sha": sha });
+    if !ext_json.is_empty()
+        && let Some(o) = out.as_object_mut()
+    {
+        o.insert("external_runs".into(), Value::Array(ext_json));
+    }
+    Ok(out)
 }
 
 /// [`dispatch`] at a ref and commit resolved already: workflow `which`, or one job of it and the
@@ -659,9 +703,20 @@ async fn dispatch_with(
         only = load::Loaded { workflow: Some(w), ..l.clone() };
         &only
     };
-    let declared = l.workflow.as_ref().and_then(|w| w.on.iter().find(|t| t.event == "workflow_dispatch")).map(|t| t.inputs.clone());
-    let Some(declared) = declared else {
-        return Err(refused(http::StatusCode::UNPROCESSABLE_ENTITY, "Workflow does not have 'workflow_dispatch' trigger"));
+    // Bugbash #5: wire `matches_manual(w, &probe, true)` for `by_hand`, `on_trigger("manual")`,
+    // and explicit `workflow_dispatch` (NOT gated on `offered == true`), allowing push-only GHA
+    // workflows to be manually dispatched while still refusing `workflow_call`-only, empty-job,
+    // and Kiln `on: { manual: false }` workflows.
+    let probe = Event { name: "workflow_dispatch".into(), repo: repo.name.clone(), git_ref: full_ref.clone(), sha: sha.clone(), actor: actor.to_owned(), trusted: true, source: Source::Api, ..Event::default() };
+    let declared = match l.workflow.as_ref() {
+        Some(w) => {
+            if let Err(why) = kiln_ci::trigger::matcher::matches_manual(w, &probe, true) {
+                return Err(refused(http::StatusCode::UNPROCESSABLE_ENTITY, why));
+            }
+            w.on.iter().find(|t| t.event == "workflow_dispatch").map(|t| t.inputs.clone()).unwrap_or_default()
+        }
+        None if l.program.is_some() => Vec::new(),
+        None => return Err(refused(http::StatusCode::UNPROCESSABLE_ENTITY, "Workflow does not have 'workflow_dispatch' trigger")),
     };
     let taken: serde_json::Map<String, serde_json::Value>;
     let given = if offered {
@@ -690,7 +745,7 @@ async fn dispatch_with(
     };
     let (tx, rx) = crate::memory::queue::answer();
     let reply = super::dispatch::Given { reply: offered.then_some(tx), agent: session.map(str::to_owned), ..super::dispatch::Given::default() };
-    let started = start_given(hub, repo, &e, l, (&message, actor), typed, reply).await.map_err(|err| refused(http::StatusCode::INTERNAL_SERVER_ERROR, format!("{err:#}")))?;
+    let started = start_given_opt(hub, repo, &e, l, (&message, actor), typed, reply, true).await.map_err(|err| refused(http::StatusCode::INTERNAL_SERVER_ERROR, format!("{err:#}")))?;
     if !offered || !started {
         return Ok(None);
     }
@@ -906,6 +961,94 @@ mod tests {
                 let err = named_ref(&hub, &repo, bad).await.err().ok_or_else(|| anyhow::anyhow!("expected error for `{bad}`"))?;
                 assert_eq!(err.status, http::StatusCode::UNPROCESSABLE_ENTITY, "bad ref `{bad}`: {err:?}");
             }
+            Ok(())
+        })
+    }
+
+    /// Bugbash #5: `workflow_dispatch` and `by_hand` run push-only `.github/workflows/*.yml`
+    /// workflows via `matches_manual(..., true)` (not gated on `offered == true`), while still
+    /// refusing `workflow_call`-only and Kiln `on: { manual: false }` workflows with 422.
+    #[test]
+    fn bugbash_05_manual_dispatch_and_by_hand_run_push_only_gha_workflow() -> anyhow::Result<()> {
+        crate::rt::block_on(async {
+            let hub = crate::hub::tests::scratch_hub_with(|cfg| cfg.ci.enabled = true).await?;
+            crate::ci::dispatch::spawn(Arc::clone(&hub));
+            struct Stop(Arc<Hub>);
+            impl Drop for Stop {
+                fn drop(&mut self) {
+                    self.0.shutdown.cancel();
+                }
+            }
+            let _stop = Stop(Arc::clone(&hub));
+            let dir = tempfile::tempdir()?;
+            let (origin, work) = (dir.path().join("origin.git"), dir.path().join("work"));
+            let o = origin.to_string_lossy().into_owned();
+            let w = work.to_string_lossy().into_owned();
+            gitops::run_git(&hub, &["init", "-q", "--bare", "-b", "main", &o], LS_REMOTE_TIMEOUT).await?;
+            gitops::run_git(&hub, &["init", "-q", "-b", "main", &w], LS_REMOTE_TIMEOUT).await?;
+            std::fs::create_dir_all(work.join(".github/workflows"))?;
+            std::fs::create_dir_all(work.join(".kiln"))?;
+            std::fs::write(
+                work.join(".github/workflows/push-only.yml"),
+                "name: PushOnly\non: [push]\njobs:\n  build:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo ok\n",
+            )?;
+            std::fs::write(
+                work.join(".github/workflows/reusable.yml"),
+                "name: Reusable\non:\n  workflow_call: {}\njobs:\n  build:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo ok\n",
+            )?;
+            std::fs::write(
+                work.join(".kiln/no-manual.yaml"),
+                "name: NoManual\non:\n  manual: false\n  push: {}\njobs:\n  build:\n    runs-on: linux\n    steps:\n      - run: echo ok\n",
+            )?;
+            gitops::run_git(&hub, &["-C", &w, "-c", "user.name=T", "-c", "user.email=t@x", "-c", "commit.gpgsign=false", "add", "."], LS_REMOTE_TIMEOUT).await?;
+            gitops::run_git(&hub, &["-C", &w, "-c", "user.name=T", "-c", "user.email=t@x", "-c", "commit.gpgsign=false", "commit", "-qm", "init"], LS_REMOTE_TIMEOUT).await?;
+            gitops::run_git(&hub, &["-C", &w, "push", "-q", &o, "main"], LS_REMOTE_TIMEOUT).await?;
+
+            let repo = hub
+                .store
+                .upsert_repo(Repo {
+                    id: crate::util::new_id(),
+                    name: "acme/bb5".into(),
+                    clone_url: o,
+                    branches: Vec::new(),
+                    poll_seconds: 60,
+                    enabled: true,
+                    created_at: crate::util::now_unix(),
+                    last_polled_at: None,
+                    last_error: None,
+                    mode: "upstream".into(),
+                    default_branch: Some("main".into()),
+                    mirror: None,
+                })
+                .await?;
+            gitops::sync_mirror(&hub, &repo).await?;
+
+            // Explicit `workflow_dispatch` on a push-only GHA workflow succeeds (not gated on offered).
+            workflow_dispatch(&hub, &repo, "main", ".github/workflows/push-only.yml", &serde_json::Map::new(), ("ada", None, None))
+                .await
+                .map_err(|e| anyhow::anyhow!("push-only workflow_dispatch failed: {e:?}"))?;
+
+            // `by_hand` on the same push-only GHA workflow also succeeds!
+            let owner = crate::authz::Caller::owner();
+            let ans = by_hand(&hub, &owner, &repo, &serde_json::json!({ "workflow": ".github/workflows/push-only.yml", "ref": "main" }))
+                .await
+                .map_err(|e| anyhow::anyhow!("by_hand failed: {e:?}"))?;
+            assert_eq!(ans.get("dispatched"), Some(&serde_json::json!(true)));
+
+            // Reusable-only (`workflow_call`) workflow is STILL refused with 422.
+            let reusable_err = workflow_dispatch(&hub, &repo, "main", ".github/workflows/reusable.yml", &serde_json::Map::new(), ("ada", None, None))
+                .await
+                .err()
+                .ok_or_else(|| anyhow::anyhow!("reusable-only workflow should be refused"))?;
+            assert_eq!(reusable_err.status, http::StatusCode::UNPROCESSABLE_ENTITY);
+
+            // Kiln dialect workflow without `workflow_dispatch` / `manual` is STILL refused with 422.
+            let kiln_err = workflow_dispatch(&hub, &repo, "main", ".kiln/no-manual.yaml", &serde_json::Map::new(), ("ada", None, None))
+                .await
+                .err()
+                .ok_or_else(|| anyhow::anyhow!("kiln push-only workflow should be refused"))?;
+            assert_eq!(kiln_err.status, http::StatusCode::UNPROCESSABLE_ENTITY);
+
             Ok(())
         })
     }

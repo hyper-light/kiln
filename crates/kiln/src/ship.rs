@@ -67,6 +67,8 @@ struct RunRec {
     message: String,
     actor: String,
     created_at: i64,
+    status: String,
+    conclusion: Option<String>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -946,9 +948,20 @@ fn load(c: &rusqlite::Connection, repo: &str, sha: &str, deploys: &[CdDeploy]) -
 fn load_with(c: &rusqlite::Connection, ctx: &RepoCtx, sha: &str, first_row: i64) -> anyhow::Result<Records> {
     let (repo_id, sha) = (ctx.id.clone(), sha.to_string());
     let mut rec = Records { repo: ctx.name.clone(), sha: sha.clone(), first_row, ..Records::default() };
-    let mut st = c.prepare("SELECT id, pipeline, branch, message, author, created_at FROM runs WHERE repo_id = ?1 AND sha = ?2 ORDER BY rowid")?;
+    let mut st = c.prepare("SELECT id, pipeline, branch, message, author, created_at, status, conclusion FROM runs WHERE repo_id = ?1 AND sha = ?2 ORDER BY rowid")?;
     rec.runs = st
-        .query_map(params![repo_id, sha], |r| Ok(RunRec { id: r.get(0)?, pipeline: r.get(1)?, branch: r.get(2)?, message: r.get(3)?, actor: r.get(4)?, created_at: r.get(5)? }))?
+        .query_map(params![repo_id, sha], |r| {
+            Ok(RunRec {
+                id: r.get(0)?,
+                pipeline: r.get(1)?,
+                branch: r.get(2)?,
+                message: r.get(3)?,
+                actor: r.get(4)?,
+                created_at: r.get(5)?,
+                status: r.get(6)?,
+                conclusion: r.get(7)?,
+            })
+        })?
         .collect::<Result<_, _>>()?;
 
     // The engine's legs are its run's latest attempt's; v1's jobs (no `job_id`, no `run_attempt`:
@@ -1226,11 +1239,16 @@ fn actions(rec: &Records, j: &Journey, yours: bool) -> Vec<Value> {
         out.push(act("approve", "POST", format!("/api/deploy/releases/{}/approve", r.id), json!({})));
         out.push(act("hold", "POST", format!("/api/deploy/releases/{}/reject", r.id), json!({})));
     }
-    if let Some(leg) = failed_leg(rec) {
-        if j.handled_by.is_none() {
-            out.push(hand());
-        }
-        out.push(act("retry", "POST", format!("/api/ci/runs/{}/rerun", leg.run_id), json!({ "mode": "failed" })));
+    if failed_leg(rec).is_some()
+        && j.handled_by.is_none()
+    {
+        out.push(hand());
+    }
+    // Bugbash #9: offer Retry for the newest terminal failed run (unified KilnCI or external
+    // provider like GitHub Actions, including 0-leg startup failures), avoiding 409 on runs
+    // that are still in progress.
+    if let Some((run_id, mode)) = retryable_failed_run(rec) {
+        out.push(act("retry", "POST", format!("/api/ci/runs/{run_id}/rerun"), json!({ "mode": mode })));
     }
     if let (true, Some(r)) = (j.in_production, j.replant.as_ref()) {
         for x in r.runners.iter().filter(|x| x.state == Runner::Failed) {
@@ -1259,9 +1277,41 @@ fn actions(rec: &Records, j: &Journey, yours: bool) -> Vec<Value> {
     out
 }
 
-/// The commit's first failed check (not a release's platform): what Retry and Hand off are about.
+fn run_is_terminal(r: &RunRec) -> bool {
+    r.status.is_empty() || matches!(r.status.as_str(), "completed" | "failed" | "succeeded" | "cancelled" | "skipped" | "timed_out")
+}
+
+/// The commit's newest failed check (not a release's platform): what Hand off is about.
 fn failed_leg(rec: &Records) -> Option<&LegRec> {
-    rec.legs.iter().find(|l| matches!(attempt_of(&l.status, l.conclusion.as_deref(), None), Attempt::Failed) && !is_release(rec.runs.iter().find(|r| r.id == l.run_id).map(|r| r.pipeline.as_str()).unwrap_or_default()))
+    let is_failed = |l: &&LegRec| {
+        matches!(attempt_of(&l.status, l.conclusion.as_deref(), None), Attempt::Failed)
+            && !is_release(rec.runs.iter().find(|r| r.id == l.run_id).map(|r| r.pipeline.as_str()).unwrap_or_default())
+    };
+    rec.legs
+        .iter()
+        .rev()
+        .find(|l| is_failed(l) && rec.runs.iter().find(|r| r.id == l.run_id).is_none_or(run_is_terminal))
+        .or_else(|| rec.legs.iter().rev().find(is_failed))
+}
+
+/// The commit's newest retryable failed run (Bugbash #9 / AD-4): prefers a terminal run with a
+/// failed leg (`mode: "failed"`), falling back to a terminal 0-leg failed run (`startup_failure`
+/// or external provider run before job sync, `mode: "all"`).
+fn retryable_failed_run(rec: &Records) -> Option<(&str, &'static str)> {
+    if let Some(leg) = rec.legs.iter().rev().find(|l| {
+        let run = rec.runs.iter().find(|r| r.id == l.run_id);
+        let pipeline = run.map(|r| r.pipeline.as_str()).unwrap_or_default();
+        matches!(attempt_of(&l.status, l.conclusion.as_deref(), None), Attempt::Failed)
+            && !is_release(pipeline)
+            && run.is_none_or(run_is_terminal)
+    }) {
+        return Some((leg.run_id.as_str(), "failed"));
+    }
+    rec.runs
+        .iter()
+        .rev()
+        .find(|r| !is_release(&r.pipeline) && run_is_terminal(r) && matches!(attempt_of(&r.status, r.conclusion.as_deref(), None), Attempt::Failed))
+        .map(|r| (r.id.as_str(), "all"))
 }
 
 /// The agent that wrote a change (`agent:<id>`, as its agent token pushed it), if an agent did.
@@ -1529,19 +1579,15 @@ fn platform_json(p: &journey::Platform, state: &str) -> Value {
     v
 }
 
-/// What a person can do to one of a commit's jobs from its row (docs/ci.md W26-R21, R22), through
-/// `POST /api/ship/jobs`: each verb that applies now, and why each other doesn't, as that endpoint
-/// would answer. Another provider's job is that provider's: none applies here.
+/// What a person can do to one of a commit's jobs from its row (docs/ci.md W26-R21, R22, AD-4),
+/// through `POST /api/ship/jobs`: each verb that applies now, and why each other doesn't, as that
+/// endpoint would answer. Another provider's job routes `retry` and `cancel` through that
+/// provider's API, while `pause`/`resume` remain KilnCI-only.
 fn job_verbs(leg: &LegRec, runners: &[RunnerSeen]) -> (Vec<&'static str>, serde_json::Map<String, Value>) {
-    if let Some(p) = &leg.provider {
-        let why = Value::String(format!("{} runs it, not kiln", crate::ci::retry::provider_says(p)));
-        return (Vec::new(), ["retry", "cancel", "pause", "resume"].into_iter().map(|v| (v.to_owned(), why.clone())).collect());
-    }
     let status = crate::store::Status::parse(&leg.status);
     let paused = leg.paused_at.is_some();
     let ended = status.is_terminal() || matches!(leg.status.as_str(), "completed");
     let running = status == crate::store::Status::Running && !ended;
-    let freezes = leg.agent.as_deref().is_none_or(|a| runners.iter().any(|r| r.name == a && r.freeze));
     let mut can = Vec::new();
     let mut why = serde_json::Map::new();
     let mut say = |verb: &'static str, no: Option<String>| match no {
@@ -1553,6 +1599,13 @@ fn job_verbs(leg: &LegRec, runners: &[RunnerSeen]) -> (Vec<&'static str>, serde_
     let finished = || Some("it has finished".to_owned());
     say("retry", if !ended { Some("it hasn't finished".to_owned()) } else if leg.status == "skipped" { Some("it was skipped: retry what it needs".to_owned()) } else { None });
     say("cancel", if ended { finished() } else { None });
+    if let Some(p) = &leg.provider {
+        let no_freeze = format!("{} runs it, not kiln", crate::ci::retry::provider_says(p));
+        say("pause", Some(no_freeze.clone()));
+        say("resume", Some(no_freeze));
+        return (can, why);
+    }
+    let freezes = leg.agent.as_deref().is_none_or(|a| runners.iter().any(|r| r.name == a && r.freeze));
     let pause = if ended {
         finished()
     } else if paused {
@@ -2648,8 +2701,20 @@ async fn jobs_in(hub: &std::sync::Arc<Hub>, caller: &crate::authz::Caller, body:
     }
     for (run, ids) in runs {
         let said = match verb.as_str() {
-            "retry" => crate::ci::retry::retry_set(hub, &run, &ids, &caller.name).await,
-            "cancel" => crate::ci::retry::cancel_set(hub, &run, ids.clone(), &caller.name).await,
+            // Spawn retry/cancel off the request shard stack in case the run belongs to an
+            // external CI provider (outbound HTTPS calls nest deep on debug stacks).
+            "retry" => {
+                let (h, r, list, by) = (std::sync::Arc::clone(hub), run.clone(), ids.clone(), caller.name.clone());
+                crate::rt::spawn(async move { crate::ci::retry::retry_set(&h, &r, &list, &by).await })
+                    .await
+                    .unwrap_or_else(|_| Err((StatusCode::INTERNAL_SERVER_ERROR, "provider retry task ended without an answer".to_owned())))
+            }
+            "cancel" => {
+                let (h, r, list, by) = (std::sync::Arc::clone(hub), run.clone(), ids.clone(), caller.name.clone());
+                crate::rt::spawn(async move { crate::ci::retry::cancel_set(&h, &r, list, &by).await })
+                    .await
+                    .unwrap_or_else(|_| Err((StatusCode::INTERNAL_SERVER_ERROR, "provider cancel task ended without an answer".to_owned())))
+            }
             _ => crate::ci::retry::pause_set(hub, &run, ids.clone(), verb == "pause", &caller.name).await,
         };
         match said {
@@ -5026,7 +5091,8 @@ mod tests {
             let before = kept(std::sync::Arc::clone(&hub), ids.clone()).await?;
             let owner = crate::authz::Caller::owner();
             let why = "GitHub Actions runs it, not kiln";
-            for (verb, pick) in [("retry", json!({ "jobs": [ids.first()] })), ("cancel", json!({ "scope": "all" })), ("pause", json!({ "scope": "waiting" })), ("resume", json!({ "jobs": ids }))] {
+            // Pause and resume are KilnCI-only (container freeze): refused saying GitHub Actions runs it.
+            for (verb, pick) in [("pause", json!({ "scope": "waiting" })), ("resume", json!({ "jobs": ids }))] {
                 let mut body = json!({ "repo": "acme/gh", "sha": sha, "verb": verb });
                 if let (Some(o), Some(x)) = (body.as_object_mut(), pick.as_object()) {
                     o.extend(x.clone());
@@ -5035,18 +5101,62 @@ mod tests {
                 let said = v.get("jobs").and_then(Value::as_array).cloned().unwrap_or_default();
                 anyhow::ensure!(!said.is_empty() && said.iter().all(|j| j.get("done") == Some(&json!(false)) && j.get("why") == Some(&json!(why))), "{verb}: {v}");
             }
+            // AD-4: `retry` on a queued external-provider job reports it hasn't finished; `cancel` routes
+            // through the provider (returning a provider error cleanly on this non-GitHub test URL without
+            // mutating kiln's local tables).
+            let retry_ans = jobs_in(&hub, &owner, &json!({ "repo": "acme/gh", "sha": sha, "verb": "retry", "jobs": [ids.first()] })).await.map_err(|(c, m)| anyhow::anyhow!("retry: {c}: {m}"))?;
+            let retry_jobs = retry_ans.get("jobs").and_then(Value::as_array).cloned().unwrap_or_default();
+            anyhow::ensure!(retry_jobs.len() == 1 && retry_jobs.first().and_then(|j| j.get("done")) == Some(&json!(false)), "{retry_ans}");
+            let cancel_ans = jobs_in(&hub, &owner, &json!({ "repo": "acme/gh", "sha": sha, "verb": "cancel", "scope": "all" })).await.map_err(|(c, m)| anyhow::anyhow!("cancel: {c}: {m}"))?;
+            let cancel_jobs = cancel_ans.get("jobs").and_then(Value::as_array).cloned().unwrap_or_default();
+            anyhow::ensure!(cancel_jobs.len() == 2 && cancel_jobs.iter().all(|j| j.get("done") == Some(&json!(false))), "{cancel_ans}");
+
             anyhow::ensure!(kept(std::sync::Arc::clone(&hub), ids.clone()).await? == before, "nothing changed in kiln's tables");
             let detail = get_in(&hub.store, "acme/gh", sha, None, Vec::new(), &[], NOW_S * 1000).await.map_err(|(_, m)| anyhow::anyhow!(m))?;
             let jobs = detail.get("jobs").and_then(Value::as_array).cloned().unwrap_or_default();
             anyhow::ensure!(jobs.len() == 2, "{detail}");
             for j in &jobs {
-                anyhow::ensure!(j.get("verbs") == Some(&json!([])), "{j}");
-                for verb in ["retry", "cancel", "pause", "resume"] {
+                anyhow::ensure!(j.get("verbs") == Some(&json!(["cancel"])), "{j}");
+                anyhow::ensure!(j.pointer("/why_not/retry") == Some(&json!("it hasn't finished")), "{j}");
+                for verb in ["pause", "resume"] {
                     anyhow::ensure!(j.pointer(&format!("/why_not/{verb}")) == Some(&json!(why)), "{verb}: {j}");
                 }
             }
             Ok(())
         })
+    }
+
+    /// Bugbash #9: `/ship` Retry skips in-progress runs (avoiding 409), prefers the newest
+    /// terminal failed run, and handles both 0-leg `startup_failure` and external-provider runs.
+    #[test]
+    fn bugbash_09_ship_retry_targets_terminal_unified_and_external_runs() {
+        let mut rec = Records {
+            repo: "acme/app".into(),
+            sha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(),
+            runs: vec![
+                RunRec { id: "r-old".into(), pipeline: "ci".into(), status: "completed".into(), conclusion: Some("failure".into()), ..RunRec::default() },
+                RunRec { id: "r-live".into(), pipeline: "ci".into(), status: "running".into(), conclusion: None, ..RunRec::default() },
+            ],
+            legs: vec![
+                LegRec { job: "j-old".into(), run_id: "r-old".into(), name: "test".into(), status: "failed".into(), conclusion: Some("failure".into()), ..LegRec::default() },
+                LegRec { job: "j-live".into(), run_id: "r-live".into(), name: "test".into(), status: "failed".into(), conclusion: Some("failure".into()), ..LegRec::default() },
+            ],
+            ..Records::default()
+        };
+        // Skips still-running `r-live`, targets terminal `r-old`.
+        assert_eq!(retryable_failed_run(&rec), Some(("r-old", "failed")));
+        // External-provider 0-leg failed run is also retryable!
+        rec.legs.clear();
+        rec.runs = vec![RunRec {
+            id: "r-gha".into(),
+            pipeline: "CI".into(),
+            status: "failed".into(),
+            conclusion: Some("failure".into()),
+            ..RunRec::default()
+        }];
+        assert_eq!(retryable_failed_run(&rec), Some(("r-gha", "all")));
+        let acts = actions(&rec, &empty(), false);
+        assert!(acts.iter().any(|a| a.get("name") == Some(&json!("retry")) && a.get("path") == Some(&json!("/api/ci/runs/r-gha/rerun"))));
     }
 
     fn within(f: impl std::future::Future<Output = anyhow::Result<()>> + Send + 'static) -> anyhow::Result<()> {

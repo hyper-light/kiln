@@ -4031,6 +4031,7 @@ async fn find_repo(hub: &Hub, id: &str) -> Result<Repo, ApiError> {
 async fn delete_repo(hub: &Hub, id: &str) -> R {
     let repo = find_repo(hub, id).await?;
     hub.store.delete_repo(repo.id.clone()).await?;
+    crate::ci::providers::evict_repo_caches(&repo.id);
     hub.runs_deleted().await?;
     // Its runs go with it: the CI engine stops their legs where they run, as GitHub does.
     hub.ci.send(crate::ci::dispatch::Msg::RepoDeleted { repo: repo.id });
@@ -4050,14 +4051,71 @@ async fn poll_repo(hub: &Hub, id: &str) -> R {
 struct TriggerReq {
     branch: Option<String>,
     pipeline: Option<String>,
+    #[serde(default)]
+    provider: Option<String>,
+    #[serde(default)]
+    inputs: Option<serde_json::Value>,
 }
 
-async fn trigger(hub: &Hub, id: &str, req: Request) -> R {
+async fn trigger(hub: &Arc<Hub>, id: &str, req: Request) -> R {
     let repo = find_repo(hub, id).await?;
     let t: TriggerReq = srv::body_json(req.into_body(), JSON_LIMIT).await.unwrap_or_default();
-    let runs = crate::gitops::manual(hub, &repo, t.branch.clone(), t.pipeline)
+    let has_external = t.provider.is_some() || !crate::ci::providers::elsewhere(hub, &repo).await.is_empty();
+    let mut runs = Vec::new();
+    let mut run_kiln = true;
+    if has_external {
+        let hub2 = Arc::clone(hub);
+        let repo2 = repo.clone();
+        let branch2 = t.branch.clone();
+        let pipeline2 = t.pipeline.clone();
+        let provider2 = t.provider.clone();
+        let inputs2 = t.inputs.clone().unwrap_or_else(|| json!({}));
+        let dispatched = crate::rt::spawn(async move {
+            let git_ref = match branch2.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                Some(b) => b.to_owned(),
+                None => crate::ci::events::facts(&hub2, &repo2).await.default_branch,
+            };
+            let workflow = match pipeline2.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                Some(w) => w.to_owned(),
+                None => crate::ci::providers::list_workflows(&hub2, &repo2)
+                    .await
+                    .ok()
+                    .and_then(|wfs| wfs.into_iter().find(|w| w.state == kiln_seams::ci_provider::WorkflowState::Active).map(|w| w.path))
+                    .unwrap_or_default(),
+            };
+            let selected = crate::ci::providers::chosen(&hub2, &repo2).await;
+            let targets = crate::ci::providers::select_dispatch_targets(&repo2.name, &selected, provider2.as_deref())?;
+            let explicit_provider = provider2.as_deref().map(str::trim).is_some_and(|s| !s.is_empty());
+            // Dual-provider resilience: when `provider` is omitted on a repo with both KilnCI and
+            // GitHub Actions and GHA has 0 active workflows, skip GHA cleanly so KilnCI still runs.
+            if workflow.is_empty() && !explicit_provider && targets.iter().any(|p| p == crate::ci::providers::KILN) {
+                let mut out = crate::ci::providers::DispatchResult { run_kiln: true, external_runs: Vec::new() };
+                for p in targets.into_iter().filter(|p| p != crate::ci::providers::KILN && p != crate::ci::providers::GITHUB_ACTIONS) {
+                    let one = crate::ci::providers::dispatch_all(&hub2, &repo2, &workflow, &git_ref, &inputs2, Some(&p)).await?;
+                    out.external_runs.extend(one.external_runs);
+                }
+                return Ok(out);
+            }
+            crate::ci::providers::dispatch_all(&hub2, &repo2, &workflow, &git_ref, &inputs2, provider2.as_deref()).await
+        })
         .await
-        .map_err(|e| err(StatusCode::BAD_REQUEST, format!("{e:#}")))?;
+        .map_err(|_| err(StatusCode::INTERNAL_SERVER_ERROR, "provider dispatch task failed"))?
+        .map_err(|(c, m)| err(c, m))?;
+        run_kiln = dispatched.run_kiln;
+        for (_, rid) in dispatched.external_runs {
+            if let Some(run_id) = rid
+                && let Some(run) = hub.store.run(run_id).await?
+            {
+                runs.push(run);
+            }
+        }
+    }
+    if run_kiln {
+        let local = crate::gitops::manual(hub, &repo, t.branch.clone(), t.pipeline)
+            .await
+            .map_err(|e| err(StatusCode::BAD_REQUEST, format!("{e:#}")))?;
+        runs.extend(local);
+    }
     hub.store.audit("admin".into(), "run.trigger".into(), format!("{} {:?}", repo.name, t.branch)).await;
     Ok(srv::json(StatusCode::OK, &runs))
 }
@@ -4083,17 +4141,33 @@ async fn run(hub: &Hub, id: &str, q: &HashMap<String, String>) -> R {
     Ok(srv::json(StatusCode::OK, &run))
 }
 
-/// `POST /api/runs/:id/cancel`: the run; with `{ jobs: [ids] }` (docs/ci.md W26-R21), just those
-/// of its jobs, the run going on, each answering what became of it.
-async fn cancel(hub: &Hub, id: &str, req: Request) -> R {
+/// `POST /api/runs/:id/cancel`: the run (KilnCI or external provider, with optional `force: true`);
+/// with `{ jobs: [ids] }` (docs/ci.md W26-R21), just those of its jobs, the run going on, each
+/// answering what became of it.
+async fn cancel(hub: &Arc<Hub>, id: &str, req: Request) -> R {
     let by = req.extensions().get::<crate::authz::Caller>().map_or_else(|| "admin".to_owned(), |c| c.name.clone());
-    let jobs = srv::body_json::<SetReq>(req.into_body(), JSON_LIMIT).await.ok().and_then(|b| b.jobs).filter(|j| !j.is_empty());
+    let body = srv::body_json::<SetReq>(req.into_body(), JSON_LIMIT).await.ok();
+    let jobs = body.as_ref().and_then(|b| b.jobs.clone()).filter(|j| !j.is_empty());
+    let force = body.as_ref().is_some_and(|b| b.force);
     if let Some(jobs) = jobs {
-        let v = crate::ci::retry::cancel_set(hub, id, jobs, &by).await.map_err(|(c, m)| err(c, m))?;
+        let (hub2, id2, by2) = (Arc::clone(hub), id.to_owned(), by.clone());
+        let v = crate::rt::spawn(async move { crate::ci::retry::cancel_set(&hub2, &id2, jobs, &by2).await })
+            .await
+            .map_err(|_| err(StatusCode::INTERNAL_SERVER_ERROR, "provider cancel task failed"))?
+            .map_err(|(c, m)| err(c, m))?;
         return Ok(srv::json(StatusCode::OK, &v));
     }
+    if let Some((repo, provider, ext)) = crate::ci::providers::of_run(hub, id).await? {
+        let hub2 = Arc::clone(hub);
+        crate::rt::spawn(async move { crate::ci::providers::cancel(&hub2, &repo, &provider, &ext, force).await })
+            .await
+            .map_err(|_| err(StatusCode::INTERNAL_SERVER_ERROR, "provider cancel task failed"))?
+            .map_err(|(c, m)| err(c, m))?;
+        hub.store.audit(by, "run.cancel".into(), id.to_owned()).await;
+        return Ok(srv::status(StatusCode::NO_CONTENT));
+    }
     hub.cancel_run(id, "cancelled by user").await?;
-    hub.store.audit("admin".into(), "run.cancel".into(), id.to_owned()).await;
+    hub.store.audit(by, "run.cancel".into(), id.to_owned()).await;
     Ok(srv::status(StatusCode::NO_CONTENT))
 }
 
@@ -4117,11 +4191,13 @@ struct RetryReq {
     jobs: Option<Vec<String>>,
 }
 
-/// A body naming some of a run's jobs (docs/ci.md W26-R21).
+/// A body naming some of a run's jobs (docs/ci.md W26-R21), or `force` for force-cancel (AD-4).
 #[derive(Deserialize)]
 struct SetReq {
     #[serde(default)]
     jobs: Option<Vec<String>>,
+    #[serde(default)]
+    force: bool,
 }
 
 fn yes() -> bool {
@@ -4134,16 +4210,25 @@ async fn retry(hub: &Arc<Hub>, id: &str, req: Request) -> R {
     let agent = caller.as_ref().and_then(|c| c.agent.clone());
     let body = srv::body_json::<RetryReq>(req.into_body(), JSON_LIMIT).await.ok();
     if let Some(jobs) = body.as_ref().and_then(|b| b.jobs.clone()).filter(|j| !j.is_empty()) {
-        let v = crate::ci::retry::retry_set(hub, id, &jobs, &by).await.map_err(|(c, m)| err(c, m))?;
+        let (hub2, id2, by2) = (Arc::clone(hub), id.to_owned(), by.clone());
+        let v = crate::rt::spawn(async move { crate::ci::retry::retry_set(&hub2, &id2, &jobs, &by2).await })
+            .await
+            .map_err(|_| err(StatusCode::INTERNAL_SERVER_ERROR, "provider retry task failed"))?
+            .map_err(|(c, m)| err(c, m))?;
         return Ok(srv::json(StatusCode::OK, &v));
     }
     // Bugbash #10: route run retry onto unified `ci::runs_api::rerun_as` so reruns plan and
     // schedule cleanly through the CI engine (emitting run + job WS events, zero stuck `queued`).
+    // Spawn off the request shard stack so external-provider reruns never overflow debug stacks.
     let only_failed = body.is_none_or(|r| r.only_failed);
     let mode = if only_failed { "failed" } else { "all" };
-    let resp = crate::ci::runs_api::rerun_as(hub, id, &json!({ "mode": mode }), caller.as_ref(), &by, agent.as_deref())
-        .await
-        .map_err(|(c, m)| err(c, m))?;
+    let (hub2, id2, caller2, by2, agent2) = (Arc::clone(hub), id.to_owned(), caller.clone(), by.clone(), agent.clone());
+    let resp = crate::rt::spawn(async move {
+        crate::ci::runs_api::rerun_as(&hub2, &id2, &json!({ "mode": mode }), caller2.as_ref(), &by2, agent2.as_deref()).await
+    })
+    .await
+    .map_err(|_| err(StatusCode::INTERNAL_SERVER_ERROR, "rerun task failed"))?
+    .map_err(|(c, m)| err(c, m))?;
     hub.store.audit(by, "run.retry".into(), id.to_owned()).await;
     Ok(resp)
 }
@@ -4153,8 +4238,17 @@ async fn job(hub: &Hub, id: &str) -> R {
     Ok(srv::json(StatusCode::OK, &j))
 }
 
-async fn job_logs(hub: &Hub, id: &str, q: &HashMap<String, String>) -> R {
-    let step = q.get("step").and_then(|v| v.parse().ok()).unwrap_or(0);
+async fn job_logs(hub: &Arc<Hub>, id: &str, q: &HashMap<String, String>) -> R {
+    let step_opt: Option<usize> = q.get("step").and_then(|v| v.parse().ok());
+    if let Some((repo, provider, run_ext, job_ext)) = crate::ci::providers::of_leg(hub, id).await? {
+        let hub2 = Arc::clone(hub);
+        let slice = crate::rt::spawn(async move { crate::ci::providers::step_log_slice(&hub2, &repo, &provider, &run_ext, &job_ext, step_opt).await })
+            .await
+            .map_err(|_| err(StatusCode::INTERNAL_SERVER_ERROR, "provider log fetch failed"))?
+            .map_err(|(c, m)| err(c, m))?;
+        return Ok(srv::response(StatusCode::OK, "text/plain; charset=utf-8", srv::full(slice.bytes)));
+    }
+    let step = step_opt.and_then(|s| u32::try_from(s).ok()).unwrap_or(0);
     let mut data = hub.logs.read(id, step).await;
     // A CI leg a rerun kept: its original's logs (docs/ci.md W05-R17).
     if data.is_empty()
@@ -4167,10 +4261,20 @@ async fn job_logs(hub: &Hub, id: &str, q: &HashMap<String, String>) -> R {
 
 /// When each piece of a step's log arrived (`{ times: [[offset, unix_ms], ...], size }`, oldest
 /// first, and how long the log was as they were read: the lines they cover), for the times Ship's
-/// Output puts beside its lines (plan 01a1856fe81375b1bd1d1d86f270a45b, step 9); a CI leg a rerun
-/// kept answers with its original's, as its log does.
-async fn job_log_times(hub: &Hub, id: &str, q: &HashMap<String, String>) -> R {
-    let step = q.get("step").and_then(|v| v.parse().ok()).unwrap_or(0);
+/// Output puts beside its lines (plan 01a1856fe81375b1bd1d1d86f270a45b, step 9); external provider
+/// legs return RFC-3339 timestamps parsed from their step logs (AD-4), and a CI leg a rerun kept
+/// answers with its original's.
+async fn job_log_times(hub: &Arc<Hub>, id: &str, q: &HashMap<String, String>) -> R {
+    let step_opt: Option<usize> = q.get("step").and_then(|v| v.parse().ok());
+    if let Some((repo, provider, run_ext, job_ext)) = crate::ci::providers::of_leg(hub, id).await? {
+        let hub2 = Arc::clone(hub);
+        let slice = crate::rt::spawn(async move { crate::ci::providers::step_log_slice(&hub2, &repo, &provider, &run_ext, &job_ext, step_opt).await })
+            .await
+            .map_err(|_| err(StatusCode::INTERNAL_SERVER_ERROR, "provider log times fetch failed"))?
+            .map_err(|(c, m)| err(c, m))?;
+        return Ok(srv::json(StatusCode::OK, &json!({ "times": slice.times, "size": slice.bytes.len() })));
+    }
+    let step = step_opt.and_then(|s| u32::try_from(s).ok()).unwrap_or(0);
     let mut of = id.to_owned();
     if hub.logs.size(&of, step).await == 0
         && let Some(from) = hub.store.reused_from(id.to_owned()).await?
@@ -4199,8 +4303,75 @@ fn job_logs_ws(hub: Arc<Hub>, job: String, step: u32, req: Request) -> R {
 }
 
 async fn stream_logs(hub: Arc<Hub>, job: String, step: u32, socket: ws::WebSocket, sock: &ui::Socket) -> anyhow::Result<()> {
+    use crate::wire::events::feed::Since;
     use futures::FutureExt as _;
     let (mut tx, mut rx_ws) = socket.split();
+    // AD-4: external provider legs stream parsed per-step log slices + live `LogDown::Step`
+    // statuses driven reactively by webhook/poller feed updates until terminal.
+    if let Some((repo, provider, run_ext, job_ext)) = crate::ci::providers::of_leg(&hub, &job).await? {
+        let fd = &hub.feed;
+        let woke = fd.listen();
+        let mut cursor = fd.head();
+        let mut sent_bytes: usize = 0;
+        let mut last_steps: Vec<(usize, String)> = Vec::new();
+        let step_idx = usize::try_from(step).ok();
+        loop {
+            match crate::ci::providers::step_log_slice(&hub, &repo, &provider, &run_ext, &job_ext, step_idx).await {
+                Ok(slice) => {
+                    for (idx, status) in &slice.step_statuses {
+                        if !last_steps.iter().any(|(i, s)| i == idx && s == status) {
+                            tx.send(ws::text(LogDown::Step { idx: u32::try_from(*idx).unwrap_or(0), status: status.clone() }.text())).await?;
+                        }
+                    }
+                    last_steps = slice.step_statuses;
+                    if slice.bytes.len() > sent_bytes {
+                        for chunk in slice.bytes.get(sent_bytes..).unwrap_or_default().chunks(64 * 1024) {
+                            tx.send(ws::binary(Bytes::copy_from_slice(chunk))).await?;
+                        }
+                        sent_bytes = slice.bytes.len();
+                    }
+                    if !slice.in_progress {
+                        tx.send(ws::text(LogDown::End.text())).await?;
+                        tx.close(None).await.ok();
+                        return Ok(());
+                    }
+                }
+                Err((_, msg)) => {
+                    tx.send(ws::binary(format!("\r\n[kiln] {msg}\r\n").into_bytes())).await?;
+                    tx.send(ws::text(LogDown::End.text())).await?;
+                    tx.close(None).await.ok();
+                    return Ok(());
+                }
+            }
+            let drain_since = |cursor: &mut u64| -> bool {
+                let frames = match fd.since(*cursor) {
+                    Since::Frames(f) => f,
+                    Since::Gap => fd.kept(),
+                };
+                let mut hit = false;
+                for f in frames {
+                    *cursor = f.seq;
+                    if f.text.contains(&job) {
+                        hit = true;
+                    }
+                }
+                hit
+            };
+            let mut touched = drain_since(&mut cursor);
+            while !touched {
+                futures::select_biased! {
+                    () = woke.woken().fuse() => {
+                        touched |= drain_since(&mut cursor);
+                    }
+                    msg = rx_ws.next().fuse() => {
+                        if hub.unread_only(sock, &mut tx, ui::came(msg), |r| LogDown::Refused(r).text()).await? {
+                            return Ok(());
+                        }
+                    }
+                }
+            }
+        }
+    }
     let live = hub.logs.is_live(&job);
     let mut rx = live.then(|| hub.logs.subscribe(&job));
     let backlog = hub.logs.read(&job, step).await;

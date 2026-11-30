@@ -594,7 +594,7 @@ async fn waiting_legs(hub: &Hub, repo: Option<&str>) -> anyhow::Result<Vec<(Stri
 /// The board (W15-R09): every environment of every repository `caller` may read runs of, each
 /// with its latest deployment and the legs waiting to deploy there (for a review, a wait timer,
 /// a window, a promotion, a gate or their turn), newest run first.
-async fn board(hub: &Hub, caller: Option<&Caller>) -> Result<Response, Fail> {
+async fn board(hub: &std::sync::Arc<Hub>, caller: Option<&Caller>) -> Result<Response, Fail> {
     let may = match caller {
         Some(c) => crate::authz::gate::readable(hub, c, "runs.read").await,
         None => None,
@@ -604,25 +604,42 @@ async fn board(hub: &Hub, caller: Option<&Caller>) -> Result<Response, Fail> {
     let mut rows = Vec::new();
     for repo in &repos {
         let all = defs(hub, repo).await.map_err(internal)?;
-        if all.is_empty() {
-            continue;
-        }
-        let mut last = latest(hub, repo).await.map_err(internal)?;
-        for (key, d) in &all {
-            let mut v = env_json(d, last.remove(key));
-            let waiting: Vec<&Value> = waits.iter().filter(|(r, e, _)| *r == repo.id && e == key).map(|(_, _, w)| w).collect();
-            if let Some(o) = v.as_object_mut() {
-                o.insert("repo".into(), json!(repo.name));
-                o.insert("waiting".into(), json!(waiting));
+        let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+        if !all.is_empty() {
+            let mut last = latest(hub, repo).await.map_err(internal)?;
+            for (key, d) in &all {
+                seen.insert(key.clone());
+                let mut v = env_json(d, last.remove(key));
+                let waiting: Vec<&Value> = waits.iter().filter(|(r, e, _)| *r == repo.id && e == key).map(|(_, _, w)| w).collect();
+                if let Some(o) = v.as_object_mut() {
+                    o.insert("repo".into(), json!(repo.name));
+                    o.insert("waiting".into(), json!(waiting));
+                }
+                rows.push(v);
             }
-            rows.push(v);
+        }
+        // AD-4: include normalized external-provider environments (1-call list, zero N+1!).
+        for mut env in super::providers::environments(hub, repo).await {
+            let key = env.get("name").and_then(Value::as_str).unwrap_or_default().to_ascii_lowercase();
+            if key.is_empty() || seen.contains(&key) {
+                continue;
+            }
+            seen.insert(key.clone());
+            let waiting: Vec<&Value> = waits.iter().filter(|(r, e, _)| *r == repo.id && e == &key).map(|(_, _, w)| w).collect();
+            if let Some(o) = env.as_object_mut() {
+                o.entry("repo").or_insert_with(|| json!(repo.name));
+                if !waiting.is_empty() {
+                    o.insert("waiting".into(), json!(waiting));
+                }
+            }
+            rows.push(env);
         }
     }
     Ok(srv::json(StatusCode::OK, &json!({ "environments": rows })))
 }
 
 /// `/api/ci/environments[/:name[/deployments]]?repo=`.
-pub async fn route(hub: &Hub, method: &Method, tail: &[&str], q: &HashMap<String, String>, body: Value, caller: Option<&Caller>) -> Result<Response, Fail> {
+pub async fn route(hub: &std::sync::Arc<Hub>, method: &Method, tail: &[&str], q: &HashMap<String, String>, body: Value, caller: Option<&Caller>) -> Result<Response, Fail> {
     if (method, tail) == (&Method::GET, &["board"][..]) {
         return board(hub, caller).await;
     }
@@ -633,23 +650,50 @@ pub async fn route(hub: &Hub, method: &Method, tail: &[&str], q: &HashMap<String
         (&Method::GET, []) => {
             let all = defs(hub, &repo).await.map_err(internal)?;
             let mut last = latest(hub, &repo).await.map_err(internal)?;
-            let mut list: Vec<Value> = all.iter().map(|(k, d)| env_json(d, last.remove(k))).collect();
-            // The repository's environments on its other CI providers (docs/ci.md W23-R01, R05).
-            list.extend(super::providers::environments(hub, &repo).await);
+            let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+            let mut list: Vec<Value> = all
+                .iter()
+                .map(|(k, d)| {
+                    seen.insert(k.clone());
+                    let mut v = env_json(d, last.remove(k));
+                    if let Some(o) = v.as_object_mut() {
+                        o.insert("repo".into(), json!(repo.name));
+                    }
+                    v
+                })
+                .collect();
+            // The repository's environments on its other CI providers (docs/ci.md W23-R01, AD-4).
+            for env in super::providers::environments(hub, &repo).await {
+                let key = env.get("name").and_then(Value::as_str).unwrap_or_default().to_ascii_lowercase();
+                if key.is_empty() || !seen.insert(key) {
+                    continue;
+                }
+                list.push(env);
+            }
             Ok(srv::json(StatusCode::OK, &json!({ "repo": repo.name, "environments": list })))
         }
         (&Method::GET, [name]) => {
             let key = name.to_ascii_lowercase();
-            let d = defs(hub, &repo).await.map_err(internal)?.remove(&key).ok_or_else(|| (StatusCode::NOT_FOUND, format!("no environment `{name}`")))?;
-            let last = latest(hub, &repo).await.map_err(internal)?.remove(&key);
-            let mut v = env_json(&d, last);
-            // What waits to deploy there (W15-R08).
             let waits: Vec<Value> = waiting_legs(hub, Some(&repo.id)).await.map_err(internal)?.into_iter().filter(|(_, e, _)| *e == key).map(|(_, _, w)| w).collect();
-            if let Some(o) = v.as_object_mut() {
-                o.insert("repo".into(), json!(repo.name));
-                o.insert("waiting".into(), json!(waits));
+            if let Some(d) = defs(hub, &repo).await.map_err(internal)?.remove(&key) {
+                let last = latest(hub, &repo).await.map_err(internal)?.remove(&key);
+                let mut v = env_json(&d, last);
+                if let Some(o) = v.as_object_mut() {
+                    o.insert("repo".into(), json!(repo.name));
+                    o.insert("waiting".into(), json!(waits));
+                }
+                return Ok(srv::json(StatusCode::OK, &v));
             }
-            Ok(srv::json(StatusCode::OK, &v))
+            if let Some(mut v) = super::providers::environment_one(hub, &repo, name).await? {
+                if let Some(o) = v.as_object_mut() {
+                    o.entry("repo").or_insert_with(|| json!(repo.name));
+                    if !waits.is_empty() {
+                        o.insert("waiting".into(), json!(waits));
+                    }
+                }
+                return Ok(srv::json(StatusCode::OK, &v));
+            }
+            Err((StatusCode::NOT_FOUND, format!("no environment `{name}`")))
         }
         (&Method::GET, [name, "deployments"]) => deployments(hub, &repo, Some(name), q).await,
         (&Method::POST, [name, "deploy"]) => deploy(hub, &repo, name, &body, caller).await,
@@ -762,7 +806,7 @@ async fn effect(hub: &Hub, repo: &Repo, d: &EnvDef) -> (Vec<Value>, Value) {
 /// (`environment: <name>`) and a `workflow_dispatch` trigger (`workflow` when several are),
 /// dispatched with `inputs`. Its job waits for the environment's protection as any deployment's
 /// does.
-async fn deploy(hub: &Hub, repo: &Repo, name: &str, body: &Value, caller: Option<&Caller>) -> Result<Response, Fail> {
+async fn deploy(hub: &std::sync::Arc<Hub>, repo: &Repo, name: &str, body: &Value, caller: Option<&Caller>) -> Result<Response, Fail> {
     let git_ref = match body.get("ref").and_then(Value::as_str).filter(|r| !r.is_empty()) {
         Some(r) => r.to_owned(),
         None => super::events::facts(hub, repo).await.default_branch,
@@ -788,10 +832,9 @@ async fn deploy(hub: &Hub, repo: &Repo, name: &str, body: &Value, caller: Option
         many => return Err((StatusCode::CONFLICT, format!("{} deploy to {name}: say which (`workflow`)", many.join(", ")))),
     };
     let inputs = body.get("inputs").and_then(Value::as_object).cloned().unwrap_or_default();
-    // A repository whose CI is another provider's (W23-R01): that provider starts it.
-    if let Some(started) = super::providers::dispatch(hub, repo, &path, &git_ref, &Value::Object(inputs.clone())).await {
-        started?;
-    } else {
+    let target_provider = body.get("provider").and_then(Value::as_str);
+    let dispatched = super::providers::dispatch_all(hub, repo, &path, &git_ref, &Value::Object(inputs.clone()), target_provider).await?;
+    if dispatched.run_kiln {
         super::events::workflow_dispatch(hub, repo, &git_ref, &path, &inputs, ("kiln", caller.and_then(Caller::started_by), None)).await.map_err(|r| (r.status, r.message))?;
     }
     Ok(srv::json(StatusCode::ACCEPTED, &json!({ "environment": name, "workflow": path, "ref": git_ref })))
@@ -883,7 +926,7 @@ fn may_review(caller: &Caller, env: &EnvDef, actor: &str, owner: &str, teams: &[
 
 /// `POST /api/ci/runs/:id/approve` with `{ environments?, state?, comment? }`: a review of the
 /// run's waiting deployments; the dispatcher lets them go, or fails them, at once.
-pub async fn approve(hub: &Hub, run: &str, body: Value, caller: Option<&Caller>) -> Result<Response, Fail> {
+pub async fn approve(hub: &std::sync::Arc<Hub>, run: &str, body: Value, caller: Option<&Caller>) -> Result<Response, Fail> {
     let b: ApproveBody = serde_json::from_value(body).map_err(|e| bad(format!("{e}")))?;
     let approved = match b.state.as_deref().unwrap_or("approved") {
         "approved" | "approve" => true,

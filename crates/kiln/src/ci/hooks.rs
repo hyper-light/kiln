@@ -74,6 +74,11 @@ pub async fn github(hub: &Arc<Hub>, name: &str, delivery: Option<String>, body: 
         }
     }
     // Everything else: the engine's workflows at the commit GitHub's table gives.
+    // AD-4: honor per-project CI provider selection on non-push webhooks too so KilnCI never leaks
+    // runs when disabled for a project running solely on an external provider.
+    if !super::providers::kiln_runs(hub, &repo).await {
+        return Ok(());
+    }
     let f = events::facts(hub, &repo).await;
     let refs: HashMap<String, String> = hub.store.refs(repo.id.clone()).await?.into_iter().collect();
     let head = refs.get(&format!("refs/heads/{}", f.default_branch)).cloned().unwrap_or_default();
@@ -113,4 +118,56 @@ async fn first_delivery(hub: &Hub, id: &str, event: &str) -> anyhow::Result<bool
             Ok(c.execute("INSERT OR IGNORE INTO ci_deliveries (id, event, received_at) VALUES (?1, ?2, ?3)", params![id, event, now])? == 1)
         })
         .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// AD-4: non-push GitHub webhooks (`issue_comment`, `release`, etc.) must not leak KilnCI
+    /// workflow runs when the repository's per-project CI config has KilnCI disabled.
+    #[test]
+    fn ad4_non_push_webhook_respects_per_project_provider_disablement() -> anyhow::Result<()> {
+        crate::rt::block_on(async {
+            let hub = crate::hub::tests::scratch_hub().await?;
+            let repo = hub
+                .store
+                .upsert_repo(crate::store::Repo {
+                    id: "r-gha-only".into(),
+                    name: "acme/gha-only".into(),
+                    clone_url: "https://github.com/acme/gha-only.git".into(),
+                    branches: vec![],
+                    poll_seconds: 60,
+                    enabled: true,
+                    created_at: 0,
+                    last_polled_at: None,
+                    last_error: None,
+                    mode: "upstream".into(),
+                    default_branch: Some("main".into()),
+                    mirror: None,
+                })
+                .await?;
+            hub.store
+                .set_project_ci_config(crate::store::ProjectCiConfig {
+                    repo_id: repo.id.clone(),
+                    providers: vec![super::super::providers::GITHUB_ACTIONS.to_owned()],
+                    ..crate::store::ProjectCiConfig::default_for(repo.id.clone())
+                })
+                .await?;
+            // Verify `kiln_runs` is false and delivering a non-push webhook returns Ok(()) without
+            // attempting to fetch/run any KilnCI workflows.
+            assert!(!super::super::providers::kiln_runs(&hub, &repo).await);
+            let payload = serde_json::json!({
+                "action": "created",
+                "repository": { "full_name": "acme/gha-only" },
+                "issue": { "number": 1 },
+                "comment": { "body": "/test" }
+            });
+            let body = serde_json::to_vec(&payload)?;
+            github(&hub, "issue_comment", Some("deliv-gha-only-1".into()), &body).await?;
+            let count: i64 = hub.store.read(|c| Ok(c.query_row("SELECT COUNT(*) FROM runs", [], |r| r.get(0))?)).await?;
+            assert_eq!(count, 0);
+            Ok(())
+        })
+    }
 }
