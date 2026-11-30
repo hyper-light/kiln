@@ -411,10 +411,15 @@ async fn check_log(group: Weak<Group>, came: async_channel::Receiver<Checkpoint>
                 let Some(g) = group.upgrade() else { return };
                 diverged.store(true, Ordering::SeqCst);
                 match crate::rt::blocking(move || g.copy_again()).await.and_then(|r| r) {
-                    Ok(()) => tracing::info!(target: "kiln.custody", "the replica was copied again over entries that came changed"),
-                    Err(e) => tracing::error!(target: "kiln.custody", error = %format!("{e:#}"), "the replica couldn't be copied again over entries that came changed: it's copied as it starts again"),
+                    Ok(()) => {
+                        diverged.store(false, Ordering::SeqCst);
+                        tracing::info!(target: "kiln.custody", "the replica was copied again over entries that came changed");
+                    }
+                    Err(e) => {
+                        // Keep `diverged = true` on error so local reads never resume on a diverged replica.
+                        tracing::error!(target: "kiln.custody", error = %format!("{e:#}"), "the replica couldn't be copied again over entries that came changed: it's copied as it starts again");
+                    }
                 }
-                diverged.store(false, Ordering::SeqCst);
             }
             Err(Short::Before(base)) => tracing::info!(target: "kiln.custody", from = c.from, to = c.to, base, "a checkpoint of the cluster log runs over entries before this replica's: not checked"),
             Err(Short::Ahead(last)) => tracing::info!(target: "kiln.custody", from = c.from, to = c.to, last, "a checkpoint of the cluster log runs past what this replica applied in time: not checked"),

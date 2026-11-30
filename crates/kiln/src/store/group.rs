@@ -312,6 +312,18 @@ fn mark(db: &Path) -> anyhow::Result<()> {
     .with_context(|| format!("marking {}", db.display()))
 }
 
+/// Removes [`MARK`] directly on `db` when no live [`Machine`] handle is open (e.g. during
+/// recovery exhaustion after a deferred `Request::CopyAgain`) so the next boot sees
+/// `!holds_a_copy(db)` and fetches a clean database copy (W27-R08).
+fn unmark_db(db: &Path) {
+    if !db.exists() {
+        return;
+    }
+    if let Err(e) = Connection::open(db).and_then(|c| c.execute_batch(&format!("DELETE FROM {MARK}"))) {
+        tracing::error!(path = %db.display(), "a replica that isn't what the server logged couldn't be marked to be copied again: {e:#}");
+    }
+}
+
 /// The file beside `db` named with `suffix` after it (its `-wal`).
 fn beside(db: &Path, suffix: &str) -> PathBuf {
     let mut name = db.as_os_str().to_owned();
@@ -506,6 +518,12 @@ pub struct Group {
     inject_drive_failures: Arc<std::sync::atomic::AtomicU32>,
     #[cfg(test)]
     reopens: Arc<std::sync::atomic::AtomicU32>,
+    #[cfg(test)]
+    in_recovery_backoff: Arc<AtomicBool>,
+    #[cfg(test)]
+    pause_recovery_backoff: Arc<AtomicBool>,
+    #[cfg(test)]
+    deferred_copy_agains_seen: Arc<std::sync::atomic::AtomicU32>,
 }
 
 /// What opening a member of the group found wrong.
@@ -677,6 +695,18 @@ impl Group {
         let reopens = Arc::new(std::sync::atomic::AtomicU32::new(0));
         #[cfg(test)]
         let reopens2 = reopens.clone();
+        #[cfg(test)]
+        let in_recovery_backoff = Arc::new(AtomicBool::new(false));
+        #[cfg(test)]
+        let in_recovery_backoff2 = in_recovery_backoff.clone();
+        #[cfg(test)]
+        let pause_recovery_backoff = Arc::new(AtomicBool::new(false));
+        #[cfg(test)]
+        let pause_recovery_backoff2 = pause_recovery_backoff.clone();
+        #[cfg(test)]
+        let deferred_copy_agains_seen = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        #[cfg(test)]
+        let deferred_copy_agains_seen2 = deferred_copy_agains_seen.clone();
         let last_seq = seq.load(Ordering::SeqCst);
         let join = thread::Builder::new()
             .name("kiln-cluster".into())
@@ -724,6 +754,12 @@ impl Group {
                     inject_drive_failures: inject2,
                     #[cfg(test)]
                     reopens: reopens2,
+                    #[cfg(test)]
+                    in_recovery_backoff: in_recovery_backoff2,
+                    #[cfg(test)]
+                    pause_recovery_backoff: pause_recovery_backoff2,
+                    #[cfg(test)]
+                    deferred_copy_agains_seen: deferred_copy_agains_seen2,
                 };
                 d.run(ready_tx);
             })
@@ -760,6 +796,12 @@ impl Group {
             inject_drive_failures,
             #[cfg(test)]
             reopens,
+            #[cfg(test)]
+            in_recovery_backoff,
+            #[cfg(test)]
+            pause_recovery_backoff,
+            #[cfg(test)]
+            deferred_copy_agains_seen,
         })
     }
 
@@ -1218,6 +1260,12 @@ struct Driver {
     inject_drive_failures: Arc<std::sync::atomic::AtomicU32>,
     #[cfg(test)]
     reopens: Arc<std::sync::atomic::AtomicU32>,
+    #[cfg(test)]
+    in_recovery_backoff: Arc<AtomicBool>,
+    #[cfg(test)]
+    pause_recovery_backoff: Arc<AtomicBool>,
+    #[cfg(test)]
+    deferred_copy_agains_seen: Arc<std::sync::atomic::AtomicU32>,
 }
 
 impl Driver {
@@ -1307,8 +1355,10 @@ impl Driver {
     }
 
     /// Bounded fenced-replica reopen with jittered exponential backoff; returns `Err` only after
-    /// exhausting [`MAX_REOPEN_ATTEMPTS`] consecutive failures or on stop request.
-    fn recover_from_error(&mut self, err: &anyhow::Error, stopping: &mut Option<Instant>) -> Result<(), String> {
+    /// exhausting [`MAX_REOPEN_ATTEMPTS`] consecutive failures, on stop request, or if a deferred
+    /// W27-R08 `Request::CopyAgain` fails after reopen (setting `*fatal = true` and unmarking the
+    /// database so it is never reopened as healthy).
+    fn recover_from_error(&mut self, err: &anyhow::Error, stopping: &mut Option<Instant>, fatal: &mut bool) -> Result<(), String> {
         // Immediately drop the fenced replica BEFORE entering backoff so incoming `Request::Append`
         // calls remain safely buffered in `self.held` (instead of draining into a fenced replica
         // that is about to be discarded) and are proposed in exact `seq` order once reopened.
@@ -1316,12 +1366,21 @@ impl Driver {
         self.lease_confirmed_ns.store(0, Ordering::Release);
         drop(self.member.take());
         let mut deferred_binds: Vec<(Arc<crate::liveness::Shared>, u64, mpsc::SyncSender<Result<(), String>>)> = Vec::new();
+        let mut deferred_copy_agains: Vec<mpsc::SyncSender<Result<(), String>>> = Vec::new();
         let mut last_err = format!("{err:#}");
         loop {
             self.reopen_failures = self.reopen_failures.saturating_add(1);
             if self.reopen_failures > MAX_REOPEN_ATTEMPTS {
                 for (_, _, answer) in deferred_binds {
                     let _ = answer.send(Err(format!("the cluster group stopped during recovery: {last_err}")));
+                }
+                if !deferred_copy_agains.is_empty() {
+                    // W27-R08: unmark the diverged database BEFORE replying Err so next start re-copies.
+                    unmark_db(&self.reopen_ctx.db);
+                    *fatal = true;
+                    for reply in deferred_copy_agains {
+                        let _ = reply.send(Err(format!("the cluster group stopped during recovery: {last_err}")));
+                    }
                 }
                 return Err(last_err);
             }
@@ -1334,7 +1393,9 @@ impl Driver {
                 "cluster group hit transient error; backing off before fenced replica reopen"
             );
             let until = Instant::now() + delay;
-            while Instant::now() < until {
+            #[cfg(test)]
+            self.in_recovery_backoff.store(true, Ordering::Release);
+            loop {
                 while let Ok(req) = self.rx.try_recv() {
                     match req {
                         Request::Append(seq, change) => self.append(seq, change),
@@ -1348,30 +1409,83 @@ impl Driver {
                             deferred_binds.push((stream, bootstrap, answer));
                         }
                         Request::CopyAgain(reply) => {
-                            let _ = reply.send(Err("the cluster group is recovering; retry".to_owned()));
+                            deferred_copy_agains.push(reply);
+                            #[cfg(test)]
+                            self.deferred_copy_agains_seen.fetch_add(1, Ordering::Release);
                         }
                         Request::Learners(members) => self.wanted = Some(members),
                         Request::MultiVoter(enabled) => self.multi_voter = enabled,
                         Request::Stop => {
+                            #[cfg(test)]
+                            self.in_recovery_backoff.store(false, Ordering::Release);
                             *stopping = Some(Instant::now());
                             for (_, _, answer) in deferred_binds {
                                 let _ = answer.send(Err(format!("the cluster group stopped during recovery: {last_err}")));
+                            }
+                            if !deferred_copy_agains.is_empty() {
+                                unmark_db(&self.reopen_ctx.db);
+                                *fatal = true;
+                                for reply in deferred_copy_agains {
+                                    let _ = reply.send(Err(format!("the cluster group stopped during recovery: {last_err}")));
+                                }
                             }
                             return Err(last_err);
                         }
                         _ => {}
                     }
                 }
+                let paused = {
+                    #[cfg(test)]
+                    {
+                        self.pause_recovery_backoff.load(Ordering::Acquire)
+                    }
+                    #[cfg(not(test))]
+                    {
+                        false
+                    }
+                };
                 let rem = until.saturating_duration_since(Instant::now());
-                if !rem.is_zero() {
-                    thread::park_timeout(rem.min(Duration::from_millis(20)));
+                if rem.is_zero() && !paused {
+                    break;
                 }
+                thread::park_timeout(if rem.is_zero() { Duration::from_millis(5) } else { rem.min(Duration::from_millis(20)) });
             }
+            #[cfg(test)]
+            self.in_recovery_backoff.store(false, Ordering::Release);
             match self.reopen() {
                 Ok(()) => {
                     tracing::info!(attempt = self.reopen_failures, "cluster group recovered via fenced replica reopen");
                     for (stream, bootstrap, answer) in deferred_binds {
                         self.apply_bind(stream, bootstrap, answer);
+                    }
+                    if !deferred_copy_agains.is_empty() {
+                        let took = match self.replica_mut() {
+                            Ok(r) => {
+                                let res = r.machine_mut().copy_again("entries that came changed").map_err(|e| e.0.to_owned());
+                                if res.is_err() {
+                                    r.machine_mut().unmark();
+                                }
+                                res
+                            }
+                            Err(e) => {
+                                unmark_db(&self.reopen_ctx.db);
+                                Err(format!("{e:#}"))
+                            }
+                        };
+                        match took {
+                            Ok(()) => {
+                                for reply in deferred_copy_agains {
+                                    let _ = reply.send(Ok(()));
+                                }
+                            }
+                            Err(why) => {
+                                *fatal = true;
+                                for reply in deferred_copy_agains {
+                                    let _ = reply.send(Err(why.clone()));
+                                }
+                                return Err(format!("a checkpoint of the log didn't match what this replica holds, and {why}"));
+                            }
+                        }
                     }
                     return Ok(());
                 }
@@ -1505,10 +1619,13 @@ impl Driver {
                 }
                 self.leading.store(false, Ordering::Release);
                 self.lease_confirmed_ns.store(0, Ordering::Release);
-                if !fatal && stopping.is_none() && self.recover_from_error(&e, &mut stopping).is_ok() {
-                    continue;
+                let mut reason = format!("{e:#}");
+                if !fatal && stopping.is_none() {
+                    match self.recover_from_error(&e, &mut stopping, &mut fatal) {
+                        Ok(()) => continue,
+                        Err(why) => reason = why,
+                    }
                 }
-                let reason = format!("{e:#}");
                 tracing::error!(attempts = self.reopen_failures, fatal, "the cluster group stopped: {reason}");
                 self.broken = Some(reason.clone());
                 *self.stopped.lock() = Some(reason.clone());
@@ -1531,6 +1648,9 @@ impl Driver {
                             let _ = answer.send(Err(format!("the cluster group failed: {reason}")));
                         }
                         Request::CopyAgain(reply) => {
+                            if self.reopen_ctx.fetch.is_some() {
+                                unmark_db(&self.reopen_ctx.db);
+                            }
                             let _ = reply.send(Err(format!("the cluster group failed: {reason}")));
                         }
                         Request::Stop => return,
@@ -3884,6 +4004,80 @@ mod tests {
             let v: Option<String> = server.now(move |c| Ok(c.query_row("SELECT v FROM kv WHERE k = ?1", [&k], |r| r.get(0)).optional()?))?;
             assert_eq!(v.as_deref(), Some(format!("{i}").as_str()));
         }
+        Ok(())
+    }
+
+    #[test]
+    fn w27_r08_copy_again_during_recovery_backoff_executes_after_reopen_or_unmarks_on_failure() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let server = Store::open_grouped(&dir.path().join("kiln.db"), &dir.path().join("cluster"))?;
+        set(&server, "k", "v1")?;
+        server.flush_group()?;
+
+        // Part A: `copy_again()` arrives deterministically DURING `recover_from_error` backoff while
+        // fetch succeeds -> deferred across reopen, then executes cleanly on the reopened replica.
+        let fail_fetch = Arc::new(AtomicBool::new(false));
+        let fetch_count = Arc::new(AtomicU64::new(0));
+        let fetch: Fetch = {
+            let server = server.clone();
+            let fail_fetch = fail_fetch.clone();
+            let fetch_count = fetch_count.clone();
+            Arc::new(move |dest: &Path| {
+                fetch_count.fetch_add(1, Ordering::SeqCst);
+                if fail_fetch.load(Ordering::Acquire) {
+                    anyhow::bail!("simulated custody fetch outage");
+                }
+                let (s, d) = (server.clone(), dest.to_path_buf());
+                crate::rt::block_on(async move { s.copy_for_learner(d).await })
+            })
+        };
+        let replica = dir.path().join("runner-a").join("kiln.db");
+        let learner = Arc::new(Group::learner(&replica, &dir.path().join("runner-a").join("cluster"), member_of("runner-a"), fetch)?);
+        let initial_fetches = fetch_count.load(Ordering::SeqCst);
+        set(&server, "k", "v2")?;
+        server.flush_group()?;
+
+        learner.pause_recovery_backoff.store(true, Ordering::Release);
+        learner.inject_drive_failures.store(1, Ordering::Release);
+        learner.thread.unpark();
+        until("driver entered recovery backoff (Part A)", || Ok(learner.in_recovery_backoff.load(Ordering::Acquire)))?;
+
+        let t = thread::spawn({
+            let l = Arc::clone(&learner);
+            move || l.copy_again()
+        });
+        until("CopyAgain deferred inside recovery backoff (Part A)", || Ok(learner.deferred_copy_agains_seen.load(Ordering::Acquire) >= 1))?;
+        learner.pause_recovery_backoff.store(false, Ordering::Release);
+        learner.thread.unpark();
+        t.join().map_err(|_| anyhow::anyhow!("copy_again thread panicked"))??;
+
+        assert!(learner.reopens.load(Ordering::Acquire) >= 1, "expected fenced reopen before deferred copy_again");
+        assert!(fetch_count.load(Ordering::SeqCst) > initial_fetches, "deferred copy_again must execute a fresh fetch");
+        assert!(holds_a_copy(&replica), "successful deferred copy_again keeps copy marked");
+        assert!(learner.stopped().is_none(), "healthy learner stays running after successful deferred copy_again");
+
+        // Part B: `copy_again()` arrives deterministically DURING `recover_from_error` backoff while
+        // fetch fails -> unmarks database and stops permanently without re-entering recovery.
+        fail_fetch.store(true, Ordering::Release);
+        let reopens_before = learner.reopens.load(Ordering::Acquire);
+        let deferred_before = learner.deferred_copy_agains_seen.load(Ordering::Acquire);
+        learner.pause_recovery_backoff.store(true, Ordering::Release);
+        learner.inject_drive_failures.store(1, Ordering::Release);
+        learner.thread.unpark();
+        until("driver entered recovery backoff (Part B)", || Ok(learner.in_recovery_backoff.load(Ordering::Acquire)))?;
+
+        let t2 = thread::spawn({
+            let l = Arc::clone(&learner);
+            move || l.copy_again()
+        });
+        until("CopyAgain deferred inside recovery backoff (Part B)", || Ok(learner.deferred_copy_agains_seen.load(Ordering::Acquire) > deferred_before))?;
+        learner.pause_recovery_backoff.store(false, Ordering::Release);
+        learner.thread.unpark();
+        let res = t2.join().map_err(|_| anyhow::anyhow!("copy_again thread panicked"))?;
+        assert!(res.is_err(), "deferred copy_again must fail when fetch fails");
+        until("learner stops permanently after deferred copy_again failure", || Ok(learner.stopped().is_some()))?;
+        assert!(!holds_a_copy(&replica), "failed deferred copy_again must unmark the diverged replica");
+        assert_eq!(learner.reopens.load(Ordering::Acquire), reopens_before + 1, "fatal deferred copy_again must not re-enter recovery loop");
         Ok(())
     }
 }

@@ -652,7 +652,11 @@ pub fn main() -> ExitCode {
         };
     }
     let config_path = cli.config.clone().unwrap_or_else(config::default_config_path);
-    let logging_cfg = config::Config::load(&config_path).map(|c| c.logging).unwrap_or_else(|_| {
+    let loaded_cfg = config::Config::load(&config_path).ok();
+    if let Some(cfg) = &loaded_cfg {
+        kiln::store::group::set_configured_max_members(cfg.cluster.max_members);
+    }
+    let logging_cfg = loaded_cfg.map(|c| c.logging).unwrap_or_else(|| {
         let mut l = config::Logging::default();
         let _ = l.apply_env();
         l
@@ -1347,13 +1351,18 @@ fn resolve_log_dest(
     cli_log_file: Option<&std::path::Path>,
     cfg_logging: &config::Logging,
 ) -> Option<(PathBuf, kiln::log_lines::RotationConfig)> {
-    if !owns_log_file || piped_to_supervisor {
+    if !owns_log_file {
         return None;
     }
-    let path = cli_log_file
-        .filter(|p| !p.as_os_str().is_empty())
-        .map(std::path::Path::to_path_buf)
-        .or_else(|| cfg_logging.file_path())?;
+    // An explicit `--log-file` always wins (e.g. `kiln server --log-file /path/dev.log` run
+    // inside a supervised agent's terminal). `KILN_LOG_PIPED=1` suppresses `cfg.logging.file` so
+    // the supervised child itself never opens the supervisor's `kiln.log` concurrently.
+    let explicit = cli_log_file.filter(|p| !p.as_os_str().is_empty()).map(std::path::Path::to_path_buf);
+    let path = match explicit {
+        Some(p) => p,
+        None if piped_to_supervisor => return None,
+        None => cfg_logging.file_path()?,
+    };
     Some((path, cfg_logging.rotation().unwrap_or_default()))
 }
 
@@ -1413,9 +1422,13 @@ mod tests {
     #[test]
     fn resolve_log_dest_suppresses_child_file_when_piped_and_ignores_empty_cli_path() {
         let cfg = crate::config::Logging { file: Some("/var/log/kiln/kiln.log".into()), ..crate::config::Logging::default() };
-        // Supervised child with KILN_LOG_PIPED=1 must NEVER open kiln.log directly even if TOML/CLI sets it.
-        assert!(super::resolve_log_dest(true, true, Some(std::path::Path::new("/var/log/kiln/kiln.log")), &cfg).is_none());
-        // Empty CLI path falls back cleanly to configured file path (and returns None if neither is set).
+        // Supervised child with KILN_LOG_PIPED=1 suppresses `[logging] file` from TOML.
+        assert!(super::resolve_log_dest(true, true, None, &cfg).is_none());
+        assert!(super::resolve_log_dest(true, true, Some(std::path::Path::new("")), &cfg).is_none());
+        // Explicit `--log-file` inside a supervised terminal/sub-invocation is still honored.
+        let explicit = super::resolve_log_dest(true, true, Some(std::path::Path::new("/tmp/dev.log")), &cfg);
+        assert_eq!(explicit.map(|(p, _)| p), Some(std::path::PathBuf::from("/tmp/dev.log")));
+        // Empty CLI path falls back cleanly to configured file path when not piped (and returns None if neither is set).
         let got = super::resolve_log_dest(true, false, Some(std::path::Path::new("")), &cfg);
         assert_eq!(got.map(|(p, _)| p), Some(std::path::PathBuf::from("/var/log/kiln/kiln.log")));
         assert!(super::resolve_log_dest(true, false, Some(std::path::Path::new("")), &crate::config::Logging::default()).is_none());

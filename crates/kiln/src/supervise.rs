@@ -92,6 +92,18 @@ fn candidate_log_path(path: &Path) -> PathBuf {
     }
 }
 
+/// 2-slot log-file alternator (`kiln.log` <-> `kiln.candidate.log`) for consecutive Linux
+/// `Takes::InPlace` blue/green upgrades so retiring and candidate processes never share a file.
+fn next_candidate_log(primary: Option<&Path>, active: Option<&Path>) -> Option<PathBuf> {
+    let primary = primary?;
+    let alt = candidate_log_path(primary);
+    if active == Some(alt.as_path()) {
+        Some(primary.to_path_buf())
+    } else {
+        Some(alt)
+    }
+}
+
 fn configure_child_stdio(cmd: &mut std::process::Command, log_file: Option<&Path>, pipe_logs: bool) {
     if pipe_logs {
         cmd.stdout(std::process::Stdio::piped())
@@ -337,6 +349,8 @@ struct Candidate {
     cmd: ChildCmd,
     promoted: bool,
     started: Instant,
+    /// Log file slot assigned to this candidate when `!pipe_logs` (alternates `kiln.log` <-> `kiln.candidate.log`).
+    log_file: Option<PathBuf>,
 }
 
 /// Deterministic decision for a promoted blue/green candidate exit during retirement.
@@ -460,6 +474,8 @@ pub async fn run(opts: Options) -> anyhow::Result<()> {
     }
     // Terminals the last runner process handed over, for the next one.
     let mut handed: Option<crate::os::supervise::Terminals> = None;
+    // Active child's log file slot when `!pipe_logs` (alternates across consecutive InPlace upgrades).
+    let mut active_log: Option<PathBuf> = opts.log_file.clone();
     // Whether kiln on disk was a whole kiln when it last changed (its modification time then): it's judged once each time.
     let mut judged: Option<(Option<SystemTime>, bool)> = None;
 
@@ -476,8 +492,9 @@ pub async fn run(opts: Options) -> anyhow::Result<()> {
             tracing::info!(generation, pid, "supervising the child carried over from the previous binary");
             (spawn_pid_waiter(pid), control)
         } else {
+            active_log = opts.log_file.clone();
             let mut cmd = spawn_cmd(&state.current, generation, ctl_path, &[]);
-            configure_child_stdio(&mut cmd, opts.log_file.as_deref(), pipe_logs);
+            configure_child_stdio(&mut cmd, active_log.as_deref(), pipe_logs);
             if takes == Takes::Successor {
                 handover = crate::os::supervise::Handover::for_child(&mut cmd);
                 if let Some(t) = &handed
@@ -562,6 +579,7 @@ pub async fn run(opts: Options) -> anyhow::Result<()> {
                         control = c.control;
                         exited = c.exited;
                         state.current = c.cmd;
+                        active_log = c.log_file;
                         candidate_respawn = None;
                         started = c.started;
                         quick_ends = candidate_quick_ends;
@@ -614,7 +632,7 @@ pub async fn run(opts: Options) -> anyhow::Result<()> {
                 Ev::CandidateRespawn => {
                     if let Some((_, cmd)) = candidate_respawn.take() {
                         let mut spawn = spawn_cmd(&cmd, generation, ctl_path, &[]);
-                        let cand_log = (!pipe_logs).then(|| opts.log_file.as_deref().map(candidate_log_path)).flatten();
+                        let cand_log = (!pipe_logs).then(|| next_candidate_log(opts.log_file.as_deref(), active_log.as_deref())).flatten();
                         configure_child_stdio(&mut spawn, cand_log.as_deref(), pipe_logs);
                         match ChildControl::spawn(&mut spawn) {
                             Ok((mut child, fb_control)) => {
@@ -623,7 +641,7 @@ pub async fn run(opts: Options) -> anyhow::Result<()> {
                                 }
                                 let pid = child.id();
                                 tracing::info!(pid, exe = %cmd.exe.display(), "restarted promoted candidate while old runner retires");
-                                candidate = Some(Candidate { pid, control: fb_control, exited: spawn_waiter(child), cmd, promoted: true, started: Instant::now() });
+                                candidate = Some(Candidate { pid, control: fb_control, exited: spawn_waiter(child), cmd, promoted: true, started: Instant::now(), log_file: cand_log });
                             }
                             Err(e) => {
                                 tracing::error!(error = %e, exe = %cmd.exe.display(), "couldn't restart promoted candidate");
@@ -645,8 +663,9 @@ pub async fn run(opts: Options) -> anyhow::Result<()> {
                     let active_pid = control.pid().and_then(|p| u32::try_from(p).ok());
                     let req = stream.request().await;
                     let was_promoted = candidate.as_ref().is_some_and(|c| c.promoted);
+                    let cand_log = (!pipe_logs).then(|| next_candidate_log(opts.log_file.as_deref(), active_log.as_deref())).flatten();
                     let answer = match req {
-                        Ok(r) => handle(r, peer_pid, active_pid, &mut candidate, &mut state, &saved, started.elapsed() >= HEALTHY, generation, ctl_path, opts.log_file.as_deref(), pipe_logs).await,
+                        Ok(r) => handle(r, peer_pid, active_pid, &mut candidate, &mut state, &saved, started.elapsed() >= HEALTHY, generation, ctl_path, cand_log.as_deref(), pipe_logs).await,
                         Err(e) => serde_json::json!({ "ok": false, "error": format!("{e:#}") }),
                     };
                     if !was_promoted && candidate.as_ref().is_some_and(|c| c.promoted) {
@@ -952,7 +971,7 @@ async fn handle(
     active_healthy: bool,
     generation: u64,
     ctl: Option<&Path>,
-    log_file: Option<&Path>,
+    candidate_log: Option<&Path>,
     pipe_logs: bool,
 ) -> serde_json::Value {
     use serde_json::json;
@@ -977,7 +996,7 @@ async fn handle(
             }
             let cmd = ChildCmd { exe, args };
             let mut spawn = spawn_cmd(&cmd, generation, ctl, &env);
-            let cand_log = (!pipe_logs).then(|| log_file.map(candidate_log_path)).flatten();
+            let cand_log = (!pipe_logs).then(|| candidate_log.map(Path::to_path_buf)).flatten();
             configure_child_stdio(&mut spawn, cand_log.as_deref(), pipe_logs);
             match ChildControl::spawn(&mut spawn) {
                 Ok((mut child, control)) => {
@@ -986,7 +1005,7 @@ async fn handle(
                     }
                     let pid = child.id();
                     tracing::info!(pid, exe = %cmd.exe.display(), "a new build started beside the runner");
-                    *candidate = Some(Candidate { pid, control, exited: spawn_waiter(child), cmd, promoted: false, started: Instant::now() });
+                    *candidate = Some(Candidate { pid, control, exited: spawn_waiter(child), cmd, promoted: false, started: Instant::now(), log_file: cand_log });
                     json!({ "ok": true, "pid": pid })
                 }
                 Err(e) => json!({ "ok": false, "error": format!("couldn't start {}: {e}", cmd.exe.display()) }),
@@ -1337,7 +1356,17 @@ mod tests {
         assert!(pipes_child_logs(&args(&["server"])), "server supervisor always pipes child logs");
         let agent_pipes = cfg!(any(target_os = "macos", windows));
         assert_eq!(pipes_child_logs(&args(&["agent"])), agent_pipes);
-        assert_eq!(candidate_log_path(Path::new("/var/log/kiln/kiln.log")), PathBuf::from("/var/log/kiln/kiln.candidate.log"));
+        let primary = Path::new("/var/log/kiln/kiln.log");
+        let alt = PathBuf::from("/var/log/kiln/kiln.candidate.log");
+        assert_eq!(candidate_log_path(primary), alt);
         assert_eq!(candidate_log_path(Path::new("/var/log/kiln/kilnlog")), PathBuf::from("/var/log/kiln/kilnlog.candidate"));
+        // Consecutive Linux InPlace upgrades alternate kiln.log <-> kiln.candidate.log cleanly.
+        let upgrade1 = next_candidate_log(Some(primary), Some(primary));
+        assert_eq!(upgrade1.as_deref(), Some(alt.as_path()), "upgrade #1 moves candidate to kiln.candidate.log");
+        let upgrade2 = next_candidate_log(Some(primary), upgrade1.as_deref());
+        assert_eq!(upgrade2.as_deref(), Some(primary), "upgrade #2 moves candidate back to kiln.log");
+        let upgrade3 = next_candidate_log(Some(primary), upgrade2.as_deref());
+        assert_eq!(upgrade3.as_deref(), Some(alt.as_path()), "upgrade #3 alternates back to kiln.candidate.log");
+        assert_eq!(next_candidate_log(None, Some(primary)), None);
     }
 }
