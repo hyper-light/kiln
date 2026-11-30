@@ -622,7 +622,27 @@ pub async fn by_hand(hub: &Arc<Hub>, caller: &crate::authz::Caller, repo: &Repo,
         Some(r) => r,
         None => facts(hub, repo).await.default_branch,
     };
+    let explicit_sha = if let Some(s) = text("sha") {
+        if s.len() != 40 || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err((http::StatusCode::BAD_REQUEST, "`sha` is a commit's 40 hex digits".to_owned()));
+        }
+        Some(s)
+    } else {
+        None
+    };
     let target_provider = text("provider");
+    let selected = super::providers::chosen(hub, repo).await;
+    let targets = super::providers::select_dispatch_targets(&repo.name, &selected, target_provider.as_deref())?;
+    // Pre-validate local ref before calling external providers so invalid refs never trigger GHA.
+    let resolved_kiln = if targets.iter().any(|p| p == super::providers::KILN) {
+        let (full_ref, mut sha) = named_ref(hub, repo, &git_ref).await.map_err(|r| (r.status, r.message))?;
+        if let Some(s) = explicit_sha.as_ref() {
+            sha = s.clone();
+        }
+        Some((full_ref, sha))
+    } else {
+        None
+    };
     let dispatched = super::providers::dispatch_all(hub, repo, &which, &git_ref, &Value::Object(inputs.clone()), target_provider.as_deref()).await?;
     let ext_json: Vec<Value> = dispatched.external_runs.iter().map(|(p, rid)| serde_json::json!({ "provider": p, "run_id": rid })).collect();
     if !dispatched.run_kiln {
@@ -637,13 +657,16 @@ pub async fn by_hand(hub: &Arc<Hub>, caller: &crate::authz::Caller, repo: &Repo,
         }
         return Ok(out);
     }
-    let (full_ref, mut sha) = named_ref(hub, repo, &git_ref).await.map_err(|r| (r.status, r.message))?;
-    if let Some(s) = text("sha") {
-        if s.len() != 40 || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return Err((http::StatusCode::BAD_REQUEST, "`sha` is a commit's 40 hex digits".to_owned()));
+    let (full_ref, sha) = match resolved_kiln {
+        Some(pair) => pair,
+        None => {
+            let (full_ref, mut sha) = named_ref(hub, repo, &git_ref).await.map_err(|r| (r.status, r.message))?;
+            if let Some(s) = explicit_sha {
+                sha = s;
+            }
+            (full_ref, sha)
         }
-        sha = s;
-    }
+    };
     dispatch_with(hub, repo, (full_ref, sha.clone()), (&which, &jobs), &inputs, (&caller.name, caller.started_by(), caller.agent.as_deref()), false).await.map_err(|r| (r.status, r.message))?;
     let mut out = serde_json::json!({ "dispatched": true, "ref": git_ref, "sha": sha });
     if !ext_json.is_empty()

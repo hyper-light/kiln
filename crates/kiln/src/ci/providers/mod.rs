@@ -78,10 +78,16 @@ pub async fn chosen(hub: &Hub, repo: &Repo) -> Vec<String> {
 
 /// The providers a repository may have: KilnCI always, and its host's CI where kiln reaches it
 /// (strictly per-project: GitHub Actions unlocks for BOTH GitHub App installations AND per-project
-/// PAT/OAuth credentials, with zero global per-runner gate).
+/// repo PAT secrets / server token file, with zero global per-runner gate).
 pub async fn available(hub: &Hub, repo: &Repo) -> Vec<&'static str> {
+    available_for(hub, repo, None).await
+}
+
+/// Like [`available`], additionally checking whether the authenticated caller `actor` holds their
+/// OWN personal GitHub OAuth token (never another user's!).
+pub async fn available_for(hub: &Hub, repo: &Repo, actor: Option<&str>) -> Vec<&'static str> {
     let mut out = vec![KILN];
-    if github_actions::is_available(hub, repo).await {
+    if github_actions::is_available_for(hub, repo, actor).await {
         out.push(GITHUB_ACTIONS);
     }
     if crate::githost::gitlab::for_repo(hub, repo).await.is_some() {
@@ -91,6 +97,11 @@ pub async fn available(hub: &Hub, repo: &Repo) -> Vec<&'static str> {
         out.push(BITBUCKET_PIPELINES);
     }
     out
+}
+
+/// Evicts any process-wide provider caches (poll ETags and rate-limit state) scoped to `repo_id`.
+pub(crate) fn evict_repo_caches(repo_id: &str) {
+    github_actions::evict_repo_caches(repo_id);
 }
 
 /// Whether KilnCI runs a repository's workflows.
@@ -752,43 +763,99 @@ async fn sync_one(hub: &Arc<Hub>, repo: &Repo, provider: &str) -> anyhow::Result
     }
 }
 
-/// Rejects plaintext secret fields inside `credential_binding` so P2P-replicated `project_ci_config`
-/// holds ONLY non-secret references (secret names, user ids, installation ids — never raw tokens).
-pub(crate) fn reject_raw_secret_fields(v: &Value) -> Result<(), Fail> {
-    const FORBIDDEN: &[&str] = &["token", "pat", "password", "secret_value", "private_key", "access_token", "api_key", "client_secret", "bearer"];
-    match v {
-        Value::Object(map) => {
-            for (k, child) in map {
-                let low = k.to_ascii_lowercase();
-                if FORBIDDEN.contains(&low.as_str()) {
-                    return Err((
-                        StatusCode::BAD_REQUEST,
-                        format!("`credential_binding` must reference a secret by name (`secret`), never store raw `{k}`"),
-                    ));
+/// Validates `credential_binding` so P2P-replicated `project_ci_config` holds ONLY safe,
+/// non-secret, repo-scoped references (no raw tokens/passwords, no repo-controlled `api_url` /
+/// `web_url` SSRF overrides, and no cross-user OAuth `user` impersonation fields).
+pub(crate) fn validate_credential_binding(v: &Value) -> Result<(), Fail> {
+    const FORBIDDEN_SECRETS: &[&str] = &["token", "pat", "password", "secret_value", "private_key", "access_token", "api_key", "client_secret", "bearer"];
+    const FORBIDDEN_URLS: &[&str] = &["api_url", "web_url", "base_url", "endpoint", "url", "host"];
+    const FORBIDDEN_USERS: &[&str] = &["user", "user_id", "actor", "oauth_user"];
+
+    fn walk(v: &Value) -> Result<(), Fail> {
+        match v {
+            Value::Object(map) => {
+                for (k, child) in map {
+                    let low = k.to_ascii_lowercase();
+                    if FORBIDDEN_SECRETS.contains(&low.as_str()) {
+                        return Err((
+                            StatusCode::BAD_REQUEST,
+                            format!("`credential_binding` must reference a secret by name (`secret`), never store raw `{k}`"),
+                        ));
+                    }
+                    if FORBIDDEN_URLS.contains(&low.as_str()) {
+                        return Err((
+                            StatusCode::BAD_REQUEST,
+                            format!("`credential_binding` must not override server host/URL (`{k}` is forbidden)"),
+                        ));
+                    }
+                    if FORBIDDEN_USERS.contains(&low.as_str()) {
+                        return Err((
+                            StatusCode::BAD_REQUEST,
+                            format!("`credential_binding` must not bind another user's OAuth identity (`{k}` is forbidden)"),
+                        ));
+                    }
+                    walk(child)?;
                 }
-                reject_raw_secret_fields(child)?;
+                Ok(())
             }
-            Ok(())
-        }
-        Value::Array(items) => {
-            for item in items {
-                reject_raw_secret_fields(item)?;
+            Value::Array(items) => {
+                for item in items {
+                    walk(item)?;
+                }
+                Ok(())
             }
-            Ok(())
+            _ => Ok(()),
         }
-        _ => Ok(()),
     }
+
+    let Some(root) = v.as_object() else {
+        return Err((StatusCode::BAD_REQUEST, "`credential_binding` must be a JSON object".into()));
+    };
+    walk(v)?;
+    if let Some(gh) = root.get("github") {
+        let Some(gh_obj) = gh.as_object() else {
+            return Err((StatusCode::BAD_REQUEST, "`credential_binding.github` must be a JSON object".into()));
+        };
+        for (k, val) in gh_obj {
+            match k.as_str() {
+                "kind" => {
+                    let Some(s) = val.as_str() else {
+                        return Err((StatusCode::BAD_REQUEST, "`credential_binding.github.kind` must be a string".into()));
+                    };
+                    if !matches!(s, "auto" | "app" | "pat" | "oauth") {
+                        return Err((StatusCode::BAD_REQUEST, "`credential_binding.github.kind`: expected `auto`, `app`, `pat`, or `oauth`".into()));
+                    }
+                }
+                "secret" => {
+                    let Some(s) = val.as_str() else {
+                        return Err((StatusCode::BAD_REQUEST, "`credential_binding.github.secret` must be a string".into()));
+                    };
+                    if let Err(why) = kiln_ci::secrets::check_name(s) {
+                        return Err((StatusCode::BAD_REQUEST, format!("`credential_binding.github.secret`: {why}")));
+                    }
+                }
+                other => {
+                    return Err((StatusCode::BAD_REQUEST, format!("`credential_binding.github.{other}` is not an allowed binding field")));
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 /// `GET /api/ci/repos/:repo/providers`: what the repository's CI runs on, what it may, and its
 /// P2P-federated CI configuration (`workflow_precedence`, `cache_config`, `credential_binding`).
 pub async fn show(hub: &Hub, repo_key: &str) -> Result<Value, Fail> {
+    show_for(hub, repo_key, None).await
+}
+
+pub async fn show_for(hub: &Hub, repo_key: &str, actor: Option<&str>) -> Result<Value, Fail> {
     let repo = repo_by(hub, repo_key).await?;
     let cfg = hub.store.project_ci_config(repo.id.clone()).await.map_err(fail)?;
     Ok(json!({
         "repo": repo.name,
         "providers": cfg.providers,
-        "available": available(hub, &repo).await,
+        "available": available_for(hub, &repo, actor).await,
         "workflow_precedence": cfg.workflow_precedence,
         "cache_config": cfg.cache_config,
         "credential_binding": cfg.credential_binding,
@@ -799,6 +866,10 @@ pub async fn show(hub: &Hub, repo_key: &str) -> Result<Value, Fail> {
 
 /// `PUT /api/ci/repos/:repo/providers` `{ providers: [...], workflow_precedence?, cache_config?, credential_binding? }`.
 pub async fn set(hub: &Hub, repo_key: &str, body: &Value, by: &str) -> Result<Value, Fail> {
+    set_for(hub, repo_key, body, by, None).await
+}
+
+pub async fn set_for(hub: &Hub, repo_key: &str, body: &Value, by: &str, actor: Option<&str>) -> Result<Value, Fail> {
     let repo = repo_by(hub, repo_key).await?;
     let mut cfg: ProjectCiConfig = hub.store.project_ci_config(repo.id.clone()).await.map_err(fail)?;
     let mut asked: Vec<String> = Vec::new();
@@ -810,7 +881,7 @@ pub async fn set(hub: &Hub, repo_key: &str, body: &Value, by: &str) -> Result<Va
     if asked.is_empty() {
         return Err((StatusCode::BAD_REQUEST, format!("`providers`: at least one ({KILN}, {GITHUB_ACTIONS}, {GITLAB_CI}, {BITBUCKET_PIPELINES})")));
     }
-    let may = available(hub, &repo).await;
+    let may = available_for(hub, &repo, actor).await;
     if let Some(p) = asked.iter().find(|p| !may.contains(&p.as_str())) {
         return Err((StatusCode::UNPROCESSABLE_ENTITY, format!("{p} isn't one {} may have here: {}", repo.name, may.join(", "))));
     }
@@ -827,10 +898,7 @@ pub async fn set(hub: &Hub, repo_key: &str, body: &Value, by: &str) -> Result<Va
         cfg.cache_config = cache.clone();
     }
     if let Some(cred) = body.get("credential_binding") {
-        if !cred.is_object() {
-            return Err((StatusCode::BAD_REQUEST, "`credential_binding` must be a JSON object".into()));
-        }
-        reject_raw_secret_fields(cred)?;
+        validate_credential_binding(cred)?;
         cfg.credential_binding = cred.clone();
     }
     cfg.repo_id = repo.id.clone();
@@ -838,6 +906,7 @@ pub async fn set(hub: &Hub, repo_key: &str, body: &Value, by: &str) -> Result<Va
     cfg.updated_at = crate::util::now_unix();
     cfg.updated_by = by.to_owned();
     hub.store.set_project_ci_config(cfg.clone()).await.map_err(fail)?;
+    evict_repo_caches(&repo.id);
     hub.store.audit(by.to_owned(), "ci.providers.set".into(), format!("{}: {}", repo.name, asked.join(", "))).await;
     Ok(json!({
         "repo": repo.name,
@@ -927,10 +996,71 @@ mod tests {
     }
 
     #[test]
-    fn ad4_credential_binding_rejects_plaintext_secrets() {
-        assert!(reject_raw_secret_fields(&json!({ "github": { "secret": "GITHUB_PAT", "user": "ada" } })).is_ok());
-        assert!(reject_raw_secret_fields(&json!({ "github": { "token": "ghp_secret" } })).is_err());
-        assert!(reject_raw_secret_fields(&json!({ "nested": [{ "pat": "ghp_secret" }] })).is_err());
+    fn ad4_credential_binding_rejects_url_overrides_and_user_impersonation() {
+        // Safe repo-scoped secret reference + kind passes.
+        assert!(validate_credential_binding(&json!({})).is_ok());
+        assert!(validate_credential_binding(&json!({ "github": { "kind": "pat", "secret": "GH_PAT" } })).is_ok());
+        // Raw secret keys are rejected with 400.
+        assert_eq!(validate_credential_binding(&json!({ "github": { "token": "ghp_secret" } })).map_err(|(s, _)| s), Err(StatusCode::BAD_REQUEST));
+        assert_eq!(validate_credential_binding(&json!({ "nested": [{ "pat": "ghp_secret" }] })).map_err(|(s, _)| s), Err(StatusCode::BAD_REQUEST));
+        // SSRF URL overrides are rejected with 400.
+        assert_eq!(
+            validate_credential_binding(&json!({ "github": { "api_url": "http://169.254.169.254/latest" } })).map_err(|(s, _)| s),
+            Err(StatusCode::BAD_REQUEST)
+        );
+        assert_eq!(
+            validate_credential_binding(&json!({ "github": { "web_url": "https://evil.example" } })).map_err(|(s, _)| s),
+            Err(StatusCode::BAD_REQUEST)
+        );
+        // Cross-user OAuth impersonation field is rejected with 400.
+        assert_eq!(
+            validate_credential_binding(&json!({ "github": { "user": "admin" } })).map_err(|(s, _)| s),
+            Err(StatusCode::BAD_REQUEST)
+        );
+        // Unknown github binding key or invalid secret name is rejected with 400.
+        assert_eq!(
+            validate_credential_binding(&json!({ "github": { "secret": "GITHUB_FORBIDDEN" } })).map_err(|(s, _)| s),
+            Err(StatusCode::BAD_REQUEST)
+        );
+    }
+
+    /// AD-4 regression (Blocker #3 + #1a): `GET -> PUT /api/ci/repos/:repo/providers` always
+    /// round-trips cleanly with canonical `workflow_precedence` (`"both"`), AND rejects `api_url`
+    /// override with 400 Bad Request through `providers::set`.
+    #[test]
+    fn ad4_providers_show_to_set_round_trip_preserves_canonical_precedence() -> anyhow::Result<()> {
+        crate::rt::block_on(async {
+            let hub = crate::hub::tests::scratch_hub().await?;
+            let repo = hub
+                .store
+                .upsert_repo(Repo {
+                    id: "r-rtrip".into(),
+                    name: "acme/rtrip".into(),
+                    clone_url: "https://github.com/acme/rtrip.git".into(),
+                    branches: vec![],
+                    poll_seconds: 60,
+                    enabled: true,
+                    created_at: 0,
+                    last_polled_at: None,
+                    last_error: None,
+                    mode: "upstream".into(),
+                    default_branch: None,
+                    mirror: None,
+                })
+                .await?;
+            let shown = show(&hub, &repo.name).await.map_err(|(s, m)| anyhow::anyhow!("{s}: {m}"))?;
+            assert_eq!(shown.get("workflow_precedence"), Some(&json!("both")));
+            // Round-trip GET payload directly back into PUT `set`.
+            let saved = set(&hub, &repo.name, &shown, "admin").await.map_err(|(s, m)| anyhow::anyhow!("{s}: {m}"))?;
+            assert_eq!(saved.get("workflow_precedence"), Some(&json!("both")));
+
+            // Verify `providers::set` rejects `api_url` and `user` with 400 Bad Request.
+            let bad_url = set(&hub, &repo.name, &json!({ "providers": ["kiln"], "credential_binding": { "github": { "api_url": "http://127.0.0.1:8080" } } }), "admin").await;
+            assert!(matches!(bad_url, Err((StatusCode::BAD_REQUEST, _))), "api_url override must return 400: {bad_url:?}");
+            let bad_user = set(&hub, &repo.name, &json!({ "providers": ["kiln"], "credential_binding": { "github": { "user": "admin" } } }), "admin").await;
+            assert!(matches!(bad_user, Err((StatusCode::BAD_REQUEST, _))), "user override must return 400: {bad_user:?}");
+            Ok(())
+        })
     }
 
     #[test]

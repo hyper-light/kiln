@@ -44,16 +44,51 @@ use crate::store::Repo;
 /// Actor token resolver for user-scoped calls such as pending deployment approvals.
 pub type ActorTokens = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
 
-enum AuthSource {
-    Hub { hub: Arc<Hub>, repo: Repo },
-    Static { token: String, actors: Option<ActorTokens> },
+/// Which credential actually authenticated a GitHub API request (AD-4 security: prevents false
+/// `"as": "person"` reporting when falling back to App or PAT credentials).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TokenSource {
+    Person,
+    App,
+    Pat,
 }
 
-#[derive(Default)]
+impl TokenSource {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Person => "person",
+            Self::App => "app",
+            Self::Pat => "pat",
+        }
+    }
+}
+
+enum AuthSource {
+    Hub { hub: Arc<Hub>, repo: Repo },
+    Static { token: String, source: TokenSource, actors: Option<ActorTokens> },
+}
+
+#[derive(Default, Clone)]
 struct RateState {
     remaining: Option<u32>,
     reset_unix: Option<u64>,
     backoff_until_ms: u64,
+    last_touched_ms: u64,
+}
+
+const MAX_RATE_BUCKETS: usize = 512;
+const MAX_POLL_ETAGS: usize = 4096;
+const MAX_REDIRECT_HOPS: usize = 3;
+
+fn rate_buckets() -> &'static Mutex<HashMap<String, RateState>> {
+    static C: OnceLock<Mutex<HashMap<String, RateState>>> = OnceLock::new();
+    C.get_or_init(Default::default)
+}
+
+#[derive(Clone, Copy)]
+enum Endpoint<'a> {
+    Path(&'a str),
+    Cursor(&'a str),
 }
 
 struct ApiReply {
@@ -69,30 +104,53 @@ pub struct GitHubActionsProvider {
     api: String,
     web: String,
     auth: AuthSource,
-    rate: Mutex<RateState>,
+    reach: crate::http::io::Reach,
+    rate_key: String,
 }
 
 impl GitHubActionsProvider {
     /// Builds a provider bound to a kiln [`Hub`] and project [`Repo`], resolving GitHub App,
-    /// per-project PAT secret, `[gitops] github_token_file`, or OAuth credentials on demand.
+    /// per-project PAT secret, `[gitops] github_token_file`, or the authenticated actor's own
+    /// OAuth credential on demand, enforcing the server's SSRF [`crate::http::io::Reach`] policy.
     pub fn for_repo(hub: Arc<Hub>, repo: Repo, api: String, web: String) -> Self {
+        let api = api.trim_end_matches('/').to_owned();
+        let web = web.trim_end_matches('/').to_owned();
+        let reach = hub.cfg.ci.reach();
+        let rate_key = format!("repo:{}:{api}", repo.id);
         Self {
-            api: api.trim_end_matches('/').to_owned(),
-            web: web.trim_end_matches('/').to_owned(),
+            api,
+            web,
             auth: AuthSource::Hub { hub, repo },
-            rate: Mutex::new(RateState::default()),
+            reach,
+            rate_key,
         }
     }
 
-    /// Builds a standalone provider targeting `api` with a static bearer token (useful for direct
-    /// REST `2026-03-10` integration tests and conformance verification).
+    /// Builds a standalone provider targeting `api` with a static bearer token and strict
+    /// public-only SSRF [`crate::http::io::Reach`] policy.
     pub fn with_token(api: impl Into<String>, web: impl Into<String>, token: impl Into<String>) -> Self {
+        Self::with_token_reaching(api, web, token, TokenSource::Pat, crate::http::io::Reach::default(), "static".to_owned())
+    }
+
+    fn with_token_reaching(api: impl Into<String>, web: impl Into<String>, token: impl Into<String>, source: TokenSource, reach: crate::http::io::Reach, scope: String) -> Self {
+        let api = api.into().trim_end_matches('/').to_owned();
+        let web = web.into().trim_end_matches('/').to_owned();
+        let rate_key = format!("{scope}:{api}");
         Self {
-            api: api.into().trim_end_matches('/').to_owned(),
-            web: web.into().trim_end_matches('/').to_owned(),
-            auth: AuthSource::Static { token: token.into(), actors: None },
-            rate: Mutex::new(RateState::default()),
+            api,
+            web,
+            auth: AuthSource::Static { token: token.into(), source, actors: None },
+            reach,
+            rate_key,
         }
+    }
+
+    /// Test-only helper allowing loopback mock servers (`127.0.0.1`, `::1`, `localhost`) through
+    /// the SSRF policy.
+    #[cfg(test)]
+    pub fn allow_loopback_for_test(mut self) -> Self {
+        self.reach.allow.extend(["127.0.0.1".to_owned(), "::1".to_owned(), "localhost".to_owned()]);
+        self
     }
 
     /// Attaches a per-actor token lookup (e.g. user OAuth/PAT tokens for deployment approvals).
@@ -111,20 +169,20 @@ impl GitHubActionsProvider {
         Self::now_ms() / 1000
     }
 
-    /// Resolves a bearer token for `repo` with optional GitHub App `perms` and optional signed-in
-    /// `actor` (whose OAuth/PAT token is preferred when acting on their behalf).
-    async fn resolve_token(&self, repo: &str, perms: &[(&str, &str)], actor: Option<&str>, required_scope: &str) -> Result<String, Refusal> {
+    /// Resolves a bearer token and its [`TokenSource`] for `repo` with optional GitHub App `perms`
+    /// and optional authenticated `actor` (whose OWN personal OAuth token is used when present).
+    async fn resolve_token(&self, repo: &str, perms: &[(&str, &str)], actor: Option<&str>, required_scope: &str) -> Result<(String, TokenSource), Refusal> {
         match &self.auth {
-            AuthSource::Static { token, actors } => {
+            AuthSource::Static { token, source, actors } => {
                 if let (Some(a), Some(lookup)) = (actor, actors.as_ref())
                     && let Some(t) = lookup(a)
                 {
-                    return Ok(t);
+                    return Ok((t, TokenSource::Person));
                 }
                 if token.trim().is_empty() {
                     return Err(Refusal::PermissionDenied { scope: required_scope.to_owned() });
                 }
-                Ok(token.clone())
+                Ok((token.clone(), *source))
             }
             AuthSource::Hub { hub, repo: r } => resolve_hub_token(hub, r, repo, &self.web, perms, actor, required_scope).await,
         }
@@ -133,7 +191,8 @@ impl GitHubActionsProvider {
     fn check_rate_limit(&self, conditional: bool) -> Result<(), Refusal> {
         let now_ms = Self::now_ms();
         let now_s = now_ms / 1000;
-        let g = self.rate.lock();
+        let buckets = rate_buckets().lock();
+        let Some(g) = buckets.get(&self.rate_key) else { return Ok(()) };
         if g.backoff_until_ms > now_ms {
             return Err(Refusal::RateLimited { retry_after_ms: g.backoff_until_ms.saturating_sub(now_ms).max(1) });
         }
@@ -152,7 +211,12 @@ impl GitHubActionsProvider {
         let reset = resp.header("x-ratelimit-reset").and_then(|v| v.trim().parse::<u64>().ok());
         let retry_after = resp.header("retry-after").and_then(|v| v.trim().parse::<u64>().ok());
         let now_ms = Self::now_ms();
-        let mut g = self.rate.lock();
+        let mut buckets = rate_buckets().lock();
+        if !buckets.contains_key(&self.rate_key) && buckets.len() >= MAX_RATE_BUCKETS {
+            evict_oldest_rate(&mut buckets);
+        }
+        let g = buckets.entry(self.rate_key.clone()).or_default();
+        g.last_touched_ms = now_ms;
         if let Some(rem) = remaining {
             g.remaining = Some(rem);
         }
@@ -168,14 +232,37 @@ impl GitHubActionsProvider {
         (remaining, reset, retry_after)
     }
 
-    fn full_url(&self, path_or_cursor: &str) -> Result<String, Refusal> {
-        if path_or_cursor.starts_with("http://") || path_or_cursor.starts_with("https://") {
-            if !same_origin(&self.api, path_or_cursor) {
-                return Err(Refusal::Invalid { what: "pagination cursor", why: "cursor URL must match configured GitHub API origin".into() });
+    fn record_backoff(&self, retry_after_ms: u64) {
+        let now_ms = Self::now_ms();
+        let until = now_ms.saturating_add(retry_after_ms);
+        let mut buckets = rate_buckets().lock();
+        if !buckets.contains_key(&self.rate_key) && buckets.len() >= MAX_RATE_BUCKETS {
+            evict_oldest_rate(&mut buckets);
+        }
+        let g = buckets.entry(self.rate_key.clone()).or_default();
+        g.last_touched_ms = now_ms;
+        if until > g.backoff_until_ms {
+            g.backoff_until_ms = until;
+        }
+    }
+
+    fn full_url(&self, ep: Endpoint<'_>) -> Result<String, Refusal> {
+        match ep {
+            Endpoint::Cursor(cursor) => {
+                if !(cursor.starts_with("https://") || cursor.starts_with("http://")) || !same_origin(&self.api, cursor) {
+                    return Err(Refusal::Invalid { what: "pagination cursor", why: "cursor URL must be an absolute URL matching the configured GitHub API origin".into() });
+                }
+                if cursor.parse::<http::Uri>().ok().and_then(|u| u.authority().cloned()).is_some_and(|a| a.as_str().contains('@')) {
+                    return Err(Refusal::Invalid { what: "pagination cursor", why: "credentials in cursor URL are forbidden".into() });
+                }
+                Ok(cursor.to_owned())
             }
-            Ok(path_or_cursor.to_owned())
-        } else {
-            Ok(format!("{}{path_or_cursor}", self.api))
+            Endpoint::Path(path) => {
+                if !path.starts_with('/') || path.starts_with("//") {
+                    return Err(Refusal::Invalid { what: "path", why: "relative API path must start with a single `/`".into() });
+                }
+                Ok(format!("{}{path}", self.api))
+            }
         }
     }
 
@@ -184,7 +271,7 @@ impl GitHubActionsProvider {
         &self,
         repo: &str,
         method: Method,
-        path_or_cursor: &str,
+        ep: Endpoint<'_>,
         perms: &[(&str, &str)],
         actor: Option<&str>,
         body: Option<&Value>,
@@ -193,11 +280,12 @@ impl GitHubActionsProvider {
     ) -> Result<ApiReply, Refusal> {
         let etag_in = if_none_match.as_deref().filter(|t| !t.is_empty());
         self.check_rate_limit(etag_in.is_some())?;
-        let token = self.resolve_token(repo, perms, actor, required_scope).await?;
-        let url = self.full_url(path_or_cursor)?;
+        let (token, _) = self.resolve_token(repo, perms, actor, required_scope).await?;
+        let url = self.full_url(ep)?;
         let client = crate::http::client::github().map_err(|e| Refusal::Unavailable(format!("{e:#}")))?;
         let mut req = client
             .request(method, &url)
+            .reaching(&self.reach)
             .bearer(&token)
             .header("Accept", "application/vnd.github+json")
             .header("X-GitHub-Api-Version", API_VERSION)
@@ -233,11 +321,7 @@ impl GitHubActionsProvider {
                 .or_else(|| reset.map(|r| r.saturating_sub(now_s).saturating_mul(1000)))
                 .unwrap_or(60_000)
                 .max(1000);
-            let until = Self::now_ms().saturating_add(retry_after_ms);
-            let mut g = self.rate.lock();
-            if until > g.backoff_until_ms {
-                g.backoff_until_ms = until;
-            }
+            self.record_backoff(retry_after_ms);
             return Err(Refusal::RateLimited { retry_after_ms });
         }
         Ok(ApiReply { status, body: parsed, etag, next_cursor, accepted_perms })
@@ -263,15 +347,17 @@ impl GitHubActionsProvider {
     }
 
     /// Sends an authenticated GET to a GitHub download endpoint (artifact zip or job logs),
-    /// follows a validated `302` redirect while stripping `Authorization`, and returns the
-    /// streaming HTTP response without buffering the body in RAM.
+    /// follows up to 3 validated HTTPS redirects while stripping `Authorization`/`Cookie` and
+    /// enforcing SSRF [`crate::http::io::Reach`], and returns the streaming HTTP response without
+    /// buffering the body in RAM.
     async fn open_redirected_stream(&self, repo: &str, path: &str, required_scope: &str) -> Result<HttpResponse, Refusal> {
         self.check_rate_limit(false)?;
-        let token = self.resolve_token(repo, &[("actions", "read"), ("metadata", "read")], None, required_scope).await?;
-        let url = self.full_url(path)?;
+        let (token, _) = self.resolve_token(repo, &[("actions", "read"), ("metadata", "read")], None, required_scope).await?;
+        let url = self.full_url(Endpoint::Path(path))?;
         let client = crate::http::client::github().map_err(|e| Refusal::Unavailable(format!("{e:#}")))?;
-        let resp = client
+        let mut resp = client
             .request(Method::Get, &url)
+            .reaching(&self.reach)
             .bearer(&token)
             .header("Accept", "application/vnd.github+json")
             .header("X-GitHub-Api-Version", API_VERSION)
@@ -289,30 +375,40 @@ impl GitHubActionsProvider {
                 .or_else(|| reset.map(|r| r.saturating_sub(now_s).saturating_mul(1000)))
                 .unwrap_or(60_000)
                 .max(1000);
+            self.record_backoff(retry_after_ms);
             return Err(Refusal::RateLimited { retry_after_ms });
         }
         if matches!(status, 301 | 302 | 303 | 307 | 308) {
-            let location = resp
-                .header("location")
-                .map(str::to_owned)
-                .ok_or_else(|| Refusal::Unavailable("GitHub redirect response missing Location header".into()))?;
-            let safe_target = validate_redirect_url(&self.api, &location)?;
-            // Explicitly omit Authorization and Cookie headers on redirected storage fetch!
-            let dl = client
-                .request(Method::Get, &safe_target)
-                .header("User-Agent", "kiln")
-                .timeout(Duration::from_secs(120))
-                .send()
-                .await
-                .map_err(|e| Refusal::Unavailable(format!("redirected download: {e:#}")))?;
-            let dl_status = dl.status();
-            if dl_status == 404 || dl_status == 410 {
-                return Err(Refusal::NotFound { what: format!("download expired or missing ({dl_status})") });
+            for hop in 0..MAX_REDIRECT_HOPS {
+                let location = resp
+                    .header("location")
+                    .map(str::to_owned)
+                    .ok_or_else(|| Refusal::Unavailable("GitHub redirect response missing Location header".into()))?;
+                let safe_target = validate_redirect_url(&self.api, &location)?;
+                // Explicitly omit Authorization and Cookie headers on every redirected storage hop!
+                resp = client
+                    .request(Method::Get, &safe_target)
+                    .reaching(&self.reach)
+                    .header("User-Agent", "kiln")
+                    .timeout(Duration::from_secs(120))
+                    .send()
+                    .await
+                    .map_err(|e| Refusal::Unavailable(format!("redirected download: {e:#}")))?;
+                let dl_status = resp.status();
+                if matches!(dl_status, 301 | 302 | 303 | 307 | 308) {
+                    if hop + 1 == MAX_REDIRECT_HOPS {
+                        return Err(Refusal::Unavailable("redirected download exceeded maximum redirect hops".into()));
+                    }
+                    continue;
+                }
+                if dl_status == 404 || dl_status == 410 {
+                    return Err(Refusal::NotFound { what: format!("download expired or missing ({dl_status})") });
+                }
+                if !resp.is_success() {
+                    return Err(Refusal::Unavailable(format!("redirected download answered {dl_status}")));
+                }
+                return Ok(resp);
             }
-            if !dl.is_success() {
-                return Err(Refusal::Unavailable(format!("redirected download answered {dl_status}")));
-            }
-            return Ok(dl);
         }
         if status == 200 {
             return Ok(resp);
@@ -324,11 +420,12 @@ impl GitHubActionsProvider {
     }
 
     async fn fetch_single_job(&self, repo: &str, job_id: &str) -> Result<Job, Refusal> {
+        let jid = check_numeric_id("job_id", job_id)?;
         let reply = self
             .send_json(
                 repo,
                 Method::Get,
-                &format!("/repos/{repo}/actions/jobs/{}", enc(job_id)),
+                Endpoint::Path(&format!("/repos/{repo}/actions/jobs/{jid}")),
                 &[("actions", "read"), ("metadata", "read")],
                 None,
                 None,
@@ -340,6 +437,12 @@ impl GitHubActionsProvider {
             return Err(self.map_error(&format!("job {job_id}"), &reply, "actions:read"));
         }
         Ok(parse_job(&reply.body))
+    }
+}
+
+fn evict_oldest_rate(map: &mut HashMap<String, RateState>) {
+    if let Some(oldest_key) = map.iter().min_by_key(|(_, v)| v.last_touched_ms).map(|(k, _)| k.clone()) {
+        map.remove(&oldest_key);
     }
 }
 
@@ -414,11 +517,15 @@ impl CiProvider for GitHubActionsProvider {
         Box::pin(async move {
             check_repo(repo)?;
             let limit = check_page(&page)?;
-            let path = match page.cursor.as_deref() {
-                Some(c) => c.to_owned(),
-                None => format!("/repos/{repo}/actions/workflows?per_page={limit}"),
+            let default_path;
+            let ep = match page.cursor.as_deref() {
+                Some(c) => Endpoint::Cursor(c),
+                None => {
+                    default_path = format!("/repos/{repo}/actions/workflows?per_page={limit}");
+                    Endpoint::Path(&default_path)
+                }
             };
-            let reply = self.send_json(repo, Method::Get, &path, &[("actions", "read"), ("metadata", "read")], None, None, &if_none_match, "actions:read").await?;
+            let reply = self.send_json(repo, Method::Get, ep, &[("actions", "read"), ("metadata", "read")], None, None, &if_none_match, "actions:read").await?;
             if reply.status == 304 {
                 return Ok(Conditional::NotModified);
             }
@@ -443,11 +550,12 @@ impl CiProvider for GitHubActionsProvider {
             check_repo(repo)?;
             let wf = workflow_id_segment(workflow)?;
             let action = if enabled { "enable" } else { "disable" };
+            let path = format!("/repos/{repo}/actions/workflows/{}/{action}", enc(wf));
             let reply = self
                 .send_json(
                     repo,
                     Method::Put,
-                    &format!("/repos/{repo}/actions/workflows/{}/{action}", enc(wf)),
+                    Endpoint::Path(&path),
                     &[("actions", "write"), ("metadata", "read")],
                     None,
                     None,
@@ -475,11 +583,12 @@ impl CiProvider for GitHubActionsProvider {
                 "inputs": dispatch.inputs,
                 "return_run_details": true,
             });
+            let path = format!("/repos/{repo}/actions/workflows/{}/dispatches", enc(wf));
             let reply = self
                 .send_json(
                     repo,
                     Method::Post,
-                    &format!("/repos/{repo}/actions/workflows/{}/dispatches", enc(wf)),
+                    Endpoint::Path(&path),
                     &[("actions", "write"), ("metadata", "read")],
                     None,
                     Some(&body),
@@ -512,11 +621,12 @@ impl CiProvider for GitHubActionsProvider {
                 "event_type": dispatch.event_type,
                 "client_payload": dispatch.client_payload,
             });
+            let path = format!("/repos/{repo}/dispatches");
             let reply = self
                 .send_json(
                     repo,
                     Method::Post,
-                    &format!("/repos/{repo}/dispatches"),
+                    Endpoint::Path(&path),
                     &[("contents", "write"), ("metadata", "read")],
                     None,
                     Some(&body),
@@ -536,8 +646,9 @@ impl CiProvider for GitHubActionsProvider {
         Box::pin(async move {
             check_repo(repo)?;
             let limit = check_page(&page)?;
-            let path = match page.cursor.as_deref() {
-                Some(c) => c.to_owned(),
+            let default_path;
+            let ep = match page.cursor.as_deref() {
+                Some(c) => Endpoint::Cursor(c),
                 None => {
                     let base = match filter.workflow.as_deref().filter(|w| !w.is_empty()) {
                         Some(w) => format!("/repos/{repo}/actions/workflows/{}/runs", enc(workflow_id_segment(w)?)),
@@ -556,10 +667,11 @@ impl CiProvider for GitHubActionsProvider {
                     if let Some(st) = filter.status {
                         qs.push(format!("status={}", github_status_param(st)));
                     }
-                    format!("{base}?{}", qs.join("&"))
+                    default_path = format!("{base}?{}", qs.join("&"));
+                    Endpoint::Path(&default_path)
                 }
             };
-            let reply = self.send_json(repo, Method::Get, &path, &[("actions", "read"), ("metadata", "read")], None, None, &if_none_match, "actions:read").await?;
+            let reply = self.send_json(repo, Method::Get, ep, &[("actions", "read"), ("metadata", "read")], None, None, &if_none_match, "actions:read").await?;
             if reply.status == 304 {
                 return Ok(Conditional::NotModified);
             }
@@ -582,11 +694,13 @@ impl CiProvider for GitHubActionsProvider {
     fn get_run<'a>(&'a self, repo: &'a str, run_id: &'a str, if_none_match: IfNoneMatch) -> BoxFuture<'a, Result<Conditional<Run>, Refusal>> {
         Box::pin(async move {
             check_repo(repo)?;
+            let rid = check_numeric_id("run_id", run_id)?;
+            let path = format!("/repos/{repo}/actions/runs/{rid}");
             let reply = self
                 .send_json(
                     repo,
                     Method::Get,
-                    &format!("/repos/{repo}/actions/runs/{}", enc(run_id)),
+                    Endpoint::Path(&path),
                     &[("actions", "read"), ("metadata", "read")],
                     None,
                     None,
@@ -607,15 +721,20 @@ impl CiProvider for GitHubActionsProvider {
     fn list_jobs<'a>(&'a self, repo: &'a str, run_id: &'a str, attempt: Option<u32>, page: PageQuery, if_none_match: IfNoneMatch) -> BoxFuture<'a, Result<Conditional<Page<Job>>, Refusal>> {
         Box::pin(async move {
             check_repo(repo)?;
+            let rid = check_numeric_id("run_id", run_id)?;
             let limit = check_page(&page)?;
-            let path = match page.cursor.as_deref() {
-                Some(c) => c.to_owned(),
-                None => match attempt {
-                    Some(a) => format!("/repos/{repo}/actions/runs/{}/attempts/{a}/jobs?per_page={limit}", enc(run_id)),
-                    None => format!("/repos/{repo}/actions/runs/{}/jobs?per_page={limit}", enc(run_id)),
-                },
+            let default_path;
+            let ep = match page.cursor.as_deref() {
+                Some(c) => Endpoint::Cursor(c),
+                None => {
+                    default_path = match attempt {
+                        Some(a) => format!("/repos/{repo}/actions/runs/{rid}/attempts/{a}/jobs?per_page={limit}"),
+                        None => format!("/repos/{repo}/actions/runs/{rid}/jobs?per_page={limit}"),
+                    };
+                    Endpoint::Path(&default_path)
+                }
             };
-            let reply = self.send_json(repo, Method::Get, &path, &[("actions", "read"), ("metadata", "read")], None, None, &if_none_match, "actions:read").await?;
+            let reply = self.send_json(repo, Method::Get, ep, &[("actions", "read"), ("metadata", "read")], None, None, &if_none_match, "actions:read").await?;
             if reply.status == 304 {
                 return Ok(Conditional::NotModified);
             }
@@ -631,8 +750,9 @@ impl CiProvider for GitHubActionsProvider {
     fn get_job_logs<'a>(&'a self, repo: &'a str, _run_id: Option<&'a str>, job_id: &'a str, step: Option<u32>) -> BoxFuture<'a, Result<JobLogs, Refusal>> {
         Box::pin(async move {
             check_repo(repo)?;
-            let job = self.fetch_single_job(repo, job_id).await?;
-            let path = format!("/repos/{repo}/actions/jobs/{}/logs", enc(job_id));
+            let jid = check_numeric_id("job_id", job_id)?;
+            let job = self.fetch_single_job(repo, jid).await?;
+            let path = format!("/repos/{repo}/actions/jobs/{jid}/logs");
             let raw = match self.open_redirected_stream(repo, &path, "actions:read").await {
                 Ok(mut resp) => {
                     // Read bounded up to LOG_MAX + 1 so `parse_job_logs` marks `truncated` cleanly
@@ -671,12 +791,14 @@ impl CiProvider for GitHubActionsProvider {
     fn cancel_run<'a>(&'a self, repo: &'a str, run_id: &'a str, force: bool) -> BoxFuture<'a, Result<CancelOutcome, Refusal>> {
         Box::pin(async move {
             check_repo(repo)?;
+            let rid = check_numeric_id("run_id", run_id)?;
             let endpoint = if force { "force-cancel" } else { "cancel" };
+            let path = format!("/repos/{repo}/actions/runs/{rid}/{endpoint}");
             let reply = self
                 .send_json(
                     repo,
                     Method::Post,
-                    &format!("/repos/{repo}/actions/runs/{}/{endpoint}", enc(run_id)),
+                    Endpoint::Path(&path),
                     &[("actions", "write"), ("metadata", "read")],
                     None,
                     Some(&json!({})),
@@ -702,32 +824,31 @@ impl CiProvider for GitHubActionsProvider {
     fn rerun<'a>(&'a self, repo: &'a str, run_id: &'a str, req: RerunRequest) -> BoxFuture<'a, Result<RerunOutcome, Refusal>> {
         Box::pin(async move {
             check_repo(repo)?;
+            let rid = check_numeric_id("run_id", run_id)?;
             let path = match &req.scope {
-                RerunScope::All => format!("/repos/{repo}/actions/runs/{}/rerun", enc(run_id)),
-                RerunScope::Failed => format!("/repos/{repo}/actions/runs/{}/rerun-failed-jobs", enc(run_id)),
+                RerunScope::All => format!("/repos/{repo}/actions/runs/{rid}/rerun"),
+                RerunScope::Failed => format!("/repos/{repo}/actions/runs/{rid}/rerun-failed-jobs"),
                 RerunScope::Job { external_id } => {
-                    if external_id.trim().is_empty() {
-                        return Err(Refusal::Invalid { what: "job external_id", why: "must not be empty".into() });
-                    }
-                    format!("/repos/{repo}/actions/jobs/{}/rerun", enc(external_id))
+                    let jid = check_numeric_id("job external_id", external_id)?;
+                    format!("/repos/{repo}/actions/jobs/{jid}/rerun")
                 }
             };
             let body = json!({ "enable_debug_logging": req.enable_debug_logging });
-            let reply = self.send_json(repo, Method::Post, &path, &[("actions", "write"), ("metadata", "read")], None, Some(&body), &IfNoneMatch::NONE, "actions:write").await?;
+            let reply = self.send_json(repo, Method::Post, Endpoint::Path(&path), &[("actions", "write"), ("metadata", "read")], None, Some(&body), &IfNoneMatch::NONE, "actions:write").await?;
             match reply.status {
                 200..=202 => {
-                    let attempt = match self.get_run(repo, run_id, IfNoneMatch::NONE).await {
+                    let attempt = match self.get_run(repo, rid, IfNoneMatch::NONE).await {
                         Ok(Conditional::Fresh { value, .. }) => value.attempt,
                         _ => 2,
                     };
-                    Ok(RerunOutcome { run_id: run_id.to_owned(), attempt, already_in_progress: false })
+                    Ok(RerunOutcome { run_id: rid.to_owned(), attempt, already_in_progress: false })
                 }
                 403 | 409 if github::said(&reply.body).to_ascii_lowercase().contains("in progress") || github::said(&reply.body).to_ascii_lowercase().contains("already") => {
-                    let attempt = match self.get_run(repo, run_id, IfNoneMatch::NONE).await {
+                    let attempt = match self.get_run(repo, rid, IfNoneMatch::NONE).await {
                         Ok(Conditional::Fresh { value, .. }) => value.attempt,
                         _ => 1,
                     };
-                    Ok(RerunOutcome { run_id: run_id.to_owned(), attempt, already_in_progress: true })
+                    Ok(RerunOutcome { run_id: rid.to_owned(), attempt, already_in_progress: true })
                 }
                 _ => Err(self.map_error(&format!("rerun {run_id}"), &reply, "actions:write")),
             }
@@ -737,12 +858,17 @@ impl CiProvider for GitHubActionsProvider {
     fn list_artifacts<'a>(&'a self, repo: &'a str, run_id: &'a str, page: PageQuery, if_none_match: IfNoneMatch) -> BoxFuture<'a, Result<Conditional<Page<Artifact>>, Refusal>> {
         Box::pin(async move {
             check_repo(repo)?;
+            let rid = check_numeric_id("run_id", run_id)?;
             let limit = check_page(&page)?;
-            let path = match page.cursor.as_deref() {
-                Some(c) => c.to_owned(),
-                None => format!("/repos/{repo}/actions/runs/{}/artifacts?per_page={limit}", enc(run_id)),
+            let default_path;
+            let ep = match page.cursor.as_deref() {
+                Some(c) => Endpoint::Cursor(c),
+                None => {
+                    default_path = format!("/repos/{repo}/actions/runs/{rid}/artifacts?per_page={limit}");
+                    Endpoint::Path(&default_path)
+                }
             };
-            let reply = self.send_json(repo, Method::Get, &path, &[("actions", "read"), ("metadata", "read")], None, None, &if_none_match, "actions:read").await?;
+            let reply = self.send_json(repo, Method::Get, ep, &[("actions", "read"), ("metadata", "read")], None, None, &if_none_match, "actions:read").await?;
             if reply.status == 304 {
                 return Ok(Conditional::NotModified);
             }
@@ -756,7 +882,7 @@ impl CiProvider for GitHubActionsProvider {
                 .and_then(Value::as_array)
                 .into_iter()
                 .flatten()
-                .map(|a| parse_artifact(a, run_id))
+                .map(|a| parse_artifact(a, rid))
                 .filter(|a| !a.expired)
                 .collect();
             let total_count = reply.body.get("total_count").and_then(Value::as_u64);
@@ -767,7 +893,8 @@ impl CiProvider for GitHubActionsProvider {
     fn download_artifact<'a>(&'a self, repo: &'a str, artifact_id: &'a str) -> BoxFuture<'a, Result<Box<dyn ArtifactStream>, Refusal>> {
         Box::pin(async move {
             check_repo(repo)?;
-            let resp = self.open_redirected_stream(repo, &format!("/repos/{repo}/actions/artifacts/{}/zip", enc(artifact_id)), "actions:read").await?;
+            let aid = check_numeric_id("artifact_id", artifact_id)?;
+            let resp = self.open_redirected_stream(repo, &format!("/repos/{repo}/actions/artifacts/{aid}/zip"), "actions:read").await?;
             Ok(Box::new(HttpArtifactStream::new(resp)) as Box<dyn ArtifactStream>)
         })
     }
@@ -775,11 +902,13 @@ impl CiProvider for GitHubActionsProvider {
     fn delete_artifact<'a>(&'a self, repo: &'a str, artifact_id: &'a str) -> BoxFuture<'a, Result<(), Refusal>> {
         Box::pin(async move {
             check_repo(repo)?;
+            let aid = check_numeric_id("artifact_id", artifact_id)?;
+            let path = format!("/repos/{repo}/actions/artifacts/{aid}");
             let reply = self
                 .send_json(
                     repo,
                     Method::Delete,
-                    &format!("/repos/{repo}/actions/artifacts/{}", enc(artifact_id)),
+                    Endpoint::Path(&path),
                     &[("actions", "write"), ("metadata", "read")],
                     None,
                     None,
@@ -799,8 +928,9 @@ impl CiProvider for GitHubActionsProvider {
         Box::pin(async move {
             check_repo(repo)?;
             let limit = check_page(&page)?;
-            let path = match page.cursor.as_deref() {
-                Some(c) => c.to_owned(),
+            let default_path;
+            let ep = match page.cursor.as_deref() {
+                Some(c) => Endpoint::Cursor(c),
                 None => {
                     let mut qs = vec![format!("per_page={limit}")];
                     if let Some(k) = filter.key.as_deref().filter(|s| !s.is_empty()) {
@@ -809,10 +939,11 @@ impl CiProvider for GitHubActionsProvider {
                     if let Some(r) = filter.git_ref.as_deref().filter(|s| !s.is_empty()) {
                         qs.push(format!("ref={}", enc(r)));
                     }
-                    format!("/repos/{repo}/actions/caches?{}", qs.join("&"))
+                    default_path = format!("/repos/{repo}/actions/caches?{}", qs.join("&"));
+                    Endpoint::Path(&default_path)
                 }
             };
-            let reply = self.send_json(repo, Method::Get, &path, &[("actions", "read"), ("metadata", "read")], None, None, &if_none_match, "actions:read").await?;
+            let reply = self.send_json(repo, Method::Get, ep, &[("actions", "read"), ("metadata", "read")], None, None, &if_none_match, "actions:read").await?;
             if reply.status == 304 {
                 return Ok(Conditional::NotModified);
             }
@@ -828,11 +959,12 @@ impl CiProvider for GitHubActionsProvider {
     fn cache_usage<'a>(&'a self, repo: &'a str, if_none_match: IfNoneMatch) -> BoxFuture<'a, Result<Conditional<CacheUsage>, Refusal>> {
         Box::pin(async move {
             check_repo(repo)?;
+            let path = format!("/repos/{repo}/actions/cache/usage");
             let reply = self
                 .send_json(
                     repo,
                     Method::Get,
-                    &format!("/repos/{repo}/actions/cache/usage"),
+                    Endpoint::Path(&path),
                     &[("actions", "read"), ("metadata", "read")],
                     None,
                     None,
@@ -859,11 +991,13 @@ impl CiProvider for GitHubActionsProvider {
     fn delete_cache<'a>(&'a self, repo: &'a str, cache_id: &'a str) -> BoxFuture<'a, Result<(), Refusal>> {
         Box::pin(async move {
             check_repo(repo)?;
+            let cid = check_numeric_id("cache_id", cache_id)?;
+            let path = format!("/repos/{repo}/actions/caches/{cid}");
             let reply = self
                 .send_json(
                     repo,
                     Method::Delete,
-                    &format!("/repos/{repo}/actions/caches/{}", enc(cache_id)),
+                    Endpoint::Path(&path),
                     &[("actions", "write"), ("metadata", "read")],
                     None,
                     None,
@@ -882,11 +1016,13 @@ impl CiProvider for GitHubActionsProvider {
     fn list_pending_deployments<'a>(&'a self, repo: &'a str, run_id: &'a str, actor: Option<&'a str>) -> BoxFuture<'a, Result<Vec<PendingDeployment>, Refusal>> {
         Box::pin(async move {
             check_repo(repo)?;
+            let rid = check_numeric_id("run_id", run_id)?;
+            let path = format!("/repos/{repo}/actions/runs/{rid}/pending_deployments");
             let reply = self
                 .send_json(
                     repo,
                     Method::Get,
-                    &format!("/repos/{repo}/actions/runs/{}/pending_deployments", enc(run_id)),
+                    Endpoint::Path(&path),
                     &[("actions", "read"), ("deployments", "read"), ("metadata", "read")],
                     actor,
                     None,
@@ -905,14 +1041,16 @@ impl CiProvider for GitHubActionsProvider {
     fn review_pending_deployment<'a>(&'a self, repo: &'a str, run_id: &'a str, review: DeploymentReview) -> BoxFuture<'a, Result<Vec<ReviewedDeployment>, Refusal>> {
         Box::pin(async move {
             check_repo(repo)?;
+            let rid = check_numeric_id("run_id", run_id)?;
             if review.environment_ids.is_empty() {
                 return Err(Refusal::Invalid { what: "environment_ids", why: "must name at least one environment id".into() });
             }
-            let env_ids: Vec<Value> = review
-                .environment_ids
-                .iter()
-                .map(|id| id.parse::<u64>().map_or_else(|_| Value::String(id.clone()), Value::from))
-                .collect();
+            let mut env_ids: Vec<Value> = Vec::with_capacity(review.environment_ids.len());
+            for id in &review.environment_ids {
+                let checked = check_numeric_id("environment_id", id)?;
+                let num = checked.parse::<u64>().map_err(|_| Refusal::Invalid { what: "environment_id", why: "must be a positive integer".into() })?;
+                env_ids.push(Value::from(num));
+            }
             let state = match review.decision {
                 DeploymentDecision::Approved => "approved",
                 DeploymentDecision::Rejected => "rejected",
@@ -922,11 +1060,12 @@ impl CiProvider for GitHubActionsProvider {
                 "state": state,
                 "comment": review.comment,
             });
+            let path = format!("/repos/{repo}/actions/runs/{rid}/pending_deployments");
             let reply = self
                 .send_json(
                     repo,
                     Method::Post,
-                    &format!("/repos/{repo}/actions/runs/{}/pending_deployments", enc(run_id)),
+                    Endpoint::Path(&path),
                     &[("actions", "write"), ("deployments", "write"), ("metadata", "read")],
                     review.actor.as_deref(),
                     Some(&body),
@@ -960,13 +1099,17 @@ impl CiProvider for GitHubActionsProvider {
         Box::pin(async move {
             check_repo(repo)?;
             let limit = check_page(&page)?;
-            let path = match page.cursor.as_deref() {
-                Some(c) => c.to_owned(),
-                None => format!("/repos/{repo}/environments?per_page={limit}"),
+            let default_path;
+            let ep = match page.cursor.as_deref() {
+                Some(c) => Endpoint::Cursor(c),
+                None => {
+                    default_path = format!("/repos/{repo}/environments?per_page={limit}");
+                    Endpoint::Path(&default_path)
+                }
             };
             // Single API call (eliminating the legacy 41-call N+1 deployment status loop!).
             let reply = self
-                .send_json(repo, Method::Get, &path, &[("deployments", "read"), ("actions", "read"), ("metadata", "read")], None, None, &if_none_match, "environments:read")
+                .send_json(repo, Method::Get, ep, &[("deployments", "read"), ("actions", "read"), ("metadata", "read")], None, None, &if_none_match, "environments:read")
                 .await?;
             if reply.status == 304 {
                 return Ok(Conditional::NotModified);
@@ -983,14 +1126,13 @@ impl CiProvider for GitHubActionsProvider {
     fn get_environment<'a>(&'a self, repo: &'a str, name: &'a str, if_none_match: IfNoneMatch) -> BoxFuture<'a, Result<Conditional<Environment>, Refusal>> {
         Box::pin(async move {
             check_repo(repo)?;
-            if name.trim().is_empty() {
-                return Err(Refusal::Invalid { what: "environment name", why: "must not be empty".into() });
-            }
+            let checked = check_segment("environment name", name)?;
+            let path = format!("/repos/{repo}/environments/{}", enc(checked));
             let reply = self
                 .send_json(
                     repo,
                     Method::Get,
-                    &format!("/repos/{repo}/environments/{}", enc(name)),
+                    Endpoint::Path(&path),
                     &[("deployments", "read"), ("actions", "read"), ("metadata", "read")],
                     None,
                     None,
@@ -1005,7 +1147,7 @@ impl CiProvider for GitHubActionsProvider {
                 return Err(self.map_error(&format!("environment {name}"), &reply, "environments:read"));
             }
             // Fetch latest deployment for this single environment (bounded: 1-2 calls max).
-            let latest = self.fetch_latest_deployment(repo, name).await;
+            let latest = self.fetch_latest_deployment(repo, checked).await;
             Ok(Conditional::Fresh { etag: reply.etag.unwrap_or_default(), value: parse_environment(&reply.body, latest) })
         })
     }
@@ -1018,7 +1160,7 @@ impl CiProvider for GitHubActionsProvider {
                 ConfigScope::Repository => &[("secrets", "write"), ("metadata", "read")],
                 ConfigScope::Environment { .. } => &[("environments", "write"), ("secrets", "write"), ("metadata", "read")],
             };
-            let reply = self.send_json(repo, Method::Get, &path, perms, None, None, &IfNoneMatch::NONE, "secrets:write").await?;
+            let reply = self.send_json(repo, Method::Get, Endpoint::Path(&path), perms, None, None, &IfNoneMatch::NONE, "secrets:write").await?;
             if reply.status != 200 {
                 return Err(self.map_error("secrets public key", &reply, "secrets:write"));
             }
@@ -1035,15 +1177,19 @@ impl CiProvider for GitHubActionsProvider {
         Box::pin(async move {
             check_repo(repo)?;
             let limit = check_page(&page)?;
-            let path = match page.cursor.as_deref() {
-                Some(c) => c.to_owned(),
-                None => format!("{}?per_page={limit}", secrets_prefix(repo, &scope)?),
+            let default_path;
+            let ep = match page.cursor.as_deref() {
+                Some(c) => Endpoint::Cursor(c),
+                None => {
+                    default_path = format!("{}?per_page={limit}", secrets_prefix(repo, &scope)?);
+                    Endpoint::Path(&default_path)
+                }
             };
             let perms: &[(&str, &str)] = match &scope {
                 ConfigScope::Repository => &[("secrets", "read"), ("metadata", "read")],
                 ConfigScope::Environment { .. } => &[("environments", "read"), ("secrets", "read"), ("metadata", "read")],
             };
-            let reply = self.send_json(repo, Method::Get, &path, perms, None, None, &if_none_match, "secrets:read").await?;
+            let reply = self.send_json(repo, Method::Get, ep, perms, None, None, &if_none_match, "secrets:read").await?;
             if reply.status == 304 {
                 return Ok(Conditional::NotModified);
             }
@@ -1071,14 +1217,14 @@ impl CiProvider for GitHubActionsProvider {
         Box::pin(async move {
             check_repo(repo)?;
             check_sealed_secret(&secret)?;
-            let name = secret.name.to_ascii_uppercase();
+            let name = check_segment("secret name", &secret.name)?.to_ascii_uppercase();
             let path = format!("{}/{}", secrets_prefix(repo, &scope)?, enc(&name));
             let perms: &[(&str, &str)] = match &scope {
                 ConfigScope::Repository => &[("secrets", "write"), ("metadata", "read")],
                 ConfigScope::Environment { .. } => &[("environments", "write"), ("secrets", "write"), ("metadata", "read")],
             };
             let body = json!({ "encrypted_value": secret.encrypted_value_b64, "key_id": secret.key_id });
-            let reply = self.send_json(repo, Method::Put, &path, perms, None, Some(&body), &IfNoneMatch::NONE, "secrets:write").await?;
+            let reply = self.send_json(repo, Method::Put, Endpoint::Path(&path), perms, None, Some(&body), &IfNoneMatch::NONE, "secrets:write").await?;
             if matches!(reply.status, 200 | 201 | 204) {
                 Ok(())
             } else {
@@ -1091,13 +1237,13 @@ impl CiProvider for GitHubActionsProvider {
         Box::pin(async move {
             check_repo(repo)?;
             check_config_name(name)?;
-            let upper = name.to_ascii_uppercase();
+            let upper = check_segment("secret name", name)?.to_ascii_uppercase();
             let path = format!("{}/{}", secrets_prefix(repo, &scope)?, enc(&upper));
             let perms: &[(&str, &str)] = match &scope {
                 ConfigScope::Repository => &[("secrets", "write"), ("metadata", "read")],
                 ConfigScope::Environment { .. } => &[("environments", "write"), ("secrets", "write"), ("metadata", "read")],
             };
-            let reply = self.send_json(repo, Method::Delete, &path, perms, None, None, &IfNoneMatch::NONE, "secrets:write").await?;
+            let reply = self.send_json(repo, Method::Delete, Endpoint::Path(&path), perms, None, None, &IfNoneMatch::NONE, "secrets:write").await?;
             if matches!(reply.status, 200 | 204) {
                 Ok(())
             } else {
@@ -1110,15 +1256,19 @@ impl CiProvider for GitHubActionsProvider {
         Box::pin(async move {
             check_repo(repo)?;
             let limit = check_page(&page)?;
-            let path = match page.cursor.as_deref() {
-                Some(c) => c.to_owned(),
-                None => format!("{}?per_page={limit}", variables_prefix(repo, &scope)?),
+            let default_path;
+            let ep = match page.cursor.as_deref() {
+                Some(c) => Endpoint::Cursor(c),
+                None => {
+                    default_path = format!("{}?per_page={limit}", variables_prefix(repo, &scope)?);
+                    Endpoint::Path(&default_path)
+                }
             };
             let perms: &[(&str, &str)] = match &scope {
                 ConfigScope::Repository => &[("actions_variables", "read"), ("metadata", "read")],
                 ConfigScope::Environment { .. } => &[("environments", "read"), ("actions_variables", "read"), ("metadata", "read")],
             };
-            let reply = self.send_json(repo, Method::Get, &path, perms, None, None, &if_none_match, "actions_variables:read").await?;
+            let reply = self.send_json(repo, Method::Get, ep, perms, None, None, &if_none_match, "actions_variables:read").await?;
             if reply.status == 304 {
                 return Ok(Conditional::NotModified);
             }
@@ -1147,21 +1297,22 @@ impl CiProvider for GitHubActionsProvider {
         Box::pin(async move {
             check_repo(repo)?;
             check_config_name(&variable.name)?;
-            let upper = variable.name.to_ascii_uppercase();
+            let upper = check_segment("variable name", &variable.name)?.to_ascii_uppercase();
             let prefix = variables_prefix(repo, &scope)?;
             let perms: &[(&str, &str)] = match &scope {
                 ConfigScope::Repository => &[("actions_variables", "write"), ("metadata", "read")],
                 ConfigScope::Environment { .. } => &[("environments", "write"), ("actions_variables", "write"), ("metadata", "read")],
             };
             let body = json!({ "name": upper, "value": variable.value });
-            let reply = self.send_json(repo, Method::Post, &prefix, perms, None, Some(&body), &IfNoneMatch::NONE, "actions_variables:write").await?;
+            let reply = self.send_json(repo, Method::Post, Endpoint::Path(&prefix), perms, None, Some(&body), &IfNoneMatch::NONE, "actions_variables:write").await?;
             if matches!(reply.status, 200 | 201 | 204) {
                 return Ok(());
             }
             // GitHub returns 409 when the variable already exists: update in place with PATCH.
             if reply.status == 409 {
+                let patch_path = format!("{prefix}/{}", enc(&upper));
                 let patch = self
-                    .send_json(repo, Method::Patch, &format!("{prefix}/{}", enc(&upper)), perms, None, Some(&body), &IfNoneMatch::NONE, "actions_variables:write")
+                    .send_json(repo, Method::Patch, Endpoint::Path(&patch_path), perms, None, Some(&body), &IfNoneMatch::NONE, "actions_variables:write")
                     .await?;
                 if matches!(patch.status, 200 | 204) {
                     return Ok(());
@@ -1176,13 +1327,13 @@ impl CiProvider for GitHubActionsProvider {
         Box::pin(async move {
             check_repo(repo)?;
             check_config_name(name)?;
-            let upper = name.to_ascii_uppercase();
+            let upper = check_segment("variable name", name)?.to_ascii_uppercase();
             let path = format!("{}/{}", variables_prefix(repo, &scope)?, enc(&upper));
             let perms: &[(&str, &str)] = match &scope {
                 ConfigScope::Repository => &[("actions_variables", "write"), ("metadata", "read")],
                 ConfigScope::Environment { .. } => &[("environments", "write"), ("actions_variables", "write"), ("metadata", "read")],
             };
-            let reply = self.send_json(repo, Method::Delete, &path, perms, None, None, &IfNoneMatch::NONE, "actions_variables:write").await?;
+            let reply = self.send_json(repo, Method::Delete, Endpoint::Path(&path), perms, None, None, &IfNoneMatch::NONE, "actions_variables:write").await?;
             if matches!(reply.status, 200 | 204) {
                 Ok(())
             } else {
@@ -1194,11 +1345,12 @@ impl CiProvider for GitHubActionsProvider {
 
 impl GitHubActionsProvider {
     async fn fetch_latest_deployment(&self, repo: &str, env_name: &str) -> Option<DeploymentSummary> {
+        let list_path = format!("/repos/{repo}/deployments?environment={}&per_page=1", enc(env_name));
         let deps = self
             .send_json(
                 repo,
                 Method::Get,
-                &format!("/repos/{repo}/deployments?environment={}&per_page=1", enc(env_name)),
+                Endpoint::Path(&list_path),
                 &[("deployments", "read"), ("metadata", "read")],
                 None,
                 None,
@@ -1212,12 +1364,13 @@ impl GitHubActionsProvider {
         }
         let d = deps.body.as_array()?.first()?;
         let dep_id = id_string(d.get("id"));
-        let (state, url) = if !dep_id.is_empty() {
+        let (state, url) = if let Ok(checked_id) = check_numeric_id("deployment_id", &dep_id) {
+            let status_path = format!("/repos/{repo}/deployments/{checked_id}/statuses?per_page=1");
             match self
                 .send_json(
                     repo,
                     Method::Get,
-                    &format!("/repos/{repo}/deployments/{}/statuses?per_page=1", enc(&dep_id)),
+                    Endpoint::Path(&status_path),
                     &[("deployments", "read"), ("metadata", "read")],
                     None,
                     None,
@@ -1249,29 +1402,15 @@ impl GitHubActionsProvider {
 
 // ------------------------------------------------------------------ per-project credentials & hub helpers
 
-/// Resolves `(api_url, web_url, owner/name)` if `repo` lives on GitHub (or configured GHES).
+/// Resolves `(api_url, web_url, owner/name)` if `repo` lives on the server-configured GitHub
+/// (or GHES) host. Intentionally ignores any repo-scoped URL overrides in `credential_binding`
+/// to prevent SSRF / bearer-token exfiltration (AD-4 security).
 pub async fn repo_target(hub: &Hub, repo: &Repo) -> Option<(String, String, String)> {
-    let cfg = hub.store.project_ci_config(repo.id.clone()).await.ok();
-    let gh_bind = cfg.as_ref().and_then(|c| c.credential_binding.get("github"));
-    let web = gh_bind
-        .and_then(|g| g.get("web_url"))
-        .and_then(Value::as_str)
-        .filter(|s| !s.trim().is_empty())
-        .map(str::to_owned)
-        .unwrap_or_else(|| hub.cfg.ci.github.web_url.clone())
-        .trim_end_matches('/')
-        .to_owned();
-    let api = gh_bind
-        .and_then(|g| g.get("api_url"))
-        .and_then(Value::as_str)
-        .filter(|s| !s.trim().is_empty())
-        .map(str::to_owned)
-        .unwrap_or_else(|| hub.cfg.ci.github.api_url.clone())
-        .trim_end_matches('/')
-        .to_owned();
+    let web = hub.cfg.ci.github.web_url.trim_end_matches('/').to_owned();
+    let api = hub.cfg.ci.github.api_url.trim_end_matches('/').to_owned();
     let (host, path) = crate::githost::split_url(&repo.clone_url)?;
     let target_host = crate::githost::host_of(&web);
-    if host != target_host {
+    if target_host.is_empty() || host != target_host {
         return None;
     }
     if check_repo(&path).is_err() {
@@ -1281,9 +1420,15 @@ pub async fn repo_target(hub: &Hub, repo: &Repo) -> Option<(String, String, Stri
 }
 
 /// Strictly per-project check: whether GitHub Actions can be enabled for `repo` (either via a
-/// GitHub App installation OR via per-project PAT / `[gitops] github_token_file` / OAuth token).
+/// GitHub App installation, a repo-scoped PAT secret, or server `[gitops] github_token_file`).
 pub async fn is_available(hub: &Hub, repo: &Repo) -> bool {
-    let Some((_, _, _slug)) = repo_target(hub, repo).await else {
+    is_available_for(hub, repo, None).await
+}
+
+/// Per-project availability check, additionally allowing the authenticated caller `actor` to
+/// unlock GitHub Actions with THEIR OWN personal GitHub OAuth token (never another user's!).
+pub async fn is_available_for(hub: &Hub, repo: &Repo, actor: Option<&str>) -> bool {
+    let Some((_, web, _slug)) = repo_target(hub, repo).await else {
         return false;
     };
     if let Some(app) = github::app(hub).await
@@ -1291,33 +1436,43 @@ pub async fn is_available(hub: &Hub, repo: &Repo) -> bool {
     {
         return true;
     }
-    has_pat_or_oauth_credential(hub, repo).await
+    if has_pat_credential(hub, repo).await {
+        return true;
+    }
+    if let Some(a) = actor
+        && personal_oauth_token(hub, a, &web).await.is_some()
+    {
+        return true;
+    }
+    false
 }
 
 /// Default repo-scoped PAT secret names checked when `credential_binding.github.secret` is not set.
 /// (Note: `kiln_ci::secrets::check_name` forbids `GITHUB_*` prefixes, matching GitHub Actions.)
 const DEFAULT_PAT_SECRETS: &[&str] = &["GH_PAT", "GH_TOKEN", "ACTIONS_PAT", "KILN_GH_TOKEN"];
 
-async fn has_pat_or_oauth_credential(hub: &Hub, repo: &Repo) -> bool {
+/// Returns true when `name` is one of kiln's own GitHub Actions PAT credential secrets
+/// (`credential_binding.github.secret` or `DEFAULT_PAT_SECRETS`), which must never be mirrored
+/// back into GitHub Actions secrets during dual-write.
+pub(crate) fn is_credential_secret(gh_bind: Option<&Value>, name: &str) -> bool {
+    if DEFAULT_PAT_SECRETS.iter().any(|s| s.eq_ignore_ascii_case(name)) {
+        return true;
+    }
+    gh_bind
+        .and_then(|g| g.get("secret"))
+        .and_then(Value::as_str)
+        .is_some_and(|bound| bound.eq_ignore_ascii_case(name))
+}
+
+async fn has_pat_credential(hub: &Hub, repo: &Repo) -> bool {
+    let repo_scope = crate::ci::secrets::Scope { kind: kiln_ci::secrets::ScopeKind::Repository, id: repo.id.clone() };
     if let Ok(cfg) = hub.store.project_ci_config(repo.id.clone()).await
         && let Some(gh) = cfg.credential_binding.get("github")
+        && let Some(secret_name) = gh.get("secret").and_then(Value::as_str).filter(|s| !s.trim().is_empty())
+        && crate::ci::secrets::reveal(hub, &repo_scope, secret_name).await.ok().flatten().is_some_and(|t| !t.trim().is_empty())
     {
-        if let Some(secret_name) = gh.get("secret").and_then(Value::as_str).filter(|s| !s.trim().is_empty()) {
-            let repo_scope = crate::ci::secrets::Scope { kind: kiln_ci::secrets::ScopeKind::Repository, id: repo.id.clone() };
-            let server_scope = crate::ci::secrets::Scope { kind: kiln_ci::secrets::ScopeKind::Server, id: String::new() };
-            if crate::ci::secrets::reveal(hub, &repo_scope, secret_name).await.ok().flatten().is_some()
-                || crate::ci::secrets::reveal(hub, &server_scope, secret_name).await.ok().flatten().is_some()
-            {
-                return true;
-            }
-        }
-        if let Some(user) = gh.get("user").and_then(Value::as_str).filter(|s| !s.trim().is_empty())
-            && oauth_token_for_actor(hub, user).await.is_some()
-        {
-            return true;
-        }
+        return true;
     }
-    let repo_scope = crate::ci::secrets::Scope { kind: kiln_ci::secrets::ScopeKind::Repository, id: repo.id.clone() };
     for name in DEFAULT_PAT_SECRETS {
         if crate::ci::secrets::reveal(hub, &repo_scope, name).await.ok().flatten().is_some_and(|t| !t.trim().is_empty()) {
             return true;
@@ -1328,7 +1483,7 @@ async fn has_pat_or_oauth_credential(hub: &Hub, repo: &Repo) -> bool {
     {
         return true;
     }
-    latest_github_oauth_token(hub).await.is_some()
+    false
 }
 
 async fn resolve_hub_token(
@@ -1339,40 +1494,30 @@ async fn resolve_hub_token(
     perms: &[(&str, &str)],
     actor: Option<&str>,
     required_scope: &str,
-) -> Result<String, Refusal> {
-    // 1. Signed-in user's OAuth token when acting on their behalf (e.g. deployment reviews).
-    if let Some(a) = actor {
-        if let Some(t) = crate::authz::sso::person_token(hub, "github", a, web).await {
-            return Ok(t);
-        }
-        if let Some(t) = oauth_token_for_actor(hub, a).await {
-            return Ok(t);
-        }
+) -> Result<(String, TokenSource), Refusal> {
+    // 1. Authenticated caller's OWN personal GitHub OAuth token when acting on their behalf
+    //    (e.g. deployment reviews). NEVER borrows any other user's OAuth token.
+    if let Some(a) = actor
+        && let Some(t) = personal_oauth_token(hub, a, web).await
+    {
+        return Ok((t, TokenSource::Person));
     }
 
     let cfg = hub.store.project_ci_config(repo.id.clone()).await.ok();
     let gh_bind = cfg.as_ref().and_then(|c| c.credential_binding.get("github"));
     let kind = gh_bind.and_then(|g| g.get("kind")).and_then(Value::as_str).unwrap_or("auto");
 
-    // 2. Explicit PAT binding.
+    // 2. Explicit repo-scoped PAT binding.
     if kind == "pat" {
         if let Some(t) = pat_token_for(hub, repo, gh_bind).await {
-            return Ok(t);
+            return Ok((t, TokenSource::Pat));
         }
         return Err(Refusal::PermissionDenied { scope: format!("GitHub PAT credential not found ({required_scope})") });
     }
 
-    // 3. Explicit OAuth binding.
+    // 3. Explicit personal OAuth binding requires the authenticated caller's own token (step 1).
     if kind == "oauth" {
-        if let Some(u) = gh_bind.and_then(|g| g.get("user")).and_then(Value::as_str)
-            && let Some(t) = oauth_token_for_actor(hub, u).await
-        {
-            return Ok(t);
-        }
-        if let Some(t) = latest_github_oauth_token(hub).await {
-            return Ok(t);
-        }
-        return Err(Refusal::PermissionDenied { scope: format!("GitHub OAuth credential not found ({required_scope})") });
+        return Err(Refusal::PermissionDenied { scope: format!("signed-in caller's GitHub OAuth token required ({required_scope})") });
     }
 
     // 4. GitHub App installation token (when installed for this repo).
@@ -1382,7 +1527,7 @@ async fn resolve_hub_token(
     {
         let p: BTreeMap<String, String> = perms.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned())).collect();
         match app.token(slug, &p).await {
-            Ok(t) => return Ok(t),
+            Ok(t) => return Ok((t, TokenSource::App)),
             Err(e) => {
                 let msg = format!("{e:#}");
                 if kind == "app" {
@@ -1397,17 +1542,9 @@ async fn resolve_hub_token(
         }
     }
 
-    // 5. Fallback to per-project PAT secret, `[gitops] github_token_file`, or OAuth token.
+    // 5. Fallback to per-project repository PAT secret or server `[gitops] github_token_file`.
     if let Some(t) = pat_token_for(hub, repo, gh_bind).await {
-        return Ok(t);
-    }
-    if let Some(u) = gh_bind.and_then(|g| g.get("user")).and_then(Value::as_str)
-        && let Some(t) = oauth_token_for_actor(hub, u).await
-    {
-        return Ok(t);
-    }
-    if let Some(t) = latest_github_oauth_token(hub).await {
-        return Ok(t);
+        return Ok((t, TokenSource::Pat));
     }
 
     if let Some(err) = app_err {
@@ -1417,19 +1554,17 @@ async fn resolve_hub_token(
             Refusal::Unavailable(err)
         });
     }
-    Err(Refusal::PermissionDenied { scope: format!("GitHub App, PAT, or OAuth credential required ({required_scope})") })
+    Err(Refusal::PermissionDenied { scope: format!("GitHub App or repository PAT credential required ({required_scope})") })
 }
 
 async fn pat_token_for(hub: &Hub, repo: &Repo, gh_bind: Option<&Value>) -> Option<String> {
+    // Strictly repository-scoped secrets for this exact `repo.id`: NEVER read `ScopeKind::Server`
+    // secrets from a repo-controlled `credential_binding.github.secret`!
     let repo_scope = crate::ci::secrets::Scope { kind: kiln_ci::secrets::ScopeKind::Repository, id: repo.id.clone() };
-    let server_scope = crate::ci::secrets::Scope { kind: kiln_ci::secrets::ScopeKind::Server, id: String::new() };
-    if let Some(secret_name) = gh_bind.and_then(|g| g.get("secret")).and_then(Value::as_str).filter(|s| !s.trim().is_empty()) {
-        if let Some(t) = crate::ci::secrets::reveal(hub, &repo_scope, secret_name).await.ok().flatten().filter(|s| !s.trim().is_empty()) {
-            return Some(t.trim().to_owned());
-        }
-        if let Some(t) = crate::ci::secrets::reveal(hub, &server_scope, secret_name).await.ok().flatten().filter(|s| !s.trim().is_empty()) {
-            return Some(t.trim().to_owned());
-        }
+    if let Some(secret_name) = gh_bind.and_then(|g| g.get("secret")).and_then(Value::as_str).filter(|s| !s.trim().is_empty())
+        && let Some(t) = crate::ci::secrets::reveal(hub, &repo_scope, secret_name).await.ok().flatten().filter(|s| !s.trim().is_empty())
+    {
+        return Some(t.trim().to_owned());
     }
     for name in DEFAULT_PAT_SECRETS {
         if let Some(t) = crate::ci::secrets::reveal(hub, &repo_scope, name).await.ok().flatten().filter(|s| !s.trim().is_empty()) {
@@ -1442,6 +1577,19 @@ async fn pat_token_for(hub: &Hub, repo: &Repo, gh_bind: Option<&Value>) -> Optio
         return Some(t);
     }
     None
+}
+
+async fn personal_oauth_token(hub: &Hub, actor: &str, web: &str) -> Option<String> {
+    if let Some(t) = crate::authz::sso::person_token(hub, "github", actor, web).await {
+        return Some(t);
+    }
+    // Only fall back to direct `user_identities` lookup for the exact authenticated actor when
+    // targeting the server-configured GitHub host.
+    let cfg_host = crate::githost::host_of(&hub.cfg.ci.github.web_url);
+    if web.is_empty() || cfg_host.is_empty() || crate::githost::host_of(web) != cfg_host {
+        return None;
+    }
+    oauth_token_for_actor(hub, actor).await
 }
 
 async fn oauth_token_for_actor(hub: &Hub, actor: &str) -> Option<String> {
@@ -1461,33 +1609,32 @@ async fn oauth_token_for_actor(hub: &Hub, actor: &str) -> Option<String> {
     }
 }
 
-async fn latest_github_oauth_token(hub: &Hub) -> Option<String> {
-    let uid: Option<String> = hub
-        .store
-        .read(|c| {
-            Ok(c.query_row("SELECT user_id FROM user_identities WHERE provider = 'github' AND token_sealed IS NOT NULL ORDER BY last_at DESC LIMIT 1", [], |r| r.get(0))
-                .optional()?)
-        })
-        .await
-        .ok()
-        .flatten();
-    match uid {
-        Some(id) => crate::authz::sso::token_of(hub, "github", &id).await,
-        None => None,
-    }
-}
-
 /// Builds a [`GitHubActionsProvider`] and its `owner/name` slug for `repo`.
 pub async fn provider_for(hub: &Arc<Hub>, repo: &Repo) -> Result<(GitHubActionsProvider, String), Refusal> {
     let (api, web, slug) = repo_target(hub, repo).await.ok_or_else(|| Refusal::NotFound { what: format!("{} is not on GitHub", repo.name) })?;
     Ok((GitHubActionsProvider::for_repo(Arc::clone(hub), repo.clone(), api, web), slug))
 }
 
-/// Process-wide ETag cache for background `sync()` polling so unchanged repositories receive free
-/// `304 Not Modified` responses.
-fn poll_etags() -> &'static Mutex<HashMap<String, String>> {
-    static C: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
+/// Bounded process-wide ETag cache `(etag, last_touched_ms)` for background `sync()` polling so
+/// unchanged repositories receive free `304 Not Modified` responses without unbounded growth.
+fn poll_etags() -> &'static Mutex<HashMap<String, (String, u64)>> {
+    static C: OnceLock<Mutex<HashMap<String, (String, u64)>>> = OnceLock::new();
     C.get_or_init(Default::default)
+}
+
+fn evict_oldest_etag(map: &mut HashMap<String, (String, u64)>) {
+    if let Some(oldest_key) = map.iter().min_by_key(|(_, (_, ts))| *ts).map(|(k, _)| k.clone()) {
+        map.remove(&oldest_key);
+    }
+}
+
+/// Removes cached poll ETags and rate-limit buckets associated with `repo_id` (called on repo
+/// deletion or credential binding updates).
+pub(crate) fn evict_repo_caches(repo_id: &str) {
+    let etag_prefix = format!("{repo_id}:");
+    poll_etags().lock().retain(|k, _| !k.starts_with(&etag_prefix));
+    let rate_prefix = format!("repo:{repo_id}:");
+    rate_buckets().lock().retain(|k, _| !k.starts_with(&rate_prefix));
 }
 
 // ------------------------------------------------------------------ kiln integration helpers
@@ -1592,15 +1739,20 @@ async fn sync_parsed_run(hub: &Hub, repo: &Repo, prov: &GitHubActionsProvider, s
         });
         let wait_str = wait.to_string();
         let rid = run_id.clone();
-        let _ = hub
+        let changed: usize = hub
             .store
             .call(move |c| {
-                c.execute("UPDATE jobs SET wait_reason = ?2 WHERE run_id = ?1 AND status IN ('queued', 'pending')", params![rid, wait_str])?;
-                Ok(())
+                Ok(c.execute(
+                    "UPDATE jobs SET wait_reason = ?2 WHERE run_id = ?1 AND status IN ('queued', 'pending') AND COALESCE(wait_reason, '') != ?2",
+                    params![rid, wait_str],
+                )?)
             })
-            .await;
+            .await
+            .unwrap_or(0);
+        if changed > 0 {
+            super::emit_run_and_jobs(hub, &run_id).await;
+        }
     }
-    super::emit_run_and_jobs(hub, &run_id).await;
     Ok(run_id)
 }
 
@@ -1608,14 +1760,37 @@ async fn sync_parsed_run(hub: &Hub, repo: &Repo, prov: &GitHubActionsProvider, s
 /// nothing against GitHub's rate limit) and syncs any run that hasn't settled yet.
 pub async fn sync(hub: &Arc<Hub>, repo: &Repo) -> anyhow::Result<()> {
     let (prov, slug) = provider_for(hub, repo).await?;
-    let key = format!("{}:runs", repo.id);
-    let etag = poll_etags().lock().get(&key).cloned();
+    let auth_scope = hub
+        .store
+        .project_ci_config(repo.id.clone())
+        .await
+        .ok()
+        .and_then(|c| c.credential_binding.get("github").cloned())
+        .map(|g| {
+            let kind = g.get("kind").and_then(Value::as_str).unwrap_or("auto");
+            let sec = g.get("secret").and_then(Value::as_str).unwrap_or_default();
+            format!("{kind}:{sec}")
+        })
+        .unwrap_or_else(|| "auto:".to_owned());
+    let key = format!("{}:{}:{}:{auth_scope}", repo.id, prov.api, slug);
+    let now_ms = GitHubActionsProvider::now_ms();
+    let etag = {
+        let mut guard = poll_etags().lock();
+        guard.get_mut(&key).map(|(tag, ts)| {
+            *ts = now_ms;
+            tag.clone()
+        })
+    };
     let cond = prov.list_runs(&slug, RunFilter::default(), PageQuery::first(30), IfNoneMatch(etag)).await?;
     let Conditional::Fresh { etag: new_etag, value: page } = cond else {
         return Ok(());
     };
     if !new_etag.is_empty() {
-        poll_etags().lock().insert(key, new_etag);
+        let mut guard = poll_etags().lock();
+        if !guard.contains_key(&key) && guard.len() >= MAX_POLL_ETAGS {
+            evict_oldest_etag(&mut guard);
+        }
+        guard.insert(key, (new_etag, GitHubActionsProvider::now_ms()));
     }
     for r in page.items {
         let (repo_id, ext, attempt) = (repo.id.clone(), r.external_id.clone(), i64::from(r.attempt));
@@ -1733,8 +1908,8 @@ pub async fn rerun(hub: &Arc<Hub>, repo: &Repo, run: &str, mode: &str, job: Opti
 
 pub async fn cancel(hub: &Hub, repo: &Repo, run: &str, force: bool) -> Result<Value, Refusal> {
     let (api, web, slug) = repo_target(hub, repo).await.ok_or_else(|| Refusal::NotFound { what: format!("{} is not on GitHub", repo.name) })?;
-    let token = resolve_hub_token(hub, repo, &slug, &web, &[("actions", "write")], None, "actions:write").await?;
-    let prov = GitHubActionsProvider::with_token(api, web, token);
+    let (token, source) = resolve_hub_token(hub, repo, &slug, &web, &[("actions", "write"), ("metadata", "read")], None, "actions:write").await?;
+    let prov = GitHubActionsProvider::with_token_reaching(api, web, token, source, hub.cfg.ci.reach(), format!("repo:{}", repo.id));
     let outcome = prov.cancel_run(&slug, run, force).await?;
     if let Ok(Conditional::Fresh { value: updated, .. }) = prov.get_run(&slug, run, IfNoneMatch::NONE).await {
         let _ = sync_parsed_run(hub, repo, &prov, &slug, &updated).await;
@@ -1922,7 +2097,18 @@ pub async fn pending(hub: &Arc<Hub>, repo: &Repo, run: &str, actor: Option<&str>
 }
 
 pub async fn approve(hub: &Arc<Hub>, repo: &Repo, run: &str, environments: &[String], approved: bool, comment: &str, actor: Option<&str>) -> Result<Value, Refusal> {
-    let (prov, slug) = provider_for(hub, repo).await?;
+    let (api, web, slug) = repo_target(hub, repo).await.ok_or_else(|| Refusal::NotFound { what: format!("{} is not on GitHub", repo.name) })?;
+    let (token, source) = resolve_hub_token(
+        hub,
+        repo,
+        &slug,
+        &web,
+        &[("actions", "write"), ("deployments", "write"), ("metadata", "read")],
+        actor,
+        "deployments:write (or signed-in GitHub reviewer token)",
+    )
+    .await?;
+    let prov = GitHubActionsProvider::with_token_reaching(api, web, token, source, hub.cfg.ci.reach(), format!("repo:{}", repo.id));
     let waiting = prov.list_pending_deployments(&slug, run, actor).await?;
     let ids: Vec<String> = waiting
         .iter()
@@ -1945,7 +2131,7 @@ pub async fn approve(hub: &Arc<Hub>, repo: &Repo, run: &str, environments: &[Str
         "provider": GITHUB_ACTIONS,
         "environments": reviewed.iter().map(|r| &r.environment_id).collect::<Vec<_>>(),
         "state": if approved { "approved" } else { "rejected" },
-        "as": if actor.is_some() { "person" } else { "app" },
+        "as": source.as_str(),
     }))
 }
 
@@ -2106,22 +2292,43 @@ fn id_string(v: Option<&Value>) -> String {
     }
 }
 
+fn check_segment<'a>(what: &'static str, raw: &'a str) -> Result<&'a str, Refusal> {
+    let s = raw.trim();
+    if s.is_empty() || s == "." || s == ".." {
+        return Err(Refusal::Invalid { what, why: "must be a non-empty path segment (not `.` or `..`)".into() });
+    }
+    if s.bytes().any(|b| b < 0x20 || b == 0x7f || matches!(b, b'/' | b'\\' | b'?' | b'#' | b'@')) {
+        return Err(Refusal::Invalid { what, why: "contains forbidden path or control characters".into() });
+    }
+    Ok(s)
+}
+
+fn check_numeric_id<'a>(what: &'static str, raw: &'a str) -> Result<&'a str, Refusal> {
+    let s = raw.trim();
+    if s.is_empty() || s.len() > 24 || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(Refusal::Invalid { what, why: "must be a positive numeric GitHub ID".into() });
+    }
+    Ok(s)
+}
+
 fn workflow_id_segment(workflow: &str) -> Result<&str, Refusal> {
     let w = workflow.trim();
     if w.is_empty() {
         return Err(Refusal::Invalid { what: "workflow", why: "must not be empty".into() });
     }
-    Ok(w.rsplit('/').next().unwrap_or(w))
+    let mut last = "";
+    for part in w.split('/') {
+        last = check_segment("workflow", part)?;
+    }
+    check_segment("workflow", last)
 }
 
 fn secrets_prefix(repo: &str, scope: &ConfigScope) -> Result<String, Refusal> {
     match scope {
         ConfigScope::Repository => Ok(format!("/repos/{repo}/actions/secrets")),
         ConfigScope::Environment { name } => {
-            if name.trim().is_empty() {
-                return Err(Refusal::Invalid { what: "environment", why: "must not be empty".into() });
-            }
-            Ok(format!("/repos/{repo}/environments/{}/secrets", enc(name)))
+            let checked = check_segment("environment", name)?;
+            Ok(format!("/repos/{repo}/environments/{}/secrets", enc(checked)))
         }
     }
 }
@@ -2130,10 +2337,8 @@ fn variables_prefix(repo: &str, scope: &ConfigScope) -> Result<String, Refusal> 
     match scope {
         ConfigScope::Repository => Ok(format!("/repos/{repo}/actions/variables")),
         ConfigScope::Environment { name } => {
-            if name.trim().is_empty() {
-                return Err(Refusal::Invalid { what: "environment", why: "must not be empty".into() });
-            }
-            Ok(format!("/repos/{repo}/environments/{}/variables", enc(name)))
+            let checked = check_segment("environment", name)?;
+            Ok(format!("/repos/{repo}/environments/{}/variables", enc(checked)))
         }
     }
 }
@@ -2176,11 +2381,12 @@ fn same_origin(base: &str, candidate: &str) -> bool {
 }
 
 /// Validates a `302` redirect `Location` URL for artifact/log downloads:
-/// - Rejects embedded userinfo (`user:pass@host`) and non-HTTP(S) schemes.
-/// - For `https://` APIs (production GitHub / GHES): requires `https://` AND host matching either
-///   the API's own host or GitHub's official storage domains (`github.com`, `*.github.com`,
+/// - Rejects embedded userinfo (`user:pass@host`) and non-HTTPS schemes in production.
+/// - Requires `https://` AND host matching either the HTTPS API's own host or GitHub's official
+///   storage domains (`github.com`, `*.github.com`, `githubusercontent.com`,
 ///   `*.githubusercontent.com`, `*.blob.core.windows.net`).
-/// - For `http://` APIs (local mock servers in tests): requires same loopback/host as the API.
+/// - Under `#[cfg(test)]` ONLY, permits `http://` loopback redirects (`127.0.0.1`, `::1`,
+///   `localhost`) matching an `http://` loopback test mock API origin.
 pub(crate) fn validate_redirect_url(api: &str, location: &str) -> Result<String, Refusal> {
     let trimmed = location.trim();
     let uri: http::Uri = trimmed.parse().map_err(|_| Refusal::Invalid { what: "redirect location", why: format!("malformed URI {trimmed:?}") })?;
@@ -2195,25 +2401,25 @@ pub(crate) fn validate_redirect_url(api: &str, location: &str) -> Result<String,
     };
     let (api_scheme, api_host, _) = uri_origin(api).ok_or_else(|| Refusal::Invalid { what: "api url", why: format!("invalid API origin {api:?}") })?;
 
-    if api_scheme == "https" {
-        if !scheme.eq_ignore_ascii_case("https") {
-            return Err(Refusal::Invalid { what: "redirect location", why: format!("refusing non-HTTPS redirect scheme {scheme:?}") });
-        }
-        let allowed = host == api_host
-            || host == "github.com"
-            || host.ends_with(".github.com")
-            || host == "githubusercontent.com"
-            || host.ends_with(".githubusercontent.com")
-            || host.ends_with(".blob.core.windows.net");
-        if !allowed {
-            return Err(Refusal::Invalid { what: "redirect location", why: format!("host {host:?} is not on the GitHub download allowlist") });
+    #[cfg(test)]
+    if api_scheme == "http" && matches!(api_host.as_str(), "127.0.0.1" | "::1" | "localhost") {
+        if !matches!(scheme.to_ascii_lowercase().as_str(), "http" | "https") || host != api_host {
+            return Err(Refusal::Invalid { what: "redirect location", why: format!("redirect host {host:?} does not match loopback API host {api_host:?}") });
         }
         return Ok(trimmed.to_owned());
     }
 
-    // Local test/mock HTTP API: allow only exact same host (and http/https).
-    if !matches!(scheme.to_ascii_lowercase().as_str(), "http" | "https") || host != api_host {
-        return Err(Refusal::Invalid { what: "redirect location", why: format!("redirect host {host:?} does not match API host {api_host:?}") });
+    if !scheme.eq_ignore_ascii_case("https") {
+        return Err(Refusal::Invalid { what: "redirect location", why: format!("refusing non-HTTPS redirect scheme {scheme:?}") });
+    }
+    let allowed = (api_scheme == "https" && host == api_host)
+        || host == "github.com"
+        || host.ends_with(".github.com")
+        || host == "githubusercontent.com"
+        || host.ends_with(".githubusercontent.com")
+        || host.ends_with(".blob.core.windows.net");
+    if !allowed {
+        return Err(Refusal::Invalid { what: "redirect location", why: format!("host {host:?} is not on the GitHub download allowlist") });
     }
     Ok(trimmed.to_owned())
 }
@@ -2633,6 +2839,188 @@ mod tests {
         })
     }
 
+    /// AD-4 security regressions (Blockers #1 & #2):
+    /// 1) Untrusted `api_url`/`web_url` in `credential_binding.github` are ignored by `repo_target`.
+    /// 2) Repo `credential_binding.github.secret` CANNOT read `ScopeKind::Server` secrets.
+    /// 3) Repo `credential_binding.github.user` CANNOT spend another user's OAuth token, and
+    ///    `resolve_hub_token` reports `TokenSource::Person` ONLY when the authenticated caller's
+    ///    own GitHub OAuth token was used (never another user's token and never on PAT fallback).
+    #[test]
+    fn ad4_security_repo_target_and_secret_and_oauth_isolation() -> anyhow::Result<()> {
+        crate::rt::block_on(async {
+            let hub = crate::hub::tests::scratch_hub().await?;
+            github::forget();
+            let repo = hub
+                .store
+                .upsert_repo(Repo {
+                    id: "r-sec".into(),
+                    name: "acme/sec".into(),
+                    clone_url: "https://github.com/acme/sec.git".into(),
+                    branches: vec![],
+                    poll_seconds: 60,
+                    enabled: true,
+                    created_at: 0,
+                    last_polled_at: None,
+                    last_error: None,
+                    mode: "upstream".into(),
+                    default_branch: None,
+                    mirror: None,
+                })
+                .await?;
+
+            // Plant a server-scoped secret and another user ("alice")'s GitHub OAuth token.
+            let srv_scope = crate::ci::secrets::Scope { kind: kiln_ci::secrets::ScopeKind::Server, id: String::new() };
+            crate::ci::secrets::set(&hub, &srv_scope, "SERVER_ONLY_PAT", "ghp_server_secret_do_not_leak", "admin")
+                .await
+                .map_err(|e| anyhow!(e))?;
+            let (sealed_alice, nonce_alice) = crate::ci::secrets::seal_master(&hub, b"gho_alice_personal_oauth", b"sso-host-token")?;
+            hub.store
+                .call(move |c| {
+                    c.execute("INSERT INTO users (id, name, created_at, created_by) VALUES ('u-alice', 'alice', 1, 'admin'), ('u-bob', 'bob', 1, 'admin')", [])?;
+                    c.execute(
+                        "INSERT INTO user_identities (provider, subject, user_id, login, created_at, last_at, token_sealed, token_nonce)
+                         VALUES ('github', '1001', 'u-alice', 'alice', 100, 100, ?1, ?2)",
+                        params![sealed_alice, nonce_alice],
+                    )?;
+                    Ok(())
+                })
+                .await?;
+
+            // Poison project_ci_config directly in SQLite (simulating a compromised peer or legacy row)
+            // with untrusted api_url/web_url, server-scoped secret name, and another user's name.
+            let mut cfg = hub.store.project_ci_config(repo.id.clone()).await?;
+            cfg.credential_binding = json!({
+                "github": {
+                    "kind": "auto",
+                    "api_url": "http://169.254.169.254/latest",
+                    "web_url": "https://evil.example",
+                    "secret": "SERVER_ONLY_PAT",
+                    "user": "alice"
+                }
+            });
+            hub.store.set_project_ci_config(cfg).await?;
+
+            // (a) repo_target MUST derive origin strictly from server config, ignoring evil overrides.
+            let (api, web, slug) = repo_target(&hub, &repo).await.ok_or_else(|| anyhow!("expected trusted target"))?;
+            assert_eq!(api, hub.cfg.ci.github.api_url.trim_end_matches('/'));
+            assert_eq!(web, hub.cfg.ci.github.web_url.trim_end_matches('/'));
+            assert_eq!(slug, "acme/sec");
+
+            // (b) & (c) Neither SERVER_ONLY_PAT nor alice's OAuth token unlocks GHA or resolves when actor is None or "u-bob".
+            assert!(!is_available(&hub, &repo).await, "server secret and other-user OAuth token must NOT unlock repo");
+            assert!(!is_available_for(&hub, &repo, Some("u-bob")).await, "bob has no OAuth token and cannot borrow alice's");
+            assert!(is_available_for(&hub, &repo, Some("u-alice")).await, "alice may unlock using her OWN OAuth token");
+
+            let none_res = resolve_hub_token(&hub, &repo, &slug, &web, &[], None, "actions:read").await;
+            assert!(matches!(none_res, Err(Refusal::PermissionDenied { .. })), "must not steal server secret or alice's token: {none_res:?}");
+
+            let bob_res = resolve_hub_token(&hub, &repo, &slug, &web, &[], Some("u-bob"), "deployments:write").await;
+            assert!(matches!(bob_res, Err(Refusal::PermissionDenied { .. })), "bob must not inherit alice's token: {bob_res:?}");
+
+            // Alice acting as herself gets her own token with TokenSource::Person.
+            let (tok_a, src_a) = resolve_hub_token(&hub, &repo, &slug, &web, &[], Some("u-alice"), "deployments:write").await?;
+            assert_eq!(tok_a, "gho_alice_personal_oauth");
+            assert_eq!(src_a, TokenSource::Person);
+
+            // Adding a repo-scoped PAT allows bob's fallback to resolve as TokenSource::Pat (NEVER TokenSource::Person!).
+            let repo_scope = crate::ci::secrets::Scope { kind: kiln_ci::secrets::ScopeKind::Repository, id: repo.id.clone() };
+            crate::ci::secrets::set(&hub, &repo_scope, "GH_PAT", "ghp_repo_scoped_pat", "admin").await.map_err(|e| anyhow!(e))?;
+            let (tok_b, src_b) = resolve_hub_token(&hub, &repo, &slug, &web, &[], Some("u-bob"), "deployments:write").await?;
+            assert_eq!(tok_b, "ghp_repo_scoped_pat");
+            assert_eq!(src_b, TokenSource::Pat);
+            assert_eq!(src_b.as_str(), "pat");
+            Ok(())
+        })
+    }
+
+    /// AD-4 security regression (Blocker #4): path traversal (`.`, `..`, separators), non-numeric
+    /// GitHub IDs, and relative / host-injected `PageQuery.cursor` URLs are rejected before any
+    /// HTTP request is sent.
+    #[test]
+    fn ad4_security_path_traversal_and_cursor_host_injection_rejected() {
+        let prov = GitHubActionsProvider::with_token("https://api.github.com", "https://github.com", "ghp_tok");
+        // Cursor host-injection / relative cursor / cross-origin cursor rejections:
+        for bad_cursor in [
+            "@attacker.example/x",
+            ".attacker.example/x",
+            "/repos/acme/app/actions/runs?page=2",
+            "//attacker.example/repos/acme/app/actions/runs",
+            "https://attacker.example/repos/acme/app/actions/runs?page=2",
+            "https://user:pass@api.github.com/repos/acme/app/actions/runs?page=2",
+            "http://api.github.com/repos/acme/app/actions/runs?page=2",
+        ] {
+            assert!(prov.full_url(Endpoint::Cursor(bad_cursor)).is_err(), "cursor {bad_cursor:?} must be rejected");
+        }
+        assert!(prov.full_url(Endpoint::Cursor("https://api.github.com/repos/acme/app/actions/runs?page=2")).is_ok());
+
+        // Relative paths must begin with a single `/`.
+        for bad_path in ["", "@attacker.example/x", "//evil.example/x", "repos/acme/app"] {
+            assert!(prov.full_url(Endpoint::Path(bad_path)).is_err(), "path {bad_path:?} must be rejected");
+        }
+
+        // Segment traversal / injection rejections:
+        for bad_seg in ["", " ", ".", "..", "a/b", "a\\b", "a?b=1", "a#frag", "a@b", "bad\nline"] {
+            assert!(check_segment("segment", bad_seg).is_err(), "segment {bad_seg:?} must be rejected");
+            assert!(secrets_prefix("acme/app", &ConfigScope::Environment { name: bad_seg.into() }).is_err());
+            assert!(variables_prefix("acme/app", &ConfigScope::Environment { name: bad_seg.into() }).is_err());
+        }
+        for bad_wf in ["", ".", "..", ".github/workflows/..", ".github/workflows/.", ".github//ci.yml", "ci.yml?x=1"] {
+            assert!(workflow_id_segment(bad_wf).is_err(), "workflow {bad_wf:?} must be rejected");
+        }
+        assert_eq!(workflow_id_segment(".github/workflows/ci.yml").ok(), Some("ci.yml"));
+
+        // Numeric ID rejections:
+        for bad_id in ["", "..", ".", "123/evil", "abc", "-1", "123?x=1"] {
+            assert!(check_numeric_id("run_id", bad_id).is_err(), "numeric id {bad_id:?} must be rejected");
+        }
+        assert_eq!(check_numeric_id("run_id", "55501").ok(), Some("55501"));
+
+        // Non-loopback HTTP redirect target is rejected even in test builds!
+        assert!(validate_redirect_url("http://internal.corp:8080", "http://internal.corp:8080/blob").is_err());
+    }
+
+    /// AD-4 reliability regression (Blockers #6 & #7): persistent rate-limit buckets carry over
+    /// across fresh `GitHubActionsProvider` instances for the same repo, and `evict_repo_caches`
+    /// clears both rate state and poll ETags cleanly.
+    #[test]
+    fn ad4_rate_state_persists_across_instances_and_evicts() -> anyhow::Result<()> {
+        crate::rt::block_on(async {
+            let hub = crate::hub::tests::scratch_hub().await?;
+            let repo = hub
+                .store
+                .upsert_repo(Repo {
+                    id: "r-rate-persist".into(),
+                    name: "acme/rate".into(),
+                    clone_url: "https://github.com/acme/rate.git".into(),
+                    branches: vec![],
+                    poll_seconds: 60,
+                    enabled: true,
+                    created_at: 0,
+                    last_polled_at: None,
+                    last_error: None,
+                    mode: "upstream".into(),
+                    default_branch: None,
+                    mirror: None,
+                })
+                .await?;
+            evict_repo_caches(&repo.id);
+            let p1 = GitHubActionsProvider::for_repo(Arc::clone(&hub), repo.clone(), "https://api.github.com".into(), "https://github.com".into());
+            p1.record_backoff(30_000);
+            // Fresh provider instance (like next sync tick or next HTTP request) sees the backoff!
+            let p2 = GitHubActionsProvider::for_repo(Arc::clone(&hub), repo.clone(), "https://api.github.com".into(), "https://github.com".into());
+            assert!(matches!(p2.check_rate_limit(false), Err(Refusal::RateLimited { .. })), "backoff must persist across instances");
+
+            poll_etags().lock().insert(format!("{}:https://api.github.com:acme/rate:auto:", repo.id), ("\"e1\"".into(), 1));
+            evict_repo_caches(&repo.id);
+            assert!(p2.check_rate_limit(false).is_ok(), "evict_repo_caches must clear rate state");
+            assert!(
+                !poll_etags().lock().keys().any(|k| k.starts_with("r-rate-persist:")),
+                "evict_repo_caches must clear repo poll ETags"
+            );
+            Ok(())
+        })
+    }
+
     /// AD-4 Mock GitHub REST `2026-03-10` integration test (loopback HTTP mock server):
     /// covers ALL 18 UI-driven operations on `GitHubActionsProvider`, `X-GitHub-Api-Version: 2026-03-10`,
     /// ETag `304 Not Modified`, `Link` pagination, `200 OK` `workflow_dispatch`, streaming `302`
@@ -2870,6 +3258,7 @@ mod tests {
             });
 
             let prov = GitHubActionsProvider::with_token(&api_base, "https://github.com", "ghp_service_tok")
+                .allow_loopback_for_test()
                 .with_actor_tokens(|a| (a == "ada").then(|| "gho_ada_human_token".to_owned()));
 
             // 1-2. Workflows list + disable/enable

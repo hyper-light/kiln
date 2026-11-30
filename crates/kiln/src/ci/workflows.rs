@@ -1036,13 +1036,15 @@ fn should_read_init_blob(path: &str) -> bool {
 }
 
 /// `POST /api/ci/repos/:repo/init` (AD-4 / CI-W2-A pinned cross-lane contract):
-/// optional JSON body `{ "branch"?: string, "dry"?: boolean }` (default `dry: false`).
-/// Detects polyglot subprojects via `kiln_ci::polyglot::detect`, synthesizes `.kiln/ci.yaml` via
-/// `kiln_ci::polyglot::scaffold_yaml`, and when `dry: false` commits via existing [`edit`] (zero
-/// bespoke git writer). Returns `201 Created` on commit (`200 OK` on `dry: true`).
+/// optional JSON body `{ "branch"?: string, "dry"?: boolean, "force"?: boolean }` (default
+/// `dry: false`, `force: false`). Detects polyglot subprojects via `kiln_ci::polyglot::detect`,
+/// synthesizes `.kiln/ci.yaml` via `kiln_ci::polyglot::scaffold_yaml`, refuses silent overwrites
+/// with `409 Conflict` unless `force: true`, and when `dry: false` commits via existing [`edit`]
+/// (zero bespoke git writer). Returns `201 Created` on commit (`200 OK` on `dry: true`).
 pub async fn init(hub: &Arc<Hub>, caller: &Caller, repo_key: &str, body: &Value) -> Result<Response, Fail> {
     let repo = find_repo(hub, repo_key).await?;
     let dry = body.get("dry").and_then(Value::as_bool).unwrap_or(false);
+    let force = body.get("force").and_then(Value::as_bool).unwrap_or(false);
     let default_branch = super::events::facts(hub, &repo).await.default_branch;
     let target_branch = body
         .get("branch")
@@ -1073,6 +1075,7 @@ pub async fn init(hub: &Arc<Hub>, caller: &Caller, repo_key: &str, body: &Value)
         .unwrap_or_default();
 
     let paths: Vec<String> = listing.lines().filter(|l| !l.is_empty()).take(50_000).map(str::to_owned).collect();
+    let already_exists = paths.iter().any(|p| p == ".kiln/ci.yaml");
     let mut contents: std::collections::BTreeMap<String, String> = std::collections::BTreeMap::new();
     for p in paths.iter().filter(|p| should_read_init_blob(p)).take(128) {
         if let Ok(text) = load::blob(hub, &repo, &tip, p).await
@@ -1114,6 +1117,20 @@ pub async fn init(hub: &Arc<Hub>, caller: &Caller, repo_key: &str, body: &Value)
                 "content": content,
                 "roots": roots,
             }),
+        ));
+    }
+
+    if already_exists && !force {
+        return Err((
+            StatusCode::CONFLICT,
+            format!(".kiln/ci.yaml already exists on `{target_branch}` in {}; pass `force: true` to overwrite or `dry: true` to preview", repo.name),
+        ));
+    }
+    let (host, _) = saves(hub, &repo).await;
+    if host.is_none() {
+        return Err((
+            StatusCode::CONFLICT,
+            format!("{} has no writable git host configured on this server; configure a forge host or pass `dry: true` to preview `.kiln/ci.yaml`", repo.name),
         ));
     }
 
@@ -1231,6 +1248,12 @@ pub async fn dispatch_value(hub: &Arc<Hub>, repo: &str, path: &str, body: serde_
     let repo = find_repo(hub, repo).await?;
     let ask: DispatchAsk = serde_json::from_value(body).map_err(|e| bad(format!("{e}")))?;
     let git_ref = resolved_dispatch_ref(hub, &repo, &ask.git_ref).await;
+    // Pre-validate local ref before calling external providers so invalid refs never fire GHA.
+    let selected = super::providers::chosen(hub, &repo).await;
+    let targets = super::providers::select_dispatch_targets(&repo.name, &selected, ask.provider.as_deref())?;
+    if targets.iter().any(|p| p == super::providers::KILN) {
+        let _ = super::events::named_ref(hub, &repo, &git_ref).await.map_err(|r| (r.status, r.message))?;
+    }
     let inputs = serde_json::Value::Object(ask.inputs.clone());
     let dispatched = super::providers::dispatch_all(hub, &repo, path, &git_ref, &inputs, ask.provider.as_deref()).await?;
     if dispatched.run_kiln {
@@ -1311,6 +1334,12 @@ pub async fn dispatch_named_value(hub: &Arc<Hub>, repo: &str, body: serde_json::
     let repo = find_repo(hub, repo).await?;
     let ask: NamedDispatchAsk = serde_json::from_value(body).map_err(|e| bad(format!("{e}")))?;
     let git_ref = resolved_dispatch_ref(hub, &repo, &ask.git_ref).await;
+    // Pre-validate local ref before calling external providers so invalid refs never fire GHA.
+    let selected = super::providers::chosen(hub, &repo).await;
+    let targets = super::providers::select_dispatch_targets(&repo.name, &selected, ask.provider.as_deref())?;
+    if targets.iter().any(|p| p == super::providers::KILN) {
+        let _ = super::events::named_ref(hub, &repo, &git_ref).await.map_err(|r| (r.status, r.message))?;
+    }
     let inputs = serde_json::Value::Object(ask.inputs.clone());
     let dispatched = super::providers::dispatch_all(hub, &repo, &ask.workflow, &git_ref, &inputs, ask.provider.as_deref()).await?;
     if dispatched.run_kiln {
@@ -1439,6 +1468,31 @@ mod tests {
             assert_eq!(sha.len(), 40);
             let committed_blob = load::blob(&hub, &repo, sha, ".kiln/ci.yaml").await?;
             assert_eq!(committed_blob, content);
+
+            // Second init without `force: true` refuses silent overwrite with 409 Conflict!
+            let dup_err = init(&hub, &caller, &repo.name, &json!({})).await;
+            assert!(matches!(dup_err, Err((StatusCode::CONFLICT, _))), "expected 409 Conflict on existing .kiln/ci.yaml: {dup_err:?}");
+
+            // Dry run still succeeds even when `.kiln/ci.yaml` already exists.
+            let dry_again = init(&hub, &caller, &repo.name, &json!({ "dry": true })).await.map_err(|(s, m)| anyhow::anyhow!("{s}: {m}"))?;
+            assert_eq!(dry_again.status(), StatusCode::OK);
+
+            // Customize `.kiln/ci.yaml`, then verify `force: true` overwrites cleanly with 201 Created.
+            let _ = edit(
+                &hub,
+                &caller,
+                &repo.name,
+                ".kiln/ci.yaml",
+                &json!({ "content": "name: custom\non:\n  push:\njobs:\n  noop:\n    runs-on: linux\n    steps:\n      - run: true\n", "to": "branch", "branch": "main", "title": "custom" }),
+            )
+            .await
+            .map_err(|(s, m)| anyhow::anyhow!("{s}: {m}"))?;
+            let force_resp = init(&hub, &caller, &repo.name, &json!({ "force": true })).await.map_err(|(s, m)| anyhow::anyhow!("{s}: {m}"))?;
+            assert_eq!(force_resp.status(), StatusCode::CREATED);
+            let force_bytes = force_resp.into_body().collect().await?.to_bytes();
+            let force_json: Value = serde_json::from_slice(&force_bytes)?;
+            let force_sha = force_json.get("sha").and_then(Value::as_str).ok_or_else(|| anyhow::anyhow!("missing force commit sha"))?;
+            assert_eq!(load::blob(&hub, &repo, force_sha, ".kiln/ci.yaml").await?, content);
             Ok(())
         })
     }

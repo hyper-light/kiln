@@ -4031,6 +4031,7 @@ async fn find_repo(hub: &Hub, id: &str) -> Result<Repo, ApiError> {
 async fn delete_repo(hub: &Hub, id: &str) -> R {
     let repo = find_repo(hub, id).await?;
     hub.store.delete_repo(repo.id.clone()).await?;
+    crate::ci::providers::evict_repo_caches(&repo.id);
     hub.runs_deleted().await?;
     // Its runs go with it: the CI engine stops their legs where they run, as GitHub does.
     hub.ci.send(crate::ci::dispatch::Msg::RepoDeleted { repo: repo.id });
@@ -4082,6 +4083,19 @@ async fn trigger(hub: &Arc<Hub>, id: &str, req: Request) -> R {
                     .and_then(|wfs| wfs.into_iter().find(|w| w.state == kiln_seams::ci_provider::WorkflowState::Active).map(|w| w.path))
                     .unwrap_or_default(),
             };
+            let selected = crate::ci::providers::chosen(&hub2, &repo2).await;
+            let targets = crate::ci::providers::select_dispatch_targets(&repo2.name, &selected, provider2.as_deref())?;
+            let explicit_provider = provider2.as_deref().map(str::trim).is_some_and(|s| !s.is_empty());
+            // Dual-provider resilience: when `provider` is omitted on a repo with both KilnCI and
+            // GitHub Actions and GHA has 0 active workflows, skip GHA cleanly so KilnCI still runs.
+            if workflow.is_empty() && !explicit_provider && targets.iter().any(|p| p == crate::ci::providers::KILN) {
+                let mut out = crate::ci::providers::DispatchResult { run_kiln: true, external_runs: Vec::new() };
+                for p in targets.into_iter().filter(|p| p != crate::ci::providers::KILN && p != crate::ci::providers::GITHUB_ACTIONS) {
+                    let one = crate::ci::providers::dispatch_all(&hub2, &repo2, &workflow, &git_ref, &inputs2, Some(&p)).await?;
+                    out.external_runs.extend(one.external_runs);
+                }
+                return Ok(out);
+            }
             crate::ci::providers::dispatch_all(&hub2, &repo2, &workflow, &git_ref, &inputs2, provider2.as_deref()).await
         })
         .await
@@ -4136,7 +4150,11 @@ async fn cancel(hub: &Arc<Hub>, id: &str, req: Request) -> R {
     let jobs = body.as_ref().and_then(|b| b.jobs.clone()).filter(|j| !j.is_empty());
     let force = body.as_ref().is_some_and(|b| b.force);
     if let Some(jobs) = jobs {
-        let v = crate::ci::retry::cancel_set(hub, id, jobs, &by).await.map_err(|(c, m)| err(c, m))?;
+        let (hub2, id2, by2) = (Arc::clone(hub), id.to_owned(), by.clone());
+        let v = crate::rt::spawn(async move { crate::ci::retry::cancel_set(&hub2, &id2, jobs, &by2).await })
+            .await
+            .map_err(|_| err(StatusCode::INTERNAL_SERVER_ERROR, "provider cancel task failed"))?
+            .map_err(|(c, m)| err(c, m))?;
         return Ok(srv::json(StatusCode::OK, &v));
     }
     if let Some((repo, provider, ext)) = crate::ci::providers::of_run(hub, id).await? {
@@ -4192,16 +4210,25 @@ async fn retry(hub: &Arc<Hub>, id: &str, req: Request) -> R {
     let agent = caller.as_ref().and_then(|c| c.agent.clone());
     let body = srv::body_json::<RetryReq>(req.into_body(), JSON_LIMIT).await.ok();
     if let Some(jobs) = body.as_ref().and_then(|b| b.jobs.clone()).filter(|j| !j.is_empty()) {
-        let v = crate::ci::retry::retry_set(hub, id, &jobs, &by).await.map_err(|(c, m)| err(c, m))?;
+        let (hub2, id2, by2) = (Arc::clone(hub), id.to_owned(), by.clone());
+        let v = crate::rt::spawn(async move { crate::ci::retry::retry_set(&hub2, &id2, &jobs, &by2).await })
+            .await
+            .map_err(|_| err(StatusCode::INTERNAL_SERVER_ERROR, "provider retry task failed"))?
+            .map_err(|(c, m)| err(c, m))?;
         return Ok(srv::json(StatusCode::OK, &v));
     }
     // Bugbash #10: route run retry onto unified `ci::runs_api::rerun_as` so reruns plan and
     // schedule cleanly through the CI engine (emitting run + job WS events, zero stuck `queued`).
+    // Spawn off the request shard stack so external-provider reruns never overflow debug stacks.
     let only_failed = body.is_none_or(|r| r.only_failed);
     let mode = if only_failed { "failed" } else { "all" };
-    let resp = crate::ci::runs_api::rerun_as(hub, id, &json!({ "mode": mode }), caller.as_ref(), &by, agent.as_deref())
-        .await
-        .map_err(|(c, m)| err(c, m))?;
+    let (hub2, id2, caller2, by2, agent2) = (Arc::clone(hub), id.to_owned(), caller.clone(), by.clone(), agent.clone());
+    let resp = crate::rt::spawn(async move {
+        crate::ci::runs_api::rerun_as(&hub2, &id2, &json!({ "mode": mode }), caller2.as_ref(), &by2, agent2.as_deref()).await
+    })
+    .await
+    .map_err(|_| err(StatusCode::INTERNAL_SERVER_ERROR, "rerun task failed"))?
+    .map_err(|(c, m)| err(c, m))?;
     hub.store.audit(by, "run.retry".into(), id.to_owned()).await;
     Ok(resp)
 }
@@ -4316,20 +4343,25 @@ async fn stream_logs(hub: Arc<Hub>, job: String, step: u32, socket: ws::WebSocke
                     return Ok(());
                 }
             }
-            let mut touched = false;
+            let drain_since = |cursor: &mut u64| -> bool {
+                let frames = match fd.since(*cursor) {
+                    Since::Frames(f) => f,
+                    Since::Gap => fd.kept(),
+                };
+                let mut hit = false;
+                for f in frames {
+                    *cursor = f.seq;
+                    if f.text.contains(&job) {
+                        hit = true;
+                    }
+                }
+                hit
+            };
+            let mut touched = drain_since(&mut cursor);
             while !touched {
                 futures::select_biased! {
                     () = woke.woken().fuse() => {
-                        let frames = match fd.since(cursor) {
-                            Since::Frames(f) => f,
-                            Since::Gap => fd.kept(),
-                        };
-                        for f in frames {
-                            cursor = f.seq;
-                            if f.text.contains(&job) {
-                                touched = true;
-                            }
-                        }
+                        touched |= drain_since(&mut cursor);
                     }
                     msg = rx_ws.next().fuse() => {
                         if hub.unread_only(sock, &mut tx, ui::came(msg), |r| LogDown::Refused(r).text()).await? {

@@ -69,7 +69,6 @@ struct RunRec {
     created_at: i64,
     status: String,
     conclusion: Option<String>,
-    provider: Option<String>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -949,7 +948,7 @@ fn load(c: &rusqlite::Connection, repo: &str, sha: &str, deploys: &[CdDeploy]) -
 fn load_with(c: &rusqlite::Connection, ctx: &RepoCtx, sha: &str, first_row: i64) -> anyhow::Result<Records> {
     let (repo_id, sha) = (ctx.id.clone(), sha.to_string());
     let mut rec = Records { repo: ctx.name.clone(), sha: sha.clone(), first_row, ..Records::default() };
-    let mut st = c.prepare("SELECT id, pipeline, branch, message, author, created_at, status, conclusion, NULLIF(provider, 'kiln') FROM runs WHERE repo_id = ?1 AND sha = ?2 ORDER BY rowid")?;
+    let mut st = c.prepare("SELECT id, pipeline, branch, message, author, created_at, status, conclusion FROM runs WHERE repo_id = ?1 AND sha = ?2 ORDER BY rowid")?;
     rec.runs = st
         .query_map(params![repo_id, sha], |r| {
             Ok(RunRec {
@@ -961,7 +960,6 @@ fn load_with(c: &rusqlite::Connection, ctx: &RepoCtx, sha: &str, first_row: i64)
                 created_at: r.get(5)?,
                 status: r.get(6)?,
                 conclusion: r.get(7)?,
-                provider: r.get(8)?,
             })
         })?
         .collect::<Result<_, _>>()?;
@@ -1313,7 +1311,7 @@ fn retryable_failed_run(rec: &Records) -> Option<(&str, &'static str)> {
         .iter()
         .rev()
         .find(|r| !is_release(&r.pipeline) && run_is_terminal(r) && matches!(attempt_of(&r.status, r.conclusion.as_deref(), None), Attempt::Failed))
-        .map(|r| (r.id.as_str(), if r.provider.is_some() { "failed" } else { "all" }))
+        .map(|r| (r.id.as_str(), "all"))
 }
 
 /// The agent that wrote a change (`agent:<id>`, as its agent token pushed it), if an agent did.
@@ -2703,8 +2701,20 @@ async fn jobs_in(hub: &std::sync::Arc<Hub>, caller: &crate::authz::Caller, body:
     }
     for (run, ids) in runs {
         let said = match verb.as_str() {
-            "retry" => crate::ci::retry::retry_set(hub, &run, &ids, &caller.name).await,
-            "cancel" => crate::ci::retry::cancel_set(hub, &run, ids.clone(), &caller.name).await,
+            // Spawn retry/cancel off the request shard stack in case the run belongs to an
+            // external CI provider (outbound HTTPS calls nest deep on debug stacks).
+            "retry" => {
+                let (h, r, list, by) = (std::sync::Arc::clone(hub), run.clone(), ids.clone(), caller.name.clone());
+                crate::rt::spawn(async move { crate::ci::retry::retry_set(&h, &r, &list, &by).await })
+                    .await
+                    .unwrap_or_else(|_| Err((StatusCode::INTERNAL_SERVER_ERROR, "provider retry task ended without an answer".to_owned())))
+            }
+            "cancel" => {
+                let (h, r, list, by) = (std::sync::Arc::clone(hub), run.clone(), ids.clone(), caller.name.clone());
+                crate::rt::spawn(async move { crate::ci::retry::cancel_set(&h, &r, list, &by).await })
+                    .await
+                    .unwrap_or_else(|_| Err((StatusCode::INTERNAL_SERVER_ERROR, "provider cancel task ended without an answer".to_owned())))
+            }
             _ => crate::ci::retry::pause_set(hub, &run, ids.clone(), verb == "pause", &caller.name).await,
         };
         match said {
@@ -5142,10 +5152,9 @@ mod tests {
             pipeline: "CI".into(),
             status: "failed".into(),
             conclusion: Some("failure".into()),
-            provider: Some("github-actions".into()),
             ..RunRec::default()
         }];
-        assert_eq!(retryable_failed_run(&rec), Some(("r-gha", "failed")));
+        assert_eq!(retryable_failed_run(&rec), Some(("r-gha", "all")));
         let acts = actions(&rec, &empty(), false);
         assert!(acts.iter().any(|a| a.get("name") == Some(&json!("retry")) && a.get("path") == Some(&json!("/api/ci/runs/r-gha/rerun"))));
     }

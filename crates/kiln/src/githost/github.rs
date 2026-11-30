@@ -804,7 +804,7 @@ fn run_of_event(text: &str) -> Option<String> {
 /// are those `github_checks_due` and `runs_attempts` hold rather than every check there is (the DB
 /// query audit, 2026-11-06: 0.4 -> 0.08 ms at production's size, 78 -> 27 ms at 100 times it). Each
 /// is told on its own, so in no order: 200 a minute, those told no longer due.
-const DUE_CHECKS: &str = "SELECT g.run_id FROM github_checks g JOIN runs r ON r.id = g.run_id WHERE (g.state != 'completed' OR g.attempt != r.attempt)
+const DUE_CHECKS: &str = "SELECT g.run_id FROM github_checks g JOIN runs r ON r.id = g.run_id WHERE r.provider = 'kiln' AND (g.state != 'completed' OR g.attempt != r.attempt)
        AND g.rowid IN (SELECT rowid FROM github_checks WHERE state != 'completed' OR attempt != 1 UNION ALL SELECT c.rowid FROM runs x JOIN github_checks c ON c.run_id = x.id WHERE x.attempt != 1)
      LIMIT 200";
 

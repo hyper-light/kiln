@@ -2525,6 +2525,7 @@ dependencies = [
  "webpki-roots",
  "winapi-util",
  "x509-parser",
+ "zeroize",
  "zip",
 ]
 

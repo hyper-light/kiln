@@ -1392,12 +1392,20 @@ impl ProjectCiConfig {
         Self {
             repo_id: repo_id.into(),
             providers: vec!["kiln".to_owned()],
-            workflow_precedence: "all".to_owned(),
+            workflow_precedence: "both".to_owned(),
             cache_config: serde_json::json!({}),
             credential_binding: serde_json::json!({}),
             updated_at: 0,
             updated_by: String::new(),
         }
+    }
+}
+
+fn normalize_workflow_precedence(raw: &str) -> String {
+    match raw {
+        "kiln_first" | "kiln-first" => "kiln_first".to_owned(),
+        "github_first" | "github-first" => "github_first".to_owned(),
+        _ => "both".to_owned(),
     }
 }
 
@@ -2060,7 +2068,7 @@ impl Store {
                 return Ok(ProjectCiConfig {
                     repo_id,
                     providers,
-                    workflow_precedence: if workflow_precedence.is_empty() { "all".to_owned() } else { workflow_precedence },
+                    workflow_precedence: normalize_workflow_precedence(&workflow_precedence),
                     cache_config,
                     credential_binding,
                     updated_at,
@@ -2093,7 +2101,7 @@ impl Store {
             let cache_config = serde_json::to_string(&cfg.cache_config)?;
             let credential_binding = serde_json::to_string(&cfg.credential_binding)?;
             let updated_at = if cfg.updated_at > 0 { cfg.updated_at } else { crate::util::now_unix() };
-            let precedence = if cfg.workflow_precedence.is_empty() { "all".to_owned() } else { cfg.workflow_precedence };
+            let precedence = normalize_workflow_precedence(&cfg.workflow_precedence);
             tx.execute(
                 "INSERT INTO project_ci_config (repo_id, providers, workflow_precedence, cache_config, credential_binding, updated_at, updated_by)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
@@ -2119,7 +2127,14 @@ impl Store {
 
     pub async fn delete_repo(&self, id: String) -> anyhow::Result<()> {
         self.call(move |c| {
-            c.execute("DELETE FROM repos WHERE id = ?1 OR name = ?1", [id])?;
+            let tx = tx(c)?;
+            let resolved: Option<String> = tx.query_row("SELECT id FROM repos WHERE id = ?1 OR name = ?1", [&id], |r| r.get(0)).optional()?;
+            tx.execute("DELETE FROM repos WHERE id = ?1 OR name = ?1", [&id])?;
+            if let Some(rid) = resolved {
+                tx.execute("DELETE FROM project_ci_config WHERE repo_id = ?1", [&rid])?;
+                tx.execute("DELETE FROM repo_ci WHERE repo_id = ?1", [&rid])?;
+            }
+            tx.commit()?;
             Ok(())
         })
         .await
@@ -4578,7 +4593,7 @@ mod tests {
             // Default when absent.
             let def = s.project_ci_config("r-none".into()).await?;
             assert_eq!(def.providers, vec!["kiln".to_owned()]);
-            assert_eq!(def.workflow_precedence, "all");
+            assert_eq!(def.workflow_precedence, "both");
 
             // Legacy `repo_ci` fallback when `project_ci_config` lacks a row.
             s.call(|c| {
@@ -4594,14 +4609,21 @@ mod tests {
             let want = ProjectCiConfig {
                 repo_id: "r-new".into(),
                 providers: vec!["kiln".into(), "github-actions".into()],
-                workflow_precedence: "kiln-first".into(),
+                workflow_precedence: "kiln_first".into(),
                 cache_config: serde_json::json!({ "ttl_days": 14, "cow": true }),
-                credential_binding: serde_json::json!({ "github": { "kind": "pat", "secret": "GITHUB_PAT" } }),
+                credential_binding: serde_json::json!({ "github": { "kind": "pat", "secret": "GH_PAT" } }),
                 updated_at: 1_795_000_000,
                 updated_by: "user:ada".into(),
             };
             s.set_project_ci_config(want.clone()).await?;
             assert_eq!(s.project_ci_config("r-new".into()).await?, want);
+            // Legacy `"all"` stored in SQLite normalizes cleanly to `"both"`.
+            s.call(|c| {
+                c.execute("UPDATE project_ci_config SET workflow_precedence = 'all' WHERE repo_id = 'r-new'", [])?;
+                Ok(())
+            })
+            .await?;
+            assert_eq!(s.project_ci_config("r-new".into()).await?.workflow_precedence, "both");
             let legacy_p: String = s
                 .read(|c| Ok(c.query_row("SELECT providers FROM repo_ci WHERE repo_id = 'r-new'", [], |r| r.get(0))?))
                 .await?;
@@ -4673,7 +4695,7 @@ mod tests {
         let cfg = ProjectCiConfig {
             repo_id: "repo-fed-1".into(),
             providers: vec!["kiln".into(), "github-actions".into()],
-            workflow_precedence: "github-first".into(),
+            workflow_precedence: "github_first".into(),
             cache_config: serde_json::json!({ "enabled": true, "ttl_days": 7 }),
             credential_binding: serde_json::json!({ "github": { "kind": "pat", "secret": "GH_PAT" } }),
             updated_at: 1_796_000_000,
@@ -4710,7 +4732,7 @@ mod tests {
 
         let (providers, prec, cache, cred, by) = replicated.ok_or_else(|| anyhow::anyhow!("PeerNode B did not replicate project_ci_config via Cluster Raft"))?;
         assert_eq!(serde_json::from_str::<Vec<String>>(&providers)?, vec!["kiln".to_owned(), "github-actions".to_owned()]);
-        assert_eq!(prec, "github-first");
+        assert_eq!(prec, "github_first");
         assert_eq!(serde_json::from_str::<serde_json::Value>(&cache)?, serde_json::json!({ "enabled": true, "ttl_days": 7 }));
         assert_eq!(serde_json::from_str::<serde_json::Value>(&cred)?, serde_json::json!({ "github": { "kind": "pat", "secret": "GH_PAT" } }));
         assert_eq!(by, "user:ada");

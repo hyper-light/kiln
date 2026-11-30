@@ -16,6 +16,7 @@ use blake2::digest::consts::U24;
 use crypto_secretbox::aead::{Aead as _, KeyInit as _};
 use crypto_secretbox::{Nonce as SecretBoxNonce, XSalsa20Poly1305};
 use salsa20::cipher::consts::U10;
+use zeroize::{Zeroize as _, Zeroizing};
 
 const B64: base64::engine::GeneralPurpose = base64::engine::general_purpose::STANDARD;
 
@@ -36,22 +37,29 @@ fn seal_nonce(ephemeral_pk: &[u8; 32], recipient_pk: &[u8; 32]) -> [u8; 24] {
 }
 
 /// LibSodium `crypto_box_beforenm(peer_pk, my_sk)`: X25519 shared secret passed through HSalsa20
-/// with an all-zero 16-byte input.
-fn beforenm(my_sk: &PrivateKey, peer_pk: &[u8; 32]) -> anyhow::Result<[u8; 32]> {
+/// with an all-zero 16-byte input. Every intermediate key buffer is zeroized on drop.
+fn beforenm(my_sk: &PrivateKey, peer_pk: &[u8; 32]) -> anyhow::Result<Zeroizing<[u8; 32]>> {
     let peer = UnparsedPublicKey::new(&X25519, peer_pk.as_slice());
-    let shared: [u8; 32] = agreement::agree(my_sk, peer, anyhow!("X25519 key agreement rejected peer public key"), |raw| {
-        <[u8; 32]>::try_from(raw).map_err(|_| anyhow!("unexpected X25519 shared secret length"))
+    let shared: Zeroizing<[u8; 32]> = agreement::agree(my_sk, peer, anyhow!("X25519 key agreement rejected peer public key"), |raw| {
+        <[u8; 32]>::try_from(raw)
+            .map(Zeroizing::new)
+            .map_err(|_| anyhow!("unexpected X25519 shared secret length"))
     })?;
-    let key = salsa20::hsalsa::<U10>(&shared.into(), &[0u8; 16].into());
-    let mut out = [0u8; 32];
+    let mut hsalsa_in = Zeroizing::new((*shared).into());
+    let mut key = salsa20::hsalsa::<U10>(&hsalsa_in, &[0u8; 16].into());
+    hsalsa_in.as_mut_slice().zeroize();
+    let mut out = Zeroizing::new([0u8; 32]);
     out.copy_from_slice(&key);
+    key.as_mut_slice().zeroize();
     Ok(out)
 }
 
 /// LibSodium `crypto_box_easy(plaintext, nonce, peer_pk, my_sk)`.
 fn box_easy(my_sk: &PrivateKey, peer_pk: &[u8; 32], nonce: &[u8; 24], plaintext: &[u8]) -> anyhow::Result<Vec<u8>> {
     let key = beforenm(my_sk, peer_pk)?;
-    let cipher = XSalsa20Poly1305::new(&key.into());
+    let mut key_arr = (*key).into();
+    let cipher = XSalsa20Poly1305::new(&key_arr);
+    key_arr.as_mut_slice().zeroize();
     cipher
         .encrypt(SecretBoxNonce::from_slice(nonce), plaintext)
         .map_err(|_| anyhow!("XSalsa20-Poly1305 encryption failed"))
@@ -105,7 +113,9 @@ pub(crate) fn crypto_box_seal_open(recipient_sk_bytes: &[u8; 32], recipient_pk: 
     let recipient_sk = PrivateKey::from_private_key(&X25519, recipient_sk_bytes).map_err(|_| anyhow!("invalid recipient private key"))?;
     let nonce = seal_nonce(&epk, recipient_pk);
     let key = beforenm(&recipient_sk, &epk)?;
-    let cipher = XSalsa20Poly1305::new(&key.into());
+    let mut key_arr = (*key).into();
+    let cipher = XSalsa20Poly1305::new(&key_arr);
+    key_arr.as_mut_slice().zeroize();
     cipher
         .decrypt(SecretBoxNonce::from_slice(&nonce), box_ct)
         .map_err(|_| anyhow!("crypto_box_seal_open authentication failed"))
@@ -154,8 +164,8 @@ mod tests {
         assert_eq!(bob_priv.compute_public_key().map_err(|_| anyhow!("bob pk"))?.as_ref(), bob_pk.as_slice());
 
         // 2. `beforenm` matches official NaCl `crypto_box_beforenm` symmetrically.
-        assert_eq!(beforenm(&alice_priv, &bob_pk)?, expected_beforenm);
-        assert_eq!(beforenm(&bob_priv, &alice_pk)?, expected_beforenm);
+        assert_eq!(*beforenm(&alice_priv, &bob_pk)?, expected_beforenm);
+        assert_eq!(*beforenm(&bob_priv, &alice_pk)?, expected_beforenm);
 
         // 3. `box_easy` matches official NaCl `crypto_box_easy` byte-for-byte.
         let ct = box_easy(&alice_priv, &bob_pk, &nacl_nonce, &nacl_msg)?;

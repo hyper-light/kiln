@@ -239,10 +239,14 @@ async fn outside(hub: &Arc<Hub>, method: &Method, rest: &[&str], q: &HashMap<Str
             Ok(ok(&super::releases::tag(hub, &caller, repo, &body).await?))
         }
         // W23: what a repository's CI runs on, and the rest of the providers' contract (R01).
-        (&Method::GET, ["repos", repo, "providers"]) => Ok(ok(&super::providers::show(hub, repo).await?)),
+        (&Method::GET, ["repos", repo, "providers"]) => {
+            let actor = caller.and_then(|c| c.user.as_deref());
+            Ok(ok(&super::providers::show_for(hub, repo, actor).await?))
+        }
         (&Method::PUT, ["repos", repo, "providers"]) => {
             let by = caller.map_or_else(|| "admin".to_owned(), |c| c.name.clone());
-            Ok(ok(&super::providers::set(hub, repo, &body, &by).await?))
+            let actor = caller.and_then(|c| c.user.as_deref());
+            Ok(ok(&super::providers::set_for(hub, repo, &body, &by, actor).await?))
         }
         (&Method::POST, ["repos", repo, "providers", "sync"]) => Ok(ok(&super::providers::sync_now(hub, repo).await?)),
         (&Method::GET, ["repos", repo, "providers", "workflows"]) => Ok(ok(&super::providers::workflows(hub, repo).await?)),

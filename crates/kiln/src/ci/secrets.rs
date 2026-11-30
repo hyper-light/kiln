@@ -695,18 +695,34 @@ pub async fn route_value(hub: &std::sync::Arc<Hub>, method: &http::Method, rest:
             } else {
                 Vec::new()
             };
+            let mut warning: Option<String> = None;
             if use_gha
                 && let Some((repo, cfg_scope)) = target
             {
                 let mut seen: std::collections::HashSet<String> = out.iter().filter_map(|v| v.get("name").and_then(serde_json::Value::as_str).map(str::to_ascii_uppercase)).collect();
-                for m in super::providers::list_secrets(hub, &repo, cfg_scope).await? {
-                    let up = m.name.to_ascii_uppercase();
-                    if seen.insert(up) {
-                        out.push(serde_json::json!({ "name": m.name, "updated_at": m.updated_at, "last_used_at": serde_json::Value::Null, "broker": serde_json::Value::Null, "provider": super::providers::GITHUB_ACTIONS }));
+                match super::providers::list_secrets(hub, &repo, cfg_scope).await {
+                    Ok(remote) => {
+                        for m in remote {
+                            let up = m.name.to_ascii_uppercase();
+                            if seen.insert(up) {
+                                out.push(serde_json::json!({ "name": m.name, "updated_at": m.updated_at, "last_used_at": serde_json::Value::Null, "from": serde_json::Value::Null, "provider": super::providers::GITHUB_ACTIONS }));
+                            }
+                        }
                     }
+                    Err((StatusCode::FORBIDDEN, msg)) if use_kiln => {
+                        tracing::debug!(repo = %repo.name, error = %msg, "github-actions secrets list forbidden on merged read; degrading to KilnCI secrets");
+                        warning = Some(msg);
+                    }
+                    Err(e) => return Err(e),
                 }
             }
-            Ok(srv::json(StatusCode::OK, &serde_json::json!({ "scope": text, "secrets": out })))
+            let mut resp = serde_json::json!({ "scope": text, "secrets": out });
+            if let Some(w) = warning
+                && let Some(obj) = resp.as_object_mut()
+            {
+                obj.insert("provider_warning".into(), serde_json::Value::String(w));
+            }
+            Ok(srv::json(StatusCode::OK, &resp))
         }
         (&Method::POST, ["secrets", "rotate"]) => {
             let n = rotate(hub).await.map_err(internal)?;
@@ -717,11 +733,24 @@ pub async fn route_value(hub: &std::sync::Arc<Hub>, method: &http::Method, rest:
             let (scope, text) = scope_of(hub, q).await?;
             let v: SecretBody = serde_json::from_value(body).map_err(|e| fail(StatusCode::BAD_REQUEST, format!("{e:#}")))?;
             let target = provider_config_target(hub, &scope).await?;
-            let (use_kiln, use_gha) = match (&target, want_provider) {
+            let (mut use_kiln, mut use_gha) = match (&target, want_provider) {
                 (Some((_, _)), Some(p)) => (p == super::providers::KILN, p == super::providers::GITHUB_ACTIONS),
                 (Some((repo, _)), None) => (super::providers::kiln_runs(hub, repo).await, true),
                 (None, _) => (true, false),
             };
+            // Never echo kiln's own GitHub credential secret (`credential_binding.github.secret` or
+            // `GH_PAT`/`GH_TOKEN`/etc.) back into GitHub Actions secrets during implicit dual-write!
+            if use_gha
+                && want_provider.is_none()
+                && let Some((repo, _)) = &target
+            {
+                let cfg = hub.store.project_ci_config(repo.id.clone()).await.ok();
+                let gh_bind = cfg.as_ref().and_then(|c| c.credential_binding.get("github"));
+                if super::providers::github_actions::is_credential_secret(gh_bind, name) {
+                    use_gha = false;
+                    use_kiln = true;
+                }
+            }
             let detail = match (&v.value, &v.from) {
                 (Some(value), None) => {
                     if use_gha
@@ -750,11 +779,22 @@ pub async fn route_value(hub: &std::sync::Arc<Hub>, method: &http::Method, rest:
         (&Method::DELETE, ["secrets", name]) => {
             let (scope, text) = scope_of(hub, q).await?;
             let target = provider_config_target(hub, &scope).await?;
-            let (use_kiln, use_gha) = match (&target, want_provider) {
+            let (mut use_kiln, mut use_gha) = match (&target, want_provider) {
                 (Some((_, _)), Some(p)) => (p == super::providers::KILN, p == super::providers::GITHUB_ACTIONS),
                 (Some((repo, _)), None) => (super::providers::kiln_runs(hub, repo).await, true),
                 (None, _) => (true, false),
             };
+            if use_gha
+                && want_provider.is_none()
+                && let Some((repo, _)) = &target
+            {
+                let cfg = hub.store.project_ci_config(repo.id.clone()).await.ok();
+                let gh_bind = cfg.as_ref().and_then(|c| c.credential_binding.get("github"));
+                if super::providers::github_actions::is_credential_secret(gh_bind, name) {
+                    use_gha = false;
+                    use_kiln = true;
+                }
+            }
             let mut deleted = false;
             if use_kiln {
                 deleted |= delete(hub, &scope, name).await.map_err(internal)?;
@@ -792,18 +832,34 @@ pub async fn route_value(hub: &std::sync::Arc<Hub>, method: &http::Method, rest:
             } else {
                 Vec::new()
             };
+            let mut warning: Option<String> = None;
             if use_gha
                 && let Some((repo, cfg_scope)) = target
             {
                 let mut seen: std::collections::HashSet<String> = out.iter().filter_map(|v| v.get("name").and_then(serde_json::Value::as_str).map(str::to_ascii_uppercase)).collect();
-                for v in super::providers::list_variables(hub, &repo, cfg_scope).await? {
-                    let up = v.name.to_ascii_uppercase();
-                    if seen.insert(up) {
-                        out.push(serde_json::json!({ "name": v.name, "value": v.value, "updated_at": v.updated_at, "provider": super::providers::GITHUB_ACTIONS }));
+                match super::providers::list_variables(hub, &repo, cfg_scope).await {
+                    Ok(remote) => {
+                        for v in remote {
+                            let up = v.name.to_ascii_uppercase();
+                            if seen.insert(up) {
+                                out.push(serde_json::json!({ "name": v.name, "value": v.value, "updated_at": v.updated_at, "provider": super::providers::GITHUB_ACTIONS }));
+                            }
+                        }
                     }
+                    Err((StatusCode::FORBIDDEN, msg)) if use_kiln => {
+                        tracing::debug!(repo = %repo.name, error = %msg, "github-actions variables list forbidden on merged read; degrading to KilnCI variables");
+                        warning = Some(msg);
+                    }
+                    Err(e) => return Err(e),
                 }
             }
-            Ok(srv::json(StatusCode::OK, &serde_json::json!({ "scope": text, "variables": out })))
+            let mut resp = serde_json::json!({ "scope": text, "variables": out });
+            if let Some(w) = warning
+                && let Some(obj) = resp.as_object_mut()
+            {
+                obj.insert("provider_warning".into(), serde_json::Value::String(w));
+            }
+            Ok(srv::json(StatusCode::OK, &resp))
         }
         (&Method::PUT, ["variables", name]) => {
             let (scope, text) = scope_of(hub, q).await?;
