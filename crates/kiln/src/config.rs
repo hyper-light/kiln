@@ -199,6 +199,7 @@ impl From<ConfigFile> for Config {
                 cache_max: f.agent.cache_max,
                 max_agent_sessions: f.agent.max_agent_sessions,
                 container_image: f.agent.container_image,
+                auto_recover: (!f.agent.auto_recover).then_some(false),
             },
             agent_auto_recover: f.agent.auto_recover,
             secrets: f.secrets,
@@ -1287,7 +1288,9 @@ impl Config {
             cfg.server.browser_window = !matches!(v.trim(), "0" | "false" | "off" | "no");
         }
         if let Ok(v) = std::env::var("KILN_AGENT_AUTO_RECOVER") {
-            cfg.agent_auto_recover = !matches!(v.trim(), "0" | "false" | "off" | "no");
+            let parsed = parse_auto_recover_env(&v).map_err(anyhow::Error::msg)?;
+            cfg.agent_auto_recover = parsed;
+            cfg.agent.auto_recover = (!parsed).then_some(false);
         }
         Ok(cfg)
     }
@@ -1325,6 +1328,33 @@ impl Config {
 /// `[updates]`: the pipeline that builds kiln for every platform (`.kiln/release.yaml`). When its
 /// job succeeds, the binaries it leaves (`dist/kiln-<target>`) are what that platform's runners
 /// upgrade to: no token, no upload.
+/// Parse `KILN_AGENT_AUTO_RECOVER` case-insensitively (`true/1/on/yes` or `false/0/off/no`).
+/// Rejects empty or unrecognized values explicitly instead of silently treating them as `true`.
+pub(crate) fn parse_auto_recover_env(raw: &str) -> Result<bool, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "on" | "yes" => Ok(true),
+        "0" | "false" | "off" | "no" => Ok(false),
+        _ => Err(format!("KILN_AGENT_AUTO_RECOVER={raw:?} is invalid: expected true/1/on/yes or false/0/off/no")),
+    }
+}
+
+/// Resolve effective `[agent] auto_recover` for standalone `kiln agent` runners:
+/// `KILN_AGENT_AUTO_RECOVER` env (when valid) overrides `[agent] auto_recover` from config;
+/// unrecognized or empty env values log an explicit warning and keep the declared/default value.
+pub(crate) fn effective_auto_recover(declared: Option<bool>) -> bool {
+    let base = declared.unwrap_or(true);
+    match std::env::var("KILN_AGENT_AUTO_RECOVER") {
+        Ok(v) => match parse_auto_recover_env(&v) {
+            Ok(enabled) => enabled,
+            Err(why) => {
+                tracing::warn!("{why}; keeping auto_recover={base}");
+                base
+            }
+        },
+        Err(_) => base,
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Updates {
@@ -1521,9 +1551,9 @@ mod reach_tests {
     #[test]
     fn agent_auto_recover_defaults_true_and_opts_out_cleanly() -> anyhow::Result<()> {
         let def: Config = toml::from_str("")?;
-        anyhow::ensure!(def.auto_recover() && def.agent_auto_recover);
+        anyhow::ensure!(def.auto_recover() && def.agent_auto_recover && def.agent.auto_recover.is_none());
         let off: Config = toml::from_str("[agent]\nauto_recover = false\nmax_agent_sessions = 32\n")?;
-        anyhow::ensure!(!off.auto_recover() && off.agent.max_agent_sessions == Some(32));
+        anyhow::ensure!(!off.auto_recover() && off.agent.auto_recover == Some(false) && off.agent.max_agent_sessions == Some(32));
         let serialized_def = toml::to_string(&def)?;
         anyhow::ensure!(!serialized_def.contains("auto_recover"), "default true should omit auto_recover: {serialized_def}");
         let serialized_off = toml::to_string(&off)?;
@@ -1531,6 +1561,16 @@ mod reach_tests {
         let roundtrip: Config = toml::from_str(&serialized_off)?;
         anyhow::ensure!(!roundtrip.auto_recover() && roundtrip.agent.max_agent_sessions == Some(32));
         anyhow::ensure!(toml::from_str::<Config>("[agent]\nunknown_agent_key = true\n").is_err(), "unknown [agent] keys must still be rejected");
+        // Blocker #2: case-insensitive KILN_AGENT_AUTO_RECOVER parsing and explicit rejection of empty/unknown values.
+        for truthy in ["true", "TRUE", "True", "1", "on", "ON", "yes", "YES", "  YeS  "] {
+            anyhow::ensure!(parse_auto_recover_env(truthy) == Ok(true), "{truthy} must parse as true");
+        }
+        for falsy in ["false", "FALSE", "False", "0", "off", "OFF", "no", "NO", "  FaLsE  "] {
+            anyhow::ensure!(parse_auto_recover_env(falsy) == Ok(false), "{falsy} must parse as false");
+        }
+        for bad in ["", "   ", "maybe", "2", "disabled", "enabled"] {
+            anyhow::ensure!(parse_auto_recover_env(bad).is_err(), "{bad:?} must be rejected explicitly");
+        }
         Ok(())
     }
 }

@@ -2129,6 +2129,12 @@ pub(crate) fn classify_ownership_error(err: &anyhow::Error) -> OwnershipErrorKin
     OwnershipErrorKind::Transient
 }
 
+/// Blocker #8: only park an `Unconfirmable` / `NeedsServerAuthority` session when no peer joined
+/// while the attempt was in flight (`attempted_peer_gen == current_peer_gen`).
+fn should_park_unconfirmable(attempted_peer_gen: u64, current_peer_gen: u64) -> bool {
+    attempted_peer_gen == current_peer_gen
+}
+
 /// Exponential retry backoff with ±25% deterministic spread (`[0.75, 1.25] * base`).
 pub(crate) fn jittered_backoff(attempts: i64, salt: u64) -> Duration {
     let base = crate::events::backoff(attempts);
@@ -2230,6 +2236,7 @@ pub(crate) fn drive_session_ownership(mgr: Arc<crate::convo::raft::Manager>, sto
                 let (mgr, db, host, key, authority) = (mgr.clone(), store.clone(), host.clone(), key.clone(), authority.clone());
                 if key.1 == Work::Custody { parked_fences.ownership(&key.0); }
                 let attempted_at = db.grown();
+                let attempted_peer_gen = mgr.peer_generation();
                 running.push(async move {
                     let (id, work) = &key;
                     let result: anyhow::Result<WorkOutcome> = async {
@@ -2306,7 +2313,7 @@ pub(crate) fn drive_session_ownership(mgr: Arc<crate::convo::raft::Manager>, sto
                             Work::Outbox => Ok(WorkOutcome::Prune),
                         }
                     }.await;
-                    (key, result, attempted_at)
+                    (key, result, attempted_at, attempted_peer_gen)
                 });
                 false
             });
@@ -2365,7 +2372,7 @@ pub(crate) fn drive_session_ownership(mgr: Arc<crate::convo::raft::Manager>, sto
                     }
                     Err(_) => return,
                 },
-                done = async { if running.is_empty() { futures::future::pending().await } else { running.next().await } }.fuse() => if let Some((key, result, attempted_at)) = done {
+                done = async { if running.is_empty() { futures::future::pending().await } else { running.next().await } }.fuse() => if let Some((key, result, attempted_at, attempted_peer_gen)) = done {
                     busy.remove(&key);
                     match result {
                         Ok(WorkOutcome::Prune) => {
@@ -2387,11 +2394,18 @@ pub(crate) fn drive_session_ownership(mgr: Arc<crate::convo::raft::Manager>, sto
                             kind @ (OwnershipErrorKind::Unconfirmable | OwnershipErrorKind::NeedsServerAuthority) => {
                                 failures.remove(&key);
                                 retry_after.remove(&key);
-                                if !queued.contains(&key) {
-                                    parked_unconfirmable.insert(key.clone());
-                                }
-                                if logged_parked.insert(key.clone()) {
-                                    tracing::warn!(session = %key.0, ?kind, error = %format!("{e:#}"), "session work parked until peer reconnect or authority update");
+                                // Blocker #8: if a peer joined/reconnected while this attempt was
+                                // in flight (`peer_generation` advanced), re-queue immediately so
+                                // the wakeup is never lost in `parked_unconfirmable`.
+                                if !should_park_unconfirmable(attempted_peer_gen, mgr.peer_generation()) {
+                                    queued.insert(key);
+                                } else {
+                                    if !queued.contains(&key) {
+                                        parked_unconfirmable.insert(key.clone());
+                                    }
+                                    if logged_parked.insert(key.clone()) {
+                                        tracing::warn!(session = %key.0, ?kind, error = %format!("{e:#}"), "session work parked until peer reconnect or authority update");
+                                    }
                                 }
                             }
                             OwnershipErrorKind::Transient => {
@@ -2762,6 +2776,7 @@ fn harness_host(sink: impl Into<crate::harness::session::Sink>, state_dir: &std:
         }
     }
     h.keep_homes(home::root(state_dir));
+    h.set_auto_recover(crate::harness::session::auto_recover_enabled());
     h
 }
 
@@ -3517,6 +3532,8 @@ async fn run_node_inner(o: Opts, shutdown: Shutdown, embedded: Option<Arc<crate:
     // read again as it changes.
     let mut limit_asked = crate::harness::limit::kept(&o.state_dir);
     let mut limit_config = o.declared.max_agent_sessions;
+    // Blocker #2: synchronize standalone runner `[agent] auto_recover` & `KILN_AGENT_AUTO_RECOVER`.
+    crate::harness::session::set_auto_recover_enabled(crate::config::effective_auto_recover(o.declared.auto_recover));
     // What the server was told this machine holds, on this connection; and whether it takes that.
     let mut limit_said: Option<crate::harness::limit::Held> = None;
     let mut server_limit = false;
@@ -3762,6 +3779,7 @@ async fn run_node_inner(o: Opts, shutdown: Shutdown, embedded: Option<Arc<crate:
             convo: embedded.as_ref().and_then(|h| h.harness.convo.clone()).or_else(|| convo.clone()),
             // Resolved dynamically via unified `convo::raft::global()`.
             convo_raft: embedded.as_ref().and_then(|_| crate::convo::raft::global()),
+            ..Default::default()
         };
         crate::frontdoor::replica::set_local_node(Some(ln.clone()));
         // Handle inbound P2P routed harness sends arriving over direct `hyper-quic` (or relayed reach).
@@ -7906,14 +7924,27 @@ async fn run_node_inner(o: Opts, shutdown: Shutdown, embedded: Option<Arc<crate:
             // server at once. A config that can't be read now (a change half written) keeps the
             // last one read: the write that finishes it is another change.
             Ev::Config => {
-                if let (Some(h), Some(path)) = (&harness, o.config.clone()) {
-                    let read = crate::rt::blocking(move || crate::harness::limit::configured(&path)).await.ok().flatten();
-                    if let Some(config) = read.filter(|c| *c != limit_config) {
+                if let Some(path) = o.config.clone() {
+                    let (read, auto_recover_read) = crate::rt::blocking(move || {
+                        (crate::harness::limit::configured(&path), crate::runner::probe::Declared::auto_recover_from_file(&path))
+                    })
+                    .await
+                    .unwrap_or((None, None));
+                    if let Some(h) = &harness
+                        && let Some(config) = read.filter(|c| *c != limit_config)
+                    {
                         if let Some(n) = config.filter(|n| crate::harness::limit::valid(*n).is_err()) {
                             tracing::warn!(max_agent_sessions = n, "[agent] max_agent_sessions is from 1 to {}: passed over", crate::harness::limit::MAX);
                         }
                         limit_config = config;
                         hold_agent_limit(h, crate::harness::limit::held(limit_asked, limit_config), &mut limit_said, server_limit && welcomed, &own).await;
+                    }
+                    if let Some(declared_auto) = auto_recover_read {
+                        let eff = crate::config::effective_auto_recover(declared_auto);
+                        crate::harness::session::set_auto_recover_enabled(eff);
+                        if let Some(h) = &harness {
+                            h.set_auto_recover(eff);
+                        }
                     }
                 }
                 if connected && !o.ephemeral && !o.outpost {
@@ -11158,6 +11189,10 @@ mod native_handover_tests {
             crate::rt::timeout(Duration::from_secs(5), listen).await?;
             let after = mgr.peer_generation();
             anyhow::ensure!(after > before, "peer registration must increment peer_generation ({before} -> {after})");
+            // Blocker #8: advancing `peer_generation` while an attempt is in flight MUST NOT park
+            // the session in `parked_unconfirmable`; equal generations park cleanly.
+            anyhow::ensure!(should_park_unconfirmable(before, before), "unchanged peer_generation parks");
+            anyhow::ensure!(!should_park_unconfirmable(before, after), "advanced peer_generation must re-queue instead of parking");
             mgr.shutdown();
             Ok(())
         })

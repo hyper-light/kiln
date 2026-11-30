@@ -138,7 +138,14 @@ pub async fn resume_lost(hub: &Arc<Hub>, id: &str) -> Result<serde_json::Value, 
             hub.harness.resume_local(hub, id, Some(info.cwd.clone())).await?;
             let resumed = serde_json::json!({ "moving": "local", "from_store": true });
             say(hub, id, &resumed_how(&info.kind)).await;
-            Ok(serde_json::json!({ "resumed": resumed, "subagents": Vec::<String>::new() }))
+            let mut children = Vec::new();
+            for c in all.iter().filter(|c| c.parent.as_deref() == Some(id) && c.status == super::model::Status::Crashed) {
+                match hub.harness.resume_local(hub, &c.id, Some(c.cwd.clone())).await {
+                    Ok(()) => children.push(c.id.clone()),
+                    Err(e) => say(hub, &c.id, &format!("Couldn't resume with its agent: {e}")).await,
+                }
+            }
+            Ok(serde_json::json!({ "resumed": resumed, "subagents": children }))
         }
         Some(Location::Machine(machine)) => {
             check_in_place_capable(hub, &machine, info)?;
@@ -194,10 +201,11 @@ fn check_in_place_capable(hub: &Hub, to: &str, info: &super::session::Info) -> R
         if !has_image {
             return Err(format!("kiln ships no Agentfile for {named}: choose one of yours"));
         }
-    } else if let Some(ks) = hub.harness.kinds().get(&format!("agent:{to}")).filter(|ks| !ks.is_empty())
-        && !ks.iter().any(|k| k.id == info.kind && k.available)
-    {
-        return Err(format!("{named} is not installed on {}", hub.shown(to)));
+    } else {
+        let installed = hub.harness.kinds().get(&format!("agent:{to}")).is_some_and(|ks| ks.iter().any(|k| k.id == info.kind && k.available));
+        if !installed {
+            return Err(format!("{named} is not installed on {}", hub.shown(to)));
+        }
     }
     Ok(())
 }

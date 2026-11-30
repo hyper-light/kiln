@@ -960,9 +960,9 @@ async fn restart(cx: Cx, v: Value) -> Out {
 
 async fn restart_unified(cx: Cx, v: Value, include_restarted: bool) -> Out {
     let raw_id = agent_of(&v)?;
-    if cx.hub.harness.is_durably_closed_or_archived(&cx.hub, &raw_id).await {
-        return Err((StatusCode::CONFLICT, "cannot restart a closed or archived session".into()));
-    }
+    // Blocker #10: enforce session visibility and steering authorization (`known` + `may_steer`)
+    // strictly BEFORE checking tombstones or returning 409 Conflict so unauthorized callers cannot
+    // probe closed or archived session IDs.
     let info = known(&cx, &raw_id)?;
     may_steer(&cx, &info.id).await?;
     if cx.hub.harness.is_durably_closed_or_archived(&cx.hub, &info.id).await {
@@ -3651,11 +3651,55 @@ for line in sys.stdin:
                 )
                 .await;
             crate::bluegreen::record_closed_tombstone(&hub.cfg.server.data_dir, &closed_id)?;
+            // Blocker #10: unauthorized caller MUST hit authz/404 BEFORE tombstone 409 (no existence oracle).
+            let other_agent = parent(&hub, "default", true).await?;
+            let stranger = as_agent(&hub, &other_agent).await?;
+            let probe_live_tomb = call(stranger.clone(), "agents.restart", json!({"agent": closed_id})).await;
+            let Err((probe_code, _)) = probe_live_tomb else { anyhow::bail!("stranger must not restart another session") };
+            anyhow::ensure!(
+                probe_code != http::StatusCode::CONFLICT,
+                "unauthorized caller must never receive 409 tombstone oracle, got {probe_code}"
+            );
+            let ghost_closed = crate::util::new_id();
+            crate::bluegreen::record_closed_tombstone(&hub.cfg.server.data_dir, &ghost_closed)?;
+            let probe_ghost = call(stranger, "agents.restart", json!({"agent": ghost_closed})).await;
+            let Err((ghost_code, _)) = probe_ghost else { anyhow::bail!("non-live closed session must not restart") };
+            anyhow::ensure!(
+                ghost_code == http::StatusCode::NOT_FOUND,
+                "non-live closed tombstone must return 404 before tombstone check, got {ghost_code}"
+            );
             for op in ["agents.restart", "sessions.restart"] {
                 let res = call(person.clone(), op, json!({"agent": closed_id})).await;
                 let Err((code, why)) = res else { anyhow::bail!("{op} resurrected a closed session") };
                 anyhow::ensure!(code == http::StatusCode::CONFLICT && why.contains("closed"), "{op}: {code} {why}");
             }
+
+            // P3 #13: unprobed target runner (`kinds` empty/absent) fails closed for host session in-place resume.
+            hub.put_agent(crate::hub::tests::live_runner("unprobed-box", "linux", "x86_64"));
+            let unprobed_id = crate::util::new_id();
+            hub.harness
+                .ingest(
+                    &Location::Machine("unprobed-box".into()),
+                    &unprobed_id,
+                    Update::Open {
+                        info: Box::new(crate::harness::session::Info {
+                            id: unprobed_id.clone(),
+                            kind: "claude".into(),
+                            name: "Unprobed".into(),
+                            target: "agent:unprobed-box".into(),
+                            status: Status::Crashed,
+                            ..Default::default()
+                        }),
+                        since: None,
+                    },
+                )
+                .await;
+            let unprobed_res = call(person.clone(), "agents.restart", json!({"agent": unprobed_id})).await;
+            let Err((up_code, up_why)) = unprobed_res else { anyhow::bail!("unprobed target must fail closed") };
+            anyhow::ensure!(
+                up_code == http::StatusCode::CONFLICT && up_why.contains("is not installed on"),
+                "expected fail-closed 409 for unprobed target, got {up_code}: {up_why}"
+            );
 
             // 2. MicroVM non-downgrade: restarting a crashed microVM session on a runner without
             //    microVM isolation MUST refuse (409) instead of downgrading to bare host.

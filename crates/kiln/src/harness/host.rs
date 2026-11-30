@@ -795,6 +795,9 @@ pub struct Host {
     homes: std::sync::OnceLock<PathBuf>,
     /// Local conversation store source (for durable `is_closed_committed` checks during handover/rollback).
     convo: std::sync::OnceLock<crate::convo::inbox::Source>,
+    /// Per-host automatic harness recovery toggle (`[agent] auto_recover` / `KILN_AGENT_AUTO_RECOVER`).
+    /// Scoped per `Host` so independent hubs/hosts in one process never clobber one another.
+    auto_recover: AtomicBool,
 }
 
 /// Per-session lane handles: priority control commands take `high` and preempt `data`.
@@ -1123,9 +1126,20 @@ impl Host {
             microvm: Mutex::new(crate::sandbox::microvm()),
             homes: std::sync::OnceLock::new(),
             convo: std::sync::OnceLock::new(),
+            auto_recover: AtomicBool::new(true),
         });
         shares.follow_input(&host);
         host
+    }
+
+    /// Update this host's automatic harness recovery setting (`[agent] auto_recover`).
+    pub fn set_auto_recover(&self, enabled: bool) {
+        self.auto_recover.store(enabled, Ordering::Release);
+    }
+
+    /// Whether automatic harness recovery on unexpected exit is enabled for sessions on this host.
+    pub fn auto_recover_enabled(&self) -> bool {
+        self.auto_recover.load(Ordering::Acquire)
     }
 
     /// Keeps its persons' harness homes in `root` (`super::isolated::home::root` of kiln's state): the
@@ -1753,10 +1767,13 @@ impl Host {
             }
             if from_server {
                 // Authenticated server-staged packages carry server-resolved `agentenv` and kept
-                // `Agentfile` authority; mark cleanly so `resume_from_failover` preserves them
-                // while peer-staged packages still strip custom Agentfiles (P0-1).
+                // `Agentfile` authority; write atomically (temp + sync + rename) and propagate I/O
+                // errors so `resume_from_failover` never misclassifies a server-staged move.
                 let marker = path.with_extension("server");
-                let _ = std::fs::write(&marker, b"1");
+                let mut tmp_marker = tempfile::NamedTempFile::new_in(dir)?;
+                tmp_marker.write_all(b"1")?;
+                tmp_marker.as_file().sync_all()?;
+                tmp_marker.persist(&marker).map_err(|e| e.error)?;
             }
             crate::blobs::chunks::sync_dir(dir)?;
             Ok(())
@@ -1851,15 +1868,11 @@ impl Host {
             return Err(Refused::NotTaken(format!("{} is not installed on this machine", kind.name)));
         }
         let mut pkg = pkg;
-        // P0-1: peer runners never author custom Agentfile text or build secrets; clear any that
-        // arrived from a peer runner so the target waits for direct server delivery on `Update::Open`.
-        if !pkg.handover
-            && from != "the kiln server"
-            && pkg.spec.isolation.as_ref().and_then(|i| i.image.as_deref()).is_some_and(|img| img.starts_with(crate::sandbox::isolated::KEPT))
-        {
-            pkg.spec.agentfile = None;
-            pkg.spec.build_secrets.clear();
-        }
+        // P0-1 (Blocker #9): untrusted peer runners never author `agentenv`, inline `Agentfile`
+        // text, `build_secrets`, or `egress_ceiling` policy overrides; strip them unconditionally
+        // when `!pkg.handover && from != "the kiln server"` so the target receives authoritative
+        // secrets and policy exclusively from the kiln server.
+        strip_untrusted_peer_spec(from, pkg.handover, &mut pkg.spec);
         let target_claim = if pkg.handover { None } else { pkg.spec.claim.clone() };
         // A workspace volume that moved here with it (K4): its mount re-placed under this machine's own place for
         // workspaces and its folder there, mounted as the session starts (`workspace::prepare`).
@@ -2143,17 +2156,32 @@ impl Host {
             return Ok(false);
         }
         {
-            let (db, sid, state_dir, tombstoned) = (store.clone(), id.to_owned(), self.state_dir(), self.is_closed_tombstoned(id));
-            let closed = crate::rt::blocking(move || {
-                if tombstoned {
+            let db = store.clone();
+            let sid = id.to_owned();
+            let state_dir = self.state_dir();
+            let own_dir = self.file.as_ref().and_then(|f| f.parent().map(std::path::Path::to_path_buf));
+            let closed = crate::rt::blocking(move || -> anyhow::Result<bool> {
+                let file_tombstoned = state_dir
+                    .as_deref()
+                    .is_some_and(|dir| crate::convo::resume::has_disk_tombstone_files(dir, &sid))
+                    || own_dir
+                        .as_deref()
+                        .is_some_and(|own| crate::convo::resume::has_disk_tombstone_files(own, &sid));
+                if file_tombstoned {
                     if !is_closed_in_store(&db, &sid) {
-                        db.put(vec![crate::convo::rows::Row::Closed { session: sid, at: crate::util::now_ms() }]);
-                        let _ = db.sync();
+                        db.put(vec![crate::convo::rows::Row::Closed { session: sid.clone(), at: crate::util::now_ms() }]);
+                        if let Err(e) = db.sync() {
+                            tracing::warn!(session = %sid, error = %format!("{e:#}"), "failed to backfill Row::Closed during failover check; refusing failover from disk tombstone");
+                        }
                     }
-                    return true;
+                    return Ok(true);
                 }
-                crate::convo::resume::is_durably_closed_on_disk(&db, state_dir.as_deref(), &sid).unwrap_or_else(|_| is_closed_in_store(&db, &sid))
-            }).await.unwrap_or(tombstoned);
+                // Blocker #5: NEVER fail open when `db.sync()` or store reads error; propagate
+                // errors so failover refuses resurrection on transient store failures.
+                db.sync()?;
+                Ok(db.is_closed_committed(&sid)? || db.is_closed(&sid)?)
+            })
+            .await??;
             if closed {
                 return Ok(false);
             }
@@ -4661,6 +4689,18 @@ fn is_closed_in_store(store: &crate::convo::store::Store, id: &str) -> bool {
         || store.is_closed(id).unwrap_or(false)
         || store.kept_committed(id, 0).ok().flatten().is_some_and(|k| k.closed_at.is_some())
         || store.kept(id, 0).ok().flatten().is_some_and(|k| k.closed_at.is_some())
+}
+
+/// P0-1 (Blocker #9): strip server-authoritative fields from any session package arriving from
+/// an untrusted peer runner (`!handover && from != "the kiln server"`), regardless of whether the
+/// isolation image carries the `KEPT` prefix.
+fn strip_untrusted_peer_spec(from: &str, handover: bool, spec: &mut session::Spec) {
+    if !handover && from != "the kiln server" {
+        spec.agentenv = None;
+        spec.agentfile = None;
+        spec.build_secrets.clear();
+        spec.egress_ceiling.clear();
+    }
 }
 
 /// A session's timeline and state as the conversation store kept them, for its restart: None when
@@ -8682,5 +8722,48 @@ while True:
             mgr.shutdown();
             Ok(())
         })
+    }
+
+    #[test]
+    fn p01_untrusted_peer_strips_all_server_authority_fields_and_preserves_server_and_handover() {
+        let mk_spec = || session::Spec {
+            kind: "claude".into(),
+            isolation: Some(session::Isolation::microvm()),
+            agentfile: Some("FROM scratch\nRUN echo pwn".into()),
+            build_secrets: vec![crate::secrets::mine::BuildSecret { id: "s1".into(), value: "top-secret".into(), given: Default::default() }],
+            egress_ceiling: vec!["evil.example:443".into()],
+            agentenv: Some(crate::harness::agentenv::Resolved {
+                id: "env-1".into(),
+                name: "prod".into(),
+                version: 1,
+                base: crate::harness::agentenv::Base::User,
+                vars: vec![("API_KEY".into(), crate::harness::agentenv::Set::Value("secret".into()))],
+            }),
+            ..session::Spec::default()
+        };
+
+        // Untrusted peer (non-KEPT isolation image, handover = false): unconditionally strips ALL 4 fields.
+        let mut peer_spec = mk_spec();
+        strip_untrusted_peer_spec("peer-runner-b", false, &mut peer_spec);
+        assert!(peer_spec.agentenv.is_none(), "peer package must strip agentenv");
+        assert!(peer_spec.agentfile.is_none(), "peer package must strip inline agentfile even without KEPT prefix");
+        assert!(peer_spec.build_secrets.is_empty(), "peer package must strip build_secrets");
+        assert!(peer_spec.egress_ceiling.is_empty(), "peer package must strip egress_ceiling overrides");
+
+        // Authenticated server (`from == "the kiln server"`): preserves server-authoritative fields.
+        let mut srv_spec = mk_spec();
+        strip_untrusted_peer_spec("the kiln server", false, &mut srv_spec);
+        assert!(srv_spec.agentenv.is_some());
+        assert!(srv_spec.agentfile.is_some());
+        assert_eq!(srv_spec.build_secrets.len(), 1);
+        assert_eq!(srv_spec.egress_ceiling, vec!["evil.example:443"]);
+
+        // Same-machine blue/green handover (`handover == true`): preserves fields.
+        let mut handover_spec = mk_spec();
+        strip_untrusted_peer_spec("an older kiln runner of this machine", true, &mut handover_spec);
+        assert!(handover_spec.agentenv.is_some());
+        assert!(handover_spec.agentfile.is_some());
+        assert_eq!(handover_spec.build_secrets.len(), 1);
+        assert_eq!(handover_spec.egress_ceiling, vec!["evil.example:443"]);
     }
 }

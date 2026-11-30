@@ -2088,6 +2088,14 @@ pub struct Registry {
     auto_recover_wake: Arc<crate::rt::Changed>,
     /// Ensures `auto_recover_loop` is spawned at most once per `Registry`.
     auto_recover_started: std::sync::atomic::AtomicBool,
+    /// Lock-free in-memory cache of durably closed session IDs populated on close, startup warmup,
+    /// and off-shard 4-layer checks so sync hot paths never perform blocking disk/SQLite I/O.
+    closed_tombstones: Arc<Rcu<std::collections::HashSet<String>>>,
+    /// Server `data_dir` bound on startup for off-shard tombstone checks without requiring `&Hub`.
+    data_dir: std::sync::OnceLock<std::path::PathBuf>,
+    /// Lockless per-session lifecycle gate serializing `close()` against `resume_on_with()` /
+    /// `resume_local()` commit phases so concurrent close and recovery never TOCTOU-resurrect.
+    lifecycle: crate::turn::Keyed<String, crate::turn::Gate>,
     /// Restoring the conversation store from a mirror's copy of it.
     restore: Rcu<Restore>,
     /// The mirrors to ask for their copy as they connect: the store was found empty at start
@@ -2244,27 +2252,11 @@ pub(crate) async fn confirm_starts(manager: &Arc<crate::convo::raft::Manager>, i
     Ok(())
 }
 
-fn has_closed_tombstone_files(dir: &std::path::Path, id: &str) -> bool {
-    crate::bluegreen::is_closed_tombstone(dir, id)
-        || crate::convo::raft::has_durable_close_on_disk(&dir.join("convo-raft"), id)
-        || crate::convo::raft::has_durable_close_on_disk(dir, id)
-}
-
 async fn ensure_raft_reopened(mgr: &Arc<crate::convo::raft::Manager>, id: &str) {
     if mgr.with_status(id, |s| s.recovering) != Some(true) {
         return;
     }
-    let changed = mgr.changed();
-    mgr.trigger_reopen(id);
-    let _ = crate::rt::timeout(std::time::Duration::from_secs(5), async {
-        loop {
-            if mgr.with_status(id, |s| s.recovering) != Some(true) {
-                return;
-            }
-            changed.listen().await;
-        }
-    })
-    .await;
+    mgr.trigger_reopen_and_wait(id, std::time::Duration::from_secs(5)).await;
 }
 
 /// CP-T3.2. Stage the authorized native package before asking the current Raft leader to hand over.
@@ -2461,6 +2453,9 @@ impl Registry {
             auto_recover_pending: Rcu::default(),
             auto_recover_wake: Arc::new(crate::rt::Changed::new()),
             auto_recover_started: std::sync::atomic::AtomicBool::new(false),
+            closed_tombstones: Arc::new(Rcu::default()),
+            data_dir: std::sync::OnceLock::new(),
+            lifecycle: crate::turn::Keyed::new(),
             dir,
             scanner: Arc::new(Mutex::new(None)),
             restore: Rcu::new(Restore::Idle),
@@ -2485,15 +2480,59 @@ impl Registry {
     }
 
     /// The hub this registry serves, once it's made: what each session's owner acts through
-    /// (`super::copies`), plus the zero-polling event-driven auto-recovery loop.
+    /// (`super::copies`), plus the zero-polling event-driven auto-recovery loop and background
+    /// closed-tombstone cache warmup.
     pub fn bind(&self, hub: &Arc<Hub>) {
         self.sessions.bind(hub);
-        super::session::set_auto_recover_enabled(hub.cfg.auto_recover());
+        let _ = self.data_dir.set(hub.cfg.server.data_dir.clone());
+        self.local.set_auto_recover(hub.cfg.auto_recover());
         if !self.auto_recover_started.swap(true, std::sync::atomic::Ordering::AcqRel) {
+            let data_dir = hub.cfg.server.data_dir.clone();
+            let reg_dir = self.dir.clone();
+            let cache = Arc::clone(&self.closed_tombstones);
+            crate::rt::spawn(async move {
+                if let Ok(ids) = crate::rt::blocking_in(crate::rt::SHARE_STORE, move || {
+                    let mut all = crate::convo::resume::load_disk_tombstone_ids(&data_dir);
+                    all.extend(crate::convo::resume::load_disk_tombstone_ids(&reg_dir));
+                    if let Some(p) = reg_dir.parent() {
+                        all.extend(crate::convo::resume::load_disk_tombstone_ids(p));
+                    }
+                    all
+                })
+                .await
+                    && !ids.is_empty()
+                {
+                    cache.update(|set| set.extend(ids.iter().cloned()));
+                }
+            });
             let hub = Arc::clone(hub);
             crate::rt::spawn(async move {
                 Self::auto_recover_loop(hub).await;
             });
+        }
+    }
+
+    /// Record `id` in the lock-free in-memory closed-tombstone set.
+    pub(crate) fn note_closed_tombstone(&self, id: &str) {
+        if !self.closed_tombstones.load().contains(id) {
+            self.closed_tombstones.update(|set| {
+                set.insert(id.to_owned());
+            });
+        }
+    }
+
+    /// Batch-record closed session IDs in the lock-free in-memory closed-tombstone set.
+    pub(crate) fn note_closed_tombstones(&self, ids: impl IntoIterator<Item = String>) {
+        let mut fresh = Vec::new();
+        let cur = self.closed_tombstones.load();
+        for id in ids {
+            if !cur.contains(&id) {
+                fresh.push(id);
+            }
+        }
+        drop(cur);
+        if !fresh.is_empty() {
+            self.closed_tombstones.update(|set| set.extend(fresh.iter().cloned()));
         }
     }
 
@@ -2509,6 +2548,14 @@ impl Registry {
         if self.recovery_breaker.load().is_tracked(id) {
             let now = std::time::Instant::now();
             self.recovery_breaker.update(|b| b.note_healthy(id, now));
+        }
+    }
+
+    /// Clear healthy uptime tracking for `id` on any non-healthy state transition (crash, exit,
+    /// disconnect, pause/freeze) so downtime never counts toward `RECOVERY_HEALTHY_RESET`.
+    pub(crate) fn note_recovery_unhealthy(&self, id: &str) {
+        if self.recovery_breaker.load().is_tracked(id) {
+            self.recovery_breaker.update(|b| b.note_unhealthy(id));
         }
     }
 
@@ -2542,35 +2589,41 @@ impl Registry {
     }
 
     /// Append a `Body::Notice` explaining an automatic recovery action or breaker trip to `id`'s
-    /// timeline (both live copy and durable conversation store).
+    /// timeline (both live copy and durable conversation store). Computes `seq` inside the shard
+    /// mutation while incrementing `m.rev` and driving `Option<FrameLater>` like `take_from` (#4).
     pub(crate) async fn emit_recovery_notice(&self, id: &str, level: super::model::Level, text: String) {
         let now = crate::util::now_ms();
         let ev_id = format!("auto-recover-{}", crate::util::new_id());
-        let seq = self.sessions.with(id, |v| v.events.last().map_or(1, |e| e.entry.head.seq.unwrap_or(0).saturating_add(1))).unwrap_or(1);
-        let ev = super::model::Event {
-            id: ev_id,
-            seq,
-            at: now,
-            parent: None,
-            by: None,
-            body: super::model::Body::Notice { level, text },
-        };
-        if let Some(store) = &self.convo {
-            store.send(id, &Update::Events { events: vec![ev.clone()] });
-        }
-        if let Ok(val) = serde_json::to_value(&ev) {
-            let raw = val.to_string();
-            let entry = Arc::new(Entry::written(val, raw));
-            let sid = id.to_owned();
-            let _ = self
-                .sessions
-                .on(id, move |s| {
-                    if let Some(m) = s.get_mut(&sid) {
-                        m.upsert(Arc::clone(&entry));
-                        let _ = m.commit_events(&[entry], false);
-                    }
-                })
-                .await;
+        let sid = id.to_owned();
+        let committed = self
+            .sessions
+            .on(id, move |s| {
+                let m = s.get_mut(&sid)?;
+                let seq = m.events.last().map_or(1, |e| e.entry.head.seq.unwrap_or(0).saturating_add(1));
+                let ev = super::model::Event {
+                    id: ev_id,
+                    seq,
+                    at: now,
+                    parent: None,
+                    by: None,
+                    body: super::model::Body::Notice { level, text },
+                };
+                let val = serde_json::to_value(&ev).ok()?;
+                let raw = val.to_string();
+                let entry = Arc::new(Entry::written(val, raw));
+                m.rev = m.rev.saturating_add(1);
+                m.upsert(Arc::clone(&entry));
+                if let Some(later) = m.commit_events(&[entry], false) {
+                    s.want_frame(&sid, later);
+                }
+                Some(ev)
+            })
+            .await
+            .flatten();
+        if let Some(ev) = committed
+            && let Some(store) = &self.convo
+        {
+            store.send(id, &Update::Events { events: vec![ev] });
         }
     }
 
@@ -2590,9 +2643,13 @@ impl Registry {
                     () = notice.fuse() => continue,
                 }
             }
+            let mut seen = std::collections::HashSet::with_capacity(batch.len());
             for id in batch {
                 if hub.shutdown.is_cancelled() {
                     return;
+                }
+                if !seen.insert(id.clone()) {
+                    continue;
                 }
                 hub.harness.try_auto_recover_one(&hub, &id).await;
             }
@@ -2638,30 +2695,44 @@ impl Registry {
         match decision {
             super::session::RecoveryDecision::Tripped { newly_tripped, attempts } => {
                 if newly_tripped {
+                    let last_err = self
+                        .recovery_breaker
+                        .load()
+                        .last_reason(id)
+                        .map(str::to_owned)
+                        .or_else(|| info.exit.as_ref().and_then(|e| e.error.clone()));
+                    let reason_part = last_err
+                        .as_deref()
+                        .map(|r| format!(" (last failure: {r})"))
+                        .unwrap_or_default();
                     let msg = format!(
-                        "Kiln paused automatic recovery after {attempts} attempts in 10 minutes to prevent a crash loop. Click Restart (or run `agents.restart`) to recover this session manually."
+                        "Kiln paused automatic recovery after {attempts}/{} attempts in 10 minutes to prevent a crash loop{reason_part}. Click Restart (or run `agents.restart`) to recover this session manually.",
+                        super::session::RECOVERY_MAX_ATTEMPTS
                     );
-                    tracing::warn!(session = %id, attempts, "auto-recovery circuit breaker tripped");
+                    tracing::warn!(session = %id, attempts, reason = ?last_err, "auto-recovery circuit breaker tripped");
                     self.emit_recovery_notice(id, super::model::Level::Error, msg).await;
                 }
                 false
             }
             super::session::RecoveryDecision::Allow { attempt, max } => {
+                // Blocker #4: emit pre-resume notice BEFORE `relocate::resume` builds the package
+                // and starts the runner so the resumed runner inherits this `seq` without colliding.
+                let pre_msg = format!(
+                    "Its harness disappeared while its machine was connected. Kiln is automatically recovering and re-attaching the session (attempt {attempt}/{max})."
+                );
+                self.emit_recovery_notice(id, super::model::Level::Warn, pre_msg).await;
                 match super::relocate::resume(hub, id).await {
                     Ok(_) => {
-                        let msg = format!(
-                            "Its harness disappeared while its machine was connected. Kiln automatically recovered and re-attached the session (attempt {attempt}/{max})."
-                        );
                         tracing::info!(session = %id, attempt, max, "auto-recovered disappeared harness session");
-                        self.emit_recovery_notice(id, super::model::Level::Warn, msg).await;
                         true
                     }
                     Err(why) => {
                         tracing::warn!(session = %id, attempt, max, %why, "automatic session recovery did not succeed");
+                        self.recovery_breaker.update(|b| b.note_failure(id, why.clone()));
                         self.emit_recovery_notice(
                             id,
                             super::model::Level::Warn,
-                            format!("Kiln tried to automatically recover this session (attempt {attempt}/{max}), but could not: {why}. Click Restart to try again manually."),
+                            format!("Kiln tried to automatically recover this session (attempt {attempt}/{max}), but could not: {why}. Click Restart (or run `agents.restart`) to try again manually."),
                         )
                         .await;
                         false
@@ -3021,7 +3092,7 @@ impl Registry {
         }
         let mut crashed_ids = Vec::new();
         for info in infos {
-            if info.status == Status::Crashed {
+            if info.status == Status::Crashed && info.frozen.is_none() && info.pause.is_none() {
                 crashed_ids.push(info.id.clone());
             }
             hub.emit(&crate::wire::events::ServerEvent::Harness { info: Box::new(info) });
@@ -3500,6 +3571,12 @@ impl Registry {
             }
             other => other,
         };
+        // Blockers #5/#11: evaluate all 4 durable disk/SQLite tombstone layers OFF the session
+        // shard when an update arrives for an untracked session, caching positive hits in
+        // `closed_tombstones` so `take_from` stays strictly lockless & non-blocking.
+        if !matches!(u, Update::Closed | Update::Archived) && self.sessions.with(id, |_| ()).is_none() {
+            let _ = self.check_durably_closed_off_shard(id, self.data_dir.get().map(std::path::PathBuf::as_path)).await;
+        }
         self.room_for_rows(shipped).await;
         self.sessions.packed_within().await;
         let take = super::copies::Take { from: from.clone(), id: id.to_owned(), u, shipped };
@@ -3652,17 +3729,14 @@ impl Registry {
             None => (None, None),
         };
         // A session held closed (its close came before its announcement, or it was closed before a
-        // server restart) gets no copy again (HARNESS-4 / Bugbash #15 / P1-3 / RT-Fix-2): evaluate
-        // BEFORE writing to the conversation store so a stale Open/State/Events never clears
-        // `closed_at` on disk or resurrects a closed session, and fence the runner with HarnessClose.
+        // server restart) gets no copy again (HARNESS-4 / Bugbash #15 / P1-3 / RT-Fix-2 / Blockers
+        // #5 & #11): check the non-blocking in-memory 4-layer cache (populated off-shard by
+        // `on_session_update`, `HarnessInventory`, `ingest_from`, `close`, and startup warmup)
+        // BEFORE writing to the conversation store so `take_from` never performs blocking disk or
+        // SQLite I/O on a hot shard and stale updates never resurrect a closed session.
         let durable_closed = !matches!(u, Update::Closed | Update::Archived)
             && s.get(id).is_none()
-            && (s.is_tombstoned(id)
-                || crate::bluegreen::is_closed_tombstone(&hub.cfg.server.data_dir, id)
-                || self.convo.as_ref().is_some_and(|st| {
-                    st.is_closed_committed(id).unwrap_or(false)
-                        || st.kept_committed(id, 0).ok().flatten().is_some_and(|k| k.closed_at.is_some())
-                }));
+            && (s.is_tombstoned(id) || self.is_closed_session_server(id));
         if durable_closed {
             s.mark_tombstone(id);
         }
@@ -3827,6 +3901,7 @@ impl Registry {
             // `holders.json`, write the durable `Row::Closed` tombstone, and clean up metadata.
             if matches!(u, Update::Closed) {
                 s.mark_tombstone(id);
+                self.note_closed_tombstone(id);
                 self.release_move_claim_soon(hub, id);
                 self.forget_holders(&[id.to_owned()]);
                 if let Some(convo) = self.convo.as_ref() {
@@ -4249,6 +4324,7 @@ impl Registry {
         if gone || archived {
             if gone {
                 s.mark_tombstone(id);
+                self.note_closed_tombstone(id);
             }
             self.reset_recovery_breaker(id);
             self.auto_recover_pending.update(|p| {
@@ -4267,7 +4343,9 @@ impl Registry {
             super::attention::forget(id);
             hub.emit(&crate::wire::events::ServerEvent::HarnessClosed { id: id.to_string() });
         } else if changed && let Some(m) = s.get_mut(id) {
-            let healthy = matches!(m.info.status, Status::Idle | Status::Running | Status::Waiting);
+            let healthy = matches!(m.info.status, Status::Idle | Status::Running | Status::Waiting)
+                && m.info.frozen.is_none()
+                && m.info.pause.is_none();
             // Its new info's frame in the feed, its text held here; its last one's let go of only now, so a reader
             // passes over that one once this one's in (goal 9, plan 01a1a87b2cec step 5).
             let lent = hub.emit_harness(id, m.info_encoded());
@@ -4275,6 +4353,8 @@ impl Registry {
             m.harness = Some(lent);
             if healthy {
                 self.note_recovery_healthy(id);
+            } else {
+                self.note_recovery_unhealthy(id);
             }
         }
         if let Some(c) = thaw {
@@ -4352,10 +4432,25 @@ impl Registry {
             tracing::info!(%machine, sessions = away.len(), "agent sessions another runner process of this machine holds, which isn't connected: kept, away");
             self.sessions_lost(hub, &away).await;
         }
-        let superseded_held: Vec<(String, String)> = gone_holder.into_iter().filter(|(id, _)| self.sessions.with(id, |v| *v.location == at && v.info.status != Status::Crashed).unwrap_or(false)).collect();
+        // Blocker #3: NEVER overwrite user-stopped (`Status::Exited`) or paused/frozen sessions to
+        // `Status::Crashed`, nor enqueue them for automatic recovery.
+        let superseded_held: Vec<(String, String)> = gone_holder
+            .into_iter()
+            .filter(|(id, _)| {
+                self.sessions
+                    .with(id, |v| {
+                        *v.location == at
+                            && !matches!(v.info.status, Status::Crashed | Status::Exited)
+                            && v.info.frozen.is_none()
+                            && v.info.pause.is_none()
+                    })
+                    .unwrap_or(false)
+            })
+            .collect();
+        let mut recover_ids = std::collections::BTreeSet::new();
         if !superseded_held.is_empty() {
             tracing::warn!(%machine, sessions = superseded_held.len(), "agent sessions an older runner process of this machine held, gone, and the one there now doesn't: crashed, resumable in place");
-            self.sessions_crashed(hub, &superseded_held).await;
+            recover_ids.extend(self.mark_sessions_crashed(hub, &superseded_held).await);
         }
         let (keep, others) = (Arc::new(keep), Arc::new(others));
         // One its machine's runner doesn't hold, and no other process of it does: its harness is
@@ -4363,13 +4458,22 @@ impl Registry {
         // dropped, and its goals, plans and subagents stay its own (Ada, 2026-11-13: a session is
         // offline only when its machine is, ended only when it's ended). Not one this server opened
         // there that the machine hasn't announced yet: the report was made before the open got there.
-        // A session at a time, as its owner's turns take them (goal 9, plan 01a1a87b2cec step 3).
+        // Never overwrite user-stopped (`Exited`), paused/frozen, or closed-tombstoned sessions (#3).
         let why = format!("the runner on {} doesn't hold it: its harness is gone", hub.shown(machine));
+        let (keep_f, others_f, at_f) = (Arc::clone(&keep), Arc::clone(&others), at.clone());
         let lost: Vec<Info> = self
             .sessions
             .on_each_session(
-                move |id, m| *m.location == at && !keep.contains(id) && !others.contains(id) && m.opened_at.is_none_or(|t| t.elapsed() > OPEN_GRACE) && m.info.status != Status::Crashed,
-                move |s, id| s.get_mut(id).map(|m| crashed(m, why.clone())),
+                move |id, m| {
+                    *m.location == at_f
+                        && !keep_f.contains(id)
+                        && !others_f.contains(id)
+                        && m.opened_at.is_none_or(|t| t.elapsed() > OPEN_GRACE)
+                        && !matches!(m.info.status, Status::Crashed | Status::Exited)
+                        && m.info.frozen.is_none()
+                        && m.info.pause.is_none()
+                },
+                move |s, id| (!s.is_tombstoned(id)).then(|| s.get_mut(id).map(|m| crashed(m, why.clone()))).flatten(),
             )
             .await;
         let kinds = inv.kinds;
@@ -4381,13 +4485,28 @@ impl Registry {
             self.mail_delivery.changed();
             tracing::warn!(%machine, sessions = lost.len(), "agent sessions its machine's runner doesn't hold, its machine up: crashed, resumable in place");
         }
-        let mut crashed_ids = Vec::with_capacity(lost.len());
         for info in lost {
-            crashed_ids.push(info.id.clone());
+            self.note_recovery_unhealthy(&info.id);
+            if info.status == Status::Crashed && info.frozen.is_none() && info.pause.is_none() {
+                recover_ids.insert(info.id.clone());
+            }
             hub.emit(&crate::wire::events::ServerEvent::Harness { info: Box::new(info) });
         }
-        if !crashed_ids.is_empty() {
-            self.queue_auto_recover(hub, crashed_ids);
+        // P4 #15: single deduplicated fan-in for both newly-crashed and already-crashed non-held
+        // active sessions on this reconnected runner (replaces duplicate hub.rs fan-in).
+        self.sessions.each(|id, v| {
+            if *v.location == at
+                && !keep.contains(id)
+                && !others.contains(id)
+                && v.info.status == Status::Crashed
+                && v.info.frozen.is_none()
+                && v.info.pause.is_none()
+            {
+                recover_ids.insert(id.to_owned());
+            }
+        });
+        if !recover_ids.is_empty() {
+            self.queue_auto_recover(hub, recover_ids);
         }
     }
 
@@ -4583,14 +4702,29 @@ impl Registry {
         // None of its runners holds it, its machine up: crashed, listed and resumable, never dropped
         // (Ada, 2026-11-13). A session at a time, as its owner's turns take them (goal 9).
         let why = format!("the runner on {} doesn't hold it: its harness is gone", hub.shown(machine));
-        let lost: Vec<Info> = self.sessions.on_each_session(move |id, m| *m.location == at && away.iter().any(|a| a == id) && m.info.status != Status::Crashed, move |s, id| s.get_mut(id).map(|m| crashed(m, why.clone()))).await;
+        let lost: Vec<Info> = self
+            .sessions
+            .on_each_session(
+                move |id, m| {
+                    *m.location == at
+                        && away.iter().any(|a| a == id)
+                        && !matches!(m.info.status, Status::Crashed | Status::Exited)
+                        && m.info.frozen.is_none()
+                        && m.info.pause.is_none()
+                },
+                move |s, id| (!s.is_tombstoned(id)).then(|| s.get_mut(id).map(|m| crashed(m, why.clone()))).flatten(),
+            )
+            .await;
         self.forget_holders(&lost.iter().map(|i| i.id.clone()).collect::<Vec<_>>());
         if !lost.is_empty() {
             self.mail_delivery.changed();
         }
         let mut crashed_ids = Vec::with_capacity(lost.len());
         for info in lost {
-            crashed_ids.push(info.id.clone());
+            self.note_recovery_unhealthy(&info.id);
+            if info.status == Status::Crashed && info.frozen.is_none() && info.pause.is_none() {
+                crashed_ids.push(info.id.clone());
+            }
             hub.emit(&crate::wire::events::ServerEvent::Harness { info: Box::new(info) });
         }
         if !crashed_ids.is_empty() {
@@ -4610,6 +4744,7 @@ impl Registry {
         self.kinds.update(|k| k.remove(&format!("agent:{machine}")));
         crate::goals::stir();
         for info in infos {
+            self.note_recovery_unhealthy(&info.id);
             hub.emit(&crate::wire::events::ServerEvent::Harness { info: Box::new(info) });
         }
     }
@@ -4619,21 +4754,43 @@ impl Registry {
     /// Sessions whose harness is gone while their machine is up, each with the runner process that
     /// held it: said crashed, why in their `exit`, and resumed in place (`Registry::resume_on`).
     pub async fn sessions_crashed(&self, hub: &Hub, held: &[(String, String)]) {
-        self.mail_delivery.changed();
-        let why: Arc<HashMap<String, String>> = Arc::new(held.iter().map(|(id, h)| (id.clone(), format!("its runner process ({h}) ended and the one on its machine now doesn't hold it: its harness went with it"))).collect());
-        let w = Arc::clone(&why);
-        let infos: Vec<Info> = self.sessions.on_each_session(move |id, _| w.contains_key(id), move |s, id| {
-            let why = why.get(id).cloned().unwrap_or_default();
-            s.get_mut(id).map(|m| crashed(m, why))
-        }).await;
-        let mut crashed_ids = Vec::with_capacity(infos.len());
-        for info in infos {
-            crashed_ids.push(info.id.clone());
-            hub.emit(&crate::wire::events::ServerEvent::Harness { info: Box::new(info) });
-        }
+        let crashed_ids = self.mark_sessions_crashed(hub, held).await;
         if !crashed_ids.is_empty() {
             self.queue_auto_recover(hub, crashed_ids);
         }
+    }
+
+    async fn mark_sessions_crashed(&self, hub: &Hub, held: &[(String, String)]) -> Vec<String> {
+        self.mail_delivery.changed();
+        let why: Arc<HashMap<String, String>> = Arc::new(held.iter().map(|(id, h)| (id.clone(), format!("its runner process ({h}) ended and the one on its machine now doesn't hold it: its harness went with it"))).collect());
+        let w = Arc::clone(&why);
+        let infos: Vec<Info> = self
+            .sessions
+            .on_each_session(
+                move |id, m| {
+                    w.contains_key(id)
+                        && !matches!(m.info.status, Status::Crashed | Status::Exited)
+                        && m.info.frozen.is_none()
+                        && m.info.pause.is_none()
+                },
+                move |s, id| {
+                    if s.is_tombstoned(id) {
+                        return None;
+                    }
+                    let why = why.get(id).cloned().unwrap_or_default();
+                    s.get_mut(id).map(|m| crashed(m, why))
+                },
+            )
+            .await;
+        let mut crashed_ids = Vec::with_capacity(infos.len());
+        for info in infos {
+            self.note_recovery_unhealthy(&info.id);
+            if info.status == Status::Crashed && info.frozen.is_none() && info.pause.is_none() {
+                crashed_ids.push(info.id.clone());
+            }
+            hub.emit(&crate::wire::events::ServerEvent::Harness { info: Box::new(info) });
+        }
+        crashed_ids
     }
 
     pub async fn sessions_lost(&self, hub: &Hub, ids: &[String]) {
@@ -4642,6 +4799,7 @@ impl Registry {
         // A session at a time, as its owner's turns take them (goal 9, plan 01a1a87b2cec step 3: `Copies::on_each_session`).
         let infos: Vec<Info> = self.sessions.on_each_session(move |id, _| ids.contains(id), |s, id| s.get_mut(id).map(disconnected)).await;
         for info in infos {
+            self.note_recovery_unhealthy(&info.id);
             hub.emit(&crate::wire::events::ServerEvent::Harness { info: Box::new(info) });
         }
     }
@@ -5549,8 +5707,8 @@ impl Registry {
     /// Anti-resurrection guard shared across all central-server message entrypoints: when
     /// `routable_to` returns `None`, a closed session MUST return terminal [`Sent::NoSession`],
     /// never retryable [`Self::unknown_message_owner`].
-    fn unroutable_message_sent(&self, id: &str) -> Sent {
-        if self.is_closed_session_server(id) {
+    async fn unroutable_message_sent(&self, hub: &Hub, id: &str) -> Sent {
+        if self.is_durably_closed_server(hub, id).await {
             Sent::NoSession
         } else {
             Self::unknown_message_owner(id)
@@ -5567,7 +5725,7 @@ impl Registry {
             return self.send_routed(hub, id, to, c, sender, sender, None, None).await;
         }
         if super::session::is_message(&c) {
-            return self.unroutable_message_sent(id);
+            return self.unroutable_message_sent(hub, id).await;
         }
         self.command(hub, id, c).await
     }
@@ -5589,7 +5747,7 @@ impl Registry {
             return self.send_routed(hub, id, to, command, &owner, &sender, status, provenance).await;
         }
         if super::session::is_message(&command) {
-            return self.unroutable_message_sent(id);
+            return self.unroutable_message_sent(hub, id).await;
         }
         match self.publish_command(hub, id, command, provenance, owner, sender, status).await {
             Ok(receipt) => Sent::Published(receipt),
@@ -5605,7 +5763,7 @@ impl Registry {
             return self.send_routed(hub, id, to, command, "server", "server", Some(status), None).await;
         }
         if super::session::is_message(&command) {
-            return self.unroutable_message_sent(id);
+            return self.unroutable_message_sent(hub, id).await;
         }
         match self.publish_command(hub, id, command, None, "server".into(), "server".into(), Some(status)).await {
             Ok(receipt) => Sent::Published(receipt),
@@ -5681,19 +5839,13 @@ impl Registry {
         Sent::Refused(inbox::Refusal::Unavailable {session:id.to_owned(),why:"no committed owner, recorded location or confirmed session holder".into()})
     }
 
-    /// 4-layer anti-resurrection check on the central server: true when `id` has a durable close
-    /// tombstone in Turso (`closed_sessions`), local host, `convo::raft` (live group, terminal
-    /// archive `<wal>/archive/<gid>.json`, or `pending-closes.json`), or `closed-sessions.log`.
+    /// Non-blocking in-memory anti-resurrection check on hot paths (Blocker #11): true when `id`
+    /// is recorded in the server's lock-free `closed_tombstones` cache (populated by `close()`,
+    /// startup warmup, `on_session_update`, `HarnessInventory`, `ingest_from`, and async 4-layer
+    /// checks) or in `convo::raft`'s in-memory closed/terminal/pending-close tables. Never
+    /// performs synchronous disk or SQLite I/O on hot shards.
     pub(crate) fn is_closed_session_server(&self, id: &str) -> bool {
-        if self.local.is_closed_committed(id) {
-            return true;
-        }
-        if self.convo.as_ref().and_then(|st| st.is_closed_committed(id).ok()) == Some(true) {
-            return true;
-        }
-        if has_closed_tombstone_files(&self.dir, id)
-            || self.dir.parent().is_some_and(|p| has_closed_tombstone_files(p, id))
-        {
+        if self.closed_tombstones.load().contains(id) {
             return true;
         }
         self.session_consensus()
@@ -5702,28 +5854,51 @@ impl Registry {
             .is_some_and(|m| m.is_closed_or_terminal(id))
     }
 
+    /// Off-shard 4-layer durable anti-resurrection check (`closed_sessions`, `archive/<gid>.json`,
+    /// `pending-closes.json`, `closed-sessions.log`), caching any positive hit in
+    /// `closed_tombstones` so subsequent sync hot-path checks stay O(1) and lockless.
+    async fn check_durably_closed_off_shard(&self, id: &str, extra_data_dir: Option<&std::path::Path>) -> bool {
+        if self.is_closed_session_server(id) {
+            return true;
+        }
+        let extra = extra_data_dir.map(std::path::Path::to_path_buf);
+        let reg_dir = self.dir.clone();
+        let local_dir = self.local.state_dir();
+        let convo = self.convo.clone();
+        let sid = id.to_owned();
+        let closed = crate::rt::blocking_in(crate::rt::SHARE_STORE, move || {
+            let file_tombstoned = extra.as_deref().is_some_and(|d| crate::convo::resume::has_disk_tombstone_files(d, &sid))
+                || crate::convo::resume::has_disk_tombstone_files(&reg_dir, &sid)
+                || reg_dir.parent().is_some_and(|p| crate::convo::resume::has_disk_tombstone_files(p, &sid))
+                || local_dir.as_deref().is_some_and(|d| crate::convo::resume::has_disk_tombstone_files(d, &sid));
+            if file_tombstoned {
+                return true;
+            }
+            convo.as_ref().is_some_and(|st| {
+                st.is_closed_committed(&sid).unwrap_or(false)
+                    || st.kept_committed(&sid, 0).ok().flatten().is_some_and(|k| k.closed_at.is_some())
+            })
+        })
+        .await
+        .unwrap_or(false);
+        if closed {
+            self.note_closed_tombstone(id);
+        }
+        closed
+    }
+
+    /// Full 4-layer anti-resurrection check on the central server, offloaded from hot shards via
+    /// `rt::blocking_in(SHARE_STORE)` and unified across `Update::Open`, `take_from`, `route`,
+    /// `resume_on_with`, and `resume_local` (Blockers #5 & #11).
+    pub(crate) async fn is_durably_closed_server(&self, hub: &Hub, id: &str) -> bool {
+        self.check_durably_closed_off_shard(id, Some(&hub.cfg.server.data_dir)).await
+    }
+
     /// Async 4-layer anti-resurrection + archived check against `Registry`, `Hub`'s `data_dir`
     /// (`closed-sessions.log`, `convo-raft/archive/<gid>.json`, `convo-raft/pending-closes.json`),
     /// Turso `closed_sessions`, and the attention archive table.
     pub(crate) async fn is_durably_closed_or_archived(&self, hub: &Hub, id: &str) -> bool {
-        if self.is_closed_session_server(id) {
-            return true;
-        }
-        let data_dir = hub.cfg.server.data_dir.clone();
-        let convo = self.convo.clone();
-        let sid = id.to_owned();
-        let closed_on_disk = crate::rt::blocking(move || {
-            if has_closed_tombstone_files(&data_dir, &sid) {
-                return true;
-            }
-            convo
-                .as_ref()
-                .and_then(|st| crate::convo::resume::is_durably_closed_on_disk(st, Some(&data_dir), &sid).ok())
-                == Some(true)
-        })
-        .await
-        .unwrap_or(false);
-        if closed_on_disk {
+        if self.is_durably_closed_server(hub, id).await {
             return true;
         }
         super::attention::is_archived(hub, id).await.unwrap_or(false)
@@ -5736,10 +5911,7 @@ impl Registry {
         let raft = mgr.as_ref().and_then(|m| {
             m.with_status(id, |s| (s.closed, s.founded, s.recovering, s.execution_held, s.owner.clone(), s.epoch))
         });
-        if self.local.is_closed_committed(id)
-            || self.convo.as_ref().and_then(|st| st.is_closed_committed(id).ok()) == Some(true)
-            || raft.as_ref().is_some_and(|(closed, ..)| *closed)
-        {
+        if self.is_closed_session_server(id) || raft.as_ref().is_some_and(|(closed, ..)| *closed) {
             return SessionOwnerInfo { owner: None, epoch: raft.map(|t| t.5), closed: true, server_local: false };
         }
         let server_key = hub.cfg.local_agent.enabled.then(|| hub.cfg.local_agent_key());
@@ -5848,7 +6020,7 @@ impl Registry {
     /// of it needs while its answer is waited for ([`super::answers::Routed`]). Another agent's words kiln relayed carry its record of
     /// relaying them (`relayed`, docs/ci.md W27-R08), which that runner checks before the session takes them.
     async fn route(&self, hub: &Hub, id: &str, to: Location, c: Command, route: super::route::Route, relayed: Option<&Value>) -> Pending {
-        if self.is_closed_session_server(id) {
+        if self.is_durably_closed_server(hub, id).await {
             return Pending::Now(Sent::NoSession);
         }
         match self.route_once(hub, id, to, c, route, relayed, None).await {
@@ -5999,7 +6171,7 @@ impl Registry {
                     return Sent::NoSession;
                 }
                 Some(P2pSendReply::Redirect { owner: Some(next_owner), epoch, closed: false }) => {
-                    if self.is_closed_session_server(&attempt.id) {
+                    if self.is_durably_closed_server(hub, &attempt.id).await {
                         return Sent::NoSession;
                     }
                     let next_to = self.location_for_owner(hub, &next_owner);
@@ -6035,7 +6207,7 @@ impl Registry {
                     | P2pSendReply::Redirect { owner: None, closed: false, .. }
                     | P2pSendReply::Refused { refusal: inbox::Refusal::Moved { .. } | inbox::Refusal::NoSession { .. } }),
                 ) => {
-                    if self.is_closed_session_server(&attempt.id) {
+                    if self.is_durably_closed_server(hub, &attempt.id).await {
                         return Sent::NoSession;
                     }
                     let info = self.session_owner_info(hub, &attempt.id);
@@ -6240,7 +6412,7 @@ impl Registry {
             return;
         }
         if super::session::is_message(&c) {
-            let sent = self.unroutable_message_sent(id);
+            let sent = self.unroutable_message_sent(hub, id).await;
             self.asked.answered(id,scope,cmd,&sent,Instant::now());
             return;
         }
@@ -6573,7 +6745,7 @@ impl Registry {
             return self.route(hub, id, to, c, route, relayed).await;
         }
         if super::session::is_message(&c) {
-            return Pending::Now(self.unroutable_message_sent(id));
+            return Pending::Now(self.unroutable_message_sent(hub, id).await);
         }
         let Some(loc) = self.location(id) else { return Pending::Now(Sent::NoSession) };
         // Kiln's own (`goals::keep`), kept here: its harness has nothing to do with it.
@@ -6788,6 +6960,14 @@ impl Registry {
             inst.newest(to).and_then(|p| inst.get(p)).is_some_and(|i| crate::proto::feature::speaks(&i.features, crate::proto::feature::MAIL_ROUTE))
         };
         let held = if routes { Vec::new() } else { std::mem::take(&mut pkg.waiting) };
+        // Blocker #5: serialize commit phase against concurrent `close()` and re-verify ALL 4
+        // tombstone layers + archived after awaiting `ensure_raft_reopened`, `package_for_in`,
+        // `kept_agentfile`, `agentenvs::resolve::again`, and `custody::take_for`.
+        let gate = self.lifecycle.of(&id.to_owned());
+        let _turn = gate.turn().await;
+        if self.is_durably_closed_or_archived(hub, id).await || self.sessions.with(id, |_| ()).is_none() {
+            return Err("cannot restart or resume a closed or archived session".into());
+        }
         let next = move_package(hub, &mut pkg, to, in_place).await?;
         // Its copy where it was doesn't count from now on: not here, not in the store (rows that
         // machine still sends are left out).
@@ -6808,6 +6988,8 @@ impl Registry {
             })
             .await
             .flatten();
+        drop(_turn);
+        drop(gate);
         if let Some(info) = info {
             hub.emit(&crate::wire::events::ServerEvent::Harness { info: Box::new(info.clone()) });
         }
@@ -6839,10 +7021,17 @@ impl Registry {
         if had_isolation && self.local.microvm().is_none() {
             return Err(crate::sandbox::NO_MICROVM.to_owned());
         }
-        // If the local Host still holds the session live in memory, issue Restart directly on it.
+        // If the local Host still holds the session live in memory, refresh its agentenv (matching
+        // `dispatch_relayed`, Blocker #5), serialize against concurrent `close()`, and issue Restart.
         if let Some(s) = self.local.get(id) {
             if s.resume_spec().isolation.is_some() && self.local.microvm().is_none() {
                 return Err(crate::sandbox::NO_MICROVM.to_owned());
+            }
+            self.agentenv_again(hub, id).await?;
+            let gate = self.lifecycle.of(&id.to_owned());
+            let _turn = gate.turn().await;
+            if self.is_durably_closed_or_archived(hub, id).await {
+                return Err("cannot restart or resume a closed or archived session".into());
             }
             return if self.local.command(id, Command::Restart) {
                 Ok(())
@@ -6892,6 +7081,13 @@ impl Registry {
         let held = std::mem::take(&mut pkg.waiting);
         let epoch = pkg.state.epoch;
         let next = epoch.checked_add(1).ok_or_else(|| "session epoch overflow".to_owned())?;
+        // Blocker #5: serialize commit phase against concurrent `close()` and re-verify ALL 4
+        // tombstone layers + archived right before `local.adopt` / Raft ownership claim.
+        let gate = self.lifecycle.of(&id.to_owned());
+        let _turn = gate.turn().await;
+        if self.is_durably_closed_or_archived(hub, id).await || self.sessions.with(id, |_| ()).is_none() {
+            return Err("cannot restart or resume a closed or archived session".into());
+        }
         let managed = manager.as_ref().filter(|m| m.status(id).is_some()).cloned();
         if let Some(mgr) = managed {
             let to = mgr.identity().0.clone();
@@ -6939,6 +7135,8 @@ impl Registry {
             })
             .await
             .flatten();
+        drop(_turn);
+        drop(gate);
         if let Some(info) = info {
             hub.emit(&crate::wire::events::ServerEvent::Harness { info: Box::new(info) });
         }
@@ -7015,6 +7213,10 @@ impl Registry {
     }
 
     pub async fn close(&self, hub: &Hub, id: &str) -> bool {
+        // Blocker #5: serialize `close()` with `resume_on_with()` / `resume_local()` commit
+        // phases so a concurrent close and restart can never race and resurrect the session.
+        let gate = self.lifecycle.of(&id.to_owned());
+        let _turn = gate.turn().await;
         let loc = self.location(id);
         let ok = match &loc {
             None => false,
@@ -7049,6 +7251,7 @@ impl Registry {
         // `holders.json`, hold closed against racing `Update::Open`, and remove from active views
         // regardless of whether the remote runner was connected, parked, offline, or local.
         if loc.is_some() {
+            self.note_closed_tombstone(id);
             self.reset_recovery_breaker(id);
             self.auto_recover_pending.update(|p| {
                 p.remove(id);
@@ -7075,7 +7278,8 @@ impl Registry {
             if let Some(store) = &self.convo {
                 store.put(vec![crate::convo::rows::Row::Closed { session: id.to_owned(), at: close_at }]);
             }
-            if let Err(e) = crate::bluegreen::record_closed_tombstone(&hub.cfg.server.data_dir, id) {
+            let (data_dir, sid_tomb) = (hub.cfg.server.data_dir.clone(), id.to_owned());
+            if let Ok(Err(e)) = crate::rt::blocking_in(crate::rt::SHARE_STORE, move || crate::bluegreen::record_closed_tombstone(&data_dir, &sid_tomb)).await {
                 tracing::warn!(session = %id, error = %e, "could not record per-machine close tombstone");
             }
             // RT-Fix-2 (#4): always propose `Row::Closed` into the session's Raft group so an
@@ -7093,6 +7297,8 @@ impl Registry {
             super::archive::closed(hub, id);
             super::attention::forget(id);
             super::attention::purge_archive(hub, id).await;
+            drop(_turn);
+            drop(gate);
             // Its goal stack with it, and what it held as another stack's subagent back there (`crate::goals::forget`),
             // whoever closed it (its port, not kiln's own end of it, which forgets it too).
             if let Err(e) = crate::goals::forget(hub, id).await {
@@ -11548,13 +11754,14 @@ mod tests {
         crate::rt::block_on(async {
             // 1. `[agent] auto_recover = false` disables automatic recovery completely.
             {
-                let mut hub_raw = crate::hub::tests::scratch_hub().await?;
-                if let Some(h) = Arc::get_mut(&mut hub_raw) {
-                    let mut cfg = (*h.cfg).clone();
+                let dir = tempfile::tempdir()?;
+                let data_dir = dir.path().to_path_buf();
+                let hub = crate::hub::tests::scratch_hub_persistent(data_dir.join("kiln.db"), move |cfg| {
+                    cfg.server.data_dir = data_dir;
                     cfg.agent_auto_recover = false;
-                    h.cfg = Arc::new(cfg);
-                }
-                let hub = hub_raw;
+                })
+                .await?;
+                anyhow::ensure!(!hub.cfg.auto_recover(), "precondition: auto_recover must be false");
                 hub.harness
                     .ingest(
                         &Location::Local,
@@ -11600,29 +11807,82 @@ mod tests {
             crate::bluegreen::record_closed_tombstone(&hub.cfg.server.data_dir, "s-bg-tomb")?;
             anyhow::ensure!(hub.harness.is_durably_closed_or_archived(&hub, "s-bg-tomb").await, "layer 4 closed-sessions.log tombstone");
 
-            // 3. RecoveryBreaker trips after 3 attempts, emits explicit `Body::Notice`, and resets on manual restart.
+            // 3. Blocker #3: `inventory()` NEVER overwrites `Status::Exited`, paused, or frozen
+            //    sessions to `Status::Crashed` or enqueues them into `auto_recover_pending`.
+            hub.put_agent(crate::hub::tests::live_runner("inv-box", "linux", "x86_64"));
+            let inv_loc = Location::Machine("inv-box".into());
+            for (sid, status, paused, frozen) in [
+                ("inv-exited", Status::Exited, false, false),
+                ("inv-paused", Status::Running, true, false),
+                ("inv-frozen", Status::Running, false, true),
+                ("inv-active", Status::Running, false, false),
+            ] {
+                let mut info = Info { id: sid.into(), kind: "claude".into(), target: "agent:inv-box".into(), status, ..Info::default() };
+                if paused {
+                    info.pause = Some(super::super::model::Pause { reason: "limit".into(), since: 1, auto: true, by: "harness".into(), ..Default::default() });
+                }
+                if frozen {
+                    info.frozen = Some(1);
+                }
+                hub.harness.ingest(&inv_loc, sid, Update::Open { info: Box::new(info), since: None }).await;
+            }
+            hub.harness
+                .inventory(
+                    &hub,
+                    "inv-box",
+                    Some("inst-1"),
+                    &["inst-1".to_owned()],
+                    crate::harness::host::Inventory {
+                        sessions: Vec::new(),
+                        kinds: Vec::new(),
+                        epochs: std::collections::BTreeMap::new(),
+                    },
+                )
+                .await;
+            anyhow::ensure!(hub.harness.info("inv-exited").is_some_and(|i| i.status == Status::Exited), "inventory must preserve Status::Exited");
+            anyhow::ensure!(hub.harness.info("inv-paused").is_some_and(|i| i.status == Status::Running), "inventory must preserve paused session");
+            anyhow::ensure!(hub.harness.info("inv-frozen").is_some_and(|i| i.status == Status::Running), "inventory must preserve frozen session");
+            anyhow::ensure!(hub.harness.info("inv-active").is_some_and(|i| i.status == Status::Crashed), "inventory must mark missing active session crashed");
+
+            // 4. RecoveryBreaker trips after 3 attempts, emits explicit `Body::Notice` with count +
+            //    failure reason + `Restart` hint while incrementing `m.rev` (Blockers #4/#15),
+            //    and resets on manual restart. Use microVM isolation on a host with no microVM runtime
+            //    so all 3 recovery attempts fail deterministically on every machine/OS.
             let sid = "s-breaker";
             hub.harness
                 .ingest(
                     &Location::Local,
                     sid,
                     Update::Open {
-                        info: Box::new(Info { id: sid.into(), kind: "claude".into(), target: "local".into(), status: Status::Crashed, ..Info::default() }),
+                        info: Box::new(Info {
+                            id: sid.into(),
+                            kind: "claude".into(),
+                            target: "local".into(),
+                            status: Status::Crashed,
+                            isolation: Some(crate::harness::session::Isolation::microvm()),
+                            ..Info::default()
+                        }),
                         since: None,
                     },
                 )
                 .await;
+            let rev_before = hub.harness.rev(sid).unwrap_or(0);
             for _ in 0..4 {
                 let _ = hub.harness.try_auto_recover_one(&hub, sid).await;
             }
+            let rev_after = hub.harness.rev(sid).unwrap_or(0);
+            anyhow::ensure!(rev_after > rev_before, "emit_recovery_notice must increment Mirror m.rev ({rev_before} -> {rev_after})");
             anyhow::ensure!(hub.harness.recovery_breaker.load().is_tripped(sid, std::time::Instant::now()), "breaker must trip after 3 attempts");
             let has_notice = hub.harness.sessions.with(sid, |v| {
                 v.events.iter().any(|e| {
                     let s = e.entry.text();
-                    s.contains("paused automatic recovery") && s.contains("Restart")
+                    s.contains("paused automatic recovery")
+                        && s.contains("3/3")
+                        && s.contains("last failure:")
+                        && s.contains("Restart")
                 })
             });
-            anyhow::ensure!(has_notice == Some(true), "breaker trip must emit an explicit Body::Notice in session timeline");
+            anyhow::ensure!(has_notice == Some(true), "breaker trip must emit Body::Notice with 3/3 count, failure reason, and Restart hint");
             hub.harness.reset_recovery_breaker(sid);
             anyhow::ensure!(!hub.harness.recovery_breaker.load().is_tripped(sid, std::time::Instant::now()), "manual reset must clear tripped breaker");
             Ok(())

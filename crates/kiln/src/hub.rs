@@ -4132,24 +4132,22 @@ impl Hub {
     /// Runner process `peer`'s update to its agent session `session` (`FromRunner::Harness`), on a frame of its own or a
     /// channel item ([`Hub::on_wire`]), its runner `runner` heard. `arrived`: as [`Hub::on_net_at`]'s.
     async fn on_session_update(self: &Arc<Self>, peer: PeerId, runner: &Arc<str>, session: String, update: Box<crate::harness::core::Update>, taken: Option<Duration>, arrived: &mut Option<Arrived>) {
-        if let crate::harness::core::Update::Open { info, .. } = &*update {
-            // Bugbash #15 (M6/B3): reject `Update::Open` for any session durably tombstoned in
-            // `closed_sessions` and immediately send `ServerMsg::HarnessClose` back so the stale
-            // runner permanently terminates its copy instead of resurrecting the conversation.
-            if let Some(store) = self.harness.convo.clone() {
-                let sid = session.clone();
-                if matches!(crate::rt::blocking_in(crate::rt::SHARE_STORE, move || store.is_closed_committed(&sid)).await, Ok(Ok(true))) {
-                    tracing::warn!(agent = %runner, %session, "refusing Update::Open for durably closed session; sending HarnessClose to self-heal stale runner");
-                    let (hub, agent_name, sid) = (Arc::clone(self), String::from(&**runner), session);
-                    crate::rt::spawn(async move {
-                        hub.command_peers(&agent_name, vec![peer], &ServerMsg::HarnessClose { session: sid }).await.log_when_answered(LOG_WITHIN);
-                    });
-                    return;
-                }
-            }
-            if !crate::harness::mail_transfer::allows_claim(self, peer, &session, Some(info.epoch)).await {
-                return;
-            }
+        let is_open = matches!(&*update, crate::harness::core::Update::Open { .. });
+        let needs_closed_check = is_open
+            || (!matches!(&*update, crate::harness::core::Update::Closed | crate::harness::core::Update::Archived | crate::harness::core::Update::Inbox { .. })
+                && self.harness.info_shared(&session).is_none());
+        if needs_closed_check && self.harness.is_durably_closed_server(self, &session).await {
+            tracing::warn!(agent = %runner, %session, is_open, "refusing update for durably closed session; sending HarnessClose to self-heal stale runner");
+            let (hub, agent_name, sid) = (Arc::clone(self), String::from(&**runner), session);
+            crate::rt::spawn(async move {
+                hub.command_peers(&agent_name, vec![peer], &ServerMsg::HarnessClose { session: sid }).await.log_when_answered(LOG_WITHIN);
+            });
+            return;
+        }
+        if let crate::harness::core::Update::Open { info, .. } = &*update
+            && !crate::harness::mail_transfer::allows_claim(self, peer, &session, Some(info.epoch)).await
+        {
+            return;
         }
         // The answer to a read the server made of the session's state itself (`crate::harness::fill`): its, not its viewers'.
         let Some(update) = self.harness.fills.answered(update) else { return };
@@ -4603,21 +4601,11 @@ impl Hub {
                         let store = self.harness.convo.clone();
                         let data_dir = self.cfg.server.data_dir.clone();
                         if let Ok(Ok(disk_closed)) = crate::rt::blocking_in(crate::rt::SHARE_STORE, move || {
-                            let mut out = Vec::new();
-                            for id in check_disk {
-                                let on_disk = crate::bluegreen::is_closed_tombstone(&data_dir, &id)
-                                    || crate::convo::raft::has_durable_close_on_disk(&data_dir.join("convo-raft"), &id)
-                                    || crate::convo::raft::has_durable_close_on_disk(&data_dir, &id)
-                                    || store
-                                        .as_ref()
-                                        .and_then(|s| crate::convo::resume::is_durably_closed_on_disk(s, Some(&data_dir), &id).ok())
-                                        == Some(true);
-                                if on_disk {
-                                    out.push(id);
-                                }
-                            }
-                            anyhow::Ok(out)
-                        }).await {
+                            crate::convo::resume::filter_durably_closed_batch(store.as_ref(), &data_dir, &check_disk)
+                        })
+                        .await
+                        {
+                            self.harness.note_closed_tombstones(disk_closed.iter().cloned());
                             fast_closed.extend(disk_closed);
                         }
                     }
@@ -4681,21 +4669,7 @@ impl Hub {
                 }
                 let own = inv.sessions.clone();
                 inv.sessions.extend(others);
-                let held_now: std::collections::HashSet<String> = inv.sessions.iter().cloned().collect();
                 self.harness.inventory(self, agent, me.as_deref(), &present, inv).await;
-                // Event-driven auto-recovery hook: wake recovery for any already-crashed session on
-                // this reconnected runner whose harness is still missing from its inventory.
-                let target_tag = format!("agent:{agent}");
-                let already_crashed: Vec<String> = self
-                    .harness
-                    .list()
-                    .into_iter()
-                    .filter(|info| info.status == crate::harness::model::Status::Crashed && info.target == target_tag && !held_now.contains(&info.id))
-                    .map(|info| info.id)
-                    .collect();
-                if !already_crashed.is_empty() {
-                    self.harness.queue_auto_recover(self, already_crashed);
-                }
                 // Those it holds that still read disconnected a little later: its link dropped and
                 // came back, and they've had nothing to say since. Their snapshots bring them back
                 // as they are. Not at once: after a server restart every session reads disconnected

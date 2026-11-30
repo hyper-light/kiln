@@ -2188,13 +2188,42 @@ impl ConvoMachine {
         // (`owner_term != applied.term`, e.g. original owner crashed/restarted while another
         // voter won leadership with `auto_failover == false`): commits a staged `MoveIntent`
         // without altering `leader_name`, `owner_term`, or `epoch` until the target claims `E+1`.
+        // Forbidden whenever an active `leadership_only` transfer holds incumbent execution.
+        let active_leadership_hold = self.native_move.as_ref().is_some_and(|m| {
+            m.leadership_only && !m.cancel && !m.ready && m.epoch == self.epoch
+        });
         let is_recovery_move = entry.rows.is_empty()
             && entry.claim_from.is_none()
             && entry.opening.is_none()
             && !entry.reaffirm
             && self.owner_term != self.applied.term
+            && !active_leadership_hold
             && entry.native_move.as_ref().is_some_and(|m| {
                 !m.leadership_only && !m.cancel && !m.ready && m.epoch == self.epoch && !m.target.is_empty() && valid_digest(&m.digest)
+            });
+        // Cancellation/abandonment of a failed recovery `MoveIntent` by the limbo leader so a
+        // failed recovery target never permanently wedges `self.native_move` (Blocker #7). Also
+        // idempotent if `drive_all` already auto-abandoned the exact same recovery move just
+        // before an explicit `cancel_move` applied.
+        let is_recovery_move_cancel = entry.rows.is_empty()
+            && entry.claim_from.is_none()
+            && entry.opening.is_none()
+            && !entry.reaffirm
+            && self.owner_term != self.applied.term
+            && !active_leadership_hold
+            && entry.native_move.as_ref().is_some_and(|m| {
+                !m.leadership_only
+                    && m.cancel
+                    && !m.ready
+                    && m.epoch == self.epoch
+                    && !m.target.is_empty()
+                    && valid_digest(&m.digest)
+                    && match self.native_move.as_ref() {
+                        Some(prior) => !prior.leadership_only && !prior.cancel && !prior.ready && prior.epoch == self.epoch,
+                        None => self.abandoned_move.as_ref().is_some_and(|a| {
+                            !a.leadership_only && a.epoch == m.epoch && a.target == m.target && a.digest == m.digest
+                        }),
+                    }
             });
         if self.founded {
             let valid_owner = self.leader_name == entry.leader && self.epoch == entry.epoch;
@@ -2202,7 +2231,7 @@ impl ConvoMachine {
                 && self.epoch == entry.epoch
                 && (self.leader_name == entry.leader
                     || self.native_move.as_ref().is_some_and(|m| m.target == entry.leader));
-            let valid_recovery_move = is_recovery_move && self.epoch == entry.epoch;
+            let valid_recovery_move = (is_recovery_move || is_recovery_move_cancel) && self.epoch == entry.epoch;
             let next_epoch = self.epoch.checked_add(1) == Some(entry.epoch);
             // Older leaders emitted the same claim rows before the optional claim_from field.
             let legacy_claim = entry.claim_from.is_none() && entry.rows.iter().any(|row| matches!(row, Row::Machine { machine, .. } if *machine == entry.leader));
@@ -2263,7 +2292,7 @@ impl ConvoMachine {
         if self.founded && entry.opening == Some(false) { return Ok(false); }
         let takeover = self.founded && self.epoch < entry.epoch;
         if let Some(intent) = entry.native_move {
-            let owner_term_ok = self.owner_term == self.applied.term || is_leadership_only_cancel || is_recovery_move;
+            let owner_term_ok = self.owner_term == self.applied.term || is_leadership_only_cancel || is_recovery_move || is_recovery_move_cancel;
             if !self.founded || !owner_term_ok || self.epoch != entry.epoch || !entry.rows.is_empty() || !(valid_digest(&intent.digest) && !intent.leadership_only || intent.leadership_only && intent.digest.is_empty() && !intent.ready) { return Ok(false); }
             if intent.cancel {
                 if intent.ready || self.epoch != intent.epoch || self.native_move.as_ref().is_some_and(|m| m.digest != intent.digest || m.target != intent.target || m.leadership_only != intent.leadership_only) { return Ok(false); }
@@ -2276,7 +2305,7 @@ impl ConvoMachine {
             if intent.ready {
                 if intent.epoch.checked_add(1) != Some(self.epoch) || intent.target != self.leader_name || !self.native_move.as_ref().is_some_and(|m| m.target == intent.target && m.epoch == intent.epoch && m.digest == intent.digest) { return Ok(false); }
             } else if self.epoch != intent.epoch || intent.target.is_empty()
-                || self.native_move.as_ref().is_some_and(|prior| !prior.ready && !(is_recovery_move && prior.leadership_only) && (prior.digest != intent.digest || prior.target != intent.target || prior.epoch != intent.epoch || prior.leadership_only != intent.leadership_only)) {
+                || self.native_move.as_ref().is_some_and(|prior| !prior.ready && (prior.digest != intent.digest || prior.target != intent.target || prior.epoch != intent.epoch || prior.leadership_only != intent.leadership_only)) {
                 return Ok(false);
             }
             if self.abandoned_move.as_ref().is_some_and(|a| !intent.ready && a.target == intent.target && a.digest == intent.digest) { self.abandoned_move = None; }
@@ -2566,6 +2595,9 @@ struct PendingProposal {
     /// Bytes reserved in `Manager::admission`, released ONLY when this proposal leaves
     /// `SessionGroup::pending_proposals` (proposed to Raft, rejected, or dropped on step-down/shutdown).
     reserved_bytes: usize,
+    /// When this proposal carries a `leadership_only` non-cancel `MoveIntent`, records
+    /// `(from_epoch, target_id)` so `Input::CancelTransfer` can prune unsent proposals cleanly.
+    leadership_transfer: Option<(u64, u64)>,
 }
 
 #[derive(Debug, Clone)]
@@ -2579,12 +2611,12 @@ struct ChunkCursor {
 
 impl PendingProposal {
     fn from_entry(whole: Vec<u8>) -> Self {
-        Self { whole, chunks: None, raw_no_chunk: false, commit_tag: None, reserved_bytes: 0 }
+        Self { whole, chunks: None, raw_no_chunk: false, commit_tag: None, reserved_bytes: 0, leadership_transfer: None }
     }
 
     #[cfg(test)]
     fn raw(bytes: Vec<u8>) -> Self {
-        Self { whole: bytes, chunks: None, raw_no_chunk: true, commit_tag: None, reserved_bytes: 0 }
+        Self { whole: bytes, chunks: None, raw_no_chunk: true, commit_tag: None, reserved_bytes: 0, leadership_transfer: None }
     }
 
     fn is_v3(&self) -> bool {
@@ -3616,6 +3648,7 @@ enum Input {
     },
     TriggerReopen {
         session: String,
+        reply: Option<futures::channel::oneshot::Sender<()>>,
     },
     Close {
         session: String,
@@ -3715,6 +3748,9 @@ struct SessionGroup {
     process_watch: Option<Box<super::custody::Watch>>,
     reaffirm_term: Option<u64>,
     abandon_term: Option<u64>,
+    /// Cancelled `leadership_only` transfer `(from_epoch, target_id)` fenced against in-flight
+    /// queued `MoveIntent` entries applying after `Input::CancelTransfer` (Blocker #7).
+    cancelled_leadership_transfers: BTreeSet<(u64, u64)>,
     held_owner: Option<u64>,
     lost_owner: Option<u64>,
     deadline: Option<Instant>,
@@ -3943,6 +3979,10 @@ impl SessionGroup {
         native_move: Option<MoveIntent>,
         use_v3: bool,
     ) -> anyhow::Result<()> {
+        let leadership_transfer = native_move
+            .as_ref()
+            .filter(|m| m.leadership_only && !m.cancel && !m.ready)
+            .map(|m| (m.epoch, node_id(&m.target)));
         let entry = ConvoEntry {
             process_loss: None,
             owner_run: None,
@@ -3960,7 +4000,9 @@ impl SessionGroup {
             claim_from: None,
             native_move,
         };
-        self.pending_proposals.push_front(PendingProposal::from_entry(encode_convo_entry(&entry, use_v3)?));
+        let mut pending = PendingProposal::from_entry(encode_convo_entry(&entry, use_v3)?);
+        pending.leadership_transfer = leadership_transfer;
+        self.pending_proposals.push_front(pending);
         Ok(())
     }
 
@@ -4508,6 +4550,7 @@ impl ShardOwner {
                 process_watch: None,
                 reaffirm_term: None,
                 abandon_term: None,
+                cancelled_leadership_transfers: BTreeSet::new(),
                 held_owner: None,
                 lost_owner: None,
                 deadline: None,
@@ -5894,7 +5937,7 @@ impl ShardOwner {
                     tracing::warn!(%session, error = %format!("{e:#}"), "open_leader failed");
                 }
             }
-            Input::TriggerReopen { session } => {
+            Input::TriggerReopen { session, reply } => {
                 self.reopen_held.remove(&session);
                 self.reopen_attempts.remove(&session);
                 if self.recovering.contains_key(&session) || self.groups.get(&session).is_some_and(|sg| self.arenas.get(sg.handle).is_some_and(|r| r.fenced().is_some())) {
@@ -5907,6 +5950,9 @@ impl ShardOwner {
                 self.scheduled.insert(session.clone());
                 self.dirty_sessions.insert(session);
                 self.shared.lock().changed.notify();
+                if let Some(r) = reply {
+                    let _ = r.send(());
+                }
             }
             Input::Propose { session, epoch, mut encoded, bytes, leadership_only_cancel, recovery_move, reply } => {
                 if encoded.is_empty() {
@@ -5937,8 +5983,14 @@ impl ShardOwner {
                                 && m.epoch == current_epoch
                                 && (machine.leader_name == self.me || m.target == self.me)
                         });
+                    let execution_held = is_execution_held(my_id, sg, replica);
+                    let active_leadership_hold = machine.native_move.as_ref().is_some_and(|m| {
+                        m.leadership_only && !m.cancel && !m.ready && m.epoch == current_epoch
+                    });
                     let authorized_recovery_move = recovery_move
                         && !sg.local_disk_slow
+                        && !execution_held
+                        && !active_leadership_hold
                         && machine.published()
                         && machine.closed_at_index.is_none()
                         && replica.is_leader()
@@ -6029,6 +6081,7 @@ impl ShardOwner {
                     let manifest = digest.as_ref().is_none_or(|d| machine.native_move.as_ref().is_some_and(|m| !m.leadership_only && !m.cancel && !m.ready && m.epoch == effective_epoch && m.target == target_name && m.digest == *d));
                     let recovery_limbo = digest.is_some()
                         && manifest
+                        && !is_execution_held(self.my_id, sg, replica)
                         && machine.closed_at_index.is_none()
                         && machine.owner_term != replica.term();
                     let owns = !sg.local_disk_slow
@@ -6083,6 +6136,9 @@ impl ShardOwner {
                     if let Some(sg_mut) = self.groups.get_mut(&session) {
                         sg_mut.wanted_learners.insert(target_id);
                         sg_mut.abandon_term = None;
+                        if digest.is_none() {
+                            sg_mut.cancelled_leadership_transfers.remove(&(effective_epoch, target_id));
+                        }
                     }
                     self.transfers.insert(session.clone(), (target_id, digest));
                     self.shared.lock().active_transfers.insert(session.clone());
@@ -6098,6 +6154,13 @@ impl ShardOwner {
                     let mut sh = self.shared.lock();
                     sh.active_transfers.remove(&session);
                     sh.changed.notify();
+                }
+                // Blocker #7: fence any in-flight queued `leadership_only` `MoveIntent` for
+                // `(from_epoch, target_id)` and prune unsent copies from `pending_proposals` so
+                // `drive_all` never executes a cancelled transfer once it applies.
+                if let Some(sg_mut) = self.groups.get_mut(&session) {
+                    sg_mut.cancelled_leadership_transfers.insert((from_epoch, target_id));
+                    sg_mut.pending_proposals.retain(|p| p.leadership_transfer != Some((from_epoch, target_id)));
                 }
                 let cancel_cmd = self.groups.get(&session).and_then(|sg| {
                     let replica = self.arenas.get(sg.handle)?;
@@ -6929,6 +6992,7 @@ impl ShardOwner {
                 process_watch: None,
                 reaffirm_term: None,
                 abandon_term: None,
+                cancelled_leadership_transfers: BTreeSet::new(),
                 held_owner: None,
                 lost_owner: None,
                 deadline: None,
@@ -7969,32 +8033,52 @@ impl ShardOwner {
                     snapshot_requests.push((session.clone(), 0));
                 }
 
-                // CP-T3.2. The old leader gives up a hand-over (native move OR leadership-only
-                // transfer) once an event shows its target can't take the lead, and commits that
-                // it did so every member and waiter learns and `machine.native_move` never wedges.
+                // CP-T3.2 + Blocker #7: give up a hand-over (native move, recovery move, or
+                // leadership-only transfer) once an event shows its target can't take the lead OR
+                // when an in-flight `leadership_only` intent applies after `Input::CancelTransfer`,
+                // so `machine.native_move` never wedges and cancelled transfers never execute.
                 let machine = replica.machine();
+                let current_epoch = machine.epoch;
+                sg.cancelled_leadership_transfers.retain(|(e, _)| *e >= current_epoch);
                 if machine.native_move.is_none() {
                     sg.abandon_term = None;
                 }
-                let pending = machine.native_move.clone().filter(|m| !m.cancel && !m.ready && m.epoch == machine.epoch && m.target != self.me);
+                let execution_held = is_execution_held(self.my_id, sg, replica);
+                let pending = machine.native_move.clone().filter(|m| !m.cancel && !m.ready && m.epoch == machine.epoch);
                 if let Some(m) = pending
-                    && machine.leader_name == self.me && machine.owner_term == term && sg.abandon_term != Some(term) && sg.pending_claim.is_none() && !sg.local_disk_slow
+                    && sg.abandon_term != Some(term)
+                    && sg.pending_claim.is_none()
+                    && !sg.local_disk_slow
                 {
                     let target = node_id(&m.target);
-                    let why = if self.peers.get(&target) != Some(&m.target) { Some("it left the fleet") }
-                        else if self.unreachable_peers.contains(&target) { Some("it can't be reached") }
-                        else if self.executors.get(&target) != Some(&true) { Some("it hosts no sessions") }
-                        else if sg.membership.refuses_lead(target) { Some("the detector suspects it, saw it stop, or finds its disk slow") }
-                        else { None };
-                    if let Some(why) = why {
-                        let given_up = MoveIntent { leadership_only: m.leadership_only, cancel: true, ready: false, epoch: m.epoch, target: m.target.clone(), digest: m.digest };
-                        if sg.ownership_command(replica, session, &self.me, false, Some(given_up), all_members_v3).is_ok() {
-                            sg.abandon_term = Some(term);
-                            mutated = true;
-                            if m.leadership_only {
+                    let cancelled_leadership = m.leadership_only && sg.cancelled_leadership_transfers.contains(&(m.epoch, target));
+                    let can_cancel_owner = machine.leader_name == self.me && machine.owner_term == term;
+                    let can_cancel_recovery = !m.leadership_only && machine.owner_term != term && !execution_held && machine.closed_at_index.is_none();
+                    let can_cancel_target_leadership = cancelled_leadership && m.target == self.me;
+                    if (can_cancel_owner || can_cancel_recovery || can_cancel_target_leadership)
+                        && (cancelled_leadership || m.target != self.me)
+                    {
+                        let why = if cancelled_leadership {
+                            Some("its leadership transfer was cancelled before apply")
+                        } else if self.peers.get(&target) != Some(&m.target) {
+                            Some("it left the fleet")
+                        } else if self.unreachable_peers.contains(&target) {
+                            Some("it can't be reached")
+                        } else if self.executors.get(&target) != Some(&true) {
+                            Some("it hosts no sessions")
+                        } else if sg.membership.refuses_lead(target) {
+                            Some("the detector suspects it, saw it stop, or finds its disk slow")
+                        } else {
+                            None
+                        };
+                        if let Some(why) = why {
+                            let given_up = MoveIntent { leadership_only: m.leadership_only, cancel: true, ready: false, epoch: m.epoch, target: m.target.clone(), digest: m.digest };
+                            if sg.ownership_command(replica, session, &self.me, false, Some(given_up), all_members_v3).is_ok() {
+                                sg.abandon_term = Some(term);
+                                mutated = true;
                                 finished_transfers.push(session.clone());
+                                tracing::info!(%session, target = %m.target, why, leadership_only = m.leadership_only, "gave up the session's hand-over");
                             }
-                            tracing::info!(%session, target = %m.target, why, leadership_only = m.leadership_only, "gave up the session's hand-over");
                         }
                     }
                 }
@@ -8005,7 +8089,9 @@ impl ShardOwner {
                     && let Some(intent) = replica.machine().native_move.as_ref()
                     && intent.epoch == replica.machine().epoch && !intent.cancel && !intent.ready
                     && intent.target != self.me
-                    && (replica.machine().leader_name == self.me || replica.machine().owner_term != term)
+                    && !(intent.leadership_only && sg.cancelled_leadership_transfers.contains(&(intent.epoch, node_id(&intent.target))))
+                    && ((replica.machine().leader_name == self.me && replica.machine().owner_term == term)
+                        || (!intent.leadership_only && replica.machine().owner_term != term && !execution_held && replica.machine().closed_at_index.is_none()))
                 {
                     let target = node_id(&intent.target);
                     if self.peers.get(&target) == Some(&intent.target)
@@ -9368,8 +9454,30 @@ impl Manager {
     /// Explicitly retry reopening a fenced or held conversation Raft group (e.g. on manual Restart).
     pub fn trigger_reopen(&self, session: &str) {
         if let Ok(tx) = self.shard_tx(session) {
-            let _ = tx.send(Input::TriggerReopen { session: session.to_owned() });
+            let _ = tx.send(Input::TriggerReopen { session: session.to_owned(), reply: None });
         }
+    }
+
+    /// Explicitly retry reopening a fenced or held conversation Raft group and await bounded shard
+    /// acknowledgement (plus leaving `recovering` when possible) before continuing (Blockers #6/#7).
+    pub async fn trigger_reopen_and_wait(&self, session: &str, max_wait: Duration) {
+        let Ok(tx) = self.shard_tx(session) else { return };
+        let changed = self.changed();
+        let (reply_tx, reply_rx) = futures::channel::oneshot::channel();
+        if tx.send(Input::TriggerReopen { session: session.to_owned(), reply: Some(reply_tx) }).is_err() {
+            return;
+        }
+        let _ = crate::rt::timeout(max_wait, async {
+            let _ = reply_rx.await;
+            loop {
+                let notice = changed.listen();
+                if self.with_status(session, |s| s.recovering) != Some(true) {
+                    return;
+                }
+                notice.await;
+            }
+        })
+        .await;
     }
 
     /// Commit the staged destination's exact bytes before it can be elected to activate them.
@@ -9386,7 +9494,8 @@ impl Manager {
 
     pub fn cancel_move(&self, session: &str, epoch: u64, target: &str, digest: String) -> anyhow::Result<()> {
         let leadership_only = digest.is_empty();
-        self.commit_move_intent(session, epoch, MoveIntent { leadership_only, cancel: true, epoch, ready: false, target: target.to_owned(), digest })
+        let intent = MoveIntent { leadership_only, cancel: true, epoch, ready: false, target: target.to_owned(), digest };
+        self.commit_move_intent_inner(session, epoch, intent, !leadership_only)
     }
 
     pub fn confirm_native_activation(&self, session: &str, epoch: u64, digest: String) -> anyhow::Result<()> {
@@ -9539,10 +9648,11 @@ impl Manager {
     }
 
     /// Explicitly recover a session from leadership limbo (`s.owner == None`) or a held reopen,
-    /// staging the recovery move intent and transferring/claiming `E -> E+1` on `target`.
+    /// awaiting shard acknowledgement of `TriggerReopen`, then staging the recovery move intent
+    /// and transferring/claiming `E -> E+1` on `target` (Blocker #7).
     pub async fn begin_recovery_move(self: &Arc<Self>, session: &str, target: &str, epoch: u64, digest: &str) -> anyhow::Result<()> {
         if self.with_status(session, |s| s.recovering) == Some(true) {
-            self.trigger_reopen(session);
+            self.trigger_reopen_and_wait(session, Duration::from_secs(5)).await;
         }
         let (mgr, id, target, digest) = (self.clone(), session.to_owned(), target.to_owned(), digest.to_owned());
         crate::rt::blocking_in(crate::rt::SHARE_SESSION, move || mgr.move_to(&id, &target, epoch, digest)).await?
@@ -9958,6 +10068,26 @@ fn emit_raft_messages(
     chunk_frames
 }
 
+/// True when an incumbent still holds execution authority during a disk handover or
+/// `leadership_only` transfer (Blocker #7: forbids recovery moves to prevent split-brain).
+fn is_execution_held(my_id: u64, sg: &SessionGroup, replica: &SessionReplica) -> bool {
+    let recovering = replica.fenced().is_some();
+    let leader_id = if recovering { 0 } else { replica.leader() };
+    let machine = replica.machine();
+    let current_owner = node_id(&machine.leader_name);
+    let owner_disk_slow = replica.disk_is_slow(current_owner) || current_owner == my_id && sg.local_disk_slow;
+    let leadership_held = machine.native_move.as_ref().is_some_and(|m| {
+        m.leadership_only && !m.cancel && m.epoch == machine.epoch && leader_id == node_id(&m.target)
+    });
+    !recovering
+        && machine.published()
+        && (leader_id != 0 || sg.held_owner == Some(my_id) && sg.has_process_quorum(replica, my_id))
+        && (leader_id != current_owner || machine.owner_term != replica.term() || owner_disk_slow)
+        && (sg.held_owner == Some(current_owner) || leadership_held)
+        && sg.lost_owner != Some(current_owner)
+        && sg.pending_claim.is_none()
+}
+
 fn group_status(session: &str, me: &str, my_id: u64, sg: &SessionGroup, replica: &SessionReplica, peers: &BTreeMap<u64, String>) -> GroupStatus {
     let conf = replica.configuration();
     let recovering = replica.fenced().is_some();
@@ -9972,12 +10102,7 @@ fn group_status(session: &str, me: &str, my_id: u64, sg: &SessionGroup, replica:
         .flatten().and_then(|info| serde_json::from_str::<OriginalStart>(info).ok()?.start_request);
     let current_owner = node_id(&machine.leader_name);
     let owner_disk_slow = replica.disk_is_slow(current_owner) || current_owner == my_id && sg.local_disk_slow;
-    let leadership_held = machine.native_move.as_ref().is_some_and(|m| {
-        m.leadership_only && !m.cancel && m.epoch == machine.epoch && leader_id == node_id(&m.target)
-    });
-    let execution_held = !recovering && machine.published() && (leader_id != 0 || sg.held_owner == Some(my_id) && sg.has_process_quorum(replica, my_id))
-        && (leader_id != current_owner || machine.owner_term != replica.term() || owner_disk_slow)
-        && (sg.held_owner == Some(current_owner) || leadership_held) && sg.lost_owner != Some(current_owner) && sg.pending_claim.is_none();
+    let execution_held = is_execution_held(my_id, sg, replica);
     GroupStatus {
         execution_held,
         name_conflict,
@@ -13852,6 +13977,205 @@ mod tests {
         std::fs::write(wal.join("pending-closes.json"), serde_json::to_vec(&pending)?)?;
         anyhow::ensure!(has_durable_close_on_disk(wal, "s-pend"), "must detect pending-closes.json");
         anyhow::ensure!(!has_durable_close_on_disk(wal, "s-other"));
+        Ok(())
+    }
+
+    /// Blocker #7 regression:
+    /// 1. Limbo leader can cancel/abandon a failed recovery `native_move` (both explicitly via
+    ///    `cancel_move` and automatically in `drive_all` when the target is unreachable) and then
+    ///    start a new recovery move to a live target without wedging.
+    /// 2. Recovery move is strictly forbidden whenever `execution_held` is true (incumbent holds
+    ///    execution), preventing split-brain.
+    #[test]
+    fn recovery_move_can_abandon_on_failure_and_is_forbidden_when_execution_held() -> anyhow::Result<()> {
+        use hyper_timing::Trust;
+        // Part 1: failed recovery move to a non-existent/unreachable target is abandoned via
+        // `cancel_move` (and automatically in `drive_all`), never wedging the session.
+        {
+            let fleet = Fleet::new_with_policy(&["ab-a", "ab-b", "ab-c"], Policy { auto_failover: true, ..Policy::default() })?;
+            let sid = "sess-limbo-abandon";
+            let (a, b, c) = (fleet.mgr("ab-a")?, fleet.mgr("ab-b")?, fleet.mgr("ab-c")?);
+            let st = fleet.open("ab-b", sid, 1, vec![user_event(sid, 1, "from b")])?;
+            anyhow::ensure!(st.owner.as_deref() == Some("ab-b") && st.epoch == 1);
+            fleet.settle()?;
+            fleet.detector_partition(&[], false)?;
+
+            let broken = [(b.my_id, a.my_id)];
+            fleet.detect_links(&[], false, &broken, || {
+                a.live.with(|l| l.trust(b.my_id)) == Some(Some(Trust::Suspected))
+                    && c.live.with(|l| matches!(l.trust(b.my_id), Some(Trust::Trusted { .. }))) == Some(true)
+            })?;
+            b.live.report_io(0, None, Some(b.live.now_ns()));
+            fleet.detect_links(&[], false, &broken, || {
+                b.live.with(|l| l.own_disk_slow()) == Some(true) && c.live.with(|l| l.disk_slow(b.my_id)) == Some(Some(true))
+            })?;
+            let until = Instant::now() + HANG;
+            loop {
+                fleet.settle()?;
+                if a.status(sid).is_some_and(|s| s.is_leader && s.owner.is_none() && !s.execution_held && s.epoch == 1) {
+                    break;
+                }
+                anyhow::ensure!(Instant::now() < until, "ab-a never entered limbo: {:?}", a.status(sid));
+            }
+
+            // Commit a recovery move targeting a dead/unknown peer `ab-ghost`: `drive_all` must
+            // automatically abandon it and publish `abandoned_move`, freeing `native_move`.
+            let bad_digest = "a".repeat(64);
+            let intent = MoveIntent {
+                leadership_only: false,
+                cancel: false,
+                ready: false,
+                epoch: 1,
+                target: "ab-ghost".into(),
+                digest: bad_digest.clone(),
+            };
+            let mover = a.clone();
+            fleet
+                .while_pumping(move || mover.commit_move_intent_inner(sid, 1, intent, true))
+                .with_context(|| format!("step1 ab-ghost status={:?}", a.status(sid)))?;
+            let until = Instant::now() + HANG;
+            loop {
+                fleet.settle()?;
+                if a.status(sid).is_some_and(|s| {
+                    s.abandoned_move.as_ref().is_some_and(|m| m.target == "ab-ghost" && m.digest == bad_digest)
+                }) {
+                    break;
+                }
+                anyhow::ensure!(Instant::now() < until, "drive_all must auto-abandon failed recovery move: {:?}", a.status(sid));
+            }
+
+            // Explicit `cancel_move` from the limbo leader also succeeds on a registered but
+            // unresponsive target (`ab-d`), clearing `native_move` without wedging, remains
+            // idempotent if `drive_all` raced ahead to auto-abandon the same move, and still
+            // rejects forged/mismatched cancellations.
+            a.register_peers(["ab-d"]);
+            a.mark_peer_v2("ab-d");
+            a.set_peer_v3(node_id("ab-d"), true);
+            a.set_peer_executor("ab-d", true);
+            let digest2 = "b".repeat(64);
+            let intent2 = MoveIntent {
+                leadership_only: false,
+                cancel: false,
+                ready: false,
+                epoch: 1,
+                target: "ab-d".into(),
+                digest: digest2.clone(),
+            };
+            let mover = a.clone();
+            fleet
+                .while_pumping(move || mover.commit_move_intent_inner(sid, 1, intent2, true))
+                .with_context(|| format!("step2 ab-d status={:?}", a.status(sid)))?;
+            let canceller = a.clone();
+            let d2 = digest2.clone();
+            fleet
+                .while_pumping(move || canceller.cancel_move(sid, 1, "ab-d", d2))
+                .with_context(|| format!("step3 cancel ab-d status={:?}", a.status(sid)))?;
+            let canceller_again = a.clone();
+            let d2_again = digest2.clone();
+            fleet
+                .while_pumping(move || canceller_again.cancel_move(sid, 1, "ab-d", d2_again))
+                .with_context(|| format!("step3b idempotent cancel ab-d status={:?}", a.status(sid)))?;
+            let forged = a.clone();
+            let bogus_digest = "f".repeat(64);
+            let forged_res = fleet.while_pumping(move || forged.cancel_move(sid, 1, "ab-d", bogus_digest));
+            anyhow::ensure!(forged_res.is_err(), "forged cancel_move with unrelated digest must be rejected");
+            fleet.settle()?;
+            anyhow::ensure!(
+                a.status(sid).is_some_and(|s| s.abandoned_move.as_ref().is_some_and(|m| m.target == "ab-d" && m.digest == digest2)),
+                "explicit cancel_move from limbo leader must clear and record abandoned_move: {:?}",
+                a.status(sid)
+            );
+
+            // Subsequent recovery move to `ab-c` succeeds cleanly (not wedged!).
+            let digest3 = "c".repeat(64);
+            let mover = a.clone();
+            let d3 = digest3.clone();
+            fleet
+                .while_pumping(move || mover.move_to(sid, "ab-c", 1, d3))
+                .with_context(|| format!("step4 move_to ab-c status={:?}", a.status(sid)))?;
+            let until = Instant::now() + HANG;
+            while !c.status(sid).is_some_and(|s| s.owner.as_deref() == Some("ab-c") && s.epoch == 2) {
+                anyhow::ensure!(Instant::now() < until, "ab-c never claimed epoch 2 after recovery cancel: {:?}", c.status(sid));
+                fleet.settle()?;
+            }
+            b.live.report_io(0, None, None);
+        }
+
+        // Part 2: When `execution_held` is true (healthy incumbent `eh-a` handed leadership to
+        // `eh-b` via slow-disk handover while holding execution), `eh-b` MUST reject recovery moves.
+        {
+            let fleet = Fleet::new_with_policy(&["eh-a", "eh-b", "eh-c"], Policy { auto_failover: true, ..Policy::default() })?;
+            let sid = "sess-exec-held-forbid";
+            let (a, b, c) = (fleet.mgr("eh-a")?, fleet.mgr("eh-b")?, fleet.mgr("eh-c")?);
+            let st = fleet.open("eh-a", sid, 1, vec![user_event(sid, 1, "from a")])?;
+            anyhow::ensure!(st.owner.as_deref() == Some("eh-a") && st.epoch == 1);
+            fleet.settle()?;
+            fleet.detector_partition(&[], false)?;
+
+            // All voters trust `eh-a` as a live process, while `eh-a`'s disk goes slow -> `eh-b`
+            // becomes Raft leader with `execution_held == true` and `owner == Some("eh-a")`.
+            a.live.report_io(0, None, Some(a.live.now_ns()));
+            fleet.detect_links(&[], false, &[], || {
+                a.live.with(|l| l.own_disk_slow()) == Some(true)
+                    && b.live.with(|l| l.disk_slow(a.my_id)) == Some(Some(true))
+                    && c.live.with(|l| l.disk_slow(a.my_id)) == Some(Some(true))
+            })?;
+            let until = Instant::now() + HANG;
+            let leader = loop {
+                fleet.settle()?;
+                if let Some(l) = [b, c].into_iter().find(|m| m.status(sid).is_some_and(|s| s.is_leader && s.execution_held)) {
+                    break l;
+                }
+                anyhow::ensure!(Instant::now() < until, "no peer took leadership with execution_held: b={:?} c={:?}", b.status(sid), c.status(sid));
+            };
+            let bad = leader.clone();
+            let digest = "d".repeat(64);
+            let res = fleet.while_pumping(move || bad.move_to(sid, "eh-c", 1, digest));
+            anyhow::ensure!(res.is_err(), "recovery move MUST be forbidden while execution_held is true");
+            a.live.report_io(0, None, None);
+        }
+        Ok(())
+    }
+
+    /// Blocker #7 regression: `Input::CancelTransfer` racing an in-flight queued `leadership_only`
+    /// `MoveIntent` fences it so `drive_all` never executes the cancelled leadership transfer once
+    /// the entry applies and clears `machine.native_move`.
+    #[test]
+    fn cancel_transfer_fences_in_flight_leadership_only_move_intent() -> anyhow::Result<()> {
+        let fleet = Fleet::new(&["ct-a", "ct-b", "ct-c"])?;
+        let sid = "sess-cancel-race";
+        let (a, b) = (fleet.mgr("ct-a")?, fleet.mgr("ct-b")?);
+        let st = fleet.open("ct-a", sid, 1, vec![user_event(sid, 1, "hello")])?;
+        anyhow::ensure!(st.owner.as_deref() == Some("ct-a") && st.epoch == 1);
+        fleet.settle()?;
+
+        // Queue `Input::Transfer` immediately followed by `Input::CancelTransfer` BEFORE pumping
+        // Raft messages, simulating caller timeout/cancel while the `leadership_only` MoveIntent
+        // is still in flight.
+        let tx = a.shard_tx(sid)?.clone();
+        let (reply_tx, reply_rx) = futures::channel::oneshot::channel();
+        tx.send(Input::Transfer {
+            session: sid.to_owned(),
+            target: TransferTarget::Named("ct-b".into()),
+            epoch: Some(1),
+            digest: None,
+            reply: reply_tx,
+        })?;
+        tx.send(Input::CancelTransfer {
+            session: sid.to_owned(),
+            target_id: b.my_id,
+            from_epoch: 1,
+        })?;
+        let _ = fleet.while_pumping(move || futures::executor::block_on(reply_rx).map_err(|_| anyhow::anyhow!("canceled")).and_then(|r| r))?;
+        fleet.settle()?;
+
+        // Leadership MUST remain on `ct-a` (the cancelled transfer must NOT execute) and a fresh
+        // subsequent transfer/proposal must still work cleanly (not wedged!).
+        let st_a = a.status(sid).context("missing ct-a status")?;
+        anyhow::ensure!(st_a.is_leader && st_a.owner.as_deref() == Some("ct-a") && st_a.epoch == 1, "cancelled transfer must not move leadership away from ct-a: {st_a:?}");
+        let writer = a.clone();
+        fleet.while_pumping(move || writer.propose_sync(sid, 1, vec![user_event(sid, 2, "still owner")]))?;
+        fleet.settle()?;
         Ok(())
     }
 }
