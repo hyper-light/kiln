@@ -67,6 +67,7 @@ pub mod signing;
 pub mod sigstore;
 pub mod smtp;
 pub mod repo_config;
+pub mod resources;
 pub mod results;
 pub mod rest;
 pub mod retry;

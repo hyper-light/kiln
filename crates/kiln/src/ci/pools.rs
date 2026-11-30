@@ -250,9 +250,9 @@ fn failed(hub: &Hub, executor: &str, error: String) {
 }
 
 /// What a pod made for a leg holds (docs/ci.md W13-R07), evaluated: the job container's image
-/// (else the pool's) and environment, and the services beside it. A kiln-dialect leg's pod is
-/// v1's job pod (W02-R06): its image from `image:` or `toolchain:`, its requests from its
-/// `resources:` (memory its limit too), v1's cache variables and v1's deadline.
+/// (else the pool's) and environment, and the services beside it. A kiln-dialect leg's pod
+/// (W02-R06) sets its image from `image:` or `toolchain:`, its requests from `resources:`
+/// (memory as its limit too), and its active deadline (`timeout_minutes` + 15 minutes).
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct LegPod {
     pub image: Option<String>,
@@ -263,9 +263,7 @@ pub struct LegPod {
     /// The leg's own CPU and memory requests, over the pool's.
     pub cpu: Option<String>,
     pub memory: Option<String>,
-    /// v1's toolchain caches under the cache claim (`CARGO_HOME`, `npm_config_cache`, …).
-    pub caches: bool,
-    /// How long the pod may live, in seconds: v1's job pod's, the leg's timeout and 15 minutes.
+    /// How long the pod may live, in seconds: the leg's timeout plus 15 minutes.
     pub deadline_s: Option<i64>,
 }
 
@@ -276,15 +274,14 @@ pub fn sets_pod(job: &kiln_ci::wf::ir::Job) -> bool {
     job.kiln.toolchain.is_some() || job.kiln.image.is_some() || job.kiln.resources.is_some()
 }
 
-/// A kiln-dialect job's pod (W02-R06, as v1 makes a `runs-on: [k8s]` job's): `image` (the
-/// job's `image:`, evaluated) else its `toolchain:`'s preset image, else the pool's; its
-/// `resources:` CPU and memory, read as v1 reads them, else the pool's; v1's caches; and v1's
-/// deadline, `timeout_minutes` and 15 minutes.
+/// A kiln-dialect job's pod (W02-R06): `image` (the job's `image:`, evaluated) else its
+/// `toolchain:` preset image, else the pool's; its `resources:` CPU and memory, else the pool's;
+/// and its active deadline (`timeout_minutes` + 15 minutes).
 pub fn kiln_pod(job: &kiln_ci::wf::ir::Job, image: Option<String>, timeout_minutes: u32) -> LegPod {
-    let image = image.or_else(|| job.kiln.toolchain.as_deref().map(|t| crate::pipeline::toolchain_image(Some(t)).to_owned()));
-    let r = job.kiln.resources.as_ref().and_then(crate::pipeline::resources_of).unwrap_or_default();
+    let image = image.or_else(|| job.kiln.toolchain.as_deref().map(|t| crate::ci::resources::toolchain_image(Some(t)).to_owned()));
+    let r = job.kiln.resources.as_ref().and_then(crate::ci::resources::resources_of).unwrap_or_default();
     let given = |v: Option<String>| v.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty());
-    LegPod { image, cpu: given(r.cpu), memory: given(r.memory), caches: true, deadline_s: Some(i64::from(timeout_minutes) * 60 + 900), ..LegPod::default() }
+    LegPod { image, cpu: given(r.cpu), memory: given(r.memory), deadline_s: Some(i64::from(timeout_minutes) * 60 + 900), ..LegPod::default() }
 }
 
 /// A service, as a pod's native sidecar.

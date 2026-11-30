@@ -14,13 +14,13 @@ use super::dispatch::{Msg, Start};
 use super::load;
 use crate::gitops::{self, LS_REMOTE_TIMEOUT, Trigger};
 use crate::hub::Hub;
-use crate::store::{Repo, Status};
+use crate::store::{Repo, Run, Status};
 
-/// What the engine did with a trigger: whether the commit has GitHub workflows that run, so v1's
-/// auto-detected pipelines stand aside (W02-R02).
-pub async fn on_trigger(hub: &Hub, repo: &Repo, t: &Trigger) -> anyhow::Result<bool> {
+/// Turn a gitops trigger into runs on the unified CI engine (Bugbash #1: returns the real
+/// [`Run`] rows created so callers like `POST /api/repos/:id/trigger` report them accurately).
+pub async fn on_trigger(hub: &Hub, repo: &Repo, t: &Trigger) -> anyhow::Result<Vec<Run>> {
     if !hub.ci.enabled() {
-        return Ok(false);
+        return Ok(Vec::new());
     }
     // A host's pull request closed: its preview goes (W15-R07), whichever CI runs its workflows.
     if t.event == "pull_request"
@@ -32,7 +32,7 @@ pub async fn on_trigger(hub: &Hub, repo: &Repo, t: &Trigger) -> anyhow::Result<b
     }
     // A repository whose CI runs elsewhere (W23-R07): KilnCI stands aside.
     if !super::providers::kiln_runs(hub, repo).await {
-        return Ok(true);
+        return Ok(Vec::new());
     }
     let commit = load::load(hub, repo, &t.sha).await?;
     // A push to the trunk (its commit here now): the tests it took into quarantine (W16-R05,
@@ -43,21 +43,32 @@ pub async fn on_trigger(hub: &Hub, repo: &Repo, t: &Trigger) -> anyhow::Result<b
         super::notify::trunk_moved(hub, repo, &t.branch, before, &t.sha).await;
     }
     // A manual run of one pipeline runs that one only.
-    let wanted = |l: &load::Loaded| t.pipeline.as_deref().is_none_or(|p| l.path == p || l.workflow.as_ref().and_then(|w| w.name.as_deref()) == Some(p));
-    // GitHub's workflows; the kiln dialect's too once the repository's `kiln_workflows`, else the
-    // server's `[ci] kiln_workflows`, takes them off v1 (W29-R16).
-    let kiln = super::repo_config::kiln_workflows(hub, repo).await;
-    let engine_runs = |l: &load::Loaded| l.dialect == kiln_ci::expr::Dialect::Gha || kiln;
-    let running: Vec<&load::Loaded> = commit.workflows.iter().filter(|l| l.runs && engine_runs(l) && wanted(l)).collect();
+    let wanted = |l: &load::Loaded| {
+        t.pipeline.as_deref().is_none_or(|p| {
+            l.path == p
+                || l.path.rsplit('/').next() == Some(p)
+                || l.workflow.as_ref().and_then(|w| w.name.as_deref()) == Some(p)
+        })
+    };
+    let running: Vec<&load::Loaded> = commit.workflows.iter().filter(|l| l.runs && wanted(l)).collect();
     if running.is_empty() {
-        return Ok(false);
+        return Ok(Vec::new());
     }
     let event = event(hub, repo, t).await;
     let (message, author) = gitops::commit_info(hub, repo, &t.sha).await;
+    let allow_implicit_manual = t.event == "manual";
+    let mut runs = Vec::new();
     for l in running {
-        start(hub, repo, &event, l, &message, &author, serde_json::Value::Null).await?;
+        let (tx, rx) = crate::memory::queue::answer();
+        let given = super::dispatch::Given { reply: Some(tx), ..super::dispatch::Given::default() };
+        if start_given_opt(hub, repo, &event, l, (&message, &author), serde_json::Value::Null, given, allow_implicit_manual).await?
+            && let Some(id) = crate::rt::timeout(std::time::Duration::from_secs(30), rx.recv()).await.ok().and_then(Result::ok)
+            && let Some(run) = hub.store.run(id).await?
+        {
+            runs.push(run);
+        }
     }
-    Ok(true)
+    Ok(runs)
 }
 
 /// [`on_trigger`] for the one workflow `t` names (its path or name), asked for by kiln itself
@@ -69,14 +80,19 @@ pub async fn start_one(hub: &Hub, repo: &Repo, t: &Trigger) -> anyhow::Result<Op
         return Ok(None);
     }
     let commit = load::load(hub, repo, &t.sha).await?;
-    let kiln = super::repo_config::kiln_workflows(hub, repo).await;
-    let engine_runs = |l: &load::Loaded| l.dialect == kiln_ci::expr::Dialect::Gha || kiln;
-    let Some(l) = commit.workflows.iter().find(|l| l.runs && engine_runs(l) && (l.path == p || l.workflow.as_ref().and_then(|w| w.name.as_deref()) == Some(p))) else { return Ok(None) };
+    let Some(l) = commit.workflows.iter().find(|l| {
+        l.runs
+            && (l.path == p
+                || l.path.rsplit('/').next() == Some(p)
+                || l.workflow.as_ref().and_then(|w| w.name.as_deref()) == Some(p))
+    }) else {
+        return Ok(None);
+    };
     let event = event(hub, repo, t).await;
     let (message, author) = gitops::commit_info(hub, repo, &t.sha).await;
     let (tx, rx) = crate::memory::queue::answer();
     let given = super::dispatch::Given { reply: Some(tx), ..super::dispatch::Given::default() };
-    if !start_given(hub, repo, &event, l, (&message, &author), serde_json::Value::Null, given).await? {
+    if !start_given_opt(hub, repo, &event, l, (&message, &author), serde_json::Value::Null, given, t.event == "manual").await? {
         return Ok(None);
     }
     Ok(crate::rt::timeout(std::time::Duration::from_secs(30), rx.recv()).await.ok().and_then(Result::ok))
@@ -91,6 +107,22 @@ pub async fn start(hub: &Hub, repo: &Repo, event: &Event, l: &load::Loaded, mess
 
 /// [`start`], with what a run of a working tree brings besides (W17-R06).
 pub async fn start_given(hub: &Hub, repo: &Repo, event: &Event, l: &load::Loaded, (message, author): (&str, &str), inputs: serde_json::Value, given: super::dispatch::Given) -> anyhow::Result<bool> {
+    start_given_opt(hub, repo, event, l, (message, author), inputs, given, false).await
+}
+
+/// [`start_given`], optionally allowing implicit manual dispatch (`workflow_dispatch`) for
+/// non-Kiln workflows that only declare push/PR triggers (Bugbash #1 / #5).
+#[allow(clippy::too_many_arguments)]
+async fn start_given_opt(
+    hub: &Hub,
+    repo: &Repo,
+    event: &Event,
+    l: &load::Loaded,
+    (message, author): (&str, &str),
+    inputs: serde_json::Value,
+    given: super::dispatch::Given,
+    allow_implicit_manual: bool,
+) -> anyhow::Result<bool> {
     // W29-R27: a code workflow's plan comes from its program, made for this event.
     let made = load::for_event(hub, repo, event, l).await?;
     let l = made.as_ref().unwrap_or(l);
@@ -106,7 +138,7 @@ pub async fn start_given(hub: &Hub, repo: &Repo, event: &Event, l: &load::Loaded
         tracing::debug!(workflow = %l.path, %why, "workflow not run");
         return Ok(false);
     }
-    if let Err(why) = kiln_ci::trigger::matches(w, event) {
+    if let Err(why) = kiln_ci::trigger::matcher::matches_manual(w, event, allow_implicit_manual) {
         tracing::debug!(workflow = %l.path, %why, "workflow not run");
         return Ok(false);
     }
@@ -128,8 +160,29 @@ pub struct Facts {
 }
 
 pub async fn facts(hub: &Hub, repo: &Repo) -> Facts {
+    let dir = gitops::git_dir(hub, repo);
     let mirror = gitops::mirror_path(hub, &repo.name).to_string_lossy().to_string();
-    let default_branch = gitops::run_git(hub, &["-C", &mirror, "symbolic-ref", "--short", "HEAD"], LS_REMOTE_TIMEOUT).await.map(|o| String::from_utf8_lossy(&o).trim().to_owned()).unwrap_or_else(|_| "main".into());
+    let default_branch = if dir.join("HEAD").exists() {
+        gitops::run_git(hub, &["-C", &dir.to_string_lossy(), "symbolic-ref", "--short", "HEAD"], LS_REMOTE_TIMEOUT)
+            .await
+            .ok()
+            .map(|o| String::from_utf8_lossy(&o).trim().to_owned())
+            .filter(|s| !s.is_empty())
+    } else {
+        None
+    };
+    let default_branch = match default_branch {
+        Some(b) => b,
+        None => hub
+            .store
+            .refs(repo.id.clone())
+            .await
+            .ok()
+            .and_then(|rs| rs.into_iter().find(|(k, _)| k == "HEAD->").map(|(_, v)| v.trim_start_matches("refs/heads/").to_owned()))
+            .filter(|s| !s.is_empty())
+            .or_else(|| repo.default_branch.clone().filter(|s| !s.is_empty()))
+            .unwrap_or_else(|| "main".into()),
+    };
     let ctx_repo = context::Repo {
         full_name: repo.name.clone(),
         id: 0,
@@ -338,12 +391,75 @@ fn refused(status: http::StatusCode, message: impl Into<String>) -> Refused {
     Refused { status, message: message.into() }
 }
 
-/// The full ref and commit `r` names: a branch, a tag, or a `refs/…` name.
+/// The full canonical ref (`refs/...`) and commit `r` names: a branch, a tag, `HEAD`, or a
+/// `refs/…` name.
+///
+/// Bugbash #1: validates `r` before invoking git (`--end-of-options`), checks tracked `store.refs`
+/// first, then falls back to the local mirror / native git directory and `git ls-remote` so newly
+/// registered repositories can be triggered before their first poll completes — always returning a
+/// canonical `refs/...` ref name (never a DWIM short name).
 pub(crate) async fn named_ref(hub: &Hub, repo: &Repo, r: &str) -> Result<(String, String), Refused> {
+    if r != "HEAD" && !super::load::ref_ok(r) {
+        return Err(refused(http::StatusCode::UNPROCESSABLE_ENTITY, format!("Invalid ref: {r}")));
+    }
+    let candidates: Vec<String> = if r == "HEAD" {
+        Vec::new()
+    } else if r.starts_with("refs/") {
+        vec![r.to_owned()]
+    } else {
+        vec![format!("refs/heads/{r}"), format!("refs/tags/{r}")]
+    };
     let refs: std::collections::HashMap<String, String> = hub.store.refs(repo.id.clone()).await.map_err(|e| refused(http::StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")))?.into_iter().collect();
-    for full in [r.to_owned(), format!("refs/heads/{r}"), format!("refs/tags/{r}")] {
-        if let Some(sha) = refs.get(&full) {
-            return Ok((full, sha.clone()));
+    if r == "HEAD"
+        && let Some(head) = refs.get("HEAD->")
+        && let Some(sha) = refs.get(head)
+    {
+        return Ok((head.clone(), sha.clone()));
+    }
+    for full in &candidates {
+        if let Some(sha) = refs.get(full) {
+            return Ok((full.clone(), sha.clone()));
+        }
+    }
+    let dir = gitops::git_dir(hub, repo);
+    if dir.join("HEAD").exists() {
+        let dir_s = dir.to_string_lossy();
+        let local_candidates: Vec<String> = if r == "HEAD" {
+            let sym = gitops::run_git(hub, &["-C", &dir_s, "symbolic-ref", "--quiet", "HEAD"], LS_REMOTE_TIMEOUT)
+                .await
+                .ok()
+                .map(|h| String::from_utf8_lossy(&h).trim().to_owned())
+                .filter(|h| h.starts_with("refs/"));
+            match sym {
+                Some(h) => vec![h],
+                None => vec!["HEAD".to_owned()],
+            }
+        } else {
+            candidates.clone()
+        };
+        for full in &local_candidates {
+            let spec = format!("{full}^{{commit}}");
+            if let Ok(o) = gitops::run_git(hub, &["-C", &dir_s, "rev-parse", "--verify", "--quiet", "--end-of-options", &spec], LS_REMOTE_TIMEOUT).await {
+                let sha = String::from_utf8_lossy(&o).trim().to_owned();
+                if matches!(sha.len(), 40 | 64) && sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    return Ok((full.clone(), sha));
+                }
+            }
+        }
+    }
+    if !repo.clone_url.trim().is_empty()
+        && let Ok(Ok(remote)) = crate::rt::timeout(std::time::Duration::from_secs(10), gitops::ls_remote(hub, &repo.clone_url)).await
+    {
+        if r == "HEAD"
+            && let Some(head) = remote.get("HEAD->")
+            && let Some(sha) = remote.get(head)
+        {
+            return Ok((head.clone(), sha.clone()));
+        }
+        for full in &candidates {
+            if let Some(sha) = remote.get(full) {
+                return Ok((full.clone(), sha.clone()));
+            }
         }
     }
     Err(refused(http::StatusCode::UNPROCESSABLE_ENTITY, format!("No ref found for: {r}")))
@@ -724,5 +840,73 @@ pub async fn workflow_run(hub: &Hub, repo: &Repo, action: &str, run: &context::R
                 tracing::warn!(repo = %repo.name, workflow = %l.path, event = %ev.name, error = %format!("{err:#}"), "workflow_run");
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Bugbash #1: `named_ref` always returns canonical `refs/heads/...` / `refs/tags/...`
+    /// names (never DWIM short names) from local mirrors AND `ls_remote`, and rejects flag
+    /// injections and revspec suffixes like `-flag`, `main~1`, and `HEAD^`.
+    #[test]
+    fn bugbash_01_named_ref_returns_canonical_refs_and_rejects_unvalidated_revspecs() -> anyhow::Result<()> {
+        crate::rt::block_on(async {
+            let hub = crate::hub::tests::scratch_hub().await?;
+            let dir = tempfile::tempdir()?;
+            let (origin, work) = (dir.path().join("origin.git"), dir.path().join("work"));
+            let o = origin.to_string_lossy().into_owned();
+            let w = work.to_string_lossy().into_owned();
+            gitops::run_git(&hub, &["init", "-q", "--bare", "-b", "main", &o], LS_REMOTE_TIMEOUT).await?;
+            gitops::run_git(&hub, &["init", "-q", "-b", "main", &w], LS_REMOTE_TIMEOUT).await?;
+            std::fs::write(work.join("a.txt"), "one\n")?;
+            gitops::run_git(&hub, &["-C", &w, "-c", "user.name=T", "-c", "user.email=t@x", "-c", "commit.gpgsign=false", "add", "."], LS_REMOTE_TIMEOUT).await?;
+            gitops::run_git(&hub, &["-C", &w, "-c", "user.name=T", "-c", "user.email=t@x", "-c", "commit.gpgsign=false", "commit", "-qm", "c1"], LS_REMOTE_TIMEOUT).await?;
+            std::fs::write(work.join("a.txt"), "two\n")?;
+            gitops::run_git(&hub, &["-C", &w, "-c", "user.name=T", "-c", "user.email=t@x", "-c", "commit.gpgsign=false", "add", "."], LS_REMOTE_TIMEOUT).await?;
+            gitops::run_git(&hub, &["-C", &w, "-c", "user.name=T", "-c", "user.email=t@x", "-c", "commit.gpgsign=false", "commit", "-qm", "c2"], LS_REMOTE_TIMEOUT).await?;
+            gitops::run_git(&hub, &["-C", &w, "-c", "user.name=T", "-c", "user.email=t@x", "-c", "commit.gpgsign=false", "tag", "-a", "v1.0", "-m", "release"], LS_REMOTE_TIMEOUT).await?;
+            gitops::run_git(&hub, &["-C", &w, "push", "-q", &o, "main", "v1.0"], LS_REMOTE_TIMEOUT).await?;
+            let head = String::from_utf8_lossy(&gitops::run_git(&hub, &["-C", &w, "rev-parse", "HEAD"], LS_REMOTE_TIMEOUT).await?).trim().to_owned();
+
+            let repo = hub
+                .store
+                .upsert_repo(Repo {
+                    id: crate::util::new_id(),
+                    name: "acme/named-ref".into(),
+                    clone_url: o.clone(),
+                    branches: Vec::new(),
+                    poll_seconds: 60,
+                    enabled: true,
+                    created_at: crate::util::now_unix(),
+                    last_polled_at: None,
+                    last_error: None,
+                    mode: "upstream".into(),
+                    default_branch: None,
+                    mirror: None,
+                })
+                .await?;
+
+            // Tier 3 (`ls_remote` fallback before mirror exists): canonical refs for branch, annotated tag, and HEAD.
+            assert_eq!(named_ref(&hub, &repo, "main").await.map_err(|e| anyhow::anyhow!("{e:?}"))?, ("refs/heads/main".into(), head.clone()));
+            assert_eq!(named_ref(&hub, &repo, "v1.0").await.map_err(|e| anyhow::anyhow!("{e:?}"))?, ("refs/tags/v1.0".into(), head.clone()));
+            assert_eq!(named_ref(&hub, &repo, "HEAD").await.map_err(|e| anyhow::anyhow!("{e:?}"))?, ("refs/heads/main".into(), head.clone()));
+
+            // Tier 2 (local mirror fallback, with empty `store.refs`): MUST still return canonical `refs/...` (never DWIM `"main"` / `"v1.0"`).
+            gitops::sync_mirror(&hub, &repo).await?;
+            assert!(hub.store.refs(repo.id.clone()).await?.is_empty());
+            assert_eq!(named_ref(&hub, &repo, "main").await.map_err(|e| anyhow::anyhow!("{e:?}"))?, ("refs/heads/main".into(), head.clone()));
+            assert_eq!(named_ref(&hub, &repo, "v1.0").await.map_err(|e| anyhow::anyhow!("{e:?}"))?, ("refs/tags/v1.0".into(), head.clone()));
+            assert_eq!(named_ref(&hub, &repo, "refs/heads/main").await.map_err(|e| anyhow::anyhow!("{e:?}"))?, ("refs/heads/main".into(), head.clone()));
+            assert_eq!(named_ref(&hub, &repo, "HEAD").await.map_err(|e| anyhow::anyhow!("{e:?}"))?, ("refs/heads/main".into(), head));
+
+            // Invalid flag / revspec inputs are rejected with 422 before hitting git.
+            for bad in ["-flag", "--verify", "main~1", "HEAD^", "main..HEAD", ""] {
+                let err = named_ref(&hub, &repo, bad).await.err().ok_or_else(|| anyhow::anyhow!("expected error for `{bad}`"))?;
+                assert_eq!(err.status, http::StatusCode::UNPROCESSABLE_ENTITY, "bad ref `{bad}`: {err:?}");
+            }
+            Ok(())
+        })
     }
 }

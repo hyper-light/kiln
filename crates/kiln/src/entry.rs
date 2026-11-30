@@ -375,8 +375,8 @@ struct AgentArgs {
     /// Run one job then exit (Kubernetes pods).
     #[arg(long)]
     ephemeral: bool,
-    /// The job this ephemeral agent was launched for.
-    #[arg(long)]
+    /// Deprecated: retired legacy CI v1 per-job pod flag; ignored.
+    #[arg(long, hide = true)]
     job: Option<String>,
     /// The agent session this ephemeral agent was launched for (docs/agentic.md W10: an agent's pod): it holds that one
     /// session and exits as it ends.
@@ -850,6 +850,9 @@ async fn real_main(cli: Cli) -> anyhow::Result<()> {
                 name = Some(joined.name);
                 labels = joined.labels;
             }
+            if let Some(ref retired_job) = a.job {
+                tracing::warn!(job = %retired_job, "--job is deprecated and ignored (legacy CI v1 retired)");
+            }
             let opts = kiln::agent::Opts {
                 server_url: server.unwrap_or_else(|| "http://localhost:7070".to_owned()),
                 quic,
@@ -860,7 +863,6 @@ async fn real_main(cli: Cli) -> anyhow::Result<()> {
                 state_dir,
                 join_token: a.token,
                 ephemeral: a.ephemeral,
-                dedicated_job: a.job,
                 dedicated_session: a.session,
                 terminal: !a.no_terminal && !a.ephemeral,
                 job_terminal: !a.no_terminal,
@@ -910,7 +912,6 @@ async fn real_main(cli: Cli) -> anyhow::Result<()> {
                 state_dir,
                 join_token: token,
                 ephemeral: false,
-                dedicated_job: None,
                 dedicated_session: None,
                 terminal: true,
                 job_terminal: true,

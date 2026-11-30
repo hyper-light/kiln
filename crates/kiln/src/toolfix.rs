@@ -458,14 +458,12 @@ async fn check(hub: Arc<Hub>, id: &str) {
         return;
     }
     match job.status {
-        Status::Failed | Status::TimedOut | Status::Cancelled => match hub.store.retry_run(job.run_id.clone(), true).await {
+        Status::Failed | Status::TimedOut | Status::Cancelled => match crate::ci::runs_api::rerun(&hub, &job.run_id, &serde_json::json!({ "mode": "failed" }), &fix.by, None).await {
             Ok(_) => {
-                hub.emit_run(&job.run_id).await;
-                hub.wake.notify();
                 hub.store.audit(fix.by.clone(), "run.retry".into(), format!("{} (after an agent installed {} on {})", job.run_id, fix.tools.join(", "), fix.runner)).await;
                 set(&hub, id, "retried", None).await;
             }
-            Err(e) => set(&hub, id, "still_missing", Some(format!("couldn't run it again: {e:#}"))).await,
+            Err((_, e)) => set(&hub, id, "still_missing", Some(format!("couldn't run it again: {e}"))).await,
         },
         Status::Queued | Status::Pending => {
             hub.wake.notify();
@@ -592,33 +590,22 @@ mod tests {
                     mirror: None,
                 })
                 .await?;
-            let p = crate::pipeline::parse("name: release\njobs:\n  macos: {steps: [{run: npm ci}]}\n")?;
-            let run = crate::store::Run {
-                id: "run1".into(),
-                repo_id: repo.id.clone(),
-                repo_name: repo.name.clone(),
-                number: 0,
-                pipeline: "release".into(),
-                event: "push".into(),
-                branch: "main".into(),
-                sha: "c0ffee".into(),
-                message: String::new(),
-                author: String::new(),
-                status: Status::Queued,
-                created_at: 1,
-                started_at: None,
-                finished_at: None,
-                error: None,
-                concurrency_group: None,
-            };
-            hub.store.create_run(run, crate::pipeline::plan(&p, &crate::pipeline::Context::default())?).await?;
-            let job = hub.store.jobs("run1".into(), false).await?.first().map(|j| j.id.clone()).unwrap_or_default();
+            let repo_id = repo.id.clone();
+            hub.store
+                .call(move |c| {
+                    c.execute("INSERT INTO runs (id, repo_id, number, pipeline, event, branch, sha, status, created_at) VALUES ('run1', ?1, 1, 'release', 'push', 'main', 'c0ffee', 'failed', 1)", [&repo_id])?;
+                    c.execute(
+                        "INSERT INTO jobs (id, run_id, key, display, status, labels, needs, spec, job_id, run_attempt, agent, executor, exit_code, started_at, finished_at) VALUES ('job1', 'run1', 'macos', 'macos', 'failed', '[]', '[]', '{}', 'macos', 1, 'adas-mac-studio-3', 'baremetal', 127, 2, 3)",
+                        [],
+                    )?;
+                    c.execute("INSERT INTO steps (job_id, idx, name, status, exit_code) VALUES ('job1', 0, 'npm ci', 'failed', 127)", [])?;
+                    Ok(())
+                })
+                .await?;
+            let job = "job1".to_owned();
             hub.put_agent(crate::hub::tests::live_runner("adas-mac-studio-3", "macos", "aarch64"));
-            assert!(hub.store.claim_job(job.clone(), "adas-mac-studio-3".into(), "baremetal".into()).await?);
             hub.logs.append(&job, 0, b"$ npm ci\nbash: line 1: npm: command not found\n");
             hub.logs.finish(&job);
-            hub.store.step_update(job.clone(), 0, Status::Failed, Some(127)).await?;
-            hub.store.finish_job(job.clone(), Status::Failed, Some(127), None, None, None).await?;
 
             let lacks = report(&hub, &job).await.map_err(|(c, m)| anyhow::anyhow!("{c}: {m}"))?;
             assert_eq!(lacks.pointer("/missing/tools"), Some(&json!(["npm"])));

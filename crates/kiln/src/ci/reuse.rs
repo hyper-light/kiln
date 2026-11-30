@@ -52,7 +52,7 @@ fn matching(listing: &str, pattern: &str) -> String {
         .lines()
         .filter(|line| {
             let path = line.split_once('\t').map_or("", |(_, p)| p);
-            if glob { crate::pipeline::glob_match(pattern, path) } else { path == pattern || path.strip_prefix(pattern).is_some_and(|rest| rest.starts_with('/')) }
+            if glob { crate::ci::resources::glob_match(pattern, path) } else { path == pattern || path.strip_prefix(pattern).is_some_and(|rest| rest.starts_with('/')) }
         })
         .collect::<Vec<_>>()
         .join("\n")

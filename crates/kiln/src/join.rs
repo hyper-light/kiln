@@ -1142,7 +1142,6 @@ pub async fn cli(a: JoinArgs, shutdown: Shutdown) -> anyhow::Result<Option<crate
             state_dir,
             join_token: None,
             ephemeral: false,
-            dedicated_job: None,
             dedicated_session: None,
             terminal: true,
             job_terminal: true,

@@ -602,7 +602,6 @@ async fn agent_setup(a: &InstallArgs) -> anyhow::Result<Vec<String>> {
         state_dir: state_dir.clone(),
         join_token: a.token.clone(),
         ephemeral: false,
-        dedicated_job: None,
         dedicated_session: None,
         terminal: true,
         job_terminal: true,

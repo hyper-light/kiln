@@ -172,10 +172,9 @@ pub async fn load(hub: &Hub, repo: &Repo) -> RepoConfig {
     config
 }
 
-/// Whether the CI engine runs `repo`'s `.kiln/` workflows, v1 standing aside (W29-R16): the
-/// repository's own `kiln_workflows`, else the server's `[ci] kiln_workflows`.
-pub async fn kiln_workflows(hub: &Hub, repo: &Repo) -> bool {
-    load(hub, repo).await.kiln_workflows().unwrap_or(hub.cfg.ci.kiln_workflows)
+/// `.kiln/` workflows always run on unified Kiln CI now that legacy CI v1 is retired.
+pub async fn kiln_workflows(_hub: &Hub, _repo: &Repo) -> bool {
+    true
 }
 
 #[cfg(test)]

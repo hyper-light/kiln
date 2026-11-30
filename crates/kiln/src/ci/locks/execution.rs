@@ -130,7 +130,7 @@ impl Capture<'_> {
             if job.uses.is_some() { continue; }
             let mut locks = Locks::default();
             let mut one = workflow.clone(); one.jobs = vec![job.clone()];
-            let defaults = [(job.id.clone(), crate::pipeline::toolchain_image(job.kiln.toolchain.as_deref()).to_owned())].into();
+            let defaults = [(job.id.clone(), crate::ci::resources::toolchain_image(job.kiln.toolchain.as_deref()).to_owned())].into();
             let settings = kiln_ci::plan::Settings { default_runs_on: vec!["k8s".into()], ..Default::default() };
             let context = kiln_ci::lock::regenerate::ImageContext { repo: &self.caller.name, workflow: &self.root_name, job_prefix: prefix };
             let images = kiln_ci::lock::regenerate::images(&one, context, &rules, &pools, &defaults, &settings).map_err(|ds| {

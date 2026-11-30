@@ -16,15 +16,19 @@
 //! their times and the members' rates tell them apart ([`Legs::pick_batch`]); else one at a time.
 
 use std::collections::HashMap;
+#[cfg(test)]
 use std::sync::Arc;
 
+#[cfg(test)]
 use kiln_ci::lb;
 use kiln_ci::place::msg::FastWord;
 
 /// A pick: the runner's name, and the kernel's run its room is taken under.
+#[cfg(test)]
 pub(crate) type Pick = (String, lb::Handle);
 
 /// The server's kernel and what it follows.
+#[cfg(test)]
 #[derive(Debug)]
 pub(crate) struct Legs {
     lb: lb::Owner,
@@ -42,6 +46,7 @@ pub(crate) struct Legs {
     auction: bool,
 }
 
+#[cfg(test)]
 #[derive(Debug)]
 struct Sig {
     id: lb::SigId,
@@ -49,50 +54,53 @@ struct Sig {
     seen: HashMap<u32, (usize, bool)>,
 }
 
+#[cfg(test)]
 impl Default for Legs {
     fn default() -> Self {
         Legs { lb: lb::Owner::new(lb::OwnerId(0)), out: lb::Out::default(), ids: HashMap::new(), names: Vec::new(), budgets: Vec::new(), sigs: HashMap::new(), sent: HashMap::new(), auction: false }
     }
 }
 
-/// What runners' connections say to the server's kernel between the scheduling loop's looks
-/// (docs/lb.md "At scale"): each runner's newest word, the jobs heard of at their runners, and each
-/// runner's pace as last passed to the CI engine. A connection puts its runner's word here with no
-/// lock (goal 5, plan 01a1a59c2aae), never in the kernel's own records: the scheduling loop takes it
-/// whole as it looks ([`Mail::take`]) and applies it ([`Legs::apply`]), so the kernel's records are
-/// written by that loop alone and stay in its core's cache. A lock the connections' cores wrote the
-/// records through cost a decision 2.2x to 58x as one to eight of them hammered it (`kiln_ci`'s
-/// bench, `--hinters`). Bounded by the fleet: one word a runner, the newest; the jobs heard of are
-/// those started, refused or ended between two looks.
+/// What runners' connections report for the CI engine's load balancer (docs/lb.md): each runner's
+/// measured pace as last passed to `ci::dispatch` (updated lock-free via `Rcu`).
+#[cfg_attr(not(test), derive(Default))]
 pub(crate) struct Mail {
-    /// Each runner's newest word since the last look, in a take-once cell of its own: the cells' map
-    /// changes only as a runner first speaks.
+    /// Each runner's newest word since the last look (used by `Legs` unit tests).
+    #[cfg(test)]
     words: crate::rcu::Rcu<HashMap<String, Arc<arc_swap::ArcSwapOption<FastWord>>>>,
-    /// The jobs heard of, in the order they were.
+    /// The jobs heard of, in the order they were (used by `Legs` unit tests).
+    #[cfg(test)]
     heard: (crate::memory::queue::Sender<String>, crate::memory::queue::Receiver<String>),
     /// Each runner's pace as last passed on, changed only when it does.
     paces: crate::rcu::Rcu<HashMap<String, kiln_ci::sched::balance::Pace>>,
 }
 
+#[cfg(test)]
 impl Default for Mail {
     fn default() -> Self {
-        Mail { words: crate::rcu::Rcu::default(), heard: crate::memory::queue::unbounded(&crate::memory::owners::CHANNELS), paces: crate::rcu::Rcu::default() }
+        Mail {
+            words: crate::rcu::Rcu::default(),
+            heard: crate::memory::queue::unbounded(&crate::memory::owners::CHANNELS),
+            paces: crate::rcu::Rcu::default(),
+        }
     }
 }
 
 impl std::fmt::Debug for Mail {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Mail").field("runners", &self.words.load().len()).field("heard", &self.heard.1.len()).finish()
+        f.debug_struct("Mail").field("paces", &self.paces.load().len()).finish()
     }
 }
 
 /// What [`Mail::take`] took: the jobs heard of, in order, and each runner's newest word.
+#[cfg(test)]
 #[derive(Debug, Default)]
 pub(crate) struct Taken {
     heard: Vec<String>,
     words: HashMap<String, FastWord>,
 }
 
+#[cfg(test)]
 impl Taken {
     pub(crate) fn is_empty(&self) -> bool {
         self.heard.is_empty() && self.words.is_empty()
@@ -100,9 +108,8 @@ impl Taken {
 }
 
 impl Mail {
-    /// Runner `runner`'s newest word, in place of what it said before since the last look. Its
-    /// measured pace when that changed, for the CI engine's load balancer (docs/lb.md "The CI
-    /// engine"): the same runner's speed, whichever kernel ranks it.
+    /// Runner `runner`'s newest word. Returns its measured pace when that changed, for the CI
+    /// engine's load balancer (docs/lb.md "The CI engine").
     pub(crate) fn word(&self, runner: &str, w: &FastWord) -> Option<kiln_ci::sched::balance::Pace> {
         let pace = kiln_ci::sched::balance::Pace { speed: w.speed, slowness: w.slowness, measured: w.measured, disk: w.disk, net: w.net };
         let changed = if self.paces.load().get(runner) == Some(&pace) {
@@ -114,24 +121,27 @@ impl Mail {
                 None => (pace != kiln_ci::sched::balance::Pace::default()).then_some(pace),
             })
         };
-        let cell = self.words.load().get(runner).cloned();
-        let cell = match cell {
-            Some(c) => c,
-            None => self.words.update(|m| Arc::clone(m.entry(runner.to_owned()).or_insert_with(|| Arc::new(arc_swap::ArcSwapOption::empty())))),
-        };
-        cell.store(Some(Arc::new(*w)));
+        #[cfg(test)]
+        {
+            let cell = self.words.load().get(runner).cloned();
+            let cell = match cell {
+                Some(c) => c,
+                None => self.words.update(|m| Arc::clone(m.entry(runner.to_owned()).or_insert_with(|| Arc::new(arc_swap::ArcSwapOption::empty())))),
+            };
+            cell.store(Some(Arc::new(*w)));
+        }
         changed
     }
 
     /// Job `job` was heard of at its runner (started, refused, or left it).
+    #[cfg(test)]
     pub(crate) fn heard(&self, job: &str) {
         // Unbounded, and its receiver is this mail's own: the send always goes.
         let _ = self.heard.0.try_send(job.to_owned());
     }
 
-    /// What was said since the last look, all of it, leaving the paces. The words first, then the jobs
-    /// heard: a connection says a job's hearing before a word of its runner's that counts it, so every
-    /// hearing before a word taken here is taken with it.
+    /// What was said since the last look, all of it, leaving the paces.
+    #[cfg(test)]
     pub(crate) fn take(&self) -> Taken {
         let words = self.words.load().iter().filter_map(|(r, c)| Some((r.clone(), *c.swap(None)?))).collect();
         let mut heard = Vec::new();
@@ -142,6 +152,7 @@ impl Mail {
     }
 }
 
+#[cfg(test)]
 impl Legs {
     fn id(&mut self, name: &str) -> u32 {
         if let Some(r) = self.ids.get(name) {

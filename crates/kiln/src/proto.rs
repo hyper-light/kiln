@@ -8,10 +8,11 @@
 //!   bulk logs).
 //! * [`LANE_LOGS`]    — job output (class `Bulk`).
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 
 use crate::metrics::HostSample;
-use crate::pipeline::PlannedJob;
 use crate::store::Status;
 
 pub const LANE_CONTROL: u32 = 0;
@@ -1414,6 +1415,118 @@ pub struct KeptSession {
     pub last: Vec<u64>,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, ts(rename = "JobResources"))]
+#[serde(deny_unknown_fields)]
+pub struct Resources {
+    #[serde(default)]
+    pub cpu: Option<String>,
+    #[serde(default)]
+    pub memory: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(deny_unknown_fields, rename_all = "kebab-case")]
+pub struct StepSpec {
+    #[serde(default)]
+    pub name: Option<String>,
+    pub run: String,
+    #[serde(default)]
+    pub shell: Option<String>,
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
+    #[serde(default)]
+    pub working_directory: Option<String>,
+    #[serde(default)]
+    pub timeout_minutes: Option<u32>,
+    #[serde(default)]
+    pub continue_on_error: bool,
+    /// Allocate a pseudo-terminal so tools emit colour and progress bars.
+    #[serde(default)]
+    pub tty: bool,
+}
+
+/// A concrete, matrix-expanded unit of work ready to be queued.
+#[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub struct PlannedJob {
+    /// `test` or `test (profile=release)`.
+    pub key: String,
+    /// Job id in the YAML.
+    pub spec_id: String,
+    pub display: String,
+    pub needs: Vec<String>,
+    pub labels: Vec<String>,
+    pub image: Option<String>,
+    pub toolchain: Option<String>,
+    pub env: BTreeMap<String, String>,
+    pub timeout_minutes: u32,
+    pub retries: u32,
+    pub exclusive: bool,
+    pub resources: Resources,
+    pub artifacts: Vec<String>,
+    pub cache: Vec<String>,
+    pub condition: Option<String>,
+    /// What a runner's facts must meet for the job to go there ([`JobSpec::requires`]). Written even
+    /// when empty: an assignment carries the job in postcard, which reads each field in turn, so one
+    /// left out puts every field after it out of step and the runner refuses the job as malformed.
+    /// Only a runner from before the CI work goes without it ([`PlannedJob::for_runner`]).
+    #[serde(default)]
+    pub requires: Vec<String>,
+    pub steps: Vec<StepSpec>,
+    /// Written without `requires`, for a runner that reads a job without it; never kept.
+    #[serde(skip)]
+    pub without_requires: bool,
+}
+
+impl PlannedJob {
+    /// Wire-tombstone helper: legacy CI v1 job layout as a runner with capabilities `caps` reads it
+    /// (append-only postcard layout preserved for older peers lacking [`CAP_CI2`]).
+    pub fn for_runner(mut self, caps: u32) -> Self {
+        self.without_requires = caps & CAP_CI2 == 0;
+        self
+    }
+
+    /// Wire-tombstone helper: legacy CI v1 job layout for an assignee (`ephemeral` or `caps`).
+    pub fn for_assignee(self, caps: u32, ephemeral: bool) -> Self {
+        self.for_runner(if ephemeral { caps | CAP_CI2 } else { caps })
+    }
+}
+
+// Append-only wire tombstone for `ServerMsg::Assign` (index 2): fields serialized in exact order
+// matching derived `Deserialize` so older peers keep decoding cleanly.
+impl Serialize for PlannedJob {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+        let mut j = s.serialize_struct("PlannedJob", 16 + usize::from(!self.without_requires))?;
+        j.serialize_field("key", &self.key)?;
+        j.serialize_field("spec_id", &self.spec_id)?;
+        j.serialize_field("display", &self.display)?;
+        j.serialize_field("needs", &self.needs)?;
+        j.serialize_field("labels", &self.labels)?;
+        j.serialize_field("image", &self.image)?;
+        j.serialize_field("toolchain", &self.toolchain)?;
+        j.serialize_field("env", &self.env)?;
+        j.serialize_field("timeout_minutes", &self.timeout_minutes)?;
+        j.serialize_field("retries", &self.retries)?;
+        j.serialize_field("exclusive", &self.exclusive)?;
+        j.serialize_field("resources", &self.resources)?;
+        j.serialize_field("artifacts", &self.artifacts)?;
+        j.serialize_field("cache", &self.cache)?;
+        j.serialize_field("condition", &self.condition)?;
+        if self.without_requires {
+            j.skip_field("requires")?;
+        } else {
+            j.serialize_field("requires", &self.requires)?;
+        }
+        j.serialize_field("steps", &self.steps)?;
+        j.end()
+    }
+}
+
+/// Deprecated wire tombstone for legacy CI v1 (`ServerMsg::Assign`, variant index 2). Never renumber.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Assignment {
     pub job_id: String,
@@ -1869,11 +1982,13 @@ mod tests {
 
     #[test]
     fn w05_r22_an_assignment_reaches_its_runner_whether_its_job_requires_anything_or_not() -> anyhow::Result<()> {
-        // A job that requires nothing went out with its `requires` left out, and every runner
-        // refused it ("Found an Option discriminant that wasn't 0 or 1"): no image built for hours.
-        let p = crate::pipeline::parse("name: r\njobs:\n  any:\n    steps: [{run: x}]\n  linux:\n    requires: [\"os == linux\"]\n    steps: [{run: y}]\n")?;
-        let jobs = crate::pipeline::plan(&p, &crate::pipeline::Context::default())?;
-        assert_eq!(jobs.len(), 2);
+        // Append-only wire tombstone: ServerMsg::Assign stays variant index 2, CAP_CI2 stays bit 10.
+        assert_eq!(CAP_CI2, 1 << 10);
+        let step = |run: &str| StepSpec { run: run.into(), ..StepSpec::default() };
+        let jobs = vec![
+            PlannedJob { key: "any".into(), spec_id: "any".into(), display: "any".into(), labels: vec!["k8s".into()], timeout_minutes: 60, steps: vec![step("x")], ..PlannedJob::default() },
+            PlannedJob { key: "linux".into(), spec_id: "linux".into(), display: "linux".into(), labels: vec!["k8s".into()], timeout_minutes: 60, requires: vec!["os == linux".into()], steps: vec![step("y")], ..PlannedJob::default() },
+        ];
         let assign = |spec: PlannedJob| {
             ServerMsg::Assign(Box::new(Assignment {
                 job_id: "j".into(),
@@ -1893,7 +2008,9 @@ mod tests {
         };
         for spec in &jobs {
             let m = assign(spec.clone().for_runner(CAP_CI2));
-            assert_eq!(decode::<ServerMsg>(&encode(&m)?)?, m);
+            let enc = encode(&m)?;
+            assert_eq!(enc.first(), Some(&2u8), "ServerMsg::Assign must stay variant index 2");
+            assert_eq!(decode::<ServerMsg>(&enc)?, m);
             // The store keeps the job as JSON, and reads one kept before `requires` was.
             assert_eq!(&serde_json::from_str::<PlannedJob>(&serde_json::to_string(spec)?)?, spec);
             let mut before = serde_json::to_value(spec)?;
@@ -1918,11 +2035,11 @@ mod tests {
             timeout_minutes: u32,
             retries: u32,
             exclusive: bool,
-            resources: crate::pipeline::Resources,
+            resources: Resources,
             artifacts: Vec<String>,
             cache: Vec<String>,
             condition: Option<String>,
-            steps: Vec<crate::pipeline::StepSpec>,
+            steps: Vec<StepSpec>,
         }
         #[derive(Deserialize)]
         #[allow(dead_code, reason = "read only for its layout")]
@@ -1950,22 +2067,32 @@ mod tests {
         Ok(())
     }
 
-    /// W05-R22, found by W28 step 3's replay: a job pod (`kiln agent --ephemeral`, v1's `[k8s]`
-    /// jobs) never says what it can do, so it was written every job as for a runner from before the
-    /// CI work, without `requires`, and read it as this build does: `rust` refused as malformed
-    /// ("Found an Option discriminant that wasn't 0 or 1"), `ui` read with no steps and passed
-    /// without running one. A pod reads its job whole; a bare-metal runner that hasn't said keeps
-    /// the old layout (W22-AC09).
+    /// W05-R22 wire-tombstone layout check: `PlannedJob::for_assignee` keeps the full postcard
+    /// layout with `requires` for newer peers and the pre-`CAP_CI2` layout without `requires`.
     #[test]
     fn w05_r22_a_job_pod_reads_its_assignment_whole() -> anyhow::Result<()> {
-        let p = crate::pipeline::parse(concat!(
-            "name: ci\njobs:\n",
-            "  rust:\n    runs-on: [k8s]\n    toolchain: rust\n    resources: { cpu: \"2\", memory: 16Gi }\n",
-            "    steps:\n      - { name: clippy, run: cargo clippy }\n      - { name: test, run: cargo test }\n",
-            "  ui:\n    runs-on: [k8s]\n    toolchain: node\n    steps: [{run: npm ci}, {run: npm run lint}]\n",
-            "  linux:\n    runs-on: [k8s]\n    requires: [\"os == linux\"]\n    steps: [{run: uname}]\n",
-        ))?;
-        let jobs = crate::pipeline::plan(&p, &crate::pipeline::Context::default())?;
+        let step = |name: Option<&str>, run: &str| StepSpec { name: name.map(str::to_owned), run: run.into(), ..StepSpec::default() };
+        let jobs = vec![
+            PlannedJob {
+                key: "rust".into(), spec_id: "rust".into(), display: "rust".into(), labels: vec!["k8s".into()],
+                toolchain: Some("rust".into()), timeout_minutes: 60,
+                resources: Resources { cpu: Some("2".into()), memory: Some("16Gi".into()) },
+                steps: vec![step(Some("clippy"), "cargo clippy"), step(Some("test"), "cargo test")],
+                ..PlannedJob::default()
+            },
+            PlannedJob {
+                key: "ui".into(), spec_id: "ui".into(), display: "ui".into(), labels: vec!["k8s".into()],
+                toolchain: Some("node".into()), timeout_minutes: 60,
+                steps: vec![step(None, "npm ci"), step(None, "npm run lint")],
+                ..PlannedJob::default()
+            },
+            PlannedJob {
+                key: "linux".into(), spec_id: "linux".into(), display: "linux".into(), labels: vec!["k8s".into()],
+                timeout_minutes: 60, requires: vec!["os == linux".into()],
+                steps: vec![step(None, "uname")],
+                ..PlannedJob::default()
+            },
+        ];
         assert_eq!(jobs.len(), 3);
         let assign = |spec: PlannedJob| {
             ServerMsg::Assign(Box::new(Assignment {
@@ -1985,16 +2112,13 @@ mod tests {
             }))
         };
         for spec in &jobs {
-            // What a pod's own decoder (this build's) reads of what the server writes it.
             let read = decode::<ServerMsg>(&encode(&assign(spec.clone().for_assignee(0, true)))?)?;
             let ServerMsg::Assign(a) = read else { anyhow::bail!("{} came back as another message", spec.key) };
             assert_eq!((&a.spec.key, &a.spec.steps, &a.spec.requires), (&spec.key, &spec.steps, &spec.requires), "{} as its pod reads it", spec.key);
             assert_eq!((a.secrets.len(), a.server_url.as_str()), (1, "http://kiln"), "{}: the fields after the job", spec.key);
-            // What the pod got before: the layout of a runner from before the CI work.
             let before = decode::<ServerMsg>(&encode(&assign(spec.clone().for_runner(0)))?);
             assert!(!matches!(&before, Ok(m) if m == &assign(spec.clone())), "{}: read whole without `requires`", spec.key);
         }
-        // A bare-metal runner that hasn't said what it can do is still written the old layout.
         let any = jobs.iter().find(|j| j.key == "ui").cloned().ok_or_else(|| anyhow::anyhow!("no ui"))?;
         assert_eq!(encode(&assign(any.clone().for_assignee(0, false)))?, encode(&assign(any.clone().for_runner(0)))?);
         assert_eq!(encode(&assign(any.clone().for_assignee(CAP_CI2, false)))?, encode(&assign(any.for_runner(CAP_CI2)))?);

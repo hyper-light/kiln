@@ -1190,7 +1190,7 @@ fn association(e: &Event) -> Option<String> {
 fn lock_pod(pod: &mut super::pools::LegPod, pool_image: Option<&str>, locks: Option<&kiln_ci::lock::execution::Locks>) -> Result<(), String> {
     let Some(locks) = locks else { return Ok(()) };
     locks.validate()?;
-    let image = pod.image.as_deref().or(pool_image).unwrap_or_else(|| crate::pipeline::toolchain_image(None));
+    let image = pod.image.as_deref().or(pool_image).unwrap_or_else(|| crate::ci::resources::toolchain_image(None));
     pod.image = Some(locks.image(image)?);
     for service in &mut pod.services { service.image = locks.image(&service.image)?; }
     Ok(())

@@ -20,9 +20,8 @@ use crate::config::Config;
 use crate::logs::Logs;
 use crate::metrics::{self, HostSample};
 use crate::net::{Kind, NetEvent, NetHandle};
-use crate::pipeline::Context;
-use crate::proto::{self, AgentMsg, Assignment, Hello, JobResult, LANE_CONTROL, LANE_TERM, ServerMsg};
-use crate::store::{AgentRow, Job, Status, Store};
+use crate::proto::{self, AgentMsg, Hello, LANE_CONTROL, LANE_TERM, ServerMsg};
+use crate::store::{AgentRow, Status, Store};
 use crate::wire::events::ServerEvent;
 use crate::wire::payload::{Carried, FromRunner};
 use crate::wire::unread::{Code, Wire};
@@ -50,11 +49,6 @@ fn secrets_of(cfg: &Config) -> Vec<(String, String)> {
 const RETIRE_REPEAT: Duration = Duration::from_secs(60);
 /// Host samples kept per agent for the UI charts (1 h at 5 s).
 const HISTORY: usize = 720;
-/// How long an agent that declined a job is not offered that job again.
-const DECLINE_BACKOFF: Duration = Duration::from_secs(15);
-/// How long a runner sent a job's Cancel for passing its limit has to say it ended, before the server settles the job
-/// itself.
-const CANCEL_WAIT: Duration = Duration::from_secs(60);
 /// How long a command whose caller doesn't wait for it is waited for, to log what came of it.
 pub(crate) const LOG_WITHIN: Duration = Duration::from_secs(300);
 /// How long a runner is given to say it froze a job, or let it go on (docs/ci.md W26-R22): its
@@ -64,8 +58,6 @@ const FREEZE_WITHIN: Duration = Duration::from_secs(45);
 pub const COMMAND_WITHIN: Duration = Duration::from_secs(30);
 /// How many sessions' digests one `ServerMsg::Kept` carries at the most.
 const KEPT_A_FRAME: usize = 32;
-/// How soon a refused pod launch is tried again.
-const LAUNCH_RETRY: Duration = Duration::from_secs(15);
 /// How long after a runner says what it holds its sessions that still read disconnected are asked
 /// for their snapshots: time for the snapshots its streams send by themselves (a new server) to
 /// come first.
@@ -75,26 +67,10 @@ const STALE_GRACE: Duration = Duration::from_secs(15);
 /// `crate::memory::owners::UI_EVENTS`).
 pub const EVENTS: usize = 32_768;
 
-/// Where a Kubernetes job's pod stands until its agent connects.
-#[derive(Debug, Clone, Copy)]
-pub enum Launch {
-    /// A pod was created (or adopted after a restart) at this instant.
-    Pod(Instant),
-    /// No pod is on its way: launch again from `at`. `check_pods` when the failed attempt may
-    /// have left a pod behind (an API timeout) or a dead one may hold the name.
-    Retry { at: Instant, check_pods: bool },
-}
-
 /// The scheduler loop's state between its wakes ([`Hub::scheduler_loop`]; goal 9, plan 01a1a87b2cec step 5).
 struct Scheduler {
-    /// Whether jobs waited at its last look.
-    waiting: bool,
-    /// When its last look began: a placement's wait that ended before it is one that look saw.
-    looked: Instant,
     /// When its last check began, and its unix second: what fell due before it, that check took.
     checked: Option<(Instant, i64)>,
-    /// When the first job running with a limit passes it after the last check (unix seconds).
-    timeout_at: Option<i64>,
     /// When the next secret falls unused (unix seconds).
     secrets_at: Option<i64>,
 }
@@ -105,27 +81,12 @@ enum Woke {
     Started,
     /// [`Hub::wake`].
     Told,
-    /// A write to the jobs.
-    Jobs,
     /// A write to the runners' records ([`Hub::runners`]).
     Runners,
     /// A write to the secrets.
     Secrets,
     /// The first of its deadlines passed.
-    Due(Due),
-}
-
-/// The scheduler's first deadlines ([`Hub::scheduler_due`]): what to check, and while jobs wait, what to place.
-#[derive(Clone, Copy)]
-struct Due {
-    check: Option<Instant>,
-    place: Option<Instant>,
-}
-
-impl Due {
-    fn first(self) -> Option<Instant> {
-        [self.check, self.place].into_iter().flatten().min()
-    }
+    Due(Option<Instant>),
 }
 
 /// How long an outpost invite works ([`OutpostInvites`]).
@@ -164,15 +125,7 @@ pub(crate) fn carries(labels: &[String], os: &str, arch: &str, name: &str, want:
     want == name || labels.iter().any(|l| l.eq_ignore_ascii_case(want)) || platform_labels(os, arch).iter().any(|l| l.eq_ignore_ascii_case(want))
 }
 
-/// Whether runner `a` meets every constraint of `job`'s `requires` (docs/ci.md W05-R22), against
-/// the facts it last reported. One that hasn't reported any meets none: a job that needs a tool
-/// waits for a runner known to have it, rather than going where it would fail (the release's
-/// macOS job on a Mac with no developer tools, 2026-10-24).
-fn meets(job: &Job, a: &AgentLive) -> bool {
-    job.spec.as_ref().is_none_or(|spec| facts_meet(&spec.requires, a.facts.as_deref(), &a.labels))
-}
-
-/// [`meets`]: each of `requires` holds for `facts` (none reported: none holds).
+/// Whether each of `requires` holds for `facts` (none reported: none holds).
 fn facts_meet(requires: &[String], facts: Option<&kiln_ci::facts::RunnerFacts>, labels: &[String]) -> bool {
     if requires.is_empty() {
         return true;
@@ -181,9 +134,9 @@ fn facts_meet(requires: &[String], facts: Option<&kiln_ci::facts::RunnerFacts>, 
     requires.iter().all(|r| kiln_ci::sched::routing::Constraint::parse(r).is_ok_and(|c| c.eval(f, labels)))
 }
 
-/// Why runner `a` can't take a job of `labels` (`runs-on`) and `requires` whatever its load, as
-/// [`Hub::pick_agent`] places it: each label it lacks, and each constraint its facts don't meet
-/// ([`meets`]). Empty: it can. Where a retry may ask the job to run (docs/ci.md W05-R28).
+/// Why runner `a` can't take a job of `labels` (`runs-on`) and `requires` whatever its load:
+/// each label it lacks, and each constraint its facts don't meet. Empty: it can.
+#[cfg(test)]
 pub(crate) fn cannot_take(labels: &[String], requires: &[String], a: &AgentLive) -> Vec<String> {
     let mut why: Vec<String> = labels.iter().filter(|l| !carries(&a.labels, &a.os, &a.arch, &a.name, l)).map(|l| format!("lacks the label {l}")).collect();
     match a.facts.as_deref() {
@@ -240,12 +193,6 @@ fn platform_labels<'a>(os: &'a str, arch: &'a str) -> Vec<&'a str> {
     }
     v.retain(|l| !l.is_empty());
     v
-}
-
-/// How full `asked` would leave a runner by its last sample, fresh or not
-/// (`crate::reach::directory::fullness`, the engine's measure); `None` before it has sampled.
-fn fullness_of(a: &AgentLive, asked: &kiln_ci::sched::state::Resources) -> Option<f64> {
-    a.sample.as_ref().and_then(|s| crate::reach::directory::fullness(&crate::ci::dispatch::sample_of(s, a.facts.as_deref()), asked))
 }
 
 /// An outpost (`kiln outpost`) says so with its label and no slots; a runner given the label by
@@ -513,8 +460,6 @@ pub struct AgentLive {
     /// installed. It takes no jobs and the server doesn't upgrade it.
     pub outpost: bool,
     #[serde(skip)]
-    pub dedicated_job: Option<String>,
-    #[serde(skip)]
     pub exclusive: bool,
     /// The shares of it its exclusive jobs and legs hold, by job (docs/ci.md W05-R03): their CPUs
     /// and memory are theirs alone, other work runs in the rest.
@@ -707,7 +652,6 @@ pub struct Hub {
     /// Flushed on the server sampler's declared deadline; raw history and placement stay immediate.
     sample_events: crate::rcu::Rcu<HashMap<String, HostSample>>,
     pub wake: Notify,
-    pub launching: crate::rcu::Rcu<HashMap<String, Launch>>,
     pub started: Instant,
     /// When it started, in unix milliseconds: what the pages count its uptime from, so nothing of the server's is made
     /// again as its uptime goes on (goal 9, plan 01a1a87b2cec step 5).
@@ -723,8 +667,6 @@ pub struct Hub {
     pub admission: admission::Admission,
     pub admin_token: String,
     pub join_token: String,
-    /// One-time enrollment tokens for pod agents: token → (job id, expiry).
-    pub ephemeral_tokens: crate::rcu::Rcu<HashMap<String, (String, Instant)>>,
     /// One-time enrollment tokens for a `k8s` pool's executor pods (docs/ci.md W13-R07): token →
     /// (executor, the pod's name, which the runner must take, expiry).
     pub executor_tokens: crate::rcu::Rcu<HashMap<String, (String, String, Instant)>>,
@@ -760,10 +702,6 @@ pub struct Hub {
     /// token lives that while longer ([`Hub::paused_for`]). Kept for the server's life: a person
     /// pauses few jobs.
     paused: crate::rcu::Rcu<HashMap<String, (i64, Option<i64>)>>,
-    /// Agents that have been sent Cancel for a job, with when (for the timeout escalation).
-    cancel_sent: crate::rcu::Rcu<HashMap<String, Instant>>,
-    /// (job, agent) pairs recently declined: not offered again until DECLINE_BACKOFF passes.
-    declined: crate::rcu::Rcu<HashMap<(String, String), Instant>>,
     /// Multicast DNS discovery: what this server announces and the kiln instances it heard.
     pub discovery: Arc<crate::discovery::Discovery>,
     /// Machines asking to join as agents (`kiln join`), waiting for an admin.
@@ -827,12 +765,7 @@ pub struct Hub {
     /// owner's process and where its words go (`harness::lineage`); closed when it goes. A copy swapped in
     /// whole (goal 5, plan 01a1a59c2aae): a session's start puts its question, its owner's every word reads it.
     pub session_places: crate::rcu::Rcu<HashMap<u64, (PeerId, crate::memory::queue::Sender<String>)>>,
-    /// The placement kernel for CI legs, the server their owner (docs/lb.md, "Adopted"; W05-R23):
-    /// an ordinary leg's pick from the runners' kernel words, before the engine's own.
-    legs: parking_lot::Mutex<legs::Legs>,
-    /// What runners' connections say to `legs` between the scheduling loop's looks (docs/lb.md "At
-    /// scale"): taken in by that loop alone, so the kernel's records stay in its core's cache. Written
-    /// with no lock by every runner's word (goal 5, plan 01a1a59c2aae).
+    /// Each runner's measured pace forwarded to the CI engine's load balancer (lock-free via Rcu).
     legs_mail: legs::Mail,
     session_place_req: AtomicU64,
     /// The git repositories each machine holds, as it last said (`crate::sync::places`).
@@ -932,10 +865,6 @@ impl Hub {
         let records: Arc<dyn kiln_seams::Records> = Arc::new(crate::records::StoreRecords::open(store.clone())?);
         let live = crate::live::Live::new(&cfg.server);
         let runners = Arc::new(crate::rt::Changed::new());
-        // The CI legs' kernel places a run's legs that arrive together by the auction once
-        // declared (`[reach] auction`; docs/lb.md "The auction"; LB08).
-        let mut fast_legs = legs::Legs::default();
-        fast_legs.set_auction(cfg.reach.auction);
         let hub = Arc::new(Self {
             name_issuer: Default::default(),
             cfg,
@@ -980,7 +909,6 @@ impl Hub {
             history: Default::default(),
             sample_events: Default::default(),
             wake: Notify::new(),
-            launching: Default::default(),
             started: Instant::now(),
             started_ms: crate::util::now_ms(),
             generation,
@@ -990,7 +918,6 @@ impl Hub {
             admission: admission::Admission::new(clock.now()),
             admin_token,
             join_token,
-            ephemeral_tokens: Default::default(),
             executor_tokens: Default::default(),
             pod_executors: Default::default(),
             agent_pods: Default::default(),
@@ -1006,8 +933,6 @@ impl Hub {
             sent: Mutex::new(Vec::new()),
             paused: Default::default(),
             clock,
-            cancel_sent: Default::default(),
-            declined: Default::default(),
             discovery,
             joins: crate::join::Requests::default(),
             instances: crate::rcu::Watched::new(crate::instances::Instances::default(), &runners),
@@ -1032,7 +957,6 @@ impl Hub {
             offers: crate::offers::Offers::default(),
             topo: crate::rcu::Rcu::default(),
             session_places: crate::rcu::Rcu::default(),
-            legs: parking_lot::Mutex::new(fast_legs),
             legs_mail: legs::Mail::default(),
             session_place_req: AtomicU64::new(1),
             places,
@@ -1683,7 +1607,6 @@ impl Hub {
                     dropped_toward: Vec::new(),
                     refused: None,
                     terminal: false,
-                    dedicated_job: None,
                     exclusive: false,
                     held: Vec::new(),
                     lost_at: None,
@@ -2727,17 +2650,6 @@ impl Hub {
         }
     }
 
-    /// Puts job `job`, which ran on runner `on`, back in the queue, or fails it when it's out of retries; requeued, what
-    /// that costs is learned once it's under way elsewhere ([`crate::comeback`]).
-    async fn requeue(&self, job: &str, on: &str, reason: String) -> anyhow::Result<bool> {
-        let requeued = self.store.requeue_job(job.to_owned(), reason).await?;
-        match self.store.job(job.to_owned()).await? {
-            Some(j) if j.status == Status::Queued => self.comeback.requeued(job, &j.run_id, on, Instant::now()),
-            _ => self.comeback.ended(job),
-        }
-        Ok(requeued)
-    }
-
     /// Requeues whose runs were deleted (with their repository) wait for no step ([`crate::comeback`]).
     pub async fn runs_deleted(&self) -> anyhow::Result<()> {
         for run in self.comeback.requeued_runs() {
@@ -3457,27 +3369,16 @@ impl Hub {
         self.lost_instances.update(|m| m.insert(peer, (name.to_owned(), at, jobs.clone())));
     }
 
-    async fn requeue_agent_jobs(&self, name: &str, reason: &str) {
-        let jobs: Vec<String> = self
-            .change_agent(name, |a| {
-                a.busy = 0;
-                a.exclusive = false;
-                a.held.clear();
-                std::mem::take(&mut a.running)
-            })
-            .unwrap_or_default();
+    async fn requeue_agent_jobs(&self, name: &str, _reason: &str) {
+        self.change_agent(name, |a| {
+            a.busy = 0;
+            a.exclusive = false;
+            a.held.clear();
+            a.running.clear();
+        });
         // The CI engine hears of it whatever it held (W05-R35), once until it's back.
         if self.lost_told.lock().insert(name.to_owned()) {
             self.ci.send_held(crate::ci::dispatch::Msg::RunnerLost { agent: name.to_owned() }).await;
-        }
-        for j in jobs.into_iter().filter(|j| !self.ci.is_leg(j)) {
-            match self.requeue(&j, name, format!("{reason} ({})", self.shown(name))).await {
-                Ok(true) => tracing::info!(job = %j, agent = name, "job requeued"),
-                Ok(false) => tracing::warn!(job = %j, agent = name, "job failed: out of retries"),
-                Err(e) => tracing::error!(error = %e, job = %j, "requeue failed"),
-            }
-            self.logs.append(&j, 0, format!("\r\n\x1b[33m[kiln] {reason}; job requeued\x1b[0m\r\n").as_bytes());
-            self.emit_job(&j).await;
         }
         self.update_slot_gauges();
         self.wake.notify();
@@ -3625,7 +3526,7 @@ impl Hub {
                 }
             }
             // Its runner's admission took it: its room is in that runner's words from now.
-            AgentMsg::JobStarted { job } => self.legs_mail.heard(&job),
+            AgentMsg::JobStarted { .. } => {}
             AgentMsg::Sample(s) => {
                 self.change_agent(&agent, |a| {
                     a.sample = Some(s.clone());
@@ -3665,7 +3566,9 @@ impl Hub {
                     if self.ci_leg(&r.job).await {
                         self.ci.send_held(crate::ci::dispatch::Msg::Finished { agent: String::from(&*agent), result: r, grant }).await;
                     } else {
-                        crate::api::boxed(|| self.job_done(&agent, r)).await?;
+                        self.release_slot(&agent, &r.job);
+                        self.logs.finish(&r.job);
+                        tracing::debug!(job = %r.job, agent = %agent, "ignored JobFinished for retired legacy v1 job");
                     }
                 } else if let Some(g) = &grant {
                     crate::ci::dispatch::refuse_write(self, &agent, g, "result").await;
@@ -3709,14 +3612,7 @@ impl Hub {
             AgentMsg::Reject { job, reason } => {
                 if self.owns_job(peer, &job) {
                     self.release_slot(&agent, &job);
-                    // Those whose wait is over go as one is added: no sweep for them (goal 9, plan 01a1a87b2cec step 5).
-                    self.declined.update(|d| {
-                        d.retain(|_, t| t.elapsed() < DECLINE_BACKOFF);
-                        d.insert((job.clone(), String::from(&*agent)), Instant::now())
-                    });
-                    self.store.unclaim_job(job.clone(), format!("declined by {}: {reason}", self.shown(&agent))).await?;
-                    self.emit_job(&job).await;
-                    self.wake.notify();
+                    tracing::debug!(job = %job, agent = %agent, %reason, "ignored Reject for retired legacy v1 job");
                 }
             }
             // Handed to the terminal's relay without waiting: no room is a gap the relay repairs
@@ -4761,51 +4657,23 @@ impl Hub {
         let held_by_other = |job: &str| {
             self.instances.load().owner(&crate::instances::Owned::Job(job.to_owned())).is_some_and(|o| o != peer && others.contains(&o))
         };
-        // Reconcile what the agent says it runs with what we think it runs: the ids of the jobs the
-        // store has running on it, the rest of their rows unread (the DB query audit, 2026-11-06).
-        let db_running: Vec<String> = self.store.running_on(name.clone()).await?;
-        let mut keep = Vec::new();
-        for id in &db_running {
-            if h.running.contains(id) {
-                keep.push(id.clone());
-            } else if held_by_other(id) {
-                // Another runner process of this machine runs it.
-            } else {
-                self.requeue(id, &name, format!("agent {} restarted without the job", self.shown(&name))).await?;
-                self.emit_job(id).await;
-            }
-        }
         // Until the CI engine has rebuilt its runs after a restart it knows none of its legs: those
         // the runner says it has are its own still, for the dispatcher to re-adopt or stop once it
-        // has (`dispatch::spawn`), never taken back as v1's jobs (which would cancel them).
+        // has (`dispatch::spawn`).
         let rebuilding = if self.ci.enabled() && self.ci.restored().is_none() {
-            let said: Vec<String> = h.running.iter().filter(|j| !keep.contains(j)).cloned().collect();
-            self.store.ci_legs(said).await.unwrap_or_default()
+            self.store.ci_legs(h.running.clone()).await.unwrap_or_default()
         } else {
             HashSet::new()
         };
+        let mut keep = Vec::new();
         for j in &h.running {
-            if keep.contains(j) {
-                continue;
-            }
             // CI's legs are the dispatcher's to re-adopt, or to stop if they were given up while
             // the runner was away (`Msg::RunnerUp` below, W05-R05).
             if self.ci.is_leg(j) || rebuilding.contains(j) {
                 keep.push(j.clone());
                 continue;
             }
-            // The server requeued this job while the agent was away, but the agent kept working:
-            // take it back (claim) rather than throwing the work away. Only a job that has since
-            // been taken by someone else (or settled) is cancelled on this agent.
-            let executor = if h.ephemeral { "k8s" } else { "baremetal" };
-            if self.store.claim_job(j.clone(), name.clone(), executor.into()).await? {
-                tracing::info!(job = %j, agent = %name, "agent reclaimed a requeued job");
-                self.launching.update(|l| l.remove(j));
-                keep.push(j.clone());
-                self.emit_job(j).await;
-            } else {
-                self.command_peers(&name, vec![peer], &ServerMsg::Cancel { job: j.clone(), reason: "job was reassigned".into() }).await.log_when_answered(LOG_WITHIN);
-            }
+            self.command_peers(&name, vec![peer], &ServerMsg::Cancel { job: j.clone(), reason: "job was reassigned".into() }).await.log_when_answered(LOG_WITHIN);
         }
         let outpost = is_outpost(&h.labels, h.slots);
         let label = self.store.agent_label(name.clone()).await.ok().flatten();
@@ -4814,7 +4682,7 @@ impl Hub {
             label,
             peer: Some(peer),
             labels: h.labels.clone(),
-            // An outpost takes no jobs: it keeps no slots (`pick_agent`, CI's dispatch).
+            // An outpost takes no jobs: it keeps no slots (CI's dispatch).
             slots: if outpost { 0 } else { h.slots.max(1) },
             outpost,
             hostname: h.hostname.clone(),
@@ -4835,7 +4703,6 @@ impl Hub {
             dropped_toward: Vec::new(),
             refused: None,
             terminal: h.terminal,
-            dedicated_job: h.dedicated_job.clone(),
             exclusive: false,
             held: Vec::new(),
             lost_at: None,
@@ -4922,9 +4789,6 @@ impl Hub {
             && let Err(e) = self.fold_duplicates(&name).await
         {
             tracing::warn!(agent = %name, error = %format!("{e:#}"), "couldn't fold this machine's other records");
-        }
-        if let Some(j) = &h.dedicated_job {
-            self.launching.update(|l| l.remove(j));
         }
         // It keeps the channel (docs/wire.md): said first, so a runner that keeps it too knows on
         // Welcome not to send its sessions whole. An older runner skips the frame.
@@ -5153,7 +5017,6 @@ impl Hub {
     }
 
     pub(crate) fn release_slot(&self, agent: &str, job: &str) {
-        self.legs_mail.heard(job);
         let what = crate::instances::Owned::Job(job.to_owned());
         self.instances.update(|i| i.disown(&what));
         self.change_agent(agent, |a| {
@@ -5167,76 +5030,26 @@ impl Hub {
         });
     }
 
-    async fn job_done(&self, agent: &str, r: JobResult) -> anyhow::Result<()> {
-        self.release_slot(agent, &r.job);
-        self.cancel_sent.update(|c| c.remove(&r.job));
-        let job = self.store.job(r.job.clone()).await?;
-        let (run_id, settled) = self
-            .store
-            .finish_job(r.job.clone(), r.status, r.exit_code, r.error.clone(), r.peak_rss, r.cpu_seconds)
-            .await?;
-        self.logs.finish(&r.job);
-        let m = metrics::global();
-        let run = self.store.run(run_id.clone()).await?;
-        let repo = run.as_ref().map(|r| r.repo_name.clone()).unwrap_or_default();
-        let executor = job.as_ref().and_then(|j| j.executor.clone()).unwrap_or_default();
-        m.jobs_finished.inc(&[&repo, r.status.as_str(), &executor]);
-        if let Some(started) = job.as_ref().and_then(|j| j.started_at) {
-            #[allow(clippy::cast_precision_loss)]
-            m.job_duration.observe((crate::util::now_unix() - started) as f64);
-        }
-        if let Some(j) = &job {
-            let mut j = j.clone();
-            j.peak_rss = r.peak_rss.or(j.peak_rss);
-            j.cpu_seconds = r.cpu_seconds.or(j.cpu_seconds);
-            j.error = r.error.clone().or(j.error);
-            crate::observe::kiln::job_finished(&j, run.as_ref(), r.status, crate::util::now_unix());
-        }
-        tracing::info!(job = %r.job, agent, status = r.status.as_str(), "job finished");
-        let snapshot = self.agents.load().get(agent).cloned();
-        if let Some(a) = snapshot {
-            self.emit_agent(&a);
-            if a.ephemeral {
-                self.command_start(agent, &ServerMsg::Drain).await.log_when_answered(LOG_WITHIN);
-                self.ci.send(crate::ci::dispatch::Msg::RunnerDraining { agent: agent.to_owned() });
-            }
-        }
-        self.emit_job(&r.job).await;
-        self.emit_run(&run_id).await;
-        if r.status == crate::store::Status::Succeeded
-            && let Some(run) = &run
-        {
-            self.adopt_release(&r.job, run).await;
-        }
-        if let (Some(status), Some(run)) = (settled, run) {
-            crate::observe::kiln::run_finished(&run, status, crate::util::now_unix());
-            crate::gitops::report_status(self, &run, status).await;
-        }
-        self.update_slot_gauges();
-        self.wake.notify();
-        self.check_retire().await;
-        Ok(())
-    }
-
     // ------------------------------------------------------------ runs
 
     pub async fn cancel_run(&self, run_id: &str, reason: &str) -> anyhow::Result<()> {
-        // The CI engine's runs are cancelled through their plans.
+        // Unified CI runs are cancelled through their plans (emits run + every leg WS update).
         if self.ci.is_run(run_id) {
             self.ci.send(crate::ci::dispatch::Msg::Cancel { run: run_id.to_owned(), reason: reason.to_owned() });
             return Ok(());
         }
-        let running = self.store.cancel_run(run_id.to_owned(), reason.to_owned()).await?;
-        for (job, agent) in running {
-            if let Some(agent) = agent {
+        // Fallback for historical or disconnected runs in SQLite (Bugbash #10): cancel all
+        // non-terminal jobs (pending/queued/running) and emit WS `job` events for every one.
+        let affected = self.store.cancel_run(run_id.to_owned(), reason.to_owned()).await?;
+        for (job, agent, was_running) in affected {
+            if was_running
+                && let Some(agent) = agent
+            {
                 self.command_start(&agent, &ServerMsg::Cancel { job: job.clone(), reason: reason.into() }).await.log_when_answered(LOG_WITHIN);
                 self.release_slot(&agent, &job);
             }
             self.logs.finish(&job);
             self.emit_job(&job).await;
-            if let Some(Some(k)) = self.k8s.get() {
-                k.delete_job_pods(&job).await;
-            }
         }
         self.emit_run(run_id).await;
         self.update_slot_gauges();
@@ -5244,10 +5057,8 @@ impl Hub {
         Ok(())
     }
 
-    /// Some of a run's jobs stopped, the run going on (docs/ci.md W26-R21): each named one that
-    /// hasn't finished is cancelled, the jobs that need it are skipped, and a running one's runner
-    /// is told to stop it, as [`Hub::cancel_run`] tells them. A CI engine run's legs are cancelled
-    /// through its plan. Each job named and what became of it.
+    /// Some of a run's jobs stopped, the run going on (docs/ci.md W26-R21): unified CI runs cancel
+    /// legs through their plan. Historical retired v1 runs are refused cleanly.
     pub async fn cancel_jobs(&self, run_id: &str, jobs: Vec<String>, reason: &str) -> anyhow::Result<Vec<(String, crate::store::JobCancel)>> {
         use crate::store::JobCancel;
         if self.ci.is_run(run_id) || self.store.is_engine_run(run_id.to_owned()).await? {
@@ -5257,29 +5068,7 @@ impl Hub {
             let each = crate::rt::timeout(std::time::Duration::from_secs(60), rx).await.ok().and_then(Result::ok).ok_or_else(|| anyhow::anyhow!("the CI dispatcher didn't answer"))?;
             return Ok(each.into_iter().map(|(leg, r)| (leg, r.map_or_else(JobCancel::Refused, |()| JobCancel::Cancelled))).collect());
         }
-        let done = self.store.cancel_jobs(run_id.to_owned(), jobs, reason.to_owned()).await?;
-        for (job, agent) in &done.running {
-            if let Some(agent) = agent {
-                self.command_start(agent, &ServerMsg::Cancel { job: job.clone(), reason: reason.into() }).await.log_when_answered(LOG_WITHIN);
-                self.release_slot(agent, job);
-            }
-            self.logs.finish(job);
-            if let Some(Some(k)) = self.k8s.get() {
-                k.delete_job_pods(job).await;
-            }
-        }
-        for (job, r) in &done.jobs {
-            if *r == JobCancel::Cancelled {
-                self.emit_job(job).await;
-            }
-        }
-        for job in &done.skipped {
-            self.emit_job(job).await;
-        }
-        self.emit_run(run_id).await;
-        self.update_slot_gauges();
-        self.wake.notify();
-        Ok(done.jobs)
+        Ok(jobs.into_iter().map(|j| (j, JobCancel::Refused("legacy CI v1 runs are retired".to_owned()))).collect())
     }
 
     /// Pause and Resume (docs/ci.md W26-R22): each named job of a run, either engine's, paused
@@ -5367,39 +5156,25 @@ impl Hub {
 
     // ------------------------------------------------------------ scheduler
 
-    /// Assigns queued jobs to agents (or launches pods) until nothing more fits, and acts on what falls due: no clock
-    /// without a due item (goal 9, plan 01a1a87b2cec step 5; it looked every second and swept every five, whatever was
-    /// due). It looks at the queue when told, when the jobs change (whatever queues one, `crate::store::Changes::watch`),
-    /// and while jobs wait, when the runners change ([`Hub::runners`]) or a placement's wait ends; it checks what's due
-    /// when the first deadline passes ([`Hub::scheduler_due`]). With nothing queued, running with a limit, away or due,
-    /// it arms no timer.
+    /// Runs periodic hub lifecycle checks (lost agents, finished pods, offline/unused-secret/
+    /// quarantine notifications) strictly at their due times (no clock without a due item; goal 9,
+    /// plan 01a1a87b2cec step 5). Unified CI leg scheduling lives in `crate::ci::dispatch`.
     pub async fn scheduler_loop(self: Arc<Self>) -> anyhow::Result<()> {
-        let jobs = self.store.changes().watch(&["jobs"]);
         let secrets = self.store.changes().watch(&["ci_secrets"]);
-        let mut s = Scheduler { waiting: false, looked: Instant::now(), checked: None, timeout_at: None, secrets_at: crate::ci::notify::secrets_unused_at(&self).await? };
+        let mut s = Scheduler { checked: None, secrets_at: crate::ci::notify::secrets_unused_at(&self).await? };
         let mut woke = Woke::Started;
         loop {
             // Listened for before anything is looked at: a change to the runners after its look ends this wait.
             let runners = self.runners.listen();
             let now = Instant::now();
-            let (look, check) = match woke {
-                Woke::Started => (true, true),
-                Woke::Told | Woke::Jobs => (true, false),
-                Woke::Runners => (s.waiting, false),
-                Woke::Secrets => (false, false),
-                Woke::Due(due) => (s.waiting && due.place.is_some_and(|t| t <= now), due.check.is_some_and(|t| t <= now)),
+            let check = match woke {
+                Woke::Started => true,
+                Woke::Told | Woke::Runners | Woke::Secrets => false,
+                Woke::Due(due) => due.is_some_and(|t| t <= now),
             };
-            if look {
-                s.looked = now;
-                s.waiting = self.schedule_once().await?;
-            }
             if check {
                 s.checked = Some((now, crate::util::now_unix()));
                 s.secrets_at = self.check_due(s.secrets_at).await?;
-            }
-            // A running job's limit moves only with the jobs, and what's past it was taken by the last check.
-            if check || matches!(woke, Woke::Started | Woke::Jobs) {
-                s.timeout_at = self.store.next_timeout(s.checked.map_or(i64::MIN, |(_, unix)| unix)).await?;
             }
             // A secret made when none was: the first due; any other write only moves one later.
             if matches!(woke, Woke::Secrets) && s.secrets_at.is_none() {
@@ -5410,22 +5185,18 @@ impl Hub {
             woke = futures::select_biased! {
                 () = self.shutdown.cancelled().fuse() => return Ok(()),
                 () = self.wake.notified().fuse() => Woke::Told,
-                () = jobs.notified().fuse() => Woke::Jobs,
                 () = runners.fuse() => Woke::Runners,
                 () = secrets.notified().fuse() => Woke::Secrets,
-                () = crate::rt::due(due.first()).fuse() => Woke::Due(due),
+                () = crate::rt::due(due).fuse() => Woke::Due(due),
             };
         }
     }
 
-    /// The scheduler's next deadlines by what's pending now (goal 9, plan 01a1a87b2cec step 5), each only once after
-    /// what last took it. To check, after the last check: a runner away past its grace holding jobs (requeued) or a
-    /// pod's (forgotten); a runner process lost past it; the server's own grace (what ran before it started is
-    /// orphaned, its finished pods forgotten); a runner's offline notice; a running job's limit; a cancel unanswered;
-    /// a retire to ask again; a secret falling unused. To place, while jobs wait, after the last look: a pairing
-    /// declined offered again, a pod's launch looked at again, a runner's sample gone stale (one without a fresh
-    /// sample is placed by its room).
-    fn scheduler_due(&self, s: &Scheduler) -> Due {
+    /// The scheduler's next deadline by what's pending now (goal 9, plan 01a1a87b2cec step 5),
+    /// each only once after what last took it: a runner away past its grace holding legs or a
+    /// pod's (forgotten); a runner process lost past it; the server's own grace (its finished pods
+    /// forgotten); a runner's offline notice; a retire to ask again; a secret falling unused.
+    fn scheduler_due(&self, s: &Scheduler) -> Option<Instant> {
         let (now, now_ms) = (Instant::now(), crate::util::now_ms());
         // A wall-clock moment (unix milliseconds) on this clock, past ones in the past.
         let at_ms = |ms: i64| {
@@ -5433,7 +5204,7 @@ impl Hub {
             if ms >= now_ms { now.checked_add(d) } else { now.checked_sub(d) }
         };
         let grace = self.comeback.grace();
-        let (agents, lost, cancels) = (self.agents.load(), self.lost_instances.load(), self.cancel_sent.load());
+        let (agents, lost) = (self.agents.load(), self.lost_instances.load());
         let checks = agents
             .values()
             .filter(|a| !a.connected && (a.ephemeral || !a.running.is_empty()))
@@ -5441,37 +5212,18 @@ impl Hub {
             .chain(lost.values().filter_map(|(_, t, _)| t.checked_add(grace)))
             .chain(self.comeback.heard_since().and_then(|at| at.checked_add(grace)))
             .chain(crate::ci::notify::offline_at(self))
-            .chain(cancels.values().filter_map(|t| t.checked_add(CANCEL_WAIT)))
             .chain(self.instances.load().retire_due(RETIRE_REPEAT))
-            .chain([s.timeout_at, s.secrets_at].into_iter().flatten().filter_map(|unix| at_ms(unix.saturating_mul(1000))));
-        let check = match s.checked {
+            .chain(s.secrets_at.into_iter().filter_map(|unix| at_ms(unix.saturating_mul(1000))));
+        match s.checked {
             Some((at, _)) => checks.filter(|t| *t > at).min(),
             None => checks.min(),
-        };
-        let place = if s.waiting {
-            let start = Duration::from_secs(u64::from(self.cfg.kubernetes.start_timeout_seconds));
-            self.declined
-                .load()
-                .values()
-                .filter_map(|t| t.checked_add(DECLINE_BACKOFF))
-                .chain(self.launching.load().values().filter_map(|l| match l {
-                    Launch::Pod(t) => t.checked_add(start),
-                    Launch::Retry { at, .. } => Some(*at),
-                }))
-                .chain(agents.values().filter(|a| a.connected).filter_map(|a| at_ms(a.sample.as_ref()?.ts_ms.saturating_add(kiln_ci::sched::state::SAMPLE_FRESH_MS + 1))))
-                .filter(|t| *t > s.looked)
-                .min()
-        } else {
-            None
-        };
-        Due { check, place }
+        }
     }
 
-    /// What's due, acted on (goal 9, plan 01a1a87b2cec step 5): jobs past their limit, runners and processes away past
-    /// their grace, the restart's orphans and finished pods, the runners' offline notices; and, when the first secret
+    /// What's due, acted on (goal 9, plan 01a1a87b2cec step 5): runners and processes away past
+    /// their grace, finished pods forgotten, runners' offline notices; and, when the first secret
     /// falls unused (`secrets_at`), the secrets looked at. When the next secret falls unused comes back.
     async fn check_due(self: &Arc<Self>, secrets_at: Option<i64>) -> anyhow::Result<Option<i64>> {
-        self.check_timeouts().await?;
         self.check_lost_agents().await;
         self.forget_finished_pods().await;
         crate::ci::notify::runners_gone(self);
@@ -5479,24 +5231,6 @@ impl Hub {
             Some(at) if at <= crate::util::now_unix() => crate::ci::notify::secrets_unused(self).await,
             kept => Ok(kept),
         }
-    }
-
-    /// What a job's environment gets from the server: its secrets, and where each image kiln
-    /// publishes lives (`KILN_IMAGE_<NAME>`, docs/cd-targets.md §7.1), set in the UI. Those kept in files are read on the
-    /// blocking pool: each job's assignment read them on the scheduler's shard (goal 9, plan 01a1a87b2cec step 3).
-    async fn job_secrets(&self) -> Vec<(String, String)> {
-        let cfg = Arc::clone(&self.cfg);
-        let mut s = match crate::rt::blocking(move || secrets_of(&cfg)).await {
-            Ok(s) => s,
-            Err(e) => {
-                tracing::warn!(error = %format!("{e:#}"), "the server's secrets couldn't be read off the shard: read here");
-                self.secrets()
-            }
-        };
-        if let Some(cd) = crate::cd::get() {
-            s.extend(cd.image_env());
-        }
-        s
     }
 
     /// The server's secrets, for the CI engine's trusted runs (docs/ci.md W09 narrows them).
@@ -5508,214 +5242,9 @@ impl Hub {
         secrets_of(&self.cfg)
     }
 
-    /// One look at the queue: each waiting job placed where it fits. Whether jobs were waiting as it looked.
-    async fn schedule_once(&self) -> anyhow::Result<bool> {
-        // What runners' connections said since the last look, taken in by this loop alone (docs/lb.md
-        // "At scale"): its picks see each runner's newest word.
-        let mail = self.legs_mail.take();
-        if !mail.is_empty() {
-            self.legs.lock().apply(mail);
-        }
-        // The waiting jobs, how many run, and the waiting jobs' runs, as one read saw them (the DB query
-        // audit, 2026-11-06: where it read the first two apart and then each run on its own).
-        let crate::store::Scheduling { queued, running, runs } = self.store.scheduling(2000).await?;
-        metrics::global().jobs_queued.set(i64::try_from(queued.len()).unwrap_or(i64::MAX));
-        metrics::global().jobs_running.set(running);
-        if queued.is_empty() {
-            return Ok(false);
-        }
-        let k8s = self.k8s.get().and_then(Option::as_ref);
-        let mut pods_live = None;
-        // Its turns on its shard: a queue that finds no runner was walked whole in one poll, every second; one job's
-        // pick at a time now, its poll ended once its turn would pass the quantum (goal 9, plan 01a1a87b2cec step 3: no
-        // poll past the quantum, `rt::Turns::end`).
-        let mut turns = crate::rt::Turns::new();
-        // A run's ordinary legs that wait together in this look are placed together, as the auction puts them once
-        // it's declared (docs/lb.md "The auction"; LB08, W05-R26). Picks not used by the end of the walk are let go.
-        let mut joint = Joint { legs: &self.legs, picks: self.joint_picks(&queued) };
-        for job in queued {
-            turns.end().await;
-            let Some(spec) = job.spec.clone() else { continue };
-            let Some(run) = runs.get(&job.run_id) else { continue };
-            // `if:` conditions are evaluated against the run.
-            if let Some(cond) = &spec.condition {
-                let mut ctx = Context::default();
-                ctx.set("branch", run.branch.clone());
-                ctx.set("event", run.event.clone());
-                ctx.set("sha", run.sha.clone());
-                ctx.set("repo", run.repo_name.clone());
-                if !ctx.eval(cond) {
-                    self.store.claim_job(job.id.clone(), "-".into(), "none".into()).await?;
-                    self.store.finish_job(job.id.clone(), Status::Skipped, None, Some(format!("if: {cond}")), None, None).await?;
-                    self.emit_job(&job.id).await;
-                    self.emit_run(&run.id).await;
-                    continue;
-                }
-            }
-            let chosen = match joint.picks.remove(&job.id) {
-                // Its runner as the auction put it, if that's still this job's to take; else as before.
-                Some((name, run)) => self.fast_chosen(&job, name, run).or_else(|| self.pick_agent(&job)),
-                None => self.pick_agent(&job),
-            };
-            match chosen {
-                Some(agent) => {
-                    let ephemeral = self.agents.load().get(&agent).is_some_and(|a| a.ephemeral);
-                    let executor = if job.labels.iter().any(|l| l == "k8s") && ephemeral { "k8s" } else { "baremetal" };
-                    if !self.store.claim_job(job.id.clone(), agent.clone(), executor.into()).await? {
-                        // Not sent: what the kernel took for it is back in its view.
-                        self.legs.lock().heard(&job.id);
-                        continue;
-                    }
-                    self.change_agent(&agent, |a| {
-                        a.running.push(job.id.clone());
-                        a.busy = u32::try_from(a.running.len()).unwrap_or(u32::MAX);
-                        hold_on(a, &job.id, v1_incoming(spec.exclusive, &spec.resources));
-                    });
-                    if let Some(q) = job.queued_at {
-                        #[allow(clippy::cast_precision_loss)]
-                        metrics::global().queue_wait.observe((crate::util::now_unix() - q).max(0) as f64);
-                    }
-                    let clone_url = self
-                        .store
-                        .repos()
-                        .await?
-                        .into_iter()
-                        .find(|r| r.id == run.repo_id)
-                        .map(|r| r.clone_url)
-                        .unwrap_or_default();
-                    let assign = Assignment {
-                        job_id: job.id.clone(),
-                        run_id: run.id.clone(),
-                        repo: run.repo_name.clone(),
-                        clone_url,
-                        sha: run.sha.clone(),
-                        branch: run.branch.clone(),
-                        event: run.event.clone(),
-                        run_number: run.number,
-                        attempt: job.attempt,
-                        spec: spec.for_assignee(self.runner_caps(&agent), ephemeral),
-                        secrets: self.job_secrets().await,
-                        job_token: crate::api::job_token(&self.admin_token, &job.id),
-                        server_url: self.server_url_for(&agent),
-                    };
-                    tracing::info!(job = %job.id, key = %job.key, agent = %agent, "job assigned");
-                    let _rx = self.logs.subscribe(&job.id); // create the live channel early
-                    // A live command: refused at once while its runner is away. Once taken, the leg's
-                    // own answer (JobStarted or Reject) says what came of it.
-                    let pending = self.command_start(&agent, &ServerMsg::Assign(Box::new(assign))).await;
-                    match pending.at_once() {
-                        Some(a) if *a != crate::wire::commands::Answer::Sent => {
-                            let why = format!("assignment could not be delivered: {}", a.words());
-                            self.release_slot(&agent, &job.id);
-                            self.requeue(&job.id, &agent, why).await?;
-                        }
-                        _ => pending.log_when_answered(LOG_WITHIN),
-                    }
-                    self.emit_job(&job.id).await;
-                    self.emit_run(&run.id).await;
-                    self.update_slot_gauges();
-                }
-                None => {
-                    let Some(k) = k8s else { continue };
-                    if !job.labels.iter().any(|l| l == "k8s") {
-                        continue;
-                    }
-                    // A retry asked for a runner by name (W05-R28): a pod made for it isn't that one.
-                    if job.placement.as_ref().is_some_and(|p| p.runner.is_some()) {
-                        continue;
-                    }
-                    let timeout = Duration::from_secs(u64::from(self.cfg.kubernetes.start_timeout_seconds));
-                    let launch = self.launching.load().get(&job.id).copied();
-                    match launch {
-                        Some(Launch::Pod(t)) if t.elapsed() < timeout => continue,
-                        Some(Launch::Retry { at, .. }) if Instant::now() < at => continue,
-                        // After a server restart the launch table is empty, but the job's pod may
-                        // already exist (Pending or about to connect): adopt it instead of duplicating.
-                        None => {
-                            if k.job_pod_alive(&job.id).await {
-                                self.launching.update(|l| l.insert(job.id.clone(), Launch::Pod(Instant::now())));
-                                continue;
-                            }
-                        }
-                        Some(Launch::Pod(_)) => {
-                            // Still Pending for capacity (or pulling a large image) is not a failure:
-                            // keep waiting instead of churning pods.
-                            if k.job_pod_alive(&job.id).await {
-                                self.launching.update(|l| l.insert(job.id.clone(), Launch::Pod(Instant::now())));
-                                continue;
-                            }
-                            tracing::warn!(job = %job.id, "pod agent did not connect in time; relaunching");
-                            k.delete_job_pods(&job.id).await;
-                            // Not again on the next pass if the launch below has to wait.
-                            self.launching.update(|l| l.insert(job.id.clone(), Launch::Retry { at: Instant::now(), check_pods: false }));
-                        }
-                        Some(Launch::Retry { check_pods: true, .. }) => {
-                            if k.job_pod_alive(&job.id).await {
-                                self.launching.update(|l| l.insert(job.id.clone(), Launch::Pod(Instant::now())));
-                                continue;
-                            }
-                            k.delete_job_pods(&job.id).await;
-                        }
-                        Some(Launch::Retry { check_pods: false, .. }) => {}
-                    }
-                    if pods_live.is_none() {
-                        pods_live = Some(self.launching.load().values().filter(|l| matches!(l, Launch::Pod(_))).count());
-                    }
-                    let live = pods_live.unwrap_or(0);
-                    if u32::try_from(live).unwrap_or(u32::MAX) >= self.cfg.kubernetes.max_pods {
-                        continue;
-                    }
-                    match k.launch(self, &job, run).await {
-                        Ok(pod) => {
-                            tracing::info!(job = %job.id, pod, "launched agent pod");
-                            self.launching.update(|l| l.insert(job.id.clone(), Launch::Pod(Instant::now())));
-                            pods_live = Some(live + 1);
-                            metrics::global().k8s_pods_launched.inc(&["ok"]);
-                        }
-                        Err(e) => {
-                            metrics::global().k8s_pods_launched.inc(&["error"]);
-                            // Usually the jobs-namespace quota is full: retry soon rather than after
-                            // the full start timeout. Each job retries on its own, since a smaller
-                            // one may still fit where this one did not.
-                            let msg = format!("{e:#}");
-                            let quota = msg.contains("exceeded quota");
-                            if quota {
-                                tracing::debug!(job = %job.id, "job quota full; waiting for capacity");
-                            } else {
-                                tracing::error!(job = %job.id, error = %msg, "pod launch failed");
-                            }
-                            let now = Instant::now();
-                            let at = now.checked_add(LAUNCH_RETRY).unwrap_or(now);
-                            // A quota refusal created nothing, so its retry needs no pod checks.
-                            self.launching.update(|l| l.insert(job.id.clone(), Launch::Retry { at, check_pods: !quota }));
-                        }
-                    }
-                }
-            }
-        }
-        self.emit_queue();
-        Ok(true)
-    }
-
-    /// The HTTP base URL an agent should use: loopback for the in-process agent, the in-cluster
-    /// service for pods, the public URL for everyone else.
-    fn server_url_for(&self, agent: &str) -> String {
-        let local = self.cfg.local_agent_key();
-        if self.cfg.local_agent.enabled && agent == local {
-            let port = self.cfg.server.http_addr.rsplit_once(':').map_or("7070", |(_, p)| p);
-            return format!("http://127.0.0.1:{port}");
-        }
-        let ephemeral = self.agents.load().get(agent).is_some_and(|a| a.ephemeral);
-        if ephemeral
-            && let Some(u) = &self.cfg.kubernetes.server_url {
-                return u.clone();
-            }
-        self.cfg.server.public_url.clone()
-    }
-
     /// Notify the CI dispatcher when a runner's side-band headroom pressure changes so
     /// `ci::dispatch::runner_sample` re-evaluates its headroom overlay without fabricating
-    /// `FastWord` epochs or clobbering measured `Pace.speed`/`disk`/`net` in `Legs`.
+    /// `FastWord` epochs or clobbering measured `Pace.speed`/`disk`/`net`.
     pub(crate) fn on_headroom_pressure_changed(&self, runner: &str) {
         let g = self.agents.load();
         if g.get(runner).is_some_and(|a| a.connected && !a.ephemeral && !a.outpost) {
@@ -5798,226 +5327,6 @@ impl Hub {
         kiln_ci::place::redirect::select_same_platform_redirect(&req, &candidates)
     }
 
-    fn job_fits_agent(&self, job: &Job, a: &AgentLive, declined: &HashMap<(String, String), Instant>, incoming: kiln_ci::sched::state::Incoming) -> bool {
-        !a.running.contains(&job.id)
-            && declined.get(&(job.id.clone(), a.name.clone())).is_none_or(|t| t.elapsed() >= DECLINE_BACKOFF)
-            && agent_room(a.slots, a.facts.as_deref(), &a.held, a.exclusive, a.running.len(), incoming)
-    }
-
-    fn pick_agent(&self, job: &Job) -> Option<String> {
-        let incoming = job.spec.as_ref().map_or(kiln_ci::sched::state::Incoming::Ordinary, |s| v1_incoming(s.exclusive, &s.resources));
-        let asked = job.spec.as_ref().map(|s| v1_asked(&s.resources)).unwrap_or_default();
-        let (picked, fast_run) = if let Some((name, run)) = self.pick_fast_candidate(job) {
-            (name, Some(run))
-        } else {
-            let declined = HashMap::clone(&self.declined.load());
-            // A v1 job is written for what its runner can do, so a runner that hasn't said yet (it
-            // connected a moment ago) waits for its `Build`: one written before, its capabilities
-            // reading none, went to it out of step, read with no steps and passed without running
-            // (W05-R22). A pod never says, and its jobs are written for this build's own.
-            let built: std::collections::HashSet<String> = {
-                let names: Vec<String> = self.agents.load().values().map(|a| a.name.clone()).collect();
-                names.into_iter().filter(|n| self.runner_built(n)).collect()
-            };
-            let g = self.agents.load();
-            let target = crate::ci::dispatch::target_use(&self.cfg.ci.scheduler);
-            let found = g
-                .values()
-                .filter(|a| a.connected && !a.draining && !a.exclusive)
-                .filter(|a| a.ephemeral || built.contains(&a.name))
-                .filter(|a| self.job_fits_agent(job, a, &declined, incoming))
-                .filter(|a| match &a.dedicated_job {
-                    Some(d) => d == &job.id,
-                    None => true,
-                })
-                .filter(|a| job.labels.iter().all(|l| carries(&a.labels, &a.os, &a.arch, &a.name, l)))
-                .filter(|a| meets(job, a))
-                // Where a person's retry asked it to run (docs/ci.md W05-R28).
-                .filter(|a| job.placement.as_ref().is_none_or(|p| p.allows(&a.name)))
-                // By the engine's own rule (W05): within the target use by its last sample, however old
-                // (a runner whose sample is stale is as full as it last said, never taken to fit), the
-                // most headroom left. No load or memory threshold sets a runner aside: one past the
-                // target waits for room like any other (a pod made for the job is its own).
-                .map(|a| V1Candidate { name: &a.name, slots: a.slots, headroom: if a.ephemeral || !self.cfg.ci.scheduler.headroom { None } else { known_headroom(a) }, full: fullness_of(a, &asked) });
-            (v1_best(found, &asked, target)?.to_owned(), None)
-        };
-        Some(self.finish_or_redirect_pick(job, picked, fast_run, incoming))
-    }
-
-    /// Finalize a `pick_agent` or `fast_chosen` (auction) pick: if `picked` is under headroom
-    /// pressure, redirect to a calmer same-OS/same-arch peer satisfying full job eligibility
-    /// (`fast_member` + `job_fits_agent`), unwind `fast_run`, and reserve `redir.peer` in
-    /// `self.legs` so subsequent jobs in the same `schedule_once` sweep do not pile onto it.
-    fn finish_or_redirect_pick(&self, job: &Job, picked: String, fast_run: Option<kiln_ci::lb::Handle>, incoming: kiln_ci::sched::state::Incoming) -> String {
-        let asked = job.spec.as_ref().map(|s| v1_asked(&s.resources)).unwrap_or_default();
-        let g = self.agents.load();
-        let pressures = self.headrooms.pressures();
-        if let Some(a) = g.get(&picked) {
-            let lp = pressures.get(&picked).copied().unwrap_or_default();
-            if lp.alarmed || lp.pressure_pm > 1_000 {
-                let declined = self.declined.load();
-                let eligible = |cand: &AgentLive| self.fast_member(job, cand) && self.job_fits_agent(job, cand, &declined, incoming);
-                let req = kiln_ci::place::redirect::RedirectRequest {
-                    local_name: &picked,
-                    local_os: &a.os,
-                    local_arch: &a.arch,
-                    local_pressure_pm: lp.pressure_pm,
-                    local_alarmed: lp.alarmed,
-                    need_cpu_milli: asked.cpu.get(),
-                    need_mem_bytes: asked.mem,
-                };
-                let redir = self
-                    .legs
-                    .lock()
-                    .redirect_peer(&req, &g, &pressures, |cand| (cand.name.as_str(), cand.os.as_str(), cand.arch.as_str(), eligible(cand)))
-                    .or_else(|| self.redirect_same_platform_peer_in(&g, &pressures, &picked, asked.cpu.get(), asked.mem, eligible));
-                if let Some(redir) = redir {
-                    let mut legs = self.legs.lock();
-                    if let Some(run) = fast_run {
-                        legs.unsent(run);
-                    }
-                    if let Some((_, need)) = fast_kind(job) {
-                        let rkey = legs::Legs::kind(&[], &[], &format!("headroom-redirect:{}", redir.peer));
-                        if let Some((_, redir_run)) = legs.pick(rkey, need, &g, |cand: &AgentLive| cand.name.as_str(), |cand: &AgentLive| cand.name == redir.peer) {
-                            legs.sent(&job.id, redir_run);
-                        }
-                    }
-                    tracing::info!(job = %job.id, from = %picked, to = %redir.peer, why = %redir.why, "redirected job away from headroom-pressured runner");
-                    return redir.peer;
-                }
-            }
-        }
-        if let Some(run) = fast_run {
-            self.legs.lock().sent(&job.id, run);
-        }
-        picked
-    }
-
-    /// The kernel's pick for an ordinary leg (docs/lb.md, "Adopted"; W05-R23), validated against
-    /// per-job eligibility (`job_fits_agent`) while returning its uncommitted `lb::Handle` so
-    /// [`Self::pick_agent`] commits (`sent`) or unwinds (`unsent`) it cleanly after pressure checks.
-    fn pick_fast_candidate(&self, job: &Job) -> Option<(String, kiln_ci::lb::Handle)> {
-        let (key, need) = fast_kind(job)?;
-        let g = self.agents.load();
-        let agents: &HashMap<String, Arc<AgentLive>> = &g;
-        let (name, run) = self.legs.lock().pick(key, need, agents, |a: &AgentLive| a.name.as_str(), |a: &AgentLive| self.fast_member(job, a))?;
-        let declined = self.declined.load();
-        let fits = g.get(&name).is_some_and(|a| self.job_fits_agent(job, a, &declined, kiln_ci::sched::state::Incoming::Ordinary));
-        if fits {
-            Some((name, run))
-        } else {
-            self.legs.lock().unsent(run);
-            None
-        }
-    }
-
-    /// Whether runner `a` is one a leg of `job`'s kind may run on, by [`Self::pick_agent`]'s rules
-    /// (what's the kind's, not this job's alone): the kernel's members for it.
-    fn fast_member(&self, job: &Job, a: &AgentLive) -> bool {
-        a.connected
-            && !a.draining
-            && !a.exclusive
-            && a.dedicated_job.is_none()
-            && (a.ephemeral || self.runner_built(&a.name))
-            && job.labels.iter().all(|l| carries(&a.labels, &a.os, &a.arch, &a.name, l))
-            && meets(job, a)
-            && job.placement.as_ref().is_none_or(|p| p.allows(&a.name))
-    }
-
-    /// The kernel picked runner `name` for `job` under `run`: its runner if that passes what's this
-    /// job's alone (not where it runs already, not where it was just refused, room for one more
-    /// there by the engine's own rule), its pick then sent; else `None`, its room back in the
-    /// kernel's view.
-    fn fast_chosen(&self, job: &Job, name: String, run: kiln_ci::lb::Handle) -> Option<String> {
-        let g = self.agents.load();
-        let declined = self.declined.load();
-        let fits = g.get(&name).is_some_and(|a| {
-            !a.running.contains(&job.id)
-                && declined.get(&(job.id.clone(), a.name.clone())).is_none_or(|t| t.elapsed() >= DECLINE_BACKOFF)
-                && agent_room(a.slots, a.facts.as_deref(), &a.held, a.exclusive, a.running.len(), kiln_ci::sched::state::Incoming::Ordinary)
-        });
-        drop(declined);
-        drop(g);
-        if fits {
-            Some(self.finish_or_redirect_pick(job, name, Some(run), kiln_ci::sched::state::Incoming::Ordinary))
-        } else {
-            self.legs.lock().unsent(run);
-            None
-        }
-    }
-
-    /// The kernel's picks for the queue's ordinary legs that arrived together: each run's legs of
-    /// one kind and need, placed together by [`legs::Legs::pick_batch`] (the auction, once
-    /// declared, where their times and the members' rates tell them apart), by job. Empty when
-    /// the auction isn't declared, or nothing was decided together.
-    fn joint_picks(&self, queued: &[Job]) -> HashMap<String, legs::Pick> {
-        let mut picks = HashMap::new();
-        if !self.cfg.reach.auction {
-            return picks;
-        }
-        // Each run's ordinary legs by kind and need, in the queue's order.
-        let mut groups: Vec<((String, u64, kiln_ci::lb::Amounts), Vec<&Job>)> = Vec::new();
-        for job in queued {
-            let Some((key, need)) = fast_kind(job) else { continue };
-            let k = (job.run_id.clone(), key, need);
-            match groups.iter_mut().find(|(g, _)| *g == k) {
-                Some((_, v)) => v.push(job),
-                None => groups.push((k, vec![job])),
-            }
-        }
-        let g = self.agents.load();
-        let agents: &HashMap<String, Arc<AgentLive>> = &g;
-        for ((_, key, need), jobs) in groups {
-            let Some(first) = jobs.first().copied() else { continue };
-            if jobs.len() < 2 {
-                continue;
-            }
-            // A v1 leg's expected time: none known yet (no history of v1 jobs is kept by job), so
-            // the costs can't tell such legs apart and they're picked one at a time, as before.
-            let times: Vec<Option<u64>> = jobs.iter().map(|_| None).collect();
-            let got = self.legs.lock().pick_batch(key, need, &times, agents, |a: &AgentLive| a.name.as_str(), |a: &AgentLive| self.fast_member(first, a));
-            for (job, pick) in jobs.iter().zip(got.unwrap_or_default()) {
-                if let Some(p) = pick {
-                    picks.insert(job.id.clone(), p);
-                }
-            }
-        }
-        picks
-    }
-
-    async fn check_timeouts(&self) -> anyhow::Result<()> {
-        // The jobs past their limit (its time doesn't run while a job's paused, W26-R22), read alone (the
-        // DB query audit, 2026-11-06: where every running job was read whole and its spec parsed).
-        for job in self.store.timed_out(crate::util::now_unix()).await? {
-            let sent = self.cancel_sent.load().get(&job.id).copied();
-            match sent {
-                None => {
-                    if let Some(agent) = &job.agent {
-                        self.command_start(agent, &ServerMsg::Cancel { job: job.id.clone(), reason: "timeout".into() }).await.log_when_answered(LOG_WITHIN);
-                    }
-                    self.cancel_sent.update(|c| c.insert(job.id.clone(), Instant::now()));
-                }
-                Some(t) if t.elapsed() > CANCEL_WAIT => {
-                    // The agent did not report back: settle it ourselves.
-                    if let Some(agent) = &job.agent {
-                        self.release_slot(agent, &job.id);
-                    }
-                    self.cancel_sent.update(|c| c.remove(&job.id));
-                    let (run_id, _) = self
-                        .store
-                        .finish_job(job.id.clone(), Status::TimedOut, None, Some(format!("exceeded {} min", job.minutes)), None, None)
-                        .await?;
-                    self.logs.finish(&job.id);
-                    self.emit_job(&job.id).await;
-                    self.emit_run(&run_id).await;
-                }
-                Some(_) => {}
-            }
-        }
-        // Jobs whose agent session vanished entirely (e.g. server restart, agent never returned).
-        Ok(())
-    }
-
     pub(crate) async fn check_lost_agents(&self) {
         // As long as runners took to come back (`crate::comeback`).
         let grace = self.comeback.grace();
@@ -6041,17 +5350,6 @@ impl Hub {
             }
             if !legs.is_empty() {
                 self.ci.send_held(crate::ci::dispatch::Msg::LegsLost { agent: name.clone(), legs }).await;
-            }
-            for j in jobs.into_iter().filter(|j| !self.ci.is_leg(j)) {
-                let still = self.agents.load().get(&name).is_some_and(|a| a.running.contains(&j));
-                if !still {
-                    continue;
-                }
-                self.release_slot(&name, &j);
-                match self.requeue(&j, &name, format!("runner process did not reconnect ({})", self.shown(&name))).await {
-                    Ok(_) => self.emit_job(&j).await,
-                    Err(e) => tracing::error!(error = %e, job = %j, "requeue failed"),
-                }
             }
         }
         self.check_retire().await;
@@ -6079,27 +5377,6 @@ impl Hub {
         if self.agents.load().values().any(|a| gone(a)) {
             self.agents.update(|m| m.retain(|_, a| !gone(a)));
         }
-        // Running jobs assigned to agents we have no session for at all (after a server restart), once it has heard
-        // its runners for the grace. By their ids and runners alone, the rest of their rows unread (the DB query
-        // audit, 2026-11-06).
-        if self.comeback.heard_for() > grace
-            && let Ok(running) = self.store.running_holders().await {
-                // Jobs held by a connected agent, or by one still inside its reconnect grace, are
-                // not orphans.
-                let known: HashSet<String> = self
-                    .agents
-                    .load()
-                    .values()
-                    .filter(|a| a.connected || a.lost_at.is_some_and(|t| t.elapsed() <= grace))
-                    .flat_map(|a| a.running.clone())
-                    .collect();
-                for (id, agent) in running {
-                    if !known.contains(&id) && agent.as_deref() != Some("-")
-                        && let Ok(true) = self.requeue(&id, agent.as_deref().unwrap_or_default(), "orphaned after restart".into()).await {
-                            self.emit_job(&id).await;
-                        }
-                }
-            }
     }
 
     /// Sample the server host itself for the UI ("server" series), at the user-set `[telemetry] sample_seconds` (a): each
@@ -6223,22 +5500,6 @@ impl Hub {
     }
 }
 
-/// What a v1 job holds of the runner it runs on (docs/ci.md W05-R03): an exclusive one asking for
-/// CPUs (`resources: { cpu, memory }`) holds them and that memory; asking for none, the whole
-/// runner. A `resources:` that isn't a quantity asks for none.
-/// An ordinary leg's kind for the server's kernel (its labels, constraints and where a retry asked
-/// it to run) and its need (CPUs in thousandths, memory, disk, GPUs). `None`: not an ordinary leg
-/// (no spec, `exclusive`, or a whole runner), which the engine's own pick places.
-fn fast_kind(job: &Job) -> Option<(u64, kiln_ci::lb::Amounts)> {
-    let spec = job.spec.as_ref()?;
-    if !matches!(v1_incoming(spec.exclusive, &spec.resources), kiln_ci::sched::state::Incoming::Ordinary) {
-        return None;
-    }
-    let asked = v1_asked(&spec.resources);
-    let placement = job.placement.as_ref().map(|p| format!("{p:?}")).unwrap_or_default();
-    Some((legs::Legs::kind(&job.labels, &spec.requires, &placement), [asked.cpu.get(), asked.mem, asked.disk, u64::from(asked.gpu)]))
-}
-
 /// What the commands loop waits for ([`Hub::commands_loop`]), with no lock (goal 5, plan 01a1a59c2aae): an instant
 /// as nanoseconds past the hub's making, none (it waits for ever, or it's looking now) as [`Armed::NONE`].
 struct Armed {
@@ -6266,82 +5527,6 @@ impl Armed {
         let armed = self.at.load(Ordering::SeqCst);
         armed == Self::NONE || self.nanos(due) < armed
     }
-}
-
-/// The kernel's picks made for a look at the queue ([`Hub::joint_picks`]): those not used by the
-/// time the look ends (a job skipped, a claim not made, an error) have their room put back in the
-/// kernel's view.
-struct Joint<'a> {
-    legs: &'a parking_lot::Mutex<legs::Legs>,
-    picks: HashMap<String, legs::Pick>,
-}
-
-impl Drop for Joint<'_> {
-    fn drop(&mut self) {
-        if self.picks.is_empty() {
-            return;
-        }
-        let mut legs = self.legs.lock();
-        for (_, (_, run)) in self.picks.drain() {
-            legs.unsent(run);
-        }
-    }
-}
-
-pub(crate) fn v1_incoming(exclusive: bool, resources: &crate::pipeline::Resources) -> kiln_ci::sched::state::Incoming {
-    kiln_ci::sched::state::Incoming::of(exclusive, &v1_asked(resources))
-}
-
-/// What a v1 job asks of its runner: its `resources:` (none: nothing).
-pub(crate) fn v1_asked(resources: &crate::pipeline::Resources) -> kiln_ci::sched::state::Resources {
-    kiln_ci::sched::pools::ResourceSpec { cpu: resources.cpu.clone(), memory: resources.memory.clone(), ..Default::default() }.resources().unwrap_or_default()
-}
-
-/// A runner as the v1 dispatcher's last choice weighs it ([`v1_best`]).
-pub(crate) struct V1Candidate<'a> {
-    pub name: &'a str,
-    pub slots: u32,
-    /// Its headroom by its last sample, however old; none for a pod made for the job, or a
-    /// runner that hasn't sampled.
-    pub headroom: Option<kiln_ci::sched::state::Headroom>,
-    /// How full the job would leave it by its last sample (the engine's measure), which orders
-    /// runners; `None` before it has sampled.
-    pub full: Option<f64>,
-}
-
-/// Where a v1 job goes of the runners that could take it, by the engine's own rule (W05, the
-/// scheduler's headroom, [`kiln_ci::sched::place::place`]): within the target use by its last
-/// sample, the one with the most headroom left after it; ties by how full the job would leave
-/// each, runners that haven't sampled after those, then the most slots, then the name.
-pub(crate) fn v1_best<'a>(candidates: impl IntoIterator<Item = V1Candidate<'a>>, asked: &kiln_ci::sched::state::Resources, target: impl Into<kiln_ci::sched::state::TargetUse>) -> Option<&'a str> {
-    let mut found: Vec<V1Candidate<'a>> = candidates.into_iter().collect();
-    found.sort_by(|a, b| crate::reach::directory::emptier(a.full, b.full).then(b.slots.cmp(&a.slots)).then(a.name.cmp(b.name)));
-    let nodes: Vec<kiln_ci::sched::place::Node<'a>> = found.iter().map(|c| kiln_ci::sched::place::Node { name: c.name, headroom: c.headroom }).collect();
-    kiln_ci::sched::place::place(asked, &nodes, target).ok()
-}
-
-/// A runner's headroom by its last sample, however old, as the engine weighs it (W05): a
-/// runner whose sample is stale is as full as it last said, never taken to fit for want of a
-/// sample. None before it has sampled.
-fn known_headroom(a: &AgentLive) -> Option<kiln_ci::sched::state::Headroom> {
-    let s = a.sample.as_ref()?;
-    Some(kiln_ci::sched::state::Headroom::of(&crate::ci::dispatch::sample_of(s, a.facts.as_deref())))
-}
-
-/// Whether a runner has room for one more job or leg, by the rule the engine's scheduler and the
-/// runner's own admission use (`kiln_ci::sched::state::room`): its slots, its size as its facts
-/// give it, what's held of it and what runs.
-pub(crate) fn agent_room(slots: u32, facts: Option<&kiln_ci::facts::RunnerFacts>, held: &[(String, kiln_ci::sched::state::Resources)], whole: bool, running: usize, incoming: kiln_ci::sched::state::Incoming) -> bool {
-    let size = facts.and_then(|f| {
-        let cpus = if f.cpu.threads > 0 { f.cpu.threads } else { f.cpu.cores };
-        (cpus > 0 && f.mem.total > 0).then(|| kiln_ci::sched::state::Resources { cpu: kiln_ci::sched::state::Cpus::whole(u64::from(cpus)), mem: f.mem.total, ..Default::default() })
-    });
-    let mut shares = kiln_ci::sched::state::Resources::default();
-    for (_, q) in held {
-        shares.cpu = shares.cpu.saturating_add(q.cpu);
-        shares.mem = shares.mem.saturating_add(q.mem);
-    }
-    kiln_ci::sched::state::room(slots, size, &shares, whole, running.saturating_sub(held.len()), running, incoming)
 }
 
 /// A job or leg now on a runner holds what it holds of it: its share, or the whole runner.
@@ -6740,40 +5925,6 @@ pub(crate) mod tests {
         assert_eq!(seen, vec![("studio-3", true, 2, tools.clone()), ("studio-2", false, 2, tools.clone()), ("old", false, 4, tools)], "an agent can fix only the one that hosts agents and lacks only tools");
     }
 
-    /// A bench holding 16 of a 32-CPU, 64 GiB runner's CPUs leaves two of its four slots: the v1
-    /// dispatcher packs ordinary jobs beside it, and an exclusive job asking nothing still waits
-    /// for the runner to be empty.
-    #[test]
-    fn a_v1_bench_holds_its_share_and_jobs_run_beside_it() {
-        use kiln_ci::sched::state::{Incoming, Resources};
-        let mut facts = kiln_ci::facts::RunnerFacts::default();
-        facts.cpu.threads = 32;
-        facts.mem.total = 64 << 30;
-        let spec = |exclusive: bool, cpu: Option<&str>, memory: Option<&str>| crate::pipeline::JobSpec {
-            exclusive,
-            resources: crate::pipeline::Resources { cpu: cpu.map(str::to_owned), memory: memory.map(str::to_owned) },
-            ..crate::pipeline::JobSpec::default()
-        };
-        let of = |s: crate::pipeline::JobSpec| v1_incoming(s.exclusive, &s.resources);
-        let bench = of(spec(true, Some("16"), Some("16Gi")));
-        assert_eq!(bench, Incoming::Share(Resources { cpu: kiln_ci::sched::state::Cpus::whole(16), mem: 16 << 30, ..Resources::default() }));
-        assert_eq!(of(spec(true, None, None)), Incoming::Whole);
-        assert_eq!(of(spec(false, Some("16"), None)), Incoming::Ordinary);
-        // Empty: the bench goes in; then two ordinary jobs beside it, not three.
-        assert!(agent_room(4, Some(&facts), &[], false, 0, bench));
-        let held = vec![("bench".to_owned(), Resources { cpu: kiln_ci::sched::state::Cpus::whole(16), mem: 16 << 30, ..Resources::default() })];
-        assert!(agent_room(4, Some(&facts), &held, false, 1, Incoming::Ordinary));
-        assert!(agent_room(4, Some(&facts), &held, false, 2, Incoming::Ordinary));
-        assert!(!agent_room(4, Some(&facts), &held, false, 3, Incoming::Ordinary), "two slots beside half the runner held");
-        assert!(!agent_room(4, Some(&facts), &held, false, 1, Incoming::Whole), "the whole runner waits for it to be empty");
-        // Before: an exclusive job took the whole runner; asking nothing, it still does.
-        assert!(!agent_room(4, Some(&facts), &[], true, 1, Incoming::Ordinary));
-        // A runner whose facts aren't in yet: the bench waits for it to be empty, and holds it
-        // whole once there (W05-R03, docs/sim.md's bug 12).
-        assert!(!agent_room(4, None, &[], false, 1, bench) && agent_room(4, None, &[], false, 0, bench));
-        assert!(!agent_room(4, None, &held, false, 1, Incoming::Ordinary));
-    }
-
     /// A job's labels fit a runner by its own labels, its name, or its platform (`linux`, `amd64`,
     /// `arm64`, `self-hosted`), in any case: `[linux]` isn't only for runners labelled so.
     #[test]
@@ -6843,34 +5994,18 @@ pub(crate) mod tests {
                 .store
                 .upsert_repo(crate::store::Repo { id: "r1".into(), name: "acme/x".into(), clone_url: "https://example/x".into(), branches: vec![], poll_seconds: 60, enabled: true, created_at: 0, last_polled_at: None, last_error: None, mode: "upstream".into(), default_branch: None, mirror: None })
                 .await?;
-            let p = crate::pipeline::parse("name: ci\njobs:\n  a: {steps: [{run: x}]}\n  b: {steps: [{run: y}]}\n  c: {steps: [{run: z}]}\n  d: {steps: [{run: w}]}\n")?;
-            let planned = crate::pipeline::plan(&p, &crate::pipeline::Context::default())?;
-            let run = crate::store::Run {
-                id: "run1".into(),
-                repo_id: repo.id.clone(),
-                repo_name: repo.name.clone(),
-                number: 0,
-                pipeline: "ci".into(),
-                event: "push".into(),
-                branch: "main".into(),
-                sha: "abc".into(),
-                message: String::new(),
-                author: String::new(),
-                status: Status::Queued,
-                created_at: 0,
-                started_at: None,
-                finished_at: None,
-                error: None,
-                concurrency_group: None,
-            };
-            hub.store.create_run(run, planned).await?;
-            let ids: HashMap<String, String> = hub.store.jobs("run1".into(), false).await?.into_iter().map(|j| (j.key, j.id)).collect();
-            let id = |k: &str| ids.get(k).cloned().unwrap_or_default();
-            let (a, b, c, d) = (id("a"), id("b"), id("c"), id("d"));
-            anyhow::ensure!(hub.store.claim_job(a.clone(), "old".into(), "baremetal".into()).await?);
-            anyhow::ensure!(hub.store.claim_job(b.clone(), "new".into(), "baremetal".into()).await?);
-            anyhow::ensure!(hub.store.claim_job(d.clone(), "new".into(), "baremetal".into()).await?);
-            hub.store.finish_job(d.clone(), Status::Succeeded, Some(0), None, None, None).await?;
+            let repo_id = repo.id.clone();
+            hub.store
+                .call(move |c| {
+                    c.execute("INSERT INTO runs (id, repo_id, number, pipeline, event, branch, sha, status, created_at) VALUES ('run1', ?1, 1, 'ci', 'push', 'main', 'abc', 'running', 0)", [&repo_id])?;
+                    c.execute("INSERT INTO jobs (id, run_id, key, display, status, labels, needs, spec, job_id, run_attempt, agent, started_at) VALUES ('a', 'run1', 'a', 'a', 'running', '[]', '[]', '{}', 'a', 1, 'old', 1)", [])?;
+                    c.execute("INSERT INTO jobs (id, run_id, key, display, status, labels, needs, spec, job_id, run_attempt, agent, started_at) VALUES ('b', 'run1', 'b', 'b', 'running', '[]', '[]', '{}', 'b', 1, 'new', 1)", [])?;
+                    c.execute("INSERT INTO jobs (id, run_id, key, display, status, labels, needs, spec, job_id, run_attempt, queued_at) VALUES ('c', 'run1', 'c', 'c', 'queued', '[]', '[]', '{}', 'c', 1, 1)", [])?;
+                    c.execute("INSERT INTO jobs (id, run_id, key, display, status, labels, needs, spec, job_id, run_attempt, agent, started_at, finished_at) VALUES ('d', 'run1', 'd', 'd', 'succeeded', '[]', '[]', '{}', 'd', 1, 'new', 1, 2)", [])?;
+                    Ok(())
+                })
+                .await?;
+            let (a, b, c, d) = ("a".to_owned(), "b".to_owned(), "c".to_owned(), "d".to_owned());
             let each: HashMap<String, Result<(), String>> = hub.pause_jobs("run1", vec![a.clone(), b.clone(), c.clone(), d.clone(), "nope".into()], true).await?.into_iter().collect();
             let why = |j: &str| each.get(j).cloned().and_then(Result::err).unwrap_or_default();
             anyhow::ensure!(why(&a).contains("its runner old can't freeze a job in place"), "{each:?}");
@@ -7004,7 +6139,6 @@ pub(crate) mod tests {
             refused: None,
             terminal: true,
             outpost: false,
-            dedicated_job: None,
             exclusive: false,
             lost_at: None,
             facts: None,
@@ -7041,29 +6175,29 @@ pub(crate) mod tests {
         scratch_hub_with(|_| {}).await
     }
 
-    /// A job of a run of its own queued in `hub`'s store, for no runner in particular.
+    /// A unified CI run with one queued leg in `hub`'s store.
     async fn queue_one(hub: &Hub) -> anyhow::Result<()> {
-        use crate::store::{Repo, Run, Status};
+        use crate::store::Repo;
         let repo = hub
             .store
             .upsert_repo(Repo { id: "r1".into(), name: "acme/x".into(), clone_url: "https://example/x".into(), branches: vec![], poll_seconds: 60, enabled: true, created_at: 0, last_polled_at: None, last_error: None, mode: "upstream".into(), default_branch: None, mirror: None })
             .await?;
-        let planned = crate::pipeline::plan(&crate::pipeline::parse("name: ci\njobs:\n  only: {steps: [{run: x}]}\n")?, &crate::pipeline::Context::default())?;
-        let run = Run { id: "run1".into(), repo_id: repo.id.clone(), repo_name: repo.name.clone(), number: 0, pipeline: "ci".into(), event: "push".into(), branch: "main".into(), sha: "abc".into(), message: String::new(), author: String::new(), status: Status::Queued, created_at: 0, started_at: None, finished_at: None, error: None, concurrency_group: None };
-        hub.store.create_run(run, planned).await?;
-        anyhow::ensure!(hub.store.scheduling(10).await?.queued.len() == 1, "one job queued");
+        let repo_id = repo.id.clone();
+        let now = crate::util::now_unix();
+        hub.store
+            .call(move |c| {
+                c.execute("INSERT INTO runs (id, repo_id, number, pipeline, event, branch, sha, status, created_at) VALUES ('run1', ?1, 1, 'ci', 'push', 'main', 'abc', 'queued', ?2)", rusqlite::params![repo_id, now])?;
+                c.execute("INSERT INTO jobs (id, run_id, key, display, status, labels, needs, spec, job_id, run_attempt, queued_at) VALUES ('j1', 'run1', 'only', 'only', 'queued', '[]', '[]', '{}', 'only', 1, ?1)", [now])?;
+                Ok(())
+            })
+            .await?;
         Ok(())
     }
 
-    /// Goal 9, plan 01a1a87b2cec step 5 (no clock without a due item; train 34's census: hub.rs's scheduler, about one
-    /// timer wake a second): a job waiting with no runner to take it arms no clock, where the scheduler looked every
-    /// second (and, after the ticks branch, a second on while jobs waited, for room made without a word); room is a
-    /// write to the runners' records, and that wakes it. Do: a scratch hub, one job queued, its scheduler started and
-    /// settled; two and a half seconds of nothing; then a runner's record put in (one that can't take the job: not
-    /// built). Expect: no poll at all in the quiet; the runner's record wakes it at once.
+    /// Goal 9, plan 01a1a87b2cec step 5 (no clock without a due item): `scheduler_loop` arms no
+    /// timer while nothing is due, and wakes at once when a runner's record changes (`Hub::runners`).
     #[test]
     fn g9_s5_the_scheduler_arms_no_clock_while_a_job_waits_and_looks_when_the_runners_change() -> anyhow::Result<()> {
-        // Each bound here only ends a hang: a loaded machine takes what time it takes.
         const HANG: Duration = Duration::from_secs(300);
         crate::rt::block_on(async {
             let hub = scratch_hub().await?;
@@ -7074,15 +6208,13 @@ pub(crate) mod tests {
             let seen = crate::rt::settled(&polls, deadline).await?;
             crate::rt::sleep(Duration::from_millis(2_500)).await;
             let woke = polls.load(Ordering::Relaxed).saturating_sub(seen);
-            // Its one deadline, the server's own grace (what ran before it started), is the runners' redial bound away.
             anyhow::ensure!(hub.started.checked_add(hub.comeback.grace()).is_none_or(|t| t > Instant::now()), "the server's grace fell in the quiet");
-            anyhow::ensure!(woke == 0, "{woke} polls in 2.5 s with a job waiting and nothing due");
+            anyhow::ensure!(woke == 0, "{woke} polls in 2.5 s with nothing due");
             hub.put_agent(live_runner("box", "linux", "x86_64"));
             while polls.load(Ordering::Relaxed) == seen {
                 anyhow::ensure!(Instant::now() < deadline, "a runner's record never woke the scheduler");
                 crate::rt::sleep(Duration::from_millis(5)).await;
             }
-            anyhow::ensure!(hub.store.scheduling(10).await?.queued.len() == 1, "a runner that isn't built takes no job");
             hub.shutdown.cancel();
             Ok(())
         })
@@ -7237,7 +6369,6 @@ pub(crate) mod tests {
     /// none waits; pruned, it's gone; the new one due its retention after it was made, the second after.
     #[test]
     fn g9_retention_is_due_at_the_end_of_retention_of_what_goes_first() -> anyhow::Result<()> {
-        use crate::store::{Run, Status};
         crate::rt::block_on(async {
             let hub = scratch_hub().await?;
             let days = i64::from(hub.cfg.retention.days) * 86_400;
@@ -7252,11 +6383,14 @@ pub(crate) mod tests {
             anyhow::ensure!(!hub.retention_due().await?.1, "finished: none waits");
             hub.store.prune(hub.cfg.retention.days).await?;
             anyhow::ensure!(!hub.runs_past_retention().await?, "pruned");
-            let planned = crate::pipeline::plan(&crate::pipeline::parse("name: ci\njobs:\n  only: {steps: [{run: x}]}\n")?, &crate::pipeline::Context::default())?;
-            let run = Run { id: "run2".into(), repo_id: "r1".into(), repo_name: "acme/x".into(), number: 0, pipeline: "ci".into(), event: "push".into(), branch: "main".into(), sha: "abc".into(), message: String::new(), author: String::new(), status: Status::Queued, created_at: 0, started_at: None, finished_at: None, error: None, concurrency_group: None };
-            hub.store.create_run(run, planned).await?;
+            let now = crate::util::now_unix();
+            hub.store
+                .call(move |c| {
+                    c.execute("INSERT INTO runs (id, repo_id, number, pipeline, event, branch, sha, status, created_at) VALUES ('run2', 'r1', 2, 'ci', 'push', 'main', 'abc', 'succeeded', ?1)", [now])?;
+                    Ok(())
+                })
+                .await?;
             let made: i64 = hub.store.call(|c| Ok(c.query_row("SELECT created_at FROM runs WHERE id = 'run2'", [], |r| r.get(0))?)).await?;
-            hub.store.call(|c| Ok(c.execute("UPDATE runs SET status = 'succeeded' WHERE id = 'run2'", []).map(|_| ())?)).await?;
             let (due, waits) = hub.retention_due().await?;
             anyhow::ensure!(due == Some(made + days + 1) && !waits, "due its retention after it was made: {due:?} (made {made})");
             hub.shutdown.cancel();
@@ -7295,46 +6429,33 @@ pub(crate) mod tests {
     }
 
     /// Goal 9, plan 01a1a87b2cec step 5: the scheduler's deadlines are its pending items' due times, each only once
-    /// after what last took it, and nothing else (it swept every five seconds and looked every second). Do: a scratch
-    /// hub; its deadlines read fresh, then once it began hearing its runners, after a check, with a runner away holding a
-    /// job, back, with a pairing declined while a job waits, and after a look past it. Expect: none before it hears its
-    /// runners; then only the server's own grace from when it began hearing them (what ran before it started, orphaned:
-    /// train 52's comeback.hearing); then the runner's offline notice and its grace for its job, whichever comes first;
-    /// none of its once it's back; the pairing's wait, to place, only while jobs wait and only after the last look.
+    /// after what last took it, and nothing else.
     #[test]
     fn g9_s5_the_schedulers_deadlines_are_its_pending_items_due_times() -> anyhow::Result<()> {
         crate::rt::block_on(async {
             let hub = scratch_hub().await?;
             let grace = hub.comeback.grace();
             let now = Instant::now();
-            let mut s = Scheduler { waiting: false, looked: now, checked: Some((now, crate::util::now_unix())), timeout_at: None, secrets_at: None };
-            anyhow::ensure!(hub.scheduler_due(&s).first().is_none(), "nothing heard of its runners yet, nothing pending: nothing due");
+            let mut s = Scheduler { checked: Some((now, crate::util::now_unix())), secrets_at: None };
+            anyhow::ensure!(hub.scheduler_due(&s).is_none(), "nothing heard of its runners yet, nothing pending: nothing due");
             let heard = Instant::now();
             hub.comeback.hearing(heard);
             let due = hub.scheduler_due(&s);
-            anyhow::ensure!(due.check == heard.checked_add(grace) && due.place.is_none(), "only the server's own grace, from when it began hearing its runners: {:?} {:?}", due.check, due.place);
+            anyhow::ensure!(due == heard.checked_add(grace), "only the server's own grace, from when it began hearing its runners: {due:?}");
             // Past the server's grace: nothing pending, no deadline at all.
             s.checked = heard.checked_add(grace).map(|t| (t, crate::util::now_unix()));
-            anyhow::ensure!(hub.scheduler_due(&s).first().is_none(), "nothing pending, nothing due");
+            anyhow::ensure!(hub.scheduler_due(&s).is_none(), "nothing pending, nothing due");
             let lost = now.checked_sub(Duration::from_secs(1)).unwrap_or(now);
             hub.put_agent(AgentLive { connected: false, lost_at: Some(lost), running: vec!["j1".into()], ..live_runner("box", "linux", "x86_64") });
             let away = [lost.checked_add(grace), crate::ci::notify::offline_at(&hub)].into_iter().flatten().min();
             s.checked = Some((now, crate::util::now_unix()));
-            anyhow::ensure!(away.is_some() && hub.scheduler_due(&s).check.is_some_and(|t| Some(t) <= away), "a runner away holding a job: its grace or its notice");
+            anyhow::ensure!(away.is_some() && hub.scheduler_due(&s).is_some_and(|t| Some(t) <= away), "a runner away holding a job: its grace or its notice");
             s.checked = heard.checked_add(grace).map(|t| (t, crate::util::now_unix()));
             hub.change_agent("box", |a| {
                 a.connected = true;
                 a.lost_at = None;
             });
-            anyhow::ensure!(hub.scheduler_due(&s).first().is_none(), "back: none of its deadlines");
-            let declined = Instant::now();
-            hub.declined.update(|d| d.insert(("j1".into(), "box".into()), declined));
-            anyhow::ensure!(hub.scheduler_due(&s).place.is_none(), "no job waits: nothing to place");
-            s.waiting = true;
-            s.looked = declined.checked_sub(Duration::from_millis(1)).unwrap_or(declined);
-            anyhow::ensure!(hub.scheduler_due(&s).place == declined.checked_add(DECLINE_BACKOFF), "the pairing's wait, to place");
-            s.looked = declined.checked_add(DECLINE_BACKOFF).unwrap_or(declined);
-            anyhow::ensure!(hub.scheduler_due(&s).place.is_none(), "a look after the wait ended took it");
+            anyhow::ensure!(hub.scheduler_due(&s).is_none(), "back: none of its deadlines");
             Ok(())
         })
     }
@@ -7981,16 +7102,14 @@ pub(crate) mod tests {
             let on_agent_msg = size_of_val(&hub.on_agent_msg(1, Carried::Nothing(beat()), &mut arrived));
             let on_wire = size_of_val(&hub.on_wire(1, &Arc::from("a"), crate::wire::channel::Frame::Have(Vec::new()), &mut arrived));
             let on_read = size_of_val(&hub.on_read(1, &Arc::from("a"), FromRunner::AiSessions(Vec::new()), None, &mut arrived));
-            // The largest of the rare handlers each boxes apart: a runner's machine gone, a job's end, an identity's ask.
+            // The largest of the rare handlers each boxes apart: a runner's machine gone, an identity's ask.
             let agent_lost = size_of_val(&hub.agent_lost("a", "gone"));
-            let job_done = size_of_val(&hub.job_done("a", JobResult { job: String::new(), status: Status::Running, exit_code: None, error: None, peak_rss: None, cpu_seconds: None }));
             let on_ask = size_of_val(&crate::identities::on_ask(&hub, 1, "a", proto::IdentityAsk::default()));
             let holds = [
                 ("the loop's per-message future", per_message, "on_net_at", on_net_at),
                 ("on_net_at", on_net_at, "on_carried", on_carried),
                 ("on_wire", on_wire, "on_agent_msg", on_agent_msg),
                 ("on_net_at", on_net_at, "agent_lost", agent_lost),
-                ("on_agent_msg", on_agent_msg, "job_done", job_done),
                 ("on_read", on_read, "identities::on_ask", on_ask),
             ];
             for (outer, o, inner, i) in holds {
@@ -8301,40 +7420,27 @@ pub(crate) mod tests {
         })
     }
 
-    /// Run `id` with one job, running on runner `on`: the job's id.
+    /// Run `id` with one unified CI leg running on runner `on`: the leg's id.
     async fn a_running_job(hub: &Hub, id: &str, on: &str) -> anyhow::Result<String> {
         let repo = hub
             .store
             .upsert_repo(crate::store::Repo { id: "r1".into(), name: "acme/x".into(), clone_url: "https://example/x".into(), branches: vec![], poll_seconds: 60, enabled: true, created_at: 0, last_polled_at: None, last_error: None, mode: "upstream".into(), default_branch: None, mirror: None })
             .await?;
-        let planned = crate::pipeline::plan(&crate::pipeline::parse("name: ci\njobs:\n  a: {steps: [{run: x}]}\n")?, &crate::pipeline::Context::default())?;
-        let run = crate::store::Run {
-            id: id.into(),
-            repo_id: repo.id.clone(),
-            repo_name: repo.name.clone(),
-            number: 0,
-            pipeline: "ci".into(),
-            event: "push".into(),
-            branch: "main".into(),
-            sha: "abc".into(),
-            message: String::new(),
-            author: String::new(),
-            status: Status::Queued,
-            created_at: 0,
-            started_at: None,
-            finished_at: None,
-            error: None,
-            concurrency_group: None,
-        };
-        hub.store.create_run(run, planned).await?;
-        let job = hub.store.jobs(id.into(), false).await?.into_iter().next().map(|j| j.id).ok_or_else(|| anyhow::anyhow!("no job"))?;
-        anyhow::ensure!(hub.store.claim_job(job.clone(), on.into(), "baremetal".into()).await?);
-        Ok(job)
+        let job_id = format!("leg-{id}");
+        let (run_id, repo_id, agent, jid) = (id.to_owned(), repo.id.clone(), on.to_owned(), job_id.clone());
+        hub.store
+            .call(move |c| {
+                let n: i64 = c.query_row("SELECT COALESCE(MAX(number), 0) + 1 FROM runs WHERE repo_id = ?1", [&repo_id], |r| r.get(0))?;
+                c.execute("INSERT INTO runs (id, repo_id, number, pipeline, event, branch, sha, status, created_at) VALUES (?1, ?2, ?3, 'ci', 'push', 'main', 'abc', 'running', 0)", rusqlite::params![run_id, repo_id, n])?;
+                c.execute("INSERT INTO jobs (id, run_id, key, display, status, labels, needs, spec, job_id, run_attempt, agent, started_at) VALUES (?1, ?2, 'a', 'a', 'running', '[]', '[]', '{}', 'a', 1, ?3, 1)", rusqlite::params![jid, run_id, agent])?;
+                Ok(())
+            })
+            .await?;
+        Ok(job_id)
     }
 
-    /// docs/machines.md, "The grace to come back" (research 01a1b3bbac36): learned from what the hub sees. A runner lost
-    /// past the grace has its job requeued, and that job's first step on another runner, 10 s later, is what a requeue
-    /// costs. A runner lost 6 s ago whose hello came off the wire 2 s ago came back in 4 s: the server's 2 s aren't
+    /// docs/machines.md, "The grace to come back" (research 01a1b3bbac36): learned from what the hub sees.
+    /// A runner lost 6 s ago whose hello came off the wire 2 s ago came back in 4 s: the server's 2 s aren't
     /// charged to it. Waiting 4 s for it beats a 10 s requeue: one lost 30 s ago has its job taken back, one lost 1 s
     /// ago keeps its own. What's learned is kept for the next start, which takes it.
     #[test]
@@ -8343,8 +7449,7 @@ pub(crate) mod tests {
             let hub = scratch_hub().await?;
             let lost = |name: &str, ago: Duration, job: &str| AgentLive { connected: false, lost_at: Instant::now().checked_sub(ago), running: vec![job.to_owned()], busy: 1, ..live_runner(name, "linux", "x86_64") };
             let job = a_running_job(&hub, "run1", "gone").await?;
-            hub.put_agent(lost("gone", crate::comeback::prior() * 2, &job));
-            hub.check_lost_agents().await;
+            hub.comeback.requeued(&job, "run1", "gone", Instant::now());
             let stepped = Instant::now() + Duration::from_secs(10);
             join_runner(&hub, 2, "other", 0);
             hub.change_agent("other", |a| a.running = vec![job.clone()]);
@@ -8375,52 +7480,23 @@ pub(crate) mod tests {
         })
     }
 
-    /// Lifeguard's local health (research 01a1b3bbac36 f5): after a restart, runners are charged from when the server
-    /// began hearing them, not from its start. With a 1 ns grace learned, a job held by a runner not back isn't taken
-    /// for orphaned before the server hears its runners, however long ago it started; once it has heard them for the
-    /// grace, it's requeued.
-    #[test]
-    fn comeback_after_a_restart_runners_are_charged_from_when_the_server_began_hearing_them() -> anyhow::Result<()> {
-        crate::rt::block_on(async {
-            let hub = scratch_hub().await?;
-            hub.comeback.take_kept("10000000000/1 0:1")?;
-            anyhow::ensure!(hub.comeback.grace() == Duration::from_nanos(1));
-            let job = a_running_job(&hub, "run1", "away").await?;
-            crate::rt::sleep(Duration::from_millis(5)).await;
-            let status = || async { anyhow::Ok(hub.store.job(job.clone()).await?.map(|j| j.status)) };
-            hub.check_lost_agents().await;
-            anyhow::ensure!(status().await? == Some(Status::Running), "not hearing its runners yet: {:?}", status().await?);
-            hub.comeback.hearing(Instant::now().checked_sub(Duration::from_secs(1)).ok_or_else(|| anyhow::anyhow!("no instant 1 s ago"))?);
-            hub.check_lost_agents().await;
-            anyhow::ensure!(status().await? == Some(Status::Queued), "{:?}", status().await?);
-            Ok(())
-        })
-    }
-
-    /// A requeue waits for its job's next step no longer than the job or its run lasts: a job requeued and then
-    /// cancelled leaves nothing waiting, nor one whose run is cancelled (its queued jobs aren't told one by one), nor
-    /// one whose repository is deleted with its runs.
+    /// A requeue waits for its job's next step no longer than the job or its run lasts: a run
+    /// cancelled leaves nothing waiting, nor one whose repository is deleted with its runs.
     #[test]
     fn comeback_a_requeue_ends_with_its_job_or_its_run() -> anyhow::Result<()> {
         crate::rt::block_on(async {
             let hub = scratch_hub().await?;
-            let mut jobs = Vec::new();
-            for run in ["by-job", "by-run", "deleted"] {
-                let job = a_running_job(&hub, run, run).await?;
-                hub.put_agent(AgentLive { connected: false, lost_at: Instant::now().checked_sub(crate::comeback::prior() * 2), running: vec![job.clone()], busy: 1, ..live_runner(run, "linux", "x86_64") });
-                hub.check_lost_agents().await;
-                anyhow::ensure!(hub.comeback.waits(&job), "{run}: requeued, waiting for a step");
-                jobs.push(job);
-            }
-            let [by_job, by_run, deleted] = jobs.as_slice() else { anyhow::bail!("three jobs") };
-            hub.cancel_jobs("by-job", vec![by_job.clone()], "cancelled").await?;
-            anyhow::ensure!(!hub.comeback.waits(by_job), "its job cancelled");
+            let by_run = a_running_job(&hub, "by-run", "by-run").await?;
+            let deleted = a_running_job(&hub, "deleted", "deleted").await?;
+            hub.comeback.requeued(&by_run, "by-run", "by-run", Instant::now());
+            hub.comeback.requeued(&deleted, "deleted", "deleted", Instant::now());
+            anyhow::ensure!(hub.comeback.waits(&by_run) && hub.comeback.waits(&deleted));
             hub.cancel_run("by-run", "cancelled").await?;
-            anyhow::ensure!(!hub.comeback.waits(by_run), "its run cancelled");
-            anyhow::ensure!(hub.comeback.waits(deleted));
+            anyhow::ensure!(!hub.comeback.waits(&by_run), "its run cancelled");
+            anyhow::ensure!(hub.comeback.waits(&deleted));
             hub.store.delete_repo("r1".into()).await?;
             hub.runs_deleted().await?;
-            anyhow::ensure!(!hub.comeback.waits(deleted), "its run deleted");
+            anyhow::ensure!(!hub.comeback.waits(&deleted), "its run deleted");
             Ok(())
         })
     }
@@ -8481,42 +7557,15 @@ pub(crate) mod tests {
         })
     }
 
-    /// W05: v1 dispatch weighs a runner whose sample is stale as full as it last said, never as
-    /// fitting for want of a fresh one; and no load or memory threshold sets a runner aside. A
-    /// sample's age is the server's reckoning (`sampled_at`), its runner's clock (`ts_ms`, here an
-    /// hour behind) plays no part.
+    /// The scheduler's headroom (W05, step 3): a CI leg and a command weigh one runner's sample
+    /// alike (the engine through its load balancer's rank, docs/lb.md "The CI engine"). On one
+    /// fleet (a at 80% of its CPUs, b at 30%, c at 10% with its disk under pressure), asking 4
+    /// CPUs and 2 GiB: a would pass the target use, c's stalls count against it, and both the
+    /// engine and kiln run's ranking pick b.
     #[test]
-    fn w05_a_stale_runner_is_as_full_as_it_last_said() {
-        use kiln_ci::sched::state::{Cpus, Resources};
-        const GIB: u64 = 1 << 30;
-        let asked = Resources { cpu: Cpus::whole(4), mem: 2 * GIB, ..Resources::default() };
-        let at = |name: &str, cpu_pct: f32| {
-            let mut a = live_runner(name, "linux", "x86_64");
-            a.sample = Some(HostSample { ts_ms: crate::util::now_ms() - 3_600_000, cpus: 32, cpu_pct, mem_total: 64 * GIB, mem_used: 8 * GIB, ..HostSample::default() });
-            a.sampled_at = Some(0);
-            a
-        };
-        let (busy, calm) = (at("busy", 95.0), at("calm", 20.0));
-        assert!(known_headroom(&busy).is_some_and(|h| h.cpus < 2.0), "{:?}", known_headroom(&busy));
-        let cand = |a: &AgentLive| V1Candidate { name: "", slots: 4, headroom: known_headroom(a), full: fullness_of(a, &asked) };
-        let only_busy = v1_best([V1Candidate { name: "busy", ..cand(&busy) }], &asked, 0.85);
-        assert_eq!(only_busy, None, "past the target by its last sample, however old: the job waits");
-        let both = v1_best([V1Candidate { name: "busy", ..cand(&busy) }, V1Candidate { name: "calm", ..cand(&calm) }], &asked, 0.85);
-        assert_eq!(both, Some("calm"));
-        // Never sampled: as before samples were, within the target, after every runner that has.
-        let quiet = live_runner("quiet", "linux", "x86_64");
-        assert_eq!(v1_best([V1Candidate { name: "quiet", ..cand(&quiet) }], &asked, 0.85), Some("quiet"));
-    }
-
-    /// The scheduler's headroom (W05, step 3): a CI leg, a v1 job and a command weigh one runner's
-    /// sample alike (the engine through its load balancer's rank, docs/lb.md "The CI engine"). On
-    /// one fleet (a at 80% of its CPUs, b at 30%, c at 10% with its disk under pressure), asking 4
-    /// CPUs and 2 GiB: a would pass the target use, c's stalls count against it, and the engine,
-    /// the v1 dispatcher and kiln run's ranking all pick b.
-    #[test]
-    fn one_headroom_rule_places_a_leg_a_v1_job_and_a_command_alike() -> anyhow::Result<()> {
+    fn one_headroom_rule_places_a_leg_and_a_command_alike() -> anyhow::Result<()> {
         use kiln_ci::sched::routing::{LegRoute, RunnerView};
-        use kiln_ci::sched::state::{Command, Config, Headroom, Input, LegIn, Resources, RunnerIn, Sample, Scheduler};
+        use kiln_ci::sched::state::{Command, Config, Input, LegIn, Resources, RunnerIn, Sample, Scheduler};
         const GIB: u64 = 1 << 30;
         let fleet = [("a", 0.8, 0.0), ("b", 0.3, 0.0), ("c", 0.1, 60.0)];
         let sample = |busy: f64, io: f64| Sample { cpus: 32, busy, load1: 0.0, mem_total: 64 * GIB, mem_used: 16 * GIB, io_full: Some(io), mem_full: None };
@@ -8534,8 +7583,6 @@ pub(crate) mod tests {
             Command::Assign { runner, .. } => Some(runner.clone()),
             _ => None,
         });
-        // The v1 dispatcher.
-        let by_v1 = v1_best(fleet.iter().map(|(name, busy, io)| V1Candidate { name, slots: 4, headroom: Some(Headroom::of(&sample(*busy, *io))), full: None }), &asked, 0.85);
         // kiln run.
         let info: Vec<crate::reach::directory::RunnerInfo> = fleet
             .iter()
@@ -8555,86 +7602,8 @@ pub(crate) mod tests {
             .collect();
         let (ranked, _) = crate::reach::directory::rank(&info, &crate::reach::directory::Want::parse("cpus=4,mem=2g")?, "elsewhere");
         let by_run = ranked.first().map(|c| c.runner.name.clone());
-        assert_eq!((by_engine.as_deref(), by_v1, by_run.as_deref()), (Some("b"), Some("b"), Some("b")), "{c:?} {ranked:?}");
+        assert_eq!((by_engine.as_deref(), by_run.as_deref()), (Some("b"), Some("b")), "{c:?} {ranked:?}");
         Ok(())
-    }
-
-    /// W05-R03: `[ci.scheduler] headroom = false` places by room alone everywhere, so a runner's live sample saying it's
-    /// loaded past twice its cores holds back no v1 job then: kiln's integration tests turn headroom off, their runners
-    /// sharing the machine running the tests, whose load isn't theirs (W05-AC12's job waited out its 300 s for it). With
-    /// headroom on, that runner takes none, as before.
-    #[test]
-    fn w05_r03_with_headroom_off_a_runners_load_holds_no_v1_job() -> anyhow::Result<()> {
-        use crate::store::{Repo, Run};
-        crate::rt::block_on(async {
-            let mut picked = Vec::new();
-            for headroom in [true, false] {
-                let hub = scratch_hub_with(|c| c.ci.scheduler.headroom = headroom).await?;
-                let repo = hub
-                    .store
-                    .upsert_repo(Repo { id: "r1".into(), name: "acme/x".into(), clone_url: "https://example/x".into(), branches: vec![], poll_seconds: 60, enabled: true, created_at: 0, last_polled_at: None, last_error: None, mode: "upstream".into(), default_branch: None, mirror: None })
-                    .await?;
-                let planned = crate::pipeline::plan(&crate::pipeline::parse("name: ci\njobs:\n  fails:\n    runs-on: [shared]\n    steps: [{run: x}]\n")?, &Context::default())?;
-                let run = Run { id: "run1".into(), repo_id: repo.id.clone(), repo_name: repo.name.clone(), number: 0, pipeline: "ci".into(), event: "push".into(), branch: "main".into(), sha: "abc".into(), message: String::new(), author: String::new(), status: Status::Queued, created_at: 0, started_at: None, finished_at: None, error: None, concurrency_group: None };
-                hub.store.create_run(run, planned).await?;
-                let job = hub.store.scheduling(10).await?.queued.into_iter().next().ok_or_else(|| anyhow::anyhow!("no job queued"))?;
-                // The one runner its labels fit, built, idle, its sample (fresh) loaded past twice its cores.
-                let mut runner = live_runner("box", "linux", "x86_64");
-                runner.labels = vec!["shared".into()];
-                runner.sample = Some(HostSample { ts_ms: crate::util::now_ms(), cpu_pct: 100.0, cpus: 4, load1: 9.0, mem_total: 64 << 30, mem_used: 16 << 30, ..HostSample::default() });
-                anyhow::ensure!(known_headroom(&runner).is_some_and(|h| !h.within(&kiln_ci::sched::state::Resources::default(), 0.85)), "past the target use by its sample");
-                hub.put_agent(runner);
-                let hello = Hello { protocol: proto::VERSION, name: "box".into(), labels: vec!["shared".into()], slots: 1, hostname: "box".into(), os: "linux".into(), arch: "x86_64".into(), version: "test".into(), ephemeral: false, dedicated_job: None, running: Vec::new(), terminal: true };
-                let now = crate::util::now_unix();
-                hub.instances.update(|i| {
-                    i.join(1, "box", hello.clone(), now);
-                    i.set_build(1, "test".into(), 0);
-                });
-                anyhow::ensure!(hub.runner_built("box"), "built");
-                picked.push(hub.pick_agent(&job));
-            }
-            anyhow::ensure!(picked == [None, Some("box".to_owned())], "with headroom on, then off: {picked:?}");
-            Ok(())
-        })
-    }
-
-    /// The DB query audit (2026-11-06): the scheduler's timeout check acts on the jobs past their limit
-    /// alone: a cancel to the runner of each (its time paused left out), then, a minute on without its
-    /// runner's word, the job ended as timed out, saying its limit.
-    #[test]
-    fn dbq_r4_the_timeout_check_acts_on_the_jobs_past_their_limit() -> anyhow::Result<()> {
-        crate::rt::block_on(async {
-            let hub = scratch_hub().await?;
-            let now = crate::util::now_unix();
-            hub.store
-                .call(move |c| {
-                    c.execute_batch(
-                        "INSERT INTO repos (id, name, clone_url, created_at) VALUES ('r1', 'acme/x', '', 0);
-                         INSERT INTO runs (id, repo_id, number, pipeline, event, branch, sha, status, created_at) VALUES ('run1', 'r1', 1, 'ci', 'push', 'main', 'abc', 'running', 0);",
-                    )?;
-                    for (id, agent, started, paused_ms) in [("over", "ag-a", now - 200, 0), ("paused", "ag-a", now - 200, 100_000), ("within", "ag-b", now - 30, 0)] {
-                        c.execute(
-                            "INSERT INTO jobs (id, run_id, key, display, status, labels, needs, spec, agent, started_at, paused_ms) VALUES (?1, 'run1', ?1, ?1, 'running', '[]', '[]', '{\"timeout_minutes\":2}', ?2, ?3, ?4)",
-                            rusqlite::params![id, agent, started, paused_ms],
-                        )?;
-                    }
-                    Ok(())
-                })
-                .await?;
-            hub.check_timeouts().await?;
-            let sent: Vec<String> = hub.cancel_sent.load().keys().cloned().collect();
-            anyhow::ensure!(sent == ["over"], "a cancel for the one past its limit alone: {sent:?}");
-            let long_ago = Instant::now().checked_sub(Duration::from_secs(61)).ok_or_else(|| anyhow::anyhow!("no minute before now"))?;
-            hub.cancel_sent.update(|c| c.insert("over".into(), long_ago));
-            hub.check_timeouts().await?;
-            let over = hub.store.job("over".into()).await?.ok_or_else(|| anyhow::anyhow!("over is gone"))?;
-            anyhow::ensure!(over.status == Status::TimedOut && over.error.as_deref() == Some("exceeded 2 min"), "{:?} {:?}", over.status, over.error);
-            anyhow::ensure!(hub.cancel_sent.load().is_empty(), "settled");
-            for id in ["paused", "within"] {
-                anyhow::ensure!(hub.store.job(id.into()).await?.is_some_and(|j| j.status == Status::Running), "{id} runs on");
-            }
-            Ok(())
-        })
     }
 
     /// docs/resilience.md R5, through the hub: a herd of 50 runners reconnecting at once, the server having learned
@@ -8957,40 +7926,9 @@ pub(crate) mod tests {
                 );
             }
 
-            // 2. Both older runners run CI v1 jobs (pick_agent + fast_member) and CI v2 placement
-            //    with full RunnerIn.slots (never zeroed to 0 by a retired skew gate).
-            for (idx, (name, label)) in [("old", "old-only"), ("behind200", "behind200-only")].into_iter().enumerate() {
-                let planned = crate::pipeline::plan(&crate::pipeline::parse(&format!("name: ci\njobs:\n  only:\n    runs-on: [{label}]\n    steps: [{{run: echo ok}}]\n"))?, &crate::pipeline::Context::default())?;
-                let run = crate::store::Run {
-                    id: format!("run-{name}"),
-                    repo_id: "release-repo".into(),
-                    repo_name: hub.cfg.updates.release_repo.clone(),
-                    number: i64::try_from(idx + 1).unwrap_or(1),
-                    pipeline: "ci".into(),
-                    event: "push".into(),
-                    branch: "main".into(),
-                    sha: history.head.clone(),
-                    message: String::new(),
-                    author: String::new(),
-                    status: Status::Queued,
-                    created_at: 0,
-                    started_at: None,
-                    finished_at: None,
-                    error: None,
-                    concurrency_group: None,
-                };
-                hub.store.create_run(run, planned).await?;
-                let job = hub
-                    .store
-                    .scheduling(10)
-                    .await?
-                    .queued
-                    .into_iter()
-                    .find(|j| j.run_id == format!("run-{name}"))
-                    .ok_or_else(|| anyhow::anyhow!("queued job missing for {name}"))?;
-                let live = hub.agents.load().get(name).cloned().ok_or_else(|| anyhow::anyhow!("{name} runner missing"))?;
-                anyhow::ensure!(hub.pick_agent(&job).as_deref() == Some(name), "pick_agent must select {name}");
-                anyhow::ensure!(hub.fast_member(&job, &live), "fast_member must include {name}");
+            // 2. Both older runners run unified CI placement with full RunnerIn.slots (never zeroed
+            //    to 0 by a retired skew gate).
+            for (name, label) in [("old", "old-only"), ("behind200", "behind200-only")] {
                 crate::ci::dispatch::probe_runner_slots_and_placement(&hub, name, label, 2).await?;
             }
 
@@ -9114,13 +8052,12 @@ pub(crate) mod tests {
         })
     }
 
-    /// RT-Fix-2 (#10a, #10c, #10d):
+    /// RT-Fix-2 (#10a, #10c):
     /// 1. `Hub::agent_lost` clears stale headroom pressure so a restarted runner isn't stuck alarmed.
-    /// 2. Redirecting a pressured `pick_agent` OR `fast_chosen` (auction) job reserves `redir.peer`
-    ///    in `self.legs` so subsequent jobs in the same sweep see reduced room and spread across calm peers.
+    /// 2. `Hub::redirect_same_platform_peer` redirects away from an alarmed runner to the calmest
+    ///    same-OS/same-arch peer with headroom, never cross-platform.
     #[test]
-    fn rt2_headroom_clear_on_disconnect_and_redirect_reserves_legs_for_pick_and_auction() -> anyhow::Result<()> {
-        use crate::store::{Repo, Run};
+    fn rt2_headroom_clear_on_disconnect_and_same_platform_redirect() -> anyhow::Result<()> {
         crate::rt::block_on(async {
             let hub = scratch_hub().await?;
             // 1. Disconnect pressure clear.
@@ -9131,80 +8068,22 @@ pub(crate) mod tests {
             assert!(!hub.headrooms.pressure("box-drop").alarmed, "agent_lost must clear stale alarmed pressure");
             assert_eq!(hub.headrooms.pressure("box-drop").pressure_pm, 0);
 
-            // 2. Three same-platform Linux/x86_64 runners with FastWord room in `self.legs`:
-            //    `hot` has 8 CPUs (most room in legs, so legs picks it first) BUT is headroom-alarmed.
-            //    `calm1` has 4 CPUs (4000m), `calm2` has 3 CPUs (3000m).
-            //    Jobs each request 4 CPUs (`cpus: 4`):
-            //    - Job 1 redirects from `hot` -> `calm1` AND reserves 4000m on `calm1` in `self.legs`.
-            //    - Job 2 (in the SAME sweep, before `calm1` sends a new FastWord!) must see `calm1`
-            //      reduced to 0m in `self.legs` and therefore redirect from `hot` -> `calm2` (Wait:
-            //      3000m < 4000m, so give `calm2` 3500m and jobs request 2 CPUs so job 1 takes 2000m
-            //      from `calm1` leaving 2000m < `calm2`'s 3000m -> job 2 MUST go to `calm2`!).
-            let now = crate::util::now_unix();
-            for (pid, name, cpus) in [(10, "hot", 8u64), (11, "calm1", 4u64), (12, "calm2", 3u64)] {
-                let mut r = live_runner(name, "linux", "x86_64");
-                r.labels = vec!["pool".into()];
-                r.slots = 4;
+            // 2. Same-platform redirect picks calm1 (4 CPUs free) over calm2 (3 CPUs free) and never mac.
+            join_runner(&hub, 10, "hot", proto::CAP_HEADROOM);
+            for (name, os, arch, cpus) in [("hot", "linux", "x86_64", 8u32), ("calm1", "linux", "x86_64", 4), ("calm2", "linux", "x86_64", 3), ("mac", "macos", "aarch64", 16)] {
+                let mut r = live_runner(name, os, arch);
                 r.facts = Some(Box::new(kiln_ci::facts::RunnerFacts {
-                    os: "linux".into(),
-                    arch: "x86_64".into(),
-                    cpu: kiln_ci::facts::Cpu { cores: cpus as u32, threads: cpus as u32, ..Default::default() },
+                    os: os.into(),
+                    arch: arch.into(),
+                    cpu: kiln_ci::facts::Cpu { cores: cpus, threads: cpus, ..Default::default() },
                     mem: kiln_ci::facts::Mem { total: 32 << 30, ..Default::default() },
                     ..Default::default()
                 }));
                 hub.put_agent(r);
-                let hello = Hello { protocol: proto::VERSION, name: name.into(), labels: vec!["pool".into()], slots: 4, hostname: name.into(), os: "linux".into(), arch: "x86_64".into(), version: "test".into(), ephemeral: false, dedicated_job: None, running: Vec::new(), terminal: true };
-                hub.instances.update(|i| {
-                    i.join(pid, name, hello.clone(), now);
-                    i.set_build(pid, "test".into(), 0);
-                    i.set_wide(pid, proto::CAP_HEADROOM);
-                });
-                let fw = kiln_ci::place::msg::FastWord {
-                    epoch: 1,
-                    room: [cpus * 1_000, 32 << 30, 0, 0],
-                    whole: true,
-                    budget: [cpus * 1_000, 32 << 30, 0, 0],
-                    ..Default::default()
-                };
-                hub.legs.lock().hint(name, &fw);
             }
             crate::headroom::control::on_status(&hub, 10, "hot", r#"{"active_alarmed":true,"cpu_budget":1.0,"wanted_cpu":8.0}"#.into());
-
-            let repo = hub
-                .store
-                .upsert_repo(Repo { id: "r-redir".into(), name: "acme/redir".into(), clone_url: "https://example/r".into(), branches: vec![], poll_seconds: 60, enabled: true, created_at: 0, last_polled_at: None, last_error: None, mode: "upstream".into(), default_branch: None, mirror: None })
-                .await?;
-            let yaml = "name: ci\njobs:\n  j1:\n    runs-on: [pool]\n    resources: { cpu: '2' }\n    steps: [{run: a}]\n  j2:\n    runs-on: [pool]\n    resources: { cpu: '2' }\n    steps: [{run: b}]\n  j3:\n    runs-on: [pool]\n    resources: { cpu: '2' }\n    steps: [{run: c}]\n";
-            let planned = crate::pipeline::plan(&crate::pipeline::parse(yaml)?, &Context::default())?;
-            let run = Run { id: "run-redir".into(), repo_id: repo.id.clone(), repo_name: repo.name.clone(), number: 0, pipeline: "ci".into(), event: "push".into(), branch: "main".into(), sha: "abc".into(), message: String::new(), author: String::new(), status: Status::Queued, created_at: 0, started_at: None, finished_at: None, error: None, concurrency_group: None };
-            hub.store.create_run(run, planned).await?;
-            let queued = hub.store.scheduling(10).await?.queued;
-            anyhow::ensure!(queued.len() == 3, "expected 3 queued jobs");
-            let j1 = queued.first().ok_or_else(|| anyhow::anyhow!("missing j1"))?;
-            let j2 = queued.get(1).ok_or_else(|| anyhow::anyhow!("missing j2"))?;
-            let j3 = queued.get(2).ok_or_else(|| anyhow::anyhow!("missing j3"))?;
-
-            // Job 1 via `pick_agent`: redirects `hot` -> `calm1` (4000m > 3000m) and reserves 2000m on `calm1` (leaving 2000m).
-            let p1 = hub.pick_agent(j1);
-            assert_eq!(p1.as_deref(), Some("calm1"), "j1 must redirect away from hot to calm1 (4000m)");
-
-            // Job 2 via `pick_agent` in the SAME sweep: `calm1` now has 2000m left while `calm2` has 3000m -> MUST pick `calm2` (not pile onto `calm1`!).
-            let p2 = hub.pick_agent(j2);
-            assert_eq!(p2.as_deref(), Some("calm2"), "j2 must see calm1's legs reservation and redirect to calm2 (3000m > 2000m)");
-
-            // Job 3 via `fast_chosen` (auction path) handed a pre-picked `hot` handle: MUST ALSO redirect away from alarmed `hot`!
-            let (key, need) = fast_kind(j3).ok_or_else(|| anyhow::anyhow!("fast_kind j3"))?;
-            let g = hub.agents.load();
-            let (picked_name, handle) = hub
-                .legs
-                .lock()
-                .pick(key, need, &g, |a: &AgentLive| a.name.as_str(), |a: &AgentLive| a.name == "hot")
-                .ok_or_else(|| anyhow::anyhow!("pick hot for auction test"))?;
-            drop(g);
-            assert_eq!(picked_name, "hot");
-            let p3 = hub.fast_chosen(j3, picked_name, handle);
-            assert_eq!(p3.as_deref(), Some("calm1"), "auction fast_chosen must redirect away from alarmed hot to remaining calm peer");
-
+            let redir = hub.redirect_same_platform_peer("hot", 2_000, 0).ok_or_else(|| anyhow::anyhow!("expected redirect"))?;
+            assert_eq!(redir.peer, "calm1");
             hub.shutdown.cancel();
             Ok(())
         })

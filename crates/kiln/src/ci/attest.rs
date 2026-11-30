@@ -483,9 +483,9 @@ pub async fn provenance_of(hub: &Hub, digest: &str, req: &Requirement) -> anyhow
             why.push(format!("#{id}: about something else"));
         } else if by != builder {
             why.push(format!("#{id}: built by {by}, not {builder}"));
-        } else if !req.workflows.is_empty() && !req.workflows.iter().any(|w| crate::pipeline::glob_match(w, path)) {
+        } else if !req.workflows.is_empty() && !req.workflows.iter().any(|w| crate::ci::resources::glob_match(w, path)) {
             why.push(format!("#{id}: from {path}, not {}", req.workflows.join(", ")));
-        } else if !req.branches.is_empty() && !req.branches.iter().any(|g| crate::pipeline::glob_match(g, branch)) {
+        } else if !req.branches.is_empty() && !req.branches.iter().any(|g| crate::ci::resources::glob_match(g, branch)) {
             why.push(format!("#{id}: from {git_ref}, not {}", req.branches.join(", ")));
         } else {
             return Ok(Provenanced::Verified(id));

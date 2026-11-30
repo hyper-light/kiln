@@ -379,7 +379,7 @@ impl Collector<'_> {
         if depth == 0 { self.root_name = model.name.clone().unwrap_or_default(); }
         let context = self.context(tree, path, inherited).await?;
         let (mut roots, mut called) = (BTreeSet::new(), BTreeSet::new());
-        let defaults = model.jobs.iter().map(|j| (j.id.clone(), crate::pipeline::toolchain_image(j.kiln.toolchain.as_deref()).to_owned())).collect();
+        let defaults = model.jobs.iter().map(|j| (j.id.clone(), crate::ci::resources::toolchain_image(j.kiln.toolchain.as_deref()).to_owned())).collect();
         let settings = kiln_ci::plan::Settings { default_runs_on: vec!["k8s".into()], ..Default::default() };
         let route = regenerate::ImageContext { repo: &self.caller.name, workflow: &self.root_name, job_prefix: prefix };
         for image in regenerate::images(&model, route, &self.rules, &self.pools, &defaults, &settings).map_err(|ds| diagnostics(path, ds))? { roots.insert(self.image(&image, &context).await?); }

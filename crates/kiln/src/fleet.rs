@@ -1647,7 +1647,6 @@ mod tests {
             refused: None,
             terminal: true,
             outpost: false,
-            dedicated_job: None,
             exclusive: false,
             held: Vec::new(),
             lost_at: None,

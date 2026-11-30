@@ -18,7 +18,7 @@ use serde_json::{Value, json};
 use super::Fail;
 use crate::http::server::{self as srv, Response};
 use crate::hub::Hub;
-use crate::store::{JobRetry, Status};
+use crate::store::Status;
 
 fn internal(e: anyhow::Error) -> Fail {
     (StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}"))
@@ -36,26 +36,22 @@ fn conflict(m: impl Into<String>) -> Fail {
 struct Job {
     run: String,
     key: String,
-    /// Its workflow job, for a leg of the engine's; `None` for a `.kiln/` pipeline's job.
+    /// Its workflow job, for a leg of the engine's; `None` for a historical v1 row.
     job: Option<String>,
     status: Status,
     /// The runner its last attempt ran on, if one did.
     agent: Option<String>,
     executor: Option<String>,
-    /// A pipeline job's `runs-on`.
-    labels: Vec<String>,
-    /// A pipeline job's `requires`, which v1 places it by too (W05-R22).
-    requires: Vec<String>,
     /// Its run has finished.
     run_done: bool,
-    /// It's of its run's latest attempt (a pipeline's job always is).
+    /// It's of its run's latest attempt.
     latest: bool,
     /// What ran it: `kiln`, or another CI provider (W23).
     provider: String,
 }
 
 impl Job {
-    /// `ci` (the engine's leg), `pipeline` (v1), or the provider that ran it.
+    /// `ci` (the engine's leg), `pipeline` (retired historical v1 row), or the provider that ran it.
     fn kind(&self) -> &str {
         if self.provider != super::providers::KILN {
             &self.provider
@@ -68,7 +64,7 @@ impl Job {
 
     /// Whether kiln picks its runner: a runner can be named for it, or avoided.
     fn placeable(&self) -> bool {
-        matches!(self.kind(), "ci" | "pipeline")
+        self.kind() == "ci"
     }
 
     /// It ran in a Kubernetes pod made for it, as each of its attempts does: avoiding that one
@@ -79,33 +75,29 @@ impl Job {
 }
 
 async fn job_of(hub: &Hub, id: &str) -> Result<Job, Fail> {
-    type Row = (String, String, Option<String>, String, Option<String>, Option<String>, String, i64, String, i64, String, Option<String>);
+    type Row = (String, String, Option<String>, String, Option<String>, Option<String>, i64, String, i64, String);
     let key = id.to_owned();
     let row: Option<Row> = hub
         .store
         .call(move |c| {
             Ok(c.query_row(
-                "SELECT j.run_id, j.key, j.job_id, j.status, j.agent, j.executor, j.labels, j.run_attempt, r.status, r.attempt, r.provider, j.spec FROM jobs j JOIN runs r ON r.id = j.run_id WHERE j.id = ?1",
+                "SELECT j.run_id, j.key, j.job_id, j.status, j.agent, j.executor, j.run_attempt, r.status, r.attempt, r.provider FROM jobs j JOIN runs r ON r.id = j.run_id WHERE j.id = ?1",
                 [&key],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?, r.get(10)?, r.get(11)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?)),
             )
             .optional()?)
         })
         .await
         .map_err(internal)?;
-    let Some((run, key, job, status, agent, executor, labels, leg_attempt, run_status, run_attempt, provider, spec)) = row else { return Err((StatusCode::NOT_FOUND, "no such job".into())) };
+    let Some((run, key, job, status, agent, executor, leg_attempt, run_status, run_attempt, provider)) = row else { return Err((StatusCode::NOT_FOUND, "no such job".into())) };
     let latest = job.is_none() || leg_attempt == run_attempt;
-    let requires = spec.and_then(|s| serde_json::from_str::<Value>(&s).ok()).and_then(|v| v.get("requires").cloned()).and_then(|r| serde_json::from_value(r).ok()).unwrap_or_default();
     Ok(Job {
         run,
         key,
         job,
         status: Status::parse(&status),
-        // A pipeline's job skipped by its `if:` was claimed by no runner (`-`).
         agent: agent.filter(|a| !a.is_empty() && a != "-"),
         executor,
-        labels: serde_json::from_str(&labels).unwrap_or_default(),
-        requires,
         run_done: Status::parse(&run_status).is_terminal(),
         latest,
         provider,
@@ -118,7 +110,7 @@ fn why_not(hub: &Hub, j: &Job) -> Option<String> {
         return Some(format!("it hasn't finished: it's {}", j.status.as_str()));
     }
     match j.kind() {
-        "pipeline" if j.status == Status::Skipped => Some("it was skipped: retry the job it needs, or the run".into()),
+        "pipeline" => Some("legacy CI v1 runs are retired".into()),
         "ci" if !hub.ci.enabled() => Some("the CI engine is off ([ci] enabled)".into()),
         "ci" if !j.latest => Some("it's of an earlier attempt of its run: retry it in the latest".into()),
         "ci" if !j.run_done => Some("its run is still in progress: cancel it or wait for it to finish".into()),
@@ -136,15 +128,13 @@ struct Candidate {
     why: Vec<String>,
 }
 
-/// The runners of their own (no pod made for one job, no outpost, which takes none) a job could
-/// run on again, each with why it can't when it can't: a pipeline's job as v1 places it (its
-/// labels and `requires`), a leg as routing decides (its requirements, rules and capabilities,
-/// W05-R20). Those able first.
+/// The runners of their own (no pod made for one job, no outpost, which takes none) a leg could
+/// run on again, each with why it can't when it can't, as routing decides (its requirements,
+/// rules and capabilities, W05-R20). Those able first.
 async fn candidates(hub: &Hub, id: &str, j: &Job) -> Result<Vec<Candidate>, Fail> {
     let agents: Vec<crate::hub::AgentLive> = hub.agents.load().values().filter(|a| !a.ephemeral && !a.outpost).map(|a| crate::hub::AgentLive::clone(a)).collect();
     let candidate = |a: &crate::hub::AgentLive, why: Vec<String>| Candidate { name: a.name.clone(), connected: a.connected, draining: a.draining, busy: a.busy, slots: a.slots, why };
     let mut out: Vec<Candidate> = match j.kind() {
-        "pipeline" => agents.iter().map(|a| candidate(a, crate::hub::cannot_take(&j.labels, &j.requires, a))).collect(),
         "ci" => {
             let route = super::dispatch::stored_route(hub, id).await.map_err(internal)?.ok_or_else(|| conflict("the leg's routing isn't kept"))?;
             let explained = super::routing::route_now(hub, route).await.ok_or_else(|| (StatusCode::GATEWAY_TIMEOUT, "the dispatcher didn't answer".to_owned()))?;
@@ -295,26 +285,7 @@ pub async fn retry_set(hub: &Hub, run: &str, ids: &[String], by: &str) -> Result
             _ => Err((StatusCode::GATEWAY_TIMEOUT, "the dispatcher didn't answer".to_owned())),
         };
     }
-    let out = hub.store.retry_jobs(run.to_owned(), ids.to_vec()).await.map_err(internal)?;
-    let mut each = Vec::new();
-    for (id, r) in &out {
-        match r {
-            JobRetry::Again { attempt, waiting, .. } => {
-                mark(hub, id, &format!("retried by {by}: its next attempt follows")).await;
-                for w in waiting {
-                    mark(hub, w, "run again with a job it needs: its next attempt follows").await;
-                    hub.emit_job(w).await;
-                }
-                hub.emit_job(id).await;
-                each.push(json!({ "job": id, "again": true, "attempt": attempt, "waiting": waiting }));
-            }
-            JobRetry::NoSuchJob => each.push(json!({ "job": id, "again": false, "why": "not a job of this run" })),
-            JobRetry::Refused(why) => each.push(json!({ "job": id, "again": false, "why": why })),
-        }
-    }
-    hub.emit_run(run).await;
-    hub.wake.notify();
-    hub.store.audit(by.to_owned(), "runs.retry_jobs".into(), format!("{run}: {}", ids.join(", "))).await;
+    let each: Vec<Value> = ids.iter().map(|id| json!({ "job": id, "again": false, "why": "legacy CI v1 runs are retired" })).collect();
     Ok(json!({ "kind": "pipeline", "run": run, "jobs": each }))
 }
 
@@ -375,25 +346,9 @@ pub async fn retry(hub: &Hub, id: &str, body: &Value, by: &str) -> Result<Respon
         return Err(conflict(why));
     }
     let placement = placement_of(hub, id, &j, body).await?;
-    let (said, shown) = (said(placement.as_ref(), str::to_owned), said(placement.as_ref(), |r| hub.shown(r)));
+    let said = said(placement.as_ref(), str::to_owned);
     match j.kind() {
-        "pipeline" => match hub.store.retry_job(id.to_owned(), placement.clone()).await.map_err(internal)? {
-            JobRetry::NoSuchJob => Err((StatusCode::NOT_FOUND, "no such job".into())),
-            JobRetry::Refused(why) => Err(conflict(why)),
-            JobRetry::Again { run, attempt, waiting } => {
-                mark(hub, id, &format!("retried by {by}{shown}: its next attempt follows")).await;
-                for w in &waiting {
-                    mark(hub, w, &format!("run again with {}'s retry: its next attempt follows", j.key)).await;
-                }
-                for w in std::iter::once(id).chain(waiting.iter().map(String::as_str)) {
-                    hub.emit_job(w).await;
-                }
-                hub.emit_run(&run).await;
-                hub.wake.notify();
-                hub.store.audit(by.to_owned(), "ci.legs.retry".into(), format!("{id}{said}")).await;
-                Ok(srv::json(StatusCode::CREATED, &json!({ "kind": "pipeline", "run": run, "job": id, "attempt": attempt, "waiting": waiting, "placement": placement })))
-            }
-        },
+        "pipeline" => Err(conflict("legacy CI v1 runs are retired")),
         "ci" => {
             let mode = super::dispatch::RerunMode::Leg { job: j.job.clone().unwrap_or_default(), key: j.key.clone() };
             let placed: HashMap<String, Placement> = placement.clone().map(|p| (j.key.clone(), p)).into_iter().collect();

@@ -4753,42 +4753,102 @@ mod tests {
     fn w26_r21_r22_one_endpoint_acts_on_a_commits_jobs_across_its_runs() -> anyhow::Result<()> {
         within(async {
             let hub = crate::hub::tests::scratch_hub_with(|_| {}).await?;
+            crate::ci::dispatch::spawn(std::sync::Arc::clone(&hub));
+            struct Stop(std::sync::Arc<crate::hub::Hub>);
+            impl Drop for Stop {
+                fn drop(&mut self) {
+                    self.0.shutdown.cancel();
+                }
+            }
+            let _stop = Stop(std::sync::Arc::clone(&hub));
             let repo = hub
                 .store
-                .upsert_repo(crate::store::Repo { id: "r-two".into(), name: "acme/two".into(), clone_url: "https://example/two".into(), branches: vec![], poll_seconds: 60, enabled: true, created_at: 0, last_polled_at: None, last_error: None, mode: "upstream".into(), default_branch: None, mirror: None })
+                .upsert_repo(crate::store::Repo {
+                    id: "r-two".into(),
+                    name: "acme/two".into(),
+                    clone_url: String::new(),
+                    branches: vec!["main".into()],
+                    poll_seconds: 0,
+                    enabled: true,
+                    created_at: 0,
+                    last_polled_at: None,
+                    last_error: None,
+                    mode: "native".into(),
+                    default_branch: Some("main".into()),
+                    mirror: None,
+                })
                 .await?;
-            let sha = "abcabcabcabcabcabcabcabcabcabcabcabcabca";
-            // Two v1 runs of the commit: ci (a fails, b needs it) and lint (c runs on ag1, d waits).
-            let mut ids: HashMap<String, String> = HashMap::new();
-            for (n, (id, yaml)) in [("r1", "name: ci\njobs:\n  a: {steps: [{run: x}]}\n  b: {needs: [a], steps: [{run: y}]}\n"), ("r2", "name: lint\njobs:\n  c: {steps: [{run: z}]}\n  d: {steps: [{run: w}]}\n")].into_iter().enumerate() {
-                let p = crate::pipeline::parse(yaml)?;
-                let planned = crate::pipeline::plan(&p, &crate::pipeline::Context::default())?;
-                let run = crate::store::Run {
-                    id: id.into(),
-                    repo_id: repo.id.clone(),
-                    repo_name: repo.name.clone(),
-                    number: i64::try_from(n)? + 1,
-                    pipeline: p.name.clone(),
-                    event: "push".into(),
-                    branch: "main".into(),
-                    sha: sha.into(),
-                    message: "two runs".into(),
-                    author: "ada".into(),
-                    status: crate::store::Status::Queued,
-                    created_at: NOW_S,
-                    started_at: None,
-                    finished_at: None,
-                    error: None,
-                    concurrency_group: None,
-                };
-                hub.store.create_run(run, planned).await?;
-                ids.extend(hub.store.jobs(id.into(), false).await?.into_iter().map(|j| (j.key, j.id)));
+            let native = crate::ci::hosting::native_path(&hub, &repo).ok_or_else(|| anyhow::anyhow!("not native"))?;
+            let native_s = native.to_string_lossy().into_owned();
+            let timeout = crate::gitops::LS_REMOTE_TIMEOUT;
+            crate::gitops::run_git(&hub, &["init", "--quiet", "--bare", "--initial-branch=main", &native_s], timeout).await?;
+            let out = crate::gitops::run_git(&hub, &["-C", &native_s, "-c", "user.name=ada", "-c", "user.email=ada@example.com", "commit-tree", "4b825dc642cb6eb9a060e54bf8d69288fbee4904", "-m", "two runs"], timeout).await?;
+            let sha = String::from_utf8_lossy(&out).trim().to_owned();
+            crate::gitops::run_git(&hub, &["-C", &native_s, "update-ref", "refs/heads/main", &sha], timeout).await?;
+            let mirror = crate::gitops::mirror_path(&hub, &repo.name);
+            let mirror_s = mirror.to_string_lossy().into_owned();
+            crate::gitops::run_git(&hub, &["clone", "--bare", "--quiet", &native_s, &mirror_s], timeout).await?;
+            let mut ag1 = crate::hub::tests::live_runner("ag1", "linux", "x86_64");
+            ag1.labels = vec!["self-hosted".into(), "linux".into()];
+            ag1.slots = 2;
+            hub.put_agent(ag1);
+            let hello = crate::proto::Hello { protocol: crate::proto::VERSION, name: "ag1".into(), labels: vec!["self-hosted".into(), "linux".into()], slots: 2, hostname: "ag1".into(), os: "linux".into(), arch: "x86_64".into(), version: String::new(), ephemeral: false, dedicated_job: None, running: Vec::new(), terminal: false };
+            hub.instances.update(|i| {
+                i.join(1, "ag1", hello.clone(), 0);
+                i.set_wide(1, u64::from(crate::proto::CAP_CI2));
+            });
+            hub.ci.send(crate::ci::dispatch::Msg::RunnerUp { agent: "ag1".into(), running: Vec::new() });
+
+            let start = |path: &str, yaml: &str| {
+                let (hub, repo, sha, path, yaml) = (std::sync::Arc::clone(&hub), repo.clone(), sha.clone(), path.to_owned(), yaml.to_owned());
+                async move {
+                    let (wf, diags) = kiln_ci::wf::parse_workflow(&path, &yaml, kiln_ci::expr::Dialect::Gha);
+                    anyhow::ensure!(!diags.iter().any(kiln_ci::wf::Diag::is_error), "parse {path}: {diags:?}");
+                    let wf = wf.ok_or_else(|| anyhow::anyhow!("no workflow in {path}"))?;
+                    let (tx, rx) = crate::memory::queue::answer();
+                    let event = kiln_ci::trigger::Event { name: "push".into(), repo: repo.name.clone(), git_ref: "refs/heads/main".into(), sha, actor: "ada".into(), trusted: true, ..Default::default() };
+                    let loaded = crate::ci::load::Loaded { path, dialect: kiln_ci::expr::Dialect::Gha, runs: true, workflow: Some(wf), diagnostics: Vec::new(), program: None };
+                    crate::ci::events::start_given(&hub, &repo, &event, &loaded, ("two runs", "ada"), Value::Null, crate::ci::dispatch::Given { reply: Some(tx), ..Default::default() }).await?;
+                    let id = crate::rt::timeout(std::time::Duration::from_secs(30), rx.recv()).await??;
+                    anyhow::Ok(id)
+                }
+            };
+            // Two unified CI runs of the commit: ci (a fails, b needs it) and lint (c runs on ag1, d waits).
+            let r1 = start(".github/workflows/ci.yml", "name: ci\non: push\njobs:\n  a:\n    runs-on: [self-hosted]\n    steps:\n      - run: echo x\n  b:\n    needs: [a]\n    runs-on: [self-hosted]\n    steps:\n      - run: echo y\n").await?;
+            let until = std::time::Instant::now() + std::time::Duration::from_secs(30);
+            let a = loop {
+                if let Some(j) = hub.store.jobs(r1.clone(), false).await?.into_iter().find(|j| j.key == "a" && j.status == crate::store::Status::Running) {
+                    break j.id;
+                }
+                anyhow::ensure!(std::time::Instant::now() < until, "leg a never started");
+                crate::rt::sleep(std::time::Duration::from_millis(10)).await;
+            };
+            hub.ci.send(crate::ci::dispatch::Msg::Finished {
+                agent: "ag1".into(),
+                result: crate::proto::JobResult { job: a.clone(), status: crate::store::Status::Failed, exit_code: Some(1), error: None, peak_rss: None, cpu_seconds: None },
+                grant: None,
+            });
+            let until = std::time::Instant::now() + std::time::Duration::from_secs(30);
+            loop {
+                if hub.store.run(r1.clone()).await?.is_some_and(|r| r.status.is_terminal()) {
+                    break;
+                }
+                anyhow::ensure!(std::time::Instant::now() < until, "run r1 never finished");
+                crate::rt::sleep(std::time::Duration::from_millis(10)).await;
             }
-            let id = |k: &str| ids.get(k).cloned().unwrap_or_default();
-            let (a, b, c, d) = (id("a"), id("b"), id("c"), id("d"));
-            anyhow::ensure!(hub.store.claim_job(a.clone(), "ag1".into(), "baremetal".into()).await?);
-            hub.store.finish_job(a.clone(), crate::store::Status::Failed, Some(1), None, None, None).await?;
-            anyhow::ensure!(hub.store.claim_job(c.clone(), "ag1".into(), "baremetal".into()).await?);
+            let r2 = start(".github/workflows/lint.yml", "name: lint\non: push\njobs:\n  c:\n    runs-on: [self-hosted]\n    steps:\n      - run: echo z\n  d:\n    runs-on: [self-hosted, other]\n    steps:\n      - run: echo w\n").await?;
+            let until = std::time::Instant::now() + std::time::Duration::from_secs(30);
+            let (c, d) = loop {
+                let jobs = hub.store.jobs(r2.clone(), false).await?;
+                let jc = jobs.iter().find(|j| j.key == "c" && j.status == crate::store::Status::Running);
+                let jd = jobs.iter().find(|j| j.key == "d" && j.status == crate::store::Status::Queued);
+                if let (Some(jc), Some(jd)) = (jc, jd) {
+                    break (jc.id.clone(), jd.id.clone());
+                }
+                anyhow::ensure!(std::time::Instant::now() < until, "run r2 legs didn't settle: {jobs:?}");
+                crate::rt::sleep(std::time::Duration::from_millis(10)).await;
+            };
+
             let owner = crate::authz::Caller::owner();
             let act = |body: Value| {
                 let (hub, owner) = (std::sync::Arc::clone(&hub), owner.clone());
@@ -4813,13 +4873,13 @@ mod tests {
             anyhow::ensure!(each(&v).get(&c).is_some_and(|(done, why)| !done && why.contains("its runner ag1 can't freeze a job in place")), "{v}");
             // What the commit says each can do.
             let seen = vec![RunnerSeen { name: "ag1".into(), connected: true, ..RunnerSeen::default() }];
-            let detail = get_in(&hub.store, "acme/two", sha, None, seen, &[], NOW_S * 1000).await.map_err(|(_, m)| anyhow::anyhow!(m))?;
+            let detail = get_in(&hub.store, "acme/two", &sha, None, seen, &[], NOW_S * 1000).await.map_err(|(_, m)| anyhow::anyhow!(m))?;
             let job = |id: &str| detail.get("jobs").and_then(Value::as_array).and_then(|a| a.iter().find(|j| j.get("id").and_then(Value::as_str) == Some(id))).cloned().unwrap_or_default();
             let verbs = |j: &Value| j.get("verbs").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).map(str::to_owned).collect::<Vec<_>>()).unwrap_or_default();
             let (jd, jc, ja) = (job(&d), job(&c), job(&a));
             anyhow::ensure!(jd.get("paused_at").is_some() && verbs(&jd) == ["cancel", "resume"] && jd.pointer("/why_not/pause") == Some(&json!("it's paused")), "d: {jd}");
             anyhow::ensure!(verbs(&jc) == ["cancel"] && jc.pointer("/why_not/pause").and_then(Value::as_str).is_some_and(|w| w.contains("can't freeze")) && jc.get("runner") == Some(&json!("ag1")), "c: {jc}");
-            anyhow::ensure!(verbs(&ja) == ["retry"] && ja.get("pipeline") == Some(&json!("ci")) && ja.get("run") == Some(&json!("r1")), "a: {ja}");
+            anyhow::ensure!(verbs(&ja) == ["retry"] && ja.get("pipeline") == Some(&json!("ci")) && ja.get("run") == Some(&json!(r1)), "a: {ja}");
             // Resumed by name.
             let v = act(ask("resume", json!({ "jobs": [d] }))).await?;
             anyhow::ensure!(each(&v).get(&d) == Some(&(true, String::new())), "{v}");
@@ -4827,11 +4887,28 @@ mod tests {
             // Cancelled by a word: what runs, c; d waits on.
             let v = act(ask("cancel", json!({ "scope": "running" }))).await?;
             anyhow::ensure!(each(&v) == HashMap::from([(c.clone(), (true, String::new()))]), "{v}");
-            anyhow::ensure!(hub.store.job(c.clone()).await?.map(|j| j.status) == Some(crate::store::Status::Cancelled), "c stopped");
-            // Run again by a word: what failed, a, with b back to wait on it.
+            hub.ci.send(crate::ci::dispatch::Msg::Finished {
+                agent: "ag1".into(),
+                result: crate::proto::JobResult { job: c.clone(), status: crate::store::Status::Cancelled, exit_code: None, error: Some("cancelled".into()), peak_rss: None, cpu_seconds: None },
+                grant: None,
+            });
+            let until = std::time::Instant::now() + std::time::Duration::from_secs(30);
+            loop {
+                if hub.store.job(c.clone()).await?.map(|j| j.status) == Some(crate::store::Status::Cancelled) {
+                    break;
+                }
+                anyhow::ensure!(std::time::Instant::now() < until, "c did not reach cancelled");
+                crate::rt::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            // Run again by a word: what failed, a, starting attempt 2 where a runs and b waits on a's finish.
             let v = act(ask("retry", json!({ "scope": "failed" }))).await?;
             anyhow::ensure!(each(&v).get(&a).is_some_and(|(done, _)| *done) && each(&v).len() == 1, "{v}");
-            anyhow::ensure!(hub.store.job(b.clone()).await?.map(|j| j.status) == Some(crate::store::Status::Pending), "b waits on a again");
+            let r1_jobs = hub.store.jobs(r1.clone(), false).await?;
+            anyhow::ensure!(
+                r1_jobs.iter().any(|j| j.key == "a" && j.id != a && matches!(j.status, crate::store::Status::Queued | crate::store::Status::Running))
+                    && !r1_jobs.iter().any(|j| j.key == "b"),
+                "a runs in attempt 2 while b waits on a: {r1_jobs:?}"
+            );
             // Not the commit's, not a verb, not a scope, nothing named, no right, no commit.
             let v = act(ask("cancel", json!({ "jobs": ["nope"] }))).await?;
             anyhow::ensure!(each(&v).get("nope") == Some(&(false, "not a job of this commit".to_owned())), "{v}");
@@ -4852,45 +4929,46 @@ mod tests {
     fn w26_r29_rows_are_repositories_and_a_commit_says_when_and_where_it_ran() -> anyhow::Result<()> {
         within(async {
             let hub = crate::hub::tests::scratch_hub_with(|_| {}).await?;
-            let p = crate::pipeline::parse("name: ci\njobs:\n  a: {steps: [{run: x}]}\n  b: {steps: [{run: y}]}\n")?;
             let older = "1111111aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
             let other = "2222222bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
             let newer = "3333333ccccccccccccccccccccccccccccccccc";
-            let mut jobs: HashMap<String, Vec<String>> = HashMap::new();
             for (n, (repo_id, repo, sha)) in [("r-one", "acme/one", older), ("r-two", "acme/two", other), ("r-one", "acme/one", newer)].into_iter().enumerate() {
                 let r = hub
                     .store
                     .upsert_repo(crate::store::Repo { id: repo_id.into(), name: repo.into(), clone_url: format!("https://example/{repo}"), branches: vec![], poll_seconds: 60, enabled: true, created_at: 0, last_polled_at: None, last_error: None, mode: "upstream".into(), default_branch: None, mirror: None })
                     .await?;
-                let run = crate::store::Run {
-                    id: format!("run-{n}"),
-                    repo_id: r.id.clone(),
-                    repo_name: r.name.clone(),
-                    number: i64::try_from(n)? + 1,
-                    pipeline: p.name.clone(),
-                    event: "push".into(),
-                    branch: "main".into(),
-                    sha: sha.into(),
-                    message: format!("commit {n}"),
-                    author: "ada".into(),
-                    status: crate::store::Status::Queued,
-                    created_at: NOW_S + i64::try_from(n)?,
-                    started_at: None,
-                    finished_at: None,
-                    error: None,
-                    concurrency_group: None,
-                };
-                hub.store.create_run(run, crate::pipeline::plan(&p, &crate::pipeline::Context::default())?).await?;
-                jobs.insert(sha.into(), hub.store.jobs(format!("run-{n}"), false).await?.into_iter().map(|j| j.id).collect());
+                let rid = format!("run-{n}");
+                let r_repo = r.id.clone();
+                let r_sha = sha.to_owned();
+                let num = i64::try_from(n)? + 1;
+                let created = NOW_S + i64::try_from(n)?;
+                let msg = format!("commit {n}");
+                hub.store
+                    .call(move |c| {
+                        c.execute(
+                            "INSERT INTO runs (id, repo_id, number, pipeline, event, branch, sha, message, author, status, created_at) VALUES (?1, ?2, ?3, 'ci', 'push', 'main', ?4, ?5, 'ada', 'queued', ?6)",
+                            rusqlite::params![&rid, &r_repo, num, &r_sha, &msg, created],
+                        )?;
+                        let (ja, jb) = (format!("{rid}-a"), format!("{rid}-b"));
+                        c.execute(
+                            "INSERT INTO jobs (id, run_id, key, display, status, labels, needs, spec, job_id, run_attempt) VALUES (?1, ?2, 'a', 'a', 'queued', '[]', '[]', '{}', 'a', 1), (?3, ?2, 'b', 'b', 'queued', '[]', '[]', '{}', 'b', 1)",
+                            rusqlite::params![&ja, &rid, &jb],
+                        )?;
+                        Ok(())
+                    })
+                    .await?;
             }
-            let of = |sha: &str, i: usize| jobs.get(sha).and_then(|j| j.get(i)).cloned().unwrap_or_default();
-            // The newer commit: a on ag2, then b on ag1, both ended. The other repository's: a, still running.
-            for (job, agent) in [(of(newer, 0), "ag2"), (of(newer, 1), "ag1"), (of(other, 0), "ag1")] {
-                anyhow::ensure!(hub.store.claim_job(job, agent.into(), "baremetal".into()).await?, "claimed");
-            }
-            for job in [of(newer, 0), of(newer, 1)] {
-                hub.store.finish_job(job, crate::store::Status::Succeeded, Some(0), None, None, None).await?;
-            }
+            // The newer commit (run-2): a on ag2, then b on ag1, both ended. The other repository's (run-1): a, still running.
+            hub.store
+                .call(|c| {
+                    c.execute("UPDATE jobs SET status = 'succeeded', agent = 'ag2', executor = 'baremetal', started_at = ?1, finished_at = ?2 WHERE id = 'run-2-a'", rusqlite::params![NOW_S + 10, NOW_S + 15])?;
+                    c.execute("UPDATE jobs SET status = 'succeeded', agent = 'ag1', executor = 'baremetal', started_at = ?1, finished_at = ?2 WHERE id = 'run-2-b'", rusqlite::params![NOW_S + 12, NOW_S + 20])?;
+                    c.execute("UPDATE runs SET status = 'succeeded', started_at = ?1, finished_at = ?2 WHERE id = 'run-2'", rusqlite::params![NOW_S + 10, NOW_S + 20])?;
+                    c.execute("UPDATE jobs SET status = 'running', agent = 'ag1', executor = 'baremetal', started_at = ?1 WHERE id = 'run-1-a'", rusqlite::params![NOW_S + 11])?;
+                    c.execute("UPDATE runs SET status = 'running', started_at = ?1 WHERE id = 'run-1'", rusqlite::params![NOW_S + 11])?;
+                    Ok(())
+                })
+                .await?;
             let heads = heads_in(&hub.store, &HashMap::from([("by".to_string(), "repo".to_string())]), None, None, Vec::new(), &[], NOW_S * 1000).await.map_err(|(_, m)| anyhow::anyhow!(m))?;
             let rows = heads.get("commits").and_then(Value::as_array).cloned().unwrap_or_default();
             let shas: Vec<&str> = rows.iter().filter_map(|c| c.get("sha").and_then(Value::as_str)).collect();
@@ -4921,29 +4999,21 @@ mod tests {
                 .upsert_repo(crate::store::Repo { id: "r-gh".into(), name: "acme/gh".into(), clone_url: "https://example/gh".into(), branches: vec![], poll_seconds: 60, enabled: true, created_at: 0, last_polled_at: None, last_error: None, mode: "upstream".into(), default_branch: None, mirror: None })
                 .await?;
             let sha = "fedfedfedfedfedfedfedfedfedfedfedfedfedf";
-            let p = crate::pipeline::parse("name: build\njobs:\n  a: {steps: [{run: x}]}\n  b: {steps: [{run: y}]}\n")?;
-            let planned = crate::pipeline::plan(&p, &crate::pipeline::Context::default())?;
-            let run = crate::store::Run {
-                id: "g1".into(),
-                repo_id: repo.id.clone(),
-                repo_name: repo.name.clone(),
-                number: 1,
-                pipeline: p.name.clone(),
-                event: "push".into(),
-                branch: "main".into(),
-                sha: sha.into(),
-                message: "on GitHub".into(),
-                author: "ada".into(),
-                status: crate::store::Status::Queued,
-                created_at: NOW_S,
-                started_at: None,
-                finished_at: None,
-                error: None,
-                concurrency_group: None,
-            };
-            hub.store.create_run(run, planned).await?;
+            let repo_id = repo.id.clone();
             // What kiln keeps of a GitHub Actions run (`ci::providers::record`): its provider, and its id there.
-            hub.store.call(|c| Ok(c.execute("UPDATE runs SET provider = 'github-actions', external_id = '4242' WHERE id = 'g1'", [])?)).await?;
+            hub.store
+                .call(move |c| {
+                    c.execute(
+                        "INSERT INTO runs (id, repo_id, number, pipeline, event, branch, sha, message, author, status, created_at, provider, external_id) VALUES ('g1', ?1, 1, 'build', 'push', 'main', ?2, 'on GitHub', 'ada', 'queued', ?3, 'github-actions', '4242')",
+                        rusqlite::params![&repo_id, sha, NOW_S],
+                    )?;
+                    c.execute(
+                        "INSERT INTO jobs (id, run_id, key, display, status, labels, needs, spec, job_id, run_attempt) VALUES ('g1-a', 'g1', 'a', 'a', 'queued', '[]', '[]', '{}', 'a', 1), ('g1-b', 'g1', 'b', 'b', 'queued', '[]', '[]', '{}', 'b', 1)",
+                        [],
+                    )?;
+                    Ok(())
+                })
+                .await?;
             let ids: Vec<String> = hub.store.jobs("g1".into(), false).await?.into_iter().map(|j| j.id).collect();
             anyhow::ensure!(ids.len() == 2, "{ids:?}");
             let kept = |hub: std::sync::Arc<crate::hub::Hub>, ids: Vec<String>| async move {

@@ -906,8 +906,8 @@ pub struct GitOps {
     pub git_concurrency: usize,
     /// Build pull requests from refs/pull/*/head.
     pub pull_requests: bool,
-    /// Synthesize a build + test pipeline (from Cargo.toml, go.mod, pyproject.toml, package.json,
-    /// rebar.config) for repositories that have no `.kiln/` directory yet.
+    /// Deprecated: retired legacy CI v1 pipeline auto-detection; kept accepted under
+    /// `deny_unknown_fields` so existing configs parse cleanly.
     pub auto_pipelines: bool,
 }
 

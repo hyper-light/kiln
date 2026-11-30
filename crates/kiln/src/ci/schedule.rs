@@ -75,7 +75,7 @@ async fn repo_tick(hub: &Hub, repo: &Repo, minute: i64, cache: &mut Cache, live:
     let Some(sha) = refs.get(&head).cloned() else { return Ok(()) };
     live.push((repo.id.clone(), sha.clone()));
     let commit = cache.get(hub, repo, &sha).await?;
-    for (l, i, s) in entries(&commit, super::repo_config::kiln_workflows(hub, repo).await) {
+    for (l, i, s) in entries(&commit) {
         if let Err(e) = entry(hub, repo, &refs, &head, &sha, l, i, s, minute, cache, live).await {
             tracing::warn!(repo = %repo.name, workflow = %l.path, cron = %s.cron, error = %format!("{e:#}"), "a schedule could not run");
         }
@@ -83,17 +83,13 @@ async fn repo_tick(hub: &Hub, repo: &Repo, minute: i64, cache: &mut Cache, live:
     Ok(())
 }
 
-/// The schedule entries of a commit's workflows the engine starts, each with its index in its
-/// workflow: GitHub's, and the kiln dialect's only once the repository's `kiln_workflows`, else
-/// `[ci] kiln_workflows` (W29-R16), takes them off v1, as for every other event
-/// (`events::on_trigger`). v1's scheduler fires them otherwise: with the
-/// engine on and `kiln_workflows` off, both did, and each `.kiln/` schedule ran twice (W28 step 3's
-/// replay: wire-lab's and sim's every night).
-fn entries(commit: &load::Commit, kiln_workflows: bool) -> Vec<(&load::Loaded, usize, &Schedule)> {
+/// The schedule entries of a commit's workflows the unified CI engine starts, each with its index
+/// in its workflow: both GitHub's and the kiln dialect's (legacy CI v1 is retired).
+fn entries(commit: &load::Commit) -> Vec<(&load::Loaded, usize, &Schedule)> {
     commit
         .workflows
         .iter()
-        .filter(|l| l.runs && !l.has_errors() && (l.dialect == kiln_ci::expr::Dialect::Gha || kiln_workflows))
+        .filter(|l| l.runs && !l.has_errors())
         .filter_map(|l| l.workflow.as_ref().map(|w| (l, w)))
         .flat_map(|(l, w)| w.on.iter().filter(|t| t.event == "schedule").flat_map(|t| t.schedules.iter()).enumerate().map(move |(i, s)| (l, i, s)))
         .collect()
@@ -229,11 +225,9 @@ mod tests {
         Ok(())
     }
 
-    /// W03-R10, found by W28 step 3's replay: a `.kiln/` workflow's schedule is the engine's only
-    /// once `[ci] kiln_workflows` takes the kiln dialect off v1, whose scheduler fires it before
-    /// that; GitHub's schedules are the engine's either way.
+    /// W03-R10: both `.kiln/` and `.github/workflows/` schedules run on the unified CI engine.
     #[test]
-    fn w03_r10_a_kiln_schedule_is_v1s_until_kiln_workflows() -> Result<(), String> {
+    fn w03_r10_both_kiln_and_github_schedules_run_on_unified_ci() -> Result<(), String> {
         use kiln_ci::expr::Dialect;
         let read = |path: &str, text: &str, dialect: Dialect| {
             let (workflow, _) = kiln_ci::wf::parse_workflow(path, text, dialect);
@@ -249,10 +243,9 @@ mod tests {
         if let Some(l) = commit.workflows.iter().find(|l| l.has_errors()) {
             return Err(format!("{} didn't read", l.path));
         }
-        let fired = |kiln_workflows: bool| entries(&commit, kiln_workflows).into_iter().map(|(l, i, s)| (l.path.clone(), i, s.cron.clone())).collect::<Vec<_>>();
+        let fired: Vec<_> = entries(&commit).into_iter().map(|(l, i, s)| (l.path.clone(), i, s.cron.clone())).collect();
         let nightly = |i: usize, cron: &str| (".github/workflows/nightly.yml".to_owned(), i, cron.to_owned());
-        assert_eq!(fired(false), vec![nightly(0, "0 4 * * *"), nightly(1, "0 5 * * *")], "the kiln dialect's stays v1's");
-        assert_eq!(fired(true), vec![(".kiln/wire-lab.yaml".to_owned(), 0, "17 3 * * *".to_owned()), nightly(0, "0 4 * * *"), nightly(1, "0 5 * * *")]);
+        assert_eq!(fired, vec![(".kiln/wire-lab.yaml".to_owned(), 0, "17 3 * * *".to_owned()), nightly(0, "0 4 * * *"), nightly(1, "0 5 * * *")]);
         Ok(())
     }
 }

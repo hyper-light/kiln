@@ -443,20 +443,6 @@ async fn route(hub: Arc<Hub>, req: Request) -> R {
             return boxed(|| poll_join(&hub, &id, req.headers())).await;
         }
         (&Method::GET, ["api", "join", "invited"]) => return Ok(join_invited(&hub, &req)),
-        (&Method::GET, ["api", "jobs", id, "source"]) => return boxed(|| job_source(&hub, id, req.headers())).await,
-        (&Method::PUT, ["api", "jobs", id, "artifacts", "upload"]) => {
-            let id = (*id).to_owned();
-            return boxed(|| put_artifacts(&hub, &id, req)).await;
-        }
-        // An upload in pieces (`crate::exec`): how much of it came, and its end, checked.
-        (&Method::GET, ["api", "jobs", id, "artifacts", "upload"]) => {
-            let id = (*id).to_owned();
-            return boxed(|| artifacts_had(&hub, &id, req.headers())).await;
-        }
-        (&Method::POST, ["api", "jobs", id, "artifacts", "upload"]) => {
-            let id = (*id).to_owned();
-            return boxed(|| artifacts_done(&hub, &id, req)).await;
-        }
         (&Method::POST, ["api", "hooks", "github"]) => return boxed(|| github_hook(&hub, req)).await,
         // The GitHub App's events and GitHub's return from making it (W14-R10): open, they carry
         // their own proof (a signature; a state kiln handed out).
@@ -4142,19 +4128,24 @@ fn yes() -> bool {
     true
 }
 
-async fn retry(hub: &Hub, id: &str, req: Request) -> R {
-    let by = req.extensions().get::<crate::authz::Caller>().map_or_else(|| "admin".to_owned(), |c| c.name.clone());
+async fn retry(hub: &Arc<Hub>, id: &str, req: Request) -> R {
+    let caller = req.extensions().get::<crate::authz::Caller>().cloned();
+    let by = caller.as_ref().map_or_else(|| "admin".to_owned(), |c| c.name.clone());
+    let agent = caller.as_ref().and_then(|c| c.agent.clone());
     let body = srv::body_json::<RetryReq>(req.into_body(), JSON_LIMIT).await.ok();
     if let Some(jobs) = body.as_ref().and_then(|b| b.jobs.clone()).filter(|j| !j.is_empty()) {
         let v = crate::ci::retry::retry_set(hub, id, &jobs, &by).await.map_err(|(c, m)| err(c, m))?;
         return Ok(srv::json(StatusCode::OK, &v));
     }
+    // Bugbash #10: route run retry onto unified `ci::runs_api::rerun_as` so reruns plan and
+    // schedule cleanly through the CI engine (emitting run + job WS events, zero stuck `queued`).
     let only_failed = body.is_none_or(|r| r.only_failed);
-    let n = hub.store.retry_run(id.to_owned(), only_failed).await?;
-    hub.emit_run(id).await;
-    hub.wake.notify();
-    hub.store.audit("admin".into(), "run.retry".into(), id.to_owned()).await;
-    Ok(srv::json(StatusCode::OK, &json!({ "jobs": n })))
+    let mode = if only_failed { "failed" } else { "all" };
+    let resp = crate::ci::runs_api::rerun_as(hub, id, &json!({ "mode": mode }), caller.as_ref(), &by, agent.as_deref())
+        .await
+        .map_err(|(c, m)| err(c, m))?;
+    hub.store.audit(by, "run.retry".into(), id.to_owned()).await;
+    Ok(resp)
 }
 
 async fn job(hub: &Hub, id: &str) -> R {
@@ -4248,191 +4239,9 @@ async fn stream_logs(hub: Arc<Hub>, job: String, step: u32, socket: ws::WebSocke
     }
 }
 
-fn job_token_ok(hub: &Hub, headers: &HeaderMap, job: &str) -> bool {
-    bearer(headers).is_some_and(|t| crate::util::ct_eq(t.as_bytes(), job_token(&hub.admin_token, job).as_bytes()))
-        || authed(hub, headers)
-}
-
-async fn job_source(hub: &Hub, id: &str, headers: &HeaderMap) -> R {
-    if !job_token_ok(hub, headers, id) {
-        return Err(err(StatusCode::UNAUTHORIZED, "bad job token"));
-    }
-    let job = hub.store.job(id.to_owned()).await?.ok_or_else(|| err(StatusCode::NOT_FOUND, "no such job"))?;
-    let run = hub.store.run(job.run_id).await?.ok_or_else(|| err(StatusCode::NOT_FOUND, "no such run"))?;
-    let repo = find_repo(hub, &run.repo_id).await?;
-    let stdout = crate::gitops::archive(hub, &repo, &run.sha).await?;
-    Ok(srv::response(StatusCode::OK, "application/x-tar", srv::channel_body(stdout)))
-}
-
 pub(crate) fn artifact_path(hub: &Hub, job: &str) -> std::path::PathBuf {
     let safe: String = job.chars().filter(char::is_ascii_alphanumeric).collect();
     hub.cfg.data("artifacts").join(format!("{safe}.tar"))
-}
-
-/// The most one piece of an upload in pieces may be.
-const ARTIFACT_PIECE: usize = 64 << 20;
-
-/// A query's `name`, as a number.
-fn query_u64(req: &Request, name: &str) -> Option<u64> {
-    req.uri().query()?.split('&').find_map(|kv| kv.strip_prefix(name)?.strip_prefix('='))?.parse().ok()
-}
-
-/// `PUT /api/jobs/:id/artifacts/upload`: a job's artifacts (a tar), whole; or, with `?at=n`, the
-/// piece of them at byte `n` (`put_artifacts_piece`).
-async fn put_artifacts(hub: &Hub, id: &str, req: Request) -> R {
-    if !job_token_ok(hub, req.headers(), id) {
-        return Err(err(StatusCode::UNAUTHORIZED, "bad job token"));
-    }
-    if let Some(at) = query_u64(&req, "at") {
-        return put_artifacts_piece(hub, id, at, req).await;
-    }
-    let path = artifact_path(hub, id);
-    // Kept only once all of it came: an upload that broke off leaves nothing a release would take
-    // its binaries from (a tar cut short reads as shorter files, with no error).
-    let part = path.with_extension("part");
-    let (sink, done) = crate::rt::file_sink(part.clone(), 8 << 30)?;
-    let mut body = req.into_body();
-    let mut broke = None;
-    loop {
-        match srv::next_chunk(&mut body).await {
-            Ok(Some(chunk)) => {
-                if sink.send(chunk).await.is_err() {
-                    break; // the writer failed; its error is reported below
-                }
-            }
-            Ok(None) => break,
-            Err(e) => {
-                broke = Some(e.to_string());
-                break;
-            }
-        }
-    }
-    drop(sink);
-    let written = done.await;
-    if let Some(e) = broke {
-        let _ = std::fs::remove_file(&part);
-        return Err(err(StatusCode::BAD_REQUEST, format!("the upload broke off: {e}")));
-    }
-    if let Err(e) = written {
-        let _ = std::fs::remove_file(&part);
-        return Err(err(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")));
-    }
-    std::fs::rename(&part, &path).map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, format!("keep {}: {e}", path.display())))?;
-    Ok(srv::status(StatusCode::NO_CONTENT))
-}
-
-/// How long a piece of a job's artifacts may go without a byte before what came of it is kept and
-/// answered for: longer than any pause of an upload still going, well inside the 120 s a runner
-/// gives a piece. A runner's HTTP client could stop up to 64 KiB short of a piece's end and wait
-/// for an answer (fixed in kiln-http's client); answered, it goes on from where the pieces end.
-const PIECE_STALL: Duration = Duration::from_secs(15);
-
-/// One piece of a job's artifacts, at byte `at`: taken only where the pieces so far end (the first
-/// starts them afresh), so a piece that broke off costs only itself. One elsewhere is refused with
-/// where they end (`409 {"have": n}`), for the upload to go on from there. What came of a piece
-/// that stalls or breaks off is kept too, and answered for at once, so the runner sends only the
-/// rest, and nothing of it is held while a connection waits.
-async fn put_artifacts_piece(hub: &Hub, id: &str, at: u64, req: Request) -> R {
-    let part = artifact_path(hub, id).with_extension("part");
-    let mut body = req.into_body();
-    let mut came = bytes::BytesMut::new();
-    let whole = loop {
-        match crate::rt::timeout(PIECE_STALL, srv::next_chunk(&mut body)).await {
-            Ok(Ok(Some(chunk))) => {
-                if came.len().saturating_add(chunk.len()) > ARTIFACT_PIECE {
-                    return Err(err(StatusCode::PAYLOAD_TOO_LARGE, format!("a piece is at most {ARTIFACT_PIECE} bytes")));
-                }
-                came.extend_from_slice(&chunk);
-            }
-            Ok(Ok(None)) => break true,
-            Ok(Err(_)) | Err(_) => break false,
-        }
-    };
-    drop(body);
-    let piece = came.freeze();
-    let had = crate::rt::blocking(move || -> anyhow::Result<Result<u64, u64>> {
-        if let Some(dir) = part.parent() {
-            std::fs::create_dir_all(dir)?;
-        }
-        if at == 0 {
-            let _ = std::fs::remove_file(&part);
-        }
-        let mut f = std::fs::OpenOptions::new().create(true).append(true).open(&part)?;
-        let len = f.metadata()?.len();
-        if len != at {
-            return Ok(Err(len));
-        }
-        std::io::Write::write_all(&mut f, &piece)?;
-        Ok(Ok(len.saturating_add(u64::try_from(piece.len()).unwrap_or(u64::MAX))))
-    })
-    .await
-    .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")))?
-    .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")))?;
-    let answer = match had {
-        Ok(have) => srv::json(StatusCode::OK, &serde_json::json!({"have": have})),
-        Err(have) => srv::json(StatusCode::CONFLICT, &serde_json::json!({"have": have})),
-    };
-    // The rest of a piece that didn't all come is left unread: the connection ends with the answer,
-    // and the runner doesn't send its next piece on it.
-    Ok(if whole { answer } else { srv::with_header(answer, header::CONNECTION, "close") })
-}
-
-/// `GET /api/jobs/:id/artifacts/upload`: how much of an upload in pieces has come (`{"have": n}`;
-/// a server that answers so takes them in pieces).
-async fn artifacts_had(hub: &Hub, id: &str, headers: &HeaderMap) -> R {
-    if !job_token_ok(hub, headers, id) {
-        return Err(err(StatusCode::UNAUTHORIZED, "bad job token"));
-    }
-    let part = artifact_path(hub, id).with_extension("part");
-    let have = std::fs::metadata(&part).map(|m| m.len()).unwrap_or(0);
-    Ok(srv::json(StatusCode::OK, &serde_json::json!({"have": have})))
-}
-
-/// `POST /api/jobs/:id/artifacts/upload?size=n&sha256=hex`: the pieces' end. They're the job's
-/// artifacts only if they come to its size and digest; else they're let go of (`409`), and nothing
-/// a release would take its binaries from is kept.
-async fn artifacts_done(hub: &Hub, id: &str, req: Request) -> R {
-    if !job_token_ok(hub, req.headers(), id) {
-        return Err(err(StatusCode::UNAUTHORIZED, "bad job token"));
-    }
-    let size = query_u64(&req, "size").ok_or_else(|| err(StatusCode::BAD_REQUEST, "how big? (`size`)"))?;
-    let want = req
-        .uri()
-        .query()
-        .and_then(|q| q.split('&').find_map(|kv| kv.strip_prefix("sha256=")))
-        .map(str::to_ascii_lowercase)
-        .filter(|h| h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit()))
-        .ok_or_else(|| err(StatusCode::BAD_REQUEST, "its digest? (`sha256`, hex)"))?;
-    let path = artifact_path(hub, id);
-    let part = path.with_extension("part");
-    let checked = crate::rt::blocking(move || -> anyhow::Result<Result<(), String>> {
-        use anyhow::Context as _;
-        use sha2::Digest as _;
-        use std::io::Read as _;
-        let mut f = std::fs::File::open(&part).context("no pieces came")?;
-        let len = f.metadata()?.len();
-        let mut h = sha2::Sha256::new();
-        let mut buf = vec![0u8; 1 << 20];
-        loop {
-            let n = f.read(&mut buf)?;
-            if n == 0 {
-                break;
-            }
-            h.update(buf.get(..n).unwrap_or_default());
-        }
-        let got = hex::encode(h.finalize());
-        if len != size || got != want {
-            let _ = std::fs::remove_file(&part);
-            return Ok(Err(format!("the pieces came to {len} bytes, digest {got}; the upload was {size} bytes, digest {want}")));
-        }
-        std::fs::rename(&part, &path).with_context(|| format!("keep {}", path.display()))?;
-        Ok(Ok(()))
-    })
-    .await
-    .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")))?
-    .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")))?;
-    checked.map_err(|why| err(StatusCode::CONFLICT, why))?;
-    Ok(srv::status(StatusCode::NO_CONTENT))
 }
 
 async fn get_artifacts(hub: &Hub, id: &str) -> R {
@@ -4719,8 +4528,7 @@ async fn enroll(hub: &Hub, req: Request) -> R {
     let pod = if persistent { None } else { hub.executor_tokens.update(|t| t.remove(&r.token)).filter(|(_, _, exp)| *exp > std::time::Instant::now()) };
     // An agent's pod (docs/agentic.md W10): its runner is the pod's name, whatever it asks to be.
     let agent_pod = if persistent || pod.is_some() { None } else { hub.agent_pods.enrolling(&r.token) };
-    // A job pod's token, refused once its time is up (none is swept away for it: goal 9, plan 01a1a87b2cec step 5).
-    let ephemeral = pod.is_some() || agent_pod.is_some() || (!persistent && hub.ephemeral_tokens.update(|t| t.remove(&r.token)).is_some_and(|(_, exp)| exp > std::time::Instant::now()));
+    let ephemeral = pod.is_some() || agent_pod.is_some();
     let outpost = !persistent && !ephemeral && hub.outpost_invites.take(&r.token);
     if !persistent && !ephemeral && !outpost {
         crate::rt::sleep(Duration::from_millis(500)).await;
@@ -11281,25 +11089,23 @@ mod tests {
             hub.put_agent(crate::hub::tests::live_runner("box", "linux", "x86_64"));
             let repo = Repo { id: "r1".into(), name: "acme/app".into(), clone_url: "https://example/app".into(), branches: vec![], poll_seconds: 60, enabled: true, created_at: 0, last_polled_at: None, last_error: None, mode: "upstream".into(), default_branch: None, mirror: None };
             let repo = hub.store.upsert_repo(repo).await?;
-            let run = |id: &str, at: i64| crate::store::Run {
-                id: id.into(),
-                repo_id: repo.id.clone(),
-                repo_name: repo.name.clone(),
-                number: 0,
-                pipeline: "ci".into(),
-                event: "push".into(),
-                branch: "main".into(),
-                sha: "abc".into(),
-                message: String::new(),
-                author: String::new(),
-                status: crate::store::Status::Succeeded,
-                created_at: at,
-                started_at: None,
-                finished_at: None,
-                error: None,
-                concurrency_group: None,
+            let add_run = |id: &'static str, number: i64, at: i64| {
+                let store = hub.store.clone();
+                let repo_id = repo.id.clone();
+                async move {
+                    store
+                        .call(move |c| {
+                            c.execute(
+                                "INSERT INTO runs (id, repo_id, number, pipeline, event, branch, sha, status, created_at, finished_at)
+                                 VALUES (?1, ?2, ?3, 'ci', 'push', 'main', 'abc', 'skipped', ?4, ?4)",
+                                rusqlite::params![id, repo_id, number, at],
+                            )?;
+                            Ok(())
+                        })
+                        .await
+                }
             };
-            hub.store.create_run(run("run1", 1), Vec::new()).await?;
+            add_run("run1", 1, 1).await?;
             let api = Arc::new(Api { hub: Arc::clone(&hub) });
             let read = |path: &'static str| {
                 let api = Arc::clone(&api);
@@ -11379,7 +11185,7 @@ mod tests {
             assert_eq!(agents, serde_json::to_vec(&crate::doctor::runners_for(&hub, &owner).await)?);
             assert!(String::from_utf8_lossy(&agents).contains(&format!(r#""busy":{busy}"#)), "{}", String::from_utf8_lossy(&agents));
             // A run added: the next read of the runs asks the store, which has it; then it's kept again.
-            hub.store.create_run(run("run2", 2), Vec::new()).await?;
+            add_run("run2", 2, 2).await?;
             let (_, runs, took) = read("/api/runs").await?;
             assert!(took.asked > 0, "stale: the store answered");
             assert!(String::from_utf8_lossy(&runs).contains("run2"), "{}", String::from_utf8_lossy(&runs));
@@ -13113,5 +12919,169 @@ mod tests {
             "TURN username remains visible"
         );
         Ok(())
+    }
+
+    /// Bugbash #10: `POST /api/runs/:id/cancel` and `POST /api/runs/:id/retry` operate on the
+    /// unified CI engine (`ci::runs_api::rerun_as`), emit WS `run` and `job` events for every
+    /// affected job, leave zero stuck `queued` rows, and reject retired v1 upload/source routes.
+    #[test]
+    fn bugbash_10_unified_cancel_and_retry_emit_ws_events_with_zero_stuck_queued_rows() -> anyhow::Result<()> {
+        use crate::http::server::Handler as _;
+        use crate::store::Status;
+        crate::rt::block_on(async {
+            let hub = crate::hub::tests::scratch_hub().await?;
+            crate::ci::dispatch::spawn(Arc::clone(&hub));
+            struct Stop(Arc<Hub>);
+            impl Drop for Stop {
+                fn drop(&mut self) {
+                    self.0.shutdown.cancel();
+                }
+            }
+            let _stop = Stop(Arc::clone(&hub));
+            let api = Arc::new(Api { hub: Arc::clone(&hub) });
+
+            let mut runner = crate::hub::tests::live_runner("retry-box", "linux", "x86_64");
+            runner.labels = vec!["self-hosted".into(), "linux".into()];
+            runner.slots = 2;
+            hub.put_agent(runner);
+            let hello = crate::proto::Hello {
+                protocol: crate::proto::VERSION,
+                name: "retry-box".into(),
+                labels: vec!["self-hosted".into(), "linux".into()],
+                slots: 2,
+                hostname: "retry-box".into(),
+                os: "linux".into(),
+                arch: "x86_64".into(),
+                version: String::new(),
+                ephemeral: false,
+                dedicated_job: None,
+                running: Vec::new(),
+                terminal: false,
+            };
+            hub.instances.update(|i| {
+                i.join(1, "retry-box", hello.clone(), 0);
+                i.set_wide(1, u64::from(crate::proto::CAP_CI2));
+            });
+            hub.ci.send(crate::ci::dispatch::Msg::RunnerUp { agent: "retry-box".into(), running: Vec::new() });
+
+            let repo = hub
+                .store
+                .upsert_repo(crate::store::Repo {
+                    id: "r-bb10".into(),
+                    name: "acme/bb10".into(),
+                    clone_url: String::new(),
+                    branches: vec!["main".into()],
+                    poll_seconds: 0,
+                    enabled: true,
+                    created_at: 1,
+                    last_polled_at: None,
+                    last_error: None,
+                    mode: "native".into(),
+                    default_branch: Some("main".into()),
+                    mirror: None,
+                })
+                .await?;
+            let native = crate::ci::hosting::native_path(&hub, &repo).ok_or_else(|| anyhow::anyhow!("not native"))?;
+            let native_s = native.to_string_lossy().into_owned();
+            let timeout = crate::gitops::LS_REMOTE_TIMEOUT;
+            crate::gitops::run_git(&hub, &["init", "--quiet", "--bare", "--initial-branch=main", &native_s], timeout).await?;
+            let out = crate::gitops::run_git(&hub, &["-C", &native_s, "-c", "user.name=ada", "-c", "user.email=ada@example.com", "commit-tree", "4b825dc642cb6eb9a060e54bf8d69288fbee4904", "-m", "bb10"], timeout).await?;
+            let sha = String::from_utf8_lossy(&out).trim().to_owned();
+            crate::gitops::run_git(&hub, &["-C", &native_s, "update-ref", "refs/heads/main", &sha], timeout).await?;
+            let mirror = crate::gitops::mirror_path(&hub, &repo.name);
+            let mirror_s = mirror.to_string_lossy().into_owned();
+            crate::gitops::run_git(&hub, &["clone", "--bare", "--quiet", &native_s, &mirror_s], timeout).await?;
+
+            let wf_yaml = "name: bb10\non: push\njobs:\n  first:\n    runs-on: [self-hosted]\n    steps:\n      - run: echo first\n  second:\n    runs-on: [self-hosted, nobody]\n    steps:\n      - run: echo second\n";
+            let (wf, diags) = kiln_ci::wf::parse_workflow(".github/workflows/bb10.yml", wf_yaml, kiln_ci::expr::Dialect::Gha);
+            anyhow::ensure!(!diags.iter().any(kiln_ci::wf::Diag::is_error), "{diags:?}");
+            let wf = wf.ok_or_else(|| anyhow::anyhow!("no workflow"))?;
+            let (tx, rx) = crate::memory::queue::answer();
+            let event = kiln_ci::trigger::Event { name: "push".into(), repo: repo.name.clone(), git_ref: "refs/heads/main".into(), sha, actor: "ada".into(), trusted: true, ..Default::default() };
+            let loaded = crate::ci::load::Loaded { path: ".github/workflows/bb10.yml".into(), dialect: kiln_ci::expr::Dialect::Gha, runs: true, workflow: Some(wf), diagnostics: Vec::new(), program: None };
+            crate::ci::events::start_given(&hub, &repo, &event, &loaded, ("bb10", "ada"), serde_json::Value::Null, crate::ci::dispatch::Given { reply: Some(tx), ..Default::default() }).await?;
+            let run_id = crate::rt::timeout(Duration::from_secs(30), rx.recv()).await??;
+
+            // Wait until `first` is running on `retry-box` and `second` is queued.
+            let until = std::time::Instant::now() + Duration::from_secs(30);
+            let (first_id, second_id) = loop {
+                let jobs = hub.store.jobs(run_id.clone(), false).await?;
+                let a = jobs.iter().find(|j| j.key == "first" && j.status == Status::Running);
+                let b = jobs.iter().find(|j| j.key == "second" && j.status == Status::Queued);
+                if let (Some(a), Some(b)) = (a, b) {
+                    break (a.id.clone(), b.id.clone());
+                }
+                anyhow::ensure!(std::time::Instant::now() < until, "legs did not reach running+queued: {jobs:?}");
+                crate::rt::sleep(Duration::from_millis(10)).await;
+            };
+
+            let mut ws = hub.subscribe_events()?;
+            let collect_events = |ws: &mut crate::memory::lanes::Reader<Arc<str>>| -> Vec<serde_json::Value> {
+                let mut out = Vec::new();
+                while let Ok(txt) = ws.try_recv() {
+                    if let Ok(v) = serde_json::from_str::<serde_json::Value>(&txt) {
+                        out.push(v);
+                    }
+                }
+                out
+            };
+            let _ = collect_events(&mut ws);
+
+            // Cancel via `POST /api/runs/:id/cancel` and assert WS `run` + `job` events for BOTH jobs.
+            let cancel_req = http::Request::builder()
+                .method(Method::POST)
+                .uri(format!("/api/runs/{run_id}/cancel"))
+                .header(header::AUTHORIZATION, format!("Bearer {}", hub.admin_token))
+                .body(srv::Incoming::empty())?;
+            let cancel_resp = Arc::clone(&api).handle(cancel_req).await;
+            assert_eq!(cancel_resp.status(), StatusCode::NO_CONTENT);
+            // Runner acknowledges CancelV2 for the running leg `first_id`.
+            hub.ci.send(crate::ci::dispatch::Msg::Finished {
+                agent: "retry-box".into(),
+                result: crate::proto::JobResult { job: first_id.clone(), status: Status::Cancelled, exit_code: None, error: Some("cancelled".into()), peak_rss: None, cpu_seconds: None },
+                grant: None,
+            });
+            let until = std::time::Instant::now() + Duration::from_secs(30);
+            let mut cancel_events = Vec::new();
+            loop {
+                cancel_events.extend(collect_events(&mut ws));
+                let run_done = hub.store.run(run_id.clone()).await?.is_some_and(|r| r.status == Status::Cancelled);
+                let saw_run = cancel_events.iter().any(|e| e.get("type").and_then(serde_json::Value::as_str) == Some("run") && e.pointer("/run/id").and_then(serde_json::Value::as_str) == Some(run_id.as_str()) && e.pointer("/run/status").and_then(serde_json::Value::as_str) == Some("cancelled"));
+                let saw_first = cancel_events.iter().any(|e| e.get("type").and_then(serde_json::Value::as_str) == Some("job") && e.pointer("/job/id").and_then(serde_json::Value::as_str) == Some(first_id.as_str()) && e.pointer("/job/status").and_then(serde_json::Value::as_str) == Some("cancelled"));
+                let saw_second = cancel_events.iter().any(|e| e.get("type").and_then(serde_json::Value::as_str) == Some("job") && e.pointer("/job/id").and_then(serde_json::Value::as_str) == Some(second_id.as_str()) && e.pointer("/job/status").and_then(serde_json::Value::as_str) == Some("cancelled"));
+                if run_done && saw_run && saw_first && saw_second {
+                    break;
+                }
+                anyhow::ensure!(std::time::Instant::now() < until, "cancel WS events incomplete: run_done={run_done} events={cancel_events:?}");
+                crate::rt::sleep(Duration::from_millis(10)).await;
+            }
+
+            // Retry via `POST /api/runs/:id/retry` -> unified rerun (201, attempt 2), schedules `first` onto `retry-box` (zero stuck queued!), emits WS run + job events.
+            let (retry_status, retry_body) = test_post_json(&hub, &format!("/api/runs/{run_id}/retry"), &json!({})).await?;
+            assert_eq!(retry_status, StatusCode::CREATED, "{}", String::from_utf8_lossy(&retry_body));
+            let until = std::time::Instant::now() + Duration::from_secs(30);
+            let mut retry_events = Vec::new();
+            let attempt2_first = loop {
+                retry_events.extend(collect_events(&mut ws));
+                let jobs = hub.store.jobs(run_id.clone(), false).await?;
+                if let Some(j) = jobs.iter().find(|j| j.key == "first" && j.status == Status::Running && j.id != first_id) {
+                    let saw_run = retry_events.iter().any(|e| e.get("type").and_then(serde_json::Value::as_str) == Some("run") && e.pointer("/run/id").and_then(serde_json::Value::as_str) == Some(run_id.as_str()));
+                    let saw_job = retry_events.iter().any(|e| e.get("type").and_then(serde_json::Value::as_str) == Some("job") && e.pointer("/job/id").and_then(serde_json::Value::as_str) == Some(j.id.as_str()));
+                    if saw_run && saw_job {
+                        break j.clone();
+                    }
+                }
+                anyhow::ensure!(std::time::Instant::now() < until, "retry did not schedule attempt 2 cleanly: events={retry_events:?}");
+                crate::rt::sleep(Duration::from_millis(10)).await;
+            };
+            assert_eq!(attempt2_first.agent.as_deref(), Some("retry-box"), "attempt 2 scheduled onto runner, not stuck queued");
+
+            // Retired v1 open upload/source routes return 404 even with admin token.
+            for (method, uri) in [(Method::PUT, "/api/jobs/j1/artifacts/upload"), (Method::GET, "/api/jobs/j1/artifacts/upload"), (Method::POST, "/api/jobs/j1/artifacts/upload"), (Method::GET, "/api/jobs/j1/source")] {
+                let req = http::Request::builder().method(method.clone()).uri(uri).header(header::AUTHORIZATION, format!("Bearer {}", hub.admin_token)).body(srv::Incoming::empty())?;
+                assert_eq!(Arc::clone(&api).handle(req).await.status(), StatusCode::NOT_FOUND, "retired v1 route {method} {uri} must 404");
+            }
+            Ok(())
+        })
     }
 }

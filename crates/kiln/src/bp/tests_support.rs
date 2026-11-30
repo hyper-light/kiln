@@ -54,7 +54,6 @@ pub fn agent(name: &str, busy: u32, cpu: f32, at: i64) -> crate::hub::AgentLive 
         refused: None,
         terminal: true,
         outpost: false,
-        dedicated_job: None,
         exclusive: false,
         held: Vec::new(),
         lost_at: None,

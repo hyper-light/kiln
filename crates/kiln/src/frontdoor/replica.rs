@@ -4299,11 +4299,10 @@ mod tests {
 
 
     use super::*;
-    use crate::pipeline;
     use crate::proto::AgentMsg;
     use crate::store::group::{self, Fetch, Group};
     use crate::store::learner::{self as wire, Learners, Msg};
-    use crate::store::{Repo, Run, Status, Store};
+    use crate::store::{Repo, Store};
 
     /// kiln's server, standing in: whoever brings the cookie `kiln_session=owner` is the owner, and
     /// anything else it answers says it did.
@@ -5081,29 +5080,17 @@ mod tests {
     }
 
     fn add_run(store: &Store, id: &str) -> anyhow::Result<()> {
-        let p = pipeline::parse("name: ci\njobs:\n  a: {steps: [{run: x}]}\n")?;
-        let run = Run {
-            id: id.into(),
-            repo_id: "r1".into(),
-            repo_name: "hyper-light/x".into(),
-            number: 0,
-            pipeline: "ci".into(),
-            event: "push".into(),
-            branch: "main".into(),
-            sha: "abc".into(),
-            message: String::new(),
-            author: String::new(),
-            status: Status::Queued,
-            created_at: 0,
-            started_at: None,
-            finished_at: None,
-            error: None,
-            concurrency_group: None,
-        };
         let s = store.clone();
+        let id = id.to_owned();
         crate::rt::block_on(async move {
-            s.create_run(run, pipeline::plan(&p, &pipeline::Context::default())?).await?;
-            Ok(())
+            s.call(move |c| {
+                let n: i64 = c.query_row("SELECT COALESCE(MAX(number), 0) + 1 FROM runs WHERE repo_id = 'r1'", [], |r| r.get(0))?;
+                c.execute("INSERT INTO runs (id, repo_id, number, pipeline, event, branch, sha, status, created_at) VALUES (?1, 'r1', ?2, 'ci', 'push', 'main', 'abc', 'queued', 0)", rusqlite::params![&id, n])?;
+                let jid = format!("j-{id}");
+                c.execute("INSERT INTO jobs (id, run_id, key, display, status, labels, needs, spec, job_id, run_attempt) VALUES (?1, ?2, 'a', 'a', 'queued', '[]', '[]', '{}', 'a', 1)", rusqlite::params![&jid, &id])?;
+                Ok(())
+            })
+            .await
         })
     }
 

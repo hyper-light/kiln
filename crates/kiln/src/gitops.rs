@@ -4,8 +4,8 @@
 //!   call per org every `discover_seconds`).
 //! * Polling uses `git ls-remote`, which costs no API quota and needs no token, and sees branches,
 //!   tags and pull-request heads (`refs/pull/N/head`).
-//! * Pipelines are read from a local bare mirror with `git show <sha>:.kiln/<file>`; the same mirror
-//!   serves source tarballs to Kubernetes job pods so they need neither git nor GitHub access.
+//! * Workflows are read from a local bare mirror (`.github/workflows/*` and `.kiln/*`) with
+//!   `git show <sha>:<path>`, and the same mirror serves commit metadata and diffs to the CI engine.
 //! * Git never prompts: `GIT_TERMINAL_PROMPT=0`, so a private repo without credentials fails fast
 //!   and visibly instead of hanging on a password prompt.
 
@@ -20,7 +20,6 @@ use std::process::Command;
 use futures::FutureExt as _;
 
 use crate::hub::Hub;
-use crate::pipeline::{self, Context, Pipeline};
 use crate::store::{Repo, Run, Status};
 
 pub(crate) const GIT_TIMEOUT: Duration = Duration::from_secs(600);
@@ -194,55 +193,6 @@ pub(crate) async fn cache_commit_from(hub: &Hub, repo: &Repo, source: &std::path
     Ok(())
 }
 
-/// kiln's configuration files under `.kiln/`, which aren't pipelines: deployments
-/// (docs/cd.md, docs/cd-targets.md), environments (docs/ci.md W15) and review (W14).
-fn is_config(file: &str) -> bool {
-    let stem = file.trim_start_matches(".kiln/").trim_end_matches(".yaml").trim_end_matches(".yml");
-    matches!(stem, "deploy" | "environments" | "review")
-}
-
-/// Every `.kiln/*.yml|yaml` at `sha` that is a pipeline, parsed. Parse failures are returned per
-/// file.
-pub async fn load_pipelines(
-    hub: &Hub,
-    repo: &Repo,
-    sha: &str,
-) -> anyhow::Result<Vec<(String, Result<Pipeline, String>)>> {
-    load_pipelines_opt(hub, repo, sha, true).await
-}
-
-/// [`load_pipelines`], with or without the auto-detected pipeline when there is none (the CI
-/// engine's GitHub workflows take its place, docs/ci.md W02-R02).
-async fn load_pipelines_opt(
-    hub: &Hub,
-    repo: &Repo,
-    sha: &str,
-    auto: bool,
-) -> anyhow::Result<Vec<(String, Result<Pipeline, String>)>> {
-    let path = ensure_commit(hub, repo, sha).await?;
-    let p = path.to_string_lossy().to_string();
-    let listing = run_git(hub, &["-C", &p, "ls-tree", "--name-only", sha, ".kiln/"], LS_REMOTE_TIMEOUT)
-        .await
-        .unwrap_or_default();
-    let mut out = Vec::new();
-    for file in String::from_utf8_lossy(&listing).lines() {
-        if !(file.ends_with(".yml") || file.ends_with(".yaml")) || is_config(file) {
-            continue;
-        }
-        let src = run_git(hub, &["-C", &p, "show", &format!("{sha}:{file}")], LS_REMOTE_TIMEOUT).await?;
-        let parsed = pipeline::parse(&String::from_utf8_lossy(&src)).map_err(|e| e.to_string());
-        out.push((file.to_owned(), parsed));
-    }
-    if out.is_empty() && auto && hub.cfg.gitops.auto_pipelines {
-        let root = run_git(hub, &["-C", &p, "ls-tree", "--name-only", sha], LS_REMOTE_TIMEOUT).await?;
-        let files: Vec<String> = String::from_utf8_lossy(&root).lines().map(str::to_owned).collect();
-        if let Some(yaml) = crate::autodetect::pipeline_for(&files) {
-            out.push(("auto".to_owned(), pipeline::parse(&yaml).map_err(|e| e.to_string())));
-        }
-    }
-    Ok(out)
-}
-
 pub(crate) async fn commit_info(hub: &Hub, repo: &Repo, sha: &str) -> (String, String) {
     let p = mirror_path(hub, &repo.name).to_string_lossy().to_string();
     match run_git(hub, &["-C", &p, "log", "-1", "--format=%an%x00%B", sha], LS_REMOTE_TIMEOUT).await {
@@ -302,7 +252,7 @@ pub struct Trigger {
     pub payload: Option<std::sync::Arc<serde_json::Value>>,
 }
 
-/// Turn a trigger into runs: one per matching pipeline file.
+/// Turn a trigger into runs on the unified CI engine (one per matching workflow).
 pub async fn trigger(hub: &Hub, repo: &Repo, t: Trigger) -> anyhow::Result<Vec<Run>> {
     // A push to the branch kiln builds itself from: the server's own commit may have just arrived.
     let u = &hub.cfg.updates;
@@ -316,124 +266,39 @@ pub async fn trigger(hub: &Hub, repo: &Repo, t: Trigger) -> anyhow::Result<Vec<R
     {
         crate::ci::fresh::moved(hub, repo, &t.branch, before, &t.sha);
     }
-    // The CI engine's GitHub workflows (docs/ci.md W03), when it is on; v1 keeps `.kiln/`.
-    let github = match crate::ci::events::on_trigger(hub, repo, &t).await {
-        Ok(ran) => ran,
-        Err(e) => {
-            tracing::warn!(repo = %repo.name, error = %format!("{e:#}"), "the CI engine could not read the commit's workflows");
-            false
-        }
-    };
-    // With the repository's `kiln_workflows`, else `[ci] kiln_workflows` (W29-R16), the engine ran
-    // the commit's `.kiln/` workflows too: v1 stands aside.
-    if github && crate::ci::repo_config::kiln_workflows(hub, repo).await {
-        return Ok(vec![]);
-    }
-    let pipelines = load_pipelines_opt(hub, repo, &t.sha, !github).await?;
-    if pipelines.is_empty() {
-        return Ok(vec![]);
-    }
-    let changed = match &t.before {
-        Some(b) if t.event == "push" => changed_files(hub, repo, b, &t.sha).await,
-        _ => None,
-    };
-    let (message, author) = commit_info(hub, repo, &t.sha).await;
-    let mut runs = Vec::new();
-    for (file, parsed) in pipelines {
-        let name_hint = file.trim_start_matches(".kiln/").trim_end_matches(".yaml").trim_end_matches(".yml").to_owned();
-        let base = Run {
-            id: crate::util::new_id(),
-            repo_id: repo.id.clone(),
-            repo_name: repo.name.clone(),
-            number: 0,
-            pipeline: name_hint.clone(),
-            event: t.event.to_owned(),
-            branch: t.branch.clone(),
-            sha: t.sha.clone(),
-            message: message.clone(),
-            author: author.clone(),
-            status: Status::Queued,
-            created_at: 0,
-            started_at: None,
-            finished_at: None,
-            error: None,
-            concurrency_group: None,
-        };
-        let p = match parsed {
-            Ok(p) => p,
-            Err(e) => {
-                // An invalid pipeline is a visible failed run, not a silent no-op.
-                let run = hub.store.create_run(Run { error: Some(format!("{file}: {e}")), ..base }, vec![]).await?;
-                hub.store.finish_job_less_run(run.id.clone(), Status::Failed).await?;
-                hub.emit_run(&run.id).await;
-                runs.push(run);
-                continue;
-            }
-        };
-        let name = if p.name.is_empty() { name_hint } else { p.name.clone() };
-        if let Some(only) = &t.pipeline
-            && only != &name && only != &file {
-                continue;
-            }
-        let wanted = match t.event {
-            "push" => p.on.push.as_ref().is_some_and(|f| {
-                f.matches_branch(&t.branch)
-                    && changed.as_ref().is_none_or(|c| f.matches_paths(c.iter().map(String::as_str)))
-            }),
-            "pull_request" => p.on.pull_request.is_some(),
-            "tag" => p.on.tag.as_ref().is_some_and(|f| f.matches_branch(&t.branch)),
-            "manual" => p.on.manual,
-            "schedule" => !p.on.schedule.is_empty(),
-            _ => false,
-        };
-        if !wanted {
-            continue;
-        }
-        let mut ctx = Context::default();
-        ctx.set("git.sha", t.sha.clone());
-        ctx.set("git.short_sha", t.sha.get(..8).unwrap_or(&t.sha).to_owned());
-        ctx.set("git.branch", t.branch.clone());
-        ctx.set("branch", t.branch.clone());
-        ctx.set("event", t.event);
-        ctx.set("repo", repo.name.clone());
-        // Groups are scoped to the repository (as on GitHub): `ci-main` in two repos must not
-        // cancel each other.
-        let group = p.concurrency.as_ref().map(|c| format!("{}:{}", repo.name, ctx.interpolate(&c.group)));
-        let planned = match pipeline::plan(&p, &ctx) {
-            Ok(j) => j,
-            Err(e) => {
-                let run = hub.store.create_run(Run { pipeline: name, error: Some(e.to_string()), ..base }, vec![]).await?;
-                hub.store.finish_job_less_run(run.id.clone(), Status::Failed).await?;
-                hub.emit_run(&run.id).await;
-                runs.push(run);
-                continue;
-            }
-        };
-        let run = hub
-            .store
-            .create_run(Run { pipeline: name, concurrency_group: group.clone(), ..base }, planned)
-            .await?;
-        crate::metrics::global().runs_started.inc();
-        tracing::info!(repo = %repo.name, run = run.number, event = t.event, branch = %t.branch, sha = %t.sha, "run created");
-        if let (Some(g), Some(c)) = (group, &p.concurrency) {
-            for old in hub.store.superseded_in_group(g, run.id.clone(), c.cancel_in_progress).await? {
-                hub.cancel_run(&old, "superseded by a newer run").await?;
-            }
-        }
-        report_status(hub, &run, Status::Pending).await;
-        hub.emit_run(&run.id).await;
-        runs.push(run);
-    }
-    hub.wake.notify();
-    Ok(runs)
+    crate::ci::events::on_trigger(hub, repo, &t).await
 }
 
 /// Poll one repository: diff refs against what we last saw and trigger runs for movement.
+///
+/// Bugbash #3:
+/// - Phase 1 persists ALL remote refs (`HEAD->` and every branch/tag/PR ref) into SQLite *before*
+///   any `trigger()` runs, so a mid-poll clone error or server restart can never leave half-seeded
+///   refs that flood on the next poll.
+/// - When `known` is empty, NEVER flood: trigger at most `initial_ref` (default branch, 1 ref max)
+///   for a brand-new repository (`repo.last_polled_at.is_none()`), and trigger 0 refs when
+///   silently adopting a moved remote URL (`repo.last_polled_at.is_some()`).
 pub async fn poll_repo(hub: &Hub, repo: &Repo) -> anyhow::Result<usize> {
     let remote = ls_remote(hub, &repo.clone_url).await?;
     let known: HashMap<String, String> = hub.store.refs(repo.id.clone()).await?.into_iter().collect();
-    let first_poll = known.is_empty();
-    let mut triggered = 0;
+    let initial_empty = known.is_empty();
+    let initial_ref = (initial_empty && repo.last_polled_at.is_none())
+        .then(|| {
+            remote
+                .get("HEAD->")
+                .filter(|h| h.starts_with("refs/heads/") && remote.contains_key(*h))
+                .cloned()
+                .or_else(|| {
+                    repo.default_branch
+                        .as_deref()
+                        .map(|b| format!("refs/heads/{b}"))
+                        .filter(|h| remote.contains_key(h))
+                })
+                .or_else(|| remote.contains_key("refs/heads/main").then(|| "refs/heads/main".to_owned()))
+                .or_else(|| remote.contains_key("refs/heads/master").then(|| "refs/heads/master".to_owned()))
+        })
+        .flatten();
+    let mut pending: Vec<Trigger> = Vec::new();
     for (name, sha) in &remote {
         if name == "HEAD->" {
             hub.store.set_ref(repo.id.clone(), name.clone(), sha.clone()).await?;
@@ -447,11 +312,11 @@ pub async fn poll_repo(hub: &Hub, repo: &Repo) -> anyhow::Result<usize> {
         if !hub.store.advance_ref(repo.id.clone(), name.clone(), sha.clone()).await? {
             continue;
         }
-        if first_poll {
-            continue; // adopt the current state silently; build from the next change on
+        if initial_empty && initial_ref.as_deref() != Some(name.as_str()) {
+            continue; // empty `known`: never flood (1 default branch for brand-new repos, 0 on URL move)
         }
         let (event, branch) = if let Some(b) = name.strip_prefix("refs/heads/") {
-            if !repo.branches.is_empty() && !repo.branches.iter().any(|p| pipeline::glob_match(p, b)) {
+            if !repo.branches.is_empty() && !repo.branches.iter().any(|p| crate::ci::resources::glob_match(p, b)) {
                 continue;
             }
             ("push", b.to_owned())
@@ -465,12 +330,11 @@ pub async fn poll_repo(hub: &Hub, repo: &Repo) -> anyhow::Result<usize> {
         } else {
             continue;
         };
-        let runs = trigger(
-            hub,
-            repo,
-            Trigger { event, branch, sha: sha.clone(), before: old.cloned(), pipeline: None, payload: None },
-        )
-        .await?;
+        pending.push(Trigger { event, branch, sha: sha.clone(), before: old.cloned(), pipeline: None, payload: None });
+    }
+    let mut triggered = 0;
+    for t in pending {
+        let runs = trigger(hub, repo, t).await?;
         triggered += runs.len();
     }
     Ok(triggered)
@@ -536,7 +400,10 @@ async fn discover(hub: &Hub, http: &crate::http::client::Client) -> anyhow::Resu
         let mut page = 1;
         loop {
             let url = format!("https://api.github.com/orgs/{org}/repos?per_page=100&page={page}");
-            let mut req = http.get(&url).header("Accept", "application/vnd.github+json");
+            let mut req = http
+                .get(&url)
+                .header("Accept", "application/vnd.github+json")
+                .header("X-GitHub-Api-Version", "2026-03-10");
             if let Some(t) = github_token(hub) {
                 req = req.bearer(&t);
             }
@@ -740,11 +607,10 @@ where
     }
 }
 
-/// Fire `on.schedule` cron entries on each repository's default branch.
+/// Fire `on.schedule` cron entries on each repository's default branch via the unified CI engine.
 #[allow(clippy::disallowed_methods)] // (e) schedules looked at every 10 s; their next due time is known
 pub async fn schedule_loop(hub: Arc<Hub>) -> anyhow::Result<()> {
     let mut last_minute = -1i64;
-    let mut cache: HashMap<(String, String), Vec<(String, Result<Pipeline, String>)>> = HashMap::new();
     let mut ci_cache = crate::ci::schedule::Cache::default();
     loop {
         if !hub.shutdown.sleep(Duration::from_secs(10)).await {
@@ -756,32 +622,10 @@ pub async fn schedule_loop(hub: Arc<Hub>) -> anyhow::Result<()> {
             continue;
         }
         last_minute = minute;
-        // The CI engine's workflows (docs/ci.md W03-R10), when it is on.
+        // Unified CI schedules (docs/ci.md W03-R10).
         crate::ci::schedule::tick(&hub, minute * 60, &mut ci_cache).await;
         // Update drafts whose cooldown has passed (docs/ci.md W29-R22).
         crate::ci::updates::sweep(&hub).await;
-        for repo in hub.store.repos().await? {
-            let refs: HashMap<String, String> = hub.store.refs(repo.id.clone()).await?.into_iter().collect();
-            let Some(head) = refs.get("HEAD->") else { continue };
-            let Some(sha) = refs.get(head) else { continue };
-            let key = (repo.id.clone(), sha.clone());
-            if !cache.contains_key(&key) {
-                cache.retain(|(r, _), _| r != &repo.id);
-                let p = load_pipelines(&hub, &repo, sha).await.unwrap_or_default();
-                cache.insert(key.clone(), p);
-            }
-            let Some(pipes) = cache.get(&key) else { continue };
-            for (file, p) in pipes {
-                let Ok(p) = p else { continue };
-                if p.on.schedule.iter().any(|c| cron_matches(c, now)) {
-                    let branch = head.trim_start_matches("refs/heads/").to_owned();
-                    let t = Trigger { event: "schedule", branch, sha: sha.clone(), before: None, pipeline: Some(file.clone()), payload: None };
-                    if let Err(e) = trigger(&hub, &repo, t).await {
-                        tracing::warn!(repo = %repo.name, error = %format!("{e:#}"), "scheduled run failed");
-                    }
-                }
-            }
-        }
     }
 }
 
@@ -839,6 +683,7 @@ pub async fn report_status(hub: &Hub, run: &Run, status: Status) {
             .post(&url)
             .bearer(&token)
             .header("Accept", "application/vnd.github+json")
+            .header("X-GitHub-Api-Version", "2026-03-10")
             .json(&body)
             .timeout(Duration::from_secs(15))
             .send()
@@ -989,7 +834,6 @@ mod tests {
     }
 
     /// git in `at`, as a test's committer: what it printed.
-    #[cfg(unix)]
     async fn git_at(hub: &Hub, at: &std::path::Path, args: &[&str]) -> anyhow::Result<Vec<u8>> {
         let at = at.to_string_lossy();
         let mut all = vec!["-C", &*at, "-c", "user.name=T", "-c", "user.email=t@x", "-c", "commit.gpgsign=false"];
@@ -1137,5 +981,417 @@ mod tests {
         assert!(!cron_matches("0 3 * * *", t));
         assert!(!cron_matches("30 3 * * 0,6", t));
         assert!(!cron_matches("bad", t));
+    }
+
+    struct StopHub(Arc<Hub>);
+    impl Drop for StopHub {
+        fn drop(&mut self) {
+            self.0.shutdown.cancel();
+        }
+    }
+
+    /// Bugbash #2: a fresh default-config hub runs `.github/workflows/*.yml` targeting
+    /// `ubuntu-latest` out of the box and routes it onto a Linux `x86_64` runner with `CAP_CI2`.
+    #[test]
+    fn bugbash_02_default_config_runs_github_workflow_with_ubuntu_latest() -> anyhow::Result<()> {
+        crate::rt::block_on(async {
+            let hub = crate::hub::tests::scratch_hub().await?;
+            assert!(hub.cfg.ci.enabled && hub.cfg.ci.kiln_workflows && hub.cfg.ci.github_labels);
+            crate::ci::dispatch::spawn(Arc::clone(&hub));
+            let _stop = StopHub(Arc::clone(&hub));
+
+            let mut runner = crate::hub::tests::live_runner("ubuntu-box", "linux", "x86_64");
+            runner.labels = vec!["self-hosted".into(), "linux".into()];
+            runner.slots = 2;
+            hub.put_agent(runner);
+            let hello = crate::proto::Hello {
+                protocol: crate::proto::VERSION,
+                name: "ubuntu-box".into(),
+                labels: vec!["self-hosted".into(), "linux".into()],
+                slots: 2,
+                hostname: "ubuntu-box".into(),
+                os: "linux".into(),
+                arch: "x86_64".into(),
+                version: String::new(),
+                ephemeral: false,
+                dedicated_job: None,
+                running: Vec::new(),
+                terminal: false,
+            };
+            hub.instances.update(|i| {
+                i.join(1, "ubuntu-box", hello.clone(), 0);
+                i.set_wide(1, u64::from(crate::proto::CAP_CI2));
+            });
+            hub.ci.send(crate::ci::dispatch::Msg::RunnerUp { agent: "ubuntu-box".into(), running: Vec::new() });
+
+            let dir = tempfile::tempdir()?;
+            let (origin, work) = (dir.path().join("origin.git"), dir.path().join("work"));
+            let o = origin.to_string_lossy().into_owned();
+            run_git(&hub, &["init", "-q", "--bare", "-b", "main", &o], LS_REMOTE_TIMEOUT).await?;
+            run_git(&hub, &["init", "-q", "-b", "main", &work.to_string_lossy()], LS_REMOTE_TIMEOUT).await?;
+            std::fs::create_dir_all(work.join(".github/workflows"))?;
+            std::fs::write(
+                work.join(".github/workflows/ci.yml"),
+                "name: gha-ci\non: push\njobs:\n  build:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo ok\n",
+            )?;
+            git_at(&hub, &work, &["add", "."]).await?;
+            git_at(&hub, &work, &["commit", "-qm", "init"]).await?;
+            git_at(&hub, &work, &["push", "-q", &o, "main"]).await?;
+
+            let repo = hub
+                .store
+                .upsert_repo(Repo {
+                    id: crate::util::new_id(),
+                    name: "acme/ubuntu-default".into(),
+                    clone_url: o.clone(),
+                    branches: Vec::new(),
+                    poll_seconds: 60,
+                    enabled: true,
+                    created_at: crate::util::now_unix(),
+                    last_polled_at: None,
+                    last_error: None,
+                    mode: "upstream".into(),
+                    default_branch: None,
+                    mirror: None,
+                })
+                .await?;
+
+            let triggered = poll_repo(&hub, &repo).await?;
+            assert_eq!(triggered, 1, "first poll of brand-new repo must trigger the default branch");
+            let runs = hub.store.runs(Some(repo.id.clone()), 10, None).await?;
+            assert_eq!(runs.len(), 1);
+            let run_id = runs.first().map(|r| r.id.clone()).unwrap_or_default();
+            let until = Instant::now() + Duration::from_secs(30);
+            let job = loop {
+                if let Some(j) = hub.store.jobs(run_id.clone(), false).await?.into_iter().find(|j| j.key == "build" && j.status == Status::Running) {
+                    break j;
+                }
+                anyhow::ensure!(Instant::now() < until, "ubuntu-latest leg was never routed onto linux runner");
+                crate::rt::sleep(Duration::from_millis(15)).await;
+            };
+            assert_eq!(job.agent.as_deref(), Some("ubuntu-box"), "ubuntu-latest routed onto linux runner: {job:?}");
+            Ok(())
+        })
+    }
+
+    /// Bugbash #1: `gitops::manual` / `ci::events::on_trigger` returns the real `Vec<Run>` created
+    /// (for both push-only `.github/workflows/*.yml` and `.kiln/*.yaml`), and `named_ref` resolves
+    /// branches before the repository's first poll via `ls_remote` fallback.
+    #[test]
+    fn bugbash_01_manual_trigger_returns_real_runs_and_resolves_ref_before_first_poll() -> anyhow::Result<()> {
+        crate::rt::block_on(async {
+            let hub = crate::hub::tests::scratch_hub().await?;
+            crate::ci::dispatch::spawn(Arc::clone(&hub));
+            let _stop = StopHub(Arc::clone(&hub));
+
+            let dir = tempfile::tempdir()?;
+            let (origin, work) = (dir.path().join("origin.git"), dir.path().join("work"));
+            let o = origin.to_string_lossy().into_owned();
+            run_git(&hub, &["init", "-q", "--bare", "-b", "main", &o], LS_REMOTE_TIMEOUT).await?;
+            run_git(&hub, &["init", "-q", "-b", "main", &work.to_string_lossy()], LS_REMOTE_TIMEOUT).await?;
+            std::fs::create_dir_all(work.join(".github/workflows"))?;
+            std::fs::create_dir_all(work.join(".kiln"))?;
+            // Push-only GHA workflow (no workflow_dispatch!) beside a `.kiln/` workflow.
+            std::fs::write(
+                work.join(".github/workflows/ci.yml"),
+                "name: gha-push\non: push\njobs:\n  test:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo gha\n",
+            )?;
+            std::fs::write(
+                work.join(".kiln/build.yaml"),
+                "name: kiln-build\non:\n  push:\n    branches: [main]\njobs:\n  build:\n    runs-on: [self-hosted]\n    steps:\n      - run: echo kiln\n",
+            )?;
+            git_at(&hub, &work, &["add", "."]).await?;
+            git_at(&hub, &work, &["commit", "-qm", "both"]).await?;
+            git_at(&hub, &work, &["push", "-q", &o, "main"]).await?;
+            let head = String::from_utf8_lossy(&git_at(&hub, &work, &["rev-parse", "HEAD"]).await?).trim().to_owned();
+
+            // Newly registered repo: zero tracked refs, never polled, no mirror yet!
+            let repo = hub
+                .store
+                .upsert_repo(Repo {
+                    id: crate::util::new_id(),
+                    name: "acme/manual-both".into(),
+                    clone_url: o.clone(),
+                    branches: Vec::new(),
+                    poll_seconds: 60,
+                    enabled: true,
+                    created_at: crate::util::now_unix(),
+                    last_polled_at: None,
+                    last_error: None,
+                    mode: "upstream".into(),
+                    default_branch: None,
+                    mirror: None,
+                })
+                .await?;
+
+            // `named_ref` resolves `main` BEFORE first poll via `ls_remote` fallback.
+            let (git_ref, sha) = crate::ci::events::named_ref(&hub, &repo, "main").await.map_err(|e| anyhow::anyhow!("{e:?}"))?;
+            assert_eq!((git_ref.as_str(), sha.as_str()), ("refs/heads/main", head.as_str()));
+
+            // `gitops::manual` returns real `Vec<Run>` (non-empty, both workflows started!).
+            let started = manual(&hub, &repo, None, None).await?;
+            assert_eq!(started.len(), 2, "expected runs for both .github/workflows/ci.yml and .kiln/build.yaml: {started:?}");
+            let names: std::collections::BTreeSet<&str> = started.iter().map(|r| r.pipeline.as_str()).collect();
+            assert_eq!(names, std::collections::BTreeSet::from(["gha-push", "kiln-build"]));
+            for r in &started {
+                assert_eq!(r.sha, head);
+                assert!(hub.store.run(r.id.clone()).await?.is_some(), "returned Run {} must exist in store", r.id);
+            }
+            Ok(())
+        })
+    }
+
+    /// Bugbash #3: first poll of a brand-new repo triggers ONLY its default branch (1 ref max)
+    /// while recording all remote refs; a subsequent poll / restart triggers 0 runs, and an
+    /// already-polled repo with tracked refs never floods on restart.
+    #[test]
+    fn bugbash_03_first_poll_triggers_bounded_default_branch_only_and_never_floods_existing() -> anyhow::Result<()> {
+        crate::rt::block_on(async {
+            let hub = crate::hub::tests::scratch_hub().await?;
+            crate::ci::dispatch::spawn(Arc::clone(&hub));
+            let _stop = StopHub(Arc::clone(&hub));
+
+            let dir = tempfile::tempdir()?;
+            let (origin, work) = (dir.path().join("origin.git"), dir.path().join("work"));
+            let o = origin.to_string_lossy().into_owned();
+            run_git(&hub, &["init", "-q", "--bare", "-b", "main", &o], LS_REMOTE_TIMEOUT).await?;
+            run_git(&hub, &["init", "-q", "-b", "main", &work.to_string_lossy()], LS_REMOTE_TIMEOUT).await?;
+            std::fs::create_dir_all(work.join(".github/workflows"))?;
+            std::fs::write(
+                work.join(".github/workflows/ci.yml"),
+                "name: ci\non: push\njobs:\n  ok:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo ok\n",
+            )?;
+            git_at(&hub, &work, &["add", "."]).await?;
+            git_at(&hub, &work, &["commit", "-qm", "main-1"]).await?;
+            git_at(&hub, &work, &["push", "-q", &o, "main"]).await?;
+            git_at(&hub, &work, &["checkout", "-qb", "dev"]).await?;
+            std::fs::write(work.join("dev.txt"), "dev\n")?;
+            git_at(&hub, &work, &["add", "."]).await?;
+            git_at(&hub, &work, &["commit", "-qm", "dev-1"]).await?;
+            git_at(&hub, &work, &["push", "-q", &o, "dev"]).await?;
+            git_at(&hub, &work, &["checkout", "-qb", "feature"]).await?;
+            std::fs::write(work.join("feat.txt"), "feat\n")?;
+            git_at(&hub, &work, &["add", "."]).await?;
+            git_at(&hub, &work, &["commit", "-qm", "feat-1"]).await?;
+            git_at(&hub, &work, &["push", "-q", &o, "feature"]).await?;
+            git_at(&hub, &work, &["tag", "v1.0.0"]).await?;
+            git_at(&hub, &work, &["push", "-q", &o, "v1.0.0"]).await?;
+
+            let repo = hub
+                .store
+                .upsert_repo(Repo {
+                    id: crate::util::new_id(),
+                    name: "acme/bounded-first-poll".into(),
+                    clone_url: o.clone(),
+                    branches: Vec::new(),
+                    poll_seconds: 60,
+                    enabled: true,
+                    created_at: crate::util::now_unix(),
+                    last_polled_at: None,
+                    last_error: None,
+                    mode: "upstream".into(),
+                    default_branch: None,
+                    mirror: None,
+                })
+                .await?;
+
+            // First poll of brand-new repo: triggers ONLY default branch `main` (1 ref max).
+            let first = poll_repo(&hub, &repo).await?;
+            assert_eq!(first, 1, "first poll must trigger only the default branch, not dev/feature/tag");
+            let runs = hub.store.runs(Some(repo.id.clone()), 10, None).await?;
+            assert_eq!(runs.len(), 1);
+            assert_eq!(runs.first().map(|r| r.branch.as_str()), Some("main"));
+            // All refs are recorded so subsequent polls see them as known.
+            let stored_refs: HashMap<String, String> = hub.store.refs(repo.id.clone()).await?.into_iter().collect();
+            for want in ["HEAD->", "refs/heads/main", "refs/heads/dev", "refs/heads/feature", "refs/tags/v1.0.0"] {
+                assert!(stored_refs.contains_key(want), "missing recorded ref {want}: {stored_refs:?}");
+            }
+
+            // Second poll (or restart): 0 runs triggered when refs haven't moved.
+            let mut polled_repo = repo.clone();
+            polled_repo.last_polled_at = Some(crate::util::now_unix());
+            assert_eq!(poll_repo(&hub, &polled_repo).await?, 0);
+
+            // Moving `dev` after initial poll triggers 1 run for `dev`.
+            git_at(&hub, &work, &["checkout", "-q", "dev"]).await?;
+            std::fs::write(work.join("dev.txt"), "dev-2\n")?;
+            git_at(&hub, &work, &["add", "."]).await?;
+            git_at(&hub, &work, &["commit", "-qm", "dev-2"]).await?;
+            git_at(&hub, &work, &["push", "-q", &o, "dev"]).await?;
+            assert_eq!(poll_repo(&hub, &polled_repo).await?, 1);
+            let runs = hub.store.runs(Some(repo.id.clone()), 10, None).await?;
+            assert_eq!(runs.len(), 2);
+            assert_eq!(runs.first().map(|r| r.branch.as_str()), Some("dev"));
+            Ok(())
+        })
+    }
+
+    /// Helper: create a local bare origin with `main`, `dev`, `feature` branches + tag `v1.0.0`,
+    /// each carrying `.github/workflows/ci.yml` (`on: push`).
+    async fn make_multi_ref_origin(hub: &Hub, dir: &std::path::Path) -> anyhow::Result<String> {
+        let (origin, work) = (dir.join("origin.git"), dir.join("work"));
+        let o = origin.to_string_lossy().into_owned();
+        run_git(hub, &["init", "-q", "--bare", "-b", "main", &o], LS_REMOTE_TIMEOUT).await?;
+        run_git(hub, &["init", "-q", "-b", "main", &work.to_string_lossy()], LS_REMOTE_TIMEOUT).await?;
+        std::fs::create_dir_all(work.join(".github/workflows"))?;
+        std::fs::write(
+            work.join(".github/workflows/ci.yml"),
+            "name: ci\non: push\njobs:\n  ok:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo ok\n",
+        )?;
+        git_at(hub, &work, &["add", "."]).await?;
+        git_at(hub, &work, &["commit", "-qm", "main-1"]).await?;
+        git_at(hub, &work, &["push", "-q", &o, "main"]).await?;
+        for b in ["dev", "feature"] {
+            git_at(hub, &work, &["checkout", "-qb", b]).await?;
+            std::fs::write(work.join(format!("{b}.txt")), format!("{b}\n"))?;
+            git_at(hub, &work, &["add", "."]).await?;
+            git_at(hub, &work, &["commit", "-qm", &format!("{b}-1")]).await?;
+            git_at(hub, &work, &["push", "-q", &o, b]).await?;
+        }
+        git_at(hub, &work, &["tag", "v1.0.0"]).await?;
+        git_at(hub, &work, &["push", "-q", &o, "v1.0.0"]).await?;
+        Ok(o)
+    }
+
+    /// Bugbash #3 Path A: a failed first poll records `last_error` without advancing
+    /// `last_polled_at`, so the subsequent successful poll still triggers ONLY the default branch
+    /// (1 run, never flooding every branch/tag).
+    #[test]
+    fn bugbash_03_failed_first_poll_does_not_flood_on_next_success() -> anyhow::Result<()> {
+        crate::rt::block_on(async {
+            let hub = crate::hub::tests::scratch_hub().await?;
+            crate::ci::dispatch::spawn(Arc::clone(&hub));
+            let _stop = StopHub(Arc::clone(&hub));
+            let dir = tempfile::tempdir()?;
+            let o = make_multi_ref_origin(&hub, dir.path()).await?;
+            let repo = hub
+                .store
+                .upsert_repo(Repo {
+                    id: crate::util::new_id(),
+                    name: "acme/failed-first-poll".into(),
+                    clone_url: o.clone(),
+                    branches: Vec::new(),
+                    poll_seconds: 60,
+                    enabled: true,
+                    created_at: crate::util::now_unix(),
+                    last_polled_at: None,
+                    last_error: None,
+                    mode: "upstream".into(),
+                    default_branch: None,
+                    mirror: None,
+                })
+                .await?;
+            // Simulate a failed first poll via `repo_polled(id, Some(err))`.
+            hub.store.repo_polled(repo.id.clone(), Some("temporary DNS failure".into())).await?;
+            let reloaded = hub.store.repos().await?.into_iter().find(|r| r.id == repo.id).ok_or_else(|| anyhow::anyhow!("repo missing"))?;
+            assert!(reloaded.last_polled_at.is_none(), "failed first poll must not set last_polled_at");
+            assert_eq!(reloaded.last_error.as_deref(), Some("temporary DNS failure"));
+            // Next successful poll triggers ONLY the default branch (1 run, no flood).
+            let triggered = poll_repo(&hub, &reloaded).await?;
+            assert_eq!(triggered, 1, "subsequent successful poll must trigger default branch only");
+            hub.store.repo_polled(repo.id.clone(), None).await?;
+            let after = hub.store.repos().await?.into_iter().find(|r| r.id == repo.id).ok_or_else(|| anyhow::anyhow!("repo missing"))?;
+            assert!(after.last_polled_at.is_some() && after.last_error.is_none());
+            let runs = hub.store.runs(Some(repo.id.clone()), 10, None).await?;
+            assert_eq!(runs.len(), 1);
+            assert_eq!(runs.first().map(|r| r.branch.as_str()), Some("main"));
+            Ok(())
+        })
+    }
+
+    /// Bugbash #3 Path B: when a repository's remote URL moves (`Store::upsert_repo` clears
+    /// `refs` while preserving `last_polled_at`), the next poll silently adopts ALL refs on the
+    /// new remote with 0 runs triggered.
+    #[test]
+    fn bugbash_03_url_move_adopts_new_remote_silently_with_zero_runs() -> anyhow::Result<()> {
+        crate::rt::block_on(async {
+            let hub = crate::hub::tests::scratch_hub().await?;
+            crate::ci::dispatch::spawn(Arc::clone(&hub));
+            let _stop = StopHub(Arc::clone(&hub));
+            let dir1 = tempfile::tempdir()?;
+            let dir2 = tempfile::tempdir()?;
+            let o1 = make_multi_ref_origin(&hub, dir1.path()).await?;
+            let o2 = make_multi_ref_origin(&hub, dir2.path()).await?;
+            let repo = hub
+                .store
+                .upsert_repo(Repo {
+                    id: crate::util::new_id(),
+                    name: "acme/moved-repo".into(),
+                    clone_url: o1,
+                    branches: Vec::new(),
+                    poll_seconds: 60,
+                    enabled: true,
+                    created_at: crate::util::now_unix(),
+                    last_polled_at: None,
+                    last_error: None,
+                    mode: "upstream".into(),
+                    default_branch: None,
+                    mirror: None,
+                })
+                .await?;
+            assert_eq!(poll_repo(&hub, &repo).await?, 1);
+            hub.store.repo_polled(repo.id.clone(), None).await?;
+            // Move URL: `upsert_repo` clears `refs` and keeps `last_polled_at`.
+            hub.store.upsert_repo(Repo { clone_url: o2, ..repo.clone() }).await?;
+            let moved = hub.store.repos().await?.into_iter().find(|r| r.id == repo.id).ok_or_else(|| anyhow::anyhow!("moved repo missing"))?;
+            assert!(moved.last_polled_at.is_some());
+            assert!(hub.store.refs(moved.id.clone()).await?.is_empty());
+            // Next poll silently adopts all refs on the new remote with 0 runs triggered.
+            assert_eq!(poll_repo(&hub, &moved).await?, 0, "URL move must adopt new remote silently without flooding");
+            let stored: HashMap<String, String> = hub.store.refs(moved.id.clone()).await?.into_iter().collect();
+            for want in ["HEAD->", "refs/heads/main", "refs/heads/dev", "refs/heads/feature", "refs/tags/v1.0.0"] {
+                assert!(stored.contains_key(want), "missing adopted ref {want}: {stored:?}");
+            }
+            assert_eq!(hub.store.runs(Some(moved.id.clone()), 10, None).await?.len(), 1, "only original initial run exists");
+            Ok(())
+        })
+    }
+
+    /// Bugbash #3 Path C: `poll_repo` persists ALL remote refs into SQLite BEFORE invoking
+    /// `trigger()`, so a trigger/clone failure mid-poll cannot leave half-seeded refs that flood
+    /// on the subsequent poll.
+    #[test]
+    fn bugbash_03_poll_repo_persists_all_refs_before_trigger_runs() -> anyhow::Result<()> {
+        crate::rt::block_on(async {
+            let hub = crate::hub::tests::scratch_hub().await?;
+            crate::ci::dispatch::spawn(Arc::clone(&hub));
+            let _stop = StopHub(Arc::clone(&hub));
+            let dir = tempfile::tempdir()?;
+            let o = make_multi_ref_origin(&hub, dir.path()).await?;
+            let repo = hub
+                .store
+                .upsert_repo(Repo {
+                    id: crate::util::new_id(),
+                    name: "acme/mid-poll-fail".into(),
+                    clone_url: o,
+                    branches: Vec::new(),
+                    poll_seconds: 60,
+                    enabled: true,
+                    created_at: crate::util::now_unix(),
+                    last_polled_at: None,
+                    last_error: None,
+                    mode: "upstream".into(),
+                    default_branch: None,
+                    mirror: None,
+                })
+                .await?;
+            // Block mirror creation with a regular file so `ls_remote` succeeds, Phase 1 persists
+            // every ref, and Phase 2 (`trigger` -> `sync_mirror`) fails.
+            let mirror = mirror_path(&hub, &repo.name);
+            if let Some(p) = mirror.parent() {
+                std::fs::create_dir_all(p)?;
+            }
+            std::fs::write(&mirror, b"not-a-directory")?;
+            assert!(poll_repo(&hub, &repo).await.is_err(), "blocked mirror must fail trigger phase");
+            // Every remote ref is ALREADY persisted despite trigger failing.
+            let stored: HashMap<String, String> = hub.store.refs(repo.id.clone()).await?.into_iter().collect();
+            for want in ["HEAD->", "refs/heads/main", "refs/heads/dev", "refs/heads/feature", "refs/tags/v1.0.0"] {
+                assert!(stored.contains_key(want), "ref {want} must be persisted before trigger runs: {stored:?}");
+            }
+            // Removing the blocker and polling again must trigger 0 runs (never flood!).
+            std::fs::remove_file(&mirror)?;
+            assert_eq!(poll_repo(&hub, &repo).await?, 0, "subsequent poll must not flood after mid-poll failure");
+            Ok(())
+        })
     }
 }
