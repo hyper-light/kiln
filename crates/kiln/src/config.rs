@@ -312,6 +312,8 @@ impl Default for Config {
             capacity: Default::default(),
             slates_fleet: Default::default(),
             workspaces: Default::default(),
+            logging: Default::default(),
+            skills: Default::default(),
         }
     }
 }
@@ -373,6 +375,8 @@ struct ConfigFile {
     capacity: Capacity,
     slates_fleet: SlatesFleet,
     workspaces: Workspaces,
+    logging: Logging,
+    skills: Skills,
 }
 
 impl From<ConfigFile> for Config {
@@ -415,6 +419,8 @@ impl From<ConfigFile> for Config {
             capacity: f.capacity,
             slates_fleet: f.slates_fleet,
             workspaces: f.workspaces,
+            logging: f.logging,
+            skills: f.skills,
         }
     }
 }
@@ -458,6 +464,8 @@ impl From<Config> for ConfigFile {
             capacity: c.capacity,
             slates_fleet: c.slates_fleet,
             workspaces: c.workspaces,
+            logging: c.logging,
+            skills: c.skills,
         }
     }
 }
