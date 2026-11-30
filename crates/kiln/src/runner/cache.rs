@@ -46,6 +46,23 @@ pub fn release_leg_chunks(leg_id: &str) {
     LOCAL_LEASES.lock().release(leg_id);
 }
 
+/// RAII guard pinning active-leg chunk leases so future cancellation or early return ALWAYS
+/// releases `LOCAL_LEASES` without leaking entries (AD-2 Blocker #4).
+struct LegPinGuard(String);
+
+impl LegPinGuard {
+    fn pin(leg_id: String, chunks: &[String]) -> Self {
+        pin_leg_chunks(&leg_id, chunks);
+        Self(leg_id)
+    }
+}
+
+impl Drop for LegPinGuard {
+    fn drop(&mut self) {
+        release_leg_chunks(&self.0);
+    }
+}
+
 fn snapshot_pinned() -> HashSet<String> {
     let now_ms = crate::util::now_ms();
     let mut table = LOCAL_LEASES.lock();
@@ -401,17 +418,47 @@ pub async fn restore(svc: &Service<'_>, keys: &[String], version: &str, scope: &
         anyhow::ensure!(got_manifest == want, "the cache manifest hashes to sha256:{got_manifest}, not sha256:{want}");
     }
 
-    // Pin this restore's chunks until assembly finishes so concurrent `Local::trim` never evicts them.
+    // Pin this restore's chunks under a RAII Drop guard so concurrent `Local::trim` never evicts
+    // them mid-restore and future cancellation always releases the lease cleanly (AD-2 Blocker #4).
     let pin_id = format!("restore-{}", crate::util::new_id());
     let all_digests: Vec<String> = list.iter().map(|(d, _)| d.clone()).collect();
-    pin_leg_chunks(&pin_id, &all_digests);
+    let _pin_guard = LegPinGuard::pin(pin_id, &all_digests);
 
-    let result = restore_chunks(svc, id, &list, &want, is_manifest_v2, local, archive).await;
-    release_leg_chunks(&pin_id);
-    let (got, downloaded, local_bytes) = result?;
+    let (got, downloaded, local_bytes) = restore_chunks(svc, id, &list, &want, is_manifest_v2, local, archive).await?;
 
     let hand_on = v.get("hand_on").filter(|h| !h.is_null()).cloned();
     Ok(Some(Found { key, downloaded, local_bytes, digest: Some(got), hand_on }))
+}
+
+/// Writes one verified chunk's bytes at every byte offset where it occurs in `archive` (keeping
+/// peak RAM bounded to `<= CHUNK_CONCURRENCY * 8 MiB` even when `local` is `None`).
+fn write_chunk_at_offsets(file: &mut std::fs::File, offsets: &[u64], data: &[u8]) -> std::io::Result<()> {
+    for &off in offsets {
+        file.seek(SeekFrom::Start(off))?;
+        file.write_all(data)?;
+    }
+    Ok(())
+}
+
+/// Computes deduplicated chunk offset map `(digest, expected_size, offsets)` and total archive size.
+fn plan_chunk_offsets(list: &[(String, u64)]) -> anyhow::Result<(u64, Vec<(String, u64, Vec<u64>)>)> {
+    let mut order: Vec<(String, u64, Vec<u64>)> = Vec::new();
+    let mut index: HashMap<String, usize> = HashMap::new();
+    let mut offset = 0u64;
+    for (digest, size) in list {
+        if let Some(&idx) = index.get(digest) {
+            if let Some((_, want_sz, offsets)) = order.get_mut(idx) {
+                anyhow::ensure!(*want_sz == *size, "inconsistent chunk size for {digest}: {want_sz} vs {size}");
+                offsets.push(offset);
+            }
+        } else {
+            let idx = order.len();
+            index.insert(digest.clone(), idx);
+            order.push((digest.clone(), *size, vec![offset]));
+        }
+        offset = offset.checked_add(*size).ok_or_else(|| anyhow::anyhow!("cache archive size overflow"))?;
+    }
+    Ok((offset, order))
 }
 
 async fn restore_chunks(
@@ -423,57 +470,68 @@ async fn restore_chunks(
     local: Option<&Local>,
     archive: &Path,
 ) -> anyhow::Result<(String, u64, u64)> {
-    // Identify unique chunks missing from the local tier and fetch them in parallel bounded batches.
-    let mut unique_missing: Vec<String> = Vec::new();
-    let mut seen: HashSet<&str> = HashSet::new();
-    for (digest, _) in list {
-        if seen.insert(digest.as_str()) && local.and_then(|l| l.get(digest)).is_none() {
-            unique_missing.push(digest.clone());
-        }
-    }
-    let mut fetched: HashMap<String, Vec<u8>> = HashMap::new();
-    let mut downloaded = 0u64;
-    for batch in unique_missing.chunks(CHUNK_CONCURRENCY) {
-        let futs: Vec<_> = batch.iter().map(|d| async move { (d.clone(), fetch_chunk_p2p_or_http(svc, id, d).await) }).collect();
-        for (digest, res) in futures::future::join_all(futs).await {
-            let data = res?;
-            downloaded = downloaded.saturating_add(u64::try_from(data.len()).unwrap_or(0));
-            if let Some(l) = local {
-                l.put(&digest, &data)?;
+    let (total_size, planned) = plan_chunk_offsets(list)?;
+
+    // Pre-create `archive` and populate any locally cached chunks directly at their byte offsets
+    // inside `rt::blocking` (zero synchronous disk I/O on the async shard).
+    let archive_path = archive.to_path_buf();
+    let local_cfg = local.map(|l| Local { dir: l.dir.clone(), max: l.max });
+    let (missing, local_bytes) = crate::rt::blocking(move || -> anyhow::Result<(Vec<(String, u64, Vec<u64>)>, u64)> {
+        let mut f = std::fs::OpenOptions::new().create(true).truncate(true).write(true).open(&archive_path)?;
+        f.set_len(total_size)?;
+        let mut missing = Vec::new();
+        let mut local_bytes = 0u64;
+        for (digest, expected_size, offsets) in planned {
+            if let Some(data) = local_cfg.as_ref().and_then(|l| l.get(&digest))
+                && u64::try_from(data.len()).ok() == Some(expected_size)
+            {
+                write_chunk_at_offsets(&mut f, &offsets, &data)?;
+                local_bytes = local_bytes.saturating_add(expected_size.saturating_mul(u64::try_from(offsets.len()).unwrap_or(1)));
             } else {
-                fetched.insert(digest, data);
+                missing.push((digest, expected_size, offsets));
             }
         }
+        f.flush()?;
+        Ok((missing, local_bytes))
+    })
+    .await??;
+
+    // Fetch missing chunks in bounded parallel batches (`<= CHUNK_CONCURRENCY * 8 MiB` peak RAM)
+    // and stream each batch directly to its target offsets in `archive` inside `rt::blocking`.
+    let mut downloaded = 0u64;
+    for batch in missing.chunks(CHUNK_CONCURRENCY) {
+        let futs: Vec<_> = batch
+            .iter()
+            .map(|(d, sz, offs)| async move { (d.clone(), *sz, offs.clone(), fetch_chunk_p2p_or_http(svc, id, d).await) })
+            .collect();
+        let mut ready: Vec<(String, Vec<u64>, Vec<u8>)> = Vec::with_capacity(batch.len());
+        for (digest, expected_size, offsets, res) in futures::future::join_all(futs).await {
+            let data = res?;
+            anyhow::ensure!(u64::try_from(data.len()).ok() == Some(expected_size), "chunk {digest} is {} bytes, not {expected_size}", data.len());
+            downloaded = downloaded.saturating_add(expected_size);
+            ready.push((digest, offsets, data));
+        }
+        let archive_path = archive.to_path_buf();
+        let local_cfg = local.map(|l| Local { dir: l.dir.clone(), max: l.max });
+        crate::rt::blocking(move || -> anyhow::Result<()> {
+            let mut f = std::fs::OpenOptions::new().write(true).open(&archive_path)?;
+            for (digest, offsets, data) in ready {
+                write_chunk_at_offsets(&mut f, &offsets, &data)?;
+                if let Some(l) = &local_cfg {
+                    l.put(&digest, &data)?;
+                }
+            }
+            f.flush()?;
+            Ok(())
+        })
+        .await??;
     }
 
-    let mut f = std::fs::File::create(archive)?;
-    let mut whole = Sha256::new();
-    let mut local_bytes = 0u64;
-    let missing_set: HashSet<&str> = unique_missing.iter().map(String::as_str).collect();
-    for (digest, size) in list {
-        let data = match local.and_then(|l| l.get(digest)) {
-            Some(d) => {
-                if !missing_set.contains(digest.as_str()) {
-                    local_bytes = local_bytes.saturating_add(u64::try_from(d.len()).unwrap_or(0));
-                }
-                d
-            }
-            None => match fetched.get(digest) {
-                Some(d) => d.clone(),
-                None => fetch_chunk_p2p_or_http(svc, id, digest).await?,
-            },
-        };
-        anyhow::ensure!(data.len() as u64 == *size, "chunk {digest} is {} bytes, not {size}", data.len());
-        if !is_manifest_v2 {
-            whole.update(&data);
-        }
-        f.write_all(&data)?;
-    }
-    f.flush()?;
     let verified_digest = if is_manifest_v2 {
         want.to_owned()
     } else {
-        let got = hex::encode(whole.finalize());
+        let archive_path = archive.to_path_buf();
+        let got = crate::rt::blocking(move || crate::sync::blobs::hash_file(&archive_path)).await??;
         anyhow::ensure!(got == want, "the cache's content hashes to sha256:{got}, not sha256:{want}");
         got
     };
@@ -513,22 +571,29 @@ pub async fn save(svc: &Service<'_>, key: &str, version: &str, scope: &str, loca
             to_upload.push(c);
         }
     }
-    let mut f = std::fs::File::open(archive)?;
     let mut uploaded = 0u64;
     for batch in to_upload.chunks(CHUNK_CONCURRENCY) {
-        let mut prepared: Vec<(String, u64, Vec<u8>)> = Vec::with_capacity(batch.len());
-        for c in batch {
-            let data = match local.and_then(|l| l.get(&c.digest)) {
-                Some(d) => d,
-                None => {
-                    let mut d = vec![0u8; usize::try_from(c.size).unwrap_or(0)];
-                    f.seek(SeekFrom::Start(c.offset))?;
-                    f.read_exact(&mut d)?;
-                    d
-                }
-            };
-            prepared.push((c.digest.clone(), c.size, data));
-        }
+        let batch_meta: Vec<(String, u64, u64)> = batch.iter().map(|c| (c.digest.clone(), c.offset, c.size)).collect();
+        let archive_path = archive.to_path_buf();
+        let local_cfg = local.map(|l| Local { dir: l.dir.clone(), max: l.max });
+        let prepared: Vec<(String, u64, Vec<u8>)> = crate::rt::blocking(move || -> anyhow::Result<Vec<(String, u64, Vec<u8>)>> {
+            let mut f = std::fs::File::open(&archive_path)?;
+            let mut out = Vec::with_capacity(batch_meta.len());
+            for (digest, offset, size) in batch_meta {
+                let data = match local_cfg.as_ref().and_then(|l| l.get(&digest)) {
+                    Some(d) => d,
+                    None => {
+                        let mut d = vec![0u8; usize::try_from(size).unwrap_or(0)];
+                        f.seek(SeekFrom::Start(offset))?;
+                        f.read_exact(&mut d)?;
+                        d
+                    }
+                };
+                out.push((digest, size, data));
+            }
+            Ok(out)
+        })
+        .await??;
         let futs: Vec<_> = prepared
             .into_iter()
             .map(|(digest, sz, data)| async move {
@@ -659,6 +724,46 @@ mod tests {
         release_leg_chunks(&leg_id);
         local.trim();
         assert_eq!(local.get(&d_pinned), None, "chunk is reclaimed once leg releases its lease");
+        Ok(())
+    }
+
+    /// AD-2 Blocker #4: Offset-based chunk assembly writes repeated chunks directly at their
+    /// target file offsets (bounding RAM to `<= CHUNK_CONCURRENCY * 8 MiB` without buffering the
+    /// whole archive) and `LegPinGuard` releases leases automatically on Drop/cancellation.
+    #[test]
+    fn ad2_offset_assembly_and_raii_leg_pin_drop_guard() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let a = b"chunk-A-repeated-bytes".to_vec();
+        let b = b"chunk-B-middle-payload-0123456789".to_vec();
+        let da = hex::encode(Sha256::digest(&a));
+        let db = hex::encode(Sha256::digest(&b));
+        let list = vec![(da.clone(), a.len() as u64), (db.clone(), b.len() as u64), (da.clone(), a.len() as u64)];
+        let (total, plan) = plan_chunk_offsets(&list)?;
+        assert_eq!(total, (a.len() * 2 + b.len()) as u64);
+        assert_eq!(plan.len(), 2, "duplicate chunk deduplicated to two offsets");
+        let out_path = dir.path().join("assembled.bin");
+        let mut f = std::fs::OpenOptions::new().create(true).truncate(true).write(true).open(&out_path)?;
+        f.set_len(total)?;
+        // Write out of order (chunk B then chunk A at offsets 0 and a+b) as concurrent batches arrive.
+        for (dig, _, offs) in &plan {
+            let bytes = if dig == &da { &a } else { &b };
+            write_chunk_at_offsets(&mut f, offs, bytes)?;
+        }
+        f.flush()?;
+        let got = std::fs::read(&out_path)?;
+        let expected: Vec<u8> = [a.as_slice(), b.as_slice(), a.as_slice()].concat();
+        assert_eq!(got, expected);
+
+        // RAII LegPinGuard releases LOCAL_LEASES even on early scope exit / future drop.
+        let local = Local { dir: dir.path().join("_cache"), max: 1 };
+        local.put(&da, &a)?;
+        {
+            let _guard = LegPinGuard::pin(format!("raii-{}", crate::util::new_id()), std::slice::from_ref(&da));
+            local.trim();
+            assert_eq!(local.get(&da), Some(a.clone()), "pinned while guard is alive");
+        }
+        local.trim();
+        assert_eq!(local.get(&da), None, "released automatically when LegPinGuard drops");
         Ok(())
     }
 }

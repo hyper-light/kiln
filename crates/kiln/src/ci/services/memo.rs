@@ -86,9 +86,10 @@ struct LegOf {
     id: String,
     run: String,
     repo: String,
-    /// Its scope in the ledger: `owner/repo|domain|`.
+    /// Its scope in the ledger: `owner/repo|<trust_domain_label>|` (e.g. `trusted:main`, `pr:43`).
     scope: String,
-    domain: &'static str,
+    /// Canonical scoped trust domain label matching `trust_domain.label()` (AD-2 Blocker #6).
+    domain_label: String,
     /// Scoped trust domain (`trusted:<branch>`, `pr:<num>`, `trusted`, `untrusted`; AD-2).
     trust_domain: TrustDomain,
     /// Whether this leg runs on a pull request / diff event (reads trusted via throwaway clone).
@@ -105,24 +106,26 @@ struct LegOf {
 }
 
 impl LegOf {
-    /// A unit a request sends, in this leg's trust domain as the server has it, whatever the
-    /// request says (W24-R21): what the ledger keys (W24-R30).
+    /// A unit a request sends, in this leg's scoped trust domain as the server has it, whatever
+    /// the request says (W24-R21, AD-2 Blocker #6): what the ledger keys (W24-R30).
     fn unit(&self, sent: Unit) -> Unit {
-        Unit { trust: self.domain.to_owned(), ..sent }
+        Unit { trust: self.domain_label.clone(), ..sent }
     }
 }
 
-/// Opens the server's [`work::Seal`] (P-256 countersigning key + known runner fingerprints) when
-/// available so recorded entries are countersigned and lookups verify signatures (W24-R22, AD-2).
-fn open_seal(hub: &Hub) -> Option<(&'static crate::ci::attest::Signer, BTreeMap<String, String>)> {
-    let signer = match crate::ci::attest::signer(hub) {
-        Ok(s) => s,
-        Err(e) => {
-            tracing::warn!(error = %format!("{e:#}"), "work ledger signer unavailable; proceeding unsigned");
-            return None;
-        }
-    };
-    Some((signer, work::runner_keys(hub)))
+/// Opens the server's [`work::Seal`] (P-256 countersigning key + known runner fingerprints),
+/// failing closed with 500 if the attestation signer cannot be initialized (W24-R22, AD-2 Blocker #11).
+fn open_seal(hub: &Hub) -> Result<(&'static crate::ci::attest::Signer, BTreeMap<String, String>), Fail> {
+    let signer = crate::ci::attest::signer(hub).map_err(|e| internal(anyhow::anyhow!("work ledger signer unavailable: {e:#}")))?;
+    Ok((signer, work::runner_keys(hub)))
+}
+
+/// Phase-2 strong-key probe over recorded `PathSet`: never treats an omitted or empty `reads` map
+/// as a wildcard match against a non-empty recorded `PathSet` (AD-2 Blocker #6).
+fn probe_reads(reads: Option<&PathSet>, recorded: &PathSet) -> PathSet {
+    let empty = PathSet::new();
+    let provided = reads.unwrap_or(&empty);
+    recorded.keys().map(|p| (p.clone(), provided.get(p).cloned().unwrap_or(Read::Absent))).collect()
 }
 
 async fn leg_of(hub: &Hub, claims: &token::Claims) -> anyhow::Result<Option<LegOf>> {
@@ -144,7 +147,6 @@ async fn leg_of(hub: &Hub, claims: &token::Claims) -> anyhow::Result<Option<LegO
         // A diff's own work, as it's reviewed, is untrusted: the land queue never takes it (W24-R20).
         let is_pr = matches!(event.as_str(), "diff" | "pull_request" | "pull_request_target");
         let work_ok = crate::ci::reuse::work_trusted(trust == "trusted", &event);
-        let domain = crate::ci::reuse::domain(work_ok);
         let trust_domain = if work_ok {
             TrustDomain::trusted(&branch).unwrap_or_else(|_| TrustDomain::Trusted(String::new()))
         } else if is_pr && number > 0 {
@@ -152,7 +154,9 @@ async fn leg_of(hub: &Hub, claims: &token::Claims) -> anyhow::Result<Option<LegO
         } else {
             TrustDomain::Untrusted(String::new())
         };
-        LegOf { scope: work::scope(&repo, domain), id, run, repo, domain, trust_domain, is_pr, attempt: u32::try_from(attempt).unwrap_or(0), runner, sha, key, branch, run_attempt, number, workflow }
+        let domain_label = trust_domain.label();
+        let scope = work::scope(&repo, &domain_label);
+        LegOf { scope, id, run, repo, domain_label, trust_domain, is_pr, attempt: u32::try_from(attempt).unwrap_or(0), runner, sha, key, branch, run_attempt, number, workflow }
     }))
 }
 
@@ -197,7 +201,7 @@ struct TestsSelectIn {
 /// why: what the binaries read checked against `files`, a path not among them counting as gone.
 async fn tests_select(hub: &Arc<Hub>, leg: &LegOf, req: Request) -> Result<Response, Fail> {
     let t: TestsSelectIn = srv::body_json(req.into_body(), 64 << 20).await.map_err(bad)?;
-    let cx = test_results::Context { trust: leg.domain.to_owned(), ..t.context };
+    let cx = test_results::Context { trust: leg.domain_label.clone(), ..t.context };
     let affected = t.affected.unwrap_or_else(|| t.binaries.iter().map(|b| b.package.clone()).collect());
     let (scope, binaries, files) = (leg.scope.clone(), t.binaries, t.files);
     let out: Vec<serde_json::Value> = hub
@@ -238,19 +242,18 @@ struct OpIn {
 async fn ops_lookup(hub: &Arc<Hub>, leg: &LegOf, req: Request) -> Result<Response, Fail> {
     let o: OpIn = srv::body_json(req.into_body(), 16 << 20).await.map_err(bad)?;
     let unit = leg.unit(kiln_ci::work::ops::unit_of(&o.op, o.inputs));
-    let scope = leg.scope.clone();
-    let seal_parts = open_seal(hub);
+    let (repo, reader_td, branch, is_pr) = (leg.repo.clone(), leg.trust_domain.clone(), leg.branch.clone(), leg.is_pr);
+    let (signer, runners) = open_seal(hub)?;
     let found = hub
         .store
         .call(move |c| {
-            let seal = seal_parts.as_ref().and_then(|(s, r)| work::Seal::new(s, r).ok());
+            let seal = work::Seal::new(signer, &runners)?;
             let same = |p: &PathSet| p.clone();
-            let td = work::scope_trust_domain(&scope).unwrap_or(TrustDomain::Trusted(String::new()));
-            let repo = scope.split_once('|').map_or("", |(r, _)| r);
-            let dl = work::lookup_domain(c, seal.as_ref(), repo, &td, None, &unit, &same)?;
+            let trusted_branch = is_pr.then_some(branch.as_str());
+            let dl = work::lookup_domain(c, Some(&seal), &repo, &reader_td, trusted_branch, &unit, &same)?;
             let Some(work::Hit { key, recorded, .. }) = dl.hit else { return Ok(None) };
             let number: Option<i64> = c.query_row("SELECT number FROM runs WHERE id = ?1", [&recorded.provenance.run], |r| r.get(0)).optional()?;
-            Ok(Some(json!({ "hit": true, "key": key.hex(), "outputs": recorded.outputs, "warning": dl.warning, "source": { "run": recorded.provenance.run, "number": number, "leg": recorded.provenance.leg } })))
+            Ok(Some(json!({ "hit": true, "key": key.hex(), "outputs": recorded.outputs, "throwaway_clone": dl.throwaway_clone, "warning": dl.warning, "source": { "run": recorded.provenance.run, "number": number, "leg": recorded.provenance.leg } })))
         })
         .await
         .map_err(internal)?;
@@ -271,15 +274,15 @@ async fn ops_record(hub: &Arc<Hub>, leg: &LegOf, req: Request) -> Result<Respons
         exit: Some(0),
         outputs: o.outputs,
         provenance: Provenance { repo: leg.repo.clone(), run: leg.run.clone(), leg: leg.id.clone(), attempt: leg.attempt, runner: leg.runner.clone(), commit: leg.sha.clone(), ms: o.ms, finished_at: now, ..Provenance::default() },
-        domain: leg.domain.to_owned(),
+        domain: leg.domain_label.clone(),
         ..Recorded::default()
     };
     let scope = leg.scope.clone();
-    let seal_parts = open_seal(hub);
+    let (signer, runners) = open_seal(hub)?;
     let kept: Result<Key, String> = hub
         .store
         .call(move |c| {
-            let seal = seal_parts.as_ref().and_then(|(s, r)| work::Seal::new(s, r).ok());
+            let seal = work::Seal::new(signer, &runners)?;
             for d in &objects {
                 let stored: bool = c.query_row("SELECT EXISTS(SELECT 1 FROM cas_index WHERE digest = ?1)", [d], |r| r.get(0))?;
                 if !stored {
@@ -287,7 +290,7 @@ async fn ops_record(hub: &Arc<Hub>, leg: &LegOf, req: Request) -> Result<Respons
                 }
             }
             let tx = crate::store::tx(c)?;
-            let key = match work::write(&tx, seal.as_ref(), &scope, &unit, &PathSet::new(), &result)? {
+            let key = match work::write(&tx, Some(&seal), &scope, &unit, &PathSet::new(), &result)? {
                 work::Written::New(k) | work::Written::Reproduced { strong: k, .. } => k,
                 work::Written::Conflict { strong, comparison, verdict } => {
                     return Ok(Err(format!("{strong} already holds another result ({comparison:?}): {}", verdict.why())));
@@ -318,7 +321,7 @@ struct TestsRecordIn {
 /// key's flaky marks. The leg's own domain, whatever the runner sent.
 async fn tests_record(hub: &Arc<Hub>, leg: &LegOf, req: Request) -> Result<Response, Fail> {
     let t: TestsRecordIn = srv::body_json(req.into_body(), 64 << 20).await.map_err(bad)?;
-    let cx = test_results::Context { trust: leg.domain.to_owned(), ..t.context };
+    let cx = test_results::Context { trust: leg.domain_label.clone(), ..t.context };
     let provenance = Provenance { repo: leg.repo.clone(), run: leg.run.clone(), leg: leg.id.clone(), attempt: leg.attempt, runner: leg.runner.clone(), commit: leg.sha.clone(), ms: t.ran.ms, finished_at: crate::util::now_unix(), ..Provenance::default() };
     let scope = leg.scope.clone();
     let kept = hub.store.call(move |c| work::record_test(c, &scope, &t.binary, &cx, &t.reads, &t.ran, &provenance)).await.map_err(internal)?;
@@ -335,9 +338,9 @@ struct LookupIn {
     /// A miss is a turn in the table of steps in flight (W28-R72): 201 or 202 rather than 204.
     #[serde(default)]
     flight: bool,
-    /// Optional observed path-set (including `.gitignore`d files) for phase-2 strong-key lookup (AD-2).
+    /// Observed path-set (including `.gitignore`d files) for phase-2 strong-key lookup (AD-2).
     #[serde(default)]
-    reads: PathSet,
+    reads: Option<PathSet>,
     /// Explicitly request read-down from trusted domain via throwaway clone for untrusted legs.
     #[serde(default)]
     read_trusted: bool,
@@ -360,7 +363,7 @@ struct FoundHit {
 async fn lookup(hub: &Arc<Hub>, leg: &LegOf, req: Request) -> Result<Response, Fail> {
     let l: LookupIn = srv::body_json(req.into_body(), 16 << 20).await.map_err(bad)?;
     let unit = leg.unit(l.unit);
-    if let Some(found) = found(hub, leg, &unit, l.max_age, &l.reads, l.read_trusted).await.map_err(internal)? {
+    if let Some(found) = found(hub, leg, &unit, l.max_age, l.reads.as_ref(), l.read_trusted).await? {
         return hit(hub, leg, l.step, found).await;
     }
     if !l.flight {
@@ -381,7 +384,7 @@ async fn wait(hub: &Arc<Hub>, leg: &LegOf, req: Request) -> Result<Response, Fai
         // Arm the event-driven listener BEFORE checking the ledger/flight table so no wakeup
         // between check and wait can ever be missed.
         let listen = sig.listen();
-        if let Some(found) = found(hub, leg, &unit, l.max_age, &l.reads, l.read_trusted).await.map_err(internal)? {
+        if let Some(found) = found(hub, leg, &unit, l.max_age, l.reads.as_ref(), l.read_trusted).await? {
             return hit(hub, leg, l.step, found).await;
         }
         let answer = turn(hub, leg, &unit, l.step).await?;
@@ -392,7 +395,7 @@ async fn wait(hub: &Arc<Hub>, leg: &LegOf, req: Request) -> Result<Response, Fai
         let remaining = until.saturating_duration_since(now);
         if crate::rt::timeout(remaining, listen).await.is_err() {
             // Re-check once at deadline expiry before returning 202.
-            if let Some(found) = found(hub, leg, &unit, l.max_age, &l.reads, l.read_trusted).await.map_err(internal)? {
+            if let Some(found) = found(hub, leg, &unit, l.max_age, l.reads.as_ref(), l.read_trusted).await? {
                 return hit(hub, leg, l.step, found).await;
             }
             return Ok(answer);
@@ -400,54 +403,42 @@ async fn wait(hub: &Arc<Hub>, leg: &LegOf, req: Request) -> Result<Response, Fai
     }
 }
 
-/// What stands for a step's unit: the newest success in the scope (or trusted read-down for PR
-/// legs / `read_trusted`), verified with [`work::Seal`], within `max_age`, its leg still kept,
-/// and its files still kept and in the store.
-async fn found(hub: &Arc<Hub>, leg: &LegOf, unit: &Unit, max_age: Option<u64>, reads: &PathSet, read_trusted: bool) -> anyhow::Result<Option<FoundHit>> {
+/// What stands for a step's unit: the newest success in the leg's scoped domain (or trusted
+/// read-down for PR legs / `read_trusted`), verified with [`work::Seal`], within `max_age`, its
+/// leg still kept, and its files still kept and in the store.
+async fn found(hub: &Arc<Hub>, leg: &LegOf, unit: &Unit, max_age: Option<u64>, reads: Option<&PathSet>, read_trusted: bool) -> Result<Option<FoundHit>, Fail> {
     let now = crate::util::now_unix();
     let since = now.saturating_sub(i64::try_from(max_age.unwrap_or(memo::MAX_AGE)).unwrap_or(i64::MAX));
-    let (repo, scope, domain, branch, is_pr, unit, reads) = (
+    let (repo, scope, domain_label, reader_td, branch, is_pr, unit, reads) = (
         leg.repo.clone(),
         leg.scope.clone(),
-        leg.domain,
+        leg.domain_label.clone(),
+        leg.trust_domain.clone(),
         leg.branch.clone(),
         leg.is_pr,
         unit.clone(),
-        reads.clone(),
+        reads.cloned(),
     );
-    let reader_td = if is_pr || read_trusted {
-        leg.trust_domain.clone()
-    } else {
-        TrustDomain::parse(domain).unwrap_or(TrustDomain::Untrusted(String::new()))
-    };
     let allow_read_down = is_pr || read_trusted;
-    let seal_parts = open_seal(hub);
+    let (signer, runners) = open_seal(hub)?;
     hub.store
         .call(move |c| {
-            let seal = seal_parts.as_ref().and_then(|(s, r)| work::Seal::new(s, r).ok());
-            let probe = |recorded: &PathSet| -> PathSet {
-                if reads.is_empty() {
-                    recorded.clone()
-                } else {
-                    recorded.keys().map(|p| (p.clone(), reads.get(p).cloned().unwrap_or(Read::Absent))).collect()
-                }
-            };
+            let seal = work::Seal::new(signer, &runners)?;
+            let probe = |recorded: &PathSet| probe_reads(reads.as_ref(), recorded);
             let (hit, source_scope, source_domain, throwaway_clone, warning) = if allow_read_down {
-                let dl = work::lookup_domain(c, seal.as_ref(), &repo, &reader_td, Some(&branch), &unit, &probe)?;
+                let dl = work::lookup_domain(c, Some(&seal), &repo, &reader_td, Some(&branch), &unit, &probe)?;
                 let Some(h) = dl.hit else { return Ok(None) };
-                let src_lbl = dl.source_domain.as_ref().map_or_else(|| domain.to_owned(), TrustDomain::label);
+                let src_lbl = dl.source_domain.as_ref().map_or_else(|| domain_label.clone(), TrustDomain::label);
                 let src_sc = work::scope(&repo, &src_lbl);
                 (h, src_sc, src_lbl, dl.throwaway_clone, dl.warning)
             } else {
-                // Own-scope lookup, verifying Seal countersignature.
-                let own_td = TrustDomain::parse(domain).unwrap_or(TrustDomain::Untrusted(String::new()));
-                let dl = work::lookup_domain(c, seal.as_ref(), &repo, &own_td, None, &unit, &probe)?;
+                // Strictly stay in the leg's own scoped domain when `allow_read_down` is false.
+                let dl = work::lookup_domain(c, Some(&seal), &repo, &reader_td, None, &unit, &probe)?;
                 let Some(h) = dl.hit else { return Ok(None) };
-                // Strictly stay in own domain when `allow_read_down` is false.
-                if dl.source_domain.as_ref().is_some_and(|s| s != &own_td) {
+                if dl.source_domain.as_ref().is_some_and(|s| s != &reader_td) {
                     return Ok(None);
                 }
-                (h, scope.clone(), domain.to_owned(), false, dl.warning)
+                (h, scope.clone(), domain_label.clone(), false, dl.warning)
             };
             let work::Hit { key, recorded: rec, class, nondeterministic, .. } = hit;
             if rec.outcome != "success" || rec.provenance.finished_at < since {
@@ -474,6 +465,7 @@ async fn found(hub: &Arc<Hub>, leg: &LegOf, unit: &Unit, max_age: Option<u64>, r
             }))
         })
         .await
+        .map_err(internal)
 }
 
 /// A hit: the leg's step takes its source's log over, evaluates the 2% stochastic background audit
@@ -492,7 +484,13 @@ async fn hit(hub: &Arc<Hub>, leg: &LegOf, step: u32, found: FoundHit) -> Result<
         let run = p.run.clone();
         hub.store.call(move |c| Ok(c.query_row("SELECT workflow_id FROM runs WHERE id = ?1", [&run], |r| r.get::<_, Option<String>>(0)).optional()?.flatten())).await.map_err(internal)?
     };
-    let audit_cfg = hub.cfg.ci.work.audit_config().unwrap_or_default();
+    let audit_cfg = match hub.cfg.ci.work.audit_config() {
+        Ok(cfg) => cfg,
+        Err(why) => {
+            tracing::warn!(audit_rate = %hub.cfg.ci.work.audit_rate, error = %why, "invalid [ci.work] audit_rate; falling back to default 2%");
+            kiln_ci::work::verify::AuditConfig::default()
+        }
+    };
     let seed = crate::util::hmac_hex(hub.admin_token.as_bytes(), b"kiln-work-audit-v1");
     let audit_sample = work::audit_sampled(audit_cfg, seed.as_bytes(), &key, &format!("{}:{}:{}", leg.id, step, leg.attempt), None, None);
     Ok(srv::json(
@@ -558,34 +556,69 @@ async fn release(hub: &Arc<Hub>, req: Request) -> Result<Response, Fail> {
 }
 
 /// The table of steps in flight (W28-R72 to R74; AD-2), kept in memory and its leases in SQLite
-/// (`work_flight`), with per-key event-driven [`crate::rt::Changed`] signals waking waiters in
-/// microseconds without polling.
+/// (`work_flight`), with weak-referenced per-key event-driven [`crate::rt::Changed`] signals that
+/// wake waiters in microseconds and prune automatically when waiters drop (AD-2 Blocker #11).
 #[derive(Default)]
 pub struct Flights {
     table: crate::turn::Baton<Option<flight::Flight>>,
-    waiters: Mutex<HashMap<String, Arc<crate::rt::Changed>>>,
+    waiters: Mutex<HashMap<String, std::sync::Weak<crate::rt::Changed>>>,
+}
+
+/// RAII subscription to a flight key's [`crate::rt::Changed`] signal; drops the map entry as soon
+/// as the last live waiter exits (even on timeout or cancellation).
+pub struct FlightSub<'a> {
+    flights: &'a Flights,
+    key: String,
+    sig: Arc<crate::rt::Changed>,
+}
+
+impl FlightSub<'_> {
+    pub fn listen(&self) -> crate::rt::Listen<'_> {
+        self.sig.listen()
+    }
+}
+
+impl Drop for FlightSub<'_> {
+    fn drop(&mut self) {
+        let mut guard = self.flights.waiters.lock();
+        if guard.get(&self.key).is_some_and(|w| w.strong_count() <= 1) {
+            guard.remove(&self.key);
+        }
+    }
 }
 
 impl Flights {
-    /// Returns the event-driven [`crate::rt::Changed`] signal for `key`, creating one if absent.
-    pub fn subscribe(&self, key: &str) -> Arc<crate::rt::Changed> {
+    /// Subscribes to the event-driven [`crate::rt::Changed`] signal for `key`.
+    pub fn subscribe(&self, key: &str) -> FlightSub<'_> {
         let mut guard = self.waiters.lock();
-        Arc::clone(guard.entry(key.to_owned()).or_insert_with(|| Arc::new(crate::rt::Changed::new())))
+        let sig = guard.get(key).and_then(std::sync::Weak::upgrade).unwrap_or_else(|| {
+            let s = Arc::new(crate::rt::Changed::new());
+            guard.insert(key.to_owned(), Arc::downgrade(&s));
+            s
+        });
+        FlightSub { flights: self, key: key.to_owned(), sig }
     }
 
-    /// Wakes every waiter subscribed to `key` and prunes idle signal entries.
+    /// Wakes every live waiter subscribed to `key` and prunes dead weak entries.
     pub fn notify(&self, key: &str) {
         let sig = {
             let mut guard = self.waiters.lock();
-            let s = guard.get(key).cloned();
-            if s.as_ref().is_some_and(|a| Arc::strong_count(a) <= 2) {
-                guard.remove(key);
+            match guard.get(key).and_then(std::sync::Weak::upgrade) {
+                Some(s) => Some(s),
+                None => {
+                    guard.remove(key);
+                    None
+                }
             }
-            s
         };
         if let Some(s) = sig {
             s.notify();
         }
+    }
+
+    #[cfg(test)]
+    fn waiter_count(&self) -> usize {
+        self.waiters.lock().len()
     }
 
     /// Ends `lease`, computes its [`flight::Wakeup`], persists lease state, and immediately wakes
@@ -788,18 +821,18 @@ async fn record(hub: &Arc<Hub>, leg: &LegOf, req: Request) -> Result<Response, F
         exit: Some(0),
         outputs: r.outputs,
         provenance: Provenance { repo: leg.repo.clone(), run: leg.run.clone(), leg: leg.id.clone(), step: Some(r.step), attempt: leg.attempt, runner: leg.runner.clone(), commit: leg.sha.clone(), ms: r.ms, finished_at: now, ..Provenance::default() },
-        domain: leg.domain.to_owned(),
+        domain: leg.domain_label.clone(),
         signatures: r.signatures,
         ..Recorded::default()
     };
     let fk = flight_key(leg, &unit);
     let scope = leg.scope.clone();
     let reads = r.reads;
-    let seal_parts = open_seal(hub);
+    let (signer, runners) = open_seal(hub)?;
     let kept: Result<Key, String> = hub
         .store
         .call(move |c| {
-            let seal = seal_parts.as_ref().and_then(|(s, r)| work::Seal::new(s, r).ok());
+            let seal = work::Seal::new(signer, &runners)?;
             let tx = crate::store::tx(c)?;
             for o in &objects {
                 let stored: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM cas_index WHERE digest = ?1)", [o], |r| r.get(0))?;
@@ -807,7 +840,7 @@ async fn record(hub: &Arc<Hub>, leg: &LegOf, req: Request) -> Result<Response, F
                     return Ok(Err(format!("{o} isn't stored: upload it first")));
                 }
             }
-            let key = match work::write(&tx, seal.as_ref(), &scope, &unit, &reads, &result)? {
+            let key = match work::write(&tx, Some(&seal), &scope, &unit, &reads, &result)? {
                 work::Written::New(k) | work::Written::Reproduced { strong: k, .. } => k,
                 work::Written::Conflict { strong, comparison, verdict } => {
                     return Ok(Err(format!("{strong} already holds another result ({comparison:?}): {}", verdict.why())));
@@ -837,7 +870,8 @@ async fn record(hub: &Arc<Hub>, leg: &LegOf, req: Request) -> Result<Response, F
 }
 
 /// Records the outcome of a sampled 2% stochastic background re-execution (AD-2, W24-R23):
-/// verifies or quarantines the entry & e-class lineage and surfaces any nondeterminism warning.
+/// looks up the hit via [`work::lookup_domain`] with [`work::Seal`] verification, restricts audit
+/// mutation strictly to the leg's writable domain, and quarantines / surfaces warnings on mismatch.
 async fn audit_reexec(hub: &Arc<Hub>, leg: &LegOf, req: Request) -> Result<Response, Fail> {
     let a: AuditIn = srv::body_json(req.into_body(), 16 << 20).await.map_err(bad)?;
     let unit = leg.unit(a.unit);
@@ -858,27 +892,25 @@ async fn audit_reexec(hub: &Arc<Hub>, leg: &LegOf, req: Request) -> Result<Respo
             finished_at: now,
             ..Provenance::default()
         },
-        domain: leg.domain.to_owned(),
+        domain: leg.domain_label.clone(),
         signatures: a.signatures,
         ..Recorded::default()
     };
-    let (scope, reads) = (leg.scope.clone(), a.reads);
-    let seal_parts = open_seal(hub);
+    let (repo, scope, reader_td, reads) = (leg.repo.clone(), leg.scope.clone(), leg.trust_domain.clone(), a.reads);
+    let (signer, runners) = open_seal(hub)?;
     let outcome = hub
         .store
         .call(move |c| {
-            let seal = seal_parts.as_ref().and_then(|(s, r)| work::Seal::new(s, r).ok());
-            let probe = |recorded: &PathSet| -> PathSet {
-                if reads.is_empty() {
-                    recorded.clone()
-                } else {
-                    recorded.keys().map(|p| (p.clone(), reads.get(p).cloned().unwrap_or(Read::Absent))).collect()
-                }
-            };
-            let Some(hit) = work::lookup(c, &scope, &unit, &probe)? else {
+            let seal = work::Seal::new(signer, &runners)?;
+            let probe = |recorded: &PathSet| probe_reads(Some(&reads), recorded);
+            let dl = work::lookup_domain(c, Some(&seal), &repo, &reader_td, None, &unit, &probe)?;
+            let Some(hit) = dl.hit else {
                 return Ok(None);
             };
-            let res = work::record_audit(c, seal.as_ref(), &scope, &unit, &reads, &hit, &observed)?;
+            if dl.source_domain.as_ref().is_some_and(|s| s != &reader_td) {
+                return Ok(None);
+            }
+            let res = work::record_audit(c, Some(&seal), &scope, &unit, &reads, &hit, &observed)?;
             Ok(Some(res))
         })
         .await
@@ -1184,27 +1216,114 @@ pub(crate) mod tests {
     }
 
     /// AD-2: Event-driven `Changed` single-flight wakeup eliminates the 500 ms SQLite poll — a
-    /// waiter wakes immediately upon holder notification without sleeping on a fixed poll interval.
+    /// waiter wakes immediately upon holder notification AND `Flights.waiters` prunes to 0 entries
+    /// once waiters drop (even when no notification arrives; AD-2 Blocker #11).
     #[test]
     fn ad2_event_driven_flight_wakeup_eliminates_poll() -> anyhow::Result<()> {
         crate::rt::block_on(async {
             let flights = Arc::new(Flights::default());
-            let sig = flights.subscribe("acme/app|deadbeef");
-            let listen = sig.listen();
-            let f2 = Arc::clone(&flights);
-            let notified_at = Arc::new(Mutex::new(None::<std::time::Instant>));
-            let stamp = Arc::clone(&notified_at);
-            crate::rt::spawn(async move {
-                crate::rt::sleep(Duration::from_millis(10)).await;
-                *stamp.lock() = Some(std::time::Instant::now());
-                f2.notify("acme/app|deadbeef");
-            });
-            crate::rt::timeout(Duration::from_secs(5), listen).await.map_err(|_| anyhow::anyhow!("event-driven flight waiter did not wake"))?;
-            let woke_at = std::time::Instant::now();
-            let sent = notified_at.lock().ok_or_else(|| anyhow::anyhow!("notifier timestamp missing"))?;
-            let wake_latency = woke_at.saturating_duration_since(sent);
-            anyhow::ensure!(wake_latency < Duration::from_millis(250), "woke {wake_latency:?} after notify, expected immediate event-driven wakeup");
+            {
+                let sub = flights.subscribe("acme/app|deadbeef");
+                assert_eq!(flights.waiter_count(), 1);
+                let listen = sub.listen();
+                let f2 = Arc::clone(&flights);
+                let notified_at = Arc::new(Mutex::new(None::<std::time::Instant>));
+                let stamp = Arc::clone(&notified_at);
+                crate::rt::spawn(async move {
+                    crate::rt::sleep(Duration::from_millis(10)).await;
+                    *stamp.lock() = Some(std::time::Instant::now());
+                    f2.notify("acme/app|deadbeef");
+                });
+                crate::rt::timeout(Duration::from_secs(5), listen).await.map_err(|_| anyhow::anyhow!("event-driven flight waiter did not wake"))?;
+                let woke_at = std::time::Instant::now();
+                let sent = notified_at.lock().ok_or_else(|| anyhow::anyhow!("notifier timestamp missing"))?;
+                let wake_latency = woke_at.saturating_duration_since(sent);
+                anyhow::ensure!(wake_latency < Duration::from_millis(250), "woke {wake_latency:?} after notify, expected immediate event-driven wakeup");
+            }
+            assert_eq!(flights.waiter_count(), 0, "Flights.waiters must prune to 0 after notified waiter drops");
+
+            // Un-notified waiter (e.g. timed out or disconnected) also prunes cleanly to 0 on drop.
+            {
+                let _sub = flights.subscribe("acme/app|never-notified");
+                assert_eq!(flights.waiter_count(), 1);
+            }
+            assert_eq!(flights.waiter_count(), 0, "Flights.waiters must prune to 0 even without notify");
             Ok(())
+        })
+    }
+
+    /// AD-2 Blocker #6: Scoped `TrustDomain` consistency (`pr:43` self-hits, `pr:43` vs `pr:44`
+    /// isolation, `pr:43` read-down from `trusted:main` with `throwaway_clone=true`) AND strict
+    /// Phase-2 `probe_reads` rejecting empty/omitted `reads` against non-empty recorded `PathSet`.
+    #[test]
+    fn ad2_pr_scoped_self_hit_cross_pr_isolation_and_empty_reads_rejection() -> anyhow::Result<()> {
+        crate::rt::block_on(async {
+            let dir = tempfile::tempdir()?;
+            let signer = crate::ci::attest::Signer::open(dir.path())?;
+            let runners = BTreeMap::new();
+            let store = crate::store::Store::in_memory()?;
+            store
+                .call(move |c| {
+                    let seal = work::Seal::new(&signer, &runners)?;
+                    let pr43 = TrustDomain::untrusted("43").map_err(anyhow::Error::msg)?;
+                    let pr44 = TrustDomain::untrusted("44").map_err(anyhow::Error::msg)?;
+                    let main_td = TrustDomain::trusted("main").map_err(anyhow::Error::msg)?;
+
+                    let mk_unit = |td: &TrustDomain, def: &str| Unit {
+                        kind: kiln_ci::work::key::Kind::Step,
+                        definition: def.into(),
+                        secrets: BTreeSet::new(),
+                        env: BTreeMap::new(),
+                        platform: kiln_ci::work::key::Platform::default(),
+                        inputs: BTreeMap::new(),
+                        upstream: BTreeMap::new(),
+                        trust: td.label(),
+                    };
+                    let reads_v1 = PathSet::from([("src/gen.gen".to_owned(), Read::File("sha256:aaa".into()))]);
+                    let reads_v2 = PathSet::from([("src/gen.gen".to_owned(), Read::File("sha256:bbb".into()))]);
+                    let pr43_rec = Recorded {
+                        outcome: "success".into(),
+                        exit: Some(0),
+                        outputs: BTreeMap::from([("out".into(), "from-pr43".into())]),
+                        domain: pr43.label(),
+                        ..Recorded::default()
+                    };
+
+                    // PR #43 records under `acme/app|pr:43|` with non-empty `reads_v1`.
+                    let sc43 = work::scope("acme/app", &pr43.label());
+                    work::write(c, Some(&seal), &sc43, &mk_unit(&pr43, "step-pr"), &reads_v1, &pr43_rec)?;
+
+                    // PR #43 self-hits when matching `reads_v1` is supplied (`throwaway_clone=false`).
+                    let hit43 = work::lookup_domain(c, Some(&seal), "acme/app", &pr43, Some("main"), &mk_unit(&pr43, "step-pr"), &|rec| probe_reads(Some(&reads_v1), rec))?;
+                    assert!(hit43.hit.is_some() && !hit43.throwaway_clone, "PR #43 must self-hit in pr:43");
+
+                    // Empty or omitted `reads` MUST NOT bypass Phase-2 strong-key verification!
+                    let bypass_empty = work::lookup_domain(c, Some(&seal), "acme/app", &pr43, Some("main"), &mk_unit(&pr43, "step-pr"), &|rec| probe_reads(Some(&PathSet::new()), rec))?;
+                    assert!(bypass_empty.hit.is_none(), "empty reads must NOT match non-empty recorded PathSet");
+                    let bypass_none = work::lookup_domain(c, Some(&seal), "acme/app", &pr43, Some("main"), &mk_unit(&pr43, "step-pr"), &|rec| probe_reads(None, rec))?;
+                    assert!(bypass_none.hit.is_none(), "omitted reads must NOT match non-empty recorded PathSet");
+                    let mutated = work::lookup_domain(c, Some(&seal), "acme/app", &pr43, Some("main"), &mk_unit(&pr43, "step-pr"), &|rec| probe_reads(Some(&reads_v2), rec))?;
+                    assert!(mutated.hit.is_none(), "changed file digest must miss");
+
+                    // PR #44 MUST NOT read PR #43's entry!
+                    let hit44 = work::lookup_domain(c, Some(&seal), "acme/app", &pr44, Some("main"), &mk_unit(&pr44, "step-pr"), &|rec| probe_reads(Some(&reads_v1), rec))?;
+                    assert!(hit44.hit.is_none(), "PR #44 must be strictly isolated from PR #43");
+
+                    // Trusted `main` records `step-shared` -> PR #44 reads down with `throwaway_clone = true`.
+                    let sc_main = work::scope("acme/app", &main_td.label());
+                    let main_rec = Recorded {
+                        outcome: "success".into(),
+                        exit: Some(0),
+                        outputs: BTreeMap::from([("out".into(), "from-main".into())]),
+                        domain: main_td.label(),
+                        ..Recorded::default()
+                    };
+                    work::write(c, Some(&seal), &sc_main, &mk_unit(&main_td, "step-shared"), &reads_v1, &main_rec)?;
+                    let dl = work::lookup_domain(c, Some(&seal), "acme/app", &pr44, Some("main"), &mk_unit(&pr44, "step-shared"), &|rec| probe_reads(Some(&reads_v1), rec))?;
+                    assert!(dl.hit.is_some() && dl.throwaway_clone && dl.source_domain == Some(main_td), "PR #44 reads trusted:main via throwaway clone");
+                    Ok(())
+                })
+                .await
         })
     }
 

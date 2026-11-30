@@ -833,7 +833,7 @@ pub const DEFAULT_WORK_AUDIT_RATE: &str = "2%";
 /// audit_rate = "2%"
 /// ```
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(try_from = "WorkRaw")]
 pub struct Work {
     pub trusted_gb: u64,
     pub protected_gb: u64,
@@ -848,6 +848,54 @@ pub struct Work {
     pub audit_rate: String,
     /// Master switch for stochastic background re-execution auditing.
     pub audit_enabled: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct WorkRaw {
+    trusted_gb: u64,
+    protected_gb: u64,
+    untrusted_gb: u64,
+    person_gb: u64,
+    volume_percent: u8,
+    max_cap_gb: u64,
+    audit_rate: String,
+    audit_enabled: bool,
+}
+
+impl Default for WorkRaw {
+    fn default() -> Self {
+        let d = Work::default();
+        Self {
+            trusted_gb: d.trusted_gb,
+            protected_gb: d.protected_gb,
+            untrusted_gb: d.untrusted_gb,
+            person_gb: d.person_gb,
+            volume_percent: d.volume_percent,
+            max_cap_gb: d.max_cap_gb,
+            audit_rate: d.audit_rate,
+            audit_enabled: d.audit_enabled,
+        }
+    }
+}
+
+impl TryFrom<WorkRaw> for Work {
+    type Error = String;
+
+    fn try_from(raw: WorkRaw) -> Result<Self, Self::Error> {
+        let work = Self {
+            trusted_gb: raw.trusted_gb,
+            protected_gb: raw.protected_gb,
+            untrusted_gb: raw.untrusted_gb,
+            person_gb: raw.person_gb,
+            volume_percent: raw.volume_percent,
+            max_cap_gb: raw.max_cap_gb,
+            audit_rate: raw.audit_rate,
+            audit_enabled: raw.audit_enabled,
+        };
+        work.validate()?;
+        Ok(work)
+    }
 }
 
 impl Default for Work {
@@ -913,6 +961,15 @@ impl Work {
             untrusted: (total / 8).max(1),
             person: (total / 8).max(1),
         }
+    }
+
+    /// Validates `[ci.work]` invariants (`volume_percent <= 90` and parseable `audit_rate`).
+    pub fn validate(&self) -> Result<(), String> {
+        if self.volume_percent > 90 {
+            return Err(format!("[ci.work] volume_percent must be 0..=90, got {}", self.volume_percent));
+        }
+        let _ = self.audit_config()?;
+        Ok(())
     }
 
     /// Parsed stochastic background audit configuration (`2%` default; AD-2).
@@ -1100,6 +1157,10 @@ mod tests {
         let disabled: Work = toml::from_str("trusted_gb = 0\nprotected_gb = 0\nuntrusted_gb = 0\nperson_gb = 0\nvolume_percent = 0\naudit_enabled = false\n")?;
         assert!(disabled.quotas().is_none());
         assert_eq!(disabled.audit_config().map_err(|e| anyhow::anyhow!(e))?.effective_rate(None, None), 0);
+
+        // Invalid `volume_percent > 90` or typoed `audit_rate` rejected at config parse time (AD-2 P3).
+        assert!(toml::from_str::<Work>("volume_percent = 95\n").is_err(), "volume_percent > 90 must fail");
+        assert!(toml::from_str::<Work>("audit_rate = \"2pct\"\n").is_err(), "malformed audit_rate must fail");
         Ok(())
     }
 }

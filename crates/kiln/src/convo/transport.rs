@@ -299,7 +299,28 @@ pub fn encode_cas_chunk_frame(frame: &CasChunkFrame) -> anyhow::Result<Vec<u8>> 
     Ok(encoded)
 }
 
-/// Decode a `CasChunkFrame` from postcard bytes, validating digest/part bounds.
+/// Expected exact byte length of slice `part` given `(total_parts, total_bytes)`, or `None` if
+/// the metadata violates the strict `CAS_SUBFRAME_MAX` partitioning (preventing 32 MiB memory
+/// amplification attacks such as `total_bytes = 1, total_parts = 16`).
+fn expected_cas_slice_len(part: u16, total_parts: u16, total_bytes: u32) -> Option<usize> {
+    let total = usize::try_from(total_bytes).ok()?;
+    if total == 0 || total > kiln_ci::store::cdc::MAX {
+        return None;
+    }
+    let want_parts = u16::try_from(total.div_ceil(CAS_SUBFRAME_MAX)).ok()?;
+    if want_parts == 0 || want_parts > CAS_CHUNK_MAX_PARTS || total_parts != want_parts || part >= total_parts {
+        return None;
+    }
+    if part + 1 < total_parts {
+        Some(CAS_SUBFRAME_MAX)
+    } else {
+        let prefix = usize::from(part).checked_mul(CAS_SUBFRAME_MAX)?;
+        total.checked_sub(prefix).filter(|&n| n > 0 && n <= CAS_SUBFRAME_MAX)
+    }
+}
+
+/// Decode a `CasChunkFrame` from postcard bytes, validating digest/part bounds and exact
+/// partitioning (`total_parts == total_bytes.div_ceil(CAS_SUBFRAME_MAX)`).
 pub fn decode_cas_chunk_frame(bytes: &[u8]) -> anyhow::Result<CasChunkFrame> {
     anyhow::ensure!(bytes.len() <= CAS_FRAME_WIRE_MAX, "CasChunkFrame exceeds {CAS_FRAME_WIRE_MAX} bytes");
     let frame: CasChunkFrame = postcard::from_bytes(bytes).map_err(|e| anyhow::anyhow!("decode CasChunkFrame: {e}"))?;
@@ -310,15 +331,9 @@ pub fn decode_cas_chunk_frame(bytes: &[u8]) -> anyhow::Result<CasChunkFrame> {
         }
         CasChunkFrame::Slice { digest, part, total_parts, total_bytes, data, .. } => {
             anyhow::ensure!(is_hex_sha256(digest), "invalid chunk digest in slice");
-            anyhow::ensure!(
-                *total_parts > 0 && *total_parts <= CAS_CHUNK_MAX_PARTS && *part < *total_parts,
-                "invalid slice part {part}/{total_parts}"
-            );
-            anyhow::ensure!(
-                *total_bytes > 0 && (*total_bytes as usize) <= kiln_ci::store::cdc::MAX,
-                "invalid total_bytes {total_bytes}"
-            );
-            anyhow::ensure!(!data.is_empty() && data.len() <= CAS_SUBFRAME_MAX, "invalid slice length {}", data.len());
+            let want_len = expected_cas_slice_len(*part, *total_parts, *total_bytes)
+                .ok_or_else(|| anyhow::anyhow!("invalid slice geometry {part}/{total_parts} for {total_bytes} bytes"))?;
+            anyhow::ensure!(data.len() == want_len, "slice {part}/{total_parts} length {} != expected {want_len}", data.len());
         }
         CasChunkFrame::NotFound { digest, .. } => {
             anyhow::ensure!(is_hex_sha256(digest), "invalid chunk digest in not-found");
@@ -378,7 +393,11 @@ pub fn split_cas_chunk(transfer_id: u64, digest: &str, data: &[u8], want_parts: 
 /// Outcome of feeding a `CasChunkFrame` into [`CasChunkReassembler`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ReassemblyStep {
+    /// Frame was accepted and advanced reassembly; more slices are still needed.
     NeedMore,
+    /// Frame was ignored (duplicate part, wrong transfer/digest, or unexpected request) — callers
+    /// MUST NOT extend stall deadlines on `Ignored`.
+    Ignored,
     Complete(Vec<u8>),
     Fallback(String),
 }
@@ -398,6 +417,7 @@ pub struct CasChunkReassembler {
     digest: String,
     expected_parts: Option<u16>,
     expected_bytes: Option<u32>,
+    buffered_bytes: usize,
     parts: BTreeMap<u16, Vec<u8>>,
     retransmits: u8,
     max_retransmits: u8,
@@ -417,6 +437,7 @@ impl CasChunkReassembler {
             digest,
             expected_parts: None,
             expected_bytes: None,
+            buffered_bytes: 0,
             parts: BTreeMap::new(),
             retransmits: 0,
             max_retransmits,
@@ -443,8 +464,11 @@ impl CasChunkReassembler {
             CasChunkFrame::Slice { transfer_id, digest, part, total_parts, total_bytes, data }
                 if transfer_id == self.transfer_id && digest == self.digest =>
             {
-                if total_parts == 0 || total_parts > CAS_CHUNK_MAX_PARTS || part >= total_parts || data.is_empty() || data.len() > CAS_SUBFRAME_MAX {
-                    return ReassemblyStep::Fallback("malformed slice bounds".into());
+                let Some(want_len) = expected_cas_slice_len(part, total_parts, total_bytes) else {
+                    return ReassemblyStep::Fallback("malformed slice geometry".into());
+                };
+                if data.len() != want_len {
+                    return ReassemblyStep::Fallback(format!("slice length {} != expected {want_len}", data.len()));
                 }
                 match (self.expected_parts, self.expected_bytes) {
                     (None, None) => {
@@ -454,10 +478,18 @@ impl CasChunkReassembler {
                     (Some(ep), Some(eb)) if ep == total_parts && eb == total_bytes => {}
                     _ => return ReassemblyStep::Fallback("inconsistent slice metadata".into()),
                 }
+                if self.parts.contains_key(&part) {
+                    return ReassemblyStep::Ignored;
+                }
+                let expected_len = usize::try_from(total_bytes).unwrap_or(usize::MAX);
+                let next_buffered = self.buffered_bytes.saturating_add(data.len());
+                if next_buffered > expected_len {
+                    return ReassemblyStep::Fallback("cumulative slice bytes exceed declared total_bytes".into());
+                }
+                self.buffered_bytes = next_buffered;
                 self.last_activity = now;
-                self.parts.entry(part).or_insert(data);
+                self.parts.insert(part, data);
                 if self.parts.len() == usize::from(total_parts) {
-                    let expected_len = usize::try_from(total_bytes).unwrap_or(usize::MAX);
                     let mut out = Vec::with_capacity(expected_len.min(kiln_ci::store::cdc::MAX));
                     for idx in 0..total_parts {
                         let Some(slice) = self.parts.get(&idx) else {
@@ -476,7 +508,7 @@ impl CasChunkReassembler {
                 }
                 ReassemblyStep::NeedMore
             }
-            _ => ReassemblyStep::NeedMore,
+            _ => ReassemblyStep::Ignored,
         }
     }
 
@@ -1466,7 +1498,7 @@ mod tests {
             let wire = encode_cas_chunk_frame(&f)?;
             let decoded = decode_cas_chunk_frame(&wire)?;
             match rx.on_frame(decoded, t0 + Duration::from_millis(750)) {
-                ReassemblyStep::NeedMore => {}
+                ReassemblyStep::NeedMore | ReassemblyStep::Ignored => {}
                 ReassemblyStep::Complete(bytes) => completed = Some(bytes),
                 ReassemblyStep::Fallback(why) => anyhow::bail!("unexpected fallback: {why}"),
             }
@@ -1486,6 +1518,43 @@ mod tests {
         bad_payload.clear();
         let bad = bad_slices.pop().ok_or_else(|| anyhow::anyhow!("expected 1 slice"))?;
         assert!(matches!(corrupt_rx.on_frame(bad, t0), ReassemblyStep::Fallback(_)));
+        Ok(())
+    }
+
+    /// AD-2 Blocker #5: Rejects 32 MiB amplification (`total_bytes = 1, total_parts = 16`),
+    /// mismatched slice lengths, and ignores duplicate/foreign-transfer frames without resetting
+    /// stall deadlines.
+    #[test]
+    fn ad2_p2p_cas_chunk_rejects_amplification_and_duplicate_deadline_resets() -> anyhow::Result<()> {
+        let digest = crate::util::sha256_hex(b"target");
+        let amp = CasChunkFrame::Slice {
+            transfer_id: 5,
+            digest: digest.clone(),
+            part: 0,
+            total_parts: 16,
+            total_bytes: 1,
+            data: vec![0x55u8; CAS_SUBFRAME_MAX],
+        };
+        let wire = encode_cas_chunk_frame(&amp)?;
+        assert!(decode_cas_chunk_frame(&wire).is_err(), "decoder must reject total_parts != ceil(total_bytes / 2MiB)");
+
+        let t0 = Instant::now();
+        let mut rx = CasChunkReassembler::new(5, digest.clone(), t0);
+        assert!(matches!(rx.on_frame(amp, t0), ReassemblyStep::Fallback(_)), "reassembler must reject amplification");
+
+        // Duplicate slice or mismatched transfer_id returns Ignored (never NeedMore).
+        let payload = kiln_seams::blobs::noise(CAS_SUBFRAME_MAX + 512, 9);
+        let d2 = crate::util::sha256_hex(&payload);
+        let slices = split_cas_chunk(6, &d2, &payload, &[])?;
+        let mut rx2 = CasChunkReassembler::new(6, d2, t0);
+        let s0 = slices.first().cloned().ok_or_else(|| anyhow::anyhow!("missing slice 0"))?;
+        assert_eq!(rx2.on_frame(s0.clone(), t0 + Duration::from_millis(10)), ReassemblyStep::NeedMore);
+        assert_eq!(rx2.on_frame(s0, t0 + Duration::from_millis(20)), ReassemblyStep::Ignored, "duplicate slice must return Ignored");
+        assert_eq!(
+            rx2.on_frame(CasChunkFrame::NotFound { transfer_id: 999, digest: digest.clone() }, t0 + Duration::from_millis(30)),
+            ReassemblyStep::Ignored,
+            "foreign transfer_id must return Ignored"
+        );
         Ok(())
     }
 }

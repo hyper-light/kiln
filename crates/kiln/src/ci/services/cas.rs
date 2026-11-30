@@ -98,22 +98,34 @@ pub fn manifest_digest(chunks: &[(String, u64)]) -> String {
 /// goal: runners' cache and artifact uploads took async-lock's mutexes, whose waits are event-listener's).
 struct Guard {
     stripes: Vec<crate::turn::Gate>,
-    /// Objects or chunks being uploaded now, by digest (as many as uploads under way).
-    uploading: Mutex<HashSet<String>>,
-    /// Chunks pinned by active legs until leg exit so GC never evicts an active leg's chunks mid-run.
-    pinned_by_leg: Mutex<HashMap<String, HashSet<String>>>,
+    /// Refcounted objects or chunks currently uploading or committing, by digest.
+    uploading: Mutex<HashMap<String, usize>>,
+    /// Chunks pinned by active legs (`leg_id -> (expires_at_s, digests)`) so GC never evicts them mid-run.
+    pinned_by_leg: Mutex<HashMap<String, (i64, HashSet<String>)>>,
+    /// Recent touch timestamps (`unix_ms`) for chunks seen by `put_chunk`/`missing`/`commit`/`lookup`
+    /// so deduplicated chunks with stale blob `modified_ms` are never swept mid-upload or mid-restore.
+    touched_ms: Mutex<HashMap<String, i64>>,
 }
 
 static GUARD: LazyLock<Guard> = LazyLock::new(|| Guard {
     stripes: (0..STRIPES).map(|_| crate::turn::Gate::one()).collect(),
     uploading: Mutex::default(),
     pinned_by_leg: Mutex::default(),
+    touched_ms: Mutex::default(),
 });
 
-/// Pin `digests` on behalf of active leg `leg_id` so server GC never collects them mid-run.
+/// Pin `digests` on behalf of active leg `leg_id` until [`release_leg_chunks`] is called.
 pub fn pin_leg_chunks(leg_id: &str, digests: impl IntoIterator<Item = String>) {
+    pin_leg_chunks_until(leg_id, digests, i64::MAX);
+}
+
+/// Pin `digests` on behalf of active leg `leg_id` until `expires_at_s` (Unix seconds) or
+/// [`release_leg_chunks`], whichever comes first.
+pub fn pin_leg_chunks_until(leg_id: &str, digests: impl IntoIterator<Item = String>, expires_at_s: i64) {
     let mut map = GUARD.pinned_by_leg.lock();
-    map.entry(leg_id.to_owned()).or_default().extend(digests);
+    let entry = map.entry(leg_id.to_owned()).or_insert_with(|| (expires_at_s, HashSet::new()));
+    entry.0 = entry.0.max(expires_at_s);
+    entry.1.extend(digests);
 }
 
 /// Release all chunk pins held by `leg_id` once the leg exits.
@@ -121,9 +133,33 @@ pub fn release_leg_chunks(leg_id: &str) {
     GUARD.pinned_by_leg.lock().remove(leg_id);
 }
 
-fn snapshot_pinned_chunks() -> HashSet<String> {
+/// Record a fresh access timestamp (`now_ms`) for chunk `digest` to guard against stale `modified_ms` GC.
+pub(crate) fn touch_chunk(digest: &str, now_ms: i64) {
+    let mut map = GUARD.touched_ms.lock();
+    map.entry(digest.to_owned()).and_modify(|t| *t = (*t).max(now_ms)).or_insert(now_ms);
+}
+
+/// Record a fresh access timestamp (`now_ms`) for each chunk digest in `digests`.
+pub(crate) fn touch_chunks<'a>(digests: impl IntoIterator<Item = &'a str>, now_ms: i64) {
+    let mut map = GUARD.touched_ms.lock();
+    for digest in digests {
+        map.entry(digest.to_owned()).and_modify(|t| *t = (*t).max(now_ms)).or_insert(now_ms);
+    }
+}
+
+fn snapshot_pinned_chunks(now_s: i64) -> HashSet<String> {
+    let mut map = GUARD.pinned_by_leg.lock();
+    map.retain(|_, (exp, _)| *exp > now_s);
+    map.values().flat_map(|(_, s)| s.iter().cloned()).collect()
+}
+
+fn is_uploading(digest: &str) -> bool {
+    GUARD.uploading.lock().get(digest).copied().unwrap_or(0) > 0
+}
+
+fn is_pinned_by_leg(digest: &str, now_s: i64) -> bool {
     let map = GUARD.pinned_by_leg.lock();
-    map.values().flat_map(|s| s.iter().cloned()).collect()
+    map.values().any(|(exp, set)| *exp > now_s && set.contains(digest))
 }
 
 fn stripe(digest: &str) -> &'static crate::turn::Gate {
@@ -142,14 +178,55 @@ struct Uploading(String);
 
 impl Uploading {
     fn start(digest: &str) -> Self {
-        GUARD.uploading.lock().insert(digest.to_owned());
+        let mut map = GUARD.uploading.lock();
+        *map.entry(digest.to_owned()).or_insert(0) += 1;
         Self(digest.to_owned())
     }
 }
 
 impl Drop for Uploading {
     fn drop(&mut self) {
-        GUARD.uploading.lock().remove(&self.0);
+        let mut map = GUARD.uploading.lock();
+        if let Some(n) = map.get_mut(&self.0) {
+            *n = n.saturating_sub(1);
+            if *n == 0 {
+                map.remove(&self.0);
+            }
+        }
+    }
+}
+
+/// Multi-chunk RAII pin holding constituent chunks in `GUARD.uploading` across `commit_core`'s
+/// `has_chunk_on -> put_manifest_on -> INSERT ci_caches` window so GC cannot race with commit.
+pub(crate) struct UploadingSet(Vec<String>);
+
+pub(crate) fn pin_uploading_chunks(digests: &[String], now_ms: i64) -> UploadingSet {
+    {
+        let mut up = GUARD.uploading.lock();
+        for d in digests {
+            *up.entry(d.clone()).or_insert(0) += 1;
+        }
+    }
+    {
+        let mut touched = GUARD.touched_ms.lock();
+        for d in digests {
+            touched.entry(d.clone()).and_modify(|t| *t = (*t).max(now_ms)).or_insert(now_ms);
+        }
+    }
+    UploadingSet(digests.to_vec())
+}
+
+impl Drop for UploadingSet {
+    fn drop(&mut self) {
+        let mut map = GUARD.uploading.lock();
+        for d in &self.0 {
+            if let Some(n) = map.get_mut(d) {
+                *n = n.saturating_sub(1);
+                if *n == 0 {
+                    map.remove(d);
+                }
+            }
+        }
     }
 }
 
@@ -255,7 +332,8 @@ async fn stream_object_into(blobs: Arc<dyn Blobs>, digest: String, size: u64, st
                     return;
                 }
             };
-            if manifest.format != MANIFEST_FORMAT_V2 || manifest.size != size || manifest_digest(&manifest.chunks) != digest {
+            let sum = manifest.chunks.iter().try_fold(0u64, |acc, (_, n)| acc.checked_add(*n));
+            if manifest.format != MANIFEST_FORMAT_V2 || manifest.size != size || sum != Some(manifest.size) || manifest_digest(&manifest.chunks) != digest {
                 tracing::warn!(target: "kiln.blobs", object = %digest, "cas-manifest integrity check failed");
                 return;
             }
@@ -433,34 +511,93 @@ pub fn put_chunk(hub: &Hub, digest: &str, data: &[u8]) -> anyhow::Result<u64> {
     Ok(crate::blobs::chunks::keep(local.root(), digest, data)?)
 }
 
+/// Typed error distinguishing client validation failures (400) from transient/permanent backend
+/// `Blobs` errors (503 / 500) on `put_chunk`.
+#[derive(Debug)]
+pub(crate) enum PutChunkError {
+    BadRequest(String),
+    Unavailable(String),
+    Internal(anyhow::Error),
+}
+
+impl std::fmt::Display for PutChunkError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::BadRequest(m) | Self::Unavailable(m) => f.write_str(m),
+            Self::Internal(e) => write!(f, "{e:#}"),
+        }
+    }
+}
+
+impl std::error::Error for PutChunkError {}
+
+fn classify_refusal(e: Refusal) -> PutChunkError {
+    match &e {
+        Refusal::Unavailable(_) | Refusal::Full { .. } => PutChunkError::Unavailable(format!("kiln's store of bytes: {e}")),
+        _ => PutChunkError::Internal(refused(e)),
+    }
+}
+
 /// Keeps a verified FastCDC chunk at `cas-chunks/<digest>` across ANY `Blobs` backend (Local, S3,
-/// Mantle, `SimBlobs`), and also mirrors into `local`'s chunk directory when running on `LocalBlobs`
-/// so legacy v1 rolling-upgrade commits remain compatible. Returns newly written bytes.
-pub async fn put_chunk_on(blobs: &dyn Blobs, local: Option<&Arc<crate::blobs::local::LocalBlobs>>, digest: &str, data: Vec<u8>) -> anyhow::Result<u64> {
-    anyhow::ensure!(is_digest(digest), "chunk digest must be 64 lowercase hex digits");
-    anyhow::ensure!(!data.is_empty() && data.len() <= kiln_ci::store::cdc::MAX, "chunk size {} out of bounds (1..={})", data.len(), kiln_ci::store::cdc::MAX);
+/// Mantle, `SimBlobs`), serialized under `stripe(digest)` so GC cannot race with it, and refreshes
+/// stale deduplicated chunks (`modified_ms` older than `GRACE/2`) so server restarts or concurrent
+/// GC never drop an active upload's chunk.
+pub(crate) async fn put_chunk_checked_on(
+    blobs: &dyn Blobs,
+    local: Option<&Arc<crate::blobs::local::LocalBlobs>>,
+    digest: &str,
+    data: Vec<u8>,
+    now_ms: Option<i64>,
+) -> Result<u64, PutChunkError> {
+    if !is_digest(digest) {
+        return Err(PutChunkError::BadRequest("chunk digest must be 64 lowercase hex digits".into()));
+    }
+    if data.is_empty() || data.len() > kiln_ci::store::cdc::MAX {
+        return Err(PutChunkError::BadRequest(format!("chunk size {} out of bounds (1..={})", data.len(), kiln_ci::store::cdc::MAX)));
+    }
     let got = crate::util::sha256_hex(&data);
-    anyhow::ensure!(got == digest, "the chunk hashes to {got}, not {digest}");
+    if got != digest {
+        return Err(PutChunkError::BadRequest(format!("the chunk hashes to {got}, not {digest}")));
+    }
     let len = u64::try_from(data.len()).unwrap_or(u64::MAX);
+    let _held = stripe(digest).turn().await;
     let _uploading = Uploading::start(digest);
-    let existed = match blobs.head(&chunk_key(digest)).await {
-        Ok(m) if m.size == len => true,
-        Ok(_) | Err(Refusal::NotFound(_)) => false,
-        Err(e) => return Err(refused(e)),
+    let half_grace_ms = i64::try_from(GRACE.as_millis() / 2).unwrap_or(1_800_000);
+    let (existed, stale, existing_ms) = match blobs.head(&chunk_key(digest)).await {
+        Ok(m) if m.size == len => {
+            let stale = now_ms.is_some_and(|now| m.modified_ms < now.saturating_sub(half_grace_ms));
+            (true, stale, Some(m.modified_ms))
+        }
+        Ok(_) | Err(Refusal::NotFound(_)) => (false, false, None),
+        Err(e) => return Err(classify_refusal(e)),
     };
-    if !existed {
-        blobs
+    let effective_ms = if !existed || stale {
+        let meta = blobs
             .put(&chunk_key(digest), data.clone(), Put { cond: Cond::Always, sha256: Some(digest.to_owned()) })
             .await
-            .map_err(refused)?;
-    }
+            .map_err(classify_refusal)?;
+        now_ms.map_or(meta.modified_ms, |n| n.max(meta.modified_ms))
+    } else {
+        now_ms.or(existing_ms).unwrap_or(0)
+    };
+    touch_chunk(digest, effective_ms);
     if let Some(local) = local {
         let root = local.root().to_path_buf();
         let d = digest.to_owned();
         let bytes = data;
-        crate::rt::blocking(move || crate::blobs::chunks::keep(&root, &d, &bytes)).await??;
+        crate::rt::blocking(move || crate::blobs::chunks::keep(&root, &d, &bytes))
+            .await
+            .map_err(|e| PutChunkError::Internal(anyhow::anyhow!(e)))?
+            .map_err(|e| PutChunkError::Internal(anyhow::anyhow!(e)))?;
     }
     Ok(if existed { 0 } else { len })
+}
+
+/// Keeps a verified FastCDC chunk at `cas-chunks/<digest>` across ANY `Blobs` backend (Local, S3,
+/// Mantle, `SimBlobs`), and also mirrors into `local`'s chunk directory when running on `LocalBlobs`
+/// so legacy v1 rolling-upgrade commits remain compatible. Returns newly written bytes.
+pub async fn put_chunk_on(blobs: &dyn Blobs, local: Option<&Arc<crate::blobs::local::LocalBlobs>>, digest: &str, data: Vec<u8>) -> anyhow::Result<u64> {
+    put_chunk_checked_on(blobs, local, digest, data, None).await.map_err(|e| anyhow::anyhow!("{e}"))
 }
 
 /// Multi-backend chunk put on `hub`.
@@ -657,8 +794,7 @@ pub async fn collect_on(store: &crate::store::Store, blobs: &dyn Blobs, now_s: i
     let mut out = Collected::default();
     for digest in candidates {
         let _held = stripe(&digest).turn().await;
-        let uploading = GUARD.uploading.lock().contains(&digest);
-        if uploading {
+        if is_uploading(&digest) {
             continue;
         }
         let d = digest.clone();
@@ -685,7 +821,8 @@ pub async fn collect_on(store: &crate::store::Store, blobs: &dyn Blobs, now_s: i
     }
 
     // Sweep orphaned `cas-manifest/` objects not tracked in `cas_index` and collect all live chunk
-    // digests referenced by remaining live manifests or legacy `cas_objects`.
+    // digests referenced by remaining live manifests or non-chunk `cas_objects` (excluding
+    // `cas-chunks/%` and `cas-manifest/%` so `LocalBlobs` never self-pins orphaned chunks).
     let (indexed, legacy_chunks): (HashSet<String>, HashSet<String>) = store
         .call(|c| {
             let mut indexed = HashSet::new();
@@ -694,7 +831,16 @@ pub async fn collect_on(store: &crate::store::Store, blobs: &dyn Blobs, now_s: i
                 indexed.insert(r?);
             }
             let mut legacy = HashSet::new();
-            let mut q = c.prepare("SELECT chunks FROM cas_objects")?;
+            let mut q = c.prepare(
+                "SELECT o.chunks FROM cas_objects o
+                 WHERE EXISTS (
+                     SELECT 1 FROM blob_keys b
+                     WHERE b.digest = o.digest
+                       AND b.key NOT LIKE 'cas-chunks/%'
+                       AND b.key NOT LIKE 'cas-manifest/%'
+                 )
+                 OR EXISTS (SELECT 1 FROM cas_index i WHERE i.digest = o.digest)",
+            )?;
             for r in q.query_map([], |r| r.get::<_, String>(0))? {
                 if let Ok(list) = serde_json::from_str::<crate::blobs::chunks::Chunks>(&r?) {
                     legacy.extend(list.into_iter().map(|(d, _)| d));
@@ -705,16 +851,15 @@ pub async fn collect_on(store: &crate::store::Store, blobs: &dyn Blobs, now_s: i
         .await?;
 
     let mut live_chunks = legacy_chunks;
-    live_chunks.extend(snapshot_pinned_chunks());
+    live_chunks.extend(snapshot_pinned_chunks(now_s));
 
     let manifests = list_all(blobs, "cas-manifest/").await?;
     for listed in manifests {
         let Some(digest) = listed.key.strip_prefix("cas-manifest/") else { continue };
-        let uploading = GUARD.uploading.lock().contains(digest);
-        let live = indexed.contains(digest) || uploading || listed.modified_ms >= cutoff_ms;
+        let live = indexed.contains(digest) || is_uploading(digest) || listed.modified_ms >= cutoff_ms;
         if !live {
             let _held = stripe(digest).turn().await;
-            if GUARD.uploading.lock().contains(digest) {
+            if is_uploading(digest) {
                 continue;
             }
             match blobs.delete(&listed.key).await {
@@ -728,13 +873,16 @@ pub async fn collect_on(store: &crate::store::Store, blobs: &dyn Blobs, now_s: i
             }
             continue;
         }
-        if let Ok(Some(m)) = manifest_on(blobs, digest).await {
+        // Fail closed on any backend read/integrity error for a live manifest: aborting here
+        // guarantees transient S3/Mantle errors can NEVER sweep chunks of a live manifest.
+        if let Some(m) = manifest_on(blobs, digest).await? {
             live_chunks.extend(m.chunks.into_iter().map(|(d, _)| d));
         }
     }
 
     // Sweep orphaned `cas-chunks/` blobs (e.g., from aborted uploads or deleted manifests) past GRACE,
-    // then prune their ownership/size rows from `ci_cache_chunks` and `cas_chunks`.
+    // serialized under `stripe(digest)` against concurrent `put_chunk`/`commit`, then prune their
+    // ownership/size rows from `ci_cache_chunks` and `cas_chunks`.
     let chunk_blobs = list_all(blobs, "cas-chunks/").await?;
     let mut swept_chunks: Vec<String> = Vec::new();
     for listed in chunk_blobs {
@@ -742,12 +890,16 @@ pub async fn collect_on(store: &crate::store::Store, blobs: &dyn Blobs, now_s: i
         if live_chunks.contains(digest) || listed.modified_ms >= cutoff_ms {
             continue;
         }
-        let uploading = GUARD.uploading.lock().contains(digest);
-        if uploading {
+        let _held = stripe(digest).turn().await;
+        if is_uploading(digest) || is_pinned_by_leg(digest, now_s) {
+            continue;
+        }
+        if GUARD.touched_ms.lock().get(digest).copied().is_some_and(|t| t >= cutoff_ms) {
             continue;
         }
         match blobs.delete(&listed.key).await {
             Ok(()) => {
+                GUARD.touched_ms.lock().remove(digest);
                 out.objects = out.objects.saturating_add(1);
                 out.bytes = out.bytes.saturating_add(listed.size);
                 swept_chunks.push(digest.to_owned());
@@ -756,6 +908,9 @@ pub async fn collect_on(store: &crate::store::Store, blobs: &dyn Blobs, now_s: i
                 tracing::warn!(target: "kiln.blobs", event = "collect", chunk = %digest, error = %e, "orphaned cas-chunk couldn't be deleted");
             }
         }
+    }
+    if GUARD.touched_ms.lock().len() > COLLECT_MAX {
+        GUARD.touched_ms.lock().retain(|_, t| *t >= cutoff_ms);
     }
     if !swept_chunks.is_empty() {
         store
@@ -989,6 +1144,161 @@ mod tests {
             let swept2 = collect_on(&store, blobs.as_ref(), 7210, 7_210_000, GRACE).await?;
             assert!(swept2.objects >= 1, "unpinned orphan chunk now collected");
             assert!(matches!(blobs.head(&chunk_key(&d_pinned)).await, Err(Refusal::NotFound(_))));
+            Ok(())
+        })
+    }
+
+    /// AD-2 Blocker #1: On `LocalBlobs`, `blobs.put("cas-chunks/<d>", ...)` creates a `cas_objects`
+    /// row. `collect_on` MUST NOT self-pin `cas-chunks/%` rows and MUST sweep aborted chunks past
+    /// `GRACE` while keeping chunks referenced by live manifests.
+    #[test]
+    fn ad2_local_blobs_collect_sweeps_aborted_chunks_past_grace() -> anyhow::Result<()> {
+        crate::rt::block_on(async {
+            let dir = tempfile::tempdir()?;
+            let clock = Arc::new(kiln_seams::clock::SimClock::at_unix_ms(10_000));
+            let clock_dyn: Arc<dyn kiln_seams::Clock> = Arc::clone(&clock) as Arc<dyn kiln_seams::Clock>;
+            let store = crate::store::Store::in_memory()?;
+            let local = Arc::new(crate::blobs::local::LocalBlobs::new(
+                store.clone(),
+                dir.path().to_path_buf(),
+                clock_dyn,
+                crate::blobs::local::Limits::default(),
+                crate::blobs::local::Presign { base: "http://local.test".into(), key: [7u8; 32] },
+            ));
+            let live_data = b"local-blobs-live-manifest-chunk".to_vec();
+            let abort_data = b"local-blobs-aborted-orphan-chunk".to_vec();
+            let d_live = crate::util::sha256_hex(&live_data);
+            let d_abort = crate::util::sha256_hex(&abort_data);
+
+            put_chunk_on(local.as_ref(), Some(&local), &d_live, live_data.clone()).await?;
+            put_chunk_on(local.as_ref(), Some(&local), &d_abort, abort_data.clone()).await?;
+            let m_live = put_manifest_on(&store, local.as_ref(), vec![(d_live.clone(), live_data.len() as u64)], 10).await?;
+            let live_dig = m_live.digest.clone();
+            store
+                .call(move |c| {
+                    c.execute(
+                        "INSERT INTO ci_caches (repo_id, scope, key, version, object, size, created_at, last_used_at) VALUES ('r1', 'repo', 'k-loc', 'v1', ?1, 31, 10, 10)",
+                        [&live_dig],
+                    )?;
+                    Ok(())
+                })
+                .await?;
+
+            let swept = collect_on(&store, local.as_ref(), 7210, 7_210_000, GRACE).await?;
+            assert!(swept.objects >= 1, "aborted cas-chunks/ on LocalBlobs must be swept: {swept:?}");
+            assert!(local.head(&chunk_key(&d_live)).await.is_ok(), "live manifest chunk must survive");
+            assert!(matches!(local.head(&chunk_key(&d_abort)).await, Err(Refusal::NotFound(_))), "aborted chunk must not self-pin via cas_objects");
+            Ok(())
+        })
+    }
+
+    /// AD-2 Blocker #2: Transient `Blobs` failure reading a live `cas-manifest/` MUST abort
+    /// `collect_on` rather than silently deleting the live manifest's chunks.
+    #[test]
+    fn ad2_collect_aborts_chunk_sweep_on_manifest_read_error() -> anyhow::Result<()> {
+        struct FailManifestGet {
+            inner: Arc<dyn Blobs>,
+        }
+        impl Blobs for FailManifestGet {
+            fn put<'a>(&'a self, key: &'a str, body: Vec<u8>, opts: Put) -> futures::future::BoxFuture<'a, Result<kiln_seams::blobs::Meta, Refusal>> {
+                self.inner.put(key, body, opts)
+            }
+            fn get<'a>(&'a self, key: &'a str, range: Option<kiln_seams::blobs::Range>) -> futures::future::BoxFuture<'a, Result<(kiln_seams::blobs::Meta, Vec<u8>), Refusal>> {
+                if key.starts_with("cas-manifest/") {
+                    return Box::pin(async { Err(Refusal::Unavailable("simulated S3 outage".into())) });
+                }
+                self.inner.get(key, range)
+            }
+            fn head<'a>(&'a self, key: &'a str) -> futures::future::BoxFuture<'a, Result<kiln_seams::blobs::Meta, Refusal>> {
+                self.inner.head(key)
+            }
+            fn delete<'a>(&'a self, key: &'a str) -> futures::future::BoxFuture<'a, Result<(), Refusal>> {
+                self.inner.delete(key)
+            }
+            fn list<'a>(&'a self, prefix: &'a str, after: Option<&'a str>, limit: usize) -> futures::future::BoxFuture<'a, Result<kiln_seams::blobs::Listing, Refusal>> {
+                self.inner.list(prefix, after, limit)
+            }
+            fn start_upload<'a>(&'a self, key: &'a str) -> futures::future::BoxFuture<'a, Result<String, Refusal>> {
+                self.inner.start_upload(key)
+            }
+            fn upload_part<'a>(&'a self, upload: &'a str, part: u32, bytes: Vec<u8>) -> futures::future::BoxFuture<'a, Result<String, Refusal>> {
+                self.inner.upload_part(upload, part, bytes)
+            }
+            fn complete_upload<'a>(&'a self, upload: &'a str, parts: Vec<(u32, String)>) -> futures::future::BoxFuture<'a, Result<kiln_seams::blobs::Meta, Refusal>> {
+                self.inner.complete_upload(upload, parts)
+            }
+            fn abort_upload<'a>(&'a self, upload: &'a str) -> futures::future::BoxFuture<'a, Result<(), Refusal>> {
+                self.inner.abort_upload(upload)
+            }
+            fn presign<'a>(&'a self, key: &'a str, access: kiln_seams::blobs::Access, ttl: Duration) -> futures::future::BoxFuture<'a, Result<String, Refusal>> {
+                self.inner.presign(key, access, ttl)
+            }
+        }
+        crate::rt::block_on(async {
+            let clock = Arc::new(kiln_seams::clock::SimClock::at_unix_ms(10_000));
+            let clock_dyn: Arc<dyn kiln_seams::Clock> = Arc::clone(&clock) as Arc<dyn kiln_seams::Clock>;
+            let inner: Arc<dyn Blobs> = Arc::new(kiln_seams::blobs::SimBlobs::new(clock_dyn, kiln_seams::blobs::SimLimits::default()));
+            let store = crate::store::Store::in_memory()?;
+
+            let data = b"protected-chunk-during-s3-outage".to_vec();
+            let d = crate::util::sha256_hex(&data);
+            put_chunk_on(inner.as_ref(), None, &d, data.clone()).await?;
+            let m = put_manifest_on(&store, inner.as_ref(), vec![(d.clone(), data.len() as u64)], 10).await?;
+            let dig = m.digest.clone();
+            store
+                .call(move |c| {
+                    c.execute(
+                        "INSERT INTO ci_caches (repo_id, scope, key, version, object, size, created_at, last_used_at) VALUES ('r1', 'repo', 'k-outage', 'v1', ?1, 32, 10, 10)",
+                        [&dig],
+                    )?;
+                    Ok(())
+                })
+                .await?;
+
+            let flaky = FailManifestGet { inner: Arc::clone(&inner) };
+            let res = collect_on(&store, &flaky, 7210, 7_210_000, GRACE).await;
+            assert!(res.is_err(), "transient manifest read error must abort collect_on");
+            assert!(inner.head(&chunk_key(&d)).await.is_ok(), "live manifest's chunk must NOT be deleted when manifest read fails");
+            Ok(())
+        })
+    }
+
+    /// AD-2 Blocker #3: Stale deduplicated chunks touched/pinned during commit or active leg restore
+    /// are protected from `collect_on` even when their underlying blob `modified_ms` is past `GRACE`.
+    #[test]
+    fn ad2_collect_respects_recent_touch_and_uploading_pin_on_stale_dedup_chunk() -> anyhow::Result<()> {
+        crate::rt::block_on(async {
+            let clock = Arc::new(kiln_seams::clock::SimClock::at_unix_ms(10_000));
+            let clock_dyn: Arc<dyn kiln_seams::Clock> = Arc::clone(&clock) as Arc<dyn kiln_seams::Clock>;
+            let blobs: Arc<dyn Blobs> = Arc::new(kiln_seams::blobs::SimBlobs::new(clock_dyn, kiln_seams::blobs::SimLimits::default()));
+            let store = crate::store::Store::in_memory()?;
+
+            let c_touch = b"dedup-chunk-touched-at-commit".to_vec();
+            let c_pin = b"chunk-pinned-by-in-flight-commit".to_vec();
+            let c_exp = b"chunk-pinned-with-expiry-ttl".to_vec();
+            let d_touch = crate::util::sha256_hex(&c_touch);
+            let d_pin = crate::util::sha256_hex(&c_pin);
+            let d_exp = crate::util::sha256_hex(&c_exp);
+            for (d, b) in [(&d_touch, &c_touch), (&d_pin, &c_pin), (&d_exp, &c_exp)] {
+                put_chunk_on(blobs.as_ref(), None, d, b.clone()).await?;
+            }
+
+            // Advance past GRACE (10s -> 7210s), touch `d_touch`, pin `d_pin` in UploadingSet,
+            // and pin `d_exp` with expiry at 7500s.
+            touch_chunk(&d_touch, 7_200_000);
+            let pin_guard = pin_uploading_chunks(std::slice::from_ref(&d_pin), 10_000);
+            pin_leg_chunks_until("leg-ttl-test", [d_exp.clone()], 7500);
+
+            let swept = collect_on(&store, blobs.as_ref(), 7210, 7_210_000, GRACE).await?;
+            assert_eq!(swept.objects, 0, "touched, uploading-pinned, and TTL-pinned chunks must survive");
+            assert!(blobs.head(&chunk_key(&d_touch)).await.is_ok());
+            assert!(blobs.head(&chunk_key(&d_pin)).await.is_ok());
+            assert!(blobs.head(&chunk_key(&d_exp)).await.is_ok());
+
+            // Drop uploading pin and advance past TTL & touch grace -> all three now swept cleanly.
+            drop(pin_guard);
+            let swept2 = collect_on(&store, blobs.as_ref(), 12_000, 12_000_000, GRACE).await?;
+            assert_eq!(swept2.objects, 3, "expired/released orphan chunks must be collected");
             Ok(())
         })
     }

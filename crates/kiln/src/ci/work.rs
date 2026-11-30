@@ -920,7 +920,12 @@ pub fn record_audit(
     reexecuted: &Recorded,
 ) -> anyhow::Result<AuditOutcome> {
     let observed = digest(reexecuted);
-    let _written = write(c, seal, scope, unit, read, reexecuted)?;
+    let written = write(c, seal, scope, unit, read, reexecuted)?;
+    if let Written::Refused(why) = written {
+        // Never quarantine an entry or emit a nondeterminism warning when the re-execution itself
+        // was refused (forged signature, wrong trust domain, or invalid lineage; AD-2 Blocker #7).
+        anyhow::bail!("audit re-execution refused (entry untouched): {why}");
+    }
     let root = entry_key(scope, &hit.key);
     let weak = key::weak(unit);
     let current = match quarantined(c, scope, &hit.key)? {
@@ -2932,6 +2937,32 @@ mod tests {
             // Persisted warning is surfaced and subsequent lookups pass over the quarantined entry.
             assert_eq!(warning_of(c, &sc, &key::weak(&u))?.as_deref(), Some(warning));
             assert!(lookup(c, &sc, &u, &same)?.is_none(), "quarantined entry must never serve hits again");
+            Ok(())
+        })
+    }
+
+    /// AD-2 Blocker #7: `record_audit` MUST abort immediately without quarantining the entry,
+    /// splitting its e-class, or recording a warning when `write()` returns `Written::Refused`
+    /// (e.g., an untrusted PR domain or forged signature trying to poison a trusted entry).
+    #[test]
+    fn ad2_record_audit_refused_write_never_quarantines_or_warns() -> anyhow::Result<()> {
+        in_store(|c| {
+            let td = TrustDomain::trusted("main").map_err(|e| anyhow::anyhow!(e))?;
+            let sc = scope("acme/app", &td.label());
+            let same = |p: &PathSet| p.clone();
+            let u = Unit { trust: td.label(), ..unit(96) };
+            let read = reads(96, 0);
+            let honest = made(&td.label(), "runner-1", &[("artifact", "sha256:good")]);
+            let strong = record(c, &sc, &u, &read, &honest)?;
+            let hit = lookup(c, &sc, &u, &same)?.ok_or_else(|| anyhow::anyhow!("initial hit"))?;
+
+            // Untrusted PR attempts to submit a conflicting audit against `trusted:main`.
+            let malicious = made("pr:99", "evil-runner", &[("artifact", "sha256:bad")]);
+            let res = record_audit(c, None, &sc, &u, &read, &hit, &malicious);
+            assert!(res.is_err(), "refused audit write must return Err");
+            assert!(quarantined(c, &sc, &strong)?.is_none(), "refused audit must NEVER quarantine trusted entry");
+            assert!(warning_of(c, &sc, &key::weak(&u))?.is_none(), "refused audit must NEVER write warning");
+            assert!(lookup(c, &sc, &u, &same)?.is_some(), "honest trusted entry must still hit");
             Ok(())
         })
     }

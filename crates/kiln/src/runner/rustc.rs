@@ -77,7 +77,14 @@ fn put_cas_blob(cache_root: &Path, src: &Path) -> anyhow::Result<(String, u64)> 
     let size = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
     let digest: String = Sha256::digest(&bytes).iter().map(|b| format!("{b:02x}")).collect();
     let dst = blob_path(cache_root, &digest);
-    if !dst.is_file() {
+    // Refresh mtime on deduplicated hits so concurrent `enforce_quota` sweeps honor `BLOB_GC_GRACE`
+    // until our `EntryManifest` is committed; if absent or unlinked concurrently, rewrite atomically.
+    let refreshed = std::fs::OpenOptions::new()
+        .write(true)
+        .open(&dst)
+        .and_then(|f| f.set_modified(std::time::SystemTime::now()))
+        .is_ok();
+    if !refreshed {
         write_atomic(&dst, &bytes)?;
     }
     Ok((digest, size))
@@ -103,6 +110,10 @@ fn restore_cas_blob(cache_root: &Path, digest: &str, to: &Path) -> anyhow::Resul
     Ok(true)
 }
 
+/// Grace window protecting freshly written CAS blobs from concurrent `enforce_quota` sweeps while
+/// another `kiln rustc` process is still writing its `EntryManifest` (AD-2 Blocker #10).
+const BLOB_GC_GRACE: std::time::Duration = std::time::Duration::from_secs(600);
+
 fn quota_bytes() -> u64 {
     std::env::var("KILN_RUSTC_CACHE_MAX")
         .ok()
@@ -111,10 +122,32 @@ fn quota_bytes() -> u64 {
 }
 
 /// Enforces bounded disk quota `max_bytes` on the rustc CAS using value-density eviction
-/// (`ms * (hits + 1) / bytes`), then sweeps unreferenced blobs under `blobs/`.
+/// (`ms * (hits + 1) / bytes`), serialized via `.gc.lock`, deduplicating shared blob sizes in
+/// quota accounting, and sparing unreferenced blobs newer than [`BLOB_GC_GRACE`] (AD-2 Blocker #10).
 pub fn enforce_quota(cache_root: &Path, max_bytes: u64) -> usize {
+    enforce_quota_with_grace(cache_root, max_bytes, BLOB_GC_GRACE)
+}
+
+fn enforce_quota_with_grace(cache_root: &Path, max_bytes: u64, grace: std::time::Duration) -> usize {
+    if std::fs::create_dir_all(cache_root).is_err() {
+        return 0;
+    }
+    let lock_path = cache_root.join(".gc.lock");
+    let Ok(lock_file) = std::fs::OpenOptions::new().create(true).truncate(false).read(true).write(true).open(&lock_path) else {
+        return 0;
+    };
+    // Non-blocking exclusive OS flock: if another `kiln rustc` invocation is already running GC,
+    // skip cleanly without racing on blob deletion or blocking parallel builds.
+    if lock_file.try_lock().is_err() {
+        return 0;
+    }
+
     let entries_root = cache_root.join("entries");
-    let mut all: Vec<(PathBuf, EntryManifest)> = Vec::new();
+    let mut all: Vec<(PathBuf, EntryManifest, u64)> = Vec::new();
+    let mut blob_refcounts: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    let mut blob_sizes: std::collections::HashMap<String, u64> = std::collections::HashMap::new();
+    let mut meta_bytes_total = 0u64;
+
     for weak_dir in std::fs::read_dir(&entries_root).into_iter().flatten().flatten() {
         if !weak_dir.path().is_dir() {
             continue;
@@ -127,43 +160,82 @@ pub fn enforce_quota(cache_root: &Path, max_bytes: u64) -> usize {
             if let Ok(raw) = std::fs::read(&p)
                 && let Ok(m) = serde_json::from_slice::<EntryManifest>(&raw)
             {
-                all.push((p, m));
+                let dep_bytes: u64 = m.dep_files.iter().map(|(_, t)| u64::try_from(t.len()).unwrap_or(0)).sum();
+                let entry_meta_bytes = u64::try_from(raw.len()).unwrap_or(0).saturating_add(dep_bytes);
+                meta_bytes_total = meta_bytes_total.saturating_add(entry_meta_bytes);
+                let mut seen_in_entry: HashSet<&str> = HashSet::new();
+                for (_, d) in &m.blobs {
+                    if seen_in_entry.insert(d.as_str()) {
+                        *blob_refcounts.entry(d.clone()).or_insert(0) += 1;
+                        blob_sizes.entry(d.clone()).or_insert_with(|| {
+                            std::fs::metadata(blob_path(cache_root, d)).map(|md| md.len()).unwrap_or(0)
+                        });
+                    }
+                }
+                all.push((p, m, entry_meta_bytes));
             }
         }
     }
-    let mut total: u64 = all.iter().map(|(_, m)| m.bytes).sum();
-    if total <= max_bytes {
-        return 0;
-    }
-    // Lowest value-density (time saved per byte) evicted first, breaking ties by oldest last_used.
-    all.sort_by(|(_, a), (_, b)| {
-        let score = |m: &EntryManifest| -> u128 {
-            let saved = u128::from(m.ms.max(1)).saturating_mul(u128::from(m.hits.saturating_add(1)));
-            saved.saturating_mul(1_000_000) / u128::from(m.bytes.max(1))
-        };
-        score(a).cmp(&score(b)).then_with(|| a.last_used.cmp(&b.last_used))
-    });
+    // Deduplicated quota accounting: each unique CAS blob is counted ONCE across all referencing entries.
+    let unique_blob_bytes: u64 = blob_sizes.values().copied().sum();
+    let mut total: u64 = meta_bytes_total.saturating_add(unique_blob_bytes);
     let mut evicted = 0usize;
     let mut surviving_blobs: HashSet<String> = HashSet::new();
-    for (path, manifest) in all {
-        if total > max_bytes && std::fs::remove_file(&path).is_ok() {
-            total = total.saturating_sub(manifest.bytes);
-            evicted = evicted.saturating_add(1);
-            continue;
+    if total > max_bytes {
+        // Lowest value-density (time saved per byte) evicted first, breaking ties by oldest last_used.
+        all.sort_by(|(_, a, _), (_, b, _)| {
+            let score = |m: &EntryManifest| -> u128 {
+                let saved = u128::from(m.ms.max(1)).saturating_mul(u128::from(m.hits.saturating_add(1)));
+                saved.saturating_mul(1_000_000) / u128::from(m.bytes.max(1))
+            };
+            score(a).cmp(&score(b)).then_with(|| a.last_used.cmp(&b.last_used))
+        });
+        for (path, manifest, entry_meta_bytes) in all {
+            if total > max_bytes && std::fs::remove_file(&path).is_ok() {
+                total = total.saturating_sub(entry_meta_bytes);
+                let mut seen_in_entry: HashSet<&str> = HashSet::new();
+                for (_, d) in &manifest.blobs {
+                    if seen_in_entry.insert(d.as_str())
+                        && let Some(rc) = blob_refcounts.get_mut(d)
+                    {
+                        *rc = rc.saturating_sub(1);
+                        if *rc == 0
+                            && let Some(&sz) = blob_sizes.get(d)
+                        {
+                            total = total.saturating_sub(sz);
+                        }
+                    }
+                }
+                evicted = evicted.saturating_add(1);
+                continue;
+            }
+            for (_, d) in &manifest.blobs {
+                surviving_blobs.insert(d.clone());
+            }
         }
-        for (_, d) in &manifest.blobs {
-            surviving_blobs.insert(d.clone());
+    } else {
+        for d in blob_refcounts.into_keys() {
+            surviving_blobs.insert(d);
         }
     }
-    // Sweep unreferenced CAS blobs once entries are pruned.
-    if evicted > 0 {
-        for a in std::fs::read_dir(cache_root.join("blobs")).into_iter().flatten().flatten() {
-            for b in std::fs::read_dir(a.path()).into_iter().flatten().flatten() {
-                for f in std::fs::read_dir(b.path()).into_iter().flatten().flatten() {
-                    let name = f.file_name().to_string_lossy().to_string();
-                    if !name.ends_with(".tmp") && !surviving_blobs.contains(&name) {
-                        let _ = std::fs::remove_file(f.path());
-                    }
+    // Sweep unreferenced CAS blobs (and abandoned `.tmp.*` files) older than `grace`, whether newly
+    // orphaned or left behind by an earlier eviction whose grace window has since elapsed.
+    let now_sys = std::time::SystemTime::now();
+    for a in std::fs::read_dir(cache_root.join("blobs")).into_iter().flatten().flatten() {
+        for b in std::fs::read_dir(a.path()).into_iter().flatten().flatten() {
+            for f in std::fs::read_dir(b.path()).into_iter().flatten().flatten() {
+                let name = f.file_name().to_string_lossy().to_string();
+                if surviving_blobs.contains(&name) {
+                    continue;
+                }
+                let fresh = !grace.is_zero()
+                    && f.metadata()
+                        .ok()
+                        .and_then(|m| m.modified().ok())
+                        .and_then(|t| now_sys.duration_since(t).ok())
+                        .is_none_or(|age| age < grace);
+                if !fresh {
+                    let _ = std::fs::remove_file(f.path());
                 }
             }
         }
@@ -232,9 +304,14 @@ pub fn main(argv: &[OsString]) -> ExitCode {
         remaps.push((home.to_string_lossy().into_owned(), "/cargo".to_owned()));
     }
     // The build's own folder (`target/debug`), wherever the target is: `--out-dir` is its `deps`, or
-    // a build script's `build/<package>`.
+    // a build script's `build/<package>` (normalized across `/` and Windows `\`).
     let base = args.iter().position(|a| a == "--out-dir").and_then(|i| args.get(i + 1)).and_then(|o| {
-        o.rsplit_once("/build/").map(|(b, _)| b.to_owned()).or_else(|| o.strip_suffix("/deps").map(str::to_owned)).or_else(|| Path::new(o).parent().map(|p| p.to_string_lossy().into_owned()))
+        let o_norm = o.replace('\\', "/");
+        o_norm
+            .rsplit_once("/build/")
+            .and_then(|(b, _)| o.get(..b.len()).map(str::to_owned))
+            .or_else(|| o_norm.strip_suffix("/deps").and_then(|b| o.get(..b.len()).map(str::to_owned)))
+            .or_else(|| Path::new(o).parent().map(|p| p.to_string_lossy().into_owned()))
     });
     if let Some(b) = base {
         remaps.insert(0, (b, "/out".to_owned()));
@@ -247,7 +324,7 @@ pub fn main(argv: &[OsString]) -> ExitCode {
         }
     };
     // A build script's probe (`autocfg`'s, `proc-macro2`'s): no unit of cargo's, and nothing kept.
-    if inv.extra_filename.is_empty() && inv.out_dir.contains("/build/") {
+    if inv.extra_filename.is_empty() && (inv.out_dir.contains("/build/") || inv.out_dir.contains("\\build\\")) {
         log(&format!("direct {}: a build script's probe", inv.crate_name));
         return direct(rustc, rest);
     }
@@ -264,14 +341,116 @@ fn root() -> PathBuf {
     std::env::var_os("KILN_RUSTC_CACHE").map(PathBuf::from).or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache/kiln/rustc"))).unwrap_or_else(|| PathBuf::from(".kiln-rustc"))
 }
 
-/// A remapped path back in this build.
+/// A remapped path back in this build (normalizing Windows `\` separators).
 fn unmap(path: &str, remaps: &[(String, String)]) -> String {
-    remaps.iter().find_map(|(from, to)| path.strip_prefix(to.as_str()).filter(|r| r.is_empty() || r.starts_with('/')).map(|r| format!("{from}{r}"))).unwrap_or_else(|| path.to_owned())
+    let norm = path.replace('\\', "/");
+    remaps
+        .iter()
+        .find_map(|(from, to)| {
+            norm.strip_prefix(to.as_str())
+                .filter(|r| r.is_empty() || r.starts_with('/'))
+                .map(|r| format!("{from}{r}"))
+        })
+        .unwrap_or(norm)
 }
 
-/// A path remapped, as keys keep it.
+/// A path remapped, as keys keep it (normalizing Windows `\` separators; longest prefix wins).
 fn map(path: &str, remaps: &[(String, String)]) -> String {
-    remaps.iter().find_map(|(from, to)| path.strip_prefix(from.as_str()).filter(|r| r.is_empty() || r.starts_with('/')).map(|r| format!("{to}{r}"))).unwrap_or_else(|| path.to_owned())
+    let norm = path.replace('\\', "/");
+    remaps
+        .iter()
+        .filter_map(|(from, to)| {
+            let from_norm = from.replace('\\', "/");
+            let from_norm = from_norm.trim_end_matches('/');
+            if from_norm.is_empty() {
+                return None;
+            }
+            norm.strip_prefix(from_norm)
+                .filter(|r| r.is_empty() || r.starts_with('/'))
+                .map(|r| (from_norm.len(), format!("{to}{r}")))
+        })
+        .max_by_key(|(len, _)| *len)
+        .map_or(norm, |(_, mapped)| mapped)
+}
+
+/// Normalizes and remaps `.d` dep-info text across POSIX `/` and Windows `\` path prefixes.
+/// Longest prefixes match first so nested roots (e.g. `C:\work\app\target\debug` inside
+/// `C:\work\app`) map unambiguously, and Windows `\` separators inside remapped path tokens are
+/// normalized to `/` while preserving Makefile `\ ` space escapes.
+fn remap_dep_text(text: &str, remaps: &[(String, String)]) -> String {
+    let mut ordered: Vec<(String, String, &str)> = remaps
+        .iter()
+        .filter_map(|(from, to)| {
+            let fwd = from.replace('\\', "/");
+            let fwd = fwd.trim_end_matches('/').to_owned();
+            if fwd.is_empty() {
+                return None;
+            }
+            let win = fwd.replace('/', "\\");
+            Some((fwd, win, to.as_str()))
+        })
+        .collect();
+    ordered.sort_by_key(|a| std::cmp::Reverse(a.0.len()));
+
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0usize;
+    while let Some(rest) = text.get(i..) {
+        if rest.is_empty() {
+            break;
+        }
+        let matched = ordered.iter().find_map(|(fwd, win, to)| {
+            if let Some(after) = rest.strip_prefix(win.as_str())
+                && after.starts_with('\\')
+            {
+                Some((win.len().saturating_add(1), *to, true))
+            } else if let Some(after) = rest.strip_prefix(fwd.as_str())
+                && after.starts_with('/')
+            {
+                Some((fwd.len().saturating_add(1), *to, false))
+            } else {
+                None
+            }
+        });
+        if let Some((prefix_len, to, normalize_win_seps)) = matched {
+            out.push_str(to);
+            out.push('/');
+            i = i.saturating_add(prefix_len);
+            if normalize_win_seps {
+                while let Some(tail) = text.get(i..) {
+                    let Some(ch) = tail.chars().next() else {
+                        break;
+                    };
+                    if ch == '\\' {
+                        let next = text.get(i.saturating_add(1)..).and_then(|s| s.chars().next());
+                        if next == Some(' ') {
+                            out.push_str("\\ ");
+                            i = i.saturating_add(2);
+                            continue;
+                        }
+                        if matches!(next, Some('\n' | '\r') | None) {
+                            out.push('\\');
+                            i = i.saturating_add(1);
+                            break;
+                        }
+                        out.push('/');
+                        i = i.saturating_add(1);
+                    } else if ch.is_ascii_whitespace() {
+                        break;
+                    } else {
+                        out.push(ch);
+                        i = i.saturating_add(ch.len_utf8());
+                    }
+                }
+            }
+            continue;
+        }
+        let Some(ch) = rest.chars().next() else {
+            break;
+        };
+        out.push(ch);
+        i = i.saturating_add(ch.len_utf8());
+    }
+    out
 }
 
 /// The digests of `inputs` (remapped) as they are now: a missing one is `absent`.
@@ -294,7 +473,8 @@ fn try_restore_entry(cache_root: &Path, weak: &str, strong: &str, out_dir: &Path
     for (name, text) in &manifest.dep_files {
         let mut back = text.clone();
         for (from, to) in remaps {
-            back = back.replace(&format!("{to}/"), &format!("{from}/"));
+            let from_trimmed = from.trim_end_matches(['/', '\\']);
+            back = back.replace(&format!("{to}/"), &format!("{from_trimmed}/"));
         }
         std::fs::write(out_dir.join(name), back)?;
     }
@@ -379,10 +559,7 @@ fn cached(rustc: &OsString, args: &[String], inv: &Invocation, remaps: &[(String
             continue;
         }
         if n.ends_with(".d") {
-            let mut text = std::fs::read_to_string(e.path())?;
-            for (from, to) in remaps {
-                text = text.replace(&format!("{from}/"), &format!("{to}/"));
-            }
+            let text = remap_dep_text(&std::fs::read_to_string(e.path())?, remaps);
             manifest.bytes = manifest.bytes.saturating_add(u64::try_from(text.len()).unwrap_or(0));
             manifest.dep_files.push((n.into_owned(), text));
         } else {
@@ -443,6 +620,10 @@ mod tests {
             last_used: 200,
         };
         write_atomic(&cache.join("entries/w1/s_valuable.json"), &serde_json::to_vec(&valuable)?)?;
+        // A second entry sharing the exact same `d_foo` blob must NOT double-count `sz_foo` in quota!
+        let shared = EntryManifest { ms: 10_000, hits: 2, last_used: 150, ..valuable.clone() };
+        write_atomic(&cache.join("entries/w1/s_shared.json"), &serde_json::to_vec(&shared)?)?;
+        assert_eq!(enforce_quota(&cache, sz_foo + 1024), 0, "shared CAS blob counted once, not twice");
         write_atomic(&cache.join("entries/w2/s_cheap.json"), &serde_json::to_vec(&cheap)?)?;
 
         // Restore valuable entry and verify remapped `.d` file and bytes.
@@ -452,14 +633,40 @@ mod tests {
         assert_eq!(std::fs::read(out.join("libfoo.rlib"))?, vec![0xABu8; 4096]);
         assert!(std::fs::read_to_string(out.join("foo.d"))?.contains(&format!("{}/src/lib.rs", src.display())));
 
-        // Quota eviction keeps the high value-density entry (12s * 7 / 4KiB) and evicts the cheap
-        // 8 KiB entry (50ms / 8KiB) EVEN THOUGH the cheap entry has a newer `last_used`, sweeping its blob!
-        let evicted = enforce_quota(&cache, sz_foo + 100);
-        assert_eq!(evicted, 1);
+        // While `.gc.lock` is held by another process, `enforce_quota` skips without blocking or racing.
+        {
+            let lock_file = std::fs::OpenOptions::new().create(true).truncate(false).read(true).write(true).open(cache.join(".gc.lock"))?;
+            lock_file.try_lock()?;
+            assert_eq!(enforce_quota(&cache, sz_foo + 1024), 0, "contended .gc.lock skips cleanly");
+            assert!(cache.join("entries/w2/s_cheap.json").is_file());
+        }
+
+        // Quota eviction keeps the high value-density entries (sharing `d_foo`) and evicts the cheap
+        // 8 KiB entry (50ms / 8KiB) EVEN THOUGH the cheap entry has a newer `last_used`.
+        // Under default 10m grace, freshly written orphan blobs are protected from concurrent builds!
+        let evicted_fresh = enforce_quota(&cache, sz_foo + 1024);
+        assert_eq!(evicted_fresh, 1);
         assert!(cache.join("entries/w1/s_valuable.json").is_file(), "high value-density entry kept");
+        assert!(cache.join("entries/w1/s_shared.json").is_file(), "shared-blob entry kept under deduplicated quota");
         assert!(!cache.join("entries/w2/s_cheap.json").exists(), "low value-density entry evicted");
         assert!(blob_path(&cache, &d_foo).is_file(), "referenced blob preserved");
-        assert!(!blob_path(&cache, &d_cheap).exists(), "unreferenced evicted blob swept");
+        assert!(blob_path(&cache, &d_cheap).is_file(), "fresh unreferenced blob spared during 10m grace");
+
+        // Once grace has elapsed, even with no new entry evictions, the expired orphan blob is swept!
+        let evicted_orphan_only = enforce_quota_with_grace(&cache, sz_foo + 1024, std::time::Duration::ZERO);
+        assert_eq!(evicted_orphan_only, 0);
+        assert!(!blob_path(&cache, &d_cheap).exists(), "unreferenced orphan blob past grace is swept");
+        assert!(blob_path(&cache, &d_foo).is_file(), "still-referenced blob preserved");
+
+        // Verify Windows backslash path remapping in `map()` and `.d` dep-info text (longest prefix wins
+        // and Makefile `\ ` escaped spaces are preserved).
+        let win_remaps = vec![(r"C:\work\app".to_owned(), "/ws".to_owned()), (r"C:\work\app\target\debug".to_owned(), "/out".to_owned())];
+        assert_eq!(map(r"C:\work\app\src\lib.rs", &win_remaps), "/ws/src/lib.rs");
+        assert_eq!(map(r"C:\work\app\target\debug\libfoo.rlib", &win_remaps), "/out/libfoo.rlib");
+        assert_eq!(
+            remap_dep_text("C:\\work\\app\\target\\debug\\libfoo.rlib: C:\\work\\app\\src\\lib.rs C:\\work\\app\\src\\my\\ file.rs\n", &win_remaps),
+            "/out/libfoo.rlib: /ws/src/lib.rs /ws/src/my\\ file.rs\n"
+        );
 
         // Corrupt the remaining CAS blob -> restore detects mismatch and returns None (miss), never corrupt bytes.
         std::fs::write(blob_path(&cache, &d_foo), b"corrupted")?;

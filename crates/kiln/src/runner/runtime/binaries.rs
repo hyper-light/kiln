@@ -81,6 +81,28 @@ pub(crate) fn capture_test_env(env: &BTreeMap<String, String>, wd: &Path) -> BTr
     out
 }
 
+/// Checks captured test environment against the leg's [`kiln_ci::runner::mask::Masker`] (matching
+/// `memo_secret_in`, W24-R05 / AD-2 Blocker #12), returning `Err(var_name)` if ANY captured value
+/// contains a masked secret so plaintext secrets NEVER appear in `tests/{select,record}` payloads.
+pub(crate) fn capture_test_env_checked(
+    env: &BTreeMap<String, String>,
+    wd: &Path,
+    masker: &kiln_ci::runner::mask::Masker,
+    own_tokens: &[&str],
+) -> Result<BTreeMap<String, String>, String> {
+    let captured = capture_test_env(env, wd);
+    for (k, v) in &captured {
+        let stripped = own_tokens
+            .iter()
+            .filter(|t| !t.is_empty())
+            .fold(v.clone(), |acc, tok| acc.replace(tok, ""));
+        if masker.mask(&stripped) != stripped {
+            return Err(k.clone());
+        }
+    }
+    Ok(captured)
+}
+
 /// Workspace-level fixture files and folders that test binaries across packages may read.
 const WORKSPACE_FIXTURE_FILES: &[&str] = &["Cargo.toml", "Cargo.lock", "rust-toolchain.toml", "rust-toolchain"];
 const WORKSPACE_FIXTURE_DIRS: &[&str] = &["fixtures", "testdata", "tests"];
@@ -149,26 +171,51 @@ impl Leg {
             Ok((binaries, files, shared))
         })
         .await??;
-        let context = Context {
-            env: capture_test_env(&env, wd),
-            platform: Platform { os: std::env::consts::OS.to_owned(), arch: std::env::consts::ARCH.to_owned(), ..Platform::default() },
-            trust: String::new(),
+        let rt = &self.a.runtime;
+        let own_tokens: Vec<&str> = [
+            Some(rt.github_token.as_str()),
+            Some(rt.runtime_token.as_str()),
+            rt.id_token_request_token.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        let masks_before = st.masks_added.len();
+        let (context, ledger_allowed) = match capture_test_env_checked(&env, wd, &st.masker, &own_tokens) {
+            Ok(safe_env) => (
+                Some(Context {
+                    env: safe_env,
+                    platform: Platform { os: std::env::consts::OS.to_owned(), arch: std::env::consts::ARCH.to_owned(), ..Platform::default() },
+                    trust: String::new(),
+                }),
+                true,
+            ),
+            Err(var) => {
+                self.note(idx, &format!("tests: env `{var}` carries a secret; running all test binaries directly without ledger replay or recording (W24-R05)")).await;
+                (None, false)
+            }
         };
-        let (status, v) = self.work_post("tests/select", &json!({ "binaries": binaries, "context": context, "files": files }), Duration::from_secs(60)).await?;
-        anyhow::ensure!(status == 200, "the server couldn't say which test binaries run ({status}): {v}");
-        let choices: Vec<Value> = v.get("binaries").and_then(Value::as_array).cloned().unwrap_or_default();
-        let runs = |b: &Built| choices.iter().find(|c| c.get("package").and_then(Value::as_str) == Some(b.package.as_str()) && c.get("name").and_then(Value::as_str) == Some(b.name.as_str()));
-        let text = |c: Option<&Value>, k: &str| c.and_then(|c| c.get(k)).and_then(Value::as_str).unwrap_or_default().to_owned();
         let mut to_run: Vec<(usize, &Built, String)> = Vec::new();
-        for (i, b) in found.iter().enumerate() {
-            let c = runs(b);
-            if c.and_then(|c| c.get("run")).and_then(Value::as_bool).unwrap_or(true) {
-                to_run.push((i, b, text(c, "why")));
-            } else {
-                let from = c.and_then(|c| c.get("from"));
-                let number = from.and_then(|f| f.get("number")).and_then(Value::as_i64).map_or_else(|| text(from, "run"), |n| format!("#{n}"));
-                let passed = from.and_then(|f| f.pointer("/ran/cases")).and_then(Value::as_object).map_or(0, |m| m.values().filter(|x| x.as_str() == Some("passed")).count());
-                self.note(idx, &format!("tests: {}/{} replayed from run {number}, {passed} passed: {}", b.package, b.name, text(c, "why"))).await;
+        if let Some(context) = &context {
+            let (status, v) = self.work_post("tests/select", &json!({ "binaries": binaries, "context": context, "files": files }), Duration::from_secs(60)).await?;
+            anyhow::ensure!(status == 200, "the server couldn't say which test binaries run ({status}): {v}");
+            let choices: Vec<Value> = v.get("binaries").and_then(Value::as_array).cloned().unwrap_or_default();
+            let runs = |b: &Built| choices.iter().find(|c| c.get("package").and_then(Value::as_str) == Some(b.package.as_str()) && c.get("name").and_then(Value::as_str) == Some(b.name.as_str()));
+            let text = |c: Option<&Value>, k: &str| c.and_then(|c| c.get(k)).and_then(Value::as_str).unwrap_or_default().to_owned();
+            for (i, b) in found.iter().enumerate() {
+                let c = runs(b);
+                if c.and_then(|c| c.get("run")).and_then(Value::as_bool).unwrap_or(true) {
+                    to_run.push((i, b, text(c, "why")));
+                } else {
+                    let from = c.and_then(|c| c.get("from"));
+                    let number = from.and_then(|f| f.get("number")).and_then(Value::as_i64).map_or_else(|| text(from, "run"), |n| format!("#{n}"));
+                    let passed = from.and_then(|f| f.pointer("/ran/cases")).and_then(Value::as_object).map_or(0, |m| m.values().filter(|x| x.as_str() == Some("passed")).count());
+                    self.note(idx, &format!("tests: {}/{} replayed from run {number}, {passed} passed: {}", b.package, b.name, text(c, "why"))).await;
+                }
+            }
+        } else {
+            for (i, b) in found.iter().enumerate() {
+                to_run.push((i, b, "step receives a secret (W24-R05)".into()));
             }
         }
         if to_run.is_empty() {
@@ -193,12 +240,17 @@ impl Leg {
         }
         let ran = self.exec(st, idx, Run::Script { script: &script, shell }, wd, env, deadline).await?;
         let mut all_passed = true;
+        let can_record = ledger_allowed && st.masks_added.len() == masks_before;
         for (i, b, _) in &to_run {
             let out = std::fs::read_to_string(temp.join(format!("out.{i}"))).unwrap_or_default();
             let exit = std::fs::read_to_string(temp.join(format!("rc.{i}"))).ok().and_then(|s| s.trim().parse::<i32>().ok());
             let ms = std::fs::read_to_string(temp.join(format!("s.{i}"))).ok().and_then(|s| s.trim().parse::<u64>().ok()).unwrap_or(0).saturating_mul(1000);
             let r = test_results::Ran { exit, cases: test_results::libtest(&out), ms };
             all_passed &= r.passed();
+            if !can_record {
+                continue;
+            }
+            let Some(context) = &context else { continue };
             let Some(binary) = binaries.get(*i).cloned() else { continue };
             let rel = root_rel(wd, &b.dir);
             let prefix = if rel.is_empty() { String::new() } else { format!("{rel}/") };
@@ -262,6 +314,26 @@ mod tests {
         assert!(shared.contains("fixtures/data.json"));
         assert!(files.contains_key("crates/pkg/.generated.fixture"));
         assert!(files.contains_key("crates/pkg/src/lib.rs"));
+        Ok(())
+    }
+
+    /// AD-2 Blocker #12: Plaintext secrets registered with the leg's `Masker` MUST NEVER be sent
+    /// to `tests/{select,record}` payloads (W24-R05).
+    #[test]
+    fn ad2_binaries_rejects_plaintext_secrets_in_test_env() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let masker = kiln_ci::runner::mask::Masker::new(&["super-secret-prod-key", "kiln-rt-tok"]);
+        let mut safe_env = BTreeMap::new();
+        safe_env.insert("RUST_TEST_THREADS".into(), "4".into());
+        safe_env.insert("ACTIONS_RUNTIME_TOKEN".into(), "kiln-rt-tok".into());
+        let ok = capture_test_env_checked(&safe_env, dir.path(), &masker, &["kiln-rt-tok"]).map_err(anyhow::Error::msg)?;
+        assert_eq!(ok.get("RUST_TEST_THREADS").map(String::as_str), Some("4"));
+        assert!(!ok.contains_key("ACTIONS_RUNTIME_TOKEN"));
+
+        let mut leaky_env = safe_env;
+        leaky_env.insert("STRIPE_API_KEY".into(), "prefix-super-secret-prod-key-suffix".into());
+        let err = capture_test_env_checked(&leaky_env, dir.path(), &masker, &["kiln-rt-tok"]);
+        assert_eq!(err, Err("STRIPE_API_KEY".into()), "secret-bearing env var must block ledger payload emission");
         Ok(())
     }
 }

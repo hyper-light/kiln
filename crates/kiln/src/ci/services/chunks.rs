@@ -203,12 +203,20 @@ async fn lookup_core(be: &Backend<'_>, claims: &Claims, headers: &HeaderMap, l: 
     // receive a `manifest-v2` digest (which would fail whole-archive SHA-256 verification). Filter
     // manifest-v2 entries out before `cache::lookup` selects a winner, falling back to an older
     // compatible v1 entry or returning a graceful `204` miss.
+    // Pre-filter by `l.keys` (case-insensitive prefix, matching `cache::lookup`) before issuing
+    // `Blobs::head` probes so unrelated entries incur zero RTTs.
+    let keys_lower: Vec<String> = l.keys.iter().map(|k| k.to_ascii_lowercase()).collect();
     let mut eligible: Vec<Entry> = Vec::with_capacity(all.len());
     for (entry, obj) in &all {
         if !wants_v2 {
             let Some(digest) = obj.as_deref() else { continue };
-            // Only probe Blobs for entries matching version & scope to avoid extra HEAD calls.
-            if entry.version == l.version && scopes.iter().any(|s| s == &entry.scope) && cas::is_manifest_on(be.blobs, digest).await.map_err(internal)? {
+            let key_low = entry.key.to_ascii_lowercase();
+            let matches_key = keys_lower.iter().any(|k| key_low.starts_with(k.as_str()));
+            if matches_key
+                && entry.version == l.version
+                && scopes.iter().any(|s| s == &entry.scope)
+                && cas::is_manifest_on(be.blobs, digest).await.map_err(internal)?
+            {
                 continue;
             }
         }
@@ -238,6 +246,12 @@ async fn lookup_core(be: &Backend<'_>, claims: &Claims, headers: &HeaderMap, l: 
             ("v1", c)
         }
     };
+    let now_ms = crate::util::now_ms();
+    cas::touch_chunks(chunks.iter().map(|(d, _)| d.as_str()), now_ms);
+    // Pin constituent chunks for this active leg until leg expiry (capped at 6h) so server GC
+    // never evicts chunks mid-restore (AD-2 Blocker #3).
+    let pin_until = claims.exp.min(now.saturating_add(6 * 3600));
+    cas::pin_leg_chunks_until(&claims.sub, chunks.iter().map(|(d, _)| d.clone()), pin_until);
     let id = hit.id;
     be.store.call(move |c| Ok(c.execute("UPDATE ci_caches SET last_used_at = ?2 WHERE id = ?1", params![id, now])?)).await.map_err(internal)?;
     Ok(Ok(Some(LookupHit { id: hit.id, key: hit.key, scope: hit.scope, format, obj, chunks })))
@@ -301,9 +315,12 @@ async fn missing_core(be: &Backend<'_>, claims: &Claims, chunks: Vec<String>) ->
         .await
         .map_err(internal)?;
     let mut need = Vec::new();
+    let now_ms = crate::util::now_ms();
     for d in chunks {
         let present = held.contains(&d) && cas::has_chunk_on(be.blobs, be.local, &d).await.map_err(internal)?;
-        if !present {
+        if present {
+            cas::touch_chunk(&d, now_ms);
+        } else {
             need.push(d);
         }
     }
@@ -325,30 +342,36 @@ async fn missing(hub: &Arc<Hub>, claims: &Claims, req: Request) -> Result<Respon
 
 /// Verifies chunk digest & stores it across multi-backend `Blobs`, then atomically records
 /// `(claims.repo, digest)` in `ci_cache_chunks` AND `(digest, chunk_size)` in `cas_chunks`.
+/// Computes `new_bytes` strictly from per-repo ownership (never leaking global dedup across repos).
 async fn put_chunk_core(be: &Backend<'_>, claims: &Claims, digest: &str, data: Vec<u8>) -> Result<Result<u64, (StatusCode, String)>, Fail> {
     if claims.write_scope().is_none() {
         return Ok(Err((StatusCode::FORBIDDEN, format!("cache write denied: this job's cache-mode is `{}`", claims.cm))));
     }
+    let len = u64::try_from(data.len()).unwrap_or(u64::MAX);
     let chunk_size = i64::try_from(data.len()).unwrap_or(i64::MAX);
-    let written = match cas::put_chunk_on(be.blobs, be.local, digest, data).await {
-        Ok(n) => n,
-        Err(e) => return Ok(Err((StatusCode::BAD_REQUEST, format!("{e:#}")))),
-    };
+    if let Err(e) = cas::put_chunk_checked_on(be.blobs, be.local, digest, data, Some(crate::util::now_ms())).await {
+        return match e {
+            cas::PutChunkError::BadRequest(msg) => Ok(Err((StatusCode::BAD_REQUEST, msg))),
+            cas::PutChunkError::Unavailable(msg) => Ok(Err((StatusCode::SERVICE_UNAVAILABLE, msg))),
+            cas::PutChunkError::Internal(err) => Err(internal(err)),
+        };
+    }
     let (repo, d) = (claims.repo.clone(), digest.to_owned());
-    be.store
+    let repo_new: bool = be
+        .store
         .call(move |c| {
             let tx = crate::store::tx(c)?;
-            tx.execute("INSERT OR IGNORE INTO ci_cache_chunks (repo_id, digest) VALUES (?1, ?2)", params![repo, d])?;
+            let inserted = tx.execute("INSERT OR IGNORE INTO ci_cache_chunks (repo_id, digest) VALUES (?1, ?2)", params![repo, d])?;
             tx.execute(
                 "INSERT INTO cas_chunks (digest, size) VALUES (?1, ?2) ON CONFLICT (digest) DO UPDATE SET size = excluded.size",
                 params![d, chunk_size],
             )?;
             tx.commit()?;
-            Ok(())
+            Ok(inserted > 0)
         })
         .await
         .map_err(internal)?;
-    Ok(Ok(written))
+    Ok(Ok(if repo_new { len } else { 0 }))
 }
 
 async fn put_chunk(hub: &Arc<Hub>, claims: &Claims, digest: &str, req: Request) -> Result<Response, Fail> {
@@ -390,6 +413,7 @@ async fn get_chunk_core(be: &Backend<'_>, claims: &Claims, id: &str, digest: &st
     let Some(data) = cas::get_chunk_on(be.blobs, be.local, digest).await.map_err(internal)? else {
         return Ok(Err((StatusCode::NOT_FOUND, "the chunk is gone".into())));
     };
+    cas::touch_chunk(digest, crate::util::now_ms());
     Ok(Ok(data))
 }
 
@@ -485,6 +509,10 @@ async fn commit_core(be: &Backend<'_>, claims: &Claims, headers: &HeaderMap, sco
             Some(_) => {}
         }
     }
+
+    // Pin constituent chunks in `GUARD.uploading` (and touch recency) across `has_chunk_on ->
+    // put_manifest_on -> INSERT ci_caches` so concurrent GC cannot race with commit (AD-2 Blocker #3).
+    let _uploading_pin = cas::pin_uploading_chunks(&unique_digests, crate::util::now_ms());
 
     // Confirm every repo-owned chunk still exists in `Blobs` (not evicted).
     for d in &unique_digests {
@@ -704,6 +732,13 @@ mod tests {
             let res = commit_core(&be, &repo_a, &v2_headers(), REPO_SCOPE.into(), &bad_size).await.map_err(|(_, m)| anyhow::anyhow!(m))?;
             let Err((status, _)) = res else { anyhow::bail!("chunk size mismatch must be rejected") };
             assert_eq!(status, StatusCode::BAD_REQUEST);
+
+            // Repo B uploading the SAME bytes MUST get `new_bytes == secret.len()` (never 0),
+            // eliminating the cross-tenant global dedup oracle on `PUT /_kiln/cache/chunks/<sha256>`.
+            let b_put = put_chunk_core(&be, &repo_b, &d, secret.clone()).await.map_err(|(_, m)| anyhow::anyhow!(m))?;
+            assert_eq!(b_put, Ok(secret.len() as u64), "first upload by repo B must not leak global existence via new_bytes=0");
+            let b_put_again = put_chunk_core(&be, &repo_b, &d, secret.clone()).await.map_err(|(_, m)| anyhow::anyhow!(m))?;
+            assert_eq!(b_put_again, Ok(0), "second upload by same repo B deduplicates within repo");
             Ok(())
         })
     }
