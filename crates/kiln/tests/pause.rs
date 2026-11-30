@@ -76,10 +76,11 @@ fn ticks(marks: &Path, name: &str) -> usize {
 }
 
 /// How leg `id`'s step processes stand: on Linux, each one's cgroup freezer (`freeze=1`: frozen)
-/// where it has a cgroup of its leg's, else its `/proc/<pid>/stat` (`state=T`: stopped); on
-/// macOS/BSD, its `ps` state (`state=T`: stopped). Found by `KILN_LEG={id}` in their environment.
+/// where it has a cgroup of its leg's, else its `/proc/<pid>/stat` (`state=T`: stopped), found by
+/// `KILN_LEG={id}` in their environment; on macOS/BSD (where SIP blocks reading `/bin/sh` environ),
+/// every process in the step's process group (recorded in `pid_file`) via `ps` (`state=T`).
 #[cfg(target_os = "linux")]
-fn frozen_state(id: &str) -> Vec<(u32, String)> {
+fn frozen_state(id: &str, _pid_file: &Path) -> Vec<(u32, String)> {
     let mark = format!("KILN_LEG={id}");
     let mut out = Vec::new();
     for e in std::fs::read_dir("/proc").into_iter().flatten().flatten() {
@@ -102,15 +103,21 @@ fn frozen_state(id: &str) -> Vec<(u32, String)> {
 }
 
 #[cfg(not(target_os = "linux"))]
-fn frozen_state(id: &str) -> Vec<(u32, String)> {
-    let mark = format!("KILN_LEG={id}");
-    let Ok(o) = Command::new("ps").args(["-x", "-o", "pid=,stat="]).output() else { return Vec::new() };
+fn frozen_state(_id: &str, pid_file: &Path) -> Vec<(u32, String)> {
+    let Ok(root) = std::fs::read_to_string(pid_file).ok().and_then(|s| s.trim().parse::<u32>().ok()).ok_or(()) else {
+        return Vec::new();
+    };
+    let Ok(o) = Command::new("ps").args(["-x", "-o", "pid=,pgid=,ppid=,stat="]).output() else { return Vec::new() };
     let mut out = Vec::new();
     for line in String::from_utf8_lossy(&o.stdout).lines() {
         let mut cols = line.split_whitespace();
-        let (Some(pid_s), Some(stat)) = (cols.next(), cols.next()) else { continue };
-        let Ok(pid) = pid_s.parse::<u32>() else { continue };
-        if !kiln::os::metrics::process_has_env(pid, &mark) {
+        let (Some(pid_s), Some(pgid_s), Some(ppid_s), Some(stat)) = (cols.next(), cols.next(), cols.next(), cols.next()) else {
+            continue;
+        };
+        let (Ok(pid), Ok(pgid), Ok(ppid)) = (pid_s.parse::<u32>(), pgid_s.parse::<u32>(), ppid_s.parse::<u32>()) else {
+            continue;
+        };
+        if pid != root && pgid != root && ppid != root {
             continue;
         }
         let state = if stat.contains('T') { "state=T".to_owned() } else { format!("state={stat}") };
@@ -134,7 +141,7 @@ fn w26_r22_a_running_job_paused_is_frozen_in_place_and_goes_on_when_resumed() ->
     git(&repo, &["commit", "-qm", "start"])?;
     std::fs::create_dir_all(repo.join(".kiln"))?;
     std::fs::create_dir_all(repo.join(".github/workflows"))?;
-    let count = |name: &str| format!("for i in 1 2 3 4 5 6 7 8 9 10; do echo tick $i >> {}; sleep 1; done", marks.join(name).display());
+    let count = |name: &str| format!("echo $$ > {}; for i in 1 2 3 4 5 6 7 8 9 10; do echo tick $i >> {}; sleep 1; done", marks.join(format!("{name}.pid")).display(), marks.join(name).display());
     std::fs::write(
         repo.join(".kiln/pipeline.yaml"),
         format!(
@@ -213,8 +220,8 @@ fn w26_r22_a_running_job_paused_is_frozen_in_place_and_goes_on_when_resumed() ->
 
     // Frozen where they run: their processes' cgroups (or the processes themselves) say so, and no
     // tick comes while they are.
-    for id in [&first, &slow] {
-        let state = frozen_state(id);
+    for (id, name) in [(&first, "kiln"), (&slow, "v2")] {
+        let state = frozen_state(id, &marks.join(format!("{name}.pid")));
         let ps = Command::new("ps").args(["-eo", "pid,stat,args"]).output().map(|o| String::from_utf8_lossy(&o.stdout).lines().filter(|l| l.contains(&*marks.to_string_lossy())).collect::<Vec<_>>().join("\n")).unwrap_or_default();
         anyhow::ensure!(!state.is_empty() && state.iter().all(|(_, s)| s == "freeze=1" || s == "state=T"), "job {id}'s processes frozen: {state:?}\n{ps}");
     }
