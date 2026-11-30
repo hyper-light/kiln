@@ -308,10 +308,39 @@ fn file_kinds_and_precedence() {
     assert_eq!(file_kind(".kiln/overlays/ci.yaml"), Some(FileKind::Overlay { stem: "ci".into() }));
     assert_eq!(file_kind(".github/actions/setup/action.yml"), Some(FileKind::Action));
     assert_eq!(file_kind("README.md"), None);
-    assert!(!github_workflows_run(GithubWorkflows::Auto, true).0);
+    assert_eq!(GithubWorkflows::default(), GithubWorkflows::On);
+    assert!(github_workflows_run(GithubWorkflows::Auto, true).0, "Auto is a deprecated alias for On and never silently suppresses .github/workflows/");
     assert!(github_workflows_run(GithubWorkflows::Auto, false).0);
     assert!(github_workflows_run(GithubWorkflows::On, true).0);
     assert!(!github_workflows_run(GithubWorkflows::Off, false).0);
+}
+
+/// AD-1 / Bugbash #6: `GithubWorkflows::On` is the default, and deprecated `GithubWorkflows::Auto`
+/// behaves identically to `On` so repos with both `.kiln/` and `.github/workflows/` load both
+/// directories cleanly without silent suppression.
+#[test]
+fn ad1_bugbash6_github_workflows_default_on_and_auto_dual_directory() -> Result<(), serde_json::Error> {
+    assert_eq!(GithubWorkflows::default(), GithubWorkflows::On);
+    for has_kiln in [true, false] {
+        let on = github_workflows_run(GithubWorkflows::On, has_kiln);
+        let auto = github_workflows_run(GithubWorkflows::Auto, has_kiln);
+        assert!(on.0 && auto.0, "has_kiln={has_kiln}: both On and Auto run .github/workflows/");
+        assert_eq!(auto, on, "Auto is a deprecated equivalent alias for On");
+        assert!(!github_workflows_run(GithubWorkflows::Off, has_kiln).0);
+    }
+    // Dual-directory commit with both `.kiln/ci.yaml` and `.github/workflows/ci.yml`:
+    let files = [".kiln/ci.yaml", ".github/workflows/ci.yml"];
+    let has_kiln = files.iter().any(|p| file_kind(p).is_some_and(|k| k.is_kiln_workflow()));
+    let has_gha = files.iter().any(|p| file_kind(p) == Some(FileKind::GhaWorkflow));
+    assert!(has_kiln && has_gha);
+    assert!(github_workflows_run(GithubWorkflows::default(), has_kiln).0);
+    assert!(github_workflows_run(GithubWorkflows::Auto, has_kiln).0);
+    assert!(!github_workflows_run(GithubWorkflows::Off, has_kiln).0);
+    // Serde accepts legacy `"auto"` alongside `"on"` and `"off"`.
+    assert_eq!(serde_json::from_str::<GithubWorkflows>("\"auto\"")?, GithubWorkflows::Auto);
+    assert_eq!(serde_json::from_str::<GithubWorkflows>("\"on\"")?, GithubWorkflows::On);
+    assert_eq!(serde_json::from_str::<GithubWorkflows>("\"off\"")?, GithubWorkflows::Off);
+    Ok(())
 }
 
 #[test]

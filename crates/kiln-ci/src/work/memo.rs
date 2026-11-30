@@ -32,7 +32,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 
-use super::key::{self, Kind, Platform, Unit};
+use super::eclass::{Cutoff, EGraph, Rules, TrustDomain};
+use super::key::{self, Key, Kind, PathSet, Platform, Read, Unit, VfsTrace};
 use crate::trigger::pattern::Pattern;
 use crate::wf::ir::YVal;
 
@@ -316,6 +317,40 @@ pub fn unit(f: &Facts) -> Unit {
     }
 }
 
+/// A step's unit scoped to a [`TrustDomain`] (`trusted:<branch>` vs `pr:<num>`, AD-2, W24-R21):
+/// refuses an untrusted leg (`f.trusted == false`) claiming a `Trusted` or `Protected` domain.
+pub fn unit_in_domain(f: &Facts, domain: &TrustDomain) -> Result<Unit, String> {
+    if !f.trusted && matches!(domain, TrustDomain::Trusted(_) | TrustDomain::Protected) {
+        return Err(format!("untrusted step cannot key into `{}` (W24-R21, AD-2)", domain.label()));
+    }
+    let mut u = unit(f);
+    u.trust = domain.label();
+    Ok(u)
+}
+
+/// Two-phase Slates VFS strong key for a step in `domain` (AD-2, W24-R04): hashes its weak unit
+/// plus the exact read pathset observed by Slates VFS via [`key::strong`], matching pre-execution
+/// [`key::strong_reads`] lookup identically while eliminating `.gitignore` blindspots. Post-run
+/// outputs live in [`VfsTrace::writes_digest`] for early cutoff and verification.
+pub fn strong_key(f: &Facts, domain: &TrustDomain, trace: &VfsTrace) -> Result<Key, String> {
+    let u = unit_in_domain(f, domain)?;
+    let w = key::weak(&u);
+    Ok(key::strong(&w, &trace.reads))
+}
+
+/// Resolves output-digest early cutoff for a memo step (AD-2, W24-R03, W24-R30): replaces each
+/// named upstream step with its [`Replay::digest`] (never its weak/strong key) and queries
+/// `egraph.early_cutoff`, skipping downstream execution cleanly when an upstream miss produces
+/// byte-identical outputs.
+pub fn check_early_cutoff(f: &Facts, domain: &TrustDomain, upstream_replays: &BTreeMap<String, Replay>, egraph: &EGraph, rules: &Rules) -> Result<Cutoff, String> {
+    let mut scoped = f.clone();
+    for (name, replay) in upstream_replays {
+        scoped.upstream.insert(name.clone(), replay.digest());
+    }
+    let u = unit_in_domain(&scoped, domain)?;
+    Ok(egraph.early_cutoff(&u, rules))
+}
+
 /// An earlier memo step of the leg, as a portable step's key takes it (W28-R70): its own weak key,
 /// the outputs it declared and its result's digest.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -420,6 +455,52 @@ pub fn inputs(declared: &[String], tree: &str, listing: &str, changed: &BTreeMap
         let m = Matcher::new(p)?;
         let committed = listing.lines().filter(|l| l.split_once('\t').is_some_and(|(_, path)| m.matches(path))).map(str::to_owned);
         let lines: Vec<String> = committed.chain(std::iter::once("--".to_owned())).chain(dirty(&|path| m.matches(path))).collect();
+        out.insert(p.clone(), digest_lines(lines));
+    }
+    Ok(out)
+}
+
+/// Like [`inputs`], folded with Slates VFS observed read paths (`vfs_reads`, including
+/// `.gitignore`d files invisible to `git ls-tree` and `git status`, AD-2): any mutation to a
+/// `.gitignore`d file matched by `declared` (or anywhere in the workspace when `declared` is empty)
+/// deterministically changes the input digest. VFS reads are hashed in a separate `--vfs--`
+/// section so they never overwrite or collide with `changed` entries.
+pub fn inputs_with_vfs(declared: &[String], tree: &str, listing: &str, changed: &BTreeMap<String, String>, vfs_reads: &PathSet) -> Result<BTreeMap<String, String>, String> {
+    if vfs_reads.is_empty() {
+        return inputs(declared, tree, listing, changed);
+    }
+    let normalized_vfs: BTreeMap<String, String> = vfs_reads
+        .iter()
+        .map(|(raw_path, read)| {
+            let norm = VfsTrace::normalize_path(raw_path);
+            let tag = match read {
+                Read::File(d) => format!("f:{d}"),
+                Read::Dir(d) => format!("d:{d}"),
+                Read::Absent => "-".to_owned(),
+            };
+            (norm, tag)
+        })
+        .collect();
+    let dirty = |m: &dyn Fn(&str) -> bool| changed.iter().filter(|(p, _)| m(p)).map(|(p, d)| format!("{d}\t{p}")).collect::<Vec<_>>();
+    let vfs_lines = |m: &dyn Fn(&str) -> bool| normalized_vfs.iter().filter(|(p, _)| m(p)).map(|(p, d)| format!("{d}\t{p}")).collect::<Vec<_>>();
+    if declared.is_empty() {
+        let lines: Vec<String> = std::iter::once(format!("tree {tree}"))
+            .chain(dirty(&|_| true))
+            .chain(std::iter::once("--vfs--".to_owned()))
+            .chain(vfs_lines(&|_| true))
+            .collect();
+        return Ok(BTreeMap::from([("/".to_owned(), digest_lines(lines))]));
+    }
+    let mut out = BTreeMap::new();
+    for p in declared {
+        let m = Matcher::new(p)?;
+        let committed = listing.lines().filter(|l| l.split_once('\t').is_some_and(|(_, path)| m.matches(path))).map(str::to_owned);
+        let matched_vfs = vfs_lines(&|path| m.matches(path));
+        let mut lines: Vec<String> = committed.chain(std::iter::once("--".to_owned())).chain(dirty(&|path| m.matches(path))).collect();
+        if !matched_vfs.is_empty() {
+            lines.push("--vfs--".to_owned());
+            lines.extend(matched_vfs);
+        }
         out.insert(p.clone(), digest_lines(lines));
     }
     Ok(out)
@@ -1120,5 +1201,73 @@ mod tests {
         assert_eq!(Digest::parse(&format!("{}/x", "0".repeat(64))), None);
         assert_eq!(digest_json(&serde_json::json!({"b": 1, "a": [1, {"d": 2, "c": 3}]})), digest_json(&serde_json::json!({"a": [1, {"c": 3, "d": 2}], "b": 1})));
         assert_ne!(digest_json(&serde_json::json!({"a": 1})), digest_json(&serde_json::json!({"a": "1"})));
+    }
+
+    /// AD-2 / CI-W1-C: `memo` wires Slates VFS `.gitignore`d invalidation, `TrustDomain` write
+    /// enforcement, and output-digest early cutoff cleanly.
+    #[test]
+    fn ad2_memo_vfs_gitignored_invalidation_trust_and_early_cutoff() -> Result<(), String> {
+        let main = TrustDomain::trusted("main")?;
+        let pr43 = TrustDomain::untrusted("43")?;
+
+        // 1. Untrusted Facts cannot key into `trusted:main`.
+        let mut untrusted_f = facts();
+        untrusted_f.trusted = false;
+        assert!(unit_in_domain(&untrusted_f, &main).is_err());
+        assert!(unit_in_domain(&untrusted_f, &pr43).is_ok());
+
+        // 2. `.gitignore`d path observed by Slates VFS invalidates `inputs_with_vfs` and `strong_key`,
+        // including Windows `\` and `..` paths, without colliding with git `changed` entries.
+        let listing = "100644 blob a1\tsrc/lib.rs\n";
+        let git_clean = BTreeMap::new();
+        let vfs_a = PathSet::from([("src\\.gitignored_gen.rs".to_owned(), Read::File("sha256:g1".into()))]);
+        let vfs_a_posix = PathSet::from([("src/sub/../.gitignored_gen.rs".to_owned(), Read::File("sha256:g1".into()))]);
+        let vfs_b = PathSet::from([("src/.gitignored_gen.rs".to_owned(), Read::File("sha256:g2".into()))]);
+        let in_a = inputs_with_vfs(&["src".to_owned()], "tree1", listing, &git_clean, &vfs_a)?;
+        let in_a_posix = inputs_with_vfs(&["src".to_owned()], "tree1", listing, &git_clean, &vfs_a_posix)?;
+        let in_b = inputs_with_vfs(&["src".to_owned()], "tree1", listing, &git_clean, &vfs_b)?;
+        assert_eq!(in_a, in_a_posix, "Windows backslash and `..` traversal normalize identically in inputs_with_vfs");
+        assert_ne!(in_a, in_b, "mutated .gitignore'd file changes inputs_with_vfs");
+        // Separate `--vfs--` section: changing a git `changed` entry at the same path still changes the digest.
+        let dirty1 = BTreeMap::from([("src/.gitignored_gen.rs".to_owned(), "d1".to_owned())]);
+        let dirty2 = BTreeMap::from([("src/.gitignored_gen.rs".to_owned(), "d2".to_owned())]);
+        assert_ne!(inputs_with_vfs(&["src".to_owned()], "tree1", listing, &dirty1, &vfs_a)?, inputs_with_vfs(&["src".to_owned()], "tree1", listing, &dirty2, &vfs_a)?);
+
+        // Two-phase strong-key round-trip parity: recording (`memo::strong_key`) == lookup (`key::strong_reads`).
+        let mut trace_a = VfsTrace::new();
+        trace_a.record_read("src\\.gitignored_gen.rs", Read::File("sha256:g1".into()));
+        trace_a.record_write("dist\\out.bin", key::Write::File("sha256:bin1".into()));
+        let mut trace_b = VfsTrace::new();
+        trace_b.record_read("src/.gitignored_gen.rs", Read::File("sha256:g2".into()));
+        trace_b.record_write("dist/out.bin", key::Write::File("sha256:bin1".into()));
+
+        let f = facts();
+        let w = key::weak(&unit_in_domain(&f, &main)?);
+        let k_a = strong_key(&f, &main, &trace_a)?;
+        let k_b = strong_key(&f, &main, &trace_b)?;
+        let unchanged = |p: &str| trace_a.reads.get(p).cloned().unwrap_or(Read::Absent);
+        assert_eq!(k_a, key::strong_reads(&w, &trace_a, &unchanged), "phase-2 recording and lookup must hit identically on unchanged tree");
+        assert_ne!(k_a, k_b, "mutated .gitignore'd file changes strong_key");
+
+        // 3. Output-digest early cutoff: upstream miss produces byte-identical Replay -> downstream skips.
+        let rules = Rules::default();
+        let mut eg = EGraph::for_domain(&main);
+        let replay_same = Replay { outputs: BTreeMap::from([("bin".into(), "ok".into())]), files: Some(Digest::of(b"same-binary")), ..Replay::default() };
+        let replay_diff = Replay { outputs: BTreeMap::from([("bin".into(), "ok".into())]), files: Some(Digest::of(b"changed-binary")), ..Replay::default() };
+
+        let mut down_f = facts();
+        down_f.definition.run = Some("cargo test --no-fail-fast".into());
+        let mut down_recorded = down_f.clone();
+        down_recorded.upstream.insert("build".into(), replay_same.digest());
+        let u_down = unit_in_domain(&down_recorded, &main)?;
+        let k_down = eg.add_term(&main.label(), &u_down).map_err(|e| e.to_string())?;
+        eg.record_domain(k_down, &main, "sha256:tests-green").map_err(|e| e.to_string())?;
+
+        let hit = check_early_cutoff(&down_f, &main, &BTreeMap::from([("build".into(), replay_same)]), &eg, &rules)?;
+        assert!(matches!(hit, Cutoff::Skip { ref output_digest, .. } if output_digest == "sha256:tests-green"), "{hit:?}");
+
+        let miss = check_early_cutoff(&down_f, &main, &BTreeMap::from([("build".into(), replay_diff)]), &eg, &rules)?;
+        assert!(matches!(miss, Cutoff::Execute { .. }), "{miss:?}");
+        Ok(())
     }
 }

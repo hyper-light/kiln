@@ -18,6 +18,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
+use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 
 use super::key::Key;
@@ -39,6 +40,49 @@ pub type Ppm = u32;
 
 /// All of them.
 pub const EVERY: Ppm = 1_000_000;
+
+/// AD-2 default background stochastic audit sampling rate: 2% of cache hits (`20_000` ppm),
+/// configurable via [`AuditConfig`] or per-unit `verify:`.
+pub const DEFAULT_AUDIT_RATE: Ppm = 20_000;
+
+/// Configurable stochastic verification policy for default-on CAS hits (AD-2, W24-R23).
+///
+/// Precedence for [`Self::effective_rate`]:
+/// 1. Per-unit `verify:` (`declared`)
+/// 2. Explicit policy override (`self.rate`, set via [`Self::new`] / [`Self::parse`])
+/// 3. Unit [`Hermeticity::rate`] default (1% / 5% / 10%)
+/// 4. [`DEFAULT_AUDIT_RATE`] (2% = `20_000` ppm) when neither override nor hermeticity is given
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AuditConfig {
+    /// Explicit policy sampling rate override in parts per million (`None` defers to
+    /// [`Hermeticity::rate`], falling back to [`DEFAULT_AUDIT_RATE`], 2%).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rate: Option<Ppm>,
+}
+
+impl AuditConfig {
+    pub fn new(rate: Ppm) -> Self {
+        Self { rate: Some(rate.min(EVERY)) }
+    }
+
+    /// Parses a configured share like `"2%"`, `"0.5%"`, or `"0"` (reusing [`parse_rate`]).
+    pub fn parse(s: &str) -> Result<Self, String> {
+        Ok(Self { rate: Some(parse_rate(s)?) })
+    }
+
+    /// Resolves the effective sampling rate: explicit per-unit `verify:` wins first, then an
+    /// explicit `AuditConfig` rate override, then [`Hermeticity::rate`], falling back to
+    /// [`DEFAULT_AUDIT_RATE`] (2%).
+    pub fn effective_rate(self, declared: Option<Ppm>, hermetic: Option<Hermeticity>) -> Ppm {
+        declared.or(self.rate).or_else(|| hermetic.map(Hermeticity::rate)).unwrap_or(DEFAULT_AUDIT_RATE).min(EVERY)
+    }
+
+    /// Whether a cache hit is sampled for background re-execution under this policy.
+    pub fn sampled(self, seed: &[u8], strong: &Key, hit: &str, declared: Option<Ppm>, hermetic: Option<Hermeticity>) -> bool {
+        sampled(seed, strong, hit, self.effective_rate(declared, hermetic))
+    }
+}
 
 impl Hermeticity {
     /// `strict`, `sandboxed` or `none`.
@@ -196,6 +240,81 @@ pub fn lineage(root: &str, reused: &BTreeMap<String, Vec<String>>) -> Vec<String
     out
 }
 
+/// Deterministic quarantine lifecycle state of a cached entry (AD-2, W24-R23).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum QuarantineState {
+    /// Serving cache hits, no audit verification recorded yet.
+    #[default]
+    Active,
+    /// Serving cache hits and verified by one or more matching background re-executions.
+    Verified { reproductions: u32 },
+    /// Quarantined due to digest/outcome mismatch; never serves hits or early-cutoff reuse again.
+    Quarantined { reason: String, nondeterministic: bool },
+}
+
+impl QuarantineState {
+    pub fn is_quarantined(&self) -> bool {
+        matches!(self, QuarantineState::Quarantined { .. })
+    }
+
+    pub fn serves_hits(&self) -> bool {
+        !self.is_quarantined()
+    }
+}
+
+/// Deterministic result of evaluating verification runs against a cached entry (AD-2, W24-R23).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QuarantineTransition {
+    pub state: QuarantineState,
+    pub verdict: Verdict,
+    /// The root entry and every downstream entry built on it that must be quarantined.
+    pub quarantined_lineage: Vec<String>,
+    /// Human-readable warning surfaced in API/UI when mismatch or nondeterminism is caught.
+    pub warning: Option<String>,
+}
+
+/// Evaluates `runs` against `entry` and computes the deterministic next [`QuarantineState`] and
+/// affected [`lineage`]. Quarantine is strictly monotonic: once quarantined, subsequent matching
+/// runs never silently un-quarantine the entry.
+pub fn transition(current: &QuarantineState, entry: &Outcome, runs: &[Outcome], root_id: &str, reused: &BTreeMap<String, Vec<String>>) -> QuarantineTransition {
+    let verdict = judge(entry, runs);
+    if let QuarantineState::Quarantined { reason, nondeterministic } = current {
+        // Monotonic quarantine, matching `crates/kiln/src/ci/work.rs`: once runs agree against the
+        // entry (`Verdict::Corrupted`), clear the unit's nondeterministic mark and update the
+        // reason; when transitioning to nondeterministic, update the reason as well.
+        let (next_reason, nd) = match &verdict {
+            Verdict::Corrupted { .. } => (verdict.why(), false),
+            Verdict::Nondeterministic { .. } => (verdict.why(), true),
+            Verdict::Outcome { .. } | Verdict::Verified => (reason.clone(), *nondeterministic),
+        };
+        let quarantined_lineage = lineage(root_id, reused);
+        let warning = Some(if nd { format!("nondeterminism warning: {next_reason}") } else { format!("quarantined: {next_reason}") });
+        return QuarantineTransition { state: QuarantineState::Quarantined { reason: next_reason, nondeterministic: nd }, verdict, quarantined_lineage, warning };
+    }
+    if verdict.quarantines() {
+        let reason = verdict.why();
+        let nondeterministic = verdict.nondeterministic();
+        let warning = Some(if nondeterministic { format!("nondeterminism warning: {reason}") } else { format!("quarantined: {reason}") });
+        return QuarantineTransition {
+            state: QuarantineState::Quarantined { reason, nondeterministic },
+            verdict,
+            quarantined_lineage: lineage(root_id, reused),
+            warning,
+        };
+    }
+    let state = if runs.is_empty() {
+        current.clone()
+    } else {
+        let prev = match current {
+            QuarantineState::Verified { reproductions } => *reproductions,
+            _ => 0,
+        };
+        QuarantineState::Verified { reproductions: prev.max(u32::try_from(runs.len()).unwrap_or(u32::MAX)) }
+    };
+    QuarantineTransition { state, verdict, quarantined_lineage: Vec::new(), warning: None }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -312,5 +431,89 @@ mod tests {
                 prop_assert!(reused.get(e).is_some_and(|u| u.iter().any(|x| before.contains(x))), "{} isn't built on the lineage", e);
             }
         }
+    }
+
+    /// AD-2 / CI-W1-C: default audit sampling rate is 2% (configurable with precedence
+    /// `declared` > `self.rate` override > `hermetic` default > `DEFAULT_AUDIT_RATE`), and output
+    /// digest mismatch deterministically transitions an entry + its lineage into monotonic
+    /// quarantine, clearing `nondeterministic` if subsequent runs prove `Verdict::Corrupted`.
+    #[test]
+    fn ad2_default_two_percent_audit_and_deterministic_quarantine() -> Result<(), String> {
+        let cfg = AuditConfig::default();
+        assert_eq!(cfg.rate, None);
+        assert_eq!(DEFAULT_AUDIT_RATE, 20_000, "2% default audit sampling rate");
+        // Default config: declared > hermetic > DEFAULT_AUDIT_RATE (2%).
+        assert_eq!(cfg.effective_rate(None, None), 20_000);
+        assert_eq!(cfg.effective_rate(Some(50_000), None), 50_000);
+        assert_eq!(cfg.effective_rate(Some(50_000), Some(Hermeticity::Host)), 50_000);
+        assert_eq!(cfg.effective_rate(None, Some(Hermeticity::Host)), 100_000);
+        assert_eq!(cfg.effective_rate(None, Some(Hermeticity::Strict)), 10_000);
+
+        // Explicit policy override: declared > self.rate > hermetic > DEFAULT_AUDIT_RATE.
+        let zero = AuditConfig::parse("0")?;
+        assert_eq!(zero.rate, Some(0));
+        assert_eq!(zero.effective_rate(None, Some(Hermeticity::Host)), 0, "explicit 0 override beats hermetic default");
+        assert_eq!(zero.effective_rate(Some(5_000), Some(Hermeticity::Host)), 5_000, "per-unit verify: still beats policy override");
+
+        let custom = AuditConfig::parse("25%")?;
+        assert_eq!(custom.rate, Some(250_000));
+        assert_eq!(custom.effective_rate(None, Some(Hermeticity::Strict)), 250_000, "explicit 25% override beats hermetic default");
+        assert_eq!(custom.effective_rate(Some(50_000), Some(Hermeticity::Strict)), 50_000);
+
+        let two_pct = AuditConfig::parse("2%")?;
+        assert_eq!(two_pct, AuditConfig::new(DEFAULT_AUDIT_RATE));
+        assert_eq!(two_pct.effective_rate(None, Some(Hermeticity::Host)), 20_000);
+        assert_eq!(AuditConfig::parse("0.5%")?.rate, Some(5_000));
+
+        // About 2% of 20,000 hits drawn (~400, within [320, 480]).
+        let strong = Key([9; 32]);
+        let drawn = (0..20_000).filter(|i| cfg.sampled(b"ad2-seed", &strong, &format!("run{i}/step/0"), None, None)).count();
+        assert!((320..=480).contains(&drawn), "2% audit drew {drawn} of 20,000");
+
+        // Deterministic quarantine state transitions on digest mismatch.
+        let (x, y) = (out("sha256:x"), out("sha256:y"));
+        let entry = o("success", Some(0), &x);
+        let reused = BTreeMap::from([("downstream".to_owned(), vec!["root".to_owned()]), ("leaf".to_owned(), vec!["downstream".to_owned()])]);
+
+        // Matching verification -> Active -> Verified.
+        let ok = transition(&QuarantineState::Active, &entry, &[o("success", Some(0), &x)], "root", &reused);
+        assert_eq!(ok.state, QuarantineState::Verified { reproductions: 1 });
+        assert!(ok.state.serves_hits() && ok.quarantined_lineage.is_empty() && ok.warning.is_none());
+
+        // Single digest mismatch -> Verified -> Quarantined { nondeterministic: true } + full lineage.
+        let bad = transition(&ok.state, &entry, &[o("success", Some(0), &y)], "root", &reused);
+        assert!(bad.state.is_quarantined() && !bad.state.serves_hits());
+        assert!(matches!(&bad.state, QuarantineState::Quarantined { nondeterministic: true, .. }));
+        assert_eq!(bad.quarantined_lineage, vec!["root", "downstream", "leaf"]);
+        assert!(bad.warning.as_deref().is_some_and(|w| w.contains("nondeterminism warning")));
+
+        // Second agreeing re-run against the entry -> `Verdict::Corrupted` clears
+        // `nondeterministic` and updates `reason` (matching `crates/kiln/src/ci/work.rs`).
+        let corrupted = transition(&bad.state, &entry, &[o("success", Some(0), &y), o("success", Some(0), &y)], "root", &reused);
+        assert_eq!(corrupted.verdict, Verdict::Corrupted { names: vec!["bin".into()], runs: 2 });
+        assert!(
+            matches!(&corrupted.state, QuarantineState::Quarantined { reason, nondeterministic: false } if reason.contains("corrupted")),
+            "Corrupted clears nondeterministic and updates reason: {:?}",
+            corrupted.state
+        );
+        assert!(corrupted.warning.as_deref().is_some_and(|w| w.starts_with("quarantined:") && w.contains("corrupted")));
+
+        // Monotonic: a subsequent matching run never un-quarantines a quarantined entry.
+        let after = transition(&corrupted.state, &entry, &[o("success", Some(0), &x)], "root", &reused);
+        assert_eq!(after.state, corrupted.state, "quarantine is monotonic and preserves corrupted diagnosis");
+        assert_eq!(after.quarantined_lineage, vec!["root", "downstream", "leaf"]);
+
+        // Outcome-quarantined entry (`nondeterministic: false`) later observing nondeterministic
+        // outputs transitions `nondeterministic: false -> true` AND updates `reason`.
+        let out_q = transition(&QuarantineState::Active, &entry, &[o("failure", Some(1), &x)], "root", &reused);
+        assert!(matches!(&out_q.state, QuarantineState::Quarantined { nondeterministic: false, .. }));
+        let escalated = transition(&out_q.state, &entry, &[o("success", Some(0), &y)], "root", &reused);
+        assert!(
+            matches!(&escalated.state, QuarantineState::Quarantined { reason, nondeterministic: true } if reason.contains("nondeterministic")),
+            "false -> true nondeterministic transition updates reason: {:?}",
+            escalated.state
+        );
+        assert!(escalated.warning.as_deref().is_some_and(|w| w.starts_with("nondeterminism warning:")));
+        Ok(())
     }
 }

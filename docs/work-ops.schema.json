@@ -331,6 +331,12 @@
       ],
       "type": "object"
     },
+    "cow_promotion_policy": {
+      "enum": [
+        "cas_lww",
+        "append_union"
+      ]
+    },
     "exec": {
       "additionalProperties": false,
       "properties": {
@@ -570,6 +576,13 @@
         "exclude"
       ],
       "type": "object"
+    },
+    "materialization_mode": {
+      "enum": [
+        "lazy_mount",
+        "hybrid_prefetch",
+        "eager"
+      ]
     },
     "mkdir": {
       "additionalProperties": false,
@@ -931,6 +944,43 @@
             "ssh"
           ],
           "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "cow_cache": {
+              "additionalProperties": false,
+              "properties": {
+                "id": {
+                  "type": "string"
+                },
+                "policy": {
+                  "$ref": "#/$defs/cow_promotion_policy"
+                },
+                "prefetch": {
+                  "$ref": "#/$defs/materialization_mode"
+                },
+                "readonly": {
+                  "type": "boolean"
+                },
+                "toolchain_digest": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "id",
+                "toolchain_digest",
+                "policy",
+                "prefetch",
+                "readonly"
+              ],
+              "type": "object"
+            }
+          },
+          "required": [
+            "cow_cache"
+          ],
+          "type": "object"
         }
       ]
     },
@@ -1200,7 +1250,9 @@
       "enum": [
         "shared",
         "private",
-        "locked"
+        "locked",
+        "cow_lww",
+        "cow_union"
       ]
     }
   },

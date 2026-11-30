@@ -43,13 +43,16 @@ pub fn schema() -> Value {
         "command": { "oneOf": [tagged("argv", strings()), tagged("shell", obj(&[("shell", strings()), ("script", s())], &[]))] },
         "network": { "enum": ["default", "none", "host"] },
         "security": { "enum": ["sandbox", "insecure"] },
-        "sharing": { "enum": ["shared", "private", "locked"] },
+        "sharing": { "enum": ["shared", "private", "locked", "cow_lww", "cow_union"] },
+        "cow_promotion_policy": { "enum": ["cas_lww", "append_union"] },
+        "materialization_mode": { "enum": ["lazy_mount", "hybrid_prefetch", "eager"] },
         "mount_kind": { "oneOf": [
             tagged("bind", obj(&[("source", s()), ("readonly", b())], &[])),
             tagged("cache", obj(&[("id", s()), ("sharing", r("sharing")), ("source", s()), ("readonly", b()), ("mode", nullable(u(u64::from(u32::MAX)))), ("uid", nullable(u(u64::from(u32::MAX)))), ("gid", nullable(u(u64::from(u32::MAX))))], &[])),
             tagged("tmpfs", obj(&[("size", nullable(u(u64::MAX)))], &[])),
             tagged("secret", obj(&[("id", s()), ("env", nullable(s())), ("required", b()), ("mode", nullable(u(u64::from(u32::MAX)))), ("uid", nullable(u(u64::from(u32::MAX)))), ("gid", nullable(u(u64::from(u32::MAX))))], &[])),
             tagged("ssh", obj(&[("id", s()), ("required", b()), ("mode", nullable(u(u64::from(u32::MAX)))), ("uid", nullable(u(u64::from(u32::MAX)))), ("gid", nullable(u(u64::from(u32::MAX))))], &[])),
+            tagged("cow_cache", obj(&[("id", s()), ("toolchain_digest", s()), ("policy", r("cow_promotion_policy")), ("prefetch", r("materialization_mode")), ("readonly", b())], &[])),
         ] },
         "mount": obj(&[("target", s()), ("kind", r("mount_kind"))], &[]),
         "exec": obj(&[("command", r("command")), ("env", map()), ("cwd", s()), ("user", s()), ("mounts", json!({ "type": "array", "items": r("mount") })), ("network", r("network")), ("security", r("security")), ("platform", r("platform")), ("proxy", map())], &[]),
@@ -150,9 +153,31 @@ mod tests {
         let mounts = vec![
             Mount { target: "/src".into(), kind: MountKind::Bind { source: "/".into(), readonly: true } },
             Mount { target: "/cache".into(), kind: MountKind::Cache { id: "cargo".into(), sharing: Sharing::Locked, source: String::new(), readonly: false, mode: Some(0o755), uid: None, gid: None } },
+            Mount { target: "/target".into(), kind: MountKind::Cache { id: "rust-target".into(), sharing: Sharing::CowLww, source: String::new(), readonly: false, mode: None, uid: None, gid: None } },
+            Mount { target: "/cargo".into(), kind: MountKind::Cache { id: "cargo-home".into(), sharing: Sharing::CowUnion, source: String::new(), readonly: false, mode: None, uid: None, gid: None } },
             Mount { target: "/tmp".into(), kind: MountKind::Tmpfs { size: Some(1 << 20) } },
             Mount { target: "/run/secrets/t".into(), kind: MountKind::Secret { id: "t".into(), env: None, required: true, mode: None, uid: None, gid: None } },
             Mount { target: "/ssh".into(), kind: MountKind::Ssh { id: "default".into(), required: false, mode: None, uid: Some(0), gid: Some(0) } },
+            Mount {
+                target: "/cow/target".into(),
+                kind: MountKind::CowCache {
+                    id: "target".into(),
+                    toolchain_digest: "sha256:rustc-1.91".into(),
+                    policy: crate::work::cow::CowPromotionPolicy::CasLww,
+                    prefetch: crate::work::cow::MaterializationMode::HybridPrefetch,
+                    readonly: false,
+                },
+            },
+            Mount {
+                target: "/cow/cargo".into(),
+                kind: MountKind::CowCache {
+                    id: "cargo-home".into(),
+                    toolchain_digest: "sha256:rustc-1.91".into(),
+                    policy: crate::work::cow::CowPromotionPolicy::AppendUnion,
+                    prefetch: crate::work::cow::MaterializationMode::LazyMount,
+                    readonly: true,
+                },
+            },
         ];
         let edits = vec![
             ConfigEdit::Env(BTreeMap::from([("PATH".into(), "/bin".into())])),
@@ -203,7 +228,12 @@ mod tests {
             if let Op::Exec(e) = o {
                 for m in &e.mounts {
                     match m.kind {
-                        MountKind::Bind { .. } | MountKind::Cache { .. } | MountKind::Tmpfs { .. } | MountKind::Secret { .. } | MountKind::Ssh { .. } => {}
+                        MountKind::Bind { .. } | MountKind::Cache { .. } | MountKind::Tmpfs { .. } | MountKind::Secret { .. } | MountKind::Ssh { .. } | MountKind::CowCache { .. } => {}
+                    }
+                    if let MountKind::Cache { sharing, .. } = m.kind {
+                        match sharing {
+                            Sharing::Shared | Sharing::Private | Sharing::Locked | Sharing::CowLww | Sharing::CowUnion => {}
+                        }
                     }
                 }
             }

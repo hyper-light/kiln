@@ -86,31 +86,34 @@ pub fn file_kind(path: &str) -> Option<FileKind> {
 }
 
 impl FileKind {
-    /// A workflow of kiln's own: one that turns GitHub's off where they run only without kiln's
-    /// (W02-R02), a program's as much as a YAML file's (W29-R27).
+    /// A workflow of kiln's own: a `.kiln/*.yaml` file or code workflow (`.kiln/*.ts`/`.js`,
+    /// W29-R27). Under [`GithubWorkflows::On`] (and legacy [`GithubWorkflows::Auto`], AD-1 /
+    /// Bugbash #6), `.github/workflows/*.yml` continue running alongside `.kiln/` workflows.
     pub fn is_kiln_workflow(&self) -> bool {
         matches!(self, FileKind::KilnWorkflow | FileKind::CodeWorkflow)
     }
 }
 
-/// The repository setting `ci.github_workflows` (W02-R02).
+/// The repository setting `ci.github_workflows` (W02-R02, AD-1, Bugbash #6).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum GithubWorkflows {
-    /// Run them when the commit has no kiln-dialect workflow.
-    #[default]
+    /// Deprecated equivalent alias for [`GithubWorkflows::On`] (AD-1, Bugbash #6): runs
+    /// `.github/workflows/*.yml` alongside `.kiln/` workflows rather than silently suppressing
+    /// them when `.kiln/` exists.
     Auto,
+    /// Run `.github/workflows/*.yml` alongside `.kiln/` workflows (default).
+    #[default]
     On,
+    /// Do not run `.github/workflows/*.yml` for this repository.
     Off,
 }
 
-/// Whether a commit's `.github/workflows` run, and why (W02-R02).
+/// Whether a commit's `.github/workflows` run, and why (W02-R02, AD-1, Bugbash #6).
 pub fn github_workflows_run(setting: GithubWorkflows, commit_has_kiln_workflow: bool) -> (bool, &'static str) {
     match (setting, commit_has_kiln_workflow) {
         (GithubWorkflows::Off, _) => (false, "GitHub workflows are turned off for this repository"),
-        (GithubWorkflows::On, _) => (true, "GitHub workflows run alongside .kiln/ workflows"),
-        (GithubWorkflows::Auto, true) => (false, "GitHub workflows not run: this commit has .kiln/ workflows"),
-        (GithubWorkflows::Auto, false) => (true, "GitHub workflows run: this commit has no .kiln/ workflows"),
+        (GithubWorkflows::On | GithubWorkflows::Auto, _) => (true, "GitHub workflows run alongside .kiln/ workflows"),
     }
 }
 
