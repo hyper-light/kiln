@@ -591,12 +591,15 @@ struct Checkpoints {
 struct Checkpointing {
     /// A checkpoint asked for.
     asked: AtomicBool,
+    /// Explicit WAL truncation requested (used on idle lulls / tests).
+    truncate_requested: AtomicBool,
     stop: AtomicBool,
     /// The WAL held [`WAL_BOUND`] frames or more as the last checkpoint ended: it hasn't started over.
     long: AtomicBool,
-    /// Checkpoints the thread ran, and the writer's own.
+    /// Checkpoints the thread ran, the writer's own, and WAL truncations completed.
     ran: AtomicU64,
     inline: AtomicU64,
+    truncated: AtomicU64,
 }
 
 /// The WAL's frames past which the writer checkpoints itself ([`Checkpoints`]): SQLite's wal-index
@@ -604,6 +607,19 @@ struct Checkpointing {
 /// https://www.sqlite.org/walformat.html#the_wal_index_file_format), looking through them newest
 /// first, all of them for a page the WAL doesn't hold: past one, every such read looks in two.
 const WAL_BOUND: i64 = 4096;
+/// Maximum WAL file size SQLite retains after checkpointing (`PRAGMA journal_size_limit`, 64 MiB).
+const WAL_JOURNAL_SIZE_LIMIT: i64 = 67_108_864;
+/// Active WAL byte threshold above which the checkpoint thread attempts an immediate `TRUNCATE`
+/// checkpoint instead of waiting for an idle lull (32 MiB).
+const WAL_TRUNCATE_THRESHOLD: u64 = 33_554_432;
+/// Idle lull duration after the last checkpoint before truncating a non-empty `-wal` back to 0.
+const WAL_IDLE_TRUNCATE: Duration = Duration::from_secs(30);
+
+fn wal_path_for(path: &Path) -> std::path::PathBuf {
+    let mut os = path.as_os_str().to_os_string();
+    os.push("-wal");
+    std::path::PathBuf::from(os)
+}
 
 impl Checkpoints {
     /// The checkpoints of the WAL of the database at `path`, which `writer` writes, at the mark its
@@ -616,12 +632,19 @@ impl Checkpoints {
             return Ok(None);
         }
         let conn = Connection::open(path).with_context(|| format!("open {} to checkpoint it", path.display()))?;
-        // As the writer's: the WAL synced before a checkpoint and the database after.
-        conn.execute_batch("PRAGMA synchronous = NORMAL")?;
+        // As the writer's: the WAL synced before a checkpoint and the database after, with bounded
+        // journal size limit and short busy timeout so TRUNCATE checkpoints never stall the writer.
+        conn.execute_batch(&format!(
+            "PRAGMA synchronous = NORMAL; PRAGMA journal_size_limit = {WAL_JOURNAL_SIZE_LIMIT}; PRAGMA busy_timeout = 50;"
+        ))?;
         let shared = Arc::new(Checkpointing::default());
+        let wal_path = wal_path_for(path);
         let thread = {
             let shared = Arc::clone(&shared);
-            std::thread::Builder::new().name("kiln-store-ckpt".to_owned()).spawn(move || checkpointing(Counted::new(conn, 0), &shared)).context("start kiln.db's checkpoints")?
+            std::thread::Builder::new()
+                .name("kiln-store-ckpt".to_owned())
+                .spawn(move || checkpointing(Counted::new(conn, 0), wal_path, &shared))
+                .context("start kiln.db's checkpoints")?
         };
         let checkpoints = Self { mark, written: 0, shared, thread: Some(thread) };
         writer.execute_batch("PRAGMA wal_autocheckpoint = 0")?;
@@ -649,23 +672,106 @@ impl Drop for Checkpoints {
     }
 }
 
-/// The checkpoints' thread: one each time it's asked, until it's stopped.
-fn checkpointing(mut conn: Counted, s: &Checkpointing) {
+/// The checkpoints' thread: one `PASSIVE` checkpoint each time it's asked, plus `TRUNCATE` when
+/// `-wal` grows past [`WAL_TRUNCATE_THRESHOLD`] or after an idle lull of [`WAL_IDLE_TRUNCATE`]
+/// so `kiln.db-wal` shrinks cleanly back to 0.
+fn checkpointing(mut conn: Counted, wal_path: std::path::PathBuf, s: &Checkpointing) {
+    let mut needs_truncate = false;
+    let mut idle_since: Option<Instant> = None;
     while !s.stop.load(Ordering::Acquire) {
-        if !s.asked.swap(false, Ordering::AcqRel) {
-            std::thread::park();
+        let asked = s.asked.swap(false, Ordering::AcqRel);
+        let truncate_now = s.truncate_requested.swap(false, Ordering::AcqRel);
+        if asked {
+            let began = Instant::now();
+            match checkpoint(&conn) {
+                Ok((false, frames)) => s.long.store(frames >= WAL_BOUND, Ordering::Release),
+                // Another was running (the writer's own past the bound).
+                Ok((true, _)) => {}
+                Err(e) => tracing::warn!(error = %e, "kiln.db's WAL couldn't be checkpointed"),
+            }
+            let wal_len = std::fs::metadata(&wal_path).map_or(0, |m| m.len());
+            if wal_len >= WAL_TRUNCATE_THRESHOLD {
+                match checkpoint_truncate(&conn) {
+                    Ok((false, _)) => {
+                        s.long.store(false, Ordering::Release);
+                        s.truncated.fetch_add(1, Ordering::Relaxed);
+                        let after = std::fs::metadata(&wal_path).map_or(0, |m| m.len());
+                        needs_truncate = after > 0;
+                        idle_since = needs_truncate.then(Instant::now);
+                    }
+                    Ok((true, _)) => {
+                        needs_truncate = true;
+                        idle_since = Some(Instant::now());
+                    }
+                    Err(e) => {
+                        tracing::warn!(error = %e, "kiln.db's WAL couldn't be truncated");
+                        needs_truncate = true;
+                        idle_since = Some(Instant::now());
+                    }
+                }
+            } else if wal_len > 0 {
+                needs_truncate = true;
+                idle_since = Some(Instant::now());
+            } else {
+                needs_truncate = false;
+                idle_since = None;
+            }
+            conn.look();
+            s.ran.fetch_add(1, Ordering::Relaxed);
+            crate::pool_health::store_checkpoint(false, began.elapsed());
             continue;
         }
-        let began = Instant::now();
-        match checkpoint(&conn) {
-            Ok((false, frames)) => s.long.store(frames >= WAL_BOUND, Ordering::Release),
-            // Another was running (the writer's own past the bound).
-            Ok((true, _)) => {}
-            Err(e) => tracing::warn!(error = %e, "kiln.db's WAL couldn't be checkpointed"),
+        if truncate_now {
+            match checkpoint_truncate(&conn) {
+                Ok((false, _)) => {
+                    s.long.store(false, Ordering::Release);
+                    s.truncated.fetch_add(1, Ordering::Relaxed);
+                    let after = std::fs::metadata(&wal_path).map_or(0, |m| m.len());
+                    needs_truncate = after > 0;
+                    idle_since = needs_truncate.then(Instant::now);
+                }
+                Ok((true, _)) => {
+                    needs_truncate = true;
+                    idle_since = Some(Instant::now());
+                }
+                Err(e) => tracing::warn!(error = %e, "kiln.db's WAL couldn't be truncated"),
+            }
+            conn.look();
+            continue;
         }
-        conn.look();
-        s.ran.fetch_add(1, Ordering::Relaxed);
-        crate::pool_health::store_checkpoint(false, began.elapsed());
+        if needs_truncate {
+            let since = *idle_since.get_or_insert_with(Instant::now);
+            let elapsed = since.elapsed();
+            if elapsed >= WAL_IDLE_TRUNCATE {
+                let wal_len = std::fs::metadata(&wal_path).map_or(0, |m| m.len());
+                if wal_len == 0 {
+                    needs_truncate = false;
+                    idle_since = None;
+                } else {
+                    match checkpoint_truncate(&conn) {
+                        Ok((false, _)) => {
+                            s.long.store(false, Ordering::Release);
+                            s.truncated.fetch_add(1, Ordering::Relaxed);
+                            let after = std::fs::metadata(&wal_path).map_or(0, |m| m.len());
+                            needs_truncate = after > 0;
+                            idle_since = needs_truncate.then(Instant::now);
+                        }
+                        Ok((true, _)) => {
+                            idle_since = Some(Instant::now());
+                        }
+                        Err(e) => {
+                            tracing::warn!(error = %e, "kiln.db's WAL idle truncate failed");
+                            idle_since = Some(Instant::now());
+                        }
+                    }
+                    conn.look();
+                }
+                continue;
+            }
+            std::thread::park_timeout(WAL_IDLE_TRUNCATE.saturating_sub(elapsed));
+            continue;
+        }
+        std::thread::park();
     }
 }
 
@@ -673,6 +779,12 @@ fn checkpointing(mut conn: Counted, s: &Checkpointing) {
 /// SQLite's own are): whether another was running (and this one didn't), and the frames the WAL holds.
 fn checkpoint(c: &Connection) -> rusqlite::Result<(bool, i64)> {
     c.query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |r| Ok((r.get::<_, i64>(0)? != 0, r.get(1)?)))
+}
+
+/// Truncating WAL checkpoint (`TRUNCATE`): checkpoints all frames and shrinks `kiln.db-wal` back to
+/// 0 bytes once no active reader holds an older snapshot.
+fn checkpoint_truncate(c: &Connection) -> rusqlite::Result<(bool, i64)> {
+    c.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| Ok((r.get::<_, i64>(0)? != 0, r.get(1)?)))
 }
 
 /// What SQLite counts beside each cached page's own bytes, at most (`sqlite3PagerMemUsed`): its `PgHdr`, the
@@ -1432,6 +1544,7 @@ PRAGMA checkpoint_fullfsync = ON;
 PRAGMA temp_store = MEMORY;
 PRAGMA foreign_keys = ON;
 PRAGMA busy_timeout = 5000;
+PRAGMA journal_size_limit = 67108864;
 CREATE TABLE IF NOT EXISTS repos (
   id TEXT PRIMARY KEY, name TEXT NOT NULL UNIQUE, clone_url TEXT NOT NULL,
   branches TEXT NOT NULL DEFAULT '[]', poll_seconds INTEGER NOT NULL DEFAULT 60,
@@ -5370,6 +5483,34 @@ mod tests {
                 Ok(())
             })
             .await
+        })
+    }
+
+    #[test]
+    fn sqlite_wal_sets_journal_size_limit_and_truncates_cleanly() -> anyhow::Result<()> {
+        crate::rt::block_on(async move {
+            let dir = tempfile::tempdir()?;
+            let db_path = dir.path().join("kiln.db");
+            let wal_path = wal_path_for(&db_path);
+            let s = Store::open(&db_path)?;
+            let limit: i64 = s.now(|c| Ok(c.query_row("PRAGMA journal_size_limit", [], |r| r.get(0))?))?;
+            assert_eq!(limit, WAL_JOURNAL_SIZE_LIMIT, "journal_size_limit must be 64 MiB");
+            // Write enough data into kv to ensure the WAL file is non-empty.
+            let payload = "x".repeat(64 * 1024);
+            s.call(move |c| {
+                for i in 0..8u32 {
+                    c.execute("INSERT OR REPLACE INTO kv (k, v) VALUES (?1, ?2)", params![format!("wal-{i}"), payload])?;
+                }
+                Ok(())
+            })
+            .await?;
+            let before = std::fs::metadata(&wal_path).map_or(0, |m| m.len());
+            assert!(before > 0, "expected non-empty WAL after writes");
+            let (busy, _frames) = s.now(|c| Ok(checkpoint_truncate(c)?))?;
+            assert!(!busy, "TRUNCATE checkpoint must complete cleanly without busy readers");
+            let after = std::fs::metadata(&wal_path).map_or(0, |m| m.len());
+            assert_eq!(after, 0, "WAL file must shrink back to 0 bytes after TRUNCATE checkpoint");
+            Ok(())
         })
     }
 }

@@ -2,12 +2,20 @@
 //! runner still owns admission and records the operation digest alongside its session.
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Weak};
 
 use super::replica::{LocalNode, SessionStart};
 use anyhow::{Context as _, Result};
 use parking_lot::Mutex;
 use rusqlite::{Connection, OptionalExtension as _, params};
+
+/// Maximum WAL size retained on `session-starts-*.db` (`PRAGMA journal_size_limit`, 16 MiB).
+const OUTBOX_JOURNAL_SIZE_LIMIT: i64 = 16_777_216;
+/// Retention window for completed/terminal outbox rows (`starts` & orphaned `operations`): 7 days.
+const TERMINAL_RETENTION_MS: i64 = 7 * 86_400 * 1_000;
+/// Minimum interval between periodic background prunes on an active outbox connection (1 hour).
+const PRUNE_INTERVAL_MS: i64 = 3_600 * 1_000;
 
 #[derive(Default)]
 struct Peer {
@@ -65,6 +73,7 @@ pub(crate) struct Outbox {
     lease: Mutex<Option<std::fs::File>>,
     db: Mutex<Option<Connection>>,
     ready: Mutex<Ready>,
+    last_pruned_ms: AtomicI64,
 }
 
 /// Keeps an admission open until all duplicate callers and its SQLite transaction finish.
@@ -149,6 +158,7 @@ impl Outbox {
             lease: Mutex::default(),
             db: Mutex::default(),
             ready: Mutex::default(),
+            last_pruned_ms: AtomicI64::new(0),
         })
     }
 
@@ -210,6 +220,57 @@ impl Outbox {
         Ok(())
     }
 
+    fn ensure_completed_at_column(db: &Connection) -> Result<()> {
+        let mut stmt = db.prepare("PRAGMA table_info(starts)")?;
+        let has_col = stmt
+            .query_map([], |r| r.get::<_, String>(1))?
+            .any(|name| name.is_ok_and(|n| n == "completed_at"));
+        drop(stmt);
+        if !has_col {
+            db.execute("ALTER TABLE starts ADD COLUMN completed_at INTEGER", [])?;
+        }
+        db.execute(
+            "CREATE INDEX IF NOT EXISTS starts_completed_at ON starts(completed_at) WHERE state <> 'held'",
+            [],
+        )?;
+        Ok(())
+    }
+
+    fn prune_terminal_tx(tx: &Connection, now_ms: i64, retention_ms: i64) -> Result<usize> {
+        let cutoff = now_ms.saturating_sub(retention_ms);
+        let removed_starts = tx.execute(
+            "DELETE FROM starts WHERE state <> 'held' AND completed_at IS NOT NULL AND completed_at < ?1",
+            [cutoff],
+        )?;
+        let removed_ops = tx.execute(
+            "DELETE FROM operations WHERE requested_at < ?1 \
+             AND NOT EXISTS(SELECT 1 FROM starts s WHERE s.key = operations.key) \
+             AND NOT EXISTS(SELECT 1 FROM start_attempts a WHERE a.key = operations.key) \
+             AND NOT EXISTS(SELECT 1 FROM children c WHERE c.key = operations.key)",
+            [cutoff],
+        )?;
+        Ok(removed_starts.saturating_add(removed_ops))
+    }
+
+    fn maybe_prune_periodic(&self, db: &mut Connection) {
+        if !db.is_autocommit() {
+            return;
+        }
+        let now_ms = crate::util::now_ms();
+        let last = self.last_pruned_ms.load(Ordering::Relaxed);
+        if now_ms.saturating_sub(last) < PRUNE_INTERVAL_MS {
+            return;
+        }
+        if self.last_pruned_ms.compare_exchange(last, now_ms, Ordering::AcqRel, Ordering::Relaxed).is_err() {
+            return;
+        }
+        if let Ok(tx) = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            && Self::prune_terminal_tx(&tx, now_ms, TERMINAL_RETENTION_MS).is_ok()
+        {
+            let _ = tx.commit();
+        }
+    }
+
     fn with_db<T>(&self, f: impl FnOnce(&mut Connection) -> Result<T>) -> Result<T> {
         let mut guard = self.db.lock();
         if guard.is_none() {
@@ -224,16 +285,34 @@ impl Outbox {
             }
             drop(file.open(&self.path)?);
             let mut db = Connection::open(&self.path)?;
-            db.pragma_update(None, "synchronous", "FULL")?;
+            db.execute_batch(&format!(
+                "PRAGMA busy_timeout = 5000;\
+                 PRAGMA journal_mode = WAL;\
+                 PRAGMA synchronous = FULL;\
+                 PRAGMA journal_size_limit = {OUTBOX_JOURNAL_SIZE_LIMIT};"
+            ))?;
             db.execute_batch(include_str!("start_outbox_001.sql"))?;
             db.execute_batch(include_str!("start_outbox_002.sql"))?;
+            Self::ensure_completed_at_column(&db)?;
+            let now_ms = crate::util::now_ms();
             let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             self.reap_unsent(&tx)?;
+            // Backfill legacy terminal rows that predate `completed_at` so they age out cleanly.
+            tx.execute(
+                "UPDATE starts SET completed_at = COALESCE((SELECT requested_at FROM operations o WHERE o.key = starts.key), ?1) \
+                 WHERE state <> 'held' AND completed_at IS NULL",
+                [now_ms],
+            )?;
+            Self::prune_terminal_tx(&tx, now_ms, TERMINAL_RETENTION_MS)?;
             tx.commit()?;
+            self.last_pruned_ms.store(now_ms, Ordering::Relaxed);
             crate::blobs::chunks::sync_dir(parent)?;
             *guard = Some(db);
         }
-        f(guard.as_mut().context("start outbox unavailable")?)
+        let conn = guard.as_mut().context("start outbox unavailable")?;
+        let out = f(conn);
+        self.maybe_prune_periodic(conn);
+        out
     }
 
     fn existing(c: &Connection, key: &str, slot: &str, digest: &str) -> Result<Option<Held>> {
@@ -404,7 +483,8 @@ impl Outbox {
                 if let Some(agents)=tx.query_row("SELECT agents FROM start_attempts WHERE key=?1 AND slot=?2 AND process<>?3 AND target IS NOT NULL",params![key,id,db.process],|r|r.get::<_,bool>(0)).optional()? {
                     let state=info.get("outcome").and_then(|v|v.as_str()).unwrap_or("forwarded");
                     let result=if agents{serde_json::json!({"agents":[info]})}else{serde_json::json!([info])};
-                    tx.execute("INSERT OR IGNORE INTO starts(key,slot,target,digest,state,why,result) SELECT key,slot,target,digest,?3,'the destination confirmed the start',?4 FROM start_attempts WHERE key=?1 AND slot=?2",params![key,id,state,serde_json::to_string(&result)?])?;
+                    let completed_at = (state != "held").then(crate::util::now_ms);
+                    tx.execute("INSERT OR IGNORE INTO starts(key,slot,target,digest,state,why,result,completed_at) SELECT key,slot,target,digest,?3,'the destination confirmed the start',?4,?5 FROM start_attempts WHERE key=?1 AND slot=?2",params![key,id,state,serde_json::to_string(&result)?,completed_at])?;
                 }
                 tx.execute("DELETE FROM start_attempts WHERE key=?1 AND slot=?2",params![key,id])?;
             }
@@ -689,7 +769,8 @@ impl Outbox {
         let me = self.clone();
         crate::rt::blocking_in(crate::rt::SHARE_STORE,move||me.with_db(|c|{
             let tx=c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-            tx.execute("INSERT OR IGNORE INTO starts(key,slot,target,digest,state,why,result) SELECT key,slot,target,digest,?3,?4,?5 FROM start_attempts WHERE key=?1 AND slot=?2 AND target IS NOT NULL",params![key,slot,state,why,result])?;
+            let completed_at = (state != "held").then(crate::util::now_ms);
+            tx.execute("INSERT OR IGNORE INTO starts(key,slot,target,digest,state,why,result,completed_at) SELECT key,slot,target,digest,?3,?4,?5,?6 FROM start_attempts WHERE key=?1 AND slot=?2 AND target IS NOT NULL",params![key,slot,state,why,result,completed_at])?;
             if state=="refused"{tx.execute("DELETE FROM children WHERE key=?1 AND slot=?2 AND EXISTS(SELECT 1 FROM start_attempts WHERE key=?1 AND slot=?2 AND target IS NOT NULL)",params![key,slot])?;}
             tx.execute("DELETE FROM start_attempts WHERE key=?1 AND slot=?2",params![key,slot])?;
             tx.commit()?;
@@ -836,9 +917,10 @@ impl Outbox {
         crate::rt::blocking_in(crate::rt::SHARE_STORE, move || {
             db.with_db(|c| {
                 let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+                let completed_at = (status != "held").then(crate::util::now_ms);
                 let changed = tx.execute(
-                    "UPDATE starts SET state=?1,why=?2,result=?3,payload=CASE WHEN ?1='held' THEN payload ELSE NULL END WHERE rowid=?4 AND state='held'",
-                    params![status, why, answer, row],
+                    "UPDATE starts SET state=?1,why=?2,result=?3,payload=CASE WHEN ?1='held' THEN payload ELSE NULL END,completed_at=?5 WHERE rowid=?4 AND state='held'",
+                    params![status, why, answer, row, completed_at],
                 )?;
                 if changed != 0 && status == "refused" {
                     tx.execute(
@@ -1201,6 +1283,67 @@ mod tests {
                 anyhow::ensure!(actor == caller.name);
                 source.reserve(actor.into(), key, machine.into(), vec![crate::util::new_id()], 1, None).await?;
             }
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn wal_pragmas_and_terminal_pruning_past_seven_days() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let source = Outbox::new(temp.path().join("prune.db"));
+        let old_done_id = crate::util::new_id();
+        let fresh_done_id = crate::util::new_id();
+        let old_held_id = crate::util::new_id();
+        crate::rt::block_on(async move {
+            for (op, id) in [("op-old-done", &old_done_id), ("op-fresh-done", &fresh_done_id), ("op-old-held", &old_held_id)] {
+                let s = start(id)?;
+                source.bind(op.into(), s.request.clone(), "east".into(), "admin".into()).await?;
+                source.hold(op.into(), id.clone(), "east".into(), s, "no link".into(), 0).await?;
+            }
+            // Mark two starts terminal (`forwarded`), leaving `old_held_id` in `held`.
+            let old_done_copy = old_done_id.clone();
+            let fresh_done_copy = fresh_done_id.clone();
+            source
+                .drain_with("east", |s| {
+                    let matched = if s.request == start(&old_done_copy).ok().map(|x| x.request).unwrap_or_default() {
+                        Some(old_done_copy.clone())
+                    } else if s.request == start(&fresh_done_copy).ok().map(|x| x.request).unwrap_or_default() {
+                        Some(fresh_done_copy.clone())
+                    } else {
+                        None
+                    };
+                    std::future::ready(match matched {
+                        Some(id) => Forward::Started(json!([{"id": id}])),
+                        None => Forward::Unconfirmed("still held".into()),
+                    })
+                })
+                .await?;
+            // Verify WAL mode, busy_timeout, and journal_size_limit, then backdate old rows past 7 days.
+            let now_ms = crate::util::now_ms();
+            let eight_days_ago = now_ms - (8 * 86_400 * 1_000);
+            source.with_db(|db| {
+                let mode: String = db.query_row("PRAGMA journal_mode", [], |r| r.get(0))?;
+                let busy: i64 = db.query_row("PRAGMA busy_timeout", [], |r| r.get(0))?;
+                let limit: i64 = db.query_row("PRAGMA journal_size_limit", [], |r| r.get(0))?;
+                anyhow::ensure!(mode.eq_ignore_ascii_case("wal"), "expected WAL, got {mode}");
+                anyhow::ensure!(busy == 5000, "expected busy_timeout=5000, got {busy}");
+                anyhow::ensure!(limit == OUTBOX_JOURNAL_SIZE_LIMIT, "expected 16 MiB journal_size_limit, got {limit}");
+
+                db.execute("UPDATE starts SET completed_at = ?1 WHERE key = 'op-old-done'", [eight_days_ago])?;
+                db.execute("UPDATE operations SET requested_at = ?1 WHERE key IN ('op-old-done', 'op-old-held')", [eight_days_ago])?;
+                let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+                let removed = Outbox::prune_terminal_tx(&tx, now_ms, TERMINAL_RETENTION_MS)?;
+                tx.commit()?;
+                anyhow::ensure!(removed >= 2, "expected old terminal start + orphaned op removed, got {removed}");
+                let old_op_exists: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM operations WHERE key='op-old-done')", [], |r| r.get(0))?;
+                let held_op_exists: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM operations WHERE key='op-old-held')", [], |r| r.get(0))?;
+                anyhow::ensure!(!old_op_exists, "orphaned old operation should be pruned");
+                anyhow::ensure!(held_op_exists, "held operation must be preserved regardless of age");
+                Ok(())
+            })?;
+            anyhow::ensure!(source.visible("op-old-done".into()).await?.is_empty(), "old terminal start must be pruned");
+            anyhow::ensure!(source.visible("op-fresh-done".into()).await?.len() == 1, "recent terminal start must be kept");
+            anyhow::ensure!(source.visible("op-old-held".into()).await?.len() == 1, "held start must never be pruned");
             Ok(())
         })
     }

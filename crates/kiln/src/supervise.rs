@@ -46,21 +46,103 @@ pub struct Options {
     /// copy of kiln upgrades leave alone, so macOS keeps knowing the job) runs the `kiln` that
     /// upgrades replace.
     pub exe: Option<PathBuf>,
+    /// Optional log file rotated by this supervisor (or delegated to the child on Linux
+    /// `Takes::InPlace` where the supervisor may re-exec while the child keeps running).
+    pub log_file: Option<PathBuf>,
+    /// Unified `[logging]` rotation settings (default 24h or 2 GiB, whichever comes first).
+    pub logging: crate::config::Logging,
 }
 
 fn exe_mtime(p: &Path) -> Option<SystemTime> {
     std::fs::metadata(p).and_then(|m| m.modified()).ok()
 }
 
-fn crash_log(dir: &Path, line: &str) {
+fn crash_log(dir: &Path, rot: crate::log_lines::RotationConfig, line: &str) {
     let path = dir.join("crash.log");
-    let res = std::fs::create_dir_all(dir).and_then(|()| {
-        let mut f = std::fs::OpenOptions::new().create(true).append(true).open(&path)?;
-        writeln!(f, "{} {line}", crate::util::now_rfc3339())
+    let res = crate::log_lines::RotatingFileWriter::open(path.clone(), rot).and_then(|mut w| {
+        writeln!(w, "{} {line}", crate::util::now_rfc3339())?;
+        w.flush()
     });
     if let Err(e) = res {
         tracing::warn!(error = %e, path = %path.display(), "cannot write crash log");
     }
+}
+
+/// Environment sentinel set by the supervisor whenever it pipes the child's stdout/stderr into
+/// the supervisor's own [`crate::log_lines::RotatingFileWriter`]. Supervised children honor this
+/// sentinel by suppressing direct log-file opening so ONLY ONE process ever opens/rotates `kiln.log`.
+pub const LOG_PIPED_ENV: &str = "KILN_LOG_PIPED";
+
+/// Whether this supervisor pipes its child's stdout/stderr into its own live rotating log writer.
+/// False only for Linux `Takes::InPlace` (where the supervisor re-executes while the child stays
+/// alive, so closing pipe readers on `exec` would SIGPIPE the live child; there the child opens
+/// the rotating log itself via `KILN_LOG_FILE`).
+pub fn pipes_child_logs(args: &[String]) -> bool {
+    takes_upgrade(args) != Takes::InPlace
+}
+
+/// Distinct log file path for a Linux `Takes::InPlace` blue/green candidate process so retiring
+/// and candidate runners never concurrently open and rotate the exact same `kiln.log` file.
+fn candidate_log_path(path: &Path) -> PathBuf {
+    let parent = path.parent().unwrap_or_else(|| Path::new(""));
+    match (path.file_stem(), path.extension()) {
+        (Some(stem), Some(ext)) => parent.join(format!("{}.candidate.{}", stem.to_string_lossy(), ext.to_string_lossy())),
+        (Some(stem), None) => parent.join(format!("{}.candidate", stem.to_string_lossy())),
+        _ => path.with_extension("candidate.log"),
+    }
+}
+
+/// 2-slot log-file alternator (`kiln.log` <-> `kiln.candidate.log`) for consecutive Linux
+/// `Takes::InPlace` blue/green upgrades so retiring and candidate processes never share a file.
+fn next_candidate_log(primary: Option<&Path>, active: Option<&Path>) -> Option<PathBuf> {
+    let primary = primary?;
+    let alt = candidate_log_path(primary);
+    if active == Some(alt.as_path()) {
+        Some(primary.to_path_buf())
+    } else {
+        Some(alt)
+    }
+}
+
+fn configure_child_stdio(cmd: &mut std::process::Command, log_file: Option<&Path>, pipe_logs: bool) {
+    if pipe_logs {
+        cmd.stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .env_remove("KILN_LOG_FILE")
+            .env(LOG_PIPED_ENV, "1");
+    } else {
+        cmd.env_remove(LOG_PIPED_ENV);
+        if let Some(path) = log_file {
+            cmd.env("KILN_LOG_FILE", path);
+        }
+    }
+}
+
+fn attach_child_pipes(child: &mut std::process::Child) {
+    if let Some(out) = child.stdout.take() {
+        spawn_pipe_forwarder("kiln-child-out", out);
+    }
+    if let Some(err) = child.stderr.take() {
+        spawn_pipe_forwarder("kiln-child-err", err);
+    }
+}
+
+fn spawn_pipe_forwarder<R: std::io::Read + Send + 'static>(name: &str, mut reader: R) {
+    let _ = std::thread::Builder::new().name(name.to_owned()).spawn(move || {
+        let mut buf = [0u8; 8192];
+        loop {
+            match reader.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if let Some(slice) = buf.get(..n) {
+                        crate::log_lines::push_raw(slice.to_vec());
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            }
+        }
+    });
 }
 
 /// How a child ended: its exit code, if it exited, and a description for the log.
@@ -171,23 +253,38 @@ fn single_instance(state_dir: &Path, args: &[String]) -> anyhow::Result<Option<s
     }
 }
 
-/// Start `kiln supervise [--exe <exe>] -- <args>` in its own session, detached from the
-/// terminal, with output appended to `<state>/kiln.log` (rotated at 64 MiB). Returns immediately.
-pub fn detach(args: &[String], state_dir: &Path, child_exe: Option<&Path>) -> anyhow::Result<()> {
+/// Start `kiln supervise [--exe <exe>] --log-file <log> -- <args>` in its own session, detached
+/// from the terminal, so the supervisor owns live 24h / 2 GiB (configurable via `[logging]`)
+/// rotation on `<state>/kiln.log` instead of inheriting an unrotatable FD. Returns immediately.
+pub fn detach(
+    args: &[String],
+    state_dir: &Path,
+    child_exe: Option<&Path>,
+    log_file: Option<&Path>,
+    config: Option<&Path>,
+) -> anyhow::Result<()> {
     std::fs::create_dir_all(state_dir)?;
-    let log = state_dir.join("kiln.log");
-    if std::fs::metadata(&log).is_ok_and(|m| m.len() > 64 << 20) {
-        let _ = std::fs::rename(&log, state_dir.join("kiln.log.1"));
+    let log = log_file.map(Path::to_path_buf).unwrap_or_else(|| state_dir.join("kiln.log"));
+    if let Some(parent) = log.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)?;
     }
-    let out = std::fs::OpenOptions::new().create(true).append(true).open(&log)?;
-    let err = out.try_clone()?;
     let exe = std::env::current_exe()?;
     let mut cmd = std::process::Command::new(exe);
+    if let Some(cfg) = config {
+        cmd.arg("--config").arg(cfg);
+    }
     cmd.arg("supervise");
     if let Some(e) = child_exe {
         cmd.arg("--exe").arg(e);
     }
-    cmd.arg("--").args(args).stdin(std::process::Stdio::null()).stdout(out).stderr(err);
+    cmd.arg("--log-file")
+        .arg(&log)
+        .arg("--")
+        .args(args)
+        .env_remove(LOG_PIPED_ENV)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
     crate::os::supervise::spawn_detached(&mut cmd)?;
     tracing::info!(log = %log.display(), "supervisor started in the background");
     Ok(())
@@ -252,6 +349,8 @@ struct Candidate {
     cmd: ChildCmd,
     promoted: bool,
     started: Instant,
+    /// Log file slot assigned to this candidate when `!pipe_logs` (alternates `kiln.log` <-> `kiln.candidate.log`).
+    log_file: Option<PathBuf>,
 }
 
 /// Deterministic decision for a promoted blue/green candidate exit during retirement.
@@ -340,6 +439,11 @@ pub async fn run(opts: Options) -> anyhow::Result<()> {
     // The binary children run: `--exe` (a launcher keeps itself), else this one.
     let exe = opts.exe.clone().unwrap_or_else(|| std::env::current_exe().unwrap_or_else(|_| PathBuf::from("kiln")));
     let takes = takes_upgrade(&opts.args);
+    let rot = opts.logging.rotation().unwrap_or_else(|e| {
+        tracing::warn!(error = %e, "invalid [logging] settings; using defaults");
+        crate::log_lines::RotationConfig::default()
+    });
+    let pipe_logs = opts.log_file.is_some() && pipes_child_logs(&opts.args);
     let signals = Signals::new(&[crate::rt::SIGTERM, crate::rt::SIGINT, crate::rt::SIGHUP])?;
     let mut backoff = MIN_BACKOFF;
     let mut generation: u64 = 0;
@@ -370,6 +474,8 @@ pub async fn run(opts: Options) -> anyhow::Result<()> {
     }
     // Terminals the last runner process handed over, for the next one.
     let mut handed: Option<crate::os::supervise::Terminals> = None;
+    // Active child's log file slot when `!pipe_logs` (alternates across consecutive InPlace upgrades).
+    let mut active_log: Option<PathBuf> = opts.log_file.clone();
     // Whether kiln on disk was a whole kiln when it last changed (its modification time then): it's judged once each time.
     let mut judged: Option<(Option<SystemTime>, bool)> = None;
 
@@ -386,7 +492,9 @@ pub async fn run(opts: Options) -> anyhow::Result<()> {
             tracing::info!(generation, pid, "supervising the child carried over from the previous binary");
             (spawn_pid_waiter(pid), control)
         } else {
+            active_log = opts.log_file.clone();
             let mut cmd = spawn_cmd(&state.current, generation, ctl_path, &[]);
+            configure_child_stdio(&mut cmd, active_log.as_deref(), pipe_logs);
             if takes == Takes::Successor {
                 handover = crate::os::supervise::Handover::for_child(&mut cmd);
                 if let Some(t) = &handed
@@ -396,7 +504,10 @@ pub async fn run(opts: Options) -> anyhow::Result<()> {
                 }
             }
             match ChildControl::spawn(&mut cmd) {
-                Ok((child, control)) => {
+                Ok((mut child, control)) => {
+                    if pipe_logs {
+                        attach_child_pipes(&mut child);
+                    }
                     if let Some(h) = &mut handover {
                         h.started(control.pid().and_then(|p| u32::try_from(p).ok()).unwrap_or(0));
                     }
@@ -410,7 +521,7 @@ pub async fn run(opts: Options) -> anyhow::Result<()> {
                 }
                 Err(e) => {
                     tracing::error!(error = %e, exe = %state.current.exe.display(), "spawn failed");
-                    crash_log(&opts.state_dir, &format!("spawn failed: {e}"));
+                    crash_log(&opts.state_dir, rot, &format!("spawn failed: {e}"));
                     // A promoted build that can't start: roll back to N-1 (`previous_healthy`), or `own`.
                     let target = state.rollback_target(&own);
                     if target != state.current {
@@ -468,6 +579,7 @@ pub async fn run(opts: Options) -> anyhow::Result<()> {
                         control = c.control;
                         exited = c.exited;
                         state.current = c.cmd;
+                        active_log = c.log_file;
                         candidate_respawn = None;
                         started = c.started;
                         quick_ends = candidate_quick_ends;
@@ -497,7 +609,7 @@ pub async fn run(opts: Options) -> anyhow::Result<()> {
                     if let Some(c) = candidate.take() {
                         let msg = format!("the new build's runner (pid {}) exited ({status}){}", c.pid, if c.promoted { " after it took over" } else { " before it took over" });
                         tracing::warn!("{msg}");
-                        crash_log(&opts.state_dir, &msg);
+                        crash_log(&opts.state_dir, rot, &msg);
                         if c.promoted {
                             let plan = plan_candidate_crash(&c.cmd, c.started.elapsed(), candidate_quick_ends, candidate_backoff, &mut state, &own);
                             if plan.rolled_back {
@@ -519,15 +631,21 @@ pub async fn run(opts: Options) -> anyhow::Result<()> {
                 }
                 Ev::CandidateRespawn => {
                     if let Some((_, cmd)) = candidate_respawn.take() {
-                        match ChildControl::spawn(&mut spawn_cmd(&cmd, generation, ctl_path, &[])) {
-                            Ok((child, fb_control)) => {
+                        let mut spawn = spawn_cmd(&cmd, generation, ctl_path, &[]);
+                        let cand_log = (!pipe_logs).then(|| next_candidate_log(opts.log_file.as_deref(), active_log.as_deref())).flatten();
+                        configure_child_stdio(&mut spawn, cand_log.as_deref(), pipe_logs);
+                        match ChildControl::spawn(&mut spawn) {
+                            Ok((mut child, fb_control)) => {
+                                if pipe_logs {
+                                    attach_child_pipes(&mut child);
+                                }
                                 let pid = child.id();
                                 tracing::info!(pid, exe = %cmd.exe.display(), "restarted promoted candidate while old runner retires");
-                                candidate = Some(Candidate { pid, control: fb_control, exited: spawn_waiter(child), cmd, promoted: true, started: Instant::now() });
+                                candidate = Some(Candidate { pid, control: fb_control, exited: spawn_waiter(child), cmd, promoted: true, started: Instant::now(), log_file: cand_log });
                             }
                             Err(e) => {
                                 tracing::error!(error = %e, exe = %cmd.exe.display(), "couldn't restart promoted candidate");
-                                crash_log(&opts.state_dir, &format!("promoted candidate spawn failed ({}): {e}", cmd.exe.display()));
+                                crash_log(&opts.state_dir, rot, &format!("promoted candidate spawn failed ({}): {e}", cmd.exe.display()));
                                 let plan = plan_candidate_crash(&cmd, Duration::ZERO, candidate_quick_ends, candidate_backoff, &mut state, &own);
                                 if plan.rolled_back {
                                     let _ = state.save(&saved);
@@ -545,8 +663,9 @@ pub async fn run(opts: Options) -> anyhow::Result<()> {
                     let active_pid = control.pid().and_then(|p| u32::try_from(p).ok());
                     let req = stream.request().await;
                     let was_promoted = candidate.as_ref().is_some_and(|c| c.promoted);
+                    let cand_log = (!pipe_logs).then(|| next_candidate_log(opts.log_file.as_deref(), active_log.as_deref())).flatten();
                     let answer = match req {
-                        Ok(r) => handle(r, peer_pid, active_pid, &mut candidate, &mut state, &saved, started.elapsed() >= HEALTHY, generation, ctl_path).await,
+                        Ok(r) => handle(r, peer_pid, active_pid, &mut candidate, &mut state, &saved, started.elapsed() >= HEALTHY, generation, ctl_path, cand_log.as_deref(), pipe_logs).await,
                         Err(e) => serde_json::json!({ "ok": false, "error": format!("{e:#}") }),
                     };
                     if !was_promoted && candidate.as_ref().is_some_and(|c| c.promoted) {
@@ -577,7 +696,7 @@ pub async fn run(opts: Options) -> anyhow::Result<()> {
                                 if let Err(why) = &verdict {
                                     let msg = format!("kiln on disk changed, but it isn't a whole kiln, so it isn't taken up: {why}");
                                     tracing::error!("{msg}");
-                                    crash_log(&opts.state_dir, &msg);
+                                    crash_log(&opts.state_dir, rot, &msg);
                                 }
                                 judged = Some((changed, verdict.is_ok()));
                                 verdict.is_ok()
@@ -619,7 +738,7 @@ pub async fn run(opts: Options) -> anyhow::Result<()> {
                                 if let Err(why) = &verdict {
                                     let msg = format!("kiln on disk changed, but it isn't a whole kiln, so it isn't taken up: {why}");
                                     tracing::error!("{msg}");
-                                    crash_log(&opts.state_dir, &msg);
+                                    crash_log(&opts.state_dir, rot, &msg);
                                 }
                                 judged = Some((changed, verdict.is_ok()));
                                 verdict.is_ok()
@@ -676,7 +795,7 @@ pub async fn run(opts: Options) -> anyhow::Result<()> {
                                 if !std::mem::replace(&mut stale_said, true) {
                                     let msg = format!("the runner (pid {pid}) still runs the binary it started with, {} minutes after a new one was installed: it restarts into the new one once nothing runs under it", STALE_LIMIT.as_secs() / 60);
                                     tracing::warn!("{msg}");
-                                    crash_log(&opts.state_dir, &msg);
+                                    crash_log(&opts.state_dir, rot, &msg);
                                 }
                                 if !crate::rt::blocking(move || busy_under(pid)).await.unwrap_or(true) {
                                     break Exit::Upgrade;
@@ -759,7 +878,7 @@ pub async fn run(opts: Options) -> anyhow::Result<()> {
                                 target.exe.display()
                             );
                             tracing::error!("{msg}");
-                            crash_log(&opts.state_dir, &msg);
+                            crash_log(&opts.state_dir, rot, &msg);
                             state.current = target;
                             state.previous_healthy = None;
                             let _ = state.save(&saved);
@@ -773,7 +892,7 @@ pub async fn run(opts: Options) -> anyhow::Result<()> {
                     backoff
                 );
                 tracing::error!("{msg}");
-                crash_log(&opts.state_dir, &msg);
+                crash_log(&opts.state_dir, rot, &msg);
                 let pause = crate::rt::sleep(crate::sup::jitter(backoff)).fuse();
                 futures::pin_mut!(pause);
                 loop {
@@ -852,6 +971,8 @@ async fn handle(
     active_healthy: bool,
     generation: u64,
     ctl: Option<&Path>,
+    candidate_log: Option<&Path>,
+    pipe_logs: bool,
 ) -> serde_json::Value {
     use serde_json::json;
     // ALL mutating supervisor control RPCs (`Start`, `Promote`, `Stop`) MUST fail CLOSED unless
@@ -875,11 +996,16 @@ async fn handle(
             }
             let cmd = ChildCmd { exe, args };
             let mut spawn = spawn_cmd(&cmd, generation, ctl, &env);
+            let cand_log = (!pipe_logs).then(|| candidate_log.map(Path::to_path_buf)).flatten();
+            configure_child_stdio(&mut spawn, cand_log.as_deref(), pipe_logs);
             match ChildControl::spawn(&mut spawn) {
-                Ok((child, control)) => {
+                Ok((mut child, control)) => {
+                    if pipe_logs {
+                        attach_child_pipes(&mut child);
+                    }
                     let pid = child.id();
                     tracing::info!(pid, exe = %cmd.exe.display(), "a new build started beside the runner");
-                    *candidate = Some(Candidate { pid, control, exited: spawn_waiter(child), cmd, promoted: false, started: Instant::now() });
+                    *candidate = Some(Candidate { pid, control, exited: spawn_waiter(child), cmd, promoted: false, started: Instant::now(), log_file: cand_log });
                     json!({ "ok": true, "pid": pid })
                 }
                 Err(e) => json!({ "ok": false, "error": format!("couldn't start {}: {e}", cmd.exe.display()) }),
@@ -984,23 +1110,23 @@ mod tests {
             let mut candidate = None;
             let ask = |json: &str| serde_json::from_str::<Request>(json).map_err(anyhow::Error::from);
             let start = ask(r#"{"op":"start_candidate","exe":"/bin/sleep","args":["60"],"env":[["KILN_TAKE_OVER_FROM","/x.sock"]]}"#)?;
-            let v = handle(start, Some(100), Some(100), &mut candidate, &mut state, &saved, true, 1, None).await;
+            let v = handle(start, Some(100), Some(100), &mut candidate, &mut state, &saved, true, 1, None, None, false).await;
             let pid = v.get("pid").and_then(serde_json::Value::as_u64).and_then(|p| u32::try_from(p).ok()).context("no pid")?;
             assert!(crate::os::pid_alive(pid));
             // One live candidate at a time.
-            let again = handle(ask(r#"{"op":"start","exe":"/bin/sleep","args":["60"]}"#)?, Some(100), Some(100), &mut candidate, &mut state, &saved, true, 1, None).await;
+            let again = handle(ask(r#"{"op":"start","exe":"/bin/sleep","args":["60"]}"#)?, Some(100), Some(100), &mut candidate, &mut state, &saved, true, 1, None, None, false).await;
             assert_eq!(again.get("ok"), Some(&serde_json::Value::Bool(false)));
             // Peer-PID authentication fails CLOSED: rejects both wrong PID and missing (`None`) peer PID.
-            let unauth = handle(ask(&format!(r#"{{"op":"promote","pid":{pid}}}"#))?, Some(999), Some(100), &mut candidate, &mut state, &saved, true, 1, None).await;
+            let unauth = handle(ask(&format!(r#"{{"op":"promote","pid":{pid}}}"#))?, Some(999), Some(100), &mut candidate, &mut state, &saved, true, 1, None, None, false).await;
             assert_eq!(unauth.get("ok"), Some(&serde_json::Value::Bool(false)));
-            let none_promote = handle(ask(&format!(r#"{{"op":"promote","pid":{pid}}}"#))?, None, Some(100), &mut candidate, &mut state, &saved, true, 1, None).await;
+            let none_promote = handle(ask(&format!(r#"{{"op":"promote","pid":{pid}}}"#))?, None, Some(100), &mut candidate, &mut state, &saved, true, 1, None, None, false).await;
             assert_eq!(none_promote.get("ok"), Some(&serde_json::Value::Bool(false)), "peer_pid == None must fail closed on Promote");
-            let none_stop = handle(ask(&format!(r#"{{"op":"stop","pid":{pid},"kill":true}}"#))?, None, Some(100), &mut candidate, &mut state, &saved, true, 1, None).await;
+            let none_stop = handle(ask(&format!(r#"{{"op":"stop","pid":{pid},"kill":true}}"#))?, None, Some(100), &mut candidate, &mut state, &saved, true, 1, None, None, false).await;
             assert_eq!(none_stop.get("ok"), Some(&serde_json::Value::Bool(false)), "peer_pid == None must fail closed on Stop");
             // Only the process it started is promoted; that is remembered along with N-1 rollback target.
-            let wrong = handle(ask(&format!(r#"{{"op":"promote","pid":{}}}"#, pid + 1))?, Some(100), Some(100), &mut candidate, &mut state, &saved, true, 1, None).await;
+            let wrong = handle(ask(&format!(r#"{{"op":"promote","pid":{}}}"#, pid + 1))?, Some(100), Some(100), &mut candidate, &mut state, &saved, true, 1, None, None, false).await;
             assert_eq!(wrong.get("ok"), Some(&serde_json::Value::Bool(false)));
-            let ok = handle(ask(&format!(r#"{{"op":"promote","pid":{pid}}}"#))?, Some(100), Some(100), &mut candidate, &mut state, &saved, true, 1, None).await;
+            let ok = handle(ask(&format!(r#"{{"op":"promote","pid":{pid}}}"#))?, Some(100), Some(100), &mut candidate, &mut state, &saved, true, 1, None, None, false).await;
             assert_eq!(ok.get("ok"), Some(&serde_json::Value::Bool(true)));
             let loaded = SuperviseState::load(&saved, &own);
             assert_eq!(loaded.current, ChildCmd { exe: "/bin/sleep".into(), args: vec!["60".into()] });
@@ -1009,7 +1135,7 @@ mod tests {
             // A rollback kills it outright.
             let stop = ask(&format!(r#"{{"op":"stop","pid":{pid},"kill":true}}"#))?;
             assert!(matches!(stop, Request::Stop { kill: true, .. }));
-            let v = handle(stop, Some(100), Some(100), &mut candidate, &mut state, &saved, true, 1, None).await;
+            let v = handle(stop, Some(100), Some(100), &mut candidate, &mut state, &saved, true, 1, None, None, false).await;
             assert_eq!(v.get("ok"), Some(&serde_json::Value::Bool(true)));
             assert!(candidate.is_none() && !crate::os::pid_alive(pid));
             assert!(matches!(ask(r#"{"op":"stop","pid":1}"#)?, Request::Stop { kill: false, .. }));
@@ -1040,17 +1166,17 @@ mod tests {
             // A candidate that immediately exits must not block subsequent start_candidate calls.
             let mut candidate = None;
             let req1: Request = serde_json::from_str(r#"{"op":"start_candidate","exe":"/usr/bin/true","args":[]}"#)?;
-            let r1 = handle(req1, Some(10), Some(10), &mut candidate, &mut st, &saved, true, 1, None).await;
+            let r1 = handle(req1, Some(10), Some(10), &mut candidate, &mut st, &saved, true, 1, None, None, false).await;
             assert_eq!(r1.get("ok"), Some(&serde_json::Value::Bool(true)));
             if let Some(c) = candidate.as_mut() {
                 let _ = crate::rt::timeout(Duration::from_secs(5), &mut c.exited).await;
             }
             let req2: Request = serde_json::from_str(r#"{"op":"start_candidate","exe":"/bin/sleep","args":["30"]}"#)?;
-            let r2 = handle(req2, Some(10), Some(10), &mut candidate, &mut st, &saved, true, 1, None).await;
+            let r2 = handle(req2, Some(10), Some(10), &mut candidate, &mut st, &saved, true, 1, None, None, false).await;
             assert_eq!(r2.get("ok"), Some(&serde_json::Value::Bool(true)), "dead candidate must not block next start: {r2}");
             if let Some(pid) = r2.get("pid").and_then(serde_json::Value::as_u64).and_then(|p| u32::try_from(p).ok()) {
                 let stop: Request = serde_json::from_str(&format!(r#"{{"op":"stop","pid":{pid},"kill":true}}"#))?;
-                let _ = handle(stop, Some(10), Some(10), &mut candidate, &mut st, &saved, true, 1, None).await;
+                let _ = handle(stop, Some(10), Some(10), &mut candidate, &mut st, &saved, true, 1, None, None, false).await;
             }
             Ok(())
         })
@@ -1131,7 +1257,7 @@ mod tests {
             for raw in reqs {
                 for (peer_pid, active_pid) in unauthorized_pairs {
                     let req: Request = serde_json::from_str(raw)?;
-                    let resp = handle(req, peer_pid, active_pid, &mut candidate, &mut state, &saved, true, 1, None).await;
+                    let resp = handle(req, peer_pid, active_pid, &mut candidate, &mut state, &saved, true, 1, None, None, false).await;
                     assert_eq!(
                         resp.get("ok"),
                         Some(&serde_json::Value::Bool(false)),
@@ -1192,5 +1318,55 @@ mod tests {
         let ph = plan_candidate_crash(&own, HEALTHY, qe, bo, &mut state, &own);
         assert!(!ph.rolled_back && ph.next_quick_ends == 0 && ph.delay == MIN_BACKOFF && ph.next_backoff == MIN_BACKOFF * 2);
         Ok(())
+    }
+
+    #[test]
+    fn crash_log_rotates_and_prunes_by_logging_config() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let rot = crate::log_lines::RotationConfig {
+            max_age: Duration::from_secs(86_400),
+            max_bytes: 120,
+            max_files: 2,
+        };
+        for i in 0..8 {
+            crash_log(dir.path(), rot, &format!("generation {i} exited unexpectedly with diagnostic payload"));
+        }
+        let mut archives = Vec::new();
+        for e in std::fs::read_dir(dir.path())?.flatten() {
+            let name = e.file_name().to_string_lossy().into_owned();
+            if name.starts_with("crash.log.") {
+                archives.push(e.path());
+            }
+        }
+        assert!(dir.path().join("crash.log").exists(), "active crash.log must remain present");
+        assert_eq!(archives.len(), 2, "crash.log archives must rotate and prune to max_files=2: {archives:?}");
+        let mut combined = std::fs::read_to_string(dir.path().join("crash.log"))?;
+        for a in &archives {
+            combined.push_str(&std::fs::read_to_string(a)?);
+        }
+        assert!(combined.contains("generation 7"), "newest crash generation must be preserved: {combined}");
+        assert!(combined.contains("generation 6"), "recent crash generation must be preserved: {combined}");
+        assert!(!combined.contains("generation 0"), "oldest crash generation must be pruned: {combined}");
+        Ok(())
+    }
+
+    #[test]
+    fn pipes_child_logs_and_candidate_log_path_prevent_dual_writers() {
+        let args = |a: &[&str]| a.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+        assert!(pipes_child_logs(&args(&["server"])), "server supervisor always pipes child logs");
+        let agent_pipes = cfg!(any(target_os = "macos", windows));
+        assert_eq!(pipes_child_logs(&args(&["agent"])), agent_pipes);
+        let primary = Path::new("/var/log/kiln/kiln.log");
+        let alt = PathBuf::from("/var/log/kiln/kiln.candidate.log");
+        assert_eq!(candidate_log_path(primary), alt);
+        assert_eq!(candidate_log_path(Path::new("/var/log/kiln/kilnlog")), PathBuf::from("/var/log/kiln/kilnlog.candidate"));
+        // Consecutive Linux InPlace upgrades alternate kiln.log <-> kiln.candidate.log cleanly.
+        let upgrade1 = next_candidate_log(Some(primary), Some(primary));
+        assert_eq!(upgrade1.as_deref(), Some(alt.as_path()), "upgrade #1 moves candidate to kiln.candidate.log");
+        let upgrade2 = next_candidate_log(Some(primary), upgrade1.as_deref());
+        assert_eq!(upgrade2.as_deref(), Some(primary), "upgrade #2 moves candidate back to kiln.log");
+        let upgrade3 = next_candidate_log(Some(primary), upgrade2.as_deref());
+        assert_eq!(upgrade3.as_deref(), Some(alt.as_path()), "upgrade #3 alternates back to kiln.candidate.log");
+        assert_eq!(next_candidate_log(None, Some(primary)), None);
     }
 }

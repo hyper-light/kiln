@@ -12,7 +12,7 @@
 //! [`Store::take_messages`] are where they come in and go out).
 
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::sync::Arc;
 use std::task::Wake;
@@ -38,6 +38,31 @@ pub const GROUP: u128 = 1;
 const LOG_ID: u128 = 0x006b_696c_6e2d_6364;
 /// The largest proposal or message (an app with large inline values fits).
 const MESSAGE_BYTES: usize = 4 << 20;
+/// Maximum consecutive transient `drive()` / reopen failures before escalating to thread exit.
+const MAX_REOPEN_ATTEMPTS: u32 = 5;
+const REOPEN_BASE: Duration = if cfg!(test) { Duration::from_millis(10) } else { Duration::from_millis(250) };
+const REOPEN_MAX: Duration = if cfg!(test) { Duration::from_millis(80) } else { Duration::from_secs(10) };
+const COMPACT_BASE: Duration = if cfg!(test) { Duration::from_millis(10) } else { Duration::from_secs(5) };
+const COMPACT_MAX: Duration = if cfg!(test) { Duration::from_millis(100) } else { Duration::from_secs(300) };
+
+/// Bounded exponential backoff with +/-25% deterministic jitter (no external RNG dependency).
+fn jittered_backoff(base: Duration, cap: Duration, attempt: u32, salt: u64) -> Duration {
+    let factor = 1u32.checked_shl(attempt.min(10)).unwrap_or(1024);
+    let nominal = base.saturating_mul(factor).min(cap);
+    let nanos = u64::try_from(nominal.as_nanos()).unwrap_or(u64::MAX);
+    if nanos < 4 {
+        return nominal;
+    }
+    let mut x = salt.wrapping_add(u64::from(attempt).wrapping_mul(0x9e37_79b9_7f4a_7c15));
+    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^= x >> 31;
+    // Scale in [75%, 125%] of `nominal`, capped at `cap`.
+    let quarter = nanos / 4;
+    let offset = x % (quarter.saturating_mul(2).max(1));
+    let jittered = nanos.saturating_sub(quarter).saturating_add(offset);
+    Duration::from_nanos(jittered).min(cap)
+}
 
 fn log_config() -> LogConfig {
     LogConfig {
@@ -82,34 +107,47 @@ impl Wake for Unpark {
 
 /// The store.
 pub struct Store {
-    data: Arc<RwLock<Data>>,
+    data: Arc<RwLock<Arc<RwLock<Data>>>>,
     tx: mpsc::Sender<Request>,
     thread: Thread,
     join: Option<JoinHandle<()>>,
     changes: parking_lot::Mutex<Option<mpsc::Receiver<Change>>>,
     outbox: Arc<parking_lot::Mutex<Vec<Message>>>,
     leader: Arc<std::sync::atomic::AtomicBool>,
+    #[cfg(test)]
+    inject_drive_failures: Arc<std::sync::atomic::AtomicU32>,
+    #[cfg(test)]
+    reopens: Arc<std::sync::atomic::AtomicU32>,
+}
+
+fn open_member(
+    dir: &Path,
+    voters: &[u64],
+    settings: &Settings,
+) -> Result<(Member, Log<DeviceFile>, Arc<RwLock<Data>>)> {
+    std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+    let path = dir.join("cd.log");
+    let fresh = !path.exists();
+    let align = Alignment::new(4096).map_err(|e| anyhow::anyhow!("block alignment: {e:?}"))?;
+    let file = DeviceFile::open(&path, fresh, CachingRequest::PreferDirect, align)
+        .map_err(|e| anyhow::anyhow!("opening {}: {e:?}", path.display()))?;
+    let log = if fresh {
+        Log::create(file, log_config(), LOG_ID).map_err(|e| anyhow::anyhow!("creating the log: {e:?}"))?
+    } else {
+        Log::open(file, log_config(), LOG_ID).map(|(log, _)| log).map_err(|e| anyhow::anyhow!("opening the log: {e:?}"))?
+    };
+    let store = GroupStore::claim(&log, GROUP).map_err(|e| anyhow::anyhow!("claiming the log's group: {e:?}"))?;
+    let configuration = ConfState { voters: voters.to_vec(), ..ConfState::default() };
+    let machine = Machine::open(&dir.join("cd.state"), configuration)?;
+    let data = machine.data();
+    let replica = Replica::open(settings, store, machine, Unbounded).map_err(|e| anyhow::anyhow!("opening the replica: {e:?}"))?;
+    Ok((replica, log, data))
 }
 
 impl Store {
     /// Opens the store in `dir`, creating it on first use, as member `id` of a group whose
     /// voters are `voters` (just `[id]` for a single server).
     pub fn open(dir: &Path, id: u64, voters: &[u64]) -> Result<Store> {
-        std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
-        let path = dir.join("cd.log");
-        let fresh = !path.exists();
-        let align = Alignment::new(4096).map_err(|e| anyhow::anyhow!("block alignment: {e:?}"))?;
-        let file = DeviceFile::open(&path, fresh, CachingRequest::PreferDirect, align)
-            .map_err(|e| anyhow::anyhow!("opening {}: {e:?}", path.display()))?;
-        let log = if fresh {
-            Log::create(file, log_config(), LOG_ID).map_err(|e| anyhow::anyhow!("creating the log: {e:?}"))?
-        } else {
-            Log::open(file, log_config(), LOG_ID).map(|(log, _)| log).map_err(|e| anyhow::anyhow!("opening the log: {e:?}"))?
-        };
-        let store = GroupStore::claim(&log, GROUP).map_err(|e| anyhow::anyhow!("claiming the log's group: {e:?}"))?;
-        let configuration = ConfState { voters: voters.to_vec(), ..ConfState::default() };
-        let machine = Machine::open(&dir.join("cd.state"), configuration)?;
-        let data = machine.data();
         let limits = Limits::derive(Stated {
             message: MESSAGE_BYTES + hyper_raft::wire::MESSAGE_RECORD_FIXED_BYTES,
             members: voters.len().max(1),
@@ -132,25 +170,52 @@ impl Store {
             // what a majority's disks hold, its own among them (hyper-durable's `Disk`).
             disk: hyper_durable::Disk::Flushed,
         };
+        let (replica, log, initial_data) = open_member(dir, voters, &settings)?;
+        let data = Arc::new(RwLock::new(initial_data));
         let (tx, rx) = mpsc::channel();
         let (ctx, crx) = mpsc::channel();
         let (ready_tx, ready_rx) = mpsc::channel::<Result<()>>();
         let outbox = Arc::new(parking_lot::Mutex::new(Vec::new()));
         let leader = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let (out2, lead2) = (outbox.clone(), leader.clone());
+        let (out2, lead2, data2) = (outbox.clone(), leader.clone(), data.clone());
         let sole = voters == [id];
+        let dir_owned = dir.to_path_buf();
+        let voters_owned = voters.to_vec();
+        #[cfg(test)]
+        let inject_drive_failures = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        #[cfg(test)]
+        let inject2 = inject_drive_failures.clone();
+        #[cfg(test)]
+        let reopens = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        #[cfg(test)]
+        let reopens2 = reopens.clone();
         let join = thread::Builder::new()
             .name("kiln-cd-store".into())
             .spawn(move || {
                 let waker = Waker::from(Arc::new(Unpark(thread::current())));
-                let replica = match Replica::open(&settings, store, machine, Unbounded) {
-                    Ok(r) => r,
-                    Err(e) => {
-                        ready_tx.send(Err(anyhow::anyhow!("opening the replica: {e:?}"))).ok();
-                        return;
-                    }
+                let mut d = Driver {
+                    member: Some((replica, log)),
+                    dir: dir_owned,
+                    voters: voters_owned,
+                    settings,
+                    data: data2,
+                    waker,
+                    rx,
+                    changes: ctx,
+                    pending: HashMap::new(),
+                    next: 1,
+                    start: Instant::now(),
+                    outbox: out2,
+                    leader: lead2,
+                    reopen_failures: 0,
+                    compact_watermark: 0,
+                    compact_failures: 0,
+                    compact_retry_after: None,
+                    #[cfg(test)]
+                    inject_drive_failures: inject2,
+                    #[cfg(test)]
+                    reopens: reopens2,
                 };
-                let mut d = Driver { replica, log, waker, rx, changes: ctx, pending: HashMap::new(), next: 1, start: Instant::now(), outbox: out2, leader: lead2 };
                 d.run(sole, ready_tx);
             })
             .context("starting the store's thread")?;
@@ -160,7 +225,19 @@ impl Store {
             Ok(Err(e)) => return Err(e),
             Err(_) => bail!("the store did not start within 30 s"),
         }
-        Ok(Store { data, tx, thread, join: Some(join), changes: parking_lot::Mutex::new(Some(crx)), outbox, leader })
+        Ok(Store {
+            data,
+            tx,
+            thread,
+            join: Some(join),
+            changes: parking_lot::Mutex::new(Some(crx)),
+            outbox,
+            leader,
+            #[cfg(test)]
+            inject_drive_failures,
+            #[cfg(test)]
+            reopens,
+        })
     }
 
     /// The changes the store applies, for one follower (the first caller).
@@ -187,7 +264,8 @@ impl Store {
 
     /// Reads the applied state.
     pub fn read<T>(&self, f: impl FnOnce(&Data) -> T) -> T {
-        f(&self.data.read())
+        let current = Arc::clone(&self.data.read());
+        f(&current.read())
     }
 
     /// Whether this member leads its group (and so may propose).
@@ -219,10 +297,13 @@ impl Drop for Store {
 }
 
 struct Driver {
-    replica: Member,
-    // Kept open for as long as the replica writes to it.
-    #[allow(dead_code)]
-    log: Log<DeviceFile>,
+    /// Active `(replica, log)` pair; `replica` MUST be declared before `log` so `replica` drops
+    /// before `log`, and wrapped in `Option` so a fenced reopen closes the file BEFORE reopening.
+    member: Option<(Member, Log<DeviceFile>)>,
+    dir: PathBuf,
+    voters: Vec<u64>,
+    settings: Settings,
+    data: Arc<RwLock<Arc<RwLock<Data>>>>,
     waker: Waker,
     rx: mpsc::Receiver<Request>,
     changes: mpsc::Sender<Change>,
@@ -231,6 +312,14 @@ struct Driver {
     start: Instant,
     outbox: Arc<parking_lot::Mutex<Vec<Message>>>,
     leader: Arc<std::sync::atomic::AtomicBool>,
+    reopen_failures: u32,
+    compact_watermark: u64,
+    compact_failures: u32,
+    compact_retry_after: Option<Instant>,
+    #[cfg(test)]
+    inject_drive_failures: Arc<std::sync::atomic::AtomicU32>,
+    #[cfg(test)]
+    reopens: Arc<std::sync::atomic::AtomicU32>,
 }
 
 impl Driver {
@@ -238,31 +327,67 @@ impl Driver {
         u64::try_from(self.start.elapsed().as_nanos()).unwrap_or(u64::MAX)
     }
 
+    fn replica(&self) -> Option<&Member> {
+        self.member.as_ref().map(|(r, _)| r)
+    }
+
+    fn replica_mut(&mut self) -> Option<&mut Member> {
+        self.member.as_mut().map(|(r, _)| r)
+    }
+
+    fn elect_sole(&mut self) -> Result<()> {
+        let Some(replica) = self.replica_mut() else {
+            bail!("replica unavailable");
+        };
+        replica.campaign().map_err(|e| anyhow::anyhow!("campaigning: {e:?}"))?;
+        // One voter may lead the moment it campaigns; its term and vote still need writing.
+        let until = Instant::now() + Duration::from_secs(10);
+        loop {
+            self.drive_once()?;
+            if self.replica().is_some_and(Member::is_leader) || Instant::now() >= until {
+                break;
+            }
+            thread::park_timeout(Duration::from_millis(1));
+        }
+        if !self.replica().is_some_and(Member::is_leader) {
+            bail!("the store's sole voter did not elect itself");
+        }
+        Ok(())
+    }
+
+    /// Drops the fenced replica & log handles completely before reopening from disk, replays
+    /// committed Raft entries into `fresh_data` (re-electing if running as a sole voter), and
+    /// publishes the live `Data` handle ONLY once replay succeeds.
+    fn reopen(&mut self, sole: bool) -> Result<()> {
+        self.leader.store(false, std::sync::atomic::Ordering::Relaxed);
+        // Drop old replica and log handle FIRST (mandatory on Windows before reopening DeviceFile).
+        drop(self.member.take());
+        let (replica, log, fresh_data) = open_member(&self.dir, &self.voters, &self.settings)?;
+        self.member = Some((replica, log));
+        self.compact_watermark = 0;
+        self.compact_failures = 0;
+        self.compact_retry_after = None;
+        if sole {
+            self.elect_sole()?;
+        } else {
+            self.drive_once()?;
+        }
+        // Publish `fresh_data` ONLY after committed Raft entries have been replayed into it.
+        *self.data.write() = fresh_data;
+        let is_leader = self.replica().is_some_and(Member::is_leader);
+        self.leader.store(is_leader, std::sync::atomic::Ordering::Relaxed);
+        #[cfg(test)]
+        self.reopens.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Ok(())
+    }
+
     fn run(&mut self, sole: bool, ready: mpsc::Sender<Result<()>>) {
         // A sole voter elects itself; a member of a larger group waits to hear its leader.
-        if sole {
-            if let Err(e) = self.replica.campaign() {
-                ready.send(Err(anyhow::anyhow!("campaigning: {e:?}"))).ok();
-                return;
-            }
-            // One voter may lead the moment it campaigns; its term and vote still need writing.
-            let until = Instant::now() + Duration::from_secs(10);
-            loop {
-                if let Err(e) = self.drive() {
-                    ready.send(Err(e)).ok();
-                    return;
-                }
-                if self.replica.is_leader() || Instant::now() >= until {
-                    break;
-                }
-                thread::park_timeout(Duration::from_millis(1));
-            }
-            if !self.replica.is_leader() {
-                ready.send(Err(anyhow::anyhow!("the store's sole voter did not elect itself"))).ok();
-                return;
-            }
+        if sole && let Err(e) = self.elect_sole() {
+            ready.send(Err(e)).ok();
+            return;
         }
-        self.leader.store(self.replica.is_leader(), std::sync::atomic::Ordering::Relaxed);
+        self.leader.store(self.replica().is_some_and(Member::is_leader), std::sync::atomic::Ordering::Relaxed);
         ready.send(Ok(())).ok();
         let mut stopping = false;
         loop {
@@ -270,33 +395,44 @@ impl Driver {
                 match req {
                     Request::Propose(cmd, reply) => self.propose(cmd, reply),
                     Request::Step(m) => {
-                        self.replica.step(*m).ok();
+                        if let Some(replica) = self.replica_mut() {
+                            replica.step(*m).ok();
+                        }
                     }
                     Request::Stop => stopping = true,
                 }
             }
             if let Err(e) = self.drive() {
-                tracing::error!("deployments store stopped: {e:#}");
+                self.leader.store(false, std::sync::atomic::Ordering::Relaxed);
                 for (_, reply) in self.pending.drain() {
-                    reply.send(Err(format!("the store failed: {e:#}"))).ok();
+                    reply.send(Err(format!("the store hit a transient error and is recovering: {e:#}"))).ok();
                 }
-                return;
+                if stopping {
+                    tracing::warn!(error = %format!("{e:#}"), "deployments store hit error during shutdown; stopping");
+                    return;
+                }
+                if !self.recover_from_error(sole, &e, &mut stopping) {
+                    return;
+                }
+                continue;
             }
-            if self.replica.compaction_due(Compaction { expansion: 4 }) {
-                let keep = self.replica.applied().index;
-                let now = self.now();
-                self.replica.compact(keep, now, &self.waker).ok();
+            if self.reopen_failures > 0 {
+                tracing::info!(recovered_after = self.reopen_failures, "deployments store recovered cleanly");
+                self.reopen_failures = 0;
             }
+            self.maybe_compact();
             if stopping {
                 // Finish what was proposed (a sole voter commits within its next writes).
                 if self.pending.is_empty() {
-                    self.replica.machine_mut().persist_now();
+                    if let Some(replica) = self.replica_mut() {
+                        replica.machine_mut().persist_now();
+                    }
                     return;
                 }
             }
             let wait = self
-                .replica
-                .deadline()
+                .replica()
+                .and_then(Member::deadline)
                 .map(|d| Duration::from_nanos(d.saturating_sub(self.now())))
                 .unwrap_or(Duration::from_millis(100))
                 .min(Duration::from_millis(100));
@@ -304,8 +440,117 @@ impl Driver {
         }
     }
 
+    /// Bounded fenced-replica reopen with jittered exponential backoff; returns `false` only after
+    /// exhausting [`MAX_REOPEN_ATTEMPTS`] consecutive failures or on stop request.
+    fn recover_from_error(&mut self, sole: bool, err: &anyhow::Error, stopping: &mut bool) -> bool {
+        let mut last_err = format!("{err:#}");
+        loop {
+            self.reopen_failures = self.reopen_failures.saturating_add(1);
+            if self.reopen_failures > MAX_REOPEN_ATTEMPTS {
+                tracing::error!(
+                    attempts = MAX_REOPEN_ATTEMPTS,
+                    error = %last_err,
+                    "deployments store exhausted bounded reopen attempts; stopping"
+                );
+                return false;
+            }
+            let delay = jittered_backoff(REOPEN_BASE, REOPEN_MAX, self.reopen_failures - 1, self.now());
+            tracing::warn!(
+                attempt = self.reopen_failures,
+                max_attempts = MAX_REOPEN_ATTEMPTS,
+                ?delay,
+                error = %last_err,
+                "deployments store hit transient error; backing off before fenced replica reopen"
+            );
+            let until = Instant::now() + delay;
+            while Instant::now() < until {
+                while let Ok(req) = self.rx.try_recv() {
+                    match req {
+                        Request::Propose(_, reply) => {
+                            reply.send(Err("the deployments store is recovering; retry".into())).ok();
+                        }
+                        Request::Step(_) => {}
+                        Request::Stop => {
+                            *stopping = true;
+                            return false;
+                        }
+                    }
+                }
+                let rem = until.saturating_duration_since(Instant::now());
+                if !rem.is_zero() {
+                    thread::park_timeout(rem.min(Duration::from_millis(20)));
+                }
+            }
+            match self.reopen(sole) {
+                Ok(()) => {
+                    tracing::info!(attempt = self.reopen_failures, "deployments store reopened fenced replica");
+                    return true;
+                }
+                Err(re) => {
+                    last_err = format!("{re:#}");
+                }
+            }
+        }
+    }
+
+    /// Compacts the log when due, logging errors and backing off with a progress watermark so
+    /// repeated failures while stalled never tight-spin or silently vanish.
+    fn maybe_compact(&mut self) {
+        let now = self.now();
+        let waker = self.waker.clone();
+        let Some((replica, _)) = self.member.as_mut() else { return };
+        if !replica.compaction_due(Compaction { expansion: 4 }) {
+            self.compact_retry_after = None;
+            self.compact_failures = 0;
+            return;
+        }
+        let keep = replica.applied().index;
+        if keep == 0 {
+            self.compact_retry_after = None;
+            self.compact_failures = 0;
+            return;
+        }
+        if keep != self.compact_watermark {
+            self.compact_retry_after = None;
+            self.compact_failures = 0;
+        }
+        if keep == self.compact_watermark && self.compact_retry_after.is_some_and(|at| Instant::now() < at) {
+            return;
+        }
+        match replica.compact(keep, now, &waker) {
+            Ok(true) => {
+                self.compact_watermark = keep;
+                self.compact_failures = 0;
+                self.compact_retry_after = None;
+            }
+            Ok(false) => {
+                self.compact_failures = self.compact_failures.saturating_add(1);
+                let delay = jittered_backoff(COMPACT_BASE, COMPACT_MAX, self.compact_failures - 1, now);
+                self.compact_watermark = keep;
+                self.compact_retry_after = Some(Instant::now() + delay);
+            }
+            Err(e) => {
+                self.compact_failures = self.compact_failures.saturating_add(1);
+                let delay = jittered_backoff(COMPACT_BASE, COMPACT_MAX, self.compact_failures - 1, now);
+                self.compact_watermark = keep;
+                self.compact_retry_after = Some(Instant::now() + delay);
+                tracing::warn!(
+                    keep,
+                    failures = self.compact_failures,
+                    ?delay,
+                    error = ?e,
+                    "deployments store compaction failed; backing off"
+                );
+            }
+        }
+    }
+
     fn propose(&mut self, cmd: Command, reply: oneshot::Sender<Result<(), String>>) {
-        if !self.replica.is_leader() {
+        let Some((replica, _)) = self.member.as_mut() else {
+            reply.send(Err("the deployments store is recovering".into())).ok();
+            return;
+        };
+        if !replica.is_leader() {
             reply.send(Err("this server doesn't lead the deployments group".into())).ok();
             return;
         }
@@ -322,7 +567,7 @@ impl Driver {
         }
         let id = self.next;
         self.next += 1;
-        match self.replica.propose(id.to_le_bytes().to_vec(), data) {
+        match replica.propose(id.to_le_bytes().to_vec(), data) {
             Ok(()) => {
                 self.pending.insert(id, reply);
             }
@@ -334,10 +579,34 @@ impl Driver {
 
     /// Drives the replica until it rests, answering what applied.
     fn drive(&mut self) -> Result<()> {
+        #[cfg(test)]
+        {
+            let mut cur = self.inject_drive_failures.load(std::sync::atomic::Ordering::Acquire);
+            while cur > 0 {
+                match self.inject_drive_failures.compare_exchange(
+                    cur,
+                    cur - 1,
+                    std::sync::atomic::Ordering::AcqRel,
+                    std::sync::atomic::Ordering::Acquire,
+                ) {
+                    Ok(_) => bail!("injected transient drive error"),
+                    Err(next) => cur = next,
+                }
+            }
+        }
+        self.drive_once()
+    }
+
+    fn drive_once(&mut self) -> Result<()> {
         let mut out: Output<crate::state::Answer> = Output::default();
         for _ in 0..1024 {
             out.clear();
-            let driven = self.replica.drive(self.now(), &self.waker, &mut out).map_err(|e| anyhow::anyhow!("driving the replica: {e:?}"))?;
+            let now = self.now();
+            let waker = self.waker.clone();
+            let Some((replica, _)) = self.member.as_mut() else {
+                bail!("replica unavailable");
+            };
+            let driven = replica.drive(now, &waker, &mut out).map_err(|e| anyhow::anyhow!("driving the replica: {e:?}"))?;
             for (id, result) in out.answers.drain(..) {
                 if let Some(reply) = self.pending.remove(&id) {
                     reply.send(result).ok();
@@ -346,14 +615,15 @@ impl Driver {
             if !out.messages.is_empty() {
                 self.outbox.lock().append(&mut out.messages);
             }
-            for c in self.replica.machine_mut().take_changes() {
+            for c in replica.machine_mut().take_changes() {
                 self.changes.send(c).ok();
             }
             if !driven.more {
                 break;
             }
         }
-        self.leader.store(self.replica.is_leader(), std::sync::atomic::Ordering::Relaxed);
+        let is_leader = self.replica().is_some_and(Member::is_leader);
+        self.leader.store(is_leader, std::sync::atomic::Ordering::Relaxed);
         Ok(())
     }
 }
@@ -394,5 +664,70 @@ mod tests {
         s.propose(Command::DeleteCluster("c0".into())).map_err(|e| anyhow::anyhow!(e))?;
         assert_eq!(s.read(|d| d.clusters.len()), 49);
         Ok(())
+    }
+
+    #[test]
+    fn transient_drive_error_recovers_via_bounded_fenced_reopen() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let s = Store::open(tmp.path(), 1, &[1])?;
+        let c1 = ClusterDef { name: "before".into(), server: "https://k1:6443".into(), ..ClusterDef::default() };
+        s.propose(Command::PutCluster(Box::new(c1))).map_err(|e| anyhow::anyhow!(e))?;
+        assert_eq!(s.read(|d| d.clusters.len()), 1);
+
+        // Inject 2 transient drive errors and wake the store thread.
+        s.inject_drive_failures.store(2, std::sync::atomic::Ordering::Release);
+        s.thread.unpark();
+
+        // Wait until both transient errors have recovered via fenced reopen and leadership is restored.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if s.inject_drive_failures.load(std::sync::atomic::Ordering::Acquire) == 0
+                && s.reopens.load(std::sync::atomic::Ordering::Acquire) >= 2
+                && s.is_leader()
+            {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(s.reopens.load(std::sync::atomic::Ordering::Acquire) >= 2, "expected fenced reopens");
+        assert!(s.is_leader(), "store must recover leadership after transient errors");
+        assert_eq!(s.read(|d| d.clusters.get("before").map(|c| c.server.clone())), Some("https://k1:6443".into()));
+
+        // Store stays alive and continues committing new proposals cleanly.
+        let c2 = ClusterDef { name: "after".into(), server: "https://k2:6443".into(), ..ClusterDef::default() };
+        s.propose(Command::PutCluster(Box::new(c2))).map_err(|e| anyhow::anyhow!(e))?;
+        assert_eq!(s.read(|d| d.clusters.len()), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn exhausted_reopen_attempts_escalate_cleanly() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let s = Store::open(tmp.path(), 1, &[1])?;
+        s.inject_drive_failures.store(MAX_REOPEN_ATTEMPTS + 2, std::sync::atomic::Ordering::Release);
+        s.thread.unpark();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if s.join.as_ref().is_some_and(JoinHandle::is_finished) {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(s.join.as_ref().is_some_and(JoinHandle::is_finished), "store must escalate cleanly after exhausting bounded reopen attempts");
+        assert!(!s.is_leader());
+        let c = ClusterDef { name: "dead".into(), server: "https://dead:6443".into(), ..ClusterDef::default() };
+        assert!(s.propose(Command::PutCluster(Box::new(c))).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn jittered_backoff_stays_bounded() {
+        let base = Duration::from_millis(100);
+        let cap = Duration::from_secs(1);
+        for attempt in 0..12 {
+            let d = jittered_backoff(base, cap, attempt, 42 + u64::from(attempt));
+            assert!(d <= cap, "backoff {d:?} exceeded cap {cap:?}");
+            assert!(d >= Duration::from_millis(75), "backoff {d:?} below 75% of base");
+        }
     }
 }

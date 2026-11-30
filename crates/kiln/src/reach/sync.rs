@@ -177,7 +177,19 @@ fn worktree_git(root: &Path, out: &mut Vec<Entry>, sources: &mut HashMap<String,
     if own == common {
         return Ok(false);
     }
-    let mut layer = |dir: &Path, skip: &dyn Fn(&str) -> bool| -> anyhow::Result<()> {
+    let mut index: HashMap<String, usize> = out.iter().enumerate().map(|(i, e)| (e.path.clone(), i)).collect();
+    let mut upsert = |e: Entry, out: &mut Vec<Entry>| {
+        if let Some(&idx) = index.get(&e.path) {
+            if let Some(slot) = out.get_mut(idx) {
+                *slot = e;
+            }
+        } else {
+            let idx = out.len();
+            index.insert(e.path.clone(), idx);
+            out.push(e);
+        }
+    };
+    let mut layer = |dir: &Path, skip: &dyn Fn(&str) -> bool, out: &mut Vec<Entry>| -> anyhow::Result<()> {
         let mut found = Vec::new();
         walk(dir, Path::new(""), &|p| p == "worktrees", &mut found)?;
         for mut e in found {
@@ -187,17 +199,15 @@ fn worktree_git(root: &Path, out: &mut Vec<Entry>, sources: &mut HashMap<String,
             let src = dir.join(&e.path);
             e.path = format!(".git/{}", e.path);
             sources.insert(e.path.clone(), src);
-            out.retain(|x| x.path != e.path);
-            out.push(e);
+            upsert(e, out);
         }
         Ok(())
     };
-    layer(&common, &|p| p.ends_with(".lock"))?;
-    layer(&own, &|p| matches!(p, "gitdir" | "commondir" | "locked") || p.ends_with(".lock"))?;
+    layer(&common, &|p| p.ends_with(".lock"), out)?;
+    layer(&own, &|p| matches!(p, "gitdir" | "commondir" | "locked") || p.ends_with(".lock"), out)?;
     if let Some(d) = entry(root, Path::new(".git")) {
         // `.git` is a folder over there.
-        out.retain(|x| x.path != ".git");
-        out.push(Entry { kind: EntryKind::Dir, size: 0, target: None, ..d });
+        upsert(Entry { kind: EntryKind::Dir, size: 0, target: None, ..d }, out);
     }
     Ok(true)
 }
@@ -968,5 +978,30 @@ mod tests {
         assert_ne!(a, mirror_key("mac", Path::new("/Users/a/old/kiln")));
         assert_ne!(a, mirror_key("mac2", Path::new("/Users/a/Projects/kiln")));
         assert!(mirror_key("m", Path::new("/x/.hidden")).starts_with("hidden-"));
+    }
+
+    #[test]
+    fn worktree_git_layers_thousands_of_entries_in_linear_time_with_deterministic_order() -> anyhow::Result<()> {
+        let (main, wt_parent) = (tempfile::tempdir()?, tempfile::tempdir()?);
+        let m = main.path();
+        git(m, &["init", "-q", "-b", "main"])?;
+        std::fs::write(m.join("base.txt"), "main\n")?;
+        git(m, &["add", "."])?;
+        git(m, &["commit", "-qm", "init"])?;
+        let wt = wt_parent.path().join("feature");
+        git(m, &["worktree", "add", "-q", "-b", "feature", &wt.to_string_lossy()])?;
+        // Create 2,500 files under the shared git dir so an O(N^2) retain loop would be slow.
+        let extra = m.join(".git/objects/info/extra");
+        std::fs::create_dir_all(&extra)?;
+        for i in 0..2_500u32 {
+            std::fs::write(extra.join(format!("obj-{i:04}")), b"x")?;
+        }
+        let tree = scan(&wt)?;
+        // Worktree's own HEAD must overwrite main's HEAD, with no duplicate paths and sorted order.
+        assert!(tree.entries.windows(2).all(|w| w.first().map(|a| &a.path) < w.get(1).map(|b| &b.path)));
+        let head = std::fs::read_to_string(tree.source(".git/HEAD"))?;
+        assert!(head.contains("refs/heads/feature"), "expected worktree HEAD, got {head:?}");
+        assert!(tree.entries.iter().any(|e| e.path == ".git/objects/info/extra/obj-2499"));
+        Ok(())
     }
 }

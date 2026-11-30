@@ -22,6 +22,9 @@ struct Cli {
     /// Log filter, e.g. `info`, `kiln=debug`.
     #[arg(long, global = true, env = "KILN_LOG", default_value = "info")]
     log: String,
+    /// Write logs to this file with live rotation (`[logging]`, default 24h or 2 GiB).
+    #[arg(long, global = true, env = "KILN_LOG_FILE")]
+    log_file: Option<PathBuf>,
     /// Log as JSON lines.
     #[arg(long, global = true)]
     json: bool,
@@ -406,13 +409,18 @@ struct AgentArgs {
 /// written by a thread of their own (`kiln::log_lines`; goal 9, plan 01a1a87b2cec step 3), so a shard
 /// that logs never waits on stdout's lock or its reader: what's returned keeps that thread going until
 /// it's dropped. A command's lines stay where it writes them, in its output's order.
-fn init_tracing(filter: &str, json: bool, own_thread: bool) -> Option<kiln::log_lines::Writing> {
+fn init_tracing(
+    filter: &str,
+    json: bool,
+    own_thread: bool,
+    log_dest: Option<(PathBuf, kiln::log_lines::RotationConfig)>,
+) -> Option<kiln::log_lines::Writing> {
     use tracing_subscriber::prelude::*;
     let filter = tracing_subscriber::EnvFilter::try_new(filter)
         .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
     let registry = tracing_subscriber::registry().with(kiln::observe::spans::layer());
-    if own_thread {
-        let (lines, writing) = kiln::log_lines::start();
+    if own_thread || log_dest.is_some() {
+        let (lines, writing) = kiln::log_lines::start_with(log_dest);
         let _ = if json {
             registry.with(tracing_subscriber::fmt::layer().json().with_target(false).with_writer(lines).with_filter(filter)).try_init()
         } else {
@@ -643,12 +651,33 @@ pub fn main() -> ExitCode {
             }
         };
     }
+    let config_path = cli.config.clone().unwrap_or_else(config::default_config_path);
+    let loaded_cfg = config::Config::load(&config_path).ok();
+    if let Some(cfg) = &loaded_cfg {
+        kiln::store::group::set_configured_max_members(cfg.cluster.max_members);
+    }
+    let logging_cfg = loaded_cfg.map(|c| c.logging).unwrap_or_else(|| {
+        let mut l = config::Logging::default();
+        let _ = l.apply_env();
+        l
+    });
+    let owns_log_file = match &cli.cmd {
+        Cmd::Supervise { detach: true, .. } => false,
+        Cmd::Supervise { detach: false, args, .. } => supervise::pipes_child_logs(args),
+        Cmd::Server | Cmd::Up | Cmd::Node(_) | Cmd::Agent(_) | Cmd::Join(_) | Cmd::Outpost(_) => true,
+        _ => false,
+    };
+    let log_dest = resolve_log_dest(owns_log_file, log_piped_from_env(), cli.log_file.as_deref(), &logging_cfg);
     // `kiln workflow run` runs a server of its own in this process: its logs are the runs', and
     // the server says only what goes wrong unless asked for more. `kiln setup` says what it does
     // itself, the same way.
     let quiet = matches!(cli.cmd, Cmd::Workflow(_) | Cmd::Setup(_)) && cli.log == "info" && std::env::var_os("KILN_LOG").is_none();
+    let own_thread = matches!(
+        cli.cmd,
+        Cmd::Server | Cmd::Up | Cmd::Supervise { detach: false, .. } | Cmd::Node(_) | Cmd::Agent(_) | Cmd::Join(_) | Cmd::Outpost(_)
+    );
     // Held to the end of `main`: the log's lines written before the process ends.
-    let _log = init_tracing(if quiet { "warn" } else { &cli.log }, cli.json, matches!(cli.cmd, Cmd::Server | Cmd::Up | Cmd::Node(_) | Cmd::Agent(_) | Cmd::Join(_) | Cmd::Outpost(_)));
+    let _log = init_tracing(if quiet { "warn" } else { &cli.log }, cli.json, own_thread, log_dest);
     install_panic_hook();
     // Which allocator, and how it gives memory back (`kiln::os::alloc`): a server's and a runner's log say.
     if matches!(cli.cmd, Cmd::Server | Cmd::Node(_) | Cmd::Agent(_)) {
@@ -664,7 +693,6 @@ pub fn main() -> ExitCode {
     // own, its shards fixed to them, and the legs and agents its own runner starts kept off them
     // (worked out from the CPUs this thread starts with, before the shards take theirs); and its
     // shards' real-time class.
-    let config_path = cli.config.clone().unwrap_or_else(config::default_config_path);
     if matches!(cli.cmd, Cmd::Server)
         && let Ok(cfg) = config::Config::load(&config_path)
     {
@@ -740,6 +768,19 @@ async fn real_main(cli: Cli) -> anyhow::Result<()> {
     match cli.cmd {
         Cmd::Server => {
             let cfg = config::Config::load(&config_path)?;
+            kiln::store::group::set_configured_max_members(cfg.cluster.max_members);
+            // Sweep old orphaned `fetch-*` temp dirs (>1h old) asynchronously after initial bind/startup
+            // so active fetches during restart/handoff are never disturbed.
+            let skills_dir = cfg.data("skills");
+            let sweep_shutdown = shutdown.clone();
+            kiln::rt::spawn(async move {
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+                if !sweep_shutdown.sleep_until(deadline).await {
+                    return;
+                }
+                let cutoff = std::time::SystemTime::now().checked_sub(std::time::Duration::from_secs(3600));
+                let _ = kiln::rt::blocking(move || kiln::skills::source::sweep_orphaned_fetches_before(&skills_dir, cutoff)).await;
+            });
             shutdown_on_signals(shutdown.clone());
             // Above what runs beside it (docs/priority.md): its own process on Windows.
             kiln::os::server_first();
@@ -917,14 +958,15 @@ async fn real_main(cli: Cli) -> anyhow::Result<()> {
             } else {
                 cfg.server.data_dir.clone()
             };
+            let log_file = cli.log_file.clone().filter(|p| !p.as_os_str().is_empty()).or_else(|| cfg.logging.file_path());
             let mut args = args;
             if cli.config.is_some() {
                 args.insert(0, format!("--config={}", config_path.display()));
             }
             if detach {
-                return supervise::detach(&args, &state_dir, exe.as_deref());
+                return supervise::detach(&args, &state_dir, exe.as_deref(), log_file.as_deref(), cli.config.as_deref());
             }
-            boxed(|| supervise::run(supervise::Options { args, state_dir, exe })).await
+            boxed(|| supervise::run(supervise::Options { args, state_dir, exe, log_file, logging: cfg.logging })).await
         }
         Cmd::Up => {
             let cfg = config::Config::load(&config_path)?;
@@ -932,7 +974,8 @@ async fn real_main(cli: Cli) -> anyhow::Result<()> {
             if boxed(|| kiln::join::offer_instead_of_server(&config_path, &cfg)).await? {
                 return Ok(());
             }
-            boxed(|| supervise::run(supervise::Options { args: vec!["server".into()], state_dir: cfg.server.data_dir, exe: None })).await
+            let log_file = cli.log_file.clone().filter(|p| !p.as_os_str().is_empty()).or_else(|| cfg.logging.file_path());
+            boxed(|| supervise::run(supervise::Options { args: vec!["server".into()], state_dir: cfg.server.data_dir, exe: None, log_file, logging: cfg.logging })).await
         }
         Cmd::Setup(a) => boxed(|| kiln::setup::cli(a)).await,
         Cmd::Install(a) => boxed(|| install::install(a)).await,
@@ -1295,6 +1338,34 @@ async fn real_main(cli: Cli) -> anyhow::Result<()> {
     }
 }
 
+fn log_piped_from_env() -> bool {
+    std::env::var(supervise::LOG_PIPED_ENV).ok().is_some_and(|v| {
+        let t = v.trim();
+        !t.is_empty() && !matches!(t, "0" | "false" | "off" | "no")
+    })
+}
+
+fn resolve_log_dest(
+    owns_log_file: bool,
+    piped_to_supervisor: bool,
+    cli_log_file: Option<&std::path::Path>,
+    cfg_logging: &config::Logging,
+) -> Option<(PathBuf, kiln::log_lines::RotationConfig)> {
+    if !owns_log_file {
+        return None;
+    }
+    // An explicit `--log-file` always wins (e.g. `kiln server --log-file /path/dev.log` run
+    // inside a supervised agent's terminal). `KILN_LOG_PIPED=1` suppresses `cfg.logging.file` so
+    // the supervised child itself never opens the supervisor's `kiln.log` concurrently.
+    let explicit = cli_log_file.filter(|p| !p.as_os_str().is_empty()).map(std::path::Path::to_path_buf);
+    let path = match explicit {
+        Some(p) => p,
+        None if piped_to_supervisor => return None,
+        None => cfg_logging.file_path()?,
+    };
+    Some((path, cfg_logging.rotation().unwrap_or_default()))
+}
+
 #[cfg(test)]
 mod tests {
     use clap::Parser as _;
@@ -1325,5 +1396,41 @@ mod tests {
     fn g11_the_binary_holds_the_allocator_and_the_call_into_the_library_alone() {
         let code: Vec<&str> = include_str!("bin/kiln.rs").lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with("//") && !l.starts_with("#[")).collect();
         assert_eq!(code, ["static ALLOCATOR: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;", "fn main() -> std::process::ExitCode {", "kiln::entry::main()", "}"]);
+    }
+
+    #[test]
+    fn supervise_accepts_global_log_file_before_separator() -> anyhow::Result<()> {
+        let cli = super::Cli::try_parse_from([
+            "kiln",
+            "supervise",
+            "--exe",
+            "/usr/local/bin/kiln",
+            "--log-file",
+            "/var/lib/kiln/kiln.log",
+            "--",
+            "agent",
+            "--name",
+            "mac",
+        ])?;
+        assert_eq!(cli.log_file, Some(std::path::PathBuf::from("/var/lib/kiln/kiln.log")));
+        let super::Cmd::Supervise { exe, args, .. } = cli.cmd else { anyhow::bail!("not supervise") };
+        assert_eq!(exe, Some(std::path::PathBuf::from("/usr/local/bin/kiln")));
+        assert_eq!(args, ["agent", "--name", "mac"]);
+        Ok(())
+    }
+
+    #[test]
+    fn resolve_log_dest_suppresses_child_file_when_piped_and_ignores_empty_cli_path() {
+        let cfg = crate::config::Logging { file: Some("/var/log/kiln/kiln.log".into()), ..crate::config::Logging::default() };
+        // Supervised child with KILN_LOG_PIPED=1 suppresses `[logging] file` from TOML.
+        assert!(super::resolve_log_dest(true, true, None, &cfg).is_none());
+        assert!(super::resolve_log_dest(true, true, Some(std::path::Path::new("")), &cfg).is_none());
+        // Explicit `--log-file` inside a supervised terminal/sub-invocation is still honored.
+        let explicit = super::resolve_log_dest(true, true, Some(std::path::Path::new("/tmp/dev.log")), &cfg);
+        assert_eq!(explicit.map(|(p, _)| p), Some(std::path::PathBuf::from("/tmp/dev.log")));
+        // Empty CLI path falls back cleanly to configured file path when not piped (and returns None if neither is set).
+        let got = super::resolve_log_dest(true, false, Some(std::path::Path::new("")), &cfg);
+        assert_eq!(got.map(|(p, _)| p), Some(std::path::PathBuf::from("/var/log/kiln/kiln.log")));
+        assert!(super::resolve_log_dest(true, false, Some(std::path::Path::new("")), &crate::config::Logging::default()).is_none());
     }
 }

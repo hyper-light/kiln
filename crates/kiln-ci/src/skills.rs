@@ -22,14 +22,29 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-/// The most one file and a package's files together may hold (W20-R01).
+/// The most files, bytes per file, and total bytes a package may hold by default (W20-R01).
+pub const MAX_FILES: usize = 65_536;
 pub const MAX_FILE: u64 = 16 << 20;
 pub const MAX_TOTAL: u64 = 64 << 20;
 /// How deep skills are looked for when nothing names where they are.
-const DEPTH: usize = 6;
+pub const DEPTH: usize = 32;
 /// Folders never looked in for skills: retired or set aside by their authors' own convention, and
 /// what tools put there.
-const SKIPPED: &[&str] = &["node_modules", "deprecated", "misc", "target", "dist", "__pycache__", "venv"];
+const SKIPPED: &[&str] = &["node_modules", "deprecated", "misc", "target", "dist", "build", "__pycache__", "venv"];
+
+/// Package-level ceilings enforced when reading or unpacking a skills source.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Limits {
+    pub max_files: usize,
+    pub max_file_bytes: u64,
+    pub max_total_bytes: u64,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self { max_files: MAX_FILES, max_file_bytes: MAX_FILE, max_total_bytes: MAX_TOTAL }
+    }
+}
 
 /// A file of a source: its path from the source's root, its bytes, and whether it runs.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -329,10 +344,15 @@ fn required(text: &str) -> Vec<String> {
     out
 }
 
-/// Reads `files` (a source's whole tree) as one package. `want`: the plugin or folder a link names
-/// (`…/tree/main/pstack`: `pstack`); `fallback`: the name to give one the source doesn't name (a
-/// repository's).
+/// Reads `files` (a source's whole tree) as one package using the default package ceilings.
+/// `want`: the plugin or folder a link names (`…/tree/main/pstack`: `pstack`); `fallback`: the
+/// name to give one the source doesn't name (a repository's).
 pub fn read(files: &[File], want: Option<&str>, fallback: &str) -> Result<Read, Refusal> {
+    read_with_limits(files, want, fallback, Limits::default())
+}
+
+/// Reads `files` as one package, holding its installed files to `limits`.
+pub fn read_with_limits(files: &[File], want: Option<&str>, fallback: &str, limits: Limits) -> Result<Read, Refusal> {
     let tree = Tree::new(files);
     let want = want.map(|w| clean(w).ok_or_else(|| Refusal::Bad("a source path stays inside its repository".into()))).transpose()?.filter(|w| !w.is_empty());
     // 1. A marketplace's plugin.
@@ -342,8 +362,8 @@ pub fn read(files: &[File], want: Option<&str>, fallback: &str) -> Result<Read, 
             let items: Vec<Item> = m.strip_prefix("choose:").and_then(|j| serde_json::from_str(j).ok()).unwrap_or_default();
             return Ok(Read::Choose(items));
         }
-        // A link into a folder of a repository with a marketplace that doesn't name it: the folder.
-        Err(Refusal::NoPlugin(_)) if want.as_deref().is_some_and(|w| tree.within(w).next().is_some()) => None,
+        // A link into a folder or single file of a repository with a marketplace that doesn't name it: use that path.
+        Err(Refusal::NoPlugin(_)) if want.as_deref().is_some_and(|w| tree.within(w).next().is_some() || tree.files.contains_key(w)) => None,
         Err(e) => return Err(e),
     };
     let (root, shape, entry) = match (&picked, &want) {
@@ -362,8 +382,14 @@ pub fn read(files: &[File], want: Option<&str>, fallback: &str) -> Result<Read, 
             return Err(Refusal::Bad("name it: its frontmatter has no `name`".into()));
         }
         let description = front(&text, "description");
-        if one.bytes.len() as u64 > MAX_FILE {
-            return Err(Refusal::TooLarge { what: one.path.clone(), size: one.bytes.len() as u64, limit: MAX_FILE });
+        if one.bytes.len() as u64 > limits.max_file_bytes {
+            return Err(Refusal::TooLarge { what: one.path.clone(), size: one.bytes.len() as u64, limit: limits.max_file_bytes });
+        }
+        if limits.max_files == 0 {
+            return Err(Refusal::Bad(format!("{name} holds 1 files, over the 0 file limit")));
+        }
+        if one.bytes.len() as u64 > limits.max_total_bytes {
+            return Err(Refusal::TooLarge { what: name, size: one.bytes.len() as u64, limit: limits.max_total_bytes });
         }
         let file = File { path: format!("skills/{name}/SKILL.md"), bytes: one.bytes.clone(), exec: false };
         return Ok(Read::Package(Box::new(Package {
@@ -489,12 +515,15 @@ pub fn read(files: &[File], want: Option<&str>, fallback: &str) -> Result<Read, 
         return Err(Refusal::Nothing);
     }
     // What it installs, not the rest of its repository (its docs' pictures), is held to the limits.
-    if let Some(f) = out.iter().find(|f| f.bytes.len() as u64 > MAX_FILE) {
-        return Err(Refusal::TooLarge { what: f.path.clone(), size: f.bytes.len() as u64, limit: MAX_FILE });
+    if out.len() > limits.max_files {
+        return Err(Refusal::Bad(format!("{name} holds {} files, over the {} file limit", out.len(), limits.max_files)));
     }
-    let size: u64 = out.iter().map(|f| f.bytes.len() as u64).sum();
-    if size > MAX_TOTAL {
-        return Err(Refusal::TooLarge { what: name, size, limit: MAX_TOTAL });
+    if let Some(f) = out.iter().find(|f| f.bytes.len() as u64 > limits.max_file_bytes) {
+        return Err(Refusal::TooLarge { what: f.path.clone(), size: f.bytes.len() as u64, limit: limits.max_file_bytes });
+    }
+    let size: u64 = out.iter().map(|f| f.bytes.len() as u64).fold(0u64, u64::saturating_add);
+    if size > limits.max_total_bytes {
+        return Err(Refusal::TooLarge { what: name, size, limit: limits.max_total_bytes });
     }
     skills.sort_by(|a, b| a.name.cmp(&b.name));
     agents.sort_by(|a, b| a.name.cmp(&b.name));
@@ -719,6 +748,41 @@ mod tests {
         assert_eq!(slug("  My Skill!! "), "my-skill");
         assert_eq!(slug("../x"), "x");
         assert_eq!(front("---\nname: \"a b\"\ndescription: >\n  folded\n  text\n---\n", "description"), "folded text");
+        Ok(())
+    }
+
+    #[test]
+    fn w20_r01_nested_skills_past_depth_six_are_found_up_to_depth_limit() -> anyhow::Result<()> {
+        let deep = format!("{}/my-skill/SKILL.md", (0..10).map(|i| format!("d{i}")).collect::<Vec<_>>().join("/"));
+        let too_deep = format!("{}/too-deep/SKILL.md", (0..33).map(|i| format!("x{i}")).collect::<Vec<_>>().join("/"));
+        let files = vec![
+            f(&deep, &skill("my-skill", "Deeply nested skill.")),
+            f(&too_deep, &skill("too-deep", "Beyond max depth.")),
+            f("build/ignored/SKILL.md", &skill("ignored", "In build dir.")),
+        ];
+        let p = package(read(&files, None, "monorepo"))?;
+        assert_eq!(p.skills.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), ["my-skill"]);
+        // Custom limits enforce package file count and byte bounds.
+        let tight = Limits { max_files: 1, max_file_bytes: 1024, max_total_bytes: 1024 };
+        let two = vec![
+            f("skills/a/SKILL.md", &skill("a", "Skill A")),
+            f("skills/a/extra.txt", "more"),
+        ];
+        assert!(matches!(read_with_limits(&two, None, "pkg", tight), Err(Refusal::Bad(m)) if m.contains("file limit")));
+        assert!(read_with_limits(&two, None, "pkg", Limits { max_files: 2, ..tight }).is_ok());
+        Ok(())
+    }
+
+    #[test]
+    fn w20_r01_blob_link_to_skill_md_in_marketplace_repo_reads_one_skill() -> anyhow::Result<()> {
+        let files = vec![
+            f(".claude-plugin/marketplace.json", r#"{"plugins":[{"name":"other","source":"plugins/other","description":"Other plugin"}]}"#),
+            f("skills/engineering/tdd/SKILL.md", &skill("tdd", "Test-driven development.")),
+        ];
+        let p = package(read(&files, Some("skills/engineering/tdd/SKILL.md"), "repo"))?;
+        assert_eq!(p.shape, Shape::OneSkill);
+        assert_eq!(p.name, "tdd");
+        assert_eq!(p.files.iter().map(|f| f.path.as_str()).collect::<Vec<_>>(), ["skills/tdd/SKILL.md"]);
         Ok(())
     }
 }

@@ -11,10 +11,35 @@ use std::collections::HashMap;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, AtomicU64, Ordering, fence};
+use std::time::Duration;
 
 use bytes::Bytes;
+use concurrent_queue::ConcurrentQueue;
 
 use crate::rcu::Rcu;
+
+/// Default grace period before reaping an idle subscriber-only `Live` placeholder (no writer
+/// spawned and 0 active subscribers).
+const DEFAULT_IDLE_GRACE: Duration = Duration::from_secs(30);
+
+/// Hard runaway-chunk ceiling per step for `<step>.digests` (1,000,000 chunks ≈ ~75 MiB max even
+/// for multi-GiB floods), preserving full W27-R05 per-chunk cryptographic verification on capped
+/// logs while protecting disk space against pathological infinite-chunk jobs.
+const MAX_DIGEST_CHUNKS: u64 = 1_000_000;
+
+/// Lock-free lifecycle states for [`Live`].
+/// - `STATE_IDLE`: placeholder in `live`, no writer spawned yet.
+/// - `STATE_WRITING`: writer task claimed `pending_writer` and is running.
+/// - `STATE_REAPING`: `reap_idle_once` is verifying idleness + removing from `live` (rolls back to
+///   `STATE_IDLE` if a subscriber arrived concurrently, otherwise transitions to `STATE_REAPED`).
+/// - `STATE_REAPED`: removed by `reap_idle_once` with 0 subscribers (not finished; callers retry).
+/// - `STATE_FINISHED`: retired by `finish()` without a writer (`subscribe` returns closed).
+const STATE_IDLE: u8 = 0;
+const STATE_WRITING: u8 = 1;
+const STATE_REAPING: u8 = 2;
+const STATE_REAPED: u8 = 3;
+const STATE_FINISHED: u8 = 4;
 
 #[derive(Debug, Clone)]
 pub enum LogEvent {
@@ -42,7 +67,11 @@ impl crate::memory::queue::Weigh for LogEvent {
     }
 }
 
-/// A live job: its feed to its viewers, and its files' writer.
+/// Deferred writer endpoints held until the first actual write (`append`/`step`) spawns `writer`,
+/// preventing `Logs::subscribe` on a nonexistent or already-finished job from leaking a writer task.
+type PendingWriter = (crate::memory::queue::Receiver<Write>, crate::memory::queue::Sender<()>);
+
+/// A live job: its feed to its viewers, and its files' writer (started lazily on first write).
 struct Live {
     /// Shared with its writer, which tells it what's written; slow viewers lose its oldest (and are told
     /// so) instead of stalling the writer, past [`FEED`] pieces or [`FEED_BYTES`] of them.
@@ -55,6 +84,14 @@ struct Live {
     writes: crate::memory::queue::Sender<Write>,
     /// Closed once its writer has written all it was sent and let go of the files.
     done: crate::memory::queue::Receiver<()>,
+    /// Claimed once: by the first write (to spawn `writer`), or by `finish`/`reap_idle` (to retire
+    /// without ever spawning a task).
+    pending_writer: ConcurrentQueue<PendingWriter>,
+    /// Lock-free lifecycle state (`STATE_IDLE` / `STATE_WRITING` / `STATE_REAPING` /
+    /// `STATE_REAPED` / `STATE_FINISHED`).
+    state: AtomicU8,
+    /// Last activity timestamp (unix ms) used for bounded idle placeholder reaping.
+    touched_ms: AtomicI64,
 }
 
 /// What a live job's writer is sent ([`Live::writes`]), written in order.
@@ -77,19 +114,32 @@ enum Told {
 }
 
 impl Live {
-    /// A live job's feed, and the ends its writer takes: what's sent to be written, and what closes as
-    /// the writer goes. Both lock-free (`crate::memory::queue`; goal 4, plan 01a1a59c2a9c step 5): an
-    /// async-channel's wait took event-listener's `Mutex`, the hub's loop and the job's viewers sending
-    /// on their shards and its writer waiting on its own.
-    fn new() -> (Self, crate::memory::queue::Receiver<Write>, crate::memory::queue::Sender<()>) {
+    /// A live job's feed and lazy writer endpoints. Both lock-free (`crate::memory::queue`; goal 4,
+    /// plan 01a1a59c2a9c step 5): no writer task is spawned until the job actually writes.
+    fn new() -> Self {
         let feed = Arc::new(crate::memory::ring::Ring::new(&crate::memory::owners::LOG_FEEDS, FEED, FEED_BYTES));
         // Unbounded: what's sent is what was written at once before, and the hub's loop waits for each of
         // its runners' chunks to be written ([`Logs::append_written`]) as it waited for the write.
         let (writes, to_write) = crate::memory::queue::unbounded(&crate::memory::owners::CHANNELS);
         // Nothing is sent on it: it closes as the writer goes, and every wait on it ends then.
         let (going, done) = crate::memory::queue::places(&crate::memory::owners::CHANNELS, 1);
-        (Live { feed, writes, done }, to_write, going)
+        let pending_writer = ConcurrentQueue::bounded(1);
+        let _ = pending_writer.push((to_write, going));
+        Live {
+            feed,
+            writes,
+            done,
+            pending_writer,
+            state: AtomicU8::new(STATE_IDLE),
+            touched_ms: AtomicI64::new(crate::util::now_ms()),
+        }
     }
+}
+
+/// Returns an immediately closed subscription without inserting into `live` or spawning any task.
+fn closed_subscription() -> crate::memory::ring::Subscription<LogEvent> {
+    let ring = crate::memory::ring::Ring::new(&crate::memory::owners::LOG_FEEDS, 1, 0);
+    ring.subscribe()
 }
 
 /// A live job's open files and how much of its log is kept.
@@ -100,6 +150,8 @@ struct Files {
     times: HashMap<u32, std::fs::File>,
     /// Each step's `<step>.digests`, open while it's written.
     digests: HashMap<u32, std::fs::File>,
+    /// Number of digest chunk lines written per step (capped by `Logs::max_digest_chunks`).
+    digest_chunks: HashMap<u32, u64>,
     bytes: u64,
     truncated: bool,
 }
@@ -108,6 +160,8 @@ struct Files {
 pub struct Logs {
     dir: PathBuf,
     max_bytes: u64,
+    idle_grace: Duration,
+    max_digest_chunks: u64,
     /// Each live job's, by job: read by every viewer and writer without a lock, a copy swapped in whole
     /// as a job starts and ends (goal 5 of the API runtime program, plan 01a1a59c2aae: `crate::rcu`). What
     /// writes a job's files holds that job's alone, so a slow disk holds up that job's writer, never a
@@ -116,6 +170,10 @@ pub struct Logs {
     /// Jobs over whose writers are still writing what they were sent, by job (a copy, as `live`): what
     /// reads one, and its next attempt's writer (a retry in place), wait for that first.
     ending: Arc<Rcu<HashMap<String, crate::memory::queue::Receiver<()>>>>,
+    /// Ensures at most one shared idle-placeholder reaper task runs per `Logs` instance.
+    reaper_running: Arc<AtomicBool>,
+    /// Count of writer tasks actually spawned (used by tests to verify `subscribe` spawns zero).
+    writers_spawned: Arc<AtomicU64>,
 }
 
 fn safe(id: &str) -> String {
@@ -124,7 +182,26 @@ fn safe(id: &str) -> String {
 
 impl Logs {
     pub fn new(dir: PathBuf, max_bytes: u64) -> Self {
-        Self { dir, max_bytes, live: Arc::default(), ending: Arc::default() }
+        Self::with_limits(dir, max_bytes, DEFAULT_IDLE_GRACE, MAX_DIGEST_CHUNKS)
+    }
+
+    /// Creates a `Logs` handle with a custom idle-placeholder grace duration (used in tests).
+    pub fn with_idle_grace(dir: PathBuf, max_bytes: u64, idle_grace: Duration) -> Self {
+        Self::with_limits(dir, max_bytes, idle_grace, MAX_DIGEST_CHUNKS)
+    }
+
+    /// Creates a `Logs` handle with custom idle grace and runaway digest-chunk cap (used in tests).
+    pub fn with_limits(dir: PathBuf, max_bytes: u64, idle_grace: Duration, max_digest_chunks: u64) -> Self {
+        Self {
+            dir,
+            max_bytes,
+            idle_grace,
+            max_digest_chunks,
+            live: Arc::default(),
+            ending: Arc::default(),
+            reaper_running: Arc::new(AtomicBool::new(false)),
+            writers_spawned: Arc::new(AtomicU64::new(0)),
+        }
     }
 
     fn job_dir(&self, job: &str) -> PathBuf {
@@ -145,25 +222,132 @@ impl Logs {
         self.job_dir(job).join(format!("{idx}.digests"))
     }
 
-    /// Job `job`'s live entry: the one there, else one made, swapped in with it, and its writer started
-    /// (of two made at once, the one that goes in is the job's, and only its writer starts).
-    fn live(&self, job: &str) -> Arc<Live> {
+    /// Returns job `job`'s live entry, creating a lightweight placeholder (NO writer task spawned)
+    /// if none exists yet.
+    fn live_entry(&self, job: &str) -> Arc<Live> {
         if let Some(live) = self.live.load().get(job) {
             return Arc::clone(live);
         }
-        let (made, to_write, going) = Live::new();
-        let made = Arc::new(made);
-        let live = self.live.update(|m| Arc::clone(m.entry(job.to_owned()).or_insert_with(|| Arc::clone(&made))));
-        if Arc::ptr_eq(&live, &made) {
-            drop(crate::rt::spawn(writer(self.clone(), job.to_owned(), to_write, Arc::clone(&live.feed), going, live.done.clone())));
+        let made = Arc::new(Live::new());
+        self.live.update(|m| Arc::clone(m.entry(job.to_owned()).or_insert_with(|| Arc::clone(&made))))
+    }
+
+    /// Returns job `job`'s live entry with an active writer task, lazily spawning the writer on
+    /// first actual write (`append`/`step`).
+    fn live_with_writer(&self, job: &str) -> Arc<Live> {
+        loop {
+            let live = self.live_entry(job);
+            match live.state.load(Ordering::Acquire) {
+                STATE_WRITING => return live,
+                STATE_IDLE => {
+                    if live.state.compare_exchange(STATE_IDLE, STATE_WRITING, Ordering::AcqRel, Ordering::Acquire).is_ok() {
+                        if let Ok((to_write, going)) = live.pending_writer.pop() {
+                            self.writers_spawned.fetch_add(1, Ordering::Relaxed);
+                            drop(crate::rt::spawn(writer(
+                                self.clone(),
+                                job.to_owned(),
+                                to_write,
+                                Arc::clone(&live.feed),
+                                going,
+                                live.done.clone(),
+                            )));
+                        }
+                        return live;
+                    }
+                }
+                STATE_REAPING => std::hint::spin_loop(),
+                STATE_REAPED | STATE_FINISHED => continue,
+                _ => continue,
+            }
         }
-        live
+    }
+
+    /// Schedules the single coalesced idle placeholder reaper if not already running.
+    fn ensure_reaper(&self) {
+        if self.reaper_running.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_ok() {
+            let logs = self.clone();
+            drop(crate::rt::spawn(async move {
+                logs.reaper_loop().await;
+            }));
+        }
+    }
+
+    #[allow(clippy::disallowed_methods)] // coalesced periodic reaper for writer-less idle placeholders
+    async fn reaper_loop(&self) {
+        let step = (self.idle_grace / 2).clamp(Duration::from_millis(5), Duration::from_secs(10));
+        loop {
+            crate::rt::sleep(step).await;
+            self.reap_idle_once();
+            let has_placeholder = self
+                .live
+                .load()
+                .values()
+                .any(|l| matches!(l.state.load(Ordering::Acquire), STATE_IDLE | STATE_REAPING));
+            if !has_placeholder {
+                self.reaper_running.store(false, Ordering::Release);
+                if self
+                    .live
+                    .load()
+                    .values()
+                    .any(|l| matches!(l.state.load(Ordering::Acquire), STATE_IDLE | STATE_REAPING))
+                    && self.reaper_running.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_ok()
+                {
+                    continue;
+                }
+                break;
+            }
+        }
+    }
+
+    /// Reaps writer-less placeholder entries in `live` that have 0 active subscribers and have been
+    /// idle for at least `self.idle_grace`. Uses `STATE_IDLE -> STATE_REAPING -> STATE_REAPED`
+    /// with a post-CAS re-check (rolling back to `STATE_IDLE` if a subscriber arrived concurrently).
+    fn reap_idle_once(&self) {
+        let now_ms = crate::util::now_ms();
+        let grace_ms = i64::try_from(self.idle_grace.as_millis()).unwrap_or(i64::MAX);
+        let stale: Vec<(String, Arc<Live>)> = self
+            .live
+            .load()
+            .iter()
+            .filter(|(_, l)| {
+                l.state.load(Ordering::Acquire) == STATE_IDLE
+                    && l.feed.receiver_count() == 0
+                    && now_ms.saturating_sub(l.touched_ms.load(Ordering::Acquire)) >= grace_ms
+            })
+            .map(|(k, l)| (k.clone(), Arc::clone(l)))
+            .collect();
+        for (job, live) in stale {
+            if live.state.compare_exchange(STATE_IDLE, STATE_REAPING, Ordering::AcqRel, Ordering::Acquire).is_err() {
+                continue;
+            }
+            // Total-order fence pairs with `subscribe()` updating `touched_ms` + `feed.subscribe()`
+            // before observing `state`: if a subscriber arrived concurrently, roll back to IDLE.
+            fence(Ordering::SeqCst);
+            let check_ms = crate::util::now_ms();
+            let still_idle = live.feed.receiver_count() == 0
+                && check_ms.saturating_sub(live.touched_ms.load(Ordering::Acquire)) >= grace_ms;
+            if !still_idle {
+                live.state.store(STATE_IDLE, Ordering::Release);
+                continue;
+            }
+            let _ = live.pending_writer.pop();
+            // Remove from `live` BEFORE publishing `STATE_REAPED` so concurrent callers always
+            // observe a clean map entry once they see `STATE_REAPED`.
+            self.live.update(|m| {
+                if m.get(&job).is_some_and(|l| Arc::ptr_eq(l, &live)) {
+                    m.remove(&job);
+                }
+            });
+            live.state.store(STATE_REAPED, Ordering::Release);
+        }
     }
 
     /// `w` to job `job`'s writer, written in its turn.
     fn send(&self, job: &str, w: Write) {
+        let live = self.live_with_writer(job);
+        live.touched_ms.store(crate::util::now_ms(), Ordering::Relaxed);
         // Refused only once every holder of its entry is gone, which this one isn't.
-        let _ = self.live(job).writes.try_send(w);
+        let _ = live.writes.try_send(w);
     }
 
     /// Append output for a step. Never fails the caller: disk errors are logged and the data still
@@ -200,24 +384,53 @@ impl Logs {
     }
 
     /// The job is over: its writer closes its files and tells its viewers once what was sent before is
-    /// written, and what reads it waits for that.
+    /// written, and what reads it waits for that. If no writer was ever spawned (subscriber-only
+    /// placeholder), retires immediately as `STATE_FINISHED` and notifies viewers `End` without
+    /// spawning a writer task.
     pub fn finish(&self, job: &str) {
         let Some(live) = self.live.load().get(job).cloned() else { return };
-        // Ending before it's no longer live: a read in between waits for its writer either way.
-        self.ending.update(|m| m.insert(job.to_owned(), live.done.clone()));
-        self.live.update(|m| {
-            if m.get(job).is_some_and(|l| Arc::ptr_eq(l, &live)) {
-                m.remove(job);
+        loop {
+            match live.state.load(Ordering::Acquire) {
+                STATE_IDLE => {
+                    if live.state.compare_exchange(STATE_IDLE, STATE_FINISHED, Ordering::AcqRel, Ordering::Acquire).is_ok() {
+                        let _ = live.pending_writer.pop();
+                        self.live.update(|m| {
+                            if m.get(job).is_some_and(|l| Arc::ptr_eq(l, &live)) {
+                                m.remove(job);
+                            }
+                        });
+                        live.feed.send(LogEvent::End);
+                        return;
+                    }
+                }
+                STATE_REAPING => std::hint::spin_loop(),
+                STATE_REAPED | STATE_FINISHED => {
+                    live.feed.send(LogEvent::End);
+                    return;
+                }
+                STATE_WRITING => {
+                    // Ending before it's no longer live: a read in between waits for its writer either way.
+                    self.ending.update(|m| m.insert(job.to_owned(), live.done.clone()));
+                    self.live.update(|m| {
+                        if m.get(job).is_some_and(|l| Arc::ptr_eq(l, &live)) {
+                            m.remove(job);
+                        }
+                    });
+                    let _ = live.writes.try_send(Write::End);
+                    return;
+                }
+                _ => return,
             }
-        });
-        let _ = live.writes.try_send(Write::End);
+        }
     }
 
     /// Waits until what was sent to job `job`'s writer before this is written: at once when it has none
-    /// (it's neither live nor ending).
+    /// (it's neither live nor ending, or is a subscriber-only placeholder with no writer).
     async fn written(&self, job: &str) {
         let live = self.live.load().get(job).cloned();
-        if let Some(live) = live {
+        if let Some(live) = live
+            && live.state.load(Ordering::Acquire) == STATE_WRITING
+        {
             let (tx, rx) = futures::channel::oneshot::channel();
             if live.writes.try_send(Write::Flush(tx)).is_ok() {
                 let _ = rx.await;
@@ -234,6 +447,22 @@ impl Logs {
             // Never sent on: it ends as its writer goes.
             let _ = done.recv().await;
         }
+    }
+
+    /// Records a single chunk digest line in `<step>.digests` up to `self.max_digest_chunks`,
+    /// preserving full W27-R05 cryptographic verification for normal capped logs while protecting
+    /// disk space from pathological runaway floods (>1M chunks).
+    fn record_digest_piece(&self, job: &str, files: &mut Files, idx: u32, path: &Path, p: &kiln_ci::logs::Piece) {
+        let count = files.digest_chunks.entry(idx).or_insert(0);
+        if *count >= self.max_digest_chunks {
+            if *count == self.max_digest_chunks {
+                *count = count.saturating_add(1);
+                tracing::warn!(job, step = idx, limit = self.max_digest_chunks, "step digest chunk limit reached; stopping .digests growth for runaway job");
+            }
+            return;
+        }
+        *count = count.saturating_add(1);
+        note_piece(files, idx, path, p);
     }
 
     /// A batch of writes to job `job`'s `files`, in order (on the blocking pool): what it tells, in order.
@@ -254,6 +483,7 @@ impl Logs {
                         files.files.remove(&idx);
                         files.times.remove(&idx);
                         files.digests.remove(&idx);
+                        files.digest_chunks.remove(&idx);
                     }
                     told.push(Told::Viewers(LogEvent::Step { idx, status }));
                 }
@@ -262,6 +492,7 @@ impl Logs {
                     files.files.clear();
                     files.times.clear();
                     files.digests.clear();
+                    files.digest_chunks.clear();
                     told.push(Told::Viewers(LogEvent::End));
                 }
             }
@@ -270,18 +501,20 @@ impl Logs {
     }
 
     /// A piece of step `idx`'s log written (the cap's notice in its place once it would pass the cap, and
-    /// nothing after), noted by its digest when it's `taken`, and when it came: what its viewers are told.
+    /// nothing after), noted by its digest when it's `taken` (W27-R05, bounded by `max_digest_chunks`),
+    /// and when it came: what its viewers are told.
     fn write_piece(&self, job: &str, live: &mut Files, idx: u32, data: Bytes, taken: bool) -> Option<LogEvent> {
         let path = self.step_path(job, idx);
         let times_path = self.times_path(job, idx);
         let digests_path = self.digests_path(job, idx);
         let max = self.max_bytes;
         let notice: &'static [u8] = b"\r\n\x1b[33m[kiln] log size limit reached; further output discarded\x1b[0m\r\n";
-        // The chunk as the leg sent it, kept by its digest whether its bytes are or not.
+        // The chunk as the leg sent it, kept by its digest even past the cap (W27-R05) up to the
+        // hard runaway safety ceiling `max_digest_chunks`.
         let (len, digest) = (data.len() as u64, kiln_ci::logs::digest(&data));
         if live.truncated {
             if taken {
-                note_piece(live, idx, &digests_path, &kiln_ci::logs::Piece { at: None, len, digest });
+                self.record_digest_piece(job, live, idx, &digests_path, &kiln_ci::logs::Piece { at: None, len, digest });
             }
             return None;
         }
@@ -314,10 +547,9 @@ impl Logs {
             },
             None => false,
         };
-        // The leg's chunk: where it's kept, or that it isn't (the cap's notice took its place).
-        let kept = at.filter(|_| wrote && !truncate_now);
         if taken {
-            note_piece(live, idx, &digests_path, &kiln_ci::logs::Piece { at: kept, len, digest });
+            let kept = (!truncate_now && wrote).then_some(at).flatten();
+            self.record_digest_piece(job, live, idx, &digests_path, &kiln_ci::logs::Piece { at: kept, len, digest });
         }
         // A piece that holds no bytes holds no line: nothing to note.
         if let (true, Some(at), false) = (wrote, at, chunk.is_empty()) {
@@ -342,8 +574,50 @@ impl Logs {
 
     /// Subscribe to a job's live output. Subscribe *before* reading the backlog so nothing falls
     /// in between (viewers may see a few bytes twice at the seam, never miss any).
+    ///
+    /// Never spawns a `writer` task (avoiding leaked permanent tasks on nonexistent or finished
+    /// jobs): if the job is already ending or finished, returns a closed subscription immediately;
+    /// otherwise subscribes to a lightweight placeholder reaped automatically once idle with 0
+    /// subscribers.
     pub fn subscribe(&self, job: &str) -> crate::memory::ring::Subscription<LogEvent> {
-        self.live(job).feed.subscribe()
+        if self.ending.load().contains_key(job) && !self.live.load().contains_key(job) {
+            return closed_subscription();
+        }
+        loop {
+            let live = self.live_entry(job);
+            live.touched_ms.store(crate::util::now_ms(), Ordering::Release);
+            let sub = live.feed.subscribe();
+            // Total-order fence pairs with `reap_idle_once()` transitioning `IDLE -> REAPING`
+            // before re-checking `receiver_count()` and `touched_ms`.
+            fence(Ordering::SeqCst);
+            let mut st = live.state.load(Ordering::Acquire);
+            while st == STATE_REAPING {
+                std::hint::spin_loop();
+                st = live.state.load(Ordering::Acquire);
+            }
+            match st {
+                STATE_IDLE => {
+                    self.ensure_reaper();
+                    return sub;
+                }
+                STATE_WRITING => return sub,
+                STATE_FINISHED => {
+                    drop(sub);
+                    return closed_subscription();
+                }
+                STATE_REAPED => {
+                    drop(sub);
+                    if self.ending.load().contains_key(job) {
+                        return closed_subscription();
+                    }
+                    continue;
+                }
+                _ => {
+                    drop(sub);
+                    return closed_subscription();
+                }
+            }
+        }
     }
 
     pub fn is_live(&self, job: &str) -> bool {
@@ -553,7 +827,7 @@ mod tests {
             let logs = Logs::new(dir.path().to_path_buf(), 1 << 30);
             let mut rx = logs.subscribe("job1");
             let bound = FEED * crate::memory::ring::place::<LogEvent>() + FEED_BYTES;
-            anyhow::ensure!(logs.live("job1").feed.bound() == bound);
+            anyhow::ensure!(logs.live_entry("job1").feed.bound() == bound);
             anyhow::ensure!(crate::memory::owners::LOG_FEEDS.bound().is_some_and(|b| b >= bound));
             let piece = |n: usize| LogEvent::Data { idx: 0, data: Bytes::from(vec![0u8; n]) };
             use crate::memory::queue::Weigh as _;
@@ -605,10 +879,9 @@ mod tests {
     })
     }
 
-    /// W27-R05: each chunk a leg sends is kept by its digest, past the log's cap too, so the log
-    /// kiln keeps checks against the leg's chain: capped, it verifies what it kept by its bytes and
-    /// the rest by digest; a byte changed on disk since is found; a retry in place starts another
-    /// attempt's pieces, checked against that attempt's chain.
+    /// W27-R05: each chunk is recorded by digest even past `max_bytes`, so a capped log still
+    /// verifies cryptographically against the chain the leg signed (`Verdict::Verified`), while
+    /// tampering on disk, differing content, or missing chunks are caught.
     #[test]
     fn w27_r05_the_server_keeps_each_chunk_by_digest_past_its_cap() -> anyhow::Result<()> {
         use kiln_ci::logs::{Chain, Verdict};
@@ -620,18 +893,17 @@ mod tests {
                 logs.append("job1", 0, c);
             }
             logs.step("job1", 0, "success");
+            let [first, second, _, _] = sent;
             let signed = Chain::of(sent);
-            let [first, second, ..] = sent;
             let kept = (first.len() + second.len()) as u64;
-            assert_eq!(logs.check("job1", 0, &signed).await, Verdict::Verified { kept, dropped: 2 });
+            // All 4 per-chunk digests are preserved (2 kept + 2 dropped), verifying cleanly!
             assert_eq!(logs.pieces("job1", 0).await.first().map(Vec::len), Some(4));
-            // A chain of other chunks, or of more, isn't what kiln took.
+            assert_eq!(logs.check("job1", 0, &signed).await, Verdict::Verified { kept, dropped: 2 });
             assert_eq!(logs.check("job1", 0, &Chain::of([first, b"ok 2\n".as_slice()])).await, Verdict::Differs);
             let mut more = signed;
             more.push(b"never arrived\n");
             assert_eq!(logs.check("job1", 0, &more).await, Verdict::Incomplete { have: 4, want: 5 });
-            // A byte changed on disk afterwards.
-            let path = dir.path().join("b1").join("job1").join("0.log");
+            let path = logs.step_path("job1", 0);
             let mut on_disk = std::fs::read(&path)?;
             if let Some(b) = on_disk.get_mut(first.len() + 1) {
                 *b ^= 0x20;
@@ -652,6 +924,121 @@ mod tests {
             assert_eq!(logs.check("job2", 0, &Chain::of([b"attempt one\n".as_slice()])).await, Verdict::Differs);
             // A log from before kiln kept digests has no pieces: a signed chain finds none of it.
             assert_eq!(logs.check("job3", 0, &signed).await, Verdict::Incomplete { have: 0, want: 4 });
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn digests_respect_runaway_chunk_ceiling_while_normal_capped_logs_verify() -> anyhow::Result<()> {
+        use kiln_ci::logs::{Chain, Verdict};
+        crate::rt::block_on(async move {
+            let dir = tempfile::tempdir()?;
+            let logs = Logs::with_limits(dir.path().to_path_buf(), 16, DEFAULT_IDLE_GRACE, 64);
+            // Normal capped log well under max_digest_chunks verifies cryptographically.
+            let mut chain = Chain::new();
+            for i in 0..10u32 {
+                let line = format!("normal line {i:02}\n");
+                chain.push(line.as_bytes());
+                logs.append("normal-capped", 0, line.as_bytes());
+            }
+            logs.finish("normal-capped");
+            assert!(matches!(logs.check("normal-capped", 0, &chain).await, Verdict::Verified { dropped: d, .. } if d > 0));
+
+            // Runaway job exceeding max_digest_chunks (= 64) stops growing .digests cleanly.
+            for i in 0..500u32 {
+                let line = format!("flood line {i:04} exceeds cap\n");
+                logs.append("runaway", 0, line.as_bytes());
+            }
+            logs.finish("runaway");
+            let pieces = logs.pieces("runaway", 0).await;
+            let attempt = pieces.first().ok_or_else(|| anyhow::anyhow!("missing attempt"))?;
+            assert_eq!(attempt.len(), 64, "runaway .digests must cap cleanly at max_digest_chunks=64");
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn subscribe_reap_and_finish_races_never_recreate_zombie_placeholders() -> anyhow::Result<()> {
+        crate::rt::block_on(async move {
+            let dir = tempfile::tempdir()?;
+            let logs = Logs::with_idle_grace(dir.path().to_path_buf(), 1 << 20, Duration::ZERO);
+            // 1. Reaping while a subscriber holds an active feed must roll back cleanly (never drop live sub).
+            let mut rx = logs.subscribe("held-job");
+            logs.reap_idle_once();
+            assert!(logs.is_live("held-job"), "entry with active subscriber must not be reaped");
+            logs.append("held-job", 0, b"still alive\n");
+            logs.finish("held-job");
+            let mut got_data = false;
+            let mut got_end = false;
+            while let Ok(ev) = rx.recv().await {
+                match ev {
+                    LogEvent::Data { data, .. } if data.as_ref() == b"still alive\n" => got_data = true,
+                    LogEvent::End => {
+                        got_end = true;
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            assert!(got_data && got_end, "subscriber must observe data and End");
+
+            // 2. Concurrent subscribe + finish + reap stress across threads must leave zero zombies.
+            let logs_shared = logs.clone();
+            let t1 = std::thread::spawn({
+                let l = logs_shared.clone();
+                move || {
+                    for i in 0..200 {
+                        let sub = l.subscribe(&format!("race-{i}"));
+                        drop(sub);
+                    }
+                }
+            });
+            let t2 = std::thread::spawn({
+                let l = logs_shared.clone();
+                move || {
+                    for i in 0..200 {
+                        l.finish(&format!("race-{i}"));
+                        l.reap_idle_once();
+                    }
+                }
+            });
+            let _ = t1.join();
+            let _ = t2.join();
+            logs.reap_idle_once();
+            assert!(logs.live.load().is_empty(), "all idle/finished race entries must be cleaned up, left: {}", logs.live.load().len());
+            assert_eq!(logs.writers_spawned.load(Ordering::Relaxed), 1, "only held-job wrote data");
+            Ok(())
+        })
+    }
+
+    #[test]
+    #[allow(clippy::disallowed_methods)] // waits for short test idle-grace reap window
+    fn subscribe_does_not_leak_writer_tasks_and_reaps_idle_placeholders() -> anyhow::Result<()> {
+        crate::rt::block_on(async move {
+            let dir = tempfile::tempdir()?;
+            let logs = Logs::with_idle_grace(dir.path().to_path_buf(), 1 << 20, Duration::from_millis(25));
+            // Subscribing to many nonexistent/finished jobs must spawn ZERO writer tasks.
+            for i in 0..50 {
+                let sub = logs.subscribe(&format!("ghost-{i}"));
+                drop(sub);
+            }
+            assert_eq!(logs.writers_spawned.load(Ordering::Relaxed), 0, "subscribe must never spawn a writer task");
+            // Wait past idle grace: every 0-subscriber placeholder must be reaped cleanly.
+            let deadline = std::time::Instant::now() + Duration::from_secs(2);
+            while !logs.live.load().is_empty() && std::time::Instant::now() < deadline {
+                crate::rt::sleep(Duration::from_millis(10)).await;
+            }
+            assert!(logs.live.load().is_empty(), "idle placeholders must be reaped, remaining: {}", logs.live.load().len());
+            // A subscriber held open while a real job finishes without ever writing still receives End cleanly.
+            let mut rx = logs.subscribe("silent-job");
+            logs.finish("silent-job");
+            assert!(matches!(rx.recv().await, Ok(LogEvent::End)));
+            assert_eq!(logs.writers_spawned.load(Ordering::Relaxed), 0, "finish without writes must not spawn a writer");
+            // Only an actual write spawns a writer task.
+            logs.append("real-job", 0, b"hi\n");
+            logs.finish("real-job");
+            assert_eq!(logs.writers_spawned.load(Ordering::Relaxed), 1);
+            assert_eq!(logs.read("real-job", 0).await, b"hi\n");
             Ok(())
         })
     }

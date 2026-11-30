@@ -79,9 +79,9 @@ async fn look(cx: Cx, v: Value) -> Out {
     let found = match from.as_str() {
         "link" => {
             let l = super::source::link(&need(&v, "link", "a link to a repository")?).map_err(|m| (StatusCode::BAD_REQUEST, m))?;
-            let (files, sha) = super::source::fetch(&cx.hub, &l).await.map_err(|e| (StatusCode::BAD_GATEWAY, format!("{e:#}")))?;
             let src = super::Source { kind: "link".into(), label: l.label.clone(), url: l.url.clone(), git_ref: l.git_ref.clone(), path: l.path.clone(), plugin: plugin.clone().unwrap_or_default(), machine: String::new() };
             let want = plugin.or_else(|| Some(l.path.clone()).filter(|p| !p.is_empty()));
+            let (files, sha) = super::source::fetch_wanted(&cx.hub, &l, want.as_deref()).await.map_err(|e| (StatusCode::BAD_GATEWAY, format!("{e:#}")))?;
             let fallback = l.label.rsplit('/').next().unwrap_or("skills").to_owned();
             super::look(&cx.hub, &cx.caller.name, src, sha, files, want.as_deref(), &fallback).await
         }
@@ -114,7 +114,8 @@ fn answer(found: Result<super::Draft, Vec<super::detect::Item>>) -> Out {
 pub async fn upload(cx: Cx, agent_id: &str, name: &str, plugin: Option<&str>, bytes: bytes::Bytes) -> Out {
     agent(&cx, agent_id).await?;
     let file_name = name.to_owned();
-    let files = crate::rt::blocking(move || super::source::unpack(&file_name, &bytes)).await
+    let limits = cx.hub.cfg.skills.limits();
+    let files = crate::rt::blocking(move || super::source::unpack_with_limits(&file_name, &bytes, limits)).await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")))?
         .map_err(|m| (StatusCode::BAD_REQUEST, m))?;
     let src = super::Source { kind: "upload".into(), label: name.rsplit(['/', '\\']).next().unwrap_or(name).to_owned(), ..super::Source::default() };

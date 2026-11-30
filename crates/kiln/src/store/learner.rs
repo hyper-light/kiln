@@ -92,6 +92,11 @@ const CHECKS_QUEUED: usize = 64;
 const SIGNER_WAIT: Duration = Duration::from_secs(2);
 /// How many copies a learner fetches while each isn't what kiln handed on, before it gives up.
 const COPY_TRIES: u32 = 3;
+/// Default duration a disconnected/absent learner stays in Raft configuration before automatic
+/// pruning via `ConfChangeType::RemoveNode` (7 days).
+pub const DEFAULT_ABSENT_TTL: Duration = Duration::from_secs(7 * 86_400);
+/// Minimum interval between `seen` Rcu refreshes on high-frequency Raft message traffic.
+const SEEN_TOUCH_INTERVAL: Duration = Duration::from_secs(60);
 
 /// A raft message's frames: one, or the parts of a bigger one, numbered `id`.
 pub fn frames(id: u64, bytes: Vec<u8>) -> Vec<(Msg, Vec<u8>)> {
@@ -290,14 +295,20 @@ impl Learner {
         let (tx, rx) = async_channel::bounded(1);
         self.asks.put(id, tx);
         let checks = checks(&self.group);
-        let notify = self.group.wait_applied();
+        let changed = self.group.applied_changed();
         let asked = async {
             self.say.send(AgentMsg::Cluster { json: encode(&Msg::Ask { id, checks }), raft: Vec::new() }).await.ok()?;
             let seq = rx.recv().await.ok()?;
-            while self.standing().0 < seq {
-                notify.notified().await;
+            loop {
+                let wait = changed.listen();
+                if self.standing().0 >= seq {
+                    return Some(());
+                }
+                if self.group.stopped().is_some() {
+                    return None;
+                }
+                wait.await;
             }
-            Some(())
         };
         let done = matches!(crate::rt::timeout(within, asked).await, Ok(Some(())));
         drop(self.asks.take(&id));
@@ -346,10 +357,10 @@ fn checks(group: &Group) -> Option<u64> {
 
 /// A learner's checks of the server's checkpoints of the log, one at a time in the order they came
 /// (docs/ci.md W27-R08). First it says it checks them, once its process can sign its receipts. Each
-/// it checks once it has applied the entries it runs to: one closing its period as handed on, its
-/// receipt signed; one that doesn't match, its receipt of what it applied signed at once (the break
-/// kiln records) and the replica copied again, answering nothing meanwhile. Ends with its learner.
-#[allow(clippy::disallowed_methods)] // (e) polls the log; its writes could tell
+/// it checks once it has applied the entries it runs to (woken event-driven via `Group::applied_changed`,
+/// with zero sleep polling): one closing its period as handed on, its receipt signed; one that doesn't
+/// match, its receipt of what it applied signed at once (the break kiln records) and the replica copied
+/// again, answering nothing meanwhile. Ends with its learner.
 async fn check_log(group: Weak<Group>, came: async_channel::Receiver<Checkpoint>, diverged: Arc<AtomicBool>, say: async_channel::Sender<AgentMsg>) {
     if crate::runner::custody::cluster_signer_within(SIGNER_WAIT).await.is_some()
         && let Some(holds) = group.upgrade().map(|g| g.leaves_from())
@@ -370,12 +381,20 @@ async fn check_log(group: Weak<Group>, came: async_channel::Receiver<Checkpoint>
         let deadline = Instant::now() + CHECK_WAIT;
         let got = loop {
             let Some(g) = group.upgrade() else { return };
-            match g.digest(c.from, c.to) {
-                Err(Short::Ahead(_)) if Instant::now() < deadline => {}
+            let changed = g.applied_changed();
+            let wait = changed.listen();
+            let res = g.digest(c.from, c.to);
+            match res {
+                Err(Short::Ahead(_)) if g.stopped().is_none() => {
+                    let rem = deadline.saturating_duration_since(Instant::now());
+                    if rem.is_zero() {
+                        break res;
+                    }
+                    drop(g);
+                    let _ = crate::rt::timeout(rem, wait).await;
+                }
                 got => break got,
             }
-            drop(g);
-            crate::rt::sleep(Duration::from_millis(50)).await;
         };
         let applied = |d: &str| Subject { name: thing.name.clone(), digest: BTreeMap::from([("sha256".to_owned(), d.to_owned())]), ..Subject::default() };
         match got {
@@ -392,10 +411,15 @@ async fn check_log(group: Weak<Group>, came: async_channel::Receiver<Checkpoint>
                 let Some(g) = group.upgrade() else { return };
                 diverged.store(true, Ordering::SeqCst);
                 match crate::rt::blocking(move || g.copy_again()).await.and_then(|r| r) {
-                    Ok(()) => tracing::info!(target: "kiln.custody", "the replica was copied again over entries that came changed"),
-                    Err(e) => tracing::error!(target: "kiln.custody", error = %format!("{e:#}"), "the replica couldn't be copied again over entries that came changed: it's copied as it starts again"),
+                    Ok(()) => {
+                        diverged.store(false, Ordering::SeqCst);
+                        tracing::info!(target: "kiln.custody", "the replica was copied again over entries that came changed");
+                    }
+                    Err(e) => {
+                        // Keep `diverged = true` on error so local reads never resume on a diverged replica.
+                        tracing::error!(target: "kiln.custody", error = %format!("{e:#}"), "the replica couldn't be copied again over entries that came changed: it's copied as it starts again");
+                    }
                 }
-                diverged.store(false, Ordering::SeqCst);
             }
             Err(Short::Before(base)) => tracing::info!(target: "kiln.custody", from = c.from, to = c.to, base, "a checkpoint of the cluster log runs over entries before this replica's: not checked"),
             Err(Short::Ahead(last)) => tracing::info!(target: "kiln.custody", from = c.from, to = c.to, last, "a checkpoint of the cluster log runs past what this replica applied in time: not checked"),
@@ -510,12 +534,17 @@ impl Periods {
 
 /// The server's side of the runners' learners: which machine each is, and the parts of their
 /// messages coming in.
-#[derive(Default)]
 pub struct Learners {
     /// Each learner's machine, by its member: those that said they hold one since the server
     /// started (the group's other learners are away). Read for every message the group sends a
     /// learner without a lock, a copy swapped in as learners come and go (goal 5, plan 01a1a59c2aae).
     machines: crate::rcu::Rcu<std::collections::HashMap<u64, String>>,
+    /// Last activity time per learner (lock-free Rcu, for absent pruning & ceiling eviction).
+    seen: crate::rcu::Rcu<HashMap<u64, Instant>>,
+    /// Timestamp when a disconnected/away learner was marked absent (lock-free Rcu).
+    absent_since: crate::rcu::Rcu<HashMap<u64, Instant>>,
+    /// When this `Learners` tracker booted (used to age out historical learners unseen since boot).
+    boot_at: Instant,
     joiner: parking_lot::Mutex<Joiner>,
     next: std::sync::atomic::AtomicU64,
     /// The checkpoints of the log owed to the learners that check them (docs/ci.md W27-R08).
@@ -526,31 +555,244 @@ pub struct Learners {
     changes_after: parking_lot::Mutex<HashMap<u64, u64>>,
 }
 
+impl Default for Learners {
+    fn default() -> Self {
+        Self {
+            machines: crate::rcu::Rcu::default(),
+            seen: crate::rcu::Rcu::default(),
+            absent_since: crate::rcu::Rcu::default(),
+            boot_at: Instant::now(),
+            joiner: parking_lot::Mutex::default(),
+            next: std::sync::atomic::AtomicU64::new(0),
+            periods: parking_lot::Mutex::default(),
+            changes_after: parking_lot::Mutex::default(),
+        }
+    }
+}
+
 impl Learners {
-    /// `machine`'s runner holds a replica: it's a learner of the group (added if it's new; the
-    /// learners the group has stay, away or not). Its member.
+    fn mark_active(&self, member: u64, now: Instant) {
+        let was_absent = self.absent_since.load().contains_key(&member);
+        if was_absent {
+            self.absent_since.update(|m| {
+                m.remove(&member);
+            });
+        }
+        let needs_touch = self
+            .seen
+            .load()
+            .get(&member)
+            .is_none_or(|prev| now.saturating_duration_since(*prev) >= SEEN_TOUCH_INTERVAL);
+        if needs_touch {
+            self.seen.update(|m| {
+                m.insert(member, now);
+            });
+        }
+    }
+
+    fn drop_tracking(&self, removed: &[u64]) {
+        if removed.is_empty() {
+            return;
+        }
+        self.machines.update(|m| {
+            for id in removed {
+                m.remove(id);
+            }
+        });
+        self.seen.update(|m| {
+            for id in removed {
+                m.remove(id);
+            }
+        });
+        self.absent_since.update(|m| {
+            for id in removed {
+                m.remove(id);
+            }
+        });
+        {
+            let mut p = self.periods.lock();
+            for id in removed {
+                p.by.remove(id);
+            }
+        }
+        {
+            let mut c = self.changes_after.lock();
+            for id in removed {
+                c.remove(id);
+            }
+        }
+    }
+
+    /// `machine`'s runner holds a replica: it's a learner of the group (added if it's new; stale
+    /// absent learners past [`DEFAULT_ABSENT_TTL`] or inactive learners overflowing the cluster
+    /// member ceiling are automatically pruned via `ConfChangeType::RemoveNode`). Active connected
+    /// runners and P3 voters are NEVER evicted. Returns its member id.
     pub fn announced(&self, group: &Group, machine: &str) -> u64 {
+        self.announced_with_cap(group, machine, super::group::max_members())
+    }
+
+    fn announced_with_cap(&self, group: &Group, machine: &str, max_members: usize) -> u64 {
         let member = super::group::member_of(machine);
-        let mut wanted: std::collections::BTreeSet<u64> = group.point().1.learners.iter().copied().collect();
+        let now = Instant::now();
+        self.mark_active(member, now);
         let known: Vec<u64> = self.machines.update(|m| {
             m.insert(member, machine.to_owned());
             m.keys().copied().collect()
         });
+        let me = group.id();
+        let conf = group.point().1;
+        let voters: std::collections::BTreeSet<u64> = conf.voters.iter().copied().collect();
+        let mut wanted: std::collections::BTreeSet<u64> = conf.learners.iter().copied().collect();
+        // Always include non-self P3 voters in `wanted` so learner announcements never strip voters.
+        wanted.extend(conf.voters.iter().copied().filter(|&v| v != me));
         wanted.extend(known);
+        wanted.insert(member);
+
+        // Prune permanently-absent non-voter learners past DEFAULT_ABSENT_TTL, and if total
+        // non-self membership would exceed `max_members - 1`, evict ONLY absent or unseen-since-boot
+        // non-voter learners.
+        let mut pruned = self.select_absent(&wanted, &voters, now, DEFAULT_ABSENT_TTL, Some(member));
+        for id in &pruned {
+            wanted.remove(id);
+        }
+        let max_others = max_members.saturating_sub(1);
+        if wanted.len() > max_others {
+            let extra = self.select_evictions(&wanted, &voters, wanted.len() - max_others, Some(member));
+            for id in &extra {
+                wanted.remove(id);
+            }
+            pruned.extend(extra);
+        }
+        if !pruned.is_empty() {
+            tracing::info!(pruned = pruned.len(), "pruning absent/overflow cluster learners via RemoveNode");
+            self.drop_tracking(&pruned);
+        }
+        if wanted.len() > max_others && !conf.learners.contains(&member) && !voters.contains(&member) {
+            // Every remaining slot holds an active connected runner or voter: NEVER evict an
+            // active peer! Log a warning and defer enrolling the new learner until a slot frees.
+            tracing::warn!(
+                machine,
+                member,
+                active = wanted.len().saturating_sub(1),
+                cap = max_others,
+                "cluster member ceiling reached with all slots active; deferring learner enrollment"
+            );
+            wanted.remove(&member);
+            self.drop_tracking(&[member]);
+        }
         group.learners(wanted);
         member
+    }
+
+    /// Selects non-voter learners from `candidates` that have been absent for at least `max_absence`
+    /// (or unseen since server boot for at least `max_absence`), never selecting `keep` or any voter.
+    fn select_absent(
+        &self,
+        candidates: &std::collections::BTreeSet<u64>,
+        voters: &std::collections::BTreeSet<u64>,
+        now: Instant,
+        max_absence: Duration,
+        keep: Option<u64>,
+    ) -> Vec<u64> {
+        let absent = self.absent_since.load();
+        let seen = self.seen.load();
+        let boot_elapsed = now.saturating_duration_since(self.boot_at);
+        candidates
+            .iter()
+            .copied()
+            .filter(|id| {
+                if Some(*id) == keep || voters.contains(id) {
+                    return false;
+                }
+                if let Some(since) = absent.get(id) {
+                    now.saturating_duration_since(*since) >= max_absence
+                } else {
+                    !seen.contains_key(id) && boot_elapsed >= max_absence
+                }
+            })
+            .collect()
+    }
+
+    /// Selects up to `count` strictly inactive non-voter learners for eviction when at ceiling:
+    /// explicitly absent learners (`absent_since`, oldest first), then unseen-since-boot learners
+    /// (`!seen.contains_key`). NEVER evicts an active connected runner, a voter, or `keep`.
+    fn select_evictions(
+        &self,
+        candidates: &std::collections::BTreeSet<u64>,
+        voters: &std::collections::BTreeSet<u64>,
+        count: usize,
+        keep: Option<u64>,
+    ) -> Vec<u64> {
+        let absent = self.absent_since.load();
+        let seen = self.seen.load();
+        let mut ranked: Vec<(u8, Instant, u64)> = candidates
+            .iter()
+            .copied()
+            .filter(|id| Some(*id) != keep && !voters.contains(id))
+            .filter_map(|id| {
+                if let Some(&since) = absent.get(&id) {
+                    Some((0, since, id))
+                } else if !seen.contains_key(&id) {
+                    Some((1, self.boot_at, id))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        ranked.sort_unstable();
+        ranked.into_iter().take(count).map(|(_, _, id)| id).collect()
+    }
+
+    /// Permanently removes a forgotten machine's learner from the cluster Raft configuration via
+    /// `ConfChangeType::RemoveNode`.
+    pub fn forget(&self, group: &Group, machine: &str) {
+        self.forget_member(group, super::group::member_of(machine));
+    }
+
+    /// Permanently removes `member` from the cluster Raft configuration via `ConfChangeType::RemoveNode`,
+    /// preserving all other learners and non-self P3 voters.
+    pub fn forget_member(&self, group: &Group, member: u64) {
+        self.drop_tracking(&[member]);
+        let me = group.id();
+        let conf = group.point().1;
+        let known: Vec<u64> = self.machines.load().keys().copied().collect();
+        let wanted: std::collections::BTreeSet<u64> = conf
+            .learners
+            .iter()
+            .copied()
+            .chain(conf.voters.iter().copied().filter(|&v| v != me))
+            .filter(|l| *l != member)
+            .chain(known)
+            .collect();
+        group.learners(wanted);
+    }
+
+    /// Prunes non-voter learners absent for at least `max_absence` at `now` via
+    /// `ConfChangeType::RemoveNode`, preserving all P3 voters and returning the removed member IDs.
+    pub fn prune_absent(&self, group: &Group, now: Instant, max_absence: Duration) -> Vec<u64> {
+        let me = group.id();
+        let conf = group.point().1;
+        let voters: std::collections::BTreeSet<u64> = conf.voters.iter().copied().collect();
+        let known: Vec<u64> = self.machines.load().keys().copied().collect();
+        let mut wanted: std::collections::BTreeSet<u64> = conf.learners.iter().copied().collect();
+        wanted.extend(conf.voters.iter().copied().filter(|&v| v != me));
+        wanted.extend(known);
+        let pruned = self.select_absent(&wanted, &voters, now, max_absence, None);
+        if pruned.is_empty() {
+            return pruned;
+        }
+        for id in &pruned {
+            wanted.remove(id);
+        }
+        self.drop_tracking(&pruned);
+        group.learners(wanted);
+        pruned
     }
 
     /// Machine `from` is known by another name from now on (docs/machines.md): its learner leaves
     /// the group, and the machine comes back as a new one when it announces itself as it is now.
     pub fn moved(&self, group: &Group, from: &str) {
-        let gone = super::group::member_of(from);
-        let known: Vec<u64> = self.machines.update(|m| {
-            m.remove(&gone);
-            m.keys().copied().collect()
-        });
-        let wanted: std::collections::BTreeSet<u64> = group.point().1.learners.iter().copied().filter(|l| *l != gone).chain(known).collect();
-        group.learners(wanted);
+        self.forget(group, from);
     }
 
     /// The machine of learner `member`, if it said so since the server started.
@@ -560,6 +802,7 @@ impl Learners {
 
     /// A raft message from `machine`'s learner, or a part of one: to the group once whole.
     pub fn heard(&self, group: &Group, machine: &str, msg: &Msg, raft: Vec<u8>) {
+        self.mark_active(super::group::member_of(machine), Instant::now());
         let Msg::Raft { id, part, parts } = *msg else { return };
         let Some(bytes) = self.joiner.lock().add(machine, id, part, parts, raft) else { return };
         if let Err(e) = group.step(&bytes) {
@@ -587,6 +830,7 @@ impl Learners {
     /// leaves of the entries after `holds` ([`Periods::checks`]); `group` is where the log stands.
     pub fn checks(&self, group: &Group, machine: &str, peer: PeerId, holds: u64) {
         let member = super::group::member_of(machine);
+        self.mark_active(member, Instant::now());
         if crate::runner::chaos::get().is_some_and(|c| c.entry_changed) {
             self.changes_after.lock().entry(member).or_insert_with(|| group.standing().1);
         }
@@ -613,8 +857,13 @@ impl Learners {
         self.periods.lock().restart(member, at, Instant::now());
     }
 
-    /// `member`'s replica is no longer held by the process that said it checks ([`Periods::away`]).
+    /// `member`'s replica is no longer held by the process that said it checks ([`Periods::away`]),
+    /// and starts aging toward automatic absent-learner pruning.
     pub fn away(&self, member: u64) {
+        let now = Instant::now();
+        self.absent_since.update(|m| {
+            m.entry(member).or_insert(now);
+        });
         self.periods.lock().away(member);
     }
 
@@ -887,5 +1136,178 @@ mod tests {
         p.checks(7, "box-a", 3, 305, at(231));
         p.restart(7, 330, at(232));
         assert_eq!(p.due(340, at(240)).first().map(|d| (d.from, d.to)), Some((330, 340)));
+    }
+
+    #[test]
+    fn f03_learners_forget_and_prune_absent_remove_dead_members() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let server = super::super::Store::open_grouped(&dir.path().join("kiln.db"), &dir.path().join("cluster"))?;
+        let g = server.group().ok_or_else(|| anyhow::anyhow!("missing cluster group"))?;
+        let learners = Learners::default();
+        let alive = learners.announced(g, "alive-box");
+        let forgotten = learners.announced(g, "forgotten-box");
+        let absent = learners.announced(g, "absent-box");
+
+        let wait_conf = |desc: &str, pred: &dyn Fn(&[u64]) -> bool| -> anyhow::Result<()> {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while Instant::now() < deadline {
+                if pred(&g.point().1.learners) {
+                    return Ok(());
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            anyhow::bail!("timed out waiting for {desc}: {:?}", g.point().1.learners)
+        };
+
+        wait_conf("all three learners enrolled", &|ls| ls.contains(&alive) && ls.contains(&forgotten) && ls.contains(&absent))?;
+
+        // Explicitly forgetting a learner removes it via ConfChangeType::RemoveNode.
+        learners.forget(g, "forgotten-box");
+        wait_conf("forgotten learner removed", &|ls| !ls.contains(&forgotten) && ls.contains(&alive) && ls.contains(&absent))?;
+        assert!(learners.machine(forgotten).is_none());
+
+        // Marking a learner away and pruning past max_absence removes it while keeping active learners.
+        learners.away(absent);
+        let pruned = learners.prune_absent(g, Instant::now() + Duration::from_secs(120), Duration::from_secs(60));
+        assert_eq!(pruned, vec![absent]);
+        wait_conf("absent learner pruned", &|ls| !ls.contains(&absent) && ls.contains(&alive))?;
+        assert!(learners.machine(absent).is_none());
+        assert_eq!(learners.machine(alive).as_deref(), Some("alive-box"));
+        Ok(())
+    }
+
+    #[test]
+    fn f03_learners_never_evict_active_connected_runners_at_ceiling() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let server = super::super::Store::open_grouped(&dir.path().join("kiln.db"), &dir.path().join("cluster"))?;
+        let g = server.group().ok_or_else(|| anyhow::anyhow!("missing cluster group"))?;
+        let learners = Learners::default();
+        // Ceiling max_members = 3 -> 1 self voter + at most 2 other members.
+        let a1 = learners.announced_with_cap(g, "active-1", 3);
+        let a2 = learners.announced_with_cap(g, "active-2", 3);
+
+        let wait_conf = |desc: &str, pred: &dyn Fn(&[u64]) -> bool| -> anyhow::Result<()> {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while Instant::now() < deadline {
+                if pred(&g.point().1.learners) {
+                    return Ok(());
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            anyhow::bail!("timed out waiting for {desc}: {:?}", g.point().1.learners)
+        };
+
+        wait_conf("active-1 and active-2 enrolled", &|ls| ls.contains(&a1) && ls.contains(&a2))?;
+        // Direct check: select_evictions must return empty when every candidate is active.
+        let active_set: std::collections::BTreeSet<u64> = [a1, a2].into_iter().collect();
+        let no_voters = std::collections::BTreeSet::new();
+        assert!(learners.select_evictions(&active_set, &no_voters, 2, None).is_empty(), "active runners must never be selected for eviction");
+
+        // Announcing a 3rd active runner at ceiling MUST NOT evict active-1 or active-2.
+        let a3 = learners.announced_with_cap(g, "active-3", 3);
+        std::thread::sleep(Duration::from_millis(100));
+        let conf = g.point().1;
+        assert!(conf.learners.contains(&a1) && conf.learners.contains(&a2), "active runners must stay enrolled: {:?}", conf.learners);
+        assert!(!conf.learners.contains(&a3), "overflow learner must be deferred rather than evicting an active runner");
+
+        // Once active-2 explicitly goes away, announcing active-3 evicts ONLY the absent peer.
+        learners.away(a2);
+        let a3_again = learners.announced_with_cap(g, "active-3", 3);
+        assert_eq!(a3_again, a3);
+        wait_conf("absent active-2 evicted and active-3 enrolled", &|ls| ls.contains(&a1) && !ls.contains(&a2) && ls.contains(&a3))?;
+        Ok(())
+    }
+
+    #[test]
+    fn f03_learners_preserve_p3_non_self_voters_across_announce_forget_and_prune() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let server = super::super::Store::open_grouped(&dir.path().join("kiln.db"), &dir.path().join("cluster"))?;
+        let g = server.group().ok_or_else(|| anyhow::anyhow!("missing cluster group"))?;
+        let fetch: super::super::group::Fetch = {
+            let server = server.clone();
+            Arc::new(move |dest: &Path| {
+                let (s, d) = (server.clone(), dest.to_path_buf());
+                crate::rt::block_on(async move { s.copy_for_learner(d).await })
+            })
+        };
+        let m2 = super::super::group::member_of("voter-2");
+        let m3 = super::super::group::member_of("voter-3");
+        let p2 = Arc::new(Group::learner(&dir.path().join("v2").join("kiln.db"), &dir.path().join("v2").join("cluster"), m2, fetch.clone())?);
+        let p3 = Arc::new(Group::learner(&dir.path().join("v3").join("kiln.db"), &dir.path().join("v3").join("cluster"), m3, fetch)?);
+
+        let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let links = {
+            let (server, p2, p3, done) = (server.clone(), p2.clone(), p3.clone(), done.clone());
+            std::thread::spawn(move || {
+                let Some(g) = server.group() else { return };
+                let peers: [(u64, &Group); 3] = [(g.id(), g), (m2, &p2), (m3, &p3)];
+                while !done.load(std::sync::atomic::Ordering::SeqCst) {
+                    let mut moved = false;
+                    for (_, src) in &peers {
+                        while let Ok((to, bytes)) = src.outgoing().try_recv() {
+                            moved = true;
+                            if let Some((_, dst)) = peers.iter().find(|(id, _)| *id == to) {
+                                let _ = dst.step(&bytes);
+                            }
+                        }
+                    }
+                    if !moved {
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                }
+            })
+        };
+
+        let res = (|| -> anyhow::Result<()> {
+            g.set_multi_voter(true);
+            g.learners([m2, m3].into());
+            let deadline = Instant::now() + Duration::from_secs(15);
+            while g.voters().len() < 3 && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            anyhow::ensure!(g.voters().len() == 3, "expected 3-voter P3 quorum, got {:?}", g.voters());
+
+            let learners = Learners::default();
+            let extra = learners.announced(g, "extra-learner");
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !g.point().1.learners.contains(&extra) && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            anyhow::ensure!(g.point().1.learners.contains(&extra), "extra learner must be enrolled");
+            let voters = g.voters();
+            anyhow::ensure!(voters.contains(&m2) && voters.contains(&m3), "announced() must NEVER strip P3 voters: {voters:?}");
+
+            // Even if a P3 voter is marked away alongside an absent learner, prune_absent MUST
+            // remove only the absent learner and NEVER touch P3 voters.
+            learners.away(m2);
+            learners.away(extra);
+            let pruned = learners.prune_absent(g, Instant::now() + Duration::from_secs(120), Duration::from_secs(60));
+            assert_eq!(pruned, vec![extra], "prune_absent must exclude P3 voters");
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while g.point().1.learners.contains(&extra) && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            let voters = g.voters();
+            anyhow::ensure!(voters.contains(&m2) && voters.contains(&m3), "prune_absent() must NEVER strip P3 voters: {voters:?}");
+
+            // Forgetting an unrelated learner must also preserve all P3 voters.
+            let temp = learners.announced(g, "temp-learner");
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !g.point().1.learners.contains(&temp) && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            learners.forget(g, "temp-learner");
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while g.point().1.learners.contains(&temp) && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            let voters = g.voters();
+            anyhow::ensure!(voters.contains(&m2) && voters.contains(&m3), "forget() must NEVER strip P3 voters: {voters:?}");
+            Ok(())
+        })();
+
+        done.store(true, std::sync::atomic::Ordering::SeqCst);
+        links.join().ok();
+        res
     }
 }

@@ -179,7 +179,8 @@ async fn keep(hub: &Hub, files: Vec<File>) -> R<Vec<FileRef>> {
 pub async fn look(hub: &Hub, by: &str, src: Source, sha: String, files: Vec<File>, want: Option<&str>, fallback: &str) -> R<Result<Draft, Vec<Item>>> {
     let _mutation = MUTATIONS.turn().await;
     let (want, fallback) = (want.map(str::to_owned), fallback.to_owned());
-    let read = crate::rt::blocking(move || detect::read(&files, want.as_deref(), &fallback)).await?;
+    let limits = hub.cfg.skills.limits();
+    let read = crate::rt::blocking(move || detect::read_with_limits(&files, want.as_deref(), &fallback, limits)).await?;
     let mut pkg = match read {
         Ok(detect::Read::Package(p)) => *p,
         Ok(detect::Read::Choose(items)) => return Ok(Err(items)),
@@ -360,12 +361,13 @@ pub async fn update(hub: &Hub, id: &str) -> R<Installed> {
         return Err(Error::Bad("only a link's package updates: look at its source again".into()));
     }
     let l = source::Link { url: p.source.url.clone(), git_ref: p.source.git_ref.clone(), path: p.source.path.clone(), label: p.source.label.clone() };
-    let (files, sha) = source::fetch(hub, &l).await?;
     let want = (!p.source.plugin.is_empty()).then(|| p.source.plugin.clone())
         .or_else(|| (!p.source.path.is_empty()).then(|| p.source.path.clone()))
         .or_else(|| (p.package.shape == detect::Shape::Marketplace).then(|| p.package.name.clone()));
+    let (files, sha) = source::fetch_wanted(hub, &l, want.as_deref()).await?;
     let fallback = p.package.name.clone();
-    let read = crate::rt::blocking(move || detect::read(&files, want.as_deref(), &fallback)).await?;
+    let limits = hub.cfg.skills.limits();
+    let read = crate::rt::blocking(move || detect::read_with_limits(&files, want.as_deref(), &fallback, limits)).await?;
     let mut pkg = match read {
         Ok(detect::Read::Package(pkg)) => *pkg,
         Ok(detect::Read::Choose(_)) => return Err(Error::Bad("its marketplace no longer names it".into())),
@@ -500,6 +502,7 @@ pub async fn sync(hub: &Hub) {
     };
     let (openers, infos) = (openers(hub).await, hub.harness.list_shared());
     let (names, peers) = machines(hub);
+    let limits = hub.cfg.skills.limits();
     // Read, weighed and written out on the compute pool: every package's JSON read, each machine's manifest made from them
     // and every session, and the runners' written out (goal 9, plan 01a1a87b2cec step 3: on the shard that heard of the
     // session starting, a sync held it 0.58 to 0.63 ms on the CPU in probes 18 and 20's Linux rounds, the lab's fill
@@ -507,7 +510,8 @@ pub async fn sync(hub: &Hub) {
     let made = crate::rt::compute(move || -> R<Vec<(String, Manifest, Option<String>)>> {
         let pkgs = read(&rows)?;
         let made = manifests(&pkgs, &sessions_at(&infos, &openers), &names);
-        Ok(made.into_iter().map(|(machine, m)| {
+        Ok(made.into_iter().map(|(machine, mut m)| {
+            m.limits = Some(limits.into());
             let json = (machine != "local").then(|| serde_json::to_string(&json!({"manifest": &m})).unwrap_or_default());
             (machine, m, json)
         }).collect())
@@ -524,12 +528,12 @@ pub async fn sync(hub: &Hub) {
         if machine == "local" {
             place::remember("local", &m);
             let k: Arc<dyn place::Keeper> = Arc::new(Local { host: Arc::clone(&hub.harness.local), store: hub.store.clone() });
-            let local = place::Place::new(place::root(), "local");
+            let local = place::Place::with_limits(place::root(), "local", limits);
             // The server's own machine reads its files from its store, those it hasn't kept yet.
             let want = { let m = m.clone(); crate::rt::blocking(move || local.want(&m)).await.unwrap_or_default() };
             for d in want {
                 if let Ok((_, bytes)) = hub.blobs.blobs.get(&blob_key(&d), None).await {
-                    let _ = crate::rt::blocking(move || place::Place::new(place::root(), "local").keep(&d, &bytes)).await;
+                    let _ = crate::rt::blocking(move || place::Place::with_limits(place::root(), "local", limits).keep(&d, &bytes)).await;
                 }
             }
             crate::rt::spawn(place::settle(k));
@@ -594,6 +598,7 @@ async fn heard_states(hub: &Hub, machine: &str, states: Vec<State>) {
 #[derive(Default)]
 struct Reading {
     peer: crate::instances::PeerId,
+    limits: detect::Limits,
     files: Option<Vec<FileRef>>,
     error: Option<String>,
     got: BTreeMap<String, Vec<u8>>,
@@ -611,16 +616,18 @@ fn read_complete(r: &Reading) -> bool {
 
 /// A folder on `machine`, read: the server's own, from its disk; a runner's, asked of it.
 pub async fn read_folder(hub: &Hub, machine: &str, path: &str) -> R<Vec<File>> {
+    let limits = hub.cfg.skills.limits();
     if machine == "local" {
         let p = expand(path);
-        return crate::rt::blocking(move || source::walk(&p)).await.map_err(Error::Other)?.map_err(|e| Error::Bad(format!("{path}: {e}")));
+        return crate::rt::blocking(move || source::walk_targeted(&p, None, limits, true)).await.map_err(Error::Other)?.map_err(|e| Error::Bad(format!("{path}: {e}")));
     }
     let (_, peers) = machines(hub);
     let Some(peer) = peers.get(machine).copied() else { return Err(Error::Bad(format!("{machine}'s kiln doesn't install skills yet: upgrade kiln on {machine}"))) };
     let req = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let (tx, rx) = crate::memory::queue::answer();
-    READS.lock().insert(req, Reading { peer, done: Some(tx), ..Reading::default() });
-    hub.send_peer(peer, &crate::proto::ServerMsg::Skills { json: json!({"read": {"req": req, "path": path}}).to_string() }).await;
+    READS.lock().insert(req, Reading { peer, limits, done: Some(tx), ..Reading::default() });
+    let wire_limits = place::PlaceLimits::from(limits);
+    hub.send_peer(peer, &crate::proto::ServerMsg::Skills { json: json!({"read": {"req": req, "path": path, "limits": wire_limits}}).to_string() }).await;
     let waited = crate::rt::timeout(crate::gitops::GIT_TIMEOUT, rx.recv()).await;
     let r = READS.lock().remove(&req).unwrap_or_default();
     if waited.is_err() {
@@ -670,7 +677,8 @@ pub async fn heard(hub: &Hub, machine: &str, peer: crate::instances::PeerId, jso
         if let Some(r) = reads.get_mut(&req).filter(|r| r.peer == peer) {
             r.error = v.get("error").and_then(Value::as_str).map(str::to_owned);
             r.files = v.get("files").and_then(|f| serde_json::from_value(f.clone()).ok());
-            if r.files.as_ref().is_some_and(|files| files.len() > source::MAX_FILES || files.iter().any(|f| f.size > detect::MAX_FILE) || files.iter().map(|f| f.size).fold(0u64, u64::saturating_add) > detect::MAX_TOTAL.saturating_mul(4)) {
+            let limits = r.limits;
+            if r.files.as_ref().is_some_and(|files| files.len() > limits.max_files || files.iter().any(|f| f.size > limits.max_file_bytes) || files.iter().map(|f| f.size).fold(0u64, u64::saturating_add) > limits.max_total_bytes.saturating_mul(4)) {
                 r.files = None;
                 r.error = Some("the folder is over its file or byte limit".into());
             }
@@ -689,8 +697,9 @@ pub fn heard_file(peer: crate::instances::PeerId, req: u64, digest: &str, offset
     if !wanted || r.got.contains_key(digest) {
         return;
     }
+    let max_file_bytes = r.limits.max_file_bytes;
     let part = r.part.entry(digest.to_owned()).or_default();
-    if usize::try_from(offset).ok() != Some(part.len()) || part.len().saturating_add(data.len()) as u64 > detect::MAX_FILE {
+    if usize::try_from(offset).ok() != Some(part.len()) || part.len().saturating_add(data.len()) as u64 > max_file_bytes {
         r.error = Some("a folder's file arrived out of order or over its size limit".into());
     } else {
         part.extend_from_slice(data);

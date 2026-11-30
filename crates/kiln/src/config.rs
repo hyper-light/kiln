@@ -68,6 +68,212 @@ pub struct Config {
     pub slates_fleet: SlatesFleet,
     /// Agents' Slates workspaces (docs/agentic.md W2): off until declared.
     pub workspaces: Workspaces,
+    /// Log file rotation (`[logging]`): rotate by age or size, whichever comes first (default 24h / 2 GiB).
+    pub logging: Logging,
+    /// Skills package import limits (`[skills]`): high ceiling for targeted package reads.
+    pub skills: Skills,
+}
+
+/// Parse a byte size string (`"2147483648"`, `"2GiB"`, `"64MiB"`, `"16M"`). Rejects percentages.
+pub fn parse_byte_size(raw: &str) -> Result<u64, String> {
+    let t = raw.trim();
+    if let Ok(n) = t.parse::<u64>() {
+        return Ok(n);
+    }
+    match kiln_ci::work::reap::Size::parse(t) {
+        Ok(kiln_ci::work::reap::Size::Bytes(n)) => Ok(n),
+        Ok(kiln_ci::work::reap::Size::Share(_)) => Err(format!("`{raw}`: expected a byte size like 2GiB, not a percentage")),
+        Err(e) => Err(e),
+    }
+}
+
+/// Deserialize either an integer byte count (`2147483648`) or a human size string (`"2GiB"`).
+fn de_bytes<'de, D: serde::Deserializer<'de>>(d: D) -> Result<u64, D::Error> {
+    struct BytesVisitor;
+
+    impl serde::de::Visitor<'_> for BytesVisitor {
+        type Value = u64;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a byte count (e.g. 2147483648) or size string (e.g. \"2GiB\")")
+        }
+
+        fn visit_u64<E: serde::de::Error>(self, v: u64) -> Result<u64, E> {
+            Ok(v)
+        }
+
+        fn visit_i64<E: serde::de::Error>(self, v: i64) -> Result<u64, E> {
+            u64::try_from(v).map_err(|_| E::custom(format!("{v}: byte size must be non-negative")))
+        }
+
+        fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<u64, E> {
+            parse_byte_size(v).map_err(E::custom)
+        }
+    }
+
+    d.deserialize_any(BytesVisitor)
+}
+
+/// `[logging]`: unified log file rotation across server, agent, supervisor, and crash logs.
+/// Rotates whenever a file reaches `max_bytes` OR `max_age`, whichever comes first.
+///
+/// ```toml
+/// [logging]
+/// max_age = "24h"
+/// max_bytes = "2GiB" # or 2147483648
+/// max_files = 7
+/// # file = "/var/log/kiln/kiln.log"
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Logging {
+    /// Maximum age of an active log file before rotating (e.g. `"24h"`, `"1d"`, `"30m"`, `"500ms"`).
+    pub max_age: String,
+    /// Maximum bytes written to an active log file before rotating (default: 2 GiB; accepts integer or `"2GiB"`).
+    #[serde(deserialize_with = "de_bytes")]
+    pub max_bytes: u64,
+    /// Maximum rotated archive files to keep beside the active log (`0` keeps all).
+    pub max_files: usize,
+    /// Optional log file path (overridden by `--log-file` or `KILN_LOG_FILE`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub file: Option<String>,
+}
+
+impl Default for Logging {
+    fn default() -> Self {
+        Self {
+            max_age: "24h".to_owned(),
+            max_bytes: crate::log_lines::DEFAULT_MAX_BYTES,
+            max_files: crate::log_lines::DEFAULT_MAX_FILES,
+            file: None,
+        }
+    }
+}
+
+/// Parse a `[logging] max_age` duration (`50ms`, `90s`, `30m`, `24h`, `1d`, `2w`, or seconds).
+pub fn parse_log_duration(raw: &str) -> Result<std::time::Duration, String> {
+    let t = raw.trim();
+    if let Some(ms) = t.strip_suffix("ms") {
+        let n: u64 = ms.trim().parse().map_err(|_| format!("`{raw}` isn't a duration (50ms, 90s, 30m, 24h, 1d)"))?;
+        if n == 0 {
+            return Err(format!("`{raw}`: rotation max_age must be greater than zero"));
+        }
+        return Ok(std::time::Duration::from_millis(n));
+    }
+    let secs = kiln_ci::work::reap::parse_duration(t)?;
+    if secs == 0 {
+        return Err(format!("`{raw}`: rotation max_age must be greater than zero"));
+    }
+    Ok(std::time::Duration::from_secs(secs))
+}
+
+impl Logging {
+    /// Apply `KILN_LOG_*` environment overrides (`KILN_LOG_FILE`, `KILN_LOG_MAX_BYTES`,
+    /// `KILN_LOG_MAX_AGE`, `KILN_LOG_MAX_FILES`).
+    pub fn apply_env(&mut self) -> anyhow::Result<()> {
+        if let Ok(v) = std::env::var("KILN_LOG_FILE") {
+            let trimmed = v.trim();
+            self.file = if trimmed.is_empty() { None } else { Some(trimmed.to_owned()) };
+        }
+        if let Ok(v) = std::env::var("KILN_LOG_MAX_BYTES") {
+            let trimmed = v.trim();
+            if !trimmed.is_empty() {
+                let bytes = parse_byte_size(trimmed).map_err(|e| anyhow::anyhow!("KILN_LOG_MAX_BYTES={v}: {e}"))?;
+                anyhow::ensure!(bytes > 0, "KILN_LOG_MAX_BYTES={v}: must be greater than zero");
+                self.max_bytes = bytes;
+            }
+        }
+        if let Ok(v) = std::env::var("KILN_LOG_MAX_AGE") {
+            let trimmed = v.trim();
+            if !trimmed.is_empty() {
+                parse_log_duration(trimmed).map_err(|e| anyhow::anyhow!("KILN_LOG_MAX_AGE={v}: {e}"))?;
+                self.max_age = trimmed.to_owned();
+            }
+        }
+        if let Ok(v) = std::env::var("KILN_LOG_MAX_FILES") {
+            let trimmed = v.trim();
+            if !trimmed.is_empty() {
+                self.max_files = trimmed.parse::<usize>().map_err(|_| anyhow::anyhow!("KILN_LOG_MAX_FILES={v}: expected a non-negative integer"))?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Resolve this section into a validated [`crate::log_lines::RotationConfig`].
+    pub fn rotation(&self) -> Result<crate::log_lines::RotationConfig, String> {
+        let max_age = parse_log_duration(&self.max_age).map_err(|e| format!("[logging] max_age: {e}"))?;
+        if self.max_bytes == 0 {
+            return Err("[logging] max_bytes: must be greater than zero".to_owned());
+        }
+        Ok(crate::log_lines::RotationConfig { max_age, max_bytes: self.max_bytes, max_files: self.max_files })
+    }
+
+    /// Resolved configured log file path, if declared and non-empty.
+    pub fn file_path(&self) -> Option<PathBuf> {
+        self.file.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(PathBuf::from)
+    }
+}
+
+/// `[skills]`: package import ceilings for skill/plugin sources and archive uploads.
+///
+/// ```toml
+/// [skills]
+/// max_package_files = 65536
+/// max_file_bytes = 16777216
+/// max_total_bytes = 67108864
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Skills {
+    /// Maximum files loaded into a single skill/plugin package (default: 65,536).
+    pub max_package_files: usize,
+    /// Maximum size in bytes of any single file read into a package (default: 16 MiB; accepts integer or `"16MiB"`).
+    #[serde(deserialize_with = "de_bytes")]
+    pub max_file_bytes: u64,
+    /// Maximum total bytes loaded across a single package (default: 64 MiB; accepts integer or `"64MiB"`).
+    #[serde(deserialize_with = "de_bytes")]
+    pub max_total_bytes: u64,
+}
+
+impl Default for Skills {
+    fn default() -> Self {
+        Self {
+            max_package_files: crate::skills::source::MAX_FILES,
+            max_file_bytes: crate::skills::source::MAX_FILE,
+            max_total_bytes: crate::skills::source::MAX_TOTAL,
+        }
+    }
+}
+
+impl Skills {
+    /// Validate `[skills]` bounds so invalid TOML values fail loudly on startup.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.max_package_files == 0 {
+            return Err("[skills] max_package_files: must be greater than zero".to_owned());
+        }
+        if self.max_file_bytes == 0 {
+            return Err("[skills] max_file_bytes: must be greater than zero".to_owned());
+        }
+        if self.max_total_bytes == 0 {
+            return Err("[skills] max_total_bytes: must be greater than zero".to_owned());
+        }
+        if self.max_file_bytes > self.max_total_bytes {
+            return Err(format!(
+                "[skills] max_file_bytes ({}) must not exceed max_total_bytes ({})",
+                self.max_file_bytes, self.max_total_bytes
+            ));
+        }
+        Ok(())
+    }
+
+    /// Package import limits passed to `skills::source`, `skills::place`, `skills::runner`, and `kiln_ci::skills`.
+    pub fn limits(&self) -> kiln_ci::skills::Limits {
+        kiln_ci::skills::Limits {
+            max_files: self.max_package_files.max(1),
+            max_file_bytes: self.max_file_bytes.max(1),
+            max_total_bytes: self.max_total_bytes.max(1),
+        }
+    }
 }
 
 /// `[workspaces]`, the server's: whether an agent may work in a Slates volume of its own laid over its folder. Off by
@@ -317,11 +523,24 @@ pub struct Cluster {
     /// from a copy of kiln.db. Off (or `KILN_CLUSTER_LEARNERS=0`), none is added; the learners the
     /// group has stay in it, lagging.
     pub learners: bool,
+    /// Maximum Raft cluster members (voters + learners) permitted in the cluster group (64..=1024,
+    /// default 256; also overridable via `KILN_CLUSTER_MAX_MEMBERS`).
+    pub max_members: usize,
 }
 
 impl Default for Cluster {
     fn default() -> Self {
-        Self { group: true, learners: true }
+        Self { group: true, learners: true, max_members: crate::store::group::DEFAULT_MAX_MEMBERS }
+    }
+}
+
+impl Cluster {
+    /// Validate `[cluster]` bounds so invalid TOML values fail loudly on startup.
+    pub fn validate(&self) -> Result<(), String> {
+        if !(64..=1024).contains(&self.max_members) {
+            return Err(format!("[cluster] max_members ({}): must be between 64 and 1024", self.max_members));
+        }
+        Ok(())
     }
 }
 
@@ -1061,6 +1280,12 @@ impl Config {
         if let Ok(v) = std::env::var("KILN_CLUSTER_LEARNERS") {
             cfg.cluster.learners = !matches!(v.trim(), "0" | "false" | "off" | "no");
         }
+        if let Ok(v) = std::env::var("KILN_CLUSTER_MAX_MEMBERS") {
+            let trimmed = v.trim();
+            if !trimmed.is_empty() {
+                cfg.cluster.max_members = trimmed.parse::<usize>().map_err(|_| anyhow::anyhow!("KILN_CLUSTER_MAX_MEMBERS={v}: expected an integer between 64 and 1024"))?;
+            }
+        }
         if let Ok(v) = std::env::var("KILN_QUIC_ADVERTISE") {
             cfg.server.quic_advertise = v;
         }
@@ -1101,6 +1326,10 @@ impl Config {
         if let Ok(v) = std::env::var("KILN_BROWSER_WINDOW") {
             cfg.server.browser_window = !matches!(v.trim(), "0" | "false" | "off" | "no");
         }
+        cfg.logging.apply_env()?;
+        cfg.logging.rotation().map_err(anyhow::Error::msg)?;
+        cfg.skills.validate().map_err(anyhow::Error::msg)?;
+        cfg.cluster.validate().map_err(anyhow::Error::msg)?;
         Ok(cfg)
     }
 
@@ -1321,6 +1550,67 @@ mod reach_tests {
         anyhow::ensure!(bad.is_err(), "malformed KILN_WEBRTC_ICE_SERVERS JSON must return an error");
         let err_msg = format!("{:#}", bad.err().unwrap_or_else(|| anyhow::anyhow!("none")));
         anyhow::ensure!(!err_msg.contains("secret-should-not-echo"), "error must not echo credential: {err_msg}");
+        Ok(())
+    }
+
+    #[test]
+    fn logging_and_skills_defaults_and_overrides_parse_cleanly() -> anyhow::Result<()> {
+        let def = Config::default();
+        let rot = def.logging.rotation().map_err(anyhow::Error::msg)?;
+        assert_eq!(rot.max_age, std::time::Duration::from_secs(86_400));
+        assert_eq!(rot.max_bytes, 2_147_483_648);
+        assert_eq!(rot.max_files, 7);
+        assert!(def.logging.file_path().is_none());
+
+        assert_eq!(def.skills.max_package_files, 65_536);
+        assert_eq!(def.skills.max_file_bytes, 16 << 20);
+        assert_eq!(def.skills.max_total_bytes, 64 << 20);
+
+        let custom: Config = toml::from_str(
+            "[logging]\nmax_age = \"50ms\"\nmax_bytes = 4096\nmax_files = 3\nfile = \"/var/log/kiln.log\"\n\
+             [skills]\nmax_package_files = 100000\nmax_file_bytes = 33554432\nmax_total_bytes = 134217728\n",
+        )?;
+        let rot = custom.logging.rotation().map_err(anyhow::Error::msg)?;
+        assert_eq!(rot.max_age, std::time::Duration::from_millis(50));
+        assert_eq!(rot.max_bytes, 4096);
+        assert_eq!(rot.max_files, 3);
+        assert_eq!(custom.logging.file_path(), Some(PathBuf::from("/var/log/kiln.log")));
+        let lim = custom.skills.limits();
+        assert_eq!((lim.max_files, lim.max_file_bytes, lim.max_total_bytes), (100_000, 32 << 20, 128 << 20));
+
+        assert!(parse_log_duration("0s").is_err());
+        assert!(parse_log_duration("0ms").is_err());
+        assert!(parse_log_duration("bad").is_err());
+        let bad: Config = toml::from_str("[logging]\nmax_bytes = 0\n")?;
+        assert!(bad.logging.rotation().is_err());
+        assert!(toml::from_str::<Config>("[logging]\nunknown = 1\n").is_err());
+        assert!(toml::from_str::<Config>("[skills]\nunknown = 1\n").is_err());
+
+        // Human byte strings (`"2GiB"`, `"32MiB"`, `"128MiB"`) and `[cluster] max_members`.
+        let human: Config = toml::from_str(
+            "[logging]\nmax_bytes = \"2GiB\"\n\
+             [skills]\nmax_file_bytes = \"32MiB\"\nmax_total_bytes = \"128MiB\"\n\
+             [cluster]\nmax_members = 512\n",
+        )?;
+        assert_eq!(human.logging.max_bytes, 2_147_483_648);
+        assert_eq!(human.skills.max_file_bytes, 32 << 20);
+        assert_eq!(human.skills.max_total_bytes, 128 << 20);
+        assert_eq!(human.cluster.max_members, 512);
+        assert!(toml::from_str::<Config>("[logging]\nmax_bytes = \"10%\"\n").is_err());
+
+        // `Config::load` validates `[logging]`, `[skills]`, and `[cluster]` loudly on startup.
+        let dir = tempfile::tempdir()?;
+        for (name, body) in [
+            ("bad_age.toml", "[logging]\nmax_age = \"not-a-duration\"\n"),
+            ("zero_bytes.toml", "[logging]\nmax_bytes = 0\n"),
+            ("zero_files.toml", "[skills]\nmax_package_files = 0\n"),
+            ("inverted_skills.toml", "[skills]\nmax_file_bytes = \"128MiB\"\nmax_total_bytes = \"64MiB\"\n"),
+            ("bad_cluster.toml", "[cluster]\nmax_members = 10\n"),
+        ] {
+            let p = dir.path().join(name);
+            std::fs::write(&p, body)?;
+            assert!(Config::load(&p).is_err(), "{name} must fail Config::load loudly");
+        }
         Ok(())
     }
 }
