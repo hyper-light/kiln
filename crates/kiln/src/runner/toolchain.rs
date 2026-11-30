@@ -548,9 +548,11 @@ fn extract_tar_gz_with_limits(bytes: &[u8], dest: &Path, limits: ExtractLimits) 
         let rel_str = rel
             .to_str()
             .ok_or_else(|| ToolchainError::InvalidArchive(format!("non-UTF-8 tar entry path: `{}`", rel.display())))?;
-        let safe_rel = sanitize_archive_path_str(rel_str)?;
-        let out_path = dest.join(&safe_rel);
         let entry_type = entry.header().entry_type();
+        let Some(safe_rel) = sanitize_archive_path_str(rel_str, entry_type.is_dir())? else {
+            continue;
+        };
+        let out_path = dest.join(&safe_rel);
         if entry_type.is_dir() {
             std::fs::create_dir_all(&out_path).map_err(|e| ToolchainError::Io(format!("mkdir {}: {e}", out_path.display())))?;
             continue;
@@ -614,9 +616,12 @@ fn extract_zip_with_limits(bytes: &[u8], dest: &Path, limits: ExtractLimits) -> 
         if entry.is_symlink() {
             return Err(ToolchainError::InvalidArchive(format!("symlinks are refused in pinned toolchain archives: `{raw_name}`")));
         }
-        let safe_rel = sanitize_archive_path_str(&raw_name)?;
+        let is_dir = entry.is_dir();
+        let Some(safe_rel) = sanitize_archive_path_str(&raw_name, is_dir)? else {
+            continue;
+        };
         let out_path = dest.join(&safe_rel);
-        if entry.is_dir() {
+        if is_dir {
             std::fs::create_dir_all(&out_path).map_err(|e| ToolchainError::Io(format!("mkdir {}: {e}", out_path.display())))?;
             continue;
         }
@@ -666,7 +671,10 @@ fn extract_raw_binary(bytes: &[u8], executable: &str, bin_subdir: &str, dest: &P
 /// Validates and normalizes an archive entry path uniformly across Linux, macOS, and Windows:
 /// treats both `/` and `\` as path separators so Windows-built ZIPs extract safely everywhere,
 /// and rejects NUL bytes, absolute roots, drive letters/ADS (`:`), and `..` traversal segments.
-fn sanitize_archive_path_str(raw: &str) -> Result<PathBuf, ToolchainError> {
+/// Returns `Ok(None)` ONLY for valid root directory entries (`"."` / `"./"`) when
+/// `allow_empty_dir` is `true` (e.g. from `tar -czf tool.tar.gz -C stage .`); non-directory
+/// entries normalizing to empty are rejected fail-closed.
+fn sanitize_archive_path_str(raw: &str, allow_empty_dir: bool) -> Result<Option<PathBuf>, ToolchainError> {
     if raw.is_empty() || raw.contains('\0') {
         return Err(ToolchainError::InvalidArchive("empty or NUL-containing archive entry path".to_owned()));
     }
@@ -688,9 +696,12 @@ fn sanitize_archive_path_str(raw: &str) -> Result<PathBuf, ToolchainError> {
         clean.push(seg);
     }
     if clean.as_os_str().is_empty() {
+        if allow_empty_dir {
+            return Ok(None);
+        }
         return Err(ToolchainError::InvalidArchive(format!("empty archive entry path: `{raw}`")));
     }
-    Ok(clean)
+    Ok(Some(clean))
 }
 
 fn validate_ident(label: &str, value: &str) -> Result<(), ToolchainError> {
@@ -970,6 +981,30 @@ mod tests {
         let tmp_win = tempfile::tempdir()?;
         extract_atomically(&win_zip, &ArchiveFormat::Zip, "bin", &tmp_win.path().join("out"), &"c".repeat(64))?;
         assert!(tmp_win.path().join("out").join("bin").join("uv.exe").is_file());
+
+        // Standard `tar -czf tool.tar.gz -C stage .` emits `"./"` root dir entry + `"./bin/tool"`.
+        let mut dot_gz = GzEncoder::new(Vec::new(), Compression::default());
+        {
+            let mut builder = tar::Builder::new(&mut dot_gz);
+            let mut dir_hdr = tar::Header::new_gnu();
+            dir_hdr.set_entry_type(tar::EntryType::Directory);
+            dir_hdr.set_size(0);
+            dir_hdr.set_mode(0o755);
+            dir_hdr.set_cksum();
+            builder.append_data(&mut dir_hdr, "./", std::io::empty())?;
+            let mut file_hdr = tar::Header::new_gnu();
+            file_hdr.set_size(2);
+            file_hdr.set_mode(0o755);
+            file_hdr.set_cksum();
+            builder.append_data(&mut file_hdr, "./bin/tool", b"ok".as_slice())?;
+            builder.finish()?;
+        }
+        let dot_tar = dot_gz.finish()?;
+        extract_atomically(&dot_tar, &ArchiveFormat::TarGz, "bin", &tmp_win.path().join("dot-tar"), &"2".repeat(64))?;
+        assert!(tmp_win.path().join("dot-tar").join("bin").join("tool").is_file());
+        // Non-directory entry named "." / "./" must still fail closed.
+        assert!(matches!(sanitize_archive_path_str("./", false), Err(ToolchainError::InvalidArchive(_))));
+        assert_eq!(sanitize_archive_path_str("./", true)?, None);
 
         // Decompression-bomb limits: cumulative total bytes & entry count enforced in BOTH tar.gz and zip.
         let tight = ExtractLimits { max_file_bytes: 100, max_total_bytes: 150, max_entries: 3 };

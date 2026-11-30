@@ -419,26 +419,32 @@ fn is_valid_hostname(host: &str) -> bool {
     if host.is_empty() || host.len() > 253 || host.starts_with('.') || host.ends_with('.') {
         return false;
     }
-    host.split('.').all(|label| {
+    let valid_labels = host.split('.').all(|label| {
         !label.is_empty()
             && label.len() <= 63
             && !label.starts_with('-')
             && !label.ends_with('-')
             && label.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
-    })
+    });
+    // Reject all-numeric final DNS labels (RFC 3696 §2; blocks shorthand/octal/integer IPv4
+    // aliases such as `127.1`, `0177.0.0.1`, `2130706433`).
+    let numeric_tld = host.rsplit('.').next().is_some_and(|last| last.bytes().all(|b| b.is_ascii_digit()));
+    valid_labels && !numeric_tld
 }
 
 fn is_forbidden_untrusted_host(host: &str) -> bool {
-    matches!(
-        host,
-        "localhost"
-            | "localhost.localdomain"
-            | "ip6-localhost"
-            | "ip6-loopback"
-            | "host.docker.internal"
-            | "metadata.google.internal"
-            | "metadata"
-    ) || host.ends_with(".localhost")
+    !host.contains('.')
+        || matches!(
+            host,
+            "localhost"
+                | "localhost.localdomain"
+                | "ip6-localhost"
+                | "ip6-loopback"
+                | "host.docker.internal"
+                | "metadata.google.internal"
+                | "metadata"
+        )
+        || host.ends_with(".localhost")
         || host.ends_with(".internal")
         || host.ends_with(".local")
 }
@@ -447,9 +453,11 @@ fn is_forbidden_untrusted_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v) => {
             let [a, b, _, _] = v.octets();
+            let this_network = a == 0;
             let cgnat = a == 100 && (64..=127).contains(&b);
             let reserved_high = a >= 240;
-            v.is_loopback()
+            this_network
+                || v.is_loopback()
                 || v.is_link_local()
                 || v.is_private()
                 || v.is_unspecified()
@@ -766,6 +774,10 @@ fn append_bounded(dst: &mut Vec<u8>, chunk: &[u8]) {
 /// Drives a live sandbox [`Run`], streaming stdout and stderr chunks immediately to `on_stdout` /
 /// `on_stderr` without unbounded buffering and bounding both cancel and timeout drains to
 /// [`KILL_DRAIN_TIMEOUT`].
+///
+/// Cancellation-safe with respect to `Run::next()` (e.g. `HexRun::next()`): keeps one in-flight
+/// `next_out` future across loop iterations and finishes `(&mut next_out).await` before draining
+/// further items on cancel or timeout so an already-consumed `Exit::Code(0)` is never lost.
 pub async fn drive_run_streaming<FOut, FErr>(
     run: Box<dyn Run>,
     timeout_secs: u64,
@@ -785,58 +797,70 @@ where
     let mut killed = false;
     let mut timed_out = false;
 
-    let collect = async {
-        loop {
-            futures::select_biased! {
-                () = cancel.cancelled().fuse() => {
-                    killed = true;
-                    run.kill();
-                    let _ = crate::rt::timeout(KILL_DRAIN_TIMEOUT, async {
-                        while let Some(out) = run.next().await {
-                            match out {
-                                Output::Stdout(b) => on_stdout(&b),
-                                Output::Stderr(b) => on_stderr(&b),
-                                Output::Exited(Exit::Code(c)) => exit_code = Some(c),
-                                Output::Exited(Exit::Killed | Exit::OverLimit(_)) => exit_code = Some(137),
+    enum Ev {
+        Out(Option<Output>),
+        Cancel,
+        Timeout,
+    }
+
+    let mut next_out = run.next().fuse();
+    let deadline = crate::rt::sleep_until(std::time::Instant::now() + limit).fuse();
+    futures::pin_mut!(deadline);
+    loop {
+        let ev = futures::select_biased! {
+            item = &mut next_out => Ev::Out(item),
+            () = cancel.cancelled().fuse() => Ev::Cancel,
+            () = &mut deadline => Ev::Timeout,
+        };
+        match ev {
+            Ev::Out(Some(Output::Stdout(b))) => {
+                on_stdout(&b);
+                next_out = run.next().fuse();
+            }
+            Ev::Out(Some(Output::Stderr(b))) => {
+                on_stderr(&b);
+                next_out = run.next().fuse();
+            }
+            Ev::Out(Some(Output::Exited(Exit::Code(c)))) => {
+                exit_code = Some(c);
+                break;
+            }
+            Ev::Out(Some(Output::Exited(Exit::Killed | Exit::OverLimit(_)))) => {
+                killed = true;
+                exit_code = Some(137);
+                break;
+            }
+            Ev::Out(None) => break,
+            Ev::Cancel | Ev::Timeout => {
+                killed = true;
+                if matches!(ev, Ev::Timeout) {
+                    timed_out = true;
+                }
+                run.kill();
+                let _ = crate::rt::timeout(KILL_DRAIN_TIMEOUT, async {
+                    let mut cur = (&mut next_out).await;
+                    while let Some(out) = cur {
+                        match out {
+                            Output::Stdout(b) => on_stdout(&b),
+                            Output::Stderr(b) => on_stderr(&b),
+                            Output::Exited(Exit::Code(c)) => {
+                                exit_code = Some(c);
+                                break;
+                            }
+                            Output::Exited(Exit::Killed | Exit::OverLimit(_)) => {
+                                exit_code = Some(137);
+                                break;
                             }
                         }
-                    })
-                    .await;
-                    break;
-                }
-                item = run.next().fuse() => match item {
-                    Some(Output::Stdout(b)) => on_stdout(&b),
-                    Some(Output::Stderr(b)) => on_stderr(&b),
-                    Some(Output::Exited(Exit::Code(c))) => {
-                        exit_code = Some(c);
-                        break;
+                        cur = run.next().await;
                     }
-                    Some(Output::Exited(Exit::Killed | Exit::OverLimit(_))) => {
-                        killed = true;
-                        exit_code = Some(137);
-                        break;
-                    }
-                    None => break,
-                }
+                })
+                .await;
+                break;
             }
         }
-    };
-
-    if crate::rt::timeout(limit, collect).await.is_err() {
-        timed_out = true;
-        killed = true;
-        run.kill();
-        let _ = crate::rt::timeout(KILL_DRAIN_TIMEOUT, async {
-            while let Some(out) = run.next().await {
-                match out {
-                    Output::Stdout(b) => on_stdout(&b),
-                    Output::Stderr(b) => on_stderr(&b),
-                    Output::Exited(_) => break,
-                }
-            }
-        })
-        .await;
     }
+    drop(next_out);
 
     Ok(ExecOutcome {
         exit_code: if timed_out { 124 } else { exit_code.unwrap_or(1) },
@@ -852,7 +876,7 @@ where
 /// Runs a standalone carried Shards CI microVM call on Linux (`amd64`/`arm64`), streaming output
 /// live to `on_stdout` / `on_stderr`. Reuses `crate::sandbox::microvm()` if held in-process, or
 /// opens an **isolated per-call** `hex-records` directory so a standalone subprocess never races
-/// a live runner's `hex-records` store.
+/// a live runner's `hex-records` store, holding the carried Shards `flock` until after `vms` drops.
 #[cfg(target_os = "linux")]
 pub async fn run_call_streaming<FOut, FErr>(
     spec: CallSpec,
@@ -876,8 +900,8 @@ where
         reason: e.to_string(),
     })?;
 
-    let (vms, isolated_dir) = match crate::sandbox::microvm() {
-        Some(held) => (held, None),
+    let (vms, _held_shards, isolated_dir) = match crate::sandbox::microvm() {
+        Some(held) => (held, None, None),
         None => {
             let base = if spec.state_dir.as_os_str().is_empty() {
                 crate::config::default_data_dir().join("agent")
@@ -886,15 +910,16 @@ where
             };
             let call_state = base.join("shards-calls").join(crate::util::new_id());
             let cs = call_state.clone();
-            let vms = crate::rt::blocking(move || -> anyhow::Result<crate::sandbox::Microvms> {
+            let (vms, shards) = crate::rt::blocking(move || -> anyhow::Result<(crate::sandbox::Microvms, crate::shards::Held)> {
                 crate::shards::private_dir(&cs)?;
                 let shards = crate::shards::write_out(&base)?;
-                crate::sandbox::held_in(&cs, shards.shards.clone(), None, None)
+                let vms = crate::sandbox::held_in(&cs, shards.shards.clone(), None, None)?;
+                Ok((vms, shards))
             })
             .await
             .map_err(|e| ShardsCiError::Sandbox(format!("starting isolated Shards runtime: {e}")))?
             .map_err(|e| ShardsCiError::Sandbox(format!("starting isolated Shards runtime: {e:#}")))?;
-            (std::sync::Arc::new(vms), Some(call_state))
+            (std::sync::Arc::new(vms), Some(shards), Some(call_state))
         }
     };
 
@@ -914,6 +939,7 @@ where
     };
 
     drop(vms);
+    drop(_held_shards);
     if let Some(dir) = isolated_dir {
         let _ = crate::rt::blocking(move || std::fs::remove_dir_all(dir)).await;
     }
@@ -996,6 +1022,15 @@ async fn build_local_agentfile(vms: &crate::sandbox::Microvms, agentfile: &Path)
     let image_name = format!("ci-action-{short_name}");
     let tag = format!("{image_name}:{short_tag}");
 
+    // Reuse an already-built digest from the Shards home store when this exact content tag exists.
+    let (store_check, tag_check) = (store.clone(), tag.clone());
+    let cached_digest = crate::rt::blocking(move || lookup_cached_tag(&store_check, &tag_check))
+        .await
+        .map_err(|e| ShardsCiError::Io(e.to_string()))??;
+    if let Some(digest) = cached_digest {
+        return Ok(format!("{image_name}@{digest}"));
+    }
+
     let scratch = state_dir.join("shards-builds").join(format!("ci-action-{}", crate::util::new_id()));
     let config_dir = scratch.join("docker-config");
     let iid_path = scratch.join("iid");
@@ -1060,6 +1095,25 @@ async fn build_local_agentfile(vms: &crate::sandbox::Microvms, agentfile: &Path)
     Ok(format!("{image_name}@{digest}"))
 }
 
+/// Maximum cumulative file bytes hashed from a local action's `Agentfile` build context (64 MiB).
+#[cfg(target_os = "linux")]
+const MAX_ACTION_CONTEXT_BYTES: u64 = 64 << 20;
+
+#[cfg(target_os = "linux")]
+fn lookup_cached_tag(store_root: &Path, tag: &str) -> Result<Option<String>, ShardsCiError> {
+    if !store_root.is_dir() {
+        return Ok(None);
+    }
+    let reference = shards_image::reference::Reference::parse(tag)
+        .map_err(|e| ShardsCiError::Sandbox(format!("parsing Shards tag `{tag}`: {e}")))?;
+    let store = shards_image::store::Store::open(store_root)
+        .map_err(|e| ShardsCiError::Sandbox(format!("opening Shards store `{}`: {e}", store_root.display())))?;
+    let digest = store
+        .resolved(&reference.to_string())
+        .map_err(|e| ShardsCiError::Sandbox(format!("looking up Shards tag `{tag}`: {e}")))?;
+    Ok(digest.map(|d| d.to_string()))
+}
+
 #[cfg(target_os = "linux")]
 fn hash_action_context(root: &Path) -> Result<String, ShardsCiError> {
     use sha2::{Digest as _, Sha256};
@@ -1088,7 +1142,17 @@ fn hash_action_context(root: &Path) -> Result<String, ShardsCiError> {
     }
     files.sort();
     let mut h = Sha256::new();
+    let mut total_bytes = 0u64;
     for path in files {
+        let meta = std::fs::metadata(&path)
+            .map_err(|e| ShardsCiError::InvalidSpec(format!("stating `{}`: {e}", path.display())))?;
+        total_bytes = total_bytes.saturating_add(meta.len());
+        if total_bytes > MAX_ACTION_CONTEXT_BYTES {
+            return Err(ShardsCiError::InvalidSpec(format!(
+                "action Agentfile build context exceeds {} MiB limit",
+                MAX_ACTION_CONTEXT_BYTES >> 20
+            )));
+        }
         let rel = path.strip_prefix(root).unwrap_or(&path).to_string_lossy();
         h.update(rel.as_bytes());
         h.update([0u8]);
@@ -1429,6 +1493,11 @@ mod tests {
             "192.168.1.1:443",
             "100.64.0.1:443",
             "0.0.0.0:443",
+            "0.1.2.3:80",
+            "127.1:80",
+            "0177.0.0.1:80",
+            "2130706433:80",
+            "intranet:8080",
             "localhost:8080",
             "sub.localhost:443",
             "host.docker.internal:7070",
@@ -1473,5 +1542,118 @@ mod tests {
         });
         assert!(matches!(build_launch(&bad, &host_workspace_mount(&bad.workspace), SIM_IMAGE), Err(ShardsCiError::InvalidSpec(_))));
         Ok(())
+    }
+
+    /// AD-3 cancel-safety: models `HexRun::next()` which is NOT cancellation-safe (popping
+    /// `Exit::Code(0)` on its first poll and then awaiting async teardown before yielding it).
+    /// Verifies `drive_run_streaming` and a tick-racing loop never drop `next()` mid-flight and
+    /// preserve `Exit::Code(0)` across both periodic timer ticks and late cancel signals.
+    #[test]
+    fn ad3_shards_ci_drive_run_is_cancel_safe_with_non_cancel_safe_run() -> anyhow::Result<()> {
+        use std::sync::atomic::AtomicBool;
+        use futures::future::BoxFuture;
+        use kiln_seams::sandbox::{Refusal, Signal};
+
+        struct DropGuard(Arc<AtomicBool>);
+        impl Drop for DropGuard {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+
+        struct NonCancelSafeRun {
+            stage: AtomicU64,
+            dropped_in_flight: Arc<AtomicBool>,
+            delay: Duration,
+        }
+
+        impl Run for NonCancelSafeRun {
+            fn stdin<'a>(&'a self, _bytes: Vec<u8>) -> BoxFuture<'a, Result<(), Refusal>> {
+                Box::pin(async { Ok(()) })
+            }
+            fn close_stdin(&self) {}
+            fn next(&self) -> BoxFuture<'_, Option<Output>> {
+                let stage = self.stage.fetch_add(1, Ordering::SeqCst);
+                let dropped = Arc::clone(&self.dropped_in_flight);
+                let delay = self.delay;
+                Box::pin(async move {
+                    match stage {
+                        0 => Some(Output::Stdout(b"ok\n".to_vec())),
+                        1 => {
+                            // Popped Exit::Code(0), now awaiting teardown — if dropped before
+                            // completion, `DropGuard` records the cancel-safety violation!
+                            let guard = DropGuard(dropped);
+                            crate::rt::sleep_until(std::time::Instant::now() + delay).await;
+                            std::mem::forget(guard);
+                            Some(Output::Exited(Exit::Code(0)))
+                        }
+                        _ => Some(Output::Exited(Exit::Code(-1))),
+                    }
+                })
+            }
+            fn signal(&self, _signal: Signal) -> Result<(), Refusal> {
+                Ok(())
+            }
+            fn kill(&self) {}
+            fn id(&self) -> Option<String> {
+                Some("sim-cancel-safe".to_owned())
+            }
+            fn link(&self) -> BoxFuture<'_, Option<kiln_seams::sandbox::Link>> {
+                Box::pin(async { None })
+            }
+        }
+
+        crate::rt::block_on(async {
+            // Case 1: cancel arrives while `next()` is mid-flight after popping `Exit::Code(0)`.
+            let dropped1 = Arc::new(AtomicBool::new(false));
+            let run1: Box<dyn Run> = Box::new(NonCancelSafeRun {
+                stage: AtomicU64::new(0),
+                dropped_in_flight: Arc::clone(&dropped1),
+                delay: Duration::from_millis(40),
+            });
+            let cancel = Shutdown::new();
+            let cancel_trigger = cancel.clone();
+            crate::rt::spawn(async move {
+                crate::rt::sleep_until(std::time::Instant::now() + Duration::from_millis(10)).await;
+                cancel_trigger.cancel();
+            });
+            let mut out1 = Vec::new();
+            let outcome = drive_run_streaming(run1, 10, false, &cancel, |b| out1.extend_from_slice(b), |_| {}).await?;
+            assert!(!dropped1.load(Ordering::SeqCst), "drive_run_streaming must never drop in-flight Run::next()");
+            assert_eq!(out1, b"ok\n");
+            assert_eq!(outcome.exit_code, 0, "in-flight Exit::Code(0) must be preserved across cancel drain");
+
+            // Case 2: periodic flush ticks fire multiple times while `next()` is Pending after
+            // popping `Exit::Code(0)` (same pattern as `runtime.rs::run_shards_in_process`).
+            let dropped2 = Arc::new(AtomicBool::new(false));
+            let run2: Box<dyn Run> = Box::new(NonCancelSafeRun {
+                stage: AtomicU64::new(0),
+                dropped_in_flight: Arc::clone(&dropped2),
+                delay: Duration::from_millis(45),
+            });
+            let mut ticks = 0usize;
+            let mut next_out = run2.next().fuse();
+            let exit = loop {
+                enum Ev {
+                    Out(Option<Output>),
+                    Tick,
+                }
+                let ev = futures::select_biased! {
+                    out = &mut next_out => Ev::Out(out),
+                    () = crate::rt::sleep_until(std::time::Instant::now() + Duration::from_millis(5)).fuse() => Ev::Tick,
+                };
+                match ev {
+                    Ev::Out(Some(Output::Stdout(_) | Output::Stderr(_))) => next_out = run2.next().fuse(),
+                    Ev::Out(Some(Output::Exited(Exit::Code(c)))) => break c,
+                    Ev::Out(_) => break -1,
+                    Ev::Tick => ticks += 1,
+                }
+            };
+            drop(next_out);
+            assert!(ticks >= 2, "expected multiple timer ticks while Run::next() was pending, saw {ticks}");
+            assert!(!dropped2.load(Ordering::SeqCst), "periodic timer ticks must never drop in-flight Run::next()");
+            assert_eq!(exit, 0);
+            Ok(())
+        })
     }
 }

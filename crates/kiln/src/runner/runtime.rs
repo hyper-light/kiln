@@ -5082,10 +5082,11 @@ impl Leg {
         use kiln_seams::sandbox::{Exit, Output};
 
         let now = Instant::now();
-        if now >= deadline {
+        let eff = super::freeze::effective(&self.a.job_id, deadline);
+        if now >= eff {
             return Ok(End::TimedOut);
         }
-        let remaining_secs = deadline.saturating_duration_since(now).as_secs().max(1);
+        let remaining_secs = eff.saturating_duration_since(now).as_secs().max(1);
         let l = &st.layout;
         let map = super::docker::PathMap::new(vec![
             (l.workspace.clone(), super::shards_ci::GUEST_WORKSPACE.into()),
@@ -5144,6 +5145,11 @@ impl Leg {
             Deadline,
         }
 
+        // Keep a single `next_out` future across loop iterations: `HexRun::next()` is NOT
+        // cancellation-safe (dropping it on a 100 ms flush tick after it consumes `Said::Ended`
+        // loses the real exit status). Only advance `next_out` after yielding Stdout/Stderr, and
+        // drain `(&mut next_out).await` first on cancel/kill/stop/deadline.
+        let mut next_out = active.run.next().fuse();
         let end = loop {
             let cleanup = st.cleanup;
             let cancelled = std::pin::pin!(async {
@@ -5154,7 +5160,7 @@ impl Leg {
             });
             let killed = std::pin::pin!(self.kill.cancelled());
             let ev = futures::select_biased! {
-                out = active.run.next().fuse() => Ev::Out(out),
+                out = &mut next_out => Ev::Out(out),
                 () = killed.fuse() => Ev::Kill,
                 () = cancelled.fuse() => Ev::Cancel,
                 () = stopped => Ev::Stop,
@@ -5162,7 +5168,10 @@ impl Leg {
                 () = flush.tick().fuse() => Ev::Flush,
             };
             match ev {
-                Ev::Out(Some(Output::Stdout(b) | Output::Stderr(b))) => self.feed(st, idx, r, &b).await,
+                Ev::Out(Some(Output::Stdout(b) | Output::Stderr(b))) => {
+                    self.feed(st, idx, r, &b).await;
+                    next_out = active.run.next().fuse();
+                }
                 Ev::Out(Some(Output::Exited(Exit::Code(c)))) => break End::Exit(Some(c)),
                 Ev::Out(Some(Output::Exited(Exit::Killed | Exit::OverLimit(_)))) => break End::Exit(Some(137)),
                 Ev::Out(None) => break End::Exit(None),
@@ -5171,11 +5180,13 @@ impl Leg {
                 e @ (Ev::Cancel | Ev::Kill | Ev::Stop | Ev::Deadline) => {
                     active.run.kill();
                     let _ = crate::rt::timeout(super::shards_ci::KILL_DRAIN_TIMEOUT, async {
-                        while let Some(out) = active.run.next().await {
+                        let mut cur = (&mut next_out).await;
+                        while let Some(out) = cur {
                             match out {
                                 Output::Stdout(b) | Output::Stderr(b) => self.feed(st, idx, r, &b).await,
                                 Output::Exited(_) => break,
                             }
+                            cur = active.run.next().await;
                         }
                     })
                     .await;
@@ -5183,6 +5194,7 @@ impl Leg {
                 }
             }
         };
+        drop(next_out);
 
         let land = matches!(end, End::Exit(Some(0)));
         active.finish(land).await?;
