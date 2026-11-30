@@ -1,13 +1,13 @@
 //! Per-session/conversation Raft replication (`proto::feature::CONVO_RAFT`): every agent session
-//! owns an independent `hyper-raft` consensus group backed by mandatory durable sharded
-//! `hyper-log` write-ahead logs (`convo-raft-000.log`, `convo-raft-001.log`, … via
-//! `hyper_durable::GroupStore`) whose **initial leader is the node where the session starts and
+//! owns an independent `hyper-raft` consensus group backed by the mandatory durable segmented
+//! rotating WAL (`<dir>/segments/wal-{id:020}.seg` via [`super::wal::ConvoWal`] implementing
+//! [`hyper_durable::LogStore`]) whose **initial leader is the node where the session starts and
 //! runs** (never necessarily the node whose UI opened it — e.g. opening the UI on `laptop-a:7070`
 //! and starting a session on `laptop-b` elects `laptop-b` as that conversation's Raft leader).
 //!
 //! All conversation writes (`Row::Session`, `Event`, `Reset`, `Closed`, `Record`, `RecordReset`,
 //! `Machine`, `Inbox`) proposed on the owning leader are split/chunked to fit the WAL frame budget,
-//! persisted to `convo-raft-*.log`, committed through `hyper-raft`, and replicated across every
+//! persisted to `<dir>/segments/wal-*.seg`, committed through `hyper-raft`, and replicated across every
 //! connected node in the fleet (over direct P2P `hyper-quic` links first, falling back to relayed
 //! reach links and `LANE_CONVO`).
 //!
@@ -1086,7 +1086,7 @@ fn default_true() -> bool {
 
 /// A terminal image's durable consensus identity. It can reconstitute a compacted
 /// WAL slot so a member enrolled after closure can still catch up.
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 struct TerminalGroup {
     session: String,
     index: u64,
@@ -1098,7 +1098,8 @@ struct TerminalGroup {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     genesis: Option<[u8; 32]>,
     /// Unreachable or forgotten/removed peers that had not confirmed `close_idx` before retirement:
-    /// preserved so any returning stale RPC receives `MsgHeartbeat` + `KRT1` without re-spawning.
+    /// preserved so any returning stale RPC receives `KRT1` (and triggers terminal restore when
+    /// eligible) without re-spawning or committing divergent entries.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     unconfirmed_members: Vec<u64>,
 }
@@ -1179,10 +1180,10 @@ fn liveness_path_rto(liveness: &crate::liveness::Shared, peer: u64) -> Duration 
         .unwrap_or(RTO_UNMEASURED)
 }
 
-/// Durable per-session state machine checkpoint kept beside `convo-raft-*.log` so restarts recover
-/// exact `(durable_point, configuration, epoch, leader_name, applied_session, closed_at_index)`
-/// both before and after WAL compaction. Holds lightweight metadata only — conversation rows live
-/// durably in `Store` (fsynced before advancing `durable`).
+/// Durable per-session state machine checkpoint kept in `meta.db` beside `segments/wal-*.seg` so
+/// restarts recover exact `(durable_point, configuration, epoch, leader_name, applied_session,
+/// closed_at_index)` both before and after WAL compaction. Holds lightweight metadata only —
+/// conversation rows live durably in `Store` (fsynced before advancing `durable`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct SavedConvo {
     #[serde(default,skip_serializing_if="Option::is_none")]
@@ -1235,6 +1236,10 @@ struct SavedConvo {
     applied_session: Option<AppliedSession>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     in_flight_parts: BTreeMap<u64, InFlightPart>,
+    /// Members removed via F-02 `RemoveNode` (persisted append-only so restarts before retirement
+    /// still preserve them in `TerminalGroup::unconfirmed_members`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    removed_members: Vec<u64>,
 }
 
 struct SnapshotJob {
@@ -1551,7 +1556,7 @@ fn valid_row(row: &Row, session: &str, leader: &str, epoch: u64) -> bool {
 
 
 /// Per-session state machine backed by this node's local Turso conversation [`Store`] and a tiny
-/// metadata checkpoint file beside `convo-raft-*.log`.
+/// metadata checkpoint stored in `meta.db` beside `segments/wal-*.seg`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 enum FoundingBarrier {
     #[default]
@@ -1603,6 +1608,8 @@ struct ConvoMachine {
     applied_session: Option<AppliedSession>,
     /// Multi-part chunks currently being reassembled for single rows exceeding `ENTRY_DATA_MAX`.
     in_flight_parts: BTreeMap<u64, InFlightPart>,
+    /// Members removed via `ConfChangeType::RemoveNode` (persisted in `SavedConvo`).
+    removed_members: BTreeSet<u64>,
     /// Pre-built snapshot image produced off the shared owner thread, swapped in O(1) inside `image()`.
     prepared_image: Option<(Point, ConfState, Vec<u8>)>,
     #[cfg(test)]
@@ -1722,6 +1729,7 @@ impl ConvoMachine {
                 applied_session: saved.applied_session,
 
                 in_flight_parts: saved.in_flight_parts,
+                removed_members: saved.removed_members.into_iter().collect(),
                 prepared_image: None,
                 #[cfg(test)]
                 fail_next_persist: Arc::new(AtomicBool::new(false)),
@@ -1765,13 +1773,14 @@ impl ConvoMachine {
             applied_session: None,
 
             in_flight_parts: BTreeMap::new(),
+            removed_members: BTreeSet::new(),
             prepared_image: None,
             #[cfg(test)]
             fail_next_persist: Arc::new(AtomicBool::new(false)),
         };
         if persist_initial {
             // Persist initial configuration at Point(0, 0) so uncompacted crash recovery knows the
-            // exact initial ConfState before replaying committed entries from convo-raft-*.log.
+            // exact initial ConfState before replaying committed entries from segments/wal-*.seg.
             machine.save_checkpoint().map_err(|e| anyhow::anyhow!("{e}"))?;
         }
         Ok(machine)
@@ -2015,8 +2024,22 @@ impl ConvoMachine {
                 .to_conf_state()
         })()
         .map_err(|_| Fatal("invalid reconstructed conversation electorate"))?;
+        self.record_conf_change_removals(&change);
         self.configuration = adjusted;
         Ok(())
+    }
+
+    fn record_conf_change_removals(&mut self, change: &ConfChangeV2) {
+        for single in &change.changes {
+            match single.change_type {
+                ConfChangeType::RemoveNode => {
+                    self.removed_members.insert(single.node_id);
+                }
+                ConfChangeType::AddNode | ConfChangeType::AddLearnerNode => {
+                    self.removed_members.remove(&single.node_id);
+                }
+            }
+        }
     }
 
     fn snapshot_spec(&self) -> anyhow::Result<SnapshotSpec> {
@@ -2070,6 +2093,7 @@ impl ConvoMachine {
             applied_session: self.applied_session.clone(),
 
             in_flight_parts: self.in_flight_parts.clone(),
+            removed_members: self.removed_members.iter().copied().collect(),
         };
         serde_json::to_vec(&saved).map_err(|_| Fatal("conversation Raft checkpoint failed to encode"))
     }
@@ -2439,8 +2463,9 @@ impl StateMachine for ConvoMachine {
         }
     }
 
-    fn apply_change(&mut self, at: Point, _change: &ConfChangeV2, configuration: &ConfState) -> Result<(), Fatal> {
+    fn apply_change(&mut self, at: Point, change: &ConfChangeV2, configuration: &ConfState) -> Result<(), Fatal> {
         self.applied = at;
+        self.record_conf_change_removals(change);
         self.configuration = configuration.clone();
         Ok(())
     }
@@ -2719,6 +2744,15 @@ fn migrate_legacy_hyper_logs(
     legacy_max_groups: usize,
     meta: &MetaStore,
 ) -> anyhow::Result<Arc<super::wal::ConvoWal>> {
+    // Query authoritative `(shard -> live gids)` from `session_slots` BEFORE reading legacy
+    // `convo-raft-NNN.log` shards so orphaned/stale copies left on other shards never overwrite
+    // or corrupt a live group's Raft log.
+    let authoritative_slots = meta.all_slots()?;
+    let mut live_by_shard: HashMap<u32, HashSet<u128>> = HashMap::new();
+    for slot in authoritative_slots.values() {
+        live_by_shard.entry(slot.shard).or_default().insert(slot.gid);
+    }
+
     // Wipe any partial `segments/` left by an interrupted prior migration attempt.
     let segments_dir = dir.join("segments");
     if segments_dir.try_exists()? {
@@ -2731,12 +2765,21 @@ fn migrate_legacy_hyper_logs(
         .with_context(|| format!("opening segmented conversation WAL in {} for legacy migration", dir.display()))?;
 
     let mut migrated_groups = 0usize;
+    let mut skipped_orphans = 0usize;
     let migrate_res = (|| -> anyhow::Result<()> {
         for (shard, path) in legacy_files {
             let file_len = std::fs::metadata(path).map_or(0, |m| m.len());
             if file_len == 0 {
                 continue;
             }
+            let Some(live_gids) = live_by_shard.get(shard).filter(|s| !s.is_empty()) else {
+                tracing::warn!(
+                    shard,
+                    path = %path.display(),
+                    "skipping legacy convo WAL shard with no authoritative entries in session_slots"
+                );
+                continue;
+            };
             let (log, recovery) = match open_legacy_wal_shard_existing(dir, *shard, legacy_max_groups) {
                 Ok(v) => v,
                 Err(_) if legacy_max_groups != SHARD_GROUPS => open_legacy_wal_shard_existing(dir, *shard, SHARD_GROUPS)?,
@@ -2744,13 +2787,21 @@ fn migrate_legacy_hyper_logs(
             };
 
             let damaged_set: HashSet<u128> = recovery.damaged.iter().copied().collect();
-            if !recovery.damaged.is_empty() {
-                let ops: Vec<super::wal::WalOp> = recovery
-                    .damaged
-                    .iter()
-                    .map(|&gid| super::wal::WalOp::MarkDamaged { gid })
-                    .collect();
-                wal.write_migration_batch(ops)
+            let mut live_damaged_ops: Vec<super::wal::WalOp> = Vec::new();
+            for &gid in &recovery.damaged {
+                if live_gids.contains(&gid) {
+                    live_damaged_ops.push(super::wal::WalOp::MarkDamaged { gid });
+                } else {
+                    skipped_orphans = skipped_orphans.saturating_add(1);
+                    tracing::warn!(
+                        shard,
+                        gid = %format_args!("{gid:032x}"),
+                        "skipping orphaned damaged group in legacy convo WAL shard not present in session_slots"
+                    );
+                }
+            }
+            if !live_damaged_ops.is_empty() {
+                wal.write_migration_batch(live_damaged_ops)
                     .map_err(|e| anyhow::anyhow!("migrating damaged groups from shard {shard}: {e}"))?;
             }
 
@@ -2758,6 +2809,15 @@ fn migrate_legacy_hyper_logs(
                 .groups()
                 .map_err(|e| anyhow::anyhow!("listing legacy WAL shard {shard} groups: {e:?}"))?;
             for gid in groups {
+                if !live_gids.contains(&gid) {
+                    skipped_orphans = skipped_orphans.saturating_add(1);
+                    tracing::warn!(
+                        shard,
+                        gid = %format_args!("{gid:032x}"),
+                        "skipping orphaned group in legacy convo WAL shard not present in session_slots"
+                    );
+                    continue;
+                }
                 if damaged_set.contains(&gid) {
                     continue;
                 }
@@ -2859,6 +2919,10 @@ fn migrate_legacy_hyper_logs(
             // OS file descriptor) strictly BEFORE unlinking any legacy `.log` files!
             drop(log);
         }
+        // Validate strict log contiguity across EVERY migrated group BEFORE committing
+        // `meta.commit_wal_migration()` or unlinking legacy `.log` files!
+        wal.verify_all_groups_contiguous()
+            .map_err(|e| anyhow::anyhow!("migrated segmented WAL failed contiguity check: {e}"))?;
         wal.sync_all_and_dir()
             .map_err(|e| anyhow::anyhow!("syncing migrated segmented WAL: {e}"))?;
         Ok(())
@@ -2893,6 +2957,7 @@ fn migrate_legacy_hyper_logs(
         dir = %dir.display(),
         legacy_shards = legacy_files.len(),
         migrated_groups,
+        skipped_orphans,
         "migrated legacy hyper-log conversation WAL shards to segmented-v1"
     );
     Ok(wal)
@@ -4691,6 +4756,7 @@ impl ShardOwner {
         };
         let handed_over = replica.handed_over();
         let reopened_closed = replica.machine().closed_at_index.is_some();
+        let restored_removed = replica.machine().removed_members.clone();
         let handle = match self.arenas.insert(session.to_owned(), replica) {
             Ok(h) => h,
             Err(e) => {
@@ -4738,7 +4804,7 @@ impl ShardOwner {
                 v2_suffix,
                 v3_suffix,
                 wanted_learners: recovered.wanted_learners,
-                removed_members: BTreeSet::new(),
+                removed_members: restored_removed,
                 changing: None,
                 pending_proposals: recovered.pending,
                 credits: recovered.credits,
@@ -5023,13 +5089,22 @@ impl ShardOwner {
         let term = replica.term();
         let genesis = replica.machine().genesis.as_ref().map(|g| g.digest);
         let close_commit = replica.machine().closed_at_index.unwrap_or(at.index).max(at.index);
-        let notify_peers: Vec<(u64, String)> = if was_leader {
+        let notify_peers: Vec<(u64, String, bool)> = if was_leader {
+            let tracker = replica.core().raft.tracker();
             conf.voters
                 .iter()
                 .chain(&conf.learners)
                 .copied()
                 .filter(|&id| id != self.my_id)
-                .filter_map(|id| self.peers.get(&id).map(|name| (id, name.clone())))
+                .filter_map(|id| {
+                    let name = self.peers.get(&id)?.clone();
+                    let matched = tracker.get(id).map_or(0, |p| p.matched).min(at.index);
+                    // Only emit a commit `MsgHeartbeat` to peers whose Raft progress tracker proves
+                    // they replicated this leader's log through `at.index`; lagging peers get only
+                    // `KRT1` so `handle_heartbeat` can never commit divergent entries or fence.
+                    let send_hb = at.index > 0 && matched >= at.index;
+                    Some((id, name, send_hb))
+                })
                 .collect()
         } else {
             Vec::new()
@@ -5048,7 +5123,11 @@ impl ShardOwner {
                     unconfirmed.insert(id);
                 }
             }
-            unconfirmed.extend(group.removed_members.iter().copied());
+            for id in group.removed_members.iter().chain(&replica.machine().removed_members).copied() {
+                if !confirmed.contains(&id) {
+                    unconfirmed.insert(id);
+                }
+            }
             (confirmed, unconfirmed.into_iter().collect())
         } else {
             let mut confirmed = Vec::new();
@@ -5065,7 +5144,11 @@ impl ShardOwner {
                     unconfirmed.insert(id);
                 }
             }
-            unconfirmed.extend(group.removed_members.iter().copied());
+            for id in group.removed_members.iter().chain(&replica.machine().removed_members).copied() {
+                if !confirmed.contains(&id) {
+                    unconfirmed.insert(id);
+                }
+            }
             (confirmed, unconfirmed.into_iter().collect())
         };
         let record = TerminalGroup {
@@ -5101,23 +5184,25 @@ impl ShardOwner {
             self.closed.insert(session.to_owned());
             return;
         }
-        // Broadcast commit heartbeat + authenticated `KRT1` retirement notice (bound to term,
-        // commit index, and genesis digest) to every member before dropping the leader group so
-        // followers commit `Row::Closed` and retire cleanly instead of campaigning forever.
+        // Broadcast authenticated `KRT1` retirement notice (and commit `MsgHeartbeat` ONLY for
+        // peers whose `matched >= at.index`) before dropping the leader group so caught-up
+        // followers commit `Row::Closed` and retire cleanly without endangering lagging peers.
         let krt1_ctx = krt1_context(genesis);
-        for (peer_id, peer_name) in notify_peers {
-            let mut hb = hyper_raft::proto::message(peer_id, MessageType::MsgHeartbeat);
-            hb.from = self.my_id;
-            hb.term = term;
-            hb.commit = at.index;
-            let _ = self.out_tx.try_send(Outgoing {
-                session: session.to_owned(),
-                to_id: peer_id,
-                to_name: peer_name.clone(),
-                bytes: hb.encode_to_vec(),
-                is_snapshot: false,
-                snapshot_last: false,
-            });
+        for (peer_id, peer_name, send_hb) in notify_peers {
+            if send_hb {
+                let mut hb = hyper_raft::proto::message(peer_id, MessageType::MsgHeartbeat);
+                hb.from = self.my_id;
+                hb.term = term;
+                hb.commit = at.index;
+                let _ = self.out_tx.try_send(Outgoing {
+                    session: session.to_owned(),
+                    to_id: peer_id,
+                    to_name: peer_name.clone(),
+                    bytes: hb.encode_to_vec(),
+                    is_snapshot: false,
+                    snapshot_last: false,
+                });
+            }
             let mut notice = hyper_raft::proto::message(peer_id, MessageType::MsgHeartbeatResponse);
             notice.from = self.my_id;
             notice.term = term;
@@ -5165,17 +5250,15 @@ impl ShardOwner {
         to_id: u64,
         to_name: &str,
         req_term: u64,
-        commit_hb_index: Option<u64>,
+        verified_commit_hb: bool,
         record: &TerminalGroup,
     ) {
         let term = req_term.max(record.term);
-        if let Some(req_index) = commit_hb_index
-            && req_index > 0
-        {
+        if verified_commit_hb && record.index > 0 {
             let mut hb = hyper_raft::proto::message(to_id, MessageType::MsgHeartbeat);
             hb.from = self.my_id;
             hb.term = term;
-            hb.commit = record.index.min(req_index);
+            hb.commit = record.index;
             let _ = self.out_tx.try_send(Outgoing {
                 session: session.to_owned(),
                 to_id,
@@ -5216,7 +5299,7 @@ impl ShardOwner {
             let Some(close_idx) = replica.machine().closed_at_index else {
                 // Follower/learner received an authenticated `KRT1` before `MsgHeartbeat` advanced
                 // commit (e.g., dropped commit heartbeat): probe reachable voters so the active
-                // leader beats or a `TerminalGroup` replies `MsgHeartbeat` + `KRT1`.
+                // leader beats or a `TerminalGroup` verifies `(index, log_term)` before advancing commit.
                 if !replica.is_leader() && sg.retire_noticed.is_some() && replica.fenced().is_none() {
                     if sg.retire_retry.is_none_or(|at| now_ns >= at) {
                         let conf = replica.configuration();
@@ -5232,6 +5315,7 @@ impl ShardOwner {
                                 .collect()
                         };
                         let last_idx = replica.core().raft.log().last_index().unwrap_or(0);
+                        let last_log_term = replica.core().raft.log().term(last_idx).unwrap_or(0);
                         let commit = replica.durable_commit();
                         let term = replica.term();
                         let ctx = krtq_context(replica.machine().genesis.as_ref().map(|g| g.digest));
@@ -5241,6 +5325,7 @@ impl ShardOwner {
                             probe.from = self.my_id;
                             probe.term = term;
                             probe.index = last_idx;
+                            probe.log_term = last_log_term;
                             probe.commit = commit;
                             probe.context.clone_from(&ctx);
                             let _ = self.out_tx.try_send(Outgoing {
@@ -5392,6 +5477,7 @@ impl ShardOwner {
                             .collect()
                     };
                     let last_idx = replica.core().raft.log().last_index().unwrap_or(target_idx);
+                    let last_log_term = replica.core().raft.log().term(last_idx).unwrap_or(0);
                     let commit = replica.durable_commit();
                     let term = replica.term();
                     let ctx = krtq_context(replica.machine().genesis.as_ref().map(|g| g.digest));
@@ -5401,6 +5487,7 @@ impl ShardOwner {
                         probe.from = self.my_id;
                         probe.term = term;
                         probe.index = last_idx;
+                        probe.log_term = last_log_term;
                         probe.commit = commit;
                         probe.context.clone_from(&ctx);
                         let _ = self.out_tx.try_send(Outgoing {
@@ -6806,16 +6893,22 @@ impl ShardOwner {
             } else if is_probe
                 && let Some(record) = self.wal_pool.terminal_get(&session).filter(|r| r.recognizes(expected_id))
             {
+                // Raft Log Matching guarantees identical log prefix through `record.index` ONLY
+                // when BOTH `msg.index == record.index` AND `msg.log_term == record.term`. Never
+                // emit a synthetic commit `MsgHeartbeat` otherwise, and trigger terminal restore
+                // whenever either index or term differs (e.g. a partitioned former leader holding
+                // divergent uncommitted entries at the same or higher index with an older term).
+                let log_matches_terminal = msg.index == record.index && msg.log_term == record.term;
                 if record.can_serve_late
-                    && msg.index < record.index
+                    && !log_matches_terminal
                     && !record.members.contains(&expected_id)
                     && !self.forgotten_peers.contains(&expected_id)
                     && !self.unreachable_peers.contains(&expected_id)
                 {
                     self.terminal_pending.insert(session.clone());
                 }
-                let hb_index = (msg.index > msg.commit && msg.index > 0).then_some(msg.index);
-                self.send_terminal_retirement_notice(&session, expected_id, &from_node, msg.term, hb_index, &record);
+                let verified_commit_hb = log_matches_terminal && msg.index > msg.commit && record.index > 0;
+                self.send_terminal_retirement_notice(&session, expected_id, &from_node, msg.term, verified_commit_hb, &record);
             }
             return;
         }
@@ -6855,8 +6948,7 @@ impl ShardOwner {
                     }
                 }
             } else if let Some(record) = self.wal_pool.terminal_get(&session).filter(|r| r.recognizes(expected_id)) {
-                let hb_index = (msg.index > msg.commit && msg.index > 0).then_some(msg.index);
-                self.send_terminal_retirement_notice(&session, expected_id, &from_node, msg.term, hb_index, &record);
+                self.send_terminal_retirement_notice(&session, expected_id, &from_node, msg.term, false, &record);
             }
             return;
         }
@@ -6866,7 +6958,7 @@ impl ShardOwner {
             if !self.groups.contains_key(&session)
                 && let Some(record) = self.wal_pool.terminal_get(&session).filter(|r| r.recognizes(expected_id))
             {
-                self.send_terminal_retirement_notice(&session, expected_id, &from_node, msg.term, None, &record);
+                self.send_terminal_retirement_notice(&session, expected_id, &from_node, msg.term, false, &record);
             }
             return;
         }
@@ -6899,34 +6991,24 @@ impl ShardOwner {
                 // Reply with authenticated `KRT1` retired notice ONLY when this node holds a durable
                 // `TerminalGroup` archive listing `expected_id` as a member — and never reply to
                 // an already-retired peer's own final commit heartbeat (`commit >= record.index`).
-                // Omit synthetic `MsgHeartbeat` on Vote/PreVote/Append (would impersonate a leader
-                // and abort a restored voter's catch-up election), on ordinary `MsgHeartbeatResponse`
-                // (would ping-pong forever with a lagging peer), or when `msg.index <= msg.commit`
-                // (cannot advance commit when the peer has no uncommitted entries).
+                // Never emit a synthetic commit `MsgHeartbeat` here (only verified `KRTQ` probes
+                // carrying matching `(index, log_term)` may advance a peer's commit safely).
                 let terminal = self.wal_pool.terminal_get(&session);
                 let already_terminal_hb = msg.msg_type == MessageType::MsgHeartbeat
                     && terminal.as_ref().is_some_and(|r| msg.commit >= r.index);
                 if !already_terminal_hb
                     && let Some(record) = terminal.as_ref().filter(|r| r.recognizes(expected_id))
                 {
+                    let log_matches_terminal = msg.index == record.index && msg.log_term == record.term;
                     if record.can_serve_late
-                        && msg.index < record.index
+                        && !log_matches_terminal
                         && !record.members.contains(&expected_id)
                         && !self.forgotten_peers.contains(&expected_id)
                         && !self.unreachable_peers.contains(&expected_id)
                     {
                         self.terminal_pending.insert(session.clone());
                     }
-                    let hb_index = (!matches!(
-                        msg.msg_type,
-                        MessageType::MsgRequestVote
-                            | MessageType::MsgRequestPreVote
-                            | MessageType::MsgAppend
-                            | MessageType::MsgHeartbeatResponse
-                    ) && msg.index > msg.commit
-                        && msg.index > 0)
-                        .then_some(msg.index);
-                    self.send_terminal_retirement_notice(&session, expected_id, &from_node, msg.term, hb_index, record);
+                    self.send_terminal_retirement_notice(&session, expected_id, &from_node, msg.term, false, record);
                 }
                 tracing::warn!(%session, from = %from_node, msg_type = ?msg.msg_type, retired = terminal.is_some(), "refused unsolicited convo Raft group creation violating local custody");
                 return;
@@ -7224,6 +7306,7 @@ impl ShardOwner {
         }
         let handed_over = replica.handed_over();
         let reopened_closed = replica.machine().closed_at_index.is_some();
+        let restored_removed = replica.machine().removed_members.clone();
         let handle = match self.arenas.insert(session.to_owned(), replica) {
             Ok(h) => h,
             Err(e) => {
@@ -7268,7 +7351,7 @@ impl ShardOwner {
                 v2_suffix: false,
                 v3_suffix: false,
                 wanted_learners,
-                removed_members: BTreeSet::new(),
+                removed_members: restored_removed,
                 changing: None,
                 pending_proposals: VecDeque::new(),
                 credits: HashMap::new(),
@@ -7830,7 +7913,7 @@ impl ShardOwner {
             }
             let mut mutated = false;
             // Only campaign a reopened group AFTER committed WAL entries finish replaying so
-            // any committed leadership transfer / conf change in `convo-raft-*.log` is honored.
+            // any committed leadership transfer / conf change in `segments/wal-*.seg` is honored.
             if sg.needs_restart_campaign && sg.writes_out == 0 {
                 sg.needs_restart_campaign = false;
                 if self.local_exec
@@ -8868,7 +8951,7 @@ fn build_failover_claim_rows(session: &str, new_leader: &str, new_epoch: u64, pr
 
 /// Manages all per-session/conversation `hyper-raft` groups on this node across
 /// `N = usize::from(crate::rt::profile().shards).max(1)` DRR shard worker threads, backed by
-/// mandatory durable sharded `hyper-log` WAL files (`<dir>/convo-raft-NNN.log`).
+/// the mandatory durable segmented rotating WAL (`<dir>/segments/wal-{id:020}.seg`).
 pub struct Manager {
     live: Arc<crate::liveness::Shared>,
     names: Arc<parking_lot::RwLock<NameAdmission>>,
@@ -8887,7 +8970,7 @@ pub struct Manager {
     shutdown_lock: Mutex<()>,
     threads: Mutex<Vec<JoinHandle<()>>>,
     // Released ONLY after every shard worker thread has joined and `wal_pool.close_all()`
-    // has closed every `convo-raft-*.log` file descriptor.
+    // has shut down `ConvoWal` and closed every `segments/wal-*.seg` file descriptor.
     wal_lock: Mutex<Option<std::fs::File>>,
     shared: Arc<Mutex<Shared>>,
     out_rx: crate::memory::queue::Receiver<Outgoing>,
@@ -8923,7 +9006,7 @@ impl Drop for ClearFreezing<'_> {
 
 impl Manager {
     /// Open (or create) a WAL-backed conversation Raft manager for node `me` in `dir`
-    /// (`<dir>/convo-raft-NNN.log`), backed by its local conversation `store`, with default policy
+    /// (`<dir>/segments/wal-*.seg`), backed by its local conversation `store`, with default policy
     /// (automatic multi-voter failover enabled on fleets with `>= 3` eligible executors).
     pub fn open(me: impl Into<String>, dir: &Path, store: Option<Store>) -> anyhow::Result<Arc<Self>> {
         Self::open_with_policy(me, dir, store, Policy::default())
@@ -9252,8 +9335,9 @@ impl Manager {
 
     /// Cleanly stop all `kiln-convo-raft-*` shard worker threads (closing admission first,
     /// draining already-queued proposals and transfers under an RTO-bounded deadline, joining
-    /// every shard thread, closing all `convo-raft-*.log` files, and ONLY THEN releasing
-    /// `.wal-owner.lock`). Idempotent and serialized across concurrent callers; also called on [`Drop`].
+    /// every shard thread, shutting down `ConvoWal` and closing all `segments/wal-*.seg` files,
+    /// and ONLY THEN releasing `.wal-owner.lock`). Idempotent and serialized across concurrent
+    /// callers; also called on [`Drop`].
     pub fn shutdown(&self) {
         let _shutdown_guard = self.shutdown_lock.lock();
         {
@@ -9633,7 +9717,7 @@ impl Manager {
 
     /// Start (or take leadership of) `session`'s Raft group on THIS node — called on the runner
     /// where the session is actually started/opened. Persists the election and `initial_rows` to
-    /// `convo-raft-*.log`, elects THIS node as the session's initial Raft leader, and replicates to
+    /// `segments/wal-*.seg`, elects THIS node as the session's initial Raft leader, and replicates to
     /// all known connected fleet peers.
     pub fn open_leader(&self, session: &str, epoch: u64, initial_rows: Vec<Row>) -> anyhow::Result<GroupStatus> {
         self.open_leader_with_seed(session, epoch, initial_rows, Vec::new())
@@ -9653,7 +9737,7 @@ impl Manager {
     }
 
     /// Propose new conversation rows for `session` on its leader (split up front to WAL entry
-    /// bounds and queued for persistence to `convo-raft-*.log`). Returns an immediate error if
+    /// bounds and queued for persistence to `segments/wal-*.seg`). Returns an immediate error if
     /// shutting down, over queued memory bound, stale ownership epoch, non-leader/non-voter, or
     /// encoding fails.
     pub fn propose(&self, session: &str, epoch: u64, rows: Vec<Row>) -> anyhow::Result<()> {
@@ -14539,6 +14623,374 @@ mod tests {
                 thread::sleep(Duration::from_millis(15));
             }
         }
+        Ok(())
+    }
+
+    /// P0 Raft State Machine Safety regression: a partitioned former leader `div-c` holding
+    /// divergent uncommitted Term-1 entries at `index == record.index` (with older `log_term`)
+    /// MUST NEVER receive a synthetic commit `MsgHeartbeat` from a retired `TerminalGroup` on
+    /// `KRTQ`/Vote, MUST NEVER commit/project its divergent Term-1 entries, and MUST cleanly catch
+    /// up via restored terminal snapshot/append to commit `Row::Closed` and retire!
+    #[test]
+    fn p0_divergent_former_leader_never_commits_stale_term_entries_on_krtq_and_retires_cleanly() -> anyhow::Result<()> {
+        let fleet = Fleet::new_with_policy(&["div-a", "div-b", "div-c"], Policy { auto_failover: true, faults: Some(1) })?;
+        let sess = "sess-p0-divergent-krtq";
+        let open = Row::Session {
+            session: sess.into(),
+            info: Some(format!(r#"{{"id":"{sess}","target":"agent:div-c"}}"#)),
+            meta: None,
+            state: None,
+            changes: None,
+            epoch: Some(1),
+            open: true,
+            at: 1_000,
+        };
+        fleet.store("div-c")?.put(vec![open.clone()]);
+        fleet.open("div-c", sess, 1, vec![open, user_event(sess, 1, "common-base")])?;
+        fleet.settle()?;
+        fleet.detector_partition(&[], false)?;
+        fleet.settle()?;
+
+        let st0 = fleet.mgr("div-c")?.status(sess).context("missing initial group on div-c")?;
+        anyhow::ensure!(
+            st0.voters.len() == 3 && st0.is_leader,
+            "expected div-c as initial 3-voter leader: {st0:?}"
+        );
+        let commit_base = st0.applied;
+        let term1 = st0.term;
+
+        // Partition `div-c` and propose 2 divergent uncommitted entries on former leader `div-c`
+        // (matching the exact `no-op + Row::Closed` index count `{div-a, div-b}` will commit in
+        // Term 2 so `div-c` lands on `last_index == record.index && log_term == term1 < record.term`!).
+        fleet.mgr("div-c")?.propose(sess, 1, vec![user_event(sess, 2, "DIVERGENT-TERM1-A")])?;
+        fleet.mgr("div-c")?.propose(sess, 1, vec![user_event(sess, 3, "DIVERGENT-TERM1-B")])?;
+        flushed(fleet.mgr("div-c")?)?;
+        // Drop all outgoing Raft messages from `div-c` so these 2 entries remain strictly local & uncommitted!
+        while fleet.mgr("div-c")?.outgoing().try_recv().is_ok() {}
+        let st_c_part = fleet.mgr("div-c")?.status(sess).context("missing partitioned div-c")?;
+        anyhow::ensure!(
+            st_c_part.applied == commit_base && st_c_part.term == term1,
+            "divergent Term-1 entries on div-c must remain uncommitted during partition: {st_c_part:?}"
+        );
+
+        // Surviving majority `{div-a, div-b}` marks `div-c` unreachable, elects Term 2, commits
+        // `Row::Closed`, and BOTH retire cleanly via F-02!
+        fleet.mgr("div-a")?.peer_unreachable("div-c");
+        fleet.mgr("div-b")?.peer_unreachable("div-c");
+        fleet.mgr("div-a")?.propose_close(sess, 5_000)?;
+        fleet.detector_partition(&["div-c"], true)?;
+        let deadline = Instant::now() + HANG;
+        loop {
+            fleet.settle_except(&["div-c"])?;
+            let a_retired = fleet.mgr("div-a")?.status(sess).is_none();
+            let b_retired = fleet.mgr("div-b")?.status(sess).is_none();
+            if a_retired && b_retired {
+                break;
+            }
+            anyhow::ensure!(
+                Instant::now() < deadline,
+                "majority {{div-a, div-b}} must commit Row::Closed and retire without div-c (a={a_retired}, b={b_retired})"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+        let record = fleet
+            .mgr("div-a")?
+            .wal_pool
+            .terminal_get(sess)
+            .context("div-a must persist TerminalGroup archive")?;
+        anyhow::ensure!(
+            record.term > term1 && record.index >= commit_base.saturating_add(2),
+            "terminal archive must be at higher term ({} > {term1}) and index >= {}: {record:?}",
+            record.term,
+            commit_base.saturating_add(2)
+        );
+
+        // Directly verify retired `div-b` (still keeping `div-c` unreachable so `div-b` does NOT
+        // immediately restore) answers a divergent `KRTQ(index == record.index, log_term == term1,
+        // commit == commit_base)` with `KRT1` ONLY and ZERO synthetic `MsgHeartbeat`!
+        let b_out = fleet.mgr("div-b")?.outgoing();
+        while b_out.try_recv().is_ok() {}
+        let mut divergent_krtq = hyper_raft::proto::message(node_id("div-b"), MessageType::MsgHeartbeatResponse);
+        divergent_krtq.from = node_id("div-c");
+        divergent_krtq.term = term1;
+        divergent_krtq.index = record.index;
+        divergent_krtq.log_term = term1;
+        divergent_krtq.commit = commit_base;
+        divergent_krtq.context = krtq_context(record.genesis);
+        fleet.mgr("div-b")?.step("div-c", sess, &divergent_krtq.encode_to_vec())?;
+        flushed(fleet.mgr("div-b")?)?;
+        let mut saw_krt1 = false;
+        while let Ok(out) = b_out.try_recv() {
+            if out.to_name == "div-c"
+                && let Ok(m) = Message::decode(&out.bytes)
+            {
+                anyhow::ensure!(
+                    m.msg_type != MessageType::MsgHeartbeat,
+                    "P0 violation: retired TerminalGroup emitted synthetic MsgHeartbeat on mismatched log_term KRTQ: {m:?}"
+                );
+                if m.msg_type == MessageType::MsgHeartbeatResponse && is_krt1_context(&m.context) {
+                    saw_krt1 = true;
+                }
+            }
+        }
+        anyhow::ensure!(saw_krt1, "retired TerminalGroup must still answer mismatched KRTQ with KRT1");
+
+        // Now heal partition between `div-a` and `div-c`: `div-c` sends Vote / `KRTQ`, `div-a`
+        // restores from terminal archive, overwrites `div-c`'s divergent uncommitted Term-1 suffix
+        // via snapshot/append, commits `Row::Closed` on `div-c`, and all 3 retire cleanly!
+        fleet.mgr("div-a")?.register_peers(["div-c"]);
+        flushed(fleet.mgr("div-a")?)?;
+        fleet.detector_partition(&[], false)?;
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            fleet.settle()?;
+            let _ = fleet.store("div-c")?.sync();
+            let c_closed = fleet.store("div-c")?.is_closed_committed(sess)?;
+            let st_a = fleet.mgr("div-a")?.status(sess);
+            let st_b = fleet.mgr("div-b")?.status(sess);
+            let st_c = fleet.mgr("div-c")?.status(sess);
+            if c_closed && st_a.is_none() && st_b.is_none() && st_c.is_none() {
+                break;
+            }
+            anyhow::ensure!(
+                Instant::now() < deadline,
+                "divergent former leader div-c must catch up and retire cleanly (c_closed={c_closed}, st_a={st_a:?}, st_b={st_b:?}, st_c={st_c:?})"
+            );
+            thread::sleep(Duration::from_millis(15));
+        }
+
+        // State Machine Safety assertion: `div-c` MUST have committed `common-base` + `Row::Closed`
+        // and MUST NEVER have committed or projected its divergent Term-1 entries!
+        fleet.store("div-c")?.sync()?;
+        anyhow::ensure!(fleet.store("div-c")?.is_closed_committed(sess)?);
+        let kept_c = fleet.store("div-c")?.kept(sess, 20)?.context("missing kept session on div-c")?;
+        anyhow::ensure!(
+            kept_c.events.iter().any(|e| e.text == "common-base"),
+            "div-c must preserve committed common-base event: {:?}",
+            kept_c.events
+        );
+        anyhow::ensure!(
+            kept_c
+                .events
+                .iter()
+                .all(|e| e.text != "DIVERGENT-TERM1-A" && e.text != "DIVERGENT-TERM1-B"),
+            "P0 State Machine Safety violation: divergent uncommitted Term-1 entries were committed on div-c: {:?}",
+            kept_c.events
+        );
+        Ok(())
+    }
+
+    /// P1 legacy multi-shard migration regression: when shard 0 holds live `(gid=G, start=40,
+    /// entries 41..=50, term=5)` registered in `session_slots` and shard 1 holds an orphaned stale
+    /// copy `(gid=G, start=0, entries 1..=10, term=1)`, migration MUST consult `MetaStore::all_slots()`,
+    /// preserve shard-0 live state, skip shard-1 orphans, validate contiguity, and reopen cleanly!
+    #[test]
+    fn convo_wal_legacy_migration_ignores_orphaned_shard_copies_and_validates_contiguity() -> anyhow::Result<()> {
+        let wal_dir = tempfile::tempdir()?;
+        let gid_live = group_id("sess-live-shard0");
+        let gid_orphan_only = group_id("sess-orphan-only-shard1");
+
+        let make_legacy_entry = |index: u64, term: u64, payload: &str| -> anyhow::Result<hyper_log::Entry> {
+            let e = hyper_raft::proto::Entry {
+                entry_type: EntryType::EntryNormal,
+                term,
+                index,
+                data: payload.as_bytes().to_vec(),
+                context: Vec::new(),
+            };
+            let bytes = hyper_durable::encode_entry(&e).context("encoding legacy entry")?;
+            Ok(hyper_log::Entry { term, bytes })
+        };
+
+        // Shard 0: authoritative live `(gid_live, start=(40, 5), entries 41..=50, term=5)`.
+        {
+            let log0 = create_legacy_wal_shard_for_test(wal_dir.path(), 0, SHARD_GROUPS)?;
+            let mut entries = Vec::new();
+            for i in 41..=50u64 {
+                entries.push(make_legacy_entry(i, 5, &format!("live-shard0-{i}"))?);
+            }
+            log0.write(
+                gid_live,
+                hyper_log::Update {
+                    start: Some(hyper_log::Start { index: 40, term: 5 }),
+                    entries: Some(hyper_log::Entries { first: 41, entries }),
+                    hard_state: Some(hyper_log::HardState { term: 5, vote: 1, commit: 50, held: None }),
+                    ..Default::default()
+                },
+            )
+            .map_err(|e| anyhow::anyhow!("writing legacy shard 0 live group: {e:?}"))?;
+            drop(log0);
+        }
+
+        // Shard 1: orphaned stale copy of `gid_live` (`start=(0, 0), entries 1..=10, term=1`) +
+        // completely orphaned `gid_orphan_only` NOT registered in `session_slots`.
+        {
+            let log1 = create_legacy_wal_shard_for_test(wal_dir.path(), 1, SHARD_GROUPS)?;
+            let mut stale_entries = Vec::new();
+            for i in 1..=10u64 {
+                stale_entries.push(make_legacy_entry(i, 1, &format!("orphan-shard1-{i}"))?);
+            }
+            log1.write(
+                gid_live,
+                hyper_log::Update {
+                    start: Some(hyper_log::Start { index: 0, term: 0 }),
+                    entries: Some(hyper_log::Entries { first: 1, entries: stale_entries }),
+                    hard_state: Some(hyper_log::HardState { term: 1, vote: 9, commit: 10, held: None }),
+                    ..Default::default()
+                },
+            )
+            .map_err(|e| anyhow::anyhow!("writing legacy shard 1 orphan copy: {e:?}"))?;
+            log1.write(
+                gid_orphan_only,
+                hyper_log::Update {
+                    entries: Some(hyper_log::Entries {
+                        first: 1,
+                        entries: vec![make_legacy_entry(1, 1, "unregistered-orphan")?],
+                    }),
+                    ..Default::default()
+                },
+            )
+            .map_err(|e| anyhow::anyhow!("writing legacy shard 1 unregistered orphan: {e:?}"))?;
+            drop(log1);
+        }
+
+        // Register ONLY `("sess-live-shard0", shard=0, gid=gid_live)` in `MetaStore`.
+        {
+            let meta = MetaStore::open(wal_dir.path())?;
+            meta.record_slot("sess-live-shard0", SessionSlot { shard: 0, gid: gid_live })?;
+            meta.close();
+        }
+
+        // Migrate and verify live shard-0 state survived intact with zero corruption!
+        let (pool, slots) = WalPool::open(wal_dir.path().to_path_buf(), crate::convo::wal::WalConfig::default(), SHARD_GROUPS)?;
+        anyhow::ensure!(slots.len() == 1 && slots.get("sess-live-shard0").is_some_and(|s| s.shard == 0 && s.gid == gid_live));
+        anyhow::ensure!(!shard_path(wal_dir.path(), 0).exists() && !shard_path(wal_dir.path(), 1).exists());
+        {
+            let h = pool.wal.claim(gid_live)?;
+            let v = h.view().map_err(|e| anyhow::anyhow!("{e}"))?;
+            anyhow::ensure!(
+                v.start == Point { index: 40, term: 5 }
+                    && v.last == 50
+                    && v.hard_state.term == 5
+                    && v.hard_state.commit == 50,
+                "migration must preserve live shard-0 state without orphan corruption: {v:?}"
+            );
+            let mut entries = Vec::new();
+            h.entries(41, 51, u64::MAX, &mut entries).map_err(|e| anyhow::anyhow!("{e:?}"))?;
+            anyhow::ensure!(
+                entries.len() == 10
+                    && entries.first().is_some_and(|e| e.index == 41 && e.term == 5 && e.data == b"live-shard0-41")
+                    && entries.last().is_some_and(|e| e.index == 50 && e.term == 5 && e.data == b"live-shard0-50"),
+                "unexpected migrated entries: {entries:?}"
+            );
+            // Orphan-only group must NOT have been migrated into the segmented WAL.
+            let ho = pool.wal.claim(gid_orphan_only)?;
+            anyhow::ensure!(ho.view().map_err(|e| anyhow::anyhow!("{e}"))?.last == 0, "orphaned group must not be migrated");
+        }
+        pool.close_all();
+
+        // Reopen segmented WAL cleanly from disk to verify full contiguity recovery passes!
+        let (pool2, _) = WalPool::open(wal_dir.path().to_path_buf(), crate::convo::wal::WalConfig::default(), SHARD_GROUPS)?;
+        let h2 = pool2.wal.claim(gid_live)?;
+        let v2 = h2.view().map_err(|e| anyhow::anyhow!("{e}"))?;
+        anyhow::ensure!(v2.start == Point { index: 40, term: 5 } && v2.last == 50 && v2.hard_state.term == 5);
+        drop(h2);
+        pool2.close_all();
+        Ok(())
+    }
+
+    /// P3 regression: `removed_members` persists in `SavedConvo` across restarts so F-02
+    /// `RemoveNode` removals survive a crash before retirement and remain in `unconfirmed_members`.
+    #[test]
+    fn f02_removed_members_persists_in_saved_convo_across_restart() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let wal_dir = dir.path().join("wal");
+        let (_store_dir, store) = crate::convo::store::scratch()?;
+        let sess = "sess-f02-removed-persist";
+        let open = Row::Session {
+            session: sess.into(),
+            info: Some(format!(r#"{{"id":"{sess}","target":"agent:rem-a"}}"#)),
+            meta: None,
+            state: None,
+            changes: None,
+            epoch: Some(1),
+            open: true,
+            at: 1_000,
+        };
+        store.put(vec![open.clone()]);
+
+        // Open on sole voter `rem-a` first (so `open_leader` completes immediately without needing
+        // a remote peer transport), then register `rem-b` so it joins as a learner, then forget
+        // `rem-b` so `rem-a` commits `RemoveNode(rem-b)` and persists `removed_members`.
+        let mgr_a = Manager::open_with_wal_config("rem-a", &wal_dir, Some(store.clone()), crate::convo::wal::WalConfig::default())?;
+        mgr_a.open_leader(sess, 1, vec![open, user_event(sess, 1, "before-remove")])?;
+        mgr_a.register_peers(["rem-b"]);
+        mgr_a.mark_peer_v2("rem-b");
+        mgr_a.set_peer_v3(node_id("rem-b"), true);
+        let deadline = Instant::now() + HANG;
+        loop {
+            flushed(&mgr_a)?;
+            if mgr_a.status(sess).is_some_and(|s| s.learners.contains(&node_id("rem-b"))) {
+                break;
+            }
+            anyhow::ensure!(Instant::now() < deadline, "rem-b must join as learner");
+            thread::sleep(Duration::from_millis(10));
+        }
+
+        mgr_a.forget_member("rem-b");
+        let deadline = Instant::now() + HANG;
+        loop {
+            flushed(&mgr_a)?;
+            if mgr_a.status(sess).is_some_and(|s| !s.learners.contains(&node_id("rem-b"))) {
+                break;
+            }
+            anyhow::ensure!(Instant::now() < deadline, "RemoveNode(rem-b) must commit");
+            thread::sleep(Duration::from_millis(10));
+        }
+        // Trigger a checkpoint save before shutdown by committing one more row and shutting down cleanly.
+        mgr_a.propose(sess, 1, vec![user_event(sess, 2, "after-remove")])?;
+        flushed(&mgr_a)?;
+        mgr_a.shutdown();
+
+        // Reopen `rem-a` from disk, close and retire the session, and verify `TerminalGroup`
+        // STILL recognizes `rem-b` via persisted `removed_members` -> `unconfirmed_members`!
+        let mgr_a2 = Manager::open_with_wal_config("rem-a", &wal_dir, Some(store), crate::convo::wal::WalConfig::default())?;
+        let deadline = Instant::now() + HANG;
+        let cur_epoch = loop {
+            flushed(&mgr_a2)?;
+            if let Some(st) = mgr_a2.status(sess)
+                && st.is_leader
+            {
+                break st.epoch;
+            }
+            anyhow::ensure!(Instant::now() < deadline, "reopened rem-a must elect leader");
+            thread::sleep(Duration::from_millis(10));
+        };
+        mgr_a2.propose(sess, cur_epoch, vec![Row::Closed { session: sess.into(), at: 2_000 }])?;
+        let deadline = Instant::now() + HANG;
+        loop {
+            flushed(&mgr_a2)?;
+            if mgr_a2.status(sess).is_none() {
+                break;
+            }
+            anyhow::ensure!(Instant::now() < deadline, "reopened rem-a must retire closed session");
+            thread::sleep(Duration::from_millis(10));
+        }
+        let record = mgr_a2
+            .wal_pool
+            .terminal_get(sess)
+            .context("missing terminal archive after reopened retirement")?;
+        anyhow::ensure!(
+            record.unconfirmed_members.contains(&node_id("rem-b")) && record.recognizes(node_id("rem-b")),
+            "persisted removed_members must survive restart and populate TerminalGroup::unconfirmed_members: {record:?}"
+        );
+        let saved: SavedConvo = serde_json::from_slice(&mgr_a2.wal_pool.load_checkpoint_bytes(group_id(sess))?)?;
+        anyhow::ensure!(
+            saved.removed_members.contains(&node_id("rem-b")),
+            "SavedConvo checkpoint must persist removed_members: {:?}",
+            saved.removed_members
+        );
+        mgr_a2.shutdown();
         Ok(())
     }
 }

@@ -23,7 +23,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs::{File, OpenOptions};
-use std::io::{self, Seek as _, SeekFrom, Write as _};
+use std::io::{self, BufReader, Read as _, Seek as _, SeekFrom, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -71,6 +71,10 @@ const PIPELINE_DEPTH: usize = 3;
 const MAX_GROUP_INFLIGHT: usize = 8;
 /// Soft per-frame payload target for copy-forward GC relocation batches (2 MiB).
 const RELOCATE_BATCH_TARGET_BYTES: usize = 2 * 1024 * 1024;
+/// Maximum serialized payload size allowed for a single group write or coalesced frame (64 MiB).
+const MAX_FRAME_PAYLOAD_BYTES: usize = 64 * 1024 * 1024;
+/// Bounded sliding-window chunk size for streaming mid-segment corruption scans during recovery.
+const RECOVERY_SCAN_CHUNK_BYTES: usize = 64 * 1024;
 /// Maximum retries when a concurrent reader races a sealed segment GC unlink.
 const MAX_READ_RETRIES: usize = 8;
 
@@ -292,13 +296,6 @@ impl WireEntry {
 
     fn approx_bytes(&self) -> u64 {
         let n = 16usize.saturating_add(self.context.len()).saturating_add(self.data.len());
-        u64::try_from(n).unwrap_or(u64::MAX)
-    }
-
-    fn encoded_bytes(&self) -> u64 {
-        let n = hyper_raft::wire::ENTRY_FIXED_BYTES
-            .saturating_add(self.context.len())
-            .saturating_add(self.data.len());
         u64::try_from(n).unwrap_or(u64::MAX)
     }
 }
@@ -526,6 +523,35 @@ fn encode_frame(frame_seq: u64, min_live_segment: u64, flags: u32, ops: &[WalOp]
     Ok((out, frame_len))
 }
 
+fn serialized_ops_len(ops: &[WalOp]) -> Result<usize, WalError> {
+    postcard::serialize_with_flavor(ops, postcard::ser_flavors::Size::default())
+        .map_err(|e| WalError::Codec(format!("sizing WAL ops: {e}")))
+}
+
+fn decode_frame_from_parts(hdr: FrameHeader, payload_and_crc: &[u8]) -> Result<Vec<WalOp>, WalError> {
+    let payload_len = usize::try_from(hdr.frame_len)
+        .map_err(|_| WalError::Damaged("frame_len exceeds platform usize".to_owned()))?;
+    let expected_len = payload_len
+        .checked_add(usize::try_from(FRAME_TRAILER_LEN).unwrap_or(4))
+        .ok_or_else(|| WalError::Damaged("frame payload+crc length overflow".to_owned()))?;
+    if payload_and_crc.len() < expected_len {
+        return Err(WalError::Damaged("truncated KWF1 frame payload".to_owned()));
+    }
+    let payload = payload_and_crc
+        .get(0..payload_len)
+        .ok_or_else(|| WalError::Damaged("missing KWF1 frame payload".to_owned()))?;
+    let expected_crc = read_u32_le(payload_and_crc, payload_len)?;
+    let actual_crc = crc32fast::hash(payload);
+    if actual_crc != expected_crc {
+        return Err(WalError::Damaged(format!(
+            "KWF1 payload CRC mismatch at frame_seq {} (expected {expected_crc:#010x}, got {actual_crc:#010x})",
+            hdr.frame_seq
+        )));
+    }
+    postcard::from_bytes(payload)
+        .map_err(|e| WalError::Damaged(format!("decoding KWF1 postcard payload at frame_seq {}: {e}", hdr.frame_seq)))
+}
+
 fn decode_frame_bytes(raw: &[u8]) -> Result<(FrameHeader, Vec<WalOp>), WalError> {
     let hdr = FrameHeader::decode(raw)?;
     let total = usize::try_from(hdr.total_len())
@@ -534,22 +560,10 @@ fn decode_frame_bytes(raw: &[u8]) -> Result<(FrameHeader, Vec<WalOp>), WalError>
         return Err(WalError::Damaged("truncated KWF1 frame payload".to_owned()));
     }
     let payload_start = usize::try_from(FRAME_HEADER_LEN).unwrap_or(32);
-    let payload_end = payload_start
-        .checked_add(usize::try_from(hdr.frame_len).map_err(|_| WalError::Damaged("frame_len overflow".to_owned()))?)
-        .ok_or_else(|| WalError::Damaged("frame payload end overflow".to_owned()))?;
-    let payload = raw
-        .get(payload_start..payload_end)
+    let tail = raw
+        .get(payload_start..total)
         .ok_or_else(|| WalError::Damaged("missing KWF1 frame payload".to_owned()))?;
-    let expected_crc = read_u32_le(raw, payload_end)?;
-    let actual_crc = crc32fast::hash(payload);
-    if actual_crc != expected_crc {
-        return Err(WalError::Damaged(format!(
-            "KWF1 payload CRC mismatch at frame_seq {} (expected {expected_crc:#010x}, got {actual_crc:#010x})",
-            hdr.frame_seq
-        )));
-    }
-    let ops: Vec<WalOp> = postcard::from_bytes(payload)
-        .map_err(|e| WalError::Damaged(format!("decoding KWF1 postcard payload at frame_seq {}: {e}", hdr.frame_seq)))?;
+    let ops = decode_frame_from_parts(hdr, tail)?;
     Ok((hdr, ops))
 }
 
@@ -649,6 +663,8 @@ fn create_segment_file(segments_dir: &Path, header: SegmentHeader) -> Result<Fil
 
 struct SealedReaderCacheInner {
     max_open: usize,
+    min_live_segment: u64,
+    active_segment_id: u64,
     active_reader: Option<(u64, Arc<File>)>,
     sealed: VecDeque<(u64, Arc<File>)>,
 }
@@ -659,20 +675,28 @@ struct SealedReaderCache {
 }
 
 impl SealedReaderCache {
-    fn new(segments_dir: PathBuf, max_open: usize) -> Self {
+    fn new(segments_dir: PathBuf, max_open: usize, min_live_segment: u64, active_segment_id: u64) -> Self {
         Self {
             segments_dir,
             inner: Mutex::new(SealedReaderCacheInner {
                 max_open: max_open.max(1),
+                min_live_segment,
+                active_segment_id,
                 active_reader: None,
                 sealed: VecDeque::new(),
             }),
         }
     }
 
-    fn get_or_open(&self, seg_id: u64, active_id: u64) -> io::Result<Arc<File>> {
+    fn get_or_open(&self, seg_id: u64) -> io::Result<Arc<File>> {
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if seg_id == active_id {
+        if seg_id < g.min_live_segment {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("WAL segment {seg_id} is below min_live_segment {}", g.min_live_segment),
+            ));
+        }
+        if seg_id == g.active_segment_id {
             if let Some((cur_id, file)) = &g.active_reader
                 && *cur_id == seg_id
             {
@@ -699,13 +723,30 @@ impl SealedReaderCache {
         Ok(file)
     }
 
-    fn on_rotate(&self, sealed_id: u64) {
+    fn on_rotate(&self, sealed_id: u64, next_active_id: u64) {
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if next_active_id > g.active_segment_id {
+            g.active_segment_id = next_active_id;
+        }
         if let Some((cur_id, _)) = &g.active_reader
-            && *cur_id == sealed_id
+            && (*cur_id == sealed_id || *cur_id != g.active_segment_id)
         {
             g.active_reader = None;
         }
+    }
+
+    fn advance_min_live(&self, min_live: u64) {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if min_live > g.min_live_segment {
+            g.min_live_segment = min_live;
+        }
+        let floor = g.min_live_segment;
+        if let Some((cur_id, _)) = &g.active_reader
+            && *cur_id < floor
+        {
+            g.active_reader = None;
+        }
+        g.sealed.retain(|(id, _)| *id >= floor);
     }
 
     fn evict(&self, seg_id: u64) {
@@ -729,6 +770,12 @@ impl SealedReaderCache {
     fn open_sealed_count(&self) -> usize {
         let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         g.sealed.len()
+    }
+
+    #[cfg(test)]
+    fn active_reader_id(&self) -> Option<u64> {
+        let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        g.active_reader.as_ref().map(|(id, _)| *id)
     }
 }
 
@@ -915,38 +962,127 @@ struct EntryLoc {
     op_index: u32,
     entry_index: u32,
     term: u64,
-    approx_bytes: u64,
-    encoded_bytes: u64,
+    disk_bytes: u64,
 }
 
 #[derive(Debug, Clone)]
 struct SegmentMeta {
     segment_id: u64,
     size_bytes: u64,
-    live_bytes: u64,
+    /// Monotonic on-disk byte count of superseded/compacted/truncated/removed records & state
+    /// belonging to this segment (`<= size_bytes`).
+    dead_bytes: u64,
     live_records: u64,
     live_state_groups: u64,
+    /// Entries in this segment pinned by unpolled writes on a live [`WalGroupHandle`].
+    pinned_records: u64,
     sealed: bool,
     touched_groups: BTreeSet<u128>,
+}
+
+impl SegmentMeta {
+    fn new(segment_id: u64, size_bytes: u64, sealed: bool) -> Self {
+        Self {
+            segment_id,
+            size_bytes,
+            dead_bytes: 0,
+            live_records: 0,
+            live_state_groups: 0,
+            pinned_records: 0,
+            sealed,
+            touched_groups: BTreeSet::new(),
+        }
+    }
+
+    fn live_disk_bytes(&self) -> u64 {
+        if self.live_records == 0 && self.live_state_groups == 0 && self.pinned_records == 0 {
+            return 0;
+        }
+        self.size_bytes.saturating_sub(self.dead_bytes.min(self.size_bytes))
+    }
+}
+
+fn apportion_weights(total: u64, weights: &[u64]) -> Vec<u64> {
+    let mut out = vec![0u64; weights.len()];
+    let sum: u128 = weights.iter().fold(0u128, |acc, &w| acc.saturating_add(u128::from(w)));
+    if sum == 0 || total == 0 {
+        return out;
+    }
+    let mut assigned: u64 = 0;
+    let mut last_nonzero: Option<usize> = None;
+    for (idx, &w) in weights.iter().enumerate() {
+        if w == 0 {
+            continue;
+        }
+        let share = u64::try_from(u128::from(total).saturating_mul(u128::from(w)) / sum).unwrap_or(0);
+        if let Some(slot) = out.get_mut(idx) {
+            *slot = share;
+        }
+        assigned = assigned.saturating_add(share);
+        last_nonzero = Some(idx);
+    }
+    if let Some(idx) = last_nonzero
+        && let Some(slot) = out.get_mut(idx)
+    {
+        *slot = slot.saturating_add(total.saturating_sub(assigned));
+    }
+    out
+}
+
+fn wal_op_weight(op: &WalOp) -> u64 {
+    match op {
+        WalOp::SetStart { .. } => 24,
+        WalOp::SetHardState { .. } => 48,
+        WalOp::SetReleased { .. } => 16,
+        WalOp::RemoveGroup { .. } => 16,
+        WalOp::MarkDamaged { .. } => 16,
+        WalOp::SealSegment { .. } => 0,
+        WalOp::PutProposals { proposals, .. } => proposals
+            .iter()
+            .fold(0u64, |acc, p| acc.saturating_add(p.approx_bytes().max(1)))
+            .max(16),
+        WalOp::AppendEntries { entries, .. } => entries
+            .iter()
+            .fold(0u64, |acc, e| acc.saturating_add(e.approx_bytes().max(1)))
+            .max(16),
+        WalOp::RelocateGroupState { relocate_state, proposals, entries, .. } => {
+            let state_w = if *relocate_state { 64u64 } else { 0u64 };
+            let prop_w = proposals.iter().fold(0u64, |acc, p| acc.saturating_add(p.approx_bytes().max(1)));
+            let entry_w = entries.iter().fold(0u64, |acc, e| acc.saturating_add(e.approx_bytes().max(1)));
+            state_w.saturating_add(prop_w).saturating_add(entry_w).max(16)
+        }
+    }
+}
+
+fn apportion_frame_ops(ops: &[WalOp], frame_total: u64) -> Vec<u64> {
+    let weights: Vec<u64> = ops.iter().map(wal_op_weight).collect();
+    apportion_weights(frame_total, &weights)
 }
 
 #[derive(Debug, Clone)]
 struct GroupIndex {
     start: Point,
     start_seg: u64,
+    start_disk_bytes: u64,
     entries: BTreeMap<u64, EntryLoc>,
+    /// Superseded/compacted entries pinned by unpolled writes of the claiming handle so
+    /// `entries()` / `visit()` remain isolated until `LogStore::poll()` observes the write.
+    pinned: HashMap<(u64, u64), Vec<EntryLoc>>,
     hard_state: Option<HardState>,
     hard_state_seg: u64,
-    proposals: BTreeMap<u64, (WireEntry, u64)>,
+    hard_state_disk_bytes: u64,
+    proposals: BTreeMap<u64, (WireEntry, u64, u64)>,
     released: u64,
     released_seg: u64,
+    released_disk_bytes: u64,
     health: Health,
     health_seg: u64,
+    health_disk_bytes: u64,
     damaged: bool,
     damaged_seg: u64,
+    damaged_disk_bytes: u64,
     /// Current oldest segment holding any live metadata of this group (`0` = none).
     state_seg: u64,
-    state_bytes: u64,
 }
 
 impl Default for GroupIndex {
@@ -954,18 +1090,23 @@ impl Default for GroupIndex {
         Self {
             start: Point::default(),
             start_seg: 0,
+            start_disk_bytes: 0,
             entries: BTreeMap::new(),
+            pinned: HashMap::new(),
             hard_state: None,
             hard_state_seg: 0,
+            hard_state_disk_bytes: 0,
             proposals: BTreeMap::new(),
             released: 0,
             released_seg: 0,
+            released_disk_bytes: 0,
             health: Health::Whole,
             health_seg: 0,
+            health_disk_bytes: 0,
             damaged: false,
             damaged_seg: 0,
+            damaged_disk_bytes: 0,
             state_seg: 0,
-            state_bytes: 0,
         }
     }
 }
@@ -992,7 +1133,7 @@ impl GroupIndex {
                 min_seg = seg;
             }
         }
-        for &(_, pseg) in self.proposals.values() {
+        for &(_, pseg, _) in self.proposals.values() {
             if pseg > 0 && (min_seg == 0 || pseg < min_seg) {
                 min_seg = pseg;
             }
@@ -1000,24 +1141,17 @@ impl GroupIndex {
         min_seg
     }
 
-    fn compute_state_bytes(&self) -> u64 {
-        if self.min_meta_seg() == 0 {
-            return 0;
-        }
-        let prop_bytes = self
-            .proposals
-            .values()
-            .fold(0u64, |acc, (p, _)| acc.saturating_add(p.approx_bytes()));
-        64u64.saturating_add(prop_bytes)
-    }
-
-    fn resolve_health(&mut self) {
+    fn resolve_health(&mut self) -> Option<(u64, u64)> {
         if let Health::Marked(mark) = self.health
             && (self.last() >= mark.index || self.last_term() > mark.term)
         {
+            let dead = (self.health_seg, self.health_disk_bytes);
             self.health = Health::Whole;
             self.health_seg = 0;
+            self.health_disk_bytes = 0;
+            return Some(dead);
         }
+        None
     }
 
     fn to_visible(&self) -> VisibleState {
@@ -1030,7 +1164,7 @@ impl GroupIndex {
         let proposals = self
             .proposals
             .iter()
-            .filter_map(|(&idx, (w, _))| w.to_raft().ok().map(|e| (idx, e)))
+            .filter_map(|(&idx, (w, _, _))| w.to_raft().ok().map(|e| (idx, e)))
             .collect();
         VisibleState {
             start: self.start,
@@ -1052,6 +1186,7 @@ struct WalCore {
     active_segment_id: u64,
     next_frame_seq: u64,
     durable_min_live_segment: u64,
+    next_claim_gen: u64,
     segments: BTreeMap<u64, SegmentMeta>,
     groups: HashMap<u128, GroupIndex>,
     claimed: HashSet<u128>,
@@ -1072,35 +1207,44 @@ impl WalCore {
     fn computed_min_live_segment(&self) -> u64 {
         self.segments
             .values()
-            .find(|s| s.live_records > 0 || s.live_state_groups > 0 || s.segment_id == self.active_segment_id)
+            .find(|s| {
+                s.live_records > 0
+                    || s.live_state_groups > 0
+                    || s.pinned_records > 0
+                    || s.segment_id == self.active_segment_id
+            })
             .map_or(self.active_segment_id, |s| s.segment_id)
     }
 
+    fn add_dead_bytes(&mut self, seg_id: u64, bytes: u64) {
+        if seg_id == 0 || bytes == 0 {
+            return;
+        }
+        if let Some(seg) = self.segments.get_mut(&seg_id) {
+            seg.dead_bytes = seg.dead_bytes.saturating_add(bytes).min(seg.size_bytes);
+        }
+    }
+
     fn refresh_group_state_seg(&mut self, gid: u128) {
-        let (old_seg, old_bytes, new_seg, new_bytes) = {
+        let (old_seg, new_seg) = {
             let Some(g) = self.groups.get_mut(&gid) else { return };
             let old_seg = g.state_seg;
-            let old_bytes = g.state_bytes;
             let new_seg = g.min_meta_seg();
-            let new_bytes = g.compute_state_bytes();
             g.state_seg = new_seg;
-            g.state_bytes = new_bytes;
-            (old_seg, old_bytes, new_seg, new_bytes)
+            (old_seg, new_seg)
         };
-        if old_seg == new_seg && old_bytes == new_bytes {
+        if old_seg == new_seg {
             return;
         }
         if old_seg > 0
             && let Some(seg) = self.segments.get_mut(&old_seg)
         {
             seg.live_state_groups = seg.live_state_groups.saturating_sub(1);
-            seg.live_bytes = seg.live_bytes.saturating_sub(old_bytes);
         }
         if new_seg > 0
             && let Some(seg) = self.segments.get_mut(&new_seg)
         {
             seg.live_state_groups = seg.live_state_groups.saturating_add(1);
-            seg.live_bytes = seg.live_bytes.saturating_add(new_bytes);
             seg.touched_groups.insert(gid);
         }
     }
@@ -1108,20 +1252,35 @@ impl WalCore {
     fn dec_entry_loc(&mut self, loc: EntryLoc) {
         if let Some(seg) = self.segments.get_mut(&loc.segment_id) {
             seg.live_records = seg.live_records.saturating_sub(1);
-            seg.live_bytes = seg.live_bytes.saturating_sub(loc.approx_bytes);
+            seg.dead_bytes = seg.dead_bytes.saturating_add(loc.disk_bytes).min(seg.size_bytes);
         }
     }
 
     fn inc_entry_loc(&mut self, gid: u128, loc: EntryLoc) {
         if let Some(seg) = self.segments.get_mut(&loc.segment_id) {
             seg.live_records = seg.live_records.saturating_add(1);
-            seg.live_bytes = seg.live_bytes.saturating_add(loc.approx_bytes);
             seg.touched_groups.insert(gid);
         }
     }
 
+    fn pin_retired_entry(
+        &mut self,
+        gid: u128,
+        idx: u64,
+        loc: EntryLoc,
+        pin_out: &mut Vec<(u64, u64, u64)>,
+    ) {
+        let g = self.groups.entry(gid).or_default();
+        g.pinned.entry((idx, loc.term)).or_default().push(loc);
+        if let Some(seg) = self.segments.get_mut(&loc.segment_id) {
+            seg.pinned_records = seg.pinned_records.saturating_add(1);
+        }
+        pin_out.push((idx, loc.term, loc.segment_id));
+    }
+
     /// Apply one decoded `WalOp` at `(segment_id, frame_offset, frame_len, op_index)` to the index.
     /// Used identically during both crash recovery replay and live writer commit.
+    #[allow(clippy::too_many_arguments)]
     fn apply_op(
         &mut self,
         op: &WalOp,
@@ -1129,13 +1288,15 @@ impl WalCore {
         frame_offset: u64,
         frame_len: u32,
         op_index: u32,
+        op_disk_bytes: u64,
         mut cache: Option<&mut SharedReadCache>,
+        mut pin_out: Option<&mut Vec<(u64, u64, u64)>>,
     ) {
         match op {
             WalOp::SetStart { gid, start } => {
                 let start_pt = Point::from(*start);
                 let mut dropped = Vec::new();
-                {
+                let (old_start, health_dead, immediate_dead) = {
                     let g = self.groups.entry(*gid).or_default();
                     let keep_from = start_pt.index.saturating_add(1);
                     let kept = g.entries.split_off(&keep_from);
@@ -1143,12 +1304,30 @@ impl WalCore {
                     for (idx, loc) in old_entries {
                         dropped.push((idx, loc));
                     }
+                    let old_start = (g.start_seg, g.start_disk_bytes);
                     g.start = start_pt;
-                    g.start_seg = if start_pt.index == 0 && start_pt.term == 0 { 0 } else { segment_id };
-                    g.resolve_health();
+                    let immediate_dead = if start_pt.index == 0 && start_pt.term == 0 {
+                        g.start_seg = 0;
+                        g.start_disk_bytes = 0;
+                        op_disk_bytes
+                    } else {
+                        g.start_seg = segment_id;
+                        g.start_disk_bytes = op_disk_bytes;
+                        0
+                    };
+                    let health_dead = g.resolve_health();
+                    (old_start, health_dead, immediate_dead)
+                };
+                self.add_dead_bytes(old_start.0, old_start.1);
+                self.add_dead_bytes(segment_id, immediate_dead);
+                if let Some((hs, hb)) = health_dead {
+                    self.add_dead_bytes(hs, hb);
                 }
                 for (idx, loc) in dropped {
                     self.dec_entry_loc(loc);
+                    if let Some(ref mut pins) = pin_out {
+                        self.pin_retired_entry(*gid, idx, loc, pins);
+                    }
                     if let Some(ref mut c) = cache {
                         c.remove(*gid, idx);
                     }
@@ -1156,9 +1335,11 @@ impl WalCore {
                 self.refresh_group_state_seg(*gid);
             }
             WalOp::AppendEntries { gid, first, entries } => {
+                let entry_weights: Vec<u64> = entries.iter().map(|e| e.approx_bytes().max(1)).collect();
+                let entry_disk_bytes = apportion_weights(op_disk_bytes, &entry_weights);
                 let mut truncated = Vec::new();
                 let mut added = Vec::with_capacity(entries.len());
-                {
+                let health_dead = {
                     let g = self.groups.entry(*gid).or_default();
                     let removed = g.entries.split_off(first);
                     for (idx, loc) in removed {
@@ -1166,6 +1347,7 @@ impl WalCore {
                     }
                     for (e_idx, e) in entries.iter().enumerate() {
                         let idx = first.saturating_add(u64::try_from(e_idx).unwrap_or(0));
+                        let disk_bytes = entry_disk_bytes.get(e_idx).copied().unwrap_or(0);
                         let loc = EntryLoc {
                             segment_id,
                             frame_offset,
@@ -1173,18 +1355,26 @@ impl WalCore {
                             op_index,
                             entry_index: u32::try_from(e_idx).unwrap_or(u32::MAX),
                             term: e.term,
-                            approx_bytes: e.approx_bytes(),
-                            encoded_bytes: e.encoded_bytes(),
+                            disk_bytes,
                         };
                         if let Some(prev) = g.entries.insert(idx, loc) {
                             truncated.push((idx, prev));
                         }
                         added.push((idx, loc, e));
                     }
-                    g.resolve_health();
+                    g.resolve_health()
+                };
+                if entries.is_empty() {
+                    self.add_dead_bytes(segment_id, op_disk_bytes);
+                }
+                if let Some((hs, hb)) = health_dead {
+                    self.add_dead_bytes(hs, hb);
                 }
                 for (idx, loc) in truncated {
                     self.dec_entry_loc(loc);
+                    if let Some(ref mut pins) = pin_out {
+                        self.pin_retired_entry(*gid, idx, loc, pins);
+                    }
                     if let Some(ref mut c) = cache {
                         c.remove(*gid, idx);
                     }
@@ -1201,42 +1391,102 @@ impl WalCore {
             }
             WalOp::SetHardState { gid, hard_state } => {
                 let hs = HardState::from(*hard_state);
-                let g = self.groups.entry(*gid).or_default();
-                g.hard_state = Some(hs);
-                g.hard_state_seg = segment_id;
+                let old_hs = {
+                    let g = self.groups.entry(*gid).or_default();
+                    let old = (g.hard_state_seg, g.hard_state_disk_bytes);
+                    g.hard_state = Some(hs);
+                    g.hard_state_seg = segment_id;
+                    g.hard_state_disk_bytes = op_disk_bytes;
+                    old
+                };
+                self.add_dead_bytes(old_hs.0, old_hs.1);
                 self.refresh_group_state_seg(*gid);
             }
             WalOp::PutProposals { gid, proposals } => {
-                let g = self.groups.entry(*gid).or_default();
-                for p in proposals {
-                    g.proposals.insert(p.index, (p.clone(), segment_id));
+                if proposals.is_empty() {
+                    self.add_dead_bytes(segment_id, op_disk_bytes);
+                    return;
+                }
+                let weights: Vec<u64> = proposals.iter().map(|p| p.approx_bytes().max(1)).collect();
+                let shares = apportion_weights(op_disk_bytes, &weights);
+                let mut dead_props = Vec::new();
+                {
+                    let g = self.groups.entry(*gid).or_default();
+                    for (idx, p) in proposals.iter().enumerate() {
+                        let pb = shares.get(idx).copied().unwrap_or(0);
+                        if let Some((_, old_seg, old_b)) = g.proposals.insert(p.index, (p.clone(), segment_id, pb)) {
+                            dead_props.push((old_seg, old_b));
+                        }
+                    }
+                }
+                for (old_seg, old_b) in dead_props {
+                    self.add_dead_bytes(old_seg, old_b);
                 }
                 self.refresh_group_state_seg(*gid);
             }
             WalOp::SetReleased { gid, through } => {
-                let g = self.groups.entry(*gid).or_default();
-                let keep_from = through.saturating_add(1);
-                g.proposals = g.proposals.split_off(&keep_from);
-                if *through > g.released {
-                    g.released = *through;
+                let mut dead_props = Vec::new();
+                let (old_rel, immediate_dead) = {
+                    let g = self.groups.entry(*gid).or_default();
+                    let keep_from = through.saturating_add(1);
+                    let kept = g.proposals.split_off(&keep_from);
+                    let dropped = std::mem::replace(&mut g.proposals, kept);
+                    for (_, old_seg, old_b) in dropped.into_values() {
+                        dead_props.push((old_seg, old_b));
+                    }
+                    if *through > g.released {
+                        g.released = *through;
+                    }
+                    let old_rel = (g.released_seg, g.released_disk_bytes);
+                    let immediate_dead = if g.released > 0 {
+                        g.released_seg = segment_id;
+                        g.released_disk_bytes = op_disk_bytes;
+                        0
+                    } else {
+                        g.released_seg = 0;
+                        g.released_disk_bytes = 0;
+                        op_disk_bytes
+                    };
+                    (old_rel, immediate_dead)
+                };
+                for (old_seg, old_b) in dead_props {
+                    self.add_dead_bytes(old_seg, old_b);
                 }
-                if g.released > 0 {
-                    g.released_seg = segment_id;
-                }
+                self.add_dead_bytes(old_rel.0, old_rel.1);
+                self.add_dead_bytes(segment_id, immediate_dead);
                 self.refresh_group_state_seg(*gid);
             }
             WalOp::RemoveGroup { gid } => {
+                self.add_dead_bytes(segment_id, op_disk_bytes);
                 if let Some(g) = self.groups.remove(gid) {
                     if g.state_seg > 0
                         && let Some(seg) = self.segments.get_mut(&g.state_seg)
                     {
                         seg.live_state_groups = seg.live_state_groups.saturating_sub(1);
-                        seg.live_bytes = seg.live_bytes.saturating_sub(g.state_bytes);
+                    }
+                    for (seg, bytes) in [
+                        (g.start_seg, g.start_disk_bytes),
+                        (g.hard_state_seg, g.hard_state_disk_bytes),
+                        (g.released_seg, g.released_disk_bytes),
+                        (g.health_seg, g.health_disk_bytes),
+                        (g.damaged_seg, g.damaged_disk_bytes),
+                    ] {
+                        self.add_dead_bytes(seg, bytes);
+                    }
+                    for (_, pseg, pb) in g.proposals.into_values() {
+                        self.add_dead_bytes(pseg, pb);
                     }
                     for (idx, loc) in g.entries {
                         self.dec_entry_loc(loc);
                         if let Some(ref mut c) = cache {
                             c.remove(*gid, idx);
+                        }
+                    }
+                    for locs in g.pinned.into_values() {
+                        for loc in locs {
+                            if let Some(seg) = self.segments.get_mut(&loc.segment_id) {
+                                seg.pinned_records = seg.pinned_records.saturating_sub(1);
+                            }
                         }
                     }
                 }
@@ -1251,9 +1501,25 @@ impl WalCore {
                 relocate_state,
                 entries,
             } => {
+                let state_w = if *relocate_state { 64u64 } else { 0u64 };
+                let mut weights: Vec<u64> = Vec::with_capacity(1 + proposals.len() + entries.len());
+                weights.push(state_w);
+                for p in proposals {
+                    weights.push(if *relocate_state { p.approx_bytes().max(1) } else { 0 });
+                }
+                for e in entries {
+                    weights.push(e.approx_bytes().max(1));
+                }
+                let shares = apportion_weights(op_disk_bytes, &weights);
+                let state_share = shares.first().copied().unwrap_or(0);
+                let prop_shares = shares.get(1..1 + proposals.len()).unwrap_or(&[]);
+                let entry_shares = shares.get(1 + proposals.len()..).unwrap_or(&[]);
+
                 let mut replaced = Vec::new();
                 let mut added = Vec::with_capacity(entries.len());
-                {
+                let mut dead_meta: Vec<(u64, u64)> = Vec::new();
+                let mut dead_in_current = 0u64;
+                let health_dead = {
                     let g = self.groups.entry(*gid).or_default();
                     if *relocate_state {
                         let start_pt = Point::from(*start);
@@ -1264,21 +1530,63 @@ impl WalCore {
                         for (_, loc) in dropped {
                             replaced.push(loc);
                         }
-                        g.start = start_pt;
-                        g.start_seg = if start_pt.index == 0 && start_pt.term == 0 { 0 } else { segment_id };
-                        g.hard_state = hard_state.map(HardState::from);
-                        g.hard_state_seg = if g.hard_state.is_some() { segment_id } else { 0 };
-                        g.proposals.clear();
-                        for p in proposals {
-                            g.proposals.insert(p.index, (p.clone(), segment_id));
+                        dead_meta.push((g.start_seg, g.start_disk_bytes));
+                        dead_meta.push((g.hard_state_seg, g.hard_state_disk_bytes));
+                        dead_meta.push((g.released_seg, g.released_disk_bytes));
+                        dead_meta.push((g.health_seg, g.health_disk_bytes));
+                        dead_meta.push((g.damaged_seg, g.damaged_disk_bytes));
+                        for (_, pseg, pb) in std::mem::take(&mut g.proposals).into_values() {
+                            dead_meta.push((pseg, pb));
                         }
+
+                        g.start = start_pt;
+                        g.hard_state = hard_state.map(HardState::from);
                         g.released = *released;
-                        g.released_seg = if *released > 0 { segment_id } else { 0 };
                         g.health = Health::from(*health);
-                        g.health_seg = if g.health != Health::Whole { segment_id } else { 0 };
+                        g.damaged = false;
+                        g.damaged_seg = 0;
+                        g.damaged_disk_bytes = 0;
+
+                        let has_start = !(start_pt.index == 0 && start_pt.term == 0);
+                        let has_hs = g.hard_state.is_some();
+                        let has_rel = *released > 0;
+                        let has_health = g.health != Health::Whole;
+                        let slot_weights = [
+                            u64::from(has_start),
+                            u64::from(has_hs),
+                            u64::from(has_rel),
+                            u64::from(has_health),
+                        ];
+                        if slot_weights.iter().all(|&w| w == 0) {
+                            g.start_seg = 0;
+                            g.start_disk_bytes = 0;
+                            g.hard_state_seg = 0;
+                            g.hard_state_disk_bytes = 0;
+                            g.released_seg = 0;
+                            g.released_disk_bytes = 0;
+                            g.health_seg = 0;
+                            g.health_disk_bytes = 0;
+                            dead_in_current = dead_in_current.saturating_add(state_share);
+                        } else {
+                            let slot_shares = apportion_weights(state_share, &slot_weights);
+                            g.start_seg = if has_start { segment_id } else { 0 };
+                            g.start_disk_bytes = slot_shares.first().copied().unwrap_or(0);
+                            g.hard_state_seg = if has_hs { segment_id } else { 0 };
+                            g.hard_state_disk_bytes = slot_shares.get(1).copied().unwrap_or(0);
+                            g.released_seg = if has_rel { segment_id } else { 0 };
+                            g.released_disk_bytes = slot_shares.get(2).copied().unwrap_or(0);
+                            g.health_seg = if has_health { segment_id } else { 0 };
+                            g.health_disk_bytes = slot_shares.get(3).copied().unwrap_or(0);
+                        }
+                        for (idx, p) in proposals.iter().enumerate() {
+                            let pb = prop_shares.get(idx).copied().unwrap_or(0);
+                            g.proposals.insert(p.index, (p.clone(), segment_id, pb));
+                        }
                     }
                     for (e_idx, e) in entries.iter().enumerate() {
+                        let eb = entry_shares.get(e_idx).copied().unwrap_or(0);
                         if e.index <= g.start.index {
+                            dead_in_current = dead_in_current.saturating_add(eb);
                             continue;
                         }
                         let new_loc = EntryLoc {
@@ -1288,8 +1596,7 @@ impl WalCore {
                             op_index,
                             entry_index: u32::try_from(e_idx).unwrap_or(u32::MAX),
                             term: e.term,
-                            approx_bytes: e.approx_bytes(),
-                            encoded_bytes: e.encoded_bytes(),
+                            disk_bytes: eb,
                         };
                         match g.entries.get(&e.index).copied() {
                             Some(existing) if existing.term == e.term => {
@@ -1299,7 +1606,8 @@ impl WalCore {
                                 added.push(new_loc);
                             }
                             Some(_) => {
-                                // Newer suffix with different term already superseded this entry; leave it untouched.
+                                // Newer suffix with different term already superseded this entry; mark relocated copy dead.
+                                dead_in_current = dead_in_current.saturating_add(eb);
                             }
                             None => {
                                 // Earlier segment was already GC'd prior to replay; install relocated entry without truncating newer suffixes.
@@ -1308,7 +1616,14 @@ impl WalCore {
                             }
                         }
                     }
-                    g.resolve_health();
+                    g.resolve_health()
+                };
+                for (old_seg, old_b) in dead_meta {
+                    self.add_dead_bytes(old_seg, old_b);
+                }
+                self.add_dead_bytes(segment_id, dead_in_current);
+                if let Some((hs, hb)) = health_dead {
+                    self.add_dead_bytes(hs, hb);
                 }
                 for loc in replaced {
                     self.dec_entry_loc(loc);
@@ -1325,18 +1640,34 @@ impl WalCore {
             }
             WalOp::MarkDamaged { gid } => {
                 let mut dropped = Vec::new();
+                let mut dead_meta: Vec<(u64, u64)> = Vec::new();
                 {
                     let g = self.groups.entry(*gid).or_default();
                     for (idx, loc) in std::mem::take(&mut g.entries) {
                         dropped.push((idx, loc));
                     }
+                    dead_meta.push((g.start_seg, g.start_disk_bytes));
+                    dead_meta.push((g.hard_state_seg, g.hard_state_disk_bytes));
+                    dead_meta.push((g.released_seg, g.released_disk_bytes));
+                    dead_meta.push((g.health_seg, g.health_disk_bytes));
+                    dead_meta.push((g.damaged_seg, g.damaged_disk_bytes));
+                    for (_, pseg, pb) in std::mem::take(&mut g.proposals).into_values() {
+                        dead_meta.push((pseg, pb));
+                    }
                     g.start_seg = 0;
+                    g.start_disk_bytes = 0;
                     g.hard_state_seg = 0;
-                    g.proposals.clear();
+                    g.hard_state_disk_bytes = 0;
                     g.released_seg = 0;
+                    g.released_disk_bytes = 0;
                     g.health_seg = 0;
+                    g.health_disk_bytes = 0;
                     g.damaged = true;
                     g.damaged_seg = segment_id;
+                    g.damaged_disk_bytes = op_disk_bytes;
+                }
+                for (old_seg, old_b) in dead_meta {
+                    self.add_dead_bytes(old_seg, old_b);
                 }
                 for (idx, loc) in dropped {
                     self.dec_entry_loc(loc);
@@ -1347,6 +1678,28 @@ impl WalCore {
                 self.refresh_group_state_seg(*gid);
             }
         }
+    }
+
+    /// Verify every live non-damaged group has a contiguous index range `(start + 1)..=last`.
+    fn verify_all_groups_contiguous(&self) -> Result<(), WalError> {
+        for (&gid, g) in &self.groups {
+            if g.damaged || g.entries.is_empty() {
+                continue;
+            }
+            let expected_first = g.start.index.saturating_add(1);
+            let expected_last = g.last();
+            let expected_count = expected_last.saturating_sub(g.start.index);
+            if g.entries.keys().next().copied() != Some(expected_first)
+                || u64::try_from(g.entries.len()).unwrap_or(u64::MAX) != expected_count
+            {
+                return Err(WalError::Damaged(format!(
+                    "group {gid:032x} has non-contiguous log (start={}, entries={}, last={expected_last})",
+                    g.start.index,
+                    g.entries.len()
+                )));
+            }
+        }
+        Ok(())
     }
 
     /// Validate that `write` can legally apply to `gid` right now.
@@ -1446,6 +1799,8 @@ impl OwnedWrite {
 struct TicketState {
     result: Option<Result<(), Fault>>,
     waker: Option<Waker>,
+    /// `(index, term, segment_id)` entries pinned by this write until observed by `poll()`/`write_now()`/`Drop`.
+    retired_pins: Vec<(u64, u64, u64)>,
 }
 
 struct Ticket {
@@ -1456,18 +1811,23 @@ struct Ticket {
 impl Ticket {
     fn new(waker: Option<Waker>) -> Arc<Self> {
         Arc::new(Self {
-            state: Mutex::new(TicketState { result: None, waker }),
+            state: Mutex::new(TicketState { result: None, waker, retired_pins: Vec::new() }),
             cond: Condvar::new(),
         })
     }
 
     fn complete(&self, res: Result<(), Fault>) {
+        self.complete_with_pins(res, Vec::new());
+    }
+
+    fn complete_with_pins(&self, res: Result<(), Fault>, retired_pins: Vec<(u64, u64, u64)>) {
         let waker = {
             let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
             if g.result.is_some() {
                 return;
             }
             g.result = Some(res);
+            g.retired_pins = retired_pins;
             g.waker.take()
         };
         self.cond.notify_all();
@@ -1476,24 +1836,32 @@ impl Ticket {
         }
     }
 
-    fn poll(&self) -> Option<Result<(), Fault>> {
-        let g = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        g.result.clone()
+    fn poll_with_pins(&self) -> Option<(Result<(), Fault>, Vec<(u64, u64, u64)>)> {
+        let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let res = g.result.clone()?;
+        let pins = std::mem::take(&mut g.retired_pins);
+        Some((res, pins))
     }
 
-    fn wait(&self) -> Result<(), Fault> {
+    fn wait_with_pins(&self) -> (Result<(), Fault>, Vec<(u64, u64, u64)>) {
         let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
         loop {
             if let Some(ref res) = g.result {
-                return res.clone();
+                let res_cloned = res.clone();
+                let pins = std::mem::take(&mut g.retired_pins);
+                return (res_cloned, pins);
             }
             g = self.cond.wait(g).unwrap_or_else(|e| e.into_inner());
         }
     }
+
+    fn wait(&self) -> Result<(), Fault> {
+        self.wait_with_pins().0
+    }
 }
 
 enum WriterCmd {
-    Write { gid: u128, write: OwnedWrite, ticket: Arc<Ticket> },
+    Write { gid: u128, claim_gen: u64, write: OwnedWrite, ticket: Arc<Ticket> },
     RemoveGroup { gid: u128, ticket: Arc<Ticket> },
     MarkDamaged { gid: u128, ticket: Arc<Ticket> },
     MigrationBatch { ops: Vec<WalOp>, ticket: Arc<Ticket> },
@@ -1513,6 +1881,7 @@ struct WriterQueue {
 struct WalShared {
     segments_dir: PathBuf,
     config: WalConfig,
+    max_frame_payload_bytes: usize,
     core: RwLock<WalCore>,
     read_cache: Mutex<SharedReadCache>,
     readers: SealedReaderCache,
@@ -1546,10 +1915,10 @@ impl Drop for ConvoWal {
 /// Per-group handle implementing [`hyper_durable::LogStore`].
 pub struct WalGroupHandle {
     gid: u128,
+    claim_gen: u64,
     shared: Arc<WalShared>,
     visible: VisibleState,
     pending: VecDeque<PendingWrite>,
-    refused_behind: bool,
     fenced: bool,
 }
 
@@ -1566,10 +1935,11 @@ impl std::fmt::Debug for WalGroupHandle {
 
 impl Drop for WalGroupHandle {
     fn drop(&mut self) {
-        // Wait for any in-flight tickets of this group to settle before releasing claim so a
-        // subsequent `claim(gid)` observes every write accepted by this handle.
+        // Wait for any in-flight tickets of this group to settle and release any read-isolation
+        // pins before releasing claim so a subsequent `claim(gid)` observes every accepted write.
         for p in self.pending.drain(..) {
-            let _ = p.ticket.wait();
+            let (_, pins) = p.ticket.wait_with_pins();
+            self.shared.release_pins(self.gid, &pins);
         }
         self.shared.core.write().claimed.remove(&self.gid);
     }
@@ -1749,23 +2119,13 @@ fn recover_or_create(segments_dir: &Path, config: &WalConfig) -> Result<Recovere
         };
         let active_file = create_segment_file(segments_dir, hdr)?;
         let mut segments = BTreeMap::new();
-        segments.insert(
-            1,
-            SegmentMeta {
-                segment_id: 1,
-                size_bytes: SEGMENT_HEADER_LEN,
-                live_bytes: 0,
-                live_records: 0,
-                live_state_groups: 0,
-                sealed: false,
-                touched_groups: BTreeSet::new(),
-            },
-        );
+        segments.insert(1, SegmentMeta::new(1, SEGMENT_HEADER_LEN, false));
         let core = WalCore {
             wal_id,
             active_segment_id: 1,
             next_frame_seq: 1,
             durable_min_live_segment: 1,
+            next_claim_gen: 1,
             segments,
             groups: HashMap::new(),
             claimed: HashSet::new(),
@@ -1793,19 +2153,21 @@ fn recover_or_create(segments_dir: &Path, config: &WalConfig) -> Result<Recovere
         .last()
         .ok_or_else(|| WalError::Damaged("no segments discovered".to_owned()))?;
 
-    // 3. Validate the active (highest) segment, truncating a torn EOF tail if present, and
-    //    discover `durable_min_live_segment` from the latest valid frame.
+    // 3. Probe the active (highest) segment header & tail watermark with O(1) bounded memory
+    //    (reads only 32B frame headers + verifies the final complete frame; full validation,
+    //    torn-EOF truncation, and replay happen in one streaming pass in step 5).
     let active_path = segment_path(segments_dir, active_id);
-    let (active_header, active_valid_end, active_last_min_live) =
-        validate_and_repair_active_segment(&active_path, active_id)?;
+    let mut frame_buf: Vec<u8> = Vec::new();
+    let (active_header, active_last_min_live) =
+        probe_active_segment_watermark(&active_path, active_id, &mut frame_buf)?;
 
     let mut durable_min_live = active_last_min_live;
     if durable_min_live == 0 {
-        // Active segment has 0 frames yet (e.g. crash right after atomic rotation).
+        // Active segment has 0 valid frames yet (e.g. crash right after atomic rotation).
         // Inspect preceding segment(s) in descending order to find the latest durable watermark.
         for &seg_id in found_segments.iter().rev().skip(1) {
             let p = segment_path(segments_dir, seg_id);
-            let (_, last_min) = scan_sealed_watermark(&p, seg_id, active_header.wal_id)?;
+            let (_, last_min) = scan_sealed_watermark(&p, seg_id, active_header.wal_id, &mut frame_buf)?;
             if last_min > 0 {
                 durable_min_live = last_min;
                 break;
@@ -1837,12 +2199,15 @@ fn recover_or_create(segments_dir: &Path, config: &WalConfig) -> Result<Recovere
         }
     }
 
-    // 5. Replay all segments in `[durable_min_live ..= active_id]` strictly in frame_seq order.
+    // 5. Stream-replay all segments in `[durable_min_live ..= active_id]` strictly in frame_seq
+    //    order using a single reusable frame buffer, validating & repairing any torn EOF tail in
+    //    the active segment in the same pass.
     let mut core = WalCore {
         wal_id: active_header.wal_id,
         active_segment_id: active_id,
         next_frame_seq: 1,
         durable_min_live_segment: durable_min_live,
+        next_claim_gen: 1,
         segments: BTreeMap::new(),
         groups: HashMap::new(),
         claimed: HashSet::new(),
@@ -1860,10 +2225,13 @@ fn recover_or_create(segments_dir: &Path, config: &WalConfig) -> Result<Recovere
     };
 
     let mut last_seq: u64 = 0;
+    let mut active_valid_end: u64 = SEGMENT_HEADER_LEN;
     for seg_id in durable_min_live..=active_id {
+        let is_active = seg_id == active_id;
         let path = segment_path(segments_dir, seg_id);
-        let bytes = std::fs::read(&path)?;
-        let hdr = SegmentHeader::decode(&bytes)?;
+        let mut file = File::open(&path)?;
+        let file_len = file.metadata()?.len();
+        let hdr = read_segment_header_streaming(&file, file_len, &path)?;
         if hdr.segment_id != seg_id {
             return Err(WalError::Damaged(format!(
                 "segment {} header claims segment_id {}",
@@ -1883,71 +2251,120 @@ fn recover_or_create(segments_dir: &Path, config: &WalConfig) -> Result<Recovere
                 seg_id.saturating_sub(1)
             )));
         }
-        let file_len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
-        core.segments.insert(
-            seg_id,
-            SegmentMeta {
-                segment_id: seg_id,
-                size_bytes: file_len,
-                live_bytes: 0,
-                live_records: 0,
-                live_state_groups: 0,
-                sealed: seg_id < active_id,
-                touched_groups: BTreeSet::new(),
-            },
-        );
+        core.segments.insert(seg_id, SegmentMeta::new(seg_id, file_len, !is_active));
+
+        file.seek(SeekFrom::Start(SEGMENT_HEADER_LEN))?;
+        let mut reader = BufReader::with_capacity(RECOVERY_SCAN_CHUNK_BYTES, file);
         let mut offset = SEGMENT_HEADER_LEN;
+        let mut truncate_to: Option<u64> = None;
+
         while offset < file_len {
-            let off_usize = usize::try_from(offset)
-                .map_err(|_| WalError::Damaged("segment offset exceeds usize".to_owned()))?;
-            let slice = bytes
-                .get(off_usize..)
-                .ok_or_else(|| WalError::Damaged("offset past segment EOF".to_owned()))?;
-            let (fhdr, ops) = decode_frame_bytes(slice)?;
+            let remaining = file_len.saturating_sub(offset);
+            if remaining < FRAME_HEADER_LEN {
+                if is_active {
+                    truncate_to = Some(offset);
+                    break;
+                }
+                return Err(WalError::Damaged(format!(
+                    "truncated KWF1 frame header at offset {offset} in sealed segment {seg_id}"
+                )));
+            }
+            let mut fh_buf = [0u8; 32];
+            reader.read_exact(&mut fh_buf)?;
+            let fhdr = match FrameHeader::decode(&fh_buf) {
+                Ok(fh) => fh,
+                Err(err) => {
+                    if !is_active {
+                        return Err(err);
+                    }
+                    if has_later_valid_frame_in_file(reader.get_ref(), file_len, offset, last_seq)? {
+                        return Err(WalError::Damaged(format!(
+                            "mid-log KWF1 frame header corruption at offset {offset} in active segment {seg_id}"
+                        )));
+                    }
+                    truncate_to = Some(offset);
+                    break;
+                }
+            };
             if fhdr.frame_seq <= last_seq {
                 return Err(WalError::Damaged(format!(
                     "non-monotonic frame_seq {} after {} in segment {seg_id}",
                     fhdr.frame_seq, last_seq
                 )));
             }
+            let total = fhdr.total_len();
+            let frame_end = offset
+                .checked_add(total)
+                .ok_or_else(|| WalError::Damaged("frame offset overflow".to_owned()))?;
+            if frame_end > file_len {
+                if is_active {
+                    truncate_to = Some(offset);
+                    break;
+                }
+                return Err(WalError::Damaged(format!(
+                    "truncated KWF1 frame payload at offset {offset} in sealed segment {seg_id}"
+                )));
+            }
+            let body_len = usize::try_from(u64::from(fhdr.frame_len).saturating_add(FRAME_TRAILER_LEN))
+                .map_err(|_| WalError::Damaged("frame length exceeds platform usize".to_owned()))?;
+            frame_buf.resize(body_len, 0);
+            reader.read_exact(&mut frame_buf)?;
+            let ops = match decode_frame_from_parts(fhdr, &frame_buf) {
+                Ok(ops) => ops,
+                Err(err) => {
+                    if !is_active || frame_end < file_len {
+                        return Err(err);
+                    }
+                    truncate_to = Some(offset);
+                    break;
+                }
+            };
             last_seq = fhdr.frame_seq;
             core.durable_min_live_segment = core.durable_min_live_segment.max(fhdr.min_live_segment);
+            let op_shares = apportion_frame_ops(&ops, total);
             for (op_idx, op) in ops.iter().enumerate() {
+                let op_bytes = op_shares.get(op_idx).copied().unwrap_or(0);
                 core.apply_op(
                     op,
                     seg_id,
                     offset,
                     fhdr.frame_len,
                     u32::try_from(op_idx).unwrap_or(u32::MAX),
+                    op_bytes,
+                    None,
                     None,
                 );
             }
-            offset = offset
-                .checked_add(fhdr.total_len())
-                .ok_or_else(|| WalError::Damaged("frame offset overflow".to_owned()))?;
+            offset = frame_end;
+        }
+        drop(reader);
+
+        if is_active {
+            if let Some(new_len) = truncate_to {
+                let f = OpenOptions::new().write(true).open(&path)?;
+                f.set_len(new_len)?;
+                f.sync_all()?;
+                if let Some(seg) = core.segments.get_mut(&seg_id) {
+                    seg.size_bytes = new_len;
+                    seg.dead_bytes = seg.dead_bytes.min(new_len);
+                }
+                tracing::warn!(
+                    segment_id = seg_id,
+                    truncated_from = file_len,
+                    truncated_to = new_len,
+                    "truncated torn EOF tail in active conversation WAL segment"
+                );
+                active_valid_end = new_len;
+            } else {
+                active_valid_end = file_len;
+            }
         }
     }
 
     core.next_frame_seq = last_seq.saturating_add(1);
 
     // 6. Verify every live non-damaged group has a contiguous index range `(start + 1)..=last`.
-    for (&gid, g) in &core.groups {
-        if g.damaged || g.entries.is_empty() {
-            continue;
-        }
-        let expected_first = g.start.index.saturating_add(1);
-        let expected_last = g.last();
-        let expected_count = expected_last.saturating_sub(g.start.index);
-        if g.entries.keys().next().copied() != Some(expected_first)
-            || u64::try_from(g.entries.len()).unwrap_or(u64::MAX) != expected_count
-        {
-            return Err(WalError::Damaged(format!(
-                "group {gid:032x} has non-contiguous log after recovery (start={}, entries={}, last={expected_last})",
-                g.start.index,
-                g.entries.len()
-            )));
-        }
-    }
+    core.verify_all_groups_contiguous()?;
 
     // 7. Finish deleting any segments strictly below `durable_min_live_segment` (crash mid-GC).
     let mut deleted_stale = false;
@@ -1982,18 +2399,7 @@ fn recover_or_create(segments_dir: &Path, config: &WalConfig) -> Result<Recovere
         };
         let active_file = create_segment_file(segments_dir, next_hdr)?;
         core.active_segment_id = next_id;
-        core.segments.insert(
-            next_id,
-            SegmentMeta {
-                segment_id: next_id,
-                size_bytes: SEGMENT_HEADER_LEN,
-                live_bytes: 0,
-                live_records: 0,
-                live_state_groups: 0,
-                sealed: false,
-                touched_groups: BTreeSet::new(),
-            },
-        );
+        core.segments.insert(next_id, SegmentMeta::new(next_id, SEGMENT_HEADER_LEN, false));
         return Ok(RecoveredWal {
             core,
             active_file,
@@ -2012,11 +2418,27 @@ fn recover_or_create(segments_dir: &Path, config: &WalConfig) -> Result<Recovere
     })
 }
 
-/// Inspect the active segment, truncating a torn EOF tail cleanly while rejecting mid-segment
-/// corruption with [`WalError::Damaged`].
-fn validate_and_repair_active_segment(path: &Path, expected_id: u64) -> Result<(SegmentHeader, u64, u64), WalError> {
-    let bytes = std::fs::read(path)?;
-    let hdr = SegmentHeader::decode(&bytes)?;
+fn read_segment_header_streaming(file: &File, file_len: u64, path: &Path) -> Result<SegmentHeader, WalError> {
+    if file_len < SEGMENT_HEADER_LEN {
+        return Err(WalError::Damaged(format!("truncated KILNWAL1 header in {}", path.display())));
+    }
+    let mut hdr_buf = [0u8; 64];
+    read_exact_at(file, &mut hdr_buf, 0)?;
+    SegmentHeader::decode(&hdr_buf)
+}
+
+/// Probe the active segment header and latest durable `min_live_segment` watermark without reading
+/// full segment payloads into memory (walks 32B frame headers and verifies only the final complete
+/// frame). Full per-frame validation, torn-EOF truncation, and replay run in a single streaming
+/// pass inside [`recover_or_create`].
+fn probe_active_segment_watermark(
+    path: &Path,
+    expected_id: u64,
+    frame_buf: &mut Vec<u8>,
+) -> Result<(SegmentHeader, u64), WalError> {
+    let file = File::open(path)?;
+    let file_len = file.metadata()?.len();
+    let hdr = read_segment_header_streaming(&file, file_len, path)?;
     if hdr.segment_id != expected_id {
         return Err(WalError::Damaged(format!(
             "active segment {} header claims id {}",
@@ -2024,35 +2446,28 @@ fn validate_and_repair_active_segment(path: &Path, expected_id: u64) -> Result<(
             hdr.segment_id
         )));
     }
-    let file_len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
     let mut offset = SEGMENT_HEADER_LEN;
     let mut last_seq = 0u64;
-    let mut last_min_live = 0u64;
-    let mut truncate_to: Option<u64> = None;
+    let mut max_min_before_last = 0u64;
+    let mut max_min_including_last = 0u64;
+    let mut prev_complete: Option<(u64, FrameHeader)> = None;
+    let mut last_complete: Option<(u64, FrameHeader)> = None;
 
     while offset < file_len {
         let remaining = file_len.saturating_sub(offset);
-        let off_usize = usize::try_from(offset)
-            .map_err(|_| WalError::Damaged("active segment offset overflow".to_owned()))?;
         if remaining < FRAME_HEADER_LEN {
-            // Torn frame header at EOF.
-            truncate_to = Some(offset);
             break;
         }
-        let slice = bytes
-            .get(off_usize..)
-            .ok_or_else(|| WalError::Damaged("active segment slice out of bounds".to_owned()))?;
-        let fhdr = match FrameHeader::decode(slice) {
+        let mut fh_buf = [0u8; 32];
+        read_exact_at(&file, &mut fh_buf, offset)?;
+        let fhdr = match FrameHeader::decode(&fh_buf) {
             Ok(fh) => fh,
             Err(_) => {
-                // Distinguish mid-log header bit-flip (another valid KWF1 frame follows) from
-                // a torn frame header at EOF.
-                if has_later_valid_frame(slice, last_seq) {
+                if has_later_valid_frame_in_file(&file, file_len, offset, last_seq)? {
                     return Err(WalError::Damaged(format!(
                         "mid-log KWF1 frame header corruption at offset {offset} in active segment {expected_id}"
                     )));
                 }
-                truncate_to = Some(offset);
                 break;
             }
         };
@@ -2062,102 +2477,163 @@ fn validate_and_repair_active_segment(path: &Path, expected_id: u64) -> Result<(
                 fhdr.frame_seq
             )));
         }
-        let total = fhdr.total_len();
         let frame_end = offset
-            .checked_add(total)
+            .checked_add(fhdr.total_len())
             .ok_or_else(|| WalError::Damaged("frame end overflow".to_owned()))?;
         if frame_end > file_len {
-            // Torn payload/CRC at EOF.
-            truncate_to = Some(offset);
             break;
         }
-        let frame_end_usize = usize::try_from(frame_end)
-            .map_err(|_| WalError::Damaged("frame end exceeds usize".to_owned()))?;
-        let frame_slice = bytes
-            .get(off_usize..frame_end_usize)
-            .ok_or_else(|| WalError::Damaged("frame slice out of bounds".to_owned()))?;
-        match decode_frame_bytes(frame_slice) {
-            Ok((decoded_hdr, _)) => {
-                last_seq = decoded_hdr.frame_seq;
-                last_min_live = last_min_live.max(decoded_hdr.min_live_segment);
-                offset = frame_end;
-            }
-            Err(err) => {
-                if frame_end < file_len {
-                    // There are bytes after this corrupted frame -> mid-log corruption!
-                    return Err(err);
-                }
-                // Final frame at EOF had torn payload/CRC -> truncate cleanly.
-                truncate_to = Some(offset);
-                break;
-            }
-        }
+        prev_complete = last_complete;
+        max_min_before_last = max_min_including_last;
+        last_complete = Some((offset, fhdr));
+        max_min_including_last = max_min_including_last.max(fhdr.min_live_segment);
+        last_seq = fhdr.frame_seq;
+        offset = frame_end;
     }
 
-    if let Some(new_len) = truncate_to {
-        let f = OpenOptions::new().write(true).open(path)?;
-        f.set_len(new_len)?;
-        f.sync_all()?;
-        tracing::warn!(
-            segment_id = expected_id,
-            truncated_from = file_len,
-            truncated_to = new_len,
-            "truncated torn EOF tail in active conversation WAL segment"
-        );
-        return Ok((hdr, new_len, last_min_live));
-    }
-    Ok((hdr, file_len, last_min_live))
-}
-
-fn has_later_valid_frame(slice_from_bad: &[u8], last_seq: u64) -> bool {
-    if slice_from_bad.len() <= 36 {
-        return false;
-    }
-    let search = match slice_from_bad.get(1..) {
-        Some(s) => s,
-        None => return false,
+    let Some((last_off, last_fhdr)) = last_complete else {
+        return Ok((hdr, 0));
     };
-    for pos in 0..search.len() {
-        let Some(cand) = search.get(pos..) else { break };
-        if cand.len() < 36 {
-            break;
-        }
-        if cand.get(0..4) == Some(FRAME_MAGIC.as_slice())
-            && let Ok(fh) = FrameHeader::decode(cand)
-            && fh.frame_seq > last_seq
-            && let Ok(total) = usize::try_from(fh.total_len())
-            && let Some(frame_bytes) = cand.get(..total)
-            && decode_frame_bytes(frame_bytes).is_ok()
-        {
-            return true;
+    let verify_frame = |off: u64, fhdr: FrameHeader, buf: &mut Vec<u8>| -> Result<(), WalError> {
+        let body_len = usize::try_from(u64::from(fhdr.frame_len).saturating_add(FRAME_TRAILER_LEN))
+            .map_err(|_| WalError::Damaged("frame length exceeds platform usize".to_owned()))?;
+        buf.resize(body_len, 0);
+        let body_off = off
+            .checked_add(FRAME_HEADER_LEN)
+            .ok_or_else(|| WalError::Damaged("frame body offset overflow".to_owned()))?;
+        read_exact_at(&file, buf, body_off)?;
+        let _ = decode_frame_from_parts(fhdr, buf)?;
+        Ok(())
+    };
+
+    match verify_frame(last_off, last_fhdr, frame_buf) {
+        Ok(()) => Ok((hdr, max_min_including_last)),
+        Err(err) => {
+            if last_off.saturating_add(last_fhdr.total_len()) < file_len {
+                return Err(err);
+            }
+            // Final frame at EOF has torn payload/CRC; verify preceding complete frame if any.
+            if let Some((prev_off, prev_fhdr)) = prev_complete {
+                verify_frame(prev_off, prev_fhdr, frame_buf)?;
+                Ok((hdr, max_min_before_last))
+            } else {
+                Ok((hdr, 0))
+            }
         }
     }
-    false
 }
 
-fn scan_sealed_watermark(path: &Path, expected_id: u64, expected_wal_id: u128) -> Result<(SegmentHeader, u64), WalError> {
-    let bytes = std::fs::read(path)?;
-    let hdr = SegmentHeader::decode(&bytes)?;
+/// Chunked O(1)-RAM sliding-window scan checking whether a valid `KWF1` frame follows a corrupted
+/// header at `bad_offset` (distinguishing mid-log bit-flips from a torn EOF tail even across chunk
+/// boundaries).
+fn has_later_valid_frame_in_file(
+    file: &File,
+    file_len: u64,
+    bad_offset: u64,
+    last_seq: u64,
+) -> Result<bool, WalError> {
+    const MIN_FRAME_LEN: u64 = FRAME_HEADER_LEN + FRAME_TRAILER_LEN;
+    if file_len.saturating_sub(bad_offset) <= MIN_FRAME_LEN {
+        return Ok(false);
+    }
+    let overlap = usize::try_from(MIN_FRAME_LEN).unwrap_or(36);
+    let mut window = vec![0u8; RECOVERY_SCAN_CHUNK_BYTES.saturating_add(overlap)];
+    let mut verify_buf: Vec<u8> = Vec::new();
+    let mut scan_pos = bad_offset.saturating_add(1);
+
+    let window_len = window.len();
+    while scan_pos < file_len {
+        let avail = file_len.saturating_sub(scan_pos);
+        if avail < MIN_FRAME_LEN {
+            break;
+        }
+        let chunk_len = usize::try_from(avail.min(u64::try_from(window_len).unwrap_or(u64::MAX)))
+            .unwrap_or(window_len);
+        let Some(buf) = window.get_mut(..chunk_len) else {
+            break;
+        };
+        read_exact_at(file, buf, scan_pos)?;
+        let search_limit = if chunk_len == window_len {
+            RECOVERY_SCAN_CHUNK_BYTES
+        } else {
+            chunk_len.saturating_sub(overlap.saturating_sub(1))
+        };
+        for pos in 0..search_limit {
+            if buf.get(pos..pos.saturating_add(4)) != Some(FRAME_MAGIC.as_slice()) {
+                continue;
+            }
+            let Some(hdr_slice) = buf.get(pos..pos.saturating_add(32)) else { continue };
+            let Ok(fh) = FrameHeader::decode(hdr_slice) else { continue };
+            if fh.frame_seq <= last_seq {
+                continue;
+            }
+            let cand_off = scan_pos.saturating_add(u64::try_from(pos).unwrap_or(0));
+            let Some(cand_end) = cand_off.checked_add(fh.total_len()) else { continue };
+            if cand_end > file_len {
+                continue;
+            }
+            let Ok(body_len) = usize::try_from(u64::from(fh.frame_len).saturating_add(FRAME_TRAILER_LEN)) else {
+                continue;
+            };
+            verify_buf.resize(body_len, 0);
+            let body_off = cand_off.saturating_add(FRAME_HEADER_LEN);
+            if read_exact_at(file, &mut verify_buf, body_off).is_ok()
+                && decode_frame_from_parts(fh, &verify_buf).is_ok()
+            {
+                return Ok(true);
+            }
+        }
+        if scan_pos.saturating_add(u64::try_from(chunk_len).unwrap_or(0)) >= file_len {
+            break;
+        }
+        scan_pos = scan_pos.saturating_add(u64::try_from(RECOVERY_SCAN_CHUNK_BYTES).unwrap_or(65_536));
+    }
+    Ok(false)
+}
+
+fn scan_sealed_watermark(
+    path: &Path,
+    expected_id: u64,
+    expected_wal_id: u128,
+    frame_buf: &mut Vec<u8>,
+) -> Result<(SegmentHeader, u64), WalError> {
+    let mut file = File::open(path)?;
+    let file_len = file.metadata()?.len();
+    let hdr = read_segment_header_streaming(&file, file_len, path)?;
     if hdr.segment_id != expected_id || hdr.wal_id != expected_wal_id {
         return Err(WalError::Damaged(format!(
             "sealed segment {} header mismatch",
             path.display()
         )));
     }
-    let file_len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+    file.seek(SeekFrom::Start(SEGMENT_HEADER_LEN))?;
+    let mut reader = BufReader::with_capacity(RECOVERY_SCAN_CHUNK_BYTES, file);
     let mut offset = SEGMENT_HEADER_LEN;
     let mut last_min = 0u64;
     while offset < file_len {
-        let off_usize = usize::try_from(offset)
-            .map_err(|_| WalError::Damaged("sealed offset overflow".to_owned()))?;
-        let slice = bytes
-            .get(off_usize..)
-            .ok_or_else(|| WalError::Damaged("sealed slice out of bounds".to_owned()))?;
-        let (fh, _) = decode_frame_bytes(slice)?;
-        last_min = last_min.max(fh.min_live_segment);
-        offset = offset
+        if file_len.saturating_sub(offset) < FRAME_HEADER_LEN {
+            return Err(WalError::Damaged(format!(
+                "truncated KWF1 frame header in sealed segment {expected_id}"
+            )));
+        }
+        let mut fh_buf = [0u8; 32];
+        reader.read_exact(&mut fh_buf)?;
+        let fh = FrameHeader::decode(&fh_buf)?;
+        let frame_end = offset
             .checked_add(fh.total_len())
             .ok_or_else(|| WalError::Damaged("sealed frame offset overflow".to_owned()))?;
+        if frame_end > file_len {
+            return Err(WalError::Damaged(format!(
+                "truncated KWF1 frame payload in sealed segment {expected_id}"
+            )));
+        }
+        let body_len = usize::try_from(u64::from(fh.frame_len).saturating_add(FRAME_TRAILER_LEN))
+            .map_err(|_| WalError::Damaged("sealed frame exceeds platform usize".to_owned()))?;
+        frame_buf.resize(body_len, 0);
+        reader.read_exact(frame_buf)?;
+        let _ = decode_frame_from_parts(fh, frame_buf)?;
+        last_min = last_min.max(fh.min_live_segment);
+        offset = frame_end;
     }
     Ok((hdr, last_min))
 }
@@ -2174,13 +2650,38 @@ fn new_wal_id() -> u128 {
 impl ConvoWal {
     /// Open or create the segmented rotating WAL under `<wal_dir>/segments/`.
     pub fn open(wal_dir: &Path, config: WalConfig) -> Result<Arc<Self>, WalError> {
+        Self::open_inner(wal_dir, config, MAX_FRAME_PAYLOAD_BYTES)
+    }
+
+    #[cfg(test)]
+    fn open_with_max_frame_payload(
+        wal_dir: &Path,
+        config: WalConfig,
+        max_frame_payload_bytes: usize,
+    ) -> Result<Arc<Self>, WalError> {
+        Self::open_inner(wal_dir, config, max_frame_payload_bytes)
+    }
+
+    fn open_inner(
+        wal_dir: &Path,
+        config: WalConfig,
+        max_frame_payload_bytes: usize,
+    ) -> Result<Arc<Self>, WalError> {
         config.validate()?;
         let segments_dir = wal_dir.join("segments");
         let recovered = recover_or_create(&segments_dir, &config)?;
+        let initial_min_live = recovered.core.durable_min_live_segment;
+        let initial_active_id = recovered.core.active_segment_id;
         let shared = Arc::new(WalShared {
             segments_dir: segments_dir.clone(),
+            max_frame_payload_bytes,
             read_cache: Mutex::new(SharedReadCache::new(config.read_cache_bytes)),
-            readers: SealedReaderCache::new(segments_dir, config.max_open_sealed_readers),
+            readers: SealedReaderCache::new(
+                segments_dir,
+                config.max_open_sealed_readers,
+                initial_min_live,
+                initial_active_id,
+            ),
             config,
             core: RwLock::new(recovered.core),
             queue: Mutex::new(WriterQueue { cmds: VecDeque::new(), shutdown: false }),
@@ -2201,7 +2702,9 @@ impl ConvoWal {
                     active_file: Some(active_file),
                     active_offset,
                     active_created_at_unix_ms: active_created_ms,
+                    active_opened_at: Instant::now(),
                     pending_unlinks: BTreeSet::new(),
+                    failed_handles: HashSet::new(),
                 };
                 writer.run();
             })?;
@@ -2233,6 +2736,8 @@ impl ConvoWal {
         if !core.claimed.insert(gid) {
             return Err(WalError::Claimed(gid));
         }
+        let claim_gen = core.next_claim_gen;
+        core.next_claim_gen = core.next_claim_gen.saturating_add(1);
         let visible = core.groups.get(&gid).map_or_else(
             || VisibleState {
                 start: Point::default(),
@@ -2250,16 +2755,32 @@ impl ConvoWal {
         );
         Ok(WalGroupHandle {
             gid,
+            claim_gen,
             shared: Arc::clone(&self.shared),
             visible,
             pending: VecDeque::new(),
-            refused_behind: false,
             fenced: false,
         })
     }
 
     /// Permanently remove all durable records of group `gid` from the WAL.
+    /// Rejects removal while `gid` is actively claimed so live handles never race deletion.
     pub fn remove_group(&self, gid: u128) -> Result<(), WalError> {
+        if self.shared.closed.load(Ordering::Acquire) {
+            return Err(WalError::Closed);
+        }
+        {
+            let core = self.shared.core.read();
+            if core.closed {
+                return Err(WalError::Closed);
+            }
+            if let Some(ref why) = core.fenced {
+                return Err(WalError::Fenced(why.clone()));
+            }
+            if core.claimed.contains(&gid) {
+                return Err(WalError::Claimed(gid));
+            }
+        }
         let ticket = Ticket::new(None);
         self.shared.enqueue(WriterCmd::RemoveGroup { gid, ticket: Arc::clone(&ticket) })?;
         ticket.wait().map_err(|f| WalError::Fenced(f.to_string()))
@@ -2270,6 +2791,11 @@ impl ConvoWal {
         let ticket = Ticket::new(None);
         self.shared.enqueue(WriterCmd::MarkDamaged { gid, ticket: Arc::clone(&ticket) })?;
         ticket.wait().map_err(|f| WalError::Fenced(f.to_string()))
+    }
+
+    /// Verify every live non-damaged group has a contiguous `(start + 1)..=last` index range.
+    pub(crate) fn verify_all_groups_contiguous(&self) -> Result<(), WalError> {
+        self.shared.core.read().verify_all_groups_contiguous()
     }
 
     /// Write a legacy migration batch atomically with `FLAG_MIGRATION_BATCH` and `sync_data()`.
@@ -2305,7 +2831,7 @@ impl ConvoWal {
             (rc.used, rc.hits, rc.misses)
         };
         let total_bytes = core.segments.values().fold(0u64, |acc, s| acc.saturating_add(s.size_bytes));
-        let live_bytes = core.segments.values().fold(0u64, |acc, s| acc.saturating_add(s.live_bytes));
+        let live_bytes = core.segments.values().fold(0u64, |acc, s| acc.saturating_add(s.live_disk_bytes()));
         WalStats {
             segments: core.segments.len(),
             active_segment_id: core.active_segment_id,
@@ -2392,12 +2918,38 @@ impl WalShared {
         Ok(())
     }
 
+    fn release_pins(&self, gid: u128, pins: &[(u64, u64, u64)]) {
+        if pins.is_empty() {
+            return;
+        }
+        let mut core = self.core.write();
+        let mut dec_segs: Vec<u64> = Vec::with_capacity(pins.len());
+        if let Some(g) = core.groups.get_mut(&gid) {
+            for &(idx, term, seg_id) in pins {
+                if let Some(locs) = g.pinned.get_mut(&(idx, term))
+                    && let Some(pos) = locs.iter().position(|l| l.segment_id == seg_id)
+                {
+                    locs.swap_remove(pos);
+                    dec_segs.push(seg_id);
+                    if locs.is_empty() {
+                        g.pinned.remove(&(idx, term));
+                    }
+                }
+            }
+        }
+        for seg_id in dec_segs {
+            if let Some(seg) = core.segments.get_mut(&seg_id) {
+                seg.pinned_records = seg.pinned_records.saturating_sub(1);
+            }
+        }
+    }
+
     fn publish_metrics(&self) {
         let core = self.core.read();
         let rc_used = self.read_cache.lock().unwrap_or_else(|e| e.into_inner()).used;
         let open_sealed = self.readers.open_sealed_count();
         let total_bytes = core.segments.values().fold(0u64, |acc, s| acc.saturating_add(s.size_bytes));
-        let live_bytes = core.segments.values().fold(0u64, |acc, s| acc.saturating_add(s.live_bytes));
+        let live_bytes = core.segments.values().fold(0u64, |acc, s| acc.saturating_add(s.live_disk_bytes()));
         let m = crate::metrics::convo_wal();
         m.segments.set(i64::try_from(core.segments.len()).unwrap_or(i64::MAX));
         m.total_bytes.set(i64::try_from(total_bytes).unwrap_or(i64::MAX));
@@ -2410,8 +2962,7 @@ impl WalShared {
     }
 
     fn read_frame_at(&self, seg_id: u64, frame_offset: u64, frame_len: u32) -> Result<Vec<WalOp>, WalError> {
-        let active_id = self.core.read().active_segment_id;
-        let file = self.readers.get_or_open(seg_id, active_id)?;
+        let file = self.readers.get_or_open(seg_id)?;
         let total_len = FRAME_HEADER_LEN
             .saturating_add(u64::from(frame_len))
             .saturating_add(FRAME_TRAILER_LEN);
@@ -2437,6 +2988,22 @@ impl WalShared {
         expected_term: u64,
         frame_cache: &mut Option<(u64, u64, Vec<WalOp>)>,
     ) -> Result<Arc<Entry>, StorageError> {
+        self.read_entry_with(gid, index, expected_term, frame_cache, |seg_id, off, len| {
+            self.read_frame_at(seg_id, off, len)
+        })
+    }
+
+    fn read_entry_with<F>(
+        &self,
+        gid: u128,
+        index: u64,
+        expected_term: u64,
+        frame_cache: &mut Option<(u64, u64, Vec<WalOp>)>,
+        mut fetch_frame: F,
+    ) -> Result<Arc<Entry>, StorageError>
+    where
+        F: FnMut(u64, u64, u32) -> Result<Vec<WalOp>, WalError>,
+    {
         // 1. Check shared dynamically-bounded LRU read cache.
         {
             let mut rc = self.read_cache.lock().unwrap_or_else(|e| e.into_inner());
@@ -2447,9 +3014,10 @@ impl WalShared {
         }
         crate::metrics::convo_wal().read_cache_misses.inc();
 
-        // 2. Lookup on-disk `EntryLoc` and read with bounded retry if racing concurrent GC unlink.
+        // 2. Lookup on-disk `EntryLoc` (checking live entries first, then unpolled read-isolation
+        //    pins) and read with bounded retry if racing concurrent GC unlink.
         for _ in 0..MAX_READ_RETRIES {
-            let loc = {
+            let (loc, from_pinned) = {
                 let core = self.core.read();
                 let Some(g) = core.groups.get(&gid) else {
                     return Err(StorageError::Unavailable);
@@ -2457,28 +3025,38 @@ impl WalShared {
                 if g.damaged {
                     return Err(StorageError::Other("the group is damaged"));
                 }
-                if index <= g.start.index {
+                if let Some(&loc) = g.entries.get(&index)
+                    && loc.term == expected_term
+                {
+                    (loc, false)
+                } else if let Some(loc) = g.pinned.get(&(index, expected_term)).and_then(|v| v.last().copied()) {
+                    (loc, true)
+                } else if index <= g.start.index {
                     return Err(StorageError::Compacted);
-                }
-                match g.entries.get(&index).copied() {
-                    Some(loc) => loc,
-                    None => return Err(StorageError::Unavailable),
+                } else if g.entries.contains_key(&index) {
+                    return Err(StorageError::Other("WAL entry term mismatch"));
+                } else {
+                    return Err(StorageError::Unavailable);
                 }
             };
-            if loc.term != expected_term {
-                return Err(StorageError::Other("WAL entry term mismatch"));
-            }
 
             let cache_hit = frame_cache
                 .as_ref()
                 .is_some_and(|(s, off, _)| *s == loc.segment_id && *off == loc.frame_offset);
             if !cache_hit {
-                match self.read_frame_at(loc.segment_id, loc.frame_offset, loc.frame_len) {
+                match fetch_frame(loc.segment_id, loc.frame_offset, loc.frame_len) {
                     Ok(ops) => {
                         *frame_cache = Some((loc.segment_id, loc.frame_offset, ops));
                     }
-                    Err(WalError::Io(ref io_err)) if io_err.kind() == io::ErrorKind::NotFound => {
-                        // Concurrent GC relocated this entry and unlinked the old segment; retry lookup.
+                    Err(WalError::Io(ref io_err))
+                        if io_err.kind() == io::ErrorKind::NotFound || is_transient_unlink_error(io_err) =>
+                    {
+                        // Concurrent GC relocated this entry and is unlinking (or unlinked) the old
+                        // segment; evict cached reader handle and retry lookup against `core`.
+                        self.readers.evict(loc.segment_id);
+                        if is_transient_unlink_error(io_err) {
+                            thread::yield_now();
+                        }
                         continue;
                     }
                     Err(_) => return Err(StorageError::Other("the log failed")),
@@ -2502,7 +3080,7 @@ impl WalShared {
                 return Err(StorageError::Other("decoded entry index/term mismatch"));
             }
             let arc = Arc::new(entry);
-            {
+            if !from_pinned {
                 let mut rc = self.read_cache.lock().unwrap_or_else(|e| e.into_inner());
                 rc.put(gid, index, Arc::clone(&arc));
             }
@@ -2521,7 +3099,12 @@ struct WalWriter {
     active_file: Option<File>,
     active_offset: u64,
     active_created_at_unix_ms: i64,
+    active_opened_at: Instant,
     pending_unlinks: BTreeSet<u64>,
+    /// Per-`(gid, claim_gen)` handles that suffered a `Fault::Failed` write; persists across
+    /// batches so subsequent writes on the same handle are rejected with `Fault::Failed` and never
+    /// written to disk.
+    failed_handles: HashSet<(u128, u64)>,
 }
 
 impl WalWriter {
@@ -2595,11 +3178,13 @@ impl WalWriter {
         // flushing around control commands (`MigrationBatch`, `SyncAllAndDir`, `TickGc`).
         let mut write_group: Vec<WriterCmd> = Vec::new();
         let mut write_group_est_bytes: usize = 0;
-        let max_batch_bytes = usize::try_from(self.shared.config.rotate_max_bytes).unwrap_or(usize::MAX);
+        let max_batch_bytes = usize::try_from(self.shared.config.rotate_max_bytes)
+            .unwrap_or(usize::MAX)
+            .min(self.shared.max_frame_payload_bytes);
 
         for cmd in batch.drain(..) {
             match cmd {
-                WriterCmd::Write { gid, write, ticket } => {
+                WriterCmd::Write { gid, claim_gen, write, ticket } => {
                     let est = write.approx_payload_bytes();
                     if !write_group.is_empty()
                         && write_group_est_bytes.saturating_add(est) > max_batch_bytes
@@ -2608,7 +3193,7 @@ impl WalWriter {
                         write_group_est_bytes = 0;
                     }
                     write_group_est_bytes = write_group_est_bytes.saturating_add(est);
-                    write_group.push(WriterCmd::Write { gid, write, ticket });
+                    write_group.push(WriterCmd::Write { gid, claim_gen, write, ticket });
                 }
                 WriterCmd::RemoveGroup { gid, ticket } => {
                     write_group.push(WriterCmd::RemoveGroup { gid, ticket });
@@ -2683,19 +3268,30 @@ impl WalWriter {
             }
             return;
         }
-        // Validate every write against current + staged state before framing so an invalid write
-        // from one group fails only that group without fencing or corrupting sibling groups.
-        let mut ops: Vec<WalOp> = Vec::new();
-        let mut accepted_tickets: Vec<Arc<Ticket>> = Vec::with_capacity(group.len());
+        // Validate every write against current + staged state before framing so an invalid or
+        // oversized write from one group fails ONLY that group handle (persisting refusal across
+        // subsequent batches for that `(gid, claim_gen)`) without fencing sibling groups.
+        let mut chunks: Vec<(Vec<WalOp>, Vec<AcceptedItem>)> = Vec::new();
+        let mut cur_ops: Vec<WalOp> = Vec::new();
+        let mut cur_items: Vec<AcceptedItem> = Vec::with_capacity(group.len());
+        let mut cur_payload_bytes: usize = 0;
+        let mut rejected: Vec<(Arc<Ticket>, Fault)> = Vec::new();
         let mut group_shadow: HashMap<u128, (Point, u64, bool)> = HashMap::new();
-        let mut failed_groups: HashSet<u128> = HashSet::new();
+        let max_payload = self.shared.max_frame_payload_bytes;
         {
             let core = self.shared.core.read();
             for cmd in group.drain(..) {
                 match cmd {
-                    WriterCmd::Write { gid, write, ticket } => {
-                        if failed_groups.contains(&gid) {
-                            ticket.complete(Err(Fault::Behind));
+                    WriterCmd::Write { gid, claim_gen, write, ticket } => {
+                        // Drop stale failed_handles entries for prior claims of `gid`.
+                        if !self.failed_handles.is_empty() {
+                            self.failed_handles.retain(|&(g, cgen)| g != gid || cgen == claim_gen);
+                        }
+                        if self.failed_handles.contains(&(gid, claim_gen)) {
+                            rejected.push((
+                                ticket,
+                                Fault::Failed("the group handle is fenced after a prior write failure"),
+                            ));
                             continue;
                         }
                         let (cur_start, cur_last, damaged) =
@@ -2704,14 +3300,14 @@ impl WalWriter {
                                 None => (Point::default(), 0, false),
                             });
                         if damaged {
-                            failed_groups.insert(gid);
-                            ticket.complete(Err(Fault::Failed("the group is damaged")));
+                            self.failed_handles.insert((gid, claim_gen));
+                            rejected.push((ticket, Fault::Failed("the group is damaged")));
                             continue;
                         }
                         let eff_start = match write.start {
                             Some(s) if s.index < cur_start.index => {
-                                failed_groups.insert(gid);
-                                ticket.complete(Err(Fault::Failed("the start moves back")));
+                                self.failed_handles.insert((gid, claim_gen));
+                                rejected.push((ticket, Fault::Failed("the start moves back")));
                                 continue;
                             }
                             Some(s) => s,
@@ -2720,10 +3316,11 @@ impl WalWriter {
                         let eff_last = cur_last.max(eff_start.index);
                         let next_last = if let Some((first, ref entries)) = write.entries {
                             if first <= eff_start.index || first > eff_last.saturating_add(1) {
-                                failed_groups.insert(gid);
-                                ticket.complete(Err(Fault::Failed(
-                                    "entries that leave a gap or precede the start",
-                                )));
+                                self.failed_handles.insert((gid, claim_gen));
+                                rejected.push((
+                                    ticket,
+                                    Fault::Failed("entries that leave a gap or precede the start"),
+                                ));
                                 continue;
                             }
                             first
@@ -2732,45 +3329,116 @@ impl WalWriter {
                         } else {
                             eff_last
                         };
+                        let write_ops = write.to_ops(gid);
+                        let op_bytes = match serialized_ops_len(&write_ops) {
+                            Ok(n) if n <= max_payload && u32::try_from(n).is_ok() => n,
+                            _ => {
+                                self.failed_handles.insert((gid, claim_gen));
+                                rejected.push((
+                                    ticket,
+                                    Fault::Failed("write exceeds maximum WAL frame size"),
+                                ));
+                                continue;
+                            }
+                        };
+                        if !cur_ops.is_empty() && cur_payload_bytes.saturating_add(op_bytes) > max_payload {
+                            chunks.push((std::mem::take(&mut cur_ops), std::mem::take(&mut cur_items)));
+                            cur_payload_bytes = 0;
+                        }
                         group_shadow.insert(gid, (eff_start, next_last, false));
-                        ops.extend(write.to_ops(gid));
-                        accepted_tickets.push(ticket);
+                        let op_start = cur_ops.len();
+                        cur_ops.extend(write_ops);
+                        let op_end = cur_ops.len();
+                        cur_payload_bytes = cur_payload_bytes.saturating_add(op_bytes);
+                        cur_items.push(AcceptedItem {
+                            op_start,
+                            op_end,
+                            pin_superseded: true,
+                            ticket,
+                        });
                     }
                     WriterCmd::RemoveGroup { gid, ticket } => {
+                        if core.claimed.contains(&gid) {
+                            rejected.push((
+                                ticket,
+                                Fault::Failed("cannot remove a currently claimed group"),
+                            ));
+                            continue;
+                        }
+                        self.failed_handles.retain(|&(g, _)| g != gid);
                         group_shadow.insert(gid, (Point::default(), 0, false));
-                        ops.push(WalOp::RemoveGroup { gid });
-                        accepted_tickets.push(ticket);
+                        let op_start = cur_ops.len();
+                        cur_ops.push(WalOp::RemoveGroup { gid });
+                        let op_end = cur_ops.len();
+                        cur_payload_bytes = cur_payload_bytes.saturating_add(32);
+                        cur_items.push(AcceptedItem {
+                            op_start,
+                            op_end,
+                            pin_superseded: false,
+                            ticket,
+                        });
                     }
                     WriterCmd::MarkDamaged { gid, ticket } => {
+                        self.failed_handles.retain(|&(g, _)| g != gid);
                         let entry = group_shadow.entry(gid).or_insert((Point::default(), 0, false));
                         entry.2 = true;
-                        ops.push(WalOp::MarkDamaged { gid });
-                        accepted_tickets.push(ticket);
+                        let op_start = cur_ops.len();
+                        cur_ops.push(WalOp::MarkDamaged { gid });
+                        let op_end = cur_ops.len();
+                        cur_payload_bytes = cur_payload_bytes.saturating_add(32);
+                        cur_items.push(AcceptedItem {
+                            op_start,
+                            op_end,
+                            pin_superseded: false,
+                            ticket,
+                        });
                     }
-                    other => complete_cmd(other, Err(Fault::Failed("unexpected command in write batch"))),
+                    other => {
+                        // Complete unexpected commands after releasing `core` lock.
+                        let t = match other {
+                            WriterCmd::MigrationBatch { ticket, .. }
+                            | WriterCmd::SyncAllAndDir { ticket }
+                            | WriterCmd::TickGc { ticket }
+                            | WriterCmd::Write { ticket, .. }
+                            | WriterCmd::RemoveGroup { ticket, .. }
+                            | WriterCmd::MarkDamaged { ticket, .. } => ticket,
+                        };
+                        rejected.push((t, Fault::Failed("unexpected command in write batch")));
+                    }
                 }
             }
         }
-        if accepted_tickets.is_empty() {
-            return;
+        // Complete rejected writes after dropping `core` lock.
+        for (ticket, fault) in rejected {
+            ticket.complete(Err(fault));
         }
-        if ops.is_empty() {
-            for t in accepted_tickets {
-                t.complete(Ok(()));
-            }
-            return;
+        if !cur_items.is_empty() {
+            chunks.push((cur_ops, cur_items));
         }
-
-        match self.append_and_commit_ops(&ops, FLAG_NORMAL) {
-            Ok(()) => {
-                for t in accepted_tickets {
-                    t.complete(Ok(()));
+        for (ops, items) in chunks {
+            if self.is_fenced() {
+                for item in items {
+                    item.ticket.complete(Err(Fault::Failed("the log is fenced")));
                 }
+                continue;
             }
-            Err(why) => {
-                self.fence(why);
-                for t in accepted_tickets {
-                    t.complete(Err(Fault::Failed("the device failed")));
+            if ops.is_empty() {
+                for item in items {
+                    item.ticket.complete(Ok(()));
+                }
+                continue;
+            }
+            match self.append_and_commit_ops_with_items(&ops, FLAG_NORMAL, &items) {
+                Ok(pins_per_item) => {
+                    for (item, pins) in items.into_iter().zip(pins_per_item) {
+                        item.ticket.complete_with_pins(Ok(()), pins);
+                    }
+                }
+                Err(why) => {
+                    self.fence(why);
+                    for item in items {
+                        item.ticket.complete(Err(Fault::Failed("the device failed")));
+                    }
                 }
             }
         }
@@ -2798,10 +3466,17 @@ impl WalWriter {
             return Ok(());
         }
         let now_ms = (self.shared.config.clock)();
+        if now_ms < self.active_created_at_unix_ms {
+            tracing::warn!(
+                now_unix_ms = now_ms,
+                segment_created_at_unix_ms = self.active_created_at_unix_ms,
+                "conversation WAL observed backward wall-clock jump; falling back to monotonic segment age"
+            );
+        }
         let age_ms = now_ms.saturating_sub(self.active_created_at_unix_ms);
         let max_age_ms = i64::try_from(self.shared.config.rotate_max_age.as_millis()).unwrap_or(i64::MAX);
         let size_trigger = self.active_offset.saturating_add(next_frame_total_bytes) > self.shared.config.rotate_max_bytes;
-        let age_trigger = age_ms >= max_age_ms;
+        let age_trigger = age_ms >= max_age_ms || self.active_opened_at.elapsed() >= self.shared.config.rotate_max_age;
         if !size_trigger && !age_trigger {
             return Ok(());
         }
@@ -2836,9 +3511,10 @@ impl WalWriter {
         }
         self.active_offset = self.active_offset.saturating_add(seal_total);
 
-        // 2. Drop old active write handle and clear active reader before creating next segment.
+        // 2. Drop old active write handle and atomically advance reader cache's active_segment_id
+        //    so `cur_id` is immediately treated as sealed and never cached as `active_reader`.
         self.active_file = None;
-        self.shared.readers.on_rotate(cur_id);
+        self.shared.readers.on_rotate(cur_id, next_id);
 
         // 3. Create next segment atomically (write KILNWAL1 header -> sync_all -> rename -> sync_dir).
         let next_hdr = SegmentHeader {
@@ -2856,6 +3532,7 @@ impl WalWriter {
         self.active_file = Some(next_file);
         self.active_offset = SEGMENT_HEADER_LEN;
         self.active_created_at_unix_ms = now_ms;
+        self.active_opened_at = Instant::now();
 
         {
             let mut core = self.shared.core.write();
@@ -2874,18 +3551,7 @@ impl WalWriter {
             } else {
                 core.rotations_age = core.rotations_age.saturating_add(1);
             }
-            core.segments.insert(
-                next_id,
-                SegmentMeta {
-                    segment_id: next_id,
-                    size_bytes: SEGMENT_HEADER_LEN,
-                    live_bytes: 0,
-                    live_records: 0,
-                    live_state_groups: 0,
-                    sealed: false,
-                    touched_groups: BTreeSet::new(),
-                },
-            );
+            core.segments.insert(next_id, SegmentMeta::new(next_id, SEGMENT_HEADER_LEN, false));
         }
         let m = crate::metrics::convo_wal();
         m.rotations.inc(&[reason]);
@@ -2897,6 +3563,16 @@ impl WalWriter {
     }
 
     fn append_and_commit_ops(&mut self, ops: &[WalOp], flags: u32) -> Result<(), String> {
+        let _ = self.append_and_commit_ops_with_items(ops, flags, &[])?;
+        Ok(())
+    }
+
+    fn append_and_commit_ops_with_items(
+        &mut self,
+        ops: &[WalOp],
+        flags: u32,
+        items: &[AcceptedItem],
+    ) -> Result<Vec<Vec<(u64, u64, u64)>>, String> {
         let payload = postcard::to_allocvec(ops).map_err(|e| format!("encoding WAL ops: {e}"))?;
         let frame_len = u32::try_from(payload.len())
             .map_err(|_| "WAL frame payload exceeds u32::MAX".to_owned())?;
@@ -2916,8 +3592,9 @@ impl WalWriter {
         };
 
         // Compute exact post-frame `min_live_segment` if this is a relocation or removal that can
-        // advance the watermark directly in this frame!
-        let stamped_min_live = self.preview_min_live_after(ops, active_id, min_live_after);
+        // advance the watermark directly in this frame (accounting for unpolled read-isolation pins).
+        let pins_superseded = items.iter().any(|i| i.pin_superseded);
+        let stamped_min_live = self.preview_min_live_after(ops, active_id, min_live_after, pins_superseded);
 
         let hdr = FrameHeader {
             frame_len,
@@ -2946,6 +3623,9 @@ impl WalWriter {
         let elapsed = began.elapsed().as_secs_f64();
         self.active_offset = frame_offset.saturating_add(frame_total);
 
+        let op_shares = apportion_frame_ops(ops, frame_total);
+        let mut pins_per_item: Vec<Vec<(u64, u64, u64)>> = vec![Vec::new(); items.len()];
+
         // Commit in-memory index + shared LRU cache after durable fsync.
         {
             let mut core = self.shared.core.write();
@@ -2953,20 +3633,47 @@ impl WalWriter {
             if let Some(seg) = core.segments.get_mut(&active_id) {
                 seg.size_bytes = seg.size_bytes.saturating_add(frame_total);
             }
-            for (op_idx, op) in ops.iter().enumerate() {
-                core.apply_op(
-                    op,
-                    active_id,
-                    frame_offset,
-                    frame_len,
-                    u32::try_from(op_idx).unwrap_or(u32::MAX),
-                    Some(&mut rc),
-                );
+            if items.is_empty() {
+                for (op_idx, op) in ops.iter().enumerate() {
+                    let op_bytes = op_shares.get(op_idx).copied().unwrap_or(0);
+                    core.apply_op(
+                        op,
+                        active_id,
+                        frame_offset,
+                        frame_len,
+                        u32::try_from(op_idx).unwrap_or(u32::MAX),
+                        op_bytes,
+                        Some(&mut rc),
+                        None,
+                    );
+                }
+            } else {
+                for (item_idx, item) in items.iter().enumerate() {
+                    for op_idx in item.op_start..item.op_end {
+                        let Some(op) = ops.get(op_idx) else { continue };
+                        let op_bytes = op_shares.get(op_idx).copied().unwrap_or(0);
+                        let pin_out = if item.pin_superseded {
+                            pins_per_item.get_mut(item_idx)
+                        } else {
+                            None
+                        };
+                        core.apply_op(
+                            op,
+                            active_id,
+                            frame_offset,
+                            frame_len,
+                            u32::try_from(op_idx).unwrap_or(u32::MAX),
+                            op_bytes,
+                            Some(&mut rc),
+                            pin_out,
+                        );
+                    }
+                }
             }
             core.next_frame_seq = frame_seq.saturating_add(1);
             let actual_min = core.computed_min_live_segment();
             // Never advance `durable_min_live_segment` beyond what was actually stamped in this
-            // fsynced frame OR what is actually live now.
+            // fsynced frame OR what is actually live (including unpolled pins) now.
             let durable = stamped_min_live.min(actual_min);
             core.durable_min_live_segment = core.durable_min_live_segment.max(durable);
             core.flushes = core.flushes.saturating_add(1);
@@ -2989,12 +3696,18 @@ impl WalWriter {
 
         // Immediately unlink any sealed segments strictly below `durable_min_live_segment`.
         self.unlink_dead_segments();
-        Ok(())
+        Ok(pins_per_item)
     }
 
     /// Preview whether applying `ops` clears the oldest sealed segment(s) completely so we can
     /// stamp the advanced `min_live_segment` watermark directly inside THIS fsynced frame.
-    fn preview_min_live_after(&self, ops: &[WalOp], active_id: u64, current_min: u64) -> u64 {
+    fn preview_min_live_after(
+        &self,
+        ops: &[WalOp],
+        active_id: u64,
+        current_min: u64,
+        pins_superseded: bool,
+    ) -> u64 {
         let core = self.shared.core.read();
         let Some(oldest) = core.segments.get(&current_min) else {
             return current_min;
@@ -3054,7 +3767,7 @@ impl WalWriter {
                         }
                     }
                 }
-                WalOp::SetStart { gid, start } => {
+                WalOp::SetStart { gid, start } if !pins_superseded => {
                     if let Some(g) = core.groups.get(gid) {
                         for (&idx, loc) in &g.entries {
                             if idx <= start.index && loc.segment_id < active_id && seen_entries.insert((*gid, idx)) {
@@ -3063,7 +3776,7 @@ impl WalWriter {
                         }
                     }
                 }
-                WalOp::AppendEntries { gid, first, .. } => {
+                WalOp::AppendEntries { gid, first, .. } if !pins_superseded => {
                     if let Some(g) = core.groups.get(gid) {
                         for (&idx, loc) in g.entries.range(*first..) {
                             if loc.segment_id < active_id && seen_entries.insert((*gid, idx)) {
@@ -3095,7 +3808,7 @@ impl WalWriter {
             }
             let rem_rec = seg.live_records.saturating_sub(rec_delta.get(&seg.segment_id).copied().unwrap_or(0));
             let rem_st = seg.live_state_groups.saturating_sub(st_delta.get(&seg.segment_id).copied().unwrap_or(0));
-            if rem_rec > 0 || rem_st > 0 {
+            if rem_rec > 0 || rem_st > 0 || seg.pinned_records > 0 {
                 next_min = seg.segment_id;
                 break;
             }
@@ -3104,7 +3817,7 @@ impl WalWriter {
     }
 
     fn unlink_dead_segments(&mut self) {
-        let dead: Vec<(u64, u64)> = {
+        let (watermark, dead): (u64, Vec<(u64, u64)>) = {
             let mut core = self.shared.core.write();
             let watermark = core.durable_min_live_segment;
             let active_id = core.active_segment_id;
@@ -3120,8 +3833,11 @@ impl WalWriter {
                     removed.push((id, meta.size_bytes));
                 }
             }
-            removed
+            (watermark, removed)
         };
+        // Atomically advance reader cache floor BEFORE unlinking so concurrent readers never
+        // re-insert dead segments into `SealedReaderCache`.
+        self.shared.readers.advance_min_live(watermark);
         if dead.is_empty() {
             return;
         }
@@ -3129,7 +3845,7 @@ impl WalWriter {
         let mut deleted_count = 0u64;
         let mut reclaimed_bytes = 0u64;
         for (seg_id, size_bytes) in dead {
-            // Evict cached read handle strictly BEFORE unlinking!
+            // Evict cached read handle strictly BEFORE AND AFTER unlinking.
             self.shared.readers.evict(seg_id);
             let p = segment_path(&self.shared.segments_dir, seg_id);
             match std::fs::remove_file(&p) {
@@ -3147,6 +3863,7 @@ impl WalWriter {
                     self.pending_unlinks.insert(seg_id);
                 }
             }
+            self.shared.readers.evict(seg_id);
         }
         if any_deleted {
             let _ = sync_dir_checked(&self.shared.segments_dir);
@@ -3191,6 +3908,7 @@ impl WalWriter {
                 }
                 Err(_) => {}
             }
+            self.shared.readers.evict(seg_id);
         }
         if any_deleted {
             let _ = sync_dir_checked(&self.shared.segments_dir);
@@ -3232,7 +3950,7 @@ impl WalWriter {
         let core = self.shared.core.read();
         let active_id = core.active_segment_id;
         let oldest = core.segments.values().next()?;
-        if oldest.segment_id >= active_id || !oldest.sealed {
+        if oldest.segment_id >= active_id || !oldest.sealed || oldest.pinned_records > 0 {
             return None;
         }
         // 1. Dead segment whose durable watermark just needs to advance (e.g. reopened with 0 live records):
@@ -3243,11 +3961,14 @@ impl WalWriter {
         if oldest.live_records == 0 && oldest.live_state_groups > 0 {
             return Some(oldest.segment_id);
         }
-        // 3. Sparse-tail threshold on the oldest sealed segment itself:
-        //    `live_bytes <= size_bytes * compact_sparse_percent / 100`.
+        // 3. Sparse-tail threshold on the oldest sealed segment itself using exact on-disk
+        //    dead-byte accounting so 100%-live segments of small entries NEVER spin-relocate:
+        //    `dead_bytes > 0 && live_disk_bytes <= size_bytes * compact_sparse_percent / 100`.
         let pct = u128::from(self.shared.config.compact_sparse_percent);
-        let is_sparse = u128::from(oldest.live_bytes).saturating_mul(100)
-            <= u128::from(oldest.size_bytes).saturating_mul(pct);
+        let oldest_live_disk = oldest.live_disk_bytes();
+        let is_sparse = oldest.dead_bytes > 0
+            && u128::from(oldest_live_disk).saturating_mul(100)
+                <= u128::from(oldest.size_bytes).saturating_mul(pct);
         if is_sparse {
             return Some(oldest.segment_id);
         }
@@ -3255,15 +3976,19 @@ impl WalWriter {
         // Compute aggregate sealed-segment utilization to detect head-of-line blocking where a live
         // oldest segment pins dead/compacted/truncated sealed segments behind it.
         let mut sealed_total_bytes = 0u64;
-        let mut sealed_live_bytes = 0u64;
+        let mut sealed_live_disk_bytes = 0u64;
+        let mut sealed_reclaimable_bytes = 0u64;
         let mut empty_sealed_bytes = 0u64;
         for seg in core.segments.values() {
             if seg.segment_id >= active_id || !seg.sealed {
                 continue;
             }
+            let live_disk = seg.live_disk_bytes();
             sealed_total_bytes = sealed_total_bytes.saturating_add(seg.size_bytes);
-            sealed_live_bytes = sealed_live_bytes.saturating_add(seg.live_bytes);
-            if seg.live_records == 0 && seg.live_state_groups == 0 {
+            sealed_live_disk_bytes = sealed_live_disk_bytes.saturating_add(live_disk);
+            sealed_reclaimable_bytes =
+                sealed_reclaimable_bytes.saturating_add(seg.size_bytes.saturating_sub(live_disk));
+            if seg.live_records == 0 && seg.live_state_groups == 0 && seg.pinned_records == 0 {
                 empty_sealed_bytes = empty_sealed_bytes.saturating_add(seg.size_bytes);
             }
         }
@@ -3272,21 +3997,21 @@ impl WalWriter {
         //    behind it worth at least 2x its copy cost, or aggregate sealed utilization fell below
         //    `compact_sparse_percent`.
         if empty_sealed_bytes > 0
-            && (empty_sealed_bytes >= oldest.live_bytes.saturating_mul(2)
-                || u128::from(sealed_live_bytes).saturating_mul(100)
+            && (empty_sealed_bytes >= oldest_live_disk.saturating_mul(2)
+                || u128::from(sealed_live_disk_bytes).saturating_mul(100)
                     <= u128::from(sealed_total_bytes).saturating_mul(pct))
         {
             return Some(oldest.segment_id);
         }
 
-        // 5. Soft disk target exceeded: aggressively copy-forward `oldest` whenever aggregate
-        //    sealed space has >= 10% reclaimable dead bytes (stops cleanly once all sealed segments
-        //    are densely live, so it never spins or stalls writes).
+        // 5. Soft disk target exceeded: aggressively copy-forward `oldest` ONLY when aggregate
+        //    sealed space has genuinely dead/reclaimable bytes (>= 10% of sealed total). Stops
+        //    cleanly with 0 relocations once all sealed segments are 100% live (`reclaimable == 0`).
         let target = self.shared.config.soft_disk_target_bytes;
-        if target > 0 {
+        if target > 0 && sealed_reclaimable_bytes > 0 {
             let total_disk: u64 = core.segments.values().fold(0u64, |acc, s| acc.saturating_add(s.size_bytes));
-            let has_reclaimable = u128::from(sealed_live_bytes).saturating_mul(100)
-                < u128::from(sealed_total_bytes).saturating_mul(90);
+            let has_reclaimable = u128::from(sealed_reclaimable_bytes).saturating_mul(100)
+                >= u128::from(sealed_total_bytes).saturating_mul(10);
             if total_disk > target && has_reclaimable {
                 return Some(oldest.segment_id);
             }
@@ -3342,7 +4067,7 @@ impl WalWriter {
                     continue;
                 }
                 let proposals = if relocate_state {
-                    g.proposals.values().map(|(w, _)| w.clone()).collect()
+                    g.proposals.values().map(|(w, _, _)| w.clone()).collect()
                 } else {
                     Vec::new()
                 };
@@ -3463,6 +4188,13 @@ impl WalWriter {
         self.unlink_dead_segments();
         Ok(())
     }
+}
+
+struct AcceptedItem {
+    op_start: usize,
+    op_end: usize,
+    pin_superseded: bool,
+    ticket: Arc<Ticket>,
 }
 
 fn complete_cmd(cmd: WriterCmd, res: Result<(), Fault>) {
@@ -3620,6 +4352,7 @@ impl LogStore for WalGroupHandle {
         self.shared
             .enqueue(WriterCmd::Write {
                 gid: self.gid,
+                claim_gen: self.claim_gen,
                 write: owned.clone(),
                 ticket: Arc::clone(&ticket),
             })
@@ -3630,25 +4363,16 @@ impl LogStore for WalGroupHandle {
 
     fn poll(&mut self) -> Option<Result<(), Fault>> {
         let front = self.pending.front()?;
-        let res = front.ticket.poll()?;
+        let (res, pins) = front.ticket.poll_with_pins()?;
         let done = self.pending.pop_front()?;
-        if self.refused_behind {
-            if self.pending.is_empty() {
-                self.refused_behind = false;
-            }
-            return Some(Err(Fault::Behind));
-        }
+        self.shared.release_pins(self.gid, &pins);
         match res {
             Ok(()) => {
                 self.visible.apply(&done.write);
                 Some(Ok(()))
             }
             Err(fault) => {
-                if fault.changed_nothing() {
-                    if !self.pending.is_empty() {
-                        self.refused_behind = true;
-                    }
-                } else {
+                if !fault.changed_nothing() {
                     self.fenced = true;
                 }
                 Some(Err(fault))
@@ -3665,21 +4389,12 @@ impl LogStore for WalGroupHandle {
         }
         // Drain any earlier in-flight writes in strict order first.
         while let Some(front) = self.pending.pop_front() {
-            let res = front.ticket.wait();
-            if self.refused_behind {
-                if self.pending.is_empty() {
-                    self.refused_behind = false;
-                }
-                return Err(Fault::Behind);
-            }
+            let (res, pins) = front.ticket.wait_with_pins();
+            self.shared.release_pins(self.gid, &pins);
             match res {
                 Ok(()) => self.visible.apply(&front.write),
                 Err(fault) => {
-                    if fault.changed_nothing() {
-                        if !self.pending.is_empty() {
-                            self.refused_behind = true;
-                        }
-                    } else {
+                    if !fault.changed_nothing() {
                         self.fenced = true;
                     }
                     return Err(fault);
@@ -3688,16 +4403,23 @@ impl LogStore for WalGroupHandle {
         }
         // Pre-validate synchronously for immediate feedback before round-trip.
         let owned = OwnedWrite::from_ref(write);
-        self.shared.core.read().validate_write(self.gid, &owned)?;
+        if let Err(fault) = self.shared.core.read().validate_write(self.gid, &owned) {
+            if !fault.changed_nothing() {
+                self.fenced = true;
+            }
+            return Err(fault);
+        }
         let ticket = Ticket::new(None);
         self.shared
             .enqueue(WriterCmd::Write {
                 gid: self.gid,
+                claim_gen: self.claim_gen,
                 write: owned.clone(),
                 ticket: Arc::clone(&ticket),
             })
             .map_err(|_| Fault::Failed("the log is closed"))?;
-        let res = ticket.wait();
+        let (res, pins) = ticket.wait_with_pins();
+        self.shared.release_pins(self.gid, &pins);
         match res {
             Ok(()) => {
                 self.visible.apply(&owned);
@@ -3758,6 +4480,10 @@ mod tests {
         }
     }
 
+    fn noop_waker() -> Waker {
+        Waker::from(Arc::new(FlagWake(AtomicBool::new(false))))
+    }
+
     fn make_entry(index: u64, term: u64, payload: &[u8]) -> Entry {
         Entry {
             entry_type: EntryType::EntryNormal,
@@ -3789,7 +4515,7 @@ mod tests {
         let (clk, clock) = TestClock::new(1_700_000_000_000);
         let cfg = WalConfig {
             rotate_max_bytes: 4096,
-            rotate_max_age: Duration::from_millis(100),
+            rotate_max_age: Duration::from_secs(5),
             compact_sparse_percent: 15,
             max_open_sealed_readers: 4,
             soft_disk_target_bytes: 0,
@@ -3800,7 +4526,7 @@ mod tests {
         // 1. Fresh empty WAL must NOT rotate an idle empty segment even when clock advances past rotate_max_age.
         {
             let wal = ConvoWal::open(dir.path(), cfg.clone())?;
-            clk.advance_ms(500);
+            clk.advance_ms(6_000);
             wal.tick_gc()?;
             let st = wal.stats();
             anyhow::ensure!(st.active_segment_id == 1 && st.rotations_age == 0 && st.rotations_size == 0, "empty segment must never rotate: {st:?}");
@@ -3816,7 +4542,7 @@ mod tests {
 
         // 2. Restart with clock advanced past `created_at_unix_ms + rotate_max_age`:
         //    persisted `created_at_unix_ms` must trigger an AGE rotation on the very next write!
-        clk.advance_ms(200);
+        clk.advance_ms(6_000);
         {
             let wal = ConvoWal::open(dir.path(), cfg.clone())?;
             let mut h = wal.claim(1)?;
@@ -3923,8 +4649,7 @@ mod tests {
             op_index: 0,
             entry_index: 0,
             term: 7,
-            approx_bytes: u64::try_from(framed.len()).unwrap_or(u64::MAX),
-            encoded_bytes: u64::try_from(framed.len()).unwrap_or(u64::MAX),
+            disk_bytes: u64::try_from(framed.len()).unwrap_or(u64::MAX),
         };
         anyhow::ensure!(high_loc.frame_offset > u64::from(u32::MAX), "EntryLoc must preserve u64 offsets > u32::MAX");
         #[cfg(unix)]
@@ -4352,6 +5077,543 @@ mod tests {
         anyhow::ensure!(st.gc_segments_deleted >= 10, "expected concurrent GC unlinks: {st:?}");
         wal.shutdown();
         anyhow::ensure!(wal.stats().open_sealed_readers == 0, "shutdown must drop all sealed reader handles");
+        Ok(())
+    }
+
+    #[test]
+    fn streaming_recovery_handles_torn_eof_chunk_boundary_corruption_empty_active_and_multi_frame() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (_, clock) = TestClock::new(1_700_000_000_000);
+        let cfg = WalConfig {
+            rotate_max_bytes: 512 * 1024,
+            rotate_max_age: Duration::from_secs(86_400),
+            compact_sparse_percent: 15,
+            max_open_sealed_readers: 4,
+            soft_disk_target_bytes: 0,
+            read_cache_bytes: 0,
+            clock: Arc::clone(&clock),
+        };
+
+        // 1. Write > 100 KiB of multi-frame entries into segment 1 (> 64 KiB recovery scan chunk).
+        {
+            let wal = ConvoWal::open(dir.path(), cfg.clone())?;
+            let mut h = wal.claim(77)?;
+            let payload = vec![b'S'; 4096];
+            for i in 1..=26u64 {
+                let e = [make_entry(i, 1, &payload)];
+                h.write_now(&Write { entries: Some(Entries { first: i, entries: &e }), ..Default::default() })
+                    .map_err(|e| anyhow::anyhow!("{e}"))?;
+            }
+            drop(h);
+            wal.shutdown();
+        }
+
+        // 2. Clean streaming recovery reads back all 26 entries intact.
+        {
+            let wal = ConvoWal::open(dir.path(), cfg.clone())?;
+            let h = wal.claim(77)?;
+            let mut out = Vec::new();
+            h.entries(1, 27, u64::MAX, &mut out).map_err(|e| anyhow::anyhow!("{e:?}"))?;
+            anyhow::ensure!(out.len() == 26, "expected 26 entries after streaming recovery, got {}", out.len());
+            drop(h);
+            wal.shutdown();
+        }
+
+        // 3. Torn EOF tail on active segment is truncated cleanly by single-pass streaming recovery.
+        let seg1 = segment_path(&dir.path().join("segments"), 1);
+        let clean_len = std::fs::metadata(&seg1)?.len();
+        anyhow::ensure!(clean_len > 90 * 1024, "expected >90 KiB active segment, got {clean_len}");
+        {
+            let mut f = OpenOptions::new().append(true).open(&seg1)?;
+            f.write_all(b"KWF1torn-partial-tail")?;
+            f.sync_all()?;
+        }
+        {
+            let wal = ConvoWal::open(dir.path(), cfg.clone())?;
+            let repaired_len = std::fs::metadata(&seg1)?.len();
+            anyhow::ensure!(repaired_len == clean_len, "torn EOF tail must truncate back to {clean_len}, got {repaired_len}");
+            let h = wal.claim(77)?;
+            let mut out = Vec::new();
+            h.entries(1, 27, u64::MAX, &mut out).map_err(|e| anyhow::anyhow!("{e:?}"))?;
+            anyhow::ensure!(out.len() == 26);
+            drop(h);
+            wal.shutdown();
+        }
+
+        // 4. Mid-segment header corruption at frame 1 with valid frames > 64 KiB later MUST be
+        //    detected across chunk boundaries as WalError::Damaged (never silently truncated!).
+        let backup = std::fs::read(&seg1)?;
+        {
+            let mut corrupted = backup.clone();
+            // Flip magic/bytes at offset 64 (start of frame 1) AND corrupt > 66 KiB after offset 64
+            // so the next valid frame lives in the SECOND 64 KiB sliding-window chunk!
+            for b in corrupted.iter_mut().skip(64).take(68 * 1024) {
+                *b ^= 0xFF;
+            }
+            std::fs::write(&seg1, &corrupted)?;
+            let err = ConvoWal::open(dir.path(), cfg.clone());
+            anyhow::ensure!(
+                matches!(err, Err(WalError::Damaged(_))),
+                "mid-segment corruption with valid frame >64 KiB later must fail as Damaged: {err:?}"
+            );
+            std::fs::write(&seg1, &backup)?;
+        }
+
+        // 5. Empty active segment after clean rotation recovers durable watermark via streaming
+        //    `scan_sealed_watermark` on the sealed predecessor.
+        let seg2 = segment_path(&dir.path().join("segments"), 2);
+        {
+            let wal = ConvoWal::open(dir.path(), cfg.clone())?;
+            let wal_id = wal.shared.core.read().wal_id;
+            let next_seq = wal.shared.core.read().next_frame_seq;
+            wal.shutdown();
+            let hdr2 = SegmentHeader {
+                version: SEGMENT_VERSION,
+                flags: 0,
+                wal_id,
+                segment_id: 2,
+                prev_segment_id: 1,
+                created_at_unix_ms: 1_700_000_000_000,
+                created_seq: next_seq.saturating_sub(1),
+            };
+            let _ = create_segment_file(&dir.path().join("segments"), hdr2)?;
+        }
+        {
+            let wal = ConvoWal::open(dir.path(), cfg)?;
+            let st = wal.stats();
+            anyhow::ensure!(st.active_segment_id == 2 && st.min_live_segment_id == 1, "empty active segment must recover watermark 1: {st:?}");
+            let h = wal.claim(77)?;
+            let mut out = Vec::new();
+            h.entries(1, 27, u64::MAX, &mut out).map_err(|e| anyhow::anyhow!("{e:?}"))?;
+            anyhow::ensure!(out.len() == 26);
+            drop(h);
+            wal.shutdown();
+        }
+        let _ = seg2;
+        Ok(())
+    }
+
+    #[test]
+    fn gc_zero_relocation_spin_on_100_percent_live_small_entries() -> anyhow::Result<()> {
+        for soft_target in [0u64, 64 * 1024] {
+            let dir = tempfile::tempdir()?;
+            let (_, clock) = TestClock::new(1_700_000_000_000);
+            let cfg = WalConfig {
+                rotate_max_bytes: 4096,
+                rotate_max_age: Duration::from_secs(86_400),
+                compact_sparse_percent: 25,
+                max_open_sealed_readers: 8,
+                soft_disk_target_bytes: soft_target,
+                read_cache_bytes: 0,
+                clock,
+            };
+            let total_entries = 1200u64;
+            {
+                let wal = ConvoWal::open(dir.path(), cfg.clone())?;
+                let mut h = wal.claim(1)?;
+                for i in 1..=total_entries {
+                    let e = [make_entry(i, 1, b"tiny-16b-entry!")];
+                    h.write_now(&Write { entries: Some(Entries { first: i, entries: &e }), ..Default::default() })
+                        .map_err(|e| anyhow::anyhow!("{e}"))?;
+                }
+                let st_before = wal.stats();
+                anyhow::ensure!(
+                    st_before.segments >= 10 && st_before.total_bytes > 64 * 1024,
+                    "expected >=10 sealed segments exceeding 64 KiB (soft_target={soft_target}): {st_before:?}"
+                );
+                let bytes_written_before = st_before.bytes_written;
+                for _ in 0..5 {
+                    wal.tick_gc()?;
+                }
+                let st_after = wal.stats();
+                anyhow::ensure!(
+                    st_after.gc_relocations == 0
+                        && st_after.gc_segments_deleted == 0
+                        && st_after.bytes_written == bytes_written_before,
+                    "100%-live small-entry segments must perform ZERO GC relocations (soft_target={soft_target}): before={st_before:?} after={st_after:?}"
+                );
+                drop(h);
+                wal.shutdown();
+            }
+
+            // Reopen from disk and verify recovered dead_bytes accounting STILL performs 0 relocations,
+            // then compact 95% of entries and verify GC DOES reclaim dead segments cleanly.
+            {
+                let wal = ConvoWal::open(dir.path(), cfg)?;
+                for _ in 0..3 {
+                    wal.tick_gc()?;
+                }
+                let st_reopen = wal.stats();
+                anyhow::ensure!(
+                    st_reopen.gc_relocations == 0 && st_reopen.bytes_written == 0,
+                    "recovered 100%-live small-entry segments must perform ZERO relocations (soft_target={soft_target}): {st_reopen:?}"
+                );
+                let mut h = wal.claim(1)?;
+                h.write_now(&Write {
+                    start: Some(Point { index: total_entries - 10, term: 1 }),
+                    ..Default::default()
+                })
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
+                wal.tick_gc()?;
+                let st_reclaimed = wal.stats();
+                anyhow::ensure!(
+                    st_reclaimed.gc_segments_deleted >= 5,
+                    "compacted segments must reclaim cleanly (soft_target={soft_target}): {st_reclaimed:?}"
+                );
+                drop(h);
+                wal.shutdown();
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn unpolled_compaction_and_suffix_truncation_preserve_pre_poll_reads_and_block_gc_unlink() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (_, clock) = TestClock::new(1_700_000_000_000);
+        let cfg = WalConfig {
+            rotate_max_bytes: 4096,
+            rotate_max_age: Duration::from_secs(86_400),
+            compact_sparse_percent: 50,
+            max_open_sealed_readers: 8,
+            soft_disk_target_bytes: 0,
+            read_cache_bytes: 0, // Force reads from disk so core/segment pinning is exercised directly!
+            clock,
+        };
+        let wal = ConvoWal::open(dir.path(), cfg)?;
+        let mut h = wal.claim(88)?;
+        let waker = noop_waker();
+
+        // Write 12 entries across multiple sealed segments so segment 1 is sealed.
+        for i in 1..=12u64 {
+            let payload = format!("t1-entry-{i:04}-{}", "A".repeat(900));
+            let e = [make_entry(i, 1, payload.as_bytes())];
+            h.write_now(&Write { entries: Some(Entries { first: i, entries: &e }), ..Default::default() })
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
+        }
+        let seg1_path = segment_path(&dir.path().join("segments"), 1);
+        anyhow::ensure!(wal.stats().segments >= 3 && seg1_path.exists());
+
+        // 1. Submit compaction (start=8, dropping all entries in segment 1) WITHOUT calling `poll()`.
+        h.submit(&Write { start: Some(Point { index: 8, term: 1 }), ..Default::default() }, &waker)
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+        // Use `tick_gc()` as a writer-thread flush barrier AND active GC attempt while write is unpolled!
+        wal.tick_gc()?;
+        anyhow::ensure!(seg1_path.exists(), "GC must NOT unlink segment 1 while compaction write is unpolled");
+
+        // Pre-poll `entries()` and `visit()` MUST still return entries 1..=12 at term 1 cleanly!
+        let mut read_entries = Vec::new();
+        h.entries(1, 13, u64::MAX, &mut read_entries).map_err(|e| anyhow::anyhow!("{e:?}"))?;
+        anyhow::ensure!(read_entries.len() == 12 && read_entries.first().is_some_and(|e| e.term == 1 && e.index == 1));
+        let mut visited_count = 0usize;
+        h.visit(1, 13, u64::MAX, &mut |er| {
+            assert_eq!(er.term, 1);
+            visited_count += 1;
+            false
+        })
+        .map_err(|e| anyhow::anyhow!("{e:?}"))?;
+        anyhow::ensure!(visited_count == 12);
+
+        // 2. Submit suffix truncation replacing 10..=12 with term 2 WITHOUT calling `poll()`.
+        let e_t2 = [make_entry(10, 2, b"t2-replacement-10"), make_entry(11, 2, b"t2-replacement-11")];
+        h.submit(&Write { entries: Some(Entries { first: 10, entries: &e_t2 }), ..Default::default() }, &waker)
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+        wal.tick_gc()?;
+
+        // Still unpolled: entries 1..=12 MUST STILL read back as term 1!
+        let mut read_before_poll2 = Vec::new();
+        h.entries(10, 13, u64::MAX, &mut read_before_poll2).map_err(|e| anyhow::anyhow!("{e:?}"))?;
+        anyhow::ensure!(
+            read_before_poll2.len() == 3 && read_before_poll2.iter().all(|e| e.term == 1),
+            "unpolled suffix truncation must preserve pre-poll term-1 reads: {read_before_poll2:?}"
+        );
+        let mut visited_t1 = Vec::new();
+        h.visit(10, 13, u64::MAX, &mut |er| {
+            visited_t1.push((er.index, er.term));
+            false
+        })
+        .map_err(|e| anyhow::anyhow!("{e:?}"))?;
+        anyhow::ensure!(visited_t1 == vec![(10, 1), (11, 1), (12, 1)]);
+
+        // 3. Poll write #1 (compaction): now start=8 is visible, while suffix truncation is STILL unpolled!
+        anyhow::ensure!(matches!(h.poll(), Some(Ok(()))));
+        anyhow::ensure!(matches!(h.entries(1, 2, u64::MAX, &mut Vec::new()), Err(StorageError::Compacted)));
+        let mut mid_read = Vec::new();
+        h.entries(10, 13, u64::MAX, &mut mid_read).map_err(|e| anyhow::anyhow!("{e:?}"))?;
+        anyhow::ensure!(mid_read.len() == 3 && mid_read.iter().all(|e| e.term == 1));
+
+        // 4. Poll write #2 (suffix truncation): now term-2 entries are visible AND GC reclaims segment 1!
+        anyhow::ensure!(matches!(h.poll(), Some(Ok(()))));
+        let mut final_read = Vec::new();
+        h.entries(9, 12, u64::MAX, &mut final_read).map_err(|e| anyhow::anyhow!("{e:?}"))?;
+        anyhow::ensure!(
+            final_read.len() == 3
+                && final_read.first().is_some_and(|e| e.index == 9 && e.term == 1)
+                && final_read.get(1).is_some_and(|e| e.index == 10 && e.term == 2 && e.data == b"t2-replacement-10")
+                && final_read.get(2).is_some_and(|e| e.index == 11 && e.term == 2 && e.data == b"t2-replacement-11")
+        );
+        wal.tick_gc()?;
+        anyhow::ensure!(!seg1_path.exists(), "segment 1 must reclaim cleanly once unpolled pins are released");
+        drop(h);
+        wal.shutdown();
+        Ok(())
+    }
+
+    #[test]
+    fn cross_batch_refusal_fences_handle_and_never_persists_later_writes() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (_, clock) = TestClock::new(1_700_000_000_000);
+        let cfg = WalConfig {
+            rotate_max_bytes: 64 * 1024,
+            rotate_max_age: Duration::from_secs(86_400),
+            compact_sparse_percent: 15,
+            max_open_sealed_readers: 4,
+            soft_disk_target_bytes: 0,
+            read_cache_bytes: 0,
+            clock,
+        };
+        let wal = ConvoWal::open(dir.path(), cfg.clone())?;
+        let waker = noop_waker();
+
+        {
+            let mut h = wal.claim(55)?;
+            let e1 = [make_entry(1, 1, b"entry-1")];
+            h.write_now(&Write { entries: Some(Entries { first: 1, entries: &e1 }), ..Default::default() })
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
+
+            // Batch 1: submit invalid Write #1 (gap: first=5 after last=1) and flush on writer thread
+            // WITHOUT calling `poll()`!
+            let e_gap = [make_entry(5, 1, b"gap-entry")];
+            h.submit(&Write { entries: Some(Entries { first: 5, entries: &e_gap }), ..Default::default() }, &waker)
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
+            wal.tick_gc()?; // Force Batch 1 to complete completely before Batch 2!
+
+            // Batch 2: submit valid Write #2 (first=2) BEFORE polling Write #1's failure.
+            let e2 = [make_entry(2, 1, b"must-not-persist")];
+            h.submit(&Write { entries: Some(Entries { first: 2, entries: &e2 }), ..Default::default() }, &waker)
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
+            wal.tick_gc()?; // Force Batch 2 to complete on writer thread!
+
+            let r1 = h.poll();
+            let r2 = h.poll();
+            anyhow::ensure!(matches!(r1, Some(Err(Fault::Failed(_)))), "Write #1 must return Fault::Failed, got {r1:?}");
+            anyhow::ensure!(
+                matches!(r2, Some(Err(Fault::Failed(_)))),
+                "Write #2 in Batch 2 behind Fault::Failed must return Fault::Failed (never Ok or Behind), got {r2:?}"
+            );
+            anyhow::ensure!(h.view().is_err(), "handle must be fenced after Fault::Failed");
+        }
+
+        // Re-claim on same WAL AND reopen from disk: prove Write #2 was NEVER persisted to disk,
+        // and a newly claimed handle can write index 2 cleanly!
+        {
+            let mut h2 = wal.claim(55)?;
+            let v = h2.view().map_err(|e| anyhow::anyhow!("{e}"))?;
+            anyhow::ensure!(v.last == 1, "Write #2 must NOT have been persisted: {v:?}");
+            let e2 = [make_entry(2, 1, b"entry-2-fresh-claim")];
+            h2.write_now(&Write { entries: Some(Entries { first: 2, entries: &e2 }), ..Default::default() })
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
+        }
+        wal.shutdown();
+
+        let wal2 = ConvoWal::open(dir.path(), cfg)?;
+        let h3 = wal2.claim(55)?;
+        let mut out = Vec::new();
+        h3.entries(1, 3, u64::MAX, &mut out).map_err(|e| anyhow::anyhow!("{e:?}"))?;
+        anyhow::ensure!(
+            out.len() == 2
+                && out.first().is_some_and(|e| e.data == b"entry-1")
+                && out.get(1).is_some_and(|e| e.data == b"entry-2-fresh-claim"),
+            "unexpected entries after reopen: {out:?}"
+        );
+        drop(h3);
+        wal2.shutdown();
+        Ok(())
+    }
+
+    #[test]
+    fn sealed_reader_cache_enforces_min_live_active_and_read_entry_retries_transient_unlink() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let segments_dir = dir.path().join("segments");
+        std::fs::create_dir_all(&segments_dir)?;
+        let wal_id = new_wal_id();
+        for seg_id in 1..=4u64 {
+            let hdr = SegmentHeader {
+                version: SEGMENT_VERSION,
+                flags: 0,
+                wal_id,
+                segment_id: seg_id,
+                prev_segment_id: seg_id.saturating_sub(1),
+                created_at_unix_ms: 1_700_000_000_000,
+                created_seq: seg_id.saturating_sub(1),
+            };
+            let _ = create_segment_file(&segments_dir, hdr)?;
+        }
+
+        // 1. Verify SealedReaderCache enforces min_live_segment and active_segment_id atomically.
+        let cache = SealedReaderCache::new(segments_dir, 4, 1, 3);
+        let _ = cache.get_or_open(3)?;
+        anyhow::ensure!(cache.active_reader_id() == Some(3) && cache.open_sealed_count() == 0);
+
+        // Rotating 3 -> 4 must clear active_reader(3) and route subsequent reads of 3 to `sealed`.
+        cache.on_rotate(3, 4);
+        anyhow::ensure!(cache.active_reader_id().is_none());
+        let _ = cache.get_or_open(3)?;
+        anyhow::ensure!(
+            cache.active_reader_id().is_none() && cache.open_sealed_count() == 1,
+            "newly sealed segment 3 must NEVER land in active_reader"
+        );
+
+        // Advancing min_live to 3 must reject segment 2 with NotFound without caching it.
+        cache.advance_min_live(3);
+        let res = cache.get_or_open(2);
+        anyhow::ensure!(
+            matches!(res, Err(ref e) if e.kind() == io::ErrorKind::NotFound),
+            "segment < min_live must be rejected with NotFound: {res:?}"
+        );
+        anyhow::ensure!(cache.open_sealed_count() == 1, "dead segment 2 must NOT be inserted into cache");
+
+        // 2. Verify `read_entry_with` retries transient unlink errors (`PermissionDenied`) cleanly
+        //    and fails cleanly if the error persists beyond MAX_READ_RETRIES.
+        let dir2 = tempfile::tempdir()?;
+        let (_, clock) = TestClock::new(1_700_000_000_000);
+        let cfg = WalConfig {
+            rotate_max_bytes: 64 * 1024,
+            rotate_max_age: Duration::from_secs(86_400),
+            compact_sparse_percent: 15,
+            max_open_sealed_readers: 4,
+            soft_disk_target_bytes: 0,
+            read_cache_bytes: 0,
+            clock,
+        };
+        let wal = ConvoWal::open(dir2.path(), cfg)?;
+        let mut h = wal.claim(99)?;
+        let e1 = [make_entry(1, 1, b"retry-target")];
+        h.write_now(&Write { entries: Some(Entries { first: 1, entries: &e1 }), ..Default::default() })
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+
+        let mut attempts = 0usize;
+        let mut frame_cache = None;
+        let entry = wal
+            .shared
+            .read_entry_with(99, 1, 1, &mut frame_cache, |seg_id, off, len| {
+                attempts += 1;
+                if attempts <= 3 {
+                    return Err(WalError::Io(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "simulated Windows unlink sharing violation",
+                    )));
+                }
+                wal.shared.read_frame_at(seg_id, off, len)
+            })
+            .map_err(|e| anyhow::anyhow!("{e:?}"))?;
+        anyhow::ensure!(attempts == 4 && entry.data == b"retry-target", "expected 3 retries then success, got attempts={attempts}");
+
+        // Persistent PermissionDenied must fail cleanly after MAX_READ_RETRIES.
+        let mut fail_attempts = 0usize;
+        let mut frame_cache2 = None;
+        let err = wal.shared.read_entry_with(99, 1, 1, &mut frame_cache2, |_, _, _| {
+            fail_attempts += 1;
+            Err(WalError::Io(io::Error::new(io::ErrorKind::PermissionDenied, "persistent denial")))
+        });
+        anyhow::ensure!(
+            fail_attempts == MAX_READ_RETRIES && matches!(err, Err(StorageError::Other(_))),
+            "persistent transient error must fail cleanly after {MAX_READ_RETRIES} retries: attempts={fail_attempts}, err={err:?}"
+        );
+        drop(h);
+        wal.shutdown();
+        Ok(())
+    }
+
+    #[test]
+    fn backward_clock_monotonic_rotation_oversized_write_isolation_and_claimed_remove_guard() -> anyhow::Result<()> {
+        // 1. Item #8: Backward wall-clock jump still triggers age rotation via monotonic Instant.
+        {
+            let dir = tempfile::tempdir()?;
+            let (clk, clock) = TestClock::new(1_700_000_000_000);
+            let cfg = WalConfig {
+                rotate_max_bytes: 64 * 1024,
+                rotate_max_age: Duration::from_millis(25),
+                compact_sparse_percent: 15,
+                max_open_sealed_readers: 4,
+                soft_disk_target_bytes: 0,
+                read_cache_bytes: 0,
+                clock,
+            };
+            let wal = ConvoWal::open(dir.path(), cfg)?;
+            let mut h = wal.claim(1)?;
+            let e1 = [make_entry(1, 1, b"before-jump")];
+            h.write_now(&Write { entries: Some(Entries { first: 1, entries: &e1 }), ..Default::default() })
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
+            // Jump wall clock backward by 1 hour!
+            clk.advance_ms(-3_600_000);
+            thread::sleep(Duration::from_millis(40));
+            let e2 = [make_entry(2, 1, b"after-monotonic-age")];
+            h.write_now(&Write { entries: Some(Entries { first: 2, entries: &e2 }), ..Default::default() })
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
+            let st = wal.stats();
+            anyhow::ensure!(
+                st.active_segment_id >= 2 && st.rotations_age >= 1,
+                "monotonic active_opened_at must rotate despite backward wall-clock jump: {st:?}"
+            );
+            drop(h);
+            wal.shutdown();
+        }
+
+        // 2. Item #10 + Item #12: Oversized single write fails ONLY the offending group without
+        //    fencing sibling groups, and `remove_group` rejects actively claimed groups.
+        {
+            let dir = tempfile::tempdir()?;
+            let (_, clock) = TestClock::new(1_700_000_000_000);
+            let cfg = WalConfig {
+                rotate_max_bytes: 64 * 1024,
+                rotate_max_age: Duration::from_secs(86_400),
+                compact_sparse_percent: 15,
+                max_open_sealed_readers: 4,
+                soft_disk_target_bytes: 0,
+                read_cache_bytes: 0,
+                clock,
+            };
+            let wal = ConvoWal::open_with_max_frame_payload(dir.path(), cfg, 2048)?;
+            let mut h_bad = wal.claim(10)?;
+            let mut h_good = wal.claim(20)?;
+            let waker = noop_waker();
+
+            let huge_payload = vec![b'X'; 4096];
+            let e_bad = [make_entry(1, 1, &huge_payload)];
+            let e_good = [make_entry(1, 1, b"healthy-sibling")];
+            h_bad
+                .submit(&Write { entries: Some(Entries { first: 1, entries: &e_bad }), ..Default::default() }, &waker)
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
+            h_good
+                .submit(&Write { entries: Some(Entries { first: 1, entries: &e_good }), ..Default::default() }, &waker)
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
+            wal.tick_gc()?;
+
+            let r_bad = h_bad.poll();
+            let r_good = h_good.poll();
+            anyhow::ensure!(
+                matches!(r_bad, Some(Err(Fault::Failed("write exceeds maximum WAL frame size")))),
+                "oversized write must fail offending group with Fault::Failed, got {r_bad:?}"
+            );
+            anyhow::ensure!(
+                matches!(r_good, Some(Ok(()))),
+                "sibling group in same batch must commit cleanly, got {r_good:?}"
+            );
+            anyhow::ensure!(wal.shared.core.read().fenced.is_none(), "shared WAL must NOT be fenced by single-group oversized write");
+
+            // Item #12: `remove_group` MUST reject while claimed and succeed after handle drop.
+            let rem_claimed = wal.remove_group(20);
+            anyhow::ensure!(
+                matches!(rem_claimed, Err(WalError::Claimed(20))),
+                "remove_group must reject claimed group 20, got {rem_claimed:?}"
+            );
+            drop(h_bad);
+            drop(h_good);
+            wal.remove_group(20)?;
+            anyhow::ensure!(!wal.shared.core.read().groups.contains_key(&20));
+            wal.shutdown();
+        }
         Ok(())
     }
 }

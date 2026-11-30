@@ -1192,25 +1192,30 @@ pub struct ConvoWalMetrics {
 
 pub fn convo_wal() -> &'static ConvoWalMetrics {
     static M: OnceLock<ConvoWalMetrics> = OnceLock::new();
-    M.get_or_init(|| ConvoWalMetrics {
-        segments: Gauge::default(),
-        total_bytes: Gauge::default(),
-        live_bytes: Gauge::default(),
-        active_segment_id: Gauge::default(),
-        min_live_segment_id: Gauge::default(),
-        groups: Gauge::default(),
-        open_sealed_readers: Gauge::default(),
-        read_cache_bytes: Gauge::default(),
-        rotations: CounterVec::new(&["reason"]),
-        flushes: Counter::default(),
-        frames_written: Counter::default(),
-        bytes_written: Counter::default(),
-        gc_relocations: Counter::default(),
-        gc_segments_deleted: Counter::default(),
-        gc_bytes_reclaimed: Counter::default(),
-        read_cache_hits: Counter::default(),
-        read_cache_misses: Counter::default(),
-        flush_seconds: Histogram::new(DELIVERY_BUCKETS),
+    M.get_or_init(|| {
+        let rotations = CounterVec::new(&["reason"]);
+        rotations.add(&["size"], 0);
+        rotations.add(&["age"], 0);
+        ConvoWalMetrics {
+            segments: Gauge::default(),
+            total_bytes: Gauge::default(),
+            live_bytes: Gauge::default(),
+            active_segment_id: Gauge::default(),
+            min_live_segment_id: Gauge::default(),
+            groups: Gauge::default(),
+            open_sealed_readers: Gauge::default(),
+            read_cache_bytes: Gauge::default(),
+            rotations,
+            flushes: Counter::default(),
+            frames_written: Counter::default(),
+            bytes_written: Counter::default(),
+            gc_relocations: Counter::default(),
+            gc_segments_deleted: Counter::default(),
+            gc_bytes_reclaimed: Counter::default(),
+            read_cache_hits: Counter::default(),
+            read_cache_misses: Counter::default(),
+            flush_seconds: Histogram::new(DELIVERY_BUCKETS),
+        }
     })
 }
 
@@ -1595,6 +1600,14 @@ mod tests {
                 assert!(text.contains(&line), "{line}");
             }
         }
+    }
+
+    #[test]
+    fn convo_wal_rotations_series_render_before_any_rotation() {
+        let text = render();
+        assert!(text.contains("# TYPE kiln_convo_wal_rotations_total counter\n"), "{text}");
+        assert!(text.contains("kiln_convo_wal_rotations_total{reason=\"size\"} "), "{text}");
+        assert!(text.contains("kiln_convo_wal_rotations_total{reason=\"age\"} "), "{text}");
     }
 
     /// CP-M2's counters (docs/agents.md, "Metrics"): every series is there before anything is

@@ -405,12 +405,24 @@ the API. Nothing of it asks a store's writer for anything.
   - `GET /api/conversations/log?since=&q=&limit=` returns `{at, total, matched, lines}`: the
     replication log's lines after `since` (unix ms) with `q` in their words or their store's key
     (any case), newest first, at most `limit` (1,000; up to 5,000).
-- **Prometheus.** `/metrics` labels each line by `store`, `role` and `machine`:
+- **Prometheus.** `/metrics` labels each store line by `store`, `role` and `machine`, plus per-node
+  conversation Raft WAL gauges and counters:
   - `kiln_convo_store_up`, `_bytes`, `_free_bytes`, `_wal_bytes`, `_rev`, `_sessions` and
     `_behind_rows`;
   - `kiln_convo_store_commits_total`, `_busy_milliseconds_total`, `_dropped_total` and
     `_read_timeouts_total`;
-  - `kiln_convo_feed_batches_total` and `kiln_convo_feed_bytes_total`.
+  - `kiln_convo_feed_batches_total` and `kiln_convo_feed_bytes_total`;
+  - Segmented conversation Raft WAL (`crates/kiln/src/convo/wal.rs`):
+    - Gauges: `kiln_convo_wal_segments`, `kiln_convo_wal_total_bytes`, `kiln_convo_wal_live_bytes`,
+      `kiln_convo_wal_active_segment_id`, `kiln_convo_wal_min_live_segment_id`,
+      `kiln_convo_wal_groups`, `kiln_convo_wal_open_sealed_readers`,
+      `kiln_convo_wal_read_cache_bytes`.
+    - Counters: `kiln_convo_wal_rotations_total{reason="size"|"age"}`,
+      `kiln_convo_wal_flushes_total`, `kiln_convo_wal_frames_written_total`,
+      `kiln_convo_wal_bytes_written_total`, `kiln_convo_wal_gc_relocations_total`,
+      `kiln_convo_wal_gc_segments_deleted_total`, `kiln_convo_wal_gc_bytes_reclaimed_total`,
+      `kiln_convo_wal_read_cache_hits_total`, `kiln_convo_wal_read_cache_misses_total`.
+    - Histogram: `kiln_convo_wal_flush_seconds`.
 - **On the System page,** the figure draws every store as a database:
   - runners' stores on the left, the server's in the middle, the mirror's copy on the right (below
     it on a phone);
@@ -430,7 +442,7 @@ the API. Nothing of it asks a store's writer for anything.
 
 - `KILN_CONVERSATIONS`, the same on every machine: `off` turns the store off. Replication to the
   server needs no setting: a runner with a store sends it.
-- The server's `kiln.toml`:
+- The server's (and standalone `kiln agent --config` / `kiln node --config` runner's) `kiln.toml`:
 
 ```toml
 [conversations]
@@ -439,7 +451,50 @@ mirror_on = []       # runners to pick first, by name
 keep_closed_days = 30  # days an ended agent's transcript is kept (its events stay); 0: for good
 keep_archived_days = 365  # days its archive in kiln's store of bytes is kept after its last close; 0: for good
 compact = true       # make the store's file compact once a third of it is free (runners and mirrors too)
+
+[conversations.wal]
+rotate_max_bytes = "2GiB"     # max active segment size before rotation (min 4096 bytes)
+rotate_max_age = "24h"        # max active segment age before rotation (ms/s/m/h/d; whichever comes first)
+compact_sparse_percent = 15   # copy-forward oldest sealed segment when live disk bytes <= % (1..=95)
+max_open_sealed_readers = 16  # bounded LRU of open read-only handles for sealed segments (min 1)
+soft_disk_target_bytes = 0    # optional soft disk target across segments (0: disabled; never stalls writes)
+read_cache_bytes = "64MiB"    # shared in-memory LRU read cache across active Raft groups
 ```
+
+- **Environment overrides** (`KILN_CONVO_WAL_*`, taking precedence over `kiln.toml` and defaults):
+  - `KILN_CONVO_WAL_ROTATE_MAX_BYTES`
+  - `KILN_CONVO_WAL_ROTATE_MAX_AGE`
+  - `KILN_CONVO_WAL_COMPACT_SPARSE_PERCENT`
+  - `KILN_CONVO_WAL_MAX_OPEN_SEALED_READERS`
+  - `KILN_CONVO_WAL_SOFT_DISK_TARGET_BYTES`
+  - `KILN_CONVO_WAL_READ_CACHE_BYTES`
+
+### Conversation Raft segmented WAL layout & legacy migration
+
+Each node stores per-session Raft logs under `<wal_dir>/segments/` (`<data_dir>/convo-raft/segments/`
+on the server; `<own_dir>/convo-raft/segments/` on a runner) alongside `meta.db`, `state/`,
+`archive/`, and `.wal-owner.lock`:
+
+- **On-disk files:** `<wal_dir>/segments/wal-{segment_id:020}.seg` (64-byte `KILNWAL1` header with
+  persisted `created_at_unix_ms` so age rotation survives restarts, followed by CRC32-framed `KWF1`
+  batches and clean `SealSegment` footers). No `mmap` is used; sealed segments are read via
+  positioned `read_at`/`seek_read` through a bounded `SealedReaderCache` (default 16 handles), and
+  `Manager::shutdown()` joins all shards and drops every WAL handle before releasing
+  `.wal-owner.lock`.
+- **Rotation & GC:** The active segment rotates on `rotate_max_bytes` (default 2 GiB) **or**
+  `rotate_max_age` (default 24h), whichever comes first. Sealed segments are strictly immutable;
+  compaction, suffix truncation, and group retirement mark superseded bytes dead, and O(live groups)
+  sparse-tail copy-forward GC relocates remaining live records into the active segment, advances the
+  durable `min_live_segment` watermark, and unlinks dead segments to return real disk space to the OS.
+- **One-way legacy migration & rollback boundary:** On first open of an existing directory containing
+  legacy `convo-raft-NNN.log` (`hyper-log`) files without `meta_kv['wal_format'] = 'segmented-v1'`,
+  kiln reads only the authoritative live `(shard, gid)` slots from `meta.db` (`session_slots`),
+  copies their exact `start`, `hard_state`, `proposals`, `released`, `health`, and log entries into
+  `segments/`, validates contiguity, `sync_all`s segments and directories, atomically commits
+  `wal_format = 'segmented-v1'` in `meta.db`, and then unlinks the legacy `.log` files. Once
+  `segmented-v1` is committed, migration is **one-way**: downgrading directly to an older kiln build
+  that only reads `convo-raft-NNN.log` will not read `segments/wal-*.seg`; recover or roll back by
+  retaining a pre-upgrade backup of `<wal_dir>` or allowing the fleet to re-sync from peers/Turso.
 
 ## Milestones
 
