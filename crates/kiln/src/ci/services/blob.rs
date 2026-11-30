@@ -114,9 +114,13 @@ pub(crate) fn byte_range(req: &Request, size: u64) -> Result<Option<(u64, u64)>,
     range(req, size)
 }
 
-fn range(req: &Request, size: u64) -> Result<Option<(u64, u64)>, ()> {
-    let v = req.headers().get("x-ms-range").or_else(|| req.headers().get(header::RANGE)).and_then(|v| v.to_str().ok());
+fn range_headers(headers: &http::HeaderMap, size: u64) -> Result<Option<(u64, u64)>, ()> {
+    let v = headers.get("x-ms-range").or_else(|| headers.get(header::RANGE)).and_then(|v| v.to_str().ok());
     parse_range(v, size)
+}
+
+fn range(req: &Request, size: u64) -> Result<Option<(u64, u64)>, ()> {
+    range_headers(req.headers(), size)
 }
 
 fn parse_range(v: Option<&str>, size: u64) -> Result<Option<(u64, u64)>, ()> {
@@ -144,8 +148,8 @@ struct Readable {
     name: Option<String>,
 }
 
-async fn readable(hub: &Hub, t: Target) -> anyhow::Result<Option<Readable>> {
-    hub.store
+async fn readable_on(store: &crate::store::Store, t: Target) -> anyhow::Result<Option<Readable>> {
+    store
         .call(move |c| {
             Ok(match t {
                 Target::Cache(id) => c
@@ -338,16 +342,23 @@ async fn commit(hub: &Hub, target: Target, assembled: &std::path::Path, mime: Op
 }
 
 async fn read(hub: &Arc<Hub>, target: Target, req: &Request) -> Result<Response, Fail> {
-    let Some(rd) = readable(hub, target).await.map_err(internal)? else {
+    read_on(&hub.store, Arc::clone(&hub.blobs.blobs), target, req.method(), req.headers()).await
+}
+
+/// Manifest-aware blob read (`GET`/`HEAD`, full or `Range`/`x-ms-range`) against `store` + `blobs`:
+/// streams both raw `cas/<digest>` objects and `cas-manifest/<digest>` FastCDC manifests cleanly.
+async fn read_on(store: &crate::store::Store, blobs: Arc<dyn kiln_seams::blobs::Blobs>, target: Target, method: &Method, headers: &http::HeaderMap) -> Result<Response, Fail> {
+    let Some(rd) = readable_on(store, target).await.map_err(internal)? else {
         return Ok(azure_error(StatusCode::NOT_FOUND, "BlobNotFound", "The specified blob does not exist."));
     };
-    let Some(obj) = cas::object(hub, &rd.object).await.map_err(internal)? else {
+    let now = crate::util::now_unix();
+    let Some(obj) = cas::object_on(store, &rd.object, now).await.map_err(internal)? else {
         return Ok(azure_error(StatusCode::NOT_FOUND, "BlobNotFound", "The blob's content is gone."));
     };
     if let Target::Cache(id) = target {
-        let _ = hub.store.call(move |c| Ok(c.execute("UPDATE ci_caches SET last_used_at = ?2 WHERE id = ?1", params![id, crate::util::now_unix()])?)).await;
+        let _ = store.call(move |c| Ok(c.execute("UPDATE ci_caches SET last_used_at = ?2 WHERE id = ?1", params![id, now])?)).await;
     }
-    let (status, start, end) = match range(req, obj.size) {
+    let (status, start, end) = match range_headers(headers, obj.size) {
         Ok(None) => (StatusCode::OK, 0, obj.size),
         Ok(Some((s, e))) => (StatusCode::PARTIAL_CONTENT, s, e),
         Err(()) => {
@@ -355,7 +366,7 @@ async fn read(hub: &Arc<Hub>, target: Target, req: &Request) -> Result<Response,
             return Ok(srv::with_header(r, header::CONTENT_RANGE, &format!("bytes */{}", obj.size)));
         }
     };
-    let body = if req.method() == Method::HEAD { srv::empty() } else { srv::channel_body(cas::read(hub, &obj, start, end)) };
+    let body = if *method == Method::HEAD { srv::empty() } else { srv::channel_body(cas::read_on(blobs, &obj, start, end)) };
     let mut r = azure_headers(srv::response(status, &rd.mime, body));
     r = srv::with_header(r, header::CONTENT_LENGTH, &(end - start).to_string());
     r = srv::with_header(r, header::ACCEPT_RANGES, "bytes");
@@ -442,5 +453,68 @@ mod tests {
         assert!(assemble(d.path(), &["a".into(), "zzz".into()], &out, 100).is_err());
         assert!(assemble(d.path(), &["b".into(), "b".into()], &out, 3).is_err(), "over the limit");
         Ok(())
+    }
+
+    /// AD-2: `blob.rs` streams `manifest-v2` chunked caches cleanly on `GET`, `HEAD`, and `Range`
+    /// requests over `SimBlobs` instead of 404ing when only `cas-manifest/<digest>` exists.
+    #[test]
+    fn ad2_blob_streams_chunked_manifest_full_and_range() -> anyhow::Result<()> {
+        use http_body_util::BodyExt as _;
+        crate::rt::block_on(async {
+            let clock = Arc::new(kiln_seams::clock::SimClock::at_unix_ms(10_000));
+            let blobs: Arc<dyn kiln_seams::blobs::Blobs> = Arc::new(kiln_seams::blobs::SimBlobs::new(clock, kiln_seams::blobs::SimLimits::default()));
+            let store = crate::store::Store::in_memory()?;
+
+            let p1 = b"manifest-part-1-aaaa".to_vec();
+            let p2 = b"manifest-part-2-bbbbbbbb".to_vec();
+            let full: Vec<u8> = [p1.as_slice(), p2.as_slice()].concat();
+            let d1 = crate::util::sha256_hex(&p1);
+            let d2 = crate::util::sha256_hex(&p2);
+            cas::put_chunk_on(blobs.as_ref(), None, &d1, p1.clone()).await?;
+            cas::put_chunk_on(blobs.as_ref(), None, &d2, p2.clone()).await?;
+            let obj = cas::put_manifest_on(&store, blobs.as_ref(), vec![(d1, p1.len() as u64), (d2, p2.len() as u64)], 10).await?;
+
+            let dig = obj.digest.clone();
+            let sz = obj.size as i64;
+            let cache_id: i64 = store
+                .call(move |c| {
+                    c.execute(
+                        "INSERT INTO ci_caches (repo_id, scope, key, version, object, size, created_at, last_used_at) VALUES ('r1', 'repo', 'k-man', 'v1', ?1, ?2, 10, 10)",
+                        params![dig, sz],
+                    )?;
+                    Ok(c.last_insert_rowid())
+                })
+                .await?;
+
+            // Full GET
+            let resp = read_on(&store, Arc::clone(&blobs), Target::Cache(cache_id), &Method::GET, &http::HeaderMap::new())
+                .await
+                .map_err(|(s, m)| anyhow::anyhow!("{s}: {m}"))?;
+            assert_eq!(resp.status(), StatusCode::OK);
+            assert_eq!(resp.headers().get(header::CONTENT_LENGTH).and_then(|v| v.to_str().ok()), Some(full.len().to_string().as_str()));
+            let body = resp.into_body().collect().await?.to_bytes();
+            assert_eq!(body.as_ref(), full.as_slice());
+
+            // Cross-chunk byte Range GET
+            let mut hdrs = http::HeaderMap::new();
+            hdrs.insert(header::RANGE, http::HeaderValue::from_static("bytes=16-27"));
+            let resp = read_on(&store, Arc::clone(&blobs), Target::Cache(cache_id), &Method::GET, &hdrs)
+                .await
+                .map_err(|(s, m)| anyhow::anyhow!("{s}: {m}"))?;
+            assert_eq!(resp.status(), StatusCode::PARTIAL_CONTENT);
+            assert_eq!(resp.headers().get(header::CONTENT_RANGE).and_then(|v| v.to_str().ok()), Some(format!("bytes 16-27/{}", full.len()).as_str()));
+            let partial = resp.into_body().collect().await?.to_bytes();
+            assert_eq!(Some(partial.as_ref()), full.get(16..28));
+
+            // HEAD returns length and ETag with empty body
+            let resp = read_on(&store, Arc::clone(&blobs), Target::Cache(cache_id), &Method::HEAD, &http::HeaderMap::new())
+                .await
+                .map_err(|(s, m)| anyhow::anyhow!("{s}: {m}"))?;
+            assert_eq!(resp.status(), StatusCode::OK);
+            assert_eq!(resp.headers().get(header::ETAG).and_then(|v| v.to_str().ok()), Some(format!("\"{}\"", obj.digest).as_str()));
+            let head_body = resp.into_body().collect().await?.to_bytes();
+            assert!(head_body.is_empty());
+            Ok(())
+        })
     }
 }

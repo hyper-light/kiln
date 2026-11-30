@@ -59,13 +59,13 @@ use std::path::Path;
 use aws_lc_rs::encoding::AsDer as _;
 use aws_lc_rs::rand::SystemRandom;
 use aws_lc_rs::signature::{ECDSA_P256_SHA256_ASN1, ECDSA_P384_SHA384_ASN1, ECDSA_P384_SHA384_ASN1_SIGNING, EcdsaKeyPair, KeyPair as _, UnparsedPublicKey, VerificationAlgorithm};
-use kiln_ci::work::eclass::{self, ClassId, Classes as _, Member, Refused, Rule, Rules, Split, Why, Witness};
+use kiln_ci::work::eclass::{self, ClassId, Classes as _, Member, Refused, Rule, Rules, Split, TrustDomain, Why, Witness};
 use kiln_ci::work::key::{self, Key, PathSet, Unit};
 use kiln_ci::work::seal::{self, Check, Checked};
 use kiln_ci::work::tests as test_results;
 use kiln_ci::work::tests::{Binary, Choice, Context, Kept, Marks, Ran};
 use kiln_ci::work::trust::{self, Comparison, Domain, Found, Outcome, Passed, Quotas, Usage};
-use kiln_ci::work::verify::{self, Verdict};
+use kiln_ci::work::verify::{self, AuditConfig, Hermeticity, Ppm, QuarantineState, QuarantineTransition, Verdict};
 use ledger::{Audit, Rows};
 use rusqlite::{Connection, OptionalExtension as _, params};
 use serde::{Deserialize, Serialize};
@@ -134,10 +134,16 @@ pub fn domain_of(scope: &str) -> &str {
     scope.strip_suffix('|').and_then(|s| s.rsplit_once('|')).map_or("", |(_, d)| d)
 }
 
-/// The domain a scope (`owner/repo|domain|`) is of, when it's one.
-pub fn scope_domain(scope: &str) -> Option<Domain> {
+/// The scoped trust domain a scope (`owner/repo|domain|`) is of (`trusted:<branch>`, `pr:<num>`,
+/// `protected`, `trusted`, `untrusted`, `person:<id>`), when valid (AD-2, W24-R21).
+pub fn scope_trust_domain(scope: &str) -> Option<TrustDomain> {
     let (_, domain) = scope.strip_suffix('|')?.rsplit_once('|')?;
-    Domain::parse(domain).ok()
+    TrustDomain::parse(domain).ok()
+}
+
+/// The base trust domain a scope (`owner/repo|domain|`) maps to, when valid.
+pub fn scope_domain(scope: &str) -> Option<Domain> {
+    scope_trust_domain(scope).map(|d| d.base())
 }
 
 /// What a unit produced (W24-R02).
@@ -378,12 +384,33 @@ fn audit_as(c: &dyn Rows, principal: &str, action: &str, target: &str, result: &
     c.audit(Audit { principal: principal.to_owned(), action: action.to_owned(), target: target.to_owned(), result: result.to_owned(), detail: detail.to_owned() })
 }
 
-/// Why `result` isn't `scope`'s to take (W24-R21), when it isn't.
+/// Why `result` isn't `scope`'s to take (W24-R21, AD-2), when it isn't.
+/// Enforces scoped [`TrustDomain`] isolation (`trusted:<branch>` vs `pr:<num>`) so untrusted PRs
+/// can NEVER write back into trusted branches and lineage never flows upward.
 fn refusal(scope: &str, result: &Recorded) -> Option<String> {
-    let Some(domain) = scope_domain(scope) else { return Some(format!("`{scope}` isn't a scope (owner/repo|domain|)")) };
-    match Domain::parse(&result.domain) {
-        Ok(writer) if writer.may_write(&domain) => trust::lineage_fits(&domain, &result.lineage).err(),
-        Ok(writer) => Some(format!("a {writer} result can't be recorded among {domain}'s entries: promotion is by reproduction only (W24-R21)")),
+    let Some(target) = scope_trust_domain(scope) else { return Some(format!("`{scope}` isn't a scope (owner/repo|domain|)")) };
+    match TrustDomain::parse(&result.domain) {
+        Ok(writer) if writer.may_write(&target) => {
+            let mut base_lineage = Vec::with_capacity(result.lineage.len());
+            for item in &result.lineage {
+                match TrustDomain::parse(item) {
+                    Ok(src) => base_lineage.push(src.base().to_string()),
+                    Err(e) => return Some(format!("its lineage `{item}`: {e}")),
+                }
+            }
+            if let Err(why) = trust::lineage_fits(&target.base(), &base_lineage) {
+                return Some(why);
+            }
+            for item in &result.lineage {
+                if let Ok(src) = TrustDomain::parse(item)
+                    && !target.may_read(&src)
+                {
+                    return Some(format!("a {target} entry can't carry lineage from {src}: reads go down only (AD-2, W24-R21)"));
+                }
+            }
+            None
+        }
+        Ok(writer) => Some(format!("a {writer} result can't be recorded among {target}'s entries: promotion is by reproduction only (W24-R21)")),
         Err(e) => Some(format!("its domain: {e}")),
     }
 }
@@ -652,8 +679,29 @@ fn judge(c: &dyn Rows, seal: Option<&Seal>, scope: &str, domain: &Domain, reader
     }
     let runners = if seal.is_some() { &keyed } else { &named };
     let quarantine = quarantined(c, scope, &strong)?;
-    let found = Found { scope: domain, writer: &entry.domain, lineage: &entry.lineage, runners: runners.iter().map(String::as_str).collect(), quarantined: quarantine.as_ref().map(|q| q.why.as_str()) };
-    if let Err(why) = verdict.and_then(|()| trust::admit(reader, &found)) {
+    // Enforce scoped `TrustDomain` integrity on read (e.g. `trusted:main` vs `pr:43`) before
+    // normalizing to the base trust lattice for `trust::admit`.
+    let scope_td = scope_trust_domain(scope);
+    let writer_td = TrustDomain::parse(&entry.domain).ok();
+    let scoped_ok = match (&scope_td, &writer_td) {
+        (Some(s), Some(w)) => {
+            w.may_write(s) && entry.lineage.iter().all(|l| TrustDomain::parse(l).ok().is_some_and(|src| s.may_read(&src)))
+        }
+        _ => false,
+    };
+    let writer_base = writer_td.as_ref().map(|d| d.base().to_string()).unwrap_or_else(|| entry.domain.clone());
+    let lineage_base: Vec<String> = entry.lineage.iter().map(|l| TrustDomain::parse(l).map(|d| d.base().to_string()).unwrap_or_else(|_| l.clone())).collect();
+    let found = Found { scope: domain, writer: &writer_base, lineage: &lineage_base, runners: runners.iter().map(String::as_str).collect(), quarantined: quarantine.as_ref().map(|q| q.why.as_str()) };
+    let admitted = verdict.and_then(|()| trust::admit(reader, &found)).and_then(|()| {
+        if !scoped_ok
+            && let Some(s) = &scope_td
+        {
+            Err(Passed::Breach(format!("entry from `{}` does not belong in scoped domain `{}` (AD-2)", entry.domain, s.label())))
+        } else {
+            Ok(())
+        }
+    });
+    if let Err(why) = admitted {
         if why.is_breach() {
             audit(c, "kiln", "work.lookup", &format!("{scope}{strong}"), &format!("passed over for a {reader} unit: {why}"))?;
             tracing::warn!(scope, strong = %strong, why = %why, "an entry that breaks the trust rules passed over (W24-R21, R22)");
@@ -762,6 +810,160 @@ pub fn lookup_as(c: &dyn Rows, seal: Option<&Seal>, repo: &str, reader: &Domain,
     Ok(out)
 }
 
+/// Result of a scoped [`TrustDomain`] lookup (`trusted:<branch>` vs `pr:<num>`, AD-2): tells
+/// callers which domain supplied the hit, whether it requires a throwaway clone (writeback off),
+/// and any nondeterminism warning recorded for the unit.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DomainLookup {
+    pub hit: Option<Hit>,
+    pub source_domain: Option<TrustDomain>,
+    pub throwaway_clone: bool,
+    pub passed_over: Vec<String>,
+    pub warning: Option<String>,
+}
+
+/// Scoped two-phase lookup enforcing [`TrustDomain`] isolation (`trusted:<branch>` vs `pr:<num>`):
+/// - Trusted legs search only their own branch domain (plus global `trusted`), NEVER untrusted PRs.
+/// - Untrusted PR legs (`pr:<num>`) search their own PR scope first, then fall back to reading
+///   `trusted:<branch>` / global `trusted` with `throwaway_clone = true` (read-only, never writeback).
+/// - Distinct PRs (`pr:43` vs `pr:44`) and distinct trusted branches never cross-read.
+#[allow(clippy::too_many_arguments)]
+pub fn lookup_domain(
+    c: &dyn Rows,
+    seal: Option<&Seal>,
+    repo: &str,
+    reader: &TrustDomain,
+    trusted_branch: Option<&str>,
+    unit: &Unit,
+    now: &dyn Fn(&PathSet) -> PathSet,
+) -> anyhow::Result<DomainLookup> {
+    let mut candidates = vec![reader.clone()];
+    match reader {
+        TrustDomain::Protected => {}
+        TrustDomain::Trusted(b) => {
+            if !b.is_empty() {
+                candidates.push(TrustDomain::Trusted(String::new()));
+            }
+        }
+        TrustDomain::Untrusted(_) | TrustDomain::Person(_) => {
+            if let Some(branch) = trusted_branch.filter(|b| !b.is_empty())
+                && let Ok(td) = TrustDomain::trusted(branch)
+                && reader.may_read(&td)
+            {
+                candidates.push(td);
+            }
+            let global_trusted = TrustDomain::Trusted(String::new());
+            if reader.may_read(&global_trusted) && !candidates.contains(&global_trusted) {
+                candidates.push(global_trusted);
+            }
+        }
+    }
+    let mut out = DomainLookup::default();
+    let reader_base = reader.base();
+    for src in candidates {
+        if !reader.may_read(&src) {
+            continue;
+        }
+        let sc = scope(repo, &src.label());
+        let theirs = Unit { trust: src.label(), ..unit.clone() };
+        let passed = &mut out.passed_over;
+        let hit = find(c, seal, &sc, &src.base(), &reader_base, &theirs, now, &mut |strong, why| {
+            passed.push(format!("{src} entry {strong}: {why}"));
+        })?;
+        if let Some(h) = hit {
+            let weak = key::weak(&theirs);
+            out.warning = warning_of(c, &sc, &weak)?;
+            if out.warning.is_none()
+                && let Some(names) = &h.nondeterministic
+            {
+                out.warning = Some(format!("nondeterminism warning: outputs differ ({})", names.join(", ")));
+            }
+            out.throwaway_clone = reader.requires_throwaway_clone(&src);
+            out.source_domain = Some(src);
+            out.hit = Some(h);
+            break;
+        }
+    }
+    Ok(out)
+}
+
+/// Whether a cache hit is sampled for stochastic background re-execution (2% default; AD-2, W24-R23).
+pub fn audit_sampled(audit: AuditConfig, seed: &[u8], strong: &Key, hit_id: &str, declared: Option<Ppm>, hermetic: Option<Hermeticity>) -> bool {
+    audit.sampled(seed, strong, hit_id, declared, hermetic)
+}
+
+/// Stored nondeterminism / quarantine warning surfaced for a unit in `scope` (AD-2).
+pub fn warning_of(c: &dyn Rows, scope: &str, weak: &Key) -> anyhow::Result<Option<String>> {
+    Ok(c.get(Family::Verify, &format!("{}warning", weak_prefix(scope, weak)))?.and_then(|v| String::from_utf8(v).ok()))
+}
+
+/// Result of recording a stochastic background re-execution audit against a served cache hit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuditOutcome {
+    pub transition: QuarantineTransition,
+    pub quarantined_classes: BTreeSet<Key>,
+    pub warning: Option<String>,
+}
+
+/// Records the outcome of a stochastic background re-execution (2% default; AD-2, W24-R23):
+/// - If outputs match, records a reproduction and transitions `QuarantineState` to `Verified`.
+/// - If outputs or outcome diverge, records conflict evidence, quarantines the entry + downstream
+///   lineage (`verify::transition`), splits & quarantines the e-class (`verified`), and persists a
+///   nondeterminism/quarantine warning surfaced on subsequent lookups and API/UI views.
+pub fn record_audit(
+    c: &dyn Rows,
+    seal: Option<&Seal>,
+    scope: &str,
+    unit: &Unit,
+    read: &PathSet,
+    hit: &Hit,
+    reexecuted: &Recorded,
+) -> anyhow::Result<AuditOutcome> {
+    let observed = digest(reexecuted);
+    let written = write(c, seal, scope, unit, read, reexecuted)?;
+    if let Written::Refused(why) = written {
+        // Never quarantine an entry or emit a nondeterminism warning when the re-execution itself
+        // was refused (forged signature, wrong trust domain, or invalid lineage; AD-2 Blocker #7).
+        anyhow::bail!("audit re-execution refused (entry untouched): {why}");
+    }
+    let root = entry_key(scope, &hit.key);
+    let weak = key::weak(unit);
+    let current = match quarantined(c, scope, &hit.key)? {
+        Some(q) => QuarantineState::Quarantined {
+            reason: q.why,
+            nondeterministic: nondeterministic(c, scope, &weak)?.is_some(),
+        },
+        None => {
+            let reps = u32::try_from(reproductions(c, scope, &hit.key)?.len()).unwrap_or(u32::MAX);
+            if reps > 0 { QuarantineState::Verified { reproductions: reps } } else { QuarantineState::Active }
+        }
+    };
+    let mut runs: Vec<Recorded> = reproductions(c, scope, &hit.key)?.into_iter().filter_map(|v| v.result).collect();
+    runs.extend(conflicts(c, scope, &hit.key)?);
+    if runs.is_empty() {
+        runs.push(reexecuted.clone());
+    }
+    let outcomes: Vec<Outcome> = runs.iter().map(Recorded::outcome).collect();
+    let repo = scope.strip_suffix('|').and_then(|s| s.rsplit_once('|')).map_or(scope, |(repo, _)| repo);
+    let mut reused: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for (k, v, _) in c.scan(Family::Result, &format!("{repo}|"))? {
+        let r: Recorded = serde_json::from_slice(&v).unwrap_or_default();
+        if !r.reused.is_empty() {
+            reused.insert(k, r.reused);
+        }
+    }
+    let transition = verify::transition(&current, &hit.recorded.outcome(), &outcomes, &root, &reused);
+    let quarantined_classes = if observed != digest(&hit.recorded) || transition.verdict.quarantines() {
+        verified(c, scope, hit, &observed)?
+    } else {
+        BTreeSet::new()
+    };
+    if let Some(warning) = &transition.warning {
+        c.put(Family::Verify, &format!("{}warning", weak_prefix(scope, &weak)), warning.as_bytes(), crate::util::now_unix())?;
+    }
+    Ok(AuditOutcome { warning: transition.warning.clone(), transition, quarantined_classes })
+}
+
 /// What quotas say must go (W24-R21, AC12): `repo`'s entries, each domain weighed alone by
 /// [`trust::evict`] (a byte is the entry's row and its outputs, a hit saves its unit's time), its
 /// results deleted with what's beside them. The keys of the entries gone.
@@ -770,7 +972,7 @@ pub fn evict(c: &dyn Rows, repo: &str, quotas: &Quotas) -> anyhow::Result<Vec<St
     let mut keys = Vec::new();
     let mut usage = Vec::new();
     for (k, v, at) in c.scan(Family::Result, &prefix)? {
-        let Some(domain) = k.strip_prefix(&prefix).and_then(|rest| rest.split_once('|')).and_then(|(d, _)| Domain::parse(d).ok()) else { continue };
+        let Some(domain) = k.strip_prefix(&prefix).and_then(|rest| rest.split_once('|')).and_then(|(d, _)| TrustDomain::parse(d).ok()).map(|td| td.base()) else { continue };
         let entry: Recorded = serde_json::from_slice(&v).unwrap_or_default();
         usage.push(Usage { domain, bytes: (v.len() as u64).saturating_add(entry.size), saved_ms: entry.provenance.ms, hits: hits_of(c, &k)?, last_used: at });
         keys.push(k);
@@ -2593,6 +2795,174 @@ mod tests {
             let r = &hit.recorded;
             anyhow::ensure!(r.provenance.leg == "r2-leg" && r.provenance.finished_at == 200 && r.notes.get("report").map(String::as_str) == Some("second"), "{r:?}");
             anyhow::ensure!(r.verified_by.is_empty() && quarantined(c, &sc, &strong)?.is_none(), "{r:?}");
+            Ok(())
+        })
+    }
+
+    /// AD-2: Untrusted PR trust-domain throwaway clone isolation — `pr:43` reads `trusted:main`
+    /// with `throwaway_clone == true`, CANNOT write back into `trusted:main`, and `trusted:main`
+    /// or `pr:44` never reads `pr:43`'s entries.
+    #[test]
+    fn ad2_untrusted_pr_reads_trusted_via_throwaway_clone_and_cannot_poison_trusted() -> anyhow::Result<()> {
+        in_store(|c| {
+            let trusted_main = TrustDomain::trusted("main").map_err(|e| anyhow::anyhow!(e))?;
+            let pr43 = TrustDomain::untrusted("43").map_err(|e| anyhow::anyhow!(e))?;
+            let pr44 = TrustDomain::untrusted("44").map_err(|e| anyhow::anyhow!(e))?;
+            let sc_main = scope("acme/app", &trusted_main.label());
+            let sc_pr43 = scope("acme/app", &pr43.label());
+
+            let u_base = unit(91);
+            let u_main = Unit { trust: trusted_main.label(), ..u_base.clone() };
+            let read = reads(91, 0);
+            let rec_main = made(&trusted_main.label(), "runner-1", &[("bin", "sha256:aa11")]);
+            assert!(matches!(write(c, None, &sc_main, &u_main, &read, &rec_main)?, Written::New(_)));
+
+            let same = |p: &PathSet| p.clone();
+            // Untrusted PR #43 reads trusted:main via throwaway clone (writeback disabled).
+            let got_pr = lookup_domain(c, None, "acme/app", &pr43, Some("main"), &u_base, &same)?;
+            assert!(got_pr.hit.is_some(), "pr:43 should hit trusted:main");
+            assert!(got_pr.throwaway_clone, "reading trusted:main from pr:43 must require a throwaway clone");
+            assert_eq!(got_pr.source_domain, Some(trusted_main.clone()));
+
+            // Untrusted PR #43 attempting to poison trusted:main is refused and audited.
+            let poison = made(&pr43.label(), "runner-pr", &[("bin", "sha256:bad0")]);
+            assert!(matches!(write(c, None, &sc_main, &u_main, &read, &poison)?, Written::Refused(_)));
+
+            // PR #43 writes only to its own `pr:43` scope.
+            let u_pr_only = unit(92);
+            let u_pr43 = Unit { trust: pr43.label(), ..u_pr_only.clone() };
+            let rec_pr43 = made(&pr43.label(), "runner-pr", &[("bin", "sha256:pr43")]);
+            assert!(matches!(write(c, None, &sc_pr43, &u_pr43, &reads(92, 0), &rec_pr43)?, Written::New(_)));
+
+            // Neither `trusted:main` nor `pr:44` can see `pr:43`'s entry.
+            assert!(lookup_domain(c, None, "acme/app", &trusted_main, Some("main"), &u_pr_only, &same)?.hit.is_none());
+            assert!(lookup_domain(c, None, "acme/app", &pr44, Some("main"), &u_pr_only, &same)?.hit.is_none());
+            // PR #43 reads its own entry WITHOUT throwaway clone.
+            let own = lookup_domain(c, None, "acme/app", &pr43, Some("main"), &u_pr_only, &same)?;
+            assert!(own.hit.is_some() && !own.throwaway_clone);
+            Ok(())
+        })
+    }
+
+    /// AD-2: E-class early cutoff — upstream unit A1 and upstream unit A2 have different inputs
+    /// (e.g. comment-only change) yet produce byte-identical outputs, landing in the same e-class;
+    /// downstream unit B depending on A2 immediately skips execution by reusing B(A1).
+    #[test]
+    fn ad2_eclass_early_cutoff_skips_downstream_on_identical_upstream_output() -> anyhow::Result<()> {
+        in_store(|c| {
+            let sc = scope("acme/app", "trusted:main");
+            let same = |p: &PathSet| p.clone();
+            let empty = PathSet::new();
+
+            // Upstream A1 (commit 1) and A2 (commit 2, different source) produce identical output digest.
+            let a1 = Unit {
+                kind: Kind::Step,
+                definition: "compile lib".into(),
+                secrets: BTreeSet::new(),
+                env: BTreeMap::new(),
+                platform: Platform::default(),
+                inputs: BTreeMap::from([("src/lib.rs".into(), "sha256:1111".into())]),
+                upstream: BTreeMap::new(),
+                trust: "trusted:main".into(),
+            };
+            let a2 = Unit {
+                inputs: BTreeMap::from([("src/lib.rs".into(), "sha256:2222".into())]),
+                ..a1.clone()
+            };
+            let lib_out = made("trusted:main", "runner-1", &[("rlib", "sha256:deadbeef")]);
+            let k_a1 = record(c, &sc, &a1, &empty, &lib_out)?;
+            let k_a2 = record(c, &sc, &a2, &empty, &lib_out)?;
+            assert_ne!(k_a1, k_a2);
+
+            // Downstream B(A1) runs once and is recorded referencing upstream A1 by key.
+            let b_of_a1 = Unit {
+                kind: Kind::Step,
+                definition: "link and test app".into(),
+                secrets: BTreeSet::new(),
+                env: BTreeMap::new(),
+                platform: Platform::default(),
+                inputs: BTreeMap::new(),
+                upstream: BTreeMap::from([("lib".into(), eclass::refer(&k_a1))]),
+                trust: "trusted:main".into(),
+            };
+            let b_out = made("trusted:main", "runner-1", &[("tests", "passed")]);
+            let _k_b1 = record(c, &sc, &b_of_a1, &empty, &b_out)?;
+
+            // Downstream B(A2) references upstream A2; because A1 and A2 share the same e-class,
+            // B(A2) achieves early cutoff and hits B(A1) via its class without re-executing!
+            let b_of_a2 = Unit {
+                upstream: BTreeMap::from([("lib".into(), eclass::refer(&k_a2))]),
+                ..b_of_a1.clone()
+            };
+            let hit = lookup(c, &sc, &b_of_a2, &same)?.ok_or_else(|| anyhow::anyhow!("expected early-cutoff class hit"))?;
+            assert!(hit.class.is_some(), "hit must be served via e-class early cutoff");
+            assert_eq!(hit.recorded.outputs.get("tests").map(String::as_str), Some("passed"));
+            Ok(())
+        })
+    }
+
+    /// AD-2: Stochastic 2% background audit sampling + mismatch e-class quarantine + nondeterminism
+    /// warning surfacing.
+    #[test]
+    fn ad2_stochastic_2pct_audit_mismatch_quarantines_eclass_and_surfaces_warning() -> anyhow::Result<()> {
+        // Verify 2% default sampling rate draws ~200/10,000 hits deterministically.
+        let cfg = AuditConfig::parse("2%").map_err(|e| anyhow::anyhow!(e))?;
+        let seed = b"server-secret-seed-ad2";
+        let sample_key = key::weak(&unit(1));
+        let sampled_count = (0..10_000u32)
+            .filter(|i| audit_sampled(cfg, seed, &sample_key, &format!("hit-{i}"), None, None))
+            .count();
+        assert!((140..=260).contains(&sampled_count), "2% of 10,000 hits should be ~200, got {sampled_count}");
+
+        in_store(|c| {
+            let td = TrustDomain::trusted("main").map_err(|e| anyhow::anyhow!(e))?;
+            let sc = scope("acme/app", &td.label());
+            let same = |p: &PathSet| p.clone();
+            let u = Unit { trust: td.label(), ..unit(95) };
+            let read = reads(95, 0);
+            let first = made(&td.label(), "runner-1", &[("artifact", "sha256:aaaa")]);
+            let strong = record(c, &sc, &u, &read, &first)?;
+
+            let hit = lookup(c, &sc, &u, &same)?.ok_or_else(|| anyhow::anyhow!("initial hit"))?;
+            assert_eq!(hit.key, strong);
+
+            // Sampled background re-execution produces a different output digest (nondeterminism!).
+            let diverged = made(&td.label(), "runner-2", &[("artifact", "sha256:bbbb")]);
+            let outcome = record_audit(c, None, &sc, &u, &read, &hit, &diverged)?;
+            assert!(outcome.transition.state.is_quarantined(), "entry must transition to Quarantined");
+            assert!(outcome.quarantined_classes.contains(&strong), "e-class key must be split and quarantined");
+            let warning = outcome.warning.as_deref().unwrap_or("");
+            assert!(warning.contains("nondeterminism"), "expected nondeterminism warning, got: {warning}");
+
+            // Persisted warning is surfaced and subsequent lookups pass over the quarantined entry.
+            assert_eq!(warning_of(c, &sc, &key::weak(&u))?.as_deref(), Some(warning));
+            assert!(lookup(c, &sc, &u, &same)?.is_none(), "quarantined entry must never serve hits again");
+            Ok(())
+        })
+    }
+
+    /// AD-2 Blocker #7: `record_audit` MUST abort immediately without quarantining the entry,
+    /// splitting its e-class, or recording a warning when `write()` returns `Written::Refused`
+    /// (e.g., an untrusted PR domain or forged signature trying to poison a trusted entry).
+    #[test]
+    fn ad2_record_audit_refused_write_never_quarantines_or_warns() -> anyhow::Result<()> {
+        in_store(|c| {
+            let td = TrustDomain::trusted("main").map_err(|e| anyhow::anyhow!(e))?;
+            let sc = scope("acme/app", &td.label());
+            let same = |p: &PathSet| p.clone();
+            let u = Unit { trust: td.label(), ..unit(96) };
+            let read = reads(96, 0);
+            let honest = made(&td.label(), "runner-1", &[("artifact", "sha256:good")]);
+            let strong = record(c, &sc, &u, &read, &honest)?;
+            let hit = lookup(c, &sc, &u, &same)?.ok_or_else(|| anyhow::anyhow!("initial hit"))?;
+
+            // Untrusted PR attempts to submit a conflicting audit against `trusted:main`.
+            let malicious = made("pr:99", "evil-runner", &[("artifact", "sha256:bad")]);
+            let res = record_audit(c, None, &sc, &u, &read, &hit, &malicious);
+            assert!(res.is_err(), "refused audit write must return Err");
+            assert!(quarantined(c, &sc, &strong)?.is_none(), "refused audit must NEVER quarantine trusted entry");
+            assert!(warning_of(c, &sc, &key::weak(&u))?.is_none(), "refused audit must NEVER write warning");
+            assert!(lookup(c, &sc, &u, &same)?.is_some(), "honest trusted entry must still hit");
             Ok(())
         })
     }

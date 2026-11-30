@@ -808,32 +808,176 @@ pub struct ActionSource {
     pub native: bool,
 }
 
+/// Default percentage of the data volume capped for the work ledger (AD-2: 25% volume cap).
+pub const DEFAULT_WORK_VOLUME_PERCENT: u8 = 25;
+/// Default absolute ceiling (GiB) when deriving quotas from volume size.
+pub const DEFAULT_WORK_MAX_CAP_GB: u64 = 256;
+/// Default per-domain work ledger quotas (GiB), keeping value-density eviction active out of the box.
+pub const DEFAULT_WORK_TRUSTED_GB: u64 = 128;
+pub const DEFAULT_WORK_PROTECTED_GB: u64 = 64;
+pub const DEFAULT_WORK_UNTRUSTED_GB: u64 = 32;
+pub const DEFAULT_WORK_PERSON_GB: u64 = 32;
+/// Default stochastic background re-execution audit rate (`2%` = 20,000 ppm, AD-2).
+pub const DEFAULT_WORK_AUDIT_RATE: &str = "2%";
+
 /// `[ci.work]`: what the work ledger keeps of each repository's results, by trust domain (docs/ci.md
-/// W24-R15, R21, AC12). Past a domain's quota, its entries that save the least time per byte go,
-/// with the files they kept; one domain's entries never evict another's. Every quota 0, the
-/// default, keeps everything.
+/// W24-R15, R21, AC12; AD-2). Past a domain's quota, its entries that save the least time per byte
+/// go, with the files they kept; one domain's entries never evict another's. Defaults to a bounded
+/// non-zero quota (25% of the volume, capped at 256 GiB) and 2% stochastic background verification.
 ///
 /// ```toml
 /// [ci.work]
 /// trusted_gb = 200
 /// untrusted_gb = 20
+/// volume_percent = 25
+/// audit_rate = "2%"
 /// ```
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(try_from = "WorkRaw")]
 pub struct Work {
     pub trusted_gb: u64,
     pub protected_gb: u64,
     pub untrusted_gb: u64,
     /// Each person's (`person:<id>`).
     pub person_gb: u64,
+    /// Maximum percentage of the data volume allocated to the work ledger (1..=90; 0 disables volume cap).
+    pub volume_percent: u8,
+    /// Absolute ceiling (GiB) on the volume-derived quota cap.
+    pub max_cap_gb: u64,
+    /// Stochastic background re-execution audit sampling rate (e.g. `"2%"`, `"0.5%"`, `"0%"`).
+    pub audit_rate: String,
+    /// Master switch for stochastic background re-execution auditing.
+    pub audit_enabled: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct WorkRaw {
+    trusted_gb: u64,
+    protected_gb: u64,
+    untrusted_gb: u64,
+    person_gb: u64,
+    volume_percent: u8,
+    max_cap_gb: u64,
+    audit_rate: String,
+    audit_enabled: bool,
+}
+
+impl Default for WorkRaw {
+    fn default() -> Self {
+        let d = Work::default();
+        Self {
+            trusted_gb: d.trusted_gb,
+            protected_gb: d.protected_gb,
+            untrusted_gb: d.untrusted_gb,
+            person_gb: d.person_gb,
+            volume_percent: d.volume_percent,
+            max_cap_gb: d.max_cap_gb,
+            audit_rate: d.audit_rate,
+            audit_enabled: d.audit_enabled,
+        }
+    }
+}
+
+impl TryFrom<WorkRaw> for Work {
+    type Error = String;
+
+    fn try_from(raw: WorkRaw) -> Result<Self, Self::Error> {
+        let work = Self {
+            trusted_gb: raw.trusted_gb,
+            protected_gb: raw.protected_gb,
+            untrusted_gb: raw.untrusted_gb,
+            person_gb: raw.person_gb,
+            volume_percent: raw.volume_percent,
+            max_cap_gb: raw.max_cap_gb,
+            audit_rate: raw.audit_rate,
+            audit_enabled: raw.audit_enabled,
+        };
+        work.validate()?;
+        Ok(work)
+    }
+}
+
+impl Default for Work {
+    fn default() -> Self {
+        Self {
+            trusted_gb: DEFAULT_WORK_TRUSTED_GB,
+            protected_gb: DEFAULT_WORK_PROTECTED_GB,
+            untrusted_gb: DEFAULT_WORK_UNTRUSTED_GB,
+            person_gb: DEFAULT_WORK_PERSON_GB,
+            volume_percent: DEFAULT_WORK_VOLUME_PERCENT,
+            max_cap_gb: DEFAULT_WORK_MAX_CAP_GB,
+            audit_rate: DEFAULT_WORK_AUDIT_RATE.to_owned(),
+            audit_enabled: true,
+        }
+    }
 }
 
 impl Work {
-    /// The quotas, once any is set; a domain whose quota is 0 keeps everything.
+    /// The quotas, once any domain cap is non-zero (always `Some` under [`Work::default`]).
+    /// Setting all domain quotas AND `volume_percent` to 0 disables quota eviction explicitly.
     pub fn quotas(&self) -> Option<kiln_ci::work::trust::Quotas> {
         let gb = |g: u64| if g == 0 { u64::MAX } else { g.saturating_mul(1 << 30) };
         let any = [self.trusted_gb, self.protected_gb, self.untrusted_gb, self.person_gb].iter().any(|g| *g > 0);
-        any.then(|| kiln_ci::work::trust::Quotas { trusted: gb(self.trusted_gb), protected: gb(self.protected_gb), untrusted: gb(self.untrusted_gb), person: gb(self.person_gb) })
+        if !any && self.volume_percent == 0 {
+            return None;
+        }
+        if !any {
+            let cap = self.max_cap_gb.max(1).saturating_mul(1 << 30);
+            return Some(Self::split_budget(cap));
+        }
+        Some(kiln_ci::work::trust::Quotas {
+            trusted: gb(self.trusted_gb),
+            protected: gb(self.protected_gb),
+            untrusted: gb(self.untrusted_gb),
+            person: gb(self.person_gb),
+        })
+    }
+
+    /// Quotas bounded by `volume_percent` of `volume_bytes` (default 25%, capped at `max_cap_gb`)
+    /// intersected with any explicit per-domain `*_gb` limits.
+    pub fn quotas_for_volume(&self, volume_bytes: u64) -> Option<kiln_ci::work::trust::Quotas> {
+        let base = self.quotas()?;
+        if self.volume_percent == 0 || volume_bytes == 0 {
+            return Some(base);
+        }
+        let pct = u64::from(self.volume_percent.min(90));
+        let cap_bytes = if self.max_cap_gb == 0 { u64::MAX } else { self.max_cap_gb.saturating_mul(1 << 30) };
+        let vol_budget = ((u128::from(volume_bytes) * u128::from(pct)) / 100).min(u128::from(cap_bytes));
+        let vol_budget = u64::try_from(vol_budget).unwrap_or(u64::MAX).max(1 << 20);
+        let derived = Self::split_budget(vol_budget);
+        Some(kiln_ci::work::trust::Quotas {
+            trusted: base.trusted.min(derived.trusted),
+            protected: base.protected.min(derived.protected),
+            untrusted: base.untrusted.min(derived.untrusted),
+            person: base.person.min(derived.person),
+        })
+    }
+
+    fn split_budget(total: u64) -> kiln_ci::work::trust::Quotas {
+        kiln_ci::work::trust::Quotas {
+            trusted: (total / 2).max(1),
+            protected: (total / 4).max(1),
+            untrusted: (total / 8).max(1),
+            person: (total / 8).max(1),
+        }
+    }
+
+    /// Validates `[ci.work]` invariants (`volume_percent <= 90` and parseable `audit_rate`).
+    pub fn validate(&self) -> Result<(), String> {
+        if self.volume_percent > 90 {
+            return Err(format!("[ci.work] volume_percent must be 0..=90, got {}", self.volume_percent));
+        }
+        let _ = self.audit_config()?;
+        Ok(())
+    }
+
+    /// Parsed stochastic background audit configuration (`2%` default; AD-2).
+    pub fn audit_config(&self) -> Result<kiln_ci::work::verify::AuditConfig, String> {
+        if !self.audit_enabled {
+            return Ok(kiln_ci::work::verify::AuditConfig::new(0));
+        }
+        kiln_ci::work::verify::AuditConfig::parse(&self.audit_rate)
     }
 }
 
@@ -979,6 +1123,44 @@ mod tests {
         assert_eq!(legacy.ci.github_workflows, kiln_ci::wf::GithubWorkflows::Auto);
         assert!(!legacy.gitops.auto_pipelines);
         assert_eq!(legacy.kubernetes.cache_pvc.as_deref(), Some("legacy"));
+        Ok(())
+    }
+
+    /// AD-2: `[ci.work]` defaults to non-zero bounded quotas (25% volume cap with value-density
+    /// eviction) and 2% stochastic audit sampling while keeping full TOML backward compatibility.
+    #[test]
+    fn ad2_work_config_defaults_nonzero_quotas_volume_cap_and_audit_rate() -> anyhow::Result<()> {
+        let def = Work::default();
+        let q = def.quotas().ok_or_else(|| anyhow::anyhow!("default work quotas must be non-zero"))?;
+        assert!(q.trusted > 0 && q.protected > 0 && q.untrusted > 0 && q.person > 0);
+        assert_eq!(def.volume_percent, 25);
+
+        // 100 GiB volume -> 25% = 25 GiB total split (12.5 GiB trusted, 6.25 GiB protected, 3.125 GiB untrusted/person).
+        let qv = def.quotas_for_volume(100 << 30).ok_or_else(|| anyhow::anyhow!("volume quotas"))?;
+        assert_eq!(qv.trusted, (25u64 << 30) / 2);
+        assert_eq!(qv.protected, (25u64 << 30) / 4);
+        assert_eq!(qv.untrusted, (25u64 << 30) / 8);
+
+        // 10 TiB volume -> bounded by `max_cap_gb` (256 GiB).
+        let qbig = def.quotas_for_volume(10_000 << 30).ok_or_else(|| anyhow::anyhow!("capped quotas"))?;
+        assert_eq!(qbig.trusted, 128 << 30);
+
+        // Default 2% stochastic audit configuration.
+        let audit = def.audit_config().map_err(|e| anyhow::anyhow!(e))?;
+        assert_eq!(audit.effective_rate(None, None), kiln_ci::work::verify::DEFAULT_AUDIT_RATE);
+
+        // Backward compatibility with existing `[ci.work]` snippets and explicit zero opt-out.
+        let partial: Work = toml::from_str("trusted_gb = 200\nuntrusted_gb = 20\n")?;
+        assert_eq!(partial.trusted_gb, 200);
+        assert_eq!(partial.untrusted_gb, 20);
+        assert_eq!(partial.volume_percent, 25);
+        let disabled: Work = toml::from_str("trusted_gb = 0\nprotected_gb = 0\nuntrusted_gb = 0\nperson_gb = 0\nvolume_percent = 0\naudit_enabled = false\n")?;
+        assert!(disabled.quotas().is_none());
+        assert_eq!(disabled.audit_config().map_err(|e| anyhow::anyhow!(e))?.effective_rate(None, None), 0);
+
+        // Invalid `volume_percent > 90` or typoed `audit_rate` rejected at config parse time (AD-2 P3).
+        assert!(toml::from_str::<Work>("volume_percent = 95\n").is_err(), "volume_percent > 90 must fail");
+        assert!(toml::from_str::<Work>("audit_rate = \"2pct\"\n").is_err(), "malformed audit_rate must fail");
         Ok(())
     }
 }

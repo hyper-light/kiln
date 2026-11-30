@@ -58,11 +58,12 @@ use super::e2e::{self, Identity};
 use super::wire::{self, P2pSendReply};
 use crate::convo::raft::node_id;
 use crate::convo::transport::{
-    ConvoRaftOutbox, DG_TAG_CONVO_RAFT, DG_TAG_LIVENESS, DG_TAG_SWIM, LANE_CONTROL,
-    LANE_CONVO_HEADER_BYTES, LANE_RAFT_DATA, LANE_SNAPSHOT_BULK, LANES_PER_PEER,
-    P2P_TRANSPORT_ALPN, P2pClass, P2pClasses, P2pKind, PLANE_BIND_LABEL, PeerCaps, PeerRole,
-    PlaneHello, datagram_role_for, decode_dg_convo_raft, decode_lane_convo_raft,
-    is_canonical_role,
+    CAS_STALL_RETRANSMIT, CasChunkFrame, CasChunkReassembler, ConvoRaftOutbox, DG_TAG_CONVO_RAFT,
+    DG_TAG_LIVENESS, DG_TAG_SWIM, LANE_CONTROL, LANE_CONVO_HEADER_BYTES, LANE_RAFT_DATA,
+    LANE_SNAPSHOT_BULK, LANES_PER_PEER, P2P_TRANSPORT_ALPN, P2pClass, P2pClasses, P2pKind,
+    PLANE_BIND_LABEL, PeerCaps, PeerRole, PlaneHello, ReassemblyStep, RetransmitAction,
+    datagram_role_for, decode_cas_chunk_frame, decode_dg_convo_raft, decode_lane_convo_raft,
+    encode_cas_chunk_frame, is_canonical_role, split_cas_chunk,
 };
 
 /// Maximum payload carried on one direct QUIC frame or exchange (matches reach wire ceiling).
@@ -468,6 +469,36 @@ enum Cmd {
         exchange: ExchangeId,
         reply_json: Vec<u8>,
     },
+    /// Capability-gated (`P2P_CAS_CHUNKS`) sub-framed CAS chunk fetch over `LANE_SNAPSHOT_BULK`.
+    FetchCasChunk {
+        peer: String,
+        digest: String,
+        reply: oneshot::Sender<Option<Vec<u8>>>,
+    },
+    /// Encoded sub-framed CAS response slices produced off `kiln-p2p-net` by a blocking worker.
+    CasChunkReady {
+        peer: PeerId,
+        frames: Vec<Vec<u8>>,
+    },
+}
+
+/// Hard caps on P2P CAS transfer and outbound slice queues (AD-2 Blocker #5).
+const MAX_CAS_TRANSFERS: usize = 64;
+const MAX_CAS_OUTBOUND_SLICES: usize = 64;
+const MAX_CAS_OUTBOUND_BYTES: usize = 32 << 20;
+const MAX_CAS_OUTBOUND_PEER_SLICES: usize = 16;
+const MAX_CAS_OUTBOUND_PEER_BYTES: usize = 10 << 20;
+const MAX_CAS_CONCURRENT_READS: usize = 8;
+const CAS_BUDGET_RETRY_DELAY: Duration = Duration::from_millis(5);
+
+/// Callback reading a verified FastCDC chunk from the runner's local cache by SHA-256 hex digest.
+pub type CasChunkProvider = Arc<dyn Fn(&str) -> Option<Vec<u8>> + Send + Sync>;
+
+struct ActiveCasTransfer {
+    peer: PeerId,
+    reassembler: CasChunkReassembler,
+    reply: oneshot::Sender<Option<Vec<u8>>>,
+    next_check: Instant,
 }
 
 /// Handle to this runner's direct dual-plane `hyper-transport` + `hyper-datagram` endpoint.
@@ -526,6 +557,7 @@ struct PeerQuicInner {
     plane_ready_peers: Arc<Mutex<HashSet<String>>>,
     starts: Arc<std::sync::OnceLock<std::sync::Weak<crate::frontdoor::start_outbox::Outbox>>>,
     failed_until: Arc<Mutex<HashMap<String, Instant>>>,
+    cas_provider: Arc<Mutex<Option<CasChunkProvider>>>,
     plane_sent_datagrams: Arc<AtomicU64>,
     #[cfg(test)]
     driver_turns: Arc<AtomicU64>,
@@ -562,6 +594,7 @@ impl PeerQuic {
         let plane_ready_peers: Arc<Mutex<HashSet<String>>> = Arc::default();
         let starts = Arc::new(std::sync::OnceLock::new());
         let failed_until: Arc<Mutex<HashMap<String, Instant>>> = Arc::default();
+        let cas_provider: Arc<Mutex<Option<CasChunkProvider>>> = Arc::default();
         let stopping = Arc::new(AtomicBool::new(false));
         let plane_sent_datagrams = Arc::new(AtomicU64::new(0));
         #[cfg(test)]
@@ -587,6 +620,7 @@ impl PeerQuic {
         let plane_ready_t = Arc::clone(&plane_ready_peers);
         let starts_t = Arc::clone(&starts);
         let failed_t = Arc::clone(&failed_until);
+        let cas_provider_t = Arc::clone(&cas_provider);
         let plane_sent_t = Arc::clone(&plane_sent_datagrams);
         #[cfg(test)]
         let driver_turns_t = Arc::clone(&driver_turns);
@@ -614,6 +648,7 @@ impl PeerQuic {
                         plane_ready_t,
                         starts_t,
                         failed_t,
+                        cas_provider_t,
                         incoming,
                         plane_sent_t,
                         #[cfg(test)]
@@ -660,6 +695,7 @@ impl PeerQuic {
             plane_ready_peers,
             starts,
             failed_until,
+            cas_provider,
             plane_sent_datagrams,
             #[cfg(test)]
             driver_turns,
@@ -950,6 +986,52 @@ impl PeerQuic {
         }
         sent
     }
+
+    /// Register a local chunk reader used to serve inbound `P2P_CAS_CHUNKS` requests from peers.
+    pub fn set_cas_chunk_provider(&self, provider: CasChunkProvider) {
+        *self.0.cas_provider.lock() = Some(provider);
+    }
+
+    /// Whether `peer` explicitly advertises `proto::feature::P2P_CAS_CHUNKS` AND has a direct QUIC
+    /// route. Legacy peers lacking `P2P_CAS_CHUNKS` return `false` and never receive `P2pKind::CasChunk`.
+    pub fn speaks_cas_chunks(&self, peer: &str) -> bool {
+        if !self.has_direct(peer) {
+            return false;
+        }
+        self.0.peer_caps.lock().get(peer).is_some_and(|c| c.cas_chunks_v1)
+    }
+
+    /// Peers eligible for `P2P_CAS_CHUNKS` chunk fetch (already-connected peers first).
+    pub fn cas_chunk_peers(&self) -> Vec<String> {
+        let caps: Vec<String> = {
+            let guard = self.0.peer_caps.lock();
+            guard.iter().filter(|(_, c)| c.transport_v1 && c.cas_chunks_v1).map(|(n, _)| n.clone()).collect()
+        };
+        let connected: HashSet<String> = self.0.connected_peers.lock().clone();
+        let mut out: Vec<String> = caps.into_iter().filter(|p| self.has_direct(p)).collect();
+        out.sort_by(|a, b| connected.contains(b).cmp(&connected.contains(a)).then_with(|| a.cmp(b)));
+        out
+    }
+
+    /// Fetch a FastCDC chunk (up to `cdc::MAX = 8 MiB`, sub-framed in `<= 2 MiB` slices) from a
+    /// peer speaking `P2P_CAS_CHUNKS`. Returns `None` on capability mismatch, miss, retransmit
+    /// exhaustion, or timeout so callers fall back transparently to server `Blobs`.
+    pub async fn fetch_cas_chunk(&self, peer: &str, digest: &str, timeout: Duration) -> Option<Vec<u8>> {
+        if !self.speaks_cas_chunks(peer) {
+            return None;
+        }
+        let (reply_tx, reply_rx) = oneshot::channel();
+        if self
+            .0
+            .tx
+            .try_send(Cmd::FetchCasChunk { peer: peer.to_owned(), digest: digest.to_owned(), reply: reply_tx })
+            .is_err()
+        {
+            return None;
+        }
+        self.0.wake.notify();
+        crate::rt::timeout(timeout, reply_rx).await.ok().and_then(Result::ok).flatten()
+    }
 }
 
 /// Outbound relay frame budget (`reach/node.rs` uses `FrameRoom` for relayed `LANE_REACH` sends).
@@ -1184,6 +1266,13 @@ struct P2pDriver {
     plane_ready_peers: Arc<Mutex<HashSet<String>>>,
     starts: Arc<std::sync::OnceLock<std::sync::Weak<crate::frontdoor::start_outbox::Outbox>>>,
     failed_until: Arc<Mutex<HashMap<String, Instant>>>,
+    cas_provider: Arc<Mutex<Option<CasChunkProvider>>>,
+    cas_transfers: HashMap<u64, ActiveCasTransfer>,
+    next_cas_transfer_id: u64,
+    cas_outbound_slices: VecDeque<(PeerId, Vec<u8>)>,
+    cas_outbound_bytes: usize,
+    cas_reads_inflight: Arc<std::sync::atomic::AtomicUsize>,
+    cas_budget_retry: Option<Instant>,
     incoming: Arc<crate::memory::queue::Room>,
     plane_sent_datagrams: Arc<AtomicU64>,
     #[cfg(test)]
@@ -1214,6 +1303,7 @@ fn init_driver(
     plane_ready_peers: Arc<Mutex<HashSet<String>>>,
     starts: Arc<std::sync::OnceLock<std::sync::Weak<crate::frontdoor::start_outbox::Outbox>>>,
     failed_until: Arc<Mutex<HashMap<String, Instant>>>,
+    cas_provider: Arc<Mutex<Option<CasChunkProvider>>>,
     incoming: Arc<crate::memory::queue::Room>,
     plane_sent_datagrams: Arc<AtomicU64>,
     #[cfg(test)]
@@ -1326,6 +1416,13 @@ fn init_driver(
         plane_ready_peers,
         starts,
         failed_until,
+        cas_provider,
+        cas_transfers: HashMap::new(),
+        next_cas_transfer_id: 1,
+        cas_outbound_slices: VecDeque::new(),
+        cas_outbound_bytes: 0,
+        cas_reads_inflight: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        cas_budget_retry: None,
         incoming,
         plane_sent_datagrams,
         #[cfg(test)]
@@ -1376,6 +1473,8 @@ impl P2pDriver {
             let now = shard_instant();
             self.drain_cmds(now);
             self.check_dial_timeouts(now);
+            self.poll_cas_transfers(now);
+            self.drain_cas_outbound();
             self.drive_liveness_and_flush(now);
             let _ = self.driver.flush();
 
@@ -1464,10 +1563,8 @@ impl P2pDriver {
     fn next_deadline(&self) -> Option<Instant> {
         let liveness_due = self.liveness.as_ref().and_then(super::heartbeat::Plane::deadline);
         let dial_due = self.peers.values().filter_map(|p| p.dialing_until).min();
-        match (liveness_due, dial_due) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (a, b) => a.or(b),
-        }
+        let cas_due = self.cas_transfers.values().map(|t| t.next_check).min();
+        [liveness_due, dial_due, cas_due, self.cas_budget_retry].into_iter().flatten().min()
     }
 
     fn drain_cmds(&mut self, now: Instant) {
@@ -1584,6 +1681,181 @@ impl P2pDriver {
                     ep.refuse_exchange(exchange, TransportRefusal::Closed);
                 }
             }
+            Cmd::FetchCasChunk { peer, digest, reply } => {
+                if self.cas_transfers.len() >= MAX_CAS_TRANSFERS {
+                    let _ = reply.send(None);
+                    return;
+                }
+                let Some(&id) = self.name_to_id.get(&peer) else {
+                    let _ = reply.send(None);
+                    return;
+                };
+                let (speaks, connected) = match self.peers.get(&id) {
+                    Some(p) => (p.caps.transport_v1 && p.caps.cas_chunks_v1, p.connected_epoch.is_some()),
+                    None => (false, false),
+                };
+                if !speaks {
+                    let _ = reply.send(None);
+                    return;
+                }
+                if !connected {
+                    // Warm the direct link in the background; caller falls back to server Blobs immediately.
+                    self.ensure_connected(&peer, now);
+                    let _ = reply.send(None);
+                    return;
+                }
+                let transfer_id = self.next_cas_transfer_id;
+                self.next_cas_transfer_id = self.next_cas_transfer_id.wrapping_add(1).max(1);
+                let reassembler = CasChunkReassembler::new(transfer_id, digest, now);
+                let Ok(encoded) = encode_cas_chunk_frame(&reassembler.initial_request()) else {
+                    let _ = reply.send(None);
+                    return;
+                };
+                if !self.enqueue_cas_outbound(id, encoded) {
+                    let _ = reply.send(None);
+                    return;
+                }
+                self.cas_transfers.insert(
+                    transfer_id,
+                    ActiveCasTransfer { peer: id, reassembler, reply, next_check: now + CAS_STALL_RETRANSMIT },
+                );
+            }
+            Cmd::CasChunkReady { peer, frames } => {
+                if !self.peers.get(&peer).is_some_and(|p| p.caps.cas_chunks_v1 && p.connected_epoch.is_some()) {
+                    return;
+                }
+                for frame in frames {
+                    if !self.enqueue_cas_outbound(peer, frame) {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    fn enqueue_cas_outbound(&mut self, peer: PeerId, frame: Vec<u8>) -> bool {
+        let len = frame.len();
+        if self.cas_outbound_slices.len() >= MAX_CAS_OUTBOUND_SLICES
+            || self.cas_outbound_bytes.saturating_add(len) > MAX_CAS_OUTBOUND_BYTES
+        {
+            return false;
+        }
+        let mut peer_slices = 0usize;
+        let mut peer_bytes = 0usize;
+        for (p, f) in &self.cas_outbound_slices {
+            if *p == peer {
+                peer_slices = peer_slices.saturating_add(1);
+                peer_bytes = peer_bytes.saturating_add(f.len());
+            }
+        }
+        if peer_slices >= MAX_CAS_OUTBOUND_PEER_SLICES || peer_bytes.saturating_add(len) > MAX_CAS_OUTBOUND_PEER_BYTES {
+            return false;
+        }
+        self.cas_outbound_bytes = self.cas_outbound_bytes.saturating_add(len);
+        self.cas_outbound_slices.push_back((peer, frame));
+        true
+    }
+
+    fn drop_cas_peer(&mut self, id: PeerId) {
+        self.cas_outbound_slices.retain(|(p, f)| {
+            if *p == id {
+                self.cas_outbound_bytes = self.cas_outbound_bytes.saturating_sub(f.len());
+                false
+            } else {
+                true
+            }
+        });
+        let dropped_cas: Vec<u64> = self.cas_transfers.iter().filter_map(|(&tid, t)| (t.peer == id).then_some(tid)).collect();
+        for tid in dropped_cas {
+            if let Some(t) = self.cas_transfers.remove(&tid) {
+                let _ = t.reply.send(None);
+            }
+        }
+    }
+
+    fn poll_cas_transfers(&mut self, now: Instant) {
+        let mut finish: Vec<(u64, Option<Vec<u8>>)> = Vec::new();
+        let mut retry_frames: Vec<(PeerId, Vec<u8>)> = Vec::new();
+        for (&tid, transfer) in &mut self.cas_transfers {
+            if transfer.reply.is_canceled() {
+                finish.push((tid, None));
+                continue;
+            }
+            if now < transfer.next_check {
+                continue;
+            }
+            match transfer.reassembler.poll_retransmit(now, CAS_STALL_RETRANSMIT) {
+                Some(RetransmitAction::Retry(req)) => {
+                    if let Ok(encoded) = encode_cas_chunk_frame(&req) {
+                        retry_frames.push((transfer.peer, encoded));
+                        transfer.next_check = now + CAS_STALL_RETRANSMIT;
+                    } else {
+                        finish.push((tid, None));
+                    }
+                }
+                Some(RetransmitAction::Fallback(_)) => {
+                    finish.push((tid, None));
+                }
+                None => {
+                    transfer.next_check = now + CAS_STALL_RETRANSMIT;
+                }
+            }
+        }
+        for (peer, frame) in retry_frames {
+            let _ = self.enqueue_cas_outbound(peer, frame);
+        }
+        for (tid, out) in finish {
+            if let Some(t) = self.cas_transfers.remove(&tid) {
+                let _ = t.reply.send(out);
+            }
+        }
+    }
+
+    fn drain_cas_outbound(&mut self) {
+        self.cas_budget_retry = None;
+        let count = self.cas_outbound_slices.len();
+        let mut hit_budget = false;
+        for _ in 0..count {
+            let Some((peer, frame)) = self.cas_outbound_slices.pop_front() else {
+                break;
+            };
+            let len = frame.len();
+            self.cas_outbound_bytes = self.cas_outbound_bytes.saturating_sub(len);
+            let (speaks, snap_full, connected) = match self.peers.get(&peer) {
+                Some(p) => (p.caps.cas_chunks_v1, p.snap_lane_full, p.connected_epoch.is_some()),
+                None => continue,
+            };
+            if !speaks || !connected {
+                continue;
+            }
+            if snap_full {
+                self.cas_outbound_bytes = self.cas_outbound_bytes.saturating_add(len);
+                self.cas_outbound_slices.push_back((peer, frame));
+                continue;
+            }
+            match self.driver.endpoint().send_frame(peer, LANE_SNAPSHOT_BULK, P2pKind::CasChunk, &frame) {
+                Ok(()) => {}
+                Err(TransportRefusal::LaneFull) => {
+                    if let Some(state) = self.peers.get_mut(&peer) {
+                        state.snap_lane_full = true;
+                    }
+                    self.cas_outbound_bytes = self.cas_outbound_bytes.saturating_add(len);
+                    self.cas_outbound_slices.push_back((peer, frame));
+                    continue;
+                }
+                Err(TransportRefusal::Budget) => {
+                    // Budget is transient pacing, NOT a lane-full latch (no `Event::LaneRoom`
+                    // wakes it). Re-queue for a short retry tick and keep draining other peers.
+                    hit_budget = true;
+                    self.cas_outbound_bytes = self.cas_outbound_bytes.saturating_add(len);
+                    self.cas_outbound_slices.push_back((peer, frame));
+                    continue;
+                }
+                Err(_) => {}
+            }
+        }
+        if hit_budget {
+            self.cas_budget_retry = Some(shard_instant() + CAS_BUDGET_RETRY_DELAY);
         }
     }
 
@@ -1598,6 +1870,7 @@ impl P2pDriver {
         self.plane.remove_peer(id);
         self.fence.min_admitted.remove(&id);
         self.outbox.forget_peer(id);
+        self.drop_cas_peer(id);
         self.driver.endpoint().disconnect(now, id);
     }
 
@@ -1783,9 +2056,11 @@ impl P2pDriver {
                 }
             }
             TransportEvent::Closed { peer, epoch, .. } => {
+                let mut closed_active = false;
                 if let Some(state) = self.peers.get_mut(&peer) {
                     state.live_conns.retain(|c| c.quic_epoch != epoch);
                     if state.connected_epoch == Some(epoch) {
+                        closed_active = true;
                         state.connected_epoch = None;
                         state.installed_epoch = None;
                         state.epoch_sent = 0;
@@ -1795,6 +2070,9 @@ impl P2pDriver {
                         self.connected_peers.lock().remove(&state.name);
                         self.plane_ready_peers.lock().remove(&state.name);
                     }
+                }
+                if closed_active {
+                    self.drop_cas_peer(peer);
                 }
             }
             TransportEvent::Unreachable { peer, refusal } => {
@@ -1949,6 +2227,87 @@ impl P2pDriver {
                     return;
                 };
                 self.deliver_convo_raft(from, session, raft);
+            }
+            (LANE_SNAPSHOT_BULK, P2pKind::CasChunk) => {
+                if !self.peers.get(&peer).is_some_and(|p| p.caps.cas_chunks_v1) {
+                    return;
+                }
+                let Ok(frame) = decode_cas_chunk_frame(data) else {
+                    return;
+                };
+                match frame {
+                    CasChunkFrame::Request { transfer_id, digest, want_parts } => {
+                        let Some(provider) = self.cas_provider.lock().clone() else {
+                            if let Ok(encoded) = encode_cas_chunk_frame(&CasChunkFrame::NotFound { transfer_id, digest }) {
+                                let _ = self.enqueue_cas_outbound(peer, encoded);
+                            }
+                            return;
+                        };
+                        // Bound concurrent disk reads and offload `provider(&digest)` + framing
+                        // completely off the `kiln-p2p-net` event loop (AD-2 Blocker #5).
+                        let inflight = Arc::clone(&self.cas_reads_inflight);
+                        if inflight
+                            .try_update(Ordering::AcqRel, Ordering::Acquire, |n| (n < MAX_CAS_CONCURRENT_READS).then_some(n + 1))
+                            .is_err()
+                        {
+                            return;
+                        }
+                        let tx = self.cmd_tx.clone();
+                        let wake = Arc::clone(&self.wake);
+                        crate::rt::spawn(async move {
+                            struct InflightGuard(Arc<std::sync::atomic::AtomicUsize>);
+                            impl Drop for InflightGuard {
+                                fn drop(&mut self) {
+                                    self.0.fetch_sub(1, Ordering::AcqRel);
+                                }
+                            }
+                            let _guard = InflightGuard(inflight);
+                            let frames = crate::rt::blocking(move || -> Vec<Vec<u8>> {
+                                match provider(&digest) {
+                                    Some(bytes) => split_cas_chunk(transfer_id, &digest, &bytes, &want_parts)
+                                        .unwrap_or_default()
+                                        .into_iter()
+                                        .filter_map(|s| encode_cas_chunk_frame(&s).ok())
+                                        .collect(),
+                                    None => encode_cas_chunk_frame(&CasChunkFrame::NotFound { transfer_id, digest }).into_iter().collect(),
+                                }
+                            })
+                            .await
+                            .unwrap_or_default();
+                            if !frames.is_empty() {
+                                let _ = tx.try_send(Cmd::CasChunkReady { peer, frames });
+                                wake.notify();
+                            }
+                        });
+                    }
+                    CasChunkFrame::Slice { transfer_id, .. } | CasChunkFrame::NotFound { transfer_id, .. } => {
+                        let step = self.cas_transfers.get_mut(&transfer_id).and_then(|t| {
+                            // Enforce sender identity so an unrelated peer cannot spoof or reset
+                            // another peer's active CAS chunk transfer (AD-2 Blocker #5).
+                            if t.peer != peer {
+                                return None;
+                            }
+                            let step = t.reassembler.on_frame(frame, now);
+                            if matches!(step, ReassemblyStep::NeedMore) {
+                                t.next_check = now + CAS_STALL_RETRANSMIT;
+                            }
+                            Some(step)
+                        });
+                        match step {
+                            Some(ReassemblyStep::Complete(bytes)) => {
+                                if let Some(t) = self.cas_transfers.remove(&transfer_id) {
+                                    let _ = t.reply.send(Some(bytes));
+                                }
+                            }
+                            Some(ReassemblyStep::Fallback(_)) => {
+                                if let Some(t) = self.cas_transfers.remove(&transfer_id) {
+                                    let _ = t.reply.send(None);
+                                }
+                            }
+                            Some(ReassemblyStep::NeedMore | ReassemblyStep::Ignored) | None => {}
+                        }
+                    }
+                }
             }
             _ => {}
         }
@@ -2688,7 +3047,7 @@ mod tests {
             anyhow::ensure!(quic.has_direct("legacy-b"));
             quic.update_peer_caps(HashMap::from([(
                 "legacy-b".into(),
-                PeerCaps { transport_v1: false, datagram_v1: false, redirect_v1: false },
+                PeerCaps { transport_v1: false, datagram_v1: false, redirect_v1: false, cas_chunks_v1: false },
             )]));
             anyhow::ensure!(!quic.has_direct("legacy-b"));
             anyhow::ensure!(!quic.send_convo_raft("legacy-b", "s1", "node-a", &[1, 2, 3]));
@@ -2857,7 +3216,7 @@ mod tests {
             }]);
             quic_a.update_peer_caps(HashMap::from([(
                 "presend-b".into(),
-                PeerCaps { transport_v1: false, datagram_v1: false, redirect_v1: false },
+                PeerCaps { transport_v1: false, datagram_v1: false, redirect_v1: false, cas_chunks_v1: false },
             )]));
             let res_legacy = quic_a.begin_harness_message("presend-b", "s1", Some(1), "{}".into())?.await;
             anyhow::ensure!(
