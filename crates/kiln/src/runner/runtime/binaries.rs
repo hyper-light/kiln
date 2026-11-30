@@ -82,23 +82,26 @@ pub(crate) fn capture_test_env(env: &BTreeMap<String, String>, wd: &Path) -> BTr
 }
 
 /// Checks captured test environment against the leg's [`kiln_ci::runner::mask::Masker`] (matching
-/// `memo_secret_in`, W24-R05 / AD-2 Blocker #12), returning `Err(var_name)` if ANY captured value
-/// contains a masked secret so plaintext secrets NEVER appear in `tests/{select,record}` payloads.
+/// `memo_secret_in`, W24-R05 / AD-2 Blocker #12) and replaces Kiln's own ephemeral bearer tokens
+/// (`own_tokens: &[(token, placeholder)]`) with stable placeholders (matching `memo_key`) BEFORE
+/// returning so live bearer tokens and user secrets NEVER leak into `tests/{select,record}` payloads
+/// or bust cache keys.
 pub(crate) fn capture_test_env_checked(
     env: &BTreeMap<String, String>,
     wd: &Path,
     masker: &kiln_ci::runner::mask::Masker,
-    own_tokens: &[&str],
+    own_tokens: &[(&str, &str)],
 ) -> Result<BTreeMap<String, String>, String> {
-    let captured = capture_test_env(env, wd);
-    for (k, v) in &captured {
-        let stripped = own_tokens
+    let mut captured = capture_test_env(env, wd);
+    for (k, v) in &mut captured {
+        let redacted = own_tokens
             .iter()
-            .filter(|t| !t.is_empty())
-            .fold(v.clone(), |acc, tok| acc.replace(tok, ""));
-        if masker.mask(&stripped) != stripped {
+            .filter(|(tok, _)| !tok.is_empty())
+            .fold(v.clone(), |acc, (tok, placeholder)| acc.replace(tok, placeholder));
+        if masker.mask(&redacted) != redacted {
             return Err(k.clone());
         }
+        *v = redacted;
     }
     Ok(captured)
 }
@@ -172,14 +175,13 @@ impl Leg {
         })
         .await??;
         let rt = &self.a.runtime;
-        let own_tokens: Vec<&str> = [
-            Some(rt.github_token.as_str()),
-            Some(rt.runtime_token.as_str()),
-            rt.id_token_request_token.as_deref(),
-        ]
-        .into_iter()
-        .flatten()
-        .collect();
+        let mut own_tokens: Vec<(&str, &str)> = vec![
+            (rt.github_token.as_str(), "${github.token}"),
+            (rt.runtime_token.as_str(), "${runtime.token}"),
+        ];
+        if let Some(id_tok) = rt.id_token_request_token.as_deref() {
+            own_tokens.push((id_tok, "${id_token.request_token}"));
+        }
         let masks_before = st.masks_added.len();
         let (context, ledger_allowed) = match capture_test_env_checked(&env, wd, &st.masker, &own_tokens) {
             Ok(safe_env) => (
@@ -317,22 +319,33 @@ mod tests {
         Ok(())
     }
 
-    /// AD-2 Blocker #12: Plaintext secrets registered with the leg's `Masker` MUST NEVER be sent
-    /// to `tests/{select,record}` payloads (W24-R05).
+    /// AD-2 Blocker #12 & Round-2 Blocker #3: Plaintext secrets registered with the leg's `Masker`
+    /// MUST NEVER be sent to `tests/{select,record}` payloads (W24-R05), AND Kiln's own bearer tokens
+    /// (`github_token`, `runtime_token`, `id_token_request_token`) MUST be redacted to stable
+    /// placeholders inside returned `captured` env values (never emitted in plaintext).
     #[test]
     fn ad2_binaries_rejects_plaintext_secrets_in_test_env() -> anyhow::Result<()> {
         let dir = tempfile::tempdir()?;
-        let masker = kiln_ci::runner::mask::Masker::new(&["super-secret-prod-key", "kiln-rt-tok"]);
+        let gh_tok = "ghs_live_github_token_12345";
+        let rt_tok = "kiln-rt-tok";
+        let masker = kiln_ci::runner::mask::Masker::new(&["super-secret-prod-key", gh_tok, rt_tok]);
+        let own_tokens = [(gh_tok, "${github.token}"), (rt_tok, "${runtime.token}")];
+
         let mut safe_env = BTreeMap::new();
         safe_env.insert("RUST_TEST_THREADS".into(), "4".into());
-        safe_env.insert("ACTIONS_RUNTIME_TOKEN".into(), "kiln-rt-tok".into());
-        let ok = capture_test_env_checked(&safe_env, dir.path(), &masker, &["kiln-rt-tok"]).map_err(anyhow::Error::msg)?;
+        safe_env.insert("ACTIONS_RUNTIME_TOKEN".into(), rt_tok.into());
+        safe_env.insert("GH_TOKEN".into(), gh_tok.into());
+        safe_env.insert("CUSTOM_AUTH".into(), format!("Bearer {rt_tok}"));
+        let ok = capture_test_env_checked(&safe_env, dir.path(), &masker, &own_tokens).map_err(anyhow::Error::msg)?;
         assert_eq!(ok.get("RUST_TEST_THREADS").map(String::as_str), Some("4"));
         assert!(!ok.contains_key("ACTIONS_RUNTIME_TOKEN"));
+        assert_eq!(ok.get("GH_TOKEN").map(String::as_str), Some("${github.token}"), "live github_token must be redacted to stable placeholder");
+        assert_eq!(ok.get("CUSTOM_AUTH").map(String::as_str), Some("Bearer ${runtime.token}"), "live runtime_token must be redacted to stable placeholder");
+        assert!(!ok.values().any(|v| v.contains(gh_tok) || v.contains(rt_tok)), "no live bearer token may appear in plaintext");
 
         let mut leaky_env = safe_env;
         leaky_env.insert("STRIPE_API_KEY".into(), "prefix-super-secret-prod-key-suffix".into());
-        let err = capture_test_env_checked(&leaky_env, dir.path(), &masker, &["kiln-rt-tok"]);
+        let err = capture_test_env_checked(&leaky_env, dir.path(), &masker, &own_tokens);
         assert_eq!(err, Err("STRIPE_API_KEY".into()), "secret-bearing env var must block ledger payload emission");
         Ok(())
     }

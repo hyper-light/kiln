@@ -561,11 +561,14 @@ async fn release(hub: &Arc<Hub>, req: Request) -> Result<Response, Fail> {
 #[derive(Default)]
 pub struct Flights {
     table: crate::turn::Baton<Option<flight::Flight>>,
-    waiters: Mutex<HashMap<String, std::sync::Weak<crate::rt::Changed>>>,
+    /// Per-key weak signal + active subscriber count so `FlightSub::drop` removes the exact
+    /// matching entry (`Weak::ptr_eq`) as soon as the last subscriber exits, even if a concurrent
+    /// `notify()` still holds a strong `Arc` outside the mutex (AD-2 Round-2 P3 #7).
+    waiters: Mutex<HashMap<String, (std::sync::Weak<crate::rt::Changed>, usize)>>,
 }
 
 /// RAII subscription to a flight key's [`crate::rt::Changed`] signal; drops the map entry as soon
-/// as the last live waiter exits (even on timeout or cancellation).
+/// as the last live waiter exits (even on timeout, cancellation, or concurrent `notify()`).
 pub struct FlightSub<'a> {
     flights: &'a Flights,
     key: String,
@@ -581,7 +584,18 @@ impl FlightSub<'_> {
 impl Drop for FlightSub<'_> {
     fn drop(&mut self) {
         let mut guard = self.flights.waiters.lock();
-        if guard.get(&self.key).is_some_and(|w| w.strong_count() <= 1) {
+        let mine = Arc::downgrade(&self.sig);
+        let remove = if let Some((w, count)) = guard.get_mut(&self.key) {
+            if std::sync::Weak::ptr_eq(w, &mine) {
+                *count = count.saturating_sub(1);
+                *count == 0
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if remove {
             guard.remove(&self.key);
         }
     }
@@ -591,11 +605,16 @@ impl Flights {
     /// Subscribes to the event-driven [`crate::rt::Changed`] signal for `key`.
     pub fn subscribe(&self, key: &str) -> FlightSub<'_> {
         let mut guard = self.waiters.lock();
-        let sig = guard.get(key).and_then(std::sync::Weak::upgrade).unwrap_or_else(|| {
-            let s = Arc::new(crate::rt::Changed::new());
-            guard.insert(key.to_owned(), Arc::downgrade(&s));
+        let sig = if let Some((w, count)) = guard.get_mut(key)
+            && let Some(s) = w.upgrade()
+        {
+            *count = count.saturating_add(1);
             s
-        });
+        } else {
+            let s = Arc::new(crate::rt::Changed::new());
+            guard.insert(key.to_owned(), (Arc::downgrade(&s), 1));
+            s
+        };
         FlightSub { flights: self, key: key.to_owned(), sig }
     }
 
@@ -603,7 +622,7 @@ impl Flights {
     pub fn notify(&self, key: &str) {
         let sig = {
             let mut guard = self.waiters.lock();
-            match guard.get(key).and_then(std::sync::Weak::upgrade) {
+            match guard.get(key).and_then(|(w, _)| w.upgrade()) {
                 Some(s) => Some(s),
                 None => {
                     guard.remove(key);
@@ -1242,12 +1261,26 @@ pub(crate) mod tests {
             }
             assert_eq!(flights.waiter_count(), 0, "Flights.waiters must prune to 0 after notified waiter drops");
 
-            // Un-notified waiter (e.g. timed out or disconnected) also prunes cleanly to 0 on drop.
+            // Un-notified waiter (e.g. timed out or disconnected) also prunes cleanly to 0 on drop,
+            // EVEN when an external strong `Arc` clone (simulating concurrent `notify()`) is held!
             {
-                let _sub = flights.subscribe("acme/app|never-notified");
+                let sub = flights.subscribe("acme/app|never-notified");
+                let held_by_notify = Arc::clone(&sub.sig);
                 assert_eq!(flights.waiter_count(), 1);
+                drop(sub);
+                assert_eq!(flights.waiter_count(), 0, "entry must prune immediately even while notify() still holds strong Arc");
+                drop(held_by_notify);
             }
-            assert_eq!(flights.waiter_count(), 0, "Flights.waiters must prune to 0 even without notify");
+            // Two concurrent waiters on the same key: dropping one keeps the entry until the second drops.
+            {
+                let sub1 = flights.subscribe("acme/app|shared");
+                let sub2 = flights.subscribe("acme/app|shared");
+                assert_eq!(flights.waiter_count(), 1);
+                drop(sub1);
+                assert_eq!(flights.waiter_count(), 1, "remaining waiter must still be reachable by notify()");
+                drop(sub2);
+                assert_eq!(flights.waiter_count(), 0);
+            }
             Ok(())
         })
     }

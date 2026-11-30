@@ -454,17 +454,17 @@ pub fn clone_file_cow(from: &Path, to: &Path) -> std::io::Result<()> {
     let src = File::open(from)?;
     let src_meta = src.metadata()?;
     let len = src_meta.len();
-    let dst = std::fs::OpenOptions::new().create_new(true).write(true).open(to)?;
+    let dst = std::fs::OpenOptions::new().create_new(true).read(true).write(true).open(to)?;
     let fail = |dst: File, err: std::io::Error| -> std::io::Result<()> {
         drop(dst);
         let _ = std::fs::remove_file(to);
         Err(err)
     };
     if len == 0 {
-        let _ = dst.set_permissions(src_meta.permissions());
         if let Ok(mtime) = src_meta.modified() {
             let _ = dst.set_modified(mtime);
         }
+        let _ = dst.set_permissions(src_meta.permissions());
         return Ok(());
     }
 
@@ -583,10 +583,10 @@ pub fn clone_file_cow(from: &Path, to: &Path) -> std::io::Result<()> {
     {
         return fail(dst, e);
     }
-    let _ = dst.set_permissions(src_meta.permissions());
     if let Ok(mtime) = src_meta.modified() {
         let _ = dst.set_modified(mtime);
     }
+    let _ = dst.set_permissions(src_meta.permissions());
     Ok(())
 }
 
@@ -1583,10 +1583,23 @@ impl CowVolumeManager {
 
         // Reload persisted `state.json` snapshots across restarts so committed heads,
         // `AppendUnion` entry digests, and monotonic generation numbers survive restarts (AD-2 Blocker #9).
+        // Also restore missing `live/` from `.trash/old-*` under `.lock` BEFORE reading `state.json`
+        // so a power-loss mid-`CasLww` rename recovers cleanly on startup without resetting gen to 1.
         for key_dir in std::fs::read_dir(&root).into_iter().flatten().flatten() {
             for dom_dir in std::fs::read_dir(key_dir.path()).into_iter().flatten().flatten() {
                 let vol_dir = dom_dir.path();
-                if !vol_dir.join("live").is_dir() {
+                if !vol_dir.is_dir() {
+                    continue;
+                }
+                let Ok(_vol_lock) = lock_file(&vol_dir.join(".lock")) else { continue };
+                let live = vol_dir.join("live");
+                let trash_dir = vol_dir.join(".trash");
+                if !live.exists()
+                    && let Some(old) = std::fs::read_dir(&trash_dir).into_iter().flatten().flatten().next()
+                {
+                    let _ = std::fs::rename(old.path(), &live);
+                }
+                if !live.is_dir() {
                     continue;
                 }
                 let Ok(raw) = std::fs::read(vol_dir.join("state.json")) else { continue };
@@ -1926,7 +1939,7 @@ impl CowVolumeManager {
                         continue;
                     }
                     let lock_path = tx_root.join(format!("{name}.lock"));
-                    if let Ok(f) = File::open(&lock_path) {
+                    if let Ok(f) = std::fs::OpenOptions::new().read(true).write(true).open(&lock_path) {
                         match f.try_lock() {
                             Ok(()) => {
                                 let _ = f.unlock();
@@ -2673,6 +2686,20 @@ mod tests {
         drop(active_tx);
         assert!(!active_dir.exists(), "dropped unsettled tx work_dir removed");
         assert!(!mgr2.is_chunk_pinned(&chunk_d, 5_200), "Drop of unsettled DiskCowTx must release CowStore chunk leases");
+
+        // Crash mid-CasLww rename (`live/` moved into `.trash/old-*`) -> fresh `CowVolumeManager::new()`
+        // MUST recover `live/` BEFORE reading `state.json`, preserving gen 3 and all committed files!
+        let vol = mgr2.volume_dir(&key, &main);
+        let trash_dir = vol.join(".trash");
+        std::fs::create_dir_all(&trash_dir)?;
+        std::fs::rename(vol.join("live"), trash_dir.join("old-mid-rename"))?;
+        assert!(!vol.join("live").exists());
+        drop(mgr2);
+
+        let mgr3 = CowVolumeManager::new(dir.path(), PrefetchPolicy::default());
+        let recovered = mgr3.head(&key, &main).ok_or_else(|| anyhow::anyhow!("mid-rename crash must reload state.json"))?;
+        assert_eq!(recovered.generation, 3, "recovered generation must remain 3");
+        assert_eq!(std::fs::read(mgr3.live_dir(&key, &main).join("crate-c.bin"))?, b"immutable-c");
         Ok(())
     }
 }

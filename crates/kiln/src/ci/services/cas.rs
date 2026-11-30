@@ -174,10 +174,10 @@ fn first_stripe() -> &'static crate::turn::Gate {
 }
 
 /// An upload under way, so a collection leaves its object alone; gone with it.
-struct Uploading(String);
+pub(crate) struct Uploading(String);
 
 impl Uploading {
-    fn start(digest: &str) -> Self {
+    pub(crate) fn start(digest: &str) -> Self {
         let mut map = GUARD.uploading.lock();
         *map.entry(digest.to_owned()).or_insert(0) += 1;
         Self(digest.to_owned())
@@ -617,6 +617,17 @@ pub async fn has_chunk_on(blobs: &dyn Blobs, local: Option<&Arc<crate::blobs::lo
     }
 }
 
+/// Whether chunk `digest` exists in `blobs` (or in `local` legacy chunk storage), serialized
+/// under `stripe(digest)` so any in-flight [`collect_on`] delete for `digest` completes before
+/// existence is checked (AD-2 Round-2 Blocker #4).
+pub async fn has_chunk_synced_on(blobs: &dyn Blobs, local: Option<&Arc<crate::blobs::local::LocalBlobs>>, digest: &str) -> anyhow::Result<bool> {
+    if !is_digest(digest) {
+        return Ok(false);
+    }
+    let _held = stripe(digest).turn().await;
+    has_chunk_on(blobs, local, digest).await
+}
+
 /// Multi-backend chunk existence check on `hub`.
 pub async fn has_chunk_blob(hub: &Hub, digest: &str) -> anyhow::Result<bool> {
     has_chunk_on(hub.blobs.blobs.as_ref(), chunked(hub), digest).await
@@ -881,10 +892,10 @@ pub async fn collect_on(store: &crate::store::Store, blobs: &dyn Blobs, now_s: i
     }
 
     // Sweep orphaned `cas-chunks/` blobs (e.g., from aborted uploads or deleted manifests) past GRACE,
-    // serialized under `stripe(digest)` against concurrent `put_chunk`/`commit`, then prune their
-    // ownership/size rows from `ci_cache_chunks` and `cas_chunks`.
+    // serialized under `stripe(digest)` across BOTH `blobs.delete` AND SQLite row pruning so a
+    // concurrent `put_chunk` cannot re-upload `digest` between blob delete and SQLite prune
+    // (AD-2 Round-2 Blocker #4).
     let chunk_blobs = list_all(blobs, "cas-chunks/").await?;
-    let mut swept_chunks: Vec<String> = Vec::new();
     for listed in chunk_blobs {
         let Some(digest) = listed.key.strip_prefix("cas-chunks/") else { continue };
         if live_chunks.contains(digest) || listed.modified_ms >= cutoff_ms {
@@ -900,9 +911,21 @@ pub async fn collect_on(store: &crate::store::Store, blobs: &dyn Blobs, now_s: i
         match blobs.delete(&listed.key).await {
             Ok(()) => {
                 GUARD.touched_ms.lock().remove(digest);
+                let d = digest.to_owned();
+                if let Err(e) = store
+                    .call(move |c| {
+                        let tx = crate::store::tx(c)?;
+                        tx.execute("DELETE FROM ci_cache_chunks WHERE digest = ?1", [&d])?;
+                        tx.execute("DELETE FROM cas_chunks WHERE digest = ?1", [&d])?;
+                        tx.commit()?;
+                        Ok(())
+                    })
+                    .await
+                {
+                    tracing::warn!(target: "kiln.blobs", event = "collect", chunk = %digest, error = %format!("{e:#}"), "orphaned cas-chunk SQLite rows couldn't be pruned");
+                }
                 out.objects = out.objects.saturating_add(1);
                 out.bytes = out.bytes.saturating_add(listed.size);
-                swept_chunks.push(digest.to_owned());
             }
             Err(e) => {
                 tracing::warn!(target: "kiln.blobs", event = "collect", chunk = %digest, error = %e, "orphaned cas-chunk couldn't be deleted");
@@ -911,19 +934,6 @@ pub async fn collect_on(store: &crate::store::Store, blobs: &dyn Blobs, now_s: i
     }
     if GUARD.touched_ms.lock().len() > COLLECT_MAX {
         GUARD.touched_ms.lock().retain(|_, t| *t >= cutoff_ms);
-    }
-    if !swept_chunks.is_empty() {
-        store
-            .call(move |c| {
-                let tx = crate::store::tx(c)?;
-                for d in &swept_chunks {
-                    tx.execute("DELETE FROM ci_cache_chunks WHERE digest = ?1", [d])?;
-                    tx.execute("DELETE FROM cas_chunks WHERE digest = ?1", [d])?;
-                }
-                tx.commit()?;
-                Ok(())
-            })
-            .await?;
     }
 
     if out.objects > 0 {

@@ -349,6 +349,10 @@ async fn put_chunk_core(be: &Backend<'_>, claims: &Claims, digest: &str, data: V
     }
     let len = u64::try_from(data.len()).unwrap_or(u64::MAX);
     let chunk_size = i64::try_from(data.len()).unwrap_or(i64::MAX);
+    // Hold `Uploading` across BOTH `put_chunk_checked_on` AND the SQLite ownership/size INSERT so
+    // `cas::collect_on` cannot delete the freshly stored chunk or prune its SQLite rows mid-request
+    // (AD-2 Round-2 Blocker #4).
+    let _uploading = cas::is_digest(digest).then(|| cas::Uploading::start(digest));
     if let Err(e) = cas::put_chunk_checked_on(be.blobs, be.local, digest, data, Some(crate::util::now_ms())).await {
         return match e {
             cas::PutChunkError::BadRequest(msg) => Ok(Err((StatusCode::BAD_REQUEST, msg))),
@@ -514,9 +518,10 @@ async fn commit_core(be: &Backend<'_>, claims: &Claims, headers: &HeaderMap, sco
     // put_manifest_on -> INSERT ci_caches` so concurrent GC cannot race with commit (AD-2 Blocker #3).
     let _uploading_pin = cas::pin_uploading_chunks(&unique_digests, crate::util::now_ms());
 
-    // Confirm every repo-owned chunk still exists in `Blobs` (not evicted).
+    // Confirm every repo-owned chunk still exists in `Blobs` (not evicted), serialized under
+    // `stripe(d)` so any in-flight `cas::collect_on` deletion finishes before `head` runs.
     for d in &unique_digests {
-        if !cas::has_chunk_on(be.blobs, be.local, d).await.map_err(internal)? {
+        if !cas::has_chunk_synced_on(be.blobs, be.local, d).await.map_err(internal)? {
             return Ok(Err((StatusCode::BAD_REQUEST, format!("chunk {d} isn't stored: upload it first"))));
         }
     }
@@ -836,6 +841,98 @@ mod tests {
                 .map_err(|(s, m)| anyhow::anyhow!("{s}: {m}"))?;
             assert_eq!(got1, c1);
             assert_eq!(got2, c2);
+            Ok(())
+        })
+    }
+
+    /// AD-2 Round-2 Blocker #4: Concurrent `cas::collect_on` vs `put_chunk_core` and `commit_core`
+    /// (`has_chunk_synced_on`) serialize per-digest under `stripe(digest)` across BOTH blob deletion
+    /// and SQLite pruning so a concurrent re-upload never has its SQLite ownership/size rows wiped
+    /// out and a commit racing with eviction never commits a dangling manifest.
+    #[test]
+    fn ad2_concurrent_put_chunk_commit_and_collect_preserve_consistency() -> anyhow::Result<()> {
+        crate::rt::block_on(async {
+            let (store, blobs, repo_a, _) = setup_store_with_repos().await?;
+            let be = Backend { store: &store, blobs: blobs.as_ref(), local: None, max_entry_gb: 10 };
+
+            // 1. Seed a stale orphan chunk (SimClock modified_ms = 10_000, far older than current
+            //    GRACE), then race real-time `collect_on` against a concurrent `put_chunk_core`
+            //    re-upload across multiple rounds.
+            for i in 0u8..8 {
+                let data = format!("concurrent-gc-chunk-{i}").into_bytes();
+                let digest = crate::util::sha256_hex(&data);
+                cas::put_chunk_on(blobs.as_ref(), None, &digest, data.clone()).await?;
+                let (repo, d_seed, sz_seed) = (repo_a.repo.clone(), digest.clone(), i64::try_from(data.len()).unwrap_or(i64::MAX));
+                store
+                    .call(move |c| {
+                        c.execute("INSERT OR IGNORE INTO ci_cache_chunks (repo_id, digest) VALUES (?1, ?2)", params![repo, d_seed])?;
+                        c.execute("INSERT OR REPLACE INTO cas_chunks (digest, size) VALUES (?1, ?2)", params![d_seed, sz_seed])?;
+                        Ok(())
+                    })
+                    .await?;
+
+                let now_s = crate::util::now_unix();
+                let now_ms = crate::util::now_ms();
+                let (collect_res, put_res) = futures::future::join(
+                    cas::collect_on(&store, blobs.as_ref(), now_s, now_ms, cas::GRACE),
+                    put_chunk_core(&be, &repo_a, &digest, data.clone()),
+                )
+                .await;
+                collect_res?;
+                put_res
+                    .map_err(|(_, m)| anyhow::anyhow!(m))?
+                    .map_err(|(s, m)| anyhow::anyhow!("{s}: {m}"))?;
+
+                // Regardless of ordering (collect-before-put or put-before-collect), `put_chunk_core`
+                // succeeded at `now_ms`, so BOTH the blob AND its SQLite ownership/size rows MUST
+                // survive and `commit_core` (using `has_chunk_synced_on`) MUST succeed cleanly!
+                assert!(cas::has_chunk_synced_on(blobs.as_ref(), None, &digest).await?, "blob must exist after concurrent put_chunk");
+                let pairs = vec![(digest.clone(), data.len() as u64)];
+                let commit = Commit {
+                    key: format!("race-key-{i}"),
+                    version: "v1".into(),
+                    scope: REPO_SCOPE.into(),
+                    format: Some(cas::MANIFEST_FORMAT_V2.into()),
+                    object: ObjectIn { digest: cas::manifest_digest(&pairs), size: data.len() as u64, chunks: pairs },
+                };
+                let done = commit_core(&be, &repo_a, &v2_headers(), REPO_SCOPE.into(), &commit)
+                    .await
+                    .map_err(|(_, m)| anyhow::anyhow!(m))?
+                    .map_err(|(s, m)| anyhow::anyhow!("{s}: {m}"))?;
+                assert_eq!(done.format, cas::MANIFEST_FORMAT_V2);
+            }
+
+            // 2. Race `collect_on` past grace against `commit_core` directly: either `commit_core`
+            //    pins and commits (chunk remains stored), OR `collect_on` evicts and `commit_core`
+            //    rejects with 400 — NEVER a committed manifest pointing to a deleted chunk!
+            for i in 0u8..8 {
+                let data = format!("race-commit-gc-{i}").into_bytes();
+                let digest = crate::util::sha256_hex(&data);
+                put_chunk_core(&be, &repo_a, &digest, data.clone())
+                    .await
+                    .map_err(|(_, m)| anyhow::anyhow!(m))?
+                    .map_err(|(s, m)| anyhow::anyhow!("{s}: {m}"))?;
+                let pairs = vec![(digest.clone(), data.len() as u64)];
+                let commit = Commit {
+                    key: format!("commit-race-key-{i}"),
+                    version: "v1".into(),
+                    scope: REPO_SCOPE.into(),
+                    format: Some(cas::MANIFEST_FORMAT_V2.into()),
+                    object: ObjectIn { digest: cas::manifest_digest(&pairs), size: data.len() as u64, chunks: pairs },
+                };
+                let far_future_s = crate::util::now_unix() + 40_000;
+                let far_future_ms = crate::util::now_ms() + 40_000_000;
+                let (collect_res, commit_res) = futures::future::join(
+                    cas::collect_on(&store, blobs.as_ref(), far_future_s, far_future_ms, cas::GRACE),
+                    commit_core(&be, &repo_a, &v2_headers(), REPO_SCOPE.into(), &commit),
+                )
+                .await;
+                collect_res?;
+                match commit_res.map_err(|(_, m)| anyhow::anyhow!(m))? {
+                    Ok(_) => assert!(cas::has_chunk_synced_on(blobs.as_ref(), None, &digest).await?, "committed manifest must never point to a deleted chunk"),
+                    Err((status, _)) => assert_eq!(status, StatusCode::BAD_REQUEST, "evicted chunk must fail commit cleanly with 400"),
+                }
+            }
             Ok(())
         })
     }

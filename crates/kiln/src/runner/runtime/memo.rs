@@ -18,6 +18,8 @@ use std::pin::Pin;
 use std::process::Command;
 use std::time::{Duration, Instant};
 
+use futures::FutureExt as _;
+use kiln_ci::runner::envfiles::{self, PrependPath};
 use kiln_ci::wf::ir::Step;
 use kiln_ci::wire::Conclusion;
 use kiln_ci::work::key::{self, PathSet, Platform, Read, Unit};
@@ -36,6 +38,8 @@ const WHOLE: u64 = 8 << 20;
 const AT_ONCE: usize = 4;
 /// Digests one `missing` asks about (the server takes up to 200,000).
 const ASK_AT_ONCE: usize = 100_000;
+/// Upper bound on how long a sampled background 2% audit re-execution may run (AD-2 Round-2 Blocker #2).
+const AUDIT_MAX_TIMEOUT: Duration = Duration::from_secs(300);
 
 /// A request under way, boxed so a batch of them is [`Send`].
 type Call<'a> = Pin<Box<dyn Future<Output = anyhow::Result<()>> + Send + 'a>>;
@@ -129,7 +133,7 @@ struct Pending {
     outputs: Vec<String>,
 }
 
-/// Sampled 2% stochastic background audit job triggered on a cache hit (AD-2 Blocker #7).
+/// Sampled 2% stochastic background audit job triggered on a cache hit (AD-2 Round-2 Blocker #2).
 struct AuditJob {
     unit: Unit,
     reads: PathSet,
@@ -137,8 +141,53 @@ struct AuditJob {
     script: String,
     shell: Option<String>,
     wd_rel: PathBuf,
+    /// Full step execution environment (merged with `env_vars`, `gh_env`, `leg_path`, `KILN_LEG`)
+    /// before `GITHUB_WORKSPACE`, `RUNNER_TEMP`, and command-file paths are pointed at `_audit/<id>`.
     env: BTreeMap<String, String>,
+    /// Leg's `st.env` prior to this step (for exact `memo_keep` env-diff parity).
+    base_env: BTreeMap<String, String>,
+    /// Leg's `st.path` prior to this step (for exact `memo_keep` `PrependPath` diff parity).
+    base_path: PrependPath,
+    /// Original leg temp dir so `TMPDIR`/`TEMP`/`TMP` matching it redirect to `_audit/<id>/tmp`.
+    orig_temp: PathBuf,
     outputs: Vec<String>,
+    /// Bounded timeout for the audit subprocess (capped to `AUDIT_MAX_TIMEOUT` and step/job deadline).
+    timeout: Duration,
+}
+
+/// RAII cleanup guard ensuring `<work_dir>/_audit/<id>` is unconditionally removed on completion,
+/// error, cancellation, timeout, or task drop (AD-2 Round-2 Blocker #2).
+struct AuditDirGuard {
+    dir: Option<PathBuf>,
+}
+
+impl AuditDirGuard {
+    fn new(dir: PathBuf) -> Self {
+        Self { dir: Some(dir) }
+    }
+
+    async fn cleanup(mut self) {
+        if let Some(dir) = self.dir.take() {
+            let _ = crate::rt::blocking(move || crate::runner::workspaces::remove(&dir)).await;
+        }
+    }
+}
+
+impl Drop for AuditDirGuard {
+    fn drop(&mut self) {
+        if let Some(dir) = self.dir.take() {
+            crate::runner::workspaces::remove(&dir);
+        }
+    }
+}
+
+/// Synchronously O(1) CoW-snapshotted audit workspace ready for async background execution.
+struct StagedAudit {
+    guard: AuditDirGuard,
+    clone_ws: PathBuf,
+    audit_tmp: PathBuf,
+    audit_cmd: PathBuf,
+    job: AuditJob,
 }
 
 /// What a step is to do, looked up.
@@ -304,16 +353,35 @@ impl Leg {
                                             let pin = st.memo.pin_id.get_or_insert_with(|| format!("memo-leg-{}", self.a.job_id)).clone();
                                             crate::runner::cache::pin_leg_chunks(&pin, std::slice::from_ref(&tree.hash));
                                         }
+                                        let is_host = st.containers.as_ref().is_none_or(|c| c.job.is_none())
+                                            && matches!(self.a.executor.kind.as_str(), "" | "host")
+                                            && step.kiln.tests.is_none()
+                                            && step.uses.is_none();
                                         let audit_job = if audit_sample && !throwaway_clone {
-                                            script.map(|sc| AuditJob {
-                                                unit: unit.clone(),
-                                                reads: reads.clone(),
-                                                step: idx,
-                                                script: sc.to_owned(),
-                                                shell: shell.map(str::to_owned),
-                                                wd_rel: wd.strip_prefix(&st.layout.workspace).map(Path::to_path_buf).unwrap_or_default(),
-                                                env: env.clone(),
-                                                outputs: m.outputs.clone(),
+                                            script.and_then(|sc| {
+                                                let wd_rel = audit_step_eligible(is_host, st.memo.pending.is_empty(), &st.layout.workspace, wd, sc, env)?;
+                                                let mut audit_env = env.clone();
+                                                for (k, v) in self.env_vars(st) {
+                                                    audit_env.entry(k).or_insert(v);
+                                                }
+                                                super::gh_env(&mut audit_env, &self.a.runtime.github_token, &self.a.runtime.facade_url);
+                                                audit_env.insert("KILN_LEG".into(), self.a.job_id.clone());
+                                                audit_env.insert("PATH".into(), super::leg_path(st, audit_env.get("PATH").map(String::as_str)));
+                                                let timeout = wait_until.saturating_duration_since(Instant::now()).min(AUDIT_MAX_TIMEOUT).max(Duration::from_secs(1));
+                                                Some(AuditJob {
+                                                    unit: unit.clone(),
+                                                    reads: reads.clone(),
+                                                    step: idx,
+                                                    script: sc.to_owned(),
+                                                    shell: shell.map(str::to_owned),
+                                                    wd_rel,
+                                                    env: audit_env,
+                                                    base_env: st.env.clone(),
+                                                    base_path: st.path.clone(),
+                                                    orig_temp: st.layout.temp.clone(),
+                                                    outputs: m.outputs.clone(),
+                                                    timeout,
+                                                })
                                             })
                                         } else {
                                             None
@@ -520,7 +588,12 @@ impl Leg {
             self.annotate(idx, "warning", w).await;
         }
         if let Some(job) = audit_job {
-            self.spawn_background_audit(&st.layout.workspace, job);
+            // Snapshot the workspace synchronously via O(1) same-volume CoW BEFORE returning so
+            // later steps in this leg cannot mutate the workspace before the audit begins
+            // (AD-2 Round-2 Blocker #2). Skips cleanly on non-CoW or cross-volume layouts.
+            if let Some(staged) = self.stage_audit_clone(&st.layout.workspace, job).await {
+                self.spawn_background_audit(staged);
+            }
         }
         for (k, v) in &replay.env {
             st.env.insert(k.clone(), v.clone());
@@ -534,6 +607,10 @@ impl Leg {
         let from = format!("run #{} ({})", source.get("number").and_then(Value::as_i64).unwrap_or_default(), text("run"));
         if let Some(tree) = &replay.files {
             st.memo.pending.push_back(Pending { tree: tree.clone(), from: from.clone(), outputs: m.outputs.clone() });
+        } else {
+            // Empty-output memo hits record empty snapshots so a later non-memo step creating files
+            // under `m.outputs` invalidates downstream strong keys instead of staying excluded (P3 #8).
+            record_output_snapshots(&mut st.memo.output_digests, &m.outputs, &[]);
         }
         st.memo.upstream.insert(format!("step.{idx}"), replay.digest());
         st.memo.earlier.push(memo::Earlier { key: weak, outputs: m.outputs.clone(), digest: replay.digest() });
@@ -721,23 +798,39 @@ impl Leg {
         Ok(())
     }
 
-    /// Spawns a non-blocking 2% stochastic background verification re-execution in a throwaway CoW
-    /// clone of `ws` and posts its observed `Replay` to `POST /_kiln/work/v1/audit` (AD-2 Blocker #7).
-    fn spawn_background_audit(&self, ws: &Path, job: AuditJob) {
+    /// Synchronously performs an O(1) same-volume CoW snapshot of `ws` into
+    /// `<work_dir>/_audit/<id>/ws` before `memo_replay` returns (AD-2 Round-2 Blocker #2).
+    async fn stage_audit_clone(&self, ws: &Path, job: AuditJob) -> Option<StagedAudit> {
+        let work_dir = self.work_dir.clone();
         let ws = ws.to_path_buf();
+        crate::rt::blocking(move || stage_audit_clone_in(&work_dir, &ws, job, true)).await.ok().flatten()
+    }
+
+    /// Spawns a non-blocking 2% stochastic background verification re-execution against the already
+    /// O(1) CoW-snapshotted `staged` clone, racing against `self.cancel`/`self.kill` and bounded
+    /// timeout with process-group termination and unconditional `_audit/<id>` RAII cleanup
+    /// (AD-2 Round-2 Blocker #2).
+    fn spawn_background_audit(&self, staged: StagedAudit) {
         let http = std::sync::Arc::clone(&self.http);
         let url = self.work_url("audit");
         let token = self.a.runtime.runtime_token.clone();
+        let cancel = self.cancel.clone();
+        let kill = self.kill.clone();
         crate::rt::spawn(async move {
             let started = Instant::now();
-            let step = job.step;
-            let unit = job.unit.clone();
-            let reads = job.reads.clone();
-            let res = crate::rt::blocking(move || execute_audit_reexec_in_clone(&ws, &job)).await;
-            let Ok(Ok(replay)) = res else {
-                tracing::debug!(step, "background stochastic audit re-execution did not complete");
+            let step = staged.job.step;
+            let unit = staged.job.unit.clone();
+            let reads = staged.job.reads.clone();
+            let outcome = execute_staged_audit(&staged, &cancel, &kill).await;
+            let StagedAudit { guard, .. } = staged;
+            guard.cleanup().await;
+            let Ok(Some(replay)) = outcome else {
+                tracing::debug!(step, "background stochastic audit re-execution skipped or cancelled");
                 return;
             };
+            if cancel.is_cancelled() || kill.is_cancelled() {
+                return;
+            }
             let ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
             let body = json!({
                 "unit": unit,
@@ -942,65 +1035,240 @@ fn parse_lookup_hit_meta(v: &Value) -> (Option<String>, bool, bool) {
     (warning, audit_sample, throwaway_clone)
 }
 
-/// Runs a sampled stochastic audit step inside a throwaway CoW clone of `ws` (never mutating the
-/// live workspace), returning the observed [`Replay`] to submit to `POST /_kiln/work/v1/audit`.
-fn execute_audit_reexec_in_clone(ws: &Path, job: &AuditJob) -> anyhow::Result<Replay> {
-    let tmp = tempfile::tempdir()?;
-    let clone_ws = tmp.path().join("ws");
-    crate::runner::warm::clone_tree_or_copy(ws, &clone_ws)?;
-    let gh_output = tmp.path().join("github_output");
-    let gh_env = tmp.path().join("github_env");
-    std::fs::write(&gh_output, "")?;
-    std::fs::write(&gh_env, "")?;
-    let wd = if job.wd_rel.as_os_str().is_empty() { clone_ws.clone() } else { clone_ws.join(&job.wd_rel) };
+/// Returns whether a sampled hit is eligible for background CoW audit re-execution: host step,
+/// no unmaterialized pending files, working directory inside `ws`, and neither `script` nor
+/// non-`GITHUB_WORKSPACE` step env hardcodes the raw live `ws` path (AD-2 Round-2 Blocker #2).
+fn audit_step_eligible(
+    is_host: bool,
+    pending_empty: bool,
+    ws: &Path,
+    wd: &Path,
+    script: &str,
+    env: &BTreeMap<String, String>,
+) -> Option<PathBuf> {
+    if !is_host || !pending_empty {
+        return None;
+    }
+    let wd_rel = wd.strip_prefix(ws).ok()?.to_path_buf();
+    let ws_str = ws.to_string_lossy();
+    if ws_str.is_empty() || script.contains(ws_str.as_ref()) {
+        return None;
+    }
+    if env.iter().any(|(k, v)| k != "GITHUB_WORKSPACE" && v.contains(ws_str.as_ref())) {
+        return None;
+    }
+    Some(wd_rel)
+}
 
-    let mut cmd = if cfg!(windows) {
-        let mut c = Command::new("cmd");
-        c.args(["/C", &job.script]);
-        c
+/// Stages an isolated audit workspace under `<work_dir>/_audit/<id>` on the SAME volume as
+/// `work_dir` (NEVER `/tmp`). When `require_cow` is true (production), checks `warm::clones` and
+/// uses strictly O(1) `warm::clone_tree` so non-CoW or cross-mount layouts skip cleanly instead of
+/// copying multi-GiB trees.
+fn stage_audit_clone_in(work_dir: &Path, ws: &Path, job: AuditJob, require_cow: bool) -> Option<StagedAudit> {
+    let audit_root = work_dir.join("_audit");
+    std::fs::create_dir_all(&audit_root).ok()?;
+    if require_cow && crate::runner::warm::clones(&audit_root) != kiln_ci::work::slots::Clones::Cow {
+        return None;
+    }
+    let audit_dir = audit_root.join(crate::util::new_id());
+    let guard = AuditDirGuard::new(audit_dir.clone());
+    let clone_ws = audit_dir.join("ws");
+    let audit_tmp = audit_dir.join("tmp");
+    let audit_cmd = audit_dir.join("cmd");
+    std::fs::create_dir_all(&audit_tmp).ok()?;
+    std::fs::create_dir_all(&audit_cmd).ok()?;
+    let cloned = if require_cow {
+        crate::runner::warm::clone_tree(ws, &clone_ws).map(|_| ())
     } else {
-        let sh = job.shell.as_deref().unwrap_or("sh");
-        let prog = if sh == "bash" { "bash" } else { "sh" };
-        let mut c = Command::new(prog);
-        c.args(["-e", "-c", &job.script]);
-        c
+        crate::runner::warm::clone_tree_or_copy(ws, &clone_ws).map(|_| ())
     };
-    cmd.current_dir(&wd)
-        .envs(&job.env)
-        .env("GITHUB_OUTPUT", &gh_output)
-        .env("GITHUB_ENV", &gh_env);
-    let out = cmd.output()?;
-    anyhow::ensure!(out.status.success(), "audit re-execution exited {:?}", out.status.code());
+    if cloned.is_err() {
+        drop(guard);
+        return None;
+    }
+    Some(StagedAudit { guard, clone_ws, audit_tmp, audit_cmd, job })
+}
 
-    let mut outputs = BTreeMap::new();
-    for line in std::fs::read_to_string(&gh_output).unwrap_or_default().lines() {
-        if let Some((k, v)) = line.split_once('=')
-            && !k.is_empty()
-        {
-            outputs.insert(k.to_owned(), v.to_owned());
-        }
-    }
-    let mut env = BTreeMap::new();
-    for line in std::fs::read_to_string(&gh_env).unwrap_or_default().lines() {
-        if let Some((k, v)) = line.split_once('=')
-            && !k.is_empty()
-        {
-            env.insert(k.to_owned(), v.to_owned());
-        }
-    }
-    let files = if job.outputs.is_empty() {
-        None
+/// Executes a synchronously CoW-snapshotted [`StagedAudit`] asynchronously via
+/// [`crate::proc::spawn_group_at`] with exact `runner/runtime.rs` shell, env, and command-file
+/// (`GITHUB_OUTPUT`, `KILN_OUTPUT`, `GITHUB_ENV`, `KILN_RUN_ENV`, `GITHUB_PATH`, `KILN_OUTPUT_JSON`)
+/// parity, bounded by `job.timeout` and raced against `cancel`/`kill`. Returns `Ok(None)` when
+/// cancelled, killed, timed out, or non-zero exit so transient aborts NEVER cause false quarantine.
+async fn execute_staged_audit(
+    staged: &StagedAudit,
+    cancel: &crate::rt::Shutdown,
+    kill: &crate::rt::Shutdown,
+) -> anyhow::Result<Option<Replay>> {
+    let job = &staged.job;
+    let id = crate::util::new_id();
+    let (ext, body) = super::script_file(job.shell.as_deref(), &job.script);
+    let script_path = staged.audit_tmp.join(format!("audit-{id}{ext}"));
+    let files: Vec<(&str, PathBuf)> = ["GITHUB_ENV", "GITHUB_OUTPUT", "GITHUB_PATH", "GITHUB_STATE", "GITHUB_STEP_SUMMARY", "KILN_OUTPUT_JSON", "KILN_RUN_ENV", "KILN_METRICS"]
+        .iter()
+        .map(|k| (*k, staged.audit_cmd.join(format!("{}_{id}", k.to_ascii_lowercase()))))
+        .collect();
+    let wd = if job.wd_rel.as_os_str().is_empty() {
+        staged.clone_ws.clone()
     } else {
-        let (entries, _) = walk(&clone_ws, &job.outputs)?;
-        if entries.is_empty() {
+        staged.clone_ws.join(&job.wd_rel)
+    };
+
+    {
+        let script_f = script_path.clone();
+        let file_paths: Vec<PathBuf> = files.iter().map(|(_, p)| p.clone()).collect();
+        let wd_mk = wd.clone();
+        crate::rt::blocking(move || -> std::io::Result<()> {
+            std::fs::write(&script_f, body)?;
+            for p in file_paths {
+                std::fs::write(p, b"")?;
+            }
+            std::fs::create_dir_all(wd_mk)
+        })
+        .await??;
+    }
+
+    let mut env = job.env.clone();
+    env.insert("GITHUB_WORKSPACE".into(), staged.clone_ws.to_string_lossy().into_owned());
+    let audit_tmp_str = staged.audit_tmp.to_string_lossy().into_owned();
+    env.insert("RUNNER_TEMP".into(), audit_tmp_str.clone());
+    let orig_temp_str = job.orig_temp.to_string_lossy();
+    if !orig_temp_str.is_empty() {
+        for k in ["TMPDIR", "TEMP", "TMP"] {
+            if env.get(k).is_some_and(|v| v == orig_temp_str.as_ref()) {
+                env.insert(k.to_owned(), audit_tmp_str.clone());
+            }
+        }
+    }
+    for (k, p) in &files {
+        env.insert((*k).to_owned(), p.to_string_lossy().into_owned());
+    }
+    if let Some((_, p)) = files.iter().find(|(k, _)| *k == "GITHUB_OUTPUT") {
+        env.insert("KILN_OUTPUT".into(), p.to_string_lossy().into_owned());
+    }
+
+    let (prog, args) = super::shell_command(job.shell.as_deref(), &script_path).map_err(anyhow::Error::msg)?;
+    let mut cmd = super::shell_program(&prog, &args, job.shell.as_deref());
+    cmd.current_dir(&wd).envs(&env);
+
+    let home = crate::rt::shard_index();
+    let mut running = crate::rt::blocking(move || crate::proc::spawn_group_at(cmd, home)).await??;
+    let deadline = Instant::now() + job.timeout;
+    let mut output_done = false;
+    let mut exit_code: Option<Option<i32>> = None;
+    loop {
+        if exit_code.is_some() && output_done {
+            break;
+        }
+        if exit_code.is_some() {
+            match crate::rt::timeout(Duration::from_secs(2), running.output.recv()).await {
+                Ok(Ok(_)) => continue,
+                Ok(Err(_)) | Err(_) => {
+                    output_done = true;
+                    continue;
+                }
+            }
+        }
+        enum AuditEv {
+            Chunk(Option<Vec<u8>>),
+            Exit(Option<i32>),
+            Cancel,
+            Kill,
+            Timeout,
+        }
+        let ev = futures::select_biased! {
+            c = super::recv_if(&running.output, !output_done).fuse() => AuditEv::Chunk(c),
+            code = (&mut running.exit).fuse() => AuditEv::Exit(code.ok().flatten()),
+            () = kill.cancelled().fuse() => AuditEv::Kill,
+            () = cancel.cancelled().fuse() => AuditEv::Cancel,
+            () = crate::rt::sleep_until(deadline).fuse() => AuditEv::Timeout,
+        };
+        match ev {
+            AuditEv::Chunk(Some(_)) => {}
+            AuditEv::Chunk(None) => output_done = true,
+            AuditEv::Exit(code) => exit_code = Some(code),
+            AuditEv::Kill => {
+                running.kill_group();
+                return Ok(None);
+            }
+            AuditEv::Cancel | AuditEv::Timeout => {
+                crate::proc::terminate_group(&mut running, Duration::from_secs(5)).await;
+                return Ok(None);
+            }
+        }
+    }
+    if exit_code != Some(Some(0)) || cancel.is_cancelled() || kill.is_cancelled() {
+        return Ok(None);
+    }
+
+    let get = |k: &str| files.iter().find(|(x, _)| *x == k).map(|(_, p)| p.clone()).unwrap_or_default();
+    let (envf, outf, pathf, jsonf, runf) = (get("GITHUB_ENV"), get("GITHUB_OUTPUT"), get("GITHUB_PATH"), get("KILN_OUTPUT_JSON"), get("KILN_RUN_ENV"));
+    let clone_ws = staged.clone_ws.clone();
+    let declared_outputs = job.outputs.clone();
+    let base_env = job.base_env.clone();
+    let base_path = job.base_path.clone();
+
+    let replay = crate::rt::blocking(move || -> anyhow::Result<Option<Replay>> {
+        let read = |p: &Path| std::fs::read_to_string(p).unwrap_or_default();
+        let (env_t, out_t, path_t, json_t, run_t) = (read(&envf), read(&outf), read(&pathf), read(&jsonf), read(&runf));
+
+        let mut outputs = BTreeMap::new();
+        let mut json_out = BTreeMap::new();
+        for line in json_t.lines().filter(|l| !l.trim().is_empty()) {
+            let Ok(v) = serde_json::from_str::<Value>(line.trim()) else { return Ok(None) };
+            let (Some(name), Some(value)) = (v.get("name").and_then(Value::as_str), v.get("value")) else {
+                return Ok(None);
+            };
+            outputs.insert(name.to_owned(), super::json_text(value));
+            json_out.insert(name.to_owned(), value.to_string());
+        }
+        let Ok(run_env) = envfiles::env(&run_t) else { return Ok(None) };
+        let Ok(env_pairs) = envfiles::env(&env_t) else { return Ok(None) };
+        let mut after_env = base_env.clone();
+        for (k, v) in env_pairs {
+            after_env.insert(k, v);
+        }
+        let diff_env: BTreeMap<String, String> = after_env
+            .into_iter()
+            .filter(|(k, v)| base_env.get(k) != Some(v))
+            .collect();
+        let Ok(out_pairs) = envfiles::pairs(&out_t) else { return Ok(None) };
+        outputs.extend(out_pairs);
+
+        let mut after_path = base_path.clone();
+        for d in envfiles::path_lines(&path_t) {
+            after_path.add(&d);
+        }
+        let base_entries = base_path.entries();
+        let diff_path: Vec<String> = after_path
+            .entries()
+            .iter()
+            .filter(|p| !base_entries.contains(*p))
+            .cloned()
+            .collect();
+
+        let files_digest = if declared_outputs.is_empty() {
             None
         } else {
-            let tree = memo::tree(&entries).map_err(|e| anyhow::anyhow!(e))?;
-            let bytes = serde_json::to_vec(&tree)?;
-            Some(Digest::of(&bytes))
-        }
-    };
-    Ok(Replay { outputs, env, files, ..Replay::default() })
+            let (entries, _) = walk(&clone_ws, &declared_outputs)?;
+            if entries.is_empty() {
+                None
+            } else {
+                let tree = memo::tree(&entries).map_err(|e| anyhow::anyhow!(e))?;
+                let bytes = serde_json::to_vec(&tree)?;
+                Some(Digest::of(&bytes))
+            }
+        };
+        Ok(Some(Replay {
+            outputs,
+            json: json_out,
+            env: diff_env,
+            path: diff_path,
+            run_env,
+            files: files_digest,
+        }))
+    })
+    .await??;
+    Ok(replay)
 }
 
 /// Records expected file digest snapshots per output root from `entries` so later `memo_inputs`
@@ -1116,7 +1384,7 @@ fn collect_declared_disk_paths(
         return;
     }
     if meta.is_file() || meta.file_type().is_symlink() {
-        if !outputs.iter().any(|o| memo::under(&clean, o)) && (!tracked.contains(&clean) || dirty.contains(&clean)) {
+        if !outputs.iter().any(|o| memo::under(&clean, o)) && !tracked.contains(&clean) && !dirty.contains(&clean) {
             out.insert(clean);
         }
         return;
@@ -1143,7 +1411,7 @@ fn collect_declared_disk_paths(
             let Ok(ft) = e.file_type() else { continue };
             if ft.is_dir() {
                 stack.push(p);
-            } else if (ft.is_file() || ft.is_symlink()) && (!tracked.contains(&rel) || dirty.contains(&rel)) {
+            } else if (ft.is_file() || ft.is_symlink()) && !tracked.contains(&rel) && !dirty.contains(&rel) {
                 out.insert(rel);
             }
         }
@@ -1383,58 +1651,163 @@ mod gitignore_tests {
         Ok(())
     }
 
-    /// AD-2 Blocker #7: Runner parses `audit_sample: true` from lookup responses and executes the
-    /// sampled step inside a throwaway CoW clone without mutating the live workspace, surfacing
-    /// any output mismatch cleanly for `POST /_kiln/work/v1/audit`.
+    /// AD-2 Round-2 Blocker #2: Runner gates audit sampling cleanly (host-only, empty pending,
+    /// `wd` inside `ws`, no raw `ws` path in script/env), stages synchronously into same-volume
+    /// `<work_dir>/_audit/<id>` (never `/tmp`), reproduces the exact `Replay::encode()` digest for
+    /// deterministic steps (heredocs, `KILN_OUTPUT`, `GITHUB_ENV`, `KILN_RUN_ENV`, `GITHUB_PATH`,
+    /// `KILN_OUTPUT_JSON`, output files -> match, zero false quarantine), detects nondeterminism,
+    /// aborts promptly on leg cancel without posting a false mismatch, and removes `_audit/<id>`
+    /// unconditionally via RAII drop guard.
     #[test]
     fn ad2_runner_audit_sample_parsing_and_background_reexec_reports_mismatch() -> anyhow::Result<()> {
-        let lookup_json = json!({
-            "key": "a".repeat(64),
-            "audit_sample": true,
-            "throwaway_clone": false,
-            "warning": "nondeterminism detected on previous run",
-        });
-        let (warning, audit_sample, throwaway) = parse_lookup_hit_meta(&lookup_json);
-        assert!(audit_sample, "audit_sample must be parsed from lookup JSON");
-        assert!(!throwaway);
-        assert_eq!(warning.as_deref(), Some("nondeterminism detected on previous run"));
+        crate::rt::block_on(async {
+            let lookup_json = json!({
+                "key": "a".repeat(64),
+                "audit_sample": true,
+                "throwaway_clone": false,
+                "warning": "nondeterminism detected on previous run",
+            });
+            let (warning, audit_sample, throwaway) = parse_lookup_hit_meta(&lookup_json);
+            assert!(audit_sample, "audit_sample must be parsed from lookup JSON");
+            assert!(!throwaway);
+            assert_eq!(warning.as_deref(), Some("nondeterminism detected on previous run"));
 
-        let dir = tempfile::tempdir()?;
-        let ws = dir.path().join("live-ws");
-        std::fs::create_dir_all(&ws)?;
-        std::fs::write(ws.join("seed.txt"), "live-untouched")?;
+            let dir = tempfile::tempdir()?;
+            let work_dir = dir.path().join("work");
+            let ws = work_dir.join("leg-1/repo");
+            std::fs::create_dir_all(ws.join("sub"))?;
+            std::fs::write(ws.join("seed.txt"), "live-untouched")?;
+            let outside_wd = dir.path().join("outside");
+            std::fs::create_dir_all(&outside_wd)?;
 
-        let unit = Unit {
-            kind: key::Kind::Step,
-            definition: "audit-step".into(),
-            secrets: BTreeSet::new(),
-            env: BTreeMap::new(),
-            platform: Platform::default(),
-            inputs: BTreeMap::new(),
-            upstream: BTreeMap::new(),
-            trust: "trusted:main".into(),
-        };
-        let script = if cfg!(windows) {
-            "echo result=diverged>>%GITHUB_OUTPUT% & echo side-effect>out.txt"
-        } else {
-            "echo 'result=diverged' >> \"$GITHUB_OUTPUT\"; echo side-effect > out.txt"
-        };
-        let job = AuditJob {
-            unit,
-            reads: PathSet::new(),
-            step: 0,
-            script: script.into(),
-            shell: None,
-            wd_rel: PathBuf::new(),
-            env: BTreeMap::new(),
-            outputs: vec!["out.txt".into()],
-        };
-        let reexec_replay = execute_audit_reexec_in_clone(&ws, &job)?;
-        assert_eq!(reexec_replay.outputs.get("result").map(String::as_str), Some("diverged"));
-        assert!(reexec_replay.files.is_some(), "audit re-execution captures declared output files");
-        assert!(!ws.join("out.txt").exists(), "live workspace must never be mutated by throwaway audit clone");
-        assert_eq!(std::fs::read_to_string(ws.join("seed.txt"))?, "live-untouched");
-        Ok(())
+            // 1. Eligibility gates: container, pending hits, wd outside ws, raw live ws in script or env -> skipped!
+            let clean_env = BTreeMap::new();
+            assert!(audit_step_eligible(false, true, &ws, &ws, "echo ok", &clean_env).is_none(), "container steps skip audit");
+            assert!(audit_step_eligible(true, false, &ws, &ws, "echo ok", &clean_env).is_none(), "non-empty pending skips audit");
+            assert!(audit_step_eligible(true, true, &ws, &outside_wd, "echo ok", &clean_env).is_none(), "wd outside ws skips audit");
+            assert!(
+                audit_step_eligible(true, true, &ws, &ws, &format!("cat {}/seed.txt", ws.display()), &clean_env).is_none(),
+                "raw live ws embedded in script skips audit"
+            );
+            let mut leaky_ws_env = BTreeMap::new();
+            leaky_ws_env.insert("OUT_DIR".into(), format!("{}/out", ws.display()));
+            assert!(audit_step_eligible(true, true, &ws, &ws, "echo ok", &leaky_ws_env).is_none(), "raw live ws in non-GITHUB_WORKSPACE env skips audit");
+            assert_eq!(audit_step_eligible(true, true, &ws, &ws.join("sub"), "echo ok", &clean_env), Some(PathBuf::from("sub")));
+
+            let unit = Unit {
+                kind: key::Kind::Step,
+                definition: "audit-step".into(),
+                secrets: BTreeSet::new(),
+                env: BTreeMap::new(),
+                platform: Platform::default(),
+                inputs: BTreeMap::new(),
+                upstream: BTreeMap::new(),
+                trust: "trusted:main".into(),
+            };
+            let base_env = BTreeMap::from([("KEEP".to_owned(), "same".to_owned())]);
+            let mut base_path = PrependPath::default();
+            base_path.add("/existing/bin");
+            let mk_job = |script: &str, timeout: Duration| AuditJob {
+                unit: unit.clone(),
+                reads: PathSet::new(),
+                step: 0,
+                script: script.to_owned(),
+                shell: if cfg!(windows) { Some("cmd".into()) } else { Some("sh".into()) },
+                wd_rel: PathBuf::new(),
+                env: BTreeMap::new(),
+                base_env: base_env.clone(),
+                base_path: base_path.clone(),
+                orig_temp: work_dir.join("leg-1/_temp"),
+                outputs: vec!["out.txt".into()],
+                timeout,
+            };
+
+            let cancel = crate::rt::Shutdown::new();
+            let kill = crate::rt::Shutdown::new();
+            let audit_root = work_dir.join("_audit");
+            let cow_supported = crate::runner::warm::clones(&work_dir) == kiln_ci::work::slots::Clones::Cow;
+
+            // 2. Deterministic step: exact env/envfiles parity (`GITHUB_OUTPUT` heredoc, `KILN_OUTPUT`,
+            //    `GITHUB_ENV` diff against base_env, `KILN_RUN_ENV`, `GITHUB_PATH` diff, `KILN_OUTPUT_JSON`,
+            //    and `out.txt` file) produces the EXACT `Replay::encode()` digest twice (zero false quarantine!).
+            let det_script = if cfg!(windows) {
+                "echo k1=v1>>%GITHUB_OUTPUT%\r\necho k2=v2>>%KILN_OUTPUT%\r\necho KEEP=same>>%GITHUB_ENV%\r\necho NEW_V=42>>%GITHUB_ENV%\r\necho RUN_K=rv>>%KILN_RUN_ENV%\r\necho /added/bin>>%GITHUB_PATH%\r\necho {\"name\":\"typed\",\"value\":7}>>%KILN_OUTPUT_JSON%\r\necho deterministic>out.txt"
+            } else {
+                "printf 'k1<<EOF\\nline1\\nline2\\nEOF\\n' >> \"$GITHUB_OUTPUT\"\nprintf 'k2=v2\\n' >> \"$KILN_OUTPUT\"\nprintf 'KEEP=same\\nNEW_V=42\\n' >> \"$GITHUB_ENV\"\nprintf 'RUN_K=rv\\n' >> \"$KILN_RUN_ENV\"\nprintf '/existing/bin\\n/added/bin\\n' >> \"$GITHUB_PATH\"\nprintf '{\"name\":\"typed\",\"value\":7}\\n' >> \"$KILN_OUTPUT_JSON\"\nprintf 'deterministic' > out.txt\n"
+            };
+            let staged1 = stage_audit_clone_in(&work_dir, &ws, mk_job(det_script, Duration::from_secs(30)), cow_supported)
+                .ok_or_else(|| anyhow::anyhow!("audit staging should succeed"))?;
+            assert!(staged1.clone_ws.starts_with(&audit_root), "audit clone must live inside same-volume <work_dir>/_audit (never /tmp)");
+            let audit_dir1 = staged1.guard.dir.clone().ok_or_else(|| anyhow::anyhow!("missing guard dir"))?;
+            assert!(audit_dir1.is_dir());
+            let r1 = execute_staged_audit(&staged1, &cancel, &kill).await?.ok_or_else(|| anyhow::anyhow!("deterministic audit 1 must complete"))?;
+            staged1.guard.cleanup().await;
+            assert!(!audit_dir1.exists(), "audit directory must be unconditionally removed after completion");
+
+            let staged2 = stage_audit_clone_in(&work_dir, &ws, mk_job(det_script, Duration::from_secs(30)), cow_supported)
+                .ok_or_else(|| anyhow::anyhow!("audit staging 2 should succeed"))?;
+            let r2 = execute_staged_audit(&staged2, &cancel, &kill).await?.ok_or_else(|| anyhow::anyhow!("deterministic audit 2 must complete"))?;
+            staged2.guard.cleanup().await;
+
+            assert_eq!(r1.encode(), r2.encode(), "deterministic step must reproduce exact Replay::encode() digest (no false quarantine)");
+            #[cfg(unix)]
+            assert_eq!(r1.outputs.get("k1").map(String::as_str), Some("line1\nline2"), "heredoc GITHUB_OUTPUT must parse via envfiles::pairs");
+            assert_eq!(r1.outputs.get("k2").map(String::as_str), Some("v2"));
+            assert_eq!(r1.outputs.get("typed").map(String::as_str), Some("7"));
+            assert_eq!(r1.json.get("typed").map(String::as_str), Some("7"));
+            assert_eq!(r1.env.get("NEW_V").map(String::as_str), Some("42"));
+            assert!(!r1.env.contains_key("KEEP"), "unchanged base_env var must be diffed out like memo_keep");
+            assert_eq!(r1.run_env, vec![("RUN_K".to_owned(), "rv".to_owned())]);
+            assert_eq!(r1.path, vec!["/added/bin".to_owned()]);
+            assert!(r1.files.is_some());
+
+            // 3. Nondeterministic step diverges from `r1.encode()` while leaving live workspace untouched.
+            let div_script = if cfg!(windows) {
+                "echo k2=diverged>>%GITHUB_OUTPUT%\r\necho diverged>out.txt"
+            } else {
+                "printf 'k2=diverged\\n' >> \"$GITHUB_OUTPUT\"\nprintf 'diverged' > out.txt\n"
+            };
+            let staged_div = stage_audit_clone_in(&work_dir, &ws, mk_job(div_script, Duration::from_secs(30)), cow_supported)
+                .ok_or_else(|| anyhow::anyhow!("divergent audit staging should succeed"))?;
+            let r_div = execute_staged_audit(&staged_div, &cancel, &kill).await?.ok_or_else(|| anyhow::anyhow!("divergent audit must complete"))?;
+            staged_div.guard.cleanup().await;
+            assert_ne!(r_div.encode(), r1.encode(), "divergent audit must differ from recorded Replay");
+            assert!(!ws.join("out.txt").exists(), "live workspace must never be mutated by throwaway audit clone");
+            assert_eq!(std::fs::read_to_string(ws.join("seed.txt"))?, "live-untouched");
+
+            // 4. Leg cancellation aborts slow audit subprocess cleanly (returns None, no false mismatch)
+            //    and RAII guard unconditionally removes `_audit/<id>`.
+            #[cfg(unix)]
+            {
+                let cancel_slow = crate::rt::Shutdown::new();
+                let cancel_trigger = cancel_slow.clone();
+                let staged_slow = stage_audit_clone_in(&work_dir, &ws, mk_job("sleep 30", Duration::from_secs(30)), cow_supported)
+                    .ok_or_else(|| anyhow::anyhow!("slow audit staging should succeed"))?;
+                let slow_dir = staged_slow.guard.dir.clone().ok_or_else(|| anyhow::anyhow!("missing slow dir"))?;
+                let started = Instant::now();
+                let (res, ()) = futures::future::join(
+                    execute_staged_audit(&staged_slow, &cancel_slow, &kill),
+                    async move {
+                        crate::rt::sleep_until(Instant::now() + Duration::from_millis(80)).await;
+                        cancel_trigger.cancel();
+                    },
+                )
+                .await;
+                assert!(res?.is_none(), "cancelled audit must return None (never false mismatch)");
+                assert!(started.elapsed() < Duration::from_secs(5), "cancelled audit must terminate promptly");
+                drop(staged_slow);
+                assert!(!slow_dir.exists(), "RAII Drop guard must remove _audit/<id> on cancel/drop");
+            }
+
+            // 5. Empty-output snapshot (P3 #8): empty snapshot invalidates if a non-memo step later writes files!
+            let mut snaps = BTreeMap::new();
+            record_output_snapshots(&mut snaps, &["dist".to_owned()], &[]);
+            assert!(prior_output_intact(&ws, "dist", snaps.get("dist")), "empty dist dir matches empty snapshot");
+            std::fs::create_dir_all(ws.join("dist"))?;
+            std::fs::write(ws.join("dist/new.bin"), b"later-step")?;
+            assert!(!prior_output_intact(&ws, "dist", snaps.get("dist")), "later non-memo file creation must invalidate empty-output snapshot");
+            Ok(())
+        })
     }
 }
 
