@@ -11,8 +11,7 @@ pub mod ci;
 pub mod sso;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-#[derive(Default)]
+#[serde(from = "ConfigFile", into = "ConfigFile")]
 pub struct Config {
     pub server: Server,
     pub gitops: GitOps,
@@ -50,6 +49,10 @@ pub struct Config {
     /// What a runner's administrator declares of it (docs/ci.md W13-R02): `[agent.facts]` and
     /// `[agent.probes]`. The server's own runner reads them here; `kiln agent` from its config file.
     pub agent: crate::runner::probe::Declared,
+    /// Whether kiln automatically recovers active non-closed sessions whose harness crashes or
+    /// disappears while their machine stays connected (`[agent] auto_recover`, default `true`;
+    /// always announces why in the session's timeline via `Body::Notice`).
+    pub agent_auto_recover: bool,
     /// Environment variables injected into every job (e.g. registry mirrors). Values starting with
     /// `file:` are read from that path at job dispatch time and masked in logs.
     pub secrets: BTreeMap<String, String>,
@@ -68,6 +71,188 @@ pub struct Config {
     pub slates_fleet: SlatesFleet,
     /// Agents' Slates workspaces (docs/agentic.md W2): off until declared.
     pub workspaces: Workspaces,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            server: Default::default(),
+            gitops: Default::default(),
+            repos: Default::default(),
+            local_agent: Default::default(),
+            kubernetes: Default::default(),
+            terminal: Default::default(),
+            retention: Default::default(),
+            telemetry: Default::default(),
+            voice: Default::default(),
+            updates: Default::default(),
+            discovery: Default::default(),
+            cd: Default::default(),
+            ci: Default::default(),
+            observe: Default::default(),
+            sched: Default::default(),
+            sso: Default::default(),
+            conversations: Default::default(),
+            push: Default::default(),
+            agents: Default::default(),
+            blobs: Default::default(),
+            bus: Default::default(),
+            agent: Default::default(),
+            agent_auto_recover: true,
+            secrets: Default::default(),
+            cluster: Default::default(),
+            reach: Default::default(),
+            runner: Default::default(),
+            capacity: Default::default(),
+            slates_fleet: Default::default(),
+            workspaces: Default::default(),
+        }
+    }
+}
+
+/// Wire/TOML view of `[agent]` preserving strict `deny_unknown_fields` while accepting additive
+/// `[agent] auto_recover` alongside `runner::probe::Declared`'s fields.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct AgentSection {
+    facts: BTreeMap<String, String>,
+    probes: BTreeMap<String, String>,
+    cache_max: Option<String>,
+    max_agent_sessions: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    container_image: Option<String>,
+    #[serde(default = "default_auto_recover", skip_serializing_if = "is_true")]
+    auto_recover: bool,
+}
+
+const fn default_auto_recover() -> bool {
+    true
+}
+
+impl Default for AgentSection {
+    fn default() -> Self {
+        Self { facts: BTreeMap::new(), probes: BTreeMap::new(), cache_max: None, max_agent_sessions: None, container_image: None, auto_recover: true }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct ConfigFile {
+    server: Server,
+    gitops: GitOps,
+    repos: Vec<RepoConfig>,
+    local_agent: LocalAgent,
+    kubernetes: Kubernetes,
+    terminal: Terminal,
+    retention: Retention,
+    telemetry: Telemetry,
+    voice: crate::voice::Voice,
+    updates: Updates,
+    discovery: Discovery,
+    cd: Cd,
+    ci: ci::Ci,
+    observe: Observe,
+    sched: Sched,
+    sso: sso::Sso,
+    conversations: Conversations,
+    push: crate::push::Push,
+    agents: Agents,
+    blobs: crate::blobs::Config,
+    bus: crate::bus::Config,
+    agent: AgentSection,
+    secrets: BTreeMap<String, String>,
+    cluster: Cluster,
+    reach: Reach,
+    runner: RunnerSettings,
+    capacity: Capacity,
+    slates_fleet: SlatesFleet,
+    workspaces: Workspaces,
+}
+
+impl From<ConfigFile> for Config {
+    fn from(f: ConfigFile) -> Self {
+        Self {
+            server: f.server,
+            gitops: f.gitops,
+            repos: f.repos,
+            local_agent: f.local_agent,
+            kubernetes: f.kubernetes,
+            terminal: f.terminal,
+            retention: f.retention,
+            telemetry: f.telemetry,
+            voice: f.voice,
+            updates: f.updates,
+            discovery: f.discovery,
+            cd: f.cd,
+            ci: f.ci,
+            observe: f.observe,
+            sched: f.sched,
+            sso: f.sso,
+            conversations: f.conversations,
+            push: f.push,
+            agents: f.agents,
+            blobs: f.blobs,
+            bus: f.bus,
+            agent: crate::runner::probe::Declared {
+                facts: f.agent.facts,
+                probes: f.agent.probes,
+                cache_max: f.agent.cache_max,
+                max_agent_sessions: f.agent.max_agent_sessions,
+                container_image: f.agent.container_image,
+            },
+            agent_auto_recover: f.agent.auto_recover,
+            secrets: f.secrets,
+            cluster: f.cluster,
+            reach: f.reach,
+            runner: f.runner,
+            capacity: f.capacity,
+            slates_fleet: f.slates_fleet,
+            workspaces: f.workspaces,
+        }
+    }
+}
+
+impl From<Config> for ConfigFile {
+    fn from(c: Config) -> Self {
+        Self {
+            server: c.server,
+            gitops: c.gitops,
+            repos: c.repos,
+            local_agent: c.local_agent,
+            kubernetes: c.kubernetes,
+            terminal: c.terminal,
+            retention: c.retention,
+            telemetry: c.telemetry,
+            voice: c.voice,
+            updates: c.updates,
+            discovery: c.discovery,
+            cd: c.cd,
+            ci: c.ci,
+            observe: c.observe,
+            sched: c.sched,
+            sso: c.sso,
+            conversations: c.conversations,
+            push: c.push,
+            agents: c.agents,
+            blobs: c.blobs,
+            bus: c.bus,
+            agent: AgentSection {
+                facts: c.agent.facts,
+                probes: c.agent.probes,
+                cache_max: c.agent.cache_max,
+                max_agent_sessions: c.agent.max_agent_sessions,
+                container_image: c.agent.container_image,
+                auto_recover: c.agent_auto_recover,
+            },
+            secrets: c.secrets,
+            cluster: c.cluster,
+            reach: c.reach,
+            runner: c.runner,
+            capacity: c.capacity,
+            slates_fleet: c.slates_fleet,
+            workspaces: c.workspaces,
+        }
+    }
 }
 
 /// `[workspaces]`, the server's: whether an agent may work in a Slates volume of its own laid over its folder. Off by
@@ -1101,7 +1286,16 @@ impl Config {
         if let Ok(v) = std::env::var("KILN_BROWSER_WINDOW") {
             cfg.server.browser_window = !matches!(v.trim(), "0" | "false" | "off" | "no");
         }
+        if let Ok(v) = std::env::var("KILN_AGENT_AUTO_RECOVER") {
+            cfg.agent_auto_recover = !matches!(v.trim(), "0" | "false" | "off" | "no");
+        }
         Ok(cfg)
+    }
+
+    /// Whether automatic event-driven recovery of crashed/missing agent harnesses is enabled
+    /// (`[agent] auto_recover`, default `true`).
+    pub fn auto_recover(&self) -> bool {
+        self.agent_auto_recover
     }
 
     pub fn data(&self, sub: &str) -> PathBuf {
@@ -1321,6 +1515,22 @@ mod reach_tests {
         anyhow::ensure!(bad.is_err(), "malformed KILN_WEBRTC_ICE_SERVERS JSON must return an error");
         let err_msg = format!("{:#}", bad.err().unwrap_or_else(|| anyhow::anyhow!("none")));
         anyhow::ensure!(!err_msg.contains("secret-should-not-echo"), "error must not echo credential: {err_msg}");
+        Ok(())
+    }
+
+    #[test]
+    fn agent_auto_recover_defaults_true_and_opts_out_cleanly() -> anyhow::Result<()> {
+        let def: Config = toml::from_str("")?;
+        anyhow::ensure!(def.auto_recover() && def.agent_auto_recover);
+        let off: Config = toml::from_str("[agent]\nauto_recover = false\nmax_agent_sessions = 32\n")?;
+        anyhow::ensure!(!off.auto_recover() && off.agent.max_agent_sessions == Some(32));
+        let serialized_def = toml::to_string(&def)?;
+        anyhow::ensure!(!serialized_def.contains("auto_recover"), "default true should omit auto_recover: {serialized_def}");
+        let serialized_off = toml::to_string(&off)?;
+        anyhow::ensure!(serialized_off.contains("auto_recover = false"), "explicit false must round-trip: {serialized_off}");
+        let roundtrip: Config = toml::from_str(&serialized_off)?;
+        anyhow::ensure!(!roundtrip.auto_recover() && roundtrip.agent.max_agent_sessions == Some(32));
+        anyhow::ensure!(toml::from_str::<Config>("[agent]\nunknown_agent_key = true\n").is_err(), "unknown [agent] keys must still be rejected");
         Ok(())
     }
 }

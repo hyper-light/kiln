@@ -781,6 +781,15 @@ function Under({
 }
 
 /**
+ * Connected terminal runners whose runner never reported its harnesses: too old to run agents.
+ * `[local_agent]` reports `terminal: false` (its harnesses live under `"local"`, not `"agent:<name>"`)
+ * and must never trigger the stale/too-old banner.
+ */
+export function staleMachines<T extends { name: string; terminal?: boolean }>(machines: readonly T[], byTarget: Record<string, unknown>): T[] {
+  return machines.filter((x) => Boolean(x.terminal) && !(`agent:${x.name}` in byTarget));
+}
+
+/**
  * What's in the way on the machines themselves: runners too old to run agents, or none with a coding
  * agent. Under the composer as it starts an agent and as it messages those selected (mission.tsx),
  * so it stays where it is as the composer turns.
@@ -790,7 +799,7 @@ export function MachinesNote() {
   // Machines are shown by their labels (docs/machines.md).
   useLabels();
   // Connected machines whose runner never reported its harnesses: too old to run agents.
-  const stale = m.machines.filter((x) => !(`agent:${x.name}` in m.byTarget));
+  const stale = staleMachines(m.machines, m.byTarget);
   if (stale.length > 0)
     return (
       <p className="mc-note">

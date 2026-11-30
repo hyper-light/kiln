@@ -3816,6 +3816,109 @@ fn again(ran: Ran, slowest: Option<Duration>) -> Again {
     }
 }
 
+/// Sliding-window duration for automatic crash recovery (`RecoveryBreaker`): 10 minutes.
+pub(crate) const RECOVERY_WINDOW: Duration = Duration::from_secs(10 * 60);
+/// Maximum automatic recovery attempts within [`RECOVERY_WINDOW`] before tripping the breaker.
+pub(crate) const RECOVERY_MAX_ATTEMPTS: usize = 3;
+/// Healthy uptime required to reset [`RecoveryBreaker`] automatically: 2 minutes.
+pub(crate) const RECOVERY_HEALTHY_RESET: Duration = Duration::from_secs(2 * 60);
+
+static AUTO_RECOVER_ENABLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// Process-wide `[agent] auto_recover` toggle synchronized from `Config::auto_recover()`.
+pub(crate) fn set_auto_recover_enabled(enabled: bool) {
+    AUTO_RECOVER_ENABLED.store(enabled, std::sync::atomic::Ordering::Release);
+}
+
+/// Whether automatic harness recovery on unexpected exit is currently enabled.
+pub(crate) fn auto_recover_enabled() -> bool {
+    AUTO_RECOVER_ENABLED.load(std::sync::atomic::Ordering::Acquire)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RecoveryDecision {
+    Allow { attempt: usize, max: usize },
+    Tripped { newly_tripped: bool, attempts: usize },
+}
+
+#[derive(Debug, Clone, Default)]
+struct BreakerEntry {
+    attempts: std::collections::VecDeque<Instant>,
+    healthy_since: Option<Instant>,
+    tripped: bool,
+}
+
+/// Bounded sliding-window crash-loop circuit breaker shared by `session.rs` (`Ev::Exit`) and
+/// `registry.rs` (`auto_recover_loop`): max 3 attempts per 10 minutes, reset on manual Restart
+/// or after 2 minutes of healthy uptime.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct RecoveryBreaker {
+    entries: std::collections::HashMap<String, BreakerEntry>,
+}
+
+impl RecoveryBreaker {
+    /// Record that session `id` is healthy at `now`; once healthy for at least
+    /// [`RECOVERY_HEALTHY_RESET`] (2 min), clears prior attempts and untrips the breaker.
+    pub(crate) fn note_healthy(&mut self, id: &str, now: Instant) {
+        let Some(entry) = self.entries.get_mut(id) else {
+            return;
+        };
+        let since = *entry.healthy_since.get_or_insert(now);
+        if now.saturating_duration_since(since) >= RECOVERY_HEALTHY_RESET {
+            entry.attempts.clear();
+            entry.tripped = false;
+        }
+    }
+
+    /// Record an automatic recovery attempt for `id` at `now`, returning whether it is allowed
+    /// or the sliding-window breaker has tripped.
+    pub(crate) fn try_attempt(&mut self, id: &str, now: Instant) -> RecoveryDecision {
+        let entry = self.entries.entry(id.to_owned()).or_default();
+        if let Some(since) = entry.healthy_since.take()
+            && now.saturating_duration_since(since) >= RECOVERY_HEALTHY_RESET
+        {
+            entry.attempts.clear();
+            entry.tripped = false;
+        }
+        while let Some(&front) = entry.attempts.front() {
+            if now.saturating_duration_since(front) >= RECOVERY_WINDOW {
+                entry.attempts.pop_front();
+            } else {
+                break;
+            }
+        }
+        if entry.attempts.len() < RECOVERY_MAX_ATTEMPTS {
+            entry.tripped = false;
+        }
+        if entry.attempts.len() >= RECOVERY_MAX_ATTEMPTS {
+            let newly_tripped = !entry.tripped;
+            entry.tripped = true;
+            return RecoveryDecision::Tripped { newly_tripped, attempts: entry.attempts.len() };
+        }
+        entry.attempts.push_back(now);
+        RecoveryDecision::Allow { attempt: entry.attempts.len(), max: RECOVERY_MAX_ATTEMPTS }
+    }
+
+    /// Reset the breaker for `id` (called on manual Restart or session close).
+    pub(crate) fn reset(&mut self, id: &str) {
+        self.entries.remove(id);
+    }
+
+    /// True if `id`'s breaker is currently tripped at `now`.
+    #[cfg(test)]
+    pub(crate) fn is_tripped(&self, id: &str, now: Instant) -> bool {
+        self.entries.get(id).is_some_and(|e| {
+            e.tripped
+                && e.attempts.iter().filter(|&&t| now.saturating_duration_since(t) < RECOVERY_WINDOW).count() >= RECOVERY_MAX_ATTEMPTS
+        })
+    }
+
+    /// True if `id` currently has tracked crash-loop history.
+    pub(crate) fn is_tracked(&self, id: &str) -> bool {
+        self.entries.contains_key(id)
+    }
+}
+
 /// The words that say kiln stopped starting a harness again after its end ([`halt_words`]): its end is final until a
 /// person restarts it or sends it a message, so a waiter reading kiln's word on it waits no longer.
 pub const STOPPED_STARTING: &str = "so kiln stopped starting it again";
@@ -7043,6 +7146,7 @@ async fn drive(s: Arc<Session>, kind: &'static Kind, ctl_rx: crate::memory::queu
     // here for its launches' builds alone, so no copy of the session (a move, a hand-over, a resume)
     // carries them.
     let build_secrets = std::mem::take(&mut s.spec.lock().build_secrets);
+    let mut recovery_breaker = RecoveryBreaker::default();
     loop {
         // The harness it ran in is down: on in the other one.
         // Its turn is over: on to the other runner (or, if that can't be, on here).
@@ -8237,7 +8341,11 @@ async fn drive(s: Arc<Session>, kind: &'static Kind, ctl_rx: crate::memory::queu
                     let was = s.turn_open.load(std::sync::atomic::Ordering::Relaxed);
                     let open = turn_open(status, was);
                     // Ready: its session open, its first answer.
+                    let was_ready = ran.ready;
                     ran.saw(status, kind.id, (!adopted).then(|| launching.elapsed()));
+                    if (!was_ready && ran.ready) || (ran.ready && matches!(status, Status::Idle | Status::Running)) {
+                        recovery_breaker.note_healthy(&s.id, Instant::now());
+                    }
                     if account.is_some() {
                         heard.look(ran.ready, s.core.lock().state.exit.as_ref().and_then(|x| x.error.as_deref()));
                     }
@@ -8379,23 +8487,72 @@ async fn drive(s: Arc<Session>, kind: &'static Kind, ctl_rx: crate::memory::queu
             }
             None => {}
             Some(Again::After(wait)) => {
-                again_at = Instant::now().checked_add(wait);
-                picks_up = ran.cut;
-                {
-                    let mut core = s.core.lock();
-                    let now = Core::now();
-                    if let Some(x) = core.state.exit.as_mut() {
-                        x.again_at = Some(now.saturating_add(i64::try_from(wait.as_millis()).unwrap_or(i64::MAX)));
+                let now_inst = Instant::now();
+                if !auto_recover_enabled() {
+                    {
+                        let mut core = s.core.lock();
+                        let now = Core::now();
+                        let why = format!("Its process ended ({}), {STOPPED_STARTING}: automatic recovery is disabled ([agent] auto_recover = false). Click Restart (or run `agents.restart`) to resume it manually.", ended_how(code));
+                        if let Some(x) = core.state.exit.as_mut() {
+                            x.error = Some(match x.error.take() {
+                                Some(said) => format!("{why}\n\n{said}"),
+                                None => why.clone(),
+                            });
+                        }
+                        core.upsert(&format!("harness-autorecover-off:{now}"), None, super::model::Body::Notice { level: Level::Warn, text: why });
+                        core.touch_state();
                     }
-                    let then = if ran.cut { ", and picks up the turn it was on" } else { "" };
-                    core.upsert(&format!("harness-again:{now}"), None, super::model::Body::Notice { level: Level::Warn, text: format!("Its process ended ({}). kiln starts it again{then}: its conversation goes on.", ended_how(code)) });
-                    if ran.cut {
-                        queue_pick_up(&mut core);
+                    flush(&s, &sink, None).await;
+                    on_change();
+                } else {
+                    match recovery_breaker.try_attempt(&s.id, now_inst) {
+                        RecoveryDecision::Allow { attempt, max } => {
+                            again_at = now_inst.checked_add(wait);
+                            picks_up = ran.cut;
+                            {
+                                let mut core = s.core.lock();
+                                let now = Core::now();
+                                if let Some(x) = core.state.exit.as_mut() {
+                                    x.again_at = Some(now.saturating_add(i64::try_from(wait.as_millis()).unwrap_or(i64::MAX)));
+                                }
+                                let then = if ran.cut { ", and picks up the turn it was on" } else { "" };
+                                core.upsert(
+                                    &format!("harness-again:{now}"),
+                                    None,
+                                    super::model::Body::Notice {
+                                        level: Level::Warn,
+                                        text: format!("Its process ended ({}). kiln starts it again (auto-recovery attempt {attempt}/{max}){then}: its conversation goes on.", ended_how(code)),
+                                    },
+                                );
+                                if ran.cut {
+                                    queue_pick_up(&mut core);
+                                }
+                                core.touch_state();
+                            }
+                            flush(&s, &sink, None).await;
+                            on_change();
+                        }
+                        RecoveryDecision::Tripped { newly_tripped, attempts } => {
+                            {
+                                let mut core = s.core.lock();
+                                let now = Core::now();
+                                let why = format!("Its process ended ({}) {attempts} times within 10 minutes, {STOPPED_STARTING}: kiln paused automatic recovery to prevent a crash loop. Click Restart (or run `agents.restart`) to resume it manually.", ended_how(code));
+                                if let Some(x) = core.state.exit.as_mut() {
+                                    x.error = Some(match x.error.take() {
+                                        Some(said) => format!("{why}\n\n{said}"),
+                                        None => why.clone(),
+                                    });
+                                }
+                                if newly_tripped {
+                                    core.upsert(&format!("harness-breaker:{now}"), None, super::model::Body::Notice { level: Level::Error, text: why });
+                                }
+                                core.touch_state();
+                            }
+                            flush(&s, &sink, None).await;
+                            on_change();
+                        }
                     }
-                    core.touch_state();
                 }
-                flush(&s, &sink, None).await;
-                on_change();
             }
             Some(Again::Halt(halt)) => {
                 if let Some(why) = halt_words(halt, &ended_how(code), slowest) {
@@ -8469,6 +8626,10 @@ async fn drive(s: Arc<Session>, kind: &'static Kind, ctl_rx: crate::memory::queu
             let Some((ev, mut control)) = owned_event(&s, ev) else { continue };
             if let Ev::Ctl(Some(Ctl::Cmd(c))) = &ev && matches!(**c, Command::Restart | Command::Reset { .. } | Command::Send { task: None, .. } | Command::SkillRun { .. }) {
                 ours = woke;
+                if !woke {
+                    // Explicit manual Restart / Reset / user message clears any tripped crash-loop breaker.
+                    recovery_breaker.reset(&s.id);
+                }
             }
             match ev {
                 Ev::Ctl(Some(Ctl::Cmd(c))) => {
@@ -10494,9 +10655,11 @@ sys.exit(1)
         let (mode, _, modes, _) = carried_choices(claude, devin, "auto", "", true, "");
         assert_eq!(mode.as_deref(), Some("smart"));
         assert!(modes.iter().any(|m| m.id == "bypass" && m.dangerous), "{modes:?}");
-        // Antigravity's efforts are its models' own, learned once it starts.
+        // Antigravity's efforts are its models' own, learned once it starts; its ACP server offers
+        // `auto` at latitude 3 (matching Devin's `smart`) and `accept-edits` at latitude 2.
         let (mode, effort, modes, _) = carried_choices(devin, agy, "smart", "high", false, "");
-        assert_eq!((mode.as_deref(), effort.as_deref()), (Some("accept-edits"), None));
+        assert_eq!((mode.as_deref(), effort.as_deref()), (Some("auto"), None));
+        assert_eq!(carried_choices(devin, agy, "accept-edits", "", false, "").0.as_deref(), Some("accept-edits"));
         assert!(modes.iter().all(|m| !m.dangerous), "no bypass without leave to: {modes:?}");
         let (mode, effort, modes, efforts) = carried_choices(claude, gemini, "bypassPermissions", "high", true, "");
         assert_eq!(modes.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(), [super::super::acp::KILN_ASK, super::super::acp::KILN_BYPASS]);
@@ -11702,5 +11865,34 @@ mod move_note_tests {
             assert!(!crate::os::pid_alive(host_pid), "synchronous launch_fut.await + kill_unprompted_child must reap the child before returning");
             Ok(())
         })
+    }
+
+    #[test]
+    fn recovery_breaker_trips_at_3_per_10m_and_resets_on_healthy_or_manual_restart() {
+        let mut breaker = RecoveryBreaker::default();
+        let t0 = Instant::now();
+        assert_eq!(breaker.try_attempt("s1", t0), RecoveryDecision::Allow { attempt: 1, max: 3 });
+        assert_eq!(breaker.try_attempt("s1", t0 + Duration::from_secs(10)), RecoveryDecision::Allow { attempt: 2, max: 3 });
+        assert_eq!(breaker.try_attempt("s1", t0 + Duration::from_secs(20)), RecoveryDecision::Allow { attempt: 3, max: 3 });
+        assert_eq!(breaker.try_attempt("s1", t0 + Duration::from_secs(30)), RecoveryDecision::Tripped { newly_tripped: true, attempts: 3 });
+        assert_eq!(breaker.try_attempt("s1", t0 + Duration::from_secs(40)), RecoveryDecision::Tripped { newly_tripped: false, attempts: 3 });
+        assert!(breaker.is_tripped("s1", t0 + Duration::from_secs(40)));
+
+        // Manual restart resets the breaker cleanly.
+        breaker.reset("s1");
+        assert!(!breaker.is_tripped("s1", t0 + Duration::from_secs(45)));
+        assert!(!breaker.is_tracked("s1"));
+        assert_eq!(breaker.try_attempt("s1", t0 + Duration::from_secs(50)), RecoveryDecision::Allow { attempt: 1, max: 3 });
+
+        // Healthy uptime >= 2 min clears prior attempts.
+        breaker.note_healthy("s1", t0 + Duration::from_secs(60));
+        assert!(breaker.is_tracked("s1"));
+        breaker.note_healthy("s1", t0 + Duration::from_secs(60) + RECOVERY_HEALTHY_RESET);
+        assert!(!breaker.is_tracked("s1"));
+
+        // Sliding window expires old attempts after 10 minutes.
+        assert_eq!(breaker.try_attempt("s2", t0), RecoveryDecision::Allow { attempt: 1, max: 3 });
+        assert_eq!(breaker.try_attempt("s2", t0 + Duration::from_secs(5)), RecoveryDecision::Allow { attempt: 2, max: 3 });
+        assert_eq!(breaker.try_attempt("s2", t0 + RECOVERY_WINDOW + Duration::from_secs(10)), RecoveryDecision::Allow { attempt: 1, max: 3 });
     }
 }

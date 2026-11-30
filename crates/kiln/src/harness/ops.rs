@@ -951,9 +951,72 @@ async fn control(cx: Cx, v: Value) -> Out {
     commanded(&cx, &v, c, "set").await
 }
 
-/// The agent's harness started again where it left off, after it exited (S2).
+/// The agent's harness started again where it left off, unified with `sessions.restart` so
+/// crashed/disappeared sessions or Raft ownership limbo cleanly recover from the conversation
+/// store in the exact matching host or microVM engine (S2).
 async fn restart(cx: Cx, v: Value) -> Out {
-    commanded(&cx, &v, Command::Restart, "restarted").await
+    restart_unified(cx, v, true).await
+}
+
+async fn restart_unified(cx: Cx, v: Value, include_restarted: bool) -> Out {
+    let raw_id = agent_of(&v)?;
+    if cx.hub.harness.is_durably_closed_or_archived(&cx.hub, &raw_id).await {
+        return Err((StatusCode::CONFLICT, "cannot restart a closed or archived session".into()));
+    }
+    let info = known(&cx, &raw_id)?;
+    may_steer(&cx, &info.id).await?;
+    if cx.hub.harness.is_durably_closed_or_archived(&cx.hub, &info.id).await {
+        return Err((StatusCode::CONFLICT, "cannot restart a closed or archived session".into()));
+    }
+    cx.hub.harness.reset_recovery_breaker(&info.id);
+    let (c, how) = match info.status {
+        Status::Idle | Status::Running | Status::Waiting => (Command::ForceStop, "force_stop"),
+        Status::Exited => (Command::Restart, "start"),
+        Status::Crashed => {
+            let resumed = super::relocate::resume(&cx.hub, &info.id).await.map_err(|e| (StatusCode::CONFLICT, e))?;
+            return Ok(if include_restarted {
+                json!({"restarted": true, "agent": info.id, "how": "resume", "engine": engine(&info), "resumed": resumed})
+            } else {
+                json!({"agent": info.id, "how": "resume", "engine": engine(&info), "resumed": resumed})
+            });
+        }
+        Status::Starting => return Err((StatusCode::CONFLICT, format!("{} is starting: restart it once it runs", info.name))),
+        Status::Disconnected => return Err((StatusCode::BAD_GATEWAY, format!("{}'s machine isn't connected right now", info.name))),
+    };
+    let key = key_of(&v)?;
+    let target = v
+        .get("target")
+        .filter(|t| !t.is_null())
+        .map(|t| t.as_str().ok_or_else(|| (StatusCode::BAD_REQUEST, "the target must be text".into())))
+        .transpose()?;
+    let sent = if key.is_some() || target.is_some() {
+        let key = key.unwrap_or_else(crate::util::new_id);
+        cx.hub.harness.command_under_key(&cx.hub, &info.id, &key_scope(&cx.caller), &key, target, c).await
+    } else {
+        cx.hub.harness.command(&cx.hub, &info.id, c).await
+    };
+    let lost_or_unowned = matches!(
+        &sent,
+        Sent::NoSession
+            | Sent::Rejected {
+                code: crate::wire::channel::Refusal::Unknown | crate::wire::channel::Refusal::StaleEpoch,
+                ..
+            }
+    );
+    if lost_or_unowned {
+        let resumed = super::relocate::resume_lost(&cx.hub, &info.id).await.map_err(|e| (StatusCode::CONFLICT, e))?;
+        return Ok(if include_restarted {
+            json!({"restarted": true, "agent": info.id, "how": "resume", "engine": engine(&info), "resumed": resumed})
+        } else {
+            json!({"agent": info.id, "how": "resume", "engine": engine(&info), "resumed": resumed})
+        });
+    }
+    given_answer(&info, if include_restarted { "restarted" } else { "asked" }, sent)?;
+    Ok(if include_restarted {
+        json!({"restarted": true, "agent": info.id, "how": how, "engine": engine(&info)})
+    } else {
+        json!({"agent": info.id, "how": how, "engine": engine(&info)})
+    })
 }
 
 /// The agent gone on on another machine, its conversation carried, by a caller that may steer it (the Agents page's
@@ -1070,6 +1133,7 @@ fn given_answer(info: &Info, done: &str, sent: Sent) -> Out {
 async fn resume(cx: Cx, v: Value) -> Out {
     let info = known(&cx, &agent_of(&v)?)?;
     may_steer(&cx, &info.id).await?;
+    cx.hub.harness.reset_recovery_breaker(&info.id);
     super::relocate::resume(&cx.hub, &info.id).await.map_err(|e| (StatusCode::CONFLICT, e))
 }
 
@@ -1148,20 +1212,7 @@ async fn session_paused(cx: Cx, v: Value, on: bool) -> Out {
 /// so: `how` `force_stop`); its harness exited, it's started again (`Command::Restart`: `start`); crashed, its runner
 /// process gone, it's resumed in place (`relocate::resume`, as `agents.resume`: `resume`).
 async fn session_restart(cx: Cx, v: Value) -> Out {
-    let info = known(&cx, &agent_of(&v)?)?;
-    may_steer(&cx, &info.id).await?;
-    let (c, how) = match info.status {
-        Status::Idle | Status::Running | Status::Waiting => (Command::ForceStop, "force_stop"),
-        Status::Exited => (Command::Restart, "start"),
-        Status::Crashed => {
-            let resumed = super::relocate::resume(&cx.hub, &info.id).await.map_err(|e| (StatusCode::CONFLICT, e))?;
-            return Ok(json!({"agent": info.id, "how": "resume", "engine": engine(&info), "resumed": resumed}));
-        }
-        Status::Starting => return Err((StatusCode::CONFLICT, format!("{} is starting: restart it once it runs", info.name))),
-        Status::Disconnected => return Err((StatusCode::BAD_GATEWAY, format!("{}'s machine isn't connected right now", info.name))),
-    };
-    given(&cx, &info, c, "asked").await?;
-    Ok(json!({"agent": info.id, "how": how, "engine": engine(&info)}))
+    restart_unified(cx, v, false).await
 }
 
 /// An agent reset (`agents.reset`; docs/agents.md, "Reset"; Ada, 2026-11-21: "clear all pending messages, actions, etc.,
@@ -3567,6 +3618,99 @@ for line in sys.stdin:
             let (got, inflated, read) = read_back_in(call(person, "agents.result", json!({"agent": id}))).await;
             let got = got.map_err(|(s, m)| anyhow::anyhow!("{s} {m}"))?;
             anyhow::ensure!(inflated == 0 && read == 0 && got.pointer("/reply/text") == Some(&json!("And D43.")), "the newer reply: {got}");
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn unified_agents_restart_refuses_closed_archived_and_microvm_downgrade_and_supports_local_resume() -> anyhow::Result<()> {
+        use crate::harness::core::Update;
+        use crate::harness::model::Status;
+        use crate::harness::registry::Location;
+        run(async {
+            let hub = hub_with(|_| {}).await?;
+            let person = Cx { hub: Arc::clone(&hub), caller: crate::authz::Caller::owner() };
+
+            // 1. 4-layer anti-resurrection: closed tombstone in `closed-sessions.log` refuses `agents.restart` & `sessions.restart` (409).
+            let closed_id = crate::util::new_id();
+            let there = Location::Machine("box-a".into());
+            hub.harness
+                .ingest(
+                    &there,
+                    &closed_id,
+                    Update::Open {
+                        info: Box::new(crate::harness::session::Info {
+                            id: closed_id.clone(),
+                            kind: "claude".into(),
+                            name: "Closed".into(),
+                            status: Status::Crashed,
+                            ..Default::default()
+                        }),
+                        since: None,
+                    },
+                )
+                .await;
+            crate::bluegreen::record_closed_tombstone(&hub.cfg.server.data_dir, &closed_id)?;
+            for op in ["agents.restart", "sessions.restart"] {
+                let res = call(person.clone(), op, json!({"agent": closed_id})).await;
+                let Err((code, why)) = res else { anyhow::bail!("{op} resurrected a closed session") };
+                anyhow::ensure!(code == http::StatusCode::CONFLICT && why.contains("closed"), "{op}: {code} {why}");
+            }
+
+            // 2. MicroVM non-downgrade: restarting a crashed microVM session on a runner without
+            //    microVM isolation MUST refuse (409) instead of downgrading to bare host.
+            hub.put_agent(crate::hub::tests::live_runner("bare-box", "linux", "x86_64"));
+            let vm_id = crate::util::new_id();
+            hub.harness
+                .ingest(
+                    &Location::Machine("bare-box".into()),
+                    &vm_id,
+                    Update::Open {
+                        info: Box::new(crate::harness::session::Info {
+                            id: vm_id.clone(),
+                            kind: "claude".into(),
+                            name: "VM".into(),
+                            target: "agent:bare-box".into(),
+                            status: Status::Crashed,
+                            isolation: Some(crate::harness::session::Isolation::microvm()),
+                            ..Default::default()
+                        }),
+                        since: None,
+                    },
+                )
+                .await;
+            let vm_res = call(person.clone(), "agents.restart", json!({"agent": vm_id})).await;
+            let Err((vm_code, vm_why)) = vm_res else { anyhow::bail!("crashed microVM session must not downgrade to bare host") };
+            anyhow::ensure!(vm_code == http::StatusCode::CONFLICT, "expected 409 for missing microVM capability, got {vm_code}: {vm_why}");
+            anyhow::ensure!(!vm_why.contains("does not own the session"), "must not fail with stale owner error: {vm_why}");
+
+            // 3. `Location::Local` crashed session routes cleanly through `relocate::resume` -> `resume_local`
+            //    (no longer fails with `"it runs on no machine"`!).
+            let local_id = crate::util::new_id();
+            hub.harness
+                .ingest(
+                    &Location::Local,
+                    &local_id,
+                    Update::Open {
+                        info: Box::new(crate::harness::session::Info {
+                            id: local_id.clone(),
+                            kind: "claude".into(),
+                            name: "Local".into(),
+                            target: "local".into(),
+                            status: Status::Crashed,
+                            ..Default::default()
+                        }),
+                        since: None,
+                    },
+                )
+                .await;
+            let local_res = call(person, "agents.restart", json!({"agent": local_id})).await;
+            if let Err((_, why)) = local_res {
+                anyhow::ensure!(
+                    !why.contains("it runs on no machine") && !why.contains("does not own the session"),
+                    "Location::Local restart must enter resume_local instead of rejecting location: {why}"
+                );
+            }
             Ok(())
         })
     }

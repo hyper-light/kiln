@@ -212,8 +212,15 @@ impl Package {
 
     pub fn stage_move(&mut self, manager: &crate::convo::raft::Manager, to: &str, in_place: bool) -> Result<String, String> {
         let status = manager.status(&self.id).ok_or_else(|| "session Raft custody is unavailable".to_owned())?;
-        let source = status.owner.filter(|owner| status.leader_name.as_ref() == Some(owner)).ok_or_else(|| "session has no confirmed Raft leader".to_owned())?;
-        if status.epoch != self.state.epoch || (source == to && !in_place) { return Err("session custody changed while preparing its move".into()); }
+        let limbo = status.owner.is_none() && status.founded && !status.closed && !status.recovering;
+        let source = status
+            .owner
+            .filter(|owner| status.leader_name.as_ref() == Some(owner))
+            .or_else(|| limbo.then(|| status.leader_name.clone()).flatten())
+            .ok_or_else(|| "session has no confirmed Raft leader".to_owned())?;
+        if status.epoch != self.state.epoch || (source == to && !in_place && !limbo) {
+            return Err("session custody changed while preparing its move".into());
+        }
         self.raft_move = Some(RaftMove { digest: MOVE_DIGEST_SLOT.to_owned(), source: source.clone(), target: to.to_owned(), format: self.version });
         self.version = RAFT_STAGE;
         Ok(source)

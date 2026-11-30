@@ -1044,14 +1044,25 @@ impl LocalNode {
         Ok(value)
     }
 
-    /// True when a durable close tombstone exists locally (host `closed-sessions.log` / convo store)
-    /// or in committed `convo::raft` state (Bugbash #15 / anti-resurrection invariant).
+    /// True when a durable close tombstone exists locally (4-layer anti-resurrection: Turso
+    /// `closed_sessions`, `archive/<gid>.json`, `pending-closes.json`, `closed-sessions.log`,
+    /// or committed/terminal `convo::raft` state).
     pub(crate) fn is_closed_session(&self, session: &str) -> (bool, Option<u64>) {
         let raft = self.manager().and_then(|m| m.with_status(session, |s| (s.closed, s.epoch)));
         if raft.is_some_and(|(closed, _)| closed) {
             return (true, raft.map(|(_, e)| e));
         }
+        if self.manager().is_some_and(|m| m.is_closed_or_terminal(session)) {
+            return (true, raft.map(|(_, e)| e));
+        }
         if self.host.as_ref().is_some_and(|h| h.is_closed_committed(session)) {
+            return (true, raft.map(|(_, e)| e));
+        }
+        if let Some(dir) = self.host.as_ref().and_then(|h| h.state_dir())
+            && (crate::bluegreen::is_closed_tombstone(&dir, session)
+                || crate::convo::raft::has_durable_close_on_disk(&dir.join("convo-raft"), session)
+                || crate::convo::raft::has_durable_close_on_disk(&dir, session))
+        {
             return (true, raft.map(|(_, e)| e));
         }
         if self.convo.as_ref().and_then(|st| st.is_closed_committed(session).ok()) == Some(true) {
@@ -1768,12 +1779,16 @@ impl Door {
         id: &str,
         command: &crate::harness::model::Command,
     ) -> Option<crate::harness::registry::Sent> {
-        use crate::harness::registry::Sent;
+        use crate::harness::{model::Command as C, registry::Sent};
         use crate::wire::channel::Refusal;
-        let body = serde_json::to_vec(command).ok()?;
+        let (uri, body) = if matches!(command, C::Restart) {
+            (format!("/api/harness/sessions/{session}/restart"), b"{}".to_vec())
+        } else {
+            (format!("/api/harness/sessions/{session}/command"), serde_json::to_vec(command).ok()?)
+        };
         let mut req = http::Request::builder()
             .method(Method::POST)
-            .uri(format!("/api/harness/sessions/{session}/command"))
+            .uri(uri)
             .body(srv::full(body))
             .ok()?;
         let mut out_headers = without_hops(headers);
@@ -2554,9 +2569,12 @@ impl Door {
                 Some(routed) => routed.http(&self.machine,&Some(id)), None => srv::text(StatusCode::SERVICE_UNAVAILABLE, "the selected session owner is unknown"),
             };
         }
+        if name == "agents.restart" {
+            let id = key.unwrap_or_else(crate::util::new_id);
+            return self.restart_node_session(headers, &session, target, &id).await;
+        }
         let (command,flag) = match name {
             "agents.interrupt" => (Command::Interrupt, "interrupted"),
-            "agents.restart" => (Command::Restart, "restarted"),
             "agents.control" => {
                 let id = match crate::ops::text(&value,"control") { Ok(id) => id, Err((code,why)) => return srv::text(code,&why) };
                 (Command::Control {id, value:value.get("value").cloned()},"set")
@@ -2566,6 +2584,68 @@ impl Door {
         let id = key.unwrap_or_else(crate::util::new_id);
         let sent = self.local_control(headers,&session,target,&id,command).await;
         native_control_response(&sent,Some(flag))
+    }
+
+    /// Unified `:3100` peer frontdoor restart handler: refuses durably closed sessions, runs
+    /// `local_control(Command::Restart)`, and when the local harness is missing (`NoSession`),
+    /// Raft is in limbo (`StaleEpoch`), or server authority is required (`Unsupported`), recovers
+    /// locally via `resume_from_failover` or cleanly forwards `POST /api/harness/sessions/:id/restart`
+    /// to upstream for authorized fleet owners.
+    async fn restart_node_session(&self, headers: &HeaderMap, session: &str, target: Option<&str>, id: &str) -> Response {
+        use crate::harness::{model::Command, registry::Sent};
+        use crate::wire::channel::Refusal;
+        if let Some(local) = self.active_local() && local.is_closed_session(session).0 {
+            return srv::json(StatusCode::CONFLICT, &json!({"error": "cannot restart a closed session"}));
+        }
+        let sent = self.local_control(headers, session, target, id, Command::Restart).await;
+        if matches!(sent, Sent::Ok | Sent::Accepted(_) | Sent::Taken | Sent::Parked) {
+            return native_control_response(&sent, Some("restarted"));
+        }
+        let recoverable = matches!(
+            &sent,
+            Sent::NoSession
+                | Sent::Rejected {
+                    code: Refusal::Unknown | Refusal::StaleEpoch | Refusal::Unsupported,
+                    ..
+                }
+        );
+        if recoverable {
+            if !matches!(&sent, Sent::Rejected { code: Refusal::Unsupported, .. })
+                && let Some(node) = self.active_local()
+                && !node.is_closed_session(session).0
+                && let (Some(mgr), Some(host), Some(store)) = (node.manager(), node.host.as_ref().filter(|h| !h.is_held()), node.store())
+            {
+                if mgr.with_status(session, |s| s.recovering) == Some(true) {
+                    mgr.trigger_reopen(session);
+                }
+                if let Some(epoch) = mgr.owned_epoch(session)
+                    && host.resume_from_failover(session, epoch, &store, &mgr, None).await.is_ok()
+                {
+                    return srv::json(StatusCode::OK, &json!({"restarted": true, "agent": session, "how": "resume"}));
+                }
+            }
+            if self.fleet_owner(headers).await
+                && let Ok(mut req) = http::Request::builder()
+                    .method(Method::POST)
+                    .uri(format!("/api/harness/sessions/{session}/restart"))
+                    .body(srv::full(b"{}".to_vec()))
+            {
+                let mut out_headers = without_hops(headers);
+                out_headers.insert(header::CONTENT_TYPE, HeaderValue::from_static("application/json"));
+                if let Ok(k) = HeaderValue::from_str(id) {
+                    out_headers.insert(HeaderName::from_static("idempotency-key"), k);
+                }
+                *req.headers_mut() = out_headers;
+                if let Ok(resp) = self.send(req, false).await {
+                    let (mut head, body) = resp.into_parts();
+                    for k in HOP {
+                        head.headers.remove(k);
+                    }
+                    return http::Response::from_parts(head, body.map_err(std::io::Error::other).boxed());
+                }
+            }
+        }
+        native_control_response(&sent, Some("restarted"))
     }
 
     async fn verify_owner(&self, headers: &HeaderMap) -> Option<VerifiedOwner> {
@@ -2730,6 +2810,7 @@ impl Door {
             ["api", "harness", "sessions", session, "command"] => ((*session).to_owned(), None),
             ["api", "harness", "agents", session, "send"] => ((*session).to_owned(), Some("send")),
             ["api", "harness", "agents", session, op @ ("interrupt" | "control" | "restart")] if scoped => ((*session).to_owned(), Some(*op)),
+            ["api", "harness", "sessions", session, "restart"] if scoped => ((*session).to_owned(), Some("restart")),
             _ => return Err(Box::new(req)),
         };
         let Some(owner) = self.verify_owner(req.headers()).await else {
@@ -3422,6 +3503,37 @@ impl Door {
         Some(srv::with_header(r, HeaderName::from_static(STALE_HEADER), "1"))
     }
 
+    /// Reject an unauthorized standalone `node_browser` `/api/terminal/ws` upgrade cleanly with a
+    /// `TerminalDown::Error` frame and WebSocket close code `4403` so browser terminal views end
+    /// cleanly instead of spinning in a reconnect loop on HTTP 403.
+    fn reject_terminal_ws_4403(req: Request) -> anyhow::Result<Response> {
+        use futures::SinkExt as _;
+        if !crate::http::ws::is_upgrade(&req) {
+            return Ok(srv::status(StatusCode::FORBIDDEN));
+        }
+        let (response, upgraded) = match crate::http::ws::accept_commands(req) {
+            Ok(upgrade) => upgrade,
+            Err(no) => return Ok(srv::text(no.status, no.reason)),
+        };
+        crate::rt::spawn_local(async move {
+            if let Ok(mut ws) = upgraded.await {
+                let err = crate::wire::ui::TerminalDown::Error {
+                    message: "standalone node sessions cannot open fleet terminals; sign in with a fleet account".into(),
+                }
+                .text();
+                let _ = ws.send(crate::http::ws::text(err)).await;
+                let close = tungstenite::protocol::CloseFrame {
+                    code: tungstenite::protocol::frame::coding::CloseCode::Library(4403),
+                    reason: "forbidden on standalone node session".into(),
+                };
+                let _ = ws.send(crate::http::ws::Message::Close(Some(close))).await;
+                let _ = ws.flush().await;
+            }
+        })
+        .map_err(|e| anyhow::anyhow!("spawn terminal ws 4403 close: {e}"))?;
+        Ok(response)
+    }
+
     async fn standalone_ws(self: Arc<Self>, req: Request, session: String) -> anyhow::Result<Response> {
         let Some(store) = self.active_local().and_then(|n| n.store()) else { anyhow::bail!("conversation store unavailable") };
         if !self.owner(req.headers()).await && !self.offline_owner(req.headers()).await {
@@ -3460,10 +3572,16 @@ impl Door {
             None
         };
         if self.node_browser(req.headers()).await {
-            return match intercept_session.as_ref() {
-                Some(session) => self.standalone_ws(req, session.clone()).await,
-                None => Ok(srv::status(StatusCode::FORBIDDEN)),
-            };
+            if req.uri().path() == "/api/terminal/ws" {
+                if !self.fleet_owner(req.headers()).await {
+                    return Self::reject_terminal_ws_4403(req);
+                }
+            } else {
+                return match intercept_session.as_ref() {
+                    Some(session) => self.standalone_ws(req, session.clone()).await,
+                    None => Ok(srv::status(StatusCode::FORBIDDEN)),
+                };
+            }
         }
         // Online direct local WebSocket fast path: ONLY when this node actively owns the session
         // locally AND already has a local `viewer_snapshot` (never accepting 101 + disconnecting
@@ -3953,6 +4071,12 @@ impl srv::Handler for Door {
             return self.read_local_offline(&parts).await.unwrap_or_else(|| srv::json(StatusCode::SERVICE_UNAVAILABLE, &json!({"error":"this request requires the fleet API"})));
         }
         if self.node_browser(req.headers()).await && !req.uri().path().starts_with("/api/harness/") && !matches!(req.uri().path(), "/api/me" | "/api/auth/login" | "/api/auth/logout" | "/api/convo/raft" | "/healthz" | "/healthz/server") {
+            if req.uri().path() == "/api/terminal/ws" {
+                if self.fleet_owner(req.headers()).await {
+                    return self.forward(req).await;
+                }
+                return Self::reject_terminal_ws_4403(req).unwrap_or_else(|_| srv::status(StatusCode::FORBIDDEN));
+            }
             return match req.uri().path() {
                 "/api/auth/methods" => srv::json(StatusCode::OK, &json!({"token":true,"password":false,"passkey":false,"people":false})),
                 "/api/auth/sso" => srv::json(StatusCode::OK, &json!({"providers":[]})),
@@ -6629,5 +6753,138 @@ mod tests {
         }
         anyhow::ensure!(forwarded.lock().len() == 4, "all 4 calls must reach upstream: {:?}", forwarded.lock());
         Ok(())
+    }
+
+    #[test]
+    fn frontdoor_node_browser_terminal_ws_closes_with_4403_and_restart_refuses_closed_session() -> anyhow::Result<()> {
+        use tungstenite::client::IntoClientRequest as _;
+        let dir = tempfile::tempdir()?;
+        let key_file = dir.path().join("node-key");
+        let key = crate::util::random_token();
+        std::fs::write(&key_file, &key)?;
+        let node_cookie = crate::api::node_session_cookie(&key, "peer-3100", false);
+        let node_cookie_kv = node_cookie.split(';').next().unwrap_or(&node_cookie).to_owned();
+
+        let state_dir = tempfile::tempdir()?;
+        let (sink, _rx) = async_channel::unbounded::<(String, crate::harness::core::Update)>();
+        let host = crate::harness::host::Host::new(sink, Some(state_dir.path().join("sessions.json")), crate::harness::host::Limits::default());
+        let closed_id = "sess-closed-3100";
+        crate::bluegreen::record_closed_tombstone(state_dir.path(), closed_id)?;
+
+        let forwarded = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let up_url = start_upstream_stub(Arc::clone(&forwarded))?;
+        let door = Arc::new(Door::for_node(
+            Upstream::parse(&up_url, &[])?,
+            LocalNode {
+                machine: "peer-3100".into(),
+                owner_key_file: Some(key_file),
+                host: Some(host),
+                ..LocalNode::default()
+            },
+        )?);
+        let at = serve(door)?;
+
+        // 1. Standalone `node_browser` WebSocket upgrade to `/api/terminal/ws` receives
+        //    `TerminalDown::Error` + WebSocket Close frame 4403 (never spins on HTTP 403!).
+        let mut req = format!("ws://{at}/api/terminal/ws").into_client_request()?;
+        req.headers_mut().insert(header::COOKIE, HeaderValue::from_str(&node_cookie_kv)?);
+        let stream = std::net::TcpStream::connect(at)?;
+        stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+        let (mut ws, _) = tungstenite::client(req, stream).map_err(|e| anyhow::anyhow!("ws upgrade failed: {e}"))?;
+        let first = ws.read().map_err(|e| anyhow::anyhow!("read error frame: {e}"))?;
+        let first_text = first.into_text().map_err(|e| anyhow::anyhow!("expected text frame: {e}"))?;
+        anyhow::ensure!(first_text.contains("\"type\":\"error\""), "expected TerminalDown::Error frame, got: {first_text}");
+        let second = ws.read().map_err(|e| anyhow::anyhow!("read close frame: {e}"))?;
+        let close_code = match second {
+            tungstenite::Message::Close(Some(frame)) => Some(u16::from(frame.code)),
+            other => anyhow::bail!("expected Close(4403) frame, got: {other:?}"),
+        };
+        anyhow::ensure!(close_code == Some(4403), "expected WS close code 4403, got {close_code:?}");
+
+        // 2. Both `/api/harness/agents/:id/restart` and `/api/harness/sessions/:id/restart` refuse
+        //    a durably closed session with 409 Conflict (4-layer anti-resurrection on :3100).
+        for path in [
+            format!("/api/harness/agents/{closed_id}/restart"),
+            format!("/api/harness/sessions/{closed_id}/restart"),
+        ] {
+            let (st, _, body) = post_http(at, &path, &[("cookie", &node_cookie_kv)], "{}")?;
+            anyhow::ensure!(st == 409 && body.contains("closed"), "{path} must refuse closed session with 409: {st} {body}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn frontdoor_in_process_restart_refuses_closed_and_terminal_ws_upgrades_not_403() -> anyhow::Result<()> {
+        use crate::http::server::Handler as _;
+        crate::rt::block_on(async {
+            let dir = tempfile::tempdir()?;
+            let key_file = dir.path().join("node-key");
+            let key = crate::util::random_token();
+            std::fs::write(&key_file, &key)?;
+            let node_cookie = crate::api::node_session_cookie(&key, "peer-inproc", false);
+            let node_cookie_kv = node_cookie.split(';').next().unwrap_or(&node_cookie).to_owned();
+
+            let state_dir = tempfile::tempdir()?;
+            let (sink, _rx) = async_channel::unbounded::<(String, crate::harness::core::Update)>();
+            let host = crate::harness::host::Host::new(sink, Some(state_dir.path().join("sessions.json")), crate::harness::host::Limits::default());
+            let closed_id = "sess-closed-inproc";
+            crate::bluegreen::record_closed_tombstone(state_dir.path(), closed_id)?;
+
+            let door = Arc::new(Door::for_node(
+                Upstream::parse("http://127.0.0.1:1", &[])?,
+                LocalNode {
+                    machine: "peer-inproc".into(),
+                    owner_key_file: Some(key_file),
+                    host: Some(host),
+                    ..LocalNode::default()
+                },
+            )?);
+
+            // 1. Both restart paths refuse closed sessions with 409 Conflict (4-layer anti-resurrection).
+            for path in [
+                format!("/api/harness/agents/{closed_id}/restart"),
+                format!("/api/harness/sessions/{closed_id}/restart"),
+            ] {
+                let req = http::Request::builder()
+                    .method(Method::POST)
+                    .uri(&path)
+                    .header(header::COOKIE, &node_cookie_kv)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(kiln_http::Incoming::empty())?;
+                let resp = Arc::clone(&door).handle(req).await;
+                let st = resp.status();
+                let body = resp.into_body().collect().await?.to_bytes();
+                let text = String::from_utf8_lossy(&body);
+                anyhow::ensure!(st == StatusCode::CONFLICT && text.contains("closed"), "{path}: {st} {text}");
+            }
+
+            // 2. Standalone `node_browser` WS upgrade to `/api/terminal/ws` returns 101 (to send
+            //    `TerminalDown::Error` + Close 4403), NEVER HTTP 403 spin!
+            let ws_req = http::Request::builder()
+                .method(Method::GET)
+                .uri("/api/terminal/ws")
+                .header(header::COOKIE, &node_cookie_kv)
+                .header(header::CONNECTION, "Upgrade")
+                .header(header::UPGRADE, "websocket")
+                .header("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ==")
+                .header("sec-websocket-version", "13")
+                .body(kiln_http::Incoming::empty())?;
+            let ws_resp = Arc::clone(&door).handle(ws_req).await;
+            anyhow::ensure!(
+                ws_resp.status() == StatusCode::SWITCHING_PROTOCOLS,
+                "standalone node_browser /api/terminal/ws must upgrade to send 4403 close frame, got {}",
+                ws_resp.status()
+            );
+
+            // 3. Non-WS plain GET to `/api/terminal/ws` still returns 403 Forbidden.
+            let plain_req = http::Request::builder()
+                .method(Method::GET)
+                .uri("/api/terminal/ws")
+                .header(header::COOKIE, &node_cookie_kv)
+                .body(kiln_http::Incoming::empty())?;
+            let plain_resp = Arc::clone(&door).handle(plain_req).await;
+            anyhow::ensure!(plain_resp.status() == StatusCode::FORBIDDEN, "plain GET must return 403, got {}", plain_resp.status());
+            Ok(())
+        })
     }
 }

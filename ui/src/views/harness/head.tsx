@@ -12,6 +12,8 @@ import { FORCE_STOP_AFTER_MS, harnessApi, type AgentInfo, type Command, type Kin
 import type { RefusedMessages } from "@/api/types";
 import { DefCrumb } from "./definition-panel";
 import { sendingProps } from "@/lib/action";
+import { errorMessage } from "@/lib/hooks";
+import { toast } from "@/components/ui/toast";
 import { useSuspenseResource } from "@/lib/resource";
 import { newestFirst, refusedCounts, refusedFlag, refusedWhen, whatWhy } from "@/views/refused";
 import { agentLabel, hasOwnName, modelLabel } from "./derive";
@@ -148,9 +150,12 @@ export function AgentHeader({
     reconnect: onReconnect,
     resume: () => send({ type: "resume" }),
     stop: onStop,
-    restart: () => send({ type: "restart" }),
+    restart: () => {
+      if (info) void harnessApi.command(info.id, { type: "restart" }).catch((e: unknown) => toast.error("Couldn't restart", errorMessage(e)));
+      else send({ type: "restart" });
+    },
     resumeCrashed: () => {
-      if (info) void harnessApi.resume(info.id).catch(() => undefined);
+      if (info) void harnessApi.command(info.id, { type: "restart" }).catch((e: unknown) => toast.error("Couldn't restart", errorMessage(e)));
     },
   };
   const left = state?.left_behind ?? info?.left_behind ?? 0;

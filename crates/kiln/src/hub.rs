@@ -4584,26 +4584,47 @@ impl Hub {
             FromRunner::Harness { session, update, taken } => self.on_session_update(peer, runner, session, update, taken, arrived).await,
             FromRunner::HarnessInventory(inv) => {
                 let mut inv = *inv;
-                // Bugbash #15 (M6/B3): strip any session durably tombstoned in `closed_sessions`
-                // before recording holders or inventory, and send `ServerMsg::HarnessClose` back
-                // so the stale runner self-heals immediately.
+                // 4-layer anti-resurrection check (Turso `closed_sessions`, `archive/<gid>.json`,
+                // `pending-closes.json`, `closed-sessions.log`, and committed Raft state): strip any
+                // durably closed session before recording holders or inventory, and send
+                // `ServerMsg::HarnessClose` back so the stale runner self-heals immediately.
                 let mut tombstoned = Vec::new();
-                if let Some(store) = self.harness.convo.clone() && !inv.sessions.is_empty() {
-                    let ids = inv.sessions.clone();
-                    if let Ok(Ok(closed_ids)) = crate::rt::blocking_in(crate::rt::SHARE_STORE, move || {
-                        let mut out = Vec::new();
-                        for id in ids {
-                            if store.is_closed_committed(&id)? {
-                                out.push(id);
-                            }
+                if !inv.sessions.is_empty() {
+                    let mut fast_closed = Vec::new();
+                    let mut check_disk = Vec::new();
+                    for id in &inv.sessions {
+                        if self.harness.is_closed_session_server(id) {
+                            fast_closed.push(id.clone());
+                        } else {
+                            check_disk.push(id.clone());
                         }
-                        anyhow::Ok(out)
-                    }).await
-                        && !closed_ids.is_empty()
-                    {
-                        let closed_set: std::collections::HashSet<&str> = closed_ids.iter().map(String::as_str).collect();
+                    }
+                    if !check_disk.is_empty() {
+                        let store = self.harness.convo.clone();
+                        let data_dir = self.cfg.server.data_dir.clone();
+                        if let Ok(Ok(disk_closed)) = crate::rt::blocking_in(crate::rt::SHARE_STORE, move || {
+                            let mut out = Vec::new();
+                            for id in check_disk {
+                                let on_disk = crate::bluegreen::is_closed_tombstone(&data_dir, &id)
+                                    || crate::convo::raft::has_durable_close_on_disk(&data_dir.join("convo-raft"), &id)
+                                    || crate::convo::raft::has_durable_close_on_disk(&data_dir, &id)
+                                    || store
+                                        .as_ref()
+                                        .and_then(|s| crate::convo::resume::is_durably_closed_on_disk(s, Some(&data_dir), &id).ok())
+                                        == Some(true);
+                                if on_disk {
+                                    out.push(id);
+                                }
+                            }
+                            anyhow::Ok(out)
+                        }).await {
+                            fast_closed.extend(disk_closed);
+                        }
+                    }
+                    if !fast_closed.is_empty() {
+                        let closed_set: std::collections::HashSet<&str> = fast_closed.iter().map(String::as_str).collect();
                         inv.sessions.retain(|id| !closed_set.contains(id.as_str()));
-                        tombstoned = closed_ids;
+                        tombstoned = fast_closed;
                     }
                 }
                 for id in tombstoned {
@@ -4660,7 +4681,21 @@ impl Hub {
                 }
                 let own = inv.sessions.clone();
                 inv.sessions.extend(others);
+                let held_now: std::collections::HashSet<String> = inv.sessions.iter().cloned().collect();
                 self.harness.inventory(self, agent, me.as_deref(), &present, inv).await;
+                // Event-driven auto-recovery hook: wake recovery for any already-crashed session on
+                // this reconnected runner whose harness is still missing from its inventory.
+                let target_tag = format!("agent:{agent}");
+                let already_crashed: Vec<String> = self
+                    .harness
+                    .list()
+                    .into_iter()
+                    .filter(|info| info.status == crate::harness::model::Status::Crashed && info.target == target_tag && !held_now.contains(&info.id))
+                    .map(|info| info.id)
+                    .collect();
+                if !already_crashed.is_empty() {
+                    self.harness.queue_auto_recover(self, already_crashed);
+                }
                 // Those it holds that still read disconnected a little later: its link dropped and
                 // came back, and they've had nothing to say since. Their snapshots bring them back
                 // as they are. Not at once: after a server restart every session reads disconnected

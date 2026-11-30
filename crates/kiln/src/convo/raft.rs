@@ -390,7 +390,7 @@ pub fn node_id(name: &str) -> u64 {
 }
 
 /// Deterministic non-zero 128-bit `hyper-log` group id for `session`.
-fn group_id(session: &str) -> u128 {
+pub(crate) fn group_id(session: &str) -> u128 {
     let digest = sha2::Sha256::digest(session.as_bytes());
     let bytes = digest.as_slice().first_chunk::<16>().copied().unwrap_or([0; 16]);
     u128::from_be_bytes(bytes).max(1)
@@ -1381,6 +1381,37 @@ pub enum FailoverEvent {
     },
 }
 
+/// Typed error returned when a commit/open cannot be confirmed by the required quorum or
+/// remote copy holders (e.g. single-copy peer temporarily offline). Classified explicitly by
+/// `agent::drive_session_ownership` so recovery parks event-driven instead of retry-storming.
+#[derive(Debug, Clone)]
+pub(crate) struct Unconfirmable(pub(crate) String);
+
+impl std::fmt::Display for Unconfirmable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Unconfirmable {}
+
+/// Read-only on-disk anti-resurrection check covering conversation Raft's durable close layers:
+/// `archive/<gid>.json` (retired terminal group) and `pending-closes.json` (durable close intent).
+pub(crate) fn has_durable_close_on_disk(wal_dir: &Path, session: &str) -> bool {
+    let archive = wal_dir.join("archive").join(format!("{:032x}.json", group_id(session)));
+    if archive.is_file() {
+        return true;
+    }
+    let pending = wal_dir.join("pending-closes.json");
+    if let Ok(bytes) = std::fs::read(&pending)
+        && let Ok(map) = serde_json::from_slice::<BTreeMap<String, i64>>(&bytes)
+        && map.contains_key(session)
+    {
+        return true;
+    }
+    false
+}
+
 /// Public view of one session's Raft group (exposed on `/healthz/server` and `/api/convo/raft`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GroupStatus {
@@ -1415,6 +1446,10 @@ pub struct GroupStatus {
     pub is_leader: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner: Option<String>,
+    /// Previous committed execution owner before the latest epoch takeover (used to detect
+    /// same-machine re-election so `Carry::Native` succeeds in place).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_owner: Option<String>,
     pub leader_id: u64,
     pub leader_name: Option<String>,
     pub term: u64,
@@ -1578,6 +1613,8 @@ struct ConvoMachine {
     /// Authenticated leader name for this Raft group (bound to the Raft group's transport-verified
     /// leader rather than an unverified string inside an entry).
     leader_name: String,
+    /// Previous committed execution owner prior to the latest epoch takeover (in-memory).
+    previous_owner: Option<String>,
     epoch: u64,
     /// Raft applied index at which `Row::Closed` was applied (monotonic; never cleared).
     closed_at_index: Option<u64>,
@@ -1699,6 +1736,7 @@ impl ConvoMachine {
                 policy: saved.policy,
                 session,
                 leader_name: saved.leader_name,
+                previous_owner: None,
                 epoch: saved.epoch,
                 closed_at_index: saved.closed_at_index,
                 store,
@@ -1742,6 +1780,7 @@ impl ConvoMachine {
             policy: None,
             session,
             leader_name: default_leader,
+            previous_owner: None,
             epoch: 0,
             closed_at_index: None,
             store,
@@ -2145,16 +2184,29 @@ impl ConvoMachine {
             && self.native_move.as_ref().is_some_and(|m| {
                 m.leadership_only && !m.cancel && !m.ready && m.epoch == self.epoch
             });
+        // Explicit recovery move initiated by an elected Raft leader in leadership limbo
+        // (`owner_term != applied.term`, e.g. original owner crashed/restarted while another
+        // voter won leadership with `auto_failover == false`): commits a staged `MoveIntent`
+        // without altering `leader_name`, `owner_term`, or `epoch` until the target claims `E+1`.
+        let is_recovery_move = entry.rows.is_empty()
+            && entry.claim_from.is_none()
+            && entry.opening.is_none()
+            && !entry.reaffirm
+            && self.owner_term != self.applied.term
+            && entry.native_move.as_ref().is_some_and(|m| {
+                !m.leadership_only && !m.cancel && !m.ready && m.epoch == self.epoch && !m.target.is_empty() && valid_digest(&m.digest)
+            });
         if self.founded {
             let valid_owner = self.leader_name == entry.leader && self.epoch == entry.epoch;
             let valid_leadership_cancel = is_leadership_only_cancel
                 && self.epoch == entry.epoch
                 && (self.leader_name == entry.leader
                     || self.native_move.as_ref().is_some_and(|m| m.target == entry.leader));
+            let valid_recovery_move = is_recovery_move && self.epoch == entry.epoch;
             let next_epoch = self.epoch.checked_add(1) == Some(entry.epoch);
             // Older leaders emitted the same claim rows before the optional claim_from field.
             let legacy_claim = entry.claim_from.is_none() && entry.rows.iter().any(|row| matches!(row, Row::Machine { machine, .. } if *machine == entry.leader));
-            if !valid_owner && !is_close_only && !valid_leadership_cancel && !(next_epoch && (entry.claim_from == Some(self.epoch) || legacy_claim)) { return Ok(false); }
+            if !valid_owner && !is_close_only && !valid_leadership_cancel && !valid_recovery_move && !(next_epoch && (entry.claim_from == Some(self.epoch) || legacy_claim)) { return Ok(false); }
             if entry.claim_from.is_some_and(|previous| previous != self.epoch || !next_epoch) { return Ok(false); }
         } else if entry.claim_from.is_some() {
             return Ok(false);
@@ -2211,7 +2263,7 @@ impl ConvoMachine {
         if self.founded && entry.opening == Some(false) { return Ok(false); }
         let takeover = self.founded && self.epoch < entry.epoch;
         if let Some(intent) = entry.native_move {
-            let owner_term_ok = self.owner_term == self.applied.term || is_leadership_only_cancel;
+            let owner_term_ok = self.owner_term == self.applied.term || is_leadership_only_cancel || is_recovery_move;
             if !self.founded || !owner_term_ok || self.epoch != entry.epoch || !entry.rows.is_empty() || !(valid_digest(&intent.digest) && !intent.leadership_only || intent.leadership_only && intent.digest.is_empty() && !intent.ready) { return Ok(false); }
             if intent.cancel {
                 if intent.ready || self.epoch != intent.epoch || self.native_move.as_ref().is_some_and(|m| m.digest != intent.digest || m.target != intent.target || m.leadership_only != intent.leadership_only) { return Ok(false); }
@@ -2224,11 +2276,15 @@ impl ConvoMachine {
             if intent.ready {
                 if intent.epoch.checked_add(1) != Some(self.epoch) || intent.target != self.leader_name || !self.native_move.as_ref().is_some_and(|m| m.target == intent.target && m.epoch == intent.epoch && m.digest == intent.digest) { return Ok(false); }
             } else if self.epoch != intent.epoch || intent.target.is_empty()
-                || self.native_move.as_ref().is_some_and(|prior| !prior.ready && (prior.digest != intent.digest || prior.target != intent.target || prior.epoch != intent.epoch || prior.leadership_only != intent.leadership_only)) {
+                || self.native_move.as_ref().is_some_and(|prior| !prior.ready && !(is_recovery_move && prior.leadership_only) && (prior.digest != intent.digest || prior.target != intent.target || prior.epoch != intent.epoch || prior.leadership_only != intent.leadership_only)) {
                 return Ok(false);
             }
             if self.abandoned_move.as_ref().is_some_and(|a| !intent.ready && a.target == intent.target && a.digest == intent.digest) { self.abandoned_move = None; }
             self.native_move = Some(intent);
+            if is_recovery_move {
+                // Keep `leader_name`, `owner_term`, and `epoch` untouched until the target commits its `E -> E+1` claim.
+                return Ok(true);
+            }
         } else if takeover && self.native_move.as_ref().is_some_and(|m| m.leadership_only || m.epoch != self.epoch || m.target != entry.leader) {
             self.native_move = None;
         }
@@ -2251,6 +2307,9 @@ impl ConvoMachine {
             self.founded = true;
         }
         if !is_close_only {
+            if takeover {
+                self.previous_owner = Some(self.leader_name.clone());
+            }
             self.epoch = entry.epoch;
             self.leader_name.clone_from(&entry.leader);
         }
@@ -3552,7 +3611,11 @@ enum Input {
         encoded: Vec<PendingProposal>,
         bytes: usize,
         leadership_only_cancel: bool,
+        recovery_move: bool,
         reply: Option<Sender<anyhow::Result<()>>>,
+    },
+    TriggerReopen {
+        session: String,
     },
     Close {
         session: String,
@@ -3734,6 +3797,7 @@ struct SessionGroup {
 struct Shared {
     start_holds: std::sync::Weak<crate::frontdoor::start_outbox::Outbox>,
     needs_roster: bool,
+    peer_gen: u64,
     enrolled: BTreeSet<u64>,
     v3_peers: BTreeSet<u64>,
     wanted_learners: HashMap<String, BTreeSet<u64>>,
@@ -5762,6 +5826,11 @@ impl ShardOwner {
                             self.scheduled.insert(session.clone());
                         }
                     }
+                    // Wake custody/outbox drivers parked on `Unconfirmable` / `NoMemberRemains`
+                    // immediately when peers join or reconnect (F-07: zero 5m blackout!).
+                    let mut sh = self.shared.lock();
+                    sh.peer_gen = sh.peer_gen.saturating_add(1);
+                    sh.changed.notify();
                 }
             }
             Input::SetPeerV2(peer_name, supported) => {
@@ -5825,7 +5894,21 @@ impl ShardOwner {
                     tracing::warn!(%session, error = %format!("{e:#}"), "open_leader failed");
                 }
             }
-            Input::Propose { session, epoch, mut encoded, bytes, leadership_only_cancel, reply } => {
+            Input::TriggerReopen { session } => {
+                self.reopen_held.remove(&session);
+                self.reopen_attempts.remove(&session);
+                if self.recovering.contains_key(&session) || self.groups.get(&session).is_some_and(|sg| self.arenas.get(sg.handle).is_some_and(|r| r.fenced().is_some())) {
+                    self.reopen_fenced(&session);
+                } else if let Some(sg) = self.groups.get_mut(&session)
+                    && self.arenas.get(sg.handle).is_some_and(Replica::is_stalled)
+                {
+                    sg.snapshot_held = None;
+                }
+                self.scheduled.insert(session.clone());
+                self.dirty_sessions.insert(session);
+                self.shared.lock().changed.notify();
+            }
+            Input::Propose { session, epoch, mut encoded, bytes, leadership_only_cancel, recovery_move, reply } => {
                 if encoded.is_empty() {
                     release_admission(&self.admission, bytes);
                     if let Some(r) = reply {
@@ -5854,7 +5937,15 @@ impl ShardOwner {
                                 && m.epoch == current_epoch
                                 && (machine.leader_name == self.me || m.target == self.me)
                         });
+                    let authorized_recovery_move = recovery_move
+                        && !sg.local_disk_slow
+                        && machine.published()
+                        && machine.closed_at_index.is_none()
+                        && replica.is_leader()
+                        && sg.pending_claim.is_none()
+                        && machine.owner_term != replica.term();
                     let authorized = authorized_leadership_cancel
+                        || authorized_recovery_move
                         || (!sg.local_disk_slow && machine.published() && replica.is_leader() && machine.owner_term == replica.term() && sg.pending_claim.is_none() && machine.leader_name == self.me);
                     if epoch != current_epoch {
                         release_admission(&self.admission, bytes);
@@ -5935,8 +6026,17 @@ impl ShardOwner {
                     let (target_id, target_name, local) = self.resolve_transfer_target(sg, replica, &target)?;
                     let machine = replica.machine();
                     let effective_epoch = epoch.unwrap_or(machine.epoch);
-                    let manifest = digest.as_ref().is_none_or(|d| machine.native_move.as_ref().is_some_and(|m| m.epoch == effective_epoch && m.target == target_name && m.digest == *d));
-                    let owns = !sg.local_disk_slow && manifest && machine.epoch == effective_epoch && replica.is_leader() && machine.published() && machine.owner_term == replica.term() && machine.leader_name == self.me;
+                    let manifest = digest.as_ref().is_none_or(|d| machine.native_move.as_ref().is_some_and(|m| !m.leadership_only && !m.cancel && !m.ready && m.epoch == effective_epoch && m.target == target_name && m.digest == *d));
+                    let recovery_limbo = digest.is_some()
+                        && manifest
+                        && machine.closed_at_index.is_none()
+                        && machine.owner_term != replica.term();
+                    let owns = !sg.local_disk_slow
+                        && manifest
+                        && machine.epoch == effective_epoch
+                        && replica.is_leader()
+                        && machine.published()
+                        && (recovery_limbo || (machine.owner_term == replica.term() && machine.leader_name == self.me));
                     anyhow::ensure!(owns, "node {} does not hold active leadership for session {session} at epoch {effective_epoch}", self.me);
                     let from_term = replica.term();
                     let is_voter = replica.configuration().voters.contains(&target_id);
@@ -5953,13 +6053,17 @@ impl ShardOwner {
                     // rounds (AddLearner + replicate + joint enter + joint leave) when target is
                     // not yet a voter; each round pays both network RTO and local/peer WAL flush.
                     let protocol_rounds = 4u32 + if is_voter { 0 } else { 4 };
-                    let timeout = election.saturating_add(round_bound.saturating_mul(protocol_rounds));
+                    let timeout = election
+                        .saturating_add(round_bound.saturating_mul(protocol_rounds))
+                        .max(RTO_UNMEASURED.saturating_mul(2));
                     let accepted = TransferAccepted { target_id, target_name: target_name.clone(), from_epoch: effective_epoch, from_term, timeout };
                     if local && digest.is_some() {
                         // An in-place recovery retains its elected node but replaces its execution epoch.
                         let sg_mut = self.groups.get_mut(&session).ok_or_else(|| anyhow::anyhow!("session {session} vanished"))?;
                         let replica = self.arenas.get(handle).ok_or_else(|| anyhow::anyhow!("replica {session} vanished"))?;
                         anyhow::ensure!(sg_mut.propose_claim(replica, &session, &self.me, self.my_id, None, use_v3), "failed to propose in-place recovery claim for {session}");
+                        self.scheduled.insert(session.clone());
+                        self.dirty_sessions.insert(session);
                         return Ok(accepted);
                     }
                     anyhow::ensure!(!local, "cannot transfer leadership of session {session} to self");
@@ -5982,6 +6086,7 @@ impl ShardOwner {
                     }
                     self.transfers.insert(session.clone(), (target_id, digest));
                     self.shared.lock().active_transfers.insert(session.clone());
+                    self.scheduled.insert(session.clone());
                     self.dirty_sessions.insert(session);
                     Ok(accepted)
                 })();
@@ -6026,6 +6131,7 @@ impl ShardOwner {
                     };
                     if sg_mut.ownership_command(replica, &session, &self.me, false, Some(cancel), use_v3).is_ok() {
                         sg_mut.abandon_term = Some(term);
+                        self.scheduled.insert(session.clone());
                         self.dirty_sessions.insert(session);
                     }
                 }
@@ -7011,7 +7117,12 @@ impl ShardOwner {
             let peer = c.peer();
             self.scheduled.extend(self.transfers.iter().filter(|(_, (target, _))| *target == peer).map(|(id, _)| id.clone()));
             self.scheduled.extend(self.groups.iter().filter(|(_, sg)| sg.waits()).map(|(id, _)| id.clone()));
-            if matches!(c, hyper_liveness::Change::Trusted { .. } | hyper_liveness::Change::Restarted { .. }) { self.release_reopens(); }
+            if matches!(c, hyper_liveness::Change::Trusted { .. } | hyper_liveness::Change::Restarted { .. }) {
+                self.release_reopens();
+                let mut sh = self.shared.lock();
+                sh.peer_gen = sh.peer_gen.saturating_add(1);
+                sh.changed.notify();
+            }
         }
         if matches!(event, Event::LocalDisk) {
             for sg in self.groups.values_mut() { sg.snapshot_held = None; }
@@ -7511,6 +7622,20 @@ impl ShardOwner {
                         {
                             mutated |= replica.transfer(owner).is_ok();
                         }
+                    } else if !automatic
+                        && !leadership_held_here
+                        && !disk
+                        && self.executors.get(&owner) == Some(&true)
+                        && sg.membership.can_receive_lead(owner)
+                        && replica.applied().term == term
+                        && replica.caught_up(owner)
+                        && replica.configuration().voters.contains(&owner)
+                    {
+                        // Original owner restarted (`seen > run`) while `auto_failover == false`:
+                        // never leave the group in permanent `s.owner == None` leadership limbo!
+                        // Hand Raft leadership back without setting `held_owner` so the restarted
+                        // owner immediately commits a fresh `E -> E+1` execution claim.
+                        mutated |= replica.transfer(owner).is_ok();
                     }
                 }
             } else if sg.was_leader && lid != self.my_id {
@@ -7879,7 +8004,8 @@ impl ShardOwner {
                     && sg.abandon_term != Some(term)
                     && let Some(intent) = replica.machine().native_move.as_ref()
                     && intent.epoch == replica.machine().epoch && !intent.cancel && !intent.ready
-                    && intent.target != self.me && replica.machine().leader_name == self.me
+                    && intent.target != self.me
+                    && (replica.machine().leader_name == self.me || replica.machine().owner_term != term)
                 {
                     let target = node_id(&intent.target);
                     if self.peers.get(&target) == Some(&intent.target)
@@ -8139,7 +8265,14 @@ impl ShardOwner {
                 sg.applied_waiters.pop_front();
                 release_admission(&self.admission, charge);
                 if let Some(tx) = sg.commit_waiters.remove(&tag) {
-                    self.commit_answers.push((tx, if success { Ok(()) } else { Err(anyhow::anyhow!("no durable replication confirmation for {session}{}", blocked.map(|why| format!(": {why}")).unwrap_or_default())) }));
+                    let answer = if success {
+                        Ok(())
+                    } else if let Some(why) = blocked {
+                        Err(anyhow::Error::new(Unconfirmable(format!("no durable replication confirmation for {session}: {why}"))))
+                    } else {
+                        Err(anyhow::anyhow!("no durable replication confirmation for {session}"))
+                    };
+                    self.commit_answers.push((tx, answer));
                 }
             }
             if !sg.open_waiters.is_empty() {
@@ -8308,6 +8441,7 @@ impl ShardOwner {
                             abandoned_move: None,
                             is_leader: false,
                             owner: None,
+                            previous_owner: last.and_then(|s| s.previous_owner.clone()),
                             leader_id: 0,
                             leader_name: None,
                             term: last.map_or(0, |s| s.term),
@@ -8825,6 +8959,12 @@ impl Manager {
         self.failover_rx.clone()
     }
 
+    /// Monotonic peer-arrival / peer-trust generation counter used by `drive_session_ownership`
+    /// to wake sessions parked on `Unconfirmable` / transient backoff immediately on peer reconnect.
+    pub fn peer_generation(&self) -> u64 {
+        self.shared.lock().peer_gen
+    }
+
     /// This node's name and Raft member id.
     pub(crate) fn node_name(&self) -> &str { &self.me }
 
@@ -9189,7 +9329,7 @@ impl Manager {
                 anyhow::bail!("node {} is not leader/voter for session {session} (leader={:?})", self.me, st.leader_name);
             }
         }
-        self.enqueue(session, epoch, rows, false, None, |encoded, bytes| Input::Propose { session: session.to_owned(), epoch, encoded, bytes, leadership_only_cancel: false, reply: None })
+        self.enqueue(session, epoch, rows, false, None, |encoded, bytes| Input::Propose { session: session.to_owned(), epoch, encoded, bytes, leadership_only_cancel: false, recovery_move: false, reply: None })
     }
 
     /// Synchronous variant of [`Manager::propose`] that waits for **true WAL persistence + Raft
@@ -9198,7 +9338,7 @@ impl Manager {
     /// or the commit times out.
     pub fn propose_sync(&self, session: &str, epoch: u64, rows: Vec<Row>) -> anyhow::Result<()> {
         let (reply_tx, reply_rx) = mpsc::channel();
-        self.enqueue(session, epoch, rows, false, None, |encoded, bytes| Input::Propose { session: session.to_owned(), epoch, encoded, bytes, leadership_only_cancel: false, reply: Some(reply_tx) })?;
+        self.enqueue(session, epoch, rows, false, None, |encoded, bytes| Input::Propose { session: session.to_owned(), epoch, encoded, bytes, leadership_only_cancel: false, recovery_move: false, reply: Some(reply_tx) })?;
         reply_rx.recv().map_err(|_| anyhow::anyhow!("the conversation Raft owner stopped before committing for {session}"))?
     }
 
@@ -9225,12 +9365,21 @@ impl Manager {
             || self.shared.lock().statuses.get(session).is_some_and(|s| s.closed)
     }
 
+    /// Explicitly retry reopening a fenced or held conversation Raft group (e.g. on manual Restart).
+    pub fn trigger_reopen(&self, session: &str) {
+        if let Ok(tx) = self.shard_tx(session) {
+            let _ = tx.send(Input::TriggerReopen { session: session.to_owned() });
+        }
+    }
+
     /// Commit the staged destination's exact bytes before it can be elected to activate them.
+    /// Also supports an elected Raft leader in leadership limbo (`owner == None`, `owner_term != term`)
+    /// so explicit Restart / recovery moves cleanly break limbo and advance `E -> E+1`.
     pub fn move_to(&self, session: &str, target: &str, epoch: u64, digest: String) -> anyhow::Result<()> {
         anyhow::ensure!(valid_digest(&digest), "invalid native move checksum");
         if self.status(session).is_some_and(|s| epoch.checked_add(1) == Some(s.epoch) && s.owner.as_deref() == Some(target) && s.native_move_digest.as_ref() == Some(&digest)) { return Ok(()); }
         let intent = MoveIntent { leadership_only: false, cancel: false, ready: false, epoch, target: target.to_owned(), digest: digest.clone() };
-        self.commit_move_intent(session, epoch, intent)?;
+        self.commit_move_intent_inner(session, epoch, intent, true)?;
         anyhow::ensure!(self.request_transfer(session, target, epoch, Some(digest)), "native move no longer owns this session or target is unreachable");
         Ok(())
     }
@@ -9246,9 +9395,13 @@ impl Manager {
     }
 
     fn commit_move_intent(&self, session: &str, epoch: u64, intent: MoveIntent) -> anyhow::Result<()> {
+        self.commit_move_intent_inner(session, epoch, intent, false)
+    }
+
+    fn commit_move_intent_inner(&self, session: &str, epoch: u64, intent: MoveIntent, recovery_move: bool) -> anyhow::Result<()> {
         let leadership_only_cancel = intent.leadership_only && intent.cancel && !intent.ready;
         let (tx, rx) = mpsc::channel();
-        self.enqueue(session, epoch, Vec::new(), false, Some(intent), |encoded, bytes| Input::Propose { session: session.to_owned(), epoch, encoded, bytes, leadership_only_cancel, reply: Some(tx) })?;
+        self.enqueue(session, epoch, Vec::new(), false, Some(intent), |encoded, bytes| Input::Propose { session: session.to_owned(), epoch, encoded, bytes, leadership_only_cancel, recovery_move, reply: Some(tx) })?;
         rx.recv().context("native move has not committed")?
     }
 
@@ -9381,6 +9534,16 @@ impl Manager {
     }
 
     pub async fn begin_move(self: &Arc<Self>, session: &str, target: &str, epoch: u64, digest: &str) -> anyhow::Result<()> {
+        let (mgr, id, target, digest) = (self.clone(), session.to_owned(), target.to_owned(), digest.to_owned());
+        crate::rt::blocking_in(crate::rt::SHARE_SESSION, move || mgr.move_to(&id, &target, epoch, digest)).await?
+    }
+
+    /// Explicitly recover a session from leadership limbo (`s.owner == None`) or a held reopen,
+    /// staging the recovery move intent and transferring/claiming `E -> E+1` on `target`.
+    pub async fn begin_recovery_move(self: &Arc<Self>, session: &str, target: &str, epoch: u64, digest: &str) -> anyhow::Result<()> {
+        if self.with_status(session, |s| s.recovering) == Some(true) {
+            self.trigger_reopen(session);
+        }
         let (mgr, id, target, digest) = (self.clone(), session.to_owned(), target.to_owned(), digest.to_owned());
         crate::rt::blocking_in(crate::rt::SHARE_SESSION, move || mgr.move_to(&id, &target, epoch, digest)).await?
     }
@@ -9832,6 +9995,7 @@ fn group_status(session: &str, me: &str, my_id: u64, sg: &SessionGroup, replica:
         is_leader: !recovering && replica.is_leader(),
         owner: (execution_held || (!recovering && !owner_disk_slow && machine.published() && machine.owner_term == replica.term()
             && leader_id == node_id(&machine.leader_name) && sg.pending_claim.is_none())).then(|| machine.leader_name.clone()),
+        previous_owner: machine.previous_owner.clone(),
         leader_id,
         leader_name,
         term: replica.term(),
@@ -10905,15 +11069,18 @@ mod tests {
         anyhow::ensure!(fleet.mgr("laptop-a")?.leader_of("sess-move").as_deref() == Some("laptop-b"));
 
         fleet.detector_partition(&[], false)?;
-        let target_c = node_id("laptop-c");
+        let digest = "a".repeat(64);
         fleet.while_pumping(|| {
             let mgr = fleet.mgr("laptop-b")?.clone();
-            crate::rt::block_on(async move { mgr.transfer_leadership("sess-move", Some(target_c)).await })
+            mgr.move_to("sess-move", "laptop-c", 1, digest.clone())
         })?;
         fleet.settle()?;
 
         let c_status = fleet.mgr("laptop-c")?.status("sess-move").ok_or_else(|| anyhow::anyhow!("laptop-c missing group"))?;
-        anyhow::ensure!(c_status.is_leader && c_status.leader_name.as_deref() == Some("laptop-c"), "laptop-c must lead after transfer: {c_status:?}");
+        anyhow::ensure!(
+            c_status.is_leader && c_status.leader_name.as_deref() == Some("laptop-c") && c_status.owner.as_deref() == Some("laptop-c") && c_status.epoch == 2,
+            "laptop-c must lead and own execution at epoch 2 after move: {c_status:?}"
+        );
         fleet.mgr("laptop-c")?.propose("sess-move", 2, vec![user_event("sess-move", 2, "after move")])?;
         fleet.settle()?;
 
@@ -12547,34 +12714,42 @@ mod tests {
     fn transfer_leadership_async_explicit_auto_and_errors() -> anyhow::Result<()> {
         let fleet = Fleet::new(&["tr-a", "tr-b", "tr-c"])?;
         let sess = "sess-async-transfer";
+        let sess_auto = "sess-async-transfer-auto";
         fleet.open("tr-a", sess, 1, vec![user_event(sess, 1, "start")])?;
+        fleet.open("tr-b", sess_auto, 1, vec![user_event(sess_auto, 1, "start-auto")])?;
         fleet.settle()?;
         fleet.detector_partition(&[], false)?;
+        fleet.settle()?;
 
-        // 1. Explicit target transfer `a -> b`.
+        // 1. Explicit leadership-only target transfer `a -> b`: `tr-b` takes Raft leadership while
+        // execution ownership remains on `tr-a` at epoch 1 (`leadership_only: true`, 2d6488c3bd).
         let id_b = node_id("tr-b");
         fleet.while_pumping(|| {
             let mgr = fleet.mgr("tr-a")?.clone();
             crate::rt::block_on(async move { mgr.transfer_leadership(sess, Some(id_b)).await })
         })?;
         fleet.settle()?;
-        anyhow::ensure!(fleet.mgr("tr-b")?.status(sess).is_some_and(|s| s.is_leader && s.epoch == 2), "tr-b must lead at epoch 2 after explicit transfer");
+        anyhow::ensure!(
+            fleet.mgr("tr-b")?.status(sess).is_some_and(|s| s.is_leader && s.owner.as_deref() == Some("tr-a") && s.epoch == 1),
+            "tr-b must hold Raft leadership while preserving execution owner tr-a at epoch 1: {:?}",
+            fleet.mgr("tr-b")?.status(sess)
+        );
 
-        // 2. Auto-pick best caught-up voter (`to = None`) from `b`.
+        // 2. Auto-pick best caught-up voter (`to = None`) from an active leader+owner `tr-b`.
         fleet.while_pumping(|| {
             let mgr = fleet.mgr("tr-b")?.clone();
-            crate::rt::block_on(async move { mgr.transfer_leadership(sess, None).await })
+            crate::rt::block_on(async move { mgr.transfer_leadership(sess_auto, None).await })
         })?;
         fleet.settle()?;
-        anyhow::ensure!(!fleet.mgr("tr-b")?.status(sess).is_some_and(|s| s.is_leader), "tr-b must step down after None auto-transfer");
+        anyhow::ensure!(!fleet.mgr("tr-b")?.status(sess_auto).is_some_and(|s| s.is_leader), "tr-b must step down after None auto-transfer");
         let winner = ["tr-a", "tr-c"]
             .into_iter()
-            .find(|n| fleet.mgr(n).ok().and_then(|m| m.status(sess)).is_some_and(|s| s.is_leader && s.epoch == 3))
-            .context("an eligible voter (tr-a or tr-c) must become leader at epoch 3")?;
+            .find(|n| fleet.mgr(n).ok().and_then(|m| m.status(sess_auto)).is_some_and(|s| s.is_leader && s.owner.as_deref() == Some("tr-b") && s.epoch == 1))
+            .context("an eligible voter (tr-a or tr-c) must become Raft leader preserving owner tr-b at epoch 1")?;
 
         // 3. Error cases: unknown peer id & solo node with no eligible peer.
         let mgr_w = fleet.mgr(winner)?.clone();
-        let bad_target = crate::rt::block_on(async move { mgr_w.transfer_leadership(sess, Some(node_id("ghost-node"))).await });
+        let bad_target = crate::rt::block_on(async move { mgr_w.transfer_leadership(sess_auto, Some(node_id("ghost-node"))).await });
         anyhow::ensure!(bad_target.is_err(), "transfer to unknown peer must return an error");
 
         let solo = Fleet::new(&["tr-solo"])?;
@@ -13587,6 +13762,96 @@ mod tests {
         let post_freeze = mgr.open_leader("sess-after-freeze", 1, vec![user_event("sess-after-freeze", 1, "blocked")]);
         anyhow::ensure!(post_freeze.is_err(), "new session after freeze must be rejected");
         mgr.shutdown();
+        Ok(())
+    }
+
+    #[test]
+    fn leadership_limbo_recovers_via_stage_move_and_begin_recovery_move() -> anyhow::Result<()> {
+        use hyper_timing::Trust;
+        let fleet = Fleet::new_with_policy(&["limbo-a", "limbo-b", "limbo-c"], Policy { auto_failover: true, ..Policy::default() })?;
+        let sid = "sess-limbo-recover";
+        let (a, b, c) = (fleet.mgr("limbo-a")?, fleet.mgr("limbo-b")?, fleet.mgr("limbo-c")?);
+        let st = fleet.open("limbo-b", sid, 1, vec![user_event(sid, 1, "from b")])?;
+        anyhow::ensure!(st.owner.as_deref() == Some("limbo-b") && st.epoch == 1);
+        fleet.settle()?;
+        fleet.detector_partition(&[], false)?;
+
+        // Asymmetric link loss (`limbo-b -> limbo-a` cut) + slow disk on `limbo-b`:
+        // `limbo-a` wins Raft leadership while suspecting `limbo-b` (`s.owner == None` limbo!)
+        // and `limbo-c` still trusts `limbo-b` (so automatic failover cannot confirm process loss).
+        let broken = [(b.my_id, a.my_id)];
+        fleet.detect_links(&[], false, &broken, || {
+            a.live.with(|l| l.trust(b.my_id)) == Some(Some(Trust::Suspected))
+                && c.live.with(|l| matches!(l.trust(b.my_id), Some(Trust::Trusted { .. }))) == Some(true)
+        })?;
+        b.live.report_io(0, None, Some(b.live.now_ns()));
+        fleet.detect_links(&[], false, &broken, || {
+            b.live.with(|l| l.own_disk_slow()) == Some(true) && c.live.with(|l| l.disk_slow(b.my_id)) == Some(Some(true))
+        })?;
+        let until = Instant::now() + HANG;
+        loop {
+            fleet.settle()?;
+            if a.status(sid).is_some_and(|s| s.is_leader && s.owner.is_none() && s.founded && !s.closed && !s.recovering && s.epoch == 1) {
+                break;
+            }
+            anyhow::ensure!(Instant::now() < until, "limbo-a never entered leadership limbo: {:?}", a.status(sid));
+        }
+
+        // `Package::stage_move` must succeed from the limbo leader `limbo-a` (previously rejected
+        // with "session has no confirmed Raft leader").
+        let mut pkg = crate::harness::moving::pack(
+            sid,
+            crate::harness::session::Spec { kind: "claude".into(), ..Default::default() },
+            "/work",
+            "limbo-b",
+            "/work",
+            crate::harness::moving::Carry::Nothing,
+            Vec::new(),
+            crate::harness::model::State { epoch: 1, ..Default::default() },
+        );
+        let source = pkg.stage_move(a, "limbo-c", false).map_err(|e| anyhow::anyhow!("{e}"))?;
+        anyhow::ensure!(source == "limbo-a", "expected limbo leader limbo-a, got {source}");
+        let _bytes = pkg.move_bytes().map_err(|e| anyhow::anyhow!("{e}"))?;
+        let digest = pkg.raft_move.as_ref().map(|r| r.digest.clone()).context("missing raft_move digest")?;
+
+        // Explicit recovery move (`move_to` with `recovery_move: true`) from limbo leader `limbo-a`
+        // commits `MoveIntent` and transfers execution ownership cleanly to `limbo-c` at epoch 2 (`E -> E+1`).
+        let mover = a.clone();
+        let digest_c = digest.clone();
+        fleet.while_pumping(move || mover.move_to(sid, "limbo-c", 1, digest_c))?;
+
+        let until = Instant::now() + HANG;
+        while !c.status(sid).is_some_and(|s| s.owner.as_deref() == Some("limbo-c") && s.epoch == 2) {
+            anyhow::ensure!(Instant::now() < until, "limbo-c never claimed epoch 2 from limbo: a={:?} c={:?}", a.status(sid), c.status(sid));
+            fleet.settle()?;
+        }
+        let final_st = c.status(sid).context("missing target status")?;
+        anyhow::ensure!(final_st.epoch == 2 && final_st.owner.as_deref() == Some("limbo-c"), "unexpected status: {final_st:?}");
+        anyhow::ensure!(final_st.previous_owner.as_deref() == Some("limbo-b"), "previous_owner should preserve limbo-b: {final_st:?}");
+        b.live.report_io(0, None, None);
+        Ok(())
+    }
+
+    #[test]
+    fn has_durable_close_on_disk_detects_archive_and_pending_closes() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let wal = dir.path();
+        anyhow::ensure!(!has_durable_close_on_disk(wal, "s-arch"));
+        anyhow::ensure!(!has_durable_close_on_disk(wal, "s-pend"));
+
+        // Layer 2: archive/<gid>.json
+        let arch_dir = wal.join("archive");
+        std::fs::create_dir_all(&arch_dir)?;
+        let gid = group_id("s-arch");
+        std::fs::write(arch_dir.join(format!("{gid:032x}.json")), b"{}")?;
+        anyhow::ensure!(has_durable_close_on_disk(wal, "s-arch"), "must detect archive/<gid>.json");
+        anyhow::ensure!(!has_durable_close_on_disk(wal, "s-other"));
+
+        // Layer 3: pending-closes.json
+        let pending = BTreeMap::from([("s-pend".to_owned(), 12345i64)]);
+        std::fs::write(wal.join("pending-closes.json"), serde_json::to_vec(&pending)?)?;
+        anyhow::ensure!(has_durable_close_on_disk(wal, "s-pend"), "must detect pending-closes.json");
+        anyhow::ensure!(!has_durable_close_on_disk(wal, "s-other"));
         Ok(())
     }
 }
