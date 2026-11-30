@@ -22,6 +22,9 @@ struct Cli {
     /// Log filter, e.g. `info`, `kiln=debug`.
     #[arg(long, global = true, env = "KILN_LOG", default_value = "info")]
     log: String,
+    /// Write logs to this file with live rotation (`[logging]`, default 24h or 2 GiB).
+    #[arg(long, global = true, env = "KILN_LOG_FILE")]
+    log_file: Option<PathBuf>,
     /// Log as JSON lines.
     #[arg(long, global = true)]
     json: bool,
@@ -406,13 +409,18 @@ struct AgentArgs {
 /// written by a thread of their own (`kiln::log_lines`; goal 9, plan 01a1a87b2cec step 3), so a shard
 /// that logs never waits on stdout's lock or its reader: what's returned keeps that thread going until
 /// it's dropped. A command's lines stay where it writes them, in its output's order.
-fn init_tracing(filter: &str, json: bool, own_thread: bool) -> Option<kiln::log_lines::Writing> {
+fn init_tracing(
+    filter: &str,
+    json: bool,
+    own_thread: bool,
+    log_dest: Option<(PathBuf, kiln::log_lines::RotationConfig)>,
+) -> Option<kiln::log_lines::Writing> {
     use tracing_subscriber::prelude::*;
     let filter = tracing_subscriber::EnvFilter::try_new(filter)
         .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
     let registry = tracing_subscriber::registry().with(kiln::observe::spans::layer());
-    if own_thread {
-        let (lines, writing) = kiln::log_lines::start();
+    if own_thread || log_dest.is_some() {
+        let (lines, writing) = kiln::log_lines::start_with(log_dest);
         let _ = if json {
             registry.with(tracing_subscriber::fmt::layer().json().with_target(false).with_writer(lines).with_filter(filter)).try_init()
         } else {
@@ -643,12 +651,36 @@ pub fn main() -> ExitCode {
             }
         };
     }
+    let config_path = cli.config.clone().unwrap_or_else(config::default_config_path);
+    let logging_cfg = config::Config::load(&config_path).map(|c| c.logging).unwrap_or_else(|_| {
+        let mut l = config::Logging::default();
+        let _ = l.apply_env();
+        l
+    });
+    let owns_log_file = match &cli.cmd {
+        Cmd::Supervise { detach: true, .. } => false,
+        Cmd::Supervise { detach: false, args, .. } => supervise::pipes_child_logs(args),
+        Cmd::Server | Cmd::Up | Cmd::Node(_) | Cmd::Agent(_) | Cmd::Join(_) | Cmd::Outpost(_) => true,
+        _ => false,
+    };
+    let log_dest = if owns_log_file {
+        cli.log_file
+            .clone()
+            .or_else(|| logging_cfg.file_path())
+            .map(|path| (path, logging_cfg.rotation().unwrap_or_default()))
+    } else {
+        None
+    };
     // `kiln workflow run` runs a server of its own in this process: its logs are the runs', and
     // the server says only what goes wrong unless asked for more. `kiln setup` says what it does
     // itself, the same way.
     let quiet = matches!(cli.cmd, Cmd::Workflow(_) | Cmd::Setup(_)) && cli.log == "info" && std::env::var_os("KILN_LOG").is_none();
+    let own_thread = matches!(
+        cli.cmd,
+        Cmd::Server | Cmd::Up | Cmd::Supervise { detach: false, .. } | Cmd::Node(_) | Cmd::Agent(_) | Cmd::Join(_) | Cmd::Outpost(_)
+    );
     // Held to the end of `main`: the log's lines written before the process ends.
-    let _log = init_tracing(if quiet { "warn" } else { &cli.log }, cli.json, matches!(cli.cmd, Cmd::Server | Cmd::Up | Cmd::Node(_) | Cmd::Agent(_) | Cmd::Join(_) | Cmd::Outpost(_)));
+    let _log = init_tracing(if quiet { "warn" } else { &cli.log }, cli.json, own_thread, log_dest);
     install_panic_hook();
     // Which allocator, and how it gives memory back (`kiln::os::alloc`): a server's and a runner's log say.
     if matches!(cli.cmd, Cmd::Server | Cmd::Node(_) | Cmd::Agent(_)) {
@@ -664,7 +696,6 @@ pub fn main() -> ExitCode {
     // own, its shards fixed to them, and the legs and agents its own runner starts kept off them
     // (worked out from the CPUs this thread starts with, before the shards take theirs); and its
     // shards' real-time class.
-    let config_path = cli.config.clone().unwrap_or_else(config::default_config_path);
     if matches!(cli.cmd, Cmd::Server)
         && let Ok(cfg) = config::Config::load(&config_path)
     {
@@ -740,6 +771,7 @@ async fn real_main(cli: Cli) -> anyhow::Result<()> {
     match cli.cmd {
         Cmd::Server => {
             let cfg = config::Config::load(&config_path)?;
+            kiln::skills::source::sweep_orphaned_fetches(&cfg.data("skills"));
             shutdown_on_signals(shutdown.clone());
             // Above what runs beside it (docs/priority.md): its own process on Windows.
             kiln::os::server_first();
@@ -917,14 +949,15 @@ async fn real_main(cli: Cli) -> anyhow::Result<()> {
             } else {
                 cfg.server.data_dir.clone()
             };
+            let log_file = cli.log_file.clone().or_else(|| cfg.logging.file_path());
             let mut args = args;
             if cli.config.is_some() {
                 args.insert(0, format!("--config={}", config_path.display()));
             }
             if detach {
-                return supervise::detach(&args, &state_dir, exe.as_deref());
+                return supervise::detach(&args, &state_dir, exe.as_deref(), log_file.as_deref(), cli.config.as_deref());
             }
-            boxed(|| supervise::run(supervise::Options { args, state_dir, exe })).await
+            boxed(|| supervise::run(supervise::Options { args, state_dir, exe, log_file, logging: cfg.logging })).await
         }
         Cmd::Up => {
             let cfg = config::Config::load(&config_path)?;
@@ -932,7 +965,8 @@ async fn real_main(cli: Cli) -> anyhow::Result<()> {
             if boxed(|| kiln::join::offer_instead_of_server(&config_path, &cfg)).await? {
                 return Ok(());
             }
-            boxed(|| supervise::run(supervise::Options { args: vec!["server".into()], state_dir: cfg.server.data_dir, exe: None })).await
+            let log_file = cli.log_file.clone().or_else(|| cfg.logging.file_path());
+            boxed(|| supervise::run(supervise::Options { args: vec!["server".into()], state_dir: cfg.server.data_dir, exe: None, log_file, logging: cfg.logging })).await
         }
         Cmd::Setup(a) => boxed(|| kiln::setup::cli(a)).await,
         Cmd::Install(a) => boxed(|| install::install(a)).await,
@@ -1325,5 +1359,26 @@ mod tests {
     fn g11_the_binary_holds_the_allocator_and_the_call_into_the_library_alone() {
         let code: Vec<&str> = include_str!("bin/kiln.rs").lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with("//") && !l.starts_with("#[")).collect();
         assert_eq!(code, ["static ALLOCATOR: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;", "fn main() -> std::process::ExitCode {", "kiln::entry::main()", "}"]);
+    }
+
+    #[test]
+    fn supervise_accepts_global_log_file_before_separator() -> anyhow::Result<()> {
+        let cli = super::Cli::try_parse_from([
+            "kiln",
+            "supervise",
+            "--exe",
+            "/usr/local/bin/kiln",
+            "--log-file",
+            "/var/lib/kiln/kiln.log",
+            "--",
+            "agent",
+            "--name",
+            "mac",
+        ])?;
+        assert_eq!(cli.log_file, Some(std::path::PathBuf::from("/var/lib/kiln/kiln.log")));
+        let super::Cmd::Supervise { exe, args, .. } = cli.cmd else { anyhow::bail!("not supervise") };
+        assert_eq!(exe, Some(std::path::PathBuf::from("/usr/local/bin/kiln")));
+        assert_eq!(args, ["agent", "--name", "mac"]);
+        Ok(())
     }
 }

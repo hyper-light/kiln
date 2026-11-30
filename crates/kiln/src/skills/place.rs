@@ -213,7 +213,7 @@ impl Place {
     /// Lays package `p` out once its files are all here: in a folder made beside it and renamed into
     /// place, so a harness never loads half of one.
     fn lay_out(&self, p: &Pkg) -> Result<PathBuf, String> {
-        if !segment_ok(&p.id) || !segment_ok(&p.name) || p.files.len() > 4096 || p.files.iter().map(|f| f.size).fold(0u64, u64::saturating_add) > super::detect::MAX_TOTAL {
+        if !segment_ok(&p.id) || !segment_ok(&p.name) || p.files.len() > super::source::MAX_FILES || p.files.iter().map(|f| f.size).fold(0u64, u64::saturating_add) > super::detect::MAX_TOTAL {
             return Err("invalid package name or size".into());
         }
         let dir = self.pkg_dir(p);

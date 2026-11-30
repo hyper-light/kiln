@@ -1314,15 +1314,19 @@ fn ensure_launcher(unit: &str, bin: &Path) -> anyhow::Result<PathBuf> {
     Ok(launcher)
 }
 
-/// A launchd job running `kiln supervise -- …` at load (login, or boot for a daemon), from the
-/// unit's launcher when it has one (`<launcher> supervise --exe <bin> -- …`). launchd restarts
-/// the supervisor only if it fails (a clean exit means it was stopped, or another supervisor
-/// already runs the service); the supervisor restarts kiln itself.
+/// A launchd job running `kiln supervise --log-file <log> -- …` at load (login, or boot for a
+/// daemon), from the unit's launcher when it has one (`<launcher> supervise --exe <bin> --log-file <log> -- …`).
+/// Passing `--log-file` hands live 24h / 2 GiB rotation to kiln's supervisor instead of letting
+/// launchd hold an unrotatable FD on `kiln.log`; `StandardErrorPath` captures only pre-init crash
+/// breadcrumbs. launchd restarts the supervisor only if it fails (a clean exit means it was
+/// stopped, or another supervisor already runs the service); the supervisor restarts kiln itself.
 fn launchd_body(i: &Install<'_>, log: &Path, launcher: Option<&Path>) -> String {
     let mut program = match launcher {
         Some(l) => vec![l.display().to_string(), "supervise".to_owned(), "--exe".to_owned(), i.bin.display().to_string()],
         None => vec![i.bin.display().to_string(), "supervise".to_owned()],
     };
+    program.push("--log-file".to_owned());
+    program.push(log.display().to_string());
     // `i.args` is `supervise -- …`.
     program.extend(i.args.iter().skip(1).cloned());
     let program: String = program.iter().map(|a| format!("\n    <string>{}</string>", xml_escape(a))).collect();
@@ -1334,6 +1338,7 @@ fn launchd_body(i: &Install<'_>, log: &Path, launcher: Option<&Path>) -> String 
         ],
     };
     let env: String = env.iter().map(|(k, v)| format!("\n    <key>{}</key>\n    <string>{}</string>", xml_escape(k), xml_escape(v))).collect();
+    let stderr_log = log.with_file_name("launchd-stderr.log");
     format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -1359,15 +1364,13 @@ fn launchd_body(i: &Install<'_>, log: &Path, launcher: Option<&Path>) -> String 
     <key>NumberOfFiles</key>
     <integer>10240</integer>
   </dict>
-  <key>StandardOutPath</key>
-  <string>{log}</string>
   <key>StandardErrorPath</key>
-  <string>{log}</string>
+  <string>{stderr_log}</string>
 </dict>
 </plist>
 "#,
         label = xml_escape(&launchd_label(i.unit)),
-        log = xml_escape(&log.display().to_string()),
+        stderr_log = xml_escape(&stderr_log.display().to_string()),
         // The server runs as an app does, with no limits launchd puts on a job by its purpose
         // (left unset, it throttles its CPU and I/O): docs/priority.md, launchd.plist(5).
         process_type = if i.server() { "\n  <key>ProcessType</key>\n  <string>Interactive</string>" } else { "" },
@@ -1417,6 +1420,10 @@ fn is_ancestor_of_me(pid: u32) -> bool {
     false
 }
 
+fn rotate_reload_log(dir: &Path, rot: crate::log_lines::RotationConfig) -> std::io::Result<bool> {
+    crate::log_lines::rotate_file_if_needed(&dir.join("reload.log"), rot)
+}
+
 /// Load `plist` (label `label`) afresh in `domain` from a one-shot launchd job of its own, which
 /// outlives what it stops: it stops `stop_first` (a supervisor launchd didn't start) if given,
 /// unloads the job, waits until launchd let go of it, loads it again, then unloads itself. Used
@@ -1436,6 +1443,7 @@ launchctl bootout "$D/$L.reload""#;
     let me = format!("{label}.reload");
     let path = dir.join(format!("{me}.plist"));
     let log = dir.join("reload.log");
+    let _ = rotate_reload_log(dir, crate::log_lines::RotationConfig::default());
     let mut env = vec![("D", domain.to_owned()), ("L", label.to_owned()), ("P", plist.display().to_string())];
     if let Some(pid) = stop_first {
         env.push(("SUP", pid.to_string()));
@@ -2463,7 +2471,9 @@ mod tests {
         };
         let plist = launchd_body(&i, Path::new("/tmp/kiln.log"), None);
         assert!(plist.contains("<string>io.github.hyper-light.kiln-agent</string>"));
-        assert!(plist.contains("<string>supervise</string>\n    <string>--</string>\n    <string>agent</string>"));
+        assert!(plist.contains("<string>supervise</string>\n    <string>--log-file</string>\n    <string>/tmp/kiln.log</string>\n    <string>--</string>\n    <string>agent</string>"));
+        assert!(!plist.contains("<key>StandardOutPath</key>"), "launchd must not hold an unrotatable FD on kiln.log: {plist}");
+        assert!(plist.contains("<key>StandardErrorPath</key>\n  <string>/tmp/launchd-stderr.log</string>"), "pre-init crash breadcrumbs only: {plist}");
         assert!(plist.contains("box &lt;1&gt; &amp; co"));
         // `install --agent --upgrade` reads it back on macOS.
         let e = crate::upgrade::parse_plist(&plist, "kiln-agent", false).ok_or_else(|| anyhow::anyhow!("not parsed"))?;
@@ -2475,7 +2485,7 @@ mod tests {
         let launcher = Path::new("/Users/me/.local/share/kiln/launcher/kiln-agent");
         let plist = launchd_body(&i, Path::new("/tmp/kiln.log"), Some(launcher));
         assert!(plist.contains(
-            "<string>/Users/me/.local/share/kiln/launcher/kiln-agent</string>\n    <string>supervise</string>\n    <string>--exe</string>\n    <string>/Users/me/.local/bin/kiln</string>\n    <string>--</string>\n    <string>agent</string>"
+            "<string>/Users/me/.local/share/kiln/launcher/kiln-agent</string>\n    <string>supervise</string>\n    <string>--exe</string>\n    <string>/Users/me/.local/bin/kiln</string>\n    <string>--log-file</string>\n    <string>/tmp/kiln.log</string>\n    <string>--</string>\n    <string>agent</string>"
         ));
         let e = crate::upgrade::parse_plist(&plist, "kiln-agent", false).ok_or_else(|| anyhow::anyhow!("not parsed"))?;
         assert_eq!(e.bin, Path::new("/Users/me/.local/bin/kiln"), "what an upgrade replaces");
@@ -2627,6 +2637,28 @@ mod tests {
         assert!(res.is_err(), "replace failure must propagate error");
         assert_eq!(std::fs::read(&dest)?, b"previous-good-binary", "previous binary must be restored after rollback");
         assert!(!tmp.exists(), "temp file must be cleaned up on failure");
+        Ok(())
+    }
+
+    #[test]
+    fn reload_log_rotates_and_prunes_cleanly() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let rot = crate::log_lines::RotationConfig {
+            max_age: Duration::from_secs(86_400),
+            max_bytes: 32,
+            max_files: 2,
+        };
+        let log = dir.path().join("reload.log");
+        assert!(!rotate_reload_log(dir.path(), rot)?, "missing reload.log is a no-op");
+        for i in 0..4 {
+            std::fs::write(&log, format!("reload attempt {i} with plenty of diagnostic output bytes\n"))?;
+            assert!(rotate_reload_log(dir.path(), rot)?);
+        }
+        let rotated = std::fs::read_dir(dir.path())?
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with("reload.log."))
+            .count();
+        assert_eq!(rotated, 2, "reload.log archives must be pruned to max_files=2");
         Ok(())
     }
 }
