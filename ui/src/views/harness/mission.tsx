@@ -50,7 +50,6 @@ import { MessageBar } from "./broadcast";
 import { BulkBar, Slide } from "./bulk";
 import { DEFAULT_VIEW, intervention, isFiltered, ListBar, OPEN, sortOf, useGlide, useListHold, useShownList, type ListView } from "./list-tools";
 import { SaidInConversations } from "./said";
-import { byStart, FoundSessions, sessionKey } from "./found";
 import { Ago, machineName } from "./parts";
 import { LowBattery } from "../battery";
 import { useSeen } from "./seen";
@@ -65,7 +64,6 @@ import { useLastWords, useSaid } from "@/api/last-words";
 import { firstRows } from "./first-rows";
 import { both, touchSelect, type TouchSelect } from "./touch-select";
 import { agentsAnswered, answer, heldKey, resumeHeld, tried, tryKey, useAnswered } from "./answered";
-import { PushOffer } from "./push-offer";
 import { isMarked, markNotices, useMarks } from "./notices";
 import { swipeAway, swipeRow } from "./swipe-away";
 import { ChangesProvider, Quiet, RowChange, RowReview } from "./change-bar";
@@ -86,6 +84,11 @@ import { listWindow, useWindowed } from "@/lib/list-window";
 // What a row shows only once it's opened, or once its question is: loaded then, not with the list (goal 8).
 const MicroVmRows = React.lazy(() => import("./engine-rows").then((m) => ({ default: m.MicroVmRows })));
 const AnswerHere = React.lazy(() => import("./mission-answer").then((m) => ({ default: m.AnswerHere })));
+const PushOffer = React.lazy(() => import("./push-offer").then((m) => ({ default: m.PushOffer })));
+const FoundSessions = React.lazy(() => import("./found").then((m) => ({ default: m.FoundSessions })));
+
+const sessionKey = (s: AiSession) => `${s.machine}:${s.pid}`;
+const byStart = (a: AiSession, b: AiSession) => b.started_at - a.started_at || a.pid - b.pid;
 
 const WORD: Record<Stand, string> = {
   needs: "Needs you",
