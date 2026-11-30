@@ -19,7 +19,7 @@ use serde::{Deserialize, Serialize};
 use crate::http::client::{Client, Roots};
 use crate::rt::Shutdown;
 
-use crate::exec::{Exec, Up, Uplink};
+use crate::exec::{Up, Uplink};
 use crate::net::{self, Kind, NetEvent, Out, SERVER_PEER};
 use crate::pki::Leaf;
 use crate::proto::{self, AgentMsg, Hello, JobResult, LANE_CONTROL, LANE_CONVO, LANE_FILES, LANE_LOGS, LANE_OBSERVE, LANE_PORTS, LANE_REACH, LANE_STREAM, LANE_SYNC, LANE_TERM, ServerMsg};
@@ -48,7 +48,6 @@ pub struct Opts {
     pub state_dir: PathBuf,
     pub join_token: Option<String>,
     pub ephemeral: bool,
-    pub dedicated_job: Option<String>,
     /// The agent session an ephemeral runner was started for (docs/agentic.md W10: in its pod, `--session`): it holds
     /// that session's harness, whose workspace its home holds and kubelet mounts, and leaves as it ends
     /// ([`session_runner_ends`]).
@@ -4078,7 +4077,7 @@ async fn run_node_inner(o: Opts, shutdown: Shutdown, embedded: Option<Arc<crate:
         arch: std::env::consts::ARCH.to_owned(),
         version: env!("CARGO_PKG_VERSION").to_owned(),
         ephemeral: o.ephemeral,
-        dedicated_job: o.dedicated_job.clone(),
+        dedicated_job: None,
         running,
         terminal: o.terminal,
     };
@@ -6982,68 +6981,11 @@ async fn run_node_inner(o: Opts, shutdown: Shutdown, embedded: Option<Arc<crate:
                         // Its Closed has the runner dial again when its redials say.
                         net.command(Out::Disconnect { peer: SERVER_PEER }).await;
                     }
-                    ServerMsg::Assign(mut a) => {
-                        // The URL this agent reached the server through is the one that works
-                        // from here (NAT, NodePorts, cluster DNS all differ).
-                        a.server_url = o.server_url.clone();
-                        let id = a.job_id.clone();
-                        let holds = crate::hub::v1_incoming(a.spec.exclusive, &a.spec.resources);
-                        let room = admits(o.slots, probing.sized(size), jobs.values().map(|j| (j.pooled, j.holds)), false, holds);
-                        if o.outpost || draining || upgrade_pending || room.is_err() || jobs.contains_key(&id) {
-                            let reason = if o.outpost { OUTPOST_TAKES_NO_JOBS } else if draining { REFUSED_DRAINING } else if upgrade_pending { REFUSED_UPGRADING } else { room.err().unwrap_or("no free slot") };
-                            own.msg(AgentMsg::Reject { job: id, reason: reason.into() }).await;
-                            continue;
-                        }
-                        // Admitted against the same ledger as the runs placed here (AUDIT M4, G1).
-                        if let Err(why) = leg_room(reach.as_ref(), &id, crate::sense::run::leg_key(&a.repo, "", &a.spec.key, ""), a.spec.exclusive, crate::hub::v1_asked(&a.spec.resources), &a.spec.requires).await {
-                            own.msg(AgentMsg::Reject { job: id, reason: why }).await;
-                            continue;
-                        }
-                        if o.dedicated_job.as_deref() == Some(id.as_str()) {
-                            served_dedicated = true;
-                        }
-                        // Its own identity, as a leg's: a key made here, outside anything its steps
-                        // can reach, that signs what it sent at its end, as a v2 leg's does
-                        // (docs/ci.md W27-R01, R05).
-                        if server_identity {
-                            match crate::runner::identity::ask("leg", Some(&id), None) {
-                                Ok(json) => own.msg(AgentMsg::Identity { json }).await,
-                                Err(e) => tracing::warn!(job = %id, error = %format!("{e:#}"), "no identity asked for"),
-                            }
-                        }
-                        crate::runner::signed::forget(&id);
-                        let cancel = Shutdown::new();
-                        hold_cpus(&id, holds);
-                        jobs.insert(id.clone(), Running { cancel: cancel.clone(), kill: Shutdown::new(), pooled: false, holds });
-                        tracing::info!(job = %id, key = %a.spec.key, "running job");
-                        let exec = Exec {
-                            assign: *a,
-                            work_dir: o.work_dir.clone(),
-                            agent_name: name.clone(),
-                            up: uplink.clone(),
-                            cancel,
-                            http: http.clone(),
-                        };
-                        let done = done_tx.clone();
-                        let first = server_signs;
-                        crate::rt::spawn(async move {
-                            // Its first step waits for its identity, as a v2 leg's (docs/ci.md W27-R05).
-                            if first {
-                                crate::runner::signed::identity_first(&id).await;
-                            }
-                            let result = match std::panic::AssertUnwindSafe(exec.run()).catch_unwind().await {
-                                Ok(r) => r,
-                                Err(p) => JobResult {
-                                    job: id,
-                                    status: Status::Failed,
-                                    exit_code: None,
-                                    error: Some(format!("executor panicked: {}", crate::sup::panic_message(p.as_ref()))),
-                                    peak_rss: None,
-                                    cpu_seconds: None,
-                                },
-                            };
-                            let _ = done.send(result).await;
-                        });
+                    ServerMsg::Assign(a) => {
+                        // Legacy CI v1 (`ServerMsg::Assign`, variant index 2) is retired; refuse
+                        // cleanly so older servers never leave the job dangling.
+                        tracing::warn!(job = %a.job_id, "refusing retired legacy CI v1 assignment");
+                        own.msg(AgentMsg::Reject { job: a.job_id, reason: "legacy CI v1 is retired; use AssignV2".into() }).await;
                     }
                     ServerMsg::Cancel { job, reason } => {
                         if let Some(r) = jobs.get(&job) {
@@ -10647,7 +10589,6 @@ mod native_handover_tests {
             state_dir: PathBuf::from("."),
             join_token: None,
             ephemeral: true,
-            dedicated_job: None,
             dedicated_session: None,
             terminal: false,
             job_terminal: false,

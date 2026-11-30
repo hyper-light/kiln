@@ -1,12 +1,9 @@
-//! Kubernetes executor. A queued `runs-on: [k8s]` job gets its own pod:
+//! Kubernetes executor for CI pools (`k8s` pool pods, W13-R07) and agent pods (W10):
 //!
 //! * an initContainer from the kiln image copies the static `kiln` binary into an `emptyDir`,
-//! * the job container (any image: the toolchain preset or `image:`) runs
-//!   `kiln agent --ephemeral --job <id>`, which enrolls with a one-time token, connects back over
-//!   QUIC/mTLS exactly like a bare-metal agent, runs the one job and exits,
-//! * a reaper deletes finished pods and fails jobs whose pods cannot start (bad image, quota).
-//!
-//! The pod needs no git and no GitHub access: source comes from the server's mirror as a tarball.
+//! * the job container runs `kiln agent --ephemeral`, which enrolls with a one-time token,
+//!   connects back over QUIC/mTLS like a bare-metal agent, runs its leg/session and exits,
+//! * a reaper deletes finished agent pods and fails pods that cannot start (bad image, quota).
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
@@ -14,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use crate::kubeapi::types::{
     Affinity, Container, ContainerPort, EnvVar, EnvVarSource, ExecAction, HostAlias, HostPathVolumeSource, NodeAffinity, NodeSelector, NodeSelectorRequirement, NodeSelectorTerm, ObjectFieldSelector,
-    ObjectMeta, PersistentVolumeClaimVolumeSource, Pod, PodSpec, PreferredSchedulingTerm, Probe, Quantity, ResourceRequirements, SecurityContext, Volume, VolumeMount,
+    ObjectMeta, Pod, PodSpec, PreferredSchedulingTerm, Probe, Quantity, ResourceRequirements, SecurityContext, Volume, VolumeMount,
 };
 use crate::kubeapi::KubeApi;
 
@@ -23,10 +20,8 @@ pub mod volume;
 
 use crate::config::Kubernetes as KCfg;
 use crate::hub::Hub;
-use crate::store::{Job, Run, Status};
 
 pub const MANAGED: &str = "app.kubernetes.io/managed-by=kiln";
-const JOB_LABEL: &str = "kiln.dev/job";
 /// A `k8s` pool's executor pods (docs/ci.md W13-R07): their label, and their executor's id.
 pub const EXECUTOR_PODS: &str = "app.kubernetes.io/managed-by=kiln,app.kubernetes.io/name=kiln-executor";
 const EXECUTOR_ANNOTATION: &str = "kiln.dev/executor";
@@ -67,26 +62,6 @@ impl K8s {
         Ok(Self { api, cfg: cfg.clone(), warm_nodes: parking_lot::Mutex::default() })
     }
 
-    pub async fn launch(&self, hub: &Hub, job: &Job, run: &Run) -> anyhow::Result<String> {
-        let spec = job.spec.as_ref().ok_or_else(|| anyhow::anyhow!("job has no spec"))?;
-        let short = job.id.get(job.id.len().saturating_sub(10)..).unwrap_or(&job.id);
-        let name = format!("kiln-{}-{}", short, job.attempt);
-        let token = crate::util::random_token();
-        let ttl = Duration::from_secs(u64::from(self.cfg.start_timeout_seconds) + 120);
-        let until = Instant::now() + ttl;
-        // Those past their time go as one is added, where a sweep took them every few seconds: each is refused once
-        // its time is up as it's used (goal 9, plan 01a1a87b2cec step 5).
-        hub.ephemeral_tokens.update(|t| {
-            t.retain(|_, (_, exp)| *exp > Instant::now());
-            t.insert(token.clone(), (job.id.clone(), until))
-        });
-        let server_url = self.cfg.server_url.clone().unwrap_or_else(|| hub.cfg.server.public_url.clone());
-        let server_quic = self.cfg.server_quic.clone().unwrap_or_else(|| hub.cfg.server.quic_advertise.clone());
-        let pod = job_pod(&self.cfg, job, spec, run, &name, &token, (&server_url, &server_quic));
-        self.api.create_pod(&pod).await?;
-        Ok(name)
-    }
-
     /// A `k8s` pool's executor (docs/ci.md W13-R07): [`pool_pod`], whose own runner enrolls with
     /// a one-time token bound to the executor and the pod's name.
     ///
@@ -97,7 +72,7 @@ impl K8s {
         let token = crate::util::random_token();
         let ttl = Duration::from_secs(u64::from(self.cfg.start_timeout_seconds) + 120);
         let until = Instant::now() + ttl;
-        // As the pods' own tokens ([`K8s::launch`]): those past their time go as one is added.
+        // Expired tokens are purged as new ones are issued.
         hub.executor_tokens.update(|t| {
             t.retain(|_, (_, _, exp)| *exp > Instant::now());
             t.insert(token.clone(), (executor.to_owned(), name.clone(), until))
@@ -156,25 +131,6 @@ impl K8s {
         self.api.delete_pod(name).await
     }
 
-    /// Is a pod for this job still legitimately on its way (Pending waiting for capacity or
-    /// pulling its image, or Running)? Pods stuck on a fatal start error, or already being
-    /// deleted, do not count.
-    pub async fn job_pod_alive(&self, job: &str) -> bool {
-        let Ok(list) = self.api.list_pods(&format!("{MANAGED},{JOB_LABEL}={job}")).await else { return false };
-        list.iter().any(|p| {
-            let st = p.status.clone().unwrap_or_default();
-            let phase = st.phase.unwrap_or_default();
-            let fatal = st
-                .container_statuses
-                .iter()
-                .flatten()
-                .chain(st.init_container_statuses.iter().flatten())
-                .filter_map(|c| c.state.as_ref()?.waiting.as_ref()?.reason.clone())
-                .any(|r| matches!(r.as_str(), "ErrImagePull" | "ImagePullBackOff" | "InvalidImageName" | "CreateContainerConfigError" | "CreateContainerError"));
-            p.metadata.deletion_timestamp.is_none() && (phase == "Pending" || phase == "Running") && !fatal
-        })
-    }
-
     /// Is the pod an ephemeral agent runs in still alive (agents are named after their pod)?
     pub async fn agent_pod_alive(&self, pod: &str) -> bool {
         match self.api.get_pod(pod).await {
@@ -188,24 +144,8 @@ impl K8s {
         }
     }
 
-    pub async fn delete_job_pods(&self, job: &str) {
-        match self.api.list_pods(&format!("{MANAGED},{JOB_LABEL}={job}")).await {
-            Ok(list) => {
-                for p in list {
-                    if let Some(n) = p.metadata.name
-                        && let Err(e) = self.api.delete_pod(&n).await {
-                            tracing::warn!(pod = %n, error = %e, "pod delete failed");
-                        }
-                }
-            }
-            Err(e) => tracing::warn!(error = %e, "pod list failed"),
-        }
-    }
-
-    /// Delete finished jobs' pods; fail jobs whose pods are stuck unable to start. A pod that carries
-    /// no job isn't this loop's: a CI pool's executor (`ci::pools::reap_pods` keeps those), an image
-    /// check. Taken for a finished job's, an executor's pod went within 15 s of starting, its leg
-    /// lost with it.
+    /// Reap finished or stuck agent pods (docs/agentic.md W10). CI pool executor pods are reaped
+    /// by `ci::pools::reap_pods`.
     #[allow(clippy::disallowed_methods)] // (c) Kubernetes: finished pods reaped every 15 s; its watch API would tell
     pub async fn reap_loop(self: Arc<Self>, hub: Arc<Hub>) -> anyhow::Result<()> {
         let mut pending_since: std::collections::HashMap<String, Instant> = Default::default();
@@ -213,62 +153,13 @@ impl K8s {
             if !hub.shutdown.sleep(Duration::from_secs(15)).await {
                 return Ok(());
             }
-            let list = self.api.list_pods(MANAGED).await?;
-            let mut seen = std::collections::HashSet::new();
-            for pod in list {
-                let Some(name) = pod.metadata.name.clone() else { continue };
-                seen.insert(name.clone());
-                let Some(job_id) = pod.metadata.labels.as_ref().and_then(|l| l.get(JOB_LABEL)).cloned() else { continue };
-                let status = pod.status.clone().unwrap_or_default();
-                let phase = status.phase.clone().unwrap_or_default();
-                let job_terminal = match hub.store.job(job_id.clone()).await? {
-                    Some(j) => j.status.is_terminal(),
-                    None => true,
-                };
-                if phase == "Succeeded" || phase == "Failed" || job_terminal {
-                    if let Err(e) = self.api.delete_pod(&name).await {
-                        tracing::debug!(pod = %name, error = %e, "reap delete failed");
-                    }
-                    continue;
-                }
-                let waiting = status
-                    .container_statuses
-                    .iter()
-                    .flatten()
-                    .chain(status.init_container_statuses.iter().flatten())
-                    .filter_map(|c| c.state.as_ref()?.waiting.as_ref())
-                    .find_map(|w| {
-                        let r = w.reason.clone().unwrap_or_default();
-                        matches!(
-                            r.as_str(),
-                            "ErrImagePull" | "ImagePullBackOff" | "InvalidImageName" | "CreateContainerConfigError" | "CreateContainerError"
-                        )
-                        .then(|| format!("{r}: {}", w.message.clone().unwrap_or_default()))
-                    });
-                if let Some(reason) = waiting {
-                    let since = *pending_since.entry(name.clone()).or_insert_with(Instant::now);
-                    if since.elapsed() > Duration::from_secs(120) {
-                        tracing::warn!(pod = %name, %reason, "pod cannot start; failing job");
-                        let _ = self.api.delete_pod(&name).await;
-                        hub.launching.update(|l| l.remove(&job_id));
-                        if let Ok(Some(j)) = hub.store.job(job_id.clone()).await
-                            && j.status == Status::Queued {
-                                hub.store.claim_job(job_id.clone(), name.clone(), "k8s".into()).await?;
-                                let (run, _) = hub
-                                    .store
-                                    .finish_job(job_id.clone(), Status::Failed, None, Some(format!("pod {name}: {reason}")), None, None)
-                                    .await?;
-                                hub.emit_job(&job_id).await;
-                                hub.emit_run(&run).await;
-                            }
-                    }
-                }
-            }
-            pending_since.retain(|n, _| seen.contains(n));
             // Agents' pods (docs/agentic.md W10): each whose session ended, or that can't start, reaped with its claim,
             // its PersistentVolume and its home's hold.
             match list_agent_pods(&self.api).await {
-                Ok(pods) => self.reap_agents(&hub, &pods, &mut pending_since).await,
+                Ok(pods) => {
+                    self.reap_agents(&hub, &pods, &mut pending_since).await;
+                    pending_since.retain(|n, _| pods.contains_key(n));
+                }
                 Err(e) => tracing::warn!(error = %format!("{e:#}"), "agents' pods weren't listed: reaped next time"),
             }
         }
@@ -280,18 +171,6 @@ async fn list_agent_pods(api: &KubeApi) -> anyhow::Result<HashMap<String, Pod>> 
     let pods = api.list_pods(&format!("{MANAGED},app.kubernetes.io/name={}", volume::AGENT_POD)).await?;
     Ok(pods.into_iter().filter_map(|p| p.metadata.name.clone().map(|n| (n, p))).collect())
 }
-
-/// The toolchains' caches a job pod keeps under the cache claim (`[kubernetes] cache_pvc`), shared
-/// by every job: v1's, and a kiln-dialect leg's on a `k8s` pool (docs/ci.md W02-R06).
-const CACHE_ENV: &[(&str, &str)] = &[
-    ("CARGO_HOME", "/cache/cargo"),
-    ("GOMODCACHE", "/cache/go/mod"),
-    ("GOCACHE", "/cache/go/build"),
-    ("UV_CACHE_DIR", "/cache/uv"),
-    ("npm_config_cache", "/cache/npm"),
-    ("BUN_INSTALL_CACHE_DIR", "/cache/bun"),
-    ("KILN_GIT_CACHE", "/cache/git"),
-];
 
 /// Worker nodes: preferred, so the control-plane node keeps room for the platform (kiln, ArgoCD,
 /// Prometheus) and restarting those rarely needs to preempt a build; required with
@@ -328,103 +207,20 @@ fn kiln_bin(cfg: &KCfg) -> Container {
     }
 }
 
-/// The cache claim's volume, when the server has one.
-fn cache_volume(cfg: &KCfg) -> Option<Volume> {
-    cfg.cache_pvc.as_ref().map(|pvc| Volume { name: "cache".into(), persistent_volume_claim: Some(PersistentVolumeClaimVolumeSource { claim_name: pvc.clone(), read_only: Some(false) }), ..Default::default() })
-}
-
-/// A v1 `runs-on: [k8s]` job's pod: its job container the job's `image:` (else its toolchain's
-/// preset) running `kiln agent --ephemeral --job <id>`, with the job's CPU and memory (memory its
-/// limit too), the cache claim and its caches, and a deadline of the job's timeout and 15 minutes.
-fn job_pod(cfg: &KCfg, job: &Job, spec: &crate::pipeline::PlannedJob, run: &Run, name: &str, token: &str, (server_url, server_quic): (&str, &str)) -> Pod {
-    let image = spec.image.clone().unwrap_or_else(|| crate::pipeline::toolchain_image(spec.toolchain.as_deref()).to_owned());
-    let labels: Vec<String> = spec.labels.iter().cloned().chain(["k8s".to_owned()]).collect();
-    // Its pod's UID is its machine id (`crate::os::machine_id`).
-    let mut env = vec![env_var("KILN_JOIN_TOKEN", token), env_var("KILN_SERVER", server_url), env_var("KILN_QUIC", server_quic), field_env("KILN_POD_UID", "metadata.uid")];
-    let mut mounts = vec![mount("kiln-bin", "/kiln-bin"), mount("work", "/work")];
-    let mut volumes = vec![empty_dir("kiln-bin"), empty_dir("work")];
-    if let Some(v) = cache_volume(cfg) {
-        mounts.push(mount("cache", "/cache"));
-        volumes.push(v);
-        env.extend(CACHE_ENV.iter().map(|(k, v)| env_var(k, v)));
-    }
-    let q = |s: &str| Quantity(s.to_owned());
-    let cpu = spec.resources.cpu.clone().unwrap_or_else(|| cfg.default_cpu.clone());
-    let mem = spec.resources.memory.clone().unwrap_or_else(|| cfg.default_memory.clone());
-    let resources = ResourceRequirements {
-        requests: Some(BTreeMap::from([("cpu".to_owned(), q(&cpu)), ("memory".to_owned(), q(&mem))])),
-        limits: Some(BTreeMap::from([("memory".to_owned(), q(&mem))])),
-    };
-    Pod {
-        metadata: ObjectMeta {
-            name: Some(name.to_owned()),
-            namespace: Some(cfg.namespace.clone()),
-            labels: Some(BTreeMap::from([
-                ("app.kubernetes.io/managed-by".to_owned(), "kiln".to_owned()),
-                ("app.kubernetes.io/name".to_owned(), "kiln-job".to_owned()),
-                (JOB_LABEL.to_owned(), job.id.clone()),
-                ("kiln.dev/run".to_owned(), run.id.clone()),
-            ])),
-            annotations: Some(BTreeMap::from([("kiln.dev/repo".to_owned(), run.repo_name.clone()), ("kiln.dev/job-key".to_owned(), job.key.clone())])),
-            ..Default::default()
-        },
-        spec: Some(PodSpec {
-            restart_policy: Some("Never".into()),
-            priority_class_name: cfg.priority_class.clone(),
-            affinity: Some(worker_affinity(cfg.workers_only)),
-            service_account_name: Some(cfg.service_account.clone()),
-            automount_service_account_token: Some(false),
-            active_deadline_seconds: Some(i64::from(spec.timeout_minutes) * 60 + 900),
-            termination_grace_period_seconds: Some(20),
-            node_selector: (!cfg.node_selector.is_empty()).then(|| cfg.node_selector.clone()),
-            init_containers: Some(vec![kiln_bin(cfg)]),
-            containers: vec![Container {
-                name: "job".into(),
-                image: Some(image),
-                image_pull_policy: Some("IfNotPresent".into()),
-                command: Some(vec![
-                    "/kiln-bin/kiln".into(),
-                    "agent".into(),
-                    "--ephemeral".into(),
-                    "--job".into(),
-                    job.id.clone(),
-                    "--name".into(),
-                    name.to_owned(),
-                    "--labels".into(),
-                    labels.join(","),
-                    "--work-dir".into(),
-                    "/work".into(),
-                    "--slots".into(),
-                    "1".into(),
-                ]),
-                env: Some(env),
-                resources: Some(resources),
-                volume_mounts: Some(mounts),
-                working_dir: Some("/work".into()),
-                ..Default::default()
-            }],
-            volumes: Some(volumes),
-            ..Default::default()
-        }),
-        ..Default::default()
-    }
-}
-
 /// A `k8s` pool's executor's pod (docs/ci.md W13-R07): its job container the pool's image (else
-/// Debian's) running `kiln agent --ephemeral`, copied in by the init container as a job's pod has
-/// it, which takes the pool's one leg it's given and leaves; the pool's `resources` as its requests
-/// (memory its limit too); the cache claim mounted as a job pod's is; on a worker node where there
-/// is one, as a job pod.
+/// Debian's) running `kiln agent --ephemeral`, copied in by the init container, which takes the
+/// pool's one leg it's given and leaves; the pool's `resources` as its requests (memory its limit
+/// too); on a worker node where there is one.
 ///
 /// A pod made for a leg (`pod`) is that leg's. Its `container:` is the job container (its image,
 /// its environment), and each of its `services:` a native sidecar (an init container that keeps
 /// running) with its ports, on the pod's `localhost`, which `hostAliases` name it by too: the
 /// runner inside is told so (`KILN_POD_CONTAINERS`, and `KILN_POD_SERVICES` with each service's
-/// ports) and starts no containers of its own. A kiln-dialect leg's pod is v1's job pod
-/// ([`crate::ci::pools::kiln_pod`], W02-R06): the image of its `image:` or `toolchain:`, its own
-/// CPU and memory over the pool's, the toolchains' caches and v1's deadline.
+/// ports) and starts no containers of its own. A kiln-dialect leg's pod carries the image of its
+/// `image:` or `toolchain:`, its own CPU and memory over the pool's, and its deadline
+/// ([`crate::ci::pools::kiln_pod`], W02-R06).
 pub(crate) fn pool_pod(cfg: &KCfg, executor: &str, name: &str, token: &str, (server_url, server_quic): (&str, &str), pool: &kiln_ci::sched::pools::PoolSpec, pod: Option<&crate::ci::pools::LegPod>) -> Pod {
-    let image = pod.and_then(|p| p.image.clone()).or_else(|| pool.image.clone().filter(|i| !i.trim().is_empty())).unwrap_or_else(|| crate::pipeline::toolchain_image(None).to_owned());
+    let image = pod.and_then(|p| p.image.clone()).or_else(|| pool.image.clone().filter(|i| !i.trim().is_empty())).unwrap_or_else(|| crate::ci::resources::toolchain_image(None).to_owned());
     let mut env = vec![
         env_var("KILN_JOIN_TOKEN", token),
         env_var("KILN_SERVER", server_url),
@@ -473,12 +269,6 @@ pub(crate) fn pool_pod(cfg: &KCfg, executor: &str, name: &str, token: &str, (ser
         volumes.extend([empty_dir("docker-sock"), empty_dir("docker-data")]);
         env.push(env_var("DOCKER_HOST", &format!("unix://{POD_DOCKER_DIR}/docker.sock")));
         env.push(env_var("KILN_POD_DOCKER", "/kiln-bin/docker"));
-    }
-    if let Some(v) = cache_volume(cfg) {
-        mounts.push(mount("cache", "/cache"));
-        volumes.push(v);
-        let caches = pod.is_some_and(|p| p.caches);
-        env.extend(CACHE_ENV.iter().filter(|(k, _)| caches || *k == "KILN_GIT_CACHE").map(|(k, v)| env_var(k, v)));
     }
     let q = |s: &str| Quantity(s.to_owned());
     let r = pool.resources.clone().unwrap_or_default();
@@ -688,120 +478,73 @@ mod tests {
     use serde_json::{Value, json};
 
     fn cfg() -> KCfg {
-        KCfg { cache_pvc: Some("kiln-cache".into()), priority_class: Some("kiln-jobs".into()), ..KCfg::default() }
-    }
-
-    fn job(planned: crate::pipeline::PlannedJob) -> Job {
-        Job {
-            id: "j1".into(),
-            run_id: "r1".into(),
-            key: planned.key.clone(),
-            display: planned.display.clone(),
-            status: Status::Queued,
-            labels: planned.labels.clone(),
-            needs: Vec::new(),
-            agent: None,
-            executor: None,
-            attempt: 0,
-            queued_at: None,
-            started_at: None,
-            finished_at: None,
-            exit_code: None,
-            error: None,
-            peak_rss: None,
-            cpu_seconds: None,
-            spec: Some(planned),
-            steps: Vec::new(),
-            matrix: None,
-            placement: None,
-            paused_at: None,
-            paused_ms: 0,
-        }
-    }
-
-    fn run() -> Run {
-        Run {
-            id: "r1".into(),
-            repo_id: "1".into(),
-            repo_name: "hyper-light/kiln".into(),
-            number: 1,
-            pipeline: "ci".into(),
-            event: "push".into(),
-            branch: "main".into(),
-            sha: "0123456789abcdef0123456789abcdef01234567".into(),
-            message: String::new(),
-            author: String::new(),
-            status: Status::Queued,
-            created_at: 0,
-            started_at: None,
-            finished_at: None,
-            error: None,
-            concurrency_group: None,
-        }
+        KCfg { priority_class: Some("kiln-jobs".into()), ..KCfg::default() }
     }
 
     /// What of a pod makes its leg run as it does: the job container's image, requests and limits,
-    /// the toolchains' caches, the volumes, the placement and the deadline.
+    /// the volumes, the placement and the deadline.
     fn shape(p: &Pod) -> serde_json::Value {
         let spec = p.spec.clone().unwrap_or_default();
         let job = spec.containers.first().cloned().unwrap_or_default();
-        let caches: Vec<(String, Option<String>)> = job.env.clone().unwrap_or_default().into_iter().filter(|e| CACHE_ENV.iter().any(|(k, _)| *k == e.name)).map(|e| (e.name, e.value)).collect();
         let volumes: Vec<String> = spec.volumes.clone().unwrap_or_default().into_iter().map(|v| v.name).collect();
         serde_json::json!({
-            "image": job.image, "resources": job.resources, "caches": caches, "volumes": volumes, "working_dir": job.working_dir,
+            "image": job.image, "resources": job.resources, "volumes": volumes, "working_dir": job.working_dir,
             "affinity": spec.affinity, "deadline": spec.active_deadline_seconds, "priority": spec.priority_class_name,
             "service_account": spec.service_account_name, "init": spec.init_containers.unwrap_or_default().into_iter().map(|c| c.image).collect::<Vec<_>>(),
         })
     }
 
-    /// docs/ci.md W02-R06, W13-R07: each of kiln's own `[k8s]` jobs, on a `k8s` pool, gets the pod
-    /// v1 makes for it (its toolchain's or `image:`'s image, its CPU and memory, the caches, the
-    /// deadline, a worker node), the pool having no image or resources of its own.
+    /// docs/ci.md W02-R06, W13-R07: each of kiln's own `[k8s]` jobs, on a `k8s` pool, gets its
+    /// toolchain/image, CPU and memory requests/limits, deadline, worker affinity, and no legacy
+    /// shared `/cache` PVC mount.
     #[test]
-    fn w02_r06_kilns_k8s_jobs_get_v1s_pods_on_a_k8s_pool() -> anyhow::Result<()> {
+    fn w02_r06_kilns_k8s_jobs_build_pool_pods() -> anyhow::Result<()> {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.kiln");
         let pool = PoolSpec { name: "k8s".into(), executor: "k8s".into(), labels: vec!["k8s".into()], max: Some(64), ..PoolSpec::default() };
-        let mut compared = Vec::new();
+        let mut checked = Vec::new();
         for file in ["ci.yaml", "sim.yaml", "stress.yaml", "e2e.yaml"] {
             let src = std::fs::read_to_string(root.join(file))?;
-            let v1 = crate::pipeline::parse(&src)?;
-            let mut ctx = crate::pipeline::Context::default();
-            ctx.set("branch", "main");
-            let planned = crate::pipeline::plan(&v1, &ctx)?;
             let (ir, diags) = kiln_ci::wf::parse_workflow(&format!(".kiln/{file}"), &src, kiln_ci::expr::Dialect::Kiln);
             anyhow::ensure!(!diags.iter().any(kiln_ci::wf::Diag::is_error), "{file}: {diags:?}");
             let ir = ir.ok_or_else(|| anyhow::anyhow!("{file} has no workflow"))?;
-            let mut seen = std::collections::BTreeSet::new();
-            for p in planned.into_iter().filter(|p| p.labels.iter().any(|l| l == "k8s")) {
-                if !seen.insert(p.spec_id.clone()) {
+            for j in &ir.jobs {
+                let is_k8s = j.runs_on.as_ref().is_some_and(|r| match r {
+                    kiln_ci::wf::ir::RunsOn::Labels(l) | kiln_ci::wf::ir::RunsOn::Group { labels: l, .. } => l.iter().any(|t| t.src == "k8s"),
+                });
+                if !is_k8s {
                     continue;
                 }
-                let j = ir.jobs.iter().find(|j| j.id == p.spec_id).ok_or_else(|| anyhow::anyhow!("{file}: no job {}", p.spec_id))?;
-                let leg = kiln_pod(j, j.kiln.image.as_ref().map(|t| t.src.clone()), p.timeout_minutes);
-                let theirs = job_pod(&cfg(), &job(p.clone()), &p, &run(), "kiln-1-0", "t", ("http://kiln:7070", "kiln:7071"));
+                let timeout = j
+                    .timeout_minutes
+                    .as_ref()
+                    .and_then(|v| match v {
+                        kiln_ci::wf::ir::YVal::Num(n) if *n > 0.0 => Some(*n as u32),
+                        _ => None,
+                    })
+                    .unwrap_or(60);
+                let leg = kiln_pod(j, j.kiln.image.as_ref().map(|t| t.src.clone()), timeout);
                 let ours = pool_pod(&cfg(), "x1", "kiln-x-1", "t", ("http://kiln:7070", "kiln:7071"), &pool, Some(&leg));
-                assert_eq!(shape(&ours), shape(&theirs), "{file}: {}", p.spec_id);
-                compared.push(format!("{file}:{}", p.spec_id));
+                let s = shape(&ours);
+                anyhow::ensure!(s.pointer("/image").and_then(Value::as_str).is_some_and(|i| !i.is_empty()), "{file}:{}: empty image", j.id);
+                anyhow::ensure!(!s.pointer("/volumes").and_then(Value::as_array).is_some_and(|v| v.iter().any(|x| x == "cache")), "{file}:{}: legacy cache volume mounted", j.id);
+                anyhow::ensure!(s.pointer("/deadline").and_then(Value::as_i64) == Some(i64::from(timeout) * 60 + 900), "{file}:{}: deadline", j.id);
+                checked.push(format!("{file}:{}", j.id));
             }
         }
-        // ci.yaml's ui, locks and vendor; sim's nightly; stress's pods; e2e's pod jobs.
         for want in ["ci.yaml:ui", "ci.yaml:locks", "ci.yaml:vendor", "sim.yaml:nightly", "stress.yaml:pods", "e2e.yaml:rust", "e2e.yaml:fanout-pods", "e2e.yaml:gate"] {
-            assert!(compared.iter().any(|c| c == want), "{want} not compared: {compared:?}");
+            assert!(checked.iter().any(|c| c == want), "{want} not checked: {checked:?}");
         }
-        // ci.yaml's rust runs on a bare-metal Linux runner since aa98b33d6 (its library's tests compile past what a pod
-        // can ask): no pod of a k8s pool's is made for it.
-        assert!(!compared.iter().any(|c| c == "ci.yaml:rust"), "ci.yaml:rust is on a k8s pool again: {compared:?}");
+        assert!(!checked.iter().any(|c| c == "ci.yaml:rust"), "ci.yaml:rust is on a k8s pool again: {checked:?}");
         Ok(())
     }
 
     const SIDE_BY_SIDE: &str = "name: pods\non:\n  push: { branches: [main] }\njobs:\n  rust:\n    runs-on: [k8s]\n    toolchain: rust\n    resources: { cpu: \"2\", memory: 16Gi }\n    steps:\n      - run: cargo test\n  alpine:\n    runs-on: [k8s]\n    image: alpine\n    resources: { cpu: 100m, memory: 64Mi }\n    steps:\n      - run: echo ok\n  plain:\n    runs-on: [k8s]\n    steps:\n      - run: echo ok\n";
 
-    /// docs/ci.md W02-R06, W13-R07: v1's pod and the engine's for the same kiln-dialect job, built
-    /// side by side (`toolchain: rust` with 2 CPUs and 16Gi; `image: alpine` with 100m and 64Mi),
-    /// have the same image, requests, limits and cache environment, field by field; a job that sets
-    /// none of `toolchain:`, `image:` and `resources:` keeps the pool's pod.
+    /// docs/ci.md W02-R06, W13-R07: kiln-dialect jobs (`toolchain: rust` with 2 CPUs and 16Gi;
+    /// `image: alpine` with 100m and 64Mi) override the pool's image and resources on their pod;
+    /// a job setting none of `toolchain:`, `image:` and `resources:` keeps the pool's pod.
     #[test]
-    fn w02_r06_v1s_pod_and_the_engines_side_by_side() -> anyhow::Result<()> {
+    fn w02_r06_kiln_dialect_pod_overrides_pool_defaults() -> anyhow::Result<()> {
         let pool = PoolSpec {
             name: "k8s".into(),
             executor: "k8s".into(),
@@ -810,30 +553,21 @@ mod tests {
             resources: Some(kiln_ci::sched::pools::ResourceSpec { cpu: Some("4".into()), memory: Some("8Gi".into()), ..Default::default() }),
             ..PoolSpec::default()
         };
-        let v1 = crate::pipeline::plan(&crate::pipeline::parse(SIDE_BY_SIDE)?, &crate::pipeline::Context::default())?;
         let (ir, diags) = kiln_ci::wf::parse_workflow(".kiln/pods.yaml", SIDE_BY_SIDE, kiln_ci::expr::Dialect::Kiln);
         anyhow::ensure!(!diags.iter().any(kiln_ci::wf::Diag::is_error), "{diags:?}");
         let ir = ir.ok_or_else(|| anyhow::anyhow!("no workflow"))?;
         let job_of = |id: &str| ir.jobs.iter().find(|j| j.id == id).ok_or_else(|| anyhow::anyhow!("no job {id}"));
         let main = |p: &Pod| p.spec.clone().unwrap_or_default().containers.first().cloned().unwrap_or_default();
-        let caches = |c: &Container| -> Vec<(String, Option<String>)> { c.env.clone().unwrap_or_default().into_iter().filter(|e| CACHE_ENV.iter().any(|(k, _)| *k == e.name)).map(|e| (e.name, e.value)).collect() };
         for (id, image, cpu, memory) in [("rust", "docker.io/library/rust:1-bookworm", "2", "16Gi"), ("alpine", "alpine", "100m", "64Mi")] {
-            let p = v1.iter().find(|p| p.spec_id == id).ok_or_else(|| anyhow::anyhow!("v1 has no {id}"))?;
             let j = job_of(id)?;
             assert!(crate::ci::pools::sets_pod(j), "{id}");
-            let leg = kiln_pod(j, j.kiln.image.as_ref().map(|t| t.src.clone()), p.timeout_minutes);
-            let theirs = main(&job_pod(&cfg(), &job(p.clone()), p, &run(), "kiln-1-0", "t", ("http://kiln:7070", "kiln:7071")));
+            let leg = kiln_pod(j, j.kiln.image.as_ref().map(|t| t.src.clone()), 60);
             let ours = main(&pool_pod(&cfg(), "x1", "kiln-x-1", "t", ("http://kiln:7070", "kiln:7071"), &pool, Some(&leg)));
-            let (rt, ro) = (theirs.resources.clone().unwrap_or_default(), ours.resources.clone().unwrap_or_default());
-            assert_eq!(ours.image, theirs.image, "{id}: image");
+            let ro = ours.resources.clone().unwrap_or_default();
             assert_eq!(ours.image.as_deref(), Some(image), "{id}: image");
-            assert_eq!(ro.requests, rt.requests, "{id}: requests");
             assert_eq!(ro.requests.as_ref().and_then(|r| r.get("cpu")).map(|q| q.0.as_str()), Some(cpu), "{id}: cpu");
             assert_eq!(ro.requests.as_ref().and_then(|r| r.get("memory")).map(|q| q.0.as_str()), Some(memory), "{id}: memory");
-            assert_eq!(ro.limits, rt.limits, "{id}: limits");
             assert_eq!(ro.limits.as_ref().and_then(|r| r.get("memory")).map(|q| q.0.as_str()), Some(memory), "{id}: memory limit");
-            assert_eq!(caches(&ours), caches(&theirs), "{id}: caches");
-            assert_eq!(caches(&ours).len(), CACHE_ENV.len(), "{id}: caches");
         }
         let plain = job_of("plain")?;
         assert!(!crate::ci::pools::sets_pod(plain), "a job that sets none of them");
@@ -846,7 +580,7 @@ mod tests {
     }
 
     /// A leg that isn't the kiln dialect's keeps the pool's pod: the pool's image and resources,
-    /// no toolchain caches but git's, no deadline; one with a `container:` is told its containers
+    /// no shared `/cache` PVC mount, no deadline; one with a `container:` is told its containers
     /// are the pod's.
     #[test]
     fn w13_r07_other_legs_keep_the_pools_pods() {
@@ -865,7 +599,7 @@ mod tests {
         assert_eq!(at(&s, "/image"), "kiln/runner-ubuntu-24.04");
         assert_eq!(at(&s, "/resources/requests/cpu"), "4");
         assert_eq!(at(&s, "/resources/limits/memory"), "8Gi");
-        assert_eq!(at(&s, "/caches"), serde_json::json!([["KILN_GIT_CACHE", "/cache/git"]]));
+        assert_eq!(at(&s, "/volumes"), serde_json::json!(["kiln-bin", "work"]));
         assert!(at(&s, "/deadline").is_null());
         assert!(!env(&shared).iter().any(|e| e == "KILN_POD_CONTAINERS"));
         let boxed = LegPod { image: Some("postgres:17".into()), containers: true, ..LegPod::default() };
@@ -1016,7 +750,7 @@ mod tests {
         let volumes = v.pointer("/spec/volumes").and_then(Value::as_array).cloned().unwrap_or_default();
         let named = |n: &str| volumes.iter().find(|x| x.get("name").and_then(Value::as_str) == Some(n)).cloned();
         assert_eq!(named("warm"), Some(json!({ "name": "warm", "hostPath": { "path": "/var/lib/kiln/warm/rust", "type": "DirectoryOrCreate" } })), "{v}");
-        assert!(named("work").is_some() && named("cache").is_some(), "the pool's own volumes stay: {v}");
+        assert!(named("work").is_some() && named("cache").is_none(), "the pool's own work volume stays without legacy cache PVC: {v}");
         let after = preferred(&v);
         assert!(before.iter().all(|t| after.contains(t)), "the pod's own node preferences stay: {v}");
         assert!(after.iter().any(|t| t.pointer("/preference/matchFields/0/values") == Some(&json!(["n1"]))), "drawn to the node it ran on last: {v}");

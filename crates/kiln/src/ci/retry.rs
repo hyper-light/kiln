@@ -18,7 +18,7 @@ use serde_json::{Value, json};
 use super::Fail;
 use crate::http::server::{self as srv, Response};
 use crate::hub::Hub;
-use crate::store::{JobRetry, Status};
+use crate::store::Status;
 
 fn internal(e: anyhow::Error) -> Fail {
     (StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}"))
@@ -118,7 +118,7 @@ fn why_not(hub: &Hub, j: &Job) -> Option<String> {
         return Some(format!("it hasn't finished: it's {}", j.status.as_str()));
     }
     match j.kind() {
-        "pipeline" if j.status == Status::Skipped => Some("it was skipped: retry the job it needs, or the run".into()),
+        "pipeline" => Some("legacy CI v1 runs are retired".into()),
         "ci" if !hub.ci.enabled() => Some("the CI engine is off ([ci] enabled)".into()),
         "ci" if !j.latest => Some("it's of an earlier attempt of its run: retry it in the latest".into()),
         "ci" if !j.run_done => Some("its run is still in progress: cancel it or wait for it to finish".into()),
@@ -295,26 +295,7 @@ pub async fn retry_set(hub: &Hub, run: &str, ids: &[String], by: &str) -> Result
             _ => Err((StatusCode::GATEWAY_TIMEOUT, "the dispatcher didn't answer".to_owned())),
         };
     }
-    let out = hub.store.retry_jobs(run.to_owned(), ids.to_vec()).await.map_err(internal)?;
-    let mut each = Vec::new();
-    for (id, r) in &out {
-        match r {
-            JobRetry::Again { attempt, waiting, .. } => {
-                mark(hub, id, &format!("retried by {by}: its next attempt follows")).await;
-                for w in waiting {
-                    mark(hub, w, "run again with a job it needs: its next attempt follows").await;
-                    hub.emit_job(w).await;
-                }
-                hub.emit_job(id).await;
-                each.push(json!({ "job": id, "again": true, "attempt": attempt, "waiting": waiting }));
-            }
-            JobRetry::NoSuchJob => each.push(json!({ "job": id, "again": false, "why": "not a job of this run" })),
-            JobRetry::Refused(why) => each.push(json!({ "job": id, "again": false, "why": why })),
-        }
-    }
-    hub.emit_run(run).await;
-    hub.wake.notify();
-    hub.store.audit(by.to_owned(), "runs.retry_jobs".into(), format!("{run}: {}", ids.join(", "))).await;
+    let each: Vec<Value> = ids.iter().map(|id| json!({ "job": id, "again": false, "why": "legacy CI v1 runs are retired" })).collect();
     Ok(json!({ "kind": "pipeline", "run": run, "jobs": each }))
 }
 
@@ -375,25 +356,9 @@ pub async fn retry(hub: &Hub, id: &str, body: &Value, by: &str) -> Result<Respon
         return Err(conflict(why));
     }
     let placement = placement_of(hub, id, &j, body).await?;
-    let (said, shown) = (said(placement.as_ref(), str::to_owned), said(placement.as_ref(), |r| hub.shown(r)));
+    let said = said(placement.as_ref(), str::to_owned);
     match j.kind() {
-        "pipeline" => match hub.store.retry_job(id.to_owned(), placement.clone()).await.map_err(internal)? {
-            JobRetry::NoSuchJob => Err((StatusCode::NOT_FOUND, "no such job".into())),
-            JobRetry::Refused(why) => Err(conflict(why)),
-            JobRetry::Again { run, attempt, waiting } => {
-                mark(hub, id, &format!("retried by {by}{shown}: its next attempt follows")).await;
-                for w in &waiting {
-                    mark(hub, w, &format!("run again with {}'s retry: its next attempt follows", j.key)).await;
-                }
-                for w in std::iter::once(id).chain(waiting.iter().map(String::as_str)) {
-                    hub.emit_job(w).await;
-                }
-                hub.emit_run(&run).await;
-                hub.wake.notify();
-                hub.store.audit(by.to_owned(), "ci.legs.retry".into(), format!("{id}{said}")).await;
-                Ok(srv::json(StatusCode::CREATED, &json!({ "kind": "pipeline", "run": run, "job": id, "attempt": attempt, "waiting": waiting, "placement": placement })))
-            }
-        },
+        "pipeline" => Err(conflict("legacy CI v1 runs are retired")),
         "ci" => {
             let mode = super::dispatch::RerunMode::Leg { job: j.job.clone().unwrap_or_default(), key: j.key.clone() };
             let placed: HashMap<String, Placement> = placement.clone().map(|p| (j.key.clone(), p)).into_iter().collect();

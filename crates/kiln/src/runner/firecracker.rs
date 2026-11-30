@@ -502,7 +502,7 @@ pub async fn run(leg: Leg, ca: Option<Vec<u8>>) -> JobResult {
 
 async fn drive(leg: &Leg, ca: Option<Vec<u8>>) -> anyhow::Result<JobResult> {
     let a = &leg.a;
-    let image = a.executor.image.clone().filter(|i| !i.trim().is_empty()).unwrap_or_else(|| crate::pipeline::toolchain_image(None).to_owned());
+    let image = a.executor.image.clone().filter(|i| !i.trim().is_empty()).unwrap_or_else(|| crate::ci::resources::toolchain_image(None).to_owned());
     let image = match &a.dependency_locks { Some(locks) => { locks.validate().map_err(anyhow::Error::msg)?; locks.image(&image).map_err(anyhow::Error::msg)? }, None => image };
     // Its pool's microVM, booted before it came (W13-R09), when that's of its image.
     let warm = a.executor.slot.as_deref().and_then(|s| WARM.lock().remove(s));

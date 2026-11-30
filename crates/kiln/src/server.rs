@@ -745,7 +745,6 @@ async fn run_inner(cfg: Config, shutdown: Shutdown) -> anyhow::Result<()> {
             state_dir: cfg.data("local-agent"),
             join_token: None,
             ephemeral: false,
-            dedicated_job: None,
             dedicated_session: None,
             terminal: false, // the server already offers the "local" terminal
             job_terminal: cfg.terminal.enabled,

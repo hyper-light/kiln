@@ -118,7 +118,7 @@ fn w26_r22_a_running_job_paused_is_frozen_in_place_and_goes_on_when_resumed() ->
     std::fs::write(
         repo.join(".kiln/pipeline.yaml"),
         format!(
-            "name: v1\non:\n  push:\n    branches: [main]\njobs:\n  first:\n    runs-on: [local]\n    steps: [{{run: '{}'}}]\n  then:\n    needs: [first]\n    runs-on: [local]\n    steps: [{{run: 'echo then >> {}'}}]\n",
+            "name: v1\non:\n  push:\n    branches: [main]\njobs:\n  first:\n    runs-on: [self-hosted, local]\n    steps: [{{run: '{}'}}]\n  then:\n    needs: [first]\n    runs-on: [self-hosted, local]\n    steps: [{{run: 'echo then >> {}'}}]\n",
             count("v1"),
             marks.join("then").display()
         ),

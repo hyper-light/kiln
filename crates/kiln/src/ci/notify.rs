@@ -831,7 +831,7 @@ async fn rules_of_repo(hub: &Hub, repo: &Repo, event: &str, s: &Subject, sink: &
             .iter()
             .enumerate()
             .filter(|(_, r)| r.check().is_ok() && takes(&r.rule, event, s))
-            .filter(|(_, r)| r.repos.is_empty() || r.repos.iter().any(|g| crate::pipeline::glob_match(g.trim(), &repo.name)))
+            .filter(|(_, r)| r.repos.is_empty() || r.repos.iter().any(|g| crate::ci::resources::glob_match(g.trim(), &repo.name)))
             .filter(|(_, r)| !r.about_me || m.people.iter().any(|p| super::inbox::person(p) == me))
             .collect();
         if wanted.is_empty() || !crate::authz::gate::user_may(hub, &uid, "runs.read", &crate::authz::Scope::Repo { repo: repo.name.clone() }).await {

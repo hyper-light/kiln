@@ -281,8 +281,8 @@ pub fn sets_pod(job: &kiln_ci::wf::ir::Job) -> bool {
 /// `resources:` CPU and memory, read as v1 reads them, else the pool's; v1's caches; and v1's
 /// deadline, `timeout_minutes` and 15 minutes.
 pub fn kiln_pod(job: &kiln_ci::wf::ir::Job, image: Option<String>, timeout_minutes: u32) -> LegPod {
-    let image = image.or_else(|| job.kiln.toolchain.as_deref().map(|t| crate::pipeline::toolchain_image(Some(t)).to_owned()));
-    let r = job.kiln.resources.as_ref().and_then(crate::pipeline::resources_of).unwrap_or_default();
+    let image = image.or_else(|| job.kiln.toolchain.as_deref().map(|t| crate::ci::resources::toolchain_image(Some(t)).to_owned()));
+    let r = job.kiln.resources.as_ref().and_then(crate::ci::resources::resources_of).unwrap_or_default();
     let given = |v: Option<String>| v.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty());
     LegPod { image, cpu: given(r.cpu), memory: given(r.memory), caches: true, deadline_s: Some(i64::from(timeout_minutes) * 60 + 900), ..LegPod::default() }
 }

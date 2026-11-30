@@ -52,7 +52,7 @@ pub async fn github(hub: &Arc<Hub>, name: &str, delivery: Option<String>, body: 
     // A move a poll would also see.
     if let Some((r, after)) = github::transition(name, &payload) {
         let tracked = match r.strip_prefix("refs/heads/") {
-            Some(b) => repo.branches.is_empty() || repo.branches.iter().any(|p| crate::pipeline::glob_match(p, b)),
+            Some(b) => repo.branches.is_empty() || repo.branches.iter().any(|p| crate::ci::resources::glob_match(p, b)),
             None => r.starts_with("refs/tags/") || (r.starts_with("refs/pull/") && hub.cfg.gitops.pull_requests),
         };
         if tracked {

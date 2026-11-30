@@ -4,18 +4,17 @@
 
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Ci {
-    /// The CI engine runs GitHub workflows (docs/ci.md M1). Off until the engine is complete;
-    /// `.kiln/` pipelines keep running on v1 either way.
+    /// Deprecated: unified Kiln CI is on by default (`true`); kept accepted so existing configs
+    /// continue to parse cleanly under `deny_unknown_fields`.
     pub enabled: bool,
-    /// Whether `.github/workflows` run (docs/ci.md W02-R02): `auto` (when a commit has no
-    /// `.kiln/` workflow), `on` or `off`. Repositories will be able to override it.
+    /// Whether `.github/workflows` run (docs/ci.md W02-R02): `on` (the default), `auto` (when a
+    /// commit has no `.kiln/` workflow) or `off`. Repositories can override it.
     pub github_workflows: kiln_ci::wf::GithubWorkflows,
-    /// Run `.kiln/` workflows on the CI engine too (docs/ci.md W02-R06): the kiln dialect, with
-    /// its typed outputs, exports, implicit checkout and the rest. v1 then runs nothing for a
-    /// commit the engine took. Off by default: `.kiln/` pipelines stay on v1 until it's on.
+    /// Deprecated: `.kiln/` workflows always run on unified Kiln CI (`true`; legacy CI v1 is
+    /// retired). Kept accepted so existing configs continue to parse cleanly.
     pub kiln_workflows: bool,
     /// Culprit finding starts on its own for each new failure with two or more suspects (docs/ci.md
     /// W28-R57). Off until declared: kiln decides it only then.
@@ -24,8 +23,7 @@ pub struct Ci {
     /// (W28-R57); elsewhere they run at low priority.
     pub culprit_gates: Vec<String>,
     /// Route GitHub's hosted labels (`ubuntu-latest`, `macos-latest`, …) by OS and architecture
-    /// (docs/ci.md W05-R21). Off by default: then such a label must be on a runner, as it must for
-    /// GitHub's self-hosted runners.
+    /// (docs/ci.md W05-R21). On by default so GitHub Actions workflows run out of the box.
     pub github_labels: bool,
     /// `[[ci.routing]]`: the server's routing rules (docs/ci.md W05-R21), applied before any
     /// organization's, repository's or default rule, so their executor and image win:
@@ -190,6 +188,45 @@ pub struct Ci {
     /// whatever names for runners its `runs-on` uses. Not a setting.
     #[serde(skip)]
     pub local: bool,
+}
+
+impl Default for Ci {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            github_workflows: kiln_ci::wf::GithubWorkflows::default(),
+            kiln_workflows: true,
+            culprits: false,
+            culprit_gates: Vec::new(),
+            github_labels: true,
+            routing: Vec::new(),
+            pools: Vec::new(),
+            reservations: Vec::new(),
+            cache: Cache::default(),
+            work: Work::default(),
+            artifacts: Artifacts::default(),
+            oidc: Oidc::default(),
+            actions: Actions::default(),
+            locks: kiln_ci::lock::verify::Policy::default(),
+            notify: Vec::new(),
+            scheduler: Scheduler::default(),
+            fairness: Fairness::default(),
+            budgets: std::collections::BTreeMap::new(),
+            insights: Insights::default(),
+            untrusted: Untrusted::default(),
+            allow_private_targets: Vec::new(),
+            github: GithubApp::default(),
+            gitlab: Vec::new(),
+            bitbucket: None,
+            registry: Registry::default(),
+            advisories: Advisories::default(),
+            attest: Attest::default(),
+            land_signing: None,
+            signatures: kiln_ci::land::SignatureMode::default(),
+            trail: Trail::default(),
+            local: false,
+        }
+    }
 }
 
 /// `[ci.trail]`'s settings: kiln signs a checkpoint of its trail once `checkpoint_every` entries
@@ -718,7 +755,7 @@ impl Default for Untrusted {
 impl Untrusted {
     /// Whether an administrator marked runs of `repo` by `actor` untrusted.
     pub fn marks(&self, repo: &str, actor: &str) -> bool {
-        self.repos.iter().any(|g| crate::pipeline::glob_match(&g.to_ascii_lowercase(), &repo.to_ascii_lowercase())) || self.actors.iter().any(|a| a.eq_ignore_ascii_case(actor))
+        self.repos.iter().any(|g| crate::ci::resources::glob_match(&g.to_ascii_lowercase(), &repo.to_ascii_lowercase())) || self.actors.iter().any(|a| a.eq_ignore_ascii_case(actor))
     }
 
     /// What routing needs of it.
@@ -754,7 +791,7 @@ impl Actions {
     /// The source for `owner`'s actions, when one names it.
     pub fn source_of(&self, owner: &str) -> Option<&ActionSource> {
         let owner = owner.to_ascii_lowercase();
-        self.sources.iter().find(|s| s.owners.iter().any(|g| crate::pipeline::glob_match(&g.to_ascii_lowercase(), &owner)))
+        self.sources.iter().find(|s| s.owners.iter().any(|g| crate::ci::resources::glob_match(&g.to_ascii_lowercase(), &owner)))
     }
 }
 
@@ -910,6 +947,38 @@ mod tests {
         use kiln_ci::sched::load as admit;
         use kiln_seams::sandbox;
         anyhow::ensure!((admit::WEIGHT_MIN, admit::WEIGHT_MAX, admit::WEIGHT_EVEN) == (sandbox::WEIGHT_MIN, sandbox::WEIGHT_MAX, sandbox::Limits::default().io_weight));
+        Ok(())
+    }
+
+    /// Bugbash #2: unified Kiln CI defaults ON (`enabled`, `kiln_workflows`, `github_labels`,
+    /// `github_workflows = on`), routes `ubuntu-latest`/`macos-latest`/`windows-latest` out of
+    /// the box, and continues to accept deprecated fields under `deny_unknown_fields`.
+    #[test]
+    fn bugbash_02_unified_ci_is_on_by_default_and_accepts_deprecated_fields() -> anyhow::Result<()> {
+        let cfg = crate::config::Config::default();
+        assert!(cfg.ci.enabled, "ci.enabled must default true");
+        assert!(cfg.ci.kiln_workflows, "ci.kiln_workflows must default true");
+        assert!(cfg.ci.github_labels, "ci.github_labels must default true");
+        assert_eq!(cfg.ci.github_workflows, kiln_ci::wf::GithubWorkflows::On);
+
+        let empty: crate::config::Config = toml::from_str("")?;
+        assert!(empty.ci.enabled && empty.ci.kiln_workflows && empty.ci.github_labels);
+        assert_eq!(empty.ci.github_workflows, kiln_ci::wf::GithubWorkflows::On);
+
+        let rules = crate::ci::routing::defaults(cfg.ci.github_labels);
+        for label in ["ubuntu-latest", "macos-latest", "windows-latest"] {
+            assert!(rules.iter().any(|r| r.matches.labels.iter().any(|l| l == label)), "missing default routing rule for {label}: {rules:?}");
+        }
+
+        // Legacy/deprecated fields remain accepted under #[serde(deny_unknown_fields)].
+        let legacy: crate::config::Config = toml::from_str(
+            "[ci]\nenabled = false\nkiln_workflows = false\ngithub_workflows = \"auto\"\n[gitops]\nauto_pipelines = false\n[kubernetes]\ncache_pvc = \"legacy\"\n",
+        )?;
+        assert!(!legacy.ci.enabled);
+        assert!(!legacy.ci.kiln_workflows);
+        assert_eq!(legacy.ci.github_workflows, kiln_ci::wf::GithubWorkflows::Auto);
+        assert!(!legacy.gitops.auto_pipelines);
+        assert_eq!(legacy.kubernetes.cache_pvc.as_deref(), Some("legacy"));
         Ok(())
     }
 }

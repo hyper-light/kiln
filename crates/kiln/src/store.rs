@@ -16,7 +16,7 @@ use anyhow::Context as _;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
-use crate::pipeline::PlannedJob;
+use crate::proto::PlannedJob;
 
 pub mod capture;
 pub mod group;
@@ -1445,26 +1445,6 @@ impl Job {
     }
 }
 
-/// What v1's scheduler reads each turn ([`Store::scheduling`]), as one read saw the store.
-#[derive(Debug, Clone, Default)]
-pub struct Scheduling {
-    /// The v1 jobs waiting for an agent, oldest first (the CI engine's legs are its dispatcher's): a run of
-    /// a concurrency group waits while an older run of the group is active, one of a group at a time.
-    pub queued: Vec<Job>,
-    /// How many v1 jobs run.
-    pub running: i64,
-    /// The runs of the waiting jobs that have a spec, by id: a run that's gone isn't here.
-    pub runs: std::collections::HashMap<String, Run>,
-}
-
-/// A v1 job running past its time limit ([`Store::timed_out`]): its id, its runner, and its limit.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TimedOut {
-    pub id: String,
-    pub agent: Option<String>,
-    pub minutes: i64,
-}
-
 /// One of a run's jobs as Pause and Resume see it (docs/ci.md W26-R22).
 #[derive(Debug, Clone)]
 pub struct PauseTarget {
@@ -1473,37 +1453,17 @@ pub struct PauseTarget {
     pub status: Status,
     pub agent: Option<String>,
     pub paused_at: Option<i64>,
-    /// The CI engine's leg, not v1's job.
+    /// The CI engine's leg, not a historical legacy job.
     pub engine: bool,
 }
 
-/// What [`Store::retry_job`] did (docs/ci.md W05-R28).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum JobRetry {
-    /// Its new attempt, and the jobs that need it sent back to wait for it.
-    Again { run: String, attempt: u32, waiting: Vec<String> },
-    NoSuchJob,
-    /// Why it can't run again now.
-    Refused(String),
-}
-
-/// What [`Store::cancel_jobs`] did to one job (docs/ci.md W26-R21).
+/// What cancelling one job did (docs/ci.md W26-R21).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum JobCancel {
     Cancelled,
     NoSuchJob,
     /// Why it wasn't cancelled: it had finished.
     Refused(String),
-}
-
-/// What [`Store::cancel_jobs`] did: each job named and what became of it; the ones that were
-/// running, with the runner each ran on, to be told to stop; and the jobs skipped because a job
-/// they need was cancelled.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct JobsCancelled {
-    pub jobs: Vec<(String, JobCancel)>,
-    pub running: Vec<(String, Option<String>)>,
-    pub skipped: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1970,27 +1930,6 @@ impl Store {
         .await
     }
 
-    /// Put a claimed job back in the queue *without* spending an attempt (the agent declined it
-    /// before doing any work).
-    pub async fn unclaim_job(&self, id: String, note: String) -> anyhow::Result<()> {
-        self.call(move |c| {
-            let tx = crate::store::tx(c)?;
-            tx.execute(
-                "UPDATE jobs SET status = 'queued', agent = NULL, executor = NULL, started_at = NULL,
-                   error = ?2 WHERE id = ?1 AND status = 'running'",
-                params![id, note],
-            )?;
-            tx.execute(
-                "UPDATE steps SET status = 'pending', started_at = NULL, finished_at = NULL,
-                   exit_code = NULL WHERE job_id = ?1",
-                [&id],
-            )?;
-            tx.commit()?;
-            Ok(())
-        })
-        .await
-    }
-
     // ---------------------------------------------------------------- repos
 
     /// Add a repository, or update it by name. One that moved to another remote forgets the
@@ -2173,74 +2112,6 @@ impl Store {
 
     // ---------------------------------------------------------------- runs
 
-    /// Insert a run with its planned jobs atomically. Jobs with no `needs` start queued.
-    pub async fn create_run(&self, mut run: Run, jobs: Vec<PlannedJob>) -> anyhow::Result<Run> {
-        self.call(move |c| {
-            let tx = crate::store::tx(c)?;
-            let number: i64 = tx.query_row(
-                "SELECT COALESCE(MAX(number), 0) + 1 FROM runs WHERE repo_id = ?1",
-                [&run.repo_id],
-                |r| r.get(0),
-            )?;
-            run.number = number;
-            let now = crate::util::now_unix();
-            run.status = if jobs.is_empty() { Status::Skipped } else { Status::Queued };
-            tx.execute(
-                "INSERT INTO runs (id, repo_id, number, pipeline, event, branch, sha, message,
-                   author, status, created_at, error, concurrency_group, finished_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
-                params![
-                    run.id,
-                    run.repo_id,
-                    number,
-                    run.pipeline,
-                    run.event,
-                    run.branch,
-                    run.sha,
-                    crate::util::truncate(&run.message, 4000),
-                    run.author,
-                    run.status.as_str(),
-                    now,
-                    run.error,
-                    run.concurrency_group,
-                    if jobs.is_empty() { Some(now) } else { None },
-                ],
-            )?;
-            for j in &jobs {
-                let status = if j.needs.is_empty() { Status::Queued } else { Status::Pending };
-                let id = crate::util::new_id();
-                tx.execute(
-                    "INSERT INTO jobs (id, run_id, key, display, status, labels, needs, spec, queued_at)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-                    params![
-                        id,
-                        run.id,
-                        j.key,
-                        j.display,
-                        status.as_str(),
-                        json(&j.labels),
-                        json(&j.needs),
-                        json(j),
-                        if status == Status::Queued { Some(now) } else { None },
-                    ],
-                )?;
-                for (i, s) in j.steps.iter().enumerate() {
-                    let name = s.name.clone().unwrap_or_else(|| {
-                        crate::util::truncate(s.run.lines().next().unwrap_or("step"), 80).to_owned()
-                    });
-                    tx.execute(
-                        "INSERT INTO steps (job_id, idx, name, status) VALUES (?1, ?2, ?3, 'pending')",
-                        params![id, i64::try_from(i).unwrap_or(i64::MAX), name],
-                    )?;
-                }
-            }
-            tx.commit()?;
-            run.created_at = now;
-            Ok(run)
-        })
-        .await
-    }
-
     pub async fn runs(&self, repo: Option<String>, limit: u32, before: Option<i64>) -> anyhow::Result<Vec<Run>> {
         self.read(move |c| runs_on(c, repo.as_deref(), limit, before)).await
     }
@@ -2366,86 +2237,7 @@ impl Store {
         .await
     }
 
-    /// The v1 jobs running on runner `agent`, by id (the CI engine's legs are its dispatcher's), in the order
-    /// they were made: what a runner's hello reconciles what it says it runs with.
-    pub async fn running_on(&self, agent: String) -> anyhow::Result<Vec<String>> {
-        self.read(move |c| Ok(c.prepare_cached("SELECT id FROM jobs WHERE status = 'running' AND job_id IS NULL AND agent = ?1 ORDER BY rowid")?.query_map([agent], |r| r.get(0))?.collect::<Result<_, _>>()?)).await
-    }
-
-    /// Every v1 job running, by id, with the runner it's on, in the order they were made: what the
-    /// scheduler's check for jobs no runner holds decides on, every 5 s.
-    pub async fn running_holders(&self) -> anyhow::Result<Vec<(String, Option<String>)>> {
-        self.read(|c| Ok(c.prepare_cached("SELECT id, agent FROM jobs WHERE status = 'running' AND job_id IS NULL ORDER BY rowid")?.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<_, _>>()?)).await
-    }
-
-    /// The v1 jobs running at `now` past their time limit, in the order they were made: their spec's
-    /// `timeout_minutes`, a whole number (none, no limit), against how long they've run with their pauses
-    /// left out (W26-R22). What the scheduler acts on once the first falls due ([`Store::next_timeout`]), read
-    /// alone: each running job's start, pauses and limit (the DB query audit, 2026-11-06: where it read every
-    /// running job whole and parsed its spec).
-    pub async fn timed_out(&self, now: i64) -> anyhow::Result<Vec<TimedOut>> {
-        self.read(move |c| {
-            let mut st = c.prepare_cached(
-                "SELECT id, agent, minutes FROM (
-                   SELECT rowid AS made, id, agent, started_at, paused_at, paused_ms,
-                          CASE WHEN json_valid(spec) THEN CASE WHEN json_type(spec, '$.timeout_minutes') = 'integer' THEN json_extract(spec, '$.timeout_minutes') END END AS minutes
-                   FROM jobs WHERE status = 'running' AND job_id IS NULL AND started_at IS NOT NULL)
-                 WHERE ?1 - started_at - (paused_ms / 1000 + COALESCE(max(?1 - paused_at, 0), 0)) > minutes * 60 ORDER BY made",
-            )?;
-            Ok(st.query_map([now], |r| Ok(TimedOut { id: r.get(0)?, agent: r.get(1)?, minutes: r.get(2)? }))?.collect::<Result<Vec<_>, _>>()?)
-        })
-        .await
-    }
-
-    /// When the first v1 job running unpaused passes its time limit after unix second `after`, by
-    /// [`Store::timed_out`]'s rule (the first second it would return it): none while none will. The scheduler's
-    /// deadline for its timeouts, where it looked for them every few seconds (goal 9, plan 01a1a87b2cec step 5).
-    pub async fn next_timeout(&self, after: i64) -> anyhow::Result<Option<i64>> {
-        self.read(move |c| {
-            Ok(c.prepare_cached(
-                "SELECT MIN(due) FROM (
-                   SELECT started_at + paused_ms / 1000 + minutes * 60 + 1 AS due FROM (
-                     SELECT started_at, paused_ms,
-                            CASE WHEN json_valid(spec) THEN CASE WHEN json_type(spec, '$.timeout_minutes') = 'integer' THEN json_extract(spec, '$.timeout_minutes') END END AS minutes
-                     FROM jobs WHERE status = 'running' AND job_id IS NULL AND started_at IS NOT NULL AND paused_at IS NULL)
-                   WHERE minutes IS NOT NULL)
-                 WHERE due > ?1",
-            )?
-            .query_row([after], |r| r.get::<_, Option<i64>>(0))?)
-        })
-        .await
-    }
-
-    /// What v1's scheduler reads each turn, in one read ([`Scheduling`]; the DB query audit, 2026-11-06: two
-    /// reads and one more for each run, 150 -> 43 us at production's size): the jobs waiting for an agent,
-    /// `limit` of them, how many run, and the runs of the waiting jobs it may place.
-    pub async fn scheduling(&self, limit: u32) -> anyhow::Result<Scheduling> {
-        self.read(move |c| {
-            let queued = queued_on(c, limit)?;
-            let running = c.prepare_cached("SELECT COUNT(*) FROM jobs WHERE status = 'running' AND job_id IS NULL")?.query_row([], |r| r.get(0))?;
-            // The ones it may place have a spec: one without is passed over before its run is looked at.
-            let mut ids: Vec<&str> = queued.iter().filter(|j| j.spec.is_some()).map(|j| j.run_id.as_str()).collect();
-            ids.sort_unstable();
-            ids.dedup();
-            let runs: std::collections::HashMap<String, Run> = if ids.is_empty() {
-                std::collections::HashMap::new()
-            } else {
-                c.prepare_cached(
-                    "SELECT r.id, r.repo_id, p.name, r.number, r.pipeline, r.event, r.branch, r.sha,
-                            r.message, r.author, r.status, r.created_at, r.started_at, r.finished_at,
-                            r.error, r.concurrency_group
-                     FROM runs r JOIN repos p ON p.id = r.repo_id WHERE r.id IN (SELECT value FROM json_each(?1))",
-                )?
-                .query_map([serde_json::to_string(&ids)?], row_run)?
-                .map(|r| r.map(|run| (run.id.clone(), run)))
-                .collect::<Result<_, _>>()?
-            };
-            Ok(Scheduling { queued, running, runs })
-        })
-        .await
-    }
-
-    /// Which of `ids` are the CI engine's legs (rows of a workflow's job), not v1's jobs.
+    /// Which of `ids` are the CI engine's legs (rows of a workflow's job), not historical legacy rows.
     pub async fn ci_legs(&self, ids: Vec<String>) -> anyhow::Result<std::collections::HashSet<String>> {
         if ids.is_empty() {
             return Ok(std::collections::HashSet::new());
@@ -2455,30 +2247,6 @@ impl Store {
             let mut st = c.prepare_cached("SELECT id FROM jobs WHERE id IN (SELECT value FROM json_each(?1)) AND job_id IS NOT NULL")?;
             let rows = st.query_map([json], |r| r.get::<_, String>(0))?;
             Ok(rows.collect::<Result<_, _>>()?)
-        })
-        .await
-    }
-
-    /// Atomically claim a queued job for an agent. Returns false if someone else got it.
-    pub async fn claim_job(&self, id: String, agent: String, executor: String) -> anyhow::Result<bool> {
-        self.call(move |c| {
-            let tx = crate::store::tx(c)?;
-            let now = crate::util::now_unix();
-            let n = tx.execute(
-                "UPDATE jobs SET status = 'running', agent = ?2, executor = ?3, started_at = ?4,
-                   finished_at = NULL, exit_code = NULL, error = NULL
-                 WHERE id = ?1 AND status = 'queued'",
-                params![id, agent, executor, now],
-            )?;
-            if n == 1 {
-                tx.execute(
-                    "UPDATE runs SET status = 'running', started_at = COALESCE(started_at, ?2)
-                     WHERE id = (SELECT run_id FROM jobs WHERE id = ?1)",
-                    params![id, now],
-                )?;
-            }
-            tx.commit()?;
-            Ok(n == 1)
         })
         .await
     }
@@ -2510,96 +2278,20 @@ impl Store {
         .await
     }
 
-    /// Finish a job, then advance its run: unblock dependants, skip the ones whose dependency
-    /// failed, and settle the run status once everything is terminal. Returns the run id and the
-    /// run's new status if the run finished.
-    pub async fn finish_job(
-        &self,
-        id: String,
-        status: Status,
-        exit_code: Option<i32>,
-        error: Option<String>,
-        peak_rss: Option<u64>,
-        cpu_seconds: Option<f64>,
-    ) -> anyhow::Result<(String, Option<Status>)> {
+    /// Cancel every non-terminal job of a run. Returns `(job_id, agent, was_running)` for every
+    /// affected job (pending, queued, or running) so callers can stop running agents and emit WS
+    /// updates for every cancelled job (Bugbash #10).
+    pub async fn cancel_run(&self, run_id: String, reason: String) -> anyhow::Result<Vec<(String, Option<String>, bool)>> {
         self.call(move |c| {
             let tx = crate::store::tx(c)?;
             let now = crate::util::now_unix();
-            tx.execute(
-                "UPDATE jobs SET status = ?2, finished_at = ?3, exit_code = ?4, error = ?5,
-                   peak_rss = ?6, cpu_seconds = ?7 WHERE id = ?1",
-                params![
-                    id,
-                    status.as_str(),
-                    now,
-                    exit_code,
-                    error,
-                    peak_rss.and_then(|v| i64::try_from(v).ok()),
-                    cpu_seconds
-                ],
-            )?;
-            tx.execute(
-                "UPDATE steps SET status = 'skipped' WHERE job_id = ?1 AND status IN ('pending','running')",
-                [&id],
-            )?;
-            let run_id: String =
-                tx.query_row("SELECT run_id FROM jobs WHERE id = ?1", [&id], |r| r.get(0))?;
-            let settled = advance_run(&tx, &run_id, now)?;
-            tx.commit()?;
-            Ok((run_id, settled))
-        })
-        .await
-    }
-
-    /// Put a running job back in the queue (agent lost) or fail it when out of retries.
-    pub async fn requeue_job(&self, id: String, reason: String) -> anyhow::Result<bool> {
-        self.call(move |c| {
-            let tx = crate::store::tx(c)?;
-            let (attempt, spec): (u32, String) = tx.query_row(
-                "SELECT attempt, spec FROM jobs WHERE id = ?1",
-                [&id],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )?;
-            let retries = serde_json::from_str::<PlannedJob>(&spec).map(|s| s.retries).unwrap_or(0);
-            let now = crate::util::now_unix();
-            let requeued = attempt < retries.max(2);
-            if requeued {
-                tx.execute(
-                    "UPDATE jobs SET status = 'queued', agent = NULL, attempt = attempt + 1,
-                       queued_at = ?2, error = ?3 WHERE id = ?1 AND status = 'running'",
-                    params![id, now, reason],
-                )?;
-                tx.execute(
-                    "UPDATE steps SET status = 'pending', started_at = NULL, finished_at = NULL,
-                       exit_code = NULL WHERE job_id = ?1",
-                    [&id],
-                )?;
-            } else {
-                tx.execute(
-                    "UPDATE jobs SET status = 'failed', finished_at = ?2, error = ?3 WHERE id = ?1",
-                    params![id, now, reason],
-                )?;
-                let run_id: String =
-                    tx.query_row("SELECT run_id FROM jobs WHERE id = ?1", [&id], |r| r.get(0))?;
-                advance_run(&tx, &run_id, now)?;
-            }
-            tx.commit()?;
-            Ok(requeued)
-        })
-        .await
-    }
-
-    /// Cancel every non-terminal job of a run. Returns the ids of jobs that were running so the
-    /// caller can tell their agents to stop.
-    pub async fn cancel_run(&self, run_id: String, reason: String) -> anyhow::Result<Vec<(String, Option<String>)>> {
-        self.call(move |c| {
-            let tx = crate::store::tx(c)?;
-            let now = crate::util::now_unix();
-            let running: Vec<(String, Option<String>)> = {
+            let affected: Vec<(String, Option<String>, bool)> = {
                 let mut st = tx.prepare(
-                    "SELECT id, agent FROM jobs WHERE run_id = ?1 AND status = 'running'",
+                    "SELECT id, agent, status = 'running' FROM jobs
+                     WHERE run_id = ?1 AND status IN ('pending','queued','running')
+                     ORDER BY rowid",
                 )?;
-                st.query_map([&run_id], |r| Ok((r.get(0)?, r.get(1)?)))?
+                st.query_map([&run_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
                     .collect::<Result<Vec<_>, _>>()?
             };
             tx.execute(
@@ -2618,60 +2310,7 @@ impl Store {
                 params![run_id, now, reason],
             )?;
             tx.commit()?;
-            Ok(running)
-        })
-        .await
-    }
-
-    /// Re-run a finished run's failed (or all) jobs as a fresh attempt.
-    pub async fn retry_run(&self, run_id: String, only_failed: bool) -> anyhow::Result<u32> {
-        self.call(move |c| {
-            let tx = crate::store::tx(c)?;
-            let now = crate::util::now_unix();
-            let filter = if only_failed {
-                "status IN ('failed','cancelled','timed_out','skipped')"
-            } else {
-                "1 = 1"
-            };
-            let n = tx.execute(
-                &format!(
-                    "UPDATE jobs SET status = CASE WHEN needs = '[]' THEN 'queued' ELSE 'pending' END,
-                       attempt = attempt + 1, agent = NULL, started_at = NULL, finished_at = NULL,
-                       exit_code = NULL, error = NULL, queued_at = ?2, placement = NULL
-                     WHERE run_id = ?1 AND {filter}"
-                ),
-                params![run_id, now],
-            )?;
-            tx.execute(
-                "UPDATE steps SET status = 'pending', started_at = NULL, finished_at = NULL, exit_code = NULL
-                 WHERE job_id IN (SELECT id FROM jobs WHERE run_id = ?1 AND status IN ('queued','pending'))",
-                [&run_id],
-            )?;
-            tx.execute(
-                "UPDATE runs SET status = 'queued', finished_at = NULL, error = NULL WHERE id = ?1",
-                [&run_id],
-            )?;
-            // Pending jobs whose needs already succeeded become queued immediately.
-            advance_run(&tx, &run_id, now)?;
-            tx.commit()?;
-            Ok(u32::try_from(n).unwrap_or(u32::MAX))
-        })
-        .await
-    }
-
-    /// A finished v1 job run again in place (docs/ci.md W05-R28): its next attempt, placed as
-    /// asked, queued once what it needs has succeeded; and every job that needs it, directly or
-    /// not, back to wait for it (one that had finished, on a new attempt of its own). Its run, if
-    /// it had finished, goes on again; one still going keeps going. A job yet to finish, a skipped
-    /// one (its retry is that of the job it needs) and one a running job needs are refused.
-    pub async fn retry_job(&self, id: String, placement: Option<kiln_ci::sched::Placement>) -> anyhow::Result<JobRetry> {
-        self.call(move |c| {
-            let tx = crate::store::tx(c)?;
-            let out = retry_job_in(&tx, &id, placement, crate::util::now_unix(), None)?;
-            if matches!(out, JobRetry::Again { .. }) {
-                tx.commit()?;
-            }
-            Ok(out)
+            Ok(affected)
         })
         .await
     }
@@ -2682,8 +2321,8 @@ impl Store {
         self.read(move |c| Ok(c.query_row("SELECT EXISTS(SELECT 1 FROM ci_plans WHERE run_id = ?1)", [&run], |r| r.get::<_, bool>(0))?)).await
     }
 
-    /// Jobs of run `run_id` as Pause and Resume see them (docs/ci.md W26-R22), either engine's: each
-    /// named, and what it is, `None` for one that isn't the run's.
+    /// Jobs of run `run_id` as Pause and Resume see them (docs/ci.md W26-R22): each named, and
+    /// what it is, `None` for one that isn't the run's.
     pub async fn pause_targets(&self, run_id: String, jobs: Vec<String>) -> anyhow::Result<Vec<(String, Option<PauseTarget>)>> {
         if jobs.is_empty() {
             return Ok(Vec::new());
@@ -2736,119 +2375,6 @@ impl Store {
         .await
     }
 
-    /// Jobs of one v1 run run again together (docs/ci.md W26-R21), each as [`Store::retry_job`]
-    /// runs one, passed ones too, in one transaction: a job before the jobs that need it, so one
-    /// the set names that an earlier retry in it already sent back to wait is again with it, not
-    /// refused for not having finished. Each job named, and what became of it.
-    pub async fn retry_jobs(&self, run_id: String, jobs: Vec<String>) -> anyhow::Result<Vec<(String, JobRetry)>> {
-        self.call(move |c| {
-            let tx = crate::store::tx(c)?;
-            let now = crate::util::now_unix();
-            // The run's jobs, to put each named one after those it needs, directly or not.
-            let all: Vec<(String, String, Vec<String>)> = {
-                let mut st = tx.prepare("SELECT id, key, needs FROM jobs WHERE run_id = ?1 AND job_id IS NULL")?;
-                let rows = st.query_map([&run_id], |r| Ok((r.get(0)?, r.get(1)?, from_json::<Vec<String>>(&r.get::<_, String>(2)?))))?;
-                rows.collect::<Result<_, _>>()?
-            };
-            let needs_of: std::collections::HashMap<&str, &Vec<String>> = all.iter().map(|(_, k, n)| (k.as_str(), n)).collect();
-            let depth = |key: &str| {
-                let mut seen: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
-                let mut next = vec![key];
-                while let Some(k) = next.pop() {
-                    for n in needs_of.get(k).map(|v| v.as_slice()).unwrap_or_default() {
-                        if seen.insert(n.as_str()) {
-                            next.push(n.as_str());
-                        }
-                    }
-                }
-                seen.len()
-            };
-            let key_of: std::collections::HashMap<&str, &str> = all.iter().map(|(id, k, _)| (id.as_str(), k.as_str())).collect();
-            let mut order: Vec<(usize, usize, String)> = jobs.into_iter().enumerate().map(|(i, id)| (key_of.get(id.as_str()).map_or(0, |k| depth(k)), i, id)).collect();
-            order.sort();
-            let mut sent_back: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
-            let mut out = Vec::new();
-            for (_, _, id) in order {
-                if sent_back.contains(&id) {
-                    let attempt: u32 = tx.query_row("SELECT attempt FROM jobs WHERE id = ?1", [&id], |r| r.get(0))?;
-                    out.push((id, JobRetry::Again { run: run_id.clone(), attempt, waiting: Vec::new() }));
-                    continue;
-                }
-                let r = retry_job_in(&tx, &id, None, now, Some(&run_id))?;
-                if let JobRetry::Again { waiting, .. } = &r {
-                    sent_back.extend(waiting.iter().cloned());
-                }
-                out.push((id, r));
-            }
-            if out.iter().any(|(_, r)| matches!(r, JobRetry::Again { .. })) {
-                tx.commit()?;
-            }
-            Ok(out)
-        })
-        .await
-    }
-
-    /// Jobs of one v1 run stopped (docs/ci.md W26-R21): each named one that hasn't finished is
-    /// cancelled with `reason`, the jobs waiting on them are skipped ("dependency cancelled"), and
-    /// the run's other jobs go on. A job that already finished is refused, saying how it ended.
-    pub async fn cancel_jobs(&self, run_id: String, jobs: Vec<String>, reason: String) -> anyhow::Result<JobsCancelled> {
-        self.call(move |c| {
-            let tx = crate::store::tx(c)?;
-            let now = crate::util::now_unix();
-            let skipped_before: std::collections::BTreeSet<String> = {
-                let mut st = tx.prepare("SELECT id FROM jobs WHERE run_id = ?1 AND status = 'skipped'")?;
-                let rows = st.query_map([&run_id], |r| r.get(0))?;
-                rows.collect::<Result<_, _>>()?
-            };
-            let mut out = JobsCancelled::default();
-            for id in jobs {
-                let found: Option<(String, String, Option<String>)> = tx
-                    .query_row("SELECT key, status, agent FROM jobs WHERE id = ?1 AND run_id = ?2 AND job_id IS NULL", params![id, run_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
-                    .optional()?;
-                let Some((key, status, agent)) = found else {
-                    out.jobs.push((id, JobCancel::NoSuchJob));
-                    continue;
-                };
-                let status = Status::parse(&status);
-                if status.is_terminal() {
-                    out.jobs.push((id, JobCancel::Refused(format!("`{key}` already finished: it's {}", status.as_str()))));
-                    continue;
-                }
-                if status == Status::Running {
-                    out.running.push((id.clone(), agent));
-                }
-                tx.execute("UPDATE jobs SET status = 'cancelled', finished_at = ?2, error = ?3 WHERE id = ?1", params![id, now, reason])?;
-                tx.execute("UPDATE steps SET status = 'cancelled' WHERE job_id = ?1 AND status IN ('pending','running')", [&id])?;
-                out.jobs.push((id, JobCancel::Cancelled));
-            }
-            if out.jobs.iter().any(|(_, r)| *r == JobCancel::Cancelled) {
-                advance_run(&tx, &run_id, now)?;
-                let mut st = tx.prepare("SELECT id FROM jobs WHERE run_id = ?1 AND status = 'skipped'")?;
-                let now_skipped: Vec<String> = st.query_map([&run_id], |r| r.get(0))?.collect::<Result<_, _>>()?;
-                out.skipped = now_skipped.into_iter().filter(|j| !skipped_before.contains(j)).collect();
-                drop(st);
-                tx.commit()?;
-            }
-            Ok(out)
-        })
-        .await
-    }
-
-    /// The runs of `group` that run `new` supersedes, as GitHub's concurrency groups have it: with
-    /// `cancel-in-progress`, every older run still active; without it, the older ones waiting, as the
-    /// oldest active goes on and `new` waits for it ([`Scheduling::queued`]).
-    pub async fn superseded_in_group(&self, group: String, new: String, cancel_in_progress: bool) -> anyhow::Result<Vec<String>> {
-        self.read(move |c| {
-            let mut st = c.prepare(
-                "SELECT id FROM runs WHERE concurrency_group = ?1 AND id != ?2
-                   AND status IN ('queued','running','pending') ORDER BY created_at, rowid",
-            )?;
-            let older = st.query_map(params![group, new], |r| r.get(0))?.collect::<Result<Vec<String>, _>>()?;
-            Ok(older.into_iter().skip(usize::from(!cancel_in_progress)).collect())
-        })
-        .await
-    }
-
     /// The last day's runs and jobs (the overview's), every repository's or `among` these (by name:
     /// a person of some repositories, W10).
     pub async fn stats(&self, among: Option<Vec<String>>) -> anyhow::Result<serde_json::Value> {
@@ -2868,18 +2394,6 @@ impl Store {
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )?;
             Ok(serde_json::json!({ "queued": queued, "running": running }))
-        })
-        .await
-    }
-
-    /// Settle a run that has no jobs (e.g. its pipeline failed to parse).
-    pub async fn finish_job_less_run(&self, id: String, status: Status) -> anyhow::Result<()> {
-        self.call(move |c| {
-            c.execute(
-                "UPDATE runs SET status = ?2, finished_at = COALESCE(finished_at, ?3) WHERE id = ?1",
-                params![id, status.as_str(), crate::util::now_unix()],
-            )?;
-            Ok(())
         })
         .await
     }
@@ -3271,21 +2785,6 @@ fn row_job(r: &rusqlite::Row<'_>) -> rusqlite::Result<Job> {
     })
 }
 
-/// v1 jobs waiting for an agent, oldest first, `limit` of them ([`Scheduling::queued`]). `LIMIT +?1`:
-/// a bound LIMIT SQLite reads as it plans, and so plans again each time it's bound, cached or not
-/// (3.53's `computeLimitRegisters`); its value taken as the statement runs, the one cached is run as
-/// it was planned (the DB query audit, 2026-11-06: 80 -> 40 us a turn at production's size).
-fn queued_on(c: &Connection, limit: u32) -> rusqlite::Result<Vec<Job>> {
-    let mut st = c.prepare_cached(&format!(
-        "{JOB_SELECT} WHERE status = 'queued' AND job_id IS NULL AND paused_at IS NULL AND NOT EXISTS (
-           SELECT 1 FROM runs r JOIN runs o ON o.concurrency_group = r.concurrency_group
-           WHERE r.id = jobs.run_id AND o.id != r.id AND o.status IN ('queued','running','pending')
-             AND (o.created_at < r.created_at OR (o.created_at = r.created_at AND o.rowid < r.rowid)))
-         ORDER BY queued_at, rowid LIMIT +?1"
-    ))?;
-    st.query_map([limit], row_job)?.collect()
-}
-
 fn jobs_at_on(c: &Connection, run_id: &str, with_spec: bool, attempt: Option<i64>) -> anyhow::Result<Vec<Job>> {
     let mut st = c.prepare_cached(&format!(
         "{JOB_SELECT} WHERE run_id = ?1 AND (job_id IS NULL OR run_attempt = COALESCE(?2, (SELECT attempt FROM runs WHERE id = ?1))) ORDER BY rowid"
@@ -3351,159 +2850,6 @@ fn steps_of(c: &Connection, job_id: &str) -> rusqlite::Result<Vec<Step>> {
         })
     })?
     .collect()
-}
-
-/// Promote pending jobs whose dependencies all succeeded, skip those with a failed dependency, and
-/// settle the run when every job is terminal.
-/// [`Store::retry_job`]'s work in the caller's transaction (it commits): the job `id` again,
-/// and every job that needs it back to wait for it. `in_run`: the run it must belong to.
-fn retry_job_in(tx: &Connection, id: &str, placement: Option<kiln_ci::sched::Placement>, now: i64, in_run: Option<&str>) -> anyhow::Result<JobRetry> {
-    let found: Option<(String, String, String, u32)> =
-        tx.query_row("SELECT run_id, key, status, attempt FROM jobs WHERE id = ?1 AND job_id IS NULL", [id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))).optional()?;
-    let Some((run_id, key, status, attempt)) = found.filter(|(r, ..)| in_run.is_none_or(|want| want == r)) else { return Ok(JobRetry::NoSuchJob) };
-    let status = Status::parse(&status);
-    if !status.is_terminal() {
-        return Ok(JobRetry::Refused(format!("`{key}` hasn't finished: it's {}", status.as_str())));
-    }
-    if status == Status::Skipped {
-        return Ok(JobRetry::Refused(format!("`{key}` was skipped: retry the job it needs, or the run")));
-    }
-    let jobs: Vec<(String, String, Status, Vec<String>)> = {
-        let mut st = tx.prepare("SELECT id, key, status, needs FROM jobs WHERE run_id = ?1")?;
-        let rows = st.query_map([&run_id], |r| Ok((r.get(0)?, r.get(1)?, Status::parse(&r.get::<_, String>(2)?), from_json::<Vec<String>>(&r.get::<_, String>(3)?))))?;
-        rows.collect::<Result<_, _>>()?
-    };
-    // Every job that needs it, directly or not, by key.
-    let mut needing: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
-    let mut next = vec![key.clone()];
-    while let Some(k) = next.pop() {
-        for (_, jk, _, needs) in &jobs {
-            if needs.contains(&k) && needing.insert(jk.clone()) {
-                next.push(jk.clone());
-            }
-        }
-    }
-    if let Some((_, k, ..)) = jobs.iter().find(|(_, k, s, _)| needing.contains(k) && *s == Status::Running) {
-        return Ok(JobRetry::Refused(format!("`{k}` needs `{key}` and is running: wait for it, or cancel the run")));
-    }
-    const AGAIN: &str = "status = 'pending', attempt = attempt + 1, agent = NULL, executor = NULL, queued_at = NULL, started_at = NULL,
-        finished_at = NULL, exit_code = NULL, error = NULL, peak_rss = NULL, cpu_seconds = NULL";
-    let placement = placement.filter(|p| !p.is_empty()).map(|p| json(&p));
-    tx.execute(&format!("UPDATE jobs SET {AGAIN}, placement = ?2 WHERE id = ?1"), params![id, placement])?;
-    let mut waiting = Vec::new();
-    for (jid, _, s, _) in jobs.iter().filter(|(_, k, ..)| needing.contains(k)) {
-        if s.is_terminal() {
-            tx.execute(&format!("UPDATE jobs SET {AGAIN}, placement = NULL WHERE id = ?1"), [jid])?;
-        } else if *s == Status::Queued {
-            tx.execute("UPDATE jobs SET status = 'pending', queued_at = NULL WHERE id = ?1", [jid])?;
-        } else {
-            continue;
-        }
-        waiting.push(jid.clone());
-    }
-    let id = id.to_owned();
-    let again: Vec<&String> = std::iter::once(&id).chain(&waiting).collect();
-    tx.execute(
-        "UPDATE steps SET status = 'pending', started_at = NULL, finished_at = NULL, exit_code = NULL WHERE job_id IN (SELECT value FROM json_each(?1))",
-        [json(&again)],
-    )?;
-    tx.execute("UPDATE runs SET status = 'queued', finished_at = NULL, error = NULL WHERE id = ?1 AND status IN ('succeeded','failed','cancelled','skipped','timed_out')", [&run_id])?;
-    // It, its needs succeeded, is queued at once.
-    advance_run(tx, &run_id, now)?;
-    Ok(JobRetry::Again { run: run_id, attempt: attempt.saturating_add(1), waiting })
-}
-
-const DEP_FAILED: &str = "dependency failed";
-/// Why a job is skipped when every job it needs that didn't succeed was cancelled (docs/ci.md W26-R21).
-const DEP_CANCELLED: &str = "dependency cancelled";
-
-fn advance_run(tx: &Connection, run_id: &str, now: i64) -> anyhow::Result<Option<Status>> {
-    loop {
-        let jobs: Vec<(String, String, &str)> = {
-            let mut st = tx.prepare("SELECT id, key, status, needs, COALESCE(error, '') FROM jobs WHERE run_id = ?1")?;
-            let rows = st.query_map([run_id], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                    r.get::<_, String>(3)?,
-                    r.get::<_, String>(4)?,
-                ))
-            })?;
-            let mut v = Vec::new();
-            let mut status_by_key = std::collections::HashMap::new();
-            for row in rows {
-                let (id, key, status, needs, error) = row?;
-                let mut st = Status::parse(&status);
-                // A job skipped because its own dependency failed propagates the failure.
-                if st == Status::Skipped && error == DEP_FAILED {
-                    st = Status::Failed;
-                } else if st == Status::Skipped && error == DEP_CANCELLED {
-                    st = Status::Cancelled;
-                }
-                status_by_key.insert(key.clone(), st);
-                v.push((id, key, status, needs));
-            }
-            let mut changes = Vec::new();
-            for (id, _key, status, needs) in v {
-                if Status::parse(&status) != Status::Pending {
-                    continue;
-                }
-                let needs: Vec<String> = from_json(&needs);
-                let states: Vec<Status> = needs
-                    .iter()
-                    .map(|n| status_by_key.get(n).copied().unwrap_or(Status::Succeeded))
-                    .collect();
-                if states.iter().any(|s| s.is_terminal() && !s.is_success()) {
-                    let cancelled = states.iter().all(|s| !s.is_terminal() || s.is_success() || *s == Status::Cancelled);
-                    changes.push((id, "skipped".to_owned(), if cancelled { DEP_CANCELLED } else { DEP_FAILED }));
-                } else if states.iter().all(|s| s.is_success()) {
-                    changes.push((id, "queued".to_owned(), DEP_FAILED));
-                }
-            }
-            changes
-        };
-        if jobs.is_empty() {
-            break;
-        }
-        for (id, status, why) in &jobs {
-            if status == "queued" {
-                tx.execute(
-                    "UPDATE jobs SET status = 'queued', queued_at = ?2 WHERE id = ?1",
-                    params![id, now],
-                )?;
-            } else {
-                tx.execute(
-                    "UPDATE jobs SET status = 'skipped', finished_at = ?2, error = ?3 WHERE id = ?1",
-                    params![id, now, why],
-                )?;
-                tx.execute("UPDATE steps SET status = 'skipped' WHERE job_id = ?1", [id])?;
-            }
-        }
-    }
-    let statuses: Vec<Status> = {
-        let mut st = tx.prepare("SELECT status FROM jobs WHERE run_id = ?1")?;
-        st.query_map([run_id], |r| r.get::<_, String>(0))?
-            .map(|s| s.map(|s| Status::parse(&s)))
-            .collect::<Result<Vec<_>, _>>()?
-    };
-    if statuses.iter().all(|s| s.is_terminal()) {
-        let status = if statuses.contains(&Status::Cancelled) {
-            Status::Cancelled
-        } else if statuses.contains(&Status::TimedOut) {
-            Status::TimedOut
-        } else if statuses.iter().any(|s| !s.is_success()) {
-            Status::Failed
-        } else {
-            Status::Succeeded
-        };
-        tx.execute(
-            "UPDATE runs SET status = ?2, finished_at = ?3 WHERE id = ?1",
-            params![run_id, status.as_str(), now],
-        )?;
-        return Ok(Some(status));
-    }
-    Ok(None)
 }
 
 // ------------------------------------------------------- reads kept in memory (goal 10, plan 01a1a87b2dae step 2)
@@ -3743,7 +3089,6 @@ fn stats_at(c: &Connection, now: i64) -> anyhow::Result<Stats> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::pipeline;
 
     /// A read of its own on `reads` from `at`, given back a millisecond later.
     fn b17_lone(reads: &Reads, at: u64) -> anyhow::Result<()> {
@@ -4768,325 +4113,112 @@ mod tests {
         })
     }
 
+    /// Historical v1 job rows remain readable (SCHEMA_EPOCH = 1; `jobs.spec` and `job_id IS NULL`
+    /// preserved), `recover()` counts running jobs untouched, and `cancel_run()` returns every
+    /// affected pending/queued/running job so WS `job` events are emitted for all of them (Bugbash #10).
     #[test]
-    fn run_lifecycle() -> anyhow::Result<()> {
+    fn historical_rows_readable_and_cancel_run_returns_all_affected_jobs() -> anyhow::Result<()> {
         crate::rt::block_on(async move {
-        let s = Store::in_memory()?;
-        let repo = s
-            .upsert_repo(Repo {
-                id: "r1".into(),
-                name: "hyper-light/x".into(),
-                clone_url: "https://example/x".into(),
-                branches: vec![],
-                poll_seconds: 60,
-                enabled: true,
-                created_at: 0,
-                last_polled_at: None,
-                last_error: None,
-                mode: "upstream".into(),
-                default_branch: None,
-                mirror: None,
+            let s = Store::in_memory()?;
+            let repo = s
+                .upsert_repo(Repo {
+                    id: "r1".into(),
+                    name: "hyper-light/x".into(),
+                    clone_url: "https://example/x".into(),
+                    branches: vec![],
+                    poll_seconds: 60,
+                    enabled: true,
+                    created_at: 0,
+                    last_polled_at: None,
+                    last_error: None,
+                    mode: "upstream".into(),
+                    default_branch: None,
+                    mirror: None,
+                })
+                .await?;
+            let repo_id = repo.id.clone();
+            let v1_spec = serde_json::to_string(&PlannedJob {
+                key: "a".into(),
+                spec_id: "a".into(),
+                display: "build".into(),
+                labels: vec!["linux".into()],
+                needs: vec![],
+                steps: vec![crate::proto::StepSpec { name: Some("hi".into()), run: "echo hi".into(), ..Default::default() }],
+                ..Default::default()
+            })?;
+            s.call(move |c| {
+                let t = tx(c)?;
+                t.execute("INSERT INTO runs (id, repo_id, number, pipeline, event, branch, sha, status, created_at) VALUES ('run1', ?1, 1, 'ci', 'push', 'main', 'abc', 'running', 10)", [&repo_id])?;
+                t.execute("INSERT INTO jobs (id, run_id, key, display, status, labels, needs, spec, agent, started_at) VALUES ('j-run', 'run1', 'a', 'build', 'running', '[\"linux\"]', '[]', ?1, 'ag1', 11)", [&v1_spec])?;
+                t.execute("INSERT INTO jobs (id, run_id, key, display, status, labels, needs, spec, queued_at) VALUES ('j-q', 'run1', 'b', 'test', 'queued', '[\"linux\"]', '[]', '{}', 11)", [])?;
+                t.execute("INSERT INTO jobs (id, run_id, key, display, status, labels, needs, spec) VALUES ('j-p', 'run1', 'c', 'deploy', 'pending', '[\"linux\"]', '[\"b\"]', '{}')", [])?;
+                t.execute("INSERT INTO jobs (id, run_id, key, display, status, labels, needs, spec, finished_at) VALUES ('j-done', 'run1', 'd', 'lint', 'succeeded', '[\"linux\"]', '[]', '{}', 12)", [])?;
+                t.commit()?;
+                Ok(())
             })
             .await?;
-        let p = pipeline::parse(
-            "name: ci\njobs:\n  a: {steps: [{run: x}]}\n  b: {needs: [a], steps: [{run: y}]}\n  c: {needs: [b], steps: [{run: z}]}\n",
-        )?;
-        let planned = pipeline::plan(&p, &pipeline::Context::default())?;
-        let run = s
-            .create_run(
-                Run {
-                    id: "run1".into(),
-                    repo_id: repo.id.clone(),
-                    repo_name: repo.name.clone(),
-                    number: 0,
-                    pipeline: "ci".into(),
-                    event: "push".into(),
-                    branch: "main".into(),
-                    sha: "abc".into(),
-                    message: String::new(),
-                    author: String::new(),
-                    status: Status::Queued,
-                    created_at: 0,
-                    started_at: None,
-                    finished_at: None,
-                    error: None,
-                    concurrency_group: None,
-                },
-                planned,
-            )
-            .await?;
-        assert_eq!(run.number, 1);
-        let q = s.scheduling(10).await?.queued;
-        assert_eq!(q.len(), 1);
-        let a = q.first().map(|j| j.id.clone()).unwrap_or_default();
-        assert!(s.claim_job(a.clone(), "ag".into(), "baremetal".into()).await?);
-        assert!(!s.claim_job(a.clone(), "ag2".into(), "baremetal".into()).await?);
-        // A declined job goes back to the queue without spending an attempt.
-        s.unclaim_job(a.clone(), "declined".into()).await?;
-        let back = s.job(a.clone()).await?.ok_or_else(|| anyhow::anyhow!("job vanished"))?;
-        assert_eq!((back.status, back.attempt), (Status::Queued, 0));
-        // Running jobs survive a server restart untouched, awaiting reclamation by their agent.
-        assert!(s.claim_job(a.clone(), "ag".into(), "baremetal".into()).await?);
-        assert_eq!(s.recover().await?, 1);
-        assert_eq!(s.job(a.clone()).await?.map(|j| j.status), Some(Status::Running));
-        let (_, settled) = s.finish_job(a, Status::Failed, Some(1), None, None, None).await?;
-        assert_eq!(settled, Some(Status::Failed));
-        let jobs = s.jobs("run1".into(), false).await?;
-        assert!(jobs.iter().filter(|j| j.key != "a").all(|j| j.status == Status::Skipped));
-        // retry only failed: a goes back to queued, b/c pending again.
-        s.retry_run("run1".into(), true).await?;
-        assert_eq!(s.scheduling(10).await?.queued.len(), 1);
-        Ok(())
-    })
+            let jobs = s.jobs("run1".into(), true).await?;
+            assert_eq!(jobs.len(), 4);
+            assert_eq!(jobs.iter().find(|j| j.id == "j-run").and_then(|j| j.spec.as_ref()).map(|sp| sp.display.as_str()), Some("build"));
+            assert_eq!(s.recover().await?, 1);
+            let affected = s.cancel_run("run1".into(), "cancelled by user".into()).await?;
+            assert_eq!(
+                affected,
+                vec![
+                    ("j-run".to_owned(), Some("ag1".to_owned()), true),
+                    ("j-q".to_owned(), None, false),
+                    ("j-p".to_owned(), None, false),
+                ]
+            );
+            assert_eq!(s.run("run1".into()).await?.map(|r| r.status), Some(Status::Cancelled));
+            assert_eq!(s.job("j-done".into()).await?.map(|j| j.status), Some(Status::Succeeded));
+            Ok(())
+        })
     }
 
-    /// W05-R28: a v1 job retried in place: its next attempt queued with its placement, the jobs
-    /// that need it back to wait for it, its finished run going again; refused for a job yet to
-    /// finish, a skipped one, and one a running job needs.
+    /// W26-R22: a paused job keeps its runner, records paused time so its time limit and job token
+    /// (`GITHUB_TOKEN`) leave it out; paused twice, nothing changes; resumed when not paused,
+    /// nothing changes either.
     #[test]
-    fn w05_r28_a_job_retried_in_place() -> anyhow::Result<()> {
-        use kiln_ci::sched::Placement;
+    fn w26_r22_a_paused_job_keeps_its_paused_time_and_extends_token() -> anyhow::Result<()> {
         crate::rt::block_on(async move {
             let s = Store::in_memory()?;
             let repo = s
                 .upsert_repo(Repo { id: "r1".into(), name: "acme/x".into(), clone_url: "https://example/x".into(), branches: vec![], poll_seconds: 60, enabled: true, created_at: 0, last_polled_at: None, last_error: None, mode: "upstream".into(), default_branch: None, mirror: None })
                 .await?;
-            let p = pipeline::parse("name: ci\njobs:\n  a: {steps: [{run: x}]}\n  b: {needs: [a], steps: [{run: y}]}\n  c: {steps: [{run: z}]}\n")?;
-            let planned = pipeline::plan(&p, &pipeline::Context::default())?;
-            let run = Run {
-                id: "run1".into(),
-                repo_id: repo.id.clone(),
-                repo_name: repo.name.clone(),
-                number: 0,
-                pipeline: "ci".into(),
-                event: "push".into(),
-                branch: "main".into(),
-                sha: "abc".into(),
-                message: String::new(),
-                author: String::new(),
-                status: Status::Queued,
-                created_at: 0,
-                started_at: None,
-                finished_at: None,
-                error: None,
-                concurrency_group: None,
-            };
-            s.create_run(run, planned).await?;
-            let jobs = s.jobs("run1".into(), false).await?;
-            let id = |k: &str| jobs.iter().find(|j| j.key == k).map(|j| j.id.clone()).unwrap_or_default();
-            let (a, b, c) = (id("a"), id("b"), id("c"));
-            let job = |j: &str| {
-                let (s, j) = (s.clone(), j.to_owned());
-                async move { s.job(j).await?.ok_or_else(|| anyhow::anyhow!("no job")) }
-            };
-            let refused = |r: JobRetry, says: &str| matches!(r, JobRetry::Refused(why) if why.contains(says));
-            // a fails on ag1 (b is skipped with it) while c runs.
-            assert!(s.claim_job(a.clone(), "ag1".into(), "baremetal".into()).await?);
-            s.finish_job(a.clone(), Status::Failed, Some(1), None, None, None).await?;
-            assert!(s.claim_job(c.clone(), "ag2".into(), "baremetal".into()).await?);
-            assert!(refused(s.retry_job(b.clone(), None).await?, "skipped"));
-            assert!(refused(s.retry_job(c.clone(), None).await?, "hasn't finished"));
-            assert_eq!(s.retry_job("nope".into(), None).await?, JobRetry::NoSuchJob);
-            // Anywhere but ag1: queued at once, b back to wait for it, the run still running c.
-            let elsewhere = Placement { runner: None, avoid: Some("ag1".into()) };
-            assert_eq!(s.retry_job(a.clone(), Some(elsewhere.clone())).await?, JobRetry::Again { run: "run1".into(), attempt: 1, waiting: vec![b.clone()] });
-            let (ja, jb) = (job(&a).await?, job(&b).await?);
-            assert_eq!((ja.status, ja.attempt, ja.agent.as_deref(), ja.placement.as_ref()), (Status::Queued, 1, None, Some(&elsewhere)));
-            assert!(ja.steps.iter().all(|st| st.status == Status::Pending), "{:?}", ja.steps);
-            assert_eq!((jb.status, jb.attempt, jb.error.as_deref()), (Status::Pending, 1, None));
-            assert_eq!(s.run("run1".into()).await?.map(|r| r.status), Some(Status::Running));
-            // It passes on ag2 and b is queued; retried on ag3 before b starts, b waits again.
-            s.finish_job(c.clone(), Status::Succeeded, Some(0), None, None, None).await?;
-            assert!(s.claim_job(a.clone(), "ag2".into(), "baremetal".into()).await?);
-            s.finish_job(a.clone(), Status::Succeeded, Some(0), None, None, None).await?;
-            assert_eq!(job(&b).await?.status, Status::Queued);
-            let on = Placement { runner: Some("ag3".into()), avoid: None };
-            assert_eq!(s.retry_job(a.clone(), Some(on.clone())).await?, JobRetry::Again { run: "run1".into(), attempt: 2, waiting: vec![b.clone()] });
-            assert_eq!((job(&a).await?.placement, job(&b).await?.status), (Some(on), Status::Pending));
-            // While b runs, a can't run again under it.
-            assert!(s.claim_job(a.clone(), "ag3".into(), "baremetal".into()).await?);
-            s.finish_job(a.clone(), Status::Succeeded, Some(0), None, None, None).await?;
-            assert!(s.claim_job(b.clone(), "ag3".into(), "baremetal".into()).await?);
-            assert!(refused(s.retry_job(a.clone(), None).await?, "`b` needs `a` and is running"));
-            // The run finished, c retried: the run goes on again, c on any runner.
-            let (_, settled) = s.finish_job(b.clone(), Status::Succeeded, Some(0), None, None, None).await?;
-            assert_eq!(settled, Some(Status::Succeeded));
-            assert_eq!(s.retry_job(c.clone(), None).await?, JobRetry::Again { run: "run1".into(), attempt: 1, waiting: vec![] });
-            let jc = job(&c).await?;
-            assert_eq!((jc.status, jc.placement), (Status::Queued, None));
-            assert_eq!(s.run("run1".into()).await?.map(|r| (r.status, r.finished_at)), Some((Status::Queued, None)));
-            Ok(())
-        })
-    }
-
-    /// A v1 run with `yaml`'s jobs, on a store of its own: the store, and each job's id by key.
-    async fn w26_r21_run(yaml: &str) -> anyhow::Result<(Store, std::collections::HashMap<String, String>)> {
-        let s = Store::in_memory()?;
-        let repo = s
-            .upsert_repo(Repo { id: "r1".into(), name: "acme/x".into(), clone_url: "https://example/x".into(), branches: vec![], poll_seconds: 60, enabled: true, created_at: 0, last_polled_at: None, last_error: None, mode: "upstream".into(), default_branch: None, mirror: None })
+            let repo_id = repo.id.clone();
+            s.call(move |c| {
+                let t = tx(c)?;
+                t.execute("INSERT INTO runs (id, repo_id, number, pipeline, event, branch, sha, status, created_at) VALUES ('run1', ?1, 1, 'ci', 'push', 'main', 'abc', 'running', 0)", [&repo_id])?;
+                t.execute("INSERT INTO jobs (id, run_id, key, display, status, labels, needs, spec, job_id, run_attempt, queued_at) VALUES ('b', 'run1', 'b', 'b', 'queued', '[]', '[]', '{}', 'b', 1, 900)", [])?;
+                t.execute("INSERT INTO jobs (id, run_id, key, display, status, labels, needs, spec, job_id, run_attempt, agent, started_at) VALUES ('c', 'run1', 'c', 'c', 'running', '[]', '[]', '{}', 'c', 1, 'ag1', 900)", [])?;
+                t.execute("INSERT INTO tokens (id, kind, principal, hash, scopes, created_at, expires_at) VALUES ('t1', 'job', 'c', 'h1', '{}', 900, 5000)", [])?;
+                t.commit()?;
+                Ok(())
+            })
             .await?;
-        let p = pipeline::parse(yaml)?;
-        let planned = pipeline::plan(&p, &pipeline::Context::default())?;
-        let run = Run {
-            id: "run1".into(),
-            repo_id: repo.id.clone(),
-            repo_name: repo.name.clone(),
-            number: 0,
-            pipeline: "ci".into(),
-            event: "push".into(),
-            branch: "main".into(),
-            sha: "abc".into(),
-            message: String::new(),
-            author: String::new(),
-            status: Status::Queued,
-            created_at: 0,
-            started_at: None,
-            finished_at: None,
-            error: None,
-            concurrency_group: None,
-        };
-        s.create_run(run, planned).await?;
-        let ids = s.jobs("run1".into(), false).await?.into_iter().map(|j| (j.key, j.id)).collect();
-        Ok((s, ids))
-    }
-
-    /// W26-R21: some of a v1 run's jobs run again together, a passed one too: each on its next
-    /// attempt with the jobs that need it back to wait; one the set names that another named
-    /// one's retry already sent back is again with it, not refused; an unknown one is refused.
-    #[test]
-    fn w26_r21_a_set_of_jobs_retried_together() -> anyhow::Result<()> {
-        crate::rt::block_on(async move {
-            let (s, ids) = w26_r21_run("name: ci\njobs:\n  a: {steps: [{run: x}]}\n  b: {needs: [a], steps: [{run: y}]}\n  c: {steps: [{run: z}]}\n  d: {needs: [c], steps: [{run: w}]}\n").await?;
-            let id = |k: &str| ids.get(k).cloned().unwrap_or_default();
-            let (a, b, c, d) = (id("a"), id("b"), id("c"), id("d"));
-            // a fails (b is skipped with it); c and then d pass: the run fails.
-            assert!(s.claim_job(a.clone(), "ag1".into(), "baremetal".into()).await?);
-            s.finish_job(a.clone(), Status::Failed, Some(1), None, None, None).await?;
-            assert!(s.claim_job(c.clone(), "ag1".into(), "baremetal".into()).await?);
-            s.finish_job(c.clone(), Status::Succeeded, Some(0), None, None, None).await?;
-            assert!(s.claim_job(d.clone(), "ag1".into(), "baremetal".into()).await?);
-            let (_, settled) = s.finish_job(d.clone(), Status::Succeeded, Some(0), None, None, None).await?;
-            assert_eq!(settled, Some(Status::Failed));
-            // b, the failed a, the passed c and one that isn't the run's, together.
-            let out: std::collections::HashMap<String, JobRetry> = s.retry_jobs("run1".into(), vec![b.clone(), a.clone(), c.clone(), "nope".into()]).await?.into_iter().collect();
-            assert_eq!(out.get(&a), Some(&JobRetry::Again { run: "run1".into(), attempt: 1, waiting: vec![b.clone()] }));
-            assert_eq!(out.get(&c), Some(&JobRetry::Again { run: "run1".into(), attempt: 1, waiting: vec![d.clone()] }));
-            assert_eq!(out.get(&b), Some(&JobRetry::Again { run: "run1".into(), attempt: 1, waiting: vec![] }), "b was sent back by a's retry");
-            assert_eq!(out.get("nope"), Some(&JobRetry::NoSuchJob));
-            let status = |j: &str| {
-                let (s, j) = (s.clone(), j.to_owned());
-                async move { s.job(j).await?.map(|j| (j.status, j.attempt)).ok_or_else(|| anyhow::anyhow!("no job")) }
-            };
-            assert_eq!(status(&a).await?, (Status::Queued, 1));
-            assert_eq!(status(&c).await?, (Status::Queued, 1));
-            assert_eq!(status(&b).await?, (Status::Pending, 1));
-            assert_eq!(status(&d).await?, (Status::Pending, 1));
-            assert_eq!(s.run("run1".into()).await?.map(|r| (r.status, r.finished_at)), Some((Status::Queued, None)));
-            // Nothing the set names can run again: nothing changes.
-            assert!(matches!(s.retry_jobs("run1".into(), vec![a.clone()]).await?.as_slice(), [(_, JobRetry::Refused(why))] if why.contains("hasn't finished")));
-            Ok(())
-        })
-    }
-
-    /// W26-R21: some of a v1 run's jobs stopped, the run going on: a running one and a queued one
-    /// cancelled (the running one's runner to be told), the jobs that need them skipped with
-    /// "dependency cancelled", a finished one refused saying how it ended, the others going on.
-    #[test]
-    fn w26_r21_a_set_of_jobs_cancelled_the_run_going_on() -> anyhow::Result<()> {
-        crate::rt::block_on(async move {
-            let (s, ids) = w26_r21_run("name: ci\njobs:\n  a: {steps: [{run: x}]}\n  b: {needs: [a], steps: [{run: y}]}\n  c: {steps: [{run: z}]}\n  d: {needs: [c], steps: [{run: w}]}\n  e: {steps: [{run: v}]}\n  f: {steps: [{run: u}]}\n").await?;
-            let id = |k: &str| ids.get(k).cloned().unwrap_or_default();
-            let (a, b, c, d, e, f) = (id("a"), id("b"), id("c"), id("d"), id("e"), id("f"));
-            // a runs on ag1; e has passed; c and f wait in the queue.
-            assert!(s.claim_job(a.clone(), "ag1".into(), "baremetal".into()).await?);
-            assert!(s.claim_job(e.clone(), "ag2".into(), "baremetal".into()).await?);
-            s.finish_job(e.clone(), Status::Succeeded, Some(0), None, None, None).await?;
-            let done = s.cancel_jobs("run1".into(), vec![a.clone(), c.clone(), e.clone(), "nope".into()], "cancelled by ada".into()).await?;
-            let each: std::collections::HashMap<String, JobCancel> = done.jobs.into_iter().collect();
-            assert_eq!(each.get(&a), Some(&JobCancel::Cancelled));
-            assert_eq!(each.get(&c), Some(&JobCancel::Cancelled));
-            assert!(matches!(each.get(&e), Some(JobCancel::Refused(why)) if why.contains("already finished: it's succeeded")), "{:?}", each.get(&e));
-            assert_eq!(each.get("nope"), Some(&JobCancel::NoSuchJob));
-            assert_eq!(done.running, vec![(a.clone(), Some("ag1".to_owned()))]);
-            let mut skipped = done.skipped.clone();
-            skipped.sort();
-            let mut want = vec![b.clone(), d.clone()];
-            want.sort();
-            assert_eq!(skipped, want);
-            let job = |j: &str| {
-                let (s, j) = (s.clone(), j.to_owned());
-                async move { s.job(j).await?.ok_or_else(|| anyhow::anyhow!("no job")) }
-            };
-            let (ja, jb, jd, jf) = (job(&a).await?, job(&b).await?, job(&d).await?, job(&f).await?);
-            assert_eq!((ja.status, ja.error.as_deref()), (Status::Cancelled, Some("cancelled by ada")));
-            assert_eq!((jb.status, jb.error.as_deref()), (Status::Skipped, Some("dependency cancelled")));
-            assert_eq!((jd.status, jd.error.as_deref()), (Status::Skipped, Some("dependency cancelled")));
-            // The run goes on: f is still queued, and the run ends once it does.
-            assert_eq!(jf.status, Status::Queued);
-            assert_eq!(s.run("run1".into()).await?.map(|r| r.status), Some(Status::Running));
-            assert!(s.claim_job(f.clone(), "ag2".into(), "baremetal".into()).await?);
-            let (_, settled) = s.finish_job(f.clone(), Status::Succeeded, Some(0), None, None, None).await?;
-            assert_eq!(settled, Some(Status::Cancelled));
-            // A failed need beside a cancelled one: the job is skipped as a failure's.
-            let (s, ids) = w26_r21_run("name: ci\njobs:\n  a: {steps: [{run: x}]}\n  c: {steps: [{run: z}]}\n  g: {needs: [a, c], steps: [{run: y}]}\n").await?;
-            let id = |k: &str| ids.get(k).cloned().unwrap_or_default();
-            assert!(s.claim_job(id("a"), "ag1".into(), "baremetal".into()).await?);
-            s.finish_job(id("a"), Status::Failed, Some(1), None, None, None).await?;
-            // g was skipped by a's failure already; nothing for the cancel of c to change there.
-            s.cancel_jobs("run1".into(), vec![id("c")], "cancelled".into()).await?;
-            assert_eq!(s.job(id("g")).await?.and_then(|j| j.error), Some("dependency failed".to_owned()));
-            Ok(())
-        })
-    }
-
-    /// W26-R22: a waiting job paused isn't dispatched until it's resumed, the others going on; a
-    /// running one paused keeps its runner, and the while it was paused is kept so its time limit
-    /// leaves it out; paused twice, nothing changes; resumed when it isn't paused, nothing either.
-    #[test]
-    fn w26_r22_a_paused_job_waits_and_its_paused_time_is_kept() -> anyhow::Result<()> {
-        crate::rt::block_on(async move {
-            let (s, ids) = w26_r21_run("name: ci\njobs:\n  a: {steps: [{run: x}]}\n  b: {steps: [{run: y}]}\n  c: {steps: [{run: z}]}\n").await?;
-            let id = |k: &str| ids.get(k).cloned().unwrap_or_default();
-            let (b, c) = (id("b"), id("c"));
-            let queued = || {
-                let s = s.clone();
-                async move {
-                    let mut q: Vec<String> = s.scheduling(100).await?.queued.into_iter().map(|j| j.key).collect();
-                    q.sort();
-                    anyhow::Ok(q)
-                }
-            };
-            assert_eq!(queued().await?, ["a", "b", "c"]);
-            // b waits, paused; c runs on ag1, paused at 1000.
-            assert!(s.set_paused(b.clone(), true, 1000).await?);
-            assert!(!s.set_paused(b.clone(), true, 1001).await?, "paused already: nothing changes");
-            assert_eq!(queued().await?, ["a", "c"], "a paused waiting job isn't dispatched");
-            assert!(s.claim_job(c.clone(), "ag1".into(), "baremetal".into()).await?);
-            assert!(s.set_paused(c.clone(), true, 1000).await?);
-            let t = s.pause_targets("run1".into(), vec![b.clone(), c.clone(), "nope".into()]).await?;
+            assert!(s.set_paused("b".into(), true, 1000).await?);
+            assert!(!s.set_paused("b".into(), true, 1001).await?, "paused already: nothing changes");
+            assert!(s.set_paused("c".into(), true, 1000).await?);
+            let t = s.pause_targets("run1".into(), vec!["b".into(), "c".into(), "nope".into()]).await?;
             let t: std::collections::HashMap<String, Option<PauseTarget>> = t.into_iter().collect();
-            let tc = t.get(&c).cloned().flatten().ok_or_else(|| anyhow::anyhow!("no c"))?;
-            assert_eq!((tc.status, tc.agent.as_deref(), tc.paused_at, tc.engine), (Status::Running, Some("ag1"), Some(1000), false));
-            assert_eq!(t.get(&b).cloned().flatten().map(|t| (t.status, t.paused_at)), Some((Status::Queued, Some(1000))));
+            let tc = t.get("c").cloned().flatten().ok_or_else(|| anyhow::anyhow!("no c"))?;
+            assert_eq!((tc.status, tc.agent.as_deref(), tc.paused_at, tc.engine), (Status::Running, Some("ag1"), Some(1000), true));
+            assert_eq!(t.get("b").cloned().flatten().map(|t| (t.status, t.paused_at)), Some((Status::Queued, Some(1000))));
             assert!(t.get("nope").is_some_and(Option::is_none), "not the run's");
-            // Its job token (`GITHUB_TOKEN`) lives the paused while longer.
-            let c2 = c.clone();
-            s.call(move |db| Ok(db.execute("INSERT INTO tokens (id, kind, principal, hash, scopes, created_at, expires_at) VALUES ('t1', 'job', ?1, 'h1', '{}', 900, 5000)", [&c2])?)).await?;
             // Paused 30 s, then again 12 s: 42 s it doesn't count, and while it is, the time since.
-            assert!(s.set_paused(c.clone(), false, 1030).await?);
-            assert!(!s.set_paused(c.clone(), false, 1031).await?, "not paused: nothing changes");
-            assert!(s.set_paused(c.clone(), true, 1100).await?);
-            let jc = s.job(c.clone()).await?.ok_or_else(|| anyhow::anyhow!("no c"))?;
+            assert!(s.set_paused("c".into(), false, 1030).await?);
+            assert!(!s.set_paused("c".into(), false, 1031).await?, "not paused: nothing changes");
+            assert!(s.set_paused("c".into(), true, 1100).await?);
+            let jc = s.job("c".into()).await?.ok_or_else(|| anyhow::anyhow!("no c"))?;
             assert_eq!((jc.paused_at, jc.paused_ms, jc.paused_s(1105)), (Some(1100), 30_000, 35));
-            assert!(s.set_paused(c.clone(), false, 1112).await?);
-            let jc = s.job(c.clone()).await?.ok_or_else(|| anyhow::anyhow!("no c"))?;
+            assert!(s.set_paused("c".into(), false, 1112).await?);
+            let jc = s.job("c".into()).await?.ok_or_else(|| anyhow::anyhow!("no c"))?;
             assert_eq!((jc.paused_at, jc.paused_s(2000), jc.status, jc.agent.as_deref()), (None, 42, Status::Running, Some("ag1")));
             let expires: i64 = s.call(|db| Ok(db.query_row("SELECT expires_at FROM tokens WHERE id = 't1'", [], |r| r.get(0))?)).await?;
             assert_eq!(expires, 5042, "its job token lives the 42 s longer");
-            // b resumed: dispatched again.
-            assert!(s.set_paused(b.clone(), false, 1200).await?);
-            assert_eq!(queued().await?, ["a", "b"]);
-            assert_eq!(s.job(b.clone()).await?.map(|j| j.paused_at), Some(None));
+            assert!(s.set_paused("b".into(), false, 1200).await?);
+            assert_eq!(s.job("b".into()).await?.map(|j| j.paused_at), Some(None));
             Ok(())
         })
     }
@@ -5214,193 +4346,6 @@ mod tests {
         }
         std::fs::remove_dir_all(&dir).ok();
         Ok(())
-    }
-
-    /// A concurrency group runs one run at a time: a newer run waits for the one under way, and a
-    /// newer one still drops the one waiting (the image pipeline built seven at once without it).
-    #[test]
-    fn a_group_runs_one_at_a_time() -> anyhow::Result<()> {
-        crate::rt::block_on(async move {
-            let s = Store::in_memory()?;
-            let repo = s
-                .upsert_repo(Repo {
-                    id: "r1".into(),
-                    name: "hyper-light/x".into(),
-                    clone_url: "https://example/x".into(),
-                    branches: vec![],
-                    poll_seconds: 60,
-                    enabled: true,
-                    created_at: 0,
-                    last_polled_at: None,
-                    last_error: None,
-                    mode: "upstream".into(),
-                    default_branch: None,
-                    mirror: None,
-                })
-                .await?;
-            let p = pipeline::parse("name: image\njobs:\n  image: {steps: [{run: x}]}\n")?;
-            let run = |id: &str, at: i64, group: Option<&str>| Run {
-                id: id.into(),
-                repo_id: repo.id.clone(),
-                repo_name: repo.name.clone(),
-                number: 0,
-                pipeline: "image".into(),
-                event: "push".into(),
-                branch: "main".into(),
-                sha: id.into(),
-                message: String::new(),
-                author: String::new(),
-                status: Status::Queued,
-                created_at: at,
-                started_at: None,
-                finished_at: None,
-                error: None,
-                concurrency_group: group.map(str::to_owned),
-            };
-            for (id, at, group) in [("a", 1, Some("x:image")), ("b", 2, Some("x:image")), ("c", 2, Some("x:image")), ("free", 3, None)] {
-                s.create_run(run(id, at, group), pipeline::plan(&p, &pipeline::Context::default())?).await?;
-            }
-            let waiting = |s: Store| async move { anyhow::Ok(s.scheduling(10).await?.queued.into_iter().map(|j| j.run_id).collect::<Vec<_>>()) };
-            // The oldest of the group goes, and a run of no group; b and c wait.
-            assert_eq!(waiting(s.clone()).await?, ["a", "free"]);
-            // c, the newest, drops b (waiting) and leaves a (under way), or cancels both.
-            assert_eq!(s.superseded_in_group("x:image".into(), "c".into(), false).await?, ["b"]);
-            assert_eq!(s.superseded_in_group("x:image".into(), "c".into(), true).await?, ["a", "b"]);
-            s.cancel_run("b".into(), "superseded by a newer run".into()).await?;
-            let a = s.jobs("a".into(), false).await?.first().map(|j| j.id.clone()).unwrap_or_default();
-            assert!(s.claim_job(a.clone(), "ag".into(), "baremetal".into()).await?);
-            assert_eq!(waiting(s.clone()).await?, ["free"], "c waits while a runs");
-            s.finish_job(a, Status::Succeeded, Some(0), None, None, None).await?;
-            assert_eq!(waiting(s.clone()).await?, ["c", "free"], "c goes once a is done");
-            Ok(())
-        })
-    }
-
-    /// A store of one run whose v1 jobs are each a shape the scheduler's checks every 5 s and a runner's
-    /// hello meet, by key, in the order they were made (`(key, status, runner, started, paused at, paused
-    /// for (ms), spec)`, times from `now`); and a leg of the CI engine running beside them.
-    fn running_shapes(now: i64) -> anyhow::Result<Store> {
-        let limit = |m: &str| format!(r#"{{"key":"k","timeout_minutes":{m}}}"#);
-        let jobs: Vec<(&str, &str, Option<&str>, Option<i64>, Option<i64>, i64, String)> = vec![
-            ("over", "running", Some("ag-a"), Some(now - 121), None, 0, limit("2")),
-            ("at", "running", Some("ag-b"), Some(now - 120), None, 0, limit("2")),
-            ("paused-now", "running", Some("ag-a"), Some(now - 300), Some(now - 200), 0, limit("2")),
-            ("paused-before", "running", None, Some(now - 200), None, 70_000, limit("2")),
-            ("pausing-later", "running", Some("ag-a"), Some(now - 200), Some(now + 10), 1_500, limit("2")),
-            ("no-limit", "running", Some("ag-b"), Some(now - 10_000), None, 0, "{}".to_owned()),
-            ("not-json", "running", Some("ag-b"), Some(now - 10_000), None, 0, "not json".to_owned()),
-            ("half-minutes", "running", Some("ag-a"), Some(now - 10_000), None, 0, limit("1.5")),
-            ("unstarted", "running", Some("ag-a"), None, None, 0, limit("1")),
-            ("dash", "running", Some("-"), Some(now - 61), None, 0, limit("1")),
-            ("waiting", "queued", Some("ag-a"), None, None, 0, limit("1")),
-            ("done", "succeeded", Some("ag-a"), Some(now - 10_000), None, 0, limit("1")),
-        ];
-        crate::rt::block_on(async move {
-            let s = Store::in_memory()?;
-            s.call(move |c| {
-                let t = tx(c)?;
-                t.execute("INSERT INTO repos (id, name, clone_url, created_at) VALUES ('r1', 'acme/x', '', 0)", [])?;
-                t.execute("INSERT INTO runs (id, repo_id, number, pipeline, event, branch, sha, status, created_at) VALUES ('run1', 'r1', 1, 'ci', 'push', 'main', 'abc', 'running', 0)", [])?;
-                for (key, status, agent, started, paused_at, paused_ms, spec) in jobs {
-                    t.execute(
-                        "INSERT INTO jobs (id, run_id, key, display, status, labels, needs, spec, agent, started_at, paused_at, paused_ms) VALUES (?1, 'run1', ?1, ?1, ?2, '[]', '[]', ?3, ?4, ?5, ?6, ?7)",
-                        params![key, status, spec, agent, started, paused_at, paused_ms],
-                    )?;
-                }
-                t.execute("INSERT INTO jobs (id, run_id, key, display, status, labels, needs, spec, agent, started_at, job_id) VALUES ('leg', 'run1', 'leg', 'leg', 'running', '[]', '[]', ?1, 'ag-a', ?2, 'leg')", params![limit("1"), now - 10_000])?;
-                t.commit()?;
-                Ok(())
-            })
-            .await?;
-            Ok(s)
-        })
-    }
-
-    /// The DB query audit (2026-11-06): the scheduler's checks every 5 s and a runner's hello read what they
-    /// decide on alone. Past their limit at a second: a v1 job running longer than its spec's whole number
-    /// of minutes, its pauses left out (one paused now counts to its pause; one paused before, less that
-    /// pause), with its runner and its limit; one without a limit, a start or a spec of JSON never is. The
-    /// running jobs' runners, and a runner's jobs, are the v1 jobs running. Each in the order they were made,
-    /// read off the status index.
-    #[test]
-    fn dbq_r4_the_running_jobs_reads_say_what_they_decide_on() -> anyhow::Result<()> {
-        const NOW: i64 = 1_793_900_000;
-        let s = running_shapes(NOW)?;
-        crate::rt::block_on(async move {
-            let past = |s: Store, now: i64| async move { anyhow::Ok(s.timed_out(now).await?.into_iter().map(|t| (t.id, t.agent, t.minutes)).collect::<Vec<_>>()) };
-            let one = |id: &str, agent: Option<&str>, minutes: i64| (id.to_owned(), agent.map(str::to_owned), minutes);
-            let now = vec![one("over", Some("ag-a"), 2), one("paused-before", None, 2), one("pausing-later", Some("ag-a"), 2), one("dash", Some("-"), 1)];
-            anyhow::ensure!(past(s.clone(), NOW).await? == now, "at its second: {:?}", past(s.clone(), NOW).await?);
-            let mut later = now.clone();
-            later.insert(1, one("at", Some("ag-b"), 2));
-            anyhow::ensure!(past(s.clone(), NOW + 1).await? == later, "a second on, at its limit no longer: {:?}", past(s.clone(), NOW + 1).await?);
-            anyhow::ensure!(past(s.clone(), NOW - 2).await? == [one("paused-before", None, 2), one("pausing-later", Some("ag-a"), 2)], "two seconds before");
-            let running = ["over", "at", "paused-now", "paused-before", "pausing-later", "no-limit", "not-json", "half-minutes", "unstarted", "dash"];
-            let runners = [Some("ag-a"), Some("ag-b"), Some("ag-a"), None, Some("ag-a"), Some("ag-b"), Some("ag-b"), Some("ag-a"), Some("ag-a"), Some("-")];
-            let holders: Vec<(String, Option<String>)> = running.iter().zip(runners).map(|(id, a)| ((*id).to_owned(), a.map(str::to_owned))).collect();
-            anyhow::ensure!(s.running_holders().await? == holders, "{:?}", s.running_holders().await?);
-            anyhow::ensure!(s.running_on("ag-a".into()).await? == ["over", "paused-now", "pausing-later", "half-minutes", "unstarted"]);
-            anyhow::ensure!(s.running_on("ag-b".into()).await? == ["at", "no-limit", "not-json"] && s.running_on("-".into()).await? == ["dash"] && s.running_on("nobody".into()).await?.is_empty());
-            let plans: Vec<String> = s
-                .read(|c| {
-                    let mut out = Vec::new();
-                    for (sql, n) in [
-                        ("SELECT id FROM jobs WHERE status = 'running' AND job_id IS NULL AND agent = ?1 ORDER BY rowid", 1),
-                        ("SELECT id, agent FROM jobs WHERE status = 'running' AND job_id IS NULL ORDER BY rowid", 0),
-                    ] {
-                        let plan: Vec<String> = c.prepare(&format!("EXPLAIN QUERY PLAN {sql}"))?.query_map(rusqlite::params_from_iter(std::iter::repeat_n("x", n)), |r| r.get(3))?.collect::<Result<_, _>>()?;
-                        out.push(plan.join(" | "));
-                    }
-                    Ok(out)
-                })
-                .await?;
-            anyhow::ensure!(plans.iter().all(|p| p.contains("jobs_status") && !p.contains("TEMP B-TREE")), "{plans:?}");
-            Ok(())
-        })
-    }
-
-    /// The DB query audit (2026-11-06): v1's scheduler's one read each turn says which jobs wait, in their
-    /// order and as many as asked (a run of a concurrency group behind its older one; a job waiting on
-    /// another not yet), how many run, and the runs of the waiting jobs with a spec, at each turn of a
-    /// group's runs.
-    #[test]
-    fn the_schedulers_one_read_says_what_waits_and_runs() -> anyhow::Result<()> {
-        crate::rt::block_on(async move {
-            let s = Store::in_memory()?;
-            let repo = s
-                .upsert_repo(Repo { id: "r1".into(), name: "acme/x".into(), clone_url: "https://example/x".into(), branches: vec![], poll_seconds: 60, enabled: true, created_at: 0, last_polled_at: None, last_error: None, mode: "upstream".into(), default_branch: None, mirror: None })
-                .await?;
-            let p = pipeline::parse("name: ci\njobs:\n  a: {steps: [{run: x}]}\n  b: {steps: [{run: y}]}\n  c: {needs: [a], steps: [{run: z}]}\n")?;
-            for (id, at, group) in [("g1", 1, Some("x:ci")), ("g2", 2, Some("x:ci")), ("free", 3, None), ("nospec", 4, None)] {
-                let run = Run { id: id.into(), repo_id: repo.id.clone(), repo_name: repo.name.clone(), number: at, pipeline: "ci".into(), event: "push".into(), branch: "main".into(), sha: id.into(), message: String::new(), author: String::new(), status: Status::Queued, created_at: at, started_at: None, finished_at: None, error: None, concurrency_group: group.map(str::to_owned) };
-                s.create_run(run, pipeline::plan(&p, &pipeline::Context::default())?).await?;
-            }
-            // Queued in the order they were made, a second apart; nospec's jobs' specs unreadable, b's gone.
-            s.call(|c| {
-                c.execute("UPDATE jobs SET queued_at = rowid WHERE queued_at IS NOT NULL", [])?;
-                c.execute("UPDATE jobs SET spec = 'not json' WHERE run_id = 'nospec'", [])?;
-                c.execute("DELETE FROM jobs WHERE run_id = 'nospec' AND key != 'a'", [])?;
-                Ok(())
-            })
-            .await?;
-            let turn = |s: Store, limit: u32| async move {
-                let one = s.scheduling(limit).await?;
-                let waiting: Vec<String> = one.queued.iter().map(|j| format!("{}.{}", j.run_id, j.key)).collect();
-                let mut runs: Vec<String> = one.runs.keys().cloned().collect();
-                runs.sort();
-                anyhow::Ok((waiting, one.running, runs))
-            };
-            let words = |w: &[&str]| w.iter().map(|x| (*x).to_owned()).collect::<Vec<String>>();
-            // g2 waits behind g1; c behind a.
-            assert_eq!(turn(s.clone(), 10).await?, (words(&["g1.a", "g1.b", "free.a", "free.b", "nospec.a"]), 0, words(&["free", "g1"])));
-            assert_eq!(turn(s.clone(), 1).await?, (words(&["g1.a"]), 0, words(&["g1"])), "as many as asked, and their runs alone");
-            let a = s.jobs("g1".into(), false).await?.into_iter().find(|j| j.key == "a").map(|j| j.id).unwrap_or_default();
-            assert!(s.claim_job(a.clone(), "ag".into(), "baremetal".into()).await?);
-            assert_eq!(turn(s.clone(), 10).await?, (words(&["g1.b", "free.a", "free.b", "nospec.a"]), 1, words(&["free", "g1"])), "one running");
-            s.finish_job(a, Status::Succeeded, Some(0), None, None, None).await?;
-            assert_eq!(turn(s.clone(), 10).await?, (words(&["g1.b", "free.a", "free.b", "nospec.a", "g1.c"]), 0, words(&["free", "g1"])), "c waits once a is done, last");
-            Ok(())
-        })
     }
 
     /// The DB query audit (2026-11-06): the last day's figures of known runs and jobs, for every repository
