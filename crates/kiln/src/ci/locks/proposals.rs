@@ -74,7 +74,7 @@ pub async fn fresh_draft(hub: &Arc<Hub>, caller: Option<&Caller>, run: &str) -> 
     let caller = caller.ok_or_else(|| (StatusCode::FORBIDDEN, "a fresh-action lock draft needs an authenticated caller".to_owned()))?;
     let scope = Scope::Repo { repo: repo.name.clone() };
     if !caller.can("workflows.edit", &scope) || !caller.can("diffs.submit", &scope) { return Err((StatusCode::FORBIDDEN, "fresh actions open a lock draft and need `workflows.edit` and `diffs.submit`".into())); }
-    let mut out = crate::ci::workflows::fresh_lock_draft(hub, caller, &repo, &commit, &workflow.path).await?;
+    let mut out = Box::pin(crate::ci::workflows::fresh_lock_draft(hub, caller, &repo, &commit, &workflow.path)).await?;
     if let Some(out) = out.as_object_mut() { out.insert("run".into(), json!(run)); out.insert("proposal".into(), json!("dependency_lock")); }
     Ok(Some(out))
 }

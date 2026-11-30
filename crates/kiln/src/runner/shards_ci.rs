@@ -1629,7 +1629,7 @@ mod tests {
             let run2: Box<dyn Run> = Box::new(NonCancelSafeRun {
                 stage: AtomicU64::new(0),
                 dropped_in_flight: Arc::clone(&dropped2),
-                delay: Duration::from_millis(45),
+                delay: Duration::from_millis(120),
             });
             let mut ticks = 0usize;
             let mut next_out = run2.next().fuse();

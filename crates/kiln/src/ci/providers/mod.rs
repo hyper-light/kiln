@@ -394,9 +394,9 @@ pub async fn set_workflow_enabled(hub: &Arc<Hub>, repo: &Repo, workflow: &str, e
 /// or provider `external_id`); GitLab's `play`; forwards `debug` (`enable_debug_logging`).
 pub async fn rerun(hub: &Arc<Hub>, repo: &Repo, provider: &str, run: &str, mode: &str, job: Option<&str>, debug: bool) -> Result<Value, Fail> {
     match provider {
-        GITHUB_ACTIONS => github_actions::rerun(hub, repo, run, mode, job, debug).await.map_err(refusal_to_fail),
-        GITLAB_CI => gitlab_ci::rerun(hub, repo, run, mode, job).await.map_err(upstream),
-        BITBUCKET_PIPELINES => bitbucket_pipelines::rerun(hub, repo, run, mode).await.map_err(upstream),
+        GITHUB_ACTIONS => Box::pin(github_actions::rerun(hub, repo, run, mode, job, debug)).await.map_err(refusal_to_fail),
+        GITLAB_CI => Box::pin(gitlab_ci::rerun(hub, repo, run, mode, job)).await.map_err(upstream),
+        BITBUCKET_PIPELINES => Box::pin(bitbucket_pipelines::rerun(hub, repo, run, mode)).await.map_err(upstream),
         other => Err((StatusCode::NOT_IMPLEMENTED, format!("{other} doesn't rerun from kiln"))),
     }
 }

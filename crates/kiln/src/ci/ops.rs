@@ -200,7 +200,7 @@ pub fn ops() -> &'static [Op] {
                         }
                         return answer(super::retry::retry_set(&cx.hub, &run, &ids, &cx.caller.name).await.map(|v| crate::http::server::json(StatusCode::CREATED, &v))).await;
                     }
-                    answer(super::runs_api::rerun_as(&cx.hub, &run, &v, Some(&cx.caller), &cx.caller.name, cx.caller.agent.as_deref()).await).await
+                    answer(Box::pin(super::runs_api::rerun_as(&cx.hub, &run, &v, Some(&cx.caller), &cx.caller.name, cx.caller.agent.as_deref())).await).await
                 }),
             op!("ci.runs.approve", "Approve or reject a run's deployments waiting on environments' reviewers.", ro: false, destructive: false,
                 input: Input::of::<input::CiRunsApprove>(),
@@ -302,7 +302,7 @@ pub fn ops() -> &'static [Op] {
                     if let Some(o) = body.as_object_mut() {
                         o.insert("mode".into(), json!("failed"));
                     }
-                    answer(super::runs_api::rerun_as(&cx.hub, &text(&v, "run")?, &body, Some(&cx.caller), &cx.caller.name, cx.caller.agent.as_deref()).await).await
+                    answer(Box::pin(super::runs_api::rerun_as(&cx.hub, &text(&v, "run")?, &body, Some(&cx.caller), &cx.caller.name, cx.caller.agent.as_deref())).await).await
                 }),
             op!("ci.runs.rerun_job", "A new attempt of a finished run with one job and the jobs that need it.", ro: false, destructive: false,
                 input: Input::of::<input::CiRunsRerunJob>(),
@@ -312,7 +312,7 @@ pub fn ops() -> &'static [Op] {
                     if let Some(o) = body.as_object_mut() {
                         o.insert("mode".into(), json!("job"));
                     }
-                    answer(super::runs_api::rerun_as(&cx.hub, &text(&v, "run")?, &body, Some(&cx.caller), &cx.caller.name, cx.caller.agent.as_deref()).await).await
+                    answer(Box::pin(super::runs_api::rerun_as(&cx.hub, &text(&v, "run")?, &body, Some(&cx.caller), &cx.caller.name, cx.caller.agent.as_deref())).await).await
                 }),
             op!("ci.artifacts.list", "A run's artifacts: names, sizes, digests, expiry.", ro: true, destructive: false,
                 input: Input::of::<input::CiArtifactsList>(),

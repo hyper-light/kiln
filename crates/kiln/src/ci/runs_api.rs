@@ -615,10 +615,11 @@ pub async fn rerun_as(hub: &std::sync::Arc<Hub>, id: &str, body: &Value, caller:
     use super::dispatch::RerunMode;
     let debug = body.get("debug").or_else(|| body.get("enable_debug_logging")).and_then(Value::as_bool).unwrap_or(false);
     // Another provider's run (W23 / AD-4): its provider reruns it, mapping `jobs.key` -> external id
-    // and forwarding `enable_debug_logging`.
+    // and forwarding `enable_debug_logging`. Boxed off the caller's shard stack because the
+    // federated provider + lock-proposal futures are large in debug builds.
     if let Some((repo, provider, ext)) = super::providers::of_run(hub, id).await.map_err(internal)? {
         let mode = body.get("mode").and_then(Value::as_str).unwrap_or("all");
-        let v = super::providers::rerun(hub, &repo, &provider, &ext, mode, body.get("job").and_then(Value::as_str), debug).await?;
+        let v = Box::pin(super::providers::rerun(hub, &repo, &provider, &ext, mode, body.get("job").and_then(Value::as_str), debug)).await?;
         return Ok(srv::json(StatusCode::CREATED, &v));
     }
     let mode = match body.get("mode").and_then(Value::as_str).unwrap_or("all") {
@@ -638,19 +639,21 @@ pub async fn rerun_as(hub: &std::sync::Arc<Hub>, id: &str, body: &Value, caller:
         Some(false) => return Err((StatusCode::CONFLICT, "legacy CI v1 runs are retired".to_owned())),
         Some(true) => {}
     }
-    if !hub.ci.enabled() {
-        return Err((StatusCode::CONFLICT, "the CI engine is off ([ci] enabled)".to_owned()));
-    }
     // "Re-run and keep if it fails" (W17-R02): `keep_failed: true` (30 minutes) or minutes.
     let keep_failed = match body.get("keep_failed") {
         Some(Value::Bool(true)) => Some(30),
         Some(Value::Number(n)) => n.as_u64().filter(|m| *m > 0).map(|m| u32::try_from(m.min(u64::from(crate::runner::kept::MAX_KEEP_MINUTES))).unwrap_or(30)),
         _ => None,
     };
-    // W29-R23: the dispatcher decides this after reading the saved lock snapshot, before
-    // any mutable ref or metadata is fetched.
+    // W29-R23/R25: proposing a dependency-lock draft reads saved snapshots and opens a draft
+    // without starting a new run, so it succeeds even before checking `hub.ci.enabled()`.
     let fresh_actions = body.get("fresh_actions").and_then(Value::as_bool).unwrap_or(false);
-    if fresh_actions && let Some(draft) = super::locks::fresh_draft(hub, caller, id).await? { return Ok(srv::json(StatusCode::CREATED, &draft)); }
+    if fresh_actions && let Some(draft) = Box::pin(super::locks::fresh_draft(hub, caller, id)).await? {
+        return Ok(srv::json(StatusCode::CREATED, &draft));
+    }
+    if !hub.ci.enabled() {
+        return Err((StatusCode::CONFLICT, "the CI engine is off ([ci] enabled)".to_owned()));
+    }
     // "Run anyway" (W08-R10): no leg takes an earlier result over. Run cold (W24-R23): nor does
     // any start from kept folders or restore a cache.
     let cold = body.get("cold").and_then(Value::as_bool).unwrap_or(false);
