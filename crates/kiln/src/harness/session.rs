@@ -6171,6 +6171,26 @@ fn retain_cmd_deferred_ctls(deferred_ctl: &mut std::collections::VecDeque<Ctl>) 
     *deferred_ctl = kept;
 }
 
+/// On spawn failure (`Err(e)`), every id in `staged_queue_ids` is already durably present in
+/// `core.state.queue` (which becomes the single source of truth while the harness is down).
+/// Strip staged top-level `Command::Send { id, task: None, .. }` copies from BOTH `carry` and
+/// `deferred_ctl` and clear `staged_queue_ids` so subsequent `Ctl::Room`, `QueueRemove`, and
+/// `QueueEdit` in the down loop never duplicate, resurrect, or stale-overwrite them, while
+/// keeping non-staged commands (`SetMode`, `PauseAt`, `SkillRun`, subagent `Send`, etc.) intact.
+fn unstage_queued_sends_on_spawn_err(
+    carry: &mut Vec<Command>,
+    deferred_ctl: &mut std::collections::VecDeque<Ctl>,
+    staged_queue_ids: &mut std::collections::HashSet<String>,
+) {
+    if !staged_queue_ids.is_empty() {
+        carry.retain(|cmd| !matches!(cmd, Command::Send { id, task: None, .. } if staged_queue_ids.contains(id)));
+        deferred_ctl.retain(|ctl| {
+            !matches!(ctl, Ctl::Cmd(boxed) if matches!(&**boxed, Command::Send { id, task: None, .. } if staged_queue_ids.contains(id)))
+        });
+        staged_queue_ids.clear();
+    }
+}
+
 /// On `Command::Reset`, strips pending user messages (`Send` / `SkillRun`) from `deferred_ctl`
 /// and clears `staged_queue_ids` so cancelled messages are never resurrected after reset while
 /// non-message driver controls remain intact in arrival order.
@@ -6856,10 +6876,14 @@ async fn drive(s: Arc<Session>, kind: &'static Kind, ctl_rx: crate::memory::queu
         if let Some(Arrived::End { let_go, archived }) = early_end {
             launch_cancel.store(true, std::sync::atomic::Ordering::Release);
             if let Some(pre) = early_done.take() {
-                kill_unprompted_child(&s.id, pre.spawned, pre.run_dir).await;
+                if !let_go || pre.spawned.is_ok() || pre.run_dir.is_some() {
+                    kill_unprompted_child(&s.id, pre.spawned, pre.run_dir).await;
+                }
             } else if !futures::future::FusedFuture::is_terminated(&launch_fut) {
                 let (_, _, spawned, _, run_dir, _) = launch_fut.await;
-                kill_unprompted_child(&s.id, spawned, run_dir).await;
+                if !let_go || spawned.is_ok() || run_dir.is_some() {
+                    kill_unprompted_child(&s.id, spawned, run_dir).await;
+                }
             }
             cancel_deferred_ctls(pre_found_ctl.into_iter().flatten());
             cancel_deferred_ctls(deferred_ctl.drain(..));
@@ -7035,6 +7059,7 @@ async fn drive(s: Arc<Session>, kind: &'static Kind, ctl_rx: crate::memory::queu
             match handed {
                 Ok(()) => {
                     tracing::info!(session = %s.id, to = %mv.to, "agent session moved");
+                    cancel_deferred_ctls(deferred_ctl.drain(..));
                     (files.release)(&s.id);
                     return;
                 }
@@ -7222,13 +7247,13 @@ async fn drive(s: Arc<Session>, kind: &'static Kind, ctl_rx: crate::memory::queu
                         };
                         // Antigravity on this machine: found, its private profile made ready and its BROWSER helper checked, with a
                         // run folder of its own (agy-t3code A1-A9).
-                        let agy = if blocked.is_none() && !isolated && spec.container.is_none() && kind.id == "antigravity" { Some(super::agy_launch::ready(&spec).await) } else { None };
+                        let mut agy = if blocked.is_none() && !isolated && spec.container.is_none() && kind.id == "antigravity" { Some(super::agy_launch::ready(&spec).await) } else { None };
                         let blocked = if blocked.is_none() && launch_cancel_inner.load(std::sync::atomic::Ordering::Acquire) {
                             Some("session launch cancelled".to_owned())
                         } else {
                             blocked
                         };
-                        let mut run_dir = None;
+                        let mut run_dir = if blocked.is_some() { agy.take().and_then(Result::ok).map(|r| r.process().1) } else { None };
                         let spawned = match blocked {
                             Some(why) => Err(anyhow::anyhow!(why)),
                             // Isolated: its harness is a member of its image in a microVM of its own, through
@@ -7277,7 +7302,9 @@ async fn drive(s: Arc<Session>, kind: &'static Kind, ctl_rx: crate::memory::queu
                             },
                         };
                         if launch_cancel_inner.load(std::sync::atomic::Ordering::Acquire) {
-                            kill_unprompted_child(&s.id, spawned, run_dir).await;
+                            if spawned.is_ok() || run_dir.is_some() {
+                                kill_unprompted_child(&s.id, spawned, run_dir).await;
+                            }
                             return (spec, adapter, Err(anyhow::anyhow!("session launch cancelled")), None);
                         }
                         (spec, adapter, spawned, run_dir)
@@ -7294,7 +7321,9 @@ async fn drive(s: Arc<Session>, kind: &'static Kind, ctl_rx: crate::memory::queu
                                     launch_cancel.store(true, std::sync::atomic::Ordering::Release);
                                     if !futures::future::FusedFuture::is_terminated(&launch_fut) {
                                         let (_, _, spawned, run_dir) = launch_fut.await;
-                                        kill_unprompted_child(&s.id, spawned, run_dir).await;
+                                        if !let_go || spawned.is_ok() || run_dir.is_some() {
+                                            kill_unprompted_child(&s.id, spawned, run_dir).await;
+                                        }
                                     }
                                     cancel_deferred_ctls(deferred_ctl.drain(..));
                                     if let_go {
@@ -7326,6 +7355,7 @@ async fn drive(s: Arc<Session>, kind: &'static Kind, ctl_rx: crate::memory::queu
             Err(e) => {
                 error = Some(format!("{e:#}"));
                 retain_cmd_deferred_ctls(&mut deferred_ctl);
+                unstage_queued_sends_on_spawn_err(&mut carry, &mut deferred_ctl, &mut staged_queue_ids);
                 if let Some(dir) = run_dir.take() {
                     dir.remove().await;
                 }
@@ -11504,8 +11534,34 @@ mod move_note_tests {
             let (session, _files) = test_session_fixture("start-deferred-edges", kind, spec);
             session.core.lock().set_status(Status::Idle);
 
+            let mut carry = vec![
+                Command::Send {
+                    id: "m-carry-staged".into(),
+                    text: "carry queued".into(),
+                    mode: Default::default(),
+                    attachments: Vec::new(),
+                    overrides: None,
+                    reply_to: None,
+                    task: None,
+                },
+                Command::SkillRun {
+                    name: "lint".into(),
+                    args: None,
+                    id: Some("sk-carry".into()),
+                    mode: Default::default(),
+                },
+                Command::Send {
+                    id: "m-sub".into(),
+                    text: "subagent msg".into(),
+                    mode: Default::default(),
+                    attachments: Vec::new(),
+                    overrides: None,
+                    reply_to: None,
+                    task: Some("child-1".into()),
+                },
+            ];
             let mut deferred = std::collections::VecDeque::new();
-            let mut staged = std::collections::HashSet::from(["m-staged".to_owned()]);
+            let mut staged = std::collections::HashSet::from(["m-carry-staged".to_owned(), "m-staged".to_owned()]);
             let (owned_tx, mut owned_rx) = futures::channel::oneshot::channel();
             let (quiet_tx, mut quiet_rx) = futures::channel::oneshot::channel();
             let (hand_tx, mut hand_rx) = futures::channel::oneshot::channel();
@@ -11541,16 +11597,37 @@ mod move_note_tests {
             // `ArchiveQuiet` must treat non-empty `deferred_ctl` as pending work (not quiet).
             assert!(!session.archive_quiet_now(!deferred.is_empty()), "non-empty deferred_ctl must block ArchiveQuiet");
 
-            // On spawn `Err(e)`: ephemeral/oneshot waiters answer negatively & drop, while `Ctl::Cmd` entries stay in exact order.
+            // On spawn `Err(e)`:
+            // 1. Ephemeral/oneshot waiters answer negatively & drop while `Ctl::Cmd` entries stay in order.
+            // 2. Top-level `Send`s already durably in `core.state.queue` (`staged_queue_ids`) strip from
+            //    BOTH `carry` and `deferred_ctl` so `core.state.queue` is the single source of truth,
+            //    while `SetMode`, `PauseAt`, `SkillRun`, and subagent `Send { task: Some(_) }` stay intact.
             retain_cmd_deferred_ctls(&mut deferred);
             assert_eq!(owned_rx.try_recv()?, Some(false));
             assert_eq!(quiet_rx.try_recv()?, Some(false));
             assert!(matches!(hand_rx.try_recv()?, Some(Ok(None))));
             assert_eq!(hook_rx.try_recv()?, Some(serde_json::json!({})));
-            assert_eq!(deferred.len(), 4, "all 4 Ctl::Cmd entries must survive spawn failure in arrival order");
+            assert_eq!(deferred.len(), 4, "all 4 Ctl::Cmd entries must survive retain_cmd_deferred_ctls");
 
-            // On `Reset`: message commands (`Send` + `SkillRun`) strip out and `staged_queue_ids` clears,
+            unstage_queued_sends_on_spawn_err(&mut carry, &mut deferred, &mut staged);
+            assert!(staged.is_empty(), "spawn Err(e) must clear staged_queue_ids");
+            assert_eq!(carry.len(), 2, "staged top-level Send must strip from carry while SkillRun & subagent Send remain");
+            assert!(matches!(carry.first(), Some(Command::SkillRun { name, .. }) if name == "lint"));
+            assert!(matches!(carry.get(1), Some(Command::Send { id, task: Some(t), .. }) if id == "m-sub" && t == "child-1"));
+            assert_eq!(deferred.len(), 3, "staged top-level Send must strip from deferred_ctl while SetMode/SkillRun/PauseAt remain");
+
+            // On `Reset`: remaining message commands (`SkillRun` / any `Send`) strip out and `staged_queue_ids` clears,
             // while non-message controls (`SetMode`, `PauseAt`) remain in arrival order.
+            staged.insert("m-reset-staged".into());
+            deferred.push_back(Ctl::Cmd(Box::new(Command::Send {
+                id: "m-reset-staged".into(),
+                text: "reset msg".into(),
+                mode: Default::default(),
+                attachments: Vec::new(),
+                overrides: None,
+                reply_to: None,
+                task: None,
+            })));
             strip_messages_from_deferred_ctls(&mut deferred, &mut staged);
             assert!(staged.is_empty(), "Reset must clear staged_queue_ids");
             assert_eq!(deferred.len(), 2, "Reset must strip Send and SkillRun while preserving non-message controls");
