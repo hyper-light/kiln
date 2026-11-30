@@ -109,10 +109,11 @@ const KILN: &str = "name: ci\non: { push: {} }\njobs:\n  rust:\n    runs-on: [k8
 #[test]
 fn w02_ac08_precedence() -> anyhow::Result<()> {
     let (_tmp, src, sha) = repo(&[(".github/workflows/ci.yml", GHA), (".kiln/ci.yaml", KILN)])?;
+    // AD-1 / Bugbash #6: `Auto` is an alias for `On`, running `.github/workflows/*.yml` alongside `.kiln/`.
     let auto = load(&src, &sha, GithubWorkflows::Auto)?;
-    assert_eq!(runs(&auto), vec![(".github/workflows/ci.yml", false), (".kiln/ci.yaml", true)]);
-    assert!(!auto.github_run);
-    assert_eq!(auto.github_note, "GitHub workflows not run: this commit has .kiln/ workflows");
+    assert_eq!(runs(&auto), vec![(".github/workflows/ci.yml", true), (".kiln/ci.yaml", true)]);
+    assert!(auto.github_run);
+    assert_eq!(auto.github_note, "GitHub workflows run alongside .kiln/ workflows");
     let on = load(&src, &sha, GithubWorkflows::On)?;
     assert_eq!(runs(&on), vec![(".github/workflows/ci.yml", true), (".kiln/ci.yaml", true)]);
     let off = load(&src, &sha, GithubWorkflows::Off)?;
@@ -176,8 +177,8 @@ fn w02_r11_a_broken_workflow_is_returned_with_its_diagnostics() -> anyhow::Resul
 }
 
 /// W29-R27: a code workflow is the workflow its program makes, reading the commit's tree, made
-/// once per commit (a second load reads what the first kept); and with only it, GitHub's
-/// workflows stand aside as for a `.kiln/*.yaml` (W02-R02).
+/// once per commit (a second load reads what the first kept); under AD-1 / Bugbash #6,
+/// `.github/workflows/*.yml` continue running alongside `.kiln/*.ts` unless turned `Off`.
 #[test]
 fn w29_r27_a_code_workflow_is_made_once_per_commit() -> anyhow::Result<()> {
     let ts = "import { workflow, job, step, tree } from \"@kiln/sdk\";\nconst jobs: Record<string, unknown> = {};\nfor (const line of (tree.read(\"targets.txt\") ?? \"\").split(\"\\n\").filter((l) => l !== \"\")) jobs[line] = job({ \"runs-on\": \"local\", steps: [step({ run: `make ${line}` })] });\nexport default workflow({ name: \"code\", on: \"push\", jobs });\n";
@@ -187,7 +188,9 @@ fn w29_r27_a_code_workflow_is_made_once_per_commit() -> anyhow::Result<()> {
     let jobs: Vec<&str> = code.workflow.as_ref().map(|w| w.jobs.iter().map(|j| j.id.as_str()).collect()).unwrap_or_default();
     assert_eq!(jobs, vec!["linux", "macos"], "{:?}", code.diagnostics);
     assert!(code.program.is_some() && code.runs && code.dialect == Dialect::Kiln);
-    assert_eq!(runs(&first), vec![(".github/workflows/ci.yml", false), (".kiln/ci.ts", true)]);
+    assert_eq!(runs(&first), vec![(".github/workflows/ci.yml", true), (".kiln/ci.ts", true)]);
+    let off = load(&src, &sha, GithubWorkflows::Off)?;
+    assert_eq!(runs(&off), vec![(".github/workflows/ci.yml", false), (".kiln/ci.ts", true)]);
     let again = load(&src, &sha, GithubWorkflows::Auto)?;
     assert_eq!(src.programs.load(Ordering::Relaxed), 1, "the second load reads what the first kept");
     assert_eq!(again.workflows.iter().find(|l| l.path == ".kiln/ci.ts").and_then(|l| l.workflow.as_ref()).map(|w| w.jobs.len()), Some(2));

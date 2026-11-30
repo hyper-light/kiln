@@ -804,7 +804,7 @@ where
     }
 
     let mut next_out = run.next().fuse();
-    let deadline = crate::rt::sleep_until(std::time::Instant::now() + limit).fuse();
+    let deadline = crate::rt::sleep_until(kiln_seams::clock::later(std::time::Instant::now(), limit)).fuse();
     futures::pin_mut!(deadline);
     loop {
         let ev = futures::select_biased! {
