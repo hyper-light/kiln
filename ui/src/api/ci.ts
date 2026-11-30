@@ -847,8 +847,9 @@ export const ci = {
   deleteArtifact: (id: string, aid: number | string) => request<void>("DELETE", `/api/ci/runs/${enc(id)}/artifacts/${enc(String(aid))}`),
   /** Pending environment deployments awaiting review for a run (normalized across providers). */
   pending: (id: string, signal?: AbortSignal) => request<{ pending: CiPendingDeployment[] }>("GET", `/api/ci/runs/${enc(id)}/pending`, undefined, { signal }),
-  /** Manually dispatch a workflow on a repository (Bugbash #4). */
-  dispatch: (repo: string, body: { workflow: string; ref?: string; inputs?: Record<string, unknown>; provider?: string }) => request<unknown>("POST", `/api/ci/repos/${enc(repo)}/dispatch`, body),
+  /** Manually dispatch a workflow on a repository (Bugbash #4; always sends a non-empty git `ref`). */
+  dispatch: (repo: string, body: { workflow: string; ref?: string; inputs?: Record<string, unknown>; provider?: string }) =>
+    request<unknown>("POST", `/api/ci/repos/${enc(repo)}/dispatch`, { ...body, ref: body.ref?.trim() || "HEAD" }),
   /** Initialize CI for a repository by scaffolding a detected workflow (Bugbash #4). */
   initRepo: (repo: string, body?: { branch?: string; dry?: boolean }) => request<CiInitResult>("POST", `/api/ci/repos/${enc(repo)}/init`, body ?? {}),
   /** The run's benchmark metrics (W16-R07). */
@@ -992,6 +993,16 @@ export const ci = {
 
 /** Alias for callers importing `ciApi`. */
 export const ciApi = ci;
+
+/** Resolve a non-empty git ref for `POST /api/ci/repos/:repo/dispatch` (`NamedDispatchAsk` requires non-optional `ref`). */
+export function resolveDispatchRef(gitRef?: string | null, branches?: readonly string[], fallback?: string | null): string {
+  const direct = gitRef?.trim();
+  if (direct) return direct;
+  const concrete = branches?.find((b) => b && !b.includes("*"))?.trim();
+  if (concrete) return concrete;
+  const fb = fallback?.trim();
+  return fb || "HEAD";
+}
 
 /** How a leg or job concluded, as the status dots know it. */
 export function ciState(status: string, conclusion: string | null): string {

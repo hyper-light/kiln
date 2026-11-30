@@ -235,7 +235,7 @@ function PipelinesList() {
 
 /** Inline Initialize CI bar shown when no workflows exist yet on `/ship/pipelines` (Bugbash #4). */
 function EmptyInitBar() {
-  const repos = useSuspenseResource("repos/", (s) => api.repos(s)).data;
+  const repos = useSuspenseResource("repos", (s) => api.repos(s), { pollMs: 30_000 }).data;
   const [selected, setSelected] = React.useState(repos[0]?.name ?? "");
   const repo = selected || repos[0]?.name || "";
   const [init, initializing] = useAction(async () => {
@@ -302,8 +302,13 @@ export function DraftMark() {
   );
 }
 
-/** A workflow or action as Ship's row: its name, its stand and line, its pips, who changed it and when, where it is, plus direct Run workflow for workflows. */
-function PipelineRow({
+/** Whether a Ship Pipelines row can be run directly (W29-R14: published reusable workflows are only called by others). */
+export function isPipelineRunnable(row: Pick<ShipPipelineRow, "kind" | "draft">): boolean {
+  return row.kind === "workflow" || (row.kind === "reusable" && Boolean(row.draft));
+}
+
+/** A workflow or action as Ship's row: its name, its stand and line, its pips, who changed it and when, where it is, plus direct Run workflow for runnable workflows. */
+export function PipelineRow({
   repo,
   row,
   open,
@@ -323,7 +328,7 @@ function PipelineRow({
   // Typed in and not saved: the row says so, as a draft does (W29-R10's Not saved), with how much it changes and its plan once checked (pl-3).
   const [notSaved, setNotSaved] = React.useState(() => unsaved.has(row.key) || unsaved.has(overlayKey(row.key)));
   const [typedLine, setTypedLine] = React.useState<string | null>(null);
-  const runnable = row.kind === "workflow" || row.kind === "reusable";
+  const runnable = isPipelineRunnable(row);
   return (
     <li className="ship-row dp-row ppl-row" data-stand={row.stand} data-key={row.key} ref={landed ? intoView : undefined}>
       <div className="ship-r">

@@ -34,6 +34,7 @@ import {
   CompareLink,
   criticalKeys,
   EditWorkflowLink,
+  legResourceOpts,
   runResourceOpts,
   WorkflowInsightsLink,
 } from "./ci";
@@ -464,6 +465,7 @@ function JobPanel({ job, ciDetail, attempt, onJobPatch }: { job: Job; ciDetail: 
   const legDetail = useResourceData({
     key: `ci-leg/${job.id}/detail`,
     fetch: (s) => (ciDetail ? ci.legDetail(job.id, s) : Promise.resolve({ attempts: [], outputs: {}, steps: [] })),
+    opts: legResourceOpts(job.id),
   });
   const ciLeg = ciDetail?.legs.find((x) => x.id === job.id) ?? null;
   const stepMetaByIdx = React.useMemo(() => new Map((legDetail?.steps ?? []).map((st) => [st.idx, st])), [legDetail?.steps]);

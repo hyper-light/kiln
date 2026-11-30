@@ -16,6 +16,7 @@ import {
   type CiMetric,
   type CiPendingDeployment,
   type CiRunDetail,
+  type CiSummary,
   type CiTest,
   type RerunMode,
 } from "@/api/ci";
@@ -39,6 +40,25 @@ export function runResourceOpts(id: string, pollMs?: number): Pick<ResourceOptio
     relevant: (ev) => (ev.type === "run" && ev.run.id === id) || (ev.type === "job" && ev.job.run_id === id),
     ...(pollMs ? { pollMs } : {}),
   };
+}
+
+/** Subscribe a leg-scoped resource to WS `job` events for that leg alone (Bugbash #7). */
+export function legResourceOpts(legId: string): Pick<ResourceOptions, "on" | "relevant"> {
+  return {
+    on: ["job"],
+    relevant: (ev) => ev.type === "job" && ev.job.id === legId,
+  };
+}
+
+const pick = <T,>(next: T | undefined, prev: T): T => (next !== undefined ? next : prev);
+
+/** Fallback on 403/404/405/501 so one unsupported optional CI endpoint never hides the rest of the run. */
+function optionalCi<T>(p: Promise<T>, empty: T): Promise<T> {
+  return p.catch((e: unknown) => {
+    const status = (e as { status?: number } | null)?.status;
+    if (status === 403 || status === 404 || status === 405 || status === 501) return empty;
+    throw e;
+  });
 }
 
 /** Map a live WS `Status` to its normalized CI conclusion without waiting on a refetch. */
@@ -73,9 +93,9 @@ export function applyCiRunEvent(detail: CiRunDetail | null, ev: ServerEvent, run
         ...detail.run,
         status: ev.run.status,
         conclusion: nextConclusion,
-        started_at: ev.run.started_at,
-        finished_at: ev.run.finished_at,
-        error: ev.run.error,
+        started_at: pick(ev.run.started_at, detail.run.started_at),
+        finished_at: pick(ev.run.finished_at, detail.run.finished_at),
+        error: pick(ev.run.error, detail.run.error),
       },
     };
   }
@@ -87,14 +107,14 @@ export function applyCiRunEvent(detail: CiRunDetail | null, ev: ServerEvent, run
       ...prev,
       status: ev.job.status,
       conclusion: conclusionForStatus(ev.job.status, prev.conclusion),
-      runner: ev.job.agent,
-      executor: ev.job.executor,
-      attempt: ev.job.attempt,
-      queued_at: ev.job.queued_at,
-      started_at: ev.job.started_at,
-      finished_at: ev.job.finished_at,
-      exit_code: ev.job.exit_code,
-      error: ev.job.error,
+      runner: pick(ev.job.agent, prev.runner),
+      executor: pick(ev.job.executor, prev.executor),
+      attempt: pick(ev.job.attempt, prev.attempt),
+      queued_at: pick(ev.job.queued_at, prev.queued_at),
+      started_at: pick(ev.job.started_at, prev.started_at),
+      finished_at: pick(ev.job.finished_at, prev.finished_at),
+      exit_code: pick(ev.job.exit_code, prev.exit_code),
+      error: pick(ev.job.error, prev.error),
       wait_reason: isTerminal(ev.job.status) ? null : prev.wait_reason,
     };
     const legs = detail.legs.slice();
@@ -120,8 +140,8 @@ export function applyCiGraphEvent(graph: CiGraph, ev: ServerEvent, runId: string
       conclusion: conclusionForStatus(ev.job.status, prev.conclusion),
       wait_reason: isTerminal(ev.job.status) ? null : prev.wait_reason,
     };
-    const started_at = ev.job.started_at !== null && (node.started_at === null || ev.job.started_at < node.started_at) ? ev.job.started_at : node.started_at;
-    const finished_at = ev.job.finished_at !== null && (node.finished_at === null || ev.job.finished_at > node.finished_at) ? ev.job.finished_at : node.finished_at;
+    const started_at = ev.job.started_at != null && (node.started_at == null || ev.job.started_at < node.started_at) ? ev.job.started_at : node.started_at;
+    const finished_at = ev.job.finished_at != null && (node.finished_at == null || ev.job.finished_at > node.finished_at) ? ev.job.finished_at : node.finished_at;
     return { ...node, legs, started_at, finished_at };
   });
   return changed ? { ...graph, nodes } : graph;
@@ -268,7 +288,7 @@ export function CiRunActions({
   const failed = detail.legs.some(
     (l) => l.conclusion === "failure" || l.conclusion === "cancelled" || l.conclusion === "timed_out" || l.status === "failed" || l.status === "cancelled" || l.status === "timed_out",
   );
-  const [mode, setMode] = React.useState<string>(failed ? "failed" : "all");
+  const [pickedMode, setPickedMode] = React.useState<string | null>(null);
   const [debug, setDebug] = React.useState(false);
   const [keepFailed, setKeepFailed] = React.useState(false);
   const [fresh, setFresh] = React.useState(false);
@@ -328,11 +348,12 @@ export function CiRunActions({
   }
 
   const options = [...(failed ? [{ value: "failed", label: "Failed jobs" }] : []), { value: "all", label: "All jobs" }, ...jobs.map((j) => ({ value: `job:${j}`, label: `Job: ${j}` }))];
-  const effectiveMode = options.some((o) => o.value === mode) ? mode : failed ? "failed" : "all";
+  const defaultMode = failed ? "failed" : "all";
+  const effectiveMode = pickedMode && options.some((o) => o.value === pickedMode) ? pickedMode : defaultMode;
   const [m, job] = effectiveMode.startsWith("job:") ? (["job", effectiveMode.slice(4)] as const) : ([effectiveMode as RerunMode, null] as const);
   return (
     <div className="flex flex-wrap items-center gap-2 md:justify-end">
-      <SelectField label="What to rerun" hideLabel value={effectiveMode} onChange={setMode} options={options} className="w-48" />
+      <SelectField label="What to rerun" hideLabel value={effectiveMode} onChange={setPickedMode} options={options} className="w-48" />
       <label htmlFor={debugId} className="inline-flex min-h-9 items-center gap-2 text-[12.5px] text-[#b0b4be]">
         <input id={debugId} type="checkbox" className="check" checked={debug} onChange={(e) => setDebug(e.target.checked)} />
         Debug logging
@@ -513,19 +534,25 @@ export function CiRunParts({ detail, attempt }: { detail: CiRunDetail; attempt: 
   const id = detail.run.id;
   const a = attempt ?? "";
   const liveOpts = runResourceOpts(id);
+  const readSummaries = (s: AbortSignal) => optionalCi(ci.summaries(id, attempt, s), { summaries: [] as CiSummary[] });
+  const readAnnotations = (s: AbortSignal) => optionalCi(ci.annotations(id, attempt, s), { annotations: [] as CiAnnotation[] });
+  const readArtifacts = (s: AbortSignal) => optionalCi(ci.artifacts(id, s), { artifacts: [] as CiArtifact[] });
+  const readTests = (s: AbortSignal) => optionalCi(ci.tests(id, attempt, s), { counts: {} as Record<string, number>, tests: [] as CiTest[] });
+  const readMetrics = (s: AbortSignal) => optionalCi(ci.metrics(id, s), { metrics: [] as CiMetric[] });
+  const readFlow = (s: AbortSignal) => optionalCi(ci.flow(id, attempt, s), { outputs: [], exports: [] } as CiFlow);
   // Each read below suspends before the next would start: fetched at once instead.
-  preload(`ci-run/${id}/summary/${a}`, (s) => ci.summaries(id, attempt, s), liveOpts);
-  preload(`ci-run/${id}/annotations/${a}`, (s) => ci.annotations(id, attempt, s), liveOpts);
-  preload(`ci-run/${id}/artifacts`, (s) => ci.artifacts(id, s), liveOpts);
-  preload(`ci-run/${id}/tests/${a}`, (s) => ci.tests(id, attempt, s), liveOpts);
-  preload(`ci-run/${id}/metrics`, (s) => ci.metrics(id, s), liveOpts);
-  preload(`ci-run/${id}/flow/${a}`, (s) => ci.flow(id, attempt, s), flowOpts(id));
-  const summaries = useSuspenseResource(`ci-run/${id}/summary/${a}`, (s) => ci.summaries(id, attempt, s), liveOpts).data.summaries;
-  const annotations = useSuspenseResource(`ci-run/${id}/annotations/${a}`, (s) => ci.annotations(id, attempt, s), liveOpts).data.annotations;
-  const artifacts = useSuspenseResource(`ci-run/${id}/artifacts`, (s) => ci.artifacts(id, s), liveOpts).data.artifacts;
-  const tests = useSuspenseResource(`ci-run/${id}/tests/${a}`, (s) => ci.tests(id, attempt, s), liveOpts).data;
-  const metrics = useSuspenseResource(`ci-run/${id}/metrics`, (s) => ci.metrics(id, s), liveOpts).data.metrics;
-  const flow = useSuspenseResource(`ci-run/${id}/flow/${a}`, (s) => ci.flow(id, attempt, s), flowOpts(id)).data;
+  preload(`ci-run/${id}/summary/${a}`, readSummaries, liveOpts);
+  preload(`ci-run/${id}/annotations/${a}`, readAnnotations, liveOpts);
+  preload(`ci-run/${id}/artifacts`, readArtifacts, liveOpts);
+  preload(`ci-run/${id}/tests/${a}`, readTests, liveOpts);
+  preload(`ci-run/${id}/metrics`, readMetrics, liveOpts);
+  preload(`ci-run/${id}/flow/${a}`, readFlow, flowOpts(id));
+  const summaries = useSuspenseResource(`ci-run/${id}/summary/${a}`, readSummaries, liveOpts).data.summaries;
+  const annotations = useSuspenseResource(`ci-run/${id}/annotations/${a}`, readAnnotations, liveOpts).data.annotations;
+  const artifacts = useSuspenseResource(`ci-run/${id}/artifacts`, readArtifacts, liveOpts).data.artifacts;
+  const tests = useSuspenseResource(`ci-run/${id}/tests/${a}`, readTests, liveOpts).data;
+  const metrics = useSuspenseResource(`ci-run/${id}/metrics`, readMetrics, liveOpts).data.metrics;
+  const flow = useSuspenseResource(`ci-run/${id}/flow/${a}`, readFlow, flowOpts(id)).data;
   return (
     <div className="mt-6 flex flex-col gap-4">
       {tests.tests.length > 0 && <Tests list={tests.tests} counts={tests.counts} />}
@@ -760,7 +787,7 @@ export function Annotations({ list, title = "Annotations" }: { list: CiAnnotatio
  * attempt's end, why it failed, and where it ran), and its outputs (W21-R05). */
 function Attempts({ legId }: { legId: string }) {
   useLabels();
-  const d = useSuspenseResource(`ci-leg/${legId}/detail`, (s) => ci.legDetail(legId, s)).data;
+  const d = useSuspenseResource(`ci-leg/${legId}/detail`, (s) => ci.legDetail(legId, s), legResourceOpts(legId)).data;
   const list = d.attempts ?? [];
   const outputs = Object.entries(d.outputs ?? {});
   return (
@@ -816,9 +843,11 @@ export function CiLegExtras({
   keptUntil?: number | null;
   leg?: CiLeg | null;
 }) {
-  const annotations = useSuspenseResource(`ci-run/${runId}/annotations/${attempt ?? ""}`, (s) => ci.annotations(runId, attempt, s), runResourceOpts(runId)).data.annotations.filter(
-    (a) => a.leg === legId,
-  );
+  const annotations = useSuspenseResource(
+    `ci-run/${runId}/annotations/${attempt ?? ""}`,
+    (s) => optionalCi(ci.annotations(runId, attempt, s), { annotations: [] as CiAnnotation[] }),
+    runResourceOpts(runId),
+  ).data.annotations.filter((a) => a.leg === legId);
   const cacheBadge = cacheBadgeOf(leg);
   return (
     <div className="border-t border-[#28313d]">

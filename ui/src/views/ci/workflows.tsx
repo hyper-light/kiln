@@ -9,7 +9,7 @@
 import * as React from "react";
 import { Download } from "lucide-react";
 import { api } from "@/api/client";
-import { ci, type CiCatalogEntry, type CiInitResult, type CiMatrix, type CiOutline, type CiPreview, type CiSave } from "@/api/ci";
+import { ci, resolveDispatchRef, type CiCatalogEntry, type CiInitResult, type CiMatrix, type CiOutline, type CiPreview, type CiSave } from "@/api/ci";
 import { Button } from "@/components/ui/button";
 import { Hold } from "@/components/ui/hold";
 import { Segmented } from "@/components/ui/tabs";
@@ -50,7 +50,7 @@ export default function Workflows() {
   const ref = search.get("ref") ?? "";
   const set = (next: Record<string, string>) => setSearch(Object.fromEntries(Object.entries({ repo, path, ref, ...next }).filter(([, v]) => v !== "")), { replace: true });
   const [initResult, setInitResult] = React.useState<{ repo: string; res: CiInitResult } | null>(null);
-  const [initErr, setInitErr] = React.useState<string | null>(null);
+  const [initErr, setInitErr] = React.useState<{ repo: string; msg: string } | null>(null);
   const [initCi, initializing] = useAction(
     async () => {
       if (!repo) return;
@@ -62,7 +62,7 @@ export default function Workflows() {
       invalidate("ship/pipelines");
       set({ path: res.path, ...(res.branch ? { ref: res.branch } : {}) });
     },
-    (e) => setInitErr(errorMessage(e)),
+    (e) => setInitErr({ repo, msg: errorMessage(e) }),
   );
   return (
     <div className="container-console page">
@@ -73,9 +73,9 @@ export default function Workflows() {
       <Loadable label="the repositories" fallback={<Hold height={64} className="mt-6" />}>
         <Picker repo={repo} path={path} gitRef={ref} onChange={set} onInit={repo ? initCi : undefined} initializing={initializing} />
       </Loadable>
-      {initErr && (
+      {initErr && initErr.repo === repo && (
         <p role="alert" className="mt-3 font-mono text-[12px] text-[#d1aaad]">
-          Initialize CI failed: {initErr}
+          Initialize CI failed: {initErr.msg}
         </p>
       )}
       {initResult && initResult.repo === repo && (
@@ -134,8 +134,13 @@ function Picker({
   onInit?: () => void;
   initializing: boolean;
 }) {
-  const repos = useSuspenseResource("repos/", (s) => api.repos(s)).data;
+  const repos = useSuspenseResource("repos", (s) => api.repos(s), { pollMs: 30_000 }).data;
   const [branch, setBranch] = React.useState(gitRef);
+  const [prevRef, setPrevRef] = React.useState(gitRef);
+  if (gitRef !== prevRef) {
+    setPrevRef(gitRef);
+    setBranch(gitRef);
+  }
   return (
     <div className="mt-6 flex flex-wrap items-end gap-3">
       <SelectField
@@ -433,14 +438,15 @@ function WorkflowFile({ repo, path, gitRef }: { repo: string; path: string; gitR
     async () => {
       setRunNote(null);
       const inputs = Object.fromEntries(Object.entries(runInputs).filter(([, v]) => v !== ""));
+      const dispatchRef = resolveDispatchRef(runRef, undefined, file.ref);
       const res = (await ci.dispatch(repo, {
         workflow: path,
-        ref: runRef.trim() || undefined,
+        ref: dispatchRef,
         ...(Object.keys(inputs).length ? { inputs } : {}),
       })) as { id?: string; run?: string } | null | undefined;
       const runId = res?.run ?? res?.id;
       setRunOpen(false);
-      setRunNote({ text: `Dispatched ${path}${runRef.trim() ? ` on ${runRef.trim()}` : ""}.`, runId });
+      setRunNote({ text: `Dispatched ${path} on ${dispatchRef}.`, runId });
       toast({ title: `Dispatched ${path}`, tone: "info" });
       invalidate("ship/");
       invalidate("runs/");
@@ -503,17 +509,18 @@ function WorkflowFile({ repo, path, gitRef }: { repo: string; path: string; gitR
           </form>
         )}
         {runNote && (
-          <p role="status" className={`mx-5 mt-1 mb-2 font-mono text-[11.5px] ${runNote.tone === "error" ? "text-[#d1aaad]" : "text-[#b8d9d2]"}`}>
+          <p role={runNote.tone === "error" ? "alert" : "status"} className={`mx-5 mt-1 mb-2 font-mono text-[11.5px] ${runNote.tone === "error" ? "text-[#d1aaad]" : "text-[#b8d9d2]"}`}>
             {runNote.text}{" "}
-            {runNote.runId ? (
-              <Link to={`/runs/${encodeURIComponent(runNote.runId)}`} className="text-link">
-                Open run
-              </Link>
-            ) : (
-              <Link to="/ship" className="text-link">
-                View in Ship
-              </Link>
-            )}
+            {runNote.tone !== "error" &&
+              (runNote.runId ? (
+                <Link to={`/runs/${encodeURIComponent(runNote.runId)}`} className="text-link">
+                  Open run
+                </Link>
+              ) : (
+                <Link to="/ship" className="text-link">
+                  View in Ship
+                </Link>
+              ))}
           </p>
         )}
         <Segmented

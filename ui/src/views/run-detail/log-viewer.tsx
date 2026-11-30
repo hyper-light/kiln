@@ -85,6 +85,10 @@ export default function LogViewer({
       let growRaf = 0;
       const subs: { dispose(): void }[] = [];
       setEnded(false);
+      setFollow(true);
+      followRef.current = true;
+      setMatches(null);
+      setRows(MIN_ROWS);
       if (!bare) setBytes(0);
 
       // The box grows with the log up to MAX_ROWS (the observer below fits the terminal to it).
@@ -129,8 +133,9 @@ export default function LogViewer({
         );
 
         const put = (data: Uint8Array | string) => {
-          total += typeof data === "string" ? data.length : data.byteLength;
-          gotAny = true;
+          const len = typeof data === "string" ? data.length : data.byteLength;
+          total += len;
+          if (len > 0) gotAny = true;
           k.term.write(data, () => grow(k));
           if (!bare) setBytes(total);
         };

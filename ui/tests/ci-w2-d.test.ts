@@ -74,13 +74,13 @@ const loader = registerHooks({
   },
 });
 
-const { ci, ciApi } = await import("../src/api/ci.ts");
+const { ci, ciApi, resolveDispatchRef } = await import("../src/api/ci.ts");
 const { shipApi } = await import("../src/api/ship.ts");
 const { events } = await import("../src/api/events.ts");
 const { change, resourceData, watch } = await import("../src/lib/resource.ts");
-const { applyCiGraphEvent, applyCiRunEvent, ArtifactsPanel, CacheBadge, cacheBadgeOf, CiRunActions, DeployReview, isCiRunActive, pendingEnvsOf, runResourceOpts } =
+const { applyCiGraphEvent, applyCiRunEvent, ArtifactsPanel, CacheBadge, cacheBadgeOf, CiRunActions, DeployReview, isCiRunActive, legResourceOpts, pendingEnvsOf, runResourceOpts } =
   await import("../src/views/run-detail/ci.tsx");
-const { pipelineRunAct } = await import("../src/views/ship/pipelines.tsx");
+const { isPipelineRunnable, pipelineRunAct, PipelineRow } = await import("../src/views/ship/pipelines.tsx");
 const { initRootsSummary } = await import("../src/views/ci/workflows.tsx");
 const { inferredRepoSpec } = await import("../src/views/repos/forms.tsx");
 const { ProvidersView } = await import("../src/views/repos/providers.tsx");
@@ -88,6 +88,7 @@ const { NAV } = await import("../src/components/shell/app-shell.tsx");
 loader.deregister();
 
 import type { CiGraph, CiRunDetail } from "../src/api/ci.ts";
+import type { ShipPipelineRepo, ShipPipelineRow } from "../src/api/ship.ts";
 import type { Job, Run, ServerEvent } from "../src/api/types.ts";
 import type { Entry } from "../src/views/repos/model.ts";
 
@@ -238,7 +239,7 @@ await test("bugbash_7 CiRunActions flips immediately from Cancel to Rerun when W
   assert.equal(applyCiRunEvent(detail, otherEv, "run-1"), detail);
 });
 
-await test("bugbash_7 ciRes and graph resources subscribe to WS run/job events, filter unrelated runs, and patch graph in place", async () => {
+await test("bugbash_7 ciRes, graph, and legDetail resources reload on matching WS run/job events, ignore unrelated runs, and patch safely", async () => {
   const initialDetail = makeCiDetail();
   const initialGraph: CiGraph = {
     nodes: [
@@ -246,7 +247,7 @@ await test("bugbash_7 ciRes and graph resources subscribe to WS run/job events, 
         job: "test",
         started_at: 1_700_000_005,
         finished_at: null,
-        legs: [{ id: "leg-1", key: "test", name: "Test", matrix: null, status: "running", conclusion: null, wait_reason: null, reused: false }],
+        legs: [{ id: "leg-ws-1", key: "test", name: "Test", matrix: null, status: "running", conclusion: null, wait_reason: null, reused: false }],
       },
     ],
     edges: [],
@@ -255,9 +256,12 @@ await test("bugbash_7 ciRes and graph resources subscribe to WS run/job events, 
 
   let ciReads = 0;
   let graphReads = 0;
+  let legReads = 0;
   const ciKey = "ci-run/run-ws-1/";
   const graphKey = "ci-run/run-ws-1/graph/";
+  const legKey = "ci-leg/leg-ws-1/detail";
   const opts = runResourceOpts("run-ws-1");
+  const legOpts = legResourceOpts("leg-ws-1");
 
   const offCi = watch(
     ciKey,
@@ -277,6 +281,15 @@ await test("bugbash_7 ciRes and graph resources subscribe to WS run/job events, 
     opts,
     () => {},
   );
+  const offLeg = watch(
+    legKey,
+    async () => {
+      legReads++;
+      return { attempts: [], outputs: {}, steps: [] };
+    },
+    legOpts,
+    () => {},
+  );
 
   try {
     await tick();
@@ -284,23 +297,50 @@ await test("bugbash_7 ciRes and graph resources subscribe to WS run/job events, 
     assert.ok(events.topics()?.includes("job"), "subscribes to WS job topic");
     assert.equal(ciReads, 1);
     assert.equal(graphReads, 1);
+    assert.equal(legReads, 1);
 
-    // Unrelated run event is ignored by `relevant` filter.
+    // Unrelated run and job events are ignored by `relevant` filters.
     emit({ type: "run", run: makeRun({ id: "run-unrelated", status: "failed", finished_at: 1_700_000_040 }) });
+    emit({ type: "job", job: makeJob({ id: "leg-other", run_id: "run-unrelated", status: "failed", finished_at: 1_700_000_040 }) });
     await tick();
     assert.equal(ciReads, 1, "unrelated run event must not reload ciRes");
     assert.equal(graphReads, 1, "unrelated run event must not reload graph");
+    assert.equal(legReads, 1, "unrelated job event must not reload legDetail");
+
+    // Partial events with undefined optional fields preserve previous values cleanly.
+    const partialRunEv = { type: "run", run: { ...makeRun({ id: "run-1", status: "running" }), started_at: undefined as unknown as number | null } } as ServerEvent;
+    const afterPartialRun = applyCiRunEvent(initialDetail, partialRunEv, "run-1");
+    assert.equal(afterPartialRun?.run.started_at, 1_700_000_005);
+    const partialJobEv = {
+      type: "job",
+      job: { ...makeJob({ id: "leg-ws-1", run_id: "run-ws-1", status: "running" }), started_at: undefined as unknown as number | null, finished_at: undefined as unknown as number | null },
+    } as ServerEvent;
+    const afterPartialGraph = applyCiGraphEvent(initialGraph, partialJobEv, "run-ws-1");
+    assert.equal(afterPartialGraph.nodes[0]?.started_at, 1_700_000_005);
+    assert.equal(afterPartialGraph.nodes[0]?.finished_at, null);
 
     // Matching WS job event patches graph immediately via `change` + `applyCiGraphEvent`.
-    const jobDone: ServerEvent = { type: "job", job: makeJob({ run_id: "run-ws-1", status: "cancelled", finished_at: 1_700_000_055 }) };
+    const jobDone: ServerEvent = { type: "job", job: makeJob({ id: "leg-ws-1", run_id: "run-ws-1", status: "cancelled", finished_at: 1_700_000_055 }) };
     change<CiGraph>(graphKey, (g) => applyCiGraphEvent(g, jobDone, "run-ws-1"));
     const patchedGraph = resourceData<CiGraph>({ key: graphKey, fetch: async () => initialGraph });
     assert.equal(patchedGraph?.nodes[0]?.legs[0]?.status, "cancelled");
     assert.equal(patchedGraph?.nodes[0]?.legs[0]?.conclusion, "cancelled");
     assert.equal(patchedGraph?.nodes[0]?.finished_at, 1_700_000_055);
+
+    // Emit matching WS run + job events and verify debounced resource reloads increment counts.
+    emit({ type: "run", run: makeRun({ id: "run-ws-1", status: "cancelled", finished_at: 1_700_000_055 }) });
+    emit(jobDone);
+    const deadline = Date.now() + 2_500;
+    while (Date.now() < deadline && (ciReads < 2 || graphReads < 2 || legReads < 2)) {
+      await new Promise((resolve) => setTimeout(resolve, 15));
+    }
+    assert.ok(ciReads >= 2, `expected matching run/job WS event to reload ciRes, got ${ciReads}`);
+    assert.ok(graphReads >= 2, `expected matching run/job WS event to reload graph, got ${graphReads}`);
+    assert.ok(legReads >= 2, `expected matching job WS event to reload legDetail, got ${legReads}`);
   } finally {
     offCi();
     offGraph();
+    offLeg();
   }
 });
 
@@ -344,11 +384,20 @@ await test("bugbash_4 ciApi.initRepo, ciApi.dispatch, artifact helpers, and pend
 
     await ciApi.initRepo("acme/web");
     await ciApi.dispatch("acme/web", { workflow: ".github/workflows/ci.yml", ref: "main", inputs: { env: "staging" }, provider: "kiln" });
+    // P2: empty/omitted ref must always resolve to non-empty "HEAD" on the wire (never stripped by JSON.stringify).
+    await ciApi.dispatch("acme/web", { workflow: ".kiln/ci.yaml" });
+    await ciApi.dispatch("acme/web", { workflow: ".kiln/ci.yaml", ref: "   " });
     const pending = await ciApi.pending("run-1");
     assert.deepEqual(pending.pending, [{ environment: "production", can_approve: true }]);
     await ciApi.deleteArtifact("run-1", 42);
 
     assert.equal(ciApi.artifactDownloadUrl("run-1", 42), "/api/ci/runs/run-1/artifacts/42/download");
+
+    assert.equal(resolveDispatchRef("  release/1.0  ", ["main"], "dev"), "release/1.0");
+    assert.equal(resolveDispatchRef("", ["release/*", "main"], "dev"), "main");
+    assert.equal(resolveDispatchRef("   ", ["release/*"], "dev"), "dev");
+    assert.equal(resolveDispatchRef(undefined, ["release/*"], ""), "HEAD");
+    assert.equal(resolveDispatchRef(null, [], null), "HEAD");
 
     assert.deepEqual(calls[0], { method: "POST", url: "/api/ci/repos/acme%2Fweb/init", body: { branch: "main", dry: false } });
     assert.deepEqual(calls[1], { method: "POST", url: "/api/ci/repos/acme%2Fweb/init", body: {} });
@@ -357,8 +406,18 @@ await test("bugbash_4 ciApi.initRepo, ciApi.dispatch, artifact helpers, and pend
       url: "/api/ci/repos/acme%2Fweb/dispatch",
       body: { workflow: ".github/workflows/ci.yml", ref: "main", inputs: { env: "staging" }, provider: "kiln" },
     });
-    assert.deepEqual(calls[3], { method: "GET", url: "/api/ci/runs/run-1/pending", body: undefined });
-    assert.deepEqual(calls[4], { method: "DELETE", url: "/api/ci/runs/run-1/artifacts/42", body: undefined });
+    assert.deepEqual(calls[3], {
+      method: "POST",
+      url: "/api/ci/repos/acme%2Fweb/dispatch",
+      body: { workflow: ".kiln/ci.yaml", ref: "HEAD" },
+    });
+    assert.deepEqual(calls[4], {
+      method: "POST",
+      url: "/api/ci/repos/acme%2Fweb/dispatch",
+      body: { workflow: ".kiln/ci.yaml", ref: "HEAD" },
+    });
+    assert.deepEqual(calls[5], { method: "GET", url: "/api/ci/runs/run-1/pending", body: undefined });
+    assert.deepEqual(calls[6], { method: "DELETE", url: "/api/ci/runs/run-1/artifacts/42", body: undefined });
   } finally {
     globalThis.fetch = origFetch;
   }
@@ -389,6 +448,90 @@ await test("bugbash_4 discovered local repos infer valid 1-click registration pa
     origin: "git@github.com:hyper-light/kiln.git",
   };
   assert.deepEqual(inferredRepoSpec(sshOrigin), { name: "hyper-light/kiln", clone_url: "git@github.com:hyper-light/kiln.git", branches: ["dev"] });
+
+  // Trailing slash before/after .git is stripped cleanly.
+  assert.deepEqual(inferredRepoSpec({ ...localOnly, name: "kiln", origin: "https://github.com/hyper-light/kiln.git/" }), {
+    name: "hyper-light/kiln",
+    clone_url: "https://github.com/hyper-light/kiln.git/",
+    branches: ["dev"],
+  });
+  assert.deepEqual(inferredRepoSpec({ ...localOnly, name: "kiln", origin: "https://github.com/hyper-light/kiln/" }), {
+    name: "hyper-light/kiln",
+    clone_url: "https://github.com/hyper-light/kiln/",
+    branches: ["dev"],
+  });
+
+  // `.` and `..` segments are rejected in both origin and name; empty origin + empty places fall back safely.
+  assert.deepEqual(inferredRepoSpec({ ...localOnly, name: "my-app", origin: "https://github.com/../secret.git/", places: [] }), {
+    name: "local/my-app",
+    clone_url: "https://github.com/../secret.git/",
+    branches: ["main"],
+  });
+  assert.deepEqual(inferredRepoSpec({ ...localOnly, name: "..", origin: "   ", places: [] }), {
+    name: "local/repo",
+    clone_url: undefined,
+    branches: ["main"],
+  });
+  assert.deepEqual(inferredRepoSpec({ ...localOnly, name: "org/.", origin: null, places: [] }), {
+    name: "local/repo",
+    clone_url: undefined,
+    branches: ["main"],
+  });
+});
+
+await test("bugbash_4 PipelineRow direct Run button is visible via ship.css and restricted to workflows and draft reusable workflows (W29-R14)", () => {
+  const repo: ShipPipelineRepo = { repo: "acme/web", say: "3 workflows", needs: 0, access: "none", ref: "main", commit: "abcdef1234567", rows: [] };
+  const baseRow: ShipPipelineRow = {
+    key: "acme/web:.kiln/ci.yaml",
+    kind: "workflow",
+    dialect: "kiln",
+    name: "CI",
+    path: ".kiln/ci.yaml",
+    stand: "passing",
+    word: "Passing",
+    line: "all checks green",
+    pips: ["passed", "passed", "passed"],
+    who: "ada",
+    when: 1_700_000_000,
+    ref: "main",
+    commit: "abcdef1234567",
+    released: null,
+    draft: null,
+    v: "1",
+  };
+  const publishedReusable: ShipPipelineRow = { ...baseRow, key: "acme/web:.kiln/shared.yaml", kind: "reusable", name: "Shared", path: ".kiln/shared.yaml" };
+  const draftReusable: ShipPipelineRow = {
+    ...publishedReusable,
+    key: "acme/web:.kiln/shared.yaml:draft-1",
+    draft: { id: "draft-1", state: "unpublished", author: "ada", change: null },
+  };
+  const actionRow: ShipPipelineRow = { ...baseRow, key: "acme/web:actions/build/action.yml", kind: "composite", name: "Build action", path: "actions/build/action.yml" };
+
+  assert.equal(isPipelineRunnable(baseRow), true, "published workflow is directly runnable");
+  assert.equal(isPipelineRunnable(publishedReusable), false, "published reusable workflow must not be directly runnable (W29-R14)");
+  assert.equal(isPipelineRunnable(draftReusable), true, "draft reusable workflow is directly runnable");
+  assert.equal(isPipelineRunnable(actionRow), false, "composite action is not directly runnable");
+
+  const noop = () => {};
+  const wfHtml = renderToStaticMarkup(React.createElement(PipelineRow, { repo, row: baseRow, open: false, landed: false, running: false, onRun: noop, onOpen: noop }));
+  assert.ok(wfHtml.includes('aria-label="Run workflow CI"') && wfHtml.includes(">Run<"), wfHtml);
+  assert.ok(wfHtml.includes('<span class="ship-acts">'), wfHtml);
+
+  const reusableHtml = renderToStaticMarkup(React.createElement(PipelineRow, { repo, row: publishedReusable, open: false, landed: false, running: false, onRun: noop, onOpen: noop }));
+  assert.ok(!reusableHtml.includes("Run workflow"), reusableHtml);
+  assert.ok(reusableHtml.includes('<span class="ship-acts" aria-hidden="true">'), reusableHtml);
+
+  const draftReusableHtml = renderToStaticMarkup(React.createElement(PipelineRow, { repo, row: draftReusable, open: false, landed: false, running: false, onRun: noop, onOpen: noop }));
+  assert.ok(draftReusableHtml.includes('aria-label="Run workflow Shared"') && draftReusableHtml.includes(">Run<"), draftReusableHtml);
+  assert.ok(draftReusableHtml.includes('<span class="ship-acts">'), draftReusableHtml);
+
+  // P1 regression guard: ship.css must explicitly override `.dp-row .ship-acts { visibility: hidden; }` for `.ppl-row`.
+  const shipCss = readFileSync(join(import.meta.dirname, "../src/views/ship/ship.css"), "utf8");
+  const dpIdx = shipCss.indexOf(".dp-row .ship-acts");
+  const pplVisibleMatch = /\.ppl-row\s+\.ship-acts\s*\{[^}]*visibility:\s*visible\s*;/m.exec(shipCss);
+  const pplHiddenMatch = /\.ppl-row\s+\.ship-acts\[aria-hidden="true"\]\s*\{[^}]*visibility:\s*hidden\s*;/m.exec(shipCss);
+  assert.ok(dpIdx >= 0 && pplVisibleMatch && pplVisibleMatch.index > dpIdx, "ship.css must set .ppl-row .ship-acts { visibility: visible; } after .dp-row .ship-acts");
+  assert.ok(pplHiddenMatch && pplHiddenMatch.index > pplVisibleMatch.index, 'ship.css must hide .ppl-row .ship-acts[aria-hidden="true"]');
 });
 
 /* ---------------------------- Bugbash #9: Explicit run_draft Propagation ---------------------------- */

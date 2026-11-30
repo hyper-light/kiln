@@ -907,6 +907,13 @@
 .dp-row .ship-acts {
   visibility: hidden;
 }
+/* Pipelines rows expose a direct Run workflow button; empty placeholders stay hidden. */
+.ppl-row .ship-acts {
+  visibility: visible;
+}
+.ppl-row .ship-acts[aria-hidden="true"] {
+  visibility: hidden;
+}
 .dp-open {
   padding: 6px 4px 14px 16px;
 }

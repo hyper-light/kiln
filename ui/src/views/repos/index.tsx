@@ -175,23 +175,32 @@ function ReposBody() {
   // 1-click registration (+ optional Initialize CI) for discovered local repos (Bugbash #4).
   const [registerLocal, registering] = useActions(async (_: string, entry: Entry, initAfter: boolean) => {
     setNotice(null);
+    let added: Repo;
     try {
-      const spec = inferredRepoSpec(entry);
-      const added = await api.addRepo(spec);
-      repos.setData((l) => [...l.filter((x) => x.id !== added.id), added]);
-      places.reload();
-      if (initAfter) {
+      added = await api.addRepo(inferredRepoSpec(entry));
+    } catch (err) {
+      setNotice({ tone: "fail", text: `Could not register ${entry.name}: ${errorMessage(err)}` });
+      return;
+    }
+    const freshPlaces = await api.places().catch(() => null);
+    repos.setData((l) => [...l.filter((x) => x.id !== added.id), added]);
+    if (freshPlaces) places.setData(() => freshPlaces);
+    else places.reload();
+    invalidate("repos/");
+    const nextKey = freshPlaces?.repos.find((x) => x.built === added.id)?.key ?? `built:${added.id}`;
+    if (initAfter) {
+      try {
         const res = await ci.initRepo(added.name, { branch: added.branches[0] });
         invalidate(`ci-workflows/${added.name}`);
         invalidate("ship/pipelines");
         setNotice({ tone: "ok", text: `Registered ${added.name} and initialized CI (${res.path}).` });
-      } else {
-        setNotice({ tone: "ok", text: `Registered ${added.name} for CI.` });
+      } catch (err) {
+        setNotice({ tone: "fail", text: `Registered ${added.name} for CI, but Initialize CI failed: ${errorMessage(err)}` });
       }
-      setOpen({ key: entry.key, what: "details" });
-    } catch (err) {
-      setNotice({ tone: "fail", text: `Could not register ${entry.name}: ${errorMessage(err)}` });
+    } else {
+      setNotice({ tone: "ok", text: `Registered ${added.name} for CI.` });
     }
+    setOpen({ key: nextKey, what: "details" });
   });
 
   const started = (tasks: PlaceTask[], e: Entry) => {
@@ -230,6 +239,7 @@ function ReposBody() {
         <AddRepoForm
           onAdded={(r) => {
             repos.setData((l) => [...l, r]);
+            invalidate("repos/");
             set({ add: null });
             setNotice({ tone: "ok", text: `${r.name} added; its first poll is on its way.` });
             places.reload();
@@ -318,12 +328,12 @@ function ReposBody() {
                   machines={machines}
                   open={open?.key === e.key ? open.what : null}
                   polling={e.built ? polling(e.built.id) : false}
-                  registering={registering(e.key)}
+                  registering={registering(`${e.key}:false`) || registering(`${e.key}:true`)}
                   onToggle={(what) => toggle(e.key, what)}
                   onPoll={() => {
                     if (e.built) poll(e.built.id, e.built);
                   }}
-                  onRegister={() => registerLocal(e.key, e, false)}
+                  onRegister={() => registerLocal(`${e.key}:false`, e, false)}
                 >
                   {open?.key === e.key && (
                     <Details
@@ -331,14 +341,15 @@ function ReposBody() {
                       machines={machines}
                       machineNames={machineNames}
                       panel={open.what}
-                      registering={registering(e.key)}
-                      onRegister={(initAfter) => registerLocal(e.key, e, initAfter)}
+                      registering={(initAfter) => registering(`${e.key}:${initAfter}`)}
+                      onRegister={(initAfter) => registerLocal(`${e.key}:${initAfter}`, e, initAfter)}
                       onPanel={(what) => setOpen({ key: e.key, what })}
                       onClose={() => setOpen(null)}
                       onStarted={(t) => started(t, e)}
                       onNotice={setNotice}
                       onDeleted={() => {
                         repos.setData((l) => l.filter((x) => x.id !== e.built?.id));
+                        invalidate("repos/");
                         setOpen(null);
                         setNotice({ tone: "ok", text: `${e.name} deleted.` });
                         places.reload();
@@ -615,7 +626,7 @@ function Details({
   machines: Map<string, PlaceMachine>;
   machineNames: string[];
   panel: Panel["what"];
-  registering: boolean;
+  registering: (initAfter: boolean) => boolean;
   onRegister: (initAfter: boolean) => void;
   onPanel: (what: Panel["what"]) => void;
   onClose: () => void;
@@ -651,10 +662,10 @@ function Details({
             </>
           ) : (
             <>
-              <Button size="xs" variant="primary" pending={registering} onClick={() => onRegister(true)}>
+              <Button size="xs" variant="primary" pending={registering(true)} disabled={registering(false)} onClick={() => onRegister(true)}>
                 <Plus /> Register &amp; Initialize CI
               </Button>
-              <Button size="xs" variant="secondary" pending={registering} onClick={() => onRegister(false)}>
+              <Button size="xs" variant="secondary" pending={registering(false)} disabled={registering(true)} onClick={() => onRegister(false)}>
                 <Plus /> Register for CI
               </Button>
             </>

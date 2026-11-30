@@ -2,37 +2,45 @@
 import * as React from "react";
 import { Link, useNavigate } from "@/lib/router";
 import { Play } from "lucide-react";
-import { ci, type CiInitResult } from "@/api/ci";
+import { ci, resolveDispatchRef, type CiInitResult, type CiWorkflowFile } from "@/api/ci";
 import { api } from "@/api/client";
 import type { NewRepo, Repo } from "@/api/types";
 import { Button } from "@/components/ui/button";
-import { Loadable } from "@/components/ui/loading";
 import { Confirm, ErrorState, SelectField, TextField } from "@/components/ui/misc";
 import { useAction } from "@/lib/action";
 import { errorMessage } from "@/lib/hooks";
-import { invalidate, useSuspenseResource } from "@/lib/resource";
+import { invalidate, useResourceData } from "@/lib/resource";
 import { folderName, type Entry } from "./model";
 
 export type Notice = { tone: "ok" | "fail"; text: string } | null;
 
+const validPair = (s: string): boolean => {
+  if (!/^[\w.-]+\/[\w.-]+$/.test(s)) return false;
+  const [owner, repo] = s.split("/");
+  return Boolean(owner && repo && owner !== "." && owner !== ".." && repo !== "." && repo !== "..");
+};
+
 /** Derive a valid `POST /api/repos` payload for 1-click registration of a discovered local repository (Bugbash #4). */
 export function inferredRepoSpec(entry: Entry): NewRepo {
-  const pair = /^[\w.-]+\/[\w.-]+$/;
   let name = entry.name.trim();
-  if (!pair.test(name) && entry.origin) {
-    const clean = entry.origin.trim().replace(/\.git$/, "");
+  if (!validPair(name) && entry.origin) {
+    const clean = entry.origin
+      .trim()
+      .replace(/\/+$/, "")
+      .replace(/\.git$/, "")
+      .replace(/\/+$/, "");
     const m = /(?:[:/])([\w.-]+\/[\w.-]+)$/.exec(clean);
-    if (m?.[1] && pair.test(m[1])) name = m[1];
+    if (m?.[1] && validPair(m[1])) name = m[1];
   }
-  if (!pair.test(name)) {
-    const slug =
-      folderName(entry.name)
-        .replace(/[^\w.-]+/g, "-")
-        .replace(/^-+|-+$/g, "") || "repo";
+  if (!validPair(name)) {
+    const rawSlug = folderName(entry.name)
+      .replace(/[^\w.-]+/g, "-")
+      .replace(/^-+|-+$/g, "");
+    const slug = rawSlug && rawSlug !== "." && rawSlug !== ".." ? rawSlug : "repo";
     name = `local/${slug}`;
   }
-  const branch = entry.places.find((p) => p.git?.branch)?.git?.branch?.trim() || "main";
-  const cloneUrl = entry.origin?.trim() || entry.places[0]?.path?.trim() || undefined;
+  const branch = entry.places.find((p) => p.git?.branch?.trim())?.git?.branch?.trim() || "main";
+  const cloneUrl = entry.origin?.trim() || entry.places.find((p) => p.path.trim())?.path.trim() || undefined;
   return { name, clone_url: cloneUrl, branches: [branch] };
 }
 
@@ -99,9 +107,11 @@ export function RunForm({ repo, onCancel, onNotice, onInit }: { repo: Repo; onCa
   const concrete = repo.branches.filter((b) => !b.includes("*"));
   const [branch, setBranch] = React.useState(concrete[0] ?? "");
   const [custom, setCustom] = React.useState("");
+  const [committedCustom, setCommittedCustom] = React.useState("");
   const [workflow, setWorkflow] = React.useState("");
   const [err, setErr] = React.useState<string | null>(null);
   const activeBranch = (branch === "__custom" ? custom : branch).trim();
+  const committedBranch = (branch === "__custom" ? committedCustom : branch).trim();
 
   // It waits for its run, to open it (W21-R15): one refused says why here, with what was picked still in place.
   const [start, starting] = useAction(
@@ -109,14 +119,15 @@ export function RunForm({ repo, onCancel, onNotice, onInit }: { repo: Repo; onCa
       setErr(null);
       const wf = workflow.trim();
       if (wf) {
-        const res = (await ci.dispatch(repo.name, { workflow: wf, ref: activeBranch || undefined })) as { id?: string; run?: string } | null | undefined;
+        const dispatchRef = resolveDispatchRef(activeBranch, repo.branches);
+        const res = (await ci.dispatch(repo.name, { workflow: wf, ref: dispatchRef })) as { id?: string; run?: string } | null | undefined;
         const runId = res?.run ?? res?.id;
         invalidate("ship/");
         invalidate("runs/");
         if (runId) {
           await navigate(`/runs/${encodeURIComponent(runId)}`);
         } else {
-          onNotice({ tone: "ok", text: `Dispatched ${wf} on ${repo.name}${activeBranch ? ` (${activeBranch})` : ""}.` });
+          onNotice({ tone: "ok", text: `Dispatched ${wf} on ${repo.name} (${dispatchRef}).` });
           onCancel();
         }
         return;
@@ -127,13 +138,14 @@ export function RunForm({ repo, onCancel, onNotice, onInit }: { repo: Repo; onCa
         onNotice({ tone: "ok", text: `Nothing to run: no workflow of ${repo.name} matched that branch. Initialize CI to scaffold .kiln/ci.yaml.` });
         onCancel();
       } else {
-        await navigate(`/runs/${first.id}`);
+        await navigate(`/runs/${encodeURIComponent(first.id)}`);
       }
     },
     (e) => setErr(errorMessage(e)),
   );
   const submit = (e: React.FormEvent) => {
     e.preventDefault();
+    if (branch === "__custom") setCommittedCustom(custom.trim());
     start();
   };
 
@@ -147,11 +159,11 @@ export function RunForm({ repo, onCancel, onNotice, onInit }: { repo: Repo; onCa
           onChange={setBranch}
           options={[...(concrete.length ? [] : [{ value: "", label: "Default branch" }]), ...concrete.map((b) => ({ value: b, label: b })), { value: "__custom", label: "Other branch…" }]}
         />
-        <Loadable label="workflows" fallback={<TextField label="Workflow (optional)" placeholder=".kiln/ci.yaml" value={workflow} onChange={(e) => setWorkflow(e.target.value)} />}>
-          <RepoWorkflowPicker repo={repo.name} gitRef={activeBranch} value={workflow} onChange={setWorkflow} onInit={onInit} />
-        </Loadable>
+        <RepoWorkflowPicker repo={repo.name} gitRef={committedBranch} value={workflow} onChange={setWorkflow} onInit={onInit} />
       </div>
-      {branch === "__custom" && <TextField label="Branch name" value={custom} onChange={(e) => setCustom(e.target.value)} placeholder="feature/xyz" autoFocus />}
+      {branch === "__custom" && (
+        <TextField label="Branch name" value={custom} onChange={(e) => setCustom(e.target.value)} onBlur={() => setCommittedCustom(custom.trim())} placeholder="feature/xyz" autoFocus />
+      )}
       {err && <ErrorState error={err} compact />}
       <div className="flex flex-wrap gap-2">
         <Button type="submit" size="sm" disabled={branch === "__custom" && !custom.trim()} pending={starting}>
@@ -171,7 +183,13 @@ export function RunForm({ repo, onCancel, onNotice, onInit }: { repo: Repo; onCa
 }
 
 function RepoWorkflowPicker({ repo, gitRef, value, onChange, onInit }: { repo: string; gitRef: string; value: string; onChange: (v: string) => void; onInit?: () => void }) {
-  const list = useSuspenseResource(`ci-workflows/${repo}/${gitRef}`, (s) => ci.workflows(repo, gitRef, s).catch(() => ({ ref: gitRef, sha: "", workflows: [] }))).data.workflows;
+  const data = useResourceData({
+    key: `ci-workflows/${repo}/${gitRef}`,
+    fetch: (s) => ci.workflows(repo, gitRef, s).catch(() => ({ ref: gitRef, sha: "", workflows: [] })),
+  });
+  const [prev, setPrev] = React.useState<{ repo: string; list: CiWorkflowFile[] }>({ repo, list: [] });
+  if (data && (prev.repo !== repo || prev.list !== data.workflows)) setPrev({ repo, list: data.workflows });
+  const list = data ? data.workflows : prev.repo === repo ? prev.list : [];
   if (list.length === 0) {
     return (
       <div className="flex flex-col justify-end gap-1.5">

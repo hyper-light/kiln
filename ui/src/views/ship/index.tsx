@@ -21,7 +21,8 @@ import { toast } from "@/components/ui/toast";
 import { useAction, useActions } from "@/lib/action";
 import { errorMessage } from "@/lib/hooks";
 import { Link, useNavigate, useSearchParams } from "@/lib/router";
-import { invalidate, useSuspenseResource } from "@/lib/resource";
+import { invalidate, useResourceData, useSuspenseResource } from "@/lib/resource";
+import type { CiWorkflowFile } from "@/api/ci";
 import { browserSigns } from "@/lib/signing";
 import { warm } from "@/lib/data";
 import { RelTime } from "../shared";
@@ -108,10 +109,11 @@ export default function ShipPage() {
 /** Inline Run workflow & Initialize CI panel on `/ship` (Bugbash #4); lazily imports CI client only when opened. */
 function ShipCiPanel({ mode, onMode, onClose }: { mode: ShipCiMode; onMode: (m: ShipCiMode) => void; onClose: () => void }) {
   const navigate = useNavigate();
-  const repos = useSuspenseResource("repos/", (s) => import("@/api/client").then((m) => m.api.repos(s))).data;
+  const repos = useSuspenseResource("repos", (s) => import("@/api/client").then((m) => m.api.repos(s)), { pollMs: 30_000 }).data;
   const [repo, setRepo] = React.useState(repos[0]?.name ?? "");
   const chosenRepo = repo || repos[0]?.name || "";
   const [gitRef, setGitRef] = React.useState("");
+  const [committedRef, setCommittedRef] = React.useState("");
   const [workflow, setWorkflow] = React.useState("");
   const [note, setNote] = React.useState<{ tone?: "error"; text: string; link?: { to: string; label: string } } | null>(null);
 
@@ -119,7 +121,8 @@ function ShipCiPanel({ mode, onMode, onClose }: { mode: ShipCiMode; onMode: (m: 
     async () => {
       if (!chosenRepo) return;
       setNote(null);
-      const { ci } = await import("@/api/ci");
+      const { ci, resolveDispatchRef } = await import("@/api/ci");
+      const repoObj = repos.find((r) => r.name === chosenRepo);
       if (mode === "init") {
         const res = await ci.initRepo(chosenRepo, { branch: gitRef.trim() || undefined });
         const roots = res.roots.map((r) => r.ecosystem).join(", ");
@@ -135,7 +138,6 @@ function ShipCiPanel({ mode, onMode, onClose }: { mode: ShipCiMode; onMode: (m: 
       }
       const wf = workflow.trim();
       if (!wf) {
-        const repoObj = repos.find((r) => r.name === chosenRepo);
         if (!repoObj) return;
         const { api } = await import("@/api/client");
         const runs = await api.triggerRepo(repoObj.id, { branch: gitRef.trim() || undefined });
@@ -149,7 +151,8 @@ function ShipCiPanel({ mode, onMode, onClose }: { mode: ShipCiMode; onMode: (m: 
         setNote({ text: `No workflow of ${chosenRepo} matched that branch. Initialize CI to scaffold .kiln/ci.yaml.` });
         return;
       }
-      const res = (await ci.dispatch(chosenRepo, { workflow: wf, ref: gitRef.trim() || undefined })) as { id?: string; run?: string } | null | undefined;
+      const dispatchRef = resolveDispatchRef(gitRef, repoObj?.branches);
+      const res = (await ci.dispatch(chosenRepo, { workflow: wf, ref: dispatchRef })) as { id?: string; run?: string } | null | undefined;
       invalidate("ship/");
       invalidate("runs/");
       const runId = res?.run ?? res?.id;
@@ -157,7 +160,7 @@ function ShipCiPanel({ mode, onMode, onClose }: { mode: ShipCiMode; onMode: (m: 
       if (runId) {
         await navigate(`/runs/${encodeURIComponent(runId)}`);
       } else {
-        setNote({ text: `Dispatched ${wf} on ${chosenRepo}${gitRef.trim() ? ` (${gitRef.trim()})` : ""}.`, link: { to: "/ship/pipelines", label: "Open Pipelines" } });
+        setNote({ text: `Dispatched ${wf} on ${chosenRepo} (${dispatchRef}).`, link: { to: "/ship/pipelines", label: "Open Pipelines" } });
       }
     },
     (e) => setNote({ tone: "error", text: errorMessage(e) }),
@@ -185,6 +188,7 @@ function ShipCiPanel({ mode, onMode, onClose }: { mode: ShipCiMode; onMode: (m: 
       className="mb-5 space-y-3 rounded-md border border-white/10 bg-[#0b0c0e] p-4"
       onSubmit={(e) => {
         e.preventDefault();
+        setCommittedRef(gitRef.trim());
         submit();
       }}
     >
@@ -210,15 +214,11 @@ function ShipCiPanel({ mode, onMode, onClose }: { mode: ShipCiMode; onMode: (m: 
           }}
           options={repos.map((r) => ({ value: r.name, label: r.name }))}
         />
-        <TextField label="Branch or ref (optional)" value={gitRef} onChange={(e) => setGitRef(e.target.value)} placeholder="default branch" />
-        {mode === "run" && chosenRepo && (
-          <Loadable label="workflows" fallback={<TextField label="Workflow (optional)" value={workflow} onChange={(e) => setWorkflow(e.target.value)} placeholder=".kiln/ci.yaml" />}>
-            <ShipWorkflowField repo={chosenRepo} gitRef={gitRef.trim()} value={workflow} onChange={setWorkflow} />
-          </Loadable>
-        )}
+        <TextField label="Branch or ref (optional)" value={gitRef} onChange={(e) => setGitRef(e.target.value)} onBlur={() => setCommittedRef(gitRef.trim())} placeholder="default branch" />
+        {mode === "run" && chosenRepo && <ShipWorkflowField repo={chosenRepo} gitRef={committedRef} value={workflow} onChange={setWorkflow} />}
       </div>
       {note && (
-        <p role="status" className={`font-mono text-[12px] ${note.tone === "error" ? "text-[#d1aaad]" : "text-[#b8d9d2]"}`}>
+        <p role={note.tone === "error" ? "alert" : "status"} className={`font-mono text-[12px] ${note.tone === "error" ? "text-[#d1aaad]" : "text-[#b8d9d2]"}`}>
           {note.text}{" "}
           {note.link && (
             <Link to={note.link.to} className="text-link">
@@ -237,8 +237,13 @@ function ShipCiPanel({ mode, onMode, onClose }: { mode: ShipCiMode; onMode: (m: 
 }
 
 function ShipWorkflowField({ repo, gitRef, value, onChange }: { repo: string; gitRef: string; value: string; onChange: (v: string) => void }) {
-  const list = useSuspenseResource(`ci-workflows/${repo}/${gitRef}`, (s) => import("@/api/ci").then((m) => m.ci.workflows(repo, gitRef, s).catch(() => ({ ref: gitRef, sha: "", workflows: [] })))).data
-    .workflows;
+  const data = useResourceData({
+    key: `ci-workflows/${repo}/${gitRef}`,
+    fetch: (s) => import("@/api/ci").then((m) => m.ci.workflows(repo, gitRef, s).catch(() => ({ ref: gitRef, sha: "", workflows: [] }))),
+  });
+  const [prev, setPrev] = React.useState<{ repo: string; list: CiWorkflowFile[] }>({ repo, list: [] });
+  if (data && (prev.repo !== repo || prev.list !== data.workflows)) setPrev({ repo, list: data.workflows });
+  const list = data ? data.workflows : prev.repo === repo ? prev.list : [];
   if (list.length === 0) {
     return <TextField label="Workflow (optional)" value={value} onChange={(e) => onChange(e.target.value)} placeholder=".kiln/ci.yaml" />;
   }
