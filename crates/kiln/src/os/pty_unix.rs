@@ -25,8 +25,9 @@ impl AsRawFd for RawNumber {
 /// The I/O side of a PTY session: an owned, non-blocking duplicate of the master.
 pub struct PtyIo {
     fd: Arc<OwnedFd>,
-    /// Stops reading its output (the session went to another process).
-    stop: (crate::memory::queue::Sender<()>, crate::memory::queue::Receiver<()>),
+    /// Cancels both reader and writer tasks cleanly so readiness registrations deregister before
+    /// the master descriptor is closed.
+    stop: Arc<crate::rt::Shutdown>,
 }
 
 impl PtyIo {
@@ -38,18 +39,18 @@ impl PtyIo {
         let file = dup.as_file().map_err(|e| anyhow::anyhow!("PTY master as file: {e}"))?;
         let fd = OwnedFd::from(file);
         nonblocking(&fd).context("non-blocking PTY master")?;
-        Ok(Self { fd: Arc::new(fd), stop: stopper() })
+        Ok(Self { fd: Arc::new(fd), stop: Arc::new(crate::rt::Shutdown::new()) })
     }
 
     /// What it takes to hand this session to a re-executed kiln: the master and the shell's pid.
     pub fn handle(&self, pid: u32) -> Handle {
-        Handle { fd: Arc::clone(&self.fd), pid, stop: self.stop.0.clone() }
+        Handle { fd: Arc::clone(&self.fd), pid, stop: Arc::clone(&self.stop) }
     }
 
     /// Pump PTY output (then the exit status) into `out`, and `input` into the PTY.
     #[allow(clippy::disallowed_methods)] // (e) waits a picked while for the pty's first output
     pub fn start(self, mut child: Box<dyn Child + Send + Sync>, out: crate::memory::queue::Sender<PtyOut>, input: crate::memory::queue::Receiver<Vec<u8>>) {
-        pump(&self.fd, &out, input, self.stop.1.clone());
+        pump(&self.fd, &out, input, Arc::clone(&self.stop));
         // The exit status, after the last output has had a moment to drain.
         let pid = child.process_id();
         crate::rt::spawn(async move {
@@ -61,12 +62,6 @@ impl PtyIo {
             let _ = out.send(PtyOut::Exit(code)).await;
         });
     }
-}
-
-/// What stops a session's reader (one word, as the channel it was held), with no lock (goal 5, plan
-/// 01a1a59c2aae): its reader waits on it beside each read.
-fn stopper() -> (crate::memory::queue::Sender<()>, crate::memory::queue::Receiver<()>) {
-    crate::memory::queue::places::<()>(&crate::memory::owners::CHANNELS, 1)
 }
 
 /// The code a program exited with; None when a signal ended it, as for an adopted session.
@@ -81,50 +76,75 @@ fn exit_code(pid: u32, st: &portable_pty::ExitStatus) -> Option<i32> {
 }
 
 /// PTY → `out` (until EOF/EIO: the shell exited or the master closed, or `stop`: the session went
-/// to another process, which reads on) and `input` → PTY.
-fn pump(fd: &Arc<OwnedFd>, out: &crate::memory::queue::Sender<PtyOut>, input: crate::memory::queue::Receiver<Vec<u8>>, stop: crate::memory::queue::Receiver<()>) {
-    {
-        let fd = Arc::clone(fd);
-        let out = out.clone();
-        crate::rt::spawn(async move {
-            use futures::FutureExt as _;
-            let mut buf = vec![0u8; 32 * 1024];
-            loop {
-                let read = futures::select_biased! {
-                    _ = stop.recv().fuse() => return,
-                    r = read_chunk(&fd, &mut buf).fuse() => r,
-                };
-                let Ok(Some(n)) = read else { return };
-                if out.send(PtyOut::Data(buf.get(..n).map(<[u8]>::to_vec).unwrap_or_default())).await.is_err() {
-                    return;
+/// to another process or closed) and `input` → PTY. Both run concurrently inside one task on one
+/// shard sharing `fd` by reference, guaranteeing all kqueue/epoll readiness registrations drop and
+/// deregister strictly before the final `Arc<OwnedFd>` closes the descriptor (preventing FD-reuse
+/// races on macOS/Linux).
+fn pump(fd: &Arc<OwnedFd>, out: &crate::memory::queue::Sender<PtyOut>, input: crate::memory::queue::Receiver<Vec<u8>>, stop: Arc<crate::rt::Shutdown>) {
+    let fd = Arc::clone(fd);
+    let out = out.clone();
+    crate::rt::spawn(async move {
+        use futures::FutureExt as _;
+        {
+            let fd_ref = &*fd;
+            let stop_r = Arc::clone(&stop);
+            let stop_w = Arc::clone(&stop);
+            let reader = async move {
+                let mut buf = vec![0u8; 32 * 1024];
+                loop {
+                    let read = futures::select_biased! {
+                        () = stop_r.cancelled().fuse() => break,
+                        r = read_chunk(fd_ref, &mut buf).fuse() => r,
+                    };
+                    let Ok(Some(n)) = read else { break };
+                    if out.send(PtyOut::Data(buf.get(..n).map(<[u8]>::to_vec).unwrap_or_default())).await.is_err() {
+                        break;
+                    }
                 }
-            }
-        });
-    }
-    {
-        let fd = Arc::clone(fd);
-        crate::rt::spawn(async move {
-            while let Ok(data) = input.recv().await {
-                if write_all(&fd, &data).await.is_err() {
-                    break;
+            };
+            let writer = async move {
+                loop {
+                    let next = futures::select_biased! {
+                        () = stop_w.cancelled().fuse() => break,
+                        m = input.recv().fuse() => m,
+                    };
+                    let Ok(data) = next else { break };
+                    let written = futures::select_biased! {
+                        () = stop_w.cancelled().fuse() => break,
+                        r = write_all(fd_ref, &data).fuse() => r,
+                    };
+                    if written.is_err() {
+                        break;
+                    }
                 }
-            }
-        });
-    }
+            };
+            futures::join!(reader, writer);
+        }
+        // Reader and writer futures (and their readiness waits) have dropped and deregistered.
+        drop(fd);
+    });
 }
 
 /// A session's master and shell pid: enough to resize it, end it, or hand it across an exec.
 pub struct Handle {
     fd: Arc<OwnedFd>,
     pid: u32,
-    stop: crate::memory::queue::Sender<()>,
+    stop: Arc<crate::rt::Shutdown>,
+}
+
+impl Drop for Handle {
+    fn drop(&mut self) {
+        // Cancel reader/writer readiness waits before this handle drops its clone of `fd`; the
+        // pump task holds the final `Arc<OwnedFd>` until both deregister and exit.
+        self.stop.cancel();
+    }
 }
 
 impl Handle {
     /// Let the session go to another process (a blue/green upgrade): nothing more is read from it
     /// here, and a copy of its master is returned for that process.
     pub fn hand_off(&self) -> std::io::Result<OwnedFd> {
-        let _ = self.stop.try_send(());
+        self.stop.cancel();
         rustix::io::fcntl_dupfd_cloexec(&*self.fd, 3).map_err(std::io::Error::from)
     }
 
@@ -168,8 +188,8 @@ pub fn adopt(fd: OwnedFd, pid: u32, foreign: bool, out: crate::memory::queue::Se
     // Nothing this process starts (a job, another shell) may inherit this terminal.
     let _ = crate::os::close_on_exec(&fd);
     let fd = Arc::new(fd);
-    let stop = stopper();
-    pump(&fd, &out, input, stop.1.clone());
+    let stop = Arc::new(crate::rt::Shutdown::new());
+    pump(&fd, &out, input, Arc::clone(&stop));
     crate::rt::spawn(async move {
         let code = if foreign {
             crate::os::proc::wait_foreign_exit(pid).await;
@@ -187,7 +207,7 @@ pub fn adopt(fd: OwnedFd, pid: u32, foreign: bool, out: crate::memory::queue::Se
         crate::rt::sleep(Duration::from_millis(50)).await;
         let _ = out.send(PtyOut::Exit(code)).await;
     });
-    Handle { fd, pid, stop: stop.0 }
+    Handle { fd, pid, stop }
 }
 
 /// Close a PTY master (quick on Unix).

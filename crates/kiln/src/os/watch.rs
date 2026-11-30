@@ -111,10 +111,21 @@ impl Watched {
     }
 
     /// [`Watched::covers`], its folders as `dirs` name them (the OS's own paths, links resolved).
+    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
     pub(crate) fn covers_from(&self, dirs: &[PathBuf], path: &Path) -> bool {
+        self.covers_from_event(dirs, path, true)
+    }
+
+    /// [`Watched::covers_from`], distinguishing structural root events (`ItemCreated`/`ItemRemoved`/
+    /// `ItemRenamed`) from non-structural root modifications (`ItemModified`). When `self.names` is
+    /// non-empty, a non-structural `ItemModified` on the watched directory root itself must NOT
+    /// bypass the filename filter (prevents macOS FSEvents idle wake storms on busy directories).
+    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+    pub(crate) fn covers_from_event(&self, dirs: &[PathBuf], path: &Path, root_structural: bool) -> bool {
         dirs.iter().any(|d| match below(d, path) {
             // The folder itself (made, moved or gone): its waiter looks again.
-            Some(0) => true,
+            // Ignore non-structural root modifications (`ItemModified`) when filtering by names.
+            Some(0) => root_structural || self.names.is_empty(),
             Some(n) => self.depth.reaches(n.saturating_sub(1)) && self.keeps(path),
             None => false,
         })
@@ -387,5 +398,30 @@ mod tests {
         let answered = crate::rt::block_on(async { Ok(exited(&[0]).now_or_never()) })?;
         anyhow::ensure!(answered == Some(Err(vec![Unwatched { pid: 0, why: Unwatchable::NotAPid }])), "not refused at once by kind: {answered:?}");
         Ok(())
+    }
+
+    /// Regression (macOS FSEvents idle wake storm): a non-structural `ItemModified` on a watched
+    /// directory root (`/var/run`) must NOT bypass a non-empty `names` filter (`docker.sock`,
+    /// `podman.sock`), while structural root events (`ItemCreated`/`ItemRemoved`/`ItemRenamed`)
+    /// and matching child files still wake the watcher, and empty `names` matches root edits.
+    #[test]
+    fn root_item_modified_does_not_bypass_name_filter() {
+        let root = PathBuf::from("/var/run");
+        let dirs = [root.clone()];
+
+        let named_watch = Watched::new(&[], false, &["docker.sock", "podman.sock"]);
+        assert!(
+            !named_watch.covers_from_event(&dirs, &root, false),
+            "root ItemModified must not bypass filename filter"
+        );
+        assert!(
+            named_watch.covers_from_event(&dirs, &root, true),
+            "structural root change (Created/Removed/Renamed) still wakes"
+        );
+        assert!(named_watch.covers_from_event(&dirs, &root.join("docker.sock"), false));
+        assert!(!named_watch.covers_from_event(&dirs, &root.join("syslog.sock"), false));
+
+        let unfiltered = Watched::new(&[], false, &[]);
+        assert!(unfiltered.covers_from_event(&dirs, &root, false), "empty names filter still watches root");
     }
 }

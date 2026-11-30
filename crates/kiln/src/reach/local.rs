@@ -158,10 +158,23 @@ pub fn socket() -> Option<&'static str> {
     SOCKET.get().map(String::as_str)
 }
 
-/// Where this process's reach socket lives: beside the harness socket, named alike.
+/// Where this process's reach socket lives: beside the harness socket, named alike (preserving the
+/// `<= 96` byte `sun_path` budget for both readable `reach-*` and compact `r-*` names).
 pub fn path(name: &str, home: &Path) -> PathBuf {
     let h = crate::harness::socket::path(name, home);
-    let file = h.file_name().map(|f| f.to_string_lossy().replacen("harness-", "reach-", 1)).unwrap_or_else(|| "reach.sock".into());
+    let file = h
+        .file_name()
+        .map(|f| {
+            let s = f.to_string_lossy();
+            if let Some(rest) = s.strip_prefix("harness-") {
+                format!("reach-{rest}")
+            } else if let Some(rest) = s.strip_prefix("h-") {
+                format!("r-{rest}")
+            } else {
+                format!("r-{s}")
+            }
+        })
+        .unwrap_or_else(|| "reach.sock".into());
     h.with_file_name(file)
 }
 
@@ -182,15 +195,17 @@ pub fn find_socket() -> anyhow::Result<PathBuf> {
     if let Some(p) = std::env::var_os("KILN_REACH_SOCK").map(PathBuf::from) {
         return Ok(p);
     }
-    let mut dirs = vec![std::env::temp_dir().join(format!("kiln-{}", crate::os::uid()))];
-    if let Some(r) = std::env::var_os("XDG_RUNTIME_DIR") {
-        dirs.insert(0, PathBuf::from(r).join("kiln"));
-    }
+    let dirs = crate::harness::socket::socket_dirs();
     let found: Vec<PathBuf> = dirs
         .iter()
         .filter_map(|d| std::fs::read_dir(d).ok())
         .flat_map(|rd| rd.flatten().map(|e| e.path()))
-        .filter(|p| p.file_name().is_some_and(|n| n.to_string_lossy().starts_with("reach-") && n.to_string_lossy().ends_with(".sock")))
+        .filter(|p| {
+            p.file_name().is_some_and(|n| {
+                let s = n.to_string_lossy();
+                (s.starts_with("reach-") || s.starts_with("r-")) && s.ends_with(".sock")
+            })
+        })
         .collect();
     let installed = crate::harness::socket::tag_of(&crate::config::default_data_dir().join("agent"));
     choose_socket(found, &installed)
@@ -204,7 +219,7 @@ pub fn find_socket() -> anyhow::Result<PathBuf> {
 /// a lab's.
 fn choose_socket(mut found: Vec<PathBuf>, installed: &str) -> anyhow::Result<PathBuf> {
     #[cfg(unix)]
-    found.retain(|p| crate::harness::socket::probe(p) != crate::harness::socket::Probe::Dead);
+    found.retain(|p| !matches!(crate::harness::socket::probe(p), crate::harness::socket::Probe::Dead | crate::harness::socket::Probe::TooLong { .. }));
     found.sort();
     if found.len() > 1 {
         let suffix = format!("-{installed}.sock");
@@ -929,7 +944,7 @@ pub fn serve(handle: Handle, me: String, path: PathBuf, take: bool, host: Option
                 // looked each second), served once it's gone. (c) a path and a process kiln has no
                 // word from, as `kiln spawn`'s socket's (crate::harness::socket::serve_with).
                 crate::rt::sleep_until(kept.due()).await;
-                kept.check();
+                kept.check_async().await;
                 continue;
             };
             let fd = listener.as_raw_fd();
@@ -953,7 +968,7 @@ pub fn serve(handle: Handle, me: String, path: PathBuf, take: bool, host: Option
                         tracing::debug!(error = %e, "reach socket's wait refused");
                         crate::rt::sleep_until(Instant::now() + Duration::from_millis(200)).await;
                     }
-                    kept.check();
+                    kept.check_async().await;
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
                 Err(e) => {
@@ -1292,6 +1307,28 @@ mod tests {
             assert!(!serving.contains(clock), "the socket's loop waits on a clock of its own: {clock}");
         }
         assert!(serving.contains("sleep_until(kept.due())"), "the socket's loop doesn't wait for its path's look");
+    }
+
+    #[test]
+    fn compact_r_socket_is_chosen_and_stays_within_96_bytes() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let installed_tag = "4b48ed43";
+        let installed = dir.path().join(format!("r-0123456789ab-{installed_tag}.sock"));
+        let other = dir.path().join("r-fedcba987654-0badf00d.sock");
+        let _l1 = std::os::unix::net::UnixListener::bind(&installed)?;
+        let _l2 = std::os::unix::net::UnixListener::bind(&other)?;
+        anyhow::ensure!(
+            choose_socket(vec![other, installed.clone()], installed_tag)? == installed,
+            "compact r-<hash>-<tag>.sock must preserve installed-runner preference"
+        );
+        let p = path("0123456789abcdef0123456789abcdef", dir.path());
+        anyhow::ensure!(
+            p.as_os_str().len() <= crate::harness::socket::MAX_SOCKET_PATH,
+            "reach socket path {} exceeded 96-byte budget ({} bytes)",
+            p.display(),
+            p.as_os_str().len()
+        );
+        Ok(())
     }
 }
 

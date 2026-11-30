@@ -331,6 +331,148 @@ fn peer_pid(_s: &std::os::unix::net::UnixStream) -> Option<u32> {
     None
 }
 
+/// Strict `sun_path` byte budget across Unix platforms (macOS `sockaddr_un.sun_path` is 104 bytes
+/// including NUL; keeping all kiln socket paths `<= 96` bytes leaves safe headroom and prevents
+/// `ENAMETOOLONG` even with long macOS `/var/folders/...` `TMPDIR`s).
+pub(crate) const MAX_SOCKET_PATH: usize = 96;
+/// Byte headroom reserved for per-process `-p<pid>` suffixes in [`own_path`].
+const OWN_SUFFIX_BUDGET: usize = 12;
+
+/// Compact deterministic filename (`{prefix}-{12hex}-{tag}.sock`, 28 bytes) when the readable
+/// socket name would exceed the `sun_path` budget. Preserves `-{tag}.sock` so installed-runner
+/// discovery (`reach::local::choose_socket`) keeps working seamlessly.
+fn compact_socket_file(prefix: &str, name: &str, tag: &str) -> String {
+    let hash = crate::util::sha256_hex(name.as_bytes());
+    format!("{prefix}-{}-{tag}.sock", hash.get(..12).unwrap_or("0"))
+}
+
+/// Compact an arbitrary overly long socket filename while preserving known prefixes (`h-`/`r-`),
+/// an 8-hex state-dir tag suffix when present, and `.sock`.
+fn compact_filename(file: &str) -> String {
+    let stem = file.strip_suffix(".sock").unwrap_or(file);
+    let prefix = if file.starts_with("reach-") || file.starts_with("r-") {
+        "r"
+    } else if file.starts_with("harness-") || file.starts_with("h-") {
+        "h"
+    } else {
+        "s"
+    };
+    let hash = crate::util::sha256_hex(file.as_bytes());
+    let h12 = hash.get(..12).unwrap_or("0");
+    if let Some((_, tail)) = stem.rsplit_once('-')
+        && tail.len() == 8
+        && tail.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        return format!("{prefix}-{h12}-{tail}.sock");
+    }
+    format!("{prefix}-{h12}.sock")
+}
+
+/// Ensures `/tmp/kiln-{uid}` exists as a private (`0o700`), `euid`-owned, non-symlink directory
+/// verified via `O_DIRECTORY | O_NOFOLLOW` + `fstat` before returning it as a short fallback dir
+/// when `temp_dir()` pushes socket paths past [`MAX_SOCKET_PATH`].
+#[cfg(unix)]
+fn verified_tmp_dir(uid: u32) -> Option<PathBuf> {
+    use std::os::unix::fs::DirBuilderExt as _;
+    let dir = PathBuf::from(format!("/tmp/kiln-{uid}"));
+    let mut builder = std::fs::DirBuilder::new();
+    builder.mode(0o700);
+    if let Err(e) = builder.create(&dir)
+        && e.kind() != std::io::ErrorKind::AlreadyExists
+    {
+        tracing::warn!(dir = %dir.display(), error = %e, "could not create fallback socket directory");
+        return None;
+    }
+    let flags = rustix::fs::OFlags::RDONLY | rustix::fs::OFlags::DIRECTORY | rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::CLOEXEC;
+    let Ok(fd) = rustix::fs::open(&dir, flags, rustix::fs::Mode::empty()) else {
+        tracing::warn!(dir = %dir.display(), "refusing fallback socket directory: not a real non-symlink directory");
+        return None;
+    };
+    let Ok(st) = rustix::fs::fstat(&fd) else {
+        tracing::warn!(dir = %dir.display(), "refusing fallback socket directory: fstat failed");
+        return None;
+    };
+    let euid = nix::unistd::geteuid().as_raw();
+    if st.st_uid != euid {
+        tracing::warn!(dir = %dir.display(), owner = st.st_uid, euid, "refusing fallback socket directory owned by another user");
+        return None;
+    }
+    if (st.st_mode & 0o077) != 0 {
+        if let Err(e) = rustix::fs::fchmod(&fd, rustix::fs::Mode::from_raw_mode(0o700)) {
+            tracing::warn!(dir = %dir.display(), error = %e, "refusing fallback socket directory with permissive mode");
+            return None;
+        }
+        let Ok(st2) = rustix::fs::fstat(&fd) else { return None };
+        if (st2.st_mode & 0o077) != 0 {
+            tracing::warn!(dir = %dir.display(), "refusing fallback socket directory: mode remained permissive");
+            return None;
+        }
+    }
+    Some(dir)
+}
+
+#[cfg(not(unix))]
+fn verified_tmp_dir(_uid: u32) -> Option<PathBuf> {
+    None
+}
+
+/// Candidate socket directories in search order (for discovery tools such as `reach::local::find_socket`).
+pub(crate) fn socket_dirs() -> Vec<PathBuf> {
+    let uid = crate::os::uid();
+    let mut dirs = Vec::new();
+    if let Some(r) = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from).filter(|d| d.is_dir()) {
+        dirs.push(r.join("kiln"));
+    }
+    let private = std::env::temp_dir().join(format!("kiln-{uid}"));
+    if !dirs.contains(&private) {
+        dirs.push(private);
+    }
+    #[cfg(unix)]
+    {
+        let fallback = PathBuf::from(format!("/tmp/kiln-{uid}"));
+        if !dirs.contains(&fallback) {
+            dirs.push(fallback);
+        }
+    }
+    dirs
+}
+
+/// Pure, testable path selector enforcing the strict [`MAX_SOCKET_PATH`] (`<= 96` byte) budget
+/// across `XDG_RUNTIME_DIR`, `temp_dir()/kiln-{uid}`, and the verified `/tmp/kiln-{uid}` fallback.
+pub(crate) fn runtime_path_in(file: &str, xdg_runtime: Option<&std::path::Path>, temp_dir: &std::path::Path, uid: u32, fallback_tmp: Option<&std::path::Path>) -> PathBuf {
+    let fits = |p: &PathBuf| p.as_os_str().len() <= MAX_SOCKET_PATH;
+    if let Some(p) = xdg_runtime.map(|d| d.join("kiln").join(file))
+        && fits(&p)
+    {
+        return p;
+    }
+    let private = temp_dir.join(format!("kiln-{uid}")).join(file);
+    if fits(&private) {
+        return private;
+    }
+    if let Some(p) = fallback_tmp.map(|d| d.join(file))
+        && fits(&p)
+    {
+        return p;
+    }
+    let short = compact_filename(file);
+    if let Some(p) = xdg_runtime.map(|d| d.join("kiln").join(&short))
+        && fits(&p)
+    {
+        return p;
+    }
+    let private_short = temp_dir.join(format!("kiln-{uid}")).join(&short);
+    if fits(&private_short) {
+        return private_short;
+    }
+    if let Some(p) = fallback_tmp.map(|d| d.join(&short))
+        && fits(&p)
+    {
+        return p;
+    }
+    private_short
+}
+
 /// Where this process's socket lives: the user's runtime directory (else a private one in /tmp),
 /// named after the agent so a server and runners on one machine do not collide. `home` is the
 /// runner's state directory: every runner process of a machine (an upgrade's new build beside
@@ -338,8 +480,41 @@ fn peer_pid(_s: &std::os::unix::net::UnixStream) -> Option<u32> {
 /// path a terminal was given goes on working after an upgrade. Another process given the same
 /// name and directory (a local server's own agent) never takes it from a live one ([`Kept`]).
 pub fn path(name: &str, home: &std::path::Path) -> PathBuf {
+    let xdg = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from).filter(|d| d.is_dir());
+    let tmp = std::env::temp_dir();
+    let uid = crate::os::uid();
+    path_in(name, home, xdg.as_deref(), &tmp, uid, || verified_tmp_dir(uid))
+}
+
+pub(crate) fn path_in(name: &str, home: &std::path::Path, xdg: Option<&std::path::Path>, temp_dir: &std::path::Path, uid: u32, fallback_tmp: impl FnOnce() -> Option<PathBuf>) -> PathBuf {
+    let tag = tag_of(home);
     let safe: String = name.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' }).take(32).collect();
-    runtime_path(&format!("harness-{safe}-{}.sock", tag_of(home)))
+    let readable = format!("harness-{safe}-{tag}.sock");
+    let preferred_budget = MAX_SOCKET_PATH.saturating_sub(OWN_SUFFIX_BUDGET);
+    // Keep readable names when they fit comfortably (leaving room for `-p<pid>` too); otherwise
+    // hash to a compact 28-byte `h-{12hex}-{tag}.sock` name and fall back to verified `/tmp/kiln-{uid}`
+    // if `temp_dir()` is still too long (e.g. macOS `/var/folders/...`).
+    if let Some(p) = xdg.map(|d| d.join("kiln").join(&readable))
+        && p.as_os_str().len() <= preferred_budget
+    {
+        return p;
+    }
+    let private_readable = temp_dir.join(format!("kiln-{uid}")).join(&readable);
+    if private_readable.as_os_str().len() <= preferred_budget {
+        return private_readable;
+    }
+    let compact = compact_socket_file("h", name, &tag);
+    if let Some(p) = xdg.map(|d| d.join("kiln").join(&compact))
+        && p.as_os_str().len() <= MAX_SOCKET_PATH
+    {
+        return p;
+    }
+    let private_compact = temp_dir.join(format!("kiln-{uid}")).join(&compact);
+    if private_compact.as_os_str().len() <= MAX_SOCKET_PATH {
+        return private_compact;
+    }
+    let fb = fallback_tmp();
+    runtime_path_in(&compact, xdg, temp_dir, uid, fb.as_deref())
 }
 
 /// What a socket's name says of the state directory `home` it was made for, so two kiln processes
@@ -348,16 +523,16 @@ pub(crate) fn tag_of(home: &std::path::Path) -> String {
     crate::util::sha256_hex(home.to_string_lossy().as_bytes()).get(..8).unwrap_or("0").to_owned()
 }
 
-/// `file` in the user's runtime directory for sockets (else a private one in /tmp).
+/// `file` in the user's runtime directory for sockets (else a private one in `temp_dir()` or
+/// verified `/tmp/kiln-{uid}`), strictly enforcing the [`MAX_SOCKET_PATH`] (`<= 96` byte) budget.
 pub fn runtime_path(file: &str) -> PathBuf {
-    let private = std::env::temp_dir().join(format!("kiln-{}", crate::os::uid())).join(file);
-    let runtime = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from).filter(|d| d.is_dir()).map(|d| d.join("kiln").join(file));
-    // Unix socket paths are short (104 bytes on macOS with the terminator): a long runtime dir
-    // falls back.
-    match runtime {
-        Some(p) if p.as_os_str().len() < 100 => p,
-        _ => private,
-    }
+    let xdg = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from).filter(|d| d.is_dir());
+    let temp = std::env::temp_dir();
+    let uid = crate::os::uid();
+    let xdg_fits = xdg.as_ref().is_some_and(|d| d.join("kiln").join(file).as_os_str().len() <= MAX_SOCKET_PATH);
+    let temp_fits = temp.join(format!("kiln-{uid}")).join(file).as_os_str().len() <= MAX_SOCKET_PATH;
+    let fb = if xdg_fits || temp_fits { None } else { verified_tmp_dir(uid) };
+    runtime_path_in(file, xdg.as_deref(), &temp, uid, fb.as_deref())
 }
 
 /// Answer one request against `host`.
@@ -452,6 +627,8 @@ pub(crate) enum Held {
     Theirs,
     /// Nothing answers there: no file, or the socket of a process that has ended.
     Dead,
+    /// Path exceeds the OS `sun_path` limit (`ENAMETOOLONG`): never silently confused with `Unknown`.
+    TooLong { bytes: usize },
     /// Whether anything answers there couldn't be told ([`Probe::Unknown`]): left as it is, and
     /// looked at again.
     Unknown(nix::errno::Errno),
@@ -477,11 +654,14 @@ pub(crate) enum Probe {
     /// of this process's listeners is on the path's file and no other process of this user listens
     /// on the path; `ENOTSOCK`, as macOS says the last).
     Dead,
-    /// It couldn't tell: the probe couldn't be made (no descriptor or memory left for it, a path too
-    /// long to name), or its connection failed some other way (no permission, a socket of another
-    /// kind there). Never taken as dead: a loaded process or host fails a probe of a live socket so,
-    /// and it was read as dead once, which let a sweep or a process binding the path remove the
-    /// socket a live one serves.
+    /// The path exceeds the OS `sun_path` limit (`ENAMETOOLONG`): explicit error, never disguised
+    /// as `Unknown`.
+    TooLong { bytes: usize },
+    /// It couldn't tell: the probe couldn't be made (no descriptor or memory left for it), or its
+    /// connection failed some other way (no permission, a socket of another kind there). Never
+    /// taken as dead: a loaded process or host fails a probe of a live socket so, and it was read
+    /// as dead once, which let a sweep or a process binding the path remove the socket a live one
+    /// serves.
     Unknown(nix::errno::Errno),
 }
 
@@ -492,21 +672,42 @@ pub(crate) fn probe(path: &std::path::Path) -> Probe {
     probe_with(path, &mut Refused::new())
 }
 
+/// [`probe`], offloaded onto `crate::rt::blocking` so macOS `proc_listpids`/`proc_pidfdinfo`
+/// lookups never stall a `hyper-rt` shard.
+#[cfg(unix)]
+#[allow(dead_code)]
+pub(crate) async fn probe_async(path: PathBuf) -> Probe {
+    crate::rt::blocking(move || probe(&path)).await.unwrap_or(Probe::Unknown(nix::errno::Errno::EIO))
+}
+
 /// [`probe`], what a refused connection says looked up (macOS) at most once for all the probes made
 /// with `refused` (a sweep's).
 #[cfg(unix)]
 fn probe_with(path: &std::path::Path, refused: &mut Refused) -> Probe {
     use nix::errno::Errno;
     use std::os::fd::AsRawFd as _;
-    let made = nix::sys::socket::UnixAddr::new(path).and_then(|addr| Ok((addr, probe_socket()?)));
-    let (addr, fd) = match made {
-        Ok(made) => made,
+    let addr = match nix::sys::socket::UnixAddr::new(path) {
+        Ok(addr) => addr,
+        Err(Errno::ENAMETOOLONG) => {
+            let bytes = path.as_os_str().len();
+            tracing::error!(path = %path.display(), bytes, max = MAX_SOCKET_PATH, "unix socket path exceeds OS sun_path limit (ENAMETOOLONG)");
+            return Probe::TooLong { bytes };
+        }
+        Err(e) => return Probe::Unknown(e),
+    };
+    let fd = match probe_socket() {
+        Ok(fd) => fd,
         Err(e) => return Probe::Unknown(e),
     };
     match nix::sys::socket::connect(fd.as_raw_fd(), &addr) {
         Ok(()) | Err(Errno::EAGAIN | Errno::EINPROGRESS) => Probe::Answers,
         Err(Errno::ECONNREFUSED) => refused.meaning(path),
         Err(Errno::ENOENT | Errno::ENOTSOCK) => Probe::Dead,
+        Err(Errno::ENAMETOOLONG) => {
+            let bytes = path.as_os_str().len();
+            tracing::error!(path = %path.display(), bytes, max = MAX_SOCKET_PATH, "unix socket connect path exceeds OS sun_path limit (ENAMETOOLONG)");
+            Probe::TooLong { bytes }
+        }
         Err(e) => Probe::Unknown(e),
     }
 }
@@ -563,6 +764,7 @@ pub(crate) fn held(path: &std::path::Path, ours: Option<(u64, u64)>) -> Held {
     match probe(path) {
         Probe::Answers => Held::Theirs,
         Probe::Dead => Held::Dead,
+        Probe::TooLong { bytes } => Held::TooLong { bytes },
         Probe::Unknown(e) => Held::Unknown(e),
     }
 }
@@ -575,11 +777,11 @@ const LEFT_AFTER: std::time::Duration = std::time::Duration::from_secs(60);
 #[cfg(unix)]
 const SWEEP_EVERY: std::time::Duration = std::time::Duration::from_secs(600);
 
-/// Removes the kiln sockets in `dir` (`harness-*.sock`, `reach-*.sock`) nothing answers on whose
-/// files are older than `min_age`: each was left by a process that ended without removing it, as a
-/// test's or a lab's runner does when it's killed, and nothing binds its path again. A socket a live
-/// process serves answers, so it stays; so does one its probe couldn't tell of ([`Probe::Unknown`]),
-/// looked at again by the next sweep. How many went.
+/// Removes the kiln sockets in `dir` (`harness-*.sock`, `reach-*.sock`, `h-*.sock`, `r-*.sock`)
+/// nothing answers on whose files are older than `min_age`: each was left by a process that ended
+/// without removing it, as a test's or a lab's runner does when it's killed, and nothing binds its
+/// path again. A socket a live process serves answers, so it stays; so does one its probe couldn't
+/// tell of ([`Probe::Unknown`]), looked at again by the next sweep. How many went.
 #[cfg(unix)]
 pub(crate) fn sweep(dir: &std::path::Path, min_age: std::time::Duration) -> usize {
     use std::os::unix::fs::FileTypeExt as _;
@@ -587,7 +789,8 @@ pub(crate) fn sweep(dir: &std::path::Path, min_age: std::time::Duration) -> usiz
     let mut refused = Refused::new();
     for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
         let name = e.file_name().to_string_lossy().into_owned();
-        if !(name.starts_with("harness-") || name.starts_with("reach-")) || !name.ends_with(".sock") {
+        let kiln_sock = name.starts_with("harness-") || name.starts_with("reach-") || name.starts_with("h-") || name.starts_with("r-");
+        if !kiln_sock || !name.ends_with(".sock") {
             continue;
         }
         let path = e.path();
@@ -598,6 +801,7 @@ pub(crate) fn sweep(dir: &std::path::Path, min_age: std::time::Duration) -> usiz
         }
         match probe_with(&path, &mut refused) {
             Probe::Dead => gone += usize::from(std::fs::remove_file(&path).is_ok()),
+            Probe::TooLong { bytes } => tracing::warn!(path = %path.display(), bytes, "socket path exceeds OS sun_path limit (ENAMETOOLONG); skipping sweep"),
             Probe::Unknown(e) => tracing::debug!(path = %path.display(), error = %e, "the socket sweep couldn't tell whether a process answers here; it stays"),
             Probe::Answers => {}
         }
@@ -681,6 +885,11 @@ impl Drop for Listening {
 #[cfg(unix)]
 pub(crate) fn bind(path: &std::path::Path, take: bool) -> anyhow::Result<Option<(Listening, (u64, u64))>> {
     use std::os::unix::fs::PermissionsExt as _;
+    if let Err(nix::errno::Errno::ENAMETOOLONG) = nix::sys::socket::UnixAddr::new(path) {
+        let bytes = path.as_os_str().len();
+        tracing::error!(path = %path.display(), bytes, max = MAX_SOCKET_PATH, "cannot bind unix socket: path exceeds OS sun_path limit (ENAMETOOLONG)");
+        anyhow::bail!("unix socket path {} is {bytes} bytes (ENAMETOOLONG; limit is {MAX_SOCKET_PATH} bytes)", path.display());
+    }
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
         let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
@@ -689,6 +898,9 @@ pub(crate) fn bind(path: &std::path::Path, take: bool) -> anyhow::Result<Option<
         match probe(path) {
             Probe::Dead => {}
             Probe::Answers => return Ok(None),
+            Probe::TooLong { bytes } => {
+                anyhow::bail!("unix socket path {} is {bytes} bytes (ENAMETOOLONG; limit is {MAX_SOCKET_PATH} bytes)", path.display());
+            }
             Probe::Unknown(e) => {
                 tracing::info!(path = %path.display(), error = %e, "whether a live process serves this socket couldn't be told: it's left as it is, and looked at again");
                 return Ok(None);
@@ -743,16 +955,63 @@ impl Kept {
         self.listener.as_deref()
     }
 
-    /// [`Kept::look`], if it's time to.
-    pub(crate) fn check(&mut self) -> bool {
+    /// [`Kept::look`], if it's time to, offloaded onto `crate::rt::blocking` so macOS
+    /// `proc_listpids`/`proc_pidfdinfo` probes never stall a `hyper-rt` shard.
+    pub(crate) async fn check_async(&mut self) -> bool {
         if self.looked.elapsed() < if self.theirs { LOOK_THEIRS } else { LOOK } {
             return false;
         }
         sweep_now_and_then(&self.path);
-        self.look()
+        self.looked = std::time::Instant::now();
+        let (path, ours, what) = (self.path.clone(), self.ours, self.what);
+        let outcome = crate::rt::blocking(move || match held(&path, ours) {
+            Held::Ours => Ok(None),
+            Held::Theirs => Ok(Some(Err(true))),
+            Held::TooLong { bytes } => {
+                tracing::error!(path = %path.display(), bytes, max = MAX_SOCKET_PATH, "{what}: unix socket path exceeds OS sun_path limit (ENAMETOOLONG)");
+                Ok(Some(Err(false)))
+            }
+            Held::Unknown(e) => {
+                tracing::debug!(path = %path.display(), error = %e, "{what}: whether another process serves this machine's socket couldn't be told; it's looked at again");
+                Ok(Some(Err(false)))
+            }
+            Held::Dead => match bind(&path, false) {
+                Ok(Some((l, id))) => {
+                    tracing::info!(path = %path.display(), "{what}: nothing answered at this machine's socket; this process serves it again");
+                    Ok(Some(Ok(Some((l, id)))))
+                }
+                Ok(None) => Ok(Some(Ok(None))),
+                Err(e) => {
+                    tracing::warn!(path = %path.display(), error = %format!("{e:#}"), "{what}: this machine's socket couldn't be bound again");
+                    Err(e)
+                }
+            },
+        })
+        .await;
+        match outcome {
+            Ok(Ok(None)) => {
+                self.theirs = false;
+                false
+            }
+            Ok(Ok(Some(Err(is_theirs)))) => {
+                if is_theirs {
+                    self.theirs = true;
+                }
+                false
+            }
+            Ok(Ok(Some(Ok(Some((l, id)))))) => {
+                (self.listener, self.ours, self.theirs) = (Some(l), Some(id), false);
+                true
+            }
+            Ok(Ok(Some(Ok(None)))) => {
+                self.theirs = true;
+                false
+            }
+            Ok(Err(_)) | Err(_) => false,
+        }
     }
 
-    /// When its path is next to be looked at ([`Kept::check`]): what a quiet socket's loop sleeps until (goal 9, plan
+    /// When its path is next to be looked at ([`Kept::check_async`]): what a quiet socket's loop sleeps until (goal 9, plan
     /// 01a1a87b2cec step 5: it woke every second for it).
     pub(crate) fn due(&self) -> std::time::Instant {
         let every = if self.theirs { LOOK_THEIRS } else { LOOK };
@@ -761,6 +1020,7 @@ impl Kept {
 
     /// Look at the path now, and bind it again if it's dead: true when this process serves it
     /// anew.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn look(&mut self) -> bool {
         self.looked = std::time::Instant::now();
         match held(&self.path, self.ours) {
@@ -770,6 +1030,10 @@ impl Kept {
             }
             Held::Theirs => {
                 self.theirs = true;
+                false
+            }
+            Held::TooLong { bytes } => {
+                tracing::error!(path = %self.path.display(), bytes, max = MAX_SOCKET_PATH, "{}: unix socket path exceeds OS sun_path limit (ENAMETOOLONG)", self.what);
                 false
             }
             Held::Unknown(e) => {
@@ -812,12 +1076,23 @@ pub fn own_served() -> Option<&'static str> {
 }
 
 /// Where this process's own socket ([`serve_own`]) lives: beside the machine's, `path`, named for
-/// this process. `None` where that's too long for a socket's path.
+/// this process, strictly enforcing [`MAX_SOCKET_PATH`] (`<= 96` bytes). `None` where no path fits.
 #[cfg(unix)]
 pub(crate) fn own_path(path: &std::path::Path) -> Option<PathBuf> {
     let stem = path.file_stem()?.to_string_lossy().into_owned();
-    let own = path.with_file_name(format!("{stem}-p{}.sock", std::process::id()));
-    (own.as_os_str().len() < 100).then_some(own)
+    let pid = std::process::id();
+    let own = path.with_file_name(format!("{stem}-p{pid}.sock"));
+    if own.as_os_str().len() <= MAX_SOCKET_PATH {
+        return Some(own);
+    }
+    let hash = crate::util::sha256_hex(stem.as_bytes());
+    let compact = format!("h-{}-p{pid}.sock", hash.get(..12).unwrap_or("0"));
+    let beside = path.with_file_name(&compact);
+    if beside.as_os_str().len() <= MAX_SOCKET_PATH {
+        return Some(beside);
+    }
+    let fallback = runtime_path(&compact);
+    (fallback.as_os_str().len() <= MAX_SOCKET_PATH).then_some(fallback)
 }
 
 /// The same, kiln's operations answered by `forward` (the server's own socket).
@@ -836,7 +1111,7 @@ pub fn serve_with(host: &Arc<Host>, path: PathBuf, forward: Option<Forward>, tak
                 // process kiln has no word from: inotify or kqueue's vnode filter on the folder, or the other
                 // process's exit (a pidfd), would tell it.
                 crate::rt::sleep_until(kept.due()).await;
-                kept.check();
+                kept.check_async().await;
                 continue;
             };
             let fd = listener.as_raw_fd();
@@ -853,7 +1128,7 @@ pub fn serve_with(host: &Arc<Host>, path: PathBuf, forward: Option<Forward>, tak
                         tracing::debug!(error = %e, "agent socket's wait refused");
                         crate::rt::sleep_until(std::time::Instant::now() + std::time::Duration::from_millis(200)).await;
                     }
-                    kept.check();
+                    kept.check_async().await;
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
                 Err(e) => {
@@ -1124,11 +1399,11 @@ mod tests {
         #[cfg(target_os = "linux")]
         {
             use std::os::fd::AsRawFd as _;
-            // A live socket whose path is too long to name: no probe of it can be made.
+            // A live socket whose path is too long to name: explicitly reported as TooLong, never Unknown.
             let (deep, folder) = too_deep(dir.path())?;
             let _far = UnixListener::bind(format!("/proc/self/fd/{}/far.sock", folder.as_raw_fd()))?;
             let far = deep.join("far.sock");
-            anyhow::ensure!(far.exists() && probe(&far) == Probe::Unknown(Errno::ENAMETOOLONG), "a live socket too far to name: {:?}", probe(&far));
+            anyhow::ensure!(far.exists() && matches!(probe(&far), Probe::TooLong { .. }), "a live socket too far to name: {:?}", probe(&far));
         }
         Ok(())
     }
@@ -1272,13 +1547,13 @@ mod tests {
         #[cfg(target_os = "linux")]
         {
             use std::os::fd::AsRawFd as _;
-            // A live socket whose path is too long to name: no probe of it can be made, and neither
-            // the sweep nor a process binding its path removes it.
+            // A live socket whose path is too long to name: neither swept nor silently treated as
+            // another live owner; `bind` returns an explicit ENAMETOOLONG error.
             let (deep, folder) = too_deep(dir.path())?;
             let _far = UnixListener::bind(format!("/proc/self/fd/{}/reach-far-0f0f0f0f.sock", folder.as_raw_fd()))?;
             let far = deep.join("reach-far-0f0f0f0f.sock");
             anyhow::ensure!(sweep(&deep, std::time::Duration::ZERO) == 0 && far.exists(), "a live socket too far to name was swept");
-            anyhow::ensure!(bind(&far, false)?.is_none() && far.exists(), "a live socket too far to name was bound over");
+            anyhow::ensure!(bind(&far, false).is_err() && far.exists(), "a live socket too far to name should fail explicitly with ENAMETOOLONG");
         }
         Ok(())
     }
@@ -1554,5 +1829,79 @@ mod tests {
             assert!(host.list().is_empty());
             Ok(())
         })
+    }
+
+    /// Regression (live macOS ENAMETOOLONG sockets): with a long macOS `/var/folders/...` `TMPDIR`
+    /// and a 32-hex machine ID, both harness and reach socket paths (and `own_path`) must stay
+    /// strictly `<= 96` bytes (`MAX_SOCKET_PATH`), and an over-long path must classify as
+    /// `Probe::TooLong` / `Held::TooLong` + return an explicit error from `bind()` (NEVER
+    /// silently falling into `Probe::Unknown`).
+    #[cfg(unix)]
+    #[test]
+    fn macos_long_tmpdir_socket_paths_stay_within_96_bytes_and_enametoolong_is_never_unknown() -> anyhow::Result<()> {
+        let long_tmpdir = std::path::Path::new("/var/folders/ab/cdefghijklmnopqrstuvwxyz0123456789/T");
+        let fallback_tmp = std::path::Path::new("/tmp/kiln-501");
+        let machine_id = "0123456789abcdef0123456789abcdef";
+        let home = std::path::Path::new("/Users/example/.local/share/kiln/agent");
+
+        // Harness path with long macOS TMPDIR compacts and stays <= 96 bytes (including own_path).
+        let h_path = path_in(machine_id, home, None, long_tmpdir, 501, || Some(fallback_tmp.to_path_buf()));
+        anyhow::ensure!(
+            h_path.as_os_str().len() <= MAX_SOCKET_PATH,
+            "harness socket path {} is {} bytes (> {MAX_SOCKET_PATH})",
+            h_path.display(),
+            h_path.as_os_str().len()
+        );
+        let own = own_path(&h_path).ok_or_else(|| anyhow::anyhow!("own_path must fit for compact harness path"))?;
+        anyhow::ensure!(
+            own.as_os_str().len() <= MAX_SOCKET_PATH,
+            "own socket path {} is {} bytes (> {MAX_SOCKET_PATH})",
+            own.display(),
+            own.as_os_str().len()
+        );
+
+        // Even an even longer TMPDIR falls back cleanly to verified `/tmp/kiln-{uid}` <= 96 bytes.
+        let extreme_tmpdir = std::path::Path::new("/var/folders/ab/cdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnop/T");
+        let h_fb = path_in(machine_id, home, None, extreme_tmpdir, 501, || Some(fallback_tmp.to_path_buf()));
+        anyhow::ensure!(
+            h_fb.starts_with(fallback_tmp) && h_fb.as_os_str().len() <= MAX_SOCKET_PATH,
+            "extreme TMPDIR must fall back to /tmp/kiln-501 within {MAX_SOCKET_PATH} bytes: {}",
+            h_fb.display()
+        );
+
+        // `runtime_path_in` also enforces <= 96 bytes for BOTH long XDG_RUNTIME_DIR and long temp_dir.
+        let long_xdg = std::path::Path::new("/run/user/very-long-xdg-runtime-directory-name-0123456789abcdef0123456789");
+        let rt = runtime_path_in(&format!("harness-{machine_id}-4b48ed43.sock"), Some(long_xdg), extreme_tmpdir, 501, Some(fallback_tmp));
+        anyhow::ensure!(rt.as_os_str().len() <= MAX_SOCKET_PATH, "runtime_path_in exceeded budget: {}", rt.display());
+
+        // ENAMETOOLONG must NEVER become `Probe::Unknown`: explicit TooLong + explicit `bind` error.
+        let too_long = PathBuf::from(format!("/tmp/{}/harness-too-long.sock", "a".repeat(120)));
+        anyhow::ensure!(
+            matches!(probe(&too_long), Probe::TooLong { bytes } if bytes == too_long.as_os_str().len()),
+            "probe must return Probe::TooLong (never Probe::Unknown), got {:?}",
+            probe(&too_long)
+        );
+        anyhow::ensure!(
+            matches!(held(&too_long, None), Held::TooLong { bytes } if bytes == too_long.as_os_str().len()),
+            "held must return Held::TooLong, got {:?}",
+            held(&too_long, None)
+        );
+        let bind_err = bind(&too_long, false).err().ok_or_else(|| anyhow::anyhow!("bind must fail on ENAMETOOLONG"))?;
+        anyhow::ensure!(
+            format!("{bind_err:#}").contains("ENAMETOOLONG"),
+            "bind error should name ENAMETOOLONG, got {bind_err:#}"
+        );
+
+        // Compact `h-*` and `r-*` dead sockets are recognized and swept, while live ones stay.
+        let dir = tempfile::tempdir()?;
+        let dead_h = dir.path().join("h-0123456789ab-4b48ed43.sock");
+        let dead_r = dir.path().join("r-0123456789ab-4b48ed43.sock");
+        let live_h = dir.path().join("h-fedcba987654-4b48ed43.sock");
+        leave_ended(&dead_h)?;
+        leave_ended(&dead_r)?;
+        let _live = std::os::unix::net::UnixListener::bind(&live_h)?;
+        anyhow::ensure!(sweep(dir.path(), std::time::Duration::ZERO) == 2, "both dead compact sockets must be swept");
+        anyhow::ensure!(!dead_h.exists() && !dead_r.exists() && live_h.exists());
+        Ok(())
     }
 }

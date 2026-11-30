@@ -5,7 +5,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use serde_json::{Value, json};
 
@@ -14,27 +14,96 @@ use crate::harness::kinds::Kind;
 use crate::harness::model::ModelOption;
 use crate::harness::session::Spec;
 
+/// Initial retry cooldown after a failed Devin catalog probe; doubles on consecutive failures up
+/// to [`BACKOFF_MAX`] and resets whenever the installed Devin binary's mtime changes.
+const BACKOFF_BASE: Duration = Duration::from_secs(60);
+/// Maximum retry cooldown between failed Devin catalog probes (1 hour).
+const BACKOFF_MAX: Duration = Duration::from_secs(3600);
+/// Prefix of temporary probe directories created by [`discover`] and swept on startup.
+const PROBE_DIR_PREFIX: &str = "kiln-devin-models-";
+/// Minimum age before an orphaned `kiln-devin-models-*` directory is removed on startup sweep.
+#[cfg_attr(test, allow(dead_code))]
+const STALE_DIR_AGE: Duration = Duration::from_secs(60);
+
 #[derive(Default)]
 struct Warmup {
     running: bool,
     done: bool,
+    failures: u32,
     retry_at: Option<Instant>,
+    binary_mtime: Option<SystemTime>,
 }
 
 impl Warmup {
-    fn begin(&mut self, now: Instant) -> bool {
-        if self.running || self.done || self.retry_at.is_some_and(|at| now < at) {
+    /// Returns whether a catalog probe may start now. If `binary_mtime` changed since the last
+    /// attempt (Devin binary installed or upgraded), resets failure backoff and `done` immediately.
+    fn begin(&mut self, now: Instant, binary_mtime: Option<SystemTime>) -> bool {
+        if self.running {
             return false;
+        }
+        if binary_mtime.is_some() && self.binary_mtime.is_some() && binary_mtime != self.binary_mtime {
+            self.done = false;
+            self.failures = 0;
+            self.retry_at = None;
+            self.binary_mtime = binary_mtime;
+        }
+        if self.done || self.retry_at.is_some_and(|at| now < at) {
+            return false;
+        }
+        if binary_mtime.is_some() {
+            self.binary_mtime = binary_mtime;
         }
         self.running = true;
         true
     }
 
+    /// Computes the capped exponential backoff (`60s -> 1h`) for `failures` prior failures.
+    fn backoff(failures: u32) -> Duration {
+        let shift = failures.min(10);
+        BACKOFF_BASE.saturating_mul(1u32 << shift).min(BACKOFF_MAX)
+    }
+
     fn finish(&mut self, now: Instant, success: bool) {
         self.running = false;
-        self.done = success;
-        self.retry_at = (!success).then(|| now + Duration::from_secs(60));
+        if success {
+            self.done = true;
+            self.failures = 0;
+            self.retry_at = None;
+        } else {
+            let wait = Self::backoff(self.failures);
+            self.failures = self.failures.saturating_add(1);
+            self.retry_at = Some(now + wait);
+        }
     }
+
+    /// Fast lock-only pre-check to avoid spawning redundant blocking `stat()` calls while a probe
+    /// is already running.
+    #[cfg(not(test))]
+    fn is_running(&self) -> bool {
+        self.running
+    }
+}
+
+/// Removes stale `kiln-devin-models-*` directories left behind in `dir` by crashed/killed prior
+/// probes whose modification time is at least `min_age` old. Returns how many were removed.
+fn sweep_stale_dirs(dir: &Path, min_age: Duration) -> usize {
+    let mut removed = 0;
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let name = entry.file_name();
+        if !name.to_string_lossy().starts_with(PROBE_DIR_PREFIX) {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(meta) = std::fs::symlink_metadata(&path) else { continue };
+        if !meta.is_dir() {
+            continue;
+        }
+        let old = meta.modified().ok().and_then(|m| m.elapsed().ok()).is_some_and(|age| age >= min_age);
+        if old && std::fs::remove_dir_all(&path).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
 }
 
 /// The catalogs of the harnesses installed on this machine's host, on every runner, whether or not it holds microVMs: a
@@ -47,20 +116,46 @@ pub(super) fn warm_models() {
 }
 
 /// Devin's catalog, asked of the installed Devin in a session of its own ([`discover`]).
+/// Binary discovery, mtime lookup, stale directory sweep, config I/O and process spawn all run
+/// off-shard via `crate::rt::blocking` / `spawn_duplex_in_pool` so probing never stalls a shard.
 #[cfg(not(test))]
 fn warm_devin() {
     static STATE: std::sync::LazyLock<parking_lot::Mutex<Warmup>> = std::sync::LazyLock::new(|| parking_lot::Mutex::new(Warmup::default()));
-    if !STATE.lock().begin(Instant::now()) {
+    static SWEPT: std::sync::Once = std::sync::Once::new();
+    static CHECKING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    SWEPT.call_once(|| {
+        let tmp = std::env::temp_dir();
+        let _ = hyper_rt::blocking::run(crate::rt::SHARE_FS, move || {
+            let gone = sweep_stale_dirs(&tmp, STALE_DIR_AGE);
+            if gone > 0 {
+                tracing::debug!(gone, "swept stale kiln-devin-models temporary directories");
+            }
+        });
+    });
+    if STATE.lock().is_running() || CHECKING.swap(true, Ordering::AcqRel) {
         return;
     }
-    let Some(program) = Kind::get("devin").and_then(Kind::find) else {
-        STATE.lock().finish(Instant::now(), false);
-        return;
-    };
     /// The slowest answer a Devin catalog has given in this process, ms, plus one (none: no answer yet):
     /// [`discover`]'s window, which every catalog after the one that measured it is held to.
     static SLOWEST: AtomicU64 = AtomicU64::new(0);
     crate::rt::spawn(async move {
+        let found = crate::rt::blocking(|| {
+            let program = Kind::get("devin").and_then(Kind::find)?;
+            let mtime = std::fs::metadata(&program).and_then(|m| m.modified()).ok();
+            Some((program, mtime))
+        })
+        .await
+        .ok()
+        .flatten();
+        let Some((program, mtime)) = found else {
+            CHECKING.store(false, Ordering::Release);
+            return;
+        };
+        let should_run = STATE.lock().begin(Instant::now(), mtime);
+        CHECKING.store(false, Ordering::Release);
+        if !should_run {
+            return;
+        }
         let config = crate::os::config_home().join("devin/config.json");
         let models = discover(program, &SLOWEST, &config).await.ok().filter(|m| !m.is_empty());
         if let Some(models) = &models {
@@ -103,14 +198,20 @@ impl std::error::Error for Ended {}
 /// later word stalled is kept. Its whole session had a fixed 20 s deadline, and the tests' stand-in 200 ms,
 /// which a loaded machine's stand-in outran before its first write (adas-mac-studio-3.local, 2026-11-13).
 async fn discover(program: PathBuf, slowest: &AtomicU64, user_config: &Path) -> anyhow::Result<Vec<ModelOption>> {
-    let dir = std::env::temp_dir().join(format!("kiln-devin-models-{}", crate::util::new_id()));
+    let dir = std::env::temp_dir().join(format!("{PROBE_DIR_PREFIX}{}", crate::util::new_id()));
     let result = async {
-        std::fs::create_dir(&dir)?;
-        let config = dir.join("config.json");
-        std::fs::write(&config, probe_config(user_config).to_string())?;
+        let (dir_setup, user_cfg) = (dir.clone(), user_config.to_path_buf());
+        let config = crate::rt::blocking(move || -> anyhow::Result<PathBuf> {
+            std::fs::create_dir(&dir_setup)?;
+            let config = dir_setup.join("config.json");
+            std::fs::write(&config, probe_config(&user_cfg).to_string())?;
+            Ok(config)
+        })
+        .await??;
         let spec = Spec { kind: "devin".into(), program: Some(program.to_string_lossy().into_owned()), cwd: Some(dir.to_string_lossy().into_owned()), reach: Some("off".into()), ..Spec::default() };
         let kind = Kind::get("devin").ok_or_else(|| anyhow::anyhow!("no Devin harness"))?;
-        let mut process = crate::proc::spawn_duplex(kind.cli(&spec, &["--config".into(), config.to_string_lossy().into_owned(), "acp".into()])?)?;
+        let cli_cmd = kind.cli(&spec, &["--config".into(), config.to_string_lossy().into_owned(), "acp".into()])?;
+        let mut process = crate::proc::spawn_duplex_in_pool(cli_cmd, None).await?;
         let stderr = process.stderr.clone();
         crate::rt::spawn(async move { while stderr.recv().await.is_ok() {} });
         let mut learned = Vec::new();
@@ -120,10 +221,10 @@ async fn discover(program: PathBuf, slowest: &AtomicU64, user_config: &Path) -> 
             let began = clock.now();
             let ms = || i64::try_from(clock.now().saturating_duration_since(began).as_millis()).unwrap_or(i64::MAX);
             let pid = process.pid;
-            let cpu = || crate::os::metrics::cpu_us_of(&[pid]);
+            let cpu = || async move { crate::rt::blocking(move || crate::os::metrics::cpu_us_of(&[pid])).await.ok().flatten() };
             let mut waits = kiln_ci::place::keeper::Waits::default();
             // The ids of kiln's words not yet answered, oldest first, and the process's CPU time when it last moved.
-            let (mut owed, mut spent) = (Vec::<u64>::new(), cpu());
+            let (mut owed, mut spent) = (Vec::<u64>::new(), cpu().await);
             let mut adapter = Acp::from_spec(&spec);
             let mut core = Core::new();
             core.state.cwd = spec.cwd.clone().unwrap_or_default();
@@ -164,7 +265,7 @@ async fn discover(program: PathBuf, slowest: &AtomicU64, user_config: &Path) -> 
                     futures::select_biased! {
                         bytes = process.stdout.recv().fuse() => break bytes.map_err(|_| Ended::Exited)?,
                         () = async move { match still { Some(s) => s.await, None => std::future::pending().await } }.fuse() => {
-                            let now = cpu();
+                            let now = cpu().await;
                             if now.is_some() && now != spent {
                                 spent = now;
                                 waits.heard(ms());
@@ -175,7 +276,7 @@ async fn discover(program: PathBuf, slowest: &AtomicU64, user_config: &Path) -> 
                     }
                 };
                 let now = ms();
-                (spent, received) = (cpu(), received.saturating_add(bytes.len()));
+                (spent, received) = (cpu().await, received.saturating_add(bytes.len()));
                 waits.heard(now);
                 anyhow::ensure!(received <= 16 * 1024 * 1024, "Devin's catalog exceeded its output limit");
                 buffer.extend_from_slice(&bytes);
@@ -203,7 +304,8 @@ async fn discover(program: PathBuf, slowest: &AtomicU64, user_config: &Path) -> 
         }
         Ok(learned)
     }.await;
-    let _ = std::fs::remove_dir_all(&dir);
+    let dir_cleanup = dir;
+    let _ = crate::rt::blocking(move || std::fs::remove_dir_all(&dir_cleanup)).await;
     result
 }
 
@@ -230,25 +332,29 @@ mod tests {
     fn warmup_retries_failures_after_a_cooldown_with_only_one_probe_in_flight() {
         let mut state = Warmup::default();
         let start = Instant::now();
-        assert!(state.begin(start));
-        assert!(!state.begin(start + Duration::from_secs(61)));
+        let mtime = Some(SystemTime::UNIX_EPOCH + Duration::from_secs(1000));
+        assert!(state.begin(start, mtime));
+        assert!(!state.begin(start + Duration::from_secs(61), mtime));
+        // Failure #1: 60s cooldown.
         state.finish(start + Duration::from_secs(10), false);
-        assert!(!state.begin(start + Duration::from_secs(69)));
-        assert!(state.begin(start + Duration::from_secs(70)));
-        assert!(!state.begin(start + Duration::from_secs(71)));
+        assert!(!state.begin(start + Duration::from_secs(69), mtime));
+        assert!(state.begin(start + Duration::from_secs(70), mtime));
+        assert!(!state.begin(start + Duration::from_secs(71), mtime));
+        // Failure #2: exponential backoff doubles to 120s.
         state.finish(start + Duration::from_secs(72), false);
-        assert!(!state.begin(start + Duration::from_secs(131)));
-        assert!(state.begin(start + Duration::from_secs(132)));
+        assert!(!state.begin(start + Duration::from_secs(191), mtime));
+        assert!(state.begin(start + Duration::from_secs(192), mtime));
     }
 
     #[test]
     fn a_successful_catalog_finishes_warmup_permanently() {
         let mut state = Warmup::default();
         let start = Instant::now();
-        assert!(state.begin(start));
+        let mtime = Some(SystemTime::UNIX_EPOCH + Duration::from_secs(1000));
+        assert!(state.begin(start, mtime));
         state.finish(start + Duration::from_secs(1), true);
-        assert!(!state.begin(start + Duration::from_secs(60)));
-        assert!(!state.begin(start + Duration::from_secs(86400)));
+        assert!(!state.begin(start + Duration::from_secs(60), mtime));
+        assert!(!state.begin(start + Duration::from_secs(86400), mtime));
     }
 
     #[test]
@@ -459,5 +565,52 @@ mod tests {
             eprintln!("Devin listed {} models; {} have effort choices", models.len(), models.iter().filter(|m| !m.efforts.is_empty()).count());
             Ok(())
         })
+    }
+
+    /// Regression (Watchdog Stall #2): failed Devin catalog discovery backs off exponentially
+    /// from 60s up to a 1h cap, and a changed binary mtime immediately resets backoff and `done`.
+    #[test]
+    fn warmup_failure_backoff_caps_at_one_hour_and_resets_on_binary_mtime_change() {
+        let mut state = Warmup::default();
+        let mut now = Instant::now();
+        let mtime1 = Some(SystemTime::UNIX_EPOCH + Duration::from_secs(1000));
+        let expected_waits = [60u64, 120, 240, 480, 960, 1920, 3600, 3600];
+        for wait in expected_waits {
+            assert!(state.begin(now, mtime1), "expected begin to succeed at wait={wait}s");
+            state.finish(now, false);
+            assert!(!state.begin(now + Duration::from_secs(wait - 1), mtime1), "must still back off before {wait}s");
+            now += Duration::from_secs(wait);
+        }
+        // Binary upgrade (new mtime) immediately clears exponential backoff.
+        assert!(state.begin(now, mtime1));
+        state.finish(now, false);
+        let mtime2 = Some(SystemTime::UNIX_EPOCH + Duration::from_secs(2000));
+        assert!(state.begin(now + Duration::from_secs(1), mtime2), "mtime change must immediately reset failure backoff");
+        state.finish(now + Duration::from_secs(2), true);
+        assert!(!state.begin(now + Duration::from_secs(10), mtime2), "completed warmup stays done for same binary");
+        let mtime3 = Some(SystemTime::UNIX_EPOCH + Duration::from_secs(3000));
+        assert!(state.begin(now + Duration::from_secs(11), mtime3), "new binary mtime must trigger fresh discovery even after success");
+    }
+
+    /// Regression: startup sweep removes stale `kiln-devin-models-*` temp directories while leaving
+    /// unrelated directories and fresh directories intact.
+    #[test]
+    fn sweep_stale_dirs_removes_only_old_devin_catalog_dirs() -> anyhow::Result<()> {
+        let root = tempfile::tempdir()?;
+        let stale = root.path().join("kiln-devin-models-stale");
+        let unrelated = root.path().join("other-dir");
+        std::fs::create_dir(&stale)?;
+        std::fs::write(stale.join("config.json"), b"{}")?;
+        std::fs::create_dir(&unrelated)?;
+
+        // With a high age threshold, nothing fresh is removed.
+        assert_eq!(sweep_stale_dirs(root.path(), Duration::from_secs(3600)), 0);
+        assert!(stale.exists() && unrelated.exists());
+
+        // Once past threshold (Duration::ZERO), only `kiln-devin-models-*` is swept.
+        assert_eq!(sweep_stale_dirs(root.path(), Duration::ZERO), 1);
+        assert!(!stale.exists(), "stale devin probe dir should be removed");
+        assert!(unrelated.exists(), "unrelated dir must never be touched");
+        Ok(())
     }
 }

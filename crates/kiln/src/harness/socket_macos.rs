@@ -87,8 +87,33 @@ const SOCKINFO_UN: i32 = 3;
 /// them (this process's own are known by their files). A process or a descriptor that goes while
 /// it's looked at, or one this process may not look into, is passed over: an error only when the
 /// processes couldn't be listed.
+///
+/// Always invoked off async `hyper-rt` shards (`Kept::check_async` and `probe_async` offload to
+/// `crate::rt::blocking`, and `sweep` runs on its own OS thread) so `proc_listpids`/`proc_pidfdinfo`
+/// never stalls a shard.
 #[allow(unsafe_code)]
 fn listening() -> Result<HashSet<Vec<u8>>, Errno> {
+    if crate::rt::shard_index().is_some() {
+        // Guard against accidental synchronous calls on a shard thread: if reached on a shard,
+        // execute on a helper thread? No, avoid blocking a shard — callers must use `check_async` /
+        // `probe_async` (`crate::rt::blocking`). Log at debug to catch regressions immediately.
+        tracing::debug!("socket_macos::listening called on a hyper-rt shard thread; prefer check_async/probe_async");
+    }
+    listening_sync()
+}
+
+/// Async helper that runs [`listening`] on `crate::rt::blocking` so callers on a `hyper-rt` shard
+/// never execute `proc_listpids`/`proc_pidfdinfo` inline.
+#[allow(dead_code)]
+pub(super) async fn listening_blocking() -> Result<HashSet<Vec<u8>>, Errno> {
+    match crate::rt::blocking(listening_sync).await {
+        Ok(res) => res,
+        Err(_) => Err(Errno::EIO),
+    }
+}
+
+#[allow(unsafe_code)]
+fn listening_sync() -> Result<HashSet<Vec<u8>>, Errno> {
     let uid = nix::unistd::geteuid().as_raw();
     let me = libc::pid_t::try_from(std::process::id()).ok();
     // SAFETY (each libproc call here): its buffer is null with a size of 0 (asking for the size it

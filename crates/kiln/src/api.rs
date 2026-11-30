@@ -6488,11 +6488,17 @@ async fn create_terminal(hub: &Arc<Hub>, req: Request) -> R {
             if !hub.agents.load().get(machine).is_some_and(|a| a.connected) {
                 return Err(err(StatusCode::CONFLICT, format!("{} is not connected", hub.shown(machine))));
             }
-            hub.store.audit("admin".into(), "terminal.open".into(), t.target.clone()).await;
+            let (store, audit_target) = (hub.store.clone(), t.target.clone());
+            crate::rt::spawn(async move {
+                store.audit("admin".into(), "terminal.open".into(), audit_target).await;
+            });
             crate::termsess::open_agent(hub, machine.to_owned(), t.cmd, cols, rows)
         }
         None if t.target == "local" => {
-            hub.store.audit("admin".into(), "terminal.open".into(), t.target.clone()).await;
+            let (store, audit_target) = (hub.store.clone(), t.target.clone());
+            crate::rt::spawn(async move {
+                store.audit("admin".into(), "terminal.open".into(), audit_target).await;
+            });
             crate::termsess::open_local(hub, t.cmd, cols, rows).map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")))?
         }
         None => return Err(err(StatusCode::BAD_REQUEST, "target is \"local\" or \"agent:<machine>\"")),
@@ -6514,6 +6520,9 @@ async fn terminal_ws(hub: Arc<Hub>, q: HashMap<String, String>, req: Request) ->
     let target = q.get("target").cloned().unwrap_or_else(|| "local".into());
     // What it can't read shows on the page of the runner it's on.
     let on = existing.as_deref().and_then(|s| hub.terminals.get(s)).map_or_else(|| target.clone(), |t| t.target.clone());
+    if !crate::live::origin_ok(&hub, &req) {
+        return Err(err(StatusCode::FORBIDDEN, "this page's origin isn't the server's own"));
+    }
     let sock = ui::Socket::of(Wire::TerminalUp, Wire::TerminalDown, &caller_name(&req), terminal_page(&on));
     let (resp, upgrade) = ws::accept_commands(req).map_err(|r| ApiError(r.status, r.reason.into()))?;
     let cols = q.get("cols").and_then(|v| v.parse().ok()).unwrap_or(120);
@@ -6536,7 +6545,7 @@ async fn leg_terminal_ws(hub: Arc<Hub>, id: &str, q: HashMap<String, String>, ca
     let leg = id.to_owned();
     let row: Option<(Option<String>, Option<String>, String, Option<i64>)> = hub
         .store
-        .call(move |c| {
+        .read(move |c| {
             use rusqlite::OptionalExtension as _;
             Ok(c.query_row("SELECT agent, executor, status, kept_until FROM jobs WHERE id = ?1 AND job_id IS NOT NULL", [&leg], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))).optional()?)
         })
@@ -6558,6 +6567,9 @@ async fn leg_terminal_ws(hub: Arc<Hub>, id: &str, q: HashMap<String, String>, ca
     }
     if existing.is_none() && hub.terminals.live() >= hub.cfg.terminal.max_sessions {
         return Err(err(StatusCode::TOO_MANY_REQUESTS, "too many terminal sessions"));
+    }
+    if !crate::live::origin_ok(&hub, &req) {
+        return Err(err(StatusCode::FORBIDDEN, "this page's origin isn't the server's own"));
     }
     let (resp, upgrade) = ws::accept_commands(req).map_err(|r| ApiError(r.status, r.reason.into()))?;
     let cols = q.get("cols").and_then(|v| v.parse().ok()).unwrap_or(120);
@@ -6595,6 +6607,11 @@ fn terminal_opening(session: crate::termsess::Info, screen: Option<Vec<u8>>, rep
     std::iter::once(first).chain(screen.map(ws::binary)).chain((!replay.is_empty()).then(|| ws::binary(replay)))
 }
 
+/// Maximum payload coalesced from immediately ready `Frame::Data` chunks into one WS binary frame.
+const TERMINAL_WS_COALESCE_BYTES: usize = 16 * 1024;
+/// Maximum replay length for computing `attach_screen_first()` inline without a blocking-pool hop.
+const TERMINAL_AHEAD_INLINE_BYTES: usize = 4096;
+
 /// One browser on one session: identity, replay, then live output; input both ways. Closing the
 /// socket only detaches — the shell keeps running for the next attach. What it sends that can't be
 /// read is answered `refused` and noted (`sock`). To a viewer that asked (`screen_first`), what draws
@@ -6603,7 +6620,10 @@ fn terminal_opening(session: crate::termsess::Info, screen: Option<Vec<u8>>, rep
 async fn terminal_attach(hub: Arc<Hub>, existing: Option<String>, target: String, (cols, rows): (u16, u16), cmd: Option<String>, actor: String, screen_first: bool, socket: ws::WebSocket, sock: ui::Socket) -> anyhow::Result<()> {
     use crate::termsess::{Frame, Input};
     use futures::FutureExt as _;
-    let (mut tx, mut rx) = socket.split();
+    let (mut tx, rx) = socket.split();
+    // Gate the WebSocket receiver so output wakes never re-zero tungstenite's read buffer or call
+    // `read(2)` unless the client socket actually became readable.
+    let mut rx = ws::Gated::new(rx);
     let session = match existing {
         Some(id) => match hub.terminals.get(&id) {
             Some(s) => s,
@@ -6614,7 +6634,11 @@ async fn terminal_attach(hub: Arc<Hub>, existing: Option<String>, target: String
             }
         },
         None => {
-            hub.store.audit(actor, "terminal.open".into(), target.clone()).await;
+            // Audit asynchronously so SQLite writer fsync never blocks shell open / `Session` frame.
+            let (store, audit_target) = (hub.store.clone(), target.clone());
+            crate::rt::spawn(async move {
+                store.audit(actor, "terminal.open".into(), audit_target).await;
+            });
             if let Some((job, machine)) = target.strip_prefix("leg:").and_then(|t| t.split_once('@')) {
                 crate::termsess::open_leg(&hub, machine.to_owned(), job, cols, rows)
             } else if let Some(machine) = target.strip_prefix("agent:") {
@@ -6632,12 +6656,13 @@ async fn terminal_attach(hub: Arc<Hub>, existing: Option<String>, target: String
     };
     let attachment = if screen_first { session.attach_screen_first() } else { session.attach() };
     let replay = bytes::Bytes::from(attachment.replay);
-    // The part that draws the screen goes ahead where the replay has one, which it's read through for: off the shard.
-    // Lost there, none goes.
+    // Small replays (and brand-new terminals) run inline in 0 µs without a thread-pool hop; large
+    // replays use normal-priority `crate::rt::blocking` instead of `Rank::Below` `compute`.
     let screen = match attachment.ahead {
+        Some(ahead) if replay.len() <= TERMINAL_AHEAD_INLINE_BYTES => ahead.part(&replay),
         Some(ahead) => {
             let replay = replay.clone();
-            crate::rt::compute(move || ahead.part(&replay)).await.ok().flatten()
+            crate::rt::blocking(move || ahead.part(&replay)).await.ok().flatten()
         }
         None => None,
     };
@@ -6656,31 +6681,17 @@ async fn terminal_attach(hub: Arc<Hub>, existing: Option<String>, target: String
             tx.send(ws::text(msg.text())).await.ok();
             return Ok(());
         }
+        enum NextLive {
+            Frame(Frame),
+            Overflowed,
+            Closed,
+        }
+        let mut turns = crate::rt::Turns::new();
         loop {
+            turns.end().await;
             futures::select_biased! {
-                f = live.recv().fuse() => match f {
-                    Ok(Frame::Data(d)) => tx.send(ws::binary(d)).await?,
-                    Ok(Frame::Size { cols, rows }) => tx.send(ws::text(TerminalDown::Size { cols, rows }.text())).await?,
-                    Ok(Frame::Exit { error: Some(e), .. }) if e == "__reconnect__" => {
-                        tx.send(ws::text(TerminalDown::Reconnect.text())).await.ok();
-                        return Ok(());
-                    }
-                    Ok(Frame::Exit { code, error }) => {
-                        let msg = match error {
-                            Some(message) => TerminalDown::Error { message },
-                            None => TerminalDown::Exit { code },
-                        };
-                        tx.send(ws::text(msg.text())).await.ok();
-                        return Ok(());
-                    }
-                    Err(async_broadcast::RecvError::Overflowed(_)) => {
-                        // This viewer fell behind; repaint it from the session's state.
-                        let a = session.attach();
-                        session.detach();
-                        tx.send(ws::binary(a.replay)).await?;
-                    }
-                    Err(async_broadcast::RecvError::Closed) => return Ok(()),
-                },
+                // Input (Ctrl+C, keystrokes, resizes) preempts output floods. Because `rx` is
+                // `ws::Gated`, polling it when idle is a single atomic check with zero syscalls.
                 m = rx.next().fuse() => match ui::came(m) {
                     // Keystrokes.
                     Came::Binary(b) => session.send(Input::Data(b.to_vec())),
@@ -6703,6 +6714,74 @@ async fn terminal_attach(hub: Arc<Hub>, existing: Option<String>, target: String
                         return Ok(());
                     }
                 },
+                f = live.recv().fuse() => {
+                    let trailing = match f {
+                        Ok(Frame::Data(first)) => {
+                            let mut merged: Option<bytes::BytesMut> = None;
+                            let mut total = first.len();
+                            let mut trailing = None;
+                            while total < TERMINAL_WS_COALESCE_BYTES {
+                                match live.try_recv() {
+                                    Ok(Frame::Data(more)) => {
+                                        let buf = merged.get_or_insert_with(|| {
+                                            let mut b = bytes::BytesMut::with_capacity(first.len().saturating_add(more.len()).min(TERMINAL_WS_COALESCE_BYTES));
+                                            b.extend_from_slice(&first);
+                                            b
+                                        });
+                                        buf.extend_from_slice(&more);
+                                        total = total.saturating_add(more.len());
+                                    }
+                                    Ok(other) => {
+                                        trailing = Some(NextLive::Frame(other));
+                                        break;
+                                    }
+                                    Err(async_broadcast::TryRecvError::Empty) => break,
+                                    Err(async_broadcast::TryRecvError::Overflowed(_)) => {
+                                        trailing = Some(NextLive::Overflowed);
+                                        break;
+                                    }
+                                    Err(async_broadcast::TryRecvError::Closed) => {
+                                        trailing = Some(NextLive::Closed);
+                                        break;
+                                    }
+                                }
+                            }
+                            let payload = match merged {
+                                Some(buf) => buf.freeze(),
+                                None => first,
+                            };
+                            tx.send(ws::binary(payload)).await?;
+                            trailing
+                        }
+                        Ok(other) => Some(NextLive::Frame(other)),
+                        Err(async_broadcast::RecvError::Overflowed(_)) => Some(NextLive::Overflowed),
+                        Err(async_broadcast::RecvError::Closed) => Some(NextLive::Closed),
+                    };
+                    match trailing {
+                        None => {}
+                        Some(NextLive::Frame(Frame::Data(d))) => tx.send(ws::binary(d)).await?,
+                        Some(NextLive::Frame(Frame::Size { cols, rows })) => tx.send(ws::text(TerminalDown::Size { cols, rows }.text())).await?,
+                        Some(NextLive::Frame(Frame::Exit { error: Some(e), .. })) if e == "__reconnect__" => {
+                            tx.send(ws::text(TerminalDown::Reconnect.text())).await.ok();
+                            return Ok(());
+                        }
+                        Some(NextLive::Frame(Frame::Exit { code, error })) => {
+                            let msg = match error {
+                                Some(message) => TerminalDown::Error { message },
+                                None => TerminalDown::Exit { code },
+                            };
+                            tx.send(ws::text(msg.text())).await.ok();
+                            return Ok(());
+                        }
+                        Some(NextLive::Overflowed) => {
+                            // This viewer fell behind; repaint it from the session's state.
+                            let a = session.attach();
+                            session.detach();
+                            tx.send(ws::binary(a.replay)).await?;
+                        }
+                        Some(NextLive::Closed) => return Ok(()),
+                    }
+                }
             }
         }
     }

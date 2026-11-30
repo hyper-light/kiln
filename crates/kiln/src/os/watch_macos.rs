@@ -87,6 +87,10 @@ const ITEM_CREATED: u32 = 0x0100;
 /// `kFSEventStreamEventFlagItemRemoved | ItemRenamed | ItemModified`: root-level events that are
 /// never a delayed pre-start directory creation event.
 const ROOT_CHANGED_FLAGS: u32 = 0x0200 | 0x0800 | 0x1000;
+/// `kFSEventStreamEventFlagItemCreated | ItemRemoved | ItemRenamed`: structural changes to a
+/// watched directory root itself (excludes `ItemModified` `0x1000`, which fires whenever an
+/// unrelated entry inside the directory changes and must not bypass a non-empty filename filter).
+const ROOT_STRUCTURAL_FLAGS: u32 = ITEM_CREATED | 0x0200 | 0x0800;
 /// macOS FSEvents' internal `CFStringGetFileSystemRepresentation` buffer (`PATH_MAX`, 1024 bytes
 /// including the trailing NUL). Any path whose filesystem representation doesn't fit makes
 /// `_FSEventStreamCreate` reject the entire stream.
@@ -147,7 +151,7 @@ extern "C" fn heard(_stream: *const c_void, info: *mut c_void, n: usize, paths: 
         if stale_root_create(path, *f) {
             return false;
         }
-        w.covers_from(&info.roots, path)
+        w.covers_from_event(&info.roots, path, (*f & ROOT_STRUCTURAL_FLAGS) != 0)
     });
     if kept {
         w.tell();

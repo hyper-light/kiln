@@ -33,9 +33,10 @@
 //!   now ([`Sender::push_picture`]), is taken whatever its size: the room bounds what comes after.
 
 use std::collections::{BTreeMap, VecDeque};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
+use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 
 /// An item's number in its stream, from 1. 0: none yet.
@@ -156,9 +157,52 @@ enum Wanted {
     Again,
 }
 
+/// A due item from [`Sender::poll_items`], carrying zero-copy [`Bytes`] instead of cloning a `Vec<u8>`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OutItem {
+    pub stream: String,
+    pub seq: Seq,
+    pub low: Seq,
+    pub body: Bytes,
+}
+
+impl OutItem {
+    /// Materialises this item as a [`Frame::Item`] (for callers/tests that expect a `Frame`).
+    pub fn into_frame(self) -> Frame {
+        Frame::Item { stream: self.stream, seq: self.seq, low: self.low, body: self.body.to_vec() }
+    }
+}
+
+/// Encodes `item` directly as `AgentMsg::Wire(Frame::Item { .. })` without copying `item.body`
+/// into an intermediate `Vec<u8>`. Produces bytes identical to `crate::proto::encode(&AgentMsg::Wire(item.into_frame()))`.
+pub fn encode_agent_item(item: &OutItem) -> anyhow::Result<Vec<u8>> {
+    #[derive(Serialize)]
+    struct WireItemRef<'a> {
+        wire: u32,
+        item: u32,
+        stream: &'a str,
+        seq: Seq,
+        low: Seq,
+        #[serde(with = "crate::proto::wire_bytes")]
+        body: &'a [u8],
+    }
+    static TAGS: OnceLock<Option<(u32, u32)>> = OnceLock::new();
+    let Some(&(wire, item_tag)) = TAGS
+        .get_or_init(|| {
+            let probe = crate::proto::encode(&crate::proto::AgentMsg::Wire(Frame::Item { stream: String::new(), seq: 0, low: 0, body: Vec::new() })).ok()?;
+            let ((w, i), _) = postcard::take_from_bytes::<(u32, u32)>(&probe).ok()?;
+            Some((w, i))
+        })
+        .as_ref()
+    else {
+        return crate::proto::encode(&crate::proto::AgentMsg::Wire(item.clone().into_frame()));
+    };
+    Ok(postcard::to_allocvec(&WireItemRef { wire, item: item_tag, stream: &item.stream, seq: item.seq, low: item.low, body: &item.body })?)
+}
+
 struct Pending {
     seq: Seq,
-    body: Vec<u8>,
+    body: Bytes,
     /// Part of its stream's picture ([`Sender::push_picture`]): not counted against the room.
     picture: bool,
     /// When it was last sent since the link came up; `None`: not yet.
@@ -171,7 +215,7 @@ struct Pending {
 }
 
 impl Pending {
-    fn new(seq: Seq, body: Vec<u8>, picture: bool) -> Self {
+    fn new(seq: Seq, body: Bytes, picture: bool) -> Self {
         Self { seq, body, picture, sent: None, wanted: Wanted::No, went_for_want: None, resent: false }
     }
 
@@ -221,7 +265,7 @@ impl Out {
     }
 
     /// The next item, its number.
-    fn queue(&mut self, body: Vec<u8>, picture: bool) -> Seq {
+    fn queue(&mut self, body: Bytes, picture: bool) -> Seq {
         let seq = self.next;
         self.next = self.next.saturating_add(1);
         self.bytes = self.bytes.saturating_add(body.len());
@@ -253,7 +297,8 @@ impl Sender {
 
     /// Queues `body` as the next item of `stream`: its number, or [`Full`] while the stream
     /// keeps as much unanswered past its picture as it may.
-    pub fn push(&mut self, stream: &str, body: Vec<u8>) -> Result<Seq, Full> {
+    pub fn push(&mut self, stream: &str, body: impl Into<Bytes>) -> Result<Seq, Full> {
+        let body = body.into();
         let o = self.streams.entry(stream.to_owned()).or_default();
         if o.backlog() > 0 && o.backlog().saturating_add(body.len()) > self.room {
             return Err(Full);
@@ -264,24 +309,24 @@ impl Sender {
     /// Queues `body` as the next item of `stream`'s picture, what it starts with (a session's
     /// snapshot, a terminal's replay): taken whatever its size, as a stream whose picture didn't
     /// fit its room could never start. The room bounds what's pushed after it.
-    pub fn push_picture(&mut self, stream: &str, body: Vec<u8>) -> Seq {
-        self.streams.entry(stream.to_owned()).or_default().queue(body, true)
+    pub fn push_picture(&mut self, stream: &str, body: impl Into<Bytes>) -> Seq {
+        self.streams.entry(stream.to_owned()).or_default().queue(body.into(), true)
     }
 
     /// Picks a durable stream up after a restart: the number its next item gets, and what it
     /// had sent and not had answered (`crate::wire::keep`), in order.
     pub fn restore(&mut self, stream: &str, next: Seq, pending: Vec<(Seq, Vec<u8>)>) {
         let o = self.streams.entry(stream.to_owned()).or_default();
-        o.pending = pending.into_iter().map(|(seq, body)| Pending::new(seq, body, false)).collect();
+        o.pending = pending.into_iter().map(|(seq, body)| Pending::new(seq, Bytes::from(body), false)).collect();
         o.bytes = o.pending.iter().map(|p| p.body.len()).sum();
         o.picture = 0;
         o.answered = o.pending.front().map_or(next.saturating_sub(1), |p| p.seq.saturating_sub(1));
         o.next = next.max(o.pending.back().map_or(1, |p| p.seq.saturating_add(1)));
     }
 
-    /// The frames to send now: items not yet sent since the link came up, and those whose answer
-    /// is overdue. Nothing while the link is down or the peer hasn't said what it has.
-    pub fn poll(&mut self, now: Instant) -> Vec<Frame> {
+    /// The items to send now, carrying zero-copy [`Bytes`] instead of cloning each payload `Vec<u8>`.
+    /// Nothing while the link is down or the peer hasn't said what it has.
+    pub fn poll_items(&mut self, now: Instant) -> Vec<OutItem> {
         let mut out = Vec::new();
         if !self.up {
             return out;
@@ -309,11 +354,17 @@ impl Sender {
                     p.resent |= p.sent.is_some();
                     p.wanted = Wanted::No;
                     p.sent = Some(now);
-                    out.push(Frame::Item { stream: stream.clone(), seq: p.seq, low, body: p.body.clone() });
+                    out.push(OutItem { stream: stream.clone(), seq: p.seq, low, body: p.body.clone() });
                 }
             }
         }
         out
+    }
+
+    /// The frames to send now: items not yet sent since the link came up, and those whose answer
+    /// is overdue. Nothing while the link is down or the peer hasn't said what it has.
+    pub fn poll(&mut self, now: Instant) -> Vec<Frame> {
+        self.poll_items(now).into_iter().map(OutItem::into_frame).collect()
     }
 
     /// When [`Sender::poll`] next has something to send on its own clock, as of `now`: an item not
@@ -475,6 +526,11 @@ impl Sender {
     /// The bytes every stream keeps unanswered past its picture, together.
     pub fn backlog(&self) -> usize {
         self.streams.values().map(Out::backlog).sum()
+    }
+
+    /// The bytes unanswered past their picture across streams whose names match `pred`.
+    pub fn backlog_where(&self, mut pred: impl FnMut(&str) -> bool) -> usize {
+        self.streams.iter().filter(|(name, _)| pred(name)).map(|(_, o)| o.backlog()).sum()
     }
 }
 
@@ -1359,5 +1415,39 @@ mod tests {
             let run = run(7, 200);
             assert!(run.answers.values().flatten().any(|o| matches!(o, Outcome::Refused { .. })), "some of 600 items are refused");
         }
+    }
+
+    #[test]
+    fn encode_agent_item_matches_proto_encode_wire_frame_byte_for_byte() -> anyhow::Result<()> {
+        let base = Instant::now();
+        let mut tx = Sender::new(1 << 20, Duration::from_secs(10));
+        tx.on_frame(Frame::Have(Vec::new()));
+        let payloads: [(&str, Bytes); 4] = [
+            ("t:empty#boot.0", Bytes::new()),
+            ("t:abc#boot.1", Bytes::from_static(b"hello terminal")),
+            ("s:session-utf8-\u{00e9}#boot.2", Bytes::from(vec![0xABu8; 4096])),
+            ("t:big#boot.999999", Bytes::from(vec![0x5Au8; 65536])),
+        ];
+        let ptrs: std::collections::BTreeMap<&str, (*const u8, usize)> = payloads.iter().map(|(s, b)| (*s, (b.as_ptr(), b.len()))).collect();
+        for (stream, body) in &payloads {
+            tx.push(stream, body.clone()).map_err(|_| anyhow::anyhow!("room"))?;
+        }
+        let items = tx.poll_items(base);
+        anyhow::ensure!(items.len() == payloads.len(), "expected {} items, got {}", payloads.len(), items.len());
+        for item in &items {
+            let (ptr, len) = ptrs.get(item.stream.as_str()).copied().ok_or_else(|| anyhow::anyhow!("unexpected stream {}", item.stream))?;
+            if len > 0 {
+                anyhow::ensure!(item.body.as_ptr() == ptr, "poll_items must clone Bytes zero-copy for {}", item.stream);
+            }
+            let fast = encode_agent_item(item)?;
+            let reference = crate::proto::encode(&crate::proto::AgentMsg::Wire(Frame::Item {
+                stream: item.stream.to_string(),
+                seq: item.seq,
+                low: item.low,
+                body: item.body.to_vec(),
+            }))?;
+            anyhow::ensure!(fast == reference, "encode_agent_item mismatch for stream {}", item.stream);
+        }
+        Ok(())
     }
 }

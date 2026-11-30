@@ -64,9 +64,17 @@ pub fn version_in(text: &str) -> Option<String> {
 
 /// What `program args…` prints (out and err), when it runs and succeeds in time. It's looked for
 /// where a leg's steps look (W13-R03): the runner's PATH, then the folders only its user's login
-/// shell has (`crate::harness::kinds::search_path`).
+/// shell has (`crate::harness::kinds::search_path`). Both `which_in` and subprocess spawn run
+/// off-shard via `crate::rt::blocking` so probing never stalls a `hyper-rt` shard.
 async fn output(program: &str, args: &[&str]) -> Option<String> {
-    let path = crate::os::which_in(program, &crate::harness::kinds::search_path()?)?;
+    let prog = program.to_owned();
+    let path = crate::rt::blocking(move || {
+        let search = crate::harness::kinds::search_path()?;
+        crate::os::which_in(&prog, &search)
+    })
+    .await
+    .ok()
+    .flatten()?;
     let mut c = std::process::Command::new(path);
     c.args(args);
     let o = crate::proc::output(c, TOOL_TIMEOUT).await.ok()?;
@@ -376,7 +384,8 @@ pub async fn gather(work_dir: &Path, declared: &Declared, looked: bool) -> Runne
     (f.executors, f.tools, (f.gpus, f.gpu_unavailable), f.net) = futures::join!(executors(), tools(), gpus(), net());
     f.custom = declared.facts.clone();
     for (name, script) in &declared.probes {
-        let (program, args) = crate::os::default_step_shell(script);
+        let script_owned = script.clone();
+        let Ok((program, args)) = crate::rt::blocking(move || crate::os::default_step_shell(&script_owned)).await else { continue };
         let mut c = std::process::Command::new(program);
         c.args(args);
         if let Ok(o) = crate::proc::output(c, Duration::from_secs(30)).await
@@ -391,10 +400,15 @@ pub async fn gather(work_dir: &Path, declared: &Declared, looked: bool) -> Runne
     f.containers = Some(crate::workspace::container::facts(f.workspaces.as_ref(), declared.container_image.as_deref()).await);
     f.probed_at = crate::util::now_unix();
     // A tool a run here couldn't find, found now: work that needs it is offered again (S6).
-    let path = crate::harness::kinds::search_path();
-    if let Ok(mut h) = crate::sense::health::runner().lock() {
-        h.probed_by(&|t| f.tools.contains_key(t) || path.as_ref().is_some_and(|p| crate::os::which_in(t, p).is_some()), looked);
-    }
+    // Offload `which_in` filesystem walks and health lock onto `crate::rt::blocking` off-shard.
+    let tool_names: std::collections::HashSet<String> = f.tools.keys().cloned().collect();
+    let _ = crate::rt::blocking(move || {
+        let path = crate::harness::kinds::search_path();
+        if let Ok(mut h) = crate::sense::health::runner().lock() {
+            h.probed_by(&|t| tool_names.contains(t) || path.as_ref().is_some_and(|p| crate::os::which_in(t, p).is_some()), looked);
+        }
+    })
+    .await;
     f
 }
 
@@ -572,18 +586,39 @@ impl Asks {
 }
 
 /// Where a container engine's socket is made as it starts (and goes as it stops): the folders, and
-/// the sockets' names.
+/// the sockets' names. On macOS, `/var/run` is NOT watched broadly (system daemons mutate it
+/// constantly) unless `DOCKER_HOST` explicitly points there; Docker Desktop (`~/.docker/run`) and
+/// Colima (`~/.colima/default`) socket dirs are watched instead.
 fn engine_sockets(home: &Path) -> (Vec<PathBuf>, Vec<String>) {
-    if cfg!(windows) {
+    let xdg = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from).filter(|p| p.is_absolute());
+    let docker_host = std::env::var("DOCKER_HOST").ok();
+    engine_sockets_for(home, cfg!(target_os = "macos"), cfg!(windows), xdg.as_deref(), docker_host.as_deref())
+}
+
+fn engine_sockets_for(home: &Path, is_macos: bool, is_windows: bool, xdg: Option<&Path>, docker_host: Option<&str>) -> (Vec<PathBuf>, Vec<String>) {
+    if is_windows {
         return (Vec::new(), Vec::new());
     }
-    let mut dirs = vec![PathBuf::from("/var/run"), PathBuf::from("/run"), PathBuf::from("/run/podman"), home.join(".docker").join("run"), home.join(".colima").join("default")];
+    let mut dirs = if is_macos {
+        let mut d = Vec::new();
+        let docker_run = home.join(".docker").join("run");
+        let colima = home.join(".colima").join("default");
+        if docker_run.exists() || !colima.exists() {
+            d.push(docker_run);
+        }
+        if colima.exists() {
+            d.push(colima);
+        }
+        d
+    } else {
+        vec![PathBuf::from("/var/run"), PathBuf::from("/run"), PathBuf::from("/run/podman"), home.join(".docker").join("run"), home.join(".colima").join("default")]
+    };
     let mut names = vec!["docker.sock".to_owned(), "podman.sock".to_owned()];
-    if let Some(run) = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from).filter(|p| p.is_absolute()) {
+    if let Some(run) = xdg.filter(|p| p.is_absolute()) {
         dirs.push(run.join("podman"));
-        dirs.push(run);
+        dirs.push(run.to_path_buf());
     }
-    if let Some(sock) = std::env::var("DOCKER_HOST").ok().and_then(|h| h.strip_prefix("unix://").map(PathBuf::from))
+    if let Some(sock) = docker_host.and_then(|h| h.strip_prefix("unix://").map(PathBuf::from))
         && let (Some(dir), Some(name)) = (sock.parent(), sock.file_name())
     {
         dirs.push(dir.to_path_buf());
@@ -784,5 +819,24 @@ mod gpu_publisher_handoff_tests {
             }
         });
         assert_eq!(wrong, 0, "exactly one publisher must own the request after its predecessor finishes");
+    }
+
+    /// Regression (macOS FSEvents wake storm): on macOS, do not watch `/var/run` broadly unless
+    /// `DOCKER_HOST` explicitly points there; watch `~/.docker/run` / Colima socket dir instead.
+    #[test]
+    fn macos_engine_sockets_does_not_watch_var_run_unless_docker_host_points_there() -> anyhow::Result<()> {
+        let home = tempfile::tempdir()?;
+        let colima = home.path().join(".colima").join("default");
+        std::fs::create_dir_all(&colima)?;
+
+        let (dirs_default, names_default) = engine_sockets_for(home.path(), true, false, None, None);
+        anyhow::ensure!(!dirs_default.contains(&PathBuf::from("/var/run")), "macOS must not watch /var/run by default: {dirs_default:?}");
+        anyhow::ensure!(dirs_default.contains(&colima), "macOS should watch Colima socket dir when present: {dirs_default:?}");
+        anyhow::ensure!(names_default.iter().any(|n| n == "docker.sock"));
+
+        let (dirs_explicit, names_explicit) = engine_sockets_for(home.path(), true, false, None, Some("unix:///var/run/docker.sock"));
+        anyhow::ensure!(dirs_explicit.contains(&PathBuf::from("/var/run")), "explicit DOCKER_HOST=unix:///var/run/docker.sock should be watched");
+        anyhow::ensure!(names_explicit.iter().any(|n| n == "docker.sock"));
+        Ok(())
     }
 }

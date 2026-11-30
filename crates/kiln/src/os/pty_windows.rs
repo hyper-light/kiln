@@ -1,14 +1,87 @@
 //! PTY plumbing on Windows (ConPTY through portable-pty). The pseudoconsole's pipes cannot be
 //! awaited by readiness, so output is drained by one thread and input written by another; the
-//! shell's exit is a 50 ms `try_wait` poll. Closing a pseudoconsole can wait for conhost to
-//! flush, so masters are closed off the shards.
+//! shell's exit is awaited event-driven through `RegisterWaitForSingleObject` (zero 50 ms polling).
+//! Closing a pseudoconsole can wait for conhost to flush, so masters are closed on the existing
+//! `SHARE_FS` blocking pool without spawning a third OS thread per session.
 
+#![allow(unsafe_code)]
+
+use std::ffi::c_void;
 use std::io::{Read as _, Write as _};
+use std::sync::Arc;
 use std::time::Duration;
 
 use portable_pty::{Child, MasterPty};
 
 use crate::terminal::PtyOut;
+
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn OpenProcess(access: u32, inherit: i32, pid: u32) -> *mut c_void;
+    fn RegisterWaitForSingleObject(wait: *mut *mut c_void, object: *mut c_void, callback: unsafe extern "system" fn(*mut c_void, u8), context: *mut c_void, ms: u32, flags: u32) -> i32;
+    fn UnregisterWaitEx(wait: *mut c_void, completion: *mut c_void) -> i32;
+    fn CloseHandle(handle: *mut c_void) -> i32;
+}
+
+/// `SYNCHRONIZE`: enough to wait for a process handle to become signalled.
+const SYNCHRONIZE: u32 = 0x0010_0000;
+const INFINITE: u32 = u32::MAX;
+/// `WT_EXECUTEONLYONCE`.
+const WT_EXECUTEONLYONCE: u32 = 0x8;
+/// `INVALID_HANDLE_VALUE` as `UnregisterWaitEx`'s completion: waits for any running callback.
+const WAIT_FOR_CALLBACKS: isize = -1;
+
+unsafe extern "system" fn on_process_exit(context: *mut c_void, _timed_out: u8) {
+    // SAFETY: `context` points to a heap-allocated `Notify` kept alive until `ProcessWait` drops
+    // and unregisters this wait with `WAIT_FOR_CALLBACKS`.
+    let notify = unsafe { &*context.cast_const().cast::<crate::rt::Notify>() };
+    notify.notify();
+}
+
+/// RAII registration for a single process wait handle: unregisters (waiting for any active
+/// callback) and closes the process handle strictly before the `Notify` it references drops.
+struct ProcessWait {
+    wait: usize,
+    process: usize,
+}
+
+impl Drop for ProcessWait {
+    fn drop(&mut self) {
+        // SAFETY: `self.wait` was registered by `RegisterWaitForSingleObject` and `self.process`
+        // was opened by `OpenProcess`; each is released exactly once.
+        unsafe {
+            UnregisterWaitEx(self.wait as *mut c_void, WAIT_FOR_CALLBACKS as *mut c_void);
+            CloseHandle(self.process as *mut c_void);
+        }
+    }
+}
+
+/// Event-driven wait for `pid` to exit via the Windows thread pool (`RegisterWaitForSingleObject`).
+/// Returns `true` once the process has signalled or is already gone; `false` if the wait could not
+/// be registered (caller falls back to blocking `child.wait()`).
+async fn wait_process_exit(pid: u32) -> bool {
+    let notify = Box::new(crate::rt::Notify::new());
+    let guard = {
+        // SAFETY: `OpenProcess` with `SYNCHRONIZE` returns a handle or null.
+        let process = unsafe { OpenProcess(SYNCHRONIZE, 0, pid) };
+        if process.is_null() {
+            return true;
+        }
+        let mut wait: *mut c_void = std::ptr::null_mut();
+        let context = std::ptr::from_ref::<crate::rt::Notify>(notify.as_ref()).cast_mut().cast::<c_void>();
+        // SAFETY: `process` is a valid waitable handle; `guard` drops before `notify`, guaranteeing
+        // `UnregisterWaitEx(..., WAIT_FOR_CALLBACKS)` finishes before `notify` is freed.
+        if unsafe { RegisterWaitForSingleObject(&raw mut wait, process, on_process_exit, context, INFINITE, WT_EXECUTEONLYONCE) } == 0 {
+            // SAFETY: `process` was just opened above and is not owned by a `ProcessWait`.
+            unsafe { CloseHandle(process) };
+            return false;
+        }
+        ProcessWait { wait: wait as usize, process: process as usize }
+    };
+    notify.notified().await;
+    drop(guard);
+    true
+}
 
 /// The I/O side of a PTY session: the pseudoconsole's output reader and input writer.
 pub struct PtyIo {
@@ -28,12 +101,13 @@ impl PtyIo {
         Handle
     }
 
-    #[allow(clippy::disallowed_methods)] // (e) polls ConPTY's start; its pipe would tell
     pub fn start(self, mut child: Box<dyn Child + Send + Sync>, out: crate::memory::queue::Sender<PtyOut>, input: crate::memory::queue::Receiver<Vec<u8>>) {
         let Self { mut reader, mut writer } = self;
+        let reader_done = Arc::new(crate::rt::Notify::new());
         // PTY → channel. Keeps draining after the consumer is gone: an undrained pseudoconsole
         // blocks both the shell and ClosePseudoConsole.
         let data = out.clone();
+        let done_signal = Arc::clone(&reader_done);
         let spawned = std::thread::Builder::new().name("kiln-pty-read".into()).spawn(move || {
             let mut buf = vec![0u8; 32 * 1024];
             let mut wanted = true;
@@ -47,9 +121,11 @@ impl PtyIo {
                     }
                 }
             }
+            done_signal.notify();
         });
         if let Err(e) = spawned {
             tracing::warn!(error = %e, "cannot start the PTY reader thread");
+            reader_done.notify();
         }
         // Channel → PTY.
         let spawned = std::thread::Builder::new().name("kiln-pty-write".into()).spawn(move || {
@@ -62,24 +138,39 @@ impl PtyIo {
         if let Err(e) = spawned {
             tracing::warn!(error = %e, "cannot start the PTY writer thread");
         }
-        // The exit status, after the last output has had a moment to drain.
+        // Event-driven exit wait via `RegisterWaitForSingleObject`, then wait briefly for the
+        // reader thread to drain any trailing ConPTY output before emitting `PtyOut::Exit`.
+        let pid = child.process_id();
         crate::rt::spawn(async move {
-            let code = loop {
-                match child.try_wait() {
-                    Ok(Some(st)) => break i32::try_from(st.exit_code()).ok(),
-                    Ok(None) => crate::rt::sleep(Duration::from_millis(50)).await,
-                    Err(_) => break None,
+            let code = match child.try_wait() {
+                Ok(Some(st)) => i32::try_from(st.exit_code()).ok(),
+                Err(_) => None,
+                Ok(None) => {
+                    let waited = match pid {
+                        Some(pid) => wait_process_exit(pid).await,
+                        None => false,
+                    };
+                    if waited && let Ok(Some(st)) = child.try_wait() {
+                        i32::try_from(st.exit_code()).ok()
+                    } else {
+                        crate::rt::blocking_in(crate::rt::SHARE_FS, move || child.wait())
+                            .await
+                            .ok()
+                            .and_then(Result::ok)
+                            .and_then(|st| i32::try_from(st.exit_code()).ok())
+                    }
                 }
             };
-            crate::rt::sleep(Duration::from_millis(200)).await;
+            let _ = crate::rt::timeout(Duration::from_millis(200), reader_done.notified()).await;
             let _ = out.send(PtyOut::Exit(code)).await;
         });
     }
 }
 
-/// Close a pseudoconsole on a thread of its own: `ClosePseudoConsole` may wait for conhost.
+/// Close a pseudoconsole on the shared `SHARE_FS` blocking pool: `ClosePseudoConsole` may wait for
+/// conhost, and using the pool avoids spawning a third OS thread per session teardown.
 pub fn close_master(master: Box<dyn MasterPty + Send>) {
-    if let Err(e) = std::thread::Builder::new().name("kiln-pty-close".into()).spawn(move || drop(master)) {
+    if let Err(e) = hyper_rt::blocking::run(crate::rt::SHARE_FS, move || drop(master)) {
         tracing::debug!(error = %e, "closing the PTY inline");
     }
 }

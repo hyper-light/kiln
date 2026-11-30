@@ -356,6 +356,9 @@ async fn forward_http(live: &Live, req: Request, grant: &str, base: &str) -> any
     Ok(http::Response::from_parts(head, body.map_err(std::io::Error::other).boxed()))
 }
 
+/// Bounded timeout for peer WebSocket TCP dial, TLS handshake, HTTP/1 upgrade and switch.
+const PEER_WS_UPGRADE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
 /// A WebSocket: the upgrade asked of the peer first, its answer the browser's; then both
 /// connections piped until either ends.
 async fn forward_ws(live: &Live, mut req: Request, grant: &str, base: &str) -> anyhow::Result<Response> {
@@ -366,27 +369,31 @@ async fn forward_ws(live: &Live, mut req: Request, grant: &str, base: &str) -> a
     headers.insert(header::CONNECTION, HeaderValue::from_static("Upgrade"));
     headers.insert(header::UPGRADE, HeaderValue::from_static("websocket"));
     *up.headers_mut() = headers;
-    let tcp = crate::http::io::connect_out(&live.host, live.port, live.https).await?;
-    // The peer's bytes wait at the peer, not megabytes deep in this relay's kernel (goal 3 of the
-    // browser protocol program, step 5).
-    crate::frontdoor::proxy::relay_upstream_side(&tcp);
-    let mut sender = if live.https {
-        let stream = TlsStream::connect(RtFuturesIo::new(tcp), live.tls.config()?, crate::http::tls::server_name(&live.host)?).await.map_err(|e| anyhow::anyhow!("TLS to {}: {e}", live.host))?;
-        let (sender, conn) = kiln_http::client::http1::handshake::<_, srv::Body>(stream).await?;
-        crate::rt::spawn_local(async move {
-            let _ = conn.with_upgrades().await;
-        })
-        .map_err(|e| anyhow::anyhow!("spawn connection task: {e}"))?;
-        sender
-    } else {
-        let (sender, conn) = kiln_http::client::http1::handshake::<_, srv::Body>(RtIo::new(tcp)).await?;
-        crate::rt::spawn_local(async move {
-            let _ = conn.with_upgrades().await;
-        })
-        .map_err(|e| anyhow::anyhow!("spawn connection task: {e}"))?;
-        sender
-    };
-    let mut resp = sender.send_request(up).await?;
+    let mut resp = crate::rt::timeout(PEER_WS_UPGRADE_TIMEOUT, async {
+        let tcp = crate::http::io::connect_out(&live.host, live.port, live.https).await?;
+        // The peer's bytes wait at the peer, not megabytes deep in this relay's kernel (goal 3 of the
+        // browser protocol program, step 5).
+        crate::frontdoor::proxy::relay_upstream_side(&tcp);
+        let mut sender = if live.https {
+            let stream = TlsStream::connect(RtFuturesIo::new(tcp), live.tls.config()?, crate::http::tls::server_name(&live.host)?).await.map_err(|e| anyhow::anyhow!("TLS to {}: {e}", live.host))?;
+            let (sender, conn) = kiln_http::client::http1::handshake::<_, srv::Body>(stream).await?;
+            crate::rt::spawn_local(async move {
+                let _ = conn.with_upgrades().await;
+            })
+            .map_err(|e| anyhow::anyhow!("spawn connection task: {e}"))?;
+            sender
+        } else {
+            let (sender, conn) = kiln_http::client::http1::handshake::<_, srv::Body>(RtIo::new(tcp)).await?;
+            crate::rt::spawn_local(async move {
+                let _ = conn.with_upgrades().await;
+            })
+            .map_err(|e| anyhow::anyhow!("spawn connection task: {e}"))?;
+            sender
+        };
+        Ok::<_, anyhow::Error>(sender.send_request(up).await?)
+    })
+    .await
+    .map_err(|_| anyhow::anyhow!("timed out after {}s opening WebSocket to peer {}", PEER_WS_UPGRADE_TIMEOUT.as_secs(), live.route.name))??;
     if resp.status() != StatusCode::SWITCHING_PROTOCOLS {
         let (mut head, body) = resp.into_parts();
         downstream_headers(&mut head.headers, &live.origin, base);
@@ -402,13 +409,14 @@ async fn forward_ws(live: &Live, mut req: Request, grant: &str, base: &str) -> a
     }
     let name = live.route.name.clone();
     crate::rt::spawn_local(async move {
-        match (browser.await, peer.await) {
-            (Ok(b), Ok(p)) => {
+        match crate::rt::timeout(PEER_WS_UPGRADE_TIMEOUT, futures::future::join(browser, peer)).await {
+            Ok((Ok(b), Ok(p))) => {
                 if let Err(e) = crate::frontdoor::proxy::pipe(b, p).await {
                     tracing::debug!(peer = %name, error = %e, "a WebSocket to a peered cluster ended");
                 }
             }
-            (b, p) => tracing::debug!(peer = %name, browser = b.is_ok(), peer_side = p.is_ok(), "a WebSocket to a peered cluster didn't open"),
+            Ok((b, p)) => tracing::debug!(peer = %name, browser = b.is_ok(), peer_side = p.is_ok(), "a WebSocket to a peered cluster didn't open"),
+            Err(_) => tracing::debug!(peer = %name, "timed out waiting for peered WebSocket upgrade handover"),
         }
     })
     .map_err(|e| anyhow::anyhow!("spawn WebSocket pipe: {e}"))?;

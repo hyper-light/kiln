@@ -83,15 +83,176 @@ pub struct Info {
     pub error: Option<String>,
 }
 
-/// Captures the window title programs set, for the session list.
+/// Bounded timeout for awaiting `TermOpen` / `JobTerminalOpen` ACK from a runner before retrying
+/// once or surfacing an explicit error to the viewer (never 30 s, never silently swallowed).
+const TERM_OPEN_WITHIN: Duration = Duration::from_secs(10);
+/// Bounded timeout for spawning a local PTY shell off-shard.
+const LOCAL_SPAWN_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Fast SIMD-accelerated streaming scanner for OSC 0/2 window titles and alternate-screen transitions.
+/// Avoids running a full `vt100::Parser` on every live output chunk: `vt100` is materialised lazily
+/// only when a viewer attaches.
 #[derive(Default)]
-struct Titles {
+struct TermScanner {
+    state: ScanState,
     title: String,
+    alt_screen: bool,
+    saw_esc: bool,
 }
 
-impl vt100::Callbacks for Titles {
-    fn set_window_title(&mut self, _: &mut vt100::Screen, title: &[u8]) {
-        self.title = String::from_utf8_lossy(title).chars().filter(|c| !c.is_control()).take(120).collect();
+#[derive(Default)]
+enum ScanState {
+    #[default]
+    Ground,
+    Esc,
+    Csi {
+        private: bool,
+        first: bool,
+        param: u16,
+        params: [u16; 8],
+        len: usize,
+    },
+    OscCode {
+        code: u16,
+        saw_digit: bool,
+    },
+    OscTitle(Vec<u8>),
+    OscTitleEsc(Vec<u8>),
+    OscIgnore,
+    OscIgnoreEsc,
+}
+
+impl TermScanner {
+    /// Scans `data`, updating `title`, `alt_screen` and `saw_esc`. Uses `memchr3` in `Ground` state
+    /// so plain output without escapes scans at memory bandwidth.
+    fn scan(&mut self, data: &[u8]) {
+        let mut i = 0;
+        while i < data.len() {
+            if matches!(self.state, ScanState::Ground) {
+                let rest = data.get(i..).unwrap_or_default();
+                let Some(rel) = memchr::memchr3(0x1b, 0x9b, 0x9d, rest) else {
+                    return;
+                };
+                i = i.saturating_add(rel);
+            }
+            let Some(&b) = data.get(i) else { break };
+            i = i.saturating_add(1);
+            self.step(b);
+        }
+    }
+
+    fn step(&mut self, b: u8) {
+        match std::mem::take(&mut self.state) {
+            ScanState::Ground => match b {
+                0x1b => {
+                    self.saw_esc = true;
+                    self.state = ScanState::Esc;
+                }
+                0x9b => {
+                    self.saw_esc = true;
+                    self.state = ScanState::Csi { private: false, first: true, param: 0, params: [0; 8], len: 0 };
+                }
+                0x9d => {
+                    self.saw_esc = true;
+                    self.state = ScanState::OscCode { code: 0, saw_digit: false };
+                }
+                _ => {}
+            },
+            ScanState::Esc => match b {
+                b'[' => self.state = ScanState::Csi { private: false, first: true, param: 0, params: [0; 8], len: 0 },
+                b']' => self.state = ScanState::OscCode { code: 0, saw_digit: false },
+                b'c' => self.alt_screen = false,
+                0x1b => self.state = ScanState::Esc,
+                _ => {}
+            },
+            ScanState::Csi { mut private, mut first, mut param, mut params, mut len } => match b {
+                b'?' if first => {
+                    private = true;
+                    first = false;
+                    self.state = ScanState::Csi { private, first, param, params, len };
+                }
+                b'0'..=b'9' => {
+                    first = false;
+                    param = param.saturating_mul(10).saturating_add(u16::from(b.saturating_sub(b'0')));
+                    self.state = ScanState::Csi { private, first, param, params, len };
+                }
+                b';' => {
+                    first = false;
+                    if let Some(slot) = params.get_mut(len) {
+                        *slot = param;
+                        len = len.saturating_add(1);
+                    }
+                    param = 0;
+                    self.state = ScanState::Csi { private, first, param, params, len };
+                }
+                0x40..=0x7e => {
+                    if private && matches!(b, b'h' | b'l') {
+                        let enter = b == b'h';
+                        let mut hit = matches!(param, 47 | 1047 | 1049);
+                        for p in params.get(..len).unwrap_or_default() {
+                            if matches!(*p, 47 | 1047 | 1049) {
+                                hit = true;
+                            }
+                        }
+                        if hit {
+                            self.alt_screen = enter;
+                        }
+                    }
+                }
+                0x1b => self.state = ScanState::Esc,
+                0x18 | 0x1a => {}
+                _ => {
+                    first = false;
+                    self.state = ScanState::Csi { private, first, param, params, len };
+                }
+            },
+            ScanState::OscCode { mut code, mut saw_digit } => match b {
+                b'0'..=b'9' => {
+                    saw_digit = true;
+                    code = code.saturating_mul(10).saturating_add(u16::from(b.saturating_sub(b'0')));
+                    self.state = ScanState::OscCode { code, saw_digit };
+                }
+                b';' => {
+                    self.state = if saw_digit && (code == 0 || code == 2) { ScanState::OscTitle(Vec::with_capacity(64)) } else { ScanState::OscIgnore };
+                }
+                0x07 | 0x9c => {}
+                0x1b => self.state = ScanState::Esc,
+                _ => self.state = ScanState::OscIgnore,
+            },
+            ScanState::OscTitle(mut buf) => match b {
+                0x07 | 0x9c => self.commit_title(&buf),
+                0x1b => self.state = ScanState::OscTitleEsc(buf),
+                _ => {
+                    if buf.len() < 512 {
+                        buf.push(b);
+                    }
+                    self.state = ScanState::OscTitle(buf);
+                }
+            },
+            ScanState::OscTitleEsc(buf) => match b {
+                b'\\' => self.commit_title(&buf),
+                _ => {
+                    self.state = ScanState::Esc;
+                    self.step(b);
+                }
+            },
+            ScanState::OscIgnore => match b {
+                0x07 | 0x9c => {}
+                0x1b => self.state = ScanState::OscIgnoreEsc,
+                _ => self.state = ScanState::OscIgnore,
+            },
+            ScanState::OscIgnoreEsc => match b {
+                b'\\' => {}
+                _ => {
+                    self.state = ScanState::Esc;
+                    self.step(b);
+                }
+            },
+        }
+    }
+
+    fn commit_title(&mut self, raw: &[u8]) {
+        self.title = String::from_utf8_lossy(raw).chars().filter(|c| !c.is_control()).take(120).collect();
     }
 }
 
@@ -102,13 +263,115 @@ struct Exit {
     at: Instant,
 }
 
+#[derive(Clone)]
+enum BacklogEntry {
+    Data { bytes: Bytes, alt_after: bool },
+    Resize { cols: u16, rows: u16 },
+}
+
 struct State {
-    backlog: VecDeque<u8>,
+    backlog: VecDeque<BacklogEntry>,
+    backlog_bytes: usize,
+    /// Terminal dimensions at the beginning of `backlog`, updated when trimmed past a `Resize`.
+    init_cols: u16,
+    init_rows: u16,
+    /// Whether the alternate screen was active at the beginning of `backlog`.
+    alt_at_front: bool,
     /// The backlog has dropped its oldest bytes at least once (replay then starts at a line).
     trimmed: bool,
-    screen: vt100::Parser<Titles>,
     cols: u16,
     rows: u16,
+    scanner: TermScanner,
+}
+
+/// Snapshot taken under `Session::state` so lazy `vt100` replay runs lock-free outside the mutex.
+struct AttachSnapshot {
+    entries: Vec<BacklogEntry>,
+    init_cols: u16,
+    init_rows: u16,
+    cols: u16,
+    rows: u16,
+    alt_at_front: bool,
+    trimmed: bool,
+    saw_esc: bool,
+}
+
+impl AttachSnapshot {
+    /// Materialises replay bytes (and optional `Ahead` range for screen-first viewers) lazily,
+    /// running `vt100::Parser` only when escape sequences are present in the backlog.
+    fn build(self, screen_first: bool, #[cfg(test)] vt100_builds: &std::sync::atomic::AtomicU64) -> (Vec<u8>, Option<Ahead>) {
+        let mut replay = crate::termpart::RESET.to_vec();
+        let total_data: usize = self
+            .entries
+            .iter()
+            .map(|e| match e {
+                BacklogEntry::Data { bytes, .. } => bytes.len(),
+                BacklogEntry::Resize { .. } => 0,
+            })
+            .sum();
+        if total_data == 0 {
+            return (replay, None);
+        }
+        if !self.saw_esc {
+            let mut bytes = Vec::with_capacity(total_data);
+            for e in &self.entries {
+                if let BacklogEntry::Data { bytes: chunk, .. } = e {
+                    bytes.extend_from_slice(chunk);
+                }
+            }
+            if self.trimmed
+                && let Some(nl) = bytes.iter().take(8192).position(|b| *b == b'\n')
+            {
+                bytes.drain(..=nl);
+            }
+            let output = replay.len()..replay.len().saturating_add(bytes.len());
+            replay.extend(bytes);
+            let ahead = (screen_first && !output.is_empty()).then_some(Ahead { output, rows: self.rows });
+            return (replay, ahead);
+        }
+        #[cfg(test)]
+        vt100_builds.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let mut parser = vt100::Parser::new(self.init_rows, self.init_cols, 0);
+        if self.alt_at_front {
+            parser.process(b"\x1b[?1049h");
+        }
+        for e in &self.entries {
+            match e {
+                BacklogEntry::Data { bytes, .. } => parser.process(bytes),
+                BacklogEntry::Resize { cols, rows } => parser.screen_mut().set_size(*rows, *cols),
+            }
+        }
+        if parser.screen().size() != (self.rows, self.cols) {
+            parser.screen_mut().set_size(self.rows, self.cols);
+        }
+        let screen = parser.screen();
+        let mut ahead = None;
+        if screen.alternate_screen() {
+            // A full-screen program owns the display: repaint it from the emulator.
+            replay.extend_from_slice(b"\x1b[?1049h\x1b[H\x1b[2J");
+            replay.extend(screen.state_formatted());
+            replay.extend(screen.cursor_state_formatted());
+        } else {
+            // The shell's recent output ends in exactly the live state; once trimmed, start it
+            // at a line boundary so the replay never opens mid escape sequence.
+            let mut bytes = Vec::with_capacity(total_data);
+            for e in &self.entries {
+                if let BacklogEntry::Data { bytes: chunk, .. } = e {
+                    bytes.extend_from_slice(chunk);
+                }
+            }
+            if self.trimmed
+                && let Some(nl) = bytes.iter().take(8192).position(|b| *b == b'\n')
+            {
+                bytes.drain(..=nl);
+            }
+            let output = replay.len()..replay.len().saturating_add(bytes.len());
+            replay.extend(bytes);
+            replay.extend(screen.input_mode_formatted());
+            ahead = (screen_first && !output.is_empty()).then_some(Ahead { output, rows: self.rows });
+        }
+        (replay, ahead)
+    }
 }
 
 pub struct Session {
@@ -146,6 +409,10 @@ pub struct Session {
     /// Its list's sweep ([`Sessions::sweeping`]), told as its idle clock starts (its last viewer
     /// went) and as it ends: what comes due of it (goal 9). Set as it's listed.
     sweep: std::sync::OnceLock<Arc<crate::rt::Changed>>,
+    /// Test-only counter verifying `vt100::Parser` is never run during live `output` and only
+    /// materialised lazily on attach.
+    #[cfg(test)]
+    vt100_builds: std::sync::atomic::AtomicU64,
 }
 
 /// A size as one word: columns in the high half, rows in the low ([`Session::size`]).
@@ -209,11 +476,15 @@ impl Session {
             command,
             created_at: crate::util::now_unix(),
             state: Mutex::new(State {
-                backlog: VecDeque::with_capacity(16 * 1024),
+                backlog: VecDeque::with_capacity(64),
+                backlog_bytes: 0,
+                init_cols: cols,
+                init_rows: rows,
+                alt_at_front: false,
                 trimmed: false,
-                screen: vt100::Parser::new_with_callbacks(rows, cols, 0, Titles::default()),
                 cols,
                 rows,
+                scanner: TermScanner::default(),
             }),
             attached: std::sync::atomic::AtomicUsize::new(0),
             born: Instant::now(),
@@ -228,6 +499,8 @@ impl Session {
             gaps: std::sync::atomic::AtomicU64::new(0),
             gap: crate::rt::Notify::new(),
             sweep: std::sync::OnceLock::new(),
+            #[cfg(test)]
+            vt100_builds: std::sync::atomic::AtomicU64::new(0),
         });
         (session, input_rx)
     }
@@ -310,27 +583,57 @@ impl Session {
         self.exit.load().is_some()
     }
 
-    /// Program output: into the emulator and the backlog, then to every attached client, all under
-    /// one lock so an attaching client sees each byte exactly once (in its replay or live).
+    /// Program output: into the bounded raw `Bytes` backlog (lazy `vt100` on attach), then zero-copy
+    /// to every attached client, all under one lock so an attaching client sees each byte exactly
+    /// once (in its replay or live).
     pub(crate) fn output(&self, data: &[u8]) {
+        self.output_bytes(Bytes::copy_from_slice(data));
+    }
+
+    /// Zero-copy [`Session::output`]: shares `data` between the backlog and the live broadcast ring.
+    pub(crate) fn output_bytes(&self, data: Bytes) {
         let mut st = self.state.lock();
-        st.screen.process(data);
-        st.backlog.extend(data.iter().copied());
-        let excess = st.backlog.len().saturating_sub(BACKLOG_BYTES);
-        if excess > 0 {
-            st.backlog.drain(..excess);
-            st.trimmed = true;
+        st.scanner.scan(&data);
+        if !data.is_empty() {
+            let alt_after = st.scanner.alt_screen;
+            st.backlog_bytes = st.backlog_bytes.saturating_add(data.len());
+            st.backlog.push_back(BacklogEntry::Data { bytes: data.clone(), alt_after });
+            let mut excess = st.backlog_bytes.saturating_sub(BACKLOG_BYTES);
+            while excess > 0 {
+                match st.backlog.pop_front() {
+                    Some(BacklogEntry::Resize { cols, rows }) => {
+                        st.init_cols = cols;
+                        st.init_rows = rows;
+                    }
+                    Some(BacklogEntry::Data { bytes, alt_after }) => {
+                        st.trimmed = true;
+                        if bytes.len() <= excess {
+                            excess = excess.saturating_sub(bytes.len());
+                            st.backlog_bytes = st.backlog_bytes.saturating_sub(bytes.len());
+                            st.alt_at_front = alt_after;
+                        } else {
+                            let mut prefix_scan = TermScanner { alt_screen: st.alt_at_front, ..TermScanner::default() };
+                            prefix_scan.scan(bytes.get(..excess).unwrap_or_default());
+                            st.alt_at_front = prefix_scan.alt_screen;
+                            let kept = bytes.slice(excess..);
+                            st.backlog_bytes = st.backlog_bytes.saturating_sub(excess);
+                            st.backlog.push_front(BacklogEntry::Data { bytes: kept, alt_after });
+                            excess = 0;
+                        }
+                    }
+                    None => break,
+                }
+            }
         }
         // A title the program set anew goes into the list's copy.
-        let title = &st.screen.callbacks().title;
-        if *title != **self.title.load() {
-            self.title.set(title.clone());
+        if st.scanner.title != **self.title.load() {
+            self.title.set(st.scanner.title.clone());
         }
         self.touch();
         if !data.is_empty() {
             self.said.store(true, std::sync::atomic::Ordering::Release);
         }
-        self.out.send(Frame::Data(Bytes::copy_from_slice(data)));
+        self.out.send(Frame::Data(data));
     }
 
     fn finish(&self, code: Option<i32>, error: Option<String>) {
@@ -361,33 +664,29 @@ impl Session {
     }
 
     fn join(&self, screen_first: bool) -> Attachment {
-        let st = self.state.lock();
-        self.attached.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-        self.touch();
-        let screen = st.screen.screen();
-        let mut replay = crate::termpart::RESET.to_vec();
-        let mut ahead = None;
-        if screen.alternate_screen() {
-            // A full-screen program owns the display: repaint it from the emulator.
-            replay.extend_from_slice(b"\x1b[?1049h\x1b[H\x1b[2J");
-            replay.extend(screen.state_formatted());
-            replay.extend(screen.cursor_state_formatted());
-        } else {
-            // The shell's recent output ends in exactly the live state; once trimmed, start it
-            // at a line boundary so the replay never opens mid escape sequence.
-            let mut bytes: Vec<u8> = st.backlog.iter().copied().collect();
-            if st.trimmed
-                && let Some(nl) = bytes.iter().take(8192).position(|b| *b == b'\n')
-            {
-                bytes.drain(..=nl);
-            }
-            let output = replay.len()..replay.len().saturating_add(bytes.len());
-            replay.extend(bytes);
-            replay.extend(screen.input_mode_formatted());
-            ahead = screen_first.then_some(Ahead { output, rows: st.rows });
-        }
-        let ended = self.ended().map(|e| (e.code, e.error));
-        let live = self.out.subscribe();
+        let (snapshot, ended, live) = {
+            let st = self.state.lock();
+            self.attached.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            self.touch();
+            let snapshot = AttachSnapshot {
+                entries: st.backlog.iter().cloned().collect(),
+                init_cols: st.init_cols,
+                init_rows: st.init_rows,
+                cols: st.cols,
+                rows: st.rows,
+                alt_at_front: st.alt_at_front,
+                trimmed: st.trimmed,
+                saw_esc: st.scanner.saw_esc,
+            };
+            let ended = self.ended().map(|e| (e.code, e.error));
+            let live = self.out.subscribe();
+            (snapshot, ended, live)
+        };
+        // Lazy `vt100` materialisation happens completely outside `self.state` lock.
+        #[cfg(test)]
+        let (replay, ahead) = snapshot.build(screen_first, &self.vt100_builds);
+        #[cfg(not(test))]
+        let (replay, ahead) = snapshot.build(screen_first);
         Attachment { ahead, replay, live, ended }
     }
 
@@ -420,7 +719,15 @@ impl Session {
                 }
                 st.cols = cols;
                 st.rows = rows;
-                st.screen.screen_mut().set_size(rows, cols);
+                if st.backlog_bytes == 0 {
+                    st.init_cols = cols;
+                    st.init_rows = rows;
+                } else if let Some(BacklogEntry::Resize { cols: last_c, rows: last_r }) = st.backlog.back_mut() {
+                    *last_c = cols;
+                    *last_r = rows;
+                } else {
+                    st.backlog.push_back(BacklogEntry::Resize { cols, rows });
+                }
                 self.size.store(pack(cols, rows), std::sync::atomic::Ordering::Release);
                 self.out.send(Frame::Size { cols, rows });
                 Input::Resize { cols, rows }
@@ -603,32 +910,78 @@ impl Sessions {
     }
 }
 
-/// Open a shell on this server.
+/// Open a shell on this server. Spawns the PTY off-shard via `crate::rt::blocking` with a bounded
+/// timeout so a slow `openpty`/`fork`/`exec` never blocks the shard or pre-`Session` handshake.
 pub fn open_local(hub: &Arc<Hub>, command: Option<String>, cols: u16, rows: u16) -> anyhow::Result<Arc<Session>> {
     let id = crate::util::new_id();
     // `kiln spawn` in this terminal starts agents on this server, under this terminal.
     let env = hub.harness.terminal_env(&id);
-    let (pty, pty_out) = crate::terminal::spawn_with(hub.cfg.terminal.shell.as_deref(), command.as_deref(), cols, rows, &env)?;
-    hub.harness.note_shell(&id, pty.pid());
-    let (session, input) = Session::with_id(id, "local".to_owned(), command, cols, rows);
+    let shell = hub.cfg.terminal.shell.clone();
+    let (session, input) = Session::with_id(id.clone(), "local".to_owned(), command.clone(), cols, rows);
     hub.terminals.insert(&session);
     let s = Arc::clone(&session);
     let h = Arc::clone(hub);
     crate::rt::spawn(async move {
+        let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let cancel_flag = Arc::clone(&cancelled);
+        let cmd_owned = command.clone();
+        let mut spawn_fut = Box::pin(crate::rt::timeout(
+            LOCAL_SPAWN_TIMEOUT,
+            crate::rt::blocking_in(crate::rt::SHARE_FS, move || {
+                let res = crate::terminal::spawn_with(shell.as_deref(), cmd_owned.as_deref(), cols, rows, &env);
+                if cancel_flag.load(std::sync::atomic::Ordering::Acquire) {
+                    drop(res);
+                    return Err(anyhow::anyhow!("session closed"));
+                }
+                res
+            }),
+        ));
+        let spawned = futures::select_biased! {
+            () = s.close.cancelled().fuse() => {
+                cancelled.store(true, std::sync::atomic::Ordering::Release);
+                s.finish(None, Some("session closed".to_owned()));
+                h.emit_terminals();
+                return;
+            }
+            res = (&mut spawn_fut).fuse() => res,
+        };
+        let (pty, pty_out) = match spawned {
+            Ok(Ok(Ok(pair))) => pair,
+            Ok(Ok(Err(e))) => {
+                s.finish(None, Some(format!("{e:#}")));
+                h.emit_terminals();
+                return;
+            }
+            Ok(Err(e)) => {
+                s.finish(None, Some(format!("failed to spawn local terminal: {e:#}")));
+                h.emit_terminals();
+                return;
+            }
+            Err(_) => {
+                cancelled.store(true, std::sync::atomic::Ordering::Release);
+                s.finish(None, Some(format!("timed out starting local shell after {}s", LOCAL_SPAWN_TIMEOUT.as_secs())));
+                h.emit_terminals();
+                return;
+            }
+        };
+        h.harness.note_shell(&id, pty.pid());
         let mut pty = Some(pty);
         enum Ev {
             Out(Option<crate::terminal::PtyOut>),
             In(Option<Input>),
             Close,
         }
+        let mut turns = crate::rt::Turns::new();
         loop {
+            turns.end().await;
             let ev = futures::select_biased! {
                 () = s.close.cancelled().fuse() => Ev::Close,
-                o = pty_out.recv().fuse() => Ev::Out(o.ok()),
+                // Keystrokes and Ctrl+C preempt output floods so interactive control always wins.
                 i = input.recv().fuse() => Ev::In(i.ok()),
+                o = pty_out.recv().fuse() => Ev::Out(o.ok()),
             };
             match ev {
-                Ev::Out(Some(crate::terminal::PtyOut::Data(d))) => s.output(&d),
+                Ev::Out(Some(crate::terminal::PtyOut::Data(d))) => s.output_bytes(Bytes::from(d)),
                 Ev::Out(Some(crate::terminal::PtyOut::Exit(code))) => {
                     s.finish(code, None);
                     break;
@@ -775,6 +1128,162 @@ async fn ask_replay(hub: &Arc<Hub>, machine: &str, session: &str) {
     }
 }
 
+type OpenFut = futures::future::BoxFuture<'static, crate::wire::commands::Answer>;
+
+async fn next_open(open: &mut Option<OpenFut>) -> crate::wire::commands::Answer {
+    match open.as_mut() {
+        Some(fut) => fut.await,
+        None => std::future::pending().await,
+    }
+}
+
+/// Decision made when a `TermOpen` / `JobTerminalOpen` command resolves.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum OpenDecision {
+    Done,
+    RetryOnce,
+    Fail(String),
+}
+
+fn decide_open_answer(answer: crate::wire::commands::Answer, received_output: bool, can_retry: bool, shown_machine: &str) -> OpenDecision {
+    match answer {
+        crate::wire::commands::Answer::Taken | crate::wire::commands::Answer::Sent | crate::wire::commands::Answer::Parked => OpenDecision::Done,
+        a @ (crate::wire::commands::Answer::Refused { .. } | crate::wire::commands::Answer::Unreachable { .. }) => OpenDecision::Fail(a.words()),
+        crate::wire::commands::Answer::Unanswered { why } => {
+            if received_output {
+                OpenDecision::Done
+            } else if can_retry {
+                OpenDecision::RetryOnce
+            } else {
+                OpenDecision::Fail(format!("machine {shown_machine} did not answer terminal open after retry ({why})"))
+            }
+        }
+    }
+}
+
+/// Core remote terminal relay loop: drives `input`, `out_rx`, `s.gap`, `s.close`, and bounded
+/// `TermOpen` acknowledgement concurrently so output and keystrokes are never blocked behind a
+/// slow ACK and an `Answer::Unanswered` is retried once or surfaced as an explicit error.
+#[allow(clippy::too_many_arguments)]
+async fn drive_remote_relay<S, I, A, IF, AF>(
+    s: Arc<Session>,
+    shown_machine: String,
+    out_rx: crate::memory::queue::Receiver<TermOut>,
+    input: crate::memory::queue::Receiver<Input>,
+    mut open_fut: Option<OpenFut>,
+    mut retry_msg: Option<ServerMsg>,
+    mut start_open: S,
+    mut send_input: I,
+    mut ask_replay_fn: A,
+    on_gone: impl FnOnce(&Session),
+) where
+    S: FnMut(ServerMsg) -> OpenFut,
+    I: FnMut(ServerMsg) -> IF,
+    IF: Future<Output = ()>,
+    A: FnMut() -> AF,
+    AF: Future<Output = ()>,
+{
+    enum Ev {
+        Out(Option<TermOut>),
+        In(Option<Input>),
+        Open(crate::wire::commands::Answer),
+        Gap,
+        Close,
+    }
+    let mut repair = Repair::default();
+    // Its turns on its shard (goal 3, plan 01a1a59c2a8e step 3): a burst of output gives the shard
+    // up by its step quantum.
+    let mut turns = crate::rt::Turns::new();
+    loop {
+        turns.end().await;
+        let ev = futures::select_biased! {
+            () = s.close.cancelled().fuse() => Ev::Close,
+            () = s.gap.notified().fuse() => Ev::Gap,
+            // Keystrokes and Ctrl+C preempt output floods so interactive control always wins.
+            i = input.recv().fuse() => Ev::In(i.ok()),
+            ans = next_open(&mut open_fut).fuse() => Ev::Open(ans),
+            o = out_rx.recv().fuse() => Ev::Out(o.ok()),
+        };
+        match ev {
+            Ev::Open(answer) => {
+                open_fut = None;
+                match decide_open_answer(answer, !s.is_empty(), retry_msg.is_some(), &shown_machine) {
+                    OpenDecision::Done => {
+                        retry_msg = None;
+                    }
+                    OpenDecision::RetryOnce => {
+                        if let Some(msg) = retry_msg.take() {
+                            tracing::warn!(machine = %shown_machine, session = %s.id, "terminal open unanswered; retrying once with idempotent session id");
+                            open_fut = Some(start_open(msg));
+                        }
+                    }
+                    OpenDecision::Fail(why) => {
+                        s.finish(None, Some(why));
+                        break;
+                    }
+                }
+            }
+            Ev::Gap => {
+                if repair.gap(s.gaps()) {
+                    ask_replay_fn().await;
+                }
+            }
+            Ev::Out(Some(TermOut::Data(d))) => {
+                // Output arrived from the runner: the terminal is open, no need to wait on open ACK.
+                open_fut = None;
+                retry_msg = None;
+                if repair.gap(s.gaps()) {
+                    ask_replay_fn().await;
+                }
+                if !repair.waiting {
+                    s.output_bytes(Bytes::from(d));
+                }
+            }
+            Ev::Out(Some(TermOut::Replay(d))) => {
+                open_fut = None;
+                retry_msg = None;
+                if repair.gap(s.gaps()) {
+                    // A gap since this replay came: it's older than what was lost, so another
+                    // is asked for.
+                    ask_replay_fn().await;
+                } else {
+                    repair.waiting = false;
+                    // An adopted session starts from the agent's picture of it. One that has a
+                    // picture already (its machine's output stream started over, docs/wire.md,
+                    // or a gap the hub left) is repainted from the new one.
+                    if !s.is_empty() {
+                        s.output_bytes(Bytes::from_static(b"\x1bc"));
+                    }
+                    s.output_bytes(Bytes::from(d));
+                }
+            }
+            Ev::Out(Some(TermOut::Exit { code, error })) => {
+                s.finish(code, error);
+                break;
+            }
+            Ev::Out(Some(TermOut::Gone) | None) => {
+                on_gone(&s);
+                break;
+            }
+            // Commands (`crate::wire::commands`), in order, each answered, none waited for:
+            // keystrokes follow one another closely. Keystrokes are live (refused at once while
+            // the machine is away, never typed later); a size is its newest, and a close waits
+            // for the machine to come back.
+            Ev::In(Some(Input::Data(data))) => {
+                send_input(ServerMsg::TermInput { session: s.id.clone(), data }).await;
+            }
+            Ev::In(Some(Input::Resize { cols, rows })) => {
+                send_input(ServerMsg::TermResize { session: s.id.clone(), cols, rows }).await;
+            }
+            Ev::In(None) | Ev::Close => {
+                send_input(ServerMsg::TermClose { session: s.id.clone() }).await;
+                s.finish(None, Some("session closed".to_owned()));
+                break;
+            }
+        }
+    }
+}
+
 fn run_agent(hub: &Arc<Hub>, machine: String, s: Arc<Session>, input: crate::memory::queue::Receiver<Input>, first: Option<ServerMsg>) {
     hub.terminals.insert(&s);
     let h = Arc::clone(hub);
@@ -782,102 +1291,65 @@ fn run_agent(hub: &Arc<Hub>, machine: String, s: Arc<Session>, input: crate::mem
         let key = format!("{machine}/{}", s.id);
         let (out_tx, out_rx) = relay();
         h.terms.update(|m| m.insert(key.clone(), out_tx.clone()));
-        // A terminal to open is a live command (`crate::wire::commands`): refused at once while its
-        // machine is away, and answered once it opened it. Unanswered, it goes on: its output says.
-        let failed = match first {
+        // A terminal to open is a live command (`crate::wire::commands`): dispatched now and
+        // awaited concurrently inside the relay loop (bounded to `TERM_OPEN_WITHIN`) so early
+        // output and keystrokes are never blocked for 30 s and `Unanswered` is retried once or
+        // surfaced as an explicit error.
+        let (open_fut, retry_msg) = match first {
             Some(msg) if matches!(crate::wire::server_class(&msg), crate::wire::Class::Command(_)) => {
-                match h.command_start(&machine, &msg).await.answer(crate::hub::COMMAND_WITHIN).await {
-                    a @ (crate::wire::commands::Answer::Refused { .. } | crate::wire::commands::Answer::Unreachable { .. }) => Some(a.words()),
-                    _ => None,
-                }
+                let pending = h.command_start(&machine, &msg).await;
+                let fut: OpenFut = Box::pin(async move { pending.answer(TERM_OPEN_WITHIN).await });
+                (Some(fut), Some(msg))
             }
-            Some(msg) => (!h.send_to_agent(&machine, LANE_TERM, &msg).await).then(|| format!("machine {} is not connected", h.shown(&machine))),
-            None => None,
+            Some(msg) => {
+                if !h.send_to_agent(&machine, LANE_TERM, &msg).await {
+                    h.terms.update(|m| m.remove(&key));
+                    s.finish(None, Some(format!("machine {} is not connected", h.shown(&machine))));
+                    h.emit_terminals();
+                    return;
+                }
+                (None, None)
+            }
+            None => (None, None),
         };
-        if let Some(why) = failed {
-            h.terms.update(|m| m.remove(&key));
-            s.finish(None, Some(why));
-            h.emit_terminals();
-            return;
-        }
         crate::metrics::global().terminal_sessions.add(1);
-        enum Ev {
-            Out(Option<TermOut>),
-            In(Option<Input>),
-            Gap,
-            Close,
-        }
-        let mut repair = Repair::default();
-        // Its turns on its shard (goal 3, plan 01a1a59c2a8e step 3): a burst of output, up to a full queue of
-        // it through the terminal's emulator, held the shard for as long as it all took; it gives the shard
-        // up by its step quantum now.
-        let mut turns = crate::rt::Turns::new();
-        loop {
-            turns.end().await;
-            let ev = futures::select_biased! {
-                () = s.close.cancelled().fuse() => Ev::Close,
-                () = s.gap.notified().fuse() => Ev::Gap,
-                o = out_rx.recv().fuse() => Ev::Out(o.ok()),
-                i = input.recv().fuse() => Ev::In(i.ok()),
-            };
-            match ev {
-                Ev::Gap => {
-                    if repair.gap(s.gaps()) {
-                        ask_replay(&h, &machine, &s.id).await;
-                    }
+        let shown = h.shown(&machine);
+        let (h_open, m_open) = (Arc::clone(&h), machine.clone());
+        let (h_in, m_in) = (Arc::clone(&h), machine.clone());
+        let (h_rep, m_rep, id_rep) = (Arc::clone(&h), machine.clone(), s.id.clone());
+        let h_gone = Arc::clone(&h);
+        drive_remote_relay(
+            Arc::clone(&s),
+            shown,
+            out_rx,
+            input,
+            open_fut,
+            retry_msg,
+            move |msg| {
+                let (h, m) = (Arc::clone(&h_open), m_open.clone());
+                Box::pin(async move {
+                    let pending = h.command_start(&m, &msg).await;
+                    pending.answer(TERM_OPEN_WITHIN).await
+                })
+            },
+            move |msg| {
+                let (h, m) = (Arc::clone(&h_in), m_in.clone());
+                async move {
+                    h.command_start(&m, &msg).await.log_when_answered(crate::hub::LOG_WITHIN);
                 }
-                Ev::Out(Some(TermOut::Data(d))) => {
-                    if repair.gap(s.gaps()) {
-                        ask_replay(&h, &machine, &s.id).await;
-                    }
-                    if !repair.waiting {
-                        s.output(&d);
-                    }
-                }
-                Ev::Out(Some(TermOut::Replay(d))) => {
-                    if repair.gap(s.gaps()) {
-                        // A gap since this replay came: it's older than what was lost, so another
-                        // is asked for.
-                        ask_replay(&h, &machine, &s.id).await;
-                    } else {
-                        repair.waiting = false;
-                        // An adopted session starts from the agent's picture of it. One that has a
-                        // picture already (its machine's output stream started over, docs/wire.md,
-                        // or a gap the hub left) is repainted from the new one.
-                        if !s.is_empty() {
-                            s.output(b"\x1bc");
-                        }
-                        s.output(&d);
-                    }
-                }
-                Ev::Out(Some(TermOut::Exit { code, error })) => {
-                    s.finish(code, error);
-                    break;
-                }
-                Ev::Out(Some(TermOut::Gone) | None) => {
-                    // The machine went away; the shell keeps running there and is adopted again
-                    // when it reconnects. Attached browsers reconnect by session id.
-                    h.terminals.remove(&s.id);
-                    s.out.send(Frame::Exit { code: None, error: Some("__reconnect__".to_owned()) });
-                    break;
-                }
-                // Commands (`crate::wire::commands`), in order, each answered, none waited for:
-                // keystrokes follow one another closely. Keystrokes are live (refused at once while
-                // the machine is away, never typed later); a size is its newest, and a close waits
-                // for the machine to come back.
-                Ev::In(Some(Input::Data(data))) => {
-                    h.command_start(&machine, &ServerMsg::TermInput { session: s.id.clone(), data }).await.log_when_answered(crate::hub::LOG_WITHIN);
-                }
-                Ev::In(Some(Input::Resize { cols, rows })) => {
-                    h.command_start(&machine, &ServerMsg::TermResize { session: s.id.clone(), cols, rows }).await.log_when_answered(crate::hub::LOG_WITHIN);
-                }
-                Ev::In(None) | Ev::Close => {
-                    h.command_start(&machine, &ServerMsg::TermClose { session: s.id.clone() }).await.log_when_answered(crate::hub::LOG_WITHIN);
-                    s.finish(None, Some("session closed".to_owned()));
-                    break;
-                }
-            }
-        }
+            },
+            move || {
+                let (h, m, id) = (Arc::clone(&h_rep), m_rep.clone(), id_rep.clone());
+                async move { ask_replay(&h, &m, &id).await }
+            },
+            move |sess| {
+                // The machine went away; the shell keeps running there and is adopted again
+                // when it reconnects. Attached browsers reconnect by session id.
+                h_gone.terminals.remove(&sess.id);
+                sess.out.send(Frame::Exit { code: None, error: Some("__reconnect__".to_owned()) });
+            },
+        )
+        .await;
         h.terms.update(|m| m.remove(&key));
         crate::metrics::global().terminal_sessions.add(-1);
         h.emit_terminals();
@@ -1223,6 +1695,192 @@ mod tests {
             drop(a);
             anyhow::ensure!(sessions.due(idle) == Some(ended), "ended and unwatched: due at once");
             anyhow::ensure!(sessions.sweep(idle) && sessions.get(&s.id).is_none(), "and gone at it");
+            Ok(())
+        })
+    }
+
+    /// Regression: `Answer::Unanswered` on `TermOpen` must retry once with the same idempotent
+    /// session ID and surface an explicit error if the retry also goes unanswered (never silently
+    /// leaving a black terminal), while succeeding if the retry is `Taken` or runner output arrives
+    /// concurrently.
+    #[test]
+    fn term_open_unanswered_retries_once_and_surfaces_explicit_error() -> anyhow::Result<()> {
+        use crate::wire::commands::Answer;
+        use std::sync::OnceLock;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        crate::rt::block_on(async {
+            // Case 1: initial Unanswered -> retries once with same session ID -> second Unanswered fails cleanly.
+            let (s, input) = Session::new("agent:box".into(), None, 80, 24);
+            let (_out_tx, out_rx) = relay();
+            let retry_count = Arc::new(AtomicUsize::new(0));
+            let retry_id = Arc::new(OnceLock::<String>::new());
+            let retry_count_cb = Arc::clone(&retry_count);
+            let retry_id_cb = Arc::clone(&retry_id);
+            let open_msg = ServerMsg::TermOpen { session: s.id.clone(), cols: 80, rows: 24, command: None };
+            let initial: OpenFut = Box::pin(async { Answer::Unanswered { why: "first timeout".into() } });
+            drive_remote_relay(
+                Arc::clone(&s),
+                "box".to_owned(),
+                out_rx,
+                input,
+                Some(initial),
+                Some(open_msg),
+                move |msg| {
+                    retry_count_cb.fetch_add(1, Ordering::Relaxed);
+                    if let ServerMsg::TermOpen { session, .. } = msg {
+                        let _ = retry_id_cb.set(session);
+                    }
+                    Box::pin(async { Answer::Unanswered { why: "second timeout".into() } })
+                },
+                |_| async {},
+                || async {},
+                |_| {},
+            )
+            .await;
+            anyhow::ensure!(retry_count.load(Ordering::Relaxed) == 1, "expected exactly one retry, got {}", retry_count.load(Ordering::Relaxed));
+            anyhow::ensure!(retry_id.get().map(String::as_str) == Some(s.id.as_str()), "retry must reuse idempotent session id, got {:?}", retry_id.get());
+            let ended = s.ended().ok_or_else(|| anyhow::anyhow!("session must end with explicit error on repeated Unanswered"))?;
+            anyhow::ensure!(
+                ended.error.as_deref().is_some_and(|e| e.contains("did not answer") && e.contains("second timeout")),
+                "expected explicit unanswered error, got {:?}",
+                ended.error
+            );
+
+            // Case 2: initial Unanswered -> retry returns Taken -> live output flows and session completes cleanly.
+            let (s2, input2) = Session::new("agent:box".into(), None, 80, 24);
+            let (out_tx2, out_rx2) = relay();
+            let retries2 = Arc::new(AtomicUsize::new(0));
+            let retries2_seen = Arc::clone(&retries2);
+            let out_tx2_feed = out_tx2.clone();
+            let open_msg2 = ServerMsg::TermOpen { session: s2.id.clone(), cols: 80, rows: 24, command: None };
+            let initial2: OpenFut = Box::pin(async { Answer::Unanswered { why: "transient".into() } });
+            drive_remote_relay(
+                Arc::clone(&s2),
+                "box".to_owned(),
+                out_rx2,
+                input2,
+                Some(initial2),
+                Some(open_msg2),
+                move |_| {
+                    retries2_seen.fetch_add(1, Ordering::Relaxed);
+                    let tx = out_tx2_feed.clone();
+                    Box::pin(async move {
+                        let _ = tx.try_send(TermOut::Data(b"prompt$ ".to_vec()));
+                        let _ = tx.try_send(TermOut::Exit { code: Some(0), error: None });
+                        Answer::Taken
+                    })
+                },
+                |_| async {},
+                || async {},
+                |_| {},
+            )
+            .await;
+            anyhow::ensure!(retries2.load(Ordering::Relaxed) == 1, "expected 1 retry");
+            let ended2 = s2.ended().ok_or_else(|| anyhow::anyhow!("session2 should finish on Exit"))?;
+            anyhow::ensure!(ended2.code == Some(0) && ended2.error.is_none(), "expected clean exit after retry, got code={:?} error={:?}", ended2.code, ended2.error);
+            let snap = s2.attach();
+            anyhow::ensure!(String::from_utf8_lossy(&snap.replay).contains("prompt$ "), "output lost after retry");
+            Ok(())
+        })
+    }
+
+    /// Performance + correctness: live terminal output must NEVER run `vt100::Parser::process`
+    /// synchronously (`vt100_builds == 0` while streaming 512 KiB of ANSI/OSC/resize traffic), while
+    /// still updating OSC title live and materializing an accurate screen on attach.
+    #[test]
+    fn lazy_vt100_skips_parse_on_live_output_and_materializes_accurate_screen_on_attach() {
+        let (s, _input) = Session::new("local".into(), None, 80, 24);
+        let chunk = Bytes::from(format!("\x1b[32m{}\x1b[0m\r\n", "A".repeat(4000)));
+        for _ in 0..130 {
+            s.output_bytes(chunk.clone());
+        }
+        s.output_bytes(Bytes::from_static(b"\x1b]0;build: 100%\x07"));
+        s.send(Input::Resize { cols: 100, rows: 30 });
+        s.output_bytes(Bytes::from_static(b"\x1b[2J\x1b[HREADY-LAZY-SCREEN\r\n"));
+        assert_eq!(s.vt100_builds.load(std::sync::atomic::Ordering::Relaxed), 0, "live terminal output must not construct vt100::Parser");
+        assert_eq!(s.info().title, "build: 100%", "SIMD scanner must still extract OSC title live");
+
+        let attached = s.attach_screen_first();
+        assert_eq!(s.vt100_builds.load(std::sync::atomic::Ordering::Relaxed), 1, "vt100::Parser must be built lazily on attach only");
+        let replay_str = String::from_utf8_lossy(&attached.replay);
+        assert!(replay_str.contains("READY-LAZY-SCREEN"), "lazy vt100 replay missing final visible line: {replay_str:?}");
+        if let Some(ahead) = attached.ahead
+            && let Some(part) = ahead.part(&attached.replay)
+        {
+            assert!(String::from_utf8_lossy(&part).contains("READY-LAZY-SCREEN"));
+        }
+
+        // Alt-screen transition is tracked accurately and materialized on attach.
+        s.output_bytes(Bytes::from_static(b"\x1b[?1049h\x1b[HALT-PANE"));
+        assert_eq!(s.vt100_builds.load(std::sync::atomic::Ordering::Relaxed), 1, "alt-screen live output still does not run vt100");
+        let alt_attached = s.attach_screen_first();
+        assert_eq!(s.vt100_builds.load(std::sync::atomic::Ordering::Relaxed), 2);
+        let alt_str = String::from_utf8_lossy(&alt_attached.replay);
+        assert!(alt_str.contains("ALT-PANE"), "lazy alt-screen missing content: {alt_str:?}");
+        assert!(alt_attached.ahead.is_none(), "full-screen alt-screen replay is already the screen");
+
+        // Brand-new small plain-text terminal replay (<= 4096 B) skips vt100 entirely and works inline.
+        let (small, _) = Session::new("local".into(), None, 80, 24);
+        small.output_bytes(Bytes::from_static(b"hello$ "));
+        let small_attached = small.attach_screen_first();
+        assert_eq!(small.vt100_builds.load(std::sync::atomic::Ordering::Relaxed), 0, "plain-text replay needs zero vt100 builds");
+        assert!(small_attached.replay.len() <= 4096);
+        assert!(String::from_utf8_lossy(&small_attached.replay).contains("hello$ "));
+    }
+
+    /// Preemption: Ctrl+C / keystrokes must preempt queued output floods in `drive_remote_relay` so
+    /// interactive cancellation is never trapped behind thousands of output frames.
+    #[test]
+    fn ctrl_c_input_preempts_output_flood_in_remote_relay() -> anyhow::Result<()> {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        crate::rt::block_on(async {
+            let (s, input) = Session::new("agent:box".into(), None, 80, 24);
+            let (out_tx, out_rx) = relay();
+            for i in 0..500u32 {
+                let _ = out_tx.try_send(TermOut::Data(format!("flood-{i}\r\n").into_bytes()));
+            }
+            s.send(Input::Data(vec![0x03]));
+            let hits = Arc::new(AtomicUsize::new(0));
+            let bytes_before = Arc::new(AtomicUsize::new(usize::MAX));
+            let hits_in = Arc::clone(&hits);
+            let bytes_before_in = Arc::clone(&bytes_before);
+            let s_in = Arc::clone(&s);
+            let s_close = Arc::clone(&s);
+            drive_remote_relay(
+                Arc::clone(&s),
+                "box".to_owned(),
+                out_rx,
+                input,
+                None,
+                None,
+                |_| Box::pin(async { crate::wire::commands::Answer::Taken }),
+                move |msg| {
+                    let h = Arc::clone(&hits_in);
+                    let b = Arc::clone(&bytes_before_in);
+                    let sess = Arc::clone(&s_in);
+                    let closer = Arc::clone(&s_close);
+                    async move {
+                        if let ServerMsg::TermInput { data, .. } = msg
+                            && data == [0x03]
+                        {
+                            h.fetch_add(1, Ordering::Relaxed);
+                            b.store(if sess.is_empty() { 0 } else { sess.attach().replay.len() }, Ordering::Relaxed);
+                            closer.close.cancel();
+                        }
+                    }
+                },
+                || async {},
+                |_| {},
+            )
+            .await;
+            anyhow::ensure!(hits.load(Ordering::Relaxed) == 1, "Ctrl+C must be delivered, got {}", hits.load(Ordering::Relaxed));
+            let seen = bytes_before.load(Ordering::Relaxed);
+            anyhow::ensure!(
+                seen == 0,
+                "Ctrl+C must preempt queued output flood (0 output bytes processed before Ctrl+C), got {seen}"
+            );
             Ok(())
         })
     }
