@@ -2370,53 +2370,238 @@ async fn start_as(hub: &Hub, by: &Starter, ask: Ask, tune: impl FnOnce(&mut Spec
         }
         at += n;
     }
-    for i in &infos {
-        if let Some(o) = &by.opener {
-            let _ = hub.store.kv_set(crate::mcp::opener_key(&i.id), o.clone()).await;
-        }
-        if let Some(p) = &person {
-            let _ = hub.store.kv_set(crate::mcp::opened_by_key(&i.id), p.clone()).await;
-        }
-        if let Some(p) = &by.parent {
-            let _ = hub.store.kv_set(parent_key(&i.id), p.id.clone()).await;
-        }
-        // The stack it runs with, kept by its id: opened again whenever its harness starts again.
-        let links = placed_on.iter().find(|(s, _)| *s == i.id).and_then(|(_, t)| stack_on(t)).map(|(_, l, _)| l.as_slice()).unwrap_or_default();
-        if !links.is_empty() {
-            if let Err(r) = crate::agentenvs::set_stack(hub, &i.id, links, &by.actor).await {
-                tracing::warn!(target: "kiln.agentenvs", session = %i.id, error = %r, "the environments an agent started with couldn't be kept: its harness starts again with its machine's user's");
-            }
-            crate::agentenvs::resolve::given(hub, &i.id, &i.target);
-        }
-        // The definition it started from, for that definition's sessions and its own `agents.get`.
-        if let Some(d) = &ask.definition {
-            crate::agentdefs::sessions::record(hub, &i.id, d, person.as_deref(), &i.target).await;
-        }
-        if ask.prompt.as_deref().is_some_and(|p| !p.trim().is_empty()) {
-            super::wait::sent(&i.id, None);
-        }
-    }
-    // A person's own start marks their attention on each (a message where it was told a task, a
-    // command where not), as their other actions on an agent do (`attention_hooks`).
-    if by.parent.is_none()
-        && let Some(asker) = &by.asker
-    {
-        let what = if ask.prompt.as_deref().is_some_and(|p| !p.trim().is_empty()) { "message" } else { "command" };
-        let at = crate::util::now_ms();
-        for i in &infos {
-            crate::harness::attention_hooks::record(hub, asker, &i.id, what, &i.id, at).await;
-        }
-    }
-    // Whose they are says which installed skills they have (docs/agents.md, "Skills kiln installs").
-    crate::api::boxed(|| crate::skills::sync(hub)).await;
-    let parent = by.parent.as_ref().map_or_else(String::new, |p| format!(" for {} ({})", p.name, short(&p.id)));
-    hub.store.audit(by.actor.clone(), "agent.open".into(), format!("{} {what} on {target}{parent}", infos.len())).await;
+    let stack_links: Vec<(String, Vec<crate::agentenvs::Link>)> = infos
+        .iter()
+        .filter_map(|i| {
+            let links = placed_on.iter().find(|(s, _)| *s == i.id).and_then(|(_, t)| stack_on(t)).map(|(_, l, _)| l.as_slice()).unwrap_or_default();
+            (!links.is_empty()).then(|| (i.id.clone(), links.to_vec()))
+        })
+        .collect();
+    record_started_batch(hub, by, &ask, &infos, &stack_links, person.as_deref(), &what, &target).await;
     if let Some((status, why)) = failure {
         if why.starts_with("{\"slots\":"){return Err((status,why));}
         let confirmed = infos.iter().map(|i| i.id.as_str()).collect::<Vec<_>>().join(", ");
         return Err((status, format!("Already confirmed sessions {confirmed}. {why}")));
     }
     Ok(infos)
+}
+
+/// Atomically persist post-start lineage, definition, attention, confirm-turn, and audit metadata
+/// for `infos` in ONE SQLite transaction (collapsing 6+ sequential commits), and avoid running
+/// global `skills::sync` synchronously on the HTTP start path unless an enabled `Scope::Mine`
+/// package applies to `by.opener` (since `Update::Open` already triggers async `skills::sync` for
+/// `Scope::Repo` and `Scope::Agent`).
+#[allow(clippy::too_many_arguments)]
+async fn record_started_batch(
+    hub: &Hub,
+    by: &Starter,
+    ask: &Ask,
+    infos: &[Info],
+    stack_links: &[(String, Vec<crate::agentenvs::Link>)],
+    person: Option<&str>,
+    what: &str,
+    target: &str,
+) {
+    let has_prompt = ask.prompt.as_deref().is_some_and(|p| !p.trim().is_empty());
+    for i in infos {
+        // The stack it runs with, kept by its id: opened again whenever its harness starts again.
+        if let Some((_, links)) = stack_links.iter().find(|(s, _)| *s == i.id)
+            && !links.is_empty()
+        {
+            if let Err(r) = crate::agentenvs::set_stack(hub, &i.id, links, &by.actor).await {
+                tracing::warn!(target: "kiln.agentenvs", session = %i.id, error = %r, "the environments an agent started with couldn't be kept: its harness starts again with its machine's user's");
+            }
+            crate::agentenvs::resolve::given(hub, &i.id, &i.target);
+        }
+        if has_prompt {
+            super::wait::sent(&i.id, None);
+        }
+    }
+
+    let now_ms = crate::util::now_ms();
+    let now_unix = crate::util::now_unix();
+    let attention_kind = if has_prompt { "message" } else { "command" };
+    // A person's own start marks their attention on each (a message where it was told a task, a
+    // command where not), computed once for the whole batch instead of per-session registry clones.
+    let attention_batch: Option<(String, String, Vec<(String, String, String, String)>)> = if by.parent.is_none()
+        && let Some(asker) = &by.asker
+        && let Some(who) = super::attention::person(asker)
+        && !infos.is_empty()
+    {
+        let visible = seen(hub, asker, hub.harness.list()).await;
+        let visible_ids: std::collections::HashSet<&str> = visible.iter().map(|i| i.id.as_str()).collect();
+        let candidates: Vec<String> = visible
+            .iter()
+            .filter(|i| i.helper.is_none() && !(i.subagent && i.parent.as_deref().is_some_and(|p| visible_ids.contains(p))))
+            .map(|i| i.id.clone())
+            .collect();
+        let cand_set: std::collections::HashSet<&str> = candidates.iter().map(String::as_str).collect();
+        let candidates_json = serde_json::to_string(&candidates).unwrap_or_else(|_| "[]".to_owned());
+        let rows: Vec<(String, String, String, String)> = infos
+            .iter()
+            .map(|i| {
+                let mut row = i.id.clone();
+                let mut visited = std::collections::HashSet::new();
+                while visited.insert(row.clone()) {
+                    let Some(cur) = visible.iter().find(|v| v.id == row) else { break };
+                    if !cur.subagent {
+                        break;
+                    }
+                    let Some(p) = cur.parent.as_deref() else { break };
+                    if !visible_ids.contains(p) {
+                        break;
+                    }
+                    row = p.to_owned();
+                }
+                let key = if i.id == row { i.id.clone() } else { crate::util::derive_id(&["row-use", &i.id, attention_kind, &i.id]) };
+                let choice_key = if cand_set.contains(row.as_str()) {
+                    crate::util::derive_id(&["attention-choice", &who, &row, attention_kind, &key])
+                } else {
+                    String::new()
+                };
+                (i.id.clone(), row, key, choice_key)
+            })
+            .collect();
+        Some((who, candidates_json, rows))
+    } else {
+        None
+    };
+
+    let parent_label = by.parent.as_ref().map_or_else(String::new, |p| format!(" for {} ({})", p.name, short(&p.id)));
+    let audit_detail = format!("{} {what} on {target}{parent_label}", infos.len());
+    let audit_row: Option<(String, Option<String>, String)> = if crate::audit::note(&by.actor, "agent.open", &audit_detail) {
+        None
+    } else {
+        let (principal, on_behalf_of) = match by.actor.split_once(" for ").or_else(|| by.actor.split_once(" of ")) {
+            Some((p, b)) => (p.to_owned(), Some(b.to_owned())),
+            None => (by.actor.clone(), None),
+        };
+        Some((principal, on_behalf_of, audit_detail))
+    };
+
+    let session_targets: Vec<(String, String)> = infos.iter().map(|i| (i.id.clone(), i.target.clone())).collect();
+    let opener = by.opener.clone();
+    let effective_opener = match &opener {
+        Some(o) => Some(o.clone()),
+        None if !crate::authz::gate::has_users(hub).await => Some("owner".to_owned()),
+        None => None,
+    };
+    let skill_sessions: Vec<crate::skills::At> = infos
+        .iter()
+        .map(|i| crate::skills::At {
+            id: i.id.clone(),
+            machine: super::wait::machine(&i.target).to_owned(),
+            root: i.tree.clone().filter(|t| !t.is_empty()).unwrap_or_else(|| i.cwd.clone()),
+            opener: effective_opener.clone(),
+        })
+        .collect();
+    let person_owned = person.map(str::to_owned);
+    let parent_id = by.parent.as_ref().map(|p| p.id.clone());
+    let definition = ask.definition.as_ref().map(|d| (d.id.clone(), d.version));
+    let has_def = definition.is_some();
+
+    let batch_result = hub
+        .store
+        .call(move |c| {
+            let tx = c.savepoint()?;
+            let mut attention_inserted = false;
+            {
+                let mut kv = tx.prepare_cached("INSERT INTO kv (k, v) VALUES (?1, ?2) ON CONFLICT(k) DO UPDATE SET v = excluded.v")?;
+                let mut def_stmt = if definition.is_some() {
+                    Some(tx.prepare_cached(
+                        "INSERT INTO agent_def_sessions (session_id, agent_def_id, version, person, target, at) VALUES (?1, ?2, ?3, ?4, ?5, ?6) \
+                         ON CONFLICT (session_id) DO UPDATE SET agent_def_id = excluded.agent_def_id, version = excluded.version, person = excluded.person, target = excluded.target, at = excluded.at",
+                    )?)
+                } else {
+                    None
+                };
+                for (sid, starget) in &session_targets {
+                    if let Some(o) = &opener {
+                        kv.execute(rusqlite::params![crate::mcp::opener_key(sid), o])?;
+                    }
+                    if let Some(p) = &person_owned {
+                        kv.execute(rusqlite::params![crate::mcp::opened_by_key(sid), p])?;
+                    }
+                    if let Some(p) = &parent_id {
+                        kv.execute(rusqlite::params![parent_key(sid), p])?;
+                    }
+                    if let (Some(stmt), Some((def_id, def_ver))) = (def_stmt.as_mut(), &definition) {
+                        stmt.execute(rusqlite::params![sid, def_id, def_ver, person_owned.as_deref().unwrap_or_default(), starget, now_ms])?;
+                    }
+                }
+                if let Some((who, candidates_json, rows)) = &attention_batch {
+                    let mut drop_confirms = if attention_kind == "message" {
+                        Some(tx.prepare_cached("UPDATE confirms SET state = 'dropped', answered_at = ?3 WHERE agent = ?1 AND person = ?2 AND state IN ('asked', 'confirmed')")?)
+                    } else {
+                        None
+                    };
+                    let mut use_stmt = tx.prepare_cached("INSERT OR IGNORE INTO attention_uses(principal,agent,kind,key,at,edge) VALUES(?1,?2,?3,?4,?5,NULL)")?;
+                    let mut choice_stmt = tx.prepare_cached("INSERT OR IGNORE INTO attention_choices(principal,key,at,chosen,candidates,source) VALUES(?1,?2,?3,?4,?5,'command')")?;
+                    let turn_val = if attention_kind == "message" { Some(json!({"person": who, "at": now_ms}).to_string()) } else { None };
+                    for (sid, row, key, choice_key) in rows {
+                        if let (Some(tv), Some(dc)) = (&turn_val, drop_confirms.as_mut()) {
+                            kv.execute(rusqlite::params![format!("chat/turn/{sid}"), tv])?;
+                            dc.execute(rusqlite::params![sid, who, now_ms])?;
+                        }
+                        let inserted = use_stmt.execute(rusqlite::params![who, row, attention_kind, key, now_ms])? > 0;
+                        if inserted {
+                            attention_inserted = true;
+                            if !choice_key.is_empty() {
+                                choice_stmt.execute(rusqlite::params![who, choice_key, now_ms, row, candidates_json])?;
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some((principal, on_behalf_of, detail)) = audit_row {
+                tx.execute(
+                    "INSERT INTO audit2 (ts, principal, on_behalf_of, token, scope, action, target, result, ip, detail) VALUES (?1, ?2, ?3, NULL, NULL, 'agent.open', NULL, 'ok', NULL, ?4)",
+                    rusqlite::params![now_unix, principal, on_behalf_of, detail],
+                )?;
+            }
+            let mut needs_skills_sync = false;
+            if !skill_sessions.is_empty() {
+                let mut q = tx.prepare_cached("SELECT body FROM skill_packages")?;
+                let bodies = q.query_map([], |r| r.get::<_, String>(0))?;
+                for body in bodies.flatten() {
+                    if let Ok(pkg) = serde_json::from_str::<crate::skills::Installed>(&body)
+                        && pkg.on
+                        && skill_sessions.iter().any(|s| pkg.scope.applies(s))
+                    {
+                        needs_skills_sync = true;
+                        break;
+                    }
+                }
+            }
+            tx.commit()?;
+            Ok((needs_skills_sync, attention_inserted))
+        })
+        .await;
+
+    let needs_skills_sync = match batch_result {
+        Ok((needs, attention_inserted)) => {
+            if attention_inserted {
+                super::attention::notify_recorded();
+            }
+            if has_def {
+                for i in infos {
+                    hub.harness.limits.tell(&i.id);
+                }
+            }
+            needs
+        }
+        Err(e) => {
+            tracing::warn!(error = %format!("{e:#}"), "post-start metadata batch write failed");
+            false
+        }
+    };
+    // Skip global `skills::sync` on the synchronous HTTP start path when zero enabled skill
+    // packages apply to any started session (including single-user `"owner"` Scope::Mine and
+    // Scope::Repo). When any skill DOES apply (e.g. Antigravity `standing(&folder)` or Claude
+    // `--plugin-dir`), run `skills::sync` cleanly so initial boot never misses applicable skills.
+    if needs_skills_sync {
+        crate::api::boxed(|| crate::skills::sync(hub)).await;
+    }
 }
 
 /// An agent's id as lists shorten it.
@@ -3372,6 +3557,44 @@ mod tests {
             .await
             .map_err(|(_, why)| anyhow::anyhow!("placement failed: {why}"))?;
             assert_eq!(placed2.first().map(|(t, _)| t.as_str()), Some("agent:r2"), "when r2 also satisfies +gpu, pressured r1 redirects cleanly to calm r2");
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn start_latency_record_started_batch_persists_all_metadata_atomically() -> anyhow::Result<()> {
+        crate::rt::block_on(async {
+            let hub = crate::hub::tests::scratch_hub().await?;
+            let info = Info { id: "batch-s1".into(), target: "local".into(), status: Status::Idle, ..Info::default() };
+            hub.harness.ingest(&super::super::registry::Location::Local, &info.id, super::super::core::Update::Open { info: Box::new(info.clone()), since: None }).await;
+            let by = Starter {
+                actor: "owner".into(),
+                opener: Some("owner".into()),
+                parent: None,
+                plan_run: None,
+                asker: Some(crate::authz::Caller::owner()),
+            };
+            let ask = Ask {
+                prompt: Some("hello".into()),
+                definition: Some(crate::agentdefs::sessions::Definition { id: "def-1".into(), version: 2 }),
+                ..Ask::default()
+            };
+            record_started_batch(&hub, &by, &ask, std::slice::from_ref(&info), &[], Some("owner"), "claude", "local").await;
+
+            assert_eq!(hub.store.kv_get(crate::mcp::opener_key(&info.id)).await?.as_deref(), Some("owner"));
+            assert_eq!(hub.store.kv_get(crate::mcp::opened_by_key(&info.id)).await?.as_deref(), Some("owner"));
+            assert!(hub.store.kv_get(format!("chat/turn/{}", info.id)).await?.is_some(), "prompt start must record confirm turn owner");
+            let (defs, uses, choices, audits): (i64, i64, i64, i64) = hub
+                .store
+                .read(|c| {
+                    let d: i64 = c.query_row("SELECT COUNT(*) FROM agent_def_sessions WHERE session_id = 'batch-s1' AND agent_def_id = 'def-1' AND version = 2", [], |r| r.get(0))?;
+                    let u: i64 = c.query_row("SELECT COUNT(*) FROM attention_uses WHERE principal = 'owner' AND agent = 'batch-s1' AND kind = 'message'", [], |r| r.get(0))?;
+                    let ch: i64 = c.query_row("SELECT COUNT(*) FROM attention_choices WHERE principal = 'owner' AND chosen = 'batch-s1'", [], |r| r.get(0))?;
+                    let a: i64 = c.query_row("SELECT COUNT(*) FROM audit2 WHERE action = 'agent.open' AND principal = 'owner'", [], |r| r.get(0))?;
+                    Ok((d, u, ch, a))
+                })
+                .await?;
+            assert_eq!((defs, uses, choices, audits), (1, 1, 1, 1));
             Ok(())
         })
     }

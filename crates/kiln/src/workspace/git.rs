@@ -128,9 +128,7 @@ pub async fn facts(cwd: &Path) -> anyhow::Result<Facts> {
     c.args(["rev-parse", "--show-toplevel"]);
     let top = run(c, GIT_TIMEOUT).await.map_err(|_| anyhow::anyhow!("{} isn't in a git repository", cwd.display()))?;
     let dir = PathBuf::from(&top);
-    let mut c = git(&dir);
-    c.args(["rev-parse", "--verify", "--quiet", "HEAD^{commit}"]);
-    let head = ask(c).await;
+    let head = head(&dir).await;
     let mut c = git(&dir);
     c.args(["symbolic-ref", "--quiet", "--short", "HEAD"]);
     let branch = ask(c).await;
@@ -813,9 +811,201 @@ pub async fn identity(top: &Path, fallback: &Ident) -> Ident {
     }
 }
 
+/// Outcome of resolving `HEAD` directly from git's on-disk files without spawning `git`.
+#[derive(Debug, PartialEq, Eq)]
+enum HeadFast {
+    Commit(String),
+    UnbornOrNotRepo,
+    Fallback,
+}
+
+fn is_git_oid(s: &str) -> bool {
+    (s.len() == 40 || s.len() == 64) && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn is_per_worktree_ref(name: &str) -> bool {
+    name == "HEAD"
+        || !name.contains('/')
+        || name.starts_with("refs/bisect/")
+        || name.starts_with("refs/worktree/")
+        || name.starts_with("refs/rewritten/")
+}
+
+fn safe_ref_path(base: &Path, name: &str) -> Option<PathBuf> {
+    if name.is_empty() || name.starts_with('/') || name.ends_with('/') || name.contains(['\\', '\0']) {
+        return None;
+    }
+    let mut out = base.to_path_buf();
+    for seg in name.split('/') {
+        if seg.is_empty() || seg == "." || seg == ".." {
+            return None;
+        }
+        out.push(seg);
+    }
+    Some(out)
+}
+
+fn common_git_dir(own: &Path) -> PathBuf {
+    let Ok(raw) = std::fs::read_to_string(own.join("commondir")) else {
+        return own.to_path_buf();
+    };
+    let normalized = normalize_gitdir_for_host(&raw);
+    if normalized.is_empty() {
+        return own.to_path_buf();
+    }
+    let candidate = own.join(normalized);
+    if candidate.is_dir() { candidate } else { own.to_path_buf() }
+}
+
+fn discover_git_dirs(cwd: &Path) -> Result<Option<(PathBuf, PathBuf)>, ()> {
+    if !cwd.is_dir() {
+        return Ok(None);
+    }
+    let mut dir = cwd;
+    loop {
+        let dot = dir.join(".git");
+        if let Ok(meta) = std::fs::metadata(&dot) {
+            if meta.is_dir() {
+                let common = common_git_dir(&dot);
+                return Ok(Some((dot, common)));
+            }
+            if meta.is_file() {
+                let text = std::fs::read_to_string(&dot).map_err(|_| ())?;
+                let rest = text.lines().next().and_then(|l| l.strip_prefix("gitdir:")).ok_or(())?;
+                let normalized = normalize_gitdir_for_host(rest);
+                if normalized.is_empty() {
+                    return Err(());
+                }
+                let own = dir.join(normalized);
+                if !own.is_dir() {
+                    return Err(());
+                }
+                let common = common_git_dir(&own);
+                return Ok(Some((own, common)));
+            }
+            return Err(());
+        }
+        if dir.join("HEAD").is_file() && dir.join("objects").is_dir() && (dir.join("refs").is_dir() || dir.join("reftable").is_dir()) {
+            let own = dir.to_path_buf();
+            let common = common_git_dir(&own);
+            return Ok(Some((own, common)));
+        }
+        match dir.parent() {
+            Some(parent) if parent != dir => dir = parent,
+            _ => return Ok(None),
+        }
+    }
+}
+
+fn lookup_packed_ref(common: &Path, ref_name: &str) -> HeadFast {
+    let packed = common.join("packed-refs");
+    let text = match std::fs::read_to_string(&packed) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return HeadFast::UnbornOrNotRepo,
+        Err(_) => return HeadFast::Fallback,
+    };
+    let mut lines = text.lines().peekable();
+    while let Some(line) = lines.next() {
+        let trimmed = line.trim_end_matches('\r');
+        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with('^') {
+            continue;
+        }
+        if let Some((oid, name)) = trimmed.split_once(' ')
+            && name == ref_name
+            && is_git_oid(oid)
+        {
+            if let Some(next) = lines.peek().map(|l| l.trim_end_matches('\r'))
+                && let Some(peeled) = next.strip_prefix('^')
+                && is_git_oid(peeled)
+            {
+                return HeadFast::Commit(peeled.to_ascii_lowercase());
+            }
+            if ref_name.starts_with("refs/tags/") {
+                return HeadFast::Fallback;
+            }
+            return HeadFast::Commit(oid.to_ascii_lowercase());
+        }
+    }
+    HeadFast::UnbornOrNotRepo
+}
+
+fn head_fast(cwd: &Path) -> HeadFast {
+    // Explicit git environment overrides may redirect discovery outside `cwd`.
+    if std::env::var_os("GIT_DIR").is_some()
+        || std::env::var_os("GIT_WORK_TREE").is_some()
+        || std::env::var_os("GIT_COMMON_DIR").is_some()
+        || std::env::var_os("GIT_CEILING_DIRECTORIES").is_some()
+    {
+        return HeadFast::Fallback;
+    }
+    let abs: std::borrow::Cow<'_, Path> = if cwd.is_absolute() {
+        std::borrow::Cow::Borrowed(cwd)
+    } else {
+        match std::env::current_dir() {
+            Ok(cur) => std::borrow::Cow::Owned(cur.join(cwd)),
+            Err(_) => return HeadFast::Fallback,
+        }
+    };
+    let (own, common) = match discover_git_dirs(&abs) {
+        Ok(Some(dirs)) => dirs,
+        Ok(None) => return HeadFast::UnbornOrNotRepo,
+        Err(()) => return HeadFast::Fallback,
+    };
+    // Reftable (git 2.45+ ref backend) or invalid ref stub: let git resolve it.
+    if common.join("reftable").is_dir()
+        || own.join("reftable").is_dir()
+        || common.join("refs").join("heads").join(".invalid").exists()
+    {
+        return HeadFast::Fallback;
+    }
+    let mut current = "HEAD".to_owned();
+    for _ in 0..16 {
+        let base = if is_per_worktree_ref(&current) { &own } else { &common };
+        let Some(path) = safe_ref_path(base, &current) else {
+            return HeadFast::Fallback;
+        };
+        match std::fs::read_to_string(&path) {
+            Ok(raw) => {
+                let text = raw.trim();
+                if let Some(target) = text.strip_prefix("ref:") {
+                    let next = target.trim();
+                    if next.is_empty() {
+                        return HeadFast::Fallback;
+                    }
+                    current = next.to_owned();
+                    continue;
+                }
+                if is_git_oid(text) {
+                    if current.starts_with("refs/tags/") {
+                        return HeadFast::Fallback;
+                    }
+                    return HeadFast::Commit(text.to_ascii_lowercase());
+                }
+                return HeadFast::Fallback;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                if current == "HEAD" {
+                    return HeadFast::Fallback;
+                }
+                return lookup_packed_ref(&common, &current);
+            }
+            Err(_) => return HeadFast::Fallback,
+        }
+    }
+    HeadFast::Fallback
+}
+
 /// The commit `cwd`'s repository has checked out, if any: where a session began, its commits after
 /// it its own (the Changes tab's Commits).
 pub async fn head(cwd: &Path) -> Option<String> {
+    let dir = cwd.to_path_buf();
+    if let Ok(fast) = crate::rt::blocking(move || head_fast(&dir)).await {
+        match fast {
+            HeadFast::Commit(sha) => return Some(sha),
+            HeadFast::UnbornOrNotRepo => return None,
+            HeadFast::Fallback => {}
+        }
+    }
     let mut c = git(cwd);
     c.args(["rev-parse", "--verify", "--quiet", "HEAD^{commit}"]);
     ask(c).await
@@ -1914,6 +2104,96 @@ mod tests {
             std::fs::write(sym_own_dir.join(".git"), format!("gitdir: {}\n", sym_own.display()))?;
             assert_eq!(linked_worktree_dirs(&sym_own_dir), None, "symlinked gitdir target must be rejected");
         }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod head_fast_tests {
+    use super::*;
+
+    fn run_git(dir: &Path, args: &[&str]) -> anyhow::Result<()> {
+        let mut c = git(dir);
+        c.args(args);
+        let out = c.output()?;
+        anyhow::ensure!(
+            out.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn start_latency_pure_rust_head_matches_git_across_repo_layouts() -> anyhow::Result<()> {
+        let d = tempfile::tempdir()?;
+        let top = d.path().to_path_buf();
+        run_git(&top, &["init", "-q"])?;
+        run_git(&top, &["config", "user.email", "t@e"])?;
+        run_git(&top, &["config", "user.name", "t"])?;
+        std::fs::write(top.join("a.txt"), "hello\n")?;
+        run_git(&top, &["add", "a.txt"])?;
+        run_git(&top, &["commit", "-q", "-m", "initial"])?;
+        let nested = top.join("sub").join("deep");
+        std::fs::create_dir_all(&nested)?;
+
+        let git_head = |p: &Path| -> anyhow::Result<Option<String>> {
+            let dir = p.to_path_buf();
+            crate::rt::block_on(async move {
+                let mut c = git(&dir);
+                c.args(["rev-parse", "--verify", "--quiet", "HEAD^{commit}"]);
+                Ok(ask(c).await)
+            })
+        };
+
+        // Regular branch checkout from top and nested subdirectory.
+        let expected = git_head(&top)?.ok_or_else(|| anyhow::anyhow!("expected HEAD commit"))?;
+        assert_eq!(head_fast(&top), HeadFast::Commit(expected.clone()));
+        assert_eq!(head_fast(&nested), HeadFast::Commit(expected.clone()));
+
+        // Relative path resolution (`.` inside the kiln repo resolves cleanly).
+        assert_eq!(head_fast(Path::new(".")), git_head(Path::new("."))?.map_or(HeadFast::UnbornOrNotRepo, HeadFast::Commit));
+
+        // Linked worktree (`.git` file + `commondir`) with its own branch commit.
+        run_git(&top, &["worktree", "add", "-q", "-b", "wt-fast", "wt-dir"])?;
+        let wt = top.join("wt-dir");
+        std::fs::write(wt.join("wt.txt"), "wt\n")?;
+        run_git(&wt, &["add", "wt.txt"])?;
+        run_git(&wt, &["commit", "-q", "-m", "wt-commit"])?;
+        let wt_expected = git_head(&wt)?.ok_or_else(|| anyhow::anyhow!("expected worktree HEAD"))?;
+        assert_ne!(wt_expected, expected);
+        assert_eq!(head_fast(&wt), HeadFast::Commit(wt_expected));
+        assert_eq!(head_fast(&top), HeadFast::Commit(expected.clone()));
+
+        // Packed refs (remove loose ref via `git pack-refs --all --prune`).
+        run_git(&top, &["pack-refs", "--all", "--prune"])?;
+        assert_eq!(head_fast(&top), HeadFast::Commit(expected.clone()));
+
+        // Detached HEAD.
+        run_git(&wt, &["checkout", "-q", "--detach", "HEAD"])?;
+        let detached = git_head(&wt)?.ok_or_else(|| anyhow::anyhow!("expected detached HEAD"))?;
+        assert_eq!(head_fast(&wt), HeadFast::Commit(detached));
+
+        // Unborn repository (no commits yet) and non-repository directory.
+        let unborn = tempfile::tempdir()?;
+        run_git(unborn.path(), &["init", "-q"])?;
+        assert_eq!(head_fast(unborn.path()), HeadFast::UnbornOrNotRepo);
+        let plain = tempfile::tempdir()?;
+        assert_eq!(head_fast(plain.path()), HeadFast::UnbornOrNotRepo);
+
+        // Exotic reftable marker triggers safe fallback instead of wrong answer.
+        let reftable = tempfile::tempdir()?;
+        run_git(reftable.path(), &["init", "-q"])?;
+        std::fs::create_dir_all(reftable.path().join(".git").join("reftable"))?;
+        assert_eq!(head_fast(reftable.path()), HeadFast::Fallback);
+
+        // Async `head()` end-to-end matches `git rev-parse` on regular, worktree, unborn, non-repo.
+        crate::rt::block_on(async move {
+            assert_eq!(head(&top).await, Some(expected));
+            assert_eq!(head(unborn.path()).await, None);
+            assert_eq!(head(plain.path()).await, None);
+            Ok(())
+        })?;
         Ok(())
     }
 }

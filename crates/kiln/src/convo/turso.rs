@@ -2545,10 +2545,18 @@ impl Engine for Turso {
     }
 
     fn begin_raft_projection(&mut self, session: &str, previous_index: u64) -> anyhow::Result<()> {
-        self.transaction(|t| {
+        // Derived Raft projection metadata is deterministically rebuilt from the F_FULLFSYNC'd
+        // `hyper-durable` WAL by `ConvoMachine::recover_projection` after OS crash/power loss.
+        // Scoped strictly to projection writes so `confirm_local_owner_fence`, `inbox_commit_batch`,
+        // and non-Raft writes preserve `SyncMode::Full` + `FullFsync`.
+        let prev_sync = self.conn.get_sync_mode();
+        self.conn.set_sync_mode(turso_core::SyncMode::Normal);
+        let result = self.transaction(|t| {
             let mut stmt = t.prepare("INSERT INTO convo_raft_state(session,applied,term,complete,verify_events) VALUES(?1,0,0,?2,EXISTS(SELECT 1 FROM events WHERE session=?1) OR EXISTS(SELECT 1 FROM records WHERE session=?1) OR EXISTS(SELECT 1 FROM inbox WHERE session=?1) OR EXISTS(SELECT 1 FROM sessions WHERE id=?1)) ON CONFLICT(session) DO NOTHING")?;
             t.run(&mut stmt, &[txt(session), int(i64::from(previous_index == 0))], |_| Ok(()))
-        })
+        });
+        self.conn.set_sync_mode(prev_sync);
+        result
     }
 
     fn raft_snapshot_rows(&mut self, session: &str, at: u64) -> anyhow::Result<Vec<Row>> {
@@ -2559,8 +2567,20 @@ impl Engine for Turso {
         let install = mode != ProjectionWrite::Apply;
         let origin = match mode { ProjectionWrite::Certified { origin, .. } => Some(origin), _ => None };
         let recover = matches!(mode, ProjectionWrite::Recover | ProjectionWrite::Certified { recover:true, .. });
+        let has_closed = rows.iter().any(|r| matches!(r, Row::Closed { .. }));
         anyhow::ensure!(rows.iter().all(|r| r.session() == session), "Raft entry contains a foreign session");
-        self.conn.set_sync_type(turso_core::io::FileSyncType::FullFsync);
+        let prev_sync = self.conn.get_sync_mode();
+        if recover || has_closed {
+            // Recovery and close tombstones MUST be F_FULLFSYNC-durable on disk (closed sessions
+            // retire and remove their Raft WAL group immediately after, so power loss cannot lose
+            // the tombstone or any prior Normal-sync projection frames!).
+            self.conn.set_sync_mode(turso_core::SyncMode::Full);
+            self.conn.set_sync_type(turso_core::io::FileSyncType::FullFsync);
+        } else {
+            // Derived projection rows are backed by the already-fsynced `hyper-durable` Raft WAL
+            // and rebuilt cleanly by `ConvoMachine::recover_projection` if unsynced frames are lost.
+            self.conn.set_sync_mode(turso_core::SyncMode::Normal);
+        }
         let result = self.transaction(|t| {
             let state=t.one_int("SELECT applied FROM convo_raft_state WHERE session=?1", &[txt(session)])?;
             let matched_origin = match origin {
@@ -2569,10 +2589,22 @@ impl Engine for Turso {
             };
             let different_origin = origin.is_some() && matched_origin != Some(1);
             if !recover && !different_origin && let Some(prior) = state && (!install || t.raft_projection_complete(session)?) {
-                if prior > i64::try_from(index)? { return Ok(()) }
+                if prior > i64::try_from(index)? {
+                    if has_closed {
+                        // Force a durable WAL commit frame under `SyncMode::Full` + `FullFsync`
+                        // so every prior `SyncMode::Normal` WAL frame is flushed before WAL retirement.
+                        let mut touch = t.prepare("UPDATE convo_raft_state SET applied = applied WHERE session = ?1")?;
+                        t.run(&mut touch, &[txt(session)], |_| Ok(()))?;
+                    }
+                    return Ok(());
+                }
                 if prior == i64::try_from(index)? {
                     anyhow::ensure!(t.one_int("SELECT term FROM convo_raft_state WHERE session=?1",&[txt(session)])? == Some(i64::try_from(term)?), "Raft projection term mismatch at {index}");
-                    return Ok(())
+                    if has_closed {
+                        let mut touch = t.prepare("UPDATE convo_raft_state SET applied = applied WHERE session = ?1")?;
+                        t.run(&mut touch, &[txt(session)], |_| Ok(()))?;
+                    }
+                    return Ok(());
                 }
             }
             anyhow::ensure!(install || state.is_some(), "Raft projection is missing");
@@ -2626,6 +2658,10 @@ impl Engine for Turso {
             let mut mark=t.prepare("INSERT INTO convo_raft_state(session,applied,term,complete,inbox_epoch,verify_events,owner,genesis) VALUES(?1,?2,?3,?4,?5,0,?6,?7) ON CONFLICT(session) DO UPDATE SET genesis=CASE WHEN excluded.complete=1 THEN excluded.genesis ELSE convo_raft_state.genesis END,owner=COALESCE(excluded.owner,convo_raft_state.owner),verify_events=CASE WHEN excluded.complete=1 THEN 0 ELSE convo_raft_state.verify_events END,applied=excluded.applied,term=excluded.term,complete=MAX(convo_raft_state.complete,excluded.complete),inbox_epoch=COALESCE(excluded.inbox_epoch,convo_raft_state.inbox_epoch)")?;
             t.run(&mut mark,&[txt(session),int(i64::try_from(index)?),int(i64::try_from(term)?),int(i64::from(install)),new_epoch.or_else(|| rows.iter().find_map(|r| match r { Row::Session { epoch, .. } => *epoch, _ => None })).map_or(Value::Null,seq), text(owner),origin.as_ref().map(|g|bytes(g)).transpose()?.unwrap_or(Value::Null)], |_| Ok(()))
         });
+        if has_closed && result.is_ok() {
+            let _ = self.conn.checkpoint(CheckpointMode::Passive { upper_bound_inclusive: None });
+        }
+        self.conn.set_sync_mode(prev_sync);
         self.conn.set_sync_type(turso_core::io::FileSyncType::Fsync);
         result
     }

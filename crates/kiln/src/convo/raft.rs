@@ -901,6 +901,23 @@ fn decode_entry_basis(bytes: &[u8]) -> anyhow::Result<(Vec<u64>, Option<[u8; 32]
     Ok((basis.genesis_members, basis.genesis_charter))
 }
 
+/// Inspect an unchunked founding frame and return `(epoch, sha256(frame))` iff it is a valid
+/// sole-member unchartered opening entry for `(my_id, me)` whose publication seal (`opening: Some(true)`)
+/// can be safely pipelined into the same Raft WAL flush right behind the opening entry.
+fn sole_member_opening_seal_info(frame: &[u8], my_id: u64, me: &str, session: &str) -> Option<(u64, [u8; 32])> {
+    let ce = decode_convo_entry(frame).ok()?;
+    if ce.opening == Some(false)
+        && ce.genesis_charter.is_none()
+        && ce.genesis_members.as_slice() == [my_id]
+        && ce.leader == me
+        && ce.session == session
+    {
+        Some((ce.epoch, sha2::Sha256::digest(frame).into()))
+    } else {
+        None
+    }
+}
+
 /// The enrollment authority signs one immutable witness set. The small local pin and
 /// freeze move with this node's WAL. Enrollment owns the signed, potentially large history.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -1568,6 +1585,8 @@ struct ConvoMachine {
     applied: Point,
     durable: Point,
     configuration: ConfState,
+    gid: u128,
+    meta: Arc<MetaStore>,
     state_file: PathBuf,
     /// Actual cumulative bytes applied (real size signal for `hyper-durable` compaction ratio).
     applied_bytes: u64,
@@ -1631,23 +1650,37 @@ impl ConvoMachine {
         drop(n);
         self.save_checkpoint()
     }
-    fn open(session: String, names: Arc<parking_lot::RwLock<NameAdmission>>, local_id: u64, opening:Option<(String,ConfState)>, store: Option<Store>, state_file: PathBuf) -> anyhow::Result<Self> {
+    #[allow(clippy::too_many_arguments)]
+    fn open(session: String, gid: u128, meta: Arc<MetaStore>, names: Arc<parking_lot::RwLock<NameAdmission>>, local_id: u64, opening: Option<(String, ConfState)>, store: Option<Store>, state_file: PathBuf) -> anyhow::Result<Self> {
         let names_required = names.read().required;
-        Self::open_with_required(session, names, names_required, local_id, opening, store, state_file)
+        Self::open_with_required(session, gid, meta, names, names_required, local_id, opening, None, true, store, state_file)
     }
 
-    fn open_with_required(session: String, names: Arc<parking_lot::RwLock<NameAdmission>>, names_required: bool, local_id: u64, opening:Option<(String,ConfState)>, store: Option<Store>, state_file: PathBuf) -> anyhow::Result<Self> {
-        if state_file.exists() {
-            let raw = std::fs::read(&state_file).with_context(|| format!("reading {}", state_file.display()))?;
-            let saved: SavedConvo = serde_json::from_slice(&raw).with_context(|| format!("decoding {}", state_file.display()))?;
+    #[allow(clippy::too_many_arguments)]
+    fn open_with_required(
+        session: String,
+        gid: u128,
+        meta: Arc<MetaStore>,
+        names: Arc<parking_lot::RwLock<NameAdmission>>,
+        names_required: bool,
+        local_id: u64,
+        opening: Option<(String, ConfState)>,
+        founding: Option<FoundingBarrier>,
+        persist_initial: bool,
+        store: Option<Store>,
+        state_file: PathBuf,
+    ) -> anyhow::Result<Self> {
+        if let Some(raw) = meta.load_checkpoint_bytes(gid, &state_file)? {
+            let saved: SavedConvo = serde_json::from_slice(&raw).with_context(|| format!("decoding checkpoint for {session} ({gid:032x})"))?;
             let at = Point { index: saved.index, term: saved.term };
             anyhow::ensure!(saved.session == session, "conversation checkpoint names a different session");
             anyhow::ensure!(saved.recovery_image.as_ref().is_none_or(|image| valid_digest(&image.digest)), "invalid conversation recovery-image digest");
             store.as_ref().context("conversation store unavailable")?.begin_raft_projection(&session, at.index)?;
             return Ok(Self {
-                electorate_origin:saved.electorate_origin.unwrap_or_else(||Arc::new((saved.index,saved.conf.clone()))),
+                electorate_origin: saved.electorate_origin.unwrap_or_else(|| Arc::new((saved.index, saved.conf.clone()))),
                 local_id,
-                name_vote: saved.name_vote, verified_genesis: saved.verified_genesis,
+                name_vote: saved.name_vote,
+                verified_genesis: saved.verified_genesis,
                 legacy_authorized: saved.legacy_authorized.unwrap_or(saved.genesis.is_none() && saved.founded.unwrap_or(saved.index != 0)),
                 names,
                 genesis: saved.genesis,
@@ -1656,7 +1689,8 @@ impl ConvoMachine {
                 projected: saved.projected,
                 native_move: saved.native_move,
                 abandoned_move: saved.abandoned_move,
-                owner_run:saved.owner_run, owner_term: saved.owner_term,
+                owner_run: saved.owner_run,
+                owner_term: saved.owner_term,
                 recovery_image: saved.recovery_image,
                 recovery_rows: None,
                 chunked_through: saved.chunked_through,
@@ -1671,6 +1705,8 @@ impl ConvoMachine {
                 applied: at,
                 durable: at,
                 configuration: (&saved.conf).into(),
+                gid,
+                meta,
                 state_file,
                 applied_bytes: saved.applied_bytes,
                 applied_session: saved.applied_session,
@@ -1681,19 +1717,23 @@ impl ConvoMachine {
                 fail_next_persist: Arc::new(AtomicBool::new(false)),
             });
         }
-        let (default_leader,initial_conf)=opening.with_context(||format!("saved conversation {session} is missing its ownership checkpoint"))?;
+        let (default_leader, initial_conf) = opening.with_context(|| format!("saved conversation {session} is missing its ownership checkpoint"))?;
         store.as_ref().context("conversation store unavailable")?.begin_raft_projection(&session, 0)?;
         let mut machine = Self {
-            electorate_origin:Arc::new((0,Conf::from(&initial_conf))),
-            local_id, name_vote: None, verified_genesis: None, legacy_authorized: !names_required,
+            electorate_origin: Arc::new((0, Conf::from(&initial_conf))),
+            local_id,
+            name_vote: None,
+            verified_genesis: None,
+            legacy_authorized: !names_required,
             names,
             genesis: None,
-            founding_barrier: FoundingBarrier::Local,
+            founding_barrier: founding.unwrap_or(FoundingBarrier::Local),
             founding_index: None,
             projected: Some((0, 0)),
             native_move: None,
             abandoned_move: None,
-            owner_run:None, owner_term: 0,
+            owner_run: None,
+            owner_term: 0,
             recovery_image: None,
             recovery_rows: None,
             chunked_through: 0,
@@ -1708,6 +1748,8 @@ impl ConvoMachine {
             applied: Point::default(),
             durable: Point::default(),
             configuration: initial_conf,
+            gid,
+            meta,
             state_file,
             applied_bytes: 0,
             applied_session: None,
@@ -1717,9 +1759,11 @@ impl ConvoMachine {
             #[cfg(test)]
             fail_next_persist: Arc::new(AtomicBool::new(false)),
         };
-        // Persist initial configuration at Point(0, 0) so uncompacted crash recovery knows the
-        // exact initial ConfState before replaying committed entries from convo-raft-*.log.
-        machine.save_checkpoint().map_err(|e| anyhow::anyhow!("{e}"))?;
+        if persist_initial {
+            // Persist initial configuration at Point(0, 0) so uncompacted crash recovery knows the
+            // exact initial ConfState before replaying committed entries from convo-raft-*.log.
+            machine.save_checkpoint().map_err(|e| anyhow::anyhow!("{e}"))?;
+        }
         Ok(machine)
     }
 
@@ -1986,21 +2030,20 @@ impl ConvoMachine {
         })
     }
 
-    fn save_checkpoint(&mut self) -> Result<(), Fatal> {
-        #[cfg(test)]
-        if self.fail_next_persist.swap(false, Ordering::AcqRel) {
-            return Err(Fatal("injected transient store sync failure"));
-        }
+    fn encode_checkpoint(&self) -> Result<Vec<u8>, Fatal> {
         let saved = SavedConvo {
-            electorate_origin:Some(self.electorate_origin.clone()),
-            name_vote: self.name_vote, verified_genesis: self.verified_genesis, legacy_authorized: Some(self.legacy_authorized),
+            electorate_origin: Some(self.electorate_origin.clone()),
+            name_vote: self.name_vote,
+            verified_genesis: self.verified_genesis,
+            legacy_authorized: Some(self.legacy_authorized),
             genesis: self.genesis.clone(),
             founding_index: self.founding_index,
             founding_barrier: self.founding_barrier,
             projected: self.projected,
             native_move: self.native_move.clone(),
             abandoned_move: self.abandoned_move.clone(),
-            owner_run:self.owner_run, owner_term: self.owner_term,
+            owner_run: self.owner_run,
+            owner_term: self.owner_term,
             recovery_image: self.recovery_image.clone(),
             chunked_through: self.chunked_through,
             v3_through: self.v3_through,
@@ -2018,8 +2061,18 @@ impl ConvoMachine {
 
             in_flight_parts: self.in_flight_parts.clone(),
         };
-        let bytes = serde_json::to_vec(&saved).map_err(|_| Fatal("conversation Raft checkpoint failed to encode"))?;
-        save_atomic(&self.state_file, &bytes).map_err(|_| Fatal("conversation Raft checkpoint failed to save"))?;
+        serde_json::to_vec(&saved).map_err(|_| Fatal("conversation Raft checkpoint failed to encode"))
+    }
+
+    fn save_checkpoint(&mut self) -> Result<(), Fatal> {
+        #[cfg(test)]
+        if self.fail_next_persist.swap(false, Ordering::AcqRel) {
+            return Err(Fatal("injected transient store sync failure"));
+        }
+        let bytes = self.encode_checkpoint()?;
+        self.meta
+            .save_checkpoint(self.gid, &self.session, &bytes)
+            .map_err(|_| Fatal("conversation Raft checkpoint failed to save"))?;
         self.durable = self.applied;
         Ok(())
     }
@@ -2139,6 +2192,16 @@ impl ConvoMachine {
                     g.members = entry.seal_voters;
                 }
                 if !g.majority(&entry.genesis_members) { return Ok(false); }
+                if self.recovery_rows.is_none()
+                    && g.members.as_slice() == [self.local_id]
+                    && entry.genesis_members.as_slice() == [self.local_id]
+                    && self.names.read().required
+                    && self.name_vote != Some(g.digest)
+                {
+                    // Guard pipelined sole-member publication seals: never seal unless
+                    // `record_name_vote()` actually granted and persisted this node's vote.
+                    return Ok(false);
+                }
                 g.witnesses = entry.genesis_members;
             }
             self.founding_index = None;
@@ -2834,12 +2897,293 @@ struct WalPoolState {
     pending_closes: BTreeMap<String, i64>,
 }
 
+/// Monotonic progress key for comparing a `meta.db` checkpoint against a legacy `state/<gid>.json`
+/// checkpoint after a rollback + re-upgrade so newer progress is never overwritten or dropped.
+fn checkpoint_progress(s: &SavedConvo) -> (u64, u64, u64, u8, u8, u8, u8) {
+    (
+        s.index,
+        s.term,
+        s.epoch,
+        u8::from(s.closed_at_index.is_some()),
+        u8::from(s.founding_index.is_none()),
+        u8::from(s.verified_genesis.is_some()),
+        u8::from(s.name_vote.is_some()),
+    )
+}
+
+fn legacy_file_stamp(path: &Path) -> Option<String> {
+    let md = std::fs::metadata(path).ok()?;
+    let mtime_ns = md
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_nanos());
+    Some(format!("{}:{mtime_ns}", md.len()))
+}
+
+/// Atomic durable SQLite metadata store (`<dir>/meta.db`) holding per-session WAL slot mappings
+/// (`session_slots`) and Raft group checkpoints (`checkpoints`) in O(1) WAL-mode transactions.
+/// Replaces the per-session O(N) `sessions.json` rewrite + `state/<gid>.json` temp-file/rename/sync_dir
+/// storm while transparently importing legacy `sessions.json` and `state/<gid>.json` files on upgrade
+/// and rollback/re-upgrade.
+struct MetaStore {
+    conn: Mutex<Option<rusqlite::Connection>>,
+}
+
+impl MetaStore {
+    fn open(dir: &Path) -> anyhow::Result<Self> {
+        use rusqlite::OptionalExtension as _;
+        let path = dir.join("meta.db");
+        let conn = rusqlite::Connection::open(&path).with_context(|| format!("opening {}", path.display()))?;
+        conn.execute_batch(
+            "PRAGMA journal_mode = WAL;
+             PRAGMA synchronous = FULL;
+             PRAGMA fullfsync = ON;
+             PRAGMA temp_store = MEMORY;
+             PRAGMA busy_timeout = 5000;
+             CREATE TABLE IF NOT EXISTS session_slots (
+                 session TEXT PRIMARY KEY,
+                 shard INTEGER NOT NULL,
+                 gid BLOB NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS checkpoints (
+                 gid BLOB PRIMARY KEY,
+                 session TEXT NOT NULL,
+                 data BLOB NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS meta_kv (
+                 k TEXT PRIMARY KEY,
+                 v TEXT NOT NULL
+             );",
+        )
+        .with_context(|| format!("initializing {}", path.display()))?;
+
+        let legacy_index = dir.join("sessions.json");
+        let prev_sessions_stamp: Option<String> = conn
+            .query_row("SELECT v FROM meta_kv WHERE k = 'legacy_sessions_stamp'", [], |r| r.get(0))
+            .optional()?;
+        let cur_sessions_stamp = legacy_file_stamp(&legacy_index);
+        let sessions_changed = cur_sessions_stamp.is_some() && cur_sessions_stamp != prev_sessions_stamp;
+        let legacy_slots: Option<BTreeMap<String, SessionSlot>> = if sessions_changed {
+            match std::fs::read(&legacy_index) {
+                Ok(b) => Some(serde_json::from_slice(&b).with_context(|| format!("decoding legacy conversation Raft index {}", legacy_index.display()))?),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                Err(e) => return Err(anyhow::Error::from(e).context(format!("reading {}", legacy_index.display()))),
+            }
+        } else {
+            None
+        };
+
+        // Scan any legacy `state/<gid>.json` files on startup (empty on fresh `meta.db` installs)
+        // so both initial upgrade and rollback -> re-upgrade import whichever checkpoint has higher
+        // monotonic progress instead of resurrecting older state.
+        let mut legacy_checkpoints: Vec<(u128, SavedConvo, Vec<u8>)> = Vec::new();
+        let state_dir = dir.join("state");
+        if let Ok(entries) = std::fs::read_dir(&state_dir) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.extension().is_none_or(|e| e != "json") {
+                    continue;
+                }
+                let Some(stem) = p.file_stem().and_then(|s| s.to_str()) else { continue };
+                if stem.len() != 32 {
+                    continue;
+                }
+                let Ok(gid) = u128::from_str_radix(stem, 16) else { continue };
+                let Ok(bytes) = std::fs::read(&p) else { continue };
+                // Only migrate parseable legacy checkpoints; leave corrupt files on disk so
+                // `load_checkpoint_bytes` fallback surfaces the error honestly.
+                if let Ok(saved) = serde_json::from_slice::<SavedConvo>(&bytes) {
+                    legacy_checkpoints.push((gid, saved, bytes));
+                }
+            }
+        }
+
+        if legacy_slots.is_some() || !legacy_checkpoints.is_empty() {
+            conn.execute_batch("BEGIN IMMEDIATE")?;
+            let migrate_res = (|| -> anyhow::Result<()> {
+                {
+                    if let Some(ref slots) = legacy_slots {
+                        let mut st_slot = conn.prepare_cached("INSERT OR IGNORE INTO session_slots (session, shard, gid) VALUES (?1, ?2, ?3)")?;
+                        for (session, slot) in slots {
+                            st_slot.execute(rusqlite::params![session, i64::from(slot.shard), slot.gid.to_be_bytes().as_slice()])?;
+                        }
+                        if prev_sessions_stamp.is_some() {
+                            // Re-upgrade after rollback: drop any slot retired by the older binary
+                            // (absent from the newer `sessions.json` AND archived under `archive/`).
+                            let existing_sessions: Vec<(String, Vec<u8>)> = {
+                                let mut q = conn.prepare_cached("SELECT session, gid FROM session_slots")?;
+                                let rows = q.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Vec<u8>>(1)?)))?;
+                                let mut out = Vec::new();
+                                for r in rows {
+                                    out.push(r?);
+                                }
+                                out
+                            };
+                            let mut del = conn.prepare_cached("DELETE FROM session_slots WHERE session = ?1")?;
+                            for (session, gid_bytes) in existing_sessions {
+                                if !slots.contains_key(&session)
+                                    && let Ok(arr) = <[u8; 16]>::try_from(gid_bytes)
+                                {
+                                    let gid = u128::from_be_bytes(arr);
+                                    if dir.join("archive").join(format!("{gid:032x}.json")).exists() {
+                                        del.execute(rusqlite::params![session])?;
+                                    }
+                                }
+                            }
+                        }
+                        if let Some(ref stamp) = cur_sessions_stamp {
+                            conn.execute("INSERT OR REPLACE INTO meta_kv (k, v) VALUES ('legacy_sessions_stamp', ?1)", [stamp])?;
+                        }
+                    }
+                    let mut st_get = conn.prepare_cached("SELECT data FROM checkpoints WHERE gid = ?1")?;
+                    let mut st_put = conn.prepare_cached(
+                        "INSERT INTO checkpoints (gid, session, data) VALUES (?1, ?2, ?3) ON CONFLICT(gid) DO UPDATE SET session = excluded.session, data = excluded.data",
+                    )?;
+                    for (gid, legacy_saved, data) in &legacy_checkpoints {
+                        let gid_bytes = gid.to_be_bytes();
+                        let existing: Option<Vec<u8>> = st_get.query_row([gid_bytes.as_slice()], |r| r.get(0)).optional()?;
+                        let should_write = match existing.and_then(|raw| serde_json::from_slice::<SavedConvo>(&raw).ok()) {
+                            Some(cur) => checkpoint_progress(legacy_saved) > checkpoint_progress(&cur),
+                            None => true,
+                        };
+                        if should_write {
+                            st_put.execute(rusqlite::params![gid_bytes.as_slice(), &legacy_saved.session, data.as_slice()])?;
+                        }
+                    }
+                }
+                conn.execute_batch("COMMIT")?;
+                Ok(())
+            })();
+            if let Err(e) = migrate_res {
+                let _ = conn.execute_batch("ROLLBACK");
+                return Err(e);
+            }
+        }
+        Ok(Self { conn: Mutex::new(Some(conn)) })
+    }
+
+    /// Checkpoint-truncate and close the underlying SQLite connection so Windows directory moves
+    /// (`move_wal_dir_checked`) never hit `ERROR_SHARING_VIOLATION` and Unix never moves an
+    /// uncheckpointed `meta.db-wal`.
+    fn close(&self) {
+        if let Some(conn) = self.conn.lock().take() {
+            let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+            drop(conn);
+        }
+    }
+
+    fn all_slots(&self) -> anyhow::Result<BTreeMap<String, SessionSlot>> {
+        let guard = self.conn.lock();
+        let conn = guard.as_ref().context("conversation Raft metadata store is closed")?;
+        let mut stmt = conn.prepare_cached("SELECT session, shard, gid FROM session_slots")?;
+        let mut out = BTreeMap::new();
+        let rows = stmt.query_map([], |r| {
+            let session: String = r.get(0)?;
+            let shard: i64 = r.get(1)?;
+            let gid_bytes: Vec<u8> = r.get(2)?;
+            Ok((session, shard, gid_bytes))
+        })?;
+        for row in rows {
+            let (session, shard_i64, gid_bytes) = row?;
+            let shard = u32::try_from(shard_i64).context("invalid WAL shard id in meta.db")?;
+            let gid_arr: [u8; 16] = gid_bytes.try_into().map_err(|_| anyhow::anyhow!("invalid WAL gid length in meta.db"))?;
+            out.insert(session, SessionSlot { shard, gid: u128::from_be_bytes(gid_arr) });
+        }
+        Ok(out)
+    }
+
+    fn commit_new_group(&self, session: &str, slot: SessionSlot, checkpoint: &[u8]) -> anyhow::Result<()> {
+        let guard = self.conn.lock();
+        let conn = guard.as_ref().context("conversation Raft metadata store is closed")?;
+        conn.execute_batch("BEGIN IMMEDIATE")?;
+        let res = (|| -> anyhow::Result<()> {
+            let gid_bytes = slot.gid.to_be_bytes();
+            conn.prepare_cached("INSERT OR REPLACE INTO session_slots (session, shard, gid) VALUES (?1, ?2, ?3)")?
+                .execute(rusqlite::params![session, i64::from(slot.shard), gid_bytes.as_slice()])?;
+            conn.prepare_cached("INSERT INTO checkpoints (gid, session, data) VALUES (?1, ?2, ?3) ON CONFLICT(gid) DO UPDATE SET session = excluded.session, data = excluded.data")?
+                .execute(rusqlite::params![gid_bytes.as_slice(), session, checkpoint])?;
+            conn.execute_batch("COMMIT")?;
+            Ok(())
+        })();
+        if let Err(e) = res {
+            let _ = conn.execute_batch("ROLLBACK");
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    fn record_slot(&self, session: &str, slot: SessionSlot) -> anyhow::Result<()> {
+        let guard = self.conn.lock();
+        let conn = guard.as_ref().context("conversation Raft metadata store is closed")?;
+        let gid_bytes = slot.gid.to_be_bytes();
+        conn.prepare_cached("INSERT OR REPLACE INTO session_slots (session, shard, gid) VALUES (?1, ?2, ?3)")?
+            .execute(rusqlite::params![session, i64::from(slot.shard), gid_bytes.as_slice()])?;
+        Ok(())
+    }
+
+    fn remove_slot(&self, session: &str) -> anyhow::Result<()> {
+        let guard = self.conn.lock();
+        let conn = guard.as_ref().context("conversation Raft metadata store is closed")?;
+        conn.prepare_cached("DELETE FROM session_slots WHERE session = ?1")?
+            .execute(rusqlite::params![session])?;
+        Ok(())
+    }
+
+    fn save_checkpoint(&self, gid: u128, session: &str, bytes: &[u8]) -> anyhow::Result<()> {
+        let guard = self.conn.lock();
+        let conn = guard.as_ref().context("conversation Raft metadata store is closed")?;
+        let gid_bytes = gid.to_be_bytes();
+        conn.prepare_cached("INSERT INTO checkpoints (gid, session, data) VALUES (?1, ?2, ?3) ON CONFLICT(gid) DO UPDATE SET session = excluded.session, data = excluded.data")?
+            .execute(rusqlite::params![gid_bytes.as_slice(), session, bytes])?;
+        Ok(())
+    }
+
+    fn load_checkpoint_bytes(&self, gid: u128, legacy_path: &Path) -> anyhow::Result<Option<Vec<u8>>> {
+        use rusqlite::OptionalExtension as _;
+        let gid_bytes = gid.to_be_bytes();
+        let found: Option<Vec<u8>> = {
+            let guard = self.conn.lock();
+            let conn = guard.as_ref().context("conversation Raft metadata store is closed")?;
+            conn.prepare_cached("SELECT data FROM checkpoints WHERE gid = ?1")?
+                .query_row([gid_bytes.as_slice()], |r| r.get(0))
+                .optional()?
+        };
+        let legacy: Option<Vec<u8>> = match std::fs::read(legacy_path) {
+            Ok(raw) => Some(raw),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(anyhow::Error::from(e).context(format!("reading {}", legacy_path.display()))),
+        };
+        match (found, legacy) {
+            (Some(meta_raw), Some(legacy_raw)) => {
+                match (serde_json::from_slice::<SavedConvo>(&meta_raw), serde_json::from_slice::<SavedConvo>(&legacy_raw)) {
+                    (Ok(meta_saved), Ok(legacy_saved)) if checkpoint_progress(&legacy_saved) > checkpoint_progress(&meta_saved) => Ok(Some(legacy_raw)),
+                    (Err(_), Ok(_)) => Ok(Some(legacy_raw)),
+                    _ => Ok(Some(meta_raw)),
+                }
+            }
+            (Some(meta_raw), None) => Ok(Some(meta_raw)),
+            (None, Some(legacy_raw)) => Ok(Some(legacy_raw)),
+            (None, None) => Ok(None),
+        }
+    }
+}
+
+impl Drop for MetaStore {
+    fn drop(&mut self) {
+        if let Some(conn) = self.conn.get_mut().take() {
+            let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+        }
+    }
+}
+
 /// Cold-path WAL shard pool shared across conversation Raft shard worker threads.
 /// Never locked on hot `Step`/`Propose`/`Drive` paths: only touched on group open, reopen,
 /// retirement, terminal restore, and namespace inventory/freeze.
 struct WalPool {
     dir: PathBuf,
     shard_groups: usize,
+    meta: Arc<MetaStore>,
     state: Mutex<WalPoolState>,
 }
 
@@ -2850,12 +3194,8 @@ impl WalPool {
         std::fs::create_dir_all(&archive_dir)?;
         std::fs::create_dir_all(dir.join("incoming"))?;
         crate::blobs::chunks::sync_dir(&dir)?;
-        let index_path = dir.join("sessions.json");
-        let persisted_slots: BTreeMap<String, SessionSlot> = match std::fs::read(&index_path) {
-            Ok(b) => serde_json::from_slice(&b).with_context(|| format!("decoding conversation Raft index {}", index_path.display()))?,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => BTreeMap::new(),
-            Err(e) => return Err(anyhow::Error::from(e).context(format!("reading {}", index_path.display()))),
-        };
+        let meta = Arc::new(MetaStore::open(&dir)?);
+        let persisted_slots = meta.all_slots()?;
         let mut terminal = BTreeMap::new();
         for entry in std::fs::read_dir(&archive_dir)? {
             let path = entry?.path();
@@ -2894,6 +3234,7 @@ impl WalPool {
         let pool = Arc::new(Self {
             dir,
             shard_groups,
+            meta,
             state: Mutex::new(WalPoolState {
                 shards,
                 session_slots: persisted_slots.clone(),
@@ -2957,12 +3298,6 @@ impl WalPool {
         self.dir.join("archive").join(format!("{:032x}.json", group_id(session)))
     }
 
-    fn save_sessions_index_locked(&self, slots: &BTreeMap<String, SessionSlot>) -> anyhow::Result<()> {
-        let path = self.dir.join("sessions.json");
-        let bytes = serde_json::to_vec(slots).context("encoding conversation Raft sessions index")?;
-        save_atomic(&path, &bytes).with_context(|| format!("saving {}", path.display()))
-    }
-
     fn claim_new_group(&self, session: &str) -> anyhow::Result<(SessionSlot, ConvoStore)> {
         let gid = group_id(session);
         let mut st = self.state.lock();
@@ -3012,10 +3347,34 @@ impl WalPool {
         }
     }
 
+    fn meta(&self) -> Arc<MetaStore> {
+        Arc::clone(&self.meta)
+    }
+
+    fn load_checkpoint_bytes(&self, gid: u128) -> anyhow::Result<Vec<u8>> {
+        let legacy = self.state_path(gid);
+        self.meta
+            .load_checkpoint_bytes(gid, &legacy)?
+            .with_context(|| format!("missing conversation Raft checkpoint {gid:032x}"))
+    }
+
+    fn commit_new_group(&self, session: &str, slot: SessionSlot, checkpoint: &[u8]) -> anyhow::Result<()> {
+        let mut st = self.state.lock();
+        let prev = st.session_slots.insert(session.to_owned(), slot);
+        if let Err(e) = self.meta.commit_new_group(session, slot, checkpoint) {
+            match prev {
+                Some(old) => { st.session_slots.insert(session.to_owned(), old); }
+                None => { st.session_slots.remove(session); }
+            }
+            return Err(e);
+        }
+        Ok(())
+    }
+
     fn record_slot(&self, session: &str, slot: SessionSlot) -> anyhow::Result<()> {
         let mut st = self.state.lock();
         let prev = st.session_slots.insert(session.to_owned(), slot);
-        if let Err(e) = self.save_sessions_index_locked(&st.session_slots) {
+        if let Err(e) = self.meta.record_slot(session, slot) {
             match prev {
                 Some(old) => { st.session_slots.insert(session.to_owned(), old); }
                 None => { st.session_slots.remove(session); }
@@ -3028,7 +3387,7 @@ impl WalPool {
     fn commit_retirement(&self, session: &str, slot: SessionSlot, record: TerminalGroup) -> anyhow::Result<Option<LogOpener<DeviceFile>>> {
         let mut st = self.state.lock();
         st.session_slots.remove(session);
-        if let Err(e) = self.save_sessions_index_locked(&st.session_slots) {
+        if let Err(e) = self.meta.remove_slot(session) {
             st.session_slots.insert(session.to_owned(), slot);
             return Err(e);
         }
@@ -3097,6 +3456,7 @@ impl WalPool {
 
     fn close_all(&self) {
         self.state.lock().shards.clear();
+        self.meta.close();
     }
 }
 
@@ -3981,7 +4341,7 @@ impl ShardOwner {
                 owner.recovering.insert(session.clone(), RecoveryWork::default());
                 owner.reopen_attempts.insert(session.clone(), 1);
                 owner.reopen_held.insert(session.clone());
-                tracing::error!(%session, shard = slot.shard, gid = slot.gid, error = %format!("{e:#}"), "reopening persisted conversation Raft group failed; slot preserved in sessions.json");
+                tracing::error!(%session, shard = slot.shard, gid = slot.gid, error = %format!("{e:#}"), "reopening persisted conversation Raft group failed; slot preserved in meta.db");
             }
         }
         owner.drive_all();
@@ -4017,7 +4377,7 @@ impl ShardOwner {
         let mut group_store = self.wal_pool.claim_existing(session, slot)?;
         let opened = (|| -> anyhow::Result<(SessionReplica, bool, bool, u64)> {
             let depth = group_store.depth();
-            let mut machine = ConvoMachine::open(session.to_owned(), self.names.clone(), self.my_id, None, self.store.clone(), state_file)?;
+            let mut machine = ConvoMachine::open(session.to_owned(), slot.gid, self.wal_pool.meta(), self.names.clone(), self.my_id, None, self.store.clone(), state_file)?;
             let journal = machine.state_file.with_extension("peer-repair");
             let repair = if journal.try_exists()? {
                 let repair = Message::decode(&std::fs::read(&journal)?).map_err(|e| anyhow::anyhow!("invalid session repair journal: {e:?}"))?;
@@ -4334,8 +4694,7 @@ impl ShardOwner {
     fn restore_terminal(&mut self, session: &str) -> anyhow::Result<()> {
         if self.wal_pool.has_slot(session) { self.terminal_retry.remove(session); return Ok(()); }
         let record = self.wal_pool.terminal_get(session).context("missing terminal record")?;
-        let checkpoint_path = self.state_path(group_id(session));
-        let saved: SavedConvo = serde_json::from_slice(&std::fs::read(&checkpoint_path)?)?;
+        let saved: SavedConvo = serde_json::from_slice(&self.wal_pool.load_checkpoint_bytes(group_id(session))?)?;
         let anchor = saved.recovery_image.context("terminal session lacks recovery image")?;
         anyhow::ensure!(saved.session == session && saved.closed_at_index.is_some() && (saved.index, saved.term) == (record.index, record.term) && (anchor.index, anchor.term) == (record.index, record.term), "terminal checkpoint does not match archive");
         let hard = hyper_raft::proto::HardState::decode(&record.hard).map_err(|e| anyhow::anyhow!("decoding terminal Raft hard state: {e:?}"))?;
@@ -4400,15 +4759,29 @@ impl ShardOwner {
             can_serve_late: was_leader || conf.voters.contains(&self.my_id),
             genesis,
         };
+        // Durability barrier: before retiring and removing the Raft WAL group, force an
+        // F_FULLFSYNC Turso commit + passive checkpoint on `Row::Closed` so no prior
+        // `SyncMode::Normal` projection frames or close tombstones can be lost on power failure.
+        if let Some(store) = &self.store {
+            let (proj_idx, proj_term) = replica.machine().projected.unwrap_or((at.index, at.term));
+            let closed_at = replica.machine().applied_session.as_ref().and_then(|s| s.closed_at).unwrap_or(0);
+            if let Err(e) = store.apply_raft_rows(session, proj_idx, proj_term, vec![Row::Closed { session: session.to_owned(), at: closed_at }]) {
+                tracing::warn!(%session, %e, "deferring closed-group retirement because durable Turso close barrier failed");
+                self.closed.insert(session.to_owned());
+                return;
+            }
+        }
         let archive = self.archive_path(session);
         if let Err(e) = serde_json::to_vec(&record).map_err(std::io::Error::other).and_then(|bytes| save_atomic(&archive, &bytes)) {
             tracing::warn!(%session, %e, "saving terminal conversation archive failed");
+            self.closed.insert(session.to_owned());
             return;
         }
         let opener = match self.wal_pool.commit_retirement(session, slot, record) {
             Ok(opener) => opener,
             Err(e) => {
                 tracing::warn!(%session, %e, "saving terminal WAL slot release failed");
+                self.closed.insert(session.to_owned());
                 return;
             }
         };
@@ -5279,6 +5652,9 @@ impl ShardOwner {
                 self.resume_wal_shard_local(wal_shard);
             }
             Input::NamesUpdated(reply) => {
+                for sg in self.groups.values_mut() {
+                    sg.sealing_term = None;
+                }
                 self.scheduled.extend(self.groups.keys().cloned());
                 self.dirty_sessions.extend(self.groups.keys().cloned());
                 let _ = reply.send(());
@@ -5821,7 +6197,7 @@ impl ShardOwner {
             conf: Conf,
         }
         let checkpoint: SavedMembership =
-            serde_json::from_reader(std::io::BufReader::new(std::fs::File::open(self.state_path(slot.gid))?))?;
+            serde_json::from_slice(&self.wal_pool.load_checkpoint_bytes(slot.gid)?)?;
         anyhow::ensure!(checkpoint.session == session, "mismatched repair checkpoint");
         let conf = ConfState::from(&checkpoint.conf);
         for &id in conf
@@ -5856,7 +6232,7 @@ impl ShardOwner {
         let requesting = msg.msg_type != MessageType::MsgSnapshot;
         if requesting && self.repair_outstanding(session, msg.from, msg.term) { return Ok(()); }
         let state = self.state_path(slot.gid);
-        let saved: SavedConvo = serde_json::from_slice(&std::fs::read(&state)?)?;
+        let saved: SavedConvo = serde_json::from_slice(&self.wal_pool.load_checkpoint_bytes(slot.gid)?)?;
         let conf = ConfState::from(&saved.conf);
         anyhow::ensure!(saved.session == session && (conf.voters.contains(&msg.from) || conf.voters_outgoing.contains(&msg.from)), "peer is not a saved session voter");
         let opener = self.wal_pool.opener_for_shard(slot.shard).context("repair WAL is unavailable")?;
@@ -5877,7 +6253,7 @@ impl ShardOwner {
             }
         } else {
             let journal = state.with_extension("peer-repair");
-            let mut machine = ConvoMachine::open(session.to_owned(), self.names.clone(), self.my_id, None, self.store.clone(), state)?;
+            let mut machine = ConvoMachine::open(session.to_owned(), slot.gid, self.wal_pool.meta(), self.names.clone(), self.my_id, None, self.store.clone(), state)?;
             machine.repair_from(&mut log, msg, self.my_id, &journal, true)?;
             drop(log);
             self.reopen_attempts.remove(session);
@@ -6363,24 +6739,37 @@ impl ShardOwner {
     }
 
     fn create_group(&mut self, session: &str, conf: ConfState, default_leader: String, founding: Option<FoundingBarrier>) -> anyhow::Result<()> {
-        // Hold `names.read()` across slot creation and `record_slot` (strict lock order
-        // `name_op_lock -> names -> wal_pool.state`, never calling `names.read()` again inside!)
-        // so `NameChange::Freeze`'s `names.write()` serializes atomically with every in-flight
-        // group creation across all shards.
-        let names_guard = self.names.read();
-        anyhow::ensure!(!names_guard.freezing, "session name is freezing; retry");
-        let names_required = names_guard.required;
+        // Release `names.read()` before any disk I/O: `NameChange::Freeze` sets `n.freezing = true`
+        // and then drains every shard thread via `Input::CollectUnfounded`, so any `create_group`
+        // already executing on this shard thread finishes committing its slot before `CollectUnfounded`
+        // runs on this shard, and any subsequent `create_group` sees `n.freezing == true`.
+        let names_required = {
+            let names_guard = self.names.read();
+            anyhow::ensure!(!names_guard.freezing, "session name is freezing; retry");
+            names_guard.required
+        };
         anyhow::ensure!(!self.archive_path(session).try_exists()?, "session {session} is already closed or its archive needs recovery");
         anyhow::ensure!(!self.wal_pool.has_slot(session), "session {session} already has a durable WAL slot awaiting recovery");
         let (slot, group_store) = self.wal_pool.claim_new_group(session)?;
-        let built = (|| -> anyhow::Result<(SessionReplica, u64, BTreeSet<u64>)> {
+        let built = (|| -> anyhow::Result<(SessionReplica, u64, BTreeSet<u64>, Vec<u8>)> {
             let depth = group_store.depth();
             let state_file = self.state_path(slot.gid);
-            let mut machine = ConvoMachine::open_with_required(session.to_owned(), self.names.clone(), names_required, self.my_id, Some((default_leader, conf)), self.store.clone(), state_file)?;
-            if let Some(barrier) = founding && machine.founding_barrier != barrier {
-                machine.founding_barrier = barrier;
-                machine.save_checkpoint().map_err(|e| anyhow::anyhow!("{e}"))?;
-            }
+            // Pass `founding` directly and defer initial checkpoint persistence so slot + initial
+            // checkpoint (with `founding_barrier`) commit atomically in ONE `meta.db` transaction.
+            let machine = ConvoMachine::open_with_required(
+                session.to_owned(),
+                slot.gid,
+                self.wal_pool.meta(),
+                self.names.clone(),
+                names_required,
+                self.my_id,
+                Some((default_leader, conf)),
+                founding,
+                false,
+                self.store.clone(),
+                state_file,
+            )?;
+            let initial_checkpoint = machine.encode_checkpoint().map_err(|e| anyhow::anyhow!("{e}"))?;
             let mut replica = Replica::open(&raft_settings(self.my_id, depth)?, group_store, machine, Bytes::new(u64::try_from(crate::memory::room::share()).unwrap_or(u64::MAX)))
                 .map_err(|e| anyhow::anyhow!("opening WAL Raft group for {session}: {e:?}"))?;
             let compacted = replica.log().bounds().map_or(0, |(base, _)| base.index);
@@ -6391,21 +6780,20 @@ impl ShardOwner {
             } else {
                 BTreeSet::new()
             };
-            Ok((replica, compacted, wanted_learners))
+            Ok((replica, compacted, wanted_learners, initial_checkpoint))
         })();
-        let (replica, compacted, wanted_learners) = match built {
+        let (replica, compacted, wanted_learners, initial_checkpoint) = match built {
             Ok(v) => v,
             Err(e) => {
                 self.wal_pool.release_claim(slot.shard);
                 return Err(e);
             }
         };
-        if let Err(e) = self.wal_pool.record_slot(session, slot) {
+        if let Err(e) = self.wal_pool.commit_new_group(session, slot, &initial_checkpoint) {
             drop(replica);
             self.wal_pool.release_claim(slot.shard);
             return Err(e);
         }
-        drop(names_guard);
         let handed_over = replica.handed_over();
         let reopened_closed = replica.machine().closed_at_index.is_some();
         let handle = match self.arenas.insert(session.to_owned(), replica) {
@@ -7330,6 +7718,26 @@ impl ShardOwner {
                     };
                     let frame_is_v3 = is_v3_entry(&frame);
                     let frame_is_v2_chunk = !use_v3_chunks && item.needs_chunking();
+                    let pipelined_seal = if !replica.machine().founded
+                        && sg.sealing_term != Some(term)
+                        && !item.raw_no_chunk
+                        && !item.needs_chunking()
+                        && replica.configuration().voters.as_slice() == [self.my_id]
+                        && self.peers.len() <= 1
+                        && {
+                            let n = self.names.read();
+                            !n.required
+                                || (n.active.is_none()
+                                    && !n.freezing
+                                    && n.pin.registrar.as_deref() == Some(self.me.as_str())
+                                    && ((!n.pin.frozen && n.registrar_can_grant(session))
+                                        || (n.pin.frozen && n.pin.pending.get(session).is_some_and(|p| p.selected == self.me))))
+                        }
+                    {
+                        sole_member_opening_seal_info(&frame, self.my_id, &self.me, session)
+                    } else {
+                        None
+                    };
                     let ctx = frame_tag.map_or_else(Vec::new, CommitTag::context);
                     match replica.propose(ctx, frame) {
                         Ok(()) => {
@@ -7339,6 +7747,44 @@ impl ShardOwner {
                                 && let Some(tag) = popped.commit_tag && popped.reserved_bytes != 0
                             {
                                 sg.credits.insert(tag, popped.reserved_bytes);
+                            }
+                            if let Some((seal_epoch, seal_digest)) = pipelined_seal {
+                                // Sole-member standalone session: pipeline the publication seal
+                                // (`opening: Some(true)`) right behind `opening: Some(false)` so
+                                // both entries commit in ONE WAL flush instead of two serial rounds.
+                                let publication = ConvoEntry {
+                                    process_loss: None,
+                                    owner_run: None,
+                                    reaffirm: false,
+                                    seal_voters: Vec::new(),
+                                    genesis_charter: None,
+                                    genesis_members: vec![self.my_id],
+                                    seal: Some(seal_digest),
+                                    opening: Some(true),
+                                    session: session.clone(),
+                                    leader: self.me.clone(),
+                                    epoch: seal_epoch,
+                                    rows: Vec::new(),
+                                    policy: None,
+                                    claim_from: None,
+                                    native_move: None,
+                                };
+                                if let Ok(seal_frame) = encode_convo_entry(&publication, all_members_v3) {
+                                    let seal_is_v3 = is_v3_entry(&seal_frame);
+                                    let seal_ctx = CommitTag::new(self.my_id, term).context();
+                                    match replica.propose(seal_ctx, seal_frame) {
+                                        Ok(()) => {
+                                            sg.sealing_term = Some(term);
+                                            sg.v3_suffix |= seal_is_v3;
+                                        }
+                                        Err(ReplicaError::Fenced(cause)) => {
+                                            tracing::error!(%session, %cause, "conversation Raft replica fenced on pipelined publication seal");
+                                            hit_fenced = true;
+                                            break;
+                                        }
+                                        Err(_) => {}
+                                    }
+                                }
                             }
                             mutated = true;
                         }
@@ -8448,7 +8894,7 @@ impl Manager {
                 let origin = if let Some(found) = active_origins.get(&session) {
                     found.clone()
                 } else {
-                    let saved: SavedConvo = serde_json::from_slice(&std::fs::read(self.wal_pool.state_path(slot.gid))?)
+                    let saved: SavedConvo = serde_json::from_slice(&self.wal_pool.load_checkpoint_bytes(slot.gid)?)
                         .with_context(|| format!("restore the original WAL checkpoint for {session} before delegating names"))?;
                     anyhow::ensure!(saved.session == session, "the frozen slot for {session} belongs to another history");
                     (!saved.founded.unwrap_or(saved.index > 0) || saved.founding_index.is_some()).then(|| FrozenOrigin {
@@ -9218,21 +9664,37 @@ fn reconcile_learners(
         }
         return (false, joined);
     }
-    // Phase 1: add any missing peers as learners first.
+    // Phase 1: add all eligible missing peers as learners in ONE `ConfChangeV2` batch
+    // (a single learner uses `Transition::Simple`; 2+ learners use `ConfChangeTransition::Auto`
+    // auto-leaving joint consensus so all peers start replicating immediately in one round instead
+    // of N serial single-learner additions; falls back to single-learner add if refused).
     let needs_v2 = sg.v2_suffix || replica.machine().chunked_through > sg.compacted || sg.pending_proposals.iter().any(PendingProposal::needs_chunking);
     let needs_v3 = sg.v3_suffix || replica.machine().v3_through > sg.compacted;
     sg.wanted_learners.retain(|m| !conf.learners.contains(m) && !conf.voters.contains(m));
-    let next_learner = sg.wanted_learners.iter().copied().find(|m| {
-        (!needs_v2 || v2_peers.contains(m))
-            && (!needs_v3 || v3_peers.contains(m))
-            && !unreachable_peers.contains(m)
-    });
-    if let Some(member) = next_learner {
-        if replica.change(Vec::new(), &conf_change(member, ConfChangeType::AddLearnerNode)).is_ok() {
-            sg.changing = Some((member, false, Instant::now()));
-            return (true, joined);
+    if conf.voters_outgoing.is_empty() {
+        let learners_to_add: Vec<u64> = sg
+            .wanted_learners
+            .iter()
+            .copied()
+            .filter(|m| (!needs_v2 || v2_peers.contains(m)) && (!needs_v3 || v3_peers.contains(m)) && !unreachable_peers.contains(m))
+            .collect();
+        if let Some(&first) = learners_to_add.first() {
+            let batch = ConfChangeV2 {
+                transition: ConfChangeTransition::Auto,
+                changes: learners_to_add
+                    .iter()
+                    .map(|&node_id| ConfChangeSingle { change_type: ConfChangeType::AddLearnerNode, node_id })
+                    .collect(),
+                context: Vec::new(),
+            };
+            if replica.change(Vec::new(), &batch).is_ok()
+                || (learners_to_add.len() > 1 && replica.change(Vec::new(), &conf_change(first, ConfChangeType::AddLearnerNode)).is_ok())
+            {
+                sg.changing = Some((first, false, Instant::now()));
+                return (true, joined);
+            }
+            return (false, joined);
         }
-        return (false, joined);
     }
     // Phase 2: promote caught-up reachable learners to voters to establish a fault-tolerant
     // odd quorum (`2f + 1`, `Policy::voters`), so leader failure automatically triggers failover.
@@ -10937,9 +11399,8 @@ mod tests {
         // Leader must retire the closed WAL group once laptop-a confirms holding the close entry!
         anyhow::ensure!(retired_groups() > retired_before, "leader must retire closed WAL group once followers catch up");
         anyhow::ensure!(fleet.mgr("laptop-b")?.status("sess-retire").is_none(), "retired group must be removed from leader active map");
-        let index_raw = std::fs::read(fleet.wal_dir("laptop-b")?.join("sessions.json"))?;
-        let slots: BTreeMap<String, SessionSlot> = serde_json::from_slice(&index_raw)?;
-        anyhow::ensure!(!slots.contains_key("sess-retire"), "retired group must be removed from sessions.json");
+        let slots = MetaStore::open(fleet.wal_dir("laptop-b")?)?.all_slots()?;
+        anyhow::ensure!(!slots.contains_key("sess-retire"), "retired group must be removed from meta.db session_slots");
 
         anyhow::ensure!(fleet.open("laptop-b", "sess-retire", 1, Vec::new()).is_err(), "a stale founder cannot reuse the archived session");
         let mut fleet = fleet;
@@ -11256,22 +11717,26 @@ mod tests {
             anyhow::ensure!(mgr.flush(HANG));
             mgr.shutdown();
         }
-        // Corrupt ONLY `sess-corrupt-state`'s state file temporarily so its reopen fails once.
+        // Corrupt ONLY `sess-corrupt-state`'s checkpoint in meta.db temporarily so its reopen fails once.
         let state_path = wal_dir.path().join("state").join(format!("{gid_bad:032x}.json"));
-        let backup = std::fs::read(&state_path)?;
-        std::fs::write(&state_path, b"{not-json")?;
+        let backup = {
+            let meta = MetaStore::open(wal_dir.path())?;
+            let orig = meta.load_checkpoint_bytes(gid_bad, &state_path)?.context("missing checkpoint before corruption")?;
+            meta.save_checkpoint(gid_bad, "sess-corrupt-state", b"{not-json")?;
+            orig
+        };
         {
             let (_sdir2, store_2) = crate::convo::store::scratch()?;
             let mgr = Manager::open("laptop-b", wal_dir.path(), Some(store_2))?;
-            // Creating a third session triggers `save_sessions_index()`.
+            // Creating a third session writes to `meta.db` `session_slots`.
             mgr.open_leader("sess-third", 1, vec![user_event("sess-third", 1, "third")])?;
             anyhow::ensure!(!mgr.flush(TEST_WAIT), "the damaged session must be reported while the third session remains healthy");
             mgr.shutdown();
         }
-        // Verify `sess-corrupt-state` was NOT erased from `sessions.json`, and recovers once repaired!
-        let slots: BTreeMap<String, SessionSlot> = serde_json::from_slice(&std::fs::read(wal_dir.path().join("sessions.json"))?)?;
-        anyhow::ensure!(slots.contains_key("sess-corrupt-state"), "failed reopen must preserve slot in sessions.json: {slots:?}");
-        std::fs::write(&state_path, backup)?;
+        // Verify `sess-corrupt-state` was NOT erased from `meta.db`, and recovers once repaired!
+        let slots = MetaStore::open(wal_dir.path())?.all_slots()?;
+        anyhow::ensure!(slots.contains_key("sess-corrupt-state"), "failed reopen must preserve slot in meta.db: {slots:?}");
+        MetaStore::open(wal_dir.path())?.save_checkpoint(gid_bad, "sess-corrupt-state", &backup)?;
         let (_sdir3, store_3) = crate::convo::store::scratch()?;
         let mgr_recovered = Manager::open("laptop-b", wal_dir.path(), Some(store_3))?;
         anyhow::ensure!(mgr_recovered.flush(HANG));
@@ -11716,11 +12181,16 @@ mod tests {
 
         let (mgr, db, db_dir, wal_dir) = fleet.nodes.get_mut("replica").context("replica node")?;
         mgr.shutdown();
-        let checkpoint = wal_dir.path().join("state").join(format!("{:032x}.json",group_id(session)));
-        let mut saved: SavedConvo = serde_json::from_slice(&std::fs::read(&checkpoint)?)?;
-        saved.recovery_image = None;
-        saved.projected = None;
-        save_atomic(&checkpoint, &serde_json::to_vec(&saved)?)?;
+        let gid = group_id(session);
+        let checkpoint = wal_dir.path().join("state").join(format!("{gid:032x}.json"));
+        {
+            let meta = MetaStore::open(wal_dir.path())?;
+            let raw = meta.load_checkpoint_bytes(gid, &checkpoint)?.context("missing replica checkpoint")?;
+            let mut saved: SavedConvo = serde_json::from_slice(&raw)?;
+            saved.recovery_image = None;
+            saved.projected = None;
+            meta.save_checkpoint(gid, session, &serde_json::to_vec(&saved)?)?;
+        }
         let (fresh_dir, fresh) = crate::convo::store::scratch()?;
         *mgr = Manager::open("replica", wal_dir.path(), Some(fresh.clone()))?;
         *db = fresh;
@@ -12409,8 +12879,11 @@ mod tests {
         // 1. Direct state-machine monotonicity: open:true after Row::Closed never clears closed_at_index.
         let mono_dir = tempfile::tempdir()?;
         let (_mono_sdir, mono_store) = crate::convo::store::scratch()?;
+        let mono_meta = Arc::new(MetaStore::open(mono_dir.path())?);
         let mut machine = ConvoMachine::open(
             "sess-mono".into(),
+            group_id("sess-mono"),
+            mono_meta,
             Arc::new(parking_lot::RwLock::new(NameAdmission::default())),
             1,
             Some(("laptop-b".into(), ConfState { voters: vec![1], ..ConfState::default() })),
@@ -12881,6 +13354,239 @@ mod tests {
             anyhow::ensure!(Instant::now() < deadline, "learner must commit Row::Closed and retire after KRTQ probe");
             thread::sleep(Duration::from_millis(15));
         }
+        Ok(())
+    }
+
+    #[test]
+    fn start_latency_pipelined_founding_and_legacy_meta_upgrade() -> anyhow::Result<()> {
+        // 1. Brand-new local session founding must pipeline `opening: Some(false)` + publication seal
+        //    `opening: Some(true)` into ONE WAL flush (3 total: Raft R-7 vote, leader no-op, and
+        //    pipelined `[opening, publication]` — down from 4 serial flushes) and commit slot +
+        //    checkpoint atomically in `meta.db` without writing `sessions.json` or `state/*.json`.
+        let wal_dir = tempfile::tempdir()?;
+        let (_sdir, store) = crate::convo::store::scratch()?;
+        let mgr = Manager::open("laptop-a", wal_dir.path(), Some(store.clone()))?;
+        let writes_before = mgr.durable_writes();
+        let st = mgr.open_leader("sess-single-flush", 1, vec![user_event("sess-single-flush", 1, "hello")])?;
+        anyhow::ensure!(mgr.flush(HANG));
+        let writes_after = mgr.durable_writes();
+        anyhow::ensure!(st.founded && st.applied == 3, "expected founded & sealed at index 3, got {st:?}");
+        anyhow::ensure!(
+            writes_after <= writes_before + 3,
+            "founding a local session must pipeline opening + publication seal (<= 3 WAL flushes, down from 4), got {}",
+            writes_after.saturating_sub(writes_before)
+        );
+        anyhow::ensure!(!wal_dir.path().join("sessions.json").exists(), "fresh manager should persist slots in meta.db, not sessions.json");
+        let gid_single = group_id("sess-single-flush");
+        anyhow::ensure!(
+            !wal_dir.path().join("state").join(format!("{gid_single:032x}.json")).exists(),
+            "fresh manager should persist checkpoints in meta.db, not state/<gid>.json"
+        );
+        mgr.shutdown();
+
+        // Reopen and verify pipelined opening + publication seal recover cleanly with `founded == true`.
+        let reopened = Manager::open("laptop-a", wal_dir.path(), Some(store.clone()))?;
+        anyhow::ensure!(reopened.flush(HANG));
+        let st2 = reopened.status("sess-single-flush").context("reopened session missing")?;
+        anyhow::ensure!(
+            st2.founded && st2.applied >= 3 && st2.owner.as_deref() == Some("laptop-a"),
+            "reopened session must preserve founded & sealed state and re-establish leadership: {st2:?}"
+        );
+        reopened.shutdown();
+
+        // 2. Legacy `sessions.json` + `state/<gid>.json` directory upgrades transparently into `meta.db`.
+        let legacy_dir = tempfile::tempdir()?;
+        let gid = group_id("sess-legacy-upgrade");
+        let slot = SessionSlot { shard: 0, gid };
+        std::fs::create_dir_all(legacy_dir.path().join("state"))?;
+        let legacy_slots = BTreeMap::from([("sess-legacy-upgrade".to_owned(), slot)]);
+        let orig_meta = MetaStore::open(wal_dir.path())?;
+        let orig_bytes = orig_meta
+            .load_checkpoint_bytes(group_id("sess-single-flush"), &wal_dir.path().join("state/none.json"))?
+            .context("missing checkpoint in meta.db")?;
+        let mut legacy_saved: SavedConvo = serde_json::from_slice(&orig_bytes)?;
+        legacy_saved.session = "sess-legacy-upgrade".into();
+        std::fs::write(legacy_dir.path().join("sessions.json"), serde_json::to_vec(&legacy_slots)?)?;
+        std::fs::write(legacy_dir.path().join("state").join(format!("{gid:032x}.json")), serde_json::to_vec(&legacy_saved)?)?;
+        drop(orig_meta);
+
+        let migrated = MetaStore::open(legacy_dir.path())?;
+        let slots = migrated.all_slots()?;
+        anyhow::ensure!(slots.get("sess-legacy-upgrade") == Some(&slot), "legacy sessions.json must import into meta.db: {slots:?}");
+        let loaded = migrated
+            .load_checkpoint_bytes(gid, &legacy_dir.path().join("state/nonexistent.json"))?
+            .context("legacy state/<gid>.json must import into meta.db checkpoints table")?;
+        let parsed: SavedConvo = serde_json::from_slice(&loaded)?;
+        anyhow::ensure!(parsed.session == "sess-legacy-upgrade");
+        Ok(())
+    }
+
+    #[test]
+    fn start_latency_turso_normal_sync_projection_recovers_cleanly_from_raft_wal() -> anyhow::Result<()> {
+        let wal_dir = tempfile::tempdir()?;
+        let session = "sess-turso-recovery";
+        {
+            let (_sdir, store) = crate::convo::store::scratch()?;
+            let mgr = Manager::open("laptop-a", wal_dir.path(), Some(store.clone()))?;
+            let open_row = Row::Session {
+                session: session.into(),
+                info: Some(r#"{"id":"sess-turso-recovery","target":"agent:laptop-a"}"#.into()),
+                meta: Some(r#"{"model":"claude"}"#.into()),
+                state: Some(r#"{"status":"starting"}"#.into()),
+                changes: None,
+                epoch: Some(1),
+                open: true,
+                at: 1000,
+            };
+            mgr.open_leader(session, 1, vec![open_row])?;
+            mgr.propose(session, 1, vec![user_event(session, 1, "turn one"), user_event(session, 2, "turn two")])?;
+            anyhow::ensure!(mgr.flush(HANG));
+            store.sync()?;
+            let before = store.kept(session, 10)?.context("missing session before simulated power loss")?;
+            anyhow::ensure!(before.events.len() == 2);
+            mgr.shutdown();
+        }
+        // Simulate OS power loss dropping unsynced `SyncMode::Normal` derived Turso WAL frames:
+        // reopen the exact same Raft WAL + `meta.db` against a brand-new empty Turso Store.
+        let (_fresh_dir, fresh_store) = crate::convo::store::scratch()?;
+        anyhow::ensure!(fresh_store.kept(session, 10)?.is_none(), "fresh Turso store starts empty");
+        let mgr_recovered = Manager::open("laptop-a", wal_dir.path(), Some(fresh_store.clone()))?;
+        anyhow::ensure!(mgr_recovered.flush(HANG));
+        fresh_store.sync()?;
+        let recovered = fresh_store.kept(session, 10)?.context("recover_projection must rebuild lost Turso projection from Raft WAL")?;
+        anyhow::ensure!(recovered.events.len() == 2, "expected 2 recovered events, got {:?}", recovered.events);
+        anyhow::ensure!(recovered.events.first().map(|e| e.text.as_str()) == Some("turn one"));
+        anyhow::ensure!(recovered.events.get(1).map(|e| e.text.as_str()) == Some("turn two"));
+        mgr_recovered.shutdown();
+        Ok(())
+    }
+
+    #[test]
+    fn start_latency_retire_group_flushes_turso_durably_before_wal_removal() -> anyhow::Result<()> {
+        let wal_dir = tempfile::tempdir()?;
+        let store_dir = tempfile::tempdir()?;
+        let db_path = store_dir.path().join(crate::convo::FILE);
+        let session = "sess-retire-durability";
+        {
+            let store = Store::start(Box::new(crate::convo::turso::Turso::open(&db_path)?), crate::convo::store::Upkeep::default())?;
+            let mgr = Manager::open("laptop-a", wal_dir.path(), Some(store.clone()))?;
+            let open_row = Row::Session {
+                session: session.into(),
+                info: Some(r#"{"id":"sess-retire-durability","target":"agent:laptop-a"}"#.into()),
+                meta: None,
+                state: None,
+                changes: None,
+                epoch: Some(1),
+                open: true,
+                at: 1_000,
+            };
+            mgr.open_leader(session, 1, vec![open_row])?;
+            mgr.propose(session, 1, vec![user_event(session, 1, "final event before close")])?;
+            mgr.propose(session, 1, vec![Row::Closed { session: session.into(), at: 2_000 }])?;
+            let deadline = Instant::now() + HANG;
+            loop {
+                let _ = mgr.flush(Duration::from_millis(50));
+                if mgr.status(session).is_none() {
+                    break;
+                }
+                anyhow::ensure!(Instant::now() < deadline, "closed session must retire cleanly");
+                thread::sleep(Duration::from_millis(10));
+            }
+            // Verify retired group is no longer in meta.db slots and archive exists.
+            anyhow::ensure!(!MetaStore::open(wal_dir.path())?.all_slots()?.contains_key(session));
+            mgr.shutdown();
+            store.close()?;
+        }
+        // Reopen Turso directly from disk after Raft WAL group has been removed: close tombstone
+        // and final event MUST be durably committed on disk.
+        let reopened_store = Store::start(Box::new(crate::convo::turso::Turso::open(&db_path)?), crate::convo::store::Upkeep::default())?;
+        anyhow::ensure!(reopened_store.is_closed_committed(session)?, "Row::Closed tombstone must survive WAL retirement and store reopen");
+        let kept = reopened_store.kept_committed(session, 10)?.context("retired session missing from reopened Turso store")?;
+        anyhow::ensure!(kept.events.iter().any(|e| e.text == "final event before close"), "final event must be durably flushed before WAL removal: {:?}", kept.events);
+        reopened_store.close()?;
+        Ok(())
+    }
+
+    #[test]
+    fn start_latency_shutdown_closes_metastore_before_wal_dir_move_and_reupgrade() -> anyhow::Result<()> {
+        // 1. `Manager::shutdown()` -> `WalPool::close_all()` -> `MetaStore::close()` checkpoints
+        //    and drops SQLite handles before `.wal-owner.lock` release so moving the WAL directory
+        //    (blue/green handover, including Windows) succeeds cleanly with zero uncheckpointed WAL.
+        let root = tempfile::tempdir()?;
+        let wal_a = root.path().join("wal-a");
+        let wal_b = root.path().join("wal-b");
+        std::fs::create_dir_all(&wal_a)?;
+        let (_sdir, store) = crate::convo::store::scratch()?;
+        {
+            let mgr = Manager::open("laptop-a", &wal_a, Some(store.clone()))?;
+            mgr.open_leader("sess-move-dir", 1, vec![user_event("sess-move-dir", 1, "moved")])?;
+            anyhow::ensure!(mgr.flush(HANG));
+            mgr.shutdown();
+            // Even while `mgr` Arc is still alive (before Drop), `close_all()` already closed
+            // `meta.db` and truncated `meta.db-wal` so directory rename succeeds immediately!
+            let wal_sidecar_len = std::fs::metadata(wal_a.join("meta.db-wal")).map(|m| m.len()).unwrap_or(0);
+            anyhow::ensure!(wal_sidecar_len == 0, "meta.db-wal must be checkpoint-truncated on shutdown, got {wal_sidecar_len} bytes");
+            std::fs::rename(&wal_a, &wal_b)?;
+        }
+        let reopened = Manager::open("laptop-a", &wal_b, Some(store.clone()))?;
+        anyhow::ensure!(reopened.flush(HANG));
+        anyhow::ensure!(reopened.status("sess-move-dir").is_some_and(|s| s.founded), "moved WAL dir must reopen cleanly");
+        reopened.shutdown();
+
+        // 2. Rollback + re-upgrade safety: if an older binary advances `state/<gid>.json` to a
+        //    higher applied index and adds a new slot in `sessions.json` after `meta.db` already
+        //    existed, re-opening `MetaStore` imports the newer checkpoint and new slot instead of
+        //    resurrecting stale `meta.db` state.
+        let gid = group_id("sess-move-dir");
+        let orig_bytes = MetaStore::open(&wal_b)?
+            .load_checkpoint_bytes(gid, &wal_b.join("state/nonexistent.json"))?
+            .context("missing meta.db checkpoint")?;
+        let mut newer: SavedConvo = serde_json::from_slice(&orig_bytes)?;
+        let old_index = newer.index;
+        newer.index = old_index.saturating_add(5);
+        std::fs::create_dir_all(wal_b.join("state"))?;
+        std::fs::write(wal_b.join("state").join(format!("{gid:032x}.json")), serde_json::to_vec(&newer)?)?;
+        let rollback_gid = group_id("sess-added-during-rollback");
+        let rollback_slots = BTreeMap::from([
+            ("sess-move-dir".to_owned(), SessionSlot { shard: 0, gid }),
+            ("sess-added-during-rollback".to_owned(), SessionSlot { shard: 0, gid: rollback_gid }),
+        ]);
+        std::fs::write(wal_b.join("sessions.json"), serde_json::to_vec(&rollback_slots)?)?;
+
+        let reupgraded = MetaStore::open(&wal_b)?;
+        let slots = reupgraded.all_slots()?;
+        anyhow::ensure!(slots.contains_key("sess-added-during-rollback"), "rollback-added session must import on re-upgrade");
+        let loaded = reupgraded
+            .load_checkpoint_bytes(gid, &wal_b.join("state").join(format!("{gid:032x}.json")))?
+            .context("missing re-upgraded checkpoint")?;
+        let parsed: SavedConvo = serde_json::from_slice(&loaded)?;
+        anyhow::ensure!(parsed.index == old_index.saturating_add(5), "higher-index legacy checkpoint must win over stale meta.db: {parsed:?}");
+        Ok(())
+    }
+
+    #[test]
+    fn start_latency_require_names_pipelines_sole_member_founding_and_guards_freeze() -> anyhow::Result<()> {
+        let wal_dir = tempfile::tempdir()?;
+        let (_sdir, store) = crate::convo::store::scratch()?;
+        let mgr = Manager::open("laptop-a", wal_dir.path(), Some(store.clone()))?;
+        // Production single-node configuration: `require_names = true` with local registrar pinned.
+        mgr.set_name_registrar("laptop-a")?;
+        let writes_before = mgr.durable_writes();
+        let st = mgr.open_leader("sess-prod-names", 1, vec![user_event("sess-prod-names", 1, "hi")])?;
+        anyhow::ensure!(mgr.flush(HANG));
+        let writes_after = mgr.durable_writes();
+        anyhow::ensure!(st.founded && st.applied == 3 && st.owner.as_deref() == Some("laptop-a"), "require_names single-node founding must publish cleanly: {st:?}");
+        anyhow::ensure!(
+            writes_after <= writes_before + 3,
+            "require_names sole-member founding must pipeline opening + publication seal (<= 3 WAL flushes), got {}",
+            writes_after.saturating_sub(writes_before)
+        );
+        // Freeze must cleanly capture existing inventory and reject new unreserved names.
+        let frozen = mgr.freeze_name_registrar()?;
+        anyhow::ensure!(frozen.iter().any(|s| s == "sess-prod-names"), "freeze inventory must include founded session: {frozen:?}");
+        let post_freeze = mgr.open_leader("sess-after-freeze", 1, vec![user_event("sess-after-freeze", 1, "blocked")]);
+        anyhow::ensure!(post_freeze.is_err(), "new session after freeze must be rejected");
+        mgr.shutdown();
         Ok(())
     }
 }

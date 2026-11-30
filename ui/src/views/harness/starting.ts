@@ -8,7 +8,7 @@
  * starts twice; Back puts its message and choices back in Mission control's composer.
  */
 import { create } from "zustand";
-import { harnessApi, sessionStore, type AgentInfo, type Spec, type StartSlot } from "@/api/harness";
+import { clearStartPending, harnessApi, markStartPending, type AgentInfo, type Spec, type StartSlot } from "@/api/harness";
 import { toast } from "@/components/ui/toast";
 import { harnessSessionsRes } from "@/lib/data";
 import { errorMessage } from "@/lib/hooks";
@@ -177,6 +177,12 @@ async function go(s: Start) {
       else {
         put({ ...s, slots, state: "held", why, started });
         list(started, [], "listed");
+        const startedIds = started.map((a) => a.id);
+        clearStartPending(startedIds, true);
+        clearStartPending(
+          s.ids.filter((id) => !startedIds.includes(id)),
+          false,
+        );
       }
     } else {
       done({ ...s, slots }, started);
@@ -195,6 +201,9 @@ async function go(s: Start) {
 function failed(s: Start, started: AgentInfo[], why: string) {
   const no: Start = { ...s, state: "failed", why, started };
   put(no);
+  const startedIds = started.map((a) => a.id);
+  clearStartPending(startedIds, true);
+  clearStartPending(toStart(no), false);
   // Those that did start, as the server has them; the rest leave the lists.
   list(started, toStart(no), "listed");
   sayElsewhere(s, why);
@@ -212,7 +221,12 @@ function done(s: Start, started: AgentInfo[]) {
     s.ids.filter((id) => !started.some((a) => a.id === id)),
     "listed",
   );
-  for (const id of s.ids) sessionStore(id).wake();
+  // Clear pending-start gate and immediately open/wake WS ONLY for stores already subscribed (0ms delay, zero store leaks).
+  clearStartPending(s.ids, true);
+  clearStartPending(
+    started.map((a) => a.id),
+    true,
+  );
   invalidate("harness/agents");
   window.setTimeout(() => {
     useStarting.setState((st) => ({ starts: Object.fromEntries(Object.entries(st.starts).filter(([id, kept]) => !(s.ids.includes(id) && kept.state === "started"))) }));
@@ -222,6 +236,7 @@ function done(s: Start, started: AgentInfo[]) {
 /** Start `s`'s agents: listed at once, starting; its page says how it goes. */
 export function startAgents(s: Omit<Start, "state" | "at" | "why" | "started">) {
   const start: Start = { ...s, at: Date.now(), state: "starting" };
+  markStartPending(start.ids);
   put(start);
   list(listing(start, start.ids));
   void go(start);
@@ -232,6 +247,7 @@ export function startAgain(id: string) {
   const s = useStarting.getState().starts[id];
   if (!s || s.state !== "failed") return;
   const again: Start = { ...s, state: "starting", why: undefined };
+  markStartPending(toStart(again));
   put(again);
   list(listing(again, toStart(again)));
   void go(again);
@@ -259,5 +275,6 @@ export function putBack(s: Start) {
 export function dropStart(id: string) {
   const s = useStarting.getState().starts[id];
   if (!s) return;
+  clearStartPending(s.ids, false);
   useStarting.setState((st) => ({ starts: Object.fromEntries(Object.entries(st.starts).filter(([k]) => !s.ids.includes(k))) }));
 }

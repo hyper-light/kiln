@@ -148,7 +148,7 @@ pub struct Answer {
 /// This machine's user's variables, by name, and where each is set ([`read`]; kiln's own, `KILN_*`,
 /// left out): never a value.
 pub async fn answer(_: Ask) -> Answer {
-    let user = refresh().await;
+    let user = refresh_now().await;
     Answer { vars: user.sources.into_iter().map(|(name, sources)| MachineVar { name, sources }).collect() }
 }
 
@@ -188,8 +188,8 @@ pub async fn read() -> UserEnv {
     };
     #[cfg(not(windows))]
     let composed = {
-        let login = crate::reach::serve::login_env().await;
-        places::compose_unix(&runner, &unix_places().await, &login)
+        let (login, unix) = futures::join!(crate::reach::serve::login_env(), unix_places());
+        places::compose_unix(&runner, &unix, &login)
     };
     let mut sources = composed.sources;
     sources.retain(|name, _| !kilns(name));
@@ -197,35 +197,22 @@ pub async fn read() -> UserEnv {
 }
 
 /// launchd's user domain: the variables `launchctl setenv` set for what launchd starts in this user's
-/// session, named by `launchctl print` (its GUI domain, else its user domain where the runner runs
-/// outside one), each read with `launchctl getenv` (launchctl(1)).
+/// session, parsed directly from a single `launchctl print` output (its GUI domain, falling back to
+/// its user domain only if the GUI domain fails or has no environment block) with zero `launchctl getenv` forks.
 #[cfg(target_os = "macos")]
 async fn unix_places() -> Vec<(Source, Vec<(String, Option<String>)>)> {
-    let launchctl = |args: &[&str]| {
-        let mut cmd = std::process::Command::new("/bin/launchctl");
-        cmd.args(args);
-        crate::proc::output(cmd, PLACE_TIMEOUT)
-    };
     let uid = nix::unistd::getuid();
-    let mut names: Vec<String> = Vec::new();
-    for domain in [format!("gui/{uid}"), format!("user/{uid}")] {
-        if let Ok(o) = launchctl(&["print", &domain]).await
-            && o.status.success()
-        {
-            for n in places::launchd_names(&String::from_utf8_lossy(&o.stdout)) {
-                if !names.contains(&n) {
-                    names.push(n);
-                }
-            }
-        }
-    }
     let mut set = Vec::new();
-    for name in names {
-        if let Ok(o) = launchctl(&["getenv", &name]).await
+    for domain in [format!("gui/{uid}"), format!("user/{uid}")] {
+        let mut cmd = std::process::Command::new("/bin/launchctl");
+        cmd.args(["print", &domain]);
+        if let Ok(o) = crate::proc::output(cmd, PLACE_TIMEOUT).await
             && o.status.success()
-            && let Some(v) = places::launchd_value(&String::from_utf8_lossy(&o.stdout))
         {
-            set.push((name, Some(v)));
+            set = places::launchd_environment(&String::from_utf8_lossy(&o.stdout));
+            if !set.is_empty() {
+                break;
+            }
         }
     }
     vec![(Source::Launchd, set)]
@@ -290,14 +277,109 @@ fn pam_files() -> Vec<(String, Option<String>)> {
     out
 }
 
-/// The user's environment as last read ([`refresh`]), kept in memory alone.
-static SAID: parking_lot::Mutex<Option<Vec<(String, String)>>> = parking_lot::const_mutex(None);
+/// Soft freshness window for [`UserEnv`]: within this window, [`refresh`] returns immediately
+/// without spawning subprocesses; past it (up to [`USER_ENV_MAX_STALE`]), [`refresh`] returns the
+/// cached snapshot immediately and triggers a single-flight asynchronous background refresh.
+const USER_ENV_TTL: std::time::Duration = std::time::Duration::from_secs(60);
 
-/// [`read`], kept as what a session's harness starts with ([`said`]): read as each session's harness
-/// starts (`crate::harness::session`), and as the server asks which variables there are.
-pub async fn refresh() -> UserEnv {
-    let user = read().await;
+/// Hard staleness ceiling for [`UserEnv`]: if the cached snapshot is older than this ceiling (or
+/// was explicitly invalidated via [`invalidate`]), [`refresh`] awaits a single-flight live refresh
+/// rather than serving arbitrarily stale API keys or machine variables.
+const USER_ENV_MAX_STALE: std::time::Duration = std::time::Duration::from_secs(300);
+
+struct CachedUserEnv {
+    env: UserEnv,
+    at: std::time::Instant,
+    epoch: u64,
+}
+
+/// The user's environment as last read ([`refresh`] / [`refresh_now`]), kept in memory alone.
+static SAID: parking_lot::Mutex<Option<Vec<(String, String)>>> = parking_lot::const_mutex(None);
+/// Cached [`UserEnv`] snapshot shared across session starts (same pattern as `LOGIN_ENV`).
+static CACHE: parking_lot::Mutex<Option<CachedUserEnv>> = parking_lot::const_mutex(None);
+static CACHE_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static REFRESHING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Single-flight gate serializing live environment probes so concurrent cold/stale starts share
+/// one subprocess pass instead of thundering-herding `launchctl`/`systemctl`/login-shell forks.
+static REFRESH_GATE: crate::turn::Gate = crate::turn::Gate::one();
+
+fn store_cache(user: &UserEnv, expected_epoch: u64) {
+    let mut cache = CACHE.lock();
+    if CACHE_EPOCH.load(std::sync::atomic::Ordering::Acquire) != expected_epoch {
+        return;
+    }
     *SAID.lock() = Some(user.vars.clone());
+    *cache = Some(CachedUserEnv { env: user.clone(), at: std::time::Instant::now(), epoch: expected_epoch });
+}
+
+fn spawn_background_refresh() {
+    use std::sync::atomic::Ordering;
+    if REFRESHING.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_err() {
+        return;
+    }
+    struct ResetFlag;
+    impl Drop for ResetFlag {
+        fn drop(&mut self) {
+            REFRESHING.store(false, Ordering::Release);
+        }
+    }
+    drop(crate::rt::spawn(async move {
+        let _guard = ResetFlag;
+        let _turn = REFRESH_GATE.turn().await;
+        let epoch = CACHE_EPOCH.load(Ordering::Acquire);
+        let user = read().await;
+        store_cache(&user, epoch);
+    }));
+}
+
+/// Drop the cached [`UserEnv`] snapshot so the next [`refresh`] performs a live read.
+pub fn invalidate() {
+    let mut cache = CACHE.lock();
+    CACHE_EPOCH.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    *cache = None;
+}
+
+/// Force a live [`read`], updating both the cache and [`said`]. Used by [`answer`] and explicit refreshes.
+pub async fn refresh_now() -> UserEnv {
+    let _turn = REFRESH_GATE.turn().await;
+    let epoch = CACHE_EPOCH.load(std::sync::atomic::Ordering::Acquire);
+    let user = read().await;
+    store_cache(&user, epoch);
+    user
+}
+
+/// [`read`], cached and refreshed asynchronously in the background after [`USER_ENV_TTL`] up to
+/// [`USER_ENV_MAX_STALE`]: returns the cached snapshot in <0.1 ms on session start
+/// (`crate::harness::session`), avoiding repeated `launchctl` / `systemctl` / PAM / registry /
+/// login-shell probes on every conversation start while enforcing a hard staleness ceiling.
+pub async fn refresh() -> UserEnv {
+    let epoch = CACHE_EPOCH.load(std::sync::atomic::Ordering::Acquire);
+    let hit = {
+        let guard = CACHE.lock();
+        guard.as_ref().filter(|c| c.epoch == epoch).and_then(|c| {
+            let age = c.at.elapsed();
+            (age < USER_ENV_MAX_STALE).then(|| (c.env.clone(), age >= USER_ENV_TTL))
+        })
+    };
+    if let Some((env, stale)) = hit {
+        if stale {
+            spawn_background_refresh();
+        }
+        return env;
+    }
+    let _turn = REFRESH_GATE.turn().await;
+    let epoch = CACHE_EPOCH.load(std::sync::atomic::Ordering::Acquire);
+    {
+        let guard = CACHE.lock();
+        if let Some(c) = guard.as_ref()
+            && c.epoch == epoch
+            && c.at.elapsed() < USER_ENV_TTL
+        {
+            return c.env.clone();
+        }
+    }
+    let user = read().await;
+    store_cache(&user, epoch);
     user
 }
 
@@ -468,6 +550,28 @@ mod tests {
         let shown = format!("{r:?}");
         assert!(!shown.contains("sk-ant-secret") && !shown.contains("sk-ant-other") && shown.contains("Secret(..)"), "{shown}");
         assert!(shown.contains("HOME"), "{shown}");
+    }
+
+    #[test]
+    fn start_latency_user_env_cache_returns_immediately_and_honors_invalidation() -> anyhow::Result<()> {
+        invalidate();
+        let epoch = CACHE_EPOCH.load(std::sync::atomic::Ordering::Acquire);
+        let seeded = UserEnv {
+            vars: vec![("CACHED_KEY".into(), "cached-val".into())],
+            sources: std::collections::BTreeMap::from([("CACHED_KEY".into(), vec![Source::Runner])]),
+        };
+        store_cache(&seeded, epoch);
+        let (got, elapsed) = crate::rt::block_on(async {
+            let started = std::time::Instant::now();
+            let got = refresh().await;
+            Ok((got, started.elapsed()))
+        })?;
+        assert_eq!(got.vars, seeded.vars);
+        assert!(elapsed < std::time::Duration::from_millis(50), "cached refresh must not spawn subprocesses: {elapsed:?}");
+        assert_eq!(said(), seeded.vars);
+        invalidate();
+        assert!(CACHE.lock().is_none());
+        Ok(())
     }
 }
 
