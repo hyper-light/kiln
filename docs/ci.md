@@ -112,12 +112,27 @@ These hold for every line written under this spec.
   events and carries out its commands. This is how `kiln-cd`'s engine is built, and it is what makes
   the scheduler testable at full speed and benchmarkable (W22).
 - **SQLite is the system of record** for CI state (`crates/kiln/src/store.rs`, WAL). Schema
-  changes are numbered migrations (§2.4). Logs, caches and artifacts never go through SQLite.
+  changes are numbered migrations (§2.4) that strictly preserve `SCHEMA_EPOCH = 1` (never bump
+  `-- kiln:epoch`). Logs, caches and artifacts never go through SQLite.
+- **Sound caching bar (AD-2).** Every CI cache and memoization path is content-addressed and
+  tenant-isolated: two-tier CAS (`LocalBlobs` + S3/Mantle) with tenant-isolated Merkle `manifest-v2`
+  FastCDC chunks (`ci_cache_chunks` + `cas_chunks`, server-derived digests under `cas-manifest/`),
+  per-digest GC/upload stripe serialization (`cas::GUARD`), `TrustDomain`-scoped memoization with
+  fail-closed cryptographic attestation (`work::Seal`, ECDSA P-256 server countersigning over
+  verified runner identity signatures) and event-driven `Flights` deduplication, transactional
+  cross-OS CoW volumes (`CowVolumeManager`: atomic `CasLww` / `AppendUnion` with crash discard),
+  and 2 % default stochastic background verification in isolated same-volume CoW clones
+  (`_audit/<id>`) with automatic e-class quarantine on mismatch. Legacy `kiln/keep@v1` string-dir
+  caching is retired.
 - **The protocol only grows.** `proto.rs` is postcard-encoded by variant index: new variants go
-  **after** every existing one, and new capabilities are new bits (§2.5). Structured payloads
+  **after** every existing one, and new capabilities are new bits (§2.5; named features in
+  `feature::ALL` are append-only and documented in [wire.md](wire.md)). Structured payloads
   that will keep changing travel as JSON inside a variant, as the harness messages already do.
-- **General hardware.** Never assume or default to a particular machine. Pick machines by what
-  they can do (§W05 routing). Examples in docs and UI copy say "a runner with KVM", not a hostname.
+- **General hardware & 5-target parity.** Never assume or default to a particular machine. Pick
+  machines by what they can do (§W05 routing). Examples in docs and UI copy say "a runner with
+  KVM", not a hostname. First-class CI targets are `linux/amd64`, `linux/arm64`, `darwin/arm64`,
+  `windows/amd64` and `windows/arm64`; Intel macOS (`darwin/amd64`) is explicitly unsupported and
+  rejected. Synthesized plans and CAS toolchains never emit distro-specific host package managers.
 - **UI rules** (from the user, binding):
   - clean, coherent, expressive, hyperlight-site style: Geist type, mono eyebrows, hairlines, 7/9 px
     panels, pill buttons, quiet tab underlines;
@@ -193,32 +208,32 @@ Statuses: `ready` (can start), `blocked` (waits on what is in brackets), `in pro
 | WS | Title | Depends on | Status | Progress |
 | --- | --- | --- | --- | --- |
 | W01 | Expressions | none | done | GitHub's 1,020 vectors pass; v1 corpus identical; 3.2 M evals/s |
-| W02 | Workflow model, dialects, validation | W01 (parser) | done (AC09 with W03, W05) | 457 real workflows, no errors; 32 codes at exact positions; v1 plans identical (2,392 jobs); 10⁵ mutations |
-| W03 | Triggers and events | W02 | done | matcher, patterns, skip, cron with DST, payloads; polling, webhooks (deduplicated), schedules, dispatches, workflow_run; the whole native table: `pull_request`'s activity types and `pull_request_target`, comments and reviews, the merge queue's `enqueued`/`dequeued`; kiln's `land`, `agent`, `webhook` (inbound hooks), `pipeline` and `deploy`; `chain-depth`; nothing started by a job's token; the App's events; AC01–AC09 |
-| W04 | Planner, matrices, reusable workflows, outputs | W01, W02 | in progress | the plan engine, AC01–AC06 (unit, and AC04 and AC06 end to end), reusable workflows local and remote, plan preview, outputs' provenance and readers (R23); fixtures F-10 to F-15 and AC07; `files:` shards in runs, `$KILN_SHARD_ITEMS`, runs' removed combinations; AC08 on the live cluster left |
-| W05 | Scheduler, concurrency, routing, retries | W04 (job model) | in progress | core and dispatcher, AC01–AC10 (AC08 at 127k assignments/s; AC09 a server killed under a queue, its running legs re-adopted), reruns as attempts; pools' executors scaled with W13 (R27); reservations (R12); the `scaling` and `reservation` reasons; resource mode from runners' facts (R03); a finished job retried elsewhere or on a runner named (R28, AC12); AC11 on the live cluster left |
-| W06 | Step runtime on the runner | W01, W02 | in progress | `run:` and `uses:` steps GitHub-exact on the host and in job containers; problem matchers; background steps; debug; kiln's checkout and files; AC01 toolkit conformance (every `@actions/core` API, `getIDToken` included) on the host and in the `docker` executor (W13-AC02); AC04 (each shell, on Linux, macOS and Windows), AC05 (pre, main and post order, `post-if`, cancellation, timeouts) and AC06 (paths in containers); a `k8s` pool's pods (W13-R07); Firecracker microVMs (W13-R05); shards' left with W13 |
-| W07 | Actions | W06 | in progress | pins at run start (through reusable workflows), mirror, JS (pre/post), composite, local, `$/`, Docker; policy; catalog; built-ins `kiln/checkout@v1`, `kiln/test-results@v1`, `kiln/notify@v1`, `kiln/auth@v1`, `kiln/upload@v1`, `kiln/download@v1`, `kiln/cache@v1` and `kiln/deploy@v1`; kiln actions' declared secrets, requirements and permissions (R11); `kiln://` actions of the owner's own repositories; tarballs in the store; the run page's pins and a rerun with fresh actions; musl Node for Alpine job containers |
-| W08 | Runtime services: store, caches, artifacts | none (store), W06 (wiring) | in progress | store, blobs, cache (GHES protocol), artifacts v4; actions/cache, upload/download-artifact unmodified; job-result reuse (R10, AC06, a rebased diff's); `kiln/cache@v1` and `cache:` on chunks (only new ones move; `ref`, `repo` and `global` scopes; a runner's local tier); called workflows' cache-mode capped; v1's `artifacts:`; the store's chunks in an S3-compatible bucket (R02); BuildKit's `type=gha` and `type=registry` caches (R11, AC03); speed (AC08): a 1 GiB restore at 1,181 MiB/s over HTTP on a 10 GbE link of the bench's own, release build, bench machine |
+| W02 | Workflow model, dialects, validation | W01 (parser) | done (AC09 with W03, W05) | 457 real workflows, no errors; 32 codes at exact positions; 10⁵ mutations; default-on unified CI (`[ci] enabled = true`, `kiln_workflows = true`; legacy CI v1 `pipeline.rs`/`autodetect.rs` retired); `ci.github_workflows` defaults to `on` (`auto` is an alias for `on`); zero-config multi-root polyglot synthesis (`.kiln/auto.yaml`) when no explicit workflow exists |
+| W03 | Triggers and events | W02 | done | matcher, patterns, skip, cron with DST, payloads; polling (two-phase ref persistence, bounded first-poll default branch, URL-move silent adoption), webhooks (deduplicated), schedules, dispatches (`matches_manual` implicit dispatch for push/PR-only GHA), workflow_run; `on_trigger` returns `Vec<Run>` with canonical `refs/heads/*` / `refs/tags/*` `named_ref`; the whole native table: `pull_request`'s activity types and `pull_request_target`, comments and reviews, the merge queue's `enqueued`/`dequeued`; kiln's `land`, `agent`, `webhook` (inbound hooks), `pipeline` and `deploy`; `chain-depth`; nothing started by a job's token; the App's events; AC01–AC09 |
+| W04 | Planner, matrices, reusable workflows, outputs | W01, W02 | in progress | the plan engine, AC01–AC06 (unit, and AC04 and AC06 end to end), reusable workflows local and remote, plan preview, outputs' provenance and readers (R23); fixtures F-10 to F-15 and AC07; `files:` shards in runs, `$KILN_SHARD_ITEMS`, runs' removed combinations; 5-target matrix (`linux/amd64`, `linux/arm64`, `darwin/arm64`, `windows/amd64`, `windows/arm64`; `darwin/amd64` rejected); AC08 on the live cluster left |
+| W05 | Scheduler, concurrency, routing, retries | W04 (job model) | in progress | core and dispatcher, AC01–AC10 (AC08 at 127k assignments/s; AC09 a server killed under a queue, its running legs re-adopted), reruns as attempts (`POST /api/runs/:id/retry` delegates to `runs_api::rerun_as`); cancel reconciliation on runner `Refusal::Unknown` and orphaned SQLite engine runs/legs; pools' executors scaled with W13 (R27); reservations (R12); the `scaling` and `reservation` reasons; resource mode from runners' facts (R03); a finished job retried elsewhere or on a runner named (R28, AC12); AC11 on the live cluster left |
+| W06 | Step runtime on the runner | W01, W02 | in progress | `run:` and `uses:` steps GitHub-exact on the host and in job containers; problem matchers; background steps; debug; kiln's checkout and files; AC01 toolkit conformance (every `@actions/core` API, `getIDToken` included) on the host and in the `docker` executor (W13-AC02); AC04 (each shell, on Linux, macOS and Windows), AC05 (pre, main and post order, `post-if`, cancellation, timeouts) and AC06 (paths in containers); a `k8s` pool's pods (W13-R07); Firecracker microVMs (W13-R05); carried Shards CI microVMs on Linux (`shards_ci.rs`, W13-R06) |
+| W07 | Actions | W06 | in progress | pins at run start (through reusable workflows), mirror, JS (pre/post), composite, local, `$/`, Docker, Firecracker, carried Shards (`runs.using: shards`); policy; catalog; built-ins `kiln/checkout@v1`, `kiln/test-results@v1`, `kiln/notify@v1`, `kiln/auth@v1`, `kiln/upload@v1`, `kiln/download@v1`, `kiln/cache@v1` and `kiln/deploy@v1` (`kiln/keep@v1` retired); kiln actions' declared secrets, requirements and permissions (R11); `kiln://` actions of the owner's own repositories; tarballs in the store; the run page's pins and a rerun with fresh actions; musl Node for Alpine job containers |
+| W08 | Runtime services: store, caches, artifacts | none (store), W06 (wiring) | in progress | two-tier sound CAS (`LocalBlobs` + S3/Mantle), tenant-isolated Merkle `manifest-v2` FastCDC chunks (`ci_cache_chunks` + `cas_chunks`), per-digest GC/upload stripe serialization (`cas::GUARD`), sub-framed P2P QUIC CAS sharing (`p2p-cas-chunks-v1`); blobs, cache (GHES protocol), artifacts v4; actions/cache, upload/download-artifact unmodified; job-result reuse (R10, AC06, a rebased diff's); `kiln/cache@v1` and `cache:` on chunks across all `Blobs` backends (`ref`, `repo` and `global` scopes; runner's local tier; `kiln/keep@v1` retired); called workflows' cache-mode capped; v1's `artifacts:`; BuildKit's `type=gha` and `type=registry` caches (R11, AC03); speed (AC08): a 1 GiB restore at 1,181 MiB/s over HTTP on a 10 GbE link of the bench's own, release build, bench machine |
 | W09 | Secrets and variables | W01 | in progress | encrypted store, scopes, least delivery, declarations (KCI4040/4041), variables, API and CLI, rotation; brokered secrets (integrations, Secrets Manager, Secret Manager, Key Vault, Vault, Infisical, Doppler, 1Password), made at leg start, never stored; kiln actions' declared secrets (KCI4040 at start, `with-secrets`, only what's declared inside); environments' secrets only after approval (AC07); Settings → CI's secrets and variables by scope (W21-R11); Vault, Infisical, Doppler and 1Password as stores (R08); AC02 (every read and read-only tool walked, none with a value); AC06 (declarations end to end, an action's undeclared reads reported); AC08 (W18-AC03's); a repository's, a workflow's and an environment's secrets on their pages; a person's own (`user` scope, `/api/me/secrets`, `secrets.mine.*`), given by reference to their Agentfiles' builds (kiln plan 01a1cd8e862e7169a074db3d5fa33f3d decision 6) and, decided by the user (2026-11-18), to the agent sessions they choose them for through their environments (docs/agents.md, "Environments"; never by value to a microVM) |
 | W10 | Identity, tokens, OIDC issuer | none | in progress | job tokens with permissions (revoked with the attempt, and on the API), OIDC issuer (RS256, rotation, GitHub claims, getIDToken, workload tokens, publishing, subjects per organization and repository), users, roles, grants, the route table and `/api/openapi.json`, PATs and agent tokens; the server's and agents' own workload tokens (R11); `secrets.use:<name>` (each run held to whoever started it), run lists, the event stream and the overview narrowed for scoped callers; passkeys and people's own passwords; Settings → People and → Tokens; the issuer reached from the internet (its own address, or published to a directory, S3 or Cloud Storage: R12); the cloud ACs left |
 | W11 | Integrations and credential broker | W10 | in progress (CD) | the registry (`ci_integrations`, /api/ci/integrations), credentials in W09's `integration` scope; built: `oci` (any OCI registry), `aws`, `gcp`, `azure` (kiln's identity exchanged per workload), `cloudflare` and `vercel` tokens, Verify for each; the job side: `integrations:` on jobs and steps and `kiln/auth@v1` (each kind's own federation files and variables, ID tokens kept fresh, stored tokens as their tools' variables, masked), `kiln auth --print-env | --exec` in every executor; and secrets brokered `from: integration:…` and cloud secret stores (W09-R08); notification channels (W11-R06), OpenTelemetry (R09), and Linear and Jira issue trackers (R07) |
 | W12 | Registries | W08 (store) | in progress | kiln's OCI registry (Distribution Spec v1.1; the conformance suite passes); Docker's token auth; referrers; collection; `registry_package` events; pull-through caches; caching proxies for every D.1 ecosystem (AC03 with the real tools for eight), vcpkg's binary cache kept by kiln; jobs' registry credentials through `docker-credential-kiln`, federated for every D.2 registry that federates (Alibaba's and Oracle's among them); offline fallbacks |
-| W13 | Runners and executors | W06 | in progress | host with job containers, services, Docker actions; the docker executor with kiln-built Ubuntu runner images (GitHub's common toolchains, a slim variant), opt-in Docker inside, host networking; facts (built-in probes on connect, every 10 minutes and on request; declared facts and probes; routing decides over them; on the runner's page; AC01); runner images built in kiln (`kiln/build-image@v1`: Dockerfiles through buildx, Agentfiles through shards, pushed to kiln's registry and registered with their platforms); `docker` pools (`[[ci.pools]]`, `/api/ci/pools`, warm executors, one leg each, AC04); the Runners page's pools (their scaling history) and images, and the image builder (Dockerfiles and Agentfiles made, built and pushed in the UI); `k8s` pools (a pod per leg, each its own runner, a leg's `container:` and `services:` in a pod made for it, a kiln-dialect leg that sets `toolchain:`, `image:` or `resources:` in a pod made for it as v1 makes that job's (its image, requests, memory limit and caches; W02-R06), an opt-in Docker sidecar for Docker actions, KCI4032 as a leg is queued without one, terminals into its legs); `kiln runner setup`; the `firecracker` executor (a microVM per leg from its OCI image, out only through its egress proxy; its pools; terminals and kept legs in it); each VMM in a jail of its own (namespaces, no root), pools restored from snapshots, services and job containers in microVMs; AC02 on host, docker and firecracker, AC03, AC05 (a cold start 0.64 s, a warm one 35 ms); `shards` left |
+| W13 | Runners and executors | W06 | in progress | host with job containers, services, Docker actions; the docker executor with kiln-built Ubuntu runner images (GitHub's common toolchains, a slim variant), opt-in Docker inside, host networking; facts (built-in probes on connect, on change and on request; declared facts and probes; routing decides over them; on the runner's page; AC01); runner images built in kiln (`kiln/build-image@v1`: Dockerfiles through buildx, Agentfiles through shards, pushed to kiln's registry and registered with their platforms); `docker` pools (`[[ci.pools]]`, `/api/ci/pools`, warm executors, one leg each, AC04); the Runners page's pools (their scaling history) and images, and the image builder (Dockerfiles and Agentfiles made, built and pushed in the UI); `k8s` pools (a pod per leg, each its own runner, a leg's `container:` and `services:` in a pod made for it, a kiln-dialect leg that sets `toolchain:`, `image:` or `resources:` in a pod made for it, an opt-in Docker sidecar for Docker actions, KCI4032 as a leg is queued without one, terminals into its legs); `kiln runner setup`; the `firecracker` executor (a microVM per leg from its OCI image, out only through its egress proxy; its pools; terminals and kept legs in it; each VMM in a jail of its own, pools restored from snapshots, services and job containers in microVMs; AC02 on host, docker and firecracker, AC03, AC05); carried Shards CI microVMs on Linux (`runner/shards_ci.rs`, Slates virtio-fs overlays, default-deny egress allowlisting, typed `#[cfg]` stubs on macOS/Windows); 5-target SHA-256-pinned CAS toolchains (`runner/toolchain.rs`, zero distro package managers, `darwin/amd64` rejected); shards pools left |
 | W14 | Code hosting, stacks, review, landing | W03 | in progress | native hosting (clone and push at /git/, push policy, import); stacked diffs (refs/for, versions, stacks, interdiffs, kiln submit/sync/checkout; AC01); change requests; review, policy from trunk, strategies and the land queue with bisection (AC02–AC04); the facade: git (smart HTTP at the root), REST at /api/v3 (repository reads, statuses, checks, releases, artifacts, dispatches, dependency snapshots, deployments, environments, pull requests and issues' comments and labels, workflow runs, code scanning, the dependency graph's compare, search), GraphQL (pull requests, comments, labels, reviews, checks, search; `gh`'s host and token); the GitHub App (R10, R12); the review UI (AC06, in Chromium and WebKit); replies by email and in Slack threads, posted as their people (R05); landing through the queue as GitHub lands where a merge queue is required (`gh pr merge --auto`) |
 | W15 | Environments and deployments | W04, W09 | in progress | CI's half: environments from trunk and kiln, protection (reviewers and teams, wait timers, branch and tag policies, deploy windows, custom gates, `after:`/`soak:` promotion), concurrency limits, approvals on the run page and CLI, deployment records with URLs; `kiln/deploy@v1` and the `deploy:` shorthand (CI drives CD through the deploy service); kinds and targets (host, container and microVM jobs routed to their runners, a platform's integration bound), the starter set, an environment's page and the board; container deployments (Compose stacks, healthy, outliving their jobs) and microVM ones (long-lived Firecracker microVMs, health-checked, taking over their ports, booted again with their runner); previews of diffs, stacks and pull requests (AC04; their containers and microVMs taken down as they go); shards' microVMs, CD's preview apps and the live-cluster ACs left |
 | W16 | Test results, flaky, benchmarks | W06, W08 | in progress | ten report formats, `test-results:` to the store, results and annotations, flaky and probably flaky, quarantine with `enforce`, timing for shards, `$KILN_METRICS` and seven converters, bootstrap regressions by fingerprint (on every platform), `bench-gate` (on runs, diffs and the land queue), Tests and Benchmarks panels, `kiln/test-results@v1` and opt-in discovery; a repository's tests and its metrics' trends on Insights; AC05 left |
 | W17 | Debugging | W06, W13 | in progress | terminals into running and kept legs (host, docker; on the run page and `kiln debug terminal`), keep on failure with extend and release, a step rerun in place, `kiln workflow run` here or on a server, agents through MCP (exec, rerun step, keep, release); log search and "compare with the last green run" (W19); terminals into `k8s` pods' legs; in Firecracker microVMs terminals, keeping, extend and release, and reruns in place (W13-R05); shards' left |
-| W18 | Supply chain, untrusted code | W10, W13 | in progress | provenance the server makes from its own records and signs (SLSA v1.0, DSSE, Sigstore bundles; its own P-256 key, a cosign key file, AWS KMS, or keyless through Fulcio and Rekor), images' referrers in kiln's registry, a provenance check CD's environments require before they deploy (R04, AC04), `kiln/attest@v1` and the job's `attest:`, bundles beside files, on the run and through GitHub's attestations API; SBOMs (SPDX 2.3, CycloneDX 1.6) from ten lockfile kinds and `syft`, `kiln sbom`; AC01 with cosign, AC02; untrusted code: trust (fork PRs polled or delivered, marks), approval of outside contributors' runs, untrusted executors (rootless Docker), isolated cache scopes, contained networks through a per-leg egress proxy (SNI checked, blocks annotated), AC03 in containers; the dependency changes a diff makes, on its review page (R03); attestations as referrers in other registries too; Firecracker microVMs contained (no network device: out only through the egress proxy, W13-R05); shards' left |
+| W18 | Supply chain, untrusted code | W10, W13 | in progress | provenance the server makes from its own records and signs (SLSA v1.0, DSSE, Sigstore bundles; its own P-256 key, a cosign key file, AWS KMS, or keyless through Fulcio and Rekor), images' referrers in kiln's registry, a provenance check CD's environments require before they deploy (R04, AC04), `kiln/attest@v1` and the job's `attest:`, bundles beside files, on the run and through GitHub's attestations API; SBOMs (SPDX 2.3, CycloneDX 1.6) from ten lockfile kinds and `syft`, `kiln sbom`; AC01 with cosign, AC02; untrusted code: trust (fork PRs polled or delivered, marks), approval of outside contributors' runs, untrusted executors (rootless Docker), isolated cache scopes, contained networks through a per-leg egress proxy (SNI checked, blocks annotated), AC03 in containers; the dependency changes a diff makes, on its review page (R03); attestations as referrers in other registries too; Firecracker microVMs contained (no network device: out only through the egress proxy, W13-R05); carried Shards CI microVMs default-deny TCP egress with strict SSRF/loopback/IMDS/private-IP rejection (`runner/shards_ci.rs`) |
 | W19 | Insights, audit, notifications | W05 | done (AC05's real channels with W11-AC03's tenants) | notification rules from trunk and the server (events, `where`, `throttle`, `run.fixed`, `deploy.*`, `leg.flaky`, `land.ejected`, `runner.offline`, `review.requested`, `comment.reply`, `mention`, `quota.near`, `secret.unused`), Slack, Discord, Teams, Telegram, PagerDuty, Opsgenie, email (SMTP), kiln's inbox and signed webhooks, deliveries recorded, `kiln/notify@v1`, AC05; outgoing webhooks (per-scope subscriptions to kiln's events, signed, in order, retried, logged before sending, resumed after a restart, redelivered); insights (hourly and daily rollups that merge, percentiles within 1 %, waits by reason, attempts, flaky legs, cache, runner utilization, fair share, critical path, AC01, AC02) with Prometheus metrics; compare (differences in actions, variables, environment, images, machines and cache; changed files; steps side by side; "since the last green run", AC03); log search (a trigram index built as legs finish, filters, one leg's search, failure excerpts, AC06 under 1 ms in 10,000 runs); audit v2 (one row per change with principal, on-behalf-of, token, scope, route, result and address; handlers' notes as its detail; secret uses and integration exchanges; filters by every field; AC04 from the route table); OpenTelemetry export (OTLP traces of runs, legs and steps); a person's own rules (inbox, email; Settings → You); Linear and Jira as channels, `diff.landed` and `test.quarantined` |
 | W20 | Agents: MCP, skills, attachments, experiments | W02, W05 | in progress | one registry for deployments' and CI's operations, checked against the route table; `kiln.ci.*` and tools for runs, legs (exec, rerun step, keep, release), workflows (edits proposed as diffs), caches, artifacts, tests (quarantine proposed as a diff), metrics, runners, pools, images, routing, secrets' names, variables, integrations, environments, insights and diffs; the seven CI skills (author, diagnose, runners, review, migrate, secrets, performance), their programs run as written (AC05); users' tokens over MCP; every operation over HTTP, in the OpenAPI document and as `kiln op`; writes to routing rules, pools and environments that say what they do (R03); agents asking for runs (R07); attachments and incidents, with every wake R08 lists, Attach agent on each page it names, and daily limits on incidents, tokens and runner minutes (R08 to R10); every §4.1 route an operation on every surface, and §4.3's commands (AC01); bisecting a failure; experiments, their options built by agents too, measured by commands in each variant's own worktree beside the agent that asks (no CI) or by ordinary runs, with intervals, effects, interactions and a recommendation (R11, AC06); agents' own isolation left |
-| W21 | UI | each backend it shows | in progress | the CI API; the run page (attempts, reruns, the graph from the plan with matrix grids, progress and what jobs wait for, critical path, summaries, annotations, artifacts, pins); the leg page (notes, timing bar, attempts, outputs, terminal, Keep); the runs list's facets and sorts; the workflow editor (checks against its repository, the schema's keys, the plan preview and its matrix, the flow view, saving as the repository takes it); Insights (repositories, workflows, runners, tests, benchmarks); Settings → CI, → People, → Tokens and → You; the Runners page's pools (their scaling history), images and executors, and the image builder; comparing runs; log search; environments (board and pages); AC01 in kiln's CI (`ci/ui/run-all.sh`), AC02, AC03 (25–30 ms, 60 fps), AC04, the run's data flow; the editor's Agentfile lints left (shards' own: blocked on shards) |
+| W21 | UI | each backend it shows | in progress | the CI API; the run page (attempts, reruns, the graph from the plan with matrix grids, progress and what jobs wait for, critical path, summaries, annotations, artifacts, pins, live WS reactivity via `applyCiRunEvent`/`applyCiGraphEvent` without popups or `useEffect`); the leg page (notes, timing bar, attempts, outputs, terminal, Keep); the runs list's facets and sorts; the workflow editor (checks against its repository, the schema's keys, the plan preview and its matrix, the flow view, saving as the repository takes it, direct Run & Initialize CI via `POST /api/ci/repos/:repo/init`); per-project CI provider selection on Repositories; explicit `run_draft` on Ship Pipelines; Insights (repositories, workflows, runners, tests, benchmarks); Settings → CI, → People, → Tokens and → You; the Runners page's pools (their scaling history), images and executors, and the image builder; comparing runs; log search; environments (board and pages); AC01 in kiln's CI (`ci/ui/run-all.sh`), AC02, AC03 (25–30 ms, 60 fps), AC04, the run's data flow; the editor's Agentfile lints left |
 | W22 | Conformance, e2e, performance | grows with the rest | in progress | local e2e harness; AC01: the corpus plans (804 plans), 39 of 57 runnable starter workflows green, the other 18 failing the same way on GitHub, every miss explained; AC02: 48 of F-21's 50 green, four of them needing accounts and passing in dry configurations against stand-ins (AWS's two, Google's, Codecov's); azure/login waits for a tenant, and attest-build-provenance for GitHub's Sigstore; AC04 (fault injection: drops, delays, OOM kills, full disks and corrupted uploads, each recovered from as specified); AC07 (the security suite: token scope on every route, secrets in no log, API, event or database file, YAML bombs, SSRF guards, archive traversal); AC06 (the UI suite in kiln's own CI: `ci/ui/run-all.sh` in `.kiln/ci.yaml`'s `ui-checks`); AC08 (`kiln ci bench`, every §1.5 target it measures met, regressions gated in kiln's own CI); AC09 (a runner from before the CI work beside this version's) |
-| W23 | CI providers: KilnCI, GitHub Actions, GitLab CI/CD, Bitbucket Pipelines | W03, W14, deploy-api.md §7 | in progress | the git-host interface (kiln, GitHub, GitLab, Bitbucket); the provider core; GitHub Actions, GitLab CI/CD and Bitbucket Pipelines behind one contract (runs, jobs, logs, rerun, cancel, dispatch, artifacts, approvals, environments, checks, lint, webhooks; AC01); the hosts' pull requests through one API (R06); events for agents; SSO with GitHub, GitLab and Bitbucket, and acting on the host as the person |
-| W24 | Incremental CI: fingerprints, reuse, warm state, shared caches | W04, W05, W06, W08, W13, W18 | ready | specified (2026-10-24): R01–R31, AC01–AC15; milestones M0–M7 and M1e are kiln goals with plans |
+| W23 | CI providers: KilnCI, GitHub Actions, GitLab CI/CD, Bitbucket Pipelines | W03, W14, deploy-api.md §7 | in progress | `kiln-seams::CiProvider` seam + `SimCiProvider` 18-case conformance suite (`docs/seams.md`); Cluster-Raft-replicated `project_ci_config` (`providers`, `workflow_precedence`, `cache_config`, non-secret repo-scoped `credential_binding`; `GET/PUT /api/ci/repos/:repo/providers`); full GitHub Actions REST `2026-03-10` adapter with offline zeroized LibSodium `crypto_box_seal`, SSRF-hardened `.reaching(...)`, per-caller OAuth isolation, and `POST /api/ci/repos/:repo/init`; the git-host interface (kiln, GitHub, GitLab, Bitbucket); GitLab CI/CD and Bitbucket Pipelines behind one contract (runs, jobs, logs, rerun, cancel, dispatch, artifacts, approvals, environments, checks, lint, webhooks; AC01); the hosts' pull requests through one API (R06); events for agents; SSO with GitHub, GitLab and Bitbucket, and acting on the host as the person |
+| W24 | Incremental CI: fingerprints, reuse, warm state and shared caches | W04, W05, W06, W08, W13, W18 | in progress | specified (R01–R31, AC01–AC15); shipped: ledger on `work_records`/`Records`, e-graph cache (`work::eclass`), `TrustDomain`-scoped memoization with fail-closed `Seal` + event-driven `Flights`, 2 % default stochastic background audit in `_audit/<id>` CoW clones with automatic e-class quarantine, cross-OS CoW cloning (`clonefile`/`FICLONE`/`FSCTL_DUPLICATE_EXTENTS_TO_FILE`) + `CowVolumeManager` (`CasLww`/`AppendUnion`, crash recovery), bounded local CAS `kiln rustc`, multi-root `polyglot/**` detector + package-level lockfile slicing (`Cargo.lock`, `pnpm-lock.yaml`, `package-lock.json`, `uv.lock`), `kiln plan --explain`, warm workspaces & placement, test binary selection, load admission, value-density eviction, REAPI cache |
 | W26 | Review in Ship: changes as Ship items, each owning its review | W14, W23, W27, Ship (the CI/CD Integration plan) | in progress | R06–R15 built: each item's dropdown owns its review (Files and the Conversation, search on vorpal, kinds and the gate, suggestions and conflicts as revisions, the Review lanes), unsigned until W27-R03; AC06 in Chromium, not yet WebKit; R18 built (agents in review: their words signed, the switch, review agents, Hand off thread by thread, drafts on every host; AC10); specified (2026-10-25): R01–R20, AC01–AC11; plan `01a175b7d5e1772f8d3c7cb28e50ab2b` |
 | W27 | Attested end to end: identities, signatures, hand-offs, the trail | W10, W18, W26 | in progress | specified (2026-10-25): R01–R12, AC01–AC08; research `01a175c54441773fa28bf1488b82e6aa`; identities built (R01, R02, R12; AC01, AC02): plan `01a17856b1b0712babf8dfd37ce48756`; hand-offs built (R08; AC05: the 14:18 drop and the twin played again, refused and recorded, and the transfers simulation): plan `01a17856b1b477eda14a574ae312a123`; custody built there too (R08: between machines, the cluster group's copies and log among them, through relays and to production's pods, walked by `kiln custody walk` and modelled by `sim::custody`) |
-| W29 | Pipelines in Ship: author, run, share and lock workflows and actions | W02, W03, W04, W07, W13, W14, W21, W23, W26 | in progress | specified (2026-10-31): R01–R31, AC01–AC29, S01–S17; the design approved on stills `pl-1` to `pl-9`; the read model and API built (R02, R03, R04's pane, R09's reads); drafts built (R10–R14); sharing built (R17–R20: Access, one check, the catalog, Access and Used by in Ship); releases by tag and update drafts built (R21, R22); the tab built (R01, R04–R08; R14, R21 and R22 in its strip); locks built (R23–R26: GitHub's `actions.lock` read, written and verified as the pinned `gh actions-lock` does on its own fixture and four of F-02's repositories, `.kiln/lock` for what it leaves out, one snapshot per run kept through recovery, Require lockfile and moved tags, locks in every draft, reviewed re-locks, Lock it; W29-S04 replayed on real git); code workflows built (R27: `.kiln/<name>.ts` and `.js`, their types erased as Node 24 strips them and their program planned in code mode's QuickJS, `@kiln/sdk`'s types made from the kiln dialect's schema, the tab's Code · What it makes · Plan; kiln's own nine workflows in TypeScript make what their YAML does); microVM actions built (R29: each call of a Firecracker action a microVM of its own, with its resources, the step's workspace in and back, out only to the hosts it names; R30's Shards actions refused with `KCI4034` until Hex's executor is there); plan `01a19474452d7084bae269952cc6c26a` |
+| W29 | Pipelines in Ship: author, run, share and lock workflows and actions | W02, W03, W04, W07, W13, W14, W21, W23, W26 | in progress | specified (2026-10-31): R01–R31, AC01–AC29, S01–S17; default-on unified CI (`[ci] enabled = true`, `kiln_workflows = true`, legacy CI v1 retired); the read model and API built (R02, R03, R04's pane, R09's reads); drafts built (R10–R14, with explicit `run_draft` on `POST /api/ship/pipelines`); inline Initialize CI (`POST /api/ci/repos/:repo/init`); sharing built (R17–R20: Access, one check, the catalog, Access and Used by in Ship); releases by tag and update drafts built (R21, R22); the tab built (R01, R04–R08; R14, R21 and R22 in its strip); locks built (R23–R26: GitHub's `actions.lock` and `.kiln/lock`); code workflows built (R27: `.kiln/<name>.ts` and `.js`, `@kiln/sdk`); microVM actions built (R29 Firecracker actions, R30 carried Shards CI microVM actions via `runner/shards_ci.rs` on Linux with KVM, `KCI4034` where no runner announces `shards`); plan `01a19474452d7084bae269952cc6c26a` |
 
 ---
 
@@ -375,10 +390,10 @@ on the live cluster at smaller scale.
 
 | Where | What | Rules |
 | --- | --- | --- |
-| `crates/kiln-ci/` (new) | The deterministic core: `expr` (W01), `wf` (workflow model, dialects, overlays, schema, diagnostics; W02), `trigger` (event matching; W03), `plan` (graph, matrix, reusable workflows, outputs; W04), `sched` (scheduler state machine, concurrency, routing, retry policy; W05), `results` (test-result parsing, flaky classification; W16), `stats` (bootstrap intervals for benches and experiments). | Pure: no I/O, clock or randomness except as inputs. `#![forbid(unsafe_code)]`. Depends only on serde, serde_yaml, serde_json, glob, sha2, thiserror and the like. Every module has exhaustive unit tests and property tests. |
-| `crates/kiln/src/ci/` (new) | The integration: `load` (read workflows from git), `runs` (persisting runs, jobs, legs, attempts, steps), `dispatch` (drives `kiln_ci::sched`, sends assignments), `services/` (blob, cache, artifacts, twirp; W08), `oidc` (W10), `secrets` (W09), `integrations/` (W11), `registry/` (W12), `facade/` (W14), `review/` (W14), `env` (W15), `results` (W16), `insights` (W19), `api` (routes), `ops` (the route table entries for MCP; W20). | May do I/O. Uses `crate::store`, `crate::http`, `crate::rt`. |
-| `crates/kiln/src/runner/` (new, split out of `exec.rs`) | Runner side: `runtime` (W06: env, workflow commands, env files, shells, masking, summaries), `actions` (W07), `executors/{host,docker,firecracker,shards,k8s}` (W13), `facts` (W13), `services` (job and service containers), `terminal` (W17). | `exec.rs` keeps working for v1 assignments until W06 replaces it; both paths are tested. |
-| `crates/kiln/src/pipeline.rs` | Kept for v1 compatibility while W02 lands; then becomes a thin shim over `kiln_ci::wf` (the kiln dialect parses every v1 file). | |
+| `crates/kiln-ci/` | The deterministic core: `expr` (W01), `wf` (workflow model, dialects, overlays, schema, diagnostics; W02), `trigger` (event matching; W03), `plan` (graph, matrix, reusable workflows, outputs; W04), `sched` (scheduler state machine, concurrency, routing, retry policy; W05), `polyglot` (multi-root detector, 5-target matrix, toolchain pins, YAML/TS scaffolding; AD-3), `work` (fingerprints, e-classes, `TrustDomain`, transactional CoW state machine, 2 % stochastic audit, `Flights`, package graphs & lockfile slicing, `ops` schema; W24/AD-2/AD-3), `results` (test-result parsing, flaky classification; W16), `stats` (bootstrap intervals for benches and experiments). | Pure: no I/O, clock or randomness except as inputs. `#![forbid(unsafe_code)]`. Depends only on serde, serde_yaml, serde_json, glob, sha2, thiserror and the like. Every module has exhaustive unit tests and property tests. |
+| `crates/kiln/src/ci/` | The integration: `load` (read workflows from git + zero-config polyglot `.kiln/auto.yaml` fallback), `runs` / `runs_api` (persisting runs, jobs, legs, attempts, steps, unified `rerun_as`), `dispatch` (drives `kiln_ci::sched`, sends assignments), `services/` (blob, two-tier CAS, Merkle `manifest-v2` chunks, `TrustDomain`-scoped memo + `Flights`, artifacts, twirp; W08/W24/AD-2), `providers/` (`CiProvider` adapters including GitHub Actions REST `2026-03-10`, offline LibSodium `seal.rs`; W23/AD-4), `work.rs` (ledger, `Seal`, verification; W24), `oidc` (W10), `secrets` (W09), `integrations/` (W11), `registry/` (W12), `facade/` (W14), `review/` (W14), `env` (W15), `results` (W16), `insights` (W19), `cli.rs` (`kiln plan --explain` and CI CLI), `api` (routes), `ops` (the route table entries for MCP; W20). | May do I/O. Uses `crate::store`, `crate::http`, `crate::rt`. |
+| `crates/kiln/src/runner/` | Runner side: `runtime` (W06: env, workflow commands, env files, shells, masking, summaries, 2 % background CoW audit in `runtime/memo.rs`), `actions` (W07), `firecracker.rs` (W13-R05), `shards_ci.rs` (carried Shards CI microVMs on Linux with Slates virtio-fs overlays & strict egress allowlisting; AD-3/W13-R06/W29-R30), `toolchain.rs` (5-target SHA-256-pinned CAS toolchains; AD-3), `warm.rs` (`CowVolumeManager`, cross-OS `clone_file_cow`; AD-2), `cache.rs` (chunked `manifest-v2` local tier + P2P QUIC CAS sharing; AD-2), `rustc.rs` (bounded local CAS `RUSTC_WRAPPER`; W24-R09/AD-2), `probe` (W13 facts), `services` (job and service containers), `terminal` (W17). | Legacy v1 CI execution in `exec.rs` is retired (AD-1); all CI legs run on `AssignV2` (`runtime`). |
+| `crates/kiln/src/pipeline.rs` | **Retired** (AD-1): legacy CI v1 (`pipeline.rs`, `autodetect.rs`) and `kiln/keep@v1` have been removed. Only the unified DAG engine (`kiln_ci::wf` + `ci::load` + `ci::dispatch`) runs. | |
 | `ui/src/views/ci/` | Runs, run detail, the workflow editor and builder, the action builder, insights (W21). | UI rules (§0.3). |
 | `ui/src/views/review/` | Inbox, stack, diff, land queue (W14, W21). | |
 | `ui/src/views/runners/` | Runners, pools, images and the image builder (W13, W21). | |
@@ -481,7 +496,9 @@ CREATE TABLE cas_objects (             -- content-addressed objects: chunk lists
   digest TEXT PRIMARY KEY, size INTEGER NOT NULL,                   -- SHA-256 of the content
   chunks TEXT NOT NULL,                                             -- JSON [[chunk digest, size]]
   created_at INTEGER NOT NULL, last_used_at INTEGER NOT NULL);     -- references are found at collection
-CREATE TABLE cas_chunks (digest TEXT PRIMARY KEY, size INTEGER NOT NULL);  -- <data>/cas/chunks/ab/cd/<digest>
+CREATE TABLE cas_chunks (digest TEXT PRIMARY KEY, size INTEGER NOT NULL);  -- cas-chunks/<digest> across LocalBlobs, S3, Mantle
+CREATE TABLE ci_cache_chunks (repo_id TEXT NOT NULL, digest TEXT NOT NULL, created_at INTEGER NOT NULL,
+  PRIMARY KEY (repo_id, digest));                                          -- AD-2 per-repo FastCDC chunk ownership for manifest-v2
 CREATE TABLE ci_caches (
   id INTEGER PRIMARY KEY AUTOINCREMENT, repo_id TEXT NOT NULL, scope TEXT NOT NULL,  -- ref or 'repo' or 'global'
   key TEXT NOT NULL COLLATE NOCASE, version TEXT NOT NULL, object TEXT,  -- cas_objects.digest; NULL while uploading
@@ -538,6 +555,16 @@ CREATE TABLE ci_actions (
 -- 7: environments and deployments (W15): see W15
 -- 8: test results and metrics (W16): see W16
 -- 9: notifications and audit v2 (W19): see W19
+-- 10: per-project P2P-federated CI configuration (AD-4, migration 20261129-0100_repo_ci_federation.sql;
+--     non-LOCAL SQLite table replicated across Cluster-Raft PeerNode learners, preserving SCHEMA_EPOCH = 1)
+CREATE TABLE project_ci_config (
+  repo_id TEXT PRIMARY KEY,
+  providers TEXT NOT NULL DEFAULT '["kiln"]',
+  workflow_precedence TEXT NOT NULL DEFAULT 'both',           -- kiln_first | github_first | both
+  cache_config TEXT NOT NULL DEFAULT '{}',
+  credential_binding TEXT NOT NULL DEFAULT '{}',              -- non-secret, repo-scoped references only
+  updated_at INTEGER NOT NULL DEFAULT 0,
+  updated_by TEXT NOT NULL DEFAULT '');
 ```
 
 Each workstream that owns a migration lists its exact SQL in its own section; the above is the
@@ -617,19 +644,20 @@ type JobEventV2 =
   | { t: "failure_class"; class: "infra"|"oom"|"disk_full"|"image_pull"|"timeout"|"failure" };  // W05
 ```
 
-A runner without `CAP_CI2` keeps getting `Assign` (v1) for v1-shaped kiln jobs, so a fleet can be
-upgraded one machine at a time. A leg that needs `CAP_CI2` is never routed to such a runner; its
-wait reason says so (W05). A v1 job is written for what its runner says it can do, so it goes to no
-runner that hasn't said yet (its `Build`, sent as it connects, a pod's aside): one written before,
-its capabilities reading none, reached a runner of today's build out of step and was read with no
-steps, passing without running (W05-R22).
+Legacy CI v1 execution is retired (AD-1): the unified CI engine dispatches every leg as
+`ServerMsg::AssignV2` to runners announcing `CAP_CI2`. A runner without `CAP_CI2` is never routed
+unified CI legs, and the leg's wait reason says so (W05). For peer-to-peer CAS sharing (AD-2),
+runners also announce the named feature `p2p-cas-chunks-v1` (documented in [wire.md](wire.md)) to
+transfer verified FastCDC chunks directly over sub-framed `hyper-transport` QUIC
+(`P2pKind::CasChunk`, `<= 2 MiB` slices with bounded retransmit recovery and transparent fallback
+to server `Blobs`).
 
 ### 2.6 Server endpoints
 
 | Prefix | What | Auth |
 | --- | --- | --- |
 | `/api/ci/…` | The CI API (§4) | session, PAT, agent token |
-| `/twirp/…` (the toolkit keeps only `ACTIONS_RESULTS_URL`'s origin), `/_apis/artifactcache/…`, `/_kiln/blob/…` | GHA runtime services (W08) | the leg's `ACTIONS_RUNTIME_TOKEN`; blob URLs are signed |
+| `/twirp/…` (the toolkit keeps only `ACTIONS_RESULTS_URL`'s origin), `/_apis/artifactcache/…`, `/_kiln/blob/…`, `/_kiln/cache/…`, `/_kiln/work/v1/…` | GHA runtime services (W08), chunked Merkle `manifest-v2` CAS (`chunks.rs`, AD-2), and the work ledger (`memo.rs`: lookup, wait, renew, release, record, audit, ops, tests; W24/AD-2) | the leg's `ACTIONS_RUNTIME_TOKEN`; blob URLs are signed |
 | `/_kiln/oidc/token` | ID tokens for jobs (W10) | the leg's `ACTIONS_ID_TOKEN_REQUEST_TOKEN` |
 | `<issuer>/.well-known/openid-configuration`, `<issuer>/jwks` (issuer default `<public_url>/oidc`) | The issuer's discovery and keys (W10) | open (the only parts that must be reachable from the internet for some providers; W10-R12) |
 | `/_kiln/actions/…` | Action tarballs at pinned SHAs (W07) | job token |
@@ -840,11 +868,16 @@ editor. Includes `kiln validate` and `POST /api/ci/validate`.
   | `.kiln/overlays/<stem>.yaml` | overlay for `.github/workflows/<stem>.y(a)ml` |
   | `.github/actions/**/action.y(a)ml`, `.kiln/actions/**/action.y(a)ml` | action metadata |
 
-- **W02-R02 Which ones run.** The repository setting `ci.github_workflows` is `auto` (default),
-  `on` or `off`. `auto` runs `.github/workflows` when the commit has no kiln-dialect workflow, and
-  ignores them otherwise; `on` runs both; `off` never runs them. The repository page and the run
-  list say which applies and why ("GitHub workflows not run: this commit has .kiln/ci.yaml"). When
-  neither dialect has a workflow, auto-detected pipelines run as today (`gitops.auto_pipelines`).
+- **W02-R02 Which ones run.** The repository setting `ci.github_workflows` defaults to `on`
+  (`auto` is kept as a deprecated alias for `on`; AD-1, Bugbash #6), so `.github/workflows/*.yml`
+  run alongside `.kiln/` workflows unless explicitly set to `off`. The repository page and the run
+  list say which applies and why ("GitHub workflows run alongside .kiln/ workflows", or "GitHub
+  workflows are turned off for this repository"). Per-project `workflow_precedence`
+  (`kiln_first | github_first | both`, default `both`) is also persisted in Cluster-Raft-replicated
+  `project_ci_config` (W23, AD-4). When neither `.kiln/` nor `.github/workflows/` has a workflow
+  at a commit, zero-config multi-root polyglot detection (`kiln_ci::polyglot`, synthesized as
+  `.kiln/auto.yaml` in `ci/load.rs`; AD-3) builds and tests every detected subproject automatically
+  (replacing legacy `gitops.auto_pipelines` / `autodetect.rs`).
 - **W02-R03 YAML.** Files are parsed with a span-preserving YAML 1.2 parser (core schema), so every
   diagnostic points at a line and column. `on` is a string key (not YAML 1.1's boolean). Anchors
   and aliases resolve as GitHub resolves them. Duplicate keys are an error. Files over 1 MiB, nesting
@@ -873,7 +906,7 @@ editor. Includes `kiln validate` and `POST /api/ci/validate`.
   | `on.schedule: ["cron", …]` | `schedule: [{cron}, …]` |
   | `retries: n` | `retry: { max: n, on: [runner-lost] }` (W05-R14) |
   | `artifacts: [globs]` | an implicit upload step at the end of the leg, artifact name `artifacts` (v1 tar compatibility kept for `GET /api/jobs/:id/artifacts`) |
-  | `cache: [dirs]` | kept as written: a string in `cache:` is a v1 directory kept on the runner between legs, which W08-R09 reads as `{ local: [dir] }` |
+  | `cache: [dirs]` | legacy `kiln/keep@v1` string-directory handling is retired (AD-1); structured `cache:` entries run chunked `kiln/cache@v1` (W08-R09) and warm/CoW folders use `work.warm` / `CowVolumeManager` (W24-R11, AD-2) |
   | `toolchain`, `image`, `exclusive`, `resources` | kept (Appendix E) |
   | implicit source checkout | `checkout: auto` (GHA dialect: none; workflows use `actions/checkout`) |
   | `timeout-minutes` default 60 | kept for the kiln dialect; GHA dialect default 360 |
@@ -941,8 +974,8 @@ events), `keys.rs` (every key of both dialects with its type and description: th
 checks, schemas and the editor), `ir.rs` (the model), `front.rs` (node tree → IR + diagnostics,
 both dialects), `overlay.rs`, `action.rs`, `validate.rs` (needs, cycles, contexts per Appendix B,
 references, lints and their fixes), `schema.rs` (JSON Schemas from `keys.rs`), `diag.rs`, and
-`check()` (one file, as its path says). The v1 `pipeline::parse` keeps running v1 until W04;
-`pipeline::from_ir` maps the new model to v1's, which is how W02-AC04 compares them.
+`check()` (one file, as its path says). Legacy v1 `pipeline.rs` has been retired (AD-1); the
+unified kiln front end and planner handle every `.kiln/` and `.github/workflows/` file.
 
 **Interfaces.** Gives the IR to W03 (`on`), W04 (everything else), W07 (action metadata), W20
 (validation for agents), W21 (schemas, diagnostics). Takes W01's parser. W29 adds file kinds
@@ -969,8 +1002,9 @@ editor shows W02's diagnostics as Problems (W29-R05).
   failure is a diagnostic with a range inside the file. *Property test.*
 - **W02-AC07 Speed.** A 2,000-line workflow parses and validates in < 20 ms. *Bench, asserted.*
 - **W02-AC08 Precedence.** A commit with `.github/workflows/ci.yml` and `.kiln/ci.yaml` under
-  `auto` runs only `.kiln/ci.yaml`, and the run list says why; under `on`, both run; under `off`,
-  only `.kiln/ci.yaml`. *Integration test.*
+  `on` (default) or its deprecated `auto` alias runs both alongside each other (Bugbash #6); under
+  `off`, only `.kiln/ci.yaml` runs, and the run list says why. When neither exists, zero-config
+  polyglot synthesis produces `.kiln/auto.yaml`. *Integration test.*
 - **W02-AC09 Startup failure.** Pushing a workflow with a syntax error produces one run with
   conclusion `startup_failure` whose page lists the diagnostics with line numbers. *E2E on the
   live server.*
@@ -986,41 +1020,45 @@ editor shows W02's diagnostics as Problems (W29-R05).
 - **W02-S05** `run: echo "${{ github.event.pull_request.title }}"` → `KCI6004` with a fix that
   moves the value to `env:`.
 
-**Progress.** Done, except W02-AC09. That criterion needs runs (W03, W05); the loader already
-returns a broken file with its diagnostics for the run to show. `[ci] kiln_workflows` (off by
-default) lets the engine run `.kiln/` workflows too, v1 standing aside for a commit the engine
-took: the kiln dialect's outputs, exports and implicit checkout run on it end to end. kiln's own
-release pipeline runs there too (W28 step 3):
+**Progress.** Done, except W02-AC09. Unified Kiln CI is now **on by default** (AD-1, Bugbash #2):
+`[ci] enabled` and `[ci] kiln_workflows` default to `true` (kept accepted as deprecated config
+fields under `deny_unknown_fields`), and legacy CI v1 (`crates/kiln/src/pipeline.rs`,
+`autodetect.rs`, `v1_compat.rs`, `v1_expressions.rs`, and `kiln/keep@v1`) has been retired.
+`ci.github_workflows` defaults to `on` (`auto` is a deprecated alias for `on`; Bugbash #6) so
+`.github/workflows/*.yml` run alongside `.kiln/` workflows unless explicitly set to `off`, and
+commits with neither fall back to zero-config multi-root polyglot synthesis (`.kiln/auto.yaml`,
+`ci/load.rs`; AD-3). kiln's own release pipeline runs on the unified engine too:
   - Each successful leg of it has its `artifacts-<key>` artifact (W08-R08) read, and the
     `kiln-<target>` binaries in it are checked and kept for runners to upgrade to (`[updates]`,
-    docs/releases.md), as v1's jobs' tarballs are.
-  - A run of a tag (a `push` of `refs/tags/…` on the engine) counts as v1's `tag` event.
+    docs/releases.md).
+  - A run of a tag (a `push` of `refs/tags/…` on the engine) counts as a tag event.
   - `[updates] in_step`'s build of the server's commit starts the engine's run of it.
-  - The fleet reads the engine's legs, which are `jobs` rows as v1's are, for the run a machine
-    waits on.
+  - The fleet reads the engine's legs, which are `jobs` rows, for the run a machine waits on.
 
 - *Code.*
-  - `crates/kiln-ci/src/wf/` (above).
-  - `crates/kiln/src/ci/load.rs`: the loader, reading through a `Source` trait. The server's
-    source is the repository's mirror and `ci_workflows` (migration `20261017-1200_w02_workflows`);
-    tests use a plain repository.
-  - `ci/workflows.rs`: the routes of W02-R12.
-  - `kiln validate` in `entry.rs`.
-  - `pipeline::from_ir`.
+  - `crates/kiln-ci/src/wf/` (above) and `crates/kiln-ci/src/polyglot/` (AD-3).
+  - `crates/kiln/src/ci/load.rs`: the loader, reading through a `Source` trait, plus zero-config
+    polyglot synthesis (`.kiln/auto.yaml`) and `CowVolumeSpec` → `work::ops::CowBinding` mapping.
+    The server's source is the repository's mirror and `ci_workflows` (migration
+    `20261017-1200_w02_workflows`); tests use a plain repository.
+  - `ci/workflows.rs`: the routes of W02-R12 plus `POST /api/ci/repos/:repo/init` (AD-4).
+  - `kiln validate` and `kiln plan --explain` in `entry.rs` / `ci/cli.rs`.
 - *Tests.*
   - AC01, `crates/kiln-ci/tests/wf_corpus.rs`: 457 files (F-03: GitHub's starter workflows and 25
     repositories), zero errors, and the model round-trips through JSON.
   - AC02, `tests/wf_negative.rs`: 32 codes, each at its exact line and column (F-04).
   - AC03, `tests/wf_props.rs`: the corpus conforms to the schema, and structural errors fail it.
-  - AC04, `crates/kiln/tests/v1_compat.rs`: 30 v1 files, 240 plans, 2,392 planned jobs, all
-    identical, plus S04's 62 jobs.
+  - AC04: originally verified across 30 v1 files (240 plans, 2,392 jobs) before legacy CI v1 and
+    `v1_compat.rs` were retired in AD-1; kiln-dialect parsing of v1 syntax forms stays covered by
+    `kiln-ci` unit tests.
   - AC05: a unit test, and the loader applying an overlay in `ci_load.rs`.
   - AC06: 10⁵ mutations in 9.5 s in release, run with `KILN_CI_MUTATIONS=100000` (CI runs 1,500
     in debug and 20,000 in release). A watchdog fails any case that runs past 30 s and reports its
     input. That watchdog found the needs-cycle check looping forever on a job that needs itself.
   - AC07: a 2,000-line workflow in under 20 ms in release.
-  - AC08, `crates/kiln/tests/ci_load.rs`: real commits under `auto`, `on` and `off`, plus overlays,
-    broken files and the cache.
+  - AC08, `crates/kiln/tests/ci_load.rs`: real commits under `on`, deprecated `auto` alias (running
+    `.github/workflows` alongside `.kiln/`), and `off`, plus overlays, broken files, zero-config
+    polyglot `.kiln/auto.yaml`, and the cache.
   - S01–S05: unit tests. S05's fix is applied to the file and the result read again.
 - *Choices.*
   - YAML goes through yaml-rust2's events, for positions. serde_yaml is a lenient fallback for the
@@ -1231,8 +1269,24 @@ creates runs. The schedule loop moves to `ci/schedule.rs` with a time-zone-aware
     - The dispatch routes: `/api/ci/repos/:repo/workflows/<path>/dispatches`,
       `/api/ci/repos/:repo/dispatches`, and the facade's `/api/v3/…/dispatches` for a trusted
       run's token.
-  - All of it is behind `[ci] enabled`. With it off, a webhook only hints that its repository's
-    poll is due.
+  - `[ci] enabled` defaults to `true` (AD-1, Bugbash #2; kept accepted as a deprecated config key).
+    When explicitly set to `false`, a webhook only hints that its repository's poll is due.
+  - **Done (AD-1 / Bugbash #1, #3, #5):**
+    - `ci::events::on_trigger` and `gitops::manual` return the real `Vec<Run>` rows created so
+      `POST /api/repos/:id/trigger` reports actual engine runs accurately.
+    - `ci::events::named_ref` validates refs (`ref_ok`, `--end-of-options`), checks `store.refs`,
+      and falls back to the local mirror/native repository and `git ls-remote` before the first
+      poll, always returning canonical `refs/heads/*` or `refs/tags/*` ref names.
+    - `gitops::poll_repo` uses two-phase ref persistence: Phase 1 persists all remote refs
+      (`HEAD->` and every branch/tag/PR ref) into SQLite *before* any trigger runs so mid-poll
+      errors or restarts never flood on the next poll. When `known` is empty, a brand-new
+      repository (`last_polled_at.is_none()`) triggers at most its default branch (1 ref max), and
+      a remote URL move (`Store::upsert_repo` clearing `refs` while preserving `last_polled_at`)
+      silently adopts all refs on the new remote with 0 runs triggered.
+    - `kiln_ci::trigger::matcher::matches_manual(w, e, allow_implicit)` allows manual triggers
+      (`workflow_dispatch`, `POST /api/repos/:id/trigger`, UI Run) to run push/PR-only
+      `.github/workflows/*.yml` workflows while still honoring `.kiln/` `on: { manual: false }`
+      and rejecting triggerless workflows.
   - Checked end to end on a local server:
     - push, then matrix legs, needs and outputs;
     - a per-minute schedule firing once a minute;
@@ -1428,9 +1482,13 @@ for GHA semantics; kiln's matrix and data-flow additions on top. Pure code in
 - **W04-R12 `when:`** — an expression evaluated when the leg becomes ready, with the job-level
   contexts plus `matrix`; false completes the leg as `skipped` ("skipped by when"). For
   conditions that depend on runtime facts such as `changed()`.
-- **W04-R13 `platforms:`** — a first-class axis of OCI platforms (`linux/amd64`, `linux/arm64`,
-  `linux/arm/v7`, `darwin/arm64`, `darwin/amd64`, `windows/amd64`, `windows/arm64`,
-  `linux/riscv64`, `linux/ppc64le`, `linux/s390x`). Each leg gets `matrix.platform`, `matrix.os`,
+- **W04-R13 `platforms:`** — a first-class axis of OCI platforms. Kiln CI's first-class 5-target
+  matrix (AD-3) is `linux/amd64`, `linux/arm64`, `darwin/arm64`, `windows/amd64`, and
+  `windows/arm64`; **Intel macOS (`darwin/amd64`, `x86_64-apple-darwin`, `macos/x86_64`) is
+  explicitly unsupported and rejected** (`UnsupportedTarget::IntelMacOs` /
+  `ToolchainError::IntelMacOsUnsupported`). Additional Linux targets (`linux/arm/v7`,
+  `linux/riscv64`, `linux/ppc64le`, `linux/s390x`) may still be routed where a runner or QEMU
+  `binfmt_misc` supports them. Each leg gets `matrix.platform`, `matrix.os`,
   `matrix.arch` and the requirement `os == <os> && arch == <arch>` (W05), because the user
   declared the platform. `emulate: [linux/arm64, …]` (opt-in) also allows runners of another
   architecture with QEMU user emulation registered (binfmt_misc fact) for the listed platforms;
@@ -2322,10 +2380,15 @@ W20.
   - `[ci.scheduler]` (`aging_per_minute`, `default_cost_seconds`) and `[ci.fairness]`
     (`weights`, `quotas`, by repository name) reach the scheduler. A leg's expected cost (R10)
     is its job's median duration over the last two weeks, from W19's rollups.
-  - `crates/kiln/src/ci/dispatch.rs`, the dispatcher, behind `[ci] enabled`:
-    - it uses the hub's slot bookkeeping, so v1 and v2 share runners;
-    - v1 code reads only v1 rows;
-    - legs need `CAP_CI2`;
+  - `crates/kiln/src/ci/dispatch.rs`, the unified CI dispatcher (on by default; AD-1):
+    - legacy CI v1 execution is retired; every CI leg runs on the unified engine with `CAP_CI2`;
+    - `POST /api/runs/:id/retry` delegates to unified `ci::runs_api::rerun_as` (spawned off the
+      request shard stack), emitting live `run` and `job` WS events and returning `409 Conflict`
+      for retired historical legacy v1 runs (Bugbash #10);
+    - cancel reconciliation handles runners replying `Refusal::Unknown` to `ServerMsg::Cancel` /
+      `Stop` by transitioning the leg cleanly to `Cancelled` (Bugbash #8), and cancels orphaned
+      non-terminal SQLite engine runs/legs whose in-memory state is no longer held by the
+      dispatcher while emitting `job` WS updates (Bugbash #11);
     - `/api/ci/legs/:id/routing` and the plan preview's per-leg routing (R20).
   - R17, reruns as attempts of the same run (`github.run_attempt` one more): every job, the
     failed and cancelled ones and the jobs that need them, or one job and its dependents
@@ -3399,16 +3462,16 @@ the store to W07 (actions), W12 (registry blobs), W16 (test reports) and W18 (at
   cancelled (as v1 did), a `kiln/upload@v1` step uploads what the globs match as the run's
   artifact `artifacts`, quietly when nothing matches (`kiln_ci::store::v1_artifacts_step`,
   unit-tested). v1's own jobs keep their tarballs at `GET /api/jobs/:id/artifacts`.
-- *Done, otherwise.* R02 through kiln's store of bytes (CP-T10.1, docs/blobs.md): with `[blobs]
-  store = "s3"` and `[blobs.s3]`, the content-addressed store's objects are kept in any
-  S3-compatible store at `cas/<digest>`, with no local cache, and every other kind of kiln's bytes
-  goes there too. The chunk-level tier built first for R02 (`[ci.store.s3]`: the data directory a
-  cache of a bucket's chunks) gave way to it when CP-T10.1 was merged in. `kiln/cache@v1`'s
-  chunked protocol (R09) moves chunks one by one, which only the local store keeps. With S3 it
-  answers 501, which a leg reports as a warning (the cache is neither restored nor saved), while
-  `actions/cache` works as on GitHub. Its S3 credentials (an `aws` integration, a key pair, or
-  the server's `AWS_*` environment) are what the OIDC issuer's publishing uses
-  (`crates/kiln/src/ci/services/s3.rs`).
+- *Done (AD-2: two-tier sound CAS, tenant-isolated Merkle `manifest-v2`, per-digest stripes & P2P QUIC).*
+  R02 and R09 now operate uniformly across **every** `Blobs` backend (`LocalBlobs`, `[blobs] store = "s3"`, and Mantle) with sound tenant isolation and zero cross-repo probing:
+  - **Two-tier CAS & Merkle `manifest-v2`** (`crates/kiln/src/ci/services/cas.rs`, `chunks.rs`):
+    - `PUT /_kiln/cache/chunks/<sha256>` verifies the chunk's SHA-256, writes it to `cas-chunks/<sha256>` in `Blobs`, and atomically records `(repo_id, digest)` in `ci_cache_chunks` and `(digest, size)` in `cas_chunks`.
+    - `POST /_kiln/cache/entries` verifies both per-repository ownership and exact `chunk_size` via a SQLite join over `(ci_cache_chunks, cas_chunks)` (never adopting cross-repo chunks from global `Blobs::head` alone), derives the domain-separated Merkle manifest digest (`kiln/cas-manifest/v2\n`) server-side, stores the manifest under `cas-manifest/<manifest_digest>` (isolated from raw `cas/<sha256>`), and rejects forged client digests before committing.
+    - Rolling upgrades negotiate `X-Kiln-Cache-Format: manifest-v2` (or JSON `"format": "manifest-v2"`); older runners lacking the capability never receive a `manifest-v2` digest.
+  - **Per-digest GC / upload stripe serialization** (`cas::GUARD`): 64 lockless `turn::Gate` stripes keyed by digest, combined with active-upload refcounts, per-leg chunk leases (`pin_leg_chunks`), and recent `touched_ms` timestamps, ensure `cas::collect` never reclaims an object or deduplicated chunk mid-upload or mid-restore.
+  - **Sub-framed P2P QUIC CAS sharing (`p2p-cas-chunks-v1`, [wire.md](wire.md)):** runners announcing `p2p-cas-chunks-v1` register their verified local FastCDC chunk tier with `reach::node` and fetch chunks directly from LAN peers over `hyper-transport` QUIC (`P2pKind::CasChunk`, sub-framed into `<= 2 MiB` slices with bounded outbound slice/byte budgets, retransmit recovery, and a 3 s per-peer timeout), falling back transparently to server HTTP `Blobs` on miss, timeout, or SHA-256 mismatch (`runner/cache.rs`, `reach/quic.rs`).
+  - **Legacy `kiln/keep@v1` retired (AD-1):** string-directory `kiln/keep@v1` handling has been removed (`kiln_ci::store::cache`, `runner/builtins.rs`, `runner/cache.rs`); workflows use chunked `kiln/cache@v1` / `cache:` or transactional CoW volumes (`work.warm`, W24-R11).
+  - S3 credentials (an `aws` integration, a key pair, or the server's `AWS_*` environment) remain shared with OIDC issuer publishing (`crates/kiln/src/ci/services/s3.rs`).
 - *Done.* R11's `type=gha`, and AC03, end to end on a Docker runner
   (`w08_ac03_buildkit_gha_cache`): a build on a BuildKit builder of the run's own exports its
   layers' cache to kiln's (`mode=max`), and the next run's build, on a fresh builder, takes every
@@ -4442,10 +4505,16 @@ support (G-11, G-18, G-25, G-27, G-28).
   `kiln/runner-ubuntu-24.04` (the commonly used tools of GitHub's Ubuntu image: build essentials,
   git, curl, jq, Node, Python, Go, Rust, Java, Docker CLI, …), a larger `-full` variant, today's
   toolchain images, and example Agentfiles.
-- **W13-R12 Platforms** (G-18): host runners on Linux (x86_64, aarch64), macOS (arm64; kiln
-  doesn't run on Intel Macs) and Windows (x86_64, arm64); Docker on Linux, macOS (Docker Desktop, Colima, Podman) and Windows
-  with Linux containers; Firecracker on Linux with KVM; shards where shards runs, which gives Apple
-  silicon Macs Linux arm64 microVMs; QEMU emulation as a declared fact (W04-R13).
+- **W13-R12 Platforms** (G-18, AD-3): kiln CI supports five first-class targets — `linux/amd64`,
+  `linux/arm64`, `darwin/arm64`, `windows/amd64`, and `windows/arm64` — and **explicitly rejects
+  Intel macOS** (`darwin/amd64`, `x86_64-apple-darwin`, `macos/x86_64`) with
+  `UnsupportedTarget::IntelMacOs` / `ToolchainError::IntelMacOsUnsupported`. Linux targets run
+  inside carried Shards CI microVMs (with Slates virtio-fs overlays / reflink CoW), Firecracker,
+  Docker, k8s, or host; Apple Silicon macOS (`darwin/arm64`) and Windows (`windows/amd64`,
+  `windows/arm64`) run natively on the host with SHA-256-pinned CAS toolchains
+  (`runner/toolchain.rs`, zero distro package managers) and platform-native CoW workspaces (APFS
+  `clonefile`, Windows ReFS `FSCTL_DUPLICATE_EXTENTS_TO_FILE`, safe copy fallback on NTFS). QEMU
+  emulation remains an opt-in declared fact (W04-R13).
 
 **Interfaces.** Gives facts and pools to W05, executors to W06, terminals to W17, the egress
 enforcement points to W18, agent isolation to W20. W29 runs microVM actions on its executors
@@ -5005,18 +5074,45 @@ enforcement points to W18, agent isolation to W20. W29 runs microVM actions on i
   runner, pushed to kiln's registry and listed with its platform; then a `docker` pool of it,
   made as the Pools page makes one (`PUT /api/ci/pools/:name`), pulled from kiln's registry with
   the pool's own token, ran a leg in it (the file the Dockerfile wrote, on the image's Ubuntu).
+- *Done (AD-3: carried Shards CI microVMs & 5-target CAS toolchains).*
+  - **Carried Shards CI microVMs** (`crates/kiln/src/runner/shards_ci.rs`, R06, W29-R30):
+    - On Linux (`linux/amd64`, `linux/arm64`), probes KVM + carried Shards availability
+      (respecting `KILN_SHARDS=lint` via `cfg!(kiln_lint)` and `crate::sandbox::facts_of`),
+      executes CI legs and `runs.using: shards` actions in-process through the runner's held
+      `crate::sandbox::microvm()` (and standalone `kiln shards-ci-call <spec.json>`), mounts
+      Slates CoW workspaces directly over virtio-fs (`WorkspaceMount::SlatesVirtioFs` via
+      `crate::sandbox::served::SlatesVolumes`, falling back to `WorkspaceMount::HostShare` when
+      the local Slates daemon is absent) at GitHub-compatible `/github/{workspace,home,workflow,file_commands,runner_temp}` paths, streams stdout/stderr live with bounded capture, enforces
+      default-deny TCP egress with strict SSRF / loopback / IMDS / private-IP rejection on
+      untrusted egress entries, and manages ephemeral Slates overlays with an RAII guard (landing
+      on exit 0 and propagating any land error, discarding on non-zero/crash/cancel/error).
+    - On Apple Silicon macOS (`darwin/arm64`) and Windows (`windows/amd64`, `windows/arm64`),
+      compiles cleanly with typed `#[cfg]` stubs returning `ShardsCiError::UnsupportedHost`
+      explaining that CI on those platforms runs natively with SHA-256-pinned CAS toolchains.
+  - **5-target SHA-256-pinned CAS toolchains** (`crates/kiln/src/runner/toolchain.rs`, R12):
+    - Resolves, verifies, stages, and activates native toolchains through `kiln_seams::Blobs` CAS
+      across `linux/amd64`, `linux/arm64`, `darwin/arm64`, `windows/amd64`, and `windows/arm64`,
+      explicitly rejecting Intel macOS (`darwin/amd64`, `x86_64-apple-darwin`, `macos/x86_64`)
+      with `ToolchainError::IntelMacOsUnsupported`.
+    - Enforces zero distro-specific host package managers (`apt-get`, `apt`, `pacman`, `dnf`,
+      `yum`, `apk`, `brew`, `choco`, `winget`, `zypper`, `emerge`, `xbps-install`), fail-closed
+      SHA-256 verification before staging into `Blobs` and again after reading back before
+      extraction, path-traversal-safe archive extraction with bounded single-file (2 GiB), total
+      (4 GiB), and entry (50,000) limits into a sibling staging directory, atomic rename only
+      after writing `.kiln-toolchain.sha256`, and deterministic `compute_toolchain_digest`
+      (`kiln/toolchain/v1`) for CoW cache keys.
 - *Left.*
   - Firecracker's own jailer where the runner is root (kiln's jail needs no root, and confines as
     it does but for its cgroups' limits: a leg's VMM joins a cgroup of its own made beforehand, at
     a leg's weight, docs/priority.md).
-  - The `shards` executor (R06) and its pool kind.
+  - The `shards` pool kind (autoscaled warm pools for R09).
   - R11's other parts: checking Agentfiles by shards' own parser (its `agentfile` crate isn't
     one kiln can build against yet), kiln's shipped definitions beyond the runner image, and
     example Agentfiles. The image builder, its build route and the editor's modes are W21-R08's
     (done).
-  - AC02's `shards` and `k8s` parts (W06-AC01 in their legs: a shards microVM, and a pod on the
-    live cluster), AC06 (shards), AC07's Agentfile half (shards), and AC08 (a fresh VM through
-    Add machines, user-assisted). AC01, AC03 to AC05 and AC07's Dockerfile half are done.
+  - AC02's `shards` and `k8s` live-cluster parts, AC06 live-cluster E2E, AC07's Agentfile half,
+    and AC08 (a fresh VM through Add machines, user-assisted). AC01, AC03 to AC05 and AC07's
+    Dockerfile half are done.
 
 ### W14 Code hosting, stacked diffs, review and landing
 
@@ -6399,9 +6495,13 @@ Done since:
   `ci.diffs.dependencies`; `kiln_ci::sbom::changes`). Checked by `w18_r03_dependency_changes`, and
   on a diff's page by `ci/ui/review_ac06.mjs`.
 
+- *Done (AD-3).* Carried Shards CI microVMs (`crates/kiln/src/runner/shards_ci.rs`) enforce
+  default-deny TCP egress with strict SSRF, loopback, link-local IMDS, and private-IP rejection
+  on untrusted egress allowlist entries, isolating untrusted legs and `runs.using: shards` actions
+  on Linux KVM hosts.
+
 Left:
-- attaching to images in other registries;
-- microVM and `k8s` containment (W13), and the host's network namespace (opt-in).
+- `k8s` network-policy containment (W13), and the host's network namespace (opt-in).
 
 ### W19 Insights, audit and notifications
 
@@ -7575,9 +7675,27 @@ are its parts.
   it, its value (once, or per leg where they differ; never a secret's) and the jobs that read it
   with where, each to its leg; and each job's exported environment and the jobs that take it. The
   run's sections are fetched at once.
+- *Done (AD-4 / Bugbash #4, #7, #9).*
+  - **Live WS-reactive run detail** (`ui/src/views/run-detail/ci.tsx`, `index.tsx`, `log-viewer.tsx`):
+    `ciRes`, `graph`, and leg resources subscribe to scoped WebSocket `run` and `job` events
+    (`runResourceOpts`, `legResourceOpts`) and patch `CiRunDetail` and `CiGraph` in place via
+    `applyCiRunEvent` and `applyCiGraphEvent` so Cancel/Rerun controls, conclusions, wait reasons,
+    and leg states update immediately without waiting on polling, with zero `useEffect` and zero
+    popups.
+  - **Direct Run & Initialize CI controls** (`ui/src/views/repos/{index,forms}.tsx`,
+    `ui/src/views/ci/workflows.tsx`, `ui/src/views/ship/{index,pipelines}.tsx`): inline workflow
+    dispatch with explicit non-empty `ref` and typed inputs, inline Initialize CI calling
+    `POST /api/ci/repos/:repo/init` to scaffold `.kiln/ci.yaml` in place, and 1-click registration
+    (with optional Initialize CI) for discovered local repositories.
+  - **Per-project CI provider selection** (`ui/src/views/repos/providers.tsx`): displays and saves
+    per-repository providers replicated across cluster peers for App, PAT, and OAuth-connected
+    repositories alike (no global per-runner gate).
+  - **Explicit `run_draft` propagation** (`ui/src/views/ship/pipelines.tsx`): `pipelineRunAct`
+    sends `run_draft: false` when running a published workflow (preventing silent shadowing by an
+    open draft) and `run_draft: true` (with `draft`) only when running a draft.
 - *Left.* R01's Agentfile lints in the editor: they are shards' own (W13-R06), and the server
   has neither shards' crate nor its command here to ask; an Agentfile is checked where it builds
-  (`shards build`, W13-R11). Blocked on shards.
+  (`shards build`, W13-R11).
 
 ### W22 Conformance, end-to-end and performance testing
 
@@ -8177,6 +8295,44 @@ dispatch, switch and Access (W29-R14, R15, R17), and releases (W29-R21).
   review (approve, request changes, comment) and a merge by each method the host allows; the inbox
   lists the ones asking the person's review. Checked in Chromium, desktop and phone, against the
   mock's GitLab merge requests (`ui/e2e/host-pulls.spec.ts`).
+- *Done (AD-4: `CiProvider` seam, Cluster-Raft-federated `project_ci_config`, GitHub REST `2026-03-10` & `/init`).*
+  - **`kiln-seams::CiProvider` seam & conformance suite** (`crates/kiln-seams/src/ci_provider.rs`,
+    [seams.md](seams.md)): pure async contract plus deterministic bounded `SimCiProvider` and
+    18-case conformance suite (`CIPROVIDER-1` to `CIPROVIDER-18`) covering workflows
+    (list/enable/disable), `workflow_dispatch` (`200 OK` immediate `DispatchedRun`),
+    `repository_dispatch`, runs, jobs (`job_key` + `external_id`), parsed per-step logs with ISO
+    timestamps, cancel & force-cancel, rerun (all/failed/single job + `enable_debug_logging`),
+    bounded streaming artifact download (`CHUNK_MAX`) & delete, caches list/usage/delete, pending
+    deployments & approvals, normalized environments (1-call list, zero N+1), pre-sealed secrets
+    (`SEALED_MAX` = 65,600 B), variables, ETag `304 Not Modified` rate-limit exemption, and typed
+    `Refusal` mapping.
+  - **Per-project Cluster-Raft-federated `project_ci_config`** (migration
+    `20261129-0100_repo_ci_federation.sql`, preserving `SCHEMA_EPOCH = 1`): non-LOCAL SQLite table
+    replicated across Cluster-Raft PeerNode learners storing per-repository `providers`,
+    `workflow_precedence` (`kiln_first | github_first | both`, default `both`), `cache_config`,
+    and strictly validated non-secret, repo-scoped `credential_binding` (rejecting raw tokens or
+    passwords, host/URL SSRF overrides, and cross-user OAuth fields). `GET` and `PUT
+    /api/ci/repos/:repo/providers` read and update it; `available` unlocks GitHub Actions per
+    project for GitHub App installations, per-project repo PAT secrets, server token files, or the
+    authenticated caller's own personal OAuth token (strict per-caller OAuth isolation — never
+    another user's credential — with zero global per-runner gate).
+  - **Full GitHub Actions REST API `2026-03-10` client** (`crates/kiln/src/ci/providers/github_actions.rs`,
+    `seal.rs`): sends `X-GitHub-Api-Version: 2026-03-10`, supports `If-None-Match` `304 Not
+    Modified` conditional reads, same-origin-validated RFC 8288 `Link` cursor pagination,
+    `X-RateLimit-Remaining` / `Retry-After` backoff, streaming `302` redirects stripping
+    `Authorization`/`Cookie` on an HTTPS host allowlist, and SSRF-hardened `.reaching(...)`
+    (`hub.cfg.ci.reach()`) on every outbound call.
+  - **Offline LibSodium `crypto_box_seal`** (`crates/kiln/src/ci/providers/seal.rs`): X25519 +
+    BLAKE2b-192 nonce + HSalsa20 + XSalsa20-Poly1305 with `zeroize` / `Zeroizing` key-material
+    wiping, sealing repository and environment Actions secrets locally before calling
+    `CiProvider::upsert_secret`.
+  - **Zero-config polyglot `/init` & provider routes:** `POST /api/ci/repos/:repo/init`
+    (`workflows.edit` AuthZ; `{ branch?, dry?, force? }`) runs `kiln_ci::polyglot::detect` +
+    `scaffold_yaml`, returns `200 OK` on `dry: true`, refuses silent overwrite of existing
+    `.kiln/ci.yaml` with `409 Conflict` unless `force: true`, and commits via `workflows::edit`
+    (`201 Created`). Also exposes `GET /api/jobs/:id/logs/times` (`logs.read`), `DELETE
+    /api/ci/runs/:id/artifacts/:artifact` (`artifacts.write`), and `POST`/`PUT
+    /api/ci/repos/:repo/workflows/**/enable` and `/disable` (`workflows.edit`).
 - *Left.* AC02 and AC03, which need test repositories on GitHub, GitLab and Bitbucket and their
   credentials (user-assisted).
 
@@ -8192,15 +8348,16 @@ W24 extends W08 (R09's cache tiers, R10's job-result reuse) and W05-R23's prefer
 built on the CI engine alone. Container builds join W24 too, as kiln's operations on Hex instead of
 BuildKit (R29).
 
-**Why.** As of 2026-10-24 (origin/main a34c9139), nothing keeps work between runs:
+**Why.** As of 2026-10-24 (origin/main a34c9139), nothing kept work between runs:
 
-- v1 deletes each job's workspace (`exec.rs`); the engine deletes each leg's
-  (`runner/runtime.rs`); pools discard each executor after one leg (`runner/pool.rs`).
-- v1's `cache:` lists and `toolchain_cache()` have no effect in v1 or in the engine.
-- `kiln run` deletes the other machine's build output at every sync (`reach/sync.rs`,
+- legacy v1 deleted each job's workspace (`exec.rs`); the engine deleted each leg's
+  (`runner/runtime.rs`); pools discarded each executor after one leg (`runner/pool.rs`).
+- v1's `cache:` lists and `toolchain_cache()` had no effect in v1 or in the engine.
+- `kiln run` deleted the other machine's build output at every sync (`reach/sync.rs`,
   `Mirror::commit`).
-- kiln's own `.kiln/` workflows run on v1 (`[ci] kiln_workflows` is off), so W08's reuse and cache
-  tiers don't reach them.
+- kiln's own `.kiln/` workflows ran on v1 (`[ci] kiln_workflows` was off), so W08's reuse and
+  cache tiers didn't reach them. *(Stage 2 AD-1 retired legacy CI v1 and `kiln/keep@v1` and turned
+  unified Kiln CI on by default.)*
 
 The cost: on one runner, 53 separate cargo target directories held 880 GiB, and builds took
 production down on 2026-10-19, 2026-10-21 and 2026-10-22. The evidence, every claim graded from
@@ -8329,10 +8486,13 @@ its sources, is kiln research `01a16c5c4b6e760cb96b99da91863dad`.
   2. checks out in place (`git checkout --force`, so only changed files get new mtimes);
   3. cleans everything but its kept folders, and runs.
 
-  A second leg of the lane gets a copy-on-write clone: reflink on btrfs and XFS, clonefile on APFS,
-  overlayfs elsewhere on Linux. NTFS keeps workspaces in place, without clones. An untrusted leg
-  works on a throwaway clone that never comes back. A workspace whose holder died is reset or
-  dropped. W02-R06's v1 `cache: [dirs]` become `work.warm` folders, as that requirement promised.
+  A second leg of the lane gets a copy-on-write clone: `FICLONE` reflink on Linux (btrfs and XFS),
+  `clonefile` on macOS ARM64 (APFS), and `FSCTL_DUPLICATE_EXTENTS_TO_FILE` on Windows ReFS / Dev
+  Drive (`runner/warm.rs::clone_file_cow`; AD-2). NTFS and other non-CoW filesystems fall back
+  cleanly to safe copies or in-place workspaces. An untrusted leg works on a throwaway clone that
+  never comes back. A workspace whose holder died is reset or dropped. Legacy `kiln/keep@v1`
+  string-directory handling has been retired (AD-1) in favor of chunked `kiln/cache@v1` and
+  transactional CoW volumes (`CowVolumeManager`).
 - **W24-R12 Snapshots.** A trusted warm-up leg on trunk, or a trusted leg's workspace in the
   background, is kept as a snapshot: a Merkle tree, with file modes and mtimes, over objects in
   the content store. Only new objects are uploaded. A runner with no workspace for a lane:
@@ -8540,10 +8700,10 @@ jobs:
         tests: { select: affected, cache: true }
 ```
 
-**Observation and `kiln rustc` (M4: designed, not built).** What R04's second and third sources
-and R09 are to be, on what M4 built: path sets from the tools' own records
-(`kiln_ci::work::pathset`), trust domains and lineage (`work::trust`), signatures (`work::seal`)
-and verification (`work::verify`).
+**Observation and `kiln rustc` (M4 / AD-2: built).** What R04's second and third sources
+and R09 deliver on what M4 built: path sets from the tools' own records
+(`kiln_ci::work::pathset`), trust domains and lineage (`work::trust`, `TrustDomain`), signatures
+(`work::seal`) and verification (`work::verify`).
 
 - **The tracer** observes a unit whose tools keep no record, into the same `Observed` that the
   records give (`Roots` places each path, temporary folders left out, paths outside the workspace
@@ -8601,15 +8761,21 @@ and verification (`work::verify`).
      rustc remaps paths and keys on the linker, and R23's sampling checks bins and tests most: a
      linker that still differs marks its units nondeterministic, their lineage quarantined.
   6. Remote mode (R26) ships the toolchain as a tree in the content store.
-  - **Built** (`kiln_ci::work::rustc`, `runner/rustc.rs`): the kiln binary as cargo's
-    `RUSTC_WRAPPER`, its entries in `$KILN_RUSTC_CACHE` (not yet the runner's cache service, R08,
-    nor signed). A miss runs rustc with `--remap-path-prefix` for the workspace, `$CARGO_HOME` and
-    the target folder, so its outputs are the same from any checkout or target; `env-dep` values
-    are keyed remapped; a build script's probes run rustc directly. On kiln's own lib tests from an
-    empty target folder (`CARGO_INCREMENTAL=0`), the second build hits all 468 units, kiln's lib
-    test binary among them, byte for byte the first's, and a change in `crates/kiln` misses only
-    that binary. turso_core's build script writes its build time (`BUILT_TIME_SQLITE`), which is
-    an input: its units hit only with `SOURCE_DATE_EPOCH` set.
+  - **Built** (`kiln_ci::work::rustc`, `crates/kiln/src/runner/rustc.rs`; AD-2): the kiln binary
+    as cargo's `RUSTC_WRAPPER`, backed by a bounded content-addressed local CAS
+    (`$KILN_RUSTC_CACHE`, defaulting to `~/.cache/kiln/rustc`, capped by `KILN_RUSTC_CACHE_MAX`,
+    default 16 GiB). Compiled outputs are deduplicated by SHA-256 under
+    `blobs/<2>/<2>/<sha256>`, restored via native CoW reflink (`clone_file_cow`) with safe copy
+    fallback, SHA-256-verified on read, written atomically (temp+rename with a 600 s
+    `BLOB_GC_GRACE` window against concurrent sweeps), and evicted by value-density
+    (`saved_ms / bytes`) when over quota; `$KILN_RUSTC_LOG` records one line per invocation. A
+    miss runs rustc with `--remap-path-prefix` for the workspace, `$CARGO_HOME` and the target
+    folder, so its outputs are the same from any checkout or target; `env-dep` values are keyed
+    remapped; a build script's probes run rustc directly. On kiln's own lib tests from an empty
+    target folder (`CARGO_INCREMENTAL=0`), the second build hits all 468 units, kiln's lib test
+    binary among them, byte for byte the first's, and a change in `crates/kiln` misses only that
+    binary. turso_core's build script writes its build time (`BUILT_TIME_SQLITE`), which is an
+    input: its units hit only with `SOURCE_DATE_EPOCH` set.
 
 **Interfaces.**
 
@@ -8675,10 +8841,10 @@ and verification (`work::verify`).
   records say; and each scope's change shows in the effective policy. *Property test and end-to-end
   test.*
 
-**Progress.** Specified (2026-10-24). M0 built (2026-10-25), awaiting review: R24's sync keeps the
-remote's build output (`reach/sync.rs`), R11's v1 `cache:` folders are kept per repository and job
-(`kiln/keep@v1`), the baseline and the `.kiln/` plan below. The milestones, each a goal with a kiln
-plan:
+**Progress.** Specified (2026-10-24); M0–M5 and Stage 2 (AD-2 / AD-3) built. M0 kept remote build
+output in `reach/sync.rs` (R24) and planned `.kiln/` workflows on the engine (legacy `kiln/keep@v1`
+and CI v1 have since been retired in AD-1, replaced by chunked `kiln/cache@v1` and transactional
+CoW volumes). The milestones, each a goal with a kiln plan:
 
 | Milestone | What it delivers | Requirements |
 |---|---|---|
@@ -8937,6 +9103,67 @@ R14, R26, on main's one path, R30):
   only, never overwritten (the same outputs again reproduce the entry; others are refused and have
   it judged again, R23), and answered while every blob they name is held. `Execute` answers
   `UNIMPLEMENTED`; people's and agents' own tokens (person scopes) aren't taken yet.
+
+**Stage 2 sound caching, transactional CoW, 2 % audit & polyglot DAG (AD-2 & AD-3).** Built:
+
+- *`TrustDomain`-scoped memoization, fail-closed `Seal` & event-driven `Flights`*
+  (`kiln_ci::work::{eclass,memo,key,flight}`, `ci/services/memo.rs`, `ci/work.rs`; R03, R04, R21,
+  R22, R30):
+  - Scoped `TrustDomain` labels (`trusted:<branch>`, `pr:<num>`, `trusted`, `untrusted`) isolate
+    reads and writes per repository and trust boundary, enforced server-side from `runs.trust`
+    (never from client requests); `VfsTrace` (`strong_vfs`, `strong_reads`) normalizes paths across
+    OSes and eliminates `.gitignore` blindspots; `EGraph::early_cutoff` propagates output-digest
+    early cutoff across congruent units.
+  - Every ledger lookup and write opens `work::Seal` (`open_seal`, verifying runner identity
+    signatures and countersigning with the server's ECDSA P-256 attestation key) and fails closed
+    with `500` if the attestation signer is unavailable.
+  - `Flights` deduplicates concurrent identical steps per `TrustDomain` (`ask_scoped`,
+    `end_and_wake`) using weak-referenced per-key `rt::Changed` signals that wake waiters in
+    microseconds and prune automatically on drop.
+- *2 % stochastic background audit & automatic e-class quarantine* (`kiln_ci::work::verify`,
+  `runner/runtime/memo.rs`, `ci/services/memo.rs`; R23):
+  - `verify::DEFAULT_AUDIT_RATE` defaults to `20_000` ppm (2 % of cache hits), configurable via
+    `AuditConfig` and per-unit `verify:`.
+  - When a hit is selected for audit, the runner synchronously takes an O(1) same-volume CoW
+    snapshot of the workspace into `<work_dir>/_audit/<id>/ws` before replay returns, spawns a
+    bounded background re-execution raced against leg cancellation/kill with process-group
+    termination and unconditional RAII `_audit/<id>` cleanup, posts the re-executed outputs to
+    `POST /_kiln/work/v1/audit`, and splits the e-class / quarantines its lineage monotonically
+    (`QuarantineState`, `EGraph::apply_verdict`) on mismatch.
+- *Cross-OS CoW cloning & `CowVolumeManager`* (`kiln_ci::work::cow`, `kiln_ci::work::ops`,
+  `runner/warm.rs`; R11, R15, R29):
+  - `clone_file_cow` implements native per-file CoW across all three OS families: macOS ARM64 APFS
+    `clonefile` (`CLONE_NOFOLLOW`), Linux btrfs/XFS `FICLONE` (`rustix::fs::ioctl_ficlone`), and
+    Windows ReFS / Dev Drive `FSCTL_DUPLICATE_EXTENTS_TO_FILE` (querying cluster size, mirroring
+    sparse and integrity-stream flags, looping in `< 4 GiB` cluster-aligned chunks, preserving mode
+    and mtime), falling back safely to copy on NTFS/non-CoW volumes.
+  - `CowVolumeManager` drives the pure `CowStore` lifecycle (`Fork -> Verify -> AtomicPromote |
+    Discard`) with `CowPromotionPolicy::CasLww` (atomic whole-snapshot swap, zero torn mixes) and
+    commutative `AppendUnion` (with conflict refusal). Mid-run crashes, non-zero exits, untrusted
+    runs, or verification failures discard the private `tx/` tree and leave committed `live/`
+    untouched; monotonic generations persist across restarts in `state.json` and orphan recovery
+    never deletes live `tx/` legs. `work::ops` (`Sharing::{CowLww, CowUnion}`,
+    `MountKind::CowCache`, `Exec::cow_bindings`) stays in schema lockstep with
+    [work-ops.schema.json](work-ops.schema.json).
+- *Multi-root polyglot detection, package-level lockfile slicing & `kiln plan --explain`*
+  (`crates/kiln-ci/src/polyglot/**`, `kiln_ci::work::graph`, `ci/load.rs`, `ci/cli.rs`; R16, R17,
+  AD-3):
+  - Pure deterministic `polyglot/**` scans a bounded-depth (default 8), `.gitignore`-filtered
+    `Snapshot` across 9 ecosystems simultaneously (Rust, JS/TS npm/pnpm/yarn/bun, Python
+    uv/poetry/pdm/pip, Go, JVM Gradle/Maven, C/C++/Zig CMake/Meson/Zig, .NET, Swift/Xcode,
+    Dockerfiles) plus version managers (`.mise.toml`, `flake.nix`, `.tool-versions`,
+    `rust-toolchain.toml`, `.nvmrc`/`.node-version`, `.python-version`), emitting a 5-target
+    matrix (`darwin/amd64` rejected), zero distro package managers, per-subproject `CowVolumeSpec`s,
+    and isolated affected input globs. Commits with neither `.kiln/` nor `.github/workflows/`
+    synthesize `.kiln/auto.yaml` automatically in `ci/load.rs`.
+  - `kiln_ci::work::graph` adds nested multi-root workspace discovery, cross-ecosystem root
+    isolation, and sound package-level lockfile diff slicing (`affected_sliced`, `affected_all`)
+    for `Cargo.lock`, `pnpm-lock.yaml`, `package-lock.json`, and `uv.lock` (falling back safely on
+    malformed entries or unattributed top-level lockfile metadata changes).
+  - `kiln plan [--path DIR] [--target T] [--changed P] [--explain] [--json] [--yaml]` inspects a
+    local repository offline and outputs detected roots, 5-target matrix (and rejected unsupported
+    targets), affected subprojects and packages (`why_changed`), cache keys, toolchain digests,
+    mapped `CowBinding` digests, and runner/runtime matching.
 
 ### W26 Review in Ship: changes as Ship items, each owning its review
 
@@ -11984,7 +12211,10 @@ is kiln research `01a1947b2b0270fa9d1e32d07aebaa7e` (44 findings, 37 sources) an
   - Unsaved edits are simply dropped. The row goes back to what's published, or goes, for a new
     pipeline.
 - **W29-R14 Run, by hand.** `POST /api/ship/pipelines { verb: "run", repo, path, ref | sha, event?,
-  inputs?, jobs? }`. It goes to `ci.runs.trigger`, which gains `sha`, `event` and `jobs`.
+  inputs?, jobs?, run_draft?, draft? }`. It goes to `ci.runs.trigger`, which gains `sha`, `event`
+  and `jobs`. Explicit `run_draft: false` (or boolean `draft: false`; Bugbash #9) always runs the
+  published workflow without being shadowed by an open draft, while `run_draft: true` (with string
+  `draft?: id` when targeting an update/lock draft) runs the draft.
   - **A published workflow** runs as GitHub's `workflow_dispatch`, or kiln's `manual` (W03-R11):
     - it needs that trigger, and Run is dimmed, saying so, without it;
     - its typed inputs are asked for under the strip, in place;
@@ -12028,7 +12258,10 @@ is kiln research `01a1947b2b0270fa9d1e32d07aebaa7e` (44 findings, 37 sources) an
   3. **kiln's own `.kiln/` workflows**, after W24 M0's side-by-side replay of main's commits agrees
      with v1.
 
-  Each stage is a KilnCD deploy or a reviewed change, held healthy by its guard.
+  Each stage is a KilnCD deploy or a reviewed change, held healthy by its guard. *(Stage 2 AD-1
+  completed the cutover: `[ci] enabled` and `[ci] kiln_workflows` now default to `true`,
+  `ci.github_workflows` defaults to `on` with `auto` as a deprecated alias for `on`, and legacy CI
+  v1 has been retired.)*
   - **Machines:**
     - A leg that asks for no executor runs as `host` (bare metal), on a runner whose headroom keeps
       what else runs there safe (docs/headroom.md).
@@ -12486,10 +12719,13 @@ endpoint, for a repository kiln hosts and for one on GitHub:
   GitHub-exact) on a shards microVM, on runners with `executors has shards`. Its `image` is
   `docker://` an OCI image, or its `agentfile` names an Agentfile in the action's repository
   (W13's image builder reads both).
-  - Until Hex's shards executor is there (CP-T7.2), a plan refuses with "no machine runs shards
-    microVMs yet" (`KCI4034`): the row's Can't run.
-    - As built: a Shards action's leg asks for `executors has shards`. While no runner has it,
-      the leg fails as it's queued with `KCI4034`, and a runner refuses one the same way.
+  - *As built (AD-3):* carried Shards CI microVMs (`crates/kiln/src/runner/shards_ci.rs`) execute
+    `runs.using: shards` actions on Linux (`amd64`/`arm64`) runners with KVM and carried Shards,
+    mounting Slates CoW workspaces over virtio-fs (`SlatesVirtioFs` or `HostShare` fallback) and
+    enforcing default-deny TCP egress with strict SSRF / loopback / IMDS / private-IP rejection.
+    A leg using a Shards action still requires `executors has shards`, failing with `KCI4034`
+    when no connected runner announces `shards` (and returning `ShardsCiError::UnsupportedHost` on
+    macOS/Windows hosts).
   - Docker actions stay refused on shards legs (KCI4030, W07-R06).
   - The editor warns with `KCI5003`, as for W29-R29's.
   - kiln's addition.
@@ -12926,31 +13162,38 @@ Its step 8, locks (R23 to R26), is built, and so is its step 9, code workflows (
   plans in 1.1 ms at p50 and 4.8 ms at p99 (1,800 calls over the nine, on a busy 32-core Linux
   runner).
 
-Its step 10, microVM actions, is built (R29; R30's Shards actions refused with `KCI4034` until
-Hex's executor is there):
+Its step 10, microVM actions, is built (R29 Firecracker actions, and R30 carried Shards CI
+microVMs via `crates/kiln/src/runner/shards_ci.rs` on Linux with KVM; legs needing `shards`
+still fail with `KCI4034` where no runner announces `executors has shards`):
 - A Firecracker action's call is a microVM of its own from its image, with its resources. The
   step's workspace and runner temp go in as disks and come back in place, and its one way out is
   an egress proxy of the hosts it names (`w29_r29_a_firecracker_action_reaches_only_its_declared_egress`,
   on a KVM runner with Firecracker 1.17 and its 6.1 CI kernel).
-- A leg that uses one routes to a runner with the `firecracker` executor, and fails as it's queued
-  with `KCI4033` where no runner has it.
+- A leg that uses a Firecracker action routes to a runner with the `firecracker` executor, and
+  fails as it's queued with `KCI4033` where no runner has it.
+- Stage 2 updates shipped on top of W29: default-on unified CI (`[ci] enabled = true`,
+  `kiln_workflows = true`, legacy CI v1 retired; AD-1), explicit `run_draft: boolean` on
+  `POST /api/ship/pipelines { verb: "run" }` (Bugbash #9) so running a published workflow is never
+  shadowed by an open draft, inline Initialize CI (`POST /api/ci/repos/:repo/init`; Bugbash #4,
+  AD-4), and carried Shards CI microVMs (`runner/shards_ci.rs`; AD-3).
 
-R28, every other language, follows as plan 01a174b2's steps 2 to 4. Next are the engine on in
-production (the plan's step 2, on Ada's word) and landing (its step 11).
+R28, every other language, follows as plan 01a174b2's steps 2 to 4.
 
 ## 4. API, events, CLI and MCP reference
 
 All routes come from the one route table (W10-R05, W20-R01) and follow access.md's conventions:
 cursor pagination (`?cursor=&limit=`), `Idempotency-Key` on POSTs that start things, ETags on reads,
-errors as `{ error, code, details? }`. Today's routes (`/api/runs`, `/api/jobs/...`,
-`/api/repos/:id/trigger`) keep working; v1 views read the same tables.
+errors as `{ error, code, details? }`. Existing routes (`/api/runs`, `/api/runs/:id/retry`
+delegating to unified `ci::runs_api::rerun_as`, `/api/jobs/...`, `/api/repos/:id/trigger`
+returning `Vec<Run>`) run exclusively on the unified CI engine (legacy CI v1 retired, AD-1).
 
 ### 4.1 Routes
 
 | Method | Path | Op name | Capability | WS |
 | --- | --- | --- | --- | --- |
 | GET | `/api/ci/repos/:repo/workflows?ref=` | `ci.workflows.list` | runs.read | W02 |
-| POST | `/_kiln/work/v1/lookup`, `/_kiln/work/v1/record`, `/_kiln/work/v1/pathsets` | (leg and runner tokens) | work scopes | W24 |
+| POST | `/api/ci/repos/:repo/init` | (polyglot scaffold: `{ branch?, dry?, force? }`; `200` dry, `409` if exists without `force`, `201` committed) | workflows.edit | W02, W23, AD-4 |
+| POST | `/_kiln/work/v1/{lookup,wait,renew,release,record,audit,pathsets}`, `/_kiln/work/v1/ops/{lookup,record}`, `/_kiln/work/v1/tests/{select,record}` | (leg and runner tokens) | work scopes | W24, AD-2 |
 | POST, PUT, GET | `/_kiln/work/v1/missing`, `/_kiln/work/v1/blobs/:sha256`, `/_kiln/work/v1/trees/:sha256` | (leg and runner tokens) | work scopes | W24 |
 | GET | `/api/ci/work/why?unit=` | `ci.work.why` | runs.read | W24 |
 | GET | `/api/ci/work/status?runner=` | `ci.work.status` | runs.read | W24 |
@@ -12992,6 +13235,7 @@ errors as `{ error, code, details? }`. Today's routes (`/api/runs`, `/api/jobs/.
 | POST | `/api/ci/legs/:id/exec` | `ci.legs.exec` (command → output; for agents) | runs.debug | W17, W20 |
 | POST | `/api/ci/legs/:id/{keep,release,rerun-step}` | `ci.legs.keep`, `.release`, `.rerun_step` | runs.debug | W17 |
 | GET | `/api/ci/runs/:id/artifacts/:artifact/download` (built) | `ci.runs.artifact` (as an operation, where to download it: a URL signed for a minute, or kiln's for another provider's run) | artifacts.read | W08, W23 |
+| DELETE | `/api/ci/runs/:id/artifacts/:artifact` | (delete artifact on kiln or external provider) | artifacts.write | W08, W23, AD-4 |
 | GET/DELETE | `/api/ci/repos/:repo/caches[/:id]` | `ci.caches.list`, `.delete` | runs.read, caches.write | W08 |
 | GET/PUT/DELETE | `/api/ci/secrets?scope=` · `/:name` | `ci.secrets.list`, `.set`, `.delete` (values write-only) | secrets.manage | W09 |
 | GET/PUT/DELETE | `/api/ci/variables?scope=` · `/:name` | `ci.variables.*` | variables.manage | W09 |
@@ -13044,7 +13288,7 @@ errors as `{ error, code, details? }`. Today's routes (`/api/runs`, `/api/jobs/.
 | GET · POST | `/api/incidents?state=&attachment=` · `/:id` · `/:id/report` (built) | `incidents.list`, `.get`, `.report` | runs.read · its agent, or who may attach there | W20 |
 | POST · GET | `/api/ci/runs/:id/bisect` · `/api/ci/runs/:id/bisects[/:bisect]` (built) | `ci.runs.bisect` (`{ job?, good?, bad? }`: the job run on the commits between, halving them), `ci.runs.bisects` | runs.debug (bisecting is diagnosing) · runs.read | W20 |
 | POST · GET · POST · POST | `/api/experiments` · `/:id` · `/:id/{decide,cancel}` · `/suggest` (built) | `experiments.start`, `.list`, `.get`, `.decide`, `.cancel`, `.suggest` | experiments.run · runs.read (reading) | W20 |
-| GET · PUT | `/api/ci/repos/:repo/providers` | `ci.providers.get`, `.set` (`{ providers }`: what its CI runs on) | runs.read · settings.manage | W23 |
+| GET · PUT | `/api/ci/repos/:repo/providers` | `ci.providers.get`, `.set` (`{ providers, workflow_precedence?, cache_config?, credential_binding? }`: per-project Cluster-Raft CI config) | runs.read · settings.manage | W23, AD-4 |
 | POST | `/api/ci/repos/:repo/providers/sync` | `ci.providers.sync` (other providers' runs, looked at now) | runs.read | W23 |
 | GET | `/api/ci/repos/:repo/providers/workflows` | `ci.providers.workflows` (each provider's CI files, checked) | runs.read | W23 |
 | GET | `/api/ci/repos/:repo/commits/:sha/checks` | `ci.providers.checks` (every provider's runs of a commit) | runs.read | W23 |
@@ -13058,12 +13302,12 @@ errors as `{ error, code, details? }`. Today's routes (`/api/runs`, `/api/jobs/.
 | GET · POST · DELETE | `/api/me/passkeys` · `/api/me/passkeys/options` · `/api/me/passkeys/:id` | one's own passkeys: listed, made, removed | signed in, as oneself | W10 |
 | GET · PUT | `/api/me/password` | a person's own password (`{ password, current }`; empty removes it) | signed in, as oneself | W10 |
 | GET | `/api/ship/pipelines?q=&repo=` · `/api/ship/pipelines/:owner/:name?path=&ref=` | `ship.pipelines.list`, `.get` | runs.read | W29 |
-| POST | `/api/ship/pipelines` (`{ repo, path, verb, … }`) | `ship.pipelines.act` (each verb as its operation, as the caller) | the verb's operation's | W29 |
+| POST | `/api/ship/pipelines` (`{ repo, path, verb, run_draft?, … }`) | `ship.pipelines.act` (each verb as its operation, as the caller; `run` takes explicit `run_draft`) | the verb's operation's | W29, AD-4 |
 | GET | `/api/ci/actions/:owner/:repo?path=` | `ci.actions.get` (versions, access, consumers) | runs.read | W29 |
 | POST | `/api/ci/repos/:repo/releases` | `ci.releases.tag` (`{ sha, tag, major? }`) | diffs.land | W29 |
 | POST · GET | `/api/ci/repos/:repo/locks` · `/api/ci/repos/:repo/locks/verify?sha=` | `ci.locks.update`, `ci.locks.verify` | workflows.edit · runs.read | W29 |
 | POST | `/api/ci/repos/:repo/locks/accept` | `ci.locks.accept` (`{ draft, head, evidence_sha256 }`) | a person, with workflows.edit, diffs.submit and diffs.review | W29 |
-| POST | `/api/ci/repos/:repo/workflows/:path/disable` · `/enable` | `ci.workflows.disable`, `.enable` (`{ why? }`) | workflows.edit | W29 |
+| POST · PUT | `/api/ci/repos/:repo/workflows/:path/disable` · `/enable` | `ci.workflows.disable`, `.enable` (`{ why? }`) | workflows.edit | W29, AD-4 |
 | GET | `/api/ci/sdk/kiln.d.ts` | the TypeScript SDK's types | signed in | W29 |
 
 GitHub-compatible runtime services (W08, W10), the facade (W14) and the registry (W12) are listed
@@ -13102,6 +13346,7 @@ kiln repo provider <repo> [provider…]
 kiln verify <deploy|artifact|commit|change> <id>   kiln verify export|vsa …   kiln verify --offline FILE --root PEM
 kiln work why <run|leg|step>            kiln work status|warm|verify|gc|reap   kiln rerun <run> --cold
 kiln gocacheprog                        kiln rustc   (W24: the runner's cache helpers)
+kiln plan [--path DIR] [--target T] [--changed P] [--explain] [--json] [--yaml]
 ```
 
 ### 4.4 MCP names
@@ -13502,7 +13747,7 @@ in `.github/workflows`. Each key's semantics are in the requirement cited.
 | job | `work: { memo, warm, hermetic, verify }` (O); `reuse:` is sugar for `work.memo` | W24 |
 | step | `memo: check \| { outputs, inputs, env, secrets: hmac }` (O) | W24 |
 | step | `tests: { select: affected \| all, cache }` (O) | W24 |
-| job | `cache: [{ key, restore-keys, paths, scope, policy, local }]`; v1 list of directories | W08-R09, W02-R06 |
+| job | `cache: [{ key, restore-keys, paths, scope, policy, local }]` (`kiln/keep@v1` string-dir form retired, AD-1; use `work.warm` for warm/CoW directories) | W08-R09, W02-R06 |
 | job, step | `integrations: [names]`, `registries: [names]` (O) | W11-R03, W12-R03 |
 | job | `network: { egress }` (O) | W18-R08 |
 | job | `debug: { keep-on-failure }` (O) | W17-R02 |
@@ -13524,9 +13769,10 @@ in `.github/workflows`. Each key's semantics are in the requirement cited.
 
 Policy files read from trunk: `.kiln/review.yaml`, `owners.yaml`, `environments.yaml`,
 `agents.yaml`, `quarantine.yaml`, `routing.yaml`, `notify.yaml`, `deploy.yaml` (CD) and
-`config.yaml` (repository CI settings: `github_workflows`, `github_api`,
-`default_token_permissions`, actions policy, untrusted policy; W29's `share`, `updates`,
-`require_lock`, `moved_tags` and `kiln_workflows`). `.kiln/lock` is machine-written (W29-R24).
+`config.yaml` (repository CI settings: `github_workflows` defaulting to `on` with `auto` as a
+deprecated alias for `on`, `github_api`, `default_token_permissions`, actions policy, untrusted
+policy; W29's `share`, `updates`, `require_lock`, `moved_tags`, and deprecated `kiln_workflows`).
+`.kiln/lock` is machine-written (W29-R24).
 
 A kiln-dialect workflow that uses most of the above:
 
