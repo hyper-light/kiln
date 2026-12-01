@@ -92,6 +92,38 @@ pub fn manifest_digest(chunks: &[(String, u64)]) -> String {
     hex::encode(h.finalize())
 }
 
+/// Concurrent-GC write barrier: tracks manifests and chunks committed while one or more
+/// [`collect_on`] runs are active, so a commit that completes and drops its [`UploadingSet`]
+/// after `collect_on` snapshotted `cas_index`/`cas-manifest/` cannot have its newly-referenced
+/// manifest or chunks swept by that in-flight collection.
+#[derive(Default)]
+struct CollectBarrier {
+    active: usize,
+    committed_manifests: HashSet<String>,
+    committed_chunks: HashSet<String>,
+}
+
+struct CollectGuard;
+
+impl CollectGuard {
+    fn enter() -> Self {
+        let mut b = GUARD.collect_barrier.lock();
+        b.active = b.active.saturating_add(1);
+        Self
+    }
+}
+
+impl Drop for CollectGuard {
+    fn drop(&mut self) {
+        let mut b = GUARD.collect_barrier.lock();
+        b.active = b.active.saturating_sub(1);
+        if b.active == 0 {
+            b.committed_manifests.clear();
+            b.committed_chunks.clear();
+        }
+    }
+}
+
 /// What taking an object in and letting one go are serialized by, a digest at a time: a collection
 /// never lets go of an object a put has just found, nor one whose upload is under way. Each stripe a gate,
 /// one at a time in the order they came, with no lock (`crate::turn`; goal 5, plan 01a1a59c2aae, its top
@@ -105,6 +137,8 @@ struct Guard {
     /// Recent touch timestamps (`unix_ms`) for chunks seen by `put_chunk`/`missing`/`commit`/`lookup`
     /// so deduplicated chunks with stale blob `modified_ms` are never swept mid-upload or mid-restore.
     touched_ms: Mutex<HashMap<String, i64>>,
+    /// Concurrent-GC write barrier for commits finishing while a collection pass is active.
+    collect_barrier: Mutex<CollectBarrier>,
 }
 
 static GUARD: LazyLock<Guard> = LazyLock::new(|| Guard {
@@ -112,6 +146,7 @@ static GUARD: LazyLock<Guard> = LazyLock::new(|| Guard {
     uploading: Mutex::default(),
     pinned_by_leg: Mutex::default(),
     touched_ms: Mutex::default(),
+    collect_barrier: Mutex::default(),
 });
 
 /// Pin `digests` on behalf of active leg `leg_id` until [`release_leg_chunks`] is called.
@@ -160,6 +195,26 @@ fn is_uploading(digest: &str) -> bool {
 fn is_pinned_by_leg(digest: &str, now_s: i64) -> bool {
     let map = GUARD.pinned_by_leg.lock();
     map.values().any(|(exp, set)| *exp > now_s && set.contains(digest))
+}
+
+/// Records `manifest` and its `chunks` in the concurrent-GC write barrier if any [`collect_on`]
+/// pass is currently active. Must be called BEFORE dropping the commit's [`UploadingSet`] pin.
+pub(crate) fn note_committed_manifest(manifest: &str, chunks: &[String]) {
+    let mut b = GUARD.collect_barrier.lock();
+    if b.active > 0 {
+        b.committed_manifests.insert(manifest.to_owned());
+        for d in chunks {
+            b.committed_chunks.insert(d.clone());
+        }
+    }
+}
+
+fn is_manifest_committed_during_collect(digest: &str) -> bool {
+    GUARD.collect_barrier.lock().committed_manifests.contains(digest)
+}
+
+fn is_chunk_committed_during_collect(digest: &str) -> bool {
+    GUARD.collect_barrier.lock().committed_chunks.contains(digest)
 }
 
 fn stripe(digest: &str) -> &'static crate::turn::Gate {
@@ -685,6 +740,15 @@ pub async fn put_manifest_on(store: &crate::store::Store, blobs: &dyn Blobs, chu
     let _uploading = Uploading::start(&digest);
     blobs.put(&manifest_key(&digest), payload, Put::default()).await.map_err(refused)?;
     record_on(store, &digest, size, now_s).await?;
+    {
+        let mut b = GUARD.collect_barrier.lock();
+        if b.active > 0 {
+            b.committed_manifests.insert(digest.clone());
+            for (d, _) in &manifest.chunks {
+                b.committed_chunks.insert(d.clone());
+            }
+        }
+    }
     tracing::debug!(target: "kiln.blobs", event = "put", manifest = %digest, size, "kept manifest-v2");
     Ok(Object { digest, size })
 }
@@ -808,6 +872,7 @@ async fn list_all(blobs: &dyn Blobs, prefix: &str) -> anyhow::Result<Vec<kiln_se
 
 /// Deterministic, multi-backend GC over `store` and `blobs` at `(now_s, now_ms)` with `grace`.
 pub async fn collect_on(store: &crate::store::Store, blobs: &dyn Blobs, now_s: i64, now_ms: i64, grace: Duration) -> anyhow::Result<Collected> {
+    let _collect_guard = CollectGuard::enter();
     let cutoff = now_s.saturating_sub(i64::try_from(grace.as_secs()).unwrap_or(3600));
     let cutoff_ms = now_ms.saturating_sub(i64::try_from(grace.as_millis()).unwrap_or(3_600_000));
     let candidates: Vec<String> = store
@@ -820,7 +885,7 @@ pub async fn collect_on(store: &crate::store::Store, blobs: &dyn Blobs, now_s: i
     let mut out = Collected::default();
     for digest in candidates {
         let _held = stripe(&digest).turn().await;
-        if is_uploading(&digest) {
+        if is_uploading(&digest) || is_manifest_committed_during_collect(&digest) {
             continue;
         }
         let d = digest.clone();
@@ -882,10 +947,10 @@ pub async fn collect_on(store: &crate::store::Store, blobs: &dyn Blobs, now_s: i
     let manifests = list_all(blobs, "cas-manifest/").await?;
     for listed in manifests {
         let Some(digest) = listed.key.strip_prefix("cas-manifest/") else { continue };
-        let live = indexed.contains(digest) || is_uploading(digest) || listed.modified_ms >= cutoff_ms;
+        let live = indexed.contains(digest) || is_uploading(digest) || is_manifest_committed_during_collect(digest) || listed.modified_ms >= cutoff_ms;
         if !live {
             let _held = stripe(digest).turn().await;
-            if is_uploading(digest) {
+            if is_uploading(digest) || is_manifest_committed_during_collect(digest) {
                 continue;
             }
             match blobs.delete(&listed.key).await {
@@ -917,7 +982,7 @@ pub async fn collect_on(store: &crate::store::Store, blobs: &dyn Blobs, now_s: i
             continue;
         }
         let _held = stripe(digest).turn().await;
-        if is_uploading(digest) || is_pinned_by_leg(digest, now_s) {
+        if is_uploading(digest) || is_pinned_by_leg(digest, now_s) || is_chunk_committed_during_collect(digest) {
             continue;
         }
         if GUARD.touched_ms.lock().get(digest).copied().is_some_and(|t| t >= cutoff_ms) {

@@ -509,7 +509,11 @@ async fn commit_core(be: &Backend<'_>, claims: &Claims, headers: &HeaderMap, sco
         let mut seen = HashSet::new();
         c.object.chunks.iter().filter(|(d, _)| seen.insert(d.clone())).map(|(d, _)| d.clone()).collect()
     };
-    let _uploading_pin = cas::pin_uploading_chunks(&unique_digests, crate::util::now_ms());
+    let mut pin_digests = unique_digests.clone();
+    if manifest_v2 {
+        pin_digests.push(cas::manifest_digest(&c.object.chunks));
+    }
+    let _uploading_pin = cas::pin_uploading_chunks(&pin_digests, crate::util::now_ms());
 
     let repo_id = claims.repo.clone();
     let check_digests = unique_digests.clone();
@@ -636,6 +640,9 @@ async fn commit_core(be: &Backend<'_>, claims: &Claims, headers: &HeaderMap, sco
     let Some(id) = made else {
         return Ok(Err((StatusCode::CONFLICT, format!("Cache already exists. Key: {}, Version: {}", c.key, c.version))));
     };
+    // Mark committed manifest + constituent chunks in the concurrent-GC write barrier BEFORE
+    // `_uploading_pin` drops, closing any TOCTOU window with an active `cas::collect_on` pass.
+    cas::note_committed_manifest(&digest, &unique_digests);
     Ok(Ok(Committed { id, digest, format }))
 }
 
