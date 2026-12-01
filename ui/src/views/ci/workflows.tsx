@@ -439,14 +439,14 @@ function WorkflowFile({ repo, path, gitRef }: { repo: string; path: string; gitR
       setRunNote(null);
       const inputs = Object.fromEntries(Object.entries(runInputs).filter(([, v]) => v !== ""));
       const dispatchRef = resolveDispatchRef(runRef, undefined, file.ref);
-      const res = (await ci.dispatch(repo, {
+      const res = await ci.dispatch(repo, {
         workflow: path,
         ref: dispatchRef,
         ...(Object.keys(inputs).length ? { inputs } : {}),
-      })) as { id?: string; run?: string } | null | undefined;
-      const runId = res?.run ?? res?.id;
+      });
+      const runId = res?.run_id ?? res?.run ?? res?.id ?? undefined;
       setRunOpen(false);
-      setRunNote({ text: `Dispatched ${path} on ${dispatchRef}.`, runId });
+      setRunNote({ text: `Dispatched ${path}${dispatchRef ? ` on ${dispatchRef}` : ""}.`, runId });
       toast({ title: `Dispatched ${path}`, tone: "info" });
       invalidate("ship/");
       invalidate("runs/");

@@ -152,15 +152,15 @@ function ShipCiPanel({ mode, onMode, onClose }: { mode: ShipCiMode; onMode: (m: 
         return;
       }
       const dispatchRef = resolveDispatchRef(gitRef, repoObj?.branches);
-      const res = (await ci.dispatch(chosenRepo, { workflow: wf, ref: dispatchRef })) as { id?: string; run?: string } | null | undefined;
+      const res = await ci.dispatch(chosenRepo, { workflow: wf, ref: dispatchRef });
       invalidate("ship/");
       invalidate("runs/");
-      const runId = res?.run ?? res?.id;
+      const runId = res?.run_id ?? res?.run ?? res?.id;
       toast({ title: `Dispatched ${wf}`, description: chosenRepo, tone: "info" });
       if (runId) {
         await navigate(`/runs/${encodeURIComponent(runId)}`);
       } else {
-        setNote({ text: `Dispatched ${wf} on ${chosenRepo} (${dispatchRef}).`, link: { to: "/ship/pipelines", label: "Open Pipelines" } });
+        setNote({ text: `Dispatched ${wf} on ${chosenRepo}${dispatchRef ? ` (${dispatchRef})` : ""}.`, link: { to: "/ship/pipelines", label: "Open Pipelines" } });
       }
     },
     (e) => setNote({ tone: "error", text: errorMessage(e) }),

@@ -164,10 +164,56 @@ fn vm_resources(fe: &mut Fe<'_>, n: &Node, at: &str) -> (Option<u32>, Option<u64
     (cpus, memory)
 }
 
+/// Validates `runs.agentfile` (W29-R30) as a safe relative file path inside the action directory:
+/// rejects empty paths, NUL or control characters, leading `/` or `\`, drive prefixes / `:`,
+/// trailing directory separators, empty segments, and `..` traversal components.
+pub fn validate_agentfile_path(raw: &str) -> Result<&str, &'static str> {
+    if raw.contains('\0') || raw.chars().any(char::is_control) {
+        return Err("must not contain NUL or control characters");
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("must be a non-empty relative path inside the action directory");
+    }
+    if trimmed.starts_with('/') || trimmed.starts_with('\\') {
+        return Err("must be a relative path inside the action directory (cannot start with `/` or `\\`)");
+    }
+    if trimmed.contains(':') {
+        return Err("must not contain `:` or drive prefixes");
+    }
+    if trimmed.ends_with('/') || trimmed.ends_with('\\') {
+        return Err("must name a file inside the action directory, not a directory");
+    }
+    let mut normal_segments = 0usize;
+    for seg in trimmed.split(['/', '\\']) {
+        if seg.is_empty() {
+            return Err("must not contain empty path segments");
+        }
+        if seg == ".." {
+            return Err("must not contain `..` path traversal components");
+        }
+        if seg != "." {
+            normal_segments += 1;
+        }
+    }
+    if normal_segments == 0 {
+        return Err("must name a file inside the action directory");
+    }
+    if std::path::Path::new(trimmed).components().any(|c| {
+        matches!(
+            c,
+            std::path::Component::Prefix(_) | std::path::Component::RootDir | std::path::Component::ParentDir
+        )
+    }) {
+        return Err("must be a relative path inside the action directory without `..` components");
+    }
+    Ok(trimmed)
+}
+
 fn runs(fe: &mut Fe<'_>, n: &Node) -> ActionRuns {
     let mut r = ActionRuns::default();
     let mut steps_node = None;
-    let mut agentfile = false;
+    let mut agentfile_seen = false;
     for (k, v, _) in fe.entries(n, keys::ACTION_RUNS, "runs") {
         let at = format!("runs.{k}");
         match k.as_str() {
@@ -184,7 +230,16 @@ fn runs(fe: &mut Fe<'_>, n: &Node) -> ActionRuns {
             "args" => r.args = v.as_seq().map(|s| s.iter().filter_map(|x| fe.tpl(x, &at)).collect()).unwrap_or_default(),
             "env" => r.env = fe.str_map(v, &at),
             "steps" => steps_node = Some(v),
-            "agentfile" => agentfile = v.text().is_some(),
+            "agentfile" => {
+                agentfile_seen = true;
+                match v.text() {
+                    Some(raw) => match validate_agentfile_path(&raw) {
+                        Ok(rel) => r.agentfile = Some(rel.to_owned()),
+                        Err(why) => fe.diags.push(Diag::error("KCI1011", format!("`runs.agentfile` {why}"), v.range).at(&at)),
+                    },
+                    None => fe.diags.push(Diag::error("KCI1011", "`runs.agentfile` must be a relative path string inside the action directory", v.range).at(&at)),
+                }
+            }
             "resources" => (r.cpus, r.memory) = vm_resources(fe, v, &at),
             "egress" => r.egress = fe.str_list(v, &at),
             _ => {}
@@ -197,6 +252,9 @@ fn runs(fe: &mut Fe<'_>, n: &Node) -> ActionRuns {
                 fe.diags.push(Diag::error("KCI1010", format!("`runs.{key}` is for kiln's microVM actions (`firecracker`, `shards`), not a `{}` one", r.using), n.range).at(format!("runs.{key}")));
             }
         }
+    }
+    if r.using != "shards" && agentfile_seen {
+        fe.diags.push(Diag::error("KCI1010", format!("`runs.agentfile` is for kiln's `shards` actions, not a `{}` one", r.using), n.range).at("runs.agentfile"));
     }
     match r.using.as_str() {
         "node12" | "node16" | "node20" | "node24" => {
@@ -228,7 +286,8 @@ fn runs(fe: &mut Fe<'_>, n: &Node) -> ActionRuns {
         },
         // kiln's microVM actions (W29-R29, R30): a Docker action's contract, booted as a microVM per call.
         "firecracker" | "shards" => {
-            if r.image.is_none() && !(r.using == "shards" && agentfile) {
+            let has_image = r.image.as_deref().is_some_and(|i| !i.trim().is_empty());
+            if !has_image && !(r.using == "shards" && (r.agentfile.is_some() || agentfile_seen)) {
                 fe.diags.push(Diag::error("KCI1014", format!("a {} action needs `runs.image`{}", r.using, if r.using == "shards" { " or `runs.agentfile`" } else { "" }), n.range).at("runs.image"));
             }
         }
@@ -236,4 +295,66 @@ fn runs(fe: &mut Fe<'_>, n: &Node) -> ActionRuns {
         other => fe.diags.push(Diag::error("KCI1015", format!("`runs.using` is node20, node24, composite, docker, or kiln's firecracker or shards, not `{other}`"), n.range).at("runs.using")),
     }
     r
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// W29-R30 / RT-Fix-3: `runs.agentfile` is stored on `ActionRuns.agentfile`, round-trips
+    /// cleanly through serde, and rejects unsafe or escaping relative paths with `KCI1011`.
+    #[test]
+    fn w29_r30_runs_agentfile_parses_and_rejects_traversal() {
+        let (action, diags) = crate::wf::parse_action("name: s\nruns:\n  using: shards\n  agentfile: sub/custom.Agentfile\n");
+        let errors: Vec<String> = diags.iter().filter(|d| d.is_error()).map(|d| d.message.clone()).collect();
+        assert!(errors.is_empty(), "{errors:?}");
+        let runs = action.map(|a| a.runs).unwrap_or_default();
+        assert_eq!(runs.using, "shards");
+        assert_eq!(runs.agentfile.as_deref(), Some("sub/custom.Agentfile"));
+
+        // Serde preserves `agentfile` when present and omits it when absent.
+        let json = serde_json::to_value(&runs).unwrap_or_default();
+        assert_eq!(json.get("agentfile").and_then(serde_json::Value::as_str), Some("sub/custom.Agentfile"));
+        let back: ActionRuns = serde_json::from_value(json).unwrap_or_default();
+        assert_eq!(back.agentfile.as_deref(), Some("sub/custom.Agentfile"));
+        let empty_json = serde_json::to_value(ActionRuns::default()).unwrap_or_default();
+        assert!(empty_json.get("agentfile").is_none());
+
+        // `./Agentfile` is a valid relative path inside the action directory.
+        let (dot_rel, dot_diags) = crate::wf::parse_action("name: s\nruns:\n  using: shards\n  agentfile: ./Agentfile\n");
+        assert!(dot_diags.iter().all(|d| !d.is_error()), "{dot_diags:?}");
+        assert_eq!(dot_rel.and_then(|a| a.runs.agentfile).as_deref(), Some("./Agentfile"));
+
+        // Unsafe / escaping paths must fail validation with an explicit `KCI1011` diagnostic and
+        // never populate `ActionRuns.agentfile`.
+        for bad in [
+            "",
+            "   ",
+            "../Agentfile",
+            "sub/../../Agentfile",
+            "..\\Agentfile",
+            "/etc/passwd",
+            "\\Windows\\System32\\Agentfile",
+            "C:Agentfile",
+            "C:/Agentfile",
+            "Agentfile:stream",
+            "sub/",
+            ".",
+            "./.",
+            "sub//Agentfile",
+            "Agentfile\0.txt",
+        ] {
+            let quoted = serde_json::to_string(bad).unwrap_or_default();
+            let yaml = format!("name: s\nruns:\n  using: shards\n  agentfile: {quoted}\n");
+            let (parsed, diags) = crate::wf::parse_action(&yaml);
+            assert!(
+                parsed.and_then(|a| a.runs.agentfile).is_none(),
+                "unsafe agentfile `{bad:?}` must not be stored in ActionRuns.agentfile"
+            );
+            assert!(
+                diags.iter().any(|d| d.is_error() && d.code == "KCI1011" && d.path == "runs.agentfile"),
+                "expected KCI1011 diagnostic for `{bad:?}`, got {diags:?}"
+            );
+        }
+    }
 }

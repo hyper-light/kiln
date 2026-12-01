@@ -82,12 +82,12 @@ const { applyCiGraphEvent, applyCiRunEvent, ArtifactsPanel, CacheBadge, cacheBad
   await import("../src/views/run-detail/ci.tsx");
 const { isPipelineRunnable, pipelineRunAct, PipelineRow } = await import("../src/views/ship/pipelines.tsx");
 const { initRootsSummary } = await import("../src/views/ci/workflows.tsx");
-const { inferredRepoSpec } = await import("../src/views/repos/forms.tsx");
+const { inferredRepoSpec, InitCiForm, registerInitAction } = await import("../src/views/repos/forms.tsx");
 const { ProvidersView } = await import("../src/views/repos/providers.tsx");
 const { NAV } = await import("../src/components/shell/app-shell.tsx");
 loader.deregister();
 
-import type { CiGraph, CiRunDetail } from "../src/api/ci.ts";
+import type { CiGraph, CiRunDetail, CiSecretMeta } from "../src/api/ci.ts";
 import type { ShipPipelineRepo, ShipPipelineRow } from "../src/api/ship.ts";
 import type { Job, Run, ServerEvent } from "../src/api/types.ts";
 import type { Entry } from "../src/views/repos/model.ts";
@@ -369,6 +369,15 @@ await test("bugbash_4 ciApi.initRepo, ciApi.dispatch, artifact helpers, and pend
         { status: 200, headers: { "content-type": "application/json" } },
       );
     }
+    if (url.endsWith("/dispatch")) {
+      if ((body as { provider?: string } | undefined)?.provider === "kiln") {
+        return new Response(JSON.stringify({ dispatched: true, run_id: "run-dispatched-1", external_runs: [] }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      return new Response(null, { status: 204 });
+    }
     if (url.endsWith("/pending")) {
       return new Response(JSON.stringify({ pending: [{ environment: "production", can_approve: true }] }), { status: 200, headers: { "content-type": "application/json" } });
     }
@@ -377,16 +386,20 @@ await test("bugbash_4 ciApi.initRepo, ciApi.dispatch, artifact helpers, and pend
 
   try {
     assert.equal(ciApi, ci);
-    const initRes = await ciApi.initRepo("acme/web", { branch: "main", dry: false });
+    const initRes = await ciApi.initRepo("acme/web", { branch: "main", dry: false, force: true, to: "branch" });
     assert.equal(initRes.path, ".kiln/ci.yaml");
     assert.equal(initRes.roots.length, 2);
     assert.equal(initRootsSummary(initRes), "Created .kiln/ci.yaml for rust (cargo), node (pnpm) at ui");
 
     await ciApi.initRepo("acme/web");
-    await ciApi.dispatch("acme/web", { workflow: ".github/workflows/ci.yml", ref: "main", inputs: { env: "staging" }, provider: "kiln" });
-    // P2: empty/omitted ref must always resolve to non-empty "HEAD" on the wire (never stripped by JSON.stringify).
-    await ciApi.dispatch("acme/web", { workflow: ".kiln/ci.yaml" });
-    await ciApi.dispatch("acme/web", { workflow: ".kiln/ci.yaml", ref: "   " });
+    const dispatched = await ciApi.dispatch("acme/web", { workflow: ".github/workflows/ci.yml", ref: "main", inputs: { env: "staging" }, provider: "kiln" });
+    assert.equal(dispatched?.run_id, "run-dispatched-1");
+    // RT-Fix-3 P2 #3: omitted or blank ref MUST be omitted from JSON (never injected as "HEAD")
+    // so the server defaults to `default_branch` without sending "HEAD" to GitHub Actions.
+    const noRefRes = await ciApi.dispatch("acme/web", { workflow: ".kiln/ci.yaml" });
+    assert.equal(noRefRes, null);
+    const blankRefRes = await ciApi.dispatch("acme/web", { workflow: ".kiln/ci.yaml", ref: "   " });
+    assert.equal(blankRefRes, null);
     const pending = await ciApi.pending("run-1");
     assert.deepEqual(pending.pending, [{ environment: "production", can_approve: true }]);
     await ciApi.deleteArtifact("run-1", 42);
@@ -396,10 +409,15 @@ await test("bugbash_4 ciApi.initRepo, ciApi.dispatch, artifact helpers, and pend
     assert.equal(resolveDispatchRef("  release/1.0  ", ["main"], "dev"), "release/1.0");
     assert.equal(resolveDispatchRef("", ["release/*", "main"], "dev"), "main");
     assert.equal(resolveDispatchRef("   ", ["release/*"], "dev"), "dev");
-    assert.equal(resolveDispatchRef(undefined, ["release/*"], ""), "HEAD");
-    assert.equal(resolveDispatchRef(null, [], null), "HEAD");
+    assert.equal(resolveDispatchRef(undefined, ["release/*"], ""), undefined);
+    assert.equal(resolveDispatchRef(null, [], null), undefined);
 
-    assert.deepEqual(calls[0], { method: "POST", url: "/api/ci/repos/acme%2Fweb/init", body: { branch: "main", dry: false } });
+    // Federated secrets (e.g. GHA) may omit `size` and `created_at`.
+    const fedSecret: CiSecretMeta = { name: "NPM_TOKEN", updated_at: 1_700_000_000, last_used_at: null, from: "github-actions" };
+    assert.equal(fedSecret.size, undefined);
+    assert.equal(fedSecret.created_at, undefined);
+
+    assert.deepEqual(calls[0], { method: "POST", url: "/api/ci/repos/acme%2Fweb/init", body: { branch: "main", dry: false, force: true, to: "branch" } });
     assert.deepEqual(calls[1], { method: "POST", url: "/api/ci/repos/acme%2Fweb/init", body: {} });
     assert.deepEqual(calls[2], {
       method: "POST",
@@ -409,18 +427,62 @@ await test("bugbash_4 ciApi.initRepo, ciApi.dispatch, artifact helpers, and pend
     assert.deepEqual(calls[3], {
       method: "POST",
       url: "/api/ci/repos/acme%2Fweb/dispatch",
-      body: { workflow: ".kiln/ci.yaml", ref: "HEAD" },
+      body: { workflow: ".kiln/ci.yaml" },
     });
     assert.deepEqual(calls[4], {
       method: "POST",
       url: "/api/ci/repos/acme%2Fweb/dispatch",
-      body: { workflow: ".kiln/ci.yaml", ref: "HEAD" },
+      body: { workflow: ".kiln/ci.yaml" },
     });
     assert.deepEqual(calls[5], { method: "GET", url: "/api/ci/runs/run-1/pending", body: undefined });
     assert.deepEqual(calls[6], { method: "DELETE", url: "/api/ci/runs/run-1/artifacts/42", body: undefined });
   } finally {
     globalThis.fetch = origFetch;
   }
+});
+
+await test("rt_fix_3 local-only discovered repos register with dry preview, InitCiForm renders inline preview, and dispatch surfaces read run_id", () => {
+  assert.deepEqual(registerInitAction({ origin: null }), { label: "Register & Preview CI", dry: true });
+  assert.deepEqual(registerInitAction({ origin: "   " }), { label: "Register & Preview CI", dry: true });
+  assert.deepEqual(registerInitAction({ origin: "https://github.com/acme/web.git" }), { label: "Register & Initialize CI", dry: false });
+
+  const localRepo = {
+    id: "repo-local-1",
+    name: "local/demo-app",
+    clone_url: "/Users/ada/Projects/demo-app",
+    branches: ["dev"],
+    enabled: true,
+    poll_seconds: 60,
+    last_polled_at: null,
+    last_error: null,
+  };
+  const preview = {
+    path: ".kiln/ci.yaml",
+    branch: "dev",
+    content: "name: ci\non: [push]\njobs:\n  test:\n    runs-on: [baremetal]\n",
+    roots: [{ root: ".", ecosystem: "rust", package_manager: "cargo" }],
+  };
+  const html = renderWithRouter(
+    React.createElement(InitCiForm, {
+      repo: localRepo,
+      initialPreview: preview,
+      localOnly: true,
+      onCancel: () => {},
+      onNotice: () => {},
+    }),
+  );
+  assert.ok(html.includes("Preview") && html.includes(".kiln/ci.yaml") && html.includes("runs-on: [baremetal]"), html);
+  assert.ok(html.includes("Copy YAML") && html.includes("Preview YAML"), html);
+  assert.ok(!html.includes(">Initialize CI<"), `local-only preview form must not expose 409-prone non-dry Initialize CI button: ${html}`);
+
+  // Guard all three dispatch surfaces read `res?.run_id ?? res?.run ?? res?.id`, and pipelines describes Shards Agentfile.
+  const srcRoot = join(import.meta.dirname, "../src");
+  for (const rel of ["views/ship/index.tsx", "views/repos/forms.tsx", "views/ci/workflows.tsx"]) {
+    const src = readFileSync(join(srcRoot, rel), "utf8");
+    assert.ok(src.includes("res?.run_id ?? res?.run ?? res?.id"), `expected ${rel} to read res?.run_id ?? res?.run ?? res?.id`);
+  }
+  const pipelinesSrc = readFileSync(join(srcRoot, "views/ship/pipelines.tsx"), "utf8");
+  assert.ok(pipelinesSrc.includes("booted from the image its Agentfile builds"), "Shards action description must reference Agentfile");
 });
 
 await test("bugbash_4 discovered local repos infer valid 1-click registration payloads and /workflows is linked in NAV", () => {

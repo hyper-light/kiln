@@ -432,7 +432,7 @@ const MAKE: readonly Make[] = [
   { kind: "javascript", label: "JavaScript action", say: "node24, in TypeScript", strip: "a Node program, written in TypeScript and built to dist/index.js" },
   { kind: "docker", label: "Docker action", say: "a container per call", strip: "a container per call, from the image its Dockerfile builds" },
   { kind: "firecracker", label: "Firecracker action", say: "a microVM per call", strip: "a microVM per call, booted from the image its Dockerfile builds, on machines with KVM" },
-  { kind: "shards", label: "Shards action", say: "a Shards microVM per call", strip: "a Shards microVM per call, booted from the image its Dockerfile builds" },
+  { kind: "shards", label: "Shards action", say: "a Shards microVM per call", strip: "a Shards microVM per call, booted from the image its Agentfile builds" },
 ];
 /** Where New starts (W29-R08). */
 type From = "blank" | "recommended" | "starter" | "copy";
