@@ -218,9 +218,19 @@ impl Package {
         let limbo = status.owner.is_none() && status.founded && !status.closed;
         let source = status
             .owner
-            .filter(|owner| status.leader_name.as_ref() == Some(owner))
+            .as_ref()
+            .filter(|owner| status.leader_name.as_ref() == Some(*owner))
+            .cloned()
             .or_else(|| limbo.then(|| status.leader_name.clone()).flatten())
-            .ok_or_else(|| "session has no confirmed Raft leader (waiting for voter quorum)".to_owned())?;
+            .ok_or_else(|| {
+                if status.execution_held
+                    || (status.leader_name.is_some() && status.owner.as_ref() != status.leader_name.as_ref())
+                {
+                    "session execution is held during leadership transfer; retry once ownership settles".to_owned()
+                } else {
+                    "session has no confirmed Raft leader (waiting for voter quorum)".to_owned()
+                }
+            })?;
         if status.epoch != self.state.epoch || (source == to && !in_place && !limbo) {
             return Err("session custody changed while preparing its move".into());
         }

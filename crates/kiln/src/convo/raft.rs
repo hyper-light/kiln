@@ -1461,6 +1461,10 @@ pub struct GroupStatus {
     pub is_leader: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner: Option<String>,
+    /// Last committed execution owner in the Raft log (even while a restarted owner's
+    /// term-reclaim `propose_claim` is still in flight and `owner` is temporarily `None`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub committed_owner: Option<String>,
     /// Previous committed execution owner before the latest epoch takeover (used to detect
     /// same-machine re-election so `Carry::Native` succeeds in place).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1950,6 +1954,53 @@ impl ConvoMachine {
         Ok((at, image))
     }
 
+    /// Read, SHA-256 verify, decode, and validate an on-disk `recovery_image` along with its
+    /// exact historical `ConfState` at `saved.index`.
+    fn load_verified_recovery_image(&self, saved: &SavedImage) -> Option<(ConfState, Vec<u8>)> {
+        let path = saved.path(&self.state_file);
+        let bytes = match std::fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                tracing::warn!(session = %self.session, path = %path.display(), error = %err, "cannot read conversation recovery image");
+                return None;
+            }
+        };
+        if hex::encode(sha2::Sha256::digest(&bytes)) != saved.digest {
+            tracing::warn!(session = %self.session, path = %path.display(), index = saved.index, "conversation recovery image digest mismatch");
+            return None;
+        }
+        let image: ConvoImage = match serde_json::from_slice(&bytes) {
+            Ok(image) => image,
+            Err(err) => {
+                tracing::warn!(session = %self.session, path = %path.display(), error = %err, "conversation recovery image failed to decode");
+                return None;
+            }
+        };
+        if image.session != self.session
+            || image.leader.is_empty()
+            || !image.rows.iter().all(|r| r.session() == self.session)
+            || !self.genesis.as_ref().is_none_or(|prior| image.genesis.as_ref().is_some_and(|g| self.same_opening(prior, g)))
+        {
+            tracing::warn!(session = %self.session, path = %path.display(), index = saved.index, "conversation recovery image failed identity/genesis check");
+            return None;
+        }
+        let conf = image
+            .configuration
+            .as_ref()
+            .map(ConfState::from)
+            .or_else(|| (saved.index == self.applied.index && saved.term == self.applied.term).then(|| self.configuration.clone()))
+            .or_else(|| (self.electorate_origin.0 == saved.index).then(|| ConfState::from(&self.electorate_origin.1)));
+        let Some(conf) = conf else {
+            tracing::warn!(session = %self.session, index = saved.index, applied = self.applied.index, "conversation recovery image lacks historical configuration");
+            return None;
+        };
+        if saved.index == self.applied.index && saved.term == self.applied.term && conf != self.configuration {
+            tracing::warn!(session = %self.session, index = saved.index, "conversation recovery image configuration conflicts with checkpoint");
+            return None;
+        }
+        Some((conf, bytes))
+    }
+
     /// Prime `self.prepared_image` from the verified on-disk `recovery_image` when reopening a
     /// compacted WAL (`wal_start > 0`) so `Replica::open -> prepare() -> image()` serves it in
     /// O(1) without calling `pin_raft_snapshot` on a SQLite projection that has already advanced
@@ -1957,6 +2008,13 @@ impl ConvoMachine {
     fn prime_reopen_image(&mut self, log: &ConvoStore, wal_start: u64) -> bool {
         if self.prepared_image.is_some() {
             return true;
+        }
+        // Mirror `hyper_durable::replica::repair_at_open`'s `holds` check: if `self.applied` is
+        // not held by the WAL, `Replica::open` advances `view.start` to `self.applied`, so
+        // priming an older `recovery_image` (`saved.index < self.applied.index`) would violate
+        // `StateMachine::image()`'s `snapshot.index >= view.start.index` invariant.
+        if self.applied.index > 0 && log.term(self.applied.index).ok() != Some(self.applied.term) {
+            return false;
         }
         let Some(saved) = self.recovery_image.as_ref() else {
             return false;
@@ -1967,47 +2025,9 @@ impl ConvoMachine {
         {
             return false;
         }
-        let path = saved.path(&self.state_file);
-        let bytes = match std::fs::read(&path) {
-            Ok(bytes) => bytes,
-            Err(err) => {
-                tracing::warn!(session = %self.session, path = %path.display(), error = %err, "cannot read conversation recovery image on reopen");
-                return false;
-            }
-        };
-        if hex::encode(sha2::Sha256::digest(&bytes)) != saved.digest {
-            tracing::warn!(session = %self.session, path = %path.display(), index = saved.index, "conversation recovery image digest mismatch on reopen");
-            return false;
-        }
-        let image: ConvoImage = match serde_json::from_slice(&bytes) {
-            Ok(image) => image,
-            Err(err) => {
-                tracing::warn!(session = %self.session, path = %path.display(), error = %err, "conversation recovery image failed to decode on reopen");
-                return false;
-            }
-        };
-        if image.session != self.session
-            || image.leader.is_empty()
-            || !image.rows.iter().all(|r| r.session() == self.session)
-            || !self.genesis.as_ref().is_none_or(|prior| image.genesis.as_ref().is_some_and(|g| self.same_opening(prior, g)))
-        {
-            tracing::warn!(session = %self.session, path = %path.display(), index = saved.index, "conversation recovery image failed identity/genesis check on reopen");
-            return false;
-        }
-        let conf = image
-            .configuration
-            .as_ref()
-            .map(ConfState::from)
-            .or_else(|| (saved.index == self.applied.index && saved.term == self.applied.term).then(|| self.configuration.clone()))
-            .or_else(|| (self.electorate_origin.0 == saved.index).then(|| ConfState::from(&self.electorate_origin.1)));
-        let Some(conf) = conf else {
-            tracing::warn!(session = %self.session, index = saved.index, applied = self.applied.index, "conversation recovery image lacks historical configuration on reopen");
+        let Some((conf, bytes)) = self.load_verified_recovery_image(saved) else {
             return false;
         };
-        if saved.index == self.applied.index && saved.term == self.applied.term && conf != self.configuration {
-            tracing::warn!(session = %self.session, index = saved.index, "conversation recovery image configuration conflicts with checkpoint");
-            return false;
-        }
         self.prepared_image = Some((Point { index: saved.index, term: saved.term }, conf, bytes));
         true
     }
@@ -2660,24 +2680,14 @@ impl StateMachine for ConvoMachine {
         if let Some(saved) = &self.recovery_image
             && saved.index == self.applied.index
             && saved.term == self.applied.term
+            && let Some((conf, bytes)) = self.load_verified_recovery_image(saved)
         {
-            let path = saved.path(&self.state_file);
-            match std::fs::read(&path) {
-                Ok(bytes) if hex::encode(sha2::Sha256::digest(&bytes)) == saved.digest => {
-                    if into.is_empty() {
-                        *into = bytes;
-                    } else {
-                        into.extend_from_slice(&bytes);
-                    }
-                    return Ok((self.applied, self.configuration.clone()));
-                }
-                Ok(_) => {
-                    tracing::warn!(session = %self.session, path = %path.display(), at = self.applied.index, "recovery image digest mismatch in image(); falling back to store snapshot");
-                }
-                Err(err) => {
-                    tracing::warn!(session = %self.session, path = %path.display(), at = self.applied.index, error = %err, "cannot read recovery image in image(); falling back to store snapshot");
-                }
+            if into.is_empty() {
+                *into = bytes;
+            } else {
+                into.extend_from_slice(&bytes);
             }
+            return Ok((self.applied, conf));
         }
         // Fallback when called outside off-thread preparation: build from exact committed frontier.
         let spec = self.snapshot_spec().map_err(|err| {
@@ -3640,6 +3650,33 @@ impl MetaStore {
         let gid_bytes = gid.to_be_bytes();
         conn.prepare_cached("INSERT INTO checkpoints (gid, session, data) VALUES (?1, ?2, ?3) ON CONFLICT(gid) DO UPDATE SET session = excluded.session, data = excluded.data")?
             .execute(rusqlite::params![gid_bytes.as_slice(), session, bytes])?;
+        Ok(())
+    }
+
+    fn save_checkpoints_batch(&self, batch: &[(u128, &str, &[u8])]) -> anyhow::Result<()> {
+        if batch.is_empty() {
+            return Ok(());
+        }
+        let guard = self.conn.lock();
+        let conn = guard.as_ref().context("conversation Raft metadata store is closed")?;
+        conn.execute_batch("BEGIN IMMEDIATE")?;
+        let res = (|| -> anyhow::Result<()> {
+            {
+                let mut stmt = conn.prepare_cached(
+                    "INSERT INTO checkpoints (gid, session, data) VALUES (?1, ?2, ?3) ON CONFLICT(gid) DO UPDATE SET session = excluded.session, data = excluded.data",
+                )?;
+                for (gid, session, bytes) in batch {
+                    let gid_bytes = gid.to_be_bytes();
+                    stmt.execute(rusqlite::params![gid_bytes.as_slice(), *session, *bytes])?;
+                }
+            }
+            conn.execute_batch("COMMIT")?;
+            Ok(())
+        })();
+        if let Err(e) = res {
+            let _ = conn.execute_batch("ROLLBACK");
+            return Err(e);
+        }
         Ok(())
     }
 
@@ -5970,20 +6007,41 @@ impl ShardOwner {
                 Err(RecvTimeoutError::Disconnected) => break,
             }
         }
-        // Persist any durably committed applied progress before closing replicas so clean
-        // restarts keep `SavedConvo.index` synchronized with SQLite (`docs/durable.md` I8).
+        // Persist any durably committed applied progress in one transaction per shard before
+        // closing replicas so clean restarts keep `SavedConvo.index` synchronized with SQLite
+        // (`docs/durable.md` I8) with a single `F_FULLFSYNC`.
         if self.liveness.with(|l| l.own_disk_slow()) != Some(true) {
+            let mut pending: Vec<(ArenaHandle, u128, String, Vec<u8>)> = Vec::new();
             for (session, sg) in &self.groups {
-                if let Some(replica) = self.arenas.get_mut(sg.handle)
+                if let Some(replica) = self.arenas.get(sg.handle)
                     && replica.fenced().is_none()
                 {
                     let durable_commit = replica.durable_commit();
-                    let machine = replica.machine_mut();
-                    if machine.durable != machine.applied
-                        && machine.applied.index <= durable_commit
-                        && let Err(err) = machine.save_checkpoint()
-                    {
-                        tracing::warn!(%session, applied = machine.applied.index, durable = machine.durable.index, %err, "persisting conversation Raft checkpoint on shutdown failed");
+                    let machine = replica.machine();
+                    if machine.durable != machine.applied && machine.applied.index <= durable_commit {
+                        match machine.encode_checkpoint() {
+                            Ok(bytes) => pending.push((sg.handle, machine.gid, session.clone(), bytes)),
+                            Err(err) => {
+                                tracing::warn!(%session, applied = machine.applied.index, %err, "encoding conversation Raft checkpoint on shutdown failed");
+                            }
+                        }
+                    }
+                }
+            }
+            if !pending.is_empty() {
+                let refs: Vec<(u128, &str, &[u8])> =
+                    pending.iter().map(|(_, gid, s, b)| (*gid, s.as_str(), b.as_slice())).collect();
+                match self.wal_pool.meta().save_checkpoints_batch(&refs) {
+                    Ok(()) => {
+                        for (handle, _, _, _) in pending {
+                            if let Some(replica) = self.arenas.get_mut(handle) {
+                                let machine = replica.machine_mut();
+                                machine.durable = machine.applied;
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        tracing::warn!(count = pending.len(), error = %format!("{err:#}"), "persisting batched conversation Raft checkpoints on shutdown failed");
                     }
                 }
             }
@@ -6387,7 +6445,6 @@ impl ShardOwner {
             }
             Input::RegisterPeers(names) => {
                 let mut arrivals = Vec::new();
-                let mut returned_ids = Vec::new();
                 for name in names {
                     if name.is_empty() || name == self.me { continue; }
                     let id = node_id(&name);
@@ -6399,7 +6456,6 @@ impl ShardOwner {
                     if (new || returned) && !self.forgotten_peers.contains(&id) {
                         self.terminal_pending.extend(self.wal_pool.terminal_missing_member_for_shard(id, self.shard_idx, self.num_shards));
                     }
-                    if returned { returned_ids.push(id); }
                     if new || returned { arrivals.push(id); self.peers.insert(id, name); }
                 }
                 if !arrivals.is_empty() {
@@ -6410,8 +6466,9 @@ impl ShardOwner {
                         if let Some(r) = &mut sg.process_round && arrivals.iter().any(|id| r.asked.contains(id)) { r.retry = Some(self.liveness.now_ns()); self.scheduled.insert(session.clone()); }
                         if replica.is_leader() {
                             // Unpause any Probe whose MsgAppend was suppressed by `emit_raft_messages`
-                            // while this peer was in `unreachable_peers`, then beat immediately.
-                            for &pid in &returned_ids {
+                            // while this peer was in `unreachable_peers` or not yet announced in `peers`,
+                            // then beat immediately.
+                            for &pid in &arrivals {
                                 if replica.peers().any(|p| p == pid) {
                                     let _ = replica.report_unreachable(pid);
                                 }
@@ -9186,6 +9243,7 @@ impl ShardOwner {
                             abandoned_move: None,
                             is_leader: false,
                             owner: None,
+                            committed_owner: last.and_then(|s| s.committed_owner.clone()),
                             previous_owner: last.and_then(|s| s.previous_owner.clone()),
                             leader_id: 0,
                             leader_name: None,
@@ -9201,7 +9259,7 @@ impl ShardOwner {
                 let new_lead = st.is_leader;
                 let old = sh.statuses.get(&session);
                 if st.founded && !old.is_some_and(|s| s.founded) && let Some(holds) = sh.start_holds.upgrade() { holds.founded(&session); }
-                if old.is_none_or(|old| old.recovering != st.recovering || old.founded != st.founded || old.closed != st.closed || old.name_conflict != st.name_conflict || old.execution_held != st.execution_held || old.native_move_digest != st.native_move_digest || old.native_move_ready != st.native_move_ready || old.abandoned_move != st.abandoned_move || old.owner != st.owner || old.is_leader != st.is_leader || old.term != st.term || old.epoch != st.epoch || old.leader_id != st.leader_id) {
+                if old.is_none_or(|old| old.recovering != st.recovering || old.founded != st.founded || old.closed != st.closed || old.name_conflict != st.name_conflict || old.execution_held != st.execution_held || old.native_move_digest != st.native_move_digest || old.native_move_ready != st.native_move_ready || old.abandoned_move != st.abandoned_move || old.owner != st.owner || old.committed_owner != st.committed_owner || old.is_leader != st.is_leader || old.term != st.term || old.epoch != st.epoch || old.leader_id != st.leader_id || old.leader_name != st.leader_name) {
                     custody_changed = true;
                     sh.note_custody(&session);
                 }
@@ -9740,6 +9798,9 @@ impl Manager {
 
     /// This node's name and Raft member id.
     pub(crate) fn node_name(&self) -> &str { &self.me }
+
+    /// Whether this node's conversation Raft manager can execute sessions and vote in elections.
+    pub(crate) fn is_executable(&self) -> bool { self.executable }
 
     pub fn identity(&self) -> (String, u64) {
         (self.me.clone(), self.my_id)
@@ -10795,6 +10856,8 @@ fn emit_raft_messages(
                     let _ = out.try_send(Outgoing { session: session.to_owned(), to_id, to_name: to_name.clone(), bytes, is_snapshot: false, snapshot_last: false });
                 }
             }
+        } else if is_snap {
+            failed_snapshots.push((session.to_owned(), to_id));
         }
     }
     chunk_frames
@@ -10852,6 +10915,7 @@ fn group_status(session: &str, me: &str, my_id: u64, sg: &SessionGroup, replica:
         is_leader: !recovering && replica.is_leader(),
         owner: (execution_held || (!recovering && !owner_disk_slow && machine.published() && machine.owner_term == replica.term()
             && leader_id == node_id(&machine.leader_name) && sg.pending_claim.is_none())).then(|| machine.leader_name.clone()),
+        committed_owner: (machine.published() && !machine.leader_name.is_empty()).then(|| machine.leader_name.clone()),
         previous_owner: machine.previous_owner.clone(),
         leader_id,
         leader_name,
@@ -14895,6 +14959,24 @@ mod tests {
                 }
                 anyhow::ensure!(Instant::now() < until, "no peer took leadership with execution_held: b={:?} c={:?}", b.status(sid), c.status(sid));
             };
+            let mut held_pkg = crate::harness::moving::pack(
+                sid,
+                crate::harness::session::Spec { kind: "claude".into(), ..Default::default() },
+                "/work",
+                "eh-a",
+                "/work",
+                crate::harness::moving::Carry::Nothing,
+                Vec::new(),
+                crate::harness::model::State { epoch: 1, ..Default::default() },
+            );
+            let held_err = held_pkg
+                .stage_move(leader, "eh-c", false)
+                .err()
+                .context("stage_move must refuse while execution_held is true")?;
+            anyhow::ensure!(
+                held_err == "session execution is held during leadership transfer; retry once ownership settles",
+                "unexpected execution_held stage_move error: {held_err}"
+            );
             let bad = leader.clone();
             let digest = "d".repeat(64);
             let res = fleet.while_pumping(move || bad.move_to(sid, "eh-c", 1, digest));
@@ -15821,9 +15903,11 @@ mod tests {
         Ok(())
     }
 
-    /// Regression (Case B): `recovery_image.index (C) < SavedConvo.index (M) < Turso.applied (A)`.
-    /// Crash-reopen on the SAME `Store` must prime the verified image at `C` with its exact
-    /// historical `ConfState`, avoid `pin_raft_snapshot`, and replay `(M+1)..=A` cleanly.
+    /// Regression (Case B): `recovery_image.index (C) < SavedConvo.index (M) < Turso.applied (A)`
+    /// with a `ConfChange` (learner addition) committed between `C` and `M`. Crash-reopen on the
+    /// SAME `Store` must prime the verified image at `C` with its exact historical `ConfState`,
+    /// avoid `pin_raft_snapshot`, replay `(M+1)..=A`, and catch up the lagging learner cleanly by
+    /// installing the `C` snapshot and replaying the `ConfChange` + events from WAL.
     #[test]
     fn reopen_after_compaction_with_older_recovery_image_case_b() -> anyhow::Result<()> {
         let wal_dir = tempfile::tempdir()?;
@@ -15848,28 +15932,87 @@ mod tests {
         flushed(&mgr)?;
 
         let at_c_bytes = mgr.wal_pool.load_checkpoint_bytes(gid)?;
-        let mut saved_m: SavedConvo = serde_json::from_slice(&at_c_bytes)?;
-        let c = saved_m.recovery_image.as_ref().context("missing recovery_image after compact")?.index;
+        let at_c_saved: SavedConvo = serde_json::from_slice(&at_c_bytes)?;
+        let c = at_c_saved.recovery_image.as_ref().context("missing recovery_image after compact")?.index;
 
-        // Advance to M > C (entry 2), then advance to A > M (entry 3).
-        mgr.propose_sync(sess, 1, vec![user_event(sess, 2, "at-m")])?;
-        flushed(&mgr)?;
-        let st_m = mgr.status(sess).context("missing status at M")?;
-        anyhow::ensure!(st_m.applied > c, "M ({}) must be > C ({c})", st_m.applied);
+        // Commit a `ConfChange` (AddLearnerNode for `conf-learner`) between C and M, plus event 2 at M.
+        // Keep v2 JSON encoding so restarting `mgr_adv` before `conf-learner` reconnects does not
+        // trigger an automatic v3-rollback compaction that would move `view.start` past C.
+        mgr.register_peers(["conf-learner"]);
+        mgr.mark_peer_v2("conf-learner");
+        let deadline = Instant::now() + HANG;
+        loop {
+            flushed(&mgr)?;
+            if mgr.status(sess).is_some_and(|s| s.learners.contains(&node_id("conf-learner"))) {
+                break;
+            }
+            anyhow::ensure!(Instant::now() < deadline, "conf-learner AddLearnerNode never committed");
+            thread::sleep(TEST_POLL);
+        }
+        mgr.propose(sess, 1, vec![user_event(sess, 2, "at-m")])?;
+        let deadline = Instant::now() + HANG;
+        let st_m = loop {
+            flushed(&mgr)?;
+            if store.kept(sess, 10)?.is_some_and(|k| k.events.iter().any(|e| e.text == "at-m"))
+                && let Some(st) = mgr.status(sess)
+                && st.applied > c
+            {
+                break st;
+            }
+            anyhow::ensure!(Instant::now() < deadline, "at-m never committed locally on node-b");
+            thread::sleep(TEST_POLL);
+        };
 
-        mgr.propose_sync(sess, 1, vec![user_event(sess, 3, "at-a")])?;
-        flushed(&mgr)?;
-        let a = store.raft_projection_frontier(sess)?.context("missing frontier at A")?.0;
-        anyhow::ensure!(a > st_m.applied, "A ({a}) must be > M ({})", st_m.applied);
+        // Clean shutdown persists `SavedConvo` at M (including the new learner ConfState) while
+        // keeping `recovery_image` at C < M. Capture that exact checkpoint, then advance to A > M.
         mgr.shutdown();
+        let saved_m_bytes = {
+            let meta = MetaStore::open(wal_dir.path())?;
+            let raw = meta
+                .load_checkpoint_bytes(gid, &wal_dir.path().join("state").join(format!("{gid:032x}.json")))?
+                .context("missing checkpoint at M")?;
+            let parsed: SavedConvo = serde_json::from_slice(&raw)?;
+            anyhow::ensure!(
+                parsed.index == st_m.applied && parsed.recovery_image.as_ref().is_some_and(|img| img.index == c),
+                "expected Case B checkpoint at M={} with recovery_image at C={c}: {parsed:?}",
+                st_m.applied
+            );
+            meta.close();
+            raw
+        };
 
-        // Persist Case B checkpoint: recovery_image at C < SavedConvo.index at M < Turso.applied at A.
-        saved_m.index = st_m.applied;
-        saved_m.term = st_m.term;
-        saved_m.projected = Some((st_m.applied, st_m.term));
+        let mgr_adv = Manager::open("node-b", wal_dir.path(), Some(store.clone()))?;
+        let deadline = Instant::now() + HANG;
+        let adv_epoch = loop {
+            flushed(&mgr_adv)?;
+            if let Some(st) = mgr_adv.status(sess)
+                && st.is_leader
+                && st.owner.as_deref() == Some("node-b")
+            {
+                break st.epoch;
+            }
+            anyhow::ensure!(Instant::now() < deadline, "mgr_adv never led: {:?}", mgr_adv.status(sess));
+            thread::sleep(TEST_POLL);
+        };
+        mgr_adv.propose(sess, adv_epoch, vec![user_event(sess, 3, "at-a")])?;
+        let deadline = Instant::now() + HANG;
+        let a = loop {
+            flushed(&mgr_adv)?;
+            if let Some((front, _)) = store.raft_projection_frontier(sess)?
+                && front > st_m.applied
+                && store.kept(sess, 10)?.is_some_and(|k| k.events.iter().any(|e| e.text == "at-a"))
+            {
+                break front;
+            }
+            anyhow::ensure!(Instant::now() < deadline, "at-a never committed locally on node-b");
+            thread::sleep(TEST_POLL);
+        };
+        mgr_adv.shutdown();
+
+        // Restore Case B checkpoint: recovery_image at C < SavedConvo.index at M < Turso.applied at A.
         {
             let meta = MetaStore::open(wal_dir.path())?;
-            meta.save_checkpoint(gid, sess, &serde_json::to_vec(&saved_m)?)?;
+            meta.save_checkpoint(gid, sess, &saved_m_bytes)?;
             meta.close();
         }
 
@@ -15886,6 +16029,10 @@ mod tests {
             anyhow::ensure!(Instant::now() < deadline, "Case B reopened node never led: {:?}", mgr2.status(sess));
             thread::sleep(TEST_POLL);
         };
+        anyhow::ensure!(
+            st2.learners.contains(&node_id("conf-learner")),
+            "Case B reopen must preserve learner added between C and M: {st2:?}"
+        );
         let kept = store.kept(sess, 10)?.context("missing kept rows after Case B reopen")?;
         anyhow::ensure!(
             kept.events.iter().any(|e| e.text == "at-c")
@@ -15894,17 +16041,100 @@ mod tests {
             "all Case B rows must survive reopen: {:?}",
             kept.events
         );
-        mgr2.propose_sync(sess, st2.epoch, vec![user_event(sess, 4, "post-case-b")])?;
-        flushed(&mgr2)?;
+
+        // Bring `conf-learner` online and prove it installs the primed C snapshot + replays the
+        // ConfChange and subsequent WAL entries cleanly without losing any row.
+        let learner_wal = tempfile::tempdir()?;
+        let (_learner_store_dir, learner_store) = crate::convo::store::scratch()?;
+        let learner = Manager::open("conf-learner", learner_wal.path(), Some(learner_store.clone()))?;
+        mgr2.register_peers(["conf-learner"]);
+        mgr2.mark_peer_v2("conf-learner");
+        mgr2.set_peer_v3(node_id("conf-learner"), true);
+        learner.register_peers(["node-b"]);
+        learner.mark_peer_v2("node-b");
+        learner.set_peer_v3(node_id("node-b"), true);
+        let deadline = Instant::now() + HANG;
+        loop {
+            mgr2.drive_due();
+            learner.drive_due();
+            flushed(&mgr2)?;
+            flushed(&learner)?;
+            while let Ok(msg) = mgr2.outgoing().try_recv() {
+                if msg.to_name == "conf-learner" {
+                    let report = msg.is_snapshot && msg.snapshot_last;
+                    let session = msg.session.clone();
+                    let to = msg.to_name.clone();
+                    learner.step_owned("node-b", &msg.session, msg.bytes)?;
+                    if report {
+                        mgr2.report_snapshot(&session, &to, true);
+                    }
+                }
+            }
+            while let Ok(msg) = learner.outgoing().try_recv() {
+                if msg.to_name == "node-b" {
+                    mgr2.step_owned("conf-learner", &msg.session, msg.bytes)?;
+                }
+            }
+            if learner.status(sess).is_some_and(|s| !s.recovering && s.applied >= a && s.learners.contains(&node_id("conf-learner"))) {
+                break;
+            }
+            anyhow::ensure!(
+                Instant::now() < deadline,
+                "conf-learner failed to catch up from primed C snapshot + WAL ConfChange: {:?}",
+                learner.status(sess)
+            );
+            thread::sleep(TEST_POLL);
+        }
+        let learner_kept = learner_store.kept(sess, 10)?.context("missing rows on conf-learner")?;
+        anyhow::ensure!(
+            learner_kept.events.iter().any(|e| e.text == "at-c")
+                && learner_kept.events.iter().any(|e| e.text == "at-m")
+                && learner_kept.events.iter().any(|e| e.text == "at-a"),
+            "conf-learner must receive all rows across C snapshot + WAL replay: {:?}",
+            learner_kept.events
+        );
+
+        mgr2.propose(sess, st2.epoch, vec![user_event(sess, 4, "post-case-b")])?;
+        let deadline = Instant::now() + HANG;
+        loop {
+            mgr2.drive_due();
+            learner.drive_due();
+            flushed(&mgr2)?;
+            flushed(&learner)?;
+            while let Ok(msg) = mgr2.outgoing().try_recv() {
+                if msg.to_name == "conf-learner" {
+                    let report = msg.is_snapshot && msg.snapshot_last;
+                    let session = msg.session.clone();
+                    let to = msg.to_name.clone();
+                    learner.step_owned("node-b", &msg.session, msg.bytes)?;
+                    if report {
+                        mgr2.report_snapshot(&session, &to, true);
+                    }
+                }
+            }
+            while let Ok(msg) = learner.outgoing().try_recv() {
+                if msg.to_name == "node-b" {
+                    mgr2.step_owned("conf-learner", &msg.session, msg.bytes)?;
+                }
+            }
+            if store.kept(sess, 10)?.is_some_and(|k| k.events.iter().any(|e| e.text == "post-case-b"))
+                && learner_store.kept(sess, 10)?.is_some_and(|k| k.events.iter().any(|e| e.text == "post-case-b"))
+            {
+                break;
+            }
+            anyhow::ensure!(Instant::now() < deadline, "post-case-b never replicated to conf-learner");
+            thread::sleep(TEST_POLL);
+        }
+        learner.shutdown();
         mgr2.shutdown();
         Ok(())
     }
 
     /// Regression (2-node sole-voter peer + learner server — exact live demo mirror):
-    /// compact on sole-voter peer, replicate to learner server, advance peer to `K + 1` with
-    /// drifted checkpoint, restart both on their existing `Store`s -> verify peer self-heals from
-    /// `recovery_image`, elects itself sole voter, replicates `K + 1` to learner server, and
-    /// `Package::stage_move` succeeds (and error classification distinguishes recovering vs no-leader).
+    /// compact both nodes at K, shut down learner server at K, advance sole-voter peer to `K + 1`
+    /// with drifted checkpoint, restart both on their existing `Store`s -> verify peer self-heals
+    /// from `recovery_image`, elects itself sole voter, catches up lagging learner from `K` to
+    /// `K + 1`, and `Package::stage_move` succeeds (and distinguishes recovering vs missing quorum).
     #[test]
     fn reopen_compacted_two_node_sole_voter_and_learner_stage_move() -> anyhow::Result<()> {
         let mut fleet = Fleet::new(&["demo-peer", "demo-local"])?;
@@ -15918,7 +16148,7 @@ mod tests {
             "demo-local must join as learner in 2-node fleet"
         );
 
-        // Compact both nodes (matching live demo state where both peer and server compacted at K).
+        // Compact both nodes at K (matching live demo state where both peer and server compacted).
         for node in ["demo-peer", "demo-local"] {
             fleet.mgr(node)?.force_compact(sess, 0)?;
         }
@@ -15929,19 +16159,32 @@ mod tests {
         let k = peer_saved.index;
         anyhow::ensure!(k > 0, "peer must have compacted at K > 0");
 
-        // Advance sole-voter peer past compaction (K + 1) while keeping server at K (or settled).
-        {
-            let peer_mgr = fleet.mgr("demo-peer")?.clone();
-            fleet.while_pumping(move || peer_mgr.propose_sync(sess, 1, vec![user_event(sess, 2, "post-compact-peer")]))?;
-        }
-        let peer_a = fleet.store("demo-peer")?.raft_projection_frontier(sess)?.context("missing peer frontier")?.0;
-        anyhow::ensure!(peer_a > k, "peer Turso applied ({peer_a}) must exceed compacted checkpoint ({k})");
+        // Take learner `demo-local` OFFLINE at K before `demo-peer` advances to K + 1 so
+        // `demo-local` is genuinely lagging at K prior to restart.
+        fleet.mgr("demo-local")?.shutdown();
 
-        // Restart BOTH peer and server on their EXISTING `Store`s and `wal_dir`s, restoring the
-        // pre-shutdown stale checkpoint on `demo-peer` to simulate crash / pre-fix shutdown drift.
-        for node in ["demo-peer", "demo-local"] {
-            fleet.mgr(node)?.shutdown();
-        }
+        // Advance sole-voter peer past compaction (K + 1) while learner server is offline.
+        fleet.mgr("demo-peer")?.propose(sess, 1, vec![user_event(sess, 2, "post-compact-peer")])?;
+        let deadline = Instant::now() + HANG;
+        let peer_a = loop {
+            flushed(fleet.mgr("demo-peer")?)?;
+            if let Some((front, _)) = fleet.store("demo-peer")?.raft_projection_frontier(sess)?
+                && front > k
+                && fleet.store("demo-peer")?.kept(sess, 10)?.is_some_and(|s| s.events.iter().any(|e| e.text == "post-compact-peer"))
+            {
+                break front;
+            }
+            anyhow::ensure!(Instant::now() < deadline, "post-compact-peer never committed locally on demo-peer");
+            thread::sleep(TEST_POLL);
+        };
+        let local_before = fleet.store("demo-local")?.kept(sess, 10)?.context("missing pre-restart local rows")?;
+        anyhow::ensure!(
+            !local_before.events.iter().any(|e| e.text == "post-compact-peer"),
+            "demo-local must lag at K (without post-compact-peer) before restart"
+        );
+
+        // Shut down `demo-peer` and restore its pre-shutdown stale checkpoint (K < peer_a).
+        fleet.mgr("demo-peer")?.shutdown();
         {
             let (_, _, _, peer_wal) = fleet.nodes.get("demo-peer").context("demo-peer missing")?;
             let meta = MetaStore::open(peer_wal.path())?;
@@ -15999,6 +16242,7 @@ mod tests {
                 && let Some(ls) = local_st.as_ref()
                 && !ls.recovering
                 && ls.leader_name.as_deref() == Some("demo-peer")
+                && ls.owner.as_deref() == Some("demo-peer")
                 && ls.applied >= peer_a
             {
                 break ls.epoch;
@@ -16012,7 +16256,7 @@ mod tests {
         let local_kept = fleet.store("demo-local")?.kept(sess, 10)?.context("missing rows on learner server")?;
         anyhow::ensure!(
             local_kept.events.iter().any(|e| e.text == "post-compact-peer"),
-            "post-compaction entry must replicate to learner server: {:?}",
+            "post-compaction entry must catch up from K to K+1 on learner server: {:?}",
             local_kept.events
         );
 
@@ -16077,18 +16321,167 @@ mod tests {
         Ok(())
     }
 
-    /// Regression (`pending-closes.json` cleanup): a compacted drifted session that was closed
-    /// while stuck in `recovering` must reopen cleanly, commit `Row::Closed`, retire to
-    /// `TerminalGroup`, and clear its `pending-closes.json` entry.
+    /// Regression (`pending-closes.json` cleanup): both a single-node compacted drifted session
+    /// AND a 2-node fleet where the learner server holds `pending-closes.json` while the compacted
+    /// drifted sole-voter peer restarts must reopen cleanly, commit `Row::Closed` (via `KCL1`
+    /// forwarding in 2-node), retire to `TerminalGroup`, and clear `pending-closes.json`.
     #[test]
     fn reopen_compacted_drifted_session_with_pending_close_retires() -> anyhow::Result<()> {
+        // Part 1: 1-node compacted drifted session with local `pending-closes.json`.
+        {
+            let wal_dir = tempfile::tempdir()?;
+            let (_store_dir, store) = crate::convo::store::scratch()?;
+            let sess = "sess-reopen-pending-close";
+            let gid = group_id(sess);
+            let open_row = Row::Session {
+                session: sess.into(),
+                info: Some(format!(r#"{{"id":"{sess}","target":"agent:node-close"}}"#)),
+                meta: None,
+                state: None,
+                changes: None,
+                epoch: Some(1),
+                open: true,
+                at: 1_000,
+            };
+
+            let mgr = Manager::open("node-close", wal_dir.path(), Some(store.clone()))?;
+            mgr.open_leader(sess, 1, vec![open_row, user_event(sess, 1, "before-compact")])?;
+            flushed(&mgr)?;
+            mgr.force_compact(sess, 0)?;
+            flushed(&mgr)?;
+            let stale_checkpoint = mgr.wal_pool.load_checkpoint_bytes(gid)?;
+
+            mgr.propose_sync(sess, 1, vec![user_event(sess, 2, "post-compact")])?;
+            flushed(&mgr)?;
+            mgr.shutdown();
+
+            // Simulate crash drift + durable `pending-closes.json` written while the group was stuck.
+            {
+                let meta = MetaStore::open(wal_dir.path())?;
+                meta.save_checkpoint(gid, sess, &stale_checkpoint)?;
+                meta.close();
+            }
+            let pending = BTreeMap::from([(sess.to_owned(), 99_999i64)]);
+            std::fs::write(wal_dir.path().join("pending-closes.json"), serde_json::to_vec(&pending)?)?;
+
+            let mgr2 = Manager::open("node-close", wal_dir.path(), Some(store.clone()))?;
+            let deadline = Instant::now() + HANG;
+            loop {
+                flushed(&mgr2)?;
+                if mgr2.status(sess).is_none() && mgr2.wal_pool.has_terminal(sess) {
+                    break;
+                }
+                anyhow::ensure!(
+                    mgr2.status(sess).as_ref().is_none_or(|s| !s.recovering),
+                    "pending-close compacted session must not wedge in recovering: {:?}",
+                    mgr2.status(sess)
+                );
+                anyhow::ensure!(
+                    Instant::now() < deadline,
+                    "pending-close compacted session never retired: status={:?} pending={}",
+                    mgr2.status(sess),
+                    mgr2.wal_pool.has_pending_close(sess)
+                );
+                thread::sleep(TEST_POLL);
+            }
+            anyhow::ensure!(!mgr2.wal_pool.has_pending_close(sess), "pending-closes entry must be cleared after retirement");
+            anyhow::ensure!(mgr2.wal_pool.terminal_get(sess).is_some(), "retired session must have TerminalGroup archive");
+            let on_disk_pending: BTreeMap<String, i64> =
+                serde_json::from_slice(&std::fs::read(wal_dir.path().join("pending-closes.json"))?)?;
+            anyhow::ensure!(!on_disk_pending.contains_key(sess), "pending-closes.json on disk must not retain {sess}: {on_disk_pending:?}");
+            mgr2.shutdown();
+        }
+
+        // Part 2: 2-node fleet where learner server holds `pending-closes.json` while the
+        // compacted drifted sole-voter peer restarts; `KCL1` forwarding retires BOTH nodes.
+        {
+            let mut fleet = Fleet::new(&["close-peer", "close-local"])?;
+            let sess = "sess-two-node-pending-close";
+            let gid = group_id(sess);
+            fleet.open("close-peer", sess, 1, vec![user_event(sess, 1, "before-compact")])?;
+            fleet.settle()?;
+            for node in ["close-peer", "close-local"] {
+                fleet.mgr(node)?.force_compact(sess, 0)?;
+            }
+            fleet.settle()?;
+            let peer_stale = fleet.mgr("close-peer")?.wal_pool.load_checkpoint_bytes(gid)?;
+
+            fleet.mgr("close-local")?.shutdown();
+            fleet.mgr("close-peer")?.propose(sess, 1, vec![user_event(sess, 2, "post-compact")])?;
+            let deadline = Instant::now() + HANG;
+            loop {
+                flushed(fleet.mgr("close-peer")?)?;
+                if fleet.store("close-peer")?.kept(sess, 10)?.is_some_and(|s| s.events.iter().any(|e| e.text == "post-compact")) {
+                    break;
+                }
+                anyhow::ensure!(Instant::now() < deadline, "post-compact never committed locally on close-peer");
+                thread::sleep(TEST_POLL);
+            }
+            fleet.mgr("close-peer")?.shutdown();
+
+            {
+                let (_, _, _, peer_wal) = fleet.nodes.get("close-peer").context("close-peer missing")?;
+                let meta = MetaStore::open(peer_wal.path())?;
+                meta.save_checkpoint(gid, sess, &peer_stale)?;
+                meta.close();
+            }
+            {
+                let (_, _, _, local_wal) = fleet.nodes.get("close-local").context("close-local missing")?;
+                let pending = BTreeMap::from([(sess.to_owned(), 99_999i64)]);
+                std::fs::write(local_wal.path().join("pending-closes.json"), serde_json::to_vec(&pending)?)?;
+            }
+
+            for node in ["close-peer", "close-local"] {
+                let other = if node == "close-peer" { "close-local" } else { "close-peer" };
+                let (mgr, db, _, wal_dir) = fleet.nodes.get_mut(node).context("missing node")?;
+                *mgr = Manager::open(node, wal_dir.path(), Some(db.clone()))?;
+                mgr.register_peers(["close-peer", "close-local"]);
+                mgr.mark_peer_v2(other);
+                mgr.set_peer_v3(node_id(other), true);
+                mgr.set_peer_executor(other, true);
+            }
+
+            let deadline = Instant::now() + HANG;
+            loop {
+                fleet.settle()?;
+                let peer_done = fleet.mgr("close-peer")?.status(sess).is_none() && fleet.mgr("close-peer")?.wal_pool.has_terminal(sess);
+                let local_done = fleet.mgr("close-local")?.status(sess).is_none() && fleet.mgr("close-local")?.wal_pool.has_terminal(sess);
+                if peer_done && local_done {
+                    break;
+                }
+                anyhow::ensure!(
+                    fleet.mgr("close-peer")?.status(sess).as_ref().is_none_or(|s| !s.recovering),
+                    "2-node close-peer must not wedge in recovering: {:?}",
+                    fleet.mgr("close-peer")?.status(sess)
+                );
+                anyhow::ensure!(
+                    Instant::now() < deadline,
+                    "2-node KCL1 pending-close retirement stalled: peer={:?} local={:?}",
+                    fleet.mgr("close-peer")?.status(sess),
+                    fleet.mgr("close-local")?.status(sess)
+                );
+            }
+            let (_, _, _, local_wal) = fleet.nodes.get("close-local").context("close-local missing")?;
+            let on_disk: BTreeMap<String, i64> = serde_json::from_slice(&std::fs::read(local_wal.path().join("pending-closes.json"))?)?;
+            anyhow::ensure!(!on_disk.contains_key(sess), "learner pending-closes.json must be cleared after 2-node retirement: {on_disk:?}");
+        }
+        Ok(())
+    }
+
+    /// Regression (Blocker #2): when `SavedConvo.index` is not held by the WAL (`!holds` in
+    /// `hyper_durable::replica::repair_at_open`, advancing `view.start` to `self.applied > C`),
+    /// `prime_reopen_image` MUST NOT prime an older `recovery_image` at `C < self.applied`;
+    /// `ConvoMachine::image()` builds a fresh snapshot at `>= view.start.index` so a newly added
+    /// learner catches up cleanly without an infinite `MsgSnapshot` loop.
+    #[test]
+    fn reopen_repair_at_open_not_holds_builds_fresh_snapshot_for_new_learner() -> anyhow::Result<()> {
         let wal_dir = tempfile::tempdir()?;
         let (_store_dir, store) = crate::convo::store::scratch()?;
-        let sess = "sess-reopen-pending-close";
+        let sess = "sess-repair-at-open-not-holds";
         let gid = group_id(sess);
         let open_row = Row::Session {
             session: sess.into(),
-            info: Some(format!(r#"{{"id":"{sess}","target":"agent:node-close"}}"#)),
+            info: Some(format!(r#"{{"id":"{sess}","target":"agent:node-nh"}}"#)),
             meta: None,
             state: None,
             changes: None,
@@ -16097,51 +16490,116 @@ mod tests {
             at: 1_000,
         };
 
-        let mgr = Manager::open("node-close", wal_dir.path(), Some(store.clone()))?;
-        mgr.open_leader(sess, 1, vec![open_row, user_event(sess, 1, "before-compact")])?;
+        let mgr = Manager::open("node-nh", wal_dir.path(), Some(store.clone()))?;
+        mgr.open_leader(sess, 1, vec![open_row, user_event(sess, 1, "before-repair-at-open")])?;
         flushed(&mgr)?;
         mgr.force_compact(sess, 0)?;
         flushed(&mgr)?;
-        let stale_checkpoint = mgr.wal_pool.load_checkpoint_bytes(gid)?;
-
-        mgr.propose_sync(sess, 1, vec![user_event(sess, 2, "post-compact")])?;
-        flushed(&mgr)?;
+        let saved_c_bytes = mgr.wal_pool.load_checkpoint_bytes(gid)?;
+        let mut saved_future: SavedConvo = serde_json::from_slice(&saved_c_bytes)?;
+        let c = saved_future.index;
+        let term_c = saved_future.term;
+        anyhow::ensure!(c > 0 && saved_future.recovery_image.as_ref().is_some_and(|img| img.index == c));
         mgr.shutdown();
 
-        // Simulate crash drift + durable `pending-closes.json` written while the group was stuck.
+        // Advance `SavedConvo.index` to `C + 2` (past `WAL.last`), keeping `saved_future.projected`
+        // matching SQLite's actual projected frontier and `recovery_image = Some(C)` on the SAME
+        // Store so `repair_at_open` hits `!holds` and advances `view.start` to `C + 2`.
+        let target_index = c.saturating_add(2);
+        saved_future.index = target_index;
+        saved_future.term = term_c;
         {
             let meta = MetaStore::open(wal_dir.path())?;
-            meta.save_checkpoint(gid, sess, &stale_checkpoint)?;
+            meta.save_checkpoint(gid, sess, &serde_json::to_vec(&saved_future)?)?;
             meta.close();
         }
-        let pending = BTreeMap::from([(sess.to_owned(), 99_999i64)]);
-        std::fs::write(wal_dir.path().join("pending-closes.json"), serde_json::to_vec(&pending)?)?;
 
-        let mgr2 = Manager::open("node-close", wal_dir.path(), Some(store.clone()))?;
+        let mgr2 = Manager::open("node-nh", wal_dir.path(), Some(store.clone()))?;
         let deadline = Instant::now() + HANG;
         loop {
             flushed(&mgr2)?;
-            if mgr2.status(sess).is_none() && mgr2.wal_pool.has_terminal(sess) {
+            if let Some(st) = mgr2.status(sess) {
+                anyhow::ensure!(!st.recovering, "!holds repair_at_open must not enter recovering: {st:?}");
+                if st.is_leader && st.applied >= target_index {
+                    break;
+                }
+            }
+            anyhow::ensure!(Instant::now() < deadline, "node-nh failed to lead after !holds reopen: {:?}", mgr2.status(sess));
+            thread::sleep(TEST_POLL);
+        }
+        let refreshed: SavedConvo = serde_json::from_slice(&mgr2.wal_pool.load_checkpoint_bytes(gid)?)?;
+        anyhow::ensure!(
+            refreshed.recovery_image.as_ref().is_some_and(|img| img.index >= target_index),
+            "image() must have built and remembered a fresh snapshot >= view.start ({target_index}): {refreshed:?}"
+        );
+
+        // Add a brand-new learner and prove it catches up cleanly with bounded MsgSnapshot frames
+        // (snapshot index >= target_index, never looping on stale C!).
+        let learner_wal = tempfile::tempdir()?;
+        let (_learner_store_dir, learner_store) = crate::convo::store::scratch()?;
+        let learner = Manager::open("late-learner", learner_wal.path(), Some(learner_store.clone()))?;
+        mgr2.register_peers(["late-learner"]);
+        mgr2.mark_peer_v2("late-learner");
+        mgr2.set_peer_v3(node_id("late-learner"), true);
+        learner.register_peers(["node-nh"]);
+        learner.mark_peer_v2("node-nh");
+        learner.set_peer_v3(node_id("node-nh"), true);
+
+        let mut snapshots_sent = 0usize;
+        let deadline = Instant::now() + HANG;
+        loop {
+            mgr2.drive_due();
+            learner.drive_due();
+            flushed(&mgr2)?;
+            flushed(&learner)?;
+            while let Ok(msg) = mgr2.outgoing().try_recv() {
+                if msg.to_name == "late-learner" {
+                    if msg.is_snapshot && msg.snapshot_last {
+                        snapshots_sent = snapshots_sent.saturating_add(1);
+                        if let Ok(decoded) = Message::decode(&msg.bytes)
+                            && let Some(snap) = decoded.snapshot.as_deref()
+                            && let Some(meta) = snap.metadata.as_ref()
+                        {
+                            anyhow::ensure!(
+                                meta.index >= target_index,
+                                "sent snapshot index ({}) must be >= view.start ({target_index})",
+                                meta.index
+                            );
+                        }
+                    }
+                    let report = msg.is_snapshot && msg.snapshot_last;
+                    let session = msg.session.clone();
+                    let to = msg.to_name.clone();
+                    learner.step_owned("node-nh", &msg.session, msg.bytes)?;
+                    if report {
+                        mgr2.report_snapshot(&session, &to, true);
+                    }
+                }
+            }
+            while let Ok(msg) = learner.outgoing().try_recv() {
+                if msg.to_name == "node-nh" {
+                    mgr2.step_owned("late-learner", &msg.session, msg.bytes)?;
+                }
+            }
+            anyhow::ensure!(snapshots_sent <= 2, "infinite MsgSnapshot loop detected ({snapshots_sent} snapshots sent)");
+            if learner.status(sess).is_some_and(|s| !s.recovering && s.applied >= target_index) {
                 break;
             }
             anyhow::ensure!(
-                mgr2.status(sess).as_ref().is_none_or(|s| !s.recovering),
-                "pending-close compacted session must not wedge in recovering: {:?}",
-                mgr2.status(sess)
-            );
-            anyhow::ensure!(
                 Instant::now() < deadline,
-                "pending-close compacted session never retired: status={:?} pending={}",
-                mgr2.status(sess),
-                mgr2.wal_pool.has_pending_close(sess)
+                "late-learner never caught up after !holds reopen: {:?}",
+                learner.status(sess)
             );
             thread::sleep(TEST_POLL);
         }
-        anyhow::ensure!(!mgr2.wal_pool.has_pending_close(sess), "pending-closes entry must be cleared after retirement");
-        anyhow::ensure!(mgr2.wal_pool.terminal_get(sess).is_some(), "retired session must have TerminalGroup archive");
-        let on_disk_pending: BTreeMap<String, i64> =
-            serde_json::from_slice(&std::fs::read(wal_dir.path().join("pending-closes.json"))?)?;
-        anyhow::ensure!(!on_disk_pending.contains_key(sess), "pending-closes.json on disk must not retain {sess}: {on_disk_pending:?}");
+        anyhow::ensure!(snapshots_sent >= 1, "late-learner must have received the fresh snapshot");
+        let learner_kept = learner_store.kept(sess, 10)?.context("missing rows on late-learner")?;
+        anyhow::ensure!(
+            learner_kept.events.iter().any(|e| e.text == "before-repair-at-open"),
+            "late-learner must hold committed history: {:?}",
+            learner_kept.events
+        );
+        learner.shutdown();
         mgr2.shutdown();
         Ok(())
     }
