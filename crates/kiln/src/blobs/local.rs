@@ -591,6 +591,16 @@ impl LocalBlobs {
                         used.extend(list.into_iter().map(|(d, _)| d));
                     }
                 }
+                // Preserve any top-level `cas-chunks/<digest>` key (e.g. a 4 MiB FastCDC chunk
+                // that `LocalBlobs::put` re-cut into sub-chunks in `cas_objects`): neither its
+                // disk chunk file nor its `cas_chunks` row may be swept while `blob_keys` holds it
+                // (P1 #3).
+                {
+                    let mut q = tx.prepare("SELECT digest FROM blob_keys WHERE key LIKE 'cas-chunks/%'")?;
+                    for d in q.query_map([], |r| r.get::<_, String>(0))? {
+                        used.insert(d?);
+                    }
+                }
                 tx.commit()?;
                 Ok((stale, objects, used))
             })
@@ -605,7 +615,10 @@ impl LocalBlobs {
             .call(move |c| {
                 let tx = crate::store::tx(c)?;
                 for d in &gone {
-                    tx.execute("DELETE FROM cas_chunks WHERE digest = ?1", [d])?;
+                    tx.execute(
+                        "DELETE FROM cas_chunks WHERE digest = ?1 AND NOT EXISTS (SELECT 1 FROM blob_keys WHERE key = 'cas-chunks/' || ?1)",
+                        [d],
+                    )?;
                 }
                 tx.commit()?;
                 Ok(())
@@ -1150,6 +1163,67 @@ pub(crate) mod tests {
             f.blobs.put("sync/x", b"new".to_vec(), Put::default()).await?;
             assert!(!file.exists(), "the file it named is removed once the key is replaced");
             assert_eq!(f.blobs.get("sync/x", None).await?.1, b"new".to_vec());
+            Ok(())
+        })
+    }
+
+    /// P1 #3: A multi-cut 4 MiB FastCDC chunk stored at `cas-chunks/<digest>` (whose body
+    /// `LocalBlobs::put` re-cuts into sub-chunks in `cas_objects`) MUST survive
+    /// `LocalBlobs::collect` past `GRACE` with both its `cas_chunks` row and disk chunk intact,
+    /// and be cleanly collected once `cas-chunks/<digest>` is deleted.
+    #[test]
+    fn ad2_local_blobs_collect_preserves_multi_cut_4mib_cas_chunk_past_grace() -> anyhow::Result<()> {
+        crate::rt::block_on(async {
+            let f = Fixture::new()?;
+            let b = &f.blobs;
+            // 4 MiB pseudo-random payload guarantees FastCDC re-cuts into >= 2 sub-chunks inside `LocalBlobs::put`.
+            let data = kiln_seams::blobs::noise(4 << 20, 77);
+            let digest = crate::util::sha256_hex(&data);
+            let key = format!("cas-chunks/{digest}");
+            b.put(&key, data.clone(), Put { cond: Cond::Always, sha256: Some(digest.clone()) }).await?;
+            // Mirror `cas::put_chunk_checked_on` + `chunks::put_chunk_core`: write raw chunk file
+            // and insert top-level `(digest, size)` row into `cas_chunks`.
+            chunks::keep(&b.root, &digest, &data)?;
+            let (d_ins, sz_ins) = (digest.clone(), i64_of(len64(data.len())));
+            let sub_count: usize = b
+                .store
+                .call(move |c| {
+                    c.execute(
+                        "INSERT INTO cas_chunks (digest, size) VALUES (?1, ?2) ON CONFLICT (digest) DO UPDATE SET size = excluded.size",
+                        params![d_ins, sz_ins],
+                    )?;
+                    let list: String = c.query_row("SELECT chunks FROM cas_objects WHERE digest = ?1", [&d_ins], |r| r.get(0))?;
+                    let parsed: Chunks = serde_json::from_str(&list)?;
+                    Ok(parsed.len())
+                })
+                .await?;
+            assert!(sub_count >= 2, "4 MiB noise must be multi-cut inside LocalBlobs, got {sub_count} sub-chunks");
+
+            // Advance past 1h GRACE and age all disk chunk files -> collect MUST preserve `cas_chunks` and disk file!
+            f.clock.advance(chunks::GRACE + Duration::from_secs(60));
+            age_chunks(&b.root)?;
+            let _ = b.collect().await?;
+
+            let d_chk = digest.clone();
+            let row_size: Option<i64> = b
+                .store
+                .call(move |c| Ok(c.query_row("SELECT size FROM cas_chunks WHERE digest = ?1", [&d_chk], |r| r.get(0)).optional()?))
+                .await?;
+            assert_eq!(row_size, Some(sz_ins), "cas_chunks row must survive LocalBlobs::collect while cas-chunks/<d> exists");
+            assert!(chunks::path(&b.root, &digest).is_file(), "chunk disk file must survive while cas-chunks/<d> exists");
+            assert_eq!(b.get(&key, None).await?.1, data);
+
+            // Once `cas-chunks/<digest>` is deleted and GRACE elapses, `collect` reclaims it cleanly.
+            b.delete(&key).await?;
+            f.clock.advance(chunks::GRACE + Duration::from_secs(60));
+            age_chunks(&b.root)?;
+            let _ = b.collect().await?;
+            let d_chk2 = digest.clone();
+            let row_after: Option<i64> = b
+                .store
+                .call(move |c| Ok(c.query_row("SELECT size FROM cas_chunks WHERE digest = ?1", [&d_chk2], |r| r.get(0)).optional()?))
+                .await?;
+            assert_eq!(row_after, None, "deleted cas-chunks/<d> should now be reclaimed from cas_chunks");
             Ok(())
         })
     }

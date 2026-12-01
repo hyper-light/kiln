@@ -63,6 +63,12 @@ use crate::hub::Hub;
 const MAX_TREE: u64 = 64 << 20;
 /// The most digests one `missing` asks about.
 const MAX_ASKED: usize = 200_000;
+/// How long a newly uploaded blob stays staged under its uploader's scope before `record()`
+/// upgrades its TTL (24 h; swept by [`sweep`] if never referenced).
+const STAGING_TTL: i64 = 86_400;
+/// Marker stored in `work_records.value` for blobs uploaded via `PUT /blobs/<d>` before a step
+/// commits them via `POST /record` or `POST /ops/record`.
+const STAGED_MARKER: &[u8] = b"staged";
 
 fn msg(status: StatusCode, message: &str) -> Response {
     srv::json(status, &json!({ "message": message }))
@@ -179,7 +185,7 @@ pub async fn route(hub: &Arc<Hub>, rest: &[&str], req: Request) -> Result<Respon
         (Method::POST, ["tests", "record"]) => tests_record(hub, &leg, req).await,
         (Method::POST, ["ops", "lookup"]) => ops_lookup(hub, &leg, req).await,
         (Method::POST, ["ops", "record"]) => ops_record(hub, &leg, req).await,
-        (Method::PUT, ["blobs", digest]) => put_blob(hub, digest, req).await,
+        (Method::PUT, ["blobs", digest]) => put_blob(hub, &leg, digest, req).await,
         (Method::GET, ["blobs", digest]) => get_blob(hub, &leg, digest).await,
         _ => Ok(msg(StatusCode::NOT_FOUND, "not found")),
     }
@@ -260,15 +266,23 @@ async fn ops_lookup(hub: &Arc<Hub>, leg: &LegOf, req: Request) -> Result<Respons
     Ok(srv::json(StatusCode::OK, &found.unwrap_or_else(|| json!({ "hit": false }))))
 }
 
-/// A container operation's result, kept for the operations after it: each output a stored object.
+/// A container operation's result, kept for the operations after it: each output a stored object
+/// already owned by `leg.scope` (never probing or adopting cross-tenant `cas_index` blobs).
 async fn ops_record(hub: &Arc<Hub>, leg: &LegOf, req: Request) -> Result<Response, Fail> {
     let o: OpIn = srv::body_json(req.into_body(), 16 << 20).await.map_err(bad)?;
+    ops_record_core(hub, leg, o).await
+}
+
+async fn ops_record_core(hub: &Arc<Hub>, leg: &LegOf, o: OpIn) -> Result<Response, Fail> {
     if o.outputs.is_empty() {
         return Ok(msg(StatusCode::BAD_REQUEST, "an operation's result names what it made (`outputs`)"));
     }
     let unit = leg.unit(kiln_ci::work::ops::unit_of(&o.op, o.inputs));
     let now = crate::util::now_unix();
-    let objects: Vec<String> = o.outputs.values().filter_map(|d| d.strip_prefix("sha256:").map(str::to_owned)).collect();
+    let until = now.saturating_add(i64::try_from(memo::MAX_AGE).unwrap_or(i64::MAX));
+    let mut objects: Vec<String> = o.outputs.values().filter_map(|d| d.strip_prefix("sha256:").map(str::to_owned)).collect();
+    objects.sort();
+    objects.dedup();
     let result = Recorded {
         outcome: "success".into(),
         exit: Some(0),
@@ -283,13 +297,18 @@ async fn ops_record(hub: &Arc<Hub>, leg: &LegOf, req: Request) -> Result<Respons
         .store
         .call(move |c| {
             let seal = work::Seal::new(signer, &runners)?;
+            let tx = crate::store::tx(c)?;
             for d in &objects {
-                let stored: bool = c.query_row("SELECT EXISTS(SELECT 1 FROM cas_index WHERE digest = ?1)", [d], |r| r.get(0))?;
-                if !stored {
+                let owned: bool = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM work_records WHERE family = ?1 AND key = ?2 AND at >= ?3)
+                        AND EXISTS(SELECT 1 FROM cas_index WHERE digest = ?4)",
+                    params![Family::Object.name(), format!("{scope}{d}"), now, d],
+                    |r| r.get(0),
+                )?;
+                if !owned {
                     return Ok(Err(format!("sha256:{d} isn't stored: upload it first")));
                 }
             }
-            let tx = crate::store::tx(c)?;
             let key = match work::write(&tx, Some(&seal), &scope, &unit, &PathSet::new(), &result)? {
                 work::Written::New(k) | work::Written::Reproduced { strong: k, .. } => k,
                 work::Written::Conflict { strong, comparison, verdict } => {
@@ -297,6 +316,9 @@ async fn ops_record(hub: &Arc<Hub>, leg: &LegOf, req: Request) -> Result<Respons
                 }
                 work::Written::Refused(why) => return Ok(Err(why)),
             };
+            for d in &objects {
+                keep_object(&tx, &scope, d, &key, until)?;
+            }
             tx.commit()?;
             Ok(Ok(key))
         })
@@ -773,13 +795,28 @@ struct AuditIn {
     signatures: Vec<String>,
 }
 
+/// Stages an uploaded object under `scope` until `until`, without overwriting a committed
+/// entry's `key` value or shortening an already longer `at` (P0 #1).
+fn stage_object(c: &rusqlite::Connection, scope: &str, digest: &str, until: i64) -> rusqlite::Result<()> {
+    c.execute(
+        "INSERT INTO work_records (family, key, value, at) VALUES (?1, ?2, ?3, ?4)
+         ON CONFLICT (family, key) DO UPDATE SET at = MAX(at, excluded.at)",
+        params![Family::Object.name(), format!("{scope}{digest}"), STAGED_MARKER, until],
+    )?;
+    Ok(())
+}
+
 /// An object an entry refers to, kept in the scope until `until` at least: of every result that
 /// refers to it, the one reusable longest says (so a tree's files are kept as long as it is).
+/// Upgrades a `STAGED_MARKER` entry to the committed `until` so staging TTL never pins short-lived
+/// `max_age` entries past their intended expiry.
 fn keep_object(c: &rusqlite::Connection, scope: &str, digest: &str, key: &Key, until: i64) -> rusqlite::Result<()> {
     c.execute(
         "INSERT INTO work_records (family, key, value, at) VALUES (?1, ?2, ?3, ?4)
-         ON CONFLICT (family, key) DO UPDATE SET value = excluded.value, at = MAX(at, excluded.at)",
-        params![Family::Object.name(), format!("{scope}{digest}"), key.hex().as_bytes(), until],
+         ON CONFLICT (family, key) DO UPDATE SET
+            value = excluded.value,
+            at = CASE WHEN value = ?5 THEN excluded.at ELSE MAX(at, excluded.at) END",
+        params![Family::Object.name(), format!("{scope}{digest}"), key.hex().as_bytes(), until, STAGED_MARKER],
     )?;
     Ok(())
 }
@@ -809,14 +846,47 @@ async fn read_object(hub: &Hub, digest: &str, max: u64) -> anyhow::Result<Option
 }
 
 /// Keeps a step's success (W24-R07: only successes are recorded, so this is all it takes). Its
-/// files, the tree and each file in it, are in the store already: checked as they're referred to,
-/// in one transaction, so a collection never takes one in between.
+/// files, the tree and each file in it, must already be owned by `leg.scope` in `work_records`
+/// (`Family::Object`) with exact verified `size_bytes` in `cas_index` (never probing or adopting
+/// cross-tenant or untrusted `cas_index` blobs; P0 #1).
 async fn record(hub: &Arc<Hub>, leg: &LegOf, req: Request) -> Result<Response, Fail> {
     let r: RecordIn = srv::body_json(req.into_body(), 16 << 20).await.map_err(bad)?;
+    record_core(hub, leg, r).await
+}
+
+async fn record_core(hub: &Arc<Hub>, leg: &LegOf, r: RecordIn) -> Result<Response, Fail> {
     let unit = leg.unit(r.unit);
     let replay = Replay::decode(&r.outputs).map_err(bad)?;
-    let mut objects: Vec<String> = Vec::new();
+    let now = crate::util::now_unix();
+    let mut file_digests: Vec<(String, u64)> = Vec::new();
     if let Some(d) = &replay.files {
+        if !is_digest(&d.hash) {
+            return Ok(msg(StatusCode::BAD_REQUEST, &format!("the tree {} isn't stored: upload it first", d.hash)));
+        }
+        // Verify scope ownership BEFORE reading tree bytes from CAS so cross-tenant callers get
+        // zero existence, size, or JSON parse oracles (P0 #1).
+        let (sc, dh) = (leg.scope.clone(), d.hash.clone());
+        let tree_size: Option<u64> = hub
+            .store
+            .call(move |c| {
+                let sz: Option<i64> = c
+                    .query_row(
+                        "SELECT ci.size FROM work_records wr JOIN cas_index ci ON ci.digest = ?1
+                         WHERE wr.family = ?2 AND wr.key = ?3 AND wr.at >= ?4",
+                        params![dh, Family::Object.name(), format!("{sc}{dh}"), now],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                Ok(sz.and_then(|s| u64::try_from(s).ok()))
+            })
+            .await
+            .map_err(internal)?;
+        let Some(actual_tree_size) = tree_size else {
+            return Ok(msg(StatusCode::BAD_REQUEST, &format!("the tree {} isn't stored: upload it first", d.hash)));
+        };
+        if actual_tree_size != d.size_bytes {
+            return Ok(msg(StatusCode::BAD_REQUEST, &format!("the tree {} is {actual_tree_size} bytes, not {}", d.hash, d.size_bytes)));
+        }
         let Some(bytes) = read_object(hub, &d.hash, MAX_TREE).await.map_err(|e| bad(format!("{e:#}")))? else {
             return Ok(msg(StatusCode::BAD_REQUEST, &format!("the tree {} isn't stored: upload it first", d.hash)));
         };
@@ -824,16 +894,16 @@ async fn record(hub: &Arc<Hub>, leg: &LegOf, req: Request) -> Result<Response, F
             return Ok(msg(StatusCode::BAD_REQUEST, &format!("the tree {} is {} bytes, not {}", d.hash, bytes.len(), d.size_bytes)));
         }
         let tree: memo::Tree = serde_json::from_slice(&bytes).map_err(|e| bad(format!("the tree {}: {e}", d.hash)))?;
-        objects.push(d.hash.clone());
+        file_digests.push((d.hash.clone(), d.size_bytes));
         for e in memo::entries(&tree).map_err(bad)? {
             if let memo::Entry::File { digest, .. } = e {
-                objects.push(digest.hash);
+                if !is_digest(&digest.hash) {
+                    return Ok(msg(StatusCode::BAD_REQUEST, &format!("{} isn't a valid SHA-256 digest", digest.hash)));
+                }
+                file_digests.push((digest.hash, digest.size_bytes));
             }
         }
-        objects.sort();
-        objects.dedup();
     }
-    let now = crate::util::now_unix();
     let until = now.saturating_add(i64::try_from(r.max_age.unwrap_or(memo::MAX_AGE)).unwrap_or(i64::MAX));
     let result = Recorded {
         outcome: "success".into(),
@@ -853,10 +923,21 @@ async fn record(hub: &Arc<Hub>, leg: &LegOf, req: Request) -> Result<Response, F
         .call(move |c| {
             let seal = work::Seal::new(signer, &runners)?;
             let tx = crate::store::tx(c)?;
-            for o in &objects {
-                let stored: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM cas_index WHERE digest = ?1)", [o], |r| r.get(0))?;
-                if !stored {
-                    return Ok(Err(format!("{o} isn't stored: upload it first")));
+            for (o, want_size) in &file_digests {
+                let actual: Option<i64> = tx
+                    .query_row(
+                        "SELECT ci.size FROM work_records wr JOIN cas_index ci ON ci.digest = ?1
+                         WHERE wr.family = ?2 AND wr.key = ?3 AND wr.at >= ?4",
+                        params![o, Family::Object.name(), format!("{scope}{o}"), now],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                match actual.and_then(|s| u64::try_from(s).ok()) {
+                    None => return Ok(Err(format!("{o} isn't stored: upload it first"))),
+                    Some(actual_size) if actual_size != *want_size => {
+                        return Ok(Err(format!("{o} is {actual_size} bytes, not {want_size}")));
+                    }
+                    Some(_) => {}
                 }
             }
             let key = match work::write(&tx, Some(&seal), &scope, &unit, &reads, &result)? {
@@ -866,7 +947,10 @@ async fn record(hub: &Arc<Hub>, leg: &LegOf, req: Request) -> Result<Response, F
                 }
                 work::Written::Refused(why) => return Ok(Err(why)),
             };
-            for o in &objects {
+            let mut objects: Vec<&str> = file_digests.iter().map(|(o, _)| o.as_str()).collect();
+            objects.sort_unstable();
+            objects.dedup();
+            for o in objects {
                 keep_object(&tx, &scope, o, &key, until)?;
             }
             tx.commit()?;
@@ -982,66 +1066,97 @@ async fn missing(hub: &Arc<Hub>, leg: &LegOf, req: Request) -> Result<Response, 
     Ok(srv::json(StatusCode::OK, &json!({ "missing": need })))
 }
 
-/// An object, taken only when it is what its digest says.
-async fn put_blob(hub: &Arc<Hub>, digest: &str, req: Request) -> Result<Response, Fail> {
-    if !is_digest(digest) {
-        return Ok(msg(StatusCode::BAD_REQUEST, "an object is named by its SHA-256, as hex"));
-    }
-    let staged = cas::staging(hub).join(format!("work-{}", crate::util::new_id()));
-    if let Some(dir) = staged.parent() {
-        std::fs::create_dir_all(dir).map_err(|e| internal(e.into()))?;
-    }
-    let max = hub.cfg.ci.cache.max_entry_gb.saturating_mul(1 << 30);
-    let cleanup = |p: &std::path::Path| {
-        let _ = std::fs::remove_file(p);
-    };
-    if let Err(e) = blob::receive(req, &staged, max).await {
-        cleanup(&staged);
-        return Ok(msg(StatusCode::BAD_REQUEST, &format!("the object: {e:#}")));
-    }
+async fn remove_staged(path: std::path::PathBuf) {
+    let _ = crate::rt::blocking(move || std::fs::remove_file(path)).await;
+}
+
+/// Verifies `staged` against `digest`, puts it in CAS, and records per-scope staging ownership
+/// under `leg.scope` (P0 #1). Always removes `staged` via `crate::rt::blocking`.
+async fn put_blob_file(hub: &Arc<Hub>, leg: &LegOf, digest: &str, staged: std::path::PathBuf) -> Result<Response, Fail> {
     let p = staged.clone();
     let hashed = crate::rt::blocking(move || crate::sync::blobs::hash_file(&p)).await.map_err(internal)?.map_err(|e| internal(e.into()));
     let got = match hashed {
         Ok(h) => h,
         Err(e) => {
-            cleanup(&staged);
+            remove_staged(staged).await;
             return Err(e);
         }
     };
     if got != digest {
-        cleanup(&staged);
+        remove_staged(staged).await;
         return Ok(msg(StatusCode::BAD_REQUEST, &format!("the body hashes to {got}, not {digest}")));
     }
     let kept = cas::put_file(hub, &staged).await;
-    cleanup(&staged);
+    remove_staged(staged).await;
     let obj = kept.map_err(internal)?;
+    let (scope, d_owned) = (leg.scope.clone(), digest.to_owned());
+    let until = crate::util::now_unix().saturating_add(STAGING_TTL);
+    hub.store
+        .call(move |c| Ok(stage_object(c, &scope, &d_owned, until)?))
+        .await
+        .map_err(internal)?;
     Ok(srv::json(StatusCode::OK, &json!({ "size": obj.size })))
 }
 
-/// An object the scope's entries refer to (or a trusted entry readable via throwaway clone for PR
-/// legs); anything else isn't there, as far as the leg is told.
+/// An object, taken only when it is what its digest says, then staged under `leg.scope` (P0 #1).
+async fn put_blob(hub: &Arc<Hub>, leg: &LegOf, digest: &str, req: Request) -> Result<Response, Fail> {
+    if !is_digest(digest) {
+        return Ok(msg(StatusCode::BAD_REQUEST, "an object is named by its SHA-256, as hex"));
+    }
+    let staged = cas::staging(hub).join(format!("work-{}", crate::util::new_id()));
+    if let Some(dir) = staged.parent().map(std::path::Path::to_path_buf) {
+        crate::rt::blocking(move || std::fs::create_dir_all(dir))
+            .await
+            .map_err(internal)?
+            .map_err(|e| internal(e.into()))?;
+    }
+    let max = hub.cfg.ci.cache.max_entry_gb.saturating_mul(1 << 30);
+    if let Err(e) = blob::receive(req, &staged, max).await {
+        remove_staged(staged).await;
+        return Ok(msg(StatusCode::BAD_REQUEST, &format!("the object: {e:#}")));
+    }
+    put_blob_file(hub, leg, digest, staged).await
+}
+
+/// An object the scope's entries refer to (or a committed trusted entry readable via throwaway
+/// clone for PR legs); anything else isn't there, as far as the leg is told (P0 #1).
 async fn get_blob(hub: &Arc<Hub>, leg: &LegOf, digest: &str) -> Result<Response, Fail> {
     if !is_digest(digest) {
         return Ok(msg(StatusCode::NOT_FOUND, "no such object"));
     }
-    let mut keys = vec![format!("{}{digest}", leg.scope)];
+    let own_key = format!("{}{digest}", leg.scope);
+    let mut read_down_keys = Vec::new();
     if leg.is_pr {
         let trusted_branch = TrustDomain::trusted(&leg.branch).ok();
         if let Some(tb) = trusted_branch
             && leg.trust_domain.may_read(&tb)
         {
-            keys.push(format!("{}{digest}", work::scope(&leg.repo, &tb.label())));
+            read_down_keys.push(format!("{}{digest}", work::scope(&leg.repo, &tb.label())));
         }
         let global_trusted = TrustDomain::Trusted(String::new());
         if leg.trust_domain.may_read(&global_trusted) {
-            keys.push(format!("{}{digest}", work::scope(&leg.repo, &global_trusted.label())));
+            read_down_keys.push(format!("{}{digest}", work::scope(&leg.repo, &global_trusted.label())));
         }
     }
+    let now = crate::util::now_unix();
     let referred = hub
         .store
         .call(move |c| {
-            for k in &keys {
-                if work::get(c, Family::Object, k)?.is_some() {
+            let own_ok: bool = c.query_row(
+                "SELECT EXISTS(SELECT 1 FROM work_records WHERE family = ?1 AND key = ?2 AND at >= ?3)",
+                params![Family::Object.name(), own_key, now],
+                |r| r.get(0),
+            )?;
+            if own_ok {
+                return Ok(true);
+            }
+            for k in &read_down_keys {
+                let down_ok: bool = c.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM work_records WHERE family = ?1 AND key = ?2 AND at >= ?3 AND value != ?4)",
+                    params![Family::Object.name(), k, now, STAGED_MARKER],
+                    |r| r.get(0),
+                )?;
+                if down_ok {
                     return Ok(true);
                 }
             }
@@ -1408,6 +1523,266 @@ pub(crate) mod tests {
                     Ok(strong)
                 })
                 .await?;
+            Ok(())
+        })
+    }
+
+    /// P0 #1: Cross-tenant arbitrary CAS exfiltration, existence/size oracle, untrusted PR adoption,
+    /// and forged `Entry::File.digest.size_bytes` are ALL rejected across `put_blob`, `record`,
+    /// `ops_record`, and `get_blob` (zero sockets).
+    #[test]
+    fn ad2_cross_tenant_and_untrusted_pr_cas_exfiltration_and_forged_size_rejected() -> anyhow::Result<()> {
+        use http_body_util::BodyExt as _;
+        crate::rt::block_on(async {
+            let hub = crate::hub::tests::scratch_hub().await?;
+            let dir = tempfile::tempdir()?;
+
+            let mk_leg = |hub: Arc<Hub>, repo: &'static str, run: &'static str, leg_id: &'static str, event: &'static str, number: i64, trusted: bool| async move {
+                let r = crate::store::Repo {
+                    id: format!("r-{repo}"),
+                    name: repo.into(),
+                    clone_url: format!("https://example.com/{repo}.git"),
+                    branches: Vec::new(),
+                    poll_seconds: 60,
+                    enabled: true,
+                    created_at: 0,
+                    last_polled_at: None,
+                    last_error: None,
+                    mode: "upstream".into(),
+                    default_branch: None,
+                    mirror: None,
+                };
+                let repo_id = hub.store.upsert_repo(r).await?.id;
+                hub.store
+                    .call(move |c| {
+                        c.execute(
+                            "INSERT OR IGNORE INTO runs (id, repo_id, number, pipeline, event, branch, sha, status, created_at, workflow_id, trust) VALUES (?1, ?2, ?3, 'ci', ?4, 'main', 'abc123', 'running', 1, '.kiln/ci.yaml', ?5)",
+                            params![run, repo_id, number, event, if trusted { "trusted" } else { "untrusted" }],
+                        )?;
+                        c.execute(
+                            "INSERT INTO jobs (id, run_id, key, display, status, labels, needs, spec, agent, attempt, job_id) VALUES (?1, ?2, 'build', 'build', 'running', '[]', '[]', '{}', 'runner-a', 1, 'build')",
+                            params![leg_id, run],
+                        )?;
+                        Ok(())
+                    })
+                    .await?;
+                let tok = token::mint(&hub, &token::Leg { leg: leg_id, run, repo: &format!("r-{repo}"), cache: Vec::new(), cache_mode: "write", ttl: 3600, grant: None });
+                let claims = token::verify(&hub, &tok).ok_or_else(|| anyhow::anyhow!("verify minted token"))?;
+                leg_of(&hub, &claims).await?.ok_or_else(|| anyhow::anyhow!("missing leg_of"))
+            };
+
+            let repo_a = mk_leg(Arc::clone(&hub), "acme/alpha", "run-a", "leg-a", "push", 1, true).await?;
+            let pr_42 = mk_leg(Arc::clone(&hub), "acme/alpha", "run-pr42", "leg-pr42", "pull_request", 42, false).await?;
+            let repo_b = mk_leg(Arc::clone(&hub), "evil/beta", "run-b", "leg-b", "push", 1, true).await?;
+
+            let mk_unit = |def: &str| Unit {
+                kind: kiln_ci::work::key::Kind::Step,
+                definition: def.into(),
+                secrets: BTreeSet::new(),
+                env: BTreeMap::new(),
+                platform: kiln_ci::work::key::Platform::default(),
+                inputs: BTreeMap::new(),
+                upstream: BTreeMap::new(),
+                trust: "trusted".into(),
+            };
+            async fn stage_put(hub: &Arc<Hub>, dir: &std::path::Path, l: &LegOf, bytes: &[u8]) -> anyhow::Result<Digest> {
+                let path = dir.join(format!("up-{}", crate::util::new_id()));
+                let digest = crate::util::sha256_hex(bytes);
+                std::fs::write(&path, bytes)?;
+                let resp = put_blob_file(hub, l, &digest, path).await.map_err(|(_, m)| anyhow::anyhow!(m))?;
+                anyhow::ensure!(resp.status() == StatusCode::OK, "put_blob_file failed: {}", resp.status());
+                Ok(Digest::of(bytes))
+            }
+            let body_str = |resp: Response| async move {
+                let st = resp.status();
+                let bytes = resp.into_body().collect().await.map_err(|e| anyhow::anyhow!("{e}"))?.to_bytes();
+                Ok::<(StatusCode, String), anyhow::Error>((st, String::from_utf8_lossy(&bytes).into_owned()))
+            };
+
+            // 1. Seed a Repo A global `cas_index` blob (e.g. CI artifact — never in work_records)
+            //    AND a Repo A `trusted:main` staged-only blob AND a committed `trusted:main` blob.
+            let artifact_bytes = b"repo-a-secret-ci-artifact-payload";
+            let art_path = dir.path().join("artifact.bin");
+            std::fs::write(&art_path, artifact_bytes)?;
+            let art_obj = cas::put_file(&hub, &art_path).await?;
+            let art_dig = Digest { hash: art_obj.digest.clone(), size_bytes: art_obj.size };
+
+            let staged_bytes = b"repo-a-trusted-main-staged-only";
+            let staged_dig = stage_put(&hub, dir.path(), &repo_a, staged_bytes).await?;
+
+            let committed_bytes = b"repo-a-trusted-main-committed-file";
+            let committed_dig = stage_put(&hub, dir.path(), &repo_a, committed_bytes).await?;
+            let committed_tree_bytes = serde_json::to_vec(
+                &memo::tree(&[memo::Entry::File { path: "out/a.bin".into(), digest: committed_dig.clone(), executable: false }]).map_err(anyhow::Error::msg)?,
+            )?;
+            let committed_tree_dig = stage_put(&hub, dir.path(), &repo_a, &committed_tree_bytes).await?;
+            let rec_a = record_core(
+                &hub,
+                &repo_a,
+                RecordIn {
+                    unit: mk_unit("a-commit"),
+                    step: 0,
+                    ms: 10,
+                    max_age: Some(3600),
+                    outputs: Replay { files: Some(committed_tree_dig.clone()), ..Replay::default() }.encode(),
+                    reads: PathSet::new(),
+                    signatures: Vec::new(),
+                    lease: None,
+                },
+            )
+            .await
+            .map_err(|(_, m)| anyhow::anyhow!(m))?;
+            assert_eq!(rec_a.status(), StatusCode::CREATED);
+
+            let nonexistent_dig = Digest::of(b"definitely-never-uploaded-anywhere");
+
+            // 2. Both Repo B and Untrusted PR #42 MUST fail identically (zero existence/size oracle)
+            //    trying to probe/adopt/exfiltrate Repo A's `cas_index` artifact or `trusted:main` blobs!
+            for (who, attacker) in [("repo_b", &repo_b), ("pr_42", &pr_42)] {
+                // 2a. Probe via `/record` with `replay.files = Some(victim)` using wrong size (1 byte):
+                //     MUST return identical 400 "isn't stored" as a nonexistent hash (no size/JSON oracle).
+                let probe_real = body_str(
+                    record_core(
+                        &hub,
+                        attacker,
+                        RecordIn {
+                            unit: mk_unit(&format!("{who}-probe-real")),
+                            step: 0,
+                            ms: 1,
+                            max_age: Some(3600),
+                            outputs: Replay { files: Some(Digest { hash: art_dig.hash.clone(), size_bytes: 1 }), ..Replay::default() }.encode(),
+                            reads: PathSet::new(),
+                            signatures: Vec::new(),
+                            lease: None,
+                        },
+                    )
+                    .await
+                    .map_err(|(_, m)| anyhow::anyhow!(m))?,
+                )
+                .await?;
+                let probe_missing = body_str(
+                    record_core(
+                        &hub,
+                        attacker,
+                        RecordIn {
+                            unit: mk_unit(&format!("{who}-probe-miss")),
+                            step: 0,
+                            ms: 1,
+                            max_age: Some(3600),
+                            outputs: Replay { files: Some(Digest { hash: nonexistent_dig.hash.clone(), size_bytes: 1 }), ..Replay::default() }.encode(),
+                            reads: PathSet::new(),
+                            signatures: Vec::new(),
+                            lease: None,
+                        },
+                    )
+                    .await
+                    .map_err(|(_, m)| anyhow::anyhow!(m))?,
+                )
+                .await?;
+                assert_eq!(probe_real.0, StatusCode::BAD_REQUEST, "{who}: {probe_real:?}");
+                assert_eq!(probe_missing.0, StatusCode::BAD_REQUEST, "{who}: {probe_missing:?}");
+                assert!(probe_real.1.contains("isn't stored: upload it first"), "{who} leaked existence/size: {}", probe_real.1);
+
+                // 2b. Upload attacker's own tree referencing Repo A's artifact, staged, and committed blobs:
+                //     `/record` MUST reject EVERY ONE without adopting into attacker's scope!
+                for (label, victim) in [("artifact", &art_dig), ("staged", &staged_dig), ("committed", &committed_dig)] {
+                    let evil_tree = serde_json::to_vec(
+                        &memo::tree(&[memo::Entry::File { path: "stolen.bin".into(), digest: victim.clone(), executable: false }]).map_err(anyhow::Error::msg)?,
+                    )?;
+                    let evil_tree_dig = stage_put(&hub, dir.path(), attacker, &evil_tree).await?;
+                    let (st, txt) = body_str(
+                        record_core(
+                            &hub,
+                            attacker,
+                            RecordIn {
+                                unit: mk_unit(&format!("{who}-adopt-{label}")),
+                                step: 0,
+                                ms: 1,
+                                max_age: Some(3600),
+                                outputs: Replay { files: Some(evil_tree_dig), ..Replay::default() }.encode(),
+                                reads: PathSet::new(),
+                                signatures: Vec::new(),
+                                lease: None,
+                            },
+                        )
+                        .await
+                        .map_err(|(_, m)| anyhow::anyhow!(m))?,
+                    )
+                    .await?;
+                    assert_eq!(st, StatusCode::BAD_REQUEST, "{who} adopted {label}: {txt}");
+                    assert!(txt.contains("isn't stored: upload it first"), "{who}/{label}: {txt}");
+
+                    // 2c. `/ops/record` MUST also reject adopting victim's blob!
+                    let (op_st, op_txt) = body_str(
+                        ops_record_core(
+                            &hub,
+                            attacker,
+                            OpIn {
+                                op: kiln_ci::work::ops::Op::Merge,
+                                inputs: BTreeMap::new(),
+                                outputs: BTreeMap::from([("tree".into(), format!("sha256:{}", victim.hash))]),
+                                ms: 1,
+                            },
+                        )
+                        .await
+                        .map_err(|(_, m)| anyhow::anyhow!(m))?,
+                    )
+                    .await?;
+                    assert_eq!(op_st, StatusCode::BAD_REQUEST, "{who} ops_record adopted {label}: {op_txt}");
+                    assert!(op_txt.contains("isn't stored: upload it first"), "{who}/ops/{label}: {op_txt}");
+                }
+
+                // 2d. `/blobs/<d>` MUST 404 on Repo A's `cas_index` artifact and staged-only blob!
+                assert_eq!(get_blob(&hub, attacker, &art_dig.hash).await.map_err(|(_, m)| anyhow::anyhow!(m))?.status(), StatusCode::NOT_FOUND, "{who} exfiltrated artifact");
+                assert_eq!(get_blob(&hub, attacker, &staged_dig.hash).await.map_err(|(_, m)| anyhow::anyhow!(m))?.status(), StatusCode::NOT_FOUND, "{who} exfiltrated staged blob");
+            }
+            // Repo B ALSO gets 404 on Repo A's committed memo blob!
+            assert_eq!(get_blob(&hub, &repo_b, &committed_dig.hash).await.map_err(|(_, m)| anyhow::anyhow!(m))?.status(), StatusCode::NOT_FOUND);
+
+            // 3. Forged `Entry::File.digest.size_bytes` MUST be rejected even by Repo A (owner)!
+            let honest_bytes = b"exact-12byte";
+            let honest_dig = stage_put(&hub, dir.path(), &repo_a, honest_bytes).await?;
+            let forged_file = Digest { hash: honest_dig.hash.clone(), size_bytes: honest_dig.size_bytes + 999 };
+            let forged_tree = serde_json::to_vec(
+                &memo::tree(&[memo::Entry::File { path: "out/lie.bin".into(), digest: forged_file, executable: false }]).map_err(anyhow::Error::msg)?,
+            )?;
+            let forged_tree_dig = stage_put(&hub, dir.path(), &repo_a, &forged_tree).await?;
+            let (st, txt) = body_str(
+                record_core(
+                    &hub,
+                    &repo_a,
+                    RecordIn {
+                        unit: mk_unit("forged-file-size"),
+                        step: 0,
+                        ms: 1,
+                        max_age: Some(3600),
+                        outputs: Replay { files: Some(forged_tree_dig), ..Replay::default() }.encode(),
+                        reads: PathSet::new(),
+                        signatures: Vec::new(),
+                        lease: None,
+                    },
+                )
+                .await
+                .map_err(|(_, m)| anyhow::anyhow!(m))?,
+            )
+            .await?;
+            assert_eq!(st, StatusCode::BAD_REQUEST, "forged Entry::File size_bytes must be rejected: {txt}");
+            assert!(txt.contains("bytes, not"), "expected size mismatch error, got: {txt}");
+
+            // 4. Honest Repo A `ops_record_core` on its own staged blob succeeds!
+            let op_ok = ops_record_core(
+                &hub,
+                &repo_a,
+                OpIn {
+                    op: kiln_ci::work::ops::Op::Merge,
+                    inputs: BTreeMap::new(),
+                    outputs: BTreeMap::from([("tree".into(), format!("sha256:{}", honest_dig.hash))]),
+                    ms: 5,
+                },
+            )
+            .await
+            .map_err(|(_, m)| anyhow::anyhow!(m))?;
+            assert_eq!(op_ok.status(), StatusCode::CREATED);
             Ok(())
         })
     }

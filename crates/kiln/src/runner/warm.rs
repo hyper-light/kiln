@@ -440,9 +440,12 @@ pub fn clone_file_cow(from: &Path, to: &Path) -> std::io::Result<()> {
         let mut vol_buf = vec![0u16; wide.len().max(260)];
         // SAFETY: `wide` is NUL-terminated and `vol_buf` has `vol_buf.len()` writable UTF-16 elements.
         let ok_vol = unsafe { GetVolumePathNameW(wide.as_ptr(), vol_buf.as_mut_ptr(), u32::try_from(vol_buf.len()).unwrap_or(0)) };
-        let root_ptr = if ok_vol != 0 { vol_buf.as_ptr() } else { core::ptr::null() };
+        if ok_vol == 0 {
+            return None;
+        }
+        let root_ptr = vol_buf.as_ptr();
         let (mut spc, mut bps, mut free_c, mut total_c) = (0u32, 0u32, 0u32, 0u32);
-        // SAFETY: Output pointers are valid stack locals; `root_ptr` is NUL-terminated or NULL.
+        // SAFETY: Output pointers are valid stack locals; `root_ptr` is NUL-terminated.
         let ok = unsafe { GetDiskFreeSpaceW(root_ptr, &mut spc, &mut bps, &mut free_c, &mut total_c) };
         if ok == 0 {
             return None;
@@ -505,7 +508,7 @@ pub fn clone_file_cow(from: &Path, to: &Path) -> std::io::Result<()> {
             core::ptr::null_mut(),
         ) != 0
     };
-    if has_integrity {
+    if has_integrity && (integrity.checksum_algorithm != 0 || integrity.flags != 0) {
         let set_info = FsctlSetIntegrityInfo {
             checksum_algorithm: integrity.checksum_algorithm,
             reserved: 0,
@@ -651,16 +654,14 @@ pub fn clone_tree(from: &Path, to: &Path) -> anyhow::Result<Duration> {
     let started = Instant::now();
     #[cfg(target_os = "macos")]
     {
-        // APFS `clonefile` clones entire directory trees in a single O(1) syscall.
-        if clone_file_cow(from, to).is_ok() {
-            return Ok(started.elapsed());
-        }
-        let out = Command::new("cp").args(["-c", "-a"]).arg(from).arg(to).stdin(Stdio::null()).output()?;
-        if !out.status.success() {
+        // APFS `clonefile` clones entire directory trees in a single O(1) syscall; never fall back
+        // to `cp -c -a`, which silently degrades to a synchronous multi-GiB physical byte copy on
+        // EXDEV or non-APFS volumes (P1 #5).
+        if let Err(e) = clone_file_cow(from, to) {
             if to.exists() {
                 super::workspaces::remove(to);
             }
-            anyhow::bail!("cp: {}", String::from_utf8_lossy(&out.stderr).trim());
+            anyhow::bail!("clonefile failed: {e}");
         }
         Ok(started.elapsed())
     }
@@ -1575,6 +1576,122 @@ fn adjust_state_gen(state: TxState, offset: u64) -> TxState {
     }
 }
 
+/// Parses the monotonic generation prefix from `.trash/old-{gen:016}-{id}` (returning `Some(0)`
+/// for legacy `old-<id>` entries and `None` for unrelated files; P2 #6).
+fn parse_trash_gen(name: &str) -> Option<u64> {
+    let rest = name.strip_prefix("old-")?;
+    if let Some((gen_str, _)) = rest.split_once('-')
+        && let Ok(generation) = gen_str.parse::<u64>()
+    {
+        return Some(generation);
+    }
+    Some(0)
+}
+
+/// Recovers a missing `live/` directory from `.trash/old-*` under `vol_dir/.lock`, selecting the
+/// entry matching `state.json`'s generation when present, otherwise the highest monotonic
+/// generation (P2 #6).
+fn recover_live_from_trash(vol_dir: &Path) {
+    let live = vol_dir.join("live");
+    if live.exists() {
+        return;
+    }
+    let trash_dir = vol_dir.join(".trash");
+    let saved_gen = std::fs::read(vol_dir.join("state.json"))
+        .ok()
+        .and_then(|raw| serde_json::from_slice::<PersistedVolumeState>(&raw).ok())
+        .map(|s| s.snapshot.generation);
+    let mut candidates: Vec<(PathBuf, u64, String)> = Vec::new();
+    for entry in std::fs::read_dir(&trash_dir).into_iter().flatten().flatten() {
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if let Some(generation) = parse_trash_gen(&name) {
+            candidates.push((path, generation, name));
+        }
+    }
+    if candidates.is_empty() {
+        return;
+    }
+    let chosen = saved_gen
+        .and_then(|want| {
+            candidates
+                .iter()
+                .filter(|(_, g, _)| *g == want)
+                .max_by(|a, b| a.2.cmp(&b.2))
+        })
+        .or_else(|| candidates.iter().max_by(|a, b| a.1.cmp(&b.1).then_with(|| a.2.cmp(&b.2))));
+    if let Some((path, _, _)) = chosen {
+        let _ = std::fs::rename(path, &live);
+    }
+}
+
+/// Durably persists `state.json` via write + `sync_all` + atomic rename (cleaning up the temp file
+/// on any error; P2 #6).
+fn write_state_atomic(state_path: &Path, persisted: &PersistedVolumeState) -> std::io::Result<()> {
+    use std::io::Write as _;
+    let bytes = serde_json::to_vec(persisted).map_err(std::io::Error::other)?;
+    let tmp = state_path.with_extension(format!("json.{}", crate::util::new_id()));
+    let res = (|| -> std::io::Result<()> {
+        let mut f = File::create(&tmp)?;
+        f.write_all(&bytes)?;
+        f.sync_all()?;
+        drop(f);
+        std::fs::rename(&tmp, state_path)?;
+        Ok(())
+    })();
+    if res.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    res
+}
+
+/// Recursively sweeps lingering `.kiln-union-*` temp files inside `dir` (without following
+/// symlinks) left behind by a crash mid-`AppendUnion` merge (P2 #6).
+fn sweep_union_temps(dir: &Path) -> usize {
+    let mut swept = 0usize;
+    if !dir.is_dir() {
+        return 0;
+    }
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(cur) = stack.pop() {
+        for entry in std::fs::read_dir(&cur).into_iter().flatten().flatten() {
+            let Ok(ft) = entry.file_type() else { continue };
+            let path = entry.path();
+            if ft.is_dir() {
+                stack.push(path);
+            } else if ft.is_file()
+                && entry.file_name().to_string_lossy().starts_with(".kiln-union-")
+                && std::fs::remove_file(&path).is_ok()
+            {
+                swept = swept.saturating_add(1);
+            }
+        }
+    }
+    swept
+}
+
+/// Tracks newly created files/symlinks and directories during [`merge_append_union`] so any
+/// mid-tree error or subsequent `state.json` persistence failure rolls back `live/` cleanly (P2 #6).
+#[derive(Default)]
+struct UnionRollback {
+    created_files: Vec<PathBuf>,
+    created_dirs: Vec<PathBuf>,
+}
+
+impl UnionRollback {
+    fn rollback(&self) {
+        for f in self.created_files.iter().rev() {
+            let _ = std::fs::remove_file(f);
+        }
+        for d in self.created_dirs.iter().rev() {
+            let _ = std::fs::remove_dir(d);
+        }
+    }
+}
+
 impl CowVolumeManager {
     pub fn new(work_dir: &Path, prefetch: PrefetchPolicy) -> Self {
         let root = work_dir.join("cow");
@@ -1584,7 +1701,7 @@ impl CowVolumeManager {
         // Reload persisted `state.json` snapshots across restarts so committed heads,
         // `AppendUnion` entry digests, and monotonic generation numbers survive restarts (AD-2 Blocker #9).
         // Also restore missing `live/` from `.trash/old-*` under `.lock` BEFORE reading `state.json`
-        // so a power-loss mid-`CasLww` rename recovers cleanly on startup without resetting gen to 1.
+        // choosing the entry matching `state.json` (or highest monotonic generation; P2 #6).
         for key_dir in std::fs::read_dir(&root).into_iter().flatten().flatten() {
             for dom_dir in std::fs::read_dir(key_dir.path()).into_iter().flatten().flatten() {
                 let vol_dir = dom_dir.path();
@@ -1592,14 +1709,8 @@ impl CowVolumeManager {
                     continue;
                 }
                 let Ok(_vol_lock) = lock_file(&vol_dir.join(".lock")) else { continue };
-                let live = vol_dir.join("live");
-                let trash_dir = vol_dir.join(".trash");
-                if !live.exists()
-                    && let Some(old) = std::fs::read_dir(&trash_dir).into_iter().flatten().flatten().next()
-                {
-                    let _ = std::fs::rename(old.path(), &live);
-                }
-                if !live.is_dir() {
+                recover_live_from_trash(&vol_dir);
+                if !vol_dir.join("live").is_dir() {
                     continue;
                 }
                 let Ok(raw) = std::fs::read(vol_dir.join("state.json")) else { continue };
@@ -1632,6 +1743,55 @@ impl CowVolumeManager {
             store: Arc::new(parking_lot::Mutex::new(store)),
             gen_offsets: Arc::new(parking_lot::Mutex::new(gen_offsets)),
             active_tx_dirs: Arc::new(parking_lot::Mutex::new(HashSet::new())),
+        }
+    }
+
+    /// Reloads `state.json` under `vol_dir/.lock` when on-disk persisted state differs from our
+    /// in-memory `CowStore` head so sibling runner processes sharing `work_dir` stay coherent
+    /// (monotonic generations, accurate `AppendUnion` entries, and crash-recovered `live/`; P2 #6).
+    fn sync_volume_from_disk(&self, vol_dir: &Path, key: &CowCacheKey, owner_domain: &TrustDomain) {
+        recover_live_from_trash(vol_dir);
+        if !vol_dir.join("live").is_dir() {
+            return;
+        }
+        let Ok(raw) = std::fs::read(vol_dir.join("state.json")) else { return };
+        let Ok(saved) = serde_json::from_slice::<PersistedVolumeState>(&raw) else { return };
+        let map_key = (key.digest(), owner_domain.clone());
+        let mut store = self.store.lock();
+        let mut offsets = self.gen_offsets.lock();
+        let cur_offset = offsets.get(&map_key).copied().unwrap_or(0);
+        let matches = store.head(key, owner_domain).is_some_and(|h| {
+            h.generation.saturating_add(cur_offset) == saved.snapshot.generation
+                && h.digest == saved.snapshot.digest
+                && h.entries == saved.snapshot.entries
+                && h.chunks == saved.snapshot.chunks
+        });
+        if matches {
+            return;
+        }
+        if let Ok(mut tx) = store.fork(
+            key.clone(),
+            owner_domain.clone(),
+            owner_domain.clone(),
+            CowPromotionPolicy::CasLww,
+            false,
+            &[],
+            0,
+        ) {
+            let verify = VerifyOutcome::Ok {
+                snapshot_digest: saved.snapshot.digest.clone(),
+                added_entries: saved.snapshot.entries.clone(),
+            };
+            if store.complete(&mut tx, LegExit::Exited(0), verify, saved.snapshot.chunks.clone()).is_ok()
+                && let Some(new_head) = store.head(key, owner_domain)
+            {
+                let offset = saved.snapshot.generation.saturating_sub(new_head.generation);
+                if offset > 0 {
+                    offsets.insert(map_key, offset);
+                } else {
+                    offsets.remove(&map_key);
+                }
+            }
         }
     }
 
@@ -1679,6 +1839,7 @@ impl CowVolumeManager {
         let tx_root = vol_dir.join("tx");
         std::fs::create_dir_all(&tx_root)?;
         let _lock = lock_file(&vol_dir.join(".lock"))?;
+        self.sync_volume_from_disk(&vol_dir, &key, &owner_domain);
 
         let mut tx = {
             let mut store = self.store.lock();
@@ -1742,20 +1903,29 @@ impl CowVolumeManager {
     /// Completes a CoW transaction (`Verify -> AtomicPromote(CasLww | AppendUnion)` on exit-0
     /// trusted/owned legs vs `Discard` on crash, non-zero exit, untrusted throwaway clone, or
     /// verification failure), keeping disk & in-memory state strictly consistent with rollback on
-    /// rename errors and releasing active-leg chunk leases unconditionally.
+    /// rename or `state.json` persistence errors and releasing active-leg chunk leases unconditionally.
     pub fn finish(&self, mut disk_tx: DiskCowTx, exit: LegExit, new_chunks: BTreeSet<String>) -> anyhow::Result<CowFinish> {
         let live = disk_tx.volume_dir.join("live");
         let _lock = lock_file(&disk_tx.volume_dir.join(".lock"))?;
+        self.sync_volume_from_disk(&disk_tx.volume_dir, &disk_tx.tx.key, &disk_tx.tx.owner_domain);
 
-        let (verification, verified_entries) = match &exit {
+        let (verification, verified_entries, verified_digest) = match &exit {
             LegExit::Exited(0) if disk_tx.tx.may_promote() => match hash_tree_entries(&disk_tx.work_dir) {
                 Ok(entries) => {
                     let digest = cow::entries_digest(&entries);
-                    (VerifyOutcome::Ok { snapshot_digest: digest, added_entries: entries.clone() }, entries)
+                    (
+                        VerifyOutcome::Ok { snapshot_digest: digest.clone(), added_entries: entries.clone() },
+                        entries,
+                        digest,
+                    )
                 }
-                Err(e) => (VerifyOutcome::Failed(format!("verify tree failed: {e}")), BTreeMap::new()),
+                Err(e) => (VerifyOutcome::Failed(format!("verify tree failed: {e}")), BTreeMap::new(), String::new()),
             },
-            _ => (VerifyOutcome::Ok { snapshot_digest: String::new(), added_entries: BTreeMap::new() }, BTreeMap::new()),
+            _ => (
+                VerifyOutcome::Ok { snapshot_digest: String::new(), added_entries: BTreeMap::new() },
+                BTreeMap::new(),
+                String::new(),
+            ),
         };
 
         // Step 1: Verify transaction FIRST without mutating committed `CowStore::heads`.
@@ -1787,47 +1957,63 @@ impl CowVolumeManager {
             return Ok(CowFinish { state, live_dir: live });
         }
 
-        // Step 2: Pre-check AppendUnion digest conflicts BEFORE touching disk so conflicting runs
-        // never partially mutate `live/`.
-        if disk_tx.tx.policy == CowPromotionPolicy::AppendUnion {
-            let conflict = {
-                let store = self.store.lock();
-                store.head(&disk_tx.tx.key, &disk_tx.tx.owner_domain).and_then(|head| {
-                    verified_entries.iter().find_map(|(path, incoming)| {
-                        head.entries
-                            .get(path)
-                            .filter(|prev| *prev != incoming)
-                            .map(|prev| (path.clone(), prev.clone(), incoming.clone()))
-                    })
-                })
-            };
-            if let Some((path, existing, incoming)) = conflict {
-                let _ = self.store.lock().abort(
-                    &mut disk_tx.tx,
-                    DiscardReason::AppendConflict { path, existing, incoming },
-                );
-                if disk_tx.work_dir.exists() {
-                    super::workspaces::remove(&disk_tx.work_dir);
-                }
-                let state = disk_tx.tx.state().clone();
-                disk_tx.settled = true;
-                super::cache::release_leg_chunks(&disk_tx.pin_id);
-                return Ok(CowFinish { state, live_dir: live });
-            }
-        }
+        // Step 2: Pre-check AppendUnion digest conflicts AND compute the exact next persisted
+        // snapshot BEFORE touching disk so conflicting runs never mutate `live/` and `state.json`
+        // can be durably persisted BEFORE deleting `old_aside` (P2 #6).
+        let prev_head = self.store.lock().head(&disk_tx.tx.key, &disk_tx.tx.owner_domain).cloned();
+        let prev_visible_gen = prev_head.as_ref().map_or(0, |h| h.generation.saturating_add(gen_offset));
+        let next_internal_gen = prev_head.as_ref().map_or(1, |h| h.generation.saturating_add(1));
+        let next_visible_gen = next_internal_gen.saturating_add(gen_offset);
 
-        // Step 3: Apply crash-safe on-disk promotion BEFORE advancing `CowStore::heads`:
-        // - `CasLww`: move previous `live/` aside into `.trash/old-*` WITHOUT deleting it yet,
-        //   atomically rename `work_dir -> live`, roll back `old -> live` if rename fails, and
-        //   delete `old` ONLY AFTER `live` is safely in place.
-        // - `AppendUnion`: stage each newly added file to a temp sibling + atomic rename so `live/`
-        //   never observes half-written files.
-        let old_aside: Option<PathBuf> = match disk_tx.tx.policy {
+        let next_snapshot = match disk_tx.tx.policy {
+            CowPromotionPolicy::CasLww => CowSnapshot {
+                generation: next_visible_gen,
+                digest: verified_digest,
+                entries: verified_entries,
+                chunks: new_chunks.clone(),
+            },
+            CowPromotionPolicy::AppendUnion => {
+                let mut merged = prev_head.as_ref().map(|h| h.entries.clone()).unwrap_or_default();
+                for (path, incoming) in &verified_entries {
+                    if let Some(existing) = merged.get(path)
+                        && existing != incoming
+                    {
+                        let _ = self.store.lock().abort(
+                            &mut disk_tx.tx,
+                            DiscardReason::AppendConflict {
+                                path: path.clone(),
+                                existing: existing.clone(),
+                                incoming: incoming.clone(),
+                            },
+                        );
+                        if disk_tx.work_dir.exists() {
+                            super::workspaces::remove(&disk_tx.work_dir);
+                        }
+                        let state = disk_tx.tx.state().clone();
+                        disk_tx.settled = true;
+                        super::cache::release_leg_chunks(&disk_tx.pin_id);
+                        return Ok(CowFinish { state, live_dir: live });
+                    }
+                    merged.insert(path.clone(), incoming.clone());
+                }
+                let mut chunks = prev_head.as_ref().map(|h| h.chunks.clone()).unwrap_or_default();
+                chunks.extend(new_chunks.iter().cloned());
+                let digest = if merged.is_empty() { verified_digest } else { cow::entries_digest(&merged) };
+                CowSnapshot { generation: next_visible_gen, digest, entries: merged, chunks }
+            }
+        };
+
+        // Step 3: Apply crash-safe on-disk promotion WITHOUT deleting `old_aside` or `work_dir` yet:
+        // - `CasLww`: move previous `live/` aside into `.trash/old-{prev_gen:016}-{id}`, atomically
+        //   rename `work_dir -> live`, roll back `old -> live` if rename fails.
+        // - `AppendUnion`: stage newly added files into `.kiln-union-*` + rename while recording
+        //   `UnionRollback` so mid-tree errors or `state.json` errors roll back cleanly.
+        let (old_aside, union_rollback): (Option<PathBuf>, Option<UnionRollback>) = match disk_tx.tx.policy {
             CowPromotionPolicy::CasLww => {
                 let moved_old = if live.exists() {
                     let trash_dir = disk_tx.volume_dir.join(".trash");
                     std::fs::create_dir_all(&trash_dir)?;
-                    let old = trash_dir.join(format!("old-{}", crate::util::new_id()));
+                    let old = trash_dir.join(format!("old-{prev_visible_gen:016}-{}", crate::util::new_id()));
                     std::fs::rename(&live, &old)?;
                     Some(old)
                 } else {
@@ -1845,59 +2031,114 @@ impl CowVolumeManager {
                     super::cache::release_leg_chunks(&disk_tx.pin_id);
                     return Err(e.into());
                 }
-                moved_old
+                (moved_old, None)
             }
             CowPromotionPolicy::AppendUnion => {
-                std::fs::create_dir_all(&live)?;
-                if let Err(e) = merge_append_union(&disk_tx.work_dir, &live) {
-                    let _ = self.store.lock().abort(&mut disk_tx.tx, DiscardReason::VerificationFailed(format!("append union merge failed: {e}")));
-                    if disk_tx.work_dir.exists() {
-                        super::workspaces::remove(&disk_tx.work_dir);
-                    }
-                    disk_tx.settled = true;
-                    super::cache::release_leg_chunks(&disk_tx.pin_id);
-                    return Err(e.into());
+                let created_live = !live.exists();
+                if created_live {
+                    std::fs::create_dir_all(&live)?;
                 }
-                super::workspaces::remove(&disk_tx.work_dir);
-                None
+                match merge_append_union(&disk_tx.work_dir, &live) {
+                    Ok(mut log) => {
+                        if created_live {
+                            log.created_dirs.insert(0, live.clone());
+                        }
+                        (None, Some(log))
+                    }
+                    Err(e) => {
+                        if created_live {
+                            let _ = std::fs::remove_dir(&live);
+                        }
+                        let _ = self.store.lock().abort(&mut disk_tx.tx, DiscardReason::VerificationFailed(format!("append union merge failed: {e}")));
+                        if disk_tx.work_dir.exists() {
+                            super::workspaces::remove(&disk_tx.work_dir);
+                        }
+                        disk_tx.settled = true;
+                        super::cache::release_leg_chunks(&disk_tx.pin_id);
+                        return Err(e.into());
+                    }
+                }
             }
         };
 
-        // Step 4: Disk promotion succeeded — advance `CowStore` head, persist `state.json`, and
-        // finally clean up `old_aside`.
-        let promoted_snap = {
+        // Step 4: Persist `state.json` (write + `sync_all` + rename) BEFORE deleting `old_aside`
+        // and BEFORE advancing `CowStore::heads`, rolling back disk state if persistence fails (P2 #6).
+        let persisted = PersistedVolumeState {
+            key: disk_tx.tx.key.clone(),
+            owner_domain: disk_tx.tx.owner_domain.clone(),
+            snapshot: next_snapshot,
+        };
+        let state_path = disk_tx.volume_dir.join("state.json");
+        if let Err(e) = write_state_atomic(&state_path, &persisted) {
+            match disk_tx.tx.policy {
+                CowPromotionPolicy::CasLww => {
+                    if let Some(old) = &old_aside {
+                        if std::fs::rename(&live, &disk_tx.work_dir).is_err() && live.exists() {
+                            super::workspaces::remove(&live);
+                        }
+                        let _ = std::fs::rename(old, &live);
+                    } else if live.exists() {
+                        super::workspaces::remove(&live);
+                    }
+                }
+                CowPromotionPolicy::AppendUnion => {
+                    if let Some(log) = &union_rollback {
+                        log.rollback();
+                    }
+                }
+            }
+            let _ = self.store.lock().abort(&mut disk_tx.tx, DiscardReason::VerificationFailed(format!("persist state.json failed: {e}")));
+            if disk_tx.work_dir.exists() {
+                super::workspaces::remove(&disk_tx.work_dir);
+            }
+            disk_tx.settled = true;
+            super::cache::release_leg_chunks(&disk_tx.pin_id);
+            return Err(e.into());
+        }
+
+        // Step 5: `state.json` is durably on disk — advance `CowStore` head, then delete `old_aside`
+        // (or `work_dir` for `AppendUnion`).
+        let promoted_ok = {
             let mut store = self.store.lock();
             match store.promote(&mut disk_tx.tx, new_chunks) {
-                Ok(snap) => {
-                    let mut s = snap.clone();
-                    s.generation = s.generation.saturating_add(gen_offset);
-                    Some(s)
-                }
+                Ok(_) => true,
                 Err(e) => {
-                    if let Some(old) = &old_aside {
-                        let _ = std::fs::rename(&live, &disk_tx.work_dir);
-                        let _ = std::fs::rename(old, &live);
-                    }
                     let _ = store.abort(&mut disk_tx.tx, DiscardReason::VerificationFailed(e.to_string()));
-                    None
+                    false
                 }
             }
         };
-        if let Some(old) = old_aside
-            && promoted_snap.is_some()
-        {
-            super::workspaces::remove(&old);
-        }
-        if let Some(snapshot) = promoted_snap {
-            let persisted = PersistedVolumeState {
-                key: disk_tx.tx.key.clone(),
-                owner_domain: disk_tx.tx.owner_domain.clone(),
-                snapshot,
-            };
-            let state_path = disk_tx.volume_dir.join("state.json");
-            let tmp = state_path.with_extension(format!("json.{}", crate::util::new_id()));
-            std::fs::write(&tmp, serde_json::to_vec(&persisted)?)?;
-            std::fs::rename(&tmp, &state_path)?;
+        if promoted_ok {
+            if let Some(old) = old_aside {
+                super::workspaces::remove(&old);
+            }
+            if disk_tx.work_dir.exists() {
+                super::workspaces::remove(&disk_tx.work_dir);
+            }
+        } else {
+            if let Some(old) = &old_aside {
+                if std::fs::rename(&live, &disk_tx.work_dir).is_err() && live.exists() {
+                    super::workspaces::remove(&live);
+                }
+                let _ = std::fs::rename(old, &live);
+            } else if let Some(log) = &union_rollback {
+                log.rollback();
+            }
+            if let Some(prev) = prev_head {
+                let mut restored = prev;
+                restored.generation = restored.generation.saturating_add(gen_offset);
+                let _ = write_state_atomic(
+                    &state_path,
+                    &PersistedVolumeState {
+                        key: disk_tx.tx.key.clone(),
+                        owner_domain: disk_tx.tx.owner_domain.clone(),
+                        snapshot: restored,
+                    },
+                );
+            }
+            if disk_tx.work_dir.exists() {
+                super::workspaces::remove(&disk_tx.work_dir);
+            }
         }
 
         let state = adjust_state_gen(disk_tx.tx.state().clone(), gen_offset);
@@ -1909,24 +2150,22 @@ impl CowVolumeManager {
     /// Sweeps orphaned uncommitted `tx/` directories left behind by a SIGKILL/power-loss crash
     /// while NEVER touching active legs' `tx/` directories (guarded by both `active_tx_dirs` and
     /// cross-process OS flock on `<tx_name>.lock`) or committed `live/` heads (AD-2 Blocker #9).
-    /// Also recovers `live/` from `.trash/old-*` if a crash occurred mid-swap before rename.
+    /// Also recovers `live/` from `.trash/old-*` monotonically and sweeps lingering `.kiln-union-*`
+    /// temp files inside `live/` (P2 #6).
     pub fn recover_orphans(&self) -> usize {
         let mut swept = 0usize;
         for key_dir in std::fs::read_dir(&self.root).into_iter().flatten().flatten() {
             for dom_dir in std::fs::read_dir(key_dir.path()).into_iter().flatten().flatten() {
                 let vol_dir = dom_dir.path();
                 let Ok(_vol_lock) = lock_file(&vol_dir.join(".lock")) else { continue };
-                // Recover `live/` if power failed after moving `live -> .trash/old-*` and before renaming new live.
-                let live = vol_dir.join("live");
+                // Recover `live/` monotonically if power failed mid-swap before renaming new live.
+                recover_live_from_trash(&vol_dir);
                 let trash_dir = vol_dir.join(".trash");
-                if !live.exists()
-                    && let Some(old) = std::fs::read_dir(&trash_dir).into_iter().flatten().flatten().next()
-                {
-                    let _ = std::fs::rename(old.path(), &live);
-                }
                 for stale in std::fs::read_dir(&trash_dir).into_iter().flatten().flatten() {
                     super::workspaces::remove(&stale.path());
                 }
+                // Sweep any `.kiln-union-*` temp files left in `live/` by a crash mid-`AppendUnion`.
+                swept = swept.saturating_add(sweep_union_temps(&vol_dir.join("live")));
 
                 let tx_root = vol_dir.join("tx");
                 for entry in std::fs::read_dir(&tx_root).into_iter().flatten().flatten() {
@@ -1961,16 +2200,34 @@ impl CowVolumeManager {
 /// Atomically merges newly added files from `src` into `dst` without overwriting already committed
 /// files: each new file is staged to a sibling `.kiln-union-*` temp path (via CoW reflink or copy)
 /// and atomically renamed into place, checking `symlink_metadata().is_err()` so broken symlinks are
-/// never clobbered (AD-2 Blocker #9).
-fn merge_append_union(src: &Path, dst: &Path) -> std::io::Result<()> {
+/// never clobbered. On any mid-tree error, rolls back all files, symlinks, and newly created dirs
+/// written during this merge before returning `Err` (AD-2 Blocker #9; P2 #6).
+fn merge_append_union(src: &Path, dst: &Path) -> std::io::Result<UnionRollback> {
+    let mut log = UnionRollback::default();
+    if let Err(err) = merge_append_union_inner(src, dst, &mut log) {
+        log.rollback();
+        return Err(err);
+    }
+    Ok(log)
+}
+
+fn merge_append_union_inner(src: &Path, dst: &Path, log: &mut UnionRollback) -> std::io::Result<()> {
     for e in std::fs::read_dir(src)? {
         let e = e?;
         let from = e.path();
         let to = dst.join(e.file_name());
         let ft = e.file_type()?;
         if ft.is_dir() {
-            std::fs::create_dir_all(&to)?;
-            merge_append_union(&from, &to)?;
+            if to.symlink_metadata().is_err() {
+                std::fs::create_dir(&to)?;
+                log.created_dirs.push(to.clone());
+            } else if !to.is_dir() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::AlreadyExists,
+                    format!("cannot merge directory over non-directory `{}`", to.display()),
+                ));
+            }
+            merge_append_union_inner(&from, &to, log)?;
         } else if ft.is_file() && to.symlink_metadata().is_err() {
             let tmp = dst.join(format!(".kiln-union-{}", crate::util::new_id()));
             if let Err(err) = clone_file_cow(&from, &tmp).or_else(|_| std::fs::copy(&from, &tmp).map(|_| ())) {
@@ -1985,6 +2242,7 @@ fn merge_append_union(src: &Path, dst: &Path) -> std::io::Result<()> {
                 let _ = std::fs::remove_file(&tmp);
                 return Err(err);
             }
+            log.created_files.push(to);
         } else if ft.is_symlink() && to.symlink_metadata().is_err() {
             let target = std::fs::read_link(&from)?;
             #[cfg(unix)]
@@ -2000,6 +2258,7 @@ fn merge_append_union(src: &Path, dst: &Path) -> std::io::Result<()> {
                     std::os::windows::fs::symlink_file(target, &to)?;
                 }
             }
+            log.created_files.push(to);
         }
     }
     Ok(())
@@ -2700,6 +2959,133 @@ mod tests {
         let recovered = mgr3.head(&key, &main).ok_or_else(|| anyhow::anyhow!("mid-rename crash must reload state.json"))?;
         assert_eq!(recovered.generation, 3, "recovered generation must remain 3");
         assert_eq!(std::fs::read(mgr3.live_dir(&key, &main).join("crate-c.bin"))?, b"immutable-c");
+        Ok(())
+    }
+
+    /// P2 #6: Monotonic `.trash/old-{gen:016}-{id}` recovery, `state.json` atomic persistence +
+    /// rollback before deleting `old_aside`, `merge_append_union` mid-tree rollback + `.kiln-union-*`
+    /// sweep in `recover_orphans()`, and multi-process coherence across two live `CowVolumeManager`s.
+    #[test]
+    fn ad2_cow_p2_6_trash_recovery_state_rollback_union_rollback_and_multiprocess_coherence() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let main = TrustDomain::trusted("main").map_err(|e| anyhow::anyhow!(e))?;
+
+        // 1. Monotonic `.trash` recovery: picks highest generation when no `state.json`, and
+        //    prefers the entry matching `state.json` when present.
+        {
+            let vol = dir.path().join("trash-test-no-state");
+            let trash = vol.join(".trash");
+            std::fs::create_dir_all(trash.join("old-0000000000000001-zzz"))?;
+            std::fs::write(trash.join("old-0000000000000001-zzz/v"), b"gen1")?;
+            std::fs::create_dir_all(trash.join("old-0000000000000005-aaa"))?;
+            std::fs::write(trash.join("old-0000000000000005-aaa/v"), b"gen5")?;
+            recover_live_from_trash(&vol);
+            assert_eq!(std::fs::read(vol.join("live/v"))?, b"gen5", "must pick highest monotonic generation");
+        }
+        {
+            let vol = dir.path().join("trash-test-with-state");
+            let trash = vol.join(".trash");
+            std::fs::create_dir_all(trash.join("old-0000000000000002-match"))?;
+            std::fs::write(trash.join("old-0000000000000002-match/v"), b"gen2")?;
+            std::fs::create_dir_all(trash.join("old-0000000000000009-orphan"))?;
+            std::fs::write(trash.join("old-0000000000000009-orphan/v"), b"gen9")?;
+            let state = PersistedVolumeState {
+                key: test_cow_key("trash-match")?,
+                owner_domain: main.clone(),
+                snapshot: CowSnapshot {
+                    generation: 2,
+                    digest: "sha256:gen2".into(),
+                    entries: BTreeMap::new(),
+                    chunks: BTreeSet::new(),
+                },
+            };
+            write_state_atomic(&vol.join("state.json"), &state)?;
+            recover_live_from_trash(&vol);
+            assert_eq!(std::fs::read(vol.join("live/v"))?, b"gen2", "must match state.json generation when present");
+        }
+
+        // 2. `state.json` rename failure rolls back `old_aside -> live` and leaves head untouched.
+        let key_rb = test_cow_key("state-rollback")?;
+        let mgr_rb = CowVolumeManager::new(dir.path(), PrefetchPolicy::default());
+        let t1 = mgr_rb.fork(key_rb.clone(), main.clone(), main.clone(), CowPromotionPolicy::CasLww, false, &[], 1_000)?;
+        std::fs::write(t1.work_dir.join("data.txt"), b"v1-committed")?;
+        let f1 = mgr_rb.finish(t1, LegExit::Exited(0), BTreeSet::new())?;
+        assert!(matches!(f1.state, TxState::Promoted { generation: 1, .. }));
+
+        // Sabotage `state.json` into a directory so `std::fs::rename(&tmp, &state_path)` fails atomically.
+        let vol_rb = mgr_rb.volume_dir(&key_rb, &main);
+        let saved_state_bytes = std::fs::read(vol_rb.join("state.json"))?;
+        std::fs::remove_file(vol_rb.join("state.json"))?;
+        std::fs::create_dir(vol_rb.join("state.json"))?;
+
+        let t2 = mgr_rb.fork(key_rb.clone(), main.clone(), main.clone(), CowPromotionPolicy::CasLww, false, &[], 2_000)?;
+        std::fs::write(t2.work_dir.join("data.txt"), b"v2-failed-state")?;
+        let err = mgr_rb.finish(t2, LegExit::Exited(0), BTreeSet::new());
+        assert!(err.is_err(), "finish must return Err when state.json persistence fails");
+        assert_eq!(std::fs::read(vol_rb.join("live/data.txt"))?, b"v1-committed", "live/ must roll back from old_aside");
+        assert_eq!(mgr_rb.head(&key_rb, &main).map(|h| h.generation), Some(1), "in-memory head must stay at gen 1");
+        std::fs::remove_dir(vol_rb.join("state.json"))?;
+        std::fs::write(vol_rb.join("state.json"), saved_state_bytes)?;
+
+        // 3. `merge_append_union` mid-tree error rolls back newly written files/dirs AND
+        //    `recover_orphans()` sweeps lingering `.kiln-union-*` temp files in `live/`.
+        {
+            let u_src = dir.path().join("union-src");
+            let u_dst = dir.path().join("union-dst");
+            std::fs::create_dir_all(u_src.join("aaa"))?;
+            std::fs::write(u_src.join("aaa/new.txt"), b"must-rollback")?;
+            std::fs::create_dir_all(u_src.join("zzz_conflict"))?;
+            std::fs::write(u_src.join("zzz_conflict/inner.txt"), b"boom")?;
+            std::fs::create_dir_all(&u_dst)?;
+            std::fs::write(u_dst.join("zzz_conflict"), b"existing-file")?;
+
+            let merge_res = merge_append_union(&u_src, &u_dst);
+            assert!(merge_res.is_err(), "dir-over-file collision must error");
+            assert!(!u_dst.join("aaa/new.txt").exists(), "newly merged file must be rolled back");
+            assert!(!u_dst.join("aaa").exists(), "newly created empty subdir must be rolled back");
+            assert_eq!(std::fs::read(u_dst.join("zzz_conflict"))?, b"existing-file");
+
+            // Stray `.kiln-union-*` temp file inside `live/` is swept by `recover_orphans()`.
+            let stray = vol_rb.join("live/.kiln-union-orphan");
+            std::fs::write(&stray, b"partial")?;
+            assert!(mgr_rb.recover_orphans() >= 1);
+            assert!(!stray.exists(), "recover_orphans must sweep lingering .kiln-union-* files");
+        }
+
+        // 4. Multi-process coherence: two live `CowVolumeManager` instances sharing `work_dir`
+        //    reload `state.json` under `.lock` on `fork()`/`finish()` with monotonic generations
+        //    and cross-process `AppendUnion` conflict detection.
+        let key_mp = test_cow_key("multiprocess")?;
+        let mgr_a = CowVolumeManager::new(dir.path(), PrefetchPolicy::default());
+        let mgr_b = CowVolumeManager::new(dir.path(), PrefetchPolicy::default());
+
+        let a1 = mgr_a.fork(key_mp.clone(), main.clone(), main.clone(), CowPromotionPolicy::AppendUnion, false, &[], 1_000)?;
+        std::fs::write(a1.work_dir.join("a.bin"), b"from-a-1")?;
+        assert!(matches!(mgr_a.finish(a1, LegExit::Exited(0), BTreeSet::new())?.state, TxState::Promoted { generation: 1, .. }));
+
+        let a2 = mgr_a.fork(key_mp.clone(), main.clone(), main.clone(), CowPromotionPolicy::AppendUnion, false, &[], 2_000)?;
+        std::fs::write(a2.work_dir.join("b.bin"), b"from-a-2")?;
+        assert!(matches!(mgr_a.finish(a2, LegExit::Exited(0), BTreeSet::new())?.state, TxState::Promoted { generation: 2, .. }));
+
+        // `mgr_b` was cold before `mgr_a` ran; `fork()` reloads gen 2 and sees `a.bin` + `b.bin`.
+        let b_conflict = mgr_b.fork(key_mp.clone(), main.clone(), main.clone(), CowPromotionPolicy::AppendUnion, false, &[], 3_000)?;
+        assert_eq!(mgr_b.head(&key_mp, &main).map(|h| h.generation), Some(2));
+        std::fs::write(b_conflict.work_dir.join("a.bin"), b"tampered-by-b")?;
+        let bc_res = mgr_b.finish(b_conflict, LegExit::Exited(0), BTreeSet::new())?;
+        assert!(matches!(bc_res.state, TxState::Discarded(DiscardReason::AppendConflict { .. })), "mgr_b must detect conflict against mgr_a's commit: {bc_res:?}");
+
+        let b3 = mgr_b.fork(key_mp.clone(), main.clone(), main.clone(), CowPromotionPolicy::AppendUnion, false, &[], 4_000)?;
+        std::fs::write(b3.work_dir.join("c.bin"), b"from-b-3")?;
+        let b3_res = mgr_b.finish(b3, LegExit::Exited(0), BTreeSet::new())?;
+        assert!(matches!(b3_res.state, TxState::Promoted { generation: 3, .. }), "mgr_b must advance monotonically to gen 3: {b3_res:?}");
+
+        // `mgr_a` now reloads gen 3 on `fork()` and advances monotonically to gen 4!
+        let a4 = mgr_a.fork(key_mp.clone(), main.clone(), main.clone(), CowPromotionPolicy::AppendUnion, false, &[], 5_000)?;
+        assert_eq!(mgr_a.head(&key_mp, &main).map(|h| h.generation), Some(3));
+        assert_eq!(std::fs::read(a4.work_dir.join("c.bin"))?, b"from-b-3");
+        std::fs::write(a4.work_dir.join("d.bin"), b"from-a-4")?;
+        let a4_res = mgr_a.finish(a4, LegExit::Exited(0), BTreeSet::new())?;
+        assert!(matches!(a4_res.state, TxState::Promoted { generation: 4, .. }), "mgr_a must advance monotonically to gen 4: {a4_res:?}");
         Ok(())
     }
 }
