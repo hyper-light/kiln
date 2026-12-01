@@ -215,7 +215,13 @@ impl Package {
         if status.recovering {
             return Err("session Raft group is recovering from a WAL reopen failure".to_owned());
         }
-        let limbo = status.owner.is_none() && status.founded && !status.closed;
+        if status.closed {
+            return Err("session is already closed".to_owned());
+        }
+        if !status.founded {
+            return Err("session Raft custody is not yet founded".to_owned());
+        }
+        let limbo = status.owner.is_none();
         let source = status
             .owner
             .as_ref()
@@ -224,7 +230,9 @@ impl Package {
             .or_else(|| limbo.then(|| status.leader_name.clone()).flatten())
             .ok_or_else(|| {
                 if status.execution_held
-                    || (status.leader_name.is_some() && status.owner.as_ref() != status.leader_name.as_ref())
+                    || (status.owner.is_some()
+                        && status.leader_name.is_some()
+                        && status.owner.as_ref() != status.leader_name.as_ref())
                 {
                     "session execution is held during leadership transfer; retry once ownership settles".to_owned()
                 } else {

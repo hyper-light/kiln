@@ -4176,6 +4176,12 @@ enum Input {
         session: String,
         reply: Sender<(u32, bool, usize)>,
     },
+    #[cfg(test)]
+    PeerProgress {
+        session: String,
+        peer: u64,
+        reply: Sender<Option<(hyper_raft::progress::ProgressState, bool)>>,
+    },
 }
 
 struct OpenWaiter {
@@ -6465,11 +6471,19 @@ impl ShardOwner {
                         if let Some(w) = &mut sg.process_watch && arrivals.contains(&w.leader) { w.answered = None; self.scheduled.insert(session.clone()); }
                         if let Some(r) = &mut sg.process_round && arrivals.iter().any(|id| r.asked.contains(id)) { r.retry = Some(self.liveness.now_ns()); self.scheduled.insert(session.clone()); }
                         if replica.is_leader() {
-                            // Unpause any Probe whose MsgAppend was suppressed by `emit_raft_messages`
-                            // while this peer was in `unreachable_peers` or not yet announced in `peers`,
-                            // then beat immediately.
+                            // Unpause only a paused Probe whose MsgAppend was suppressed by
+                            // `emit_raft_messages` while this peer was in `unreachable_peers` or
+                            // not yet announced in `peers`, never downgrading an active Replicate
+                            // peer back to Probe, then beat immediately.
                             for &pid in &arrivals {
-                                if replica.peers().any(|p| p == pid) {
+                                if replica.peers().any(|p| p == pid)
+                                    && replica
+                                        .core()
+                                        .raft
+                                        .tracker()
+                                        .get(pid)
+                                        .is_some_and(|p| p.state == hyper_raft::progress::ProgressState::Probe && p.paused)
+                                {
                                     let _ = replica.report_unreachable(pid);
                                 }
                             }
@@ -7002,6 +7016,16 @@ impl ShardOwner {
                     (sg.snapshot_failures, held, parts)
                 });
                 let _ = reply.send(st);
+            }
+            #[cfg(test)]
+            Input::PeerProgress { session, peer, reply } => {
+                let prog = self
+                    .groups
+                    .get(&session)
+                    .and_then(|sg| self.arenas.get(sg.handle))
+                    .and_then(|replica| replica.core().raft.tracker().get(peer))
+                    .map(|p| (p.state, p.paused));
+                let _ = reply.send(prog);
             }
         }
         true
@@ -9799,9 +9823,6 @@ impl Manager {
     /// This node's name and Raft member id.
     pub(crate) fn node_name(&self) -> &str { &self.me }
 
-    /// Whether this node's conversation Raft manager can execute sessions and vote in elections.
-    pub(crate) fn is_executable(&self) -> bool { self.executable }
-
     pub fn identity(&self) -> (String, u64) {
         (self.me.clone(), self.my_id)
     }
@@ -9816,9 +9837,8 @@ impl Manager {
         self.out_rx.clone()
     }
 
-    /// Register connected peer nodes in the fleet; any session led by THIS node adds them as Raft
-    /// learners so conversations replicate automatically across all connected nodes.
-    /// Joined nodes cannot silently bootstrap an independent fleet during an offline first start.
+    /// Whether this node's conversation Raft manager can execute sessions and campaign for
+    /// leadership (a non-executable voter can still vote for a remote candidate).
     pub fn can_execute(&self) -> bool { self.executable }
 
     fn notify_shards_names_updated(&self) -> anyhow::Result<()> {
@@ -10577,6 +10597,15 @@ impl Manager {
             .send(Input::SnapshotState { session: session.to_owned(), reply: tx })
             .map_err(|_| anyhow::anyhow!("manager stopped"))?;
         rx.recv().map_err(|_| anyhow::anyhow!("snapshot_state: manager stopped"))
+    }
+
+    #[cfg(test)]
+    fn peer_progress(&self, session: &str, peer_name: &str) -> anyhow::Result<Option<(hyper_raft::progress::ProgressState, bool)>> {
+        let (tx, rx) = mpsc::channel();
+        self.shard_tx(session)?
+            .send(Input::PeerProgress { session: session.to_owned(), peer: node_id(peer_name), reply: tx })
+            .map_err(|_| anyhow::anyhow!("manager stopped"))?;
+        rx.recv().map_err(|_| anyhow::anyhow!("peer_progress: manager stopped"))
     }
 }
 
@@ -16556,16 +16585,17 @@ mod tests {
                 if msg.to_name == "late-learner" {
                     if msg.is_snapshot && msg.snapshot_last {
                         snapshots_sent = snapshots_sent.saturating_add(1);
-                        if let Ok(decoded) = Message::decode(&msg.bytes)
-                            && let Some(snap) = decoded.snapshot.as_deref()
-                            && let Some(meta) = snap.metadata.as_ref()
-                        {
-                            anyhow::ensure!(
-                                meta.index >= target_index,
-                                "sent snapshot index ({}) must be >= view.start ({target_index})",
-                                meta.index
-                            );
-                        }
+                        let decoded = Message::decode(&msg.bytes)?;
+                        let meta = decoded
+                            .snapshot
+                            .as_deref()
+                            .and_then(|snap| snap.metadata.as_ref())
+                            .context("decoded MsgSnapshot missing metadata")?;
+                        anyhow::ensure!(
+                            meta.index >= target_index,
+                            "sent snapshot index ({}) must be >= view.start ({target_index})",
+                            meta.index
+                        );
                     }
                     let report = msg.is_snapshot && msg.snapshot_last;
                     let session = msg.session.clone();
@@ -16600,6 +16630,90 @@ mod tests {
             learner_kept.events
         );
         learner.shutdown();
+        mgr2.shutdown();
+        Ok(())
+    }
+
+    #[test]
+    fn register_peers_after_step_keeps_replicate_progress_state() -> anyhow::Result<()> {
+        let wal_dir = tempfile::tempdir()?;
+        let (_store_dir, store) = crate::convo::store::scratch()?;
+        let sess = "sess-register-peers-replicate";
+        let open_row = Row::Session {
+            session: sess.into(),
+            info: Some(format!(r#"{{"id":"{sess}","target":"agent:node-rep"}}"#)),
+            meta: None,
+            state: None,
+            changes: None,
+            epoch: Some(1),
+            open: true,
+            at: 1_000,
+        };
+
+        let mgr = Manager::open("node-rep", wal_dir.path(), Some(store.clone()))?;
+        mgr.open_leader(sess, 1, vec![open_row])?;
+        flushed(&mgr)?;
+        mgr.force_compact(sess, 0)?;
+        flushed(&mgr)?;
+        mgr.register_peers(["caught-up-learner"]);
+        mgr.mark_peer_v2("caught-up-learner");
+        let deadline = Instant::now() + HANG;
+        loop {
+            flushed(&mgr)?;
+            if mgr.status(sess).is_some_and(|s| s.learners.contains(&node_id("caught-up-learner"))) {
+                break;
+            }
+            anyhow::ensure!(Instant::now() < deadline, "caught-up-learner never added");
+            thread::sleep(TEST_POLL);
+        }
+        mgr.shutdown();
+
+        // Reopen without calling `register_peers(["caught-up-learner"])`. The leader's initial
+        // MsgAppend is dropped because the peer isn't in `peers` yet, leaving it in paused Probe.
+        let mgr2 = Manager::open("node-rep", wal_dir.path(), Some(store))?;
+        let deadline = Instant::now() + HANG;
+        let st = loop {
+            flushed(&mgr2)?;
+            if let Some(st) = mgr2.status(sess)
+                && st.is_leader
+                && st.owner.as_deref() == Some("node-rep")
+            {
+                break st;
+            }
+            anyhow::ensure!(Instant::now() < deadline, "node-rep never led after reopen: {:?}", mgr2.status(sess));
+            thread::sleep(TEST_POLL);
+        };
+        anyhow::ensure!(
+            mgr2.peer_progress(sess, "caught-up-learner")? == Some((hyper_raft::progress::ProgressState::Probe, true)),
+            "expected paused Probe before peer message arrives: {:?}",
+            mgr2.peer_progress(sess, "caught-up-learner")?
+        );
+
+        // Deliver a valid `MsgAppendResponse` from `caught-up-learner` via `step_owned`:
+        // `step_message` inserts it into `peers` (not `announced`) and Raft transitions it into
+        // `ProgressState::Replicate`.
+        let mut ack = hyper_raft::proto::message(node_id("node-rep"), MessageType::MsgAppendResponse);
+        ack.from = node_id("caught-up-learner");
+        ack.term = st.term;
+        ack.index = st.applied;
+        ack.commit = st.applied;
+        mgr2.step_owned("caught-up-learner", sess, ack.encode_to_vec())?;
+        flushed(&mgr2)?;
+        anyhow::ensure!(
+            mgr2.peer_progress(sess, "caught-up-learner")? == Some((hyper_raft::progress::ProgressState::Replicate, false)),
+            "expected Replicate after MsgAppendResponse: {:?}",
+            mgr2.peer_progress(sess, "caught-up-learner")?
+        );
+
+        // Announcing `caught-up-learner` via `register_peers` (`new = true`) must NOT call
+        // `report_unreachable` and downgrade `Replicate` back to `Probe`.
+        mgr2.register_peers(["caught-up-learner"]);
+        flushed(&mgr2)?;
+        anyhow::ensure!(
+            mgr2.peer_progress(sess, "caught-up-learner")? == Some((hyper_raft::progress::ProgressState::Replicate, false)),
+            "register_peers must NOT downgrade Replicate peer to Probe: {:?}",
+            mgr2.peer_progress(sess, "caught-up-learner")?
+        );
         mgr2.shutdown();
         Ok(())
     }

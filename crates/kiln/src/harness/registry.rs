@@ -2272,7 +2272,57 @@ fn sorted_voters(voters: &[u64]) -> Vec<u64> {
     out
 }
 
-async fn ensure_raft_reopened(hub: &Hub, mgr: &Arc<crate::convo::raft::Manager>, id: &str, skip_leader_wait: bool) {
+fn count_raft_voter_quorum(hub: &Hub, local_id: u64, local_can_execute: bool, voters: &[u64]) -> (usize, bool) {
+    if voters.is_empty() {
+        return (0, false);
+    }
+    let inst = hub.instances.load();
+    let agents = hub.agents.load();
+    let mut counted = std::collections::HashSet::with_capacity(voters.len());
+    if voters.contains(&local_id) {
+        // A non-executable voter cannot campaign for itself, but still casts votes for a remote
+        // candidate (`convo/raft.rs` `emit_raft_messages`).
+        counted.insert(local_id);
+    }
+    let mut connected_remote_voters = 0usize;
+    for (name, agent) in agents.iter() {
+        if !agent.connected {
+            continue;
+        }
+        let vid = crate::convo::raft::node_id(name);
+        if !voters.contains(&vid) || counted.contains(&vid) {
+            continue;
+        }
+        let speaks_raft = inst.newest(name).and_then(|p| inst.get(p)).is_some_and(|i| {
+            crate::proto::feature::speaks(&i.features, crate::proto::feature::CONVO_RAFT)
+                || (i.features.is_empty() && (i.wide & crate::proto::CAP_FEATURES != 0))
+        });
+        if speaks_raft {
+            counted.insert(vid);
+            connected_remote_voters = connected_remote_voters.saturating_add(1);
+        }
+    }
+    let connected_voters = counted.len();
+    let has_quorum = connected_voters > voters.len() / 2 && (connected_remote_voters > 0 || local_can_execute);
+    (connected_voters, has_quorum)
+}
+
+async fn ensure_raft_reopened(
+    hub: &Hub,
+    mgr: &Arc<crate::convo::raft::Manager>,
+    id: &str,
+    timed_out_voters: Option<&mut std::collections::HashSet<Vec<u64>>>,
+) {
+    ensure_raft_reopened_within(hub, mgr, id, RAFT_LEADER_SETTLE_WAIT, timed_out_voters).await;
+}
+
+async fn ensure_raft_reopened_within(
+    hub: &Hub,
+    mgr: &Arc<crate::convo::raft::Manager>,
+    id: &str,
+    leader_wait: std::time::Duration,
+    timed_out_voters: Option<&mut std::collections::HashSet<Vec<u64>>>,
+) {
     use futures::FutureExt as _;
     if hub.shutdown.is_cancelled() {
         return;
@@ -2283,38 +2333,19 @@ async fn ensure_raft_reopened(hub: &Hub, mgr: &Arc<crate::convo::raft::Manager>,
             () = mgr.trigger_reopen_and_wait(id, RAFT_REOPEN_WAIT).fuse() => {}
         }
     }
-    if skip_leader_wait || hub.shutdown.is_cancelled() {
+    if hub.shutdown.is_cancelled() {
         return;
     }
     let awaiting_voters = mgr
         .with_status(id, |s| raft_needs_leader_settle(s).then(|| sorted_voters(&s.voters)))
         .flatten();
     if let Some(voters) = awaiting_voters {
-        let local_id = mgr.identity().1;
-        let inst = hub.instances.load();
-        let agents = hub.agents.load();
-        let mut counted = std::collections::HashSet::with_capacity(voters.len());
-        if mgr.is_executable() && voters.contains(&local_id) {
-            counted.insert(local_id);
+        if timed_out_voters.as_ref().is_some_and(|set| set.contains(&voters)) {
+            return;
         }
-        for (name, agent) in agents.iter() {
-            if !agent.connected {
-                continue;
-            }
-            let vid = crate::convo::raft::node_id(name);
-            if !voters.contains(&vid) || counted.contains(&vid) {
-                continue;
-            }
-            let speaks_raft = inst
-                .newest(name)
-                .and_then(|p| inst.get(p))
-                .is_none_or(|i| i.features.is_empty() || crate::proto::feature::speaks(&i.features, crate::proto::feature::CONVO_RAFT));
-            if speaks_raft {
-                counted.insert(vid);
-            }
-        }
-        let connected_voters = counted.len();
-        let has_quorum = !voters.is_empty() && connected_voters > voters.len() / 2;
+        // Scope RCU `arc_swap::Guard`s inside `count_raft_voter_quorum` so no guard is ever held
+        // across an `.await` (`crate::rcu` rule).
+        let (connected_voters, has_quorum) = count_raft_voter_quorum(hub, mgr.identity().1, mgr.can_execute(), &voters);
         if !has_quorum {
             tracing::warn!(
                 session = %id,
@@ -2331,7 +2362,7 @@ async fn ensure_raft_reopened(hub: &Hub, mgr: &Arc<crate::convo::raft::Manager>,
             "waiting for session Raft leader and ownership claim to settle before restart/move"
         );
         let changed = mgr.changed();
-        let wait_fut = crate::rt::timeout(RAFT_LEADER_SETTLE_WAIT, async {
+        let wait_fut = crate::rt::timeout(leader_wait, async {
             loop {
                 let notice = changed.listen();
                 if mgr.with_status(id, raft_needs_leader_settle) != Some(true) {
@@ -2345,6 +2376,9 @@ async fn ensure_raft_reopened(hub: &Hub, mgr: &Arc<crate::convo::raft::Manager>,
             res = wait_fut.fuse() => res.is_err(),
         };
         if timed_out {
+            if let Some(set) = timed_out_voters {
+                set.insert(voters.clone());
+            }
             tracing::warn!(
                 session = %id,
                 ?voters,
@@ -2375,13 +2409,16 @@ async fn refresh_package_epoch_from_raft(
     let timeline = crate::custody::timeline(id, pkg.state.epoch, &pkg.events);
     match crate::custody::take_for(&hub.store, &hub.pki, id, pkg.state.epoch, timeline, why).await {
         Ok(take) => pkg.hand_on = take,
-        Err(e) => tracing::warn!(
-            target: "kiln.custody",
-            session = %id,
-            epoch = cur_epoch,
-            error = %format!("{e:#}"),
-            "kiln couldn't re-sign take after Raft epoch advance: it goes on unsigned"
-        ),
+        Err(e) => {
+            pkg.hand_on = None;
+            tracing::warn!(
+                target: "kiln.custody",
+                session = %id,
+                epoch = cur_epoch,
+                error = %format!("{e:#}"),
+                "kiln couldn't re-sign take after Raft epoch advance: it goes on unsigned"
+            );
+        }
     }
     true
 }
@@ -2860,24 +2897,12 @@ impl Registry {
                     "Its harness disappeared while its machine was connected. Kiln is automatically recovering and re-attaching the session (attempt {attempt}/{max})."
                 );
                 self.emit_recovery_notice(id, super::model::Level::Warn, pre_msg).await;
-                let mgr = self.session_consensus().ok().flatten();
-                let waiting_voters = mgr
-                    .as_ref()
-                    .and_then(|m| m.with_status(id, |s| raft_needs_leader_settle(s).then(|| sorted_voters(&s.voters))))
-                    .flatten();
-                let wait_for_leader = !waiting_voters.as_ref().is_some_and(|v| timed_out_voter_sets.contains(v));
-                match super::relocate::resume_with_leader_wait(hub, id, wait_for_leader).await {
+                match super::relocate::resume_in_batch(hub, id, Some(timed_out_voter_sets)).await {
                     Ok(_) => {
                         tracing::info!(session = %id, attempt, max, "auto-recovered disappeared harness session");
                         true
                     }
                     Err(why) => {
-                        if wait_for_leader
-                            && let Some(voters) = waiting_voters
-                            && mgr.as_ref().and_then(|m| m.with_status(id, raft_needs_leader_settle)) == Some(true)
-                        {
-                            timed_out_voter_sets.insert(voters);
-                        }
                         tracing::warn!(session = %id, attempt, max, %why, "automatic session recovery did not succeed");
                         self.recovery_breaker.update(|b| b.note_failure(id, why.clone()));
                         self.emit_recovery_notice(
@@ -6449,7 +6474,7 @@ impl Registry {
     }
 
     /// Explain why Raft custody cannot currently route messages to `id`, if the group is
-    /// recovering from a WAL reopen failure or waiting for a voter quorum to elect a leader.
+    /// recovering from a WAL reopen failure or waiting for a voter quorum to elect and confirm a leader.
     fn raft_unavailable_reason(&self, id: &str) -> Option<String> {
         self.session_consensus().ok().flatten().and_then(|m| {
             m.with_status(id, |s| {
@@ -6457,7 +6482,7 @@ impl Registry {
                     Some(format!(
                         "session {id} Raft group is recovering from a WAL reopen failure; retry with the same message id"
                     ))
-                } else if s.leader_name.is_none() && s.founded && !s.closed {
+                } else if raft_needs_leader_settle(s) {
                     Some(format!(
                         "session {id} has no confirmed Raft leader (waiting for voter quorum); retry with the same message id"
                     ))
@@ -6470,7 +6495,7 @@ impl Registry {
     }
 
     pub(crate) async fn ensure_raft_reopened(&self, hub: &Hub, mgr: &Arc<crate::convo::raft::Manager>, id: &str) {
-        ensure_raft_reopened(hub, mgr, id, false).await;
+        ensure_raft_reopened(hub, mgr, id, None).await;
     }
 
     /// Bounded redirect loop (`0..=HOPS_MAX`) settling a routed [`Pending::Destination`] on the
@@ -7191,21 +7216,36 @@ impl Registry {
     /// "Resuming on another machine"). From here on the copy on the machine it was on doesn't
     /// count: that machine lets go of it if it comes back. Ok once the package is on its way.
     pub async fn resume_on(&self, hub: &Hub, id: &str, to: &str, cwd: Option<String>) -> Result<(), String> {
-        self.resume_on_with(hub, id, to, cwd, false, true).await
+        self.resume_on_with(hub, id, to, cwd, false, None).await
     }
 
-    pub(crate) async fn resume_on_with_leader_wait(&self, hub: &Hub, id: &str, to: &str, cwd: Option<String>, wait_for_leader: bool) -> Result<(), String> {
-        self.resume_on_with(hub, id, to, cwd, false, wait_for_leader).await
+    pub(crate) async fn resume_on_with_timeout_cache(
+        &self,
+        hub: &Hub,
+        id: &str,
+        to: &str,
+        cwd: Option<String>,
+        timed_out_voters: Option<&mut std::collections::HashSet<Vec<u64>>>,
+    ) -> Result<(), String> {
+        self.resume_on_with(hub, id, to, cwd, false, timed_out_voters).await
     }
 
     /// Explicit lost-harness recovery on machine `to`: identical to [`Registry::resume_on`] except it
     /// also recovers a session whose machine is online and whose mirror hasn't transitioned to
     /// `Status::Crashed` yet (e.g. the runner dropped its harness or Raft entered leadership limbo).
     pub async fn resume_on_lost(&self, hub: &Hub, id: &str, to: &str, cwd: Option<String>) -> Result<(), String> {
-        self.resume_on_with(hub, id, to, cwd, true, true).await
+        self.resume_on_with(hub, id, to, cwd, true, None).await
     }
 
-    async fn resume_on_with(&self, hub: &Hub, id: &str, to: &str, cwd: Option<String>, allow_online_lost: bool, wait_for_leader: bool) -> Result<(), String> {
+    async fn resume_on_with(
+        &self,
+        hub: &Hub,
+        id: &str,
+        to: &str,
+        cwd: Option<String>,
+        allow_online_lost: bool,
+        timed_out_voters: Option<&mut std::collections::HashSet<Vec<u64>>>,
+    ) -> Result<(), String> {
         // 4-layer anti-resurrection + archived guard: never restart or resume a closed or archived session.
         if self.is_durably_closed_or_archived(hub, id).await {
             return Err("cannot restart or resume a closed or archived session".into());
@@ -7237,7 +7277,7 @@ impl Registry {
             if mgr.is_closed_or_terminal(id) {
                 return Err("cannot restart or resume a closed session".into());
             }
-            ensure_raft_reopened(hub, mgr, id, !wait_for_leader).await;
+            ensure_raft_reopened(hub, mgr, id, timed_out_voters).await;
             mgr.with_status(id, |s| s.epoch)
         } else {
             None
@@ -7286,10 +7326,6 @@ impl Registry {
             Ok(take) => pkg.hand_on = take,
             Err(e) => tracing::warn!(target: "kiln.custody", session = %id, error = %format!("{e:#}"), "kiln couldn't take a session it resumes from its copy: it goes on unsigned"),
         }
-        if hub.runner_wide_caps(to) & crate::proto::CAP_CUSTODY == 0 {
-            let why = format!("{} runs a kiln from before signed hand-overs: it signs no receipt of kiln's take", hub.shown(to));
-            unsigned(hub, id, pkg.state.epoch.saturating_add(1), &format!("runner {to}"), why);
-        }
         // What waited in its journal where it was goes in the package to a runner that takes routed messages; for one from
         // before, the server holds it in its custody (W20's) once the session is on its way there, so none is lost.
         let routes = {
@@ -7321,6 +7357,10 @@ impl Registry {
                 }
             }
         };
+        if hub.runner_wide_caps(to) & crate::proto::CAP_CUSTODY == 0 {
+            let why = format!("{} runs a kiln from before signed hand-overs: it signs no receipt of kiln's take", hub.shown(to));
+            unsigned(hub, id, next, &format!("runner {to}"), why);
+        }
         // Its copy where it was doesn't count from now on: not here, not in the store (rows that
         // machine still sends are left out).
         self.raise_epoch(id, next);
@@ -7360,10 +7400,16 @@ impl Registry {
     /// preserving its conversation history, workspace, exact host/microVM isolation engine, and
     /// monotonic epoch (`E -> E+1`).
     pub async fn resume_local(&self, hub: &Hub, id: &str, cwd: Option<String>) -> Result<(), String> {
-        self.resume_local_with(hub, id, cwd, true).await
+        self.resume_local_with(hub, id, cwd, None).await
     }
 
-    pub(crate) async fn resume_local_with(&self, hub: &Hub, id: &str, cwd: Option<String>, wait_for_leader: bool) -> Result<(), String> {
+    pub(crate) async fn resume_local_with(
+        &self,
+        hub: &Hub,
+        id: &str,
+        cwd: Option<String>,
+        timed_out_voters: Option<&mut std::collections::HashSet<Vec<u64>>>,
+    ) -> Result<(), String> {
         if self.is_durably_closed_or_archived(hub, id).await {
             return Err("cannot restart or resume a closed or archived session".into());
         }
@@ -7401,7 +7447,7 @@ impl Registry {
             if mgr.is_closed_or_terminal(id) {
                 return Err("cannot restart or resume a closed session".into());
             }
-            ensure_raft_reopened(hub, mgr, id, !wait_for_leader).await;
+            ensure_raft_reopened(hub, mgr, id, timed_out_voters).await;
             mgr.with_status(id, |s| s.epoch)
         } else {
             None
@@ -7550,7 +7596,7 @@ impl Registry {
         };
         let had = self.sessions.with(id, |v| v.state.get::<u64>("epoch")).flatten().unwrap_or(0);
         let raft_epoch = if let Some(mgr) = self.session_consensus().map_err(|e| e.to_string())? {
-            ensure_raft_reopened(hub, &mgr, id, false).await;
+            ensure_raft_reopened(hub, &mgr, id, None).await;
             mgr.with_status(id, |s| s.epoch)
         } else {
             None
@@ -12673,7 +12719,7 @@ mod tests {
             // prematurely on `leader_name.is_some()`), then complete immediately once Phase 2 commits!
             let hub_bg = Arc::clone(&hub);
             let local_bg = Arc::clone(&local_mgr);
-            let wait_fut = async move { ensure_raft_reopened(&hub_bg, &local_bg, sid, false).await }.fuse();
+            let wait_fut = async move { ensure_raft_reopened(&hub_bg, &local_bg, sid, None).await }.fuse();
             futures::pin_mut!(wait_fut);
             let early = futures::select! {
                 () = wait_fut => true,
@@ -12717,7 +12763,7 @@ mod tests {
             );
 
             // Verify `refresh_package_epoch_from_raft` advances a stale epoch-1 package to epoch 2
-            // so `stage_move` succeeds cleanly.
+            // so `stage_move` succeeds cleanly, AND clears stale `pkg.hand_on` when `take_for` fails.
             let mut pkg = super::super::moving::pack(
                 sid,
                 super::super::session::Spec { kind: "claude".into(), ..Default::default() },
@@ -12736,7 +12782,69 @@ mod tests {
             let src = pkg.stage_move(&local_mgr, "demo-peer", true).map_err(|e| anyhow::anyhow!("{e}"))?;
             anyhow::ensure!(src == "demo-peer");
 
-            // Part 2: strict majority quorum + `CONVO_RAFT` feature check + `hub.shutdown.cancelled()`.
+            let bad_hub = crate::hub::tests::scratch_hub().await?;
+            bad_hub
+                .store
+                .call(|c| {
+                    c.execute("DROP TABLE identities", [])?;
+                    Ok(())
+                })
+                .await?;
+            let mut pkg_err = super::super::moving::pack(
+                sid,
+                super::super::session::Spec { kind: "claude".into(), ..Default::default() },
+                "/work",
+                "demo-peer",
+                "/work",
+                super::super::moving::Carry::Nothing,
+                Vec::new(),
+                super::super::model::State { epoch: 1, ..Default::default() },
+            );
+            pkg_err.hand_on = Some(serde_json::json!({ "stale_epoch": 1 }));
+            anyhow::ensure!(
+                refresh_package_epoch_from_raft(&bad_hub, &local_mgr, sid, &mut pkg_err, "test take_for err").await,
+                "refresh_package_epoch_from_raft must advance epoch even on take_for error"
+            );
+            anyhow::ensure!(pkg_err.state.epoch == 2);
+            anyhow::ensure!(
+                pkg_err.hand_on.is_none(),
+                "refresh_package_epoch_from_raft must clear stale hand_on when take_for fails: {:?}",
+                pkg_err.hand_on
+            );
+
+            // Part 2: strict majority quorum (empty, 3-voter 1/3 vs 2/3, non-executable voter,
+            // legacy pre-CAP_FEATURES vs fresh CAP_FEATURES vs CONVO_RAFT), `timed_out_voter_sets`
+            // non-poisoning on early failure vs genuine timeout recording, and shutdown cancel.
+            let local_id = local_mgr.identity().1;
+            let p1 = crate::convo::raft::node_id("demo-peer");
+            let p2 = crate::convo::raft::node_id("peer-two");
+            let p3_legacy = crate::convo::raft::node_id("peer-legacy");
+            let p4_fresh = crate::convo::raft::node_id("peer-fresh");
+            crate::hub::tests::join_runner(&hub, 43, "peer-legacy", u64::from(crate::proto::CAP_CONVO));
+            crate::hub::tests::join_runner(&hub, 44, "peer-fresh", u64::from(crate::proto::CAP_CONVO) | crate::proto::CAP_FEATURES);
+
+            anyhow::ensure!(count_raft_voter_quorum(&hub, local_id, true, &[]) == (0, false), "empty voters never form quorum");
+            anyhow::ensure!(
+                count_raft_voter_quorum(&hub, local_id, false, &[local_id]) == (1, false),
+                "sole non-executable local voter cannot campaign alone"
+            );
+            anyhow::ensure!(
+                count_raft_voter_quorum(&hub, local_id, true, &[local_id, p2, p3_legacy]) == (1, false),
+                "1/3 voters (with legacy non-CAP_FEATURES peer) must not form majority quorum"
+            );
+            anyhow::ensure!(
+                count_raft_voter_quorum(&hub, local_id, false, &[local_id, p1, p2]) == (2, true),
+                "2/3 voters (non-executable local + connected CONVO_RAFT remote) must form majority quorum"
+            );
+            anyhow::ensure!(
+                count_raft_voter_quorum(&hub, local_id, false, &[p3_legacy]) == (0, false),
+                "legacy runner without CAP_FEATURES and empty features must not count as Raft voter"
+            );
+            anyhow::ensure!(
+                count_raft_voter_quorum(&hub, local_id, false, &[p4_fresh]) == (1, true),
+                "fresh CAP_FEATURES runner before Features frame must count as Raft voter"
+            );
+
             peer_mgr.shutdown();
             local_mgr.shutdown();
             let local_mgr2 = crate::convo::raft::Manager::open("demo-local", local_wal.path(), Some(local_convo))?;
@@ -12746,15 +12854,21 @@ mod tests {
                 "reopened learner without sole voter must have leader_name == None"
             );
 
-            // 2a. Disconnected sole voter -> lacks quorum -> returns immediately (< 500ms).
+            // 2a. Disconnected sole voter -> lacks quorum -> returns immediately AND never poisons `timed_out`.
+            let mut timed_out: std::collections::HashSet<Vec<u64>> = std::collections::HashSet::new();
             hub.agents.update(|a| {
                 if let Some(r) = a.get_mut("demo-peer") {
                     Arc::make_mut(r).connected = false;
                 }
             });
             let t0 = std::time::Instant::now();
-            ensure_raft_reopened(&hub, &local_mgr2, sid, false).await;
+            ensure_raft_reopened_within(&hub, &local_mgr2, sid, std::time::Duration::from_millis(80), Some(&mut timed_out)).await;
             anyhow::ensure!(t0.elapsed() < std::time::Duration::from_millis(500), "must not wait without voter quorum: {:?}", t0.elapsed());
+            anyhow::ensure!(timed_out.is_empty(), "missing-quorum early return must NOT poison timed_out_voter_sets: {timed_out:?}");
+
+            // Early non-Raft failure in `relocate::resume_in_batch` must also never poison `timed_out`.
+            anyhow::ensure!(super::super::relocate::resume_in_batch(&hub, "nonexistent-session", Some(&mut timed_out)).await.is_err());
+            anyhow::ensure!(timed_out.is_empty(), "early non-Raft failure must NOT poison timed_out_voter_sets: {timed_out:?}");
 
             // 2b. Connected sole voter WITHOUT `CONVO_RAFT` feature -> lacks quorum -> returns immediately.
             hub.agents.update(|a| {
@@ -12766,20 +12880,36 @@ mod tests {
                 inst.set_features(peer_id, vec![crate::proto::feature::MAIL_ROUTE.into()]);
             });
             let t1 = std::time::Instant::now();
-            ensure_raft_reopened(&hub, &local_mgr2, sid, false).await;
+            ensure_raft_reopened_within(&hub, &local_mgr2, sid, std::time::Duration::from_millis(80), Some(&mut timed_out)).await;
             anyhow::ensure!(t1.elapsed() < std::time::Duration::from_millis(500), "must ignore voter lacking CONVO_RAFT: {:?}", t1.elapsed());
+            anyhow::ensure!(timed_out.is_empty(), "non-CONVO_RAFT voter must NOT poison timed_out_voter_sets: {timed_out:?}");
 
-            // 2c. Connected sole voter WITH `CONVO_RAFT`, but `hub.shutdown` cancels -> returns promptly.
+            // 2c. Connected sole voter WITH `CONVO_RAFT` -> genuine timeout records voter set, and
+            // subsequent batch call for the same voter set skips waiting immediately!
             hub.instances.update(|inst| {
                 inst.set_features(peer_id, vec![crate::proto::feature::CONVO_RAFT.into()]);
             });
+            ensure_raft_reopened_within(&hub, &local_mgr2, sid, std::time::Duration::from_millis(60), Some(&mut timed_out)).await;
+            anyhow::ensure!(
+                timed_out.contains(&vec![p1]),
+                "genuine leader-settle timeout must record sorted voter set: {timed_out:?}"
+            );
+            let t_skip = std::time::Instant::now();
+            ensure_raft_reopened(&hub, &local_mgr2, sid, Some(&mut timed_out)).await;
+            anyhow::ensure!(
+                t_skip.elapsed() < std::time::Duration::from_millis(500),
+                "already-timed-out voter set must skip 4s wait immediately: {:?}",
+                t_skip.elapsed()
+            );
+
+            // 2d. Connected sole voter WITH `CONVO_RAFT`, no cache, `hub.shutdown` cancels -> returns promptly.
             let hub_cancel = Arc::clone(&hub);
             crate::rt::spawn(async move {
                 crate::rt::sleep(std::time::Duration::from_millis(50)).await;
                 hub_cancel.shutdown.cancel();
             });
             let t2 = std::time::Instant::now();
-            ensure_raft_reopened(&hub, &local_mgr2, sid, false).await;
+            ensure_raft_reopened(&hub, &local_mgr2, sid, None).await;
             anyhow::ensure!(t2.elapsed() < std::time::Duration::from_millis(500), "shutdown cancellation must abort leader wait immediately: {:?}", t2.elapsed());
 
             local_mgr2.shutdown();

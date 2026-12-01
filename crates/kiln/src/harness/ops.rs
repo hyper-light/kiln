@@ -969,11 +969,6 @@ async fn restart_unified(cx: Cx, v: Value, include_restarted: bool) -> Out {
         return Err((StatusCode::CONFLICT, "cannot restart a closed or archived session".into()));
     }
     cx.hub.harness.reset_recovery_breaker(&info.id);
-    if let Ok(Some(mgr)) = cx.hub.harness.session_consensus()
-        && mgr.with_status(&info.id, |s| s.recovering) == Some(true)
-    {
-        cx.hub.harness.ensure_raft_reopened(&cx.hub, &mgr, &info.id).await;
-    }
     let (c, how) = match info.status {
         Status::Idle | Status::Running | Status::Waiting => (Command::ForceStop, "force_stop"),
         Status::Exited => (Command::Restart, "start"),
@@ -988,6 +983,11 @@ async fn restart_unified(cx: Cx, v: Value, include_restarted: bool) -> Out {
         Status::Starting => return Err((StatusCode::CONFLICT, format!("{} is starting: restart it once it runs", info.name))),
         Status::Disconnected => return Err((StatusCode::BAD_GATEWAY, format!("{}'s machine isn't connected right now", info.name))),
     };
+    if let Ok(Some(mgr)) = cx.hub.harness.session_consensus()
+        && mgr.with_status(&info.id, |s| s.recovering) == Some(true)
+    {
+        cx.hub.harness.ensure_raft_reopened(&cx.hub, &mgr, &info.id).await;
+    }
     let key = key_of(&v)?;
     let target = v
         .get("target")

@@ -79,10 +79,14 @@ pub async fn start(hub: &Arc<Hub>, id: &str, to: &str, now: bool, kind: Option<S
 /// stack stay its own; then each of its subagents that crashed with it, still its children. One
 /// that ended or errored stays so.
 pub async fn resume(hub: &Arc<Hub>, id: &str) -> Result<serde_json::Value, String> {
-    resume_with_leader_wait(hub, id, true).await
+    resume_in_batch(hub, id, None).await
 }
 
-pub(crate) async fn resume_with_leader_wait(hub: &Arc<Hub>, id: &str, wait_for_leader: bool) -> Result<serde_json::Value, String> {
+pub(crate) async fn resume_in_batch(
+    hub: &Arc<Hub>,
+    id: &str,
+    mut timed_out_voters: Option<&mut std::collections::HashSet<Vec<u64>>>,
+) -> Result<serde_json::Value, String> {
     if hub.harness.is_durably_closed_or_archived(hub, id).await {
         return Err("cannot restart or resume a closed or archived session".into());
     }
@@ -96,12 +100,12 @@ pub(crate) async fn resume_with_leader_wait(hub: &Arc<Hub>, id: &str, wait_for_l
             if info.isolation.is_some() && hub.harness.local.microvm().is_none() {
                 return Err(crate::sandbox::NO_MICROVM.to_owned());
             }
-            hub.harness.resume_local_with(hub, id, Some(info.cwd.clone()), wait_for_leader).await?;
+            hub.harness.resume_local_with(hub, id, Some(info.cwd.clone()), timed_out_voters.as_deref_mut()).await?;
             let resumed = serde_json::json!({ "moving": "local", "from_store": true });
             say(hub, id, &resumed_how(&info.kind)).await;
             let mut children = Vec::new();
             for c in all.iter().filter(|c| c.parent.as_deref() == Some(id) && c.status == super::model::Status::Crashed) {
-                match hub.harness.resume_local_with(hub, &c.id, Some(c.cwd.clone()), wait_for_leader).await {
+                match hub.harness.resume_local_with(hub, &c.id, Some(c.cwd.clone()), timed_out_voters.as_deref_mut()).await {
                     Ok(()) => children.push(c.id.clone()),
                     Err(e) => say(hub, &c.id, &format!("Couldn't resume with its agent: {e}")).await,
                 }
@@ -109,11 +113,11 @@ pub(crate) async fn resume_with_leader_wait(hub: &Arc<Hub>, id: &str, wait_for_l
             Ok(serde_json::json!({ "resumed": resumed, "subagents": children }))
         }
         Some(Location::Machine(machine)) => {
-            let resumed = start_one_with(hub, id, &machine, true, None, None, wait_for_leader).await?;
+            let resumed = start_one_with(hub, id, &machine, true, None, None, timed_out_voters.as_deref_mut()).await?;
             say(hub, id, &resumed_how(&info.kind)).await;
             let mut children = Vec::new();
             for c in all.iter().filter(|c| c.parent.as_deref() == Some(id) && c.status == super::model::Status::Crashed) {
-                match start_one_with(hub, &c.id, &machine, true, None, None, wait_for_leader).await {
+                match start_one_with(hub, &c.id, &machine, true, None, None, timed_out_voters.as_deref_mut()).await {
                     Ok(_) => children.push(c.id.clone()),
                     Err(e) => say(hub, &c.id, &format!("Couldn't resume with its agent: {e}")).await,
                 }
@@ -216,10 +220,18 @@ fn check_in_place_capable(hub: &Hub, to: &str, info: &super::session::Info) -> R
 
 /// [`start`], for session `id` alone.
 async fn start_one(hub: &Arc<Hub>, id: &str, to: &str, now: bool, kind: Option<String>, model: Option<String>) -> Result<serde_json::Value, String> {
-    start_one_with(hub, id, to, now, kind, model, true).await
+    start_one_with(hub, id, to, now, kind, model, None).await
 }
 
-async fn start_one_with(hub: &Arc<Hub>, id: &str, to: &str, now: bool, kind: Option<String>, model: Option<String>, wait_for_leader: bool) -> Result<serde_json::Value, String> {
+async fn start_one_with(
+    hub: &Arc<Hub>,
+    id: &str,
+    to: &str,
+    now: bool,
+    kind: Option<String>,
+    model: Option<String>,
+    timed_out_voters: Option<&mut std::collections::HashSet<Vec<u64>>>,
+) -> Result<serde_json::Value, String> {
     if hub.harness.is_durably_closed_or_archived(hub, id).await {
         return Err("cannot restart or resume a closed or archived session".into());
     }
@@ -237,7 +249,7 @@ async fn start_one_with(hub: &Arc<Hub>, id: &str, to: &str, now: bool, kind: Opt
     // resume in place from the server's copy of its conversation.
     if from == to && info.status == super::model::Status::Crashed && kind.is_none() {
         check_in_place_capable(hub, &to, &info)?;
-        hub.harness.resume_on_with_leader_wait(hub, id, &to, Some(info.cwd.clone()), wait_for_leader).await?;
+        hub.harness.resume_on_with_timeout_cache(hub, id, &to, Some(info.cwd.clone()), timed_out_voters).await?;
         return Ok(serde_json::json!({ "moving": to, "from_store": true }));
     }
     if from == to {
