@@ -240,12 +240,12 @@ async fn outside(hub: &Arc<Hub>, method: &Method, rest: &[&str], q: &HashMap<Str
         }
         // W23: what a repository's CI runs on, and the rest of the providers' contract (R01).
         (&Method::GET, ["repos", repo, "providers"]) => {
-            let actor = caller.and_then(|c| c.user.as_deref());
+            let actor = super::providers::human_actor(caller);
             Ok(ok(&super::providers::show_for(hub, repo, actor).await?))
         }
         (&Method::PUT, ["repos", repo, "providers"]) => {
             let by = caller.map_or_else(|| "admin".to_owned(), |c| c.name.clone());
-            let actor = caller.and_then(|c| c.user.as_deref());
+            let actor = super::providers::human_actor(caller);
             Ok(ok(&super::providers::set_for(hub, repo, &body, &by, actor).await?))
         }
         (&Method::POST, ["repos", repo, "providers", "sync"]) => Ok(ok(&super::providers::sync_now(hub, repo).await?)),
@@ -268,8 +268,8 @@ async fn outside(hub: &Arc<Hub>, method: &Method, rest: &[&str], q: &HashMap<Str
             workflows::repository_dispatch_value(hub, repo, body, caller.and_then(crate::authz::Caller::started_by)).await
         }
         // AD-4: caches list/usage and delete (KilnCI + GitHub Actions).
-        (&Method::GET, ["repos", repo, "caches"]) => super::runs_api::caches(hub, repo, None).await,
-        (&Method::DELETE, ["repos", repo, "caches", id]) => super::runs_api::caches(hub, repo, Some(id)).await,
+        (&Method::GET, ["repos", repo, "caches"]) => super::runs_api::caches(hub, repo, None, q).await,
+        (&Method::DELETE, ["repos", repo, "caches", id]) => super::runs_api::caches(hub, repo, Some(id), q).await,
         (&Method::GET, ["runs", id, "pending"]) => super::runs_api::pending_as(hub, id, caller).await,
         (&Method::GET, ["runs", id, "artifacts"]) => super::runs_api::part(hub, id, "artifacts", q).await,
         (&Method::GET, ["runs", id, "artifacts", artifact, "download"]) => super::runs_api::download(hub, id, artifact).await,
@@ -302,7 +302,7 @@ async fn outside(hub: &Arc<Hub>, method: &Method, rest: &[&str], q: &HashMap<Str
         // W15 / AD-4: environments (including `/board`, `?repo=`, `/:name`, deploy, CRUD).
         (_, ["environments", tail @ ..]) => super::environments::route(hub, method, tail, q, body, caller).await,
         // W09 / AD-4: secrets (names only; offline `crypto_box_seal` for GitHub Actions) and variables.
-        (_, ["secrets", ..] | ["variables", ..]) => super::secrets::route_value(hub, method, rest, q, body).await,
+        (_, ["secrets", ..] | ["variables", ..]) => super::secrets::route_value(hub, method, rest, q, body, caller).await,
         _ => Err((StatusCode::NOT_FOUND, "no such route".into())),
     }
 }

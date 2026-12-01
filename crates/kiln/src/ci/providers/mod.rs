@@ -83,11 +83,34 @@ pub async fn available(hub: &Hub, repo: &Repo) -> Vec<&'static str> {
     available_for(hub, repo, None).await
 }
 
+/// Returns the caller's user id ONLY for real human sessions and personal access tokens
+/// (`Kind::User | Kind::Pat`), NEVER for `Kind::Agent`, `Kind::Job`, `Kind::Owner`, or
+/// `Kind::Peer`. Prevents agents or CI jobs from spending a human's personal host OAuth token.
+pub(crate) fn human_actor(caller: Option<&Caller>) -> Option<&str> {
+    caller
+        .filter(|c| matches!(c.kind, crate::authz::gate::Kind::User | crate::authz::gate::Kind::Pat))
+        .and_then(|c| c.user.as_deref())
+}
+
 /// Like [`available`], additionally checking whether the authenticated caller `actor` holds their
 /// OWN personal GitHub OAuth token (never another user's!).
 pub async fn available_for(hub: &Hub, repo: &Repo, actor: Option<&str>) -> Vec<&'static str> {
     let mut out = vec![KILN];
     if github_actions::is_available_for(hub, repo, actor).await {
+        out.push(GITHUB_ACTIONS);
+    }
+    if crate::githost::gitlab::for_repo(hub, repo).await.is_some() {
+        out.push(GITLAB_CI);
+    }
+    if crate::githost::bitbucket::for_repo(hub, repo).await.is_some() {
+        out.push(BITBUCKET_PIPELINES);
+    }
+    out
+}
+
+async fn available_for_binding(hub: &Hub, repo: &Repo, actor: Option<&str>, gh_bind: Option<&Value>) -> Vec<&'static str> {
+    let mut out = vec![KILN];
+    if github_actions::is_available_with_binding(hub, repo, actor, gh_bind).await {
         out.push(GITHUB_ACTIONS);
     }
     if crate::githost::gitlab::for_repo(hub, repo).await.is_some() {
@@ -236,12 +259,20 @@ pub async fn record(hub: &Hub, repo: &Repo, provider: &str, run: &ExtRun, jobs: 
             for j in jobs.unwrap_or_default() {
                 let leg: Option<String> = tx.query_row("SELECT id FROM jobs WHERE run_id = ?1 AND external_id = ?2", params![id, j.external_id], |r| r.get(0)).optional()?;
                 let labels = serde_json::to_string(&j.labels).unwrap_or_else(|_| "[]".into());
+                let clear_wait = !matches!(j.status.as_str(), "queued" | "pending");
                 let leg = match leg {
                     Some(l) => {
-                        tx.execute(
-                            "UPDATE jobs SET status = ?2, conclusion = ?3, agent = ?4, labels = ?5, started_at = ?6, finished_at = ?7, external_url = ?8, attempt = ?9 WHERE id = ?1",
-                            params![l, j.status, j.conclusion, j.runner, labels, j.started_at, j.finished_at, j.url, run.attempt],
-                        )?;
+                        if clear_wait {
+                            tx.execute(
+                                "UPDATE jobs SET status = ?2, conclusion = ?3, agent = ?4, labels = ?5, started_at = ?6, finished_at = ?7, external_url = ?8, attempt = ?9, wait_reason = NULL WHERE id = ?1",
+                                params![l, j.status, j.conclusion, j.runner, labels, j.started_at, j.finished_at, j.url, run.attempt],
+                            )?;
+                        } else {
+                            tx.execute(
+                                "UPDATE jobs SET status = ?2, conclusion = ?3, agent = ?4, labels = ?5, started_at = ?6, finished_at = ?7, external_url = ?8, attempt = ?9 WHERE id = ?1",
+                                params![l, j.status, j.conclusion, j.runner, labels, j.started_at, j.finished_at, j.url, run.attempt],
+                            )?;
+                        }
                         l
                     }
                     None => {
@@ -255,10 +286,15 @@ pub async fn record(hub: &Hub, repo: &Repo, provider: &str, run: &ExtRun, jobs: 
                     }
                 };
                 tx.execute("DELETE FROM steps WHERE job_id = ?1", [&leg])?;
-                for st in &j.steps {
+                let mut next_idx: i64 = 0;
+                for (pos, st) in j.steps.iter().enumerate() {
+                    let pos_i = i64::try_from(pos).unwrap_or(next_idx);
+                    let raw_idx = if st.number > 0 { st.number - 1 } else { pos_i };
+                    let idx = raw_idx.max(next_idx);
+                    next_idx = idx.saturating_add(1);
                     tx.execute(
-                        "INSERT INTO steps (job_id, idx, name, status, started_at, finished_at, kind, outcome, conclusion, attempt) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'external', ?7, ?7, ?8)",
-                        params![leg, st.number.max(1) - 1, st.name, st.status, st.started_at, st.finished_at, st.conclusion, run.attempt],
+                        "INSERT OR REPLACE INTO steps (job_id, idx, name, status, started_at, finished_at, kind, outcome, conclusion, attempt) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'external', ?7, ?7, ?8)",
+                        params![leg, idx, st.name, st.status, st.started_at, st.finished_at, st.conclusion, run.attempt],
                     )?;
                 }
             }
@@ -599,7 +635,7 @@ pub async fn delete_cache(hub: &Arc<Hub>, repo: &Repo, cache_id: &str) -> Result
 
 /// What a run waits for on its provider: deployments to review.
 pub async fn pending(hub: &Arc<Hub>, repo: &Repo, provider: &str, run: &str, caller: Option<&Caller>) -> Result<Vec<Value>, Fail> {
-    let actor = caller.and_then(|c| c.user.as_deref());
+    let actor = human_actor(caller);
     match provider {
         GITHUB_ACTIONS => github_actions::pending(hub, repo, run, actor).await.map_err(refusal_to_fail),
         GITLAB_CI => gitlab_ci::pending(hub, repo, run).await.map_err(upstream),
@@ -611,7 +647,7 @@ pub async fn pending(hub: &Arc<Hub>, repo: &Repo, provider: &str, run: &str, cal
 /// that host (W23-R08), else with kiln's credentials there.
 #[allow(clippy::too_many_arguments)]
 pub async fn approve(hub: &Arc<Hub>, repo: &Repo, provider: &str, run: &str, environments: &[String], approved: bool, comment: &str, caller: Option<&Caller>) -> Result<Value, Fail> {
-    let user = caller.and_then(|c| c.user.as_deref());
+    let user = human_actor(caller);
     match provider {
         GITHUB_ACTIONS => github_actions::approve(hub, repo, run, environments, approved, comment, user).await.map_err(refusal_to_fail),
         GITLAB_CI => {
@@ -812,6 +848,11 @@ pub(crate) fn validate_credential_binding(v: &Value) -> Result<(), Fail> {
         return Err((StatusCode::BAD_REQUEST, "`credential_binding` must be a JSON object".into()));
     };
     walk(v)?;
+    for k in root.keys() {
+        if k != "github" {
+            return Err((StatusCode::BAD_REQUEST, format!("`credential_binding.{k}` is not an allowed provider binding (expected `github`)")));
+        }
+    }
     if let Some(gh) = root.get("github") {
         let Some(gh_obj) = gh.as_object() else {
             return Err((StatusCode::BAD_REQUEST, "`credential_binding.github` must be a JSON object".into()));
@@ -881,11 +922,12 @@ pub async fn set_for(hub: &Hub, repo_key: &str, body: &Value, by: &str, actor: O
     if asked.is_empty() {
         return Err((StatusCode::BAD_REQUEST, format!("`providers`: at least one ({KILN}, {GITHUB_ACTIONS}, {GITLAB_CI}, {BITBUCKET_PIPELINES})")));
     }
-    let may = available_for(hub, &repo, actor).await;
-    if let Some(p) = asked.iter().find(|p| !may.contains(&p.as_str())) {
-        return Err((StatusCode::UNPROCESSABLE_ENTITY, format!("{p} isn't one {} may have here: {}", repo.name, may.join(", "))));
-    }
-    if let Some(prec) = body.get("workflow_precedence").and_then(Value::as_str) {
+    if let Some(prec_val) = body.get("workflow_precedence")
+        && !prec_val.is_null()
+    {
+        let Some(prec) = prec_val.as_str() else {
+            return Err((StatusCode::BAD_REQUEST, "`workflow_precedence` must be a string (`kiln_first`, `github_first`, or `both`)".into()));
+        };
         if !matches!(prec, "kiln_first" | "github_first" | "both") {
             return Err((StatusCode::BAD_REQUEST, "`workflow_precedence`: expected `kiln_first`, `github_first`, or `both`".into()));
         }
@@ -901,6 +943,12 @@ pub async fn set_for(hub: &Hub, repo_key: &str, body: &Value, by: &str, actor: O
         validate_credential_binding(cred)?;
         cfg.credential_binding = cred.clone();
     }
+    // Check availability AFTER validating candidate `credential_binding` so a single `PUT` can
+    // atomically bind a custom secret name and enable `github-actions` in one request.
+    let may = available_for_binding(hub, &repo, actor, cfg.credential_binding.get("github")).await;
+    if let Some(p) = asked.iter().find(|p| !may.contains(&p.as_str())) {
+        return Err((StatusCode::UNPROCESSABLE_ENTITY, format!("{p} isn't one {} may have here: {}", repo.name, may.join(", "))));
+    }
     cfg.repo_id = repo.id.clone();
     cfg.providers = asked.clone();
     cfg.updated_at = crate::util::now_unix();
@@ -911,6 +959,7 @@ pub async fn set_for(hub: &Hub, repo_key: &str, body: &Value, by: &str, actor: O
     Ok(json!({
         "repo": repo.name,
         "providers": cfg.providers,
+        "available": available_for(hub, &repo, actor).await,
         "workflow_precedence": cfg.workflow_precedence,
         "cache_config": cfg.cache_config,
         "credential_binding": cfg.credential_binding,
@@ -1017,6 +1066,9 @@ mod tests {
             validate_credential_binding(&json!({ "github": { "user": "admin" } })).map_err(|(s, _)| s),
             Err(StatusCode::BAD_REQUEST)
         );
+        // Unknown top-level provider binding key is rejected with 400 (P2 #6 allowlist).
+        assert_eq!(validate_credential_binding(&json!({ "gitlab": {} })).map_err(|(s, _)| s), Err(StatusCode::BAD_REQUEST));
+        assert_eq!(validate_credential_binding(&json!({ "extra": "x" })).map_err(|(s, _)| s), Err(StatusCode::BAD_REQUEST));
         // Unknown github binding key or invalid secret name is rejected with 400.
         assert_eq!(
             validate_credential_binding(&json!({ "github": { "secret": "GITHUB_FORBIDDEN" } })).map_err(|(s, _)| s),
@@ -1119,5 +1171,161 @@ mod tests {
         assert_eq!(step1.times.len(), 2);
         assert_eq!(step1.times.first().map(|(off, _)| *off), Some(0));
         assert_eq!(step1.times.get(1).map(|(off, _)| *off), Some("running 12 tests\n".len()));
+    }
+
+    /// RT-Fix-2 (P2 #6): non-string `workflow_precedence` returns 400, atomic single-PUT binds a
+    /// custom PAT secret and enables `github-actions` while returning `"available"`, and missing
+    /// explicit custom secret fails closed even when `GH_PAT` exists.
+    #[test]
+    fn rt2_p2_providers_set_validation_and_atomic_custom_pat_binding() -> anyhow::Result<()> {
+        crate::rt::block_on(async {
+            let hub = crate::hub::tests::scratch_hub().await?;
+            crate::githost::github::forget();
+            let repo = hub
+                .store
+                .upsert_repo(Repo {
+                    id: "r-p26".into(),
+                    name: "acme/p26".into(),
+                    clone_url: "https://github.com/acme/p26.git".into(),
+                    branches: vec![],
+                    poll_seconds: 60,
+                    enabled: true,
+                    created_at: 0,
+                    last_polled_at: None,
+                    last_error: None,
+                    mode: "upstream".into(),
+                    default_branch: None,
+                    mirror: None,
+                })
+                .await?;
+
+            // Non-string `workflow_precedence` MUST return 400 (never silently ignored).
+            for bad_prec in [json!(123), json!(true), json!(["both"]), json!({})] {
+                let res = set(&hub, &repo.name, &json!({ "providers": ["kiln"], "workflow_precedence": bad_prec }), "admin").await;
+                assert!(matches!(res, Err((StatusCode::BAD_REQUEST, _))), "non-string precedence {bad_prec} must return 400: {res:?}");
+            }
+
+            // Plant default `GH_PAT`, then attempt atomic binding to absent `CUSTOM_GH_PAT`:
+            // MUST fail closed (422) instead of falling through to `GH_PAT`.
+            let repo_scope = crate::ci::secrets::Scope { kind: kiln_ci::secrets::ScopeKind::Repository, id: repo.id.clone() };
+            crate::ci::secrets::set(&hub, &repo_scope, "GH_PAT", "ghp_default", "admin").await.map_err(|e| anyhow::anyhow!(e))?;
+            let missing_custom = set(
+                &hub,
+                &repo.name,
+                &json!({
+                    "providers": ["kiln", "github-actions"],
+                    "credential_binding": { "github": { "kind": "pat", "secret": "CUSTOM_GH_PAT" } }
+                }),
+                "admin",
+            )
+            .await;
+            assert!(
+                matches!(missing_custom, Err((StatusCode::UNPROCESSABLE_ENTITY, _))),
+                "explicit missing custom secret must fail closed even when GH_PAT exists: {missing_custom:?}"
+            );
+
+            // Store `CUSTOM_GH_PAT` (remove `GH_PAT` so ONLY the custom secret unlocks GHA), then
+            // atomically bind + enable `github-actions` in a single PUT!
+            crate::ci::secrets::delete(&hub, &repo_scope, "GH_PAT").await?;
+            crate::ci::secrets::set(&hub, &repo_scope, "CUSTOM_GH_PAT", "ghp_custom_val", "admin").await.map_err(|e| anyhow::anyhow!(e))?;
+            let saved = set(
+                &hub,
+                &repo.name,
+                &json!({
+                    "providers": ["kiln", "github-actions"],
+                    "credential_binding": { "github": { "kind": "pat", "secret": "CUSTOM_GH_PAT" } }
+                }),
+                "admin",
+            )
+            .await
+            .map_err(|(s, m)| anyhow::anyhow!("{s}: {m}"))?;
+            assert_eq!(saved.get("providers"), Some(&json!(["kiln", "github-actions"])));
+            let avail = saved.get("available").and_then(Value::as_array).ok_or_else(|| anyhow::anyhow!("missing available: {saved}"))?;
+            assert!(avail.contains(&json!("github-actions")), "available must include github-actions: {saved}");
+            Ok(())
+        })
+    }
+
+    /// RT-Fix-2 (P3): `providers::record` clears stale `wait_reason` when a job transitions out
+    /// of `queued`/`pending` and assigns monotonic step indices when `number == 0`.
+    #[test]
+    fn rt2_p3_record_clears_stale_wait_reason_and_handles_zero_step_numbers() -> anyhow::Result<()> {
+        crate::rt::block_on(async {
+            let hub = crate::hub::tests::scratch_hub().await?;
+            let repo = hub
+                .store
+                .upsert_repo(Repo {
+                    id: "r-rec".into(),
+                    name: "acme/rec".into(),
+                    clone_url: "https://github.com/acme/rec.git".into(),
+                    branches: vec![],
+                    poll_seconds: 60,
+                    enabled: true,
+                    created_at: 0,
+                    last_polled_at: None,
+                    last_error: None,
+                    mode: "upstream".into(),
+                    default_branch: None,
+                    mirror: None,
+                })
+                .await?;
+            let run = ExtRun {
+                external_id: "501".into(),
+                number: 1,
+                name: "CI".into(),
+                path: ".github/workflows/ci.yml".into(),
+                event: "push".into(),
+                branch: "main".into(),
+                sha: "a".repeat(40),
+                actor: "ada".into(),
+                status: "queued".into(),
+                attempt: 1,
+                url: "https://github.com/acme/rec/actions/runs/501".into(),
+                created_at: 100,
+                ..ExtRun::default()
+            };
+            let queued_job = vec![ExtJob {
+                external_id: "601".into(),
+                name: "deploy".into(),
+                status: "queued".into(),
+                ..ExtJob::default()
+            }];
+            let run_id = record(&hub, &repo, GITHUB_ACTIONS, &run, Some(&queued_job)).await?;
+            let rid = run_id.clone();
+            hub.store
+                .call(move |c| {
+                    c.execute("UPDATE jobs SET wait_reason = '{\"reason\":\"approval\"}' WHERE run_id = ?1", [&rid])?;
+                    Ok(())
+                })
+                .await?;
+
+            // Transition job to running with 3 zero-numbered steps: wait_reason must clear and steps must not collide.
+            let running_run = ExtRun { status: "running".into(), ..run };
+            let running_job = vec![ExtJob {
+                external_id: "601".into(),
+                name: "deploy".into(),
+                status: "running".into(),
+                steps: vec![
+                    ExtStep { number: 0, name: "init".into(), status: "succeeded".into(), ..ExtStep::default() },
+                    ExtStep { number: 0, name: "build".into(), status: "running".into(), ..ExtStep::default() },
+                    ExtStep { number: 0, name: "finish".into(), status: "queued".into(), ..ExtStep::default() },
+                ],
+                ..ExtJob::default()
+            }];
+            let _ = record(&hub, &repo, GITHUB_ACTIONS, &running_run, Some(&running_job)).await?;
+            let rid2 = run_id.clone();
+            let (wait_reason, step_idxs): (Option<String>, Vec<i64>) = hub
+                .store
+                .read(move |c| {
+                    let (jid, wr): (String, Option<String>) = c.query_row("SELECT id, wait_reason FROM jobs WHERE run_id = ?1", [&rid2], |r| Ok((r.get(0)?, r.get(1)?)))?;
+                    let mut st = c.prepare("SELECT idx FROM steps WHERE job_id = ?1 ORDER BY idx")?;
+                    let idxs: Vec<i64> = st.query_map([&jid], |r| r.get(0))?.collect::<Result<_, _>>()?;
+                    Ok((wr, idxs))
+                })
+                .await?;
+            assert_eq!(wait_reason, None, "stale wait_reason must be cleared once job leaves queued/pending");
+            assert_eq!(step_idxs, vec![0, 1, 2], "zero-numbered steps must receive monotonic indices");
+            Ok(())
+        })
     }
 }

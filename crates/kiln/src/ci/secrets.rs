@@ -658,7 +658,14 @@ async fn provider_config_target(hub: &Hub, scope: &Scope) -> Result<Option<(Repo
 
 /// `/api/ci/secrets…` and `/api/ci/variables…`, behind the console's auth. Reads never carry a
 /// secret's value.
-pub async fn route(hub: &std::sync::Arc<Hub>, method: &http::Method, rest: &[&str], q: &std::collections::HashMap<String, String>, body: kiln_http::Incoming) -> Result<crate::http::server::Response, super::Fail> {
+pub async fn route(
+    hub: &std::sync::Arc<Hub>,
+    method: &http::Method,
+    rest: &[&str],
+    q: &std::collections::HashMap<String, String>,
+    body: kiln_http::Incoming,
+    caller: Option<&crate::authz::Caller>,
+) -> Result<crate::http::server::Response, super::Fail> {
     use crate::http::server as srv;
     use http::{Method, StatusCode};
     let v = if matches!(*method, Method::PUT | Method::POST | Method::PATCH) {
@@ -666,30 +673,66 @@ pub async fn route(hub: &std::sync::Arc<Hub>, method: &http::Method, rest: &[&st
     } else {
         serde_json::Value::Null
     };
-    route_value(hub, method, rest, q, v).await
+    route_value(hub, method, rest, q, v, caller).await
 }
 
-/// [`route`] with the JSON body already read (used by `ci::api::outside` so federated GitHub
-/// Actions secrets/variables calls run off the router stack).
-pub async fn route_value(hub: &std::sync::Arc<Hub>, method: &http::Method, rest: &[&str], q: &std::collections::HashMap<String, String>, body: serde_json::Value) -> Result<crate::http::server::Response, super::Fail> {
+/// [`route`] with the JSON body already read (used by `ci::api::outside` and `ci::ops` so
+/// federated GitHub Actions secrets/variables calls run off the router stack).
+pub async fn route_value(
+    hub: &std::sync::Arc<Hub>,
+    method: &http::Method,
+    rest: &[&str],
+    q: &std::collections::HashMap<String, String>,
+    body: serde_json::Value,
+    caller: Option<&crate::authz::Caller>,
+) -> Result<crate::http::server::Response, super::Fail> {
     use crate::http::server as srv;
     use http::{Method, StatusCode};
     let internal = |e: anyhow::Error| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}"));
-    let want_provider = q.get("provider").map(String::as_str).filter(|s| !s.is_empty());
+    let by = caller.map_or("admin", |c| c.name.as_str());
+    let want_provider = match q.get("provider").map(|s| s.trim()).filter(|s| !s.is_empty()) {
+        None => None,
+        Some(p) if matches!(p, super::providers::KILN | super::providers::GITHUB_ACTIONS) => Some(p),
+        Some(other) => {
+            return Err(fail(
+                StatusCode::BAD_REQUEST,
+                format!("unknown provider `{other}`: expected `{}` or `{}`", super::providers::KILN, super::providers::GITHUB_ACTIONS),
+            ));
+        }
+    };
     match (method, rest) {
         (&Method::GET, ["secrets"]) => {
             let (scope, text) = scope_of(hub, q).await?;
             let target = provider_config_target(hub, &scope).await?;
-            let (use_kiln, use_gha) = match (&target, want_provider) {
-                (Some((repo, _)), Some(p)) => (p == super::providers::KILN && super::providers::kiln_runs(hub, repo).await, p == super::providers::GITHUB_ACTIONS),
-                (Some((repo, _)), None) => (super::providers::kiln_runs(hub, repo).await, true),
-                (None, _) => (true, false),
+            let (use_kiln, use_gha, kiln_creds_only) = match (&target, want_provider) {
+                (Some(_), Some(p)) => (p == super::providers::KILN, p == super::providers::GITHUB_ACTIONS, false),
+                (Some((repo, cfg_scope)), None) => {
+                    let kiln = super::providers::kiln_runs(hub, repo).await;
+                    let creds_only = !kiln && matches!(cfg_scope, kiln_seams::ci_provider::ConfigScope::Repository);
+                    (kiln, true, creds_only)
+                }
+                (None, Some(p)) if p == super::providers::GITHUB_ACTIONS => {
+                    return Err(fail(StatusCode::UNPROCESSABLE_ENTITY, format!("provider `{p}` is not enabled for scope `{text}`")));
+                }
+                (None, _) => (true, false, false),
             };
             let mut out: Vec<serde_json::Value> = if use_kiln {
                 list(hub, &scope)
                     .await
                     .map_err(internal)?
                     .into_iter()
+                    .map(|m| serde_json::to_value(m).unwrap_or(serde_json::Value::Null))
+                    .collect()
+            } else if kiln_creds_only
+                && let Some((repo, _)) = &target
+            {
+                let cfg = hub.store.project_ci_config(repo.id.clone()).await.ok();
+                let gh_bind = cfg.as_ref().and_then(|c| c.credential_binding.get("github"));
+                list(hub, &scope)
+                    .await
+                    .map_err(internal)?
+                    .into_iter()
+                    .filter(|m| super::providers::github_actions::is_credential_secret(gh_bind, &m.name))
                     .map(|m| serde_json::to_value(m).unwrap_or(serde_json::Value::Null))
                     .collect()
             } else {
@@ -709,7 +752,7 @@ pub async fn route_value(hub: &std::sync::Arc<Hub>, method: &http::Method, rest:
                             }
                         }
                     }
-                    Err((StatusCode::FORBIDDEN, msg)) if use_kiln => {
+                    Err((StatusCode::FORBIDDEN, msg)) if use_kiln || !out.is_empty() => {
                         tracing::debug!(repo = %repo.name, error = %msg, "github-actions secrets list forbidden on merged read; degrading to KilnCI secrets");
                         warning = Some(msg);
                     }
@@ -726,7 +769,7 @@ pub async fn route_value(hub: &std::sync::Arc<Hub>, method: &http::Method, rest:
         }
         (&Method::POST, ["secrets", "rotate"]) => {
             let n = rotate(hub).await.map_err(internal)?;
-            hub.store.audit("admin".into(), "ci.secrets.rotate".into(), format!("re-sealed {n} secrets under a new data key")).await;
+            hub.store.audit(by.to_owned(), "ci.secrets.rotate".into(), format!("re-sealed {n} secrets under a new data key")).await;
             Ok(srv::json(StatusCode::OK, &serde_json::json!({ "resealed": n })))
         }
         (&Method::PUT, ["secrets", name]) => {
@@ -734,15 +777,21 @@ pub async fn route_value(hub: &std::sync::Arc<Hub>, method: &http::Method, rest:
             let v: SecretBody = serde_json::from_value(body).map_err(|e| fail(StatusCode::BAD_REQUEST, format!("{e:#}")))?;
             let target = provider_config_target(hub, &scope).await?;
             let (mut use_kiln, mut use_gha) = match (&target, want_provider) {
-                (Some((_, _)), Some(p)) => (p == super::providers::KILN, p == super::providers::GITHUB_ACTIONS),
+                (Some(_), Some(p)) => (p == super::providers::KILN, p == super::providers::GITHUB_ACTIONS),
                 (Some((repo, _)), None) => (super::providers::kiln_runs(hub, repo).await, true),
+                (None, Some(p)) if p == super::providers::GITHUB_ACTIONS => {
+                    return Err(fail(StatusCode::UNPROCESSABLE_ENTITY, format!("provider `{p}` is not enabled for scope `{text}`")));
+                }
                 (None, _) => (true, false),
             };
-            // Never echo kiln's own GitHub credential secret (`credential_binding.github.secret` or
-            // `GH_PAT`/`GH_TOKEN`/etc.) back into GitHub Actions secrets during implicit dual-write!
+            // Never echo kiln's own repository-scoped GitHub credential secret
+            // (`credential_binding.github.secret` or `GH_PAT`/`GH_TOKEN`/etc.) back into GitHub
+            // Actions secrets during implicit dual-write. Strictly scoped to `ConfigScope::Repository`
+            // so environment-scoped secrets (`env:<repo>:<env>`) are never suppressed!
             if use_gha
                 && want_provider.is_none()
-                && let Some((repo, _)) = &target
+                && let Some((repo, cfg_scope)) = &target
+                && matches!(cfg_scope, kiln_seams::ci_provider::ConfigScope::Repository)
             {
                 let cfg = hub.store.project_ci_config(repo.id.clone()).await.ok();
                 let gh_bind = cfg.as_ref().and_then(|c| c.credential_binding.get("github"));
@@ -759,7 +808,7 @@ pub async fn route_value(hub: &std::sync::Arc<Hub>, method: &http::Method, rest:
                         super::providers::set_secret(hub, &repo, cfg_scope, name, value).await?;
                     }
                     if use_kiln {
-                        set(hub, &scope, name, value, "admin").await.map_err(|e| fail(StatusCode::UNPROCESSABLE_ENTITY, e))?;
+                        set(hub, &scope, name, value, by).await.map_err(|e| fail(StatusCode::UNPROCESSABLE_ENTITY, e))?;
                     }
                     format!("{} in {text}", name.to_ascii_uppercase())
                 }
@@ -768,25 +817,29 @@ pub async fn route_value(hub: &std::sync::Arc<Hub>, method: &http::Method, rest:
                     if !use_kiln {
                         return Err(fail(StatusCode::BAD_REQUEST, "brokered secrets (`from`) are only supported on KilnCI"));
                     }
-                    set_brokered(hub, &scope, name, from, "admin").await.map_err(|e| fail(StatusCode::UNPROCESSABLE_ENTITY, e))?;
+                    set_brokered(hub, &scope, name, from, by).await.map_err(|e| fail(StatusCode::UNPROCESSABLE_ENTITY, e))?;
                     format!("{} in {text}, from {}", name.to_ascii_uppercase(), from.trim())
                 }
                 _ => return Err(fail(StatusCode::BAD_REQUEST, "a secret has a `value`, or says where it comes `from`")),
             };
-            hub.store.audit("admin".into(), "ci.secret.set".into(), detail).await;
+            hub.store.audit(by.to_owned(), "ci.secret.set".into(), detail).await;
             Ok(srv::status(StatusCode::NO_CONTENT))
         }
         (&Method::DELETE, ["secrets", name]) => {
             let (scope, text) = scope_of(hub, q).await?;
             let target = provider_config_target(hub, &scope).await?;
             let (mut use_kiln, mut use_gha) = match (&target, want_provider) {
-                (Some((_, _)), Some(p)) => (p == super::providers::KILN, p == super::providers::GITHUB_ACTIONS),
+                (Some(_), Some(p)) => (p == super::providers::KILN, p == super::providers::GITHUB_ACTIONS),
                 (Some((repo, _)), None) => (super::providers::kiln_runs(hub, repo).await, true),
+                (None, Some(p)) if p == super::providers::GITHUB_ACTIONS => {
+                    return Err(fail(StatusCode::UNPROCESSABLE_ENTITY, format!("provider `{p}` is not enabled for scope `{text}`")));
+                }
                 (None, _) => (true, false),
             };
             if use_gha
                 && want_provider.is_none()
-                && let Some((repo, _)) = &target
+                && let Some((repo, cfg_scope)) = &target
+                && matches!(cfg_scope, kiln_seams::ci_provider::ConfigScope::Repository)
             {
                 let cfg = hub.store.project_ci_config(repo.id.clone()).await.ok();
                 let gh_bind = cfg.as_ref().and_then(|c| c.credential_binding.get("github"));
@@ -811,15 +864,18 @@ pub async fn route_value(hub: &std::sync::Arc<Hub>, method: &http::Method, rest:
             if !deleted {
                 return Err(fail(StatusCode::NOT_FOUND, format!("no secret {} in {text}", name.to_ascii_uppercase())));
             }
-            hub.store.audit("admin".into(), "ci.secret.delete".into(), format!("{} in {text}", name.to_ascii_uppercase())).await;
+            hub.store.audit(by.to_owned(), "ci.secret.delete".into(), format!("{} in {text}", name.to_ascii_uppercase())).await;
             Ok(srv::status(StatusCode::NO_CONTENT))
         }
         (&Method::GET, ["variables"]) => {
             let (scope, text) = scope_of(hub, q).await?;
             let target = provider_config_target(hub, &scope).await?;
             let (use_kiln, use_gha) = match (&target, want_provider) {
-                (Some((repo, _)), Some(p)) => (p == super::providers::KILN && super::providers::kiln_runs(hub, repo).await, p == super::providers::GITHUB_ACTIONS),
+                (Some(_), Some(p)) => (p == super::providers::KILN, p == super::providers::GITHUB_ACTIONS),
                 (Some((repo, _)), None) => (super::providers::kiln_runs(hub, repo).await, true),
+                (None, Some(p)) if p == super::providers::GITHUB_ACTIONS => {
+                    return Err(fail(StatusCode::UNPROCESSABLE_ENTITY, format!("provider `{p}` is not enabled for scope `{text}`")));
+                }
                 (None, _) => (true, false),
             };
             let mut out: Vec<serde_json::Value> = if use_kiln {
@@ -866,8 +922,11 @@ pub async fn route_value(hub: &std::sync::Arc<Hub>, method: &http::Method, rest:
             let v: Value = serde_json::from_value(body).map_err(|e| fail(StatusCode::BAD_REQUEST, format!("{e:#}")))?;
             let target = provider_config_target(hub, &scope).await?;
             let (use_kiln, use_gha) = match (&target, want_provider) {
-                (Some((_, _)), Some(p)) => (p == super::providers::KILN, p == super::providers::GITHUB_ACTIONS),
+                (Some(_), Some(p)) => (p == super::providers::KILN, p == super::providers::GITHUB_ACTIONS),
                 (Some((repo, _)), None) => (super::providers::kiln_runs(hub, repo).await, true),
+                (None, Some(p)) if p == super::providers::GITHUB_ACTIONS => {
+                    return Err(fail(StatusCode::UNPROCESSABLE_ENTITY, format!("provider `{p}` is not enabled for scope `{text}`")));
+                }
                 (None, _) => (true, false),
             };
             if use_gha
@@ -876,17 +935,20 @@ pub async fn route_value(hub: &std::sync::Arc<Hub>, method: &http::Method, rest:
                 super::providers::set_variable(hub, &repo, cfg_scope, name, &v.value).await?;
             }
             if use_kiln {
-                set_var(hub, &scope, name, &v.value, "admin").await.map_err(|e| fail(StatusCode::UNPROCESSABLE_ENTITY, e))?;
+                set_var(hub, &scope, name, &v.value, by).await.map_err(|e| fail(StatusCode::UNPROCESSABLE_ENTITY, e))?;
             }
-            hub.store.audit("admin".into(), "ci.variable.set".into(), format!("{} in {text}", name.to_ascii_uppercase())).await;
+            hub.store.audit(by.to_owned(), "ci.variable.set".into(), format!("{} in {text}", name.to_ascii_uppercase())).await;
             Ok(srv::status(StatusCode::NO_CONTENT))
         }
         (&Method::DELETE, ["variables", name]) => {
             let (scope, text) = scope_of(hub, q).await?;
             let target = provider_config_target(hub, &scope).await?;
             let (use_kiln, use_gha) = match (&target, want_provider) {
-                (Some((_, _)), Some(p)) => (p == super::providers::KILN, p == super::providers::GITHUB_ACTIONS),
+                (Some(_), Some(p)) => (p == super::providers::KILN, p == super::providers::GITHUB_ACTIONS),
                 (Some((repo, _)), None) => (super::providers::kiln_runs(hub, repo).await, true),
+                (None, Some(p)) if p == super::providers::GITHUB_ACTIONS => {
+                    return Err(fail(StatusCode::UNPROCESSABLE_ENTITY, format!("provider `{p}` is not enabled for scope `{text}`")));
+                }
                 (None, _) => (true, false),
             };
             let mut deleted = false;
@@ -905,7 +967,7 @@ pub async fn route_value(hub: &std::sync::Arc<Hub>, method: &http::Method, rest:
             if !deleted {
                 return Err(fail(StatusCode::NOT_FOUND, format!("no variable {} in {text}", name.to_ascii_uppercase())));
             }
-            hub.store.audit("admin".into(), "ci.variable.delete".into(), format!("{} in {text}", name.to_ascii_uppercase())).await;
+            hub.store.audit(by.to_owned(), "ci.variable.delete".into(), format!("{} in {text}", name.to_ascii_uppercase())).await;
             Ok(srv::status(StatusCode::NO_CONTENT))
         }
         _ => Err(fail(StatusCode::NOT_FOUND, "no such route")),
@@ -955,5 +1017,107 @@ mod tests {
             assert_eq!(std::fs::read_dir(p.parent().ok_or_else(|| anyhow::anyhow!("no parent"))?)?.count(), 1, "nothing left beside it");
         }
         Ok(())
+    }
+
+    /// RT-Fix-2 (P2 #7): unknown `?provider=` returns `400 Bad Request`; GHA-only `GET /secrets`
+    /// surfaces Kiln-stored credential secrets (`GH_PAT`) and allows `?provider=kiln`; `env:`
+    /// scope secrets are NOT suppressed by `is_credential_secret`; real caller actor is recorded.
+    #[test]
+    fn rt2_p2_secrets_provider_validation_gha_only_pat_visibility_and_env_scope() -> anyhow::Result<()> {
+        use http::{Method, StatusCode};
+        use http_body_util::BodyExt as _;
+        crate::rt::block_on(async {
+            let hub = crate::hub::tests::scratch_hub().await?;
+            crate::githost::github::forget();
+            let repo = hub
+                .store
+                .upsert_repo(Repo {
+                    id: "r-sec-gha".into(),
+                    name: "acme/gha-sec".into(),
+                    clone_url: "https://github.com/acme/gha-sec.git".into(),
+                    branches: vec![],
+                    poll_seconds: 60,
+                    enabled: true,
+                    created_at: 0,
+                    last_polled_at: None,
+                    last_error: None,
+                    mode: "upstream".into(),
+                    default_branch: None,
+                    mirror: None,
+                })
+                .await?;
+            // Configure GHA-only repo with `kind: "oauth"` so any outbound GHA call fails
+            // deterministically in-process with `403 PermissionDenied` (zero network I/O!).
+            let mut cfg = hub.store.project_ci_config(repo.id.clone()).await?;
+            cfg.providers = vec![super::super::providers::GITHUB_ACTIONS.into()];
+            cfg.credential_binding = serde_json::json!({ "github": { "kind": "oauth" } });
+            hub.store.set_project_ci_config(cfg).await?;
+
+            let alice = crate::authz::Caller::with(crate::authz::gate::Kind::User, "user:alice", None, None);
+            let q_repo = HashMap::from([("scope".to_owned(), "repo:acme/gha-sec".to_owned())]);
+
+            // 1) Unknown `?provider=bogus` MUST return 400 Bad Request (never silent 204!).
+            let q_bad = HashMap::from([("scope".to_owned(), "repo:acme/gha-sec".to_owned()), ("provider".to_owned(), "bogus".to_owned())]);
+            for (m, segs, body) in [
+                (Method::GET, &["secrets"][..], serde_json::Value::Null),
+                (Method::PUT, &["secrets", "FOO"][..], serde_json::json!({ "value": "v" })),
+                (Method::DELETE, &["secrets", "FOO"][..], serde_json::Value::Null),
+                (Method::GET, &["variables"][..], serde_json::Value::Null),
+                (Method::PUT, &["variables", "FOO"][..], serde_json::json!({ "value": "v" })),
+                (Method::DELETE, &["variables", "FOO"][..], serde_json::Value::Null),
+            ] {
+                let err = route_value(&hub, &m, segs, &q_bad, body, Some(&alice)).await;
+                assert!(matches!(err, Err((StatusCode::BAD_REQUEST, _))), "{m} {segs:?} unknown provider must return 400: {err:?}");
+            }
+
+            // 2) PUT `GH_PAT` on repo scope is kept in Kiln (credential secret suppression) and
+            //    records real caller `user:alice` as `created_by` and audit actor.
+            let put_pat = route_value(&hub, &Method::PUT, &["secrets", "GH_PAT"], &q_repo, serde_json::json!({ "value": "ghp_bound_pat" }), Some(&alice))
+                .await
+                .map_err(|(s, m)| anyhow::anyhow!("{s}: {m}"))?;
+            assert_eq!(put_pat.status(), StatusCode::NO_CONTENT);
+            let created_by: String = hub
+                .store
+                .read(|c| Ok(c.query_row("SELECT created_by FROM ci_secrets WHERE name = 'GH_PAT'", [], |r| r.get(0))?))
+                .await?;
+            assert_eq!(created_by, "user:alice", "real caller must be recorded as created_by");
+
+            // 3) GHA-only `GET /secrets?scope=repo:acme/gha-sec` surfaces Kiln-stored `GH_PAT`
+            //    even when `!kiln_runs` (and degrades gracefully on GHA 403 with `provider_warning`).
+            let get_resp = route_value(&hub, &Method::GET, &["secrets"], &q_repo, serde_json::Value::Null, Some(&alice))
+                .await
+                .map_err(|(s, m)| anyhow::anyhow!("{s}: {m}"))?;
+            assert_eq!(get_resp.status(), StatusCode::OK);
+            let get_json: serde_json::Value = serde_json::from_slice(&get_resp.into_body().collect().await?.to_bytes())?;
+            let names: Vec<&str> = get_json
+                .get("secrets")
+                .and_then(serde_json::Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(|v| v.get("name").and_then(serde_json::Value::as_str))
+                .collect();
+            assert!(names.contains(&"GH_PAT"), "GHA-only repo GET must surface bound GH_PAT: {get_json}");
+
+            // Explicit `?provider=kiln` works on GET regardless of `!kiln_runs`.
+            let q_kiln = HashMap::from([("scope".to_owned(), "repo:acme/gha-sec".to_owned()), ("provider".to_owned(), "kiln".to_owned())]);
+            let get_kiln = route_value(&hub, &Method::GET, &["secrets"], &q_kiln, serde_json::Value::Null, Some(&alice))
+                .await
+                .map_err(|(s, m)| anyhow::anyhow!("{s}: {m}"))?;
+            assert_eq!(get_kiln.status(), StatusCode::OK);
+            let get_kiln_json: serde_json::Value = serde_json::from_slice(&get_kiln.into_body().collect().await?.to_bytes())?;
+            assert!(get_kiln_json.to_string().contains("GH_PAT"), "provider=kiln must read Kiln secrets even when !kiln_runs: {get_kiln_json}");
+
+            // 4) `env:` scope secret named `GH_TOKEN` MUST NOT be suppressed by `is_credential_secret`:
+            //    it routes to GHA (hitting 403 PermissionDenied here) rather than silently writing to Kiln!
+            let q_env = HashMap::from([("scope".to_owned(), "env:acme/gha-sec:prod".to_owned())]);
+            let env_put = route_value(&hub, &Method::PUT, &["secrets", "GH_TOKEN"], &q_env, serde_json::json!({ "value": "env_secret" }), Some(&alice)).await;
+            assert!(
+                matches!(env_put, Err((StatusCode::FORBIDDEN, _))),
+                "env-scoped GH_TOKEN must route to GHA (not be suppressed to Kiln): {env_put:?}"
+            );
+            let env_scope = Scope { kind: ScopeKind::Environment, id: format!("{}:prod", repo.id) };
+            assert!(list(&hub, &env_scope).await?.is_empty(), "env-scoped secret must not be silently written to Kiln on GHA-only repo");
+            Ok(())
+        })
     }
 }

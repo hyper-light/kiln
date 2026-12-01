@@ -249,11 +249,11 @@ impl GitHubActionsProvider {
     fn full_url(&self, ep: Endpoint<'_>) -> Result<String, Refusal> {
         match ep {
             Endpoint::Cursor(cursor) => {
-                if !(cursor.starts_with("https://") || cursor.starts_with("http://")) || !same_origin(&self.api, cursor) {
-                    return Err(Refusal::Invalid { what: "pagination cursor", why: "cursor URL must be an absolute URL matching the configured GitHub API origin".into() });
-                }
-                if cursor.parse::<http::Uri>().ok().and_then(|u| u.authority().cloned()).is_some_and(|a| a.as_str().contains('@')) {
-                    return Err(Refusal::Invalid { what: "pagination cursor", why: "credentials in cursor URL are forbidden".into() });
+                if !(cursor.starts_with("https://") || cursor.starts_with("http://")) || !same_api_scope(&self.api, cursor) {
+                    return Err(Refusal::Invalid {
+                        what: "pagination cursor",
+                        why: "cursor URL must be an absolute URL matching the configured GitHub API origin and path prefix".into(),
+                    });
                 }
                 Ok(cursor.to_owned())
             }
@@ -1428,23 +1428,43 @@ pub async fn is_available(hub: &Hub, repo: &Repo) -> bool {
 /// Per-project availability check, additionally allowing the authenticated caller `actor` to
 /// unlock GitHub Actions with THEIR OWN personal GitHub OAuth token (never another user's!).
 pub async fn is_available_for(hub: &Hub, repo: &Repo, actor: Option<&str>) -> bool {
+    let cfg = hub.store.project_ci_config(repo.id.clone()).await.ok();
+    let gh_bind = cfg.as_ref().and_then(|c| c.credential_binding.get("github"));
+    is_available_with_binding(hub, repo, actor, gh_bind).await
+}
+
+/// Like [`is_available_for`], evaluating against an explicit candidate `credential_binding.github`
+/// object (used by `PUT /api/ci/repos/:repo/providers` to atomically bind a custom PAT secret and
+/// enable `github-actions` in a single request).
+pub(crate) async fn is_available_with_binding(hub: &Hub, repo: &Repo, actor: Option<&str>, gh_bind: Option<&Value>) -> bool {
     let Some((_, web, _slug)) = repo_target(hub, repo).await else {
         return false;
     };
-    if let Some(app) = github::app(hub).await
-        && app.name_of(repo).is_some()
-    {
-        return true;
+    let kind = gh_bind.and_then(|g| g.get("kind")).and_then(Value::as_str).unwrap_or("auto");
+    match kind {
+        "pat" => pat_token_for(hub, repo, gh_bind).await.is_some(),
+        "oauth" => match actor {
+            Some(a) => personal_oauth_token(hub, a, &web).await.is_some(),
+            None => false,
+        },
+        "app" => github::app(hub).await.is_some_and(|app| app.name_of(repo).is_some()),
+        _ => {
+            if let Some(app) = github::app(hub).await
+                && app.name_of(repo).is_some()
+            {
+                return true;
+            }
+            if pat_token_for(hub, repo, gh_bind).await.is_some() {
+                return true;
+            }
+            if let Some(a) = actor
+                && personal_oauth_token(hub, a, &web).await.is_some()
+            {
+                return true;
+            }
+            false
+        }
     }
-    if has_pat_credential(hub, repo).await {
-        return true;
-    }
-    if let Some(a) = actor
-        && personal_oauth_token(hub, a, &web).await.is_some()
-    {
-        return true;
-    }
-    false
 }
 
 /// Default repo-scoped PAT secret names checked when `credential_binding.github.secret` is not set.
@@ -1462,28 +1482,6 @@ pub(crate) fn is_credential_secret(gh_bind: Option<&Value>, name: &str) -> bool 
         .and_then(|g| g.get("secret"))
         .and_then(Value::as_str)
         .is_some_and(|bound| bound.eq_ignore_ascii_case(name))
-}
-
-async fn has_pat_credential(hub: &Hub, repo: &Repo) -> bool {
-    let repo_scope = crate::ci::secrets::Scope { kind: kiln_ci::secrets::ScopeKind::Repository, id: repo.id.clone() };
-    if let Ok(cfg) = hub.store.project_ci_config(repo.id.clone()).await
-        && let Some(gh) = cfg.credential_binding.get("github")
-        && let Some(secret_name) = gh.get("secret").and_then(Value::as_str).filter(|s| !s.trim().is_empty())
-        && crate::ci::secrets::reveal(hub, &repo_scope, secret_name).await.ok().flatten().is_some_and(|t| !t.trim().is_empty())
-    {
-        return true;
-    }
-    for name in DEFAULT_PAT_SECRETS {
-        if crate::ci::secrets::reveal(hub, &repo_scope, name).await.ok().flatten().is_some_and(|t| !t.trim().is_empty()) {
-            return true;
-        }
-    }
-    if let Some(file) = hub.cfg.gitops.github_token_file.as_ref()
-        && crate::githost::read_secret(file).await.ok().flatten().is_some()
-    {
-        return true;
-    }
-    false
 }
 
 async fn resolve_hub_token(
@@ -1561,10 +1559,15 @@ async fn pat_token_for(hub: &Hub, repo: &Repo, gh_bind: Option<&Value>) -> Optio
     // Strictly repository-scoped secrets for this exact `repo.id`: NEVER read `ScopeKind::Server`
     // secrets from a repo-controlled `credential_binding.github.secret`!
     let repo_scope = crate::ci::secrets::Scope { kind: kiln_ci::secrets::ScopeKind::Repository, id: repo.id.clone() };
-    if let Some(secret_name) = gh_bind.and_then(|g| g.get("secret")).and_then(Value::as_str).filter(|s| !s.trim().is_empty())
-        && let Some(t) = crate::ci::secrets::reveal(hub, &repo_scope, secret_name).await.ok().flatten().filter(|s| !s.trim().is_empty())
-    {
-        return Some(t.trim().to_owned());
+    if let Some(secret_name) = gh_bind.and_then(|g| g.get("secret")).and_then(Value::as_str).filter(|s| !s.trim().is_empty()) {
+        // Explicit `credential_binding.github.secret` fails closed: if the named repo secret is
+        // absent or empty, NEVER fall through to `DEFAULT_PAT_SECRETS` or server `github_token_file`!
+        return crate::ci::secrets::reveal(hub, &repo_scope, secret_name)
+            .await
+            .ok()
+            .flatten()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
     }
     for name in DEFAULT_PAT_SECRETS {
         if let Some(t) = crate::ci::secrets::reveal(hub, &repo_scope, name).await.ok().flatten().filter(|s| !s.trim().is_empty()) {
@@ -1580,33 +1583,9 @@ async fn pat_token_for(hub: &Hub, repo: &Repo, gh_bind: Option<&Value>) -> Optio
 }
 
 async fn personal_oauth_token(hub: &Hub, actor: &str, web: &str) -> Option<String> {
-    if let Some(t) = crate::authz::sso::person_token(hub, "github", actor, web).await {
-        return Some(t);
-    }
-    // Only fall back to direct `user_identities` lookup for the exact authenticated actor when
-    // targeting the server-configured GitHub host.
-    let cfg_host = crate::githost::host_of(&hub.cfg.ci.github.web_url);
-    if web.is_empty() || cfg_host.is_empty() || crate::githost::host_of(web) != cfg_host {
-        return None;
-    }
-    oauth_token_for_actor(hub, actor).await
-}
-
-async fn oauth_token_for_actor(hub: &Hub, actor: &str) -> Option<String> {
-    if let Some(t) = crate::authz::sso::token_of(hub, "github", actor).await {
-        return Some(t);
-    }
-    let clean = actor.strip_prefix("user:").unwrap_or(actor).to_owned();
-    let uid: Option<String> = hub
-        .store
-        .read(move |c| Ok(c.query_row("SELECT id FROM users WHERE name = ?1 COLLATE NOCASE AND disabled_at IS NULL", [&clean], |r| r.get(0)).optional()?))
-        .await
-        .ok()
-        .flatten();
-    match uid {
-        Some(id) => crate::authz::sso::token_of(hub, "github", &id).await,
-        None => None,
-    }
+    // Strictly delegate to `authz::sso::person_token` so `[sso.github]` enabled state and exact
+    // host matching (`host_of(&c.authorize) == host_of(web)`) are ALWAYS enforced.
+    crate::authz::sso::person_token(hub, "github", actor, web).await
 }
 
 /// Builds a [`GitHubActionsProvider`] and its `owner/name` slug for `repo`.
@@ -1726,30 +1705,62 @@ async fn sync_parsed_run(hub: &Hub, repo: &Repo, prov: &GitHubActionsProvider, s
     let jobs_opt = (!all_jobs.is_empty()).then_some(all_jobs.as_slice());
     let run_id = super::record(hub, repo, GITHUB_ACTIONS, &ext, jobs_opt).await?;
     // Populate approval wait_reason on waiting/queued legs when pending deployments exist so UI's
-    // `reviewOf(leg.wait_reason)` renders the approval control automatically!
-    if matches!(run.status, RunStatus::Waiting | RunStatus::Queued)
-        && let Ok(pending) = prov.list_pending_deployments(slug, &run.external_id, None).await
-        && let Some(first) = pending.first()
-    {
-        let wait = json!({
-            "reason": "approval",
-            "environment": first.environment_name,
-            "environment_id": first.environment_id,
-            "reviewers": if first.reviewers.is_empty() { vec!["required-reviewer".to_owned()] } else { first.reviewers.clone() },
-        });
-        let wait_str = wait.to_string();
+    // `reviewOf(leg.wait_reason)` renders the approval control automatically; clear stale
+    // wait_reason whenever pending deployments are empty or the run is no longer waiting/queued.
+    if matches!(run.status, RunStatus::Waiting | RunStatus::Queued) {
+        if let Ok(pending) = prov.list_pending_deployments(slug, &run.external_id, None).await {
+            if let Some(first) = pending.first() {
+                let wait = json!({
+                    "reason": "approval",
+                    "environment": first.environment_name,
+                    "environment_id": first.environment_id,
+                    "reviewers": if first.reviewers.is_empty() { vec!["required-reviewer".to_owned()] } else { first.reviewers.clone() },
+                });
+                let wait_str = wait.to_string();
+                let rid = run_id.clone();
+                let changed: usize = hub
+                    .store
+                    .call(move |c| {
+                        Ok(c.execute(
+                            "UPDATE jobs SET wait_reason = ?2 WHERE run_id = ?1 AND status IN ('queued', 'pending') AND COALESCE(wait_reason, '') != ?2",
+                            params![rid, wait_str],
+                        )?)
+                    })
+                    .await
+                    .unwrap_or(0);
+                if changed > 0 {
+                    super::emit_run_and_jobs(hub, &run_id).await;
+                }
+            } else {
+                let rid = run_id.clone();
+                let cleared: usize = hub
+                    .store
+                    .call(move |c| {
+                        Ok(c.execute(
+                            "UPDATE jobs SET wait_reason = NULL WHERE run_id = ?1 AND wait_reason IS NOT NULL",
+                            params![rid],
+                        )?)
+                    })
+                    .await
+                    .unwrap_or(0);
+                if cleared > 0 {
+                    super::emit_run_and_jobs(hub, &run_id).await;
+                }
+            }
+        }
+    } else {
         let rid = run_id.clone();
-        let changed: usize = hub
+        let cleared: usize = hub
             .store
             .call(move |c| {
                 Ok(c.execute(
-                    "UPDATE jobs SET wait_reason = ?2 WHERE run_id = ?1 AND status IN ('queued', 'pending') AND COALESCE(wait_reason, '') != ?2",
-                    params![rid, wait_str],
+                    "UPDATE jobs SET wait_reason = NULL WHERE run_id = ?1 AND wait_reason IS NOT NULL",
+                    params![rid],
                 )?)
             })
             .await
             .unwrap_or(0);
-        if changed > 0 {
+        if cleared > 0 {
             super::emit_run_and_jobs(hub, &run_id).await;
         }
     }
@@ -1969,7 +1980,6 @@ pub async fn dispatch(hub: &Arc<Hub>, repo: &Repo, workflow: &str, git_ref: &str
             finished_at: None,
         };
         if let Ok(kiln_id) = super::record(hub, repo, GITHUB_ACTIONS, &stub, None).await {
-            super::emit_run_and_jobs(hub, &kiln_id).await;
             return Ok(Some(kiln_id));
         }
     }
@@ -2124,10 +2134,12 @@ pub async fn approve(hub: &Arc<Hub>, repo: &Repo, run: &str, environments: &[Str
     let reviewed = prov
         .review_pending_deployment(&slug, run, DeploymentReview { environment_ids: ids.clone(), decision, comment: comment.to_owned(), actor: actor.map(str::to_owned) })
         .await?;
+    let mut kiln_run_id = None;
     if let Ok(Conditional::Fresh { value: updated, .. }) = prov.get_run(&slug, run, IfNoneMatch::NONE).await {
-        let _ = sync_parsed_run(hub, repo, &prov, &slug, &updated).await;
+        kiln_run_id = sync_parsed_run(hub, repo, &prov, &slug, &updated).await.ok();
     }
     Ok(json!({
+        "run": kiln_run_id.as_deref().unwrap_or(run),
         "provider": GITHUB_ACTIONS,
         "environments": reviewed.iter().map(|r| &r.environment_id).collect::<Vec<_>>(),
         "state": if approved { "approved" } else { "rejected" },
@@ -2344,20 +2356,59 @@ fn variables_prefix(repo: &str, scope: &ConfigScope) -> Result<String, Refusal> 
 }
 
 /// Extracts `rel="next"` URL from an RFC 8288 `Link` header if and only if it stays on the same
-/// origin as `api` (prevents SSRF via crafted Link headers).
+/// origin and API path prefix as `api` (prevents SSRF via crafted Link headers and handles commas
+/// inside `<...>` URIs or quoted parameters cleanly).
 pub(crate) fn parse_link_next(header: &str, api: &str) -> Option<String> {
-    for part in header.split(',') {
-        let mut pieces = part.split(';');
-        let raw_url = pieces.next()?.trim();
-        let is_next = pieces.any(|p| {
-            let p = p.trim();
-            p.eq_ignore_ascii_case("rel=\"next\"") || p.eq_ignore_ascii_case("rel=next")
-        });
-        if is_next && raw_url.starts_with('<') && raw_url.ends_with('>') {
-            let url = raw_url.trim_start_matches('<').trim_end_matches('>').trim();
-            if same_origin(api, url) {
-                return Some(url.to_owned());
+    let mut rest = header;
+    while !rest.is_empty() {
+        rest = rest.trim_start_matches(|c: char| c.is_ascii_whitespace() || c == ',');
+        let Some(after_open) = rest.strip_prefix('<') else {
+            match rest.find(',') {
+                Some(idx) => {
+                    rest = rest.get(idx + 1..).unwrap_or_default();
+                    continue;
+                }
+                None => break,
             }
+        };
+        let Some(close_idx) = after_open.find('>') else {
+            break;
+        };
+        let url = after_open.get(..close_idx)?.trim();
+        let tail = after_open.get(close_idx + 1..).unwrap_or_default();
+        let mut in_quotes = false;
+        let mut escaped = false;
+        let mut end_idx = tail.len();
+        for (i, ch) in tail.char_indices() {
+            if escaped {
+                escaped = false;
+                continue;
+            }
+            if in_quotes {
+                if ch == '\\' {
+                    escaped = true;
+                } else if ch == '"' {
+                    in_quotes = false;
+                }
+            } else if ch == '"' {
+                in_quotes = true;
+            } else if ch == ',' {
+                end_idx = i;
+                break;
+            }
+        }
+        let params_str = tail.get(..end_idx).unwrap_or_default();
+        rest = tail.get(end_idx.saturating_add(1)..).unwrap_or_default();
+        let is_next = params_str.split(';').skip(1).any(|p| {
+            let Some((k, v)) = p.split_once('=') else { return false };
+            if !k.trim().eq_ignore_ascii_case("rel") {
+                return false;
+            }
+            let v = v.trim().trim_matches('"');
+            v.split_ascii_whitespace().any(|tok| tok.eq_ignore_ascii_case("next"))
+        });
+        if is_next && same_api_scope(api, url) {
+            return Some(url.to_owned());
         }
     }
     None
@@ -2378,6 +2429,31 @@ fn uri_origin(url: &str) -> Option<(String, String, u16)> {
 
 fn same_origin(base: &str, candidate: &str) -> bool {
     uri_origin(base).zip(uri_origin(candidate)).is_some_and(|(a, b)| a == b)
+}
+
+/// Checks that `candidate` stays on the same origin as `api`, carries no embedded userinfo,
+/// contains no `..` path traversal segments, and stays under `api`'s path prefix (e.g. `/api/v3`
+/// on GitHub Enterprise Server).
+fn same_api_scope(api: &str, candidate: &str) -> bool {
+    if !same_origin(api, candidate) {
+        return false;
+    }
+    let (Ok(api_uri), Ok(cand_uri)) = (api.parse::<http::Uri>(), candidate.parse::<http::Uri>()) else {
+        return false;
+    };
+    if cand_uri.authority().is_some_and(|a| a.as_str().contains('@')) {
+        return false;
+    }
+    let cand_path = cand_uri.path();
+    if cand_path.split('/').any(|s| s == "..") {
+        return false;
+    }
+    let prefix = api_uri.path().trim_end_matches('/');
+    if prefix.is_empty() {
+        cand_path.starts_with('/')
+    } else {
+        cand_path == prefix || cand_path.strip_prefix(prefix).is_some_and(|rest| rest.starts_with('/'))
+    }
 }
 
 /// Validates a `302` redirect `Location` URL for artifact/log downloads:
@@ -2681,6 +2757,20 @@ mod tests {
         let api = "https://api.github.com";
         let link = r#"<https://api.github.com/repos/acme/app/actions/runs?page=2>; rel="next", <https://api.github.com/repos/acme/app/actions/runs?page=5>; rel="last""#;
         assert_eq!(parse_link_next(link, api).as_deref(), Some("https://api.github.com/repos/acme/app/actions/runs?page=2"));
+        // RFC 8288: commas inside `<...>` URIs and quoted parameter values do not split link entries.
+        let comma_link = r#"<https://api.github.com/repos/acme/app/actions/runs?filter=a,b&page=2>; title="next, page"; rel="next""#;
+        assert_eq!(
+            parse_link_next(comma_link, api).as_deref(),
+            Some("https://api.github.com/repos/acme/app/actions/runs?filter=a,b&page=2")
+        );
+        // GHES `/api/v3` path prefix enforcement in Link headers:
+        let ghes_api = "https://ghe.internal/api/v3";
+        assert_eq!(
+            parse_link_next(r#"<https://ghe.internal/api/v3/repos/acme/app/actions/runs?page=2>; rel="next""#, ghes_api).as_deref(),
+            Some("https://ghe.internal/api/v3/repos/acme/app/actions/runs?page=2")
+        );
+        assert_eq!(parse_link_next(r#"<https://ghe.internal/admin/secret?page=2>; rel="next""#, ghes_api), None);
+        assert_eq!(parse_link_next(r#"<https://ghe.internal/api/v3evil/repos?page=2>; rel="next""#, ghes_api), None);
         // Cross-origin Link cursor is rejected (SSRF protection).
         let evil = r#"<https://evil.example/repos/acme/app/actions/runs?page=2>; rel="next""#;
         assert_eq!(parse_link_next(evil, api), None);
@@ -2839,16 +2929,74 @@ mod tests {
         })
     }
 
-    /// AD-4 security regressions (Blockers #1 & #2):
+    /// AD-4 & RT-Fix-2 security regressions (Blockers #1, #2, P1 #2, P2 #6):
     /// 1) Untrusted `api_url`/`web_url` in `credential_binding.github` are ignored by `repo_target`.
-    /// 2) Repo `credential_binding.github.secret` CANNOT read `ScopeKind::Server` secrets.
-    /// 3) Repo `credential_binding.github.user` CANNOT spend another user's OAuth token, and
+    /// 2) Repo `credential_binding.github.secret` CANNOT read `ScopeKind::Server` secrets, AND
+    ///    explicit `credential_binding.github.secret` fails closed when absent (no silent fallthrough
+    ///    to `DEFAULT_PAT_SECRETS` or `github_token_file`).
+    /// 3) `personal_oauth_token` strictly enforces `[sso.github]` enabled state AND host matching
+    ///    (disabled SSO and cross-host `ghe.internal` vs `github.com` return `None`).
+    /// 4) Repo `credential_binding.github.user` CANNOT spend another user's OAuth token, and
     ///    `resolve_hub_token` reports `TokenSource::Person` ONLY when the authenticated caller's
-    ///    own GitHub OAuth token was used (never another user's token and never on PAT fallback).
+    ///    own GitHub OAuth token was used.
     #[test]
     fn ad4_security_repo_target_and_secret_and_oauth_isolation() -> anyhow::Result<()> {
         crate::rt::block_on(async {
-            let hub = crate::hub::tests::scratch_hub().await?;
+            let dir = tempfile::tempdir()?;
+            let secret_path = dir.path().join("gh-sso-secret");
+            std::fs::write(&secret_path, "sso_client_secret_value\n")?;
+            let token_file = dir.path().join("server-gh-token");
+            std::fs::write(&token_file, "ghp_server_file_token\n")?;
+
+            // (0) Disabled SSO MUST return `None` from `personal_oauth_token` (no bypass!).
+            let hub_no_sso = crate::hub::tests::scratch_hub().await?;
+            github::forget();
+            let repo_no_sso = hub_no_sso
+                .store
+                .upsert_repo(Repo {
+                    id: "r-nosso".into(),
+                    name: "acme/nosso".into(),
+                    clone_url: "https://github.com/acme/nosso.git".into(),
+                    branches: vec![],
+                    poll_seconds: 60,
+                    enabled: true,
+                    created_at: 0,
+                    last_polled_at: None,
+                    last_error: None,
+                    mode: "upstream".into(),
+                    default_branch: None,
+                    mirror: None,
+                })
+                .await?;
+            let (s0, n0) = crate::ci::secrets::seal_master(&hub_no_sso, b"gho_alice_disabled_sso", b"sso-host-token")?;
+            hub_no_sso
+                .store
+                .call(move |c| {
+                    c.execute("INSERT INTO users (id, name, created_at, created_by) VALUES ('u-alice', 'alice', 1, 'admin')", [])?;
+                    c.execute(
+                        "INSERT INTO user_identities (provider, subject, user_id, login, created_at, last_at, token_sealed, token_nonce)
+                         VALUES ('github', '1001', 'u-alice', 'alice', 100, 100, ?1, ?2)",
+                        params![s0, n0],
+                    )?;
+                    Ok(())
+                })
+                .await?;
+            assert_eq!(personal_oauth_token(&hub_no_sso, "u-alice", "https://github.com").await, None, "disabled [sso.github] must return None");
+            assert!(!is_available_for(&hub_no_sso, &repo_no_sso, Some("u-alice")).await, "disabled [sso.github] must not unlock GHA");
+
+            // Configure `[sso.github]` for `https://github.com`.
+            let secret_path_main = secret_path.clone();
+            let token_file_main = token_file.clone();
+            let hub = crate::hub::tests::scratch_hub_with(move |cfg| {
+                cfg.sso.github = Some(crate::config::sso::Provider {
+                    client_id: Some("gh-client-id".into()),
+                    client_secret_file: Some(secret_path_main),
+                    web_url: Some("https://github.com".into()),
+                    ..Default::default()
+                });
+                cfg.gitops.github_token_file = Some(token_file_main);
+            })
+            .await?;
             github::forget();
             let repo = hub
                 .store
@@ -2886,6 +3034,9 @@ mod tests {
                 })
                 .await?;
 
+            // Cross-host check: `[sso.github]` is on `github.com`, so targeting `ghe.internal` MUST return None!
+            assert_eq!(personal_oauth_token(&hub, "u-alice", "https://ghe.internal").await, None, "cross-host OAuth token must never leak to ghe.internal");
+
             // Poison project_ci_config directly in SQLite (simulating a compromised peer or legacy row)
             // with untrusted api_url/web_url, server-scoped secret name, and another user's name.
             let mut cfg = hub.store.project_ci_config(repo.id.clone()).await?;
@@ -2906,25 +3057,34 @@ mod tests {
             assert_eq!(web, hub.cfg.ci.github.web_url.trim_end_matches('/'));
             assert_eq!(slug, "acme/sec");
 
-            // (b) & (c) Neither SERVER_ONLY_PAT nor alice's OAuth token unlocks GHA or resolves when actor is None or "u-bob".
-            assert!(!is_available(&hub, &repo).await, "server secret and other-user OAuth token must NOT unlock repo");
+            // (b) & (c) Explicit `secret: "SERVER_ONLY_PAT"` MUST fail closed (neither server secret,
+            // nor `github_token_file`, nor alice's OAuth token unlocks repo when actor is None or "u-bob").
+            assert!(!is_available(&hub, &repo).await, "server secret, github_token_file, and other-user OAuth token must NOT unlock repo");
             assert!(!is_available_for(&hub, &repo, Some("u-bob")).await, "bob has no OAuth token and cannot borrow alice's");
-            assert!(is_available_for(&hub, &repo, Some("u-alice")).await, "alice may unlock using her OWN OAuth token");
+            assert!(is_available_for(&hub, &repo, Some("u-alice")).await, "alice may unlock using her OWN OAuth token on matching SSO host");
 
             let none_res = resolve_hub_token(&hub, &repo, &slug, &web, &[], None, "actions:read").await;
-            assert!(matches!(none_res, Err(Refusal::PermissionDenied { .. })), "must not steal server secret or alice's token: {none_res:?}");
+            assert!(matches!(none_res, Err(Refusal::PermissionDenied { .. })), "must not steal server secret, file token, or alice's token: {none_res:?}");
 
             let bob_res = resolve_hub_token(&hub, &repo, &slug, &web, &[], Some("u-bob"), "deployments:write").await;
             assert!(matches!(bob_res, Err(Refusal::PermissionDenied { .. })), "bob must not inherit alice's token: {bob_res:?}");
 
-            // Alice acting as herself gets her own token with TokenSource::Person.
+            // Alice acting as herself on the matching SSO host gets her own token with TokenSource::Person.
             let (tok_a, src_a) = resolve_hub_token(&hub, &repo, &slug, &web, &[], Some("u-alice"), "deployments:write").await?;
             assert_eq!(tok_a, "gho_alice_personal_oauth");
             assert_eq!(src_a, TokenSource::Person);
 
-            // Adding a repo-scoped PAT allows bob's fallback to resolve as TokenSource::Pat (NEVER TokenSource::Person!).
+            // (d) P2 #6 fail-closed: adding `GH_PAT` while `credential_binding.github.secret` explicitly
+            // names absent `SERVER_ONLY_PAT` MUST STILL fail closed!
             let repo_scope = crate::ci::secrets::Scope { kind: kiln_ci::secrets::ScopeKind::Repository, id: repo.id.clone() };
             crate::ci::secrets::set(&hub, &repo_scope, "GH_PAT", "ghp_repo_scoped_pat", "admin").await.map_err(|e| anyhow!(e))?;
+            let fail_closed = resolve_hub_token(&hub, &repo, &slug, &web, &[], Some("u-bob"), "deployments:write").await;
+            assert!(matches!(fail_closed, Err(Refusal::PermissionDenied { .. })), "explicit absent secret must fail closed even when GH_PAT exists: {fail_closed:?}");
+
+            // Clearing the explicit secret binding allows bob's fallback to resolve `GH_PAT` as TokenSource::Pat (NEVER TokenSource::Person!).
+            let mut cleared = hub.store.project_ci_config(repo.id.clone()).await?;
+            cleared.credential_binding = json!({});
+            hub.store.set_project_ci_config(cleared).await?;
             let (tok_b, src_b) = resolve_hub_token(&hub, &repo, &slug, &web, &[], Some("u-bob"), "deployments:write").await?;
             assert_eq!(tok_b, "ghp_repo_scoped_pat");
             assert_eq!(src_b, TokenSource::Pat);
@@ -2952,6 +3112,17 @@ mod tests {
             assert!(prov.full_url(Endpoint::Cursor(bad_cursor)).is_err(), "cursor {bad_cursor:?} must be rejected");
         }
         assert!(prov.full_url(Endpoint::Cursor("https://api.github.com/repos/acme/app/actions/runs?page=2")).is_ok());
+
+        // GHES `/api/v3` path prefix enforcement in Endpoint::Cursor:
+        let ghes = GitHubActionsProvider::with_token("https://ghe.internal/api/v3", "https://ghe.internal", "ghp_tok");
+        assert!(ghes.full_url(Endpoint::Cursor("https://ghe.internal/api/v3/repos/acme/app/actions/runs?page=2")).is_ok());
+        for bad_ghes in [
+            "https://ghe.internal/admin/secret",
+            "https://ghe.internal/api/v3evil/repos/acme/app",
+            "https://ghe.internal/api/v3/../admin/secret",
+        ] {
+            assert!(ghes.full_url(Endpoint::Cursor(bad_ghes)).is_err(), "GHES cursor {bad_ghes:?} must be rejected");
+        }
 
         // Relative paths must begin with a single `/`.
         for bad_path in ["", "@attacker.example/x", "//evil.example/x", "repos/acme/app"] {
