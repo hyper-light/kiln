@@ -589,7 +589,7 @@ pub struct ActionOutput {
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ActionRuns {
-    /// `node12`, `node16`, `node20`, `node24`, `composite`, `docker`.
+    /// `node12`, `node16`, `node20`, `node24`, `composite`, `docker`, `firecracker`, `shards`.
     pub using: String,
     pub main: Option<String>,
     pub pre: Option<String>,
@@ -608,4 +608,7 @@ pub struct ActionRuns {
     pub cpus: Option<u32>,
     pub memory: Option<u64>,
     pub egress: Vec<String>,
+    /// kiln's Shards actions (W29-R30): relative path to an `Agentfile` inside the action directory.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agentfile: Option<String>,
 }

@@ -6,13 +6,63 @@ import { ci, resolveDispatchRef, type CiInitResult, type CiWorkflowFile } from "
 import { api } from "@/api/client";
 import type { NewRepo, Repo } from "@/api/types";
 import { Button } from "@/components/ui/button";
-import { Confirm, ErrorState, SelectField, TextField } from "@/components/ui/misc";
+import { Confirm, CopyButton, ErrorState, SelectField, TextField } from "@/components/ui/misc";
 import { useAction } from "@/lib/action";
 import { errorMessage } from "@/lib/hooks";
 import { invalidate, useResourceData } from "@/lib/resource";
 import { folderName, type Entry } from "./model";
 
 export type Notice = { tone: "ok" | "fail"; text: string } | null;
+
+const REMOTE_SCHEMES = new Set(["https", "http", "ssh", "git"]);
+
+/** Whether `origin` names a remote git host (`https://`, `http://`, `ssh://`, `git://`, or SCP `[user@]host:path`), mirroring `places.rs::key_of`. */
+export function hasRemoteOrigin(origin: string | null | undefined): boolean {
+  const url = origin?.trim() ?? "";
+  if (!url) return false;
+  const schemeIdx = url.indexOf("://");
+  let host: string;
+  let path: string;
+  if (schemeIdx >= 0) {
+    const scheme = url.slice(0, schemeIdx).toLowerCase();
+    if (!REMOTE_SCHEMES.has(scheme)) return false;
+    const rest = url.slice(schemeIdx + 3);
+    const slashIdx = rest.indexOf("/");
+    if (slashIdx < 0) return false;
+    const authority = rest.slice(0, slashIdx);
+    path = rest.slice(slashIdx + 1);
+    const atIdx = authority.lastIndexOf("@");
+    const hostPort = atIdx >= 0 ? authority.slice(atIdx + 1) : authority;
+    if (hostPort.startsWith("[")) {
+      const closeIdx = hostPort.indexOf("]");
+      if (closeIdx <= 1) return false;
+      host = hostPort.slice(1, closeIdx);
+    } else {
+      host = hostPort.split(":")[0] ?? "";
+    }
+  } else {
+    const colonIdx = url.indexOf(":");
+    if (colonIdx < 0) return false;
+    const authority = url.slice(0, colonIdx);
+    path = url.slice(colonIdx + 1);
+    if (authority.includes("/") || authority.includes("\\")) return false;
+    const atIdx = authority.lastIndexOf("@");
+    if (atIdx === 0) return false;
+    host = atIdx >= 0 ? authority.slice(atIdx + 1) : authority;
+    if (host.length < 2) return false;
+  }
+  const cleanPath = path
+    .replace(/^\/+|\/+$/g, "")
+    .replace(/\.git$/, "")
+    .replace(/\/+$/, "");
+  return Boolean(host.trim() && cleanPath);
+}
+
+/** Action mode & label for 1-click CI registration of a discovered or registered repo (P2 #4: local-only repos preview in dry mode). */
+export function registerInitAction(entry: Pick<Entry, "origin"> & Partial<Pick<Entry, "built">>): { label: string; dry: boolean } {
+  const hasWritableRemote = entry.built?.mode === "native" || hasRemoteOrigin(entry.origin?.trim() || entry.built?.clone_url);
+  return hasWritableRemote ? { label: "Register & Initialize CI", dry: false } : { label: "Register & Preview CI", dry: true };
+}
 
 const validPair = (s: string): boolean => {
   if (!/^[\w.-]+\/[\w.-]+$/.test(s)) return false;
@@ -120,14 +170,14 @@ export function RunForm({ repo, onCancel, onNotice, onInit }: { repo: Repo; onCa
       const wf = workflow.trim();
       if (wf) {
         const dispatchRef = resolveDispatchRef(activeBranch, repo.branches);
-        const res = (await ci.dispatch(repo.name, { workflow: wf, ref: dispatchRef })) as { id?: string; run?: string } | null | undefined;
-        const runId = res?.run ?? res?.id;
+        const res = await ci.dispatch(repo.name, { workflow: wf, ref: dispatchRef });
+        const runId = res?.run_id ?? res?.run ?? res?.id;
         invalidate("ship/");
         invalidate("runs/");
         if (runId) {
           await navigate(`/runs/${encodeURIComponent(runId)}`);
         } else {
-          onNotice({ tone: "ok", text: `Dispatched ${wf} on ${repo.name} (${dispatchRef}).` });
+          onNotice({ tone: "ok", text: `Dispatched ${wf} on ${repo.name}${dispatchRef ? ` (${dispatchRef})` : ""}.` });
           onCancel();
         }
         return;
@@ -214,10 +264,24 @@ function RepoWorkflowPicker({ repo, gitRef, value, onChange, onInit }: { repo: s
 }
 
 /** Initializing CI in place under the repository's row via `POST /api/ci/repos/:repo/init` (Bugbash #4). */
-export function InitCiForm({ repo, onCancel, onNotice, onRun }: { repo: Repo; onCancel: () => void; onNotice: (n: Notice) => void; onRun?: () => void }) {
+export function InitCiForm({
+  repo,
+  initialPreview,
+  localOnly,
+  onCancel,
+  onNotice,
+  onRun,
+}: {
+  repo: Repo;
+  initialPreview?: CiInitResult | null;
+  localOnly?: boolean;
+  onCancel: () => void;
+  onNotice: (n: Notice) => void;
+  onRun?: () => void;
+}) {
   const concrete = repo.branches.filter((b) => !b.includes("*"));
-  const [branch, setBranch] = React.useState(concrete[0] ?? "");
-  const [result, setResult] = React.useState<{ dry: boolean; data: CiInitResult } | null>(null);
+  const [branch, setBranch] = React.useState(initialPreview?.branch ?? concrete[0] ?? "");
+  const [result, setResult] = React.useState<{ dry: boolean; data: CiInitResult } | null>(() => (initialPreview ? { dry: true, data: initialPreview } : null));
   const [err, setErr] = React.useState<string | null>(null);
 
   const [runInit, initializing] = useAction(
@@ -236,16 +300,23 @@ export function InitCiForm({ repo, onCancel, onNotice, onRun }: { repo: Repo; on
 
   return (
     <div aria-label={`Initialize CI for ${repo.name}`} className="max-w-[680px] space-y-3 py-2">
-      <p className="text-[12.5px] text-[#aab3c1]">Detect project ecosystems and scaffold a ready-to-run workflow file in this repository.</p>
+      <p className="text-[12.5px] text-[#aab3c1]">
+        {localOnly
+          ? "Local-only repository (no writable forge remote on this server): preview and copy the generated .kiln/ci.yaml to commit in your local checkout."
+          : "Detect project ecosystems and scaffold a ready-to-run workflow file in this repository."}
+      </p>
       <TextField label="Branch (optional)" value={branch} onChange={(e) => setBranch(e.target.value)} placeholder="default branch" hint="Leave empty to use the repository's default branch" />
       {err && <ErrorState error={err} compact />}
       {result && (
         <div className="space-y-2 rounded-md border border-white/10 bg-[#0b0c0e] p-3 font-mono text-[11.5px]">
-          <p className="text-[#b8d9d2]">
-            {result.dry ? "Preview" : "Created"} <span className="text-white">{result.data.path}</span>
-            {result.data.branch ? ` on ${result.data.branch}` : ""}
-            {result.data.sha ? ` (${result.data.sha.slice(0, 7)})` : ""}
-          </p>
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <p className="text-[#b8d9d2]">
+              {result.dry ? "Preview" : "Created"} <span className="text-white">{result.data.path}</span>
+              {result.data.branch ? ` on ${result.data.branch}` : ""}
+              {result.data.sha ? ` (${result.data.sha.slice(0, 7)})` : ""}
+            </p>
+            <CopyButton text={result.data.content} label="Copy YAML" />
+          </div>
           {result.data.roots.length > 0 && (
             <p className="text-[#93a1b4]">
               Detected: {result.data.roots.map((r) => `${r.ecosystem}${r.package_manager ? ` (${r.package_manager})` : ""}${r.root && r.root !== "." ? ` @ ${r.root}` : ""}`).join(" · ")}
@@ -270,10 +341,12 @@ export function InitCiForm({ repo, onCancel, onNotice, onRun }: { repo: Repo; on
         </div>
       )}
       <div className="flex flex-wrap gap-2">
-        <Button size="sm" variant="primary" pending={initializing} onClick={() => runInit(false)}>
-          Initialize CI
-        </Button>
-        <Button size="sm" variant="secondary" pending={initializing} onClick={() => runInit(true)}>
+        {!localOnly && (
+          <Button size="sm" variant="primary" pending={initializing} onClick={() => runInit(false)}>
+            Initialize CI
+          </Button>
+        )}
+        <Button size="sm" variant={localOnly ? "primary" : "secondary"} pending={initializing} onClick={() => runInit(true)}>
           Preview YAML
         </Button>
         <Button size="sm" variant="ghost" onClick={onCancel}>

@@ -230,15 +230,19 @@ fn action(kind: Kind, name: &str) -> Vec<File> {
             at("Dockerfile", "FROM alpine:3.20\nCOPY entrypoint.sh /entrypoint.sh\n# A host's API commits files without their mode: made runnable here.\nRUN chmod +x /entrypoint.sh\nENTRYPOINT [\"/entrypoint.sh\"]\n".to_owned()),
             at("entrypoint.sh", format!("#!/bin/sh\nset -eu\necho \"{name}: $1\"\n")),
         ],
-        // kiln's own (W29-R29, R30): a microVM per call, booted from the image its Dockerfile builds.
-        _ => {
-            let using = if kind == Kind::Firecracker { "firecracker" } else { "shards" };
-            vec![
-                at("action.yml", format!("{head}runs:\n  using: {using}\n  image: Dockerfile\n  resources: {{ cpus: 2, memory: 4Gi }}\n  egress: []\n  args: [\"${{{{ inputs.target }}}}\"]\n")),
-                at("Dockerfile", "FROM alpine:3.20\nCOPY run.sh /run.sh\n# A host's API commits files without their mode: made runnable here.\nRUN chmod +x /run.sh\nENTRYPOINT [\"/run.sh\"]\n".to_owned()),
-                at("run.sh", format!("#!/bin/sh\nset -eu\necho \"{name}: $1\"\n")),
-            ]
-        }
+        // kiln's own (W29-R29): a Firecracker microVM per call, booted from the image its Dockerfile builds.
+        Kind::Firecracker => vec![
+            at("action.yml", format!("{head}runs:\n  using: firecracker\n  image: Dockerfile\n  resources: {{ cpus: 2, memory: 4Gi }}\n  egress: []\n  args: [\"${{{{ inputs.target }}}}\"]\n")),
+            at("Dockerfile", "FROM alpine:3.20\nCOPY run.sh /run.sh\n# A host's API commits files without their mode: made runnable here.\nRUN chmod +x /run.sh\nENTRYPOINT [\"/run.sh\"]\n".to_owned()),
+            at("run.sh", format!("#!/bin/sh\nset -eu\necho \"{name}: $1\"\n")),
+        ],
+        // kiln's own (W29-R30, AD-3): a Shards microVM per call, built from its Agentfile and `ci` harness.
+        _ => vec![
+            at("action.yml", format!("{head}runs:\n  using: shards\n  agentfile: Agentfile\n  resources: {{ cpus: 2, memory: 4Gi }}\n  egress: []\n  args: [\"${{{{ inputs.target }}}}\"]\n")),
+            at("Agentfile", "FROM alpine:3.20\nCOPY run.sh /run.sh\n# A host's API commits files without their mode: made runnable here.\nRUN chmod +x /run.sh\nHARNESS ci FROM ./ci\n".to_owned()),
+            at("ci/harness.json", "{\n  \"schemaVersion\": 1,\n  \"name\": \"ci\",\n  \"version\": \"0.1.0\",\n  \"run\": {\n    \"command\": [\"/bin/sh\", \"/run.sh\"]\n  }\n}\n".to_owned()),
+            at("run.sh", format!("#!/bin/sh\nset -eu\necho \"{name}: $1\"\n")),
+        ],
     }
 }
 
@@ -361,6 +365,15 @@ mod tests {
         assert_eq!(names(Kind::JavaScript), [".github/actions/x/action.yml", ".github/actions/x/src/index.ts", ".github/actions/x/package.json"]);
         assert_eq!(names(Kind::Docker), [".github/actions/x/action.yml", ".github/actions/x/Dockerfile", ".github/actions/x/entrypoint.sh"]);
         assert_eq!(names(Kind::Firecracker), [".github/actions/x/action.yml", ".github/actions/x/Dockerfile", ".github/actions/x/run.sh"]);
+        assert_eq!(
+            names(Kind::Shards),
+            [
+                ".github/actions/x/action.yml",
+                ".github/actions/x/Agentfile",
+                ".github/actions/x/ci/harness.json",
+                ".github/actions/x/run.sh",
+            ]
+        );
         assert_eq!(path_of(Kind::Workflow, Dialect::Kiln, "x"), ".kiln/x.yaml");
         // Recommended by what the repository is; a starter with its default branch.
         assert_eq!(detect(&["package.json"]), Stack::Node);
@@ -437,5 +450,36 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// W29-R30 / RT-Fix-3: `scaffold(Kind::Shards, ...)` emits `action.yml` declaring `using: shards`
+    /// and `agentfile: Agentfile` (never unbootable `image: Dockerfile`) alongside `Agentfile`,
+    /// `ci/harness.json`, and `run.sh`, parsing cleanly with zero diagnostics.
+    #[test]
+    fn w29_r30_shards_scaffold_emits_agentfile_with_zero_diagnostics() {
+        let files = scaffold(Kind::Shards, Dialect::Gha, "sandbox", Start::Blank, &[], "main").unwrap_or_default();
+        let paths: Vec<&str> = files.iter().map(|f| f.path.as_str()).collect();
+        assert_eq!(
+            paths,
+            [
+                ".github/actions/sandbox/action.yml",
+                ".github/actions/sandbox/Agentfile",
+                ".github/actions/sandbox/ci/harness.json",
+                ".github/actions/sandbox/run.sh",
+            ]
+        );
+        assert!(files.iter().all(|f| !f.path.ends_with("Dockerfile")));
+        let Some(action_yml) = files.first() else { return };
+        assert!(action_yml.text.contains("using: shards"), "{}", action_yml.text);
+        assert!(action_yml.text.contains("agentfile: Agentfile"), "{}", action_yml.text);
+        assert!(!action_yml.text.contains("image: Dockerfile"), "{}", action_yml.text);
+        let (parsed, diags) = crate::wf::parse_action(&action_yml.text);
+        assert!(diags.is_empty(), "expected zero diagnostics, got {diags:?}");
+        let runs = parsed.map(|a| a.runs).unwrap_or_default();
+        assert_eq!(runs.using, "shards");
+        assert_eq!(runs.image, None);
+        assert_eq!(runs.agentfile.as_deref(), Some("Agentfile"));
+        assert!(files.get(1).is_some_and(|f| f.text.contains("HARNESS ci FROM ./ci")));
+        assert!(files.get(2).is_some_and(|f| f.text.contains("\"name\": \"ci\"")));
     }
 }

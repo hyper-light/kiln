@@ -3507,6 +3507,109 @@ fn stays_inside(root: &Path, dir: &Path) -> bool {
     }
 }
 
+/// Resolves a `runs.using: shards` action's image or local `Agentfile` inside `loc_dir` (AD-3,
+/// W29-R30):
+/// - Rejects `Dockerfile` / local build paths in `runs.image` (never silently passing
+///   `image: Some("Dockerfile")` to carried Shards).
+/// - Enforces `dependency_locks` across all `runs.image` forms (`docker://`, `shards://`, bare)
+///   and refuses local `Agentfile` builds when locks are active.
+/// - When `runs.agentfile` is declared, validates it via `kiln_ci::wf::action::validate_agentfile_path`
+///   and verifies `stays_inside` against the canonicalized `loc_dir` (blocking `..` and symlink
+///   escapes).
+/// - Falls back to `loc_dir.join("Agentfile")` ONLY when BOTH `runs.image` and `runs.agentfile`
+///   are absent.
+fn resolve_shards_action_source(
+    uses: &str,
+    loc_dir: &Path,
+    runs: &kiln_ci::wf::ir::ActionRuns,
+    dependency_locks: Option<&kiln_ci::lock::execution::Locks>,
+) -> anyhow::Result<(Option<String>, Option<PathBuf>)> {
+    let image = match runs.image.as_deref().map(str::trim).filter(|i| !i.is_empty()) {
+        Some(img) => {
+            let looks_like_dockerfile = !img.starts_with("docker://")
+                && !img.starts_with("shards://")
+                && (img.starts_with("./")
+                    || img.starts_with("../")
+                    || img.starts_with('/')
+                    || img.starts_with('\\')
+                    || Path::new(img).file_name().is_some_and(|n| {
+                        let lower = n.to_string_lossy().to_ascii_lowercase();
+                        lower == "dockerfile" || lower.starts_with("dockerfile.") || lower.ends_with(".dockerfile")
+                    })
+                    || loc_dir.join(img).is_file());
+            anyhow::ensure!(
+                !looks_like_dockerfile,
+                "`{uses}`: a Shards action cannot build `{img}` via `runs.image`; use `runs.agentfile` for a local Agentfile or a `docker://` / `shards://` image reference"
+            );
+            if let Some(locks) = dependency_locks {
+                let (prefix, bare) = if let Some(rest) = img.strip_prefix("docker://") {
+                    ("docker://", rest)
+                } else if let Some(rest) = img.strip_prefix("shards://") {
+                    ("shards://", rest)
+                } else {
+                    ("", img)
+                };
+                let pinned = locks.image(bare).map_err(anyhow::Error::msg)?;
+                Some(format!("{prefix}{pinned}"))
+            } else {
+                Some(img.to_owned())
+            }
+        }
+        None => None,
+    };
+
+    let agentfile = if let Some(raw_rel) = runs.agentfile.as_deref() {
+        let rel = kiln_ci::wf::action::validate_agentfile_path(raw_rel)
+            .map_err(|why| anyhow::anyhow!("`{uses}`: invalid `runs.agentfile` `{raw_rel}`: {why}"))?;
+        let root = loc_dir
+            .canonicalize()
+            .map_err(|e| anyhow::anyhow!("`{uses}`: resolving action directory `{}`: {e}", loc_dir.display()))?;
+        let mut candidate = loc_dir.to_path_buf();
+        for seg in rel.split(['/', '\\']).filter(|s| *s != ".") {
+            candidate.push(seg);
+        }
+        anyhow::ensure!(
+            stays_inside(&root, &candidate),
+            "`{uses}`: `runs.agentfile` `{rel}` escapes the action directory"
+        );
+        anyhow::ensure!(
+            candidate.is_file(),
+            "`{uses}`: `runs.agentfile` `{rel}` was not found in the action directory"
+        );
+        anyhow::ensure!(
+            dependency_locks.is_none(),
+            "`{uses}` builds a local Agentfile (`{rel}`), which is refused under dependency_locks (pin `runs.image` by digest instead)"
+        );
+        Some(candidate.canonicalize().unwrap_or(candidate))
+    } else if image.is_none() {
+        let candidate = loc_dir.join("Agentfile");
+        if candidate.is_file() {
+            let root = loc_dir
+                .canonicalize()
+                .map_err(|e| anyhow::anyhow!("`{uses}`: resolving action directory `{}`: {e}", loc_dir.display()))?;
+            anyhow::ensure!(
+                stays_inside(&root, &candidate),
+                "`{uses}`: default `Agentfile` escapes the action directory"
+            );
+            anyhow::ensure!(
+                dependency_locks.is_none(),
+                "`{uses}` builds a local Agentfile, which is refused under dependency_locks (pin `runs.image` by digest instead)"
+            );
+            Some(candidate.canonicalize().unwrap_or(candidate))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    anyhow::ensure!(
+        image.is_some() || agentfile.is_some(),
+        "`{uses}` is a Shards action and needs `runs.image` or `runs.agentfile` (or an `Agentfile` in its action directory)"
+    );
+    Ok((image, agentfile))
+}
+
 /// Patterns of the working directory `wd` as the workspace's (`!` negations kept).
 /// `patterns`' absolute ones in a container's terms, as the host has them (a `!` kept); the rest
 /// as they are.
@@ -4948,44 +5051,10 @@ impl Leg {
             "shards" => {
                 // Carried Shards CI microVM action (AD-3, W29-R30): runs in-process inside kiln's
                 // carried Shards microVM on Linux (amd64/arm64) with Slates CoW workspace over
-                // virtio-fs. Enforces `dependency_locks` across ALL `runs.image` forms and refuses
-                // unlocked local `Agentfile` builds when dependency locks are active.
-                let image = match action.runs.image.clone().filter(|i| !i.trim().is_empty()) {
-                    Some(img) => {
-                        if let Some(locks) = &self.a.dependency_locks {
-                            let (prefix, bare) = if let Some(rest) = img.strip_prefix("docker://") {
-                                ("docker://", rest)
-                            } else if let Some(rest) = img.strip_prefix("shards://") {
-                                ("shards://", rest)
-                            } else {
-                                ("", img.as_str())
-                            };
-                            let pinned = locks.image(bare).map_err(anyhow::Error::msg)?;
-                            Some(format!("{prefix}{pinned}"))
-                        } else {
-                            Some(img)
-                        }
-                    }
-                    None => None,
-                };
-                let agentfile = if image.is_none() {
-                    let candidate = loc.dir.join("Agentfile");
-                    if candidate.is_file() {
-                        anyhow::ensure!(
-                            self.a.dependency_locks.is_none(),
-                            "`{uses}` builds a local Agentfile, which is refused under dependency_locks (pin `runs.image` by digest instead)"
-                        );
-                        Some(candidate)
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                };
-                anyhow::ensure!(
-                    image.is_some() || agentfile.is_some(),
-                    "`{uses}` is a Shards action and needs `runs.image` or an `Agentfile` in its action directory"
-                );
+                // virtio-fs. Enforces `dependency_locks` across ALL `runs.image` forms, resolves
+                // `runs.agentfile` safely inside `loc.dir`, rejects `Dockerfile` via `runs.image`,
+                // and refuses unlocked local `Agentfile` builds when dependency locks are active.
+                let (image, agentfile) = resolve_shards_action_source(uses, &loc.dir, &action.runs, self.a.dependency_locks.as_ref())?;
                 let saved = st.base.clone();
                 st.base.retain(|(k, _)| *k != "inputs");
                 st.base.push(("inputs", str_map(&inputs)));
@@ -7011,6 +7080,111 @@ jobs:
         let (after, log) = run("leg-c3", false)?;
         assert_eq!(after.status, Status::Succeeded, "{log}");
         assert!(log.contains("saw=leg-c1") && at(&log) == slot, "the slot as the last warm leg left it: {log}");
+        Ok(())
+    }
+
+    /// W29-R30 / RT-Fix-3: `resolve_shards_action_source` resolves custom `runs.agentfile`
+    /// (`sub/Agentfile`) safely inside `loc.dir`, rejects `..` / absolute / symlink escapes,
+    /// rejects `runs.image: Dockerfile`, falls back to `loc.dir/Agentfile` ONLY when both `image`
+    /// and `agentfile` are absent, and refuses local Agentfiles under `dependency_locks`.
+    #[test]
+    fn w29_r30_resolve_shards_action_source_handles_agentfile_traversal_and_dockerfile() -> anyhow::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let action_dir = tmp.path().join("action");
+        let sub_dir = action_dir.join("sub");
+        std::fs::create_dir_all(&sub_dir)?;
+        let default_af = action_dir.join("Agentfile");
+        let custom_af = sub_dir.join("Agentfile");
+        let outside_af = tmp.path().join("outside.Agentfile");
+        std::fs::write(&default_af, "FROM alpine:3.20\nHARNESS ci FROM ./ci\n")?;
+        std::fs::write(&custom_af, "FROM alpine:3.20\nHARNESS ci FROM ./ci\n")?;
+        std::fs::write(&outside_af, "FROM alpine:3.20\n")?;
+        std::fs::write(action_dir.join("Dockerfile"), "FROM alpine:3.20\n")?;
+
+        // Custom `runs.agentfile: sub/Agentfile` resolves cleanly inside `action_dir`.
+        let runs_custom = kiln_ci::wf::ir::ActionRuns {
+            using: "shards".to_owned(),
+            agentfile: Some("sub/Agentfile".to_owned()),
+            ..kiln_ci::wf::ir::ActionRuns::default()
+        };
+        let (img, af) = resolve_shards_action_source("./.github/actions/sandbox", &action_dir, &runs_custom, None)?;
+        assert_eq!(img, None);
+        assert_eq!(af, Some(custom_af.canonicalize()?));
+
+        // Explicit `runs.agentfile` refuses `dependency_locks`.
+        let locks = kiln_ci::lock::execution::Locks::default();
+        assert!(resolve_shards_action_source("./.github/actions/sandbox", &action_dir, &runs_custom, Some(&locks)).is_err());
+
+        // Path traversal / absolute / drive-prefix `runs.agentfile` values are rejected.
+        for evil in ["../outside.Agentfile", "/etc/passwd", "C:\\Agentfile", "sub/../../outside.Agentfile", "missing/Agentfile"] {
+            let runs_bad = kiln_ci::wf::ir::ActionRuns {
+                using: "shards".to_owned(),
+                agentfile: Some(evil.to_owned()),
+                ..kiln_ci::wf::ir::ActionRuns::default()
+            };
+            assert!(
+                resolve_shards_action_source("./.github/actions/sandbox", &action_dir, &runs_bad, None).is_err(),
+                "expected `{evil}` to fail resolution"
+            );
+        }
+
+        // Symlink inside `action_dir` pointing outside `action_dir` must be blocked by `stays_inside`.
+        #[cfg(unix)]
+        {
+            let link_af = action_dir.join("escaped.Agentfile");
+            std::os::unix::fs::symlink(&outside_af, &link_af)?;
+            let runs_link = kiln_ci::wf::ir::ActionRuns {
+                using: "shards".to_owned(),
+                agentfile: Some("escaped.Agentfile".to_owned()),
+                ..kiln_ci::wf::ir::ActionRuns::default()
+            };
+            let err = resolve_shards_action_source("./.github/actions/sandbox", &action_dir, &runs_link, None)
+                .err()
+                .ok_or_else(|| anyhow::anyhow!("expected symlink escape to be refused"))?;
+            assert!(err.to_string().contains("escapes"), "{err}");
+        }
+
+        // `runs.image: Dockerfile` (or `./Dockerfile`) must NEVER pass silently to Shards.
+        for bad_img in ["Dockerfile", "./Dockerfile", "sub/Dockerfile", "Dockerfile.ci"] {
+            let runs_df = kiln_ci::wf::ir::ActionRuns {
+                using: "shards".to_owned(),
+                image: Some(bad_img.to_owned()),
+                ..kiln_ci::wf::ir::ActionRuns::default()
+            };
+            let err = resolve_shards_action_source("./.github/actions/sandbox", &action_dir, &runs_df, None)
+                .err()
+                .ok_or_else(|| anyhow::anyhow!("expected `runs.image: {bad_img}` to be refused"))?;
+            assert!(err.to_string().contains("runs.agentfile"), "{err}");
+        }
+
+        // Valid `docker://` image does NOT fall back to `loc_dir/Agentfile`.
+        let runs_img = kiln_ci::wf::ir::ActionRuns {
+            using: "shards".to_owned(),
+            image: Some("docker://alpine:3.20".to_owned()),
+            ..kiln_ci::wf::ir::ActionRuns::default()
+        };
+        let (img, af) = resolve_shards_action_source("./.github/actions/sandbox", &action_dir, &runs_img, None)?;
+        assert_eq!(img.as_deref(), Some("docker://alpine:3.20"));
+        assert_eq!(af, None);
+
+        // Fallback to `loc_dir/Agentfile` ONLY when both `image` and `agentfile` are `None`.
+        let runs_fallback = kiln_ci::wf::ir::ActionRuns {
+            using: "shards".to_owned(),
+            ..kiln_ci::wf::ir::ActionRuns::default()
+        };
+        let (img, af) = resolve_shards_action_source("./.github/actions/sandbox", &action_dir, &runs_fallback, None)?;
+        assert_eq!(img, None);
+        assert_eq!(af, Some(default_af.canonicalize()?));
+
+        // Verify `scaffold(Kind::Shards, ...)` passes real Shards Agentfile lint + OSI harness config check.
+        let files = kiln_ci::scaffold::scaffold(kiln_ci::scaffold::Kind::Shards, kiln_ci::scaffold::Dialect::Gha, "sandbox", kiln_ci::scaffold::Start::Blank, &[], "main")
+            .map_err(anyhow::Error::msg)?;
+        let af_file = files.iter().find(|f| f.path.ends_with("/Agentfile")).ok_or_else(|| anyhow::anyhow!("missing scaffold Agentfile"))?;
+        let harness_file = files.iter().find(|f| f.path.ends_with("/ci/harness.json")).ok_or_else(|| anyhow::anyhow!("missing scaffold ci/harness.json"))?;
+        let check = crate::agentfiles::check::lint(&af_file.text);
+        assert!(check.checked && check.refusal().is_none(), "scaffold Agentfile failed Shards lint: {check:?}");
+        let osi = shards_image::osi::Config::parse(harness_file.text.as_bytes()).map_err(|e| anyhow::anyhow!("{e}"))?;
+        assert_eq!(osi.name, crate::runner::shards_ci::DEFAULT_MEMBER);
         Ok(())
     }
 }

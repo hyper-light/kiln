@@ -430,23 +430,24 @@ function WorkflowFile({ repo, path, gitRef }: { repo: string; path: string; gitR
 
   // Direct manual workflow dispatch from `/workflows` (Bugbash #4), with inline inputs when declared.
   const inputNames = file.outline?.inputs ?? [];
+  const defaultRef = file.ref === "HEAD" ? "" : file.ref;
   const [runOpen, setRunOpen] = React.useState(false);
-  const [runRef, setRunRef] = React.useState(gitRef || file.ref || "");
+  const [runRef, setRunRef] = React.useState((gitRef === "HEAD" ? "" : gitRef) || defaultRef || "");
   const [runInputs, setRunInputs] = React.useState<Record<string, string>>({});
   const [runNote, setRunNote] = React.useState<{ tone?: "error"; text: string; runId?: string } | null>(null);
   const [dispatchWorkflow, dispatching] = useAction(
     async () => {
       setRunNote(null);
       const inputs = Object.fromEntries(Object.entries(runInputs).filter(([, v]) => v !== ""));
-      const dispatchRef = resolveDispatchRef(runRef, undefined, file.ref);
-      const res = (await ci.dispatch(repo, {
+      const dispatchRef = resolveDispatchRef(runRef, undefined, defaultRef);
+      const res = await ci.dispatch(repo, {
         workflow: path,
         ref: dispatchRef,
         ...(Object.keys(inputs).length ? { inputs } : {}),
-      })) as { id?: string; run?: string } | null | undefined;
-      const runId = res?.run ?? res?.id;
+      });
+      const runId = res?.run_id ?? res?.run ?? res?.id ?? undefined;
       setRunOpen(false);
-      setRunNote({ text: `Dispatched ${path} on ${dispatchRef}.`, runId });
+      setRunNote({ text: `Dispatched ${path}${dispatchRef ? ` on ${dispatchRef}` : ""}.`, runId });
       toast({ title: `Dispatched ${path}`, tone: "info" });
       invalidate("ship/");
       invalidate("runs/");
@@ -493,7 +494,7 @@ function WorkflowFile({ repo, path, gitRef }: { repo: string; path: string; gitR
             }}
           >
             <div className="grid gap-2.5 sm:grid-cols-2">
-              <TextField label="Branch, tag or commit" value={runRef} onChange={(e) => setRunRef(e.target.value)} placeholder={file.ref || "default branch"} />
+              <TextField label="Branch, tag or commit" value={runRef} onChange={(e) => setRunRef(e.target.value)} placeholder={defaultRef || "default branch"} />
               {inputNames.map((name) => (
                 <TextField key={name} label={name} value={runInputs[name] ?? ""} onChange={(e) => setRunInputs((m) => ({ ...m, [name]: e.target.value }))} />
               ))}

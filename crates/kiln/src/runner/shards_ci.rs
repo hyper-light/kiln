@@ -291,13 +291,23 @@ pub fn executor_fact(priority: String) -> Option<kiln_ci::facts::Executor> {
 }
 
 /// Normalizes untrusted action `egress` entries and trusted Kiln service URLs into deduplicated
-/// `host:port` TCP destinations accepted by Hex/Shards default-deny egress grants.
+/// `host:port` TCP destinations accepted by Hex/Shards default-deny egress grants
+/// (`hex_api::check_grants` and `hex_api::unheld`).
 ///
 /// Untrusted `egress` entries are strictly validated against SSRF vectors: loopback, cloud IMDS
-/// link-local (`169.254.0.0/16`, `fe80::/10`), private RFC1918/ULA ranges, IPv4-mapped local IPv6
-/// (`::ffff:127.0.0.1`, `::ffff:169.254.169.254`), `localhost`, userinfo (`user@host`), wildcards,
-/// and unbracketed IPv6 literals are all rejected fail-closed. Trusted `kiln_urls` allow private
-/// or loopback server addresses while still enforcing strict host:port parsing.
+/// link-local (`169.254.0.0/16`, `fe80::/10`), private RFC1918/ULA ranges, NAT64
+/// (`64:ff9b::/96`, `64:ff9b:1::/48`), IPv4-mapped (`::ffff:0:0/96`), IPv4-translated
+/// (`::ffff:0:0:0/96`), deprecated site-local (`fec0::/10`), 6to4 (`2002::/16`), IPv6 address
+/// literals (unheld by Hex until `Upstream::MemberGrantsByAddress` lands), hex/octal IPv4 aliases
+/// (`0xfe`, `0177`, `169.254.169.0xfe`), `localhost`, `host.docker.internal`, userinfo
+/// (`user@host`), wildcards, and unbracketed IPv6 literals are all rejected fail-closed.
+///
+/// Trusted `kiln_urls` allow RFC1918 IPv4 peers and multi-label `.internal` FQDNs, while any
+/// trusted destination that Hex cannot express as an accepted `Grant::Egress` (loopback,
+/// single-label internal hostnames like `kiln`, `host.docker.internal`, IPv6 literals like
+/// `[fd00::1]`, `0.0.0.0/8`, link-local, multicast/broadcast, IPv4-mapped IPv6) is omitted from
+/// `Grant::Egress` rather than emitted where `ImageClass::create_image` would unconditionally
+/// refuse box creation.
 pub fn normalize_egress(egress: &[String], kiln_urls: &[String]) -> Result<Vec<String>, ShardsCiError> {
     let mut out = Vec::new();
     let mut push_unique = |dest: String| {
@@ -311,7 +321,7 @@ pub fn normalize_egress(egress: &[String], kiln_urls: &[String]) -> Result<Vec<S
         if trimmed.is_empty() {
             continue;
         }
-        let dest = parse_host_port(trimmed, false)?;
+        let dest = parse_untrusted_host_port(trimmed)?;
         push_unique(dest);
     }
     for raw in kiln_urls {
@@ -319,9 +329,6 @@ pub fn normalize_egress(egress: &[String], kiln_urls: &[String]) -> Result<Vec<S
         if trimmed.is_empty() {
             continue;
         }
-        // Trusted Kiln URLs may name RFC1918/ULA LAN peers or `.internal` FQDNs, while loopback
-        // addresses (`127.0.0.1`, `::1`, `localhost`) cannot be expressed as a Hex `Grant::Egress`
-        // peer past the VM (`hex_api::Destination::check`), so skip loopback entries cleanly.
         if let Some(dest) = parse_kiln_host_port(trimmed)? {
             push_unique(dest);
         }
@@ -329,20 +336,45 @@ pub fn normalize_egress(egress: &[String], kiln_urls: &[String]) -> Result<Vec<S
     Ok(out)
 }
 
-fn parse_kiln_host_port(raw: &str) -> Result<Option<String>, ShardsCiError> {
-    let dest = parse_host_port(raw, true)?;
-    let (host_part, _) = dest.rsplit_once(':').unwrap_or((&dest, ""));
-    let bare = host_part.strip_prefix('[').and_then(|s| s.strip_suffix(']')).unwrap_or(host_part);
-    if bare == "localhost"
-        || bare.ends_with(".localhost")
-        || bare.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback() || ip.is_unspecified())
-    {
-        return Ok(None);
-    }
-    Ok(Some(dest))
+/// Returns whether `(host, port)` forms a TCP `hex_api::Grant::Egress` accepted by both
+/// `hex_api::check_grants` and `hex_api::unheld` (mirroring `crate::sandbox::hexvm::grants_of`).
+fn is_hex_egress_held(host: &str, port: u16) -> bool {
+    let bare = host.strip_prefix('[').and_then(|s| s.strip_suffix(']')).unwrap_or(host);
+    let to = match bare.parse::<IpAddr>() {
+        Ok(ip) => hex_api::Destination::Address(ip),
+        Err(_) => hex_api::Destination::Name(host.to_ascii_lowercase()),
+    };
+    let grants = [hex_api::Grant::Egress {
+        member: hex_api::Member { kind: hex_api::MemberKind::Harness, name: DEFAULT_MEMBER.to_owned() },
+        to,
+        ports: hex_api::Ports { proto: hex_api::Proto::Tcp, first: port, last: port },
+    }];
+    hex_api::check_grants(&grants).is_ok() && hex_api::unheld(&grants).is_none()
 }
 
-fn parse_host_port(raw: &str, allow_local_or_private: bool) -> Result<String, ShardsCiError> {
+fn parse_untrusted_host_port(raw: &str) -> Result<String, ShardsCiError> {
+    let (host, port) = parse_host_port(raw, false)?;
+    if !is_hex_egress_held(&host, port) {
+        return Err(ShardsCiError::InvalidSpec(format!(
+            "invalid egress destination `{raw}`: destination is not accepted by Hex egress grants"
+        )));
+    }
+    Ok(format!("{host}:{port}"))
+}
+
+fn parse_kiln_host_port(raw: &str) -> Result<Option<String>, ShardsCiError> {
+    let (host, port) = parse_host_port(raw, true)?;
+    // Skip any trusted Kiln destination that Hex's `check_grants` or `unheld` would unconditionally
+    // refuse as a `Grant::Egress` (loopback, single-label internal hostnames like `kiln`,
+    // `host.docker.internal`, IPv6 address literals like `[fd00::1]`, `0.0.0.0/8`, link-local,
+    // multicast/broadcast, IPv4-mapped IPv6).
+    if !is_hex_egress_held(&host, port) {
+        return Ok(None);
+    }
+    Ok(Some(format!("{host}:{port}")))
+}
+
+fn parse_host_port(raw: &str, allow_local_or_private: bool) -> Result<(String, u16), ShardsCiError> {
     let bad = |why: &str| ShardsCiError::InvalidSpec(format!("invalid egress destination `{raw}`: {why}"));
     if raw.chars().any(|c| c.is_whitespace() || c.is_control()) {
         return Err(bad("contains whitespace or control characters"));
@@ -377,10 +409,13 @@ fn parse_host_port(raw: &str, allow_local_or_private: bool) -> Result<String, Sh
             None if tail.is_empty() => default_port,
             None => return Err(bad("unexpected characters after `]`")),
         };
-        if !allow_local_or_private && is_forbidden_untrusted_ip(IpAddr::V6(ipv6)) {
-            return Err(bad("loopback, link-local/IMDS, or private IPv6 egress is forbidden"));
+        if !allow_local_or_private {
+            if is_forbidden_untrusted_ip(IpAddr::V6(ipv6)) {
+                return Err(bad("loopback, link-local/IMDS, private, or translated IPv6 egress is forbidden"));
+            }
+            return Err(bad("IPv6 address literals are not supported in Hex/Shards egress grants yet; use a DNS hostname or public IPv4 address"));
         }
-        return Ok(format!("[{ipv6}]:{port}"));
+        return Ok((format!("[{ipv6}]"), port));
     }
     if authority.contains(']') {
         return Err(bad("stray `]` in host"));
@@ -404,7 +439,7 @@ fn parse_host_port(raw: &str, allow_local_or_private: bool) -> Result<String, Sh
         if !allow_local_or_private && is_forbidden_untrusted_ip(IpAddr::V4(ipv4)) {
             return Err(bad("loopback, link-local/IMDS, or private IPv4 egress is forbidden"));
         }
-        return Ok(format!("{ipv4}:{port}"));
+        return Ok((ipv4.to_string(), port));
     }
     if !is_valid_hostname(&host) {
         return Err(bad("invalid DNS hostname"));
@@ -412,7 +447,22 @@ fn parse_host_port(raw: &str, allow_local_or_private: bool) -> Result<String, Sh
     if !allow_local_or_private && is_forbidden_untrusted_host(&host) {
         return Err(bad("local or cloud-metadata hostname is forbidden"));
     }
-    Ok(format!("{host}:{port}"))
+    Ok((host, port))
+}
+
+/// Returns whether a DNS label looks like a decimal, octal, or hexadecimal IPv4 numeric component
+/// (e.g., `254`, `0177`, `0xfe`, `0x7f000001`), which `inet_aton` / resolvers may parse as an IP.
+fn is_numeric_ip_label(label: &str) -> bool {
+    if label.is_empty() {
+        return false;
+    }
+    if label.bytes().all(|b| b.is_ascii_digit()) {
+        return true;
+    }
+    label
+        .strip_prefix("0x")
+        .or_else(|| label.strip_prefix("0X"))
+        .is_some_and(|hex| !hex.is_empty() && hex.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
 fn is_valid_hostname(host: &str) -> bool {
@@ -426,21 +476,22 @@ fn is_valid_hostname(host: &str) -> bool {
             && !label.ends_with('-')
             && label.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
     });
-    // Reject all-numeric final DNS labels (RFC 3696 §2; blocks shorthand/octal/integer IPv4
-    // aliases such as `127.1`, `0177.0.0.1`, `2130706433`).
-    let numeric_tld = host.rsplit('.').next().is_some_and(|last| last.bytes().all(|b| b.is_ascii_digit()));
+    // Reject decimal, octal, or hexadecimal numeric final labels (RFC 3696 §2 + `inet_aton`
+    // hardening: blocks `127.1`, `0177`, `0177.0.0.1`, `2130706433`, `0xfe`, `169.254.169.0xfe`,
+    // `0x7f000001`, `127.0.0.0x1`).
+    let numeric_tld = host.rsplit('.').next().is_some_and(is_numeric_ip_label);
     valid_labels && !numeric_tld
 }
 
 fn is_forbidden_untrusted_host(host: &str) -> bool {
     !host.contains('.')
+        || host == hex_api::Destination::SHARDS_HOST
         || matches!(
             host,
             "localhost"
                 | "localhost.localdomain"
                 | "ip6-localhost"
                 | "ip6-loopback"
-                | "host.docker.internal"
                 | "metadata.google.internal"
                 | "metadata"
         )
@@ -467,22 +518,29 @@ fn is_forbidden_untrusted_ip(ip: IpAddr) -> bool {
                 || reserved_high
         }
         IpAddr::V6(v) => {
-            let segs = v.segments();
-            let link_local = segs.first().is_some_and(|s| s & 0xffc0 == 0xfe80);
-            let ula = segs.first().is_some_and(|s| s & 0xfe00 == 0xfc00);
-            let mapped = v.to_ipv4_mapped().is_some_and(|m| is_forbidden_untrusted_ip(IpAddr::V4(m)));
-            let compat = ipv4_compatible_v6(v).is_some_and(|m| is_forbidden_untrusted_ip(IpAddr::V4(m)));
-            v.is_loopback() || v.is_unspecified() || v.is_multicast() || link_local || ula || mapped || compat
+            let [s0, s1, s2, s3, s4, s5, _, _] = v.segments();
+            let link_local = s0 & 0xffc0 == 0xfe80;
+            let site_local = s0 & 0xffc0 == 0xfec0;
+            let ula = s0 & 0xfe00 == 0xfc00;
+            let nat64_well_known = s0 == 0x0064 && s1 == 0xff9b && s2 == 0 && s3 == 0 && s4 == 0 && s5 == 0;
+            let nat64_local = s0 == 0x0064 && s1 == 0xff9b && s2 == 0x0001;
+            let ipv4_mapped = v.to_ipv4_mapped().is_some();
+            let ipv4_translated = s0 == 0 && s1 == 0 && s2 == 0 && s3 == 0 && s4 == 0xffff && s5 == 0;
+            let ipv4_compatible = s0 == 0 && s1 == 0 && s2 == 0 && s3 == 0 && s4 == 0 && s5 == 0;
+            let six_to_four = s0 == 0x2002;
+            v.is_loopback()
+                || v.is_unspecified()
+                || v.is_multicast()
+                || link_local
+                || site_local
+                || ula
+                || nat64_well_known
+                || nat64_local
+                || ipv4_mapped
+                || ipv4_translated
+                || ipv4_compatible
+                || six_to_four
         }
-    }
-}
-
-fn ipv4_compatible_v6(v: Ipv6Addr) -> Option<Ipv4Addr> {
-    let [s0, s1, s2, s3, s4, s5, hi, lo] = v.segments();
-    if s0 == 0 && s1 == 0 && s2 == 0 && s3 == 0 && s4 == 0 && s5 == 0 && (hi != 0 || lo > 1) {
-        Some(Ipv4Addr::from((u32::from(hi) << 16) | u32::from(lo)))
-    } else {
-        None
     }
 }
 
@@ -1475,8 +1533,9 @@ mod tests {
     }
 
     /// AD-3 security: `normalize_egress` rejects SSRF / loopback / cloud-IMDS / private RFC1918 /
-    /// IPv4-mapped local IPv6 / unbracketed IPv6 / userinfo / wildcard vectors in untrusted
-    /// `spec.egress`, while permitting valid public IPv6 & trusted `spec.kiln` URLs.
+    /// NAT64 / IPv4-mapped / IPv4-translated / deprecated site-local / 6to4 / hex-octal IPv4 /
+    /// IPv6 literals / unbracketed IPv6 / userinfo / wildcard vectors in untrusted `spec.egress`,
+    /// while permitting valid public IPv4/FQDN egress & Hex-held trusted `spec.kiln` URLs.
     #[test]
     fn ad3_shards_ci_rejects_invalid_specs_ssrf_imds_and_wildcards() -> anyhow::Result<()> {
         let mut bad = CallSpec { workspace: PathBuf::from("/tmp/ws"), ..CallSpec::default() };
@@ -1495,7 +1554,12 @@ mod tests {
             "0.0.0.0:443",
             "0.1.2.3:80",
             "127.1:80",
+            "0177:80",
             "0177.0.0.1:80",
+            "0xfe:80",
+            "0x7f000001:80",
+            "169.254.169.0xfe:80",
+            "127.0.0.0x1:80",
             "2130706433:80",
             "intranet:8080",
             "localhost:8080",
@@ -1505,30 +1569,41 @@ mod tests {
             "[::1]:443",
             "[::]:443",
             "[fe80::1]:443",
+            "[fec0::1]:443",
             "[fc00::1]:443",
+            "[64:ff9b::127.0.0.1]:80",
+            "[64:ff9b:1::10.0.0.1]:443",
             "[::ffff:127.0.0.1]:80",
             "[::ffff:169.254.169.254]:80",
             "[::ffff:10.0.0.1]:443",
+            "[::ffff:1.1.1.1]:443",
+            "[::ffff:0:127.0.0.1]:80",
+            "[2002:a9fe:a9fe::1]:80",
+            "[2606:4700:4700::1111]:443",
             "::1",
             "2001:db8::1",
             "user@crates.io:443",
             "ftp://crates.io/foo",
         ] {
             let res = normalize_egress(&[evil.to_owned()], &[]);
-            assert!(matches!(res, Err(ShardsCiError::InvalidSpec(_))), "expected SSRF/malformed egress `{evil}` to be rejected, got {res:?}");
+            assert!(matches!(res, Err(ShardsCiError::InvalidSpec(_))), "expected SSRF/malformed/unheld egress `{evil}` to be rejected, got {res:?}");
         }
 
-        // Valid public IPv6 & trusted kiln LAN/ULA URLs succeed (loopback kiln URLs skipped cleanly
-        // so Hex `Grant::Egress` never rejects loopback).
+        // Public IPv4/FQDN untrusted egress and Hex-held trusted kiln LAN/FQDN URLs succeed;
+        // loopback, single-label, `host.docker.internal`, and IPv6 kiln URLs are omitted cleanly
+        // so Hex `check_grants` + `unheld` never refuse box creation.
         let ok = normalize_egress(
-            &["[2606:4700:4700::1111]:443".to_owned(), "crates.io".to_owned()],
+            &["1.1.1.1:443".to_owned(), "crates.io".to_owned()],
             &[
                 "http://10.20.30.40:7070/api".to_owned(),
+                "http://kiln.internal:7070/api".to_owned(),
+                "http://kiln:7070/api".to_owned(),
                 "https://[fd00::1]:8443/v1".to_owned(),
+                "http://host.docker.internal:7070/api".to_owned(),
                 "http://127.0.0.1:7070/api".to_owned(),
             ],
         )?;
-        assert_eq!(ok, vec!["[2606:4700:4700::1111]:443", "crates.io:443", "10.20.30.40:7070", "[fd00::1]:8443"]);
+        assert_eq!(ok, vec!["1.1.1.1:443", "crates.io:443", "10.20.30.40:7070", "kiln.internal:7070"]);
 
         bad.egress = vec!["169.254.169.254:80".to_owned()];
         assert!(matches!(build_launch(&bad, &host_workspace_mount(&bad.workspace), SIM_IMAGE), Err(ShardsCiError::InvalidSpec(_))));
@@ -1542,6 +1617,119 @@ mod tests {
         });
         assert!(matches!(build_launch(&bad, &host_workspace_mount(&bad.workspace), SIM_IMAGE), Err(ShardsCiError::InvalidSpec(_))));
         Ok(())
+    }
+
+    /// RT-Fix-3 / P1 #2: every destination emitted by `normalize_egress` constructs exact
+    /// `hex_api::Grant::Egress` entries that satisfy `hex_api::check_grants` AND `hex_api::unheld`
+    /// and launch cleanly through `HexVms` over `SimRuntime` — including when `spec.kiln` holds
+    /// single-label `http://kiln:7070`, IPv6 `https://[fd00::1]:8443`, `host.docker.internal`,
+    /// `0.0.0.0/8`, link-local, multicast/broadcast, or IPv4-mapped IPv6.
+    #[test]
+    fn ad3_shards_ci_egress_grants_align_with_hex_check_grants_and_unheld() -> anyhow::Result<()> {
+        let normalized = normalize_egress(
+            &["crates.io".to_owned(), "https://github.com/org/repo".to_owned(), "1.1.1.1:443".to_owned()],
+            &[
+                "http://kiln:7070/api".to_owned(),
+                "https://[fd00::1]:8443/v1".to_owned(),
+                "http://host.docker.internal:7070/api".to_owned(),
+                "http://127.0.0.1:7070/api".to_owned(),
+                "http://localhost:7070/api".to_owned(),
+                "http://sub.localhost:7070/api".to_owned(),
+                "http://0.1.2.3:7070/api".to_owned(),
+                "http://169.254.1.1:7070/api".to_owned(),
+                "http://224.0.0.1:7070/api".to_owned(),
+                "http://255.255.255.255:7070/api".to_owned(),
+                "http://[::1]:7070/api".to_owned(),
+                "http://[::ffff:10.20.30.40]:7070/api".to_owned(),
+                "http://10.20.30.40:7070/api".to_owned(),
+                "http://kiln.internal:7070/api".to_owned(),
+            ],
+        )?;
+        assert_eq!(
+            normalized,
+            vec!["crates.io:443", "github.com:443", "1.1.1.1:443", "10.20.30.40:7070", "kiln.internal:7070"]
+        );
+
+        // Construct the exact `hex_api::Grant::Egress` list `HexVms::grants_of` builds and verify
+        // BOTH `hex_api::check_grants` and `hex_api::unheld` accept it whole.
+        let member = HexMember { kind: MemberKind::Harness, name: DEFAULT_MEMBER.to_owned() };
+        let mut grants = Vec::new();
+        for dest in &normalized {
+            let (host, port_s) = dest.rsplit_once(':').ok_or_else(|| anyhow::anyhow!("missing port in {dest}"))?;
+            let port: u16 = port_s.parse()?;
+            let bare = host.strip_prefix('[').and_then(|s| s.strip_suffix(']')).unwrap_or(host);
+            let to = match bare.parse::<IpAddr>() {
+                Ok(ip) => Destination::Address(ip),
+                Err(_) => Destination::Name(host.to_ascii_lowercase()),
+            };
+            grants.push(Grant::Egress {
+                member: member.clone(),
+                to,
+                ports: Ports { proto: Proto::Tcp, first: port, last: port },
+            });
+        }
+        hex_api::check_grants(&grants)?;
+        assert_eq!(hex_api::unheld(&grants), None, "normalized grants must never trigger hex_api::unheld");
+
+        // Directly verify `is_forbidden_untrusted_ip` covers NAT64, IPv4-mapped, IPv4-translated,
+        // deprecated site-local (`fec0::/10`), and 6to4 (`2002::/16`), while permitting public IPv6.
+        for addr in [
+            "64:ff9b::1.1.1.1",
+            "64:ff9b::127.0.0.1",
+            "64:ff9b:1::1",
+            "::ffff:1.1.1.1",
+            "::ffff:127.0.0.1",
+            "::ffff:0:1.1.1.1",
+            "::ffff:0:127.0.0.1",
+            "fec0::1",
+            "feff::1",
+            "2002:a9fe:a9fe::1",
+            "2002:0101:0101::1",
+        ] {
+            let ip: IpAddr = addr.parse()?;
+            assert!(is_forbidden_untrusted_ip(ip), "expected {addr} to be forbidden for untrusted egress");
+        }
+        assert!(!is_forbidden_untrusted_ip("2606:4700:4700::1111".parse()?));
+
+        // Directly verify `is_valid_hostname` rejects hex/octal IPv4-style numeric labels.
+        for bad_host in ["0xfe", "0XFE", "0177", "169.254.169.0xfe", "0x7f000001", "127.0.0.0x1", "0x7f.0x0.0x0.0x1", "0177.0.0.1"] {
+            assert!(!is_valid_hostname(bad_host), "expected numeric/hex/octal host `{bad_host}` to be rejected");
+        }
+        for good_host in ["crates.io", "static.crates.io", "kiln.internal", "1password.com"] {
+            assert!(is_valid_hostname(good_host), "expected valid host `{good_host}` to be accepted");
+        }
+
+        // End-to-end `HexVms` launch over `SimRuntime` with single-label, IPv6, and
+        // `host.docker.internal` trusted kiln URLs must succeed without Hex refusal.
+        crate::rt::block_on(async {
+            let tmp = tempfile::tempdir()?;
+            let ws = tmp.path().join("ws");
+            std::fs::create_dir_all(&ws)?;
+            let sim = Arc::new(SimRuntime::new());
+            let seq = AtomicU64::new(0);
+            let hex = HexVms::new(Arc::<SimRuntime>::clone(&sim), move || {
+                Some(BoxName::Unreserved { epoch: 99, n: seq.fetch_add(1, Ordering::Relaxed) })
+            });
+            let spec = CallSpec {
+                image: Some(SIM_IMAGE.to_owned()),
+                entrypoint: Some("claude".to_owned()),
+                workspace: ws,
+                egress: vec!["crates.io".to_owned()],
+                kiln: vec![
+                    "http://kiln:7070/api".to_owned(),
+                    "https://[fd00::1]:8443/v1".to_owned(),
+                    "http://host.docker.internal:7070/api".to_owned(),
+                    "http://10.20.30.40:7070/api".to_owned(),
+                ],
+                timeout_secs: 30,
+                ..CallSpec::default()
+            };
+            let launch = build_launch(&spec, &host_workspace_mount(&spec.workspace), SIM_IMAGE)?;
+            let run = hex.launch(launch).await?;
+            run.close_stdin();
+            while run.next().await.is_some() {}
+            Ok::<_, anyhow::Error>(())
+        })
     }
 
     /// AD-3 cancel-safety: models `HexRun::next()` which is NOT cancellation-safe (popping

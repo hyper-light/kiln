@@ -40,6 +40,8 @@ export interface CiInitResult {
   path: string;
   sha?: string;
   branch?: string;
+  diff?: string;
+  url?: string;
   content: string;
   roots: CiInitRoot[];
 }
@@ -376,8 +378,8 @@ export interface CiOidc {
 /** A secret as listed (W09): never its value. `from` for a brokered one, made at leg start. */
 export interface CiSecretMeta {
   name: string;
-  size: number;
-  created_at: number;
+  size?: number;
+  created_at?: number;
   updated_at: number;
   last_used_at: number | null;
   from?: string;
@@ -847,11 +849,23 @@ export const ci = {
   deleteArtifact: (id: string, aid: number | string) => request<void>("DELETE", `/api/ci/runs/${enc(id)}/artifacts/${enc(String(aid))}`),
   /** Pending environment deployments awaiting review for a run (normalized across providers). */
   pending: (id: string, signal?: AbortSignal) => request<{ pending: CiPendingDeployment[] }>("GET", `/api/ci/runs/${enc(id)}/pending`, undefined, { signal }),
-  /** Manually dispatch a workflow on a repository (Bugbash #4; always sends a non-empty git `ref`). */
-  dispatch: (repo: string, body: { workflow: string; ref?: string; inputs?: Record<string, unknown>; provider?: string }) =>
-    request<unknown>("POST", `/api/ci/repos/${enc(repo)}/dispatch`, { ...body, ref: body.ref?.trim() || "HEAD" }),
+  /** Manually dispatch a workflow on a repository; omits blank `ref` so the server defaults to `default_branch`. */
+  dispatch: (
+    repo: string,
+    body: { workflow: string; ref?: string; inputs?: Record<string, unknown>; provider?: string },
+  ): Promise<{ dispatched?: boolean; run_id?: string | null; external_runs?: unknown[]; id?: string; run?: string } | null> => {
+    const payload: { workflow: string; ref?: string; inputs?: Record<string, unknown>; provider?: string } = { workflow: body.workflow };
+    const trimmedRef = body.ref?.trim();
+    if (trimmedRef) payload.ref = trimmedRef;
+    if (body.inputs !== undefined) payload.inputs = body.inputs;
+    if (body.provider !== undefined) payload.provider = body.provider;
+    return request<{ dispatched?: boolean; run_id?: string | null; external_runs?: unknown[]; id?: string; run?: string } | null>("POST", `/api/ci/repos/${enc(repo)}/dispatch`, payload).then(
+      (r) => r ?? null,
+    );
+  },
   /** Initialize CI for a repository by scaffolding a detected workflow (Bugbash #4). */
-  initRepo: (repo: string, body?: { branch?: string; dry?: boolean }) => request<CiInitResult>("POST", `/api/ci/repos/${enc(repo)}/init`, body ?? {}),
+  initRepo: (repo: string, body?: { branch?: string; dry?: boolean; force?: boolean; to?: "diff" | "change" | "branch" }) =>
+    request<CiInitResult>("POST", `/api/ci/repos/${enc(repo)}/init`, body ?? {}),
   /** The run's benchmark metrics (W16-R07). */
   metrics: (id: string, signal?: AbortSignal) => request<{ metrics: CiMetric[] }>("GET", `/api/ci/runs/${enc(id)}/metrics`, undefined, { signal }),
   /** A repository's tests over `days` (W16-R03): the most failing, the slowest, or the flaky. */
@@ -994,14 +1008,14 @@ export const ci = {
 /** Alias for callers importing `ciApi`. */
 export const ciApi = ci;
 
-/** Resolve a non-empty git ref for `POST /api/ci/repos/:repo/dispatch` (`NamedDispatchAsk` requires non-optional `ref`). */
-export function resolveDispatchRef(gitRef?: string | null, branches?: readonly string[], fallback?: string | null): string {
+/** Resolve an explicit git ref for `POST /api/ci/repos/:repo/dispatch`, or `undefined` so the server defaults to `default_branch`. */
+export function resolveDispatchRef(gitRef?: string | null, branches?: readonly string[], fallback?: string | null): string | undefined {
   const direct = gitRef?.trim();
   if (direct) return direct;
   const concrete = branches?.find((b) => b && !b.includes("*"))?.trim();
   if (concrete) return concrete;
   const fb = fallback?.trim();
-  return fb || "HEAD";
+  return fb || undefined;
 }
 
 /** How a leg or job concluded, as the status dots know it. */
