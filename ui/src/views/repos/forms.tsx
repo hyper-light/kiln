@@ -14,10 +14,54 @@ import { folderName, type Entry } from "./model";
 
 export type Notice = { tone: "ok" | "fail"; text: string } | null;
 
-/** Action mode & label for 1-click CI registration of a discovered repo (P2 #4: local-only repos preview in dry mode). */
-export function registerInitAction(entry: Pick<Entry, "origin">): { label: string; dry: boolean } {
-  const hasRemote = Boolean(entry.origin?.trim());
-  return hasRemote ? { label: "Register & Initialize CI", dry: false } : { label: "Register & Preview CI", dry: true };
+const REMOTE_SCHEMES = new Set(["https", "http", "ssh", "git"]);
+
+/** Whether `origin` names a remote git host (`https://`, `http://`, `ssh://`, `git://`, or SCP `[user@]host:path`), mirroring `places.rs::key_of`. */
+export function hasRemoteOrigin(origin: string | null | undefined): boolean {
+  const url = origin?.trim() ?? "";
+  if (!url) return false;
+  const schemeIdx = url.indexOf("://");
+  let host: string;
+  let path: string;
+  if (schemeIdx >= 0) {
+    const scheme = url.slice(0, schemeIdx).toLowerCase();
+    if (!REMOTE_SCHEMES.has(scheme)) return false;
+    const rest = url.slice(schemeIdx + 3);
+    const slashIdx = rest.indexOf("/");
+    if (slashIdx < 0) return false;
+    const authority = rest.slice(0, slashIdx);
+    path = rest.slice(slashIdx + 1);
+    const atIdx = authority.lastIndexOf("@");
+    const hostPort = atIdx >= 0 ? authority.slice(atIdx + 1) : authority;
+    if (hostPort.startsWith("[")) {
+      const closeIdx = hostPort.indexOf("]");
+      if (closeIdx <= 1) return false;
+      host = hostPort.slice(1, closeIdx);
+    } else {
+      host = hostPort.split(":")[0] ?? "";
+    }
+  } else {
+    const colonIdx = url.indexOf(":");
+    if (colonIdx < 0) return false;
+    const authority = url.slice(0, colonIdx);
+    path = url.slice(colonIdx + 1);
+    if (authority.includes("/") || authority.includes("\\")) return false;
+    const atIdx = authority.lastIndexOf("@");
+    if (atIdx === 0) return false;
+    host = atIdx >= 0 ? authority.slice(atIdx + 1) : authority;
+    if (host.length < 2) return false;
+  }
+  const cleanPath = path
+    .replace(/^\/+|\/+$/g, "")
+    .replace(/\.git$/, "")
+    .replace(/\/+$/, "");
+  return Boolean(host.trim() && cleanPath);
+}
+
+/** Action mode & label for 1-click CI registration of a discovered or registered repo (P2 #4: local-only repos preview in dry mode). */
+export function registerInitAction(entry: Pick<Entry, "origin"> & Partial<Pick<Entry, "built">>): { label: string; dry: boolean } {
+  const hasWritableRemote = entry.built?.mode === "native" || hasRemoteOrigin(entry.origin?.trim() || entry.built?.clone_url);
+  return hasWritableRemote ? { label: "Register & Initialize CI", dry: false } : { label: "Register & Preview CI", dry: true };
 }
 
 const validPair = (s: string): boolean => {

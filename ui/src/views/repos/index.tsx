@@ -476,6 +476,7 @@ function Row({
 }) {
   useLabels();
   const r = e.built;
+  const regInit = registerInitAction(e);
   const dot = entryDot(e);
   const [owner, ...rest] = e.name.split("/");
   const on = machinesOf(e);
@@ -567,8 +568,15 @@ function Row({
               </Tip>
             )}
             {r && (
-              <Tip content="Initialize CI">
-                <button className="icon-btn" data-variant="bare" data-size="sm" aria-label={`Initialize CI for ${r.name}`} aria-expanded={open === "init"} onClick={() => onToggle("init")}>
+              <Tip content={regInit.dry ? "Preview CI" : "Initialize CI"}>
+                <button
+                  className="icon-btn"
+                  data-variant="bare"
+                  data-size="sm"
+                  aria-label={`${regInit.dry ? "Preview CI" : "Initialize CI"} for ${r.name}`}
+                  aria-expanded={open === "init"}
+                  onClick={() => onToggle("init")}
+                >
                   <Plus size={14} />
                 </button>
               </Tip>
@@ -670,7 +678,7 @@ function Details({
                 <Play /> Run workflow
               </Button>
               <Button size="xs" variant="secondary" aria-pressed={panel === "init"} onClick={() => onPanel(panel === "init" ? "details" : "init")}>
-                <Plus /> Initialize CI
+                <Plus /> {regInit.dry ? "Preview CI" : "Initialize CI"}
               </Button>
               <Button size="xs" variant="secondary" asChild>
                 <Link to={`/workflows?repo=${encodeURIComponent(r.name)}`}>Workflows</Link>
