@@ -51,26 +51,71 @@ async fn together(calls: Vec<Call<'_>>) -> anyhow::Result<()> {
     futures::future::join_all(calls).await.into_iter().collect()
 }
 
-/// What `tool` says of its version (W28-R71: `rustc -vV`, else `--version`), run where the step
-/// runs with the step's `PATH`; why not when it can't be asked.
-async fn probe(tool: &str, path: &str, wd: &Path) -> Result<String, String> {
+/// Builds the host version-probe [`Command`] with missing login-shell vars, job/step `env`, and
+/// `PATH = path`, matching [`Leg::exec`] so shims (`rustup`, `mise`, `asdf`, …) resolve the same
+/// toolchain version that the step will execute.
+fn probe_command_with(
+    tool: &str,
+    path: &str,
+    wd: &Path,
+    step_env: &BTreeMap<String, String>,
+    login_env: Option<&[(String, String)]>,
+    login_path: &str,
+    is_set: impl FnMut(&str) -> bool,
+) -> Command {
     // The program as the step's `PATH` finds it; else where a login shell's `PATH`, or the usual
     // toolchain folders, have it (a launchd service's `PATH` has none of them, and a step that
     // adds them to its own `PATH` does so in its script).
     let home = crate::os::home_dir();
     let usual = [home.join(".cargo/bin"), PathBuf::from("/opt/homebrew/bin"), PathBuf::from("/usr/local/bin")];
-    let login = crate::reach::serve::login_path().unwrap_or_default();
     let found = std::env::split_paths(path)
-        .chain(std::env::split_paths(&login))
+        .chain(std::env::split_paths(login_path))
         .chain(usual)
         .flat_map(|d| [d.join(tool), d.join(format!("{tool}.exe"))])
         .find(|p| p.is_file());
     let mut c = Command::new(found.as_deref().unwrap_or_else(|| Path::new(tool)));
-    c.args(memo::version_args(tool)).current_dir(wd).env("PATH", path);
+    if let Some(login) = login_env {
+        for (k, v) in super::missing_host_login_env_with(login, step_env, is_set) {
+            c.env(k, v);
+        }
+    }
+    c.args(memo::version_args(tool)).current_dir(wd).envs(step_env).env("PATH", path);
+    c
+}
+
+/// What `tool` says of its version (W28-R71: `rustc -vV`, else `--version`), run where the step
+/// runs with the step's `PATH`, missing login-shell environment, and job/step `env`; why not when
+/// it can't be asked.
+async fn probe(tool: &str, path: &str, wd: &Path, step_env: &BTreeMap<String, String>) -> Result<String, String> {
+    let login_path = crate::reach::serve::login_path().unwrap_or_default();
+    let login_env = crate::reach::serve::login_said();
+    let c = probe_command_with(tool, path, wd, step_env, login_env.as_deref(), &login_path, |k| std::env::var_os(k).is_some());
     match crate::proc::output(c, crate::proc::VERSION_WITHIN).await {
         Ok(o) if o.status.success() => Ok(String::from_utf8_lossy(&o.stdout).into_owned()),
         Ok(o) => Err(format!("`{tool}` didn't say its version: {}", String::from_utf8_lossy(&o.stderr).trim())),
         Err(e) => Err(format!("`{tool}` couldn't be asked its version: {e:#}")),
+    }
+}
+
+/// Merges missing host login-shell variables that affect memo keys (`TOOLCHAIN_ENV` or explicitly
+/// declared in `memo.env`) into `all`, preserving precedence (`step_env` > `self.env_vars` >
+/// runner process `std::env` > login shell) and omitting login vars on container runs.
+fn merge_host_memo_login_env(
+    all: &mut BTreeMap<String, String>,
+    in_container: bool,
+    login: Option<&[(String, String)]>,
+    memo_env: &[String],
+    step_env: &BTreeMap<String, String>,
+    is_set: impl FnMut(&str) -> bool,
+) {
+    if in_container {
+        return;
+    }
+    let Some(login) = login else { return };
+    for (k, v) in super::missing_host_login_env_with(login, step_env, is_set) {
+        if toolchain_var(k) || memo_env.iter().any(|e| e == k) {
+            all.entry(k.to_owned()).or_insert_with(|| v.to_owned());
+        }
     }
 }
 
@@ -550,10 +595,15 @@ impl Leg {
             test_results: step.kiln.test_results.as_ref().and_then(|t| serde_json::to_string(t).ok()),
             outputs: m.outputs.clone(),
         };
-        // What the step gets: the runner's toolchain variables, kiln's and GitHub's, the job's and its own.
+        // What the step gets: the runner's toolchain variables, missing host login-shell variables
+        // (matching `Leg::exec`), kiln's and GitHub's, the job's and its own.
+        let in_container = st.containers.as_ref().is_some_and(|c| c.job.is_some());
+        let mut step_env = self.env_vars(st);
+        step_env.extend(env.iter().map(|(k, v)| (k.clone(), v.clone())));
         let mut all: BTreeMap<String, String> = std::env::vars().filter(|(k, _)| toolchain_var(k)).collect();
-        all.extend(self.env_vars(st));
-        all.extend(env.iter().map(|(k, v)| (k.clone(), v.clone())));
+        let login_env = (!in_container).then(crate::reach::serve::login_said).flatten();
+        merge_host_memo_login_env(&mut all, in_container, login_env.as_deref(), &m.env, &step_env, |k| std::env::var_os(k).is_some());
+        all.extend(step_env.iter().map(|(k, v)| (k.clone(), v.clone())));
         let text = serde_json::to_string(&(script, shell, with, &definition.env)).unwrap_or_default();
         if self.memo_secret_in(st, &text) || all.iter().any(|(k, v)| !key::per_run(k) && self.memo_secret_in(st, v)) {
             return Err("it receives a secret, so it isn't reused (W24-R05's `memo.secrets: hmac` isn't built yet)".into());
@@ -596,7 +646,7 @@ impl Leg {
                 if st.containers.as_ref().is_some_and(|c| c.job.is_some()) {
                     return Err(format!("`memo.tools` are asked on the runner, and this step runs in a job container, where `{tool}` may differ"));
                 }
-                let text = probe(tool, &super::leg_path(st, env.get("PATH").map(String::as_str)), wd).await?;
+                let text = probe(tool, &super::leg_path(st, env.get("PATH").map(String::as_str)), wd, &step_env).await?;
                 let id = memo::identity(*precision, &text).ok_or_else(|| format!("`{tool}` names no version (it said `{}`)", text.trim()))?;
                 platform.toolchains.insert(tool.clone(), id);
             }
@@ -1396,6 +1446,9 @@ async fn execute_staged_audit(
 
     let (prog, args) = super::shell_command(job.shell.as_deref(), &script_path).map_err(anyhow::Error::msg)?;
     let mut cmd = super::shell_program(&prog, &args, job.shell.as_deref());
+    if let Some(login) = crate::reach::serve::login_said() {
+        super::apply_host_login_env(&mut cmd, &login, &env);
+    }
     cmd.current_dir(&wd).envs(&env);
 
     let home = crate::rt::shard_index();
@@ -2413,5 +2466,54 @@ jobs:
             anyhow::ensure!(!again.is_empty() && again != checked && !second.log(2).contains("Reused"), "{}", second.log(2));
             Ok(())
         })
+    }
+
+    #[test]
+    fn w24_r05_memo_host_login_env_merge_and_probe_command_parity() {
+        let login = vec![
+            ("RUSTFLAGS".to_owned(), "-C target-cpu=native".to_owned()),
+            ("GOFLAGS".to_owned(), "-mod=vendor".to_owned()),
+            ("CUSTOM_MEMO_VAR".to_owned(), "from-login".to_owned()),
+            ("UNRELATED_LOGIN_VAR".to_owned(), "ignored-in-key".to_owned()),
+            ("RUSTUP_HOME".to_owned(), "/opt/rustup".to_owned()),
+            ("STEP_OVERRIDDEN".to_owned(), "from-login".to_owned()),
+            ("KILN".to_owned(), "1".to_owned()),
+            ("KILN_TOKEN".to_owned(), "secret".to_owned()),
+            ("PATH".to_owned(), "/wrong/login/path".to_owned()),
+            ("TMPDIR".to_owned(), "/wrong/tmp".to_owned()),
+        ];
+        let memo_env = vec!["CUSTOM_MEMO_VAR".to_owned(), "STEP_OVERRIDDEN".to_owned(), "KILN_TOKEN".to_owned(), "TMPDIR".to_owned()];
+        let step_env = BTreeMap::from([("STEP_OVERRIDDEN".to_owned(), "from-step".to_owned()), ("RUSTUP_TOOLCHAIN".to_owned(), "nightly".to_owned())]);
+
+        // Host run: missing login TOOLCHAIN_ENV + memo.env are merged; runner std::env and step_env win; skipped vars never enter.
+        let mut all = BTreeMap::from([("GOFLAGS".to_owned(), "-mod=readonly".to_owned())]);
+        merge_host_memo_login_env(&mut all, false, Some(&login), &memo_env, &step_env, |k| k == "GOFLAGS");
+        all.extend(step_env.iter().map(|(k, v)| (k.clone(), v.clone())));
+        assert_eq!(all.get("RUSTFLAGS").map(String::as_str), Some("-C target-cpu=native"));
+        assert_eq!(all.get("GOFLAGS").map(String::as_str), Some("-mod=readonly"), "runner process env must override login shell");
+        assert_eq!(all.get("CUSTOM_MEMO_VAR").map(String::as_str), Some("from-login"));
+        assert_eq!(all.get("STEP_OVERRIDDEN").map(String::as_str), Some("from-step"), "step_env must override login shell");
+        assert!(!all.contains_key("UNRELATED_LOGIN_VAR"));
+        assert!(!all.contains_key("KILN"));
+        assert!(!all.contains_key("KILN_TOKEN"));
+        assert!(!all.contains_key("PATH"));
+        assert!(!all.contains_key("TMPDIR"));
+
+        // Container run: login vars are omitted entirely.
+        let mut container_all = BTreeMap::new();
+        merge_host_memo_login_env(&mut container_all, true, Some(&login), &memo_env, &step_env, |_| false);
+        assert!(container_all.is_empty(), "container runs must not inherit host login env: {container_all:?}");
+
+        // probe_command_with applies missing host login env + step_env + resolved PATH without leaking skipped vars.
+        let cmd = probe_command_with("rustc", "/step/bin", Path::new("."), &step_env, Some(&login), "/login/bin", |k| k == "GOFLAGS");
+        let envs: BTreeMap<std::ffi::OsString, Option<std::ffi::OsString>> = cmd.get_envs().map(|(k, v)| (k.to_os_string(), v.map(std::ffi::OsStr::to_os_string))).collect();
+        assert_eq!(envs.get(std::ffi::OsStr::new("RUSTUP_HOME")), Some(&Some(std::ffi::OsString::from("/opt/rustup"))));
+        assert_eq!(envs.get(std::ffi::OsStr::new("RUSTUP_TOOLCHAIN")), Some(&Some(std::ffi::OsString::from("nightly"))));
+        assert_eq!(envs.get(std::ffi::OsStr::new("STEP_OVERRIDDEN")), Some(&Some(std::ffi::OsString::from("from-step"))));
+        assert_eq!(envs.get(std::ffi::OsStr::new("PATH")), Some(&Some(std::ffi::OsString::from("/step/bin"))));
+        assert!(!envs.contains_key(std::ffi::OsStr::new("GOFLAGS")), "existing process env must not be overwritten by login_env");
+        assert!(!envs.contains_key(std::ffi::OsStr::new("KILN")));
+        assert!(!envs.contains_key(std::ffi::OsStr::new("KILN_TOKEN")));
+        assert!(!envs.contains_key(std::ffi::OsStr::new("TMPDIR")));
     }
 }

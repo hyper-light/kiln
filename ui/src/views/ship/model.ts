@@ -246,24 +246,51 @@ export function shipGroups(detail: ShipDetail): ShipLaneGroup[] {
   const glyph = (state: string) => (state in GLYPHS ? state : "none");
   const word = (stage: Stage) => GLYPHS[glyphOf(pip(stage))].word;
   const done = (lanes: ShipLane[]) => `${lanes.filter((l) => DONE_JOB.has(l.state)).length}/${lanes.length}`;
+  const seenIds = new Set<string>();
+  const uniqueId = (base: string, fallback?: string): string => {
+    if (!seenIds.has(base)) {
+      seenIds.add(base);
+      return base;
+    }
+    if (fallback && !seenIds.has(`${base}#${fallback}`)) {
+      const id = `${base}#${fallback}`;
+      seenIds.add(id);
+      return id;
+    }
+    let n = 2;
+    while (seenIds.has(`${base}#${n}`)) n++;
+    const id = `${base}#${n}`;
+    seenIds.add(id);
+    return id;
+  };
   // Keyed by the leg, not its job: a leg tried again keeps its lane (opened commit's step 3).
   const legs: ShipLane[] = (detail.checks ?? []).flatMap((c) =>
     c.legs.map((l) => ({
-      id: `${c.pipeline}/${l.name}`,
+      id: uniqueId(`${c.pipeline}/${l.name}`, l.job ?? l.leg_id),
       name: `${c.pipeline} · ${l.name}`,
       state: l.state,
       start: l.start ?? null,
       end: l.end ?? null,
       ...(l.note ? { note: l.note } : {}),
       ...(l.job ? { job: l.job } : {}),
+      ...(l.leg_id ? { legId: l.leg_id } : {}),
     })),
   );
   const built = detail.build;
   const build: ShipLane[] = built
     ? [
         // As its newest release run has it: once it has run, its job (Output) and its times (its lane).
-        ...built.platforms.map((p) => ({ id: `platform/${p.name}`, name: p.name, state: glyph(p.state), start: p.start ?? null, end: p.end ?? null, ...(p.job ? { job: p.job } : {}) })),
-        { id: "image", name: "image", state: glyph(built.image.state), start: null, end: null },
+        ...built.platforms.map((p) => ({
+          id: uniqueId(`platform/${p.name}`, p.job ?? p.leg_id),
+          name: p.name,
+          state: glyph(p.state),
+          start: p.start ?? null,
+          end: p.end ?? null,
+          ...(p.note ? { note: p.note } : {}),
+          ...(p.job ? { job: p.job } : {}),
+          ...(p.leg_id ? { legId: p.leg_id } : {}),
+        })),
+        { id: "image", name: "image", state: glyph(built.image.state), start: null, end: null, ...(built.image.note ? { note: built.image.note } : {}) },
       ]
     : [];
   // An environment's newest deploy of this commit, and a lane for it (not yet without one).
@@ -395,7 +422,15 @@ export function environmentsOf(detail: ShipDetail): Standing[] {
 }
 
 /** A platform's build of a commit, in words (the commit page's Build; Build and replant plan, step 1). */
-const BUILD_WORD: Record<string, string> = { passed: "built", running: "building", queued: "queued", failed: "failed", superseded: "superseded by a newer push" };
+const BUILD_WORD: Record<string, string> = {
+  passed: "built",
+  running: "building",
+  queued: "queued",
+  blocked: "blocked",
+  failed: "failed",
+  superseded: "superseded by a newer push",
+  none: "not built",
+};
 export const buildWord = (state: string) => BUILD_WORD[state] ?? state;
 
 /** A binary System keeps for a platform, as far as a commit goes: runners get it, or a newer build replaced it. */

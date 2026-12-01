@@ -257,6 +257,7 @@ pub async fn put(hub: &Hub, q: &HashMap<String, String>, body: Value, by: &str) 
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")))?;
     hub.store.audit(by.to_owned(), "ci.routing.rules".into(), format!("{scope}: {n} rules")).await;
     hub.ci.send(super::dispatch::Msg::RoutingChanged);
+    crate::ship::pipelines::heard_fleet();
     // What the change does now (W20-R03): the dispatcher has the new rules before it answers.
     let (diagnostics, preview) = effect(hub, &rules).await;
     Ok(srv::json(StatusCode::OK, &json!({ "scope": scope, "rules": rules, "diagnostics": diagnostics, "preview": preview })))

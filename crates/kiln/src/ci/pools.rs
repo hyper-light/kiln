@@ -179,6 +179,7 @@ pub async fn put(hub: &Hub, name: &str, body: &Value) -> Result<Response, Fail> 
         .await
         .map_err(internal)?;
     hub.ci.send(super::dispatch::Msg::PoolsChanged);
+    crate::ship::pipelines::heard_fleet();
     let (mut diagnostics, preview) = effect(hub, &pool).await;
     // W24-R14: a pool's warm workspaces aren't kept where untrusted legs may write them.
     if spec.warm.is_some() && hub.cfg.ci.untrusted.executors.iter().any(|e| e == "k8s") {
@@ -228,6 +229,7 @@ pub async fn delete(hub: &Hub, name: &str) -> Result<Response, Fail> {
         return Err((StatusCode::NOT_FOUND, format!("no stored pool `{name}`")));
     }
     hub.ci.send(super::dispatch::Msg::PoolsChanged);
+    crate::ship::pipelines::heard_fleet();
     Ok(srv::status(StatusCode::NO_CONTENT))
 }
 

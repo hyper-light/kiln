@@ -50,6 +50,8 @@ pub enum Attempt {
     /// Kiln failed it (a runner lost, a pod evicted): it's retried, and isn't the code's fault.
     KilnError,
     Cancelled,
+    /// Queued, held back by a hard block (no matching runner, awaiting approval, oversized, etc.).
+    Blocked,
 }
 
 /// One leg of a check, its attempts oldest first, and what its last failure said.
@@ -60,6 +62,9 @@ pub struct Leg {
     pub note: String,
     /// The kiln job that ran it (its latest attempt's) and that job's run, once it has run.
     pub job: Option<String>,
+    /// The kiln job id even before it has started (so UI job actions bind unambiguously without
+    /// altering started-only `job` log streaming semantics).
+    pub leg_id: Option<String>,
     pub run: Option<String>,
     /// When it started and finished (unix seconds), as far as it has (the lanes draw them, W26-R14).
     pub start: Option<i64>,
@@ -85,15 +90,21 @@ pub enum Part {
     /// Nothing has built it: no run of the commit makes it (plan 01a1856fe81375b1bd1d1d86f270a45b,
     /// step 3: a commit no build ran for isn't built).
     NotYet,
+    /// Queued, held back by a hard block (no matching runner, awaiting approval, oversized, etc.).
+    Blocked,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Platform {
     pub name: String,
     pub state: Part,
+    /// Why it failed or is waiting/blocked, as the leg's note says.
+    pub note: String,
     /// The kiln job that built it and that job's run, once it has run, as a leg's (its Output
     /// streams that job's log, W26-R23).
     pub job: Option<String>,
+    /// The kiln job id even before it has started.
+    pub leg_id: Option<String>,
     pub run: Option<String>,
     /// When it started and finished (unix seconds), as far as it has (the lanes draw them, W26-R14).
     pub start: Option<i64>,
@@ -105,6 +116,8 @@ pub struct Platform {
 pub struct Build {
     pub platforms: Vec<Platform>,
     pub image: Part,
+    /// Why the image build failed or is waiting/blocked, when known.
+    pub image_note: String,
 }
 
 /// Staging and the commit.
@@ -339,6 +352,7 @@ pub struct Standing {
 pub fn leg_glyph(leg: &Leg) -> Glyph {
     match leg.attempts.last() {
         None | Some(Attempt::Queued) => Glyph::Queued,
+        Some(Attempt::Blocked) => Glyph::Blocked,
         Some(Attempt::Running) => Glyph::Running,
         Some(Attempt::Reused) => Glyph::Reused,
         Some(Attempt::Failed) => Glyph::Failed,
@@ -355,8 +369,9 @@ pub fn leg_glyph(leg: &Leg) -> Glyph {
     }
 }
 
-/// Every check's legs together: failed if any failed, under way while any runs (kiln's errors are
-/// retried, so still under way), reused if every one was, flaky if any flaked.
+/// Every check's legs together: failed if any failed, running only while a leg actually runs or
+/// retries a kiln error, blocked if any is hard-blocked, queued if any waits, superseded if all
+/// were cancelled, reused if every one was, flaky if any flaked.
 fn checks_glyph(checks: &[Check]) -> Glyph {
     let legs: Vec<Glyph> = checks.iter().flat_map(|c| c.legs.iter().map(leg_glyph)).collect();
     if legs.is_empty() {
@@ -364,8 +379,14 @@ fn checks_glyph(checks: &[Check]) -> Glyph {
     }
     if legs.contains(&Glyph::Failed) {
         Glyph::Failed
-    } else if legs.iter().any(|g| matches!(g, Glyph::Running | Glyph::Queued | Glyph::Error)) {
+    } else if legs.iter().any(|g| matches!(g, Glyph::Running | Glyph::Error)) {
         Glyph::Running
+    } else if legs.contains(&Glyph::Blocked) {
+        Glyph::Blocked
+    } else if legs.contains(&Glyph::Queued) {
+        Glyph::Queued
+    } else if legs.iter().all(|g| *g == Glyph::Superseded) {
+        Glyph::Superseded
     } else if legs.iter().all(|g| *g == Glyph::Reused) {
         Glyph::Reused
     } else if legs.contains(&Glyph::Flaky) {
@@ -380,16 +401,24 @@ fn build_glyph(build: &Build) -> Glyph {
     if build.image == Part::NotYet && build.platforms.is_empty() {
         return Glyph::None;
     }
-    let parts = build.platforms.iter().map(|p| p.state).chain(std::iter::once(build.image));
-    let parts: Vec<Part> = parts.collect();
+    let parts: Vec<Part> = build.platforms.iter().map(|p| p.state).chain(std::iter::once(build.image)).collect();
     if build.image == Part::Failed {
         Glyph::Failed
-    } else if parts.iter().any(|p| matches!(p, Part::Queued | Part::Running)) {
+    } else if parts.contains(&Part::Running) {
         Glyph::Running
     } else if build.platforms.iter().any(|p| p.state == Part::Failed) {
         Glyph::Partial
+    } else if parts.contains(&Part::Blocked) {
+        Glyph::Blocked
+    } else if parts.contains(&Part::Queued) {
+        Glyph::Queued
     } else {
-        Glyph::Passed
+        let active: Vec<Part> = parts.into_iter().filter(|p| *p != Part::NotYet).collect();
+        if !active.is_empty() && active.iter().all(|p| *p == Part::Superseded) {
+            Glyph::Superseded
+        } else {
+            Glyph::Passed
+        }
     }
 }
 
@@ -632,7 +661,7 @@ fn stand_and_line(j: &Journey) -> (Stand, String) {
         if let Some(leg) = retrying {
             return (Stand::Checking, format!("Retrying · {}", leg.name));
         }
-        let running: Vec<&str> = j.checks.iter().filter(|c| c.legs.iter().any(|l| matches!(leg_glyph(l), Glyph::Running | Glyph::Queued | Glyph::Error))).map(|c| c.pipeline.as_str()).collect();
+        let running: Vec<&str> = j.checks.iter().filter(|c| c.legs.iter().any(|l| matches!(leg_glyph(l), Glyph::Running | Glyph::Error))).map(|c| c.pipeline.as_str()).collect();
         return (Stand::Checking, if running.is_empty() { "Starting".to_string() } else { running.join(" · ") });
     }
     match &j.production {
@@ -662,17 +691,51 @@ fn stand_and_line(j: &Journey) -> (Stand, String) {
         Staging::Rode { with } => return (Stand::InStaging, format!("With {with}")),
         _ => {}
     }
-    if matches!(build_glyph(&j.build), Glyph::Running) && j.build.image != Part::Passed {
-        let left: Vec<&str> = j.build.platforms.iter().filter(|p| matches!(p.state, Part::Queued | Part::Running)).map(|p| p.name.as_str()).collect();
+    let build = build_glyph(&j.build);
+    if build == Glyph::Running {
+        let left: Vec<&str> = j.build.platforms.iter().filter(|p| p.state == Part::Running).map(|p| p.name.as_str()).collect();
         return (Stand::Building, if left.is_empty() { "Building the image".to_string() } else { format!("Building {}", left.join(", ")) });
+    }
+    if checks == Glyph::Blocked {
+        let first = j.checks.iter().find_map(|c| c.legs.iter().find(|l| leg_glyph(l) == Glyph::Blocked).map(|l| (c.pipeline.as_str(), l.note.trim())));
+        let line = match first {
+            Some((p, n)) if !p.is_empty() && !n.is_empty() => format!("{p} · {n}"),
+            Some((_, n)) if !n.is_empty() => format!("Blocked · {n}"),
+            Some((p, _)) if !p.is_empty() => format!("{p} · blocked"),
+            _ => "Blocked".to_string(),
+        };
+        return (Stand::NeedsYou, line);
+    }
+    if build == Glyph::Blocked {
+        let first = j.build.platforms.iter().find(|p| p.state == Part::Blocked);
+        let line = match first {
+            Some(p) if !p.note.trim().is_empty() => format!("{} · {}", p.name, p.note.trim()),
+            Some(p) => format!("{} · blocked", p.name),
+            None if !j.build.image_note.trim().is_empty() => format!("Build blocked · {}", j.build.image_note.trim()),
+            None => "Build blocked".to_string(),
+        };
+        return (Stand::NeedsYou, line);
+    }
+    if checks == Glyph::Queued {
+        let queued: Vec<&str> = j.checks.iter().filter(|c| c.legs.iter().any(|l| leg_glyph(l) == Glyph::Queued)).map(|c| c.pipeline.as_str()).collect();
+        return (Stand::Waiting, if queued.is_empty() { "Queued".to_string() } else { format!("Queued · {}", queued.join(" · ")) });
+    }
+    if build == Glyph::Queued {
+        let queued: Vec<&str> = j.build.platforms.iter().filter(|p| p.state == Part::Queued).map(|p| p.name.as_str()).collect();
+        return (Stand::Waiting, if queued.is_empty() { "Build queued".to_string() } else { format!("Build queued · {}", queued.join(", ")) });
     }
     // Never in staging (none of its environments is, or it hasn't gone there): it stands where its
     // build left it, or its checks when nothing built it (plan 01a1856fe81375b1bd1d1d86f270a45b,
     // steps 3 and 4: production read every commit as "In staging · Built").
     if j.staging == Staging::NotYet {
-        let line = match build_glyph(&j.build) {
-            Glyph::None if checks == Glyph::None => "Landed",
-            Glyph::None => "Checks passed",
+        let line = match build {
+            Glyph::None => match checks {
+                Glyph::None => "Landed",
+                Glyph::Superseded => "Cancelled",
+                _ => "Checks passed",
+            },
+            Glyph::Superseded => "Cancelled",
+            Glyph::Failed | Glyph::Partial => "Build failed",
             _ => "Built",
         };
         return (Stand::Waiting, line.to_string());
@@ -687,13 +750,14 @@ mod tests {
     const MIN: i64 = 60_000;
 
     fn leg(name: &str, attempts: &[Attempt], note: &str) -> Leg {
-        Leg { name: name.to_string(), attempts: attempts.to_vec(), note: note.to_string(), job: None, run: None, start: None, end: None }
+        Leg { name: name.to_string(), attempts: attempts.to_vec(), note: note.to_string(), job: None, leg_id: None, run: None, start: None, end: None }
     }
 
     fn built() -> Build {
         Build {
-            platforms: ["Linux", "Windows", "macOS"].iter().map(|n| Platform { name: n.to_string(), state: Part::Passed, job: None, run: None, start: None, end: None }).collect(),
+            platforms: ["Linux", "Windows", "macOS"].iter().map(|n| Platform { name: n.to_string(), state: Part::Passed, note: String::new(), job: None, leg_id: None, run: None, start: None, end: None }).collect(),
             image: Part::Passed,
+            image_note: String::new(),
         }
     }
 
@@ -937,14 +1001,14 @@ mod tests {
     #[test]
     fn ship_a_commit_no_build_ran_for_isnt_built() {
         let mut j = landed(agent());
-        j.build = Build { platforms: Vec::new(), image: Part::NotYet };
+        j.build = Build { platforms: Vec::new(), image: Part::NotYet, image_note: String::new() };
         let s = standing(&j, 0);
         assert_eq!(pip(&s, Stage::Build), Some(Glyph::None));
         assert_eq!((s.stand, s.line.as_str()), (Stand::Waiting, "Checks passed"));
         j.checks = Vec::new();
         assert_eq!(standing(&j, 0).line, "Landed");
         // Its platforms built and no image: built, by its platforms.
-        j.build.platforms = vec![Platform { name: "Linux".into(), state: Part::Passed, job: None, run: None, start: None, end: None }];
+        j.build.platforms = vec![Platform { name: "Linux".into(), state: Part::Passed, note: String::new(), job: None, leg_id: None, run: None, start: None, end: None }];
         let s = standing(&j, 0);
         assert_eq!((pip(&s, Stage::Build), s.line.as_str()), (Some(Glyph::Passed), "Built"));
     }
@@ -1106,5 +1170,96 @@ mod tests {
             .collect();
         assert_eq!(names, vec!["rolledback", "needs", "replanted", "none"]);
         assert_eq!(serde_json::to_value(Stand::InStaging).ok(), Some(serde_json::json!("in_staging")));
+    }
+
+    #[test]
+    fn ship_queued_checks_and_builds_are_waiting_never_checking_or_building() {
+        let mut j = landed(agent());
+        j.checks = vec![Check { pipeline: "ci".into(), legs: vec![leg("ui", &[Attempt::Queued], "Waiting for a free runner")] }];
+        j.build = Build {
+            platforms: vec![Platform { name: "Linux".into(), state: Part::Queued, note: String::new(), job: None, leg_id: None, run: None, start: None, end: None }],
+            image: Part::NotYet,
+            image_note: String::new(),
+        };
+        let s = standing(&j, 0);
+        assert_eq!(pip(&s, Stage::Checks), Some(Glyph::Queued));
+        assert_eq!(pip(&s, Stage::Build), Some(Glyph::Queued));
+        assert_eq!(s.stand, Stand::Waiting);
+        assert_eq!(s.line, "Queued · ci");
+
+        // Passed checks with queued build -> Waiting, not Building and not Built.
+        j.checks = vec![Check { pipeline: "ci".into(), legs: vec![leg("ui", &[Attempt::Passed], "")] }];
+        let s = standing(&j, 0);
+        assert_eq!(pip(&s, Stage::Build), Some(Glyph::Queued));
+        assert_eq!(s.stand, Stand::Waiting);
+        assert_eq!(s.line, "Build queued · Linux");
+
+        // Running platform beside an already-passed image must still stand as Building, never "Built".
+        j.build = Build {
+            platforms: vec![Platform { name: "Linux".into(), state: Part::Running, note: String::new(), job: Some("j1".into()), leg_id: Some("j1".into()), run: Some("r1".into()), start: Some(1), end: None }],
+            image: Part::Passed,
+            image_note: String::new(),
+        };
+        let s = standing(&j, 0);
+        assert_eq!(pip(&s, Stage::Build), Some(Glyph::Running));
+        assert_eq!(s.stand, Stand::Building);
+        assert_eq!(s.line, "Building Linux");
+    }
+
+    #[test]
+    fn ship_blocked_checks_and_builds_need_you_with_note() {
+        let mut j = landed(agent());
+        j.checks = vec![Check { pipeline: "ci".into(), legs: vec![leg("rust", &[Attempt::Blocked], "No runner matches: os == linux")] }];
+        j.build = Build {
+            platforms: vec![Platform { name: "Linux".into(), state: Part::Blocked, note: "No runner matches: os == linux".into(), job: None, leg_id: None, run: None, start: None, end: None }],
+            image: Part::NotYet,
+            image_note: String::new(),
+        };
+        let s = standing(&j, 0);
+        assert_eq!(pip(&s, Stage::Checks), Some(Glyph::Blocked));
+        assert_eq!(pip(&s, Stage::Build), Some(Glyph::Blocked));
+        assert_eq!(s.stand, Stand::NeedsYou);
+        assert_eq!(s.line, "ci · No runner matches: os == linux");
+
+        // Passed checks with blocked build platform -> NeedsYou naming the platform and note.
+        j.checks = vec![Check { pipeline: "ci".into(), legs: vec![leg("rust", &[Attempt::Passed], "")] }];
+        let s = standing(&j, 0);
+        assert_eq!(pip(&s, Stage::Build), Some(Glyph::Blocked));
+        assert_eq!(s.stand, Stand::NeedsYou);
+        assert_eq!(s.line, "Linux · No runner matches: os == linux");
+
+        // Blocked build image alone without note -> NeedsYou ("Build blocked").
+        j.build = Build { platforms: Vec::new(), image: Part::Blocked, image_note: String::new() };
+        let s = standing(&j, 0);
+        assert_eq!(pip(&s, Stage::Build), Some(Glyph::Blocked));
+        assert_eq!(s.stand, Stand::NeedsYou);
+        assert_eq!(s.line, "Build blocked");
+
+        // Blocked build image with image_note -> surfaces its wait_reason note.
+        j.build = Build { platforms: Vec::new(), image: Part::Blocked, image_note: "No runner matches: os == linux".into() };
+        let s = standing(&j, 0);
+        assert_eq!(pip(&s, Stage::Build), Some(Glyph::Blocked));
+        assert_eq!(s.stand, Stand::NeedsYou);
+        assert_eq!(s.line, "Build blocked · No runner matches: os == linux");
+    }
+
+    #[test]
+    fn ship_all_cancelled_checks_and_builds_are_superseded_not_passed() {
+        let mut j = landed(agent());
+        j.checks = vec![Check { pipeline: "ci".into(), legs: vec![leg("rust", &[Attempt::Cancelled], "")] }];
+        j.build = Build { platforms: Vec::new(), image: Part::NotYet, image_note: String::new() };
+        let s = standing(&j, 0);
+        assert_eq!(pip(&s, Stage::Checks), Some(Glyph::Superseded));
+        assert_eq!(s.line, "Cancelled");
+
+        j.checks = vec![Check { pipeline: "ci".into(), legs: vec![leg("rust", &[Attempt::Passed], "")] }];
+        j.build = Build {
+            platforms: vec![Platform { name: "Linux".into(), state: Part::Superseded, note: String::new(), job: None, leg_id: None, run: None, start: None, end: None }],
+            image: Part::NotYet,
+            image_note: String::new(),
+        };
+        let s = standing(&j, 0);
+        assert_eq!(pip(&s, Stage::Build), Some(Glyph::Superseded));
+        assert_eq!(s.line, "Cancelled");
     }
 }

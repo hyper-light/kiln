@@ -104,7 +104,10 @@ impl Hub {
                 self.mirrors_seen();
                 self.harness.restore_due(self, agent);
             }
-            Piece::Ci => self.ci.send_held(crate::ci::dispatch::Msg::RunnerUp { agent: agent.to_owned(), running: Vec::new() }).await,
+            Piece::Ci => {
+                self.ci.send_held(crate::ci::dispatch::Msg::RunnerUp { agent: agent.to_owned(), running: Vec::new() }).await;
+                crate::ship::pipelines::heard_fleet();
+            }
             Piece::Previews => {
                 let (hub, agent) = (Arc::clone(self), agent.to_owned());
                 crate::rt::spawn(async move { crate::ci::previews::runner_up(&hub, &agent).await });

@@ -38,15 +38,19 @@ function valueOf(l: ShipLane): string {
   return l.note ?? "";
 }
 
-/** The job shown until you pick one, as f-ship picks it: the one under way, else the one that failed, else the last begun. */
+/** The job shown until you pick one, as f-ship picks it: the one under way, else failed or blocked, else the last begun CI lane, else queued, else review. */
 export function pickPart(groups: readonly ShipLaneGroup[]): string | null {
-  const all = groups.flatMap((g) => g.lanes.map((l) => ({ key: `${g.group}|${l.id}`, l })));
+  const all = groups.flatMap((g) => g.lanes.map((l) => ({ key: `${g.group}|${l.id}`, group: g.group, l })));
   const begun = all.filter((x) => x.l.start != null);
+  const begunNonReview = begun.filter((x) => x.group !== "review");
   return (
     begun.find((x) => UNDER_WAY_PART.has(x.l.state))?.key ??
-    begun.find((x) => x.l.state === "failed" || x.l.state === "rolledback")?.key ??
-    begun.slice(-1)[0]?.key ??
+    all.find((x) => x.l.state === "failed" || x.l.state === "rolledback")?.key ??
+    all.find((x) => x.l.state === "blocked")?.key ??
+    begunNonReview.slice(-1)[0]?.key ??
     all.find((x) => x.l.job)?.key ??
+    all.find((x) => x.l.state === "queued")?.key ??
+    begun.slice(-1)[0]?.key ??
     null
   );
 }
@@ -67,21 +71,40 @@ export const stationsOf = (detail: ShipDetail): ShipLaneGroup[] => {
   return [{ ...review, note }, ...shipGroups(detail)];
 };
 
-/** A lane's job, by its id: a Checks leg's `pipeline/name`, a platform's `platform/name`. */
-function jobsByLane(jobs: readonly ShipJob[]): Map<string, ShipJob> {
-  const m = new Map<string, ShipJob>();
+/** A lane's job, matched by `lane.job` / `lane.legId` first, else by its unique lane key (`pipeline/name` or `platform/name`). */
+export function jobsByLane(jobs: readonly ShipJob[]): { byId: Map<string, ShipJob>; byKey: Map<string, ShipJob> } {
+  const byId = new Map<string, ShipJob>();
+  const byKey = new Map<string, ShipJob>();
+  const counts = new Map<string, number>();
+  const setUnique = (base: string, j: ShipJob) => {
+    const n = (counts.get(base) ?? 0) + 1;
+    counts.set(base, n);
+    if (n === 1) {
+      byKey.set(base, j);
+      return;
+    }
+    byKey.set(`${base}#${j.id}`, j);
+    if (!byKey.has(`${base}#${n}`)) byKey.set(`${base}#${n}`, j);
+  };
+  const hasPlatformKind = jobs.some((j) => j.kind === "platform");
   for (const j of jobs) {
-    m.set(`${j.pipeline}/${j.name}`, j);
-    if (!m.has(`platform/${j.name}`)) m.set(`platform/${j.name}`, j);
+    byId.set(j.id, j);
+    setUnique(`${j.pipeline}/${j.name}`, j);
+    if (!hasPlatformKind || j.kind === "platform") byKey.set(`platform/${j.name}`, j);
   }
-  return m;
+  return { byId, byKey };
+}
+
+/** Look up a lane's backing job without losing colliding names. */
+export function jobForLane(byLane: { byId: Map<string, ShipJob>; byKey: Map<string, ShipJob> }, lane: { id: string; job?: string; legId?: string }): ShipJob | undefined {
+  return (lane.job ? byLane.byId.get(lane.job) : undefined) ?? (lane.legId ? byLane.byId.get(lane.legId) : undefined) ?? byLane.byKey.get(lane.id);
 }
 
 /** Which word picks a lane: its job's state, by the lane's glyph. */
-const WORD_OF: Record<string, ShipScope> = { failed: "failed", error: "failed", running: "running", queued: "waiting", waiting: "waiting" };
+const WORD_OF: Record<string, ShipScope> = { failed: "failed", error: "failed", running: "running", queued: "waiting", waiting: "waiting", blocked: "waiting", needs: "waiting" };
 const WORDS: ShipScope[] = ["failed", "running", "waiting", "all"];
 /** A job's word on its line while it has no time to show. */
-const JOB_WORD: Record<string, string> = { queued: "waiting", waiting: "waiting", running: "running" };
+const JOB_WORD: Record<string, string> = { queued: "waiting", waiting: "waiting", blocked: "blocked", needs: "needs you", running: "running" };
 const VERB_WORD: Record<ShipVerb, string> = { retry: "Retry", pause: "Pause", resume: "Resume", cancel: "Cancel" };
 const DONE_WORD: Record<ShipVerb, string> = { retry: "Run again", pause: "Paused", resume: "Resumed", cancel: "Cancelled" };
 
@@ -143,7 +166,7 @@ export function JobsPane({ commit, output }: { commit: ShipCommit; output: (pick
   const [pick, setPick] = React.useState<Pick>({ at: null, sel: [], word: null });
   const [armed, setArmed] = React.useState(false);
   const [said, setSaid] = React.useState<{ text: string; refused: boolean } | null>(null);
-  const lanes = React.useMemo(() => stations.flatMap((g) => g.lanes.map((l) => ({ key: `${g.group}|${l.id}`, g, l, job: byLane.get(l.id) }))), [stations, byLane]);
+  const lanes = React.useMemo(() => stations.flatMap((g) => g.lanes.map((l) => ({ key: `${g.group}|${l.id}`, g, l, job: jobForLane(byLane, l) }))), [stations, byLane]);
   const at = pick.at ?? pickPart(stations);
   const sel = pick.sel.length ? pick.sel : at ? [at] : [];
   const picked = lanes.filter((x) => sel.includes(x.key));
@@ -241,7 +264,7 @@ export function JobsPane({ commit, output }: { commit: ShipCommit; output: (pick
                   const k = `${g.group}|${l.id}`;
                   return (
                     <React.Fragment key={l.id}>
-                      <Line k={k} lane={l} job={byLane.get(l.id)} picked={sel.includes(k)} at={k === at} onLine={onLine} onGlyph={onGlyph} />
+                      <Line k={k} lane={l} job={jobForLane(byLane, l)} picked={sel.includes(k)} at={k === at} onLine={onLine} onGlyph={onGlyph} />
                       {phone && k === at ? (
                         <li className="jp-detail">
                           {strip(false)}
@@ -350,7 +373,7 @@ function pickSay(picked: readonly Picked[], word: ShipScope | null): React.React
 }
 
 /** How one job stands, and what an action would do to it. */
-function standOf(l: ShipLane, j: ShipJob): string {
+export function standOf(l: ShipLane, j: ShipJob): string {
   if (j.paused_at != null) return "paused · Resume lets it go on from where it was";
   switch (l.state) {
     case "running":
@@ -358,9 +381,13 @@ function standOf(l: ShipLane, j: ShipJob): string {
     case "failed":
     case "error":
       return "failed · Retry runs it again, and what needs it";
+    case "blocked":
+      return l.note ? `blocked · ${l.note}` : "blocked · waiting on requirements before it can start";
+    case "needs":
+      return l.note ? `needs you · ${l.note}` : "needs you";
     case "queued":
     case "waiting":
-      return "waiting · Pause holds it before it starts";
+      return l.note ? `waiting · ${l.note}` : "waiting · Pause holds it before it starts";
     default:
       return `${GLYPHS[glyphOf(l.state)].word} · Retry runs it again`;
   }

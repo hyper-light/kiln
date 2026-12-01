@@ -336,6 +336,7 @@ fn spawn_background_refresh() {
 pub fn invalidate() {
     let mut cache = CACHE.lock();
     CACHE_EPOCH.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    *SAID.lock() = None;
     *cache = None;
 }
 

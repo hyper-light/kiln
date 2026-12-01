@@ -15,7 +15,7 @@ use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use http::StatusCode;
-use kiln_ci::pipelines::{self as core, Facts, Kind, Outcome, Row};
+use kiln_ci::pipelines::{self as core, Active, Facts, Kind, Outcome, Row};
 use kiln_ci::wf;
 use serde_json::Value;
 
@@ -42,24 +42,41 @@ struct Held {
     digest: u64,
 }
 
-/// What every repository's rows are gathered against: the server's routing rules, runners and
-/// pools (for `KCI6007`), and whether a connected runner has each microVM executor.
+/// What every repository's rows are gathered against: the server's routing rules, live connected
+/// non-draining eligible runners and compiled pools (W05-R20), Kubernetes availability, and
+/// whether an eligible runner has each microVM executor.
 struct Env {
     rules: Vec<kiln_ci::sched::routing::Rule>,
-    runners: Vec<crate::store::AgentRow>,
-    pools: Vec<kiln_ci::sched::pools::PoolSpec>,
+    views: Vec<kiln_ci::sched::routing::RunnerView>,
+    pools: Vec<kiln_ci::sched::pools::Pool>,
+    k8s_enabled: bool,
+    default_runs_on: Vec<String>,
     firecracker: bool,
     shards: bool,
 }
 
 impl Env {
     async fn read(hub: &Hub) -> Env {
-        let has = |e: &str| hub.agents.load().values().any(|a| a.connected && a.facts.as_deref().is_some_and(|f| kiln_ci::sched::routing::has_executor(f, e)));
+        let live: Vec<Arc<crate::hub::AgentLive>> = {
+            let pod_executors = hub.pod_executors.load();
+            hub.agents
+                .load()
+                .values()
+                .filter(|a| a.connected && !a.draining && !a.ephemeral && !a.outpost && a.slots > 0 && !pod_executors.contains_key(&a.name))
+                .cloned()
+                .collect()
+        };
+        let has = |e: &str| live.iter().any(|a| a.facts.as_deref().is_some_and(|f| kiln_ci::sched::routing::has_executor(f, e)));
         let (firecracker, shards) = (has("firecracker"), has("shards"));
+        let views = live.iter().map(|a| crate::ci::dispatch::runner_view(hub, a)).collect();
+        let (pools, _) = crate::ci::pools::sources(hub).await;
+        let k8s_enabled = hub.k8s.get().and_then(Option::as_ref).is_some();
         Env {
             rules: crate::ci::routing::sources(hub).await.effective(),
-            runners: hub.store.agents().await.unwrap_or_default(),
-            pools: crate::ci::pools::specs(hub).await,
+            views,
+            pools,
+            k8s_enabled,
+            default_runs_on: vec!["k8s".to_owned()],
             firecracker,
             shards,
         }
@@ -77,6 +94,7 @@ struct Model {
     all: AtomicBool,
     listening: AtomicBool,
     settling: AtomicBool,
+    hub: OnceLock<std::sync::Weak<Hub>>,
 }
 
 static MODEL: OnceLock<Arc<Model>> = OnceLock::new();
@@ -92,10 +110,21 @@ pub(crate) fn heard(repo: &str) {
     }
 }
 
+/// Fleet, routing rules, or pools changed: every repository's routability is gathered again.
+pub(crate) fn heard_fleet() {
+    if let Some(m) = MODEL.get() {
+        m.all.store(true, Ordering::Release);
+        if let Some(hub) = m.hub.get().and_then(std::sync::Weak::upgrade) {
+            m.soon(&hub);
+        }
+    }
+}
+
 impl Model {
     /// Hears `hub`'s events for as long as it runs: each run's and job's marks its repository's
     /// rows to be gathered again, soon. Once.
     fn listen(self: &Arc<Self>, hub: &Arc<Hub>) {
+        let _ = self.hub.set(Arc::downgrade(hub));
         if self.listening.swap(true, Ordering::AcqRel) {
             return;
         }
@@ -134,27 +163,42 @@ impl Model {
     /// Whether a frame of the events socket marked a repository's rows to be gathered again.
     fn hear(&self, text: &str, runs: &mut HashMap<String, String>) -> bool {
         // The type comes first: other frames are passed over on their first bytes.
-        if !(text.starts_with(r#"{"type":"run""#) || text.starts_with(r#"{"type":"job""#)) {
+        if !(text.starts_with(r#"{"type":"run""#)
+            || text.starts_with(r#"{"type":"job""#)
+            || text.starts_with(r#"{"type":"agent""#)
+            || text.starts_with(r#"{"type":"runner.offline""#))
+        {
             return false;
         }
         let Ok(v) = serde_json::from_str::<Value>(text) else { return false };
-        let repo = match v.get("type").and_then(Value::as_str) {
+        match v.get("type").and_then(Value::as_str) {
             Some("run") => {
                 let (Some(id), Some(repo)) = (v.pointer("/run/id").and_then(Value::as_str), v.pointer("/run/repo_name").and_then(Value::as_str)) else { return false };
                 if runs.len() > 4096 {
                     runs.clear();
                 }
                 runs.insert(id.to_owned(), repo.to_owned());
-                repo.to_owned()
+                self.mark(repo);
+                true
             }
             Some("job") => match v.pointer("/job/run_id").and_then(Value::as_str).and_then(|id| runs.get(id)) {
-                Some(repo) => repo.clone(),
-                None => return false,
+                Some(repo) => {
+                    self.mark(repo);
+                    true
+                }
+                // A job frame for a run created before this listener started (e.g. across restart):
+                // invalidate all repos rather than silently dropping the transition.
+                None => {
+                    self.all.store(true, Ordering::Release);
+                    true
+                }
             },
-            _ => return false,
-        };
-        self.mark(&repo);
-        true
+            Some("agent" | "runner.offline") => {
+                self.all.store(true, Ordering::Release);
+                true
+            }
+            _ => false,
+        }
     }
 
     /// `repo`'s rows to be gathered again: a new copy only where it isn't marked yet.
@@ -236,8 +280,8 @@ struct Ctx {
     /// Every full version with its commit, newest first (the pane's Versions).
     versions: Vec<(String, String)>,
     changes: Changes,
-    by_path: HashMap<String, (Option<Outcome>, bool)>,
-    released_outcome: (Option<Outcome>, bool),
+    by_path: HashMap<String, (Option<Outcome>, Active)>,
+    released_outcome: (Option<Outcome>, Active),
 }
 
 /// The commit's files, and what its rows are read against.
@@ -266,12 +310,380 @@ async fn context(hub: &Hub, repo: &Repo, branch: &str, sha: &str) -> anyhow::Res
     Ok((commit, Ctx { released, versions, changes, by_path, released_outcome }))
 }
 
+fn yval_scalar(v: &wf::ir::YVal) -> Option<String> {
+    match v {
+        wf::ir::YVal::Str(t) if !t.has_expr() => Some(t.src.trim().to_owned()),
+        wf::ir::YVal::Bool(b) => Some(b.to_string()),
+        wf::ir::YVal::Num(n) => Some(kiln_ci::expr::js_number_to_string(*n)),
+        _ => None,
+    }
+}
+
+/// Resolves a template containing only literal text and `${{ matrix.<axis> }}` references present
+/// in `combo`; returns `None` if any unresolved `${{ ... }}` expression remains.
+fn resolve_matrix_tpl(t: &wf::ir::Tpl, combo: &[(String, String)]) -> Option<String> {
+    if !t.has_expr() {
+        return Some(t.src.trim().to_owned());
+    }
+    let mut out = String::new();
+    let mut rest = t.src.as_str();
+    while let Some((before, after)) = rest.split_once("${{") {
+        out.push_str(before);
+        let (expr, tail) = after.split_once("}}")?;
+        let expr = expr.trim();
+        let key = expr.strip_prefix("matrix.").or_else(|| expr.strip_prefix("MATRIX."))?;
+        let val = combo.iter().find(|(k, _)| k.eq_ignore_ascii_case(key)).map(|(_, v)| v.as_str())?;
+        out.push_str(val);
+        rest = tail;
+    }
+    out.push_str(rest);
+    Some(out.trim().to_owned())
+}
+
+fn nests_containers(steps: &[wf::ir::Step]) -> bool {
+    steps.iter().any(|s| s.run.as_ref().is_some_and(|r| kiln_ci::sched::routing::runs_containers(&r.src)) || nests_containers(&s.parallel))
+}
+
+fn has_docker_step(steps: &[wf::ir::Step]) -> bool {
+    steps.iter().any(|s| s.uses.as_deref().is_some_and(|u| u.starts_with("docker://")) || has_docker_step(&s.parallel))
+}
+
+fn yval_map_entries(v: &wf::ir::YVal, strict_scalars: bool) -> Vec<Vec<(String, String)>> {
+    let wf::ir::YVal::Seq(items) = v else { return Vec::new() };
+    items
+        .iter()
+        .filter_map(|item| {
+            let wf::ir::YVal::Map(pairs) = item else { return None };
+            let mut row = Vec::new();
+            for (k, val) in pairs {
+                match yval_scalar(val) {
+                    Some(s) => row.push((k.clone(), s)),
+                    None if strict_scalars => return None,
+                    None => {}
+                }
+            }
+            (!row.is_empty()).then_some(row)
+        })
+        .collect()
+}
+
+/// Static `(combo, platform_reqs)` combinations for a job's matrix (capped at 64), honoring static
+/// `exclude` and `include` entries.
+fn static_matrix_combos(j: &wf::ir::Job) -> Vec<(Vec<(String, String)>, Vec<String>)> {
+    const CAP: usize = 64;
+    let Some(wf::ir::Matrix::Spec(spec)) = j.strategy.as_ref().and_then(|s| s.matrix.as_ref()) else {
+        return vec![(Vec::new(), Vec::new())];
+    };
+    let mut combos: Vec<(Vec<(String, String)>, Vec<String>)> = if spec.axes.is_empty() && spec.platforms.is_none() {
+        Vec::new()
+    } else {
+        vec![(Vec::new(), Vec::new())]
+    };
+    let mut axis_names: Vec<String> = Vec::new();
+    for (axis, vals) in &spec.axes {
+        axis_names.push(axis.clone());
+        let wf::ir::Axis::Values(items) = vals else { continue };
+        let scalars: Vec<String> = items.iter().filter_map(yval_scalar).collect();
+        if scalars.is_empty() {
+            continue;
+        }
+        let mut next = Vec::new();
+        for (c, reqs) in &combos {
+            for s in &scalars {
+                if next.len() >= CAP {
+                    break;
+                }
+                let mut c2 = c.clone();
+                c2.push((axis.clone(), s.clone()));
+                next.push((c2, reqs.clone()));
+            }
+        }
+        if !next.is_empty() {
+            combos = next;
+        }
+    }
+    let has_platforms = spec.platforms.is_some();
+    if has_platforms {
+        axis_names.push("platform".to_owned());
+    }
+    if let Some(wf::ir::Axis::Values(items)) = &spec.platforms {
+        let plats: Vec<(String, kiln_ci::plan::matrix::Platform)> = items
+            .iter()
+            .filter_map(yval_scalar)
+            .filter_map(|raw| kiln_ci::plan::matrix::Platform::parse(&raw).ok().map(|p| (raw, p)))
+            .collect();
+        if !plats.is_empty() {
+            axis_names.extend(["os".to_owned(), "arch".to_owned()]);
+            let mut next = Vec::new();
+            for (c, reqs) in &combos {
+                for (raw, p) in &plats {
+                    if next.len() >= CAP {
+                        break;
+                    }
+                    let mut c2 = c.clone();
+                    c2.push(("platform".to_owned(), raw.clone()));
+                    c2.push(("os".to_owned(), p.os.clone()));
+                    c2.push(("arch".to_owned(), p.arch.clone()));
+                    let mut r2 = reqs.clone();
+                    r2.push(if spec.emulate.contains(raw) { p.emulated_requirement(raw) } else { p.requirement() });
+                    next.push((c2, r2));
+                }
+            }
+            if !next.is_empty() {
+                combos = next;
+            }
+        }
+    }
+    if let Some(ex) = &spec.exclude {
+        let excludes = yval_map_entries(ex, true);
+        combos.retain(|(c, _)| {
+            !excludes.iter().any(|e| e.iter().all(|(ek, ev)| c.iter().any(|(ck, cv)| ck.eq_ignore_ascii_case(ek) && cv == ev)))
+        });
+    }
+    if let Some(inc) = &spec.include {
+        let includes = yval_map_entries(inc, false);
+        let originals = combos.len();
+        let is_axis = |k: &str| axis_names.iter().any(|a| a.eq_ignore_ascii_case(k));
+        let inject_platform = |row: &mut Vec<(String, String)>, reqs: &mut Vec<String>| {
+            if let Some((_, raw)) = row.iter().find(|(k, _)| k.eq_ignore_ascii_case("platform")).cloned()
+                && let Ok(p) = kiln_ci::plan::matrix::Platform::parse(&raw)
+            {
+                if !row.iter().any(|(k, _)| k.eq_ignore_ascii_case("os")) {
+                    row.push(("os".to_owned(), p.os.clone()));
+                }
+                if !row.iter().any(|(k, _)| k.eq_ignore_ascii_case("arch")) {
+                    row.push(("arch".to_owned(), p.arch.clone()));
+                }
+                let req = if spec.emulate.contains(&raw) { p.emulated_requirement(&raw) } else { p.requirement() };
+                if !reqs.contains(&req) {
+                    reqs.push(req);
+                }
+            }
+        };
+        for entry in includes {
+            let mut fitted = false;
+            for (c, _) in combos.iter_mut().take(originals) {
+                let fits = entry.iter().all(|(k, v)| !is_axis(k) || c.iter().any(|(ck, cv)| ck.eq_ignore_ascii_case(k) && cv == v));
+                if fits {
+                    for (k, v) in entry.iter().filter(|(k, _)| !is_axis(k)) {
+                        match c.iter_mut().find(|(ck, _)| ck.eq_ignore_ascii_case(k)) {
+                            Some(slot) => slot.1.clone_from(v),
+                            None => c.push((k.clone(), v.clone())),
+                        }
+                    }
+                    fitted = true;
+                }
+            }
+            if !fitted && combos.len() < CAP {
+                let mut row = entry;
+                let mut plat_reqs = Vec::new();
+                if has_platforms {
+                    inject_platform(&mut row, &mut plat_reqs);
+                }
+                combos.push((row, plat_reqs));
+            }
+        }
+    }
+    if combos.is_empty() {
+        vec![(Vec::new(), Vec::new())]
+    } else {
+        combos
+    }
+}
+
+fn unroutable_why(req: &kiln_ci::sched::routing::Requirement, views: &[kiln_ci::sched::routing::RunnerView]) -> String {
+    if views.is_empty() {
+        return "No runner connected".to_owned();
+    }
+    let mut best: Option<Vec<String>> = None;
+    for r in views {
+        let failing: Vec<String> = kiln_ci::sched::routing::checks(req, r).into_iter().filter(|c| !c.pass).map(|c| c.requirement).collect();
+        if best.as_ref().is_none_or(|b| failing.len() < b.len()) {
+            best = Some(failing);
+        }
+    }
+    let failing = best.unwrap_or_default();
+    if failing.is_empty() {
+        "No runner matches this job".to_owned()
+    } else {
+        format!("No runner matches: {}", failing.join(", "))
+    }
+}
+
+/// Evaluates live W05-R20 routability of `w` against connected, non-draining runners, routing
+/// rules, and compiled pools in `env`. Returns `(all_jobs_routable, per_job_blocked_reason)`.
+fn workflow_routability(w: &wf::Workflow, path: &str, repo: &str, env: &Env) -> (bool, HashMap<String, String>) {
+    use kiln_ci::sched::routing::{self, LegRoute, Requirement};
+    let dialect = w.dialect.unwrap_or_else(|| {
+        if wf::file_kind(path) == Some(wf::FileKind::GhaWorkflow) {
+            kiln_ci::expr::Dialect::Gha
+        } else {
+            kiln_ci::expr::Dialect::Kiln
+        }
+    });
+    let events: Vec<String> = if w.on.is_empty() { vec![String::new()] } else { w.on.iter().map(|t| t.event.clone()).collect() };
+    let mut all_ok = true;
+    let mut blocked: HashMap<String, String> = HashMap::new();
+    for j in &w.jobs {
+        if j.uses.is_some() {
+            continue;
+        }
+        let uses = j.steps.iter().any(|s| s.uses.as_deref().is_some_and(|u| !u.starts_with("docker://")));
+        let docker_steps = has_docker_step(&j.steps);
+        let docker = j.container.is_some() || !j.services.is_empty() || docker_steps;
+        let caps = u64::from(crate::proto::CAP_CI2)
+            | if uses { u64::from(crate::proto::CAP_ACTIONS) } else { 0 }
+            | if docker { u64::from(crate::proto::CAP_DOCKER) } else { 0 };
+        let nests = nests_containers(&j.steps);
+        let job_name = j.name.as_ref().map_or_else(|| j.id.clone(), |n| n.src.clone());
+        let combos = static_matrix_combos(j);
+        for (combo, plat_reqs) in combos {
+            let (labels, group, dynamic_runs_on) = match &j.runs_on {
+                Some(wf::ir::RunsOn::Labels(ts)) => {
+                    let mut out = Vec::new();
+                    let mut dyn_expr = false;
+                    for t in ts {
+                        match resolve_matrix_tpl(t, &combo) {
+                            Some(s) if !s.is_empty() => out.push(s),
+                            Some(_) => {}
+                            None => dyn_expr = true,
+                        }
+                    }
+                    (out, None, dyn_expr)
+                }
+                Some(wf::ir::RunsOn::Group { group, labels }) => {
+                    let mut dyn_expr = false;
+                    let g = match group {
+                        Some(t) => match resolve_matrix_tpl(t, &combo) {
+                            Some(s) if !s.is_empty() => Some(s),
+                            Some(_) => None,
+                            None => {
+                                dyn_expr = true;
+                                None
+                            }
+                        },
+                        None => None,
+                    };
+                    let mut out = Vec::new();
+                    for t in labels {
+                        match resolve_matrix_tpl(t, &combo) {
+                            Some(s) if !s.is_empty() => out.push(s),
+                            Some(_) => {}
+                            None => dyn_expr = true,
+                        }
+                    }
+                    (out, g, dyn_expr)
+                }
+                None if dialect == kiln_ci::expr::Dialect::Kiln => (env.default_runs_on.clone(), None, false),
+                None => (Vec::new(), None, false),
+            };
+            let mut requires = plat_reqs;
+            for t in &j.kiln.requires {
+                if let Some(s) = resolve_matrix_tpl(t, &combo)
+                    && !s.is_empty()
+                {
+                    requires.push(s);
+                }
+            }
+            // Skip jobs whose `runs-on` depends on a non-matrix runtime expression when they have
+            // no static constraints we can evaluate independently.
+            if dynamic_runs_on && requires.is_empty() {
+                continue;
+            }
+            let mut combo_ok = false;
+            let mut last_why = String::new();
+            for event in &events {
+                if !dynamic_runs_on
+                    && let Some(pool) = env.pools.iter().find(|p| p.serves(&labels))
+                {
+                    if pool.hosted {
+                        if env.k8s_enabled && pool.max > 0 && (!docker_steps || pool.docker) {
+                            combo_ok = true;
+                            break;
+                        }
+                        last_why = if !env.k8s_enabled {
+                            "Kubernetes is not enabled".to_owned()
+                        } else if pool.max == 0 {
+                            format!("Pool {} has max 0", pool.name)
+                        } else {
+                            format!("Pool {} has no Docker sidecar", pool.name)
+                        };
+                        continue;
+                    }
+                    let mut constraints = pool.hosts.clone();
+                    let mut parse_err = None;
+                    for c in &requires {
+                        match routing::Constraint::parse(c) {
+                            Ok(parsed) => constraints.push((c.clone(), parsed)),
+                            Err(e) => {
+                                parse_err = Some(e);
+                                break;
+                            }
+                        }
+                    }
+                    if let Some(e) = parse_err {
+                        last_why = e;
+                        continue;
+                    }
+                    let req = Requirement {
+                        constraints,
+                        caps: caps | pool.caps,
+                        executors: vec![pool.executor.clone()],
+                        image: pool.image.clone(),
+                        pool: Some(pool.name.clone()),
+                        ..Requirement::default()
+                    };
+                    if env.views.iter().any(|r| routing::eligible(&req, r)) {
+                        combo_ok = true;
+                        break;
+                    }
+                    last_why = unroutable_why(&req, &env.views);
+                    continue;
+                }
+                let leg = LegRoute {
+                    job: j.id.clone(),
+                    job_name: job_name.clone(),
+                    workflow: w.name.clone().unwrap_or_default(),
+                    repo: repo.to_owned(),
+                    event: event.clone(),
+                    labels: if dynamic_runs_on { Vec::new() } else { labels.clone() },
+                    group: group.clone(),
+                    requires: requires.clone(),
+                    caps,
+                    nests_containers: nests,
+                    ..LegRoute::default()
+                };
+                match routing::resolve(&leg, &env.rules) {
+                    Ok(req) => {
+                        if env.views.iter().any(|r| routing::eligible(&req, r)) {
+                            combo_ok = true;
+                            break;
+                        }
+                        last_why = unroutable_why(&req, &env.views);
+                    }
+                    Err(why) => {
+                        last_why = why;
+                    }
+                }
+            }
+            if !combo_ok {
+                all_ok = false;
+                if !last_why.is_empty() {
+                    blocked.entry(j.id.clone()).or_insert(last_why);
+                }
+                break;
+            }
+        }
+    }
+    (all_ok, blocked)
+}
+
 /// A workflow's row (W29-R02).
 fn workflow_row(repo: &Repo, l: &crate::ci::load::Loaded, ctx: &Ctx, env: &Env, github_note: &str) -> Row {
     let stem = stem_of(&l.path);
     let kind = l.workflow.as_ref().map_or(Kind::Workflow, Kind::of_workflow);
     let errors = l.diagnostics.iter().filter(|x| x.severity == wf::Severity::Error).count();
-    let routable = l.workflow.as_ref().filter(|_| l.runs || kind == Kind::Reusable).map(|w| crate::ci::workflows::unknown_in(w, &repo.name, &env.rules, &env.runners, &env.pools).is_empty());
+    let routable = l.workflow.as_ref().filter(|_| l.runs || kind == Kind::Reusable).map(|w| workflow_routability(w, &l.path, &repo.name, env).0);
     let seen = ctx.by_path.get(&l.path).or_else(|| ctx.by_path.get(&format!("v1:{stem}"))).copied().unwrap_or_default();
     let facts = Facts {
         kind,
@@ -281,7 +693,7 @@ fn workflow_row(repo: &Repo, l: &crate::ci::load::Loaded, ctx: &Ctx, env: &Env, 
         errors: u32::try_from(errors).unwrap_or(u32::MAX),
         routable,
         latest: if kind == Kind::Reusable { ctx.released_outcome.0 } else { seen.0 },
-        running: if kind == Kind::Reusable { ctx.released_outcome.1 } else { seen.1 },
+        active: if kind == Kind::Reusable { ctx.released_outcome.1 } else { seen.1 },
         released: (kind == Kind::Reusable || l.workflow.as_ref().is_some_and(|w| release_trigger(w, ctx.released.as_deref()))).then(|| ctx.released.clone()).flatten(),
         ..Facts::default()
     };
@@ -300,9 +712,14 @@ fn workflow_row(repo: &Repo, l: &crate::ci::load::Loaded, ctx: &Ctx, env: &Env, 
 }
 
 /// W29-R02, pl-1: a workflow that runs on the newest release's tag shows that tag in its chip.
+/// Checks ALL `push` triggers (kiln's `tag:` lowers to a second `push` trigger with `tags:`).
 fn release_trigger(w: &wf::Workflow, tag: Option<&str>) -> bool {
     let Some(tag) = tag else { return false };
-    w.trigger("push").and_then(|t| t.tags.as_ref()).and_then(|tags| kiln_ci::trigger::pattern::Patterns::new(tags).ok()).is_some_and(|tags| tags.matches(tag))
+    w.on.iter()
+        .filter(|t| t.event == "push")
+        .filter_map(|t| t.tags.as_ref())
+        .filter_map(|tags| kiln_ci::trigger::pattern::Patterns::new(tags).ok())
+        .any(|tags| tags.matches(tag))
 }
 
 /// An action's row (W29-R02), from its `action.yml` as parsed.
@@ -323,7 +740,7 @@ fn action_row(path: &str, action: Option<&wf::Action>, diags: &[wf::Diag], ctx: 
         errors: u32::try_from(errors).unwrap_or(u32::MAX),
         routable,
         latest: ctx.released_outcome.0,
-        running: ctx.released_outcome.1,
+        active: ctx.released_outcome.1,
         released: ctx.released.clone(),
         ..Facts::default()
     };
@@ -390,29 +807,37 @@ async fn draft_row(hub: &Hub, repo: &Repo, d: &crate::ci::pipeline_drafts::Draft
             Row::new(Facts { kind, name: stem_of(&d.path), path: d.path.clone(), runs: true, ..Facts::default() }, None, String::new(), None, None)
         }
     };
-    let (latest, running) = draft_runs(hub, &d.id).await.unwrap_or_default();
+    let (latest, active) = draft_runs(hub, &d.id).await.unwrap_or_default();
     row.facts.latest = latest;
-    row.facts.running = running;
+    row.facts.active = active;
     row.who = Some(d.author.strip_prefix("user:").unwrap_or(&d.author).to_owned());
     row.when = Some(d.updated_at);
     row.commit = read.as_ref().map(|(head, ..)| head.clone());
     (row.drafted(mark), read)
 }
 
-/// The newest outcome of a draft's runs by its author's hand, and whether one is under way.
-async fn draft_runs(hub: &Hub, draft: &str) -> anyhow::Result<(Option<Outcome>, bool)> {
+/// The newest outcome of a draft's runs by its author's hand, and the active state of any unfinished one.
+async fn draft_runs(hub: &Hub, draft: &str) -> anyhow::Result<(Option<Outcome>, Active)> {
     let draft = draft.to_owned();
-    let statuses: Vec<String> = hub
+    let runs: Vec<(String, String, Active)> = hub
         .store
         .call(move |c| {
-            let mut st = c.prepare("SELECT status FROM runs WHERE draft = ?1 ORDER BY created_at DESC LIMIT 20")?;
-            let out = st.query_map([&draft], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
-            Ok(out)
+            let mut st = c.prepare("SELECT id, status FROM runs WHERE draft = ?1 ORDER BY created_at DESC LIMIT 20")?;
+            let raw: Vec<(String, String)> = st.query_map([&draft], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
+            let active_ids: Vec<String> = raw.iter().filter(|(_, s)| is_active_status(s)).map(|(id, _)| id.clone()).collect();
+            let legs = batch_run_legs(c, &active_ids)?;
+            Ok(raw
+                .into_iter()
+                .map(|(id, status)| {
+                    let act = active_of_legs(&status, legs.get(&id).map(Vec::as_slice).unwrap_or(&[]));
+                    (id, status, act)
+                })
+                .collect())
         })
         .await?;
-    let mut seen = (None, false);
-    for s in &statuses {
-        fold(&mut seen, s);
+    let mut seen = (None, Active::None);
+    for (_, s, act) in &runs {
+        fold(&mut seen, s, *act);
     }
     Ok(seen)
 }
@@ -423,28 +848,44 @@ async fn runs_list(hub: &Hub, repo: &Repo, branch: &str, path: &str) -> anyhow::
     hub.store
         .call(move |c| {
             // Each with its commit, when it was made, and the jobs that failed in it (pl-2's `9e1b2c0 · rust failed`).
+            // On v2 runs, `r.workflow_id` stores the workflow path directly (no `ci_workflows` row with id == path).
             let mut st = c.prepare(
-                "SELECT r.number, r.event, r.status, r.sha, r.created_at,
-                        (SELECT group_concat(j.key, ', ') FROM jobs j WHERE j.run_id = r.id AND j.status = 'failed'),
+                "SELECT r.id, r.number, r.event, r.status, r.sha, r.created_at,
+                        (SELECT group_concat(j.key, ', ') FROM jobs j WHERE j.run_id = r.id AND (j.job_id IS NULL OR j.run_attempt = r.attempt) AND j.status IN ('failed', 'timed_out')),
                         (SELECT e.payload FROM ci_events e WHERE e.run_id = r.id), r.error
                  FROM runs r LEFT JOIN ci_workflows w ON w.id = r.workflow_id
-                 WHERE r.repo_id = ?1 AND r.branch = ?2 AND (w.path = ?3 OR (r.workflow_id IS NULL AND r.pipeline = ?4))
+                 WHERE r.repo_id = ?1 AND r.branch = ?2 AND r.draft IS NULL
+                   AND (w.path = ?3 OR r.workflow_id = ?3 OR (COALESCE(NULLIF(r.workflow_id, ''), '') = '' AND r.pipeline = ?4))
                  ORDER BY r.created_at DESC LIMIT 10",
             )?;
-            let mut out = Vec::new();
-            let rows = st.query_map(rusqlite::params![id, branch, path, stem], |r| {
-                Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?, r.get::<_, i64>(4)?, r.get::<_, Option<String>>(5)?, r.get::<_, Option<String>>(6)?, r.get::<_, Option<String>>(7)?))
-            })?;
-            for row in rows {
-                let (number, event, status, sha, at, failed, payload, error) = row?;
-                let mut seen = (None, false);
-                fold(&mut seen, &status);
+            let raw: Vec<(String, i64, String, String, String, i64, Option<String>, Option<String>, Option<String>)> = st
+                .query_map(rusqlite::params![id, branch, path, stem], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, i64>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, String>(4)?,
+                        r.get::<_, i64>(5)?,
+                        r.get::<_, Option<String>>(6)?,
+                        r.get::<_, Option<String>>(7)?,
+                        r.get::<_, Option<String>>(8)?,
+                    ))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            let active_ids: Vec<String> = raw.iter().filter(|(_, _, _, s, ..)| is_active_status(s)).map(|(rid, ..)| rid.clone()).collect();
+            let legs = batch_run_legs(c, &active_ids)?;
+            let mut out = Vec::with_capacity(raw.len());
+            for (rid, number, event, status, sha, at, failed, payload, error) in raw {
+                let act = active_of_legs(&status, legs.get(&rid).map(Vec::as_slice).unwrap_or(&[]));
+                let mut seen = (None, Active::None);
+                fold(&mut seen, &status, act);
                 let failed = failed.map(|f| f.split(", ").map(str::to_owned).collect()).unwrap_or_default();
                 let payload = payload.and_then(|p| serde_json::from_str(&p).ok()).unwrap_or_default();
                 let subject = core::run_subject(&event, &payload);
                 // W29-R23–R26: refused before any job, by the code its startup error opens with.
                 let refused = error.as_deref().and_then(core::refusal_code);
-                out.push(core::RunSeen { number, event, outcome: seen.0, running: seen.1, sha, at, failed, subject, refused });
+                out.push(core::RunSeen { number, event, outcome: seen.0, active: seen.1, sha, at, failed, subject, refused });
             }
             Ok(out)
         })
@@ -453,7 +894,8 @@ async fn runs_list(hub: &Hub, repo: &Repo, branch: &str, path: &str) -> anyhow::
 
 /// What kiln has seen of workflow `path` beyond its text, for its lines' words as the approved
 /// stills have them (W29-R04, pl-2):
-/// - each job's time in the workflow's last finished run on `branch`;
+/// - each job's time and outcome in the workflow's last finished run on `branch`;
+/// - each job's live active state and wait reason in the workflow's newest unfinished run on `branch`;
 /// - each use of a repository kiln hosts against its newest release (`v2.4.0 is out`, `newest`);
 /// - where each secret and variable it may read is set;
 /// - and now, for the runs' ages.
@@ -461,36 +903,83 @@ async fn seen_of(hub: &Hub, repo: &Repo, branch: &str, path: &str, w: &wf::Workf
     let mut seen = core::Seen { now: crate::util::now_unix(), ..core::Seen::default() };
     let (id, b, p, stem) = (repo.id.clone(), branch.to_owned(), path.to_owned(), stem_of(path));
     // Each job's time and outcome in that run, and its commit (the strip's `its last run passed
-    // in 18m 40s on a3f2c1d`).
+    // in 18m 40s on a3f2c1d`), plus any active run's per-job state and wait_reason.
     let last = hub
         .store
         .call(move |c| {
-            let mut st = c.prepare(
-                "SELECT j.key, j.started_at, j.finished_at, j.status, r.sha FROM jobs j JOIN runs r ON r.id = j.run_id WHERE j.run_id = (
-                   SELECT r.id FROM runs r LEFT JOIN ci_workflows w ON w.id = r.workflow_id
-                   WHERE r.repo_id = ?1 AND r.branch = ?2 AND (w.path = ?3 OR (r.workflow_id IS NULL AND r.pipeline = ?4)) AND r.finished_at IS NOT NULL
-                   ORDER BY r.created_at DESC LIMIT 1)",
-            )?;
-            let rows = st.query_map(rusqlite::params![id, b, p, stem], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, Option<i64>>(1)?, r.get::<_, Option<i64>>(2)?, r.get::<_, String>(3)?, r.get::<_, String>(4)?))
-            })?;
-            let (mut secs, mut outcomes, mut sha) = (HashMap::new(), HashMap::new(), None);
-            for row in rows {
-                let (k, started, finished, status, at) = row?;
-                if let (Some(s), Some(f)) = (started, finished) {
-                    secs.insert(k.clone(), f - s);
+            let newest_fin: Option<(String, i64, String)> = c
+                .query_row(
+                    "SELECT r.id, r.created_at, r.sha FROM runs r LEFT JOIN ci_workflows w ON w.id = r.workflow_id
+                     WHERE r.repo_id = ?1 AND r.branch = ?2 AND r.draft IS NULL
+                       AND (w.path = ?3 OR r.workflow_id = ?3 OR (COALESCE(NULLIF(r.workflow_id, ''), '') = '' AND r.pipeline = ?4))
+                       AND r.finished_at IS NOT NULL
+                     ORDER BY r.created_at DESC, r.id DESC LIMIT 1",
+                    rusqlite::params![id, b, p, stem],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .ok();
+            let (mut secs, mut outcomes, mut sha): (HashMap<String, i64>, HashMap<String, Outcome>, Option<String>) = (HashMap::new(), HashMap::new(), None);
+            if let Some((fin_id, _, fin_sha)) = &newest_fin {
+                let mut st = c.prepare(
+                    "SELECT COALESCE(NULLIF(j.job_id, ''), j.key), j.started_at, j.finished_at, j.status
+                     FROM jobs j JOIN runs r ON r.id = j.run_id
+                     WHERE (j.job_id IS NULL OR j.run_attempt = r.attempt)
+                       AND j.run_id = ?1",
+                )?;
+                let rows = st.query_map(rusqlite::params![fin_id], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, Option<i64>>(1)?, r.get::<_, Option<i64>>(2)?, r.get::<_, String>(3)?))
+                })?;
+                for row in rows {
+                    let (k, started, finished, status) = row?;
+                    if let (Some(s), Some(f)) = (started, finished) {
+                        let dur = f - s;
+                        secs.entry(k.clone()).and_modify(|cur| *cur = (*cur).max(dur)).or_insert(dur);
+                    }
+                    let mut o = (None, Active::None);
+                    fold(&mut o, &status, Active::None);
+                    if let Some(next) = o.0 {
+                        outcomes.entry(k).and_modify(|cur| *cur = merge_outcome(*cur, next)).or_insert(next);
+                    }
+                    sha = Some(fin_sha.clone());
                 }
-                let mut o = (None, false);
-                fold(&mut o, &status);
-                if let Some(o) = o.0 {
-                    outcomes.insert(k, o);
-                }
-                sha = Some(at);
             }
-            Ok((secs, outcomes, sha))
+            // Fetch the newest active (unfinished) run ONLY when it is at least as new as the
+            // newest finished run (matching `runs_of`'s newest-first fold).
+            let fin_at: Option<i64> = newest_fin.as_ref().map(|(_, at, _)| *at);
+            let fin_id_bound: Option<&str> = newest_fin.as_ref().map(|(rid, ..)| rid.as_str());
+            let mut st_act = c.prepare(
+                "SELECT COALESCE(NULLIF(j.job_id, ''), j.key), j.status, j.wait_reason
+                 FROM jobs j JOIN runs r ON r.id = j.run_id
+                 WHERE (j.job_id IS NULL OR j.run_attempt = r.attempt)
+                   AND j.run_id = (
+                     SELECT r.id FROM runs r LEFT JOIN ci_workflows w ON w.id = r.workflow_id
+                     WHERE r.repo_id = ?1 AND r.branch = ?2 AND r.draft IS NULL
+                       AND (w.path = ?3 OR r.workflow_id = ?3 OR (COALESCE(NULLIF(r.workflow_id, ''), '') = '' AND r.pipeline = ?4))
+                       AND r.finished_at IS NULL AND r.status IN ('pending', 'queued', 'running')
+                       AND (?5 IS NULL OR r.created_at > ?5 OR (r.created_at = ?5 AND r.id > ?6))
+                     ORDER BY r.created_at DESC, r.id DESC LIMIT 1)",
+            )?;
+            let act_rows = st_act.query_map(rusqlite::params![id, b, p, stem, fin_at, fin_id_bound], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, Option<String>>(2)?))
+            })?;
+            let (mut job_active, mut job_blocked): (HashMap<String, Active>, HashMap<String, String>) = (HashMap::new(), HashMap::new());
+            for row in act_rows {
+                let (k, status, wait_reason) = row?;
+                let act = leg_active(&status, wait_reason.as_deref());
+                if act.is_active() {
+                    job_active.entry(k.clone()).and_modify(|cur| *cur = cur.merge(act)).or_insert(act);
+                }
+                if act == Active::Blocked {
+                    let (_, note) = super::wait_reason_info(wait_reason.as_deref());
+                    if !note.is_empty() {
+                        job_blocked.entry(k).or_insert(note);
+                    }
+                }
+            }
+            Ok((secs, outcomes, sha, job_active, job_blocked))
         })
         .await;
-    (seen.job_secs, seen.job_outcome, seen.last_sha) = last.unwrap_or_default();
+    (seen.job_secs, seen.job_outcome, seen.last_sha, seen.job_active, seen.job_blocked) = last.unwrap_or_default();
     // Each use of a repository kiln hosts, by the full version it names, against that
     // repository's newest release.
     let hosted = hub.store.repos().await.unwrap_or_default();
@@ -610,6 +1099,14 @@ pub async fn get(hub: &Arc<Hub>, owner: &str, name: &str, q: &HashMap<String, St
             let (groups, narrow) = match l.workflow.as_ref() {
                 Some(w) => {
                     let mut seen = seen_of(hub, &repo, &branch, path, w).await;
+                    if l.runs || row.facts.kind == Kind::Reusable {
+                        let (_, blocked) = workflow_routability(w, path, &repo.name, &env);
+                        for (job_id, why) in blocked {
+                            if seen.job_active.get(&job_id) != Some(&Active::Running) {
+                                seen.job_blocked.entry(job_id).or_insert(why);
+                            }
+                        }
+                    }
                     seen.newest.clone_from(&newest);
                     seen.lock = Some(crate::ci::locks::pane_facts(hub, &repo, &sha, path, w).await);
                     // R04's pick words: its last run's failed jobs, and what its open drafts change (pl-2).
@@ -646,9 +1143,9 @@ pub async fn get(hub: &Arc<Hub>, owner: &str, name: &str, q: &HashMap<String, St
     // head (pl-5's Changes).
     let lines = match (&since, &changes) {
         (Some(_), Some(changes)) => {
-            let (outcome, running, jobs) = checks_on(hub, &repo, &sha).await;
+            let (outcome, active, jobs) = checks_on(hub, &repo, &sha).await;
             let mut lines = core::change_lines(changes, None);
-            lines.push(core::checks_line(&repo.name, &sha, outcome, running, jobs));
+            lines.push(core::checks_line(&repo.name, &sha, outcome, active, jobs));
             Some(lines)
         }
         _ => None,
@@ -676,22 +1173,30 @@ async fn draft_workflows(hub: &Hub, repo: &Repo, path: &str) -> Vec<wf::Workflow
     out
 }
 
-/// A repository's own checks on `sha`: its runs' outcome as one, whether one's under way, and how
+/// A repository's own checks on `sha`: its runs' outcome as one, their merged active state, and how
 /// many jobs they have.
-async fn checks_on(hub: &Hub, repo: &Repo, sha: &str) -> (Option<Outcome>, bool, usize) {
+async fn checks_on(hub: &Hub, repo: &Repo, sha: &str) -> (Option<Outcome>, Active, usize) {
     let (id, sha) = (repo.id.clone(), sha.to_owned());
     let runs = hub
         .store
         .call(move |c| {
-            let mut st = c.prepare("SELECT r.status, (SELECT count(DISTINCT COALESCE(j.job_id, j.key)) FROM jobs j WHERE j.run_id = r.id) FROM runs r WHERE r.repo_id = ?1 AND r.sha = ?2 AND r.draft IS NULL")?;
-            let out = st.query_map(rusqlite::params![id, sha], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
-            Ok(out)
+            let mut st = c.prepare("SELECT r.id, r.status, (SELECT count(DISTINCT COALESCE(j.job_id, j.key)) FROM jobs j WHERE j.run_id = r.id AND (j.job_id IS NULL OR j.run_attempt = r.attempt)) FROM runs r WHERE r.repo_id = ?1 AND r.sha = ?2 AND r.draft IS NULL")?;
+            let raw: Vec<(String, String, i64)> = st.query_map(rusqlite::params![id, sha], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
+            let active_ids: Vec<String> = raw.iter().filter(|(_, s, _)| is_active_status(s)).map(|(rid, ..)| rid.clone()).collect();
+            let legs = batch_run_legs(c, &active_ids)?;
+            Ok(raw
+                .into_iter()
+                .map(|(rid, status, count)| {
+                    let act = active_of_legs(&status, legs.get(&rid).map(Vec::as_slice).unwrap_or(&[]));
+                    (status, act, count)
+                })
+                .collect::<Vec<_>>())
         })
         .await
         .unwrap_or_default();
-    let statuses: Vec<String> = runs.iter().map(|(s, _)| s.clone()).collect();
-    let (outcome, running) = together(&statuses);
-    (outcome, running, runs.iter().map(|(_, n)| usize::try_from(*n).unwrap_or(0)).sum())
+    let pairs: Vec<(String, Active)> = runs.iter().map(|(s, a, _)| (s.clone(), *a)).collect();
+    let (outcome, active) = together(&pairs);
+    (outcome, active, runs.iter().map(|(_, _, n)| usize::try_from(*n).unwrap_or(0)).sum())
 }
 
 /// When each of `repo`'s tags was made (an annotated tag's own date, else its commit's), by name:
@@ -821,6 +1326,14 @@ async fn draft_pane(hub: &Hub, repo: &Repo, id: &str, path: &str, viewer: core::
         Some(l) => match l.workflow.as_ref() {
             Some(w) => {
                 let mut seen = seen_of(hub, repo, &branch, path, w).await;
+                if l.runs || row.facts.kind == Kind::Reusable {
+                    let (_, blocked) = workflow_routability(w, path, &repo.name, &env);
+                    for (job_id, why) in blocked {
+                        if seen.job_active.get(&job_id) != Some(&Active::Running) {
+                            seen.job_blocked.entry(job_id).or_insert(why);
+                        }
+                    }
+                }
                 seen.lock = Some(crate::ci::locks::pane_facts(hub, repo, &head, path, w).await);
                 core::workflow_groups(w, &text, &runs_list(hub, repo, &branch, path).await.map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")))?, true, "", Some(&sharing), &seen)
             }
@@ -841,8 +1354,8 @@ async fn draft_pane(hub: &Hub, repo: &Repo, id: &str, path: &str, viewer: core::
         core::mark_moved(&mut groups, &moved, d.name.as_deref());
         let mut l = core::change_lines(&changes, Some(own));
         l.extend(core::access_line(&changes));
-        if let Some((jobs, outcome, running, secs)) = draft_run(hub, &d.id).await {
-            l.push(core::draft_run_line(d.name.as_deref(), &jobs, outcome, running, secs));
+        if let Some((jobs, outcome, active, secs)) = draft_run(hub, &d.id).await {
+            l.push(core::draft_run_line(d.name.as_deref(), &jobs, outcome, active, secs));
         }
         l.extend(core::upstream_lines(&upstream));
         lines = Some(l);
@@ -883,24 +1396,26 @@ async fn draft_pane(hub: &Hub, repo: &Repo, id: &str, path: &str, viewer: core::
 }
 
 /// A draft's newest run: each job's key and status (a job's legs as one: failed, else under way,
-/// else waiting, else as it ended), its outcome, whether it's under way, and how long it's taken
-/// so far. None before it has one.
-async fn draft_run(hub: &Hub, draft: &str) -> Option<(Vec<(String, String)>, Option<Outcome>, bool, i64)> {
+/// else blocked, else waiting, else as it ended), its outcome, its active state, and how long it's
+/// taken so far. None before it has one.
+async fn draft_run(hub: &Hub, draft: &str) -> Option<(Vec<(String, String)>, Option<Outcome>, Active, i64)> {
     let draft = draft.to_owned();
     let run = hub
         .store
         .call(move |c| {
             use rusqlite::OptionalExtension as _;
-            let Some((id, status, started, finished)) = c
-                .query_row("SELECT id, status, COALESCE(started_at, created_at), finished_at FROM runs WHERE draft = ?1 ORDER BY created_at DESC LIMIT 1", [&draft], |r| {
-                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?, r.get::<_, Option<i64>>(3)?))
+            let Some((id, status, started, finished, attempt)) = c
+                .query_row("SELECT id, status, COALESCE(started_at, created_at), finished_at, attempt FROM runs WHERE draft = ?1 ORDER BY created_at DESC LIMIT 1", [&draft], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?, r.get::<_, Option<i64>>(3)?, r.get::<_, i64>(4)?))
                 })
                 .optional()?
             else {
                 return Ok(None);
             };
-            let mut st = c.prepare("SELECT key, status FROM jobs WHERE run_id = ?1 ORDER BY rowid")?;
-            let legs = st.query_map([&id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
+            let mut st = c.prepare("SELECT key, status, wait_reason FROM jobs WHERE run_id = ?1 AND (job_id IS NULL OR run_attempt = ?2) ORDER BY rowid")?;
+            let legs = st
+                .query_map(rusqlite::params![id, attempt], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, Option<String>>(2)?)))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
             Ok(Some((status, started, finished, legs)))
         })
         .await
@@ -909,19 +1424,24 @@ async fn draft_run(hub: &Hub, draft: &str) -> Option<(Vec<(String, String)>, Opt
     let rank = |s: &str| match s {
         "failed" | "timed_out" => 0,
         "running" => 1,
-        "queued" | "pending" => 2,
-        _ => 3,
+        "blocked" => 2,
+        "queued" | "pending" | "waiting" => 3,
+        _ => 4,
     };
     let mut jobs: Vec<(String, String)> = Vec::new();
-    for (key, s) in legs {
+    let mut leg_pairs: Vec<(String, Option<String>)> = Vec::with_capacity(legs.len());
+    for (key, s, wait_reason) in legs {
+        let shown = if leg_active(&s, wait_reason.as_deref()) == Active::Blocked { "blocked".to_owned() } else { s.clone() };
+        leg_pairs.push((s, wait_reason));
         match jobs.iter_mut().find(|(k, _)| *k == key) {
-            Some(had) if rank(&s) < rank(&had.1) => had.1 = s,
+            Some(had) if rank(&shown) < rank(&had.1) => had.1 = shown,
             Some(_) => {}
-            None => jobs.push((key, s)),
+            None => jobs.push((key, shown)),
         }
     }
-    let mut seen = (None, false);
-    fold(&mut seen, &status);
+    let act = active_of_legs(&status, &leg_pairs);
+    let mut seen = (None, Active::None);
+    fold(&mut seen, &status, act);
     Some((jobs, seen.0, seen.1, finished.unwrap_or_else(crate::util::now_unix) - started))
 }
 
@@ -993,42 +1513,122 @@ fn changes_of(log: &str) -> Changes {
     out
 }
 
-/// The newest finished outcome, and whether one is under way, of each workflow on `branch` (v2
-/// runs by their workflow's path, v1 runs as `v1:<pipeline>`); and of the runs at `released`'s
-/// commit, all together: an action's or a reusable workflow's newest tag's own checks.
-async fn runs_of(hub: &Hub, repo: &Repo, branch: &str, released: Option<&str>) -> anyhow::Result<(HashMap<String, (Option<Outcome>, bool)>, (Option<Outcome>, bool))> {
+fn merge_outcome(cur: Outcome, next: Outcome) -> Outcome {
+    match (cur, next) {
+        (Outcome::Failed, _) | (_, Outcome::Failed) => Outcome::Failed,
+        (Outcome::Passed, _) | (_, Outcome::Passed) => Outcome::Passed,
+        (Outcome::Cancelled, Outcome::Cancelled) => Outcome::Cancelled,
+    }
+}
+
+fn is_active_status(status: &str) -> bool {
+    matches!(status, "pending" | "queued" | "running")
+}
+
+fn leg_active(status: &str, wait_reason: Option<&str>) -> Active {
+    match status {
+        "running" | "in_progress" => Active::Running,
+        "blocked" => Active::Blocked,
+        "queued" | "waiting" | "pending" => {
+            if super::wait_reason_info(wait_reason).0 {
+                Active::Blocked
+            } else {
+                Active::Queued
+            }
+        }
+        _ => Active::None,
+    }
+}
+
+fn active_of_legs(run_status: &str, legs: &[(String, Option<String>)]) -> Active {
+    if !is_active_status(run_status) {
+        return Active::None;
+    }
+    let mut act = Active::None;
+    for (status, wait_reason) in legs {
+        act = act.merge(leg_active(status, wait_reason.as_deref()));
+    }
+    if act.is_active() {
+        act
+    } else if run_status == "running" {
+        Active::Running
+    } else {
+        Active::Queued
+    }
+}
+
+fn batch_run_legs(c: &rusqlite::Connection, active_ids: &[String]) -> rusqlite::Result<HashMap<String, Vec<(String, Option<String>)>>> {
+    if active_ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let json = serde_json::to_string(active_ids).unwrap_or_else(|_| "[]".to_owned());
+    let mut st = c.prepare_cached(
+        "SELECT j.run_id, j.status, j.wait_reason
+         FROM jobs j JOIN runs r ON r.id = j.run_id
+         WHERE j.run_id IN (SELECT value FROM json_each(?1))
+           AND (j.job_id IS NULL OR j.run_attempt = r.attempt)",
+    )?;
+    let mut out: HashMap<String, Vec<(String, Option<String>)>> = HashMap::new();
+    for row in st.query_map([json], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, Option<String>>(2)?)))? {
+        let (run_id, status, wait_reason) = row?;
+        out.entry(run_id).or_default().push((status, wait_reason));
+    }
+    Ok(out)
+}
+
+/// The newest finished outcome, and the active state of any unfinished run, of each workflow on
+/// `branch` (v2 runs by their workflow's path, v1 runs as `v1:<pipeline>`); and of the runs at
+/// `released`'s commit, all together: an action's or a reusable workflow's newest tag's own checks.
+async fn runs_of(hub: &Hub, repo: &Repo, branch: &str, released: Option<&str>) -> anyhow::Result<(HashMap<String, (Option<Outcome>, Active)>, (Option<Outcome>, Active))> {
     let (id, branch, released) = (repo.id.clone(), branch.to_owned(), released.map(str::to_owned));
     hub.store
         .call(move |c| {
+            // On v2 runs, `r.workflow_id` holds the workflow path string directly; fall back to
+            // `v1:<pipeline>` ONLY when `r.workflow_id` is NULL or empty.
             let mut st = c.prepare(
-                "SELECT r.pipeline, COALESCE(w.path, ''), r.status FROM runs r LEFT JOIN ci_workflows w ON w.id = r.workflow_id
-                 WHERE r.repo_id = ?1 AND r.branch = ?2 AND r.draft IS NULL ORDER BY r.created_at DESC LIMIT ?3",
+                "SELECT r.id, r.pipeline, COALESCE(NULLIF(w.path, ''), NULLIF(r.workflow_id, ''), ''), r.status
+                 FROM runs r LEFT JOIN ci_workflows w ON w.id = r.workflow_id
+                 WHERE r.repo_id = ?1 AND r.branch = ?2 AND r.draft IS NULL ORDER BY r.created_at DESC, r.id DESC LIMIT ?3",
             )?;
-            let mut by: HashMap<String, (Option<Outcome>, bool)> = HashMap::new();
-            let rows = st.query_map(rusqlite::params![id, branch, RUNS_LOOK], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)))?;
-            for row in rows {
-                let (pipeline, path, status) = row?;
-                let key = if path.is_empty() { format!("v1:{pipeline}") } else { path };
-                let seen = by.entry(key).or_insert((None, false));
-                fold(seen, &status);
-            }
-            let mut tag = (None, false);
+            let raw: Vec<(String, String, String, String)> = st
+                .query_map(rusqlite::params![id, branch, RUNS_LOOK], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?)))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            let mut active_ids: Vec<String> = raw.iter().filter(|(_, _, _, s)| is_active_status(s)).map(|(rid, ..)| rid.clone()).collect();
+            let mut tag_raw: Vec<(String, String)> = Vec::new();
             if let Some(sha) = released {
-                let mut st = c.prepare("SELECT status FROM runs WHERE repo_id = ?1 AND sha = ?2 ORDER BY created_at DESC LIMIT 100")?;
-                let mut all: Vec<String> = Vec::new();
-                for s in st.query_map(rusqlite::params![id, sha], |r| r.get::<_, String>(0))? {
-                    all.push(s?);
+                let mut st = c.prepare("SELECT id, status FROM runs WHERE repo_id = ?1 AND sha = ?2 AND draft IS NULL ORDER BY created_at DESC LIMIT 100")?;
+                for row in st.query_map(rusqlite::params![id, sha], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
+                    let (rid, status) = row?;
+                    if is_active_status(&status) && !active_ids.contains(&rid) {
+                        active_ids.push(rid.clone());
+                    }
+                    tag_raw.push((rid, status));
                 }
-                tag = together(&all);
             }
+            let legs = batch_run_legs(c, &active_ids)?;
+            let mut by: HashMap<String, (Option<Outcome>, Active)> = HashMap::new();
+            for (rid, pipeline, path, status) in raw {
+                let key = if path.is_empty() { format!("v1:{pipeline}") } else { path };
+                let act = active_of_legs(&status, legs.get(&rid).map(Vec::as_slice).unwrap_or(&[]));
+                let seen = by.entry(key).or_insert((None, Active::None));
+                fold(seen, &status, act);
+            }
+            let tag_pairs: Vec<(String, Active)> = tag_raw
+                .into_iter()
+                .map(|(rid, status)| {
+                    let act = active_of_legs(&status, legs.get(&rid).map(Vec::as_slice).unwrap_or(&[]));
+                    (status, act)
+                })
+                .collect();
+            let tag = together(&tag_pairs);
             Ok((by, tag))
         })
         .await
 }
 
-/// A workflow's newest runs, newest first, folded into its newest finished outcome and whether a
-/// newer one is under way.
-fn fold(seen: &mut (Option<Outcome>, bool), status: &str) {
+/// A workflow's newest runs, newest first, folded into its newest finished outcome and the active
+/// state of any newer unfinished run.
+fn fold(seen: &mut (Option<Outcome>, Active), status: &str, active: Active) {
     if seen.0.is_some() {
         return;
     }
@@ -1036,26 +1636,36 @@ fn fold(seen: &mut (Option<Outcome>, bool), status: &str) {
         "succeeded" => seen.0 = Some(Outcome::Passed),
         "failed" | "timed_out" => seen.0 = Some(Outcome::Failed),
         "cancelled" => seen.0 = Some(Outcome::Cancelled),
-        "pending" | "queued" | "running" => seen.1 = true,
+        "pending" | "queued" | "running" => {
+            let next = if active.is_active() { active } else if status == "running" { Active::Running } else { Active::Queued };
+            seen.1 = seen.1.merge(next);
+        }
         _ => {}
     }
 }
 
-/// A commit's runs as one outcome: failed if any failed, passed if every finished one passed.
-fn together(statuses: &[String]) -> (Option<Outcome>, bool) {
-    let running = statuses.iter().any(|s| matches!(s.as_str(), "pending" | "queued" | "running"));
-    let failed = statuses.iter().any(|s| matches!(s.as_str(), "failed" | "timed_out"));
-    let passed = statuses.iter().any(|s| s == "succeeded");
+/// A commit's runs as one outcome: failed if any failed, passed if every finished one passed, plus
+/// the merged active state of any unfinished runs.
+fn together(runs: &[(String, Active)]) -> (Option<Outcome>, Active) {
+    let mut active = Active::None;
+    for (s, a) in runs {
+        if is_active_status(s) {
+            let next = if a.is_active() { *a } else if s == "running" { Active::Running } else { Active::Queued };
+            active = active.merge(next);
+        }
+    }
+    let failed = runs.iter().any(|(s, _)| matches!(s.as_str(), "failed" | "timed_out"));
+    let passed = runs.iter().any(|(s, _)| s == "succeeded");
     let outcome = if failed {
         Some(Outcome::Failed)
     } else if passed {
         Some(Outcome::Passed)
-    } else if statuses.iter().any(|s| s == "cancelled") {
+    } else if runs.iter().any(|(s, _)| s == "cancelled") {
         Some(Outcome::Cancelled)
     } else {
         None
     };
-    (outcome, running)
+    (outcome, active)
 }
 
 /// A workflow's line: what starts it and how many jobs it has; a reusable workflow's inputs; a
@@ -1257,14 +1867,15 @@ mod tests {
 
     #[test]
     fn w29_r02_newest_runs_fold() {
-        let mut seen = (None, false);
-        for s in ["running", "failed", "succeeded"] {
-            fold(&mut seen, s);
+        let mut seen = (None, Active::None);
+        for (s, a) in [("running", Active::Running), ("failed", Active::None), ("succeeded", Active::None)] {
+            fold(&mut seen, s, a);
         }
-        assert_eq!(seen, (Some(Outcome::Failed), true), "the newest finished, and one under way after it");
-        assert_eq!(together(&["succeeded".into(), "failed".into()]), (Some(Outcome::Failed), false));
-        assert_eq!(together(&["succeeded".into(), "queued".into()]), (Some(Outcome::Passed), true));
-        assert_eq!(together(&[]), (None, false));
+        assert_eq!(seen, (Some(Outcome::Failed), Active::Running), "the newest finished, and one under way after it");
+        assert_eq!(together(&[("succeeded".into(), Active::None), ("failed".into(), Active::None)]), (Some(Outcome::Failed), Active::None));
+        assert_eq!(together(&[("succeeded".into(), Active::None), ("queued".into(), Active::Queued)]), (Some(Outcome::Passed), Active::Queued));
+        assert_eq!(together(&[("succeeded".into(), Active::None), ("queued".into(), Active::Blocked)]), (Some(Outcome::Passed), Active::Blocked));
+        assert_eq!(together(&[]), (None, Active::None));
     }
 
     /// Bugbash #9: `run_draft: false` (and boolean `draft: false`) ALWAYS runs the published
@@ -1356,6 +1967,341 @@ mod tests {
             // failing on its intentionally missing diff rather than silently bypassing it!).
             let legacy = act(&hub, &caller, &json!({ "repo": repo.name, "path": wf_path, "verb": "run" })).await;
             assert!(legacy.is_err(), "omitted run_draft should still target the caller's open draft");
+
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn ship_plumbing_pipelines_sql_joins_live_routability_active_state_and_hear() -> anyhow::Result<()> {
+        crate::rt::block_on(async {
+            let hub = crate::hub::tests::scratch_hub_with(|cfg| cfg.ci.enabled = true).await?;
+            let path = crate::ci::hosting::create(&hub, "acme/plumb", "main", None).await?;
+            let bare = path.to_string_lossy().into_owned();
+            let dir = tempfile::tempdir()?;
+            let work = dir.path().join("work");
+            let w = work.to_string_lossy().into_owned();
+            crate::gitops::run_git(&hub, &["init", "-q", "-b", "main", &w], crate::gitops::LS_REMOTE_TIMEOUT).await?;
+            std::fs::create_dir_all(work.join(".github/workflows"))?;
+            std::fs::create_dir_all(work.join(".kiln"))?;
+            std::fs::write(
+                work.join(".github/workflows/ci.yml"),
+                "name: GHA CI\non:\n  push:\n    branches: [main]\njobs:\n  linux_job:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo linux\n",
+            )?;
+            std::fs::write(
+                work.join(".github/workflows/mac.yml"),
+                "name: Mac CI\non:\n  push:\n    branches: [main]\njobs:\n  mac_job:\n    runs-on: macos-latest\n    steps:\n      - run: echo mac\n",
+            )?;
+            std::fs::write(
+                work.join(".github/workflows/release.yml"),
+                "name: GHA Release\non:\n  push:\n    tags: ['v*']\njobs:\n  rel:\n    runs-on: macos-latest\n    steps:\n      - run: echo rel\n",
+            )?;
+            std::fs::write(
+                work.join(".kiln/ci.yaml"),
+                "name: Kiln CI\non:\n  push: { branches: [main] }\njobs:\n  rust:\n    runs-on: [baremetal]\n    requires: ['os == linux']\n    steps:\n      - run: echo rust\n",
+            )?;
+            std::fs::write(
+                work.join(".kiln/release.yaml"),
+                "name: Kiln Release\non:\n  push: { branches: [main] }\n  tag: { branches: ['v*'] }\njobs:\n  mac:\n    runs-on: macos-latest\n    steps:\n      - run: echo mac\n",
+            )?;
+            crate::gitops::run_git(&hub, &["-C", &w, "-c", "user.name=T", "-c", "user.email=t@x", "-c", "commit.gpgsign=false", "add", "."], crate::gitops::LS_REMOTE_TIMEOUT).await?;
+            crate::gitops::run_git(&hub, &["-C", &w, "-c", "user.name=T", "-c", "user.email=t@x", "-c", "commit.gpgsign=false", "commit", "-qm", "init"], crate::gitops::LS_REMOTE_TIMEOUT).await?;
+            crate::gitops::run_git(&hub, &["-C", &w, "tag", "v0.1.0"], crate::gitops::LS_REMOTE_TIMEOUT).await?;
+            crate::gitops::run_git(&hub, &["-C", &w, "push", "-q", &bare, "main", "v0.1.0"], crate::gitops::LS_REMOTE_TIMEOUT).await?;
+            let sha = String::from_utf8_lossy(&crate::gitops::run_git(&hub, &["-C", &w, "rev-parse", "HEAD"], crate::gitops::LS_REMOTE_TIMEOUT).await?).trim().to_owned();
+
+            let repo = hub
+                .store
+                .upsert_repo(Repo {
+                    id: "plumb-repo".into(),
+                    name: "acme/plumb".into(),
+                    clone_url: bare,
+                    branches: vec!["main".into()],
+                    poll_seconds: 60,
+                    enabled: true,
+                    created_at: 1_700_000_000,
+                    last_polled_at: None,
+                    last_error: None,
+                    mode: "native".into(),
+                    default_branch: Some("main".into()),
+                    mirror: None,
+                })
+                .await?;
+
+            // Insert v2 runs with workflow_id = workflow path (no ci_workflows table row with id == path!):
+            // - .github/workflows/ci.yml has an active queued+unroutable run
+            // - .github/workflows/mac.yml has an older finished matrix run (leg 1 failed 120s, leg 2 succeeded 30s)
+            //   plus an active queued (capacity) run, plus a draft run that must be excluded by runs_list/seen_of!
+            // - .kiln/ci.yaml has NO runs (must NOT be contaminated by .github/workflows/ci.yml!)
+            let unroutable = r#"{"reason":"unroutable","failing":["os == linux","arch == x86_64"]}"#;
+            let capacity = r#"{"reason":"capacity","eligible":1,"busy":1}"#;
+            let sql = format!(
+                "INSERT INTO runs (id, repo_id, number, pipeline, workflow_id, event, branch, sha, message, author, status, created_at, finished_at, attempt, draft) VALUES
+                   ('gha-mac-fin', 'plumb-repo', 1, 'mac', '.github/workflows/mac.yml', 'push', 'main', '{sha}', 'init', 'ada', 'failed', 1700000050, 1700000090, 1, NULL),
+                   ('gha-ci-1', 'plumb-repo', 2, 'ci', '.github/workflows/ci.yml', 'push', 'main', '{sha}', 'init', 'ada', 'queued', 1700000100, NULL, 1, NULL),
+                   ('gha-mac-1', 'plumb-repo', 3, 'mac', '.github/workflows/mac.yml', 'push', 'main', '{sha}', 'init', 'ada', 'queued', 1700000101, NULL, 1, NULL),
+                   ('gha-mac-draft', 'plumb-repo', 4, 'mac', '.github/workflows/mac.yml', 'push', 'main', '{sha}', 'draft', 'ada', 'succeeded', 1700000105, 1700000110, 1, 'draft-1');
+                 INSERT INTO jobs (id, run_id, key, display, job_id, run_attempt, status, wait_reason, labels, needs, spec, started_at, finished_at) VALUES
+                   ('j-mac-m1', 'gha-mac-fin', 'mac_job-1', 'mac_job (1)', 'mac_job', 1, 'failed', NULL, '[]', '[]', '{{}}', 1700000050, 1700000170),
+                   ('j-mac-m2', 'gha-mac-fin', 'mac_job-2', 'mac_job (2)', 'mac_job', 1, 'succeeded', NULL, '[]', '[]', '{{}}', 1700000050, 1700000080),
+                   ('j-gha-ci', 'gha-ci-1', 'linux_job', 'linux_job', 'linux_job', 1, 'queued', '{unroutable}', '[]', '[]', '{{}}', NULL, NULL),
+                   ('j-gha-mac', 'gha-mac-1', 'mac_job', 'mac_job', 'mac_job', 1, 'queued', '{capacity}', '[]', '[]', '{{}}', NULL, NULL),
+                   ('j-mac-draft', 'gha-mac-draft', 'mac_job', 'mac_job', 'mac_job', 1, 'succeeded', NULL, '[]', '[]', '{{}}', 1700000105, 1700000110);"
+            );
+            hub.store.call(move |c| Ok(c.execute_batch(&sql)?)).await?;
+
+            let mk_agent = |name: &str, connected: bool, os: &str, arch: &str, labels: Vec<String>, facts: kiln_ci::facts::RunnerFacts| crate::hub::AgentLive {
+                name: name.to_owned(),
+                label: None,
+                peer: None,
+                labels,
+                slots: 2,
+                hostname: name.to_owned(),
+                os: os.to_owned(),
+                arch: arch.to_owned(),
+                version: "0.0.0-test".to_owned(),
+                ephemeral: false,
+                connected,
+                last_seen: 1_700_000_100,
+                enrolled_at: 1_700_000_000,
+                running: Vec::new(),
+                busy: 0,
+                draining: false,
+                sample: None,
+                sampled_at: None,
+                battery: None,
+                dropped: Vec::new(),
+                dropped_toward: Vec::new(),
+                refused: None,
+                terminal: false,
+                outpost: false,
+                exclusive: false,
+                held: Vec::new(),
+                lost_at: None,
+                facts: Some(Box::new(facts)),
+                instances: Vec::new(),
+                transport: None,
+                link: None,
+                stale: false,
+            };
+            // Connect ONE live macOS arm64 runner (with CAP_CI2) and several NON-ELIGIBLE Linux runners
+            // (offline, ephemeral pod, 0-slot outpost, pod_executors member) — ALL must be ignored!
+            let mac_facts = kiln_ci::facts::RunnerFacts { os: "macos".into(), arch: "aarch64".into(), ..Default::default() };
+            hub.put_agent(mk_agent("mac-1", true, "macos", "aarch64", vec!["local".into()], mac_facts));
+            let linux_facts = kiln_ci::facts::RunnerFacts { os: "linux".into(), arch: "x86_64".into(), ..Default::default() };
+            hub.put_agent(mk_agent("linux-offline", false, "linux", "x86_64", vec!["baremetal".into()], linux_facts.clone()));
+            let mut ephem = mk_agent("linux-pod", true, "linux", "x86_64", vec!["baremetal".into()], linux_facts.clone());
+            ephem.ephemeral = true;
+            hub.put_agent(ephem);
+            let mut outpost = mk_agent("linux-outpost", true, "linux", "x86_64", vec!["baremetal".into()], linux_facts.clone());
+            outpost.outpost = true;
+            outpost.slots = 0;
+            hub.put_agent(outpost);
+            hub.put_agent(mk_agent("linux-pool-pod", true, "linux", "x86_64", vec!["baremetal".into()], linux_facts));
+            hub.pod_executors.update(|m| {
+                m.insert("linux-pool-pod".to_owned(), "exec-1".to_owned());
+            });
+            // Register CAP_CI2 on mac-1 (and even on the ineligible Linux runners) so only eligibility filtering excludes them!
+            hub.instances.update(|i| {
+                for (peer, name, os, arch) in [(1, "mac-1", "macos", "aarch64"), (2, "linux-pod", "linux", "x86_64"), (3, "linux-outpost", "linux", "x86_64"), (4, "linux-pool-pod", "linux", "x86_64")] {
+                    let hello = crate::proto::Hello {
+                        protocol: 1,
+                        name: name.into(),
+                        labels: vec!["local".into()],
+                        slots: 2,
+                        hostname: name.into(),
+                        os: os.into(),
+                        arch: arch.into(),
+                        version: "0.0.0-test".into(),
+                        ephemeral: name == "linux-pod",
+                        dedicated_job: None,
+                        running: Vec::new(),
+                        terminal: false,
+                    };
+                    i.join(peer, name, hello, 0);
+                    i.set_wide(peer, u64::from(crate::proto::CAP_CI2) | u64::from(crate::proto::CAP_ACTIONS));
+                }
+            });
+
+            // 1) runs_list MUST find v2 run for .github/workflows/ci.yml with Active::Blocked, exclude drafts, and NOT leak to .kiln/ci.yaml!
+            let gha_runs = runs_list(&hub, &repo, "main", ".github/workflows/ci.yml").await?;
+            assert_eq!(gha_runs.len(), 1, "runs_list must match r.workflow_id == path: {gha_runs:?}");
+            assert_eq!(gha_runs.first().map(|r| r.active), Some(Active::Blocked), "unroutable queued run must be Active::Blocked: {gha_runs:?}");
+            let mac_runs = runs_list(&hub, &repo, "main", ".github/workflows/mac.yml").await?;
+            assert_eq!(mac_runs.len(), 2, "runs_list must exclude draft runs: {mac_runs:?}");
+            let kiln_runs = runs_list(&hub, &repo, "main", ".kiln/ci.yaml").await?;
+            assert!(kiln_runs.is_empty(), ".kiln/ci.yaml must NOT be contaminated by .github/workflows/ci.yml: {kiln_runs:?}");
+
+            // 1b) seen_of MUST populate active job state & wait_reason without leaking across workflows,
+            // exclude draft runs, and merge finished matrix legs worst-wins (Failed > Passed) with max duration!
+            let (commit, ctx) = context(&hub, &repo, "main", &sha).await?;
+            let gha_ci_wf = commit.workflows.iter().find(|l| l.path == ".github/workflows/ci.yml").and_then(|l| l.workflow.as_ref()).ok_or_else(|| anyhow::anyhow!("missing gha ci wf"))?;
+            let gha_seen = seen_of(&hub, &repo, "main", ".github/workflows/ci.yml", gha_ci_wf).await;
+            assert_eq!(gha_seen.job_active.get("linux_job"), Some(&Active::Blocked), "seen_of must capture active blocked job: {:?}", gha_seen.job_active);
+            assert!(gha_seen.job_blocked.get("linux_job").is_some_and(|m| m.contains("os == linux")), "seen_of must capture wait_reason note: {:?}", gha_seen.job_blocked);
+            let gha_mac_wf = commit.workflows.iter().find(|l| l.path == ".github/workflows/mac.yml").and_then(|l| l.workflow.as_ref()).ok_or_else(|| anyhow::anyhow!("missing gha mac wf"))?;
+            let mac_seen = seen_of(&hub, &repo, "main", ".github/workflows/mac.yml", gha_mac_wf).await;
+            assert_eq!(mac_seen.job_outcome.get("mac_job"), Some(&Outcome::Failed), "matrix failed+succeeded must stay Failed (not clobbered by succeeded leg or draft run): {:?}", mac_seen.job_outcome);
+            assert_eq!(mac_seen.job_secs.get("mac_job"), Some(&120), "matrix duration must keep max(120, 30): {:?}", mac_seen.job_secs);
+
+            // 2) Gather rows with live fleet (enable github_workflows = "all" by testing workflow_row / gather).
+            let env = Env::read(&hub).await;
+            let find_row = |p: &str| {
+                commit
+                    .workflows
+                    .iter()
+                    .find(|l| l.path == p)
+                    .map(|l| {
+                        let mut l = l.clone();
+                        l.runs = true;
+                        workflow_row(&repo, &l, &ctx, &env, "")
+                    })
+            };
+            let gha_ci = find_row(".github/workflows/ci.yml").ok_or_else(|| anyhow::anyhow!("missing gha ci"))?;
+            assert_eq!(gha_ci.standing.pips, ["passed", "blocked", "blocked"], "ubuntu-latest must be unroutable and queued+unroutable active run must show blocked pip: {:?}", gha_ci.standing);
+            assert_eq!((gha_ci.standing.stand, gha_ci.standing.word), ("needs_you", "Can't run"));
+
+            let gha_mac = find_row(".github/workflows/mac.yml").ok_or_else(|| anyhow::anyhow!("missing gha mac"))?;
+            assert_eq!(gha_mac.standing.pips, ["passed", "passed", "queued"], "macos-latest must be routable on connected mac-1 and capacity-queued run must show queued pip: {:?}", gha_mac.standing);
+            assert_eq!((gha_mac.standing.stand, gha_mac.standing.word), ("waiting", "Queued"));
+
+            let kiln_ci = find_row(".kiln/ci.yaml").ok_or_else(|| anyhow::anyhow!("missing kiln ci"))?;
+            assert_eq!(kiln_ci.standing.pips.get(2), Some(&"none"), ".kiln/ci.yaml has no runs and must not inherit .github/workflows/ci.yml's run: {:?}", kiln_ci.standing);
+
+            let gha_rel = find_row(".github/workflows/release.yml").ok_or_else(|| anyhow::anyhow!("missing gha release"))?;
+            assert_ne!(gha_rel.standing.word, "Released", "regular workflow with matching tag must not stand as Released");
+            assert_eq!(gha_rel.facts.released.as_deref(), Some("v0.1.0"));
+
+            let kiln_rel = find_row(".kiln/release.yaml").ok_or_else(|| anyhow::anyhow!("missing kiln release"))?;
+            assert_eq!(kiln_rel.facts.released.as_deref(), Some("v0.1.0"), "second push trigger (tag) must match v0.1.0 chip");
+            assert_ne!(kiln_rel.standing.word, "Released");
+
+            // Draining mac-1 must make macos-latest unroutable!
+            hub.change_agent("mac-1", |a| a.draining = true);
+            let env_draining = Env::read(&hub).await;
+            let gha_mac_draining = commit
+                .workflows
+                .iter()
+                .find(|l| l.path == ".github/workflows/mac.yml")
+                .map(|l| {
+                    let mut l = l.clone();
+                    l.runs = true;
+                    workflow_row(&repo, &l, &ctx, &env_draining, "")
+                })
+                .ok_or_else(|| anyhow::anyhow!("missing gha mac"))?;
+            assert_eq!(gha_mac_draining.standing.pips.get(1), Some(&"blocked"), "draining runner must not count as routable");
+
+            // Blocker #6: a k8s pool when Kubernetes is not enabled must NOT count as routable!
+            let k8s_pool = kiln_ci::sched::pools::PoolSpec { name: "k8s-default".into(), executor: "k8s".into(), labels: vec!["k8s".into()], max: Some(4), ..Default::default() }
+                .pool()
+                .map_err(|e| anyhow::anyhow!(e))?;
+            let env_k8s_disabled = Env { pools: vec![k8s_pool.clone()], k8s_enabled: false, rules: env.rules.clone(), views: env.views.clone(), default_runs_on: env.default_runs_on.clone(), firecracker: env.firecracker, shards: env.shards };
+            let (_, k8s_wf) = wf::check_model(".kiln/k8s.yaml", "name: k8s\non: push\njobs:\n  j:\n    steps: [{ run: echo hi }]\n", None);
+            let k8s_wf = k8s_wf.ok_or_else(|| anyhow::anyhow!("missing k8s wf"))?;
+            let (ok, blocked) = workflow_routability(&k8s_wf, ".kiln/k8s.yaml", "acme/plumb", &env_k8s_disabled);
+            assert!(!ok, "k8s pool without hub.k8s enabled must be unroutable");
+            assert_eq!(blocked.get("j").map(String::as_str), Some("Kubernetes is not enabled"));
+
+            // Round-2 P2 #5: dynamic runs-on `[k8s, "${{ inputs.extra }}"]` with unsatisfiable requires must NOT falsely match the k8s pool!
+            let env_k8s_enabled = Env { pools: vec![k8s_pool], k8s_enabled: true, rules: env.rules.clone(), views: env.views.clone(), default_runs_on: env.default_runs_on.clone(), firecracker: env.firecracker, shards: env.shards };
+            let (_, dyn_wf) = wf::check_model(
+                ".kiln/dyn.yaml",
+                "name: dyn\non: workflow_dispatch\njobs:\n  j:\n    runs-on: [k8s, \"${{ inputs.extra }}\"]\n    requires:\n      - os == linux\n    steps: [{ run: echo hi }]\n",
+                None,
+            );
+            let dyn_wf = dyn_wf.ok_or_else(|| anyhow::anyhow!("missing dyn wf"))?;
+            let (dyn_ok, dyn_blocked) = workflow_routability(&dyn_wf, ".kiln/dyn.yaml", "acme/plumb", &env_k8s_enabled);
+            assert!(!dyn_ok, "dynamic runs-on with unsatisfiable requires must not falsely match k8s pool");
+            assert!(dyn_blocked.get("j").is_some_and(|m| m.contains("os == linux")), "expected os == linux block: {dyn_blocked:?}");
+
+            // Round-3 P2 #2: hosted k8s pool with docker == false MUST allow job container: + services:
+            // natively, while blocking docker:// steps (both direct and nested in parallel:).
+            let (_, k8s_native_wf) = wf::check_model(
+                ".kiln/k8s-native.yaml",
+                "name: k8s-native\non: push\njobs:\n  j:\n    runs-on: k8s\n    container: alpine:3\n    services:\n      db:\n        image: postgres:16\n    steps: [{ run: echo hi }]\n",
+                None,
+            );
+            let k8s_native_wf = k8s_native_wf.ok_or_else(|| anyhow::anyhow!("missing k8s_native_wf"))?;
+            let (native_ok, native_blocked) = workflow_routability(&k8s_native_wf, ".kiln/k8s-native.yaml", "acme/plumb", &env_k8s_enabled);
+            assert!(native_ok && native_blocked.is_empty(), "hosted k8s pool without DinD must still route container+services: {native_blocked:?}");
+
+            let (_, k8s_docker_step_wf) = wf::check_model(
+                ".kiln/k8s-dind.yaml",
+                "name: k8s-dind\non: push\njobs:\n  direct:\n    runs-on: k8s\n    steps: [{ uses: 'docker://alpine:3' }]\n  nested:\n    runs-on: k8s\n    steps:\n      - parallel:\n          - uses: 'docker://alpine:3'\n",
+                None,
+            );
+            let k8s_docker_step_wf = k8s_docker_step_wf.ok_or_else(|| anyhow::anyhow!("missing k8s_docker_step_wf"))?;
+            let (dind_ok, dind_blocked) = workflow_routability(&k8s_docker_step_wf, ".kiln/k8s-dind.yaml", "acme/plumb", &env_k8s_enabled);
+            assert!(!dind_ok, "docker:// steps on hosted k8s pool without pool.docker must be blocked");
+            assert_eq!(dind_blocked.get("direct").map(String::as_str), Some("Pool k8s-default has no Docker sidecar"));
+            assert_eq!(dind_blocked.get("nested").map(String::as_str), Some("Pool k8s-default has no Docker sidecar"));
+
+            // Round-2 P2 #6 + Round-3 P2 #3: matrix include with non-scalar auxiliary fields, AND platform injection gated strictly on spec.platforms.is_some()!
+            let (_, inc_aux_wf) = wf::check_model(
+                ".github/workflows/inc-aux.yml",
+                "name: inc-aux\non: push\njobs:\n  j:\n    strategy:\n      matrix:\n        include:\n          - os: ubuntu-latest\n            features: [\"x\"]\n    runs-on: ${{ matrix.os }}\n    steps: [{ run: echo hi }]\n",
+                None,
+            );
+            let inc_aux_wf = inc_aux_wf.ok_or_else(|| anyhow::anyhow!("missing inc_aux_wf"))?;
+            let (aux_ok, aux_blocked) = workflow_routability(&inc_aux_wf, ".github/workflows/inc-aux.yml", "acme/plumb", &env);
+            assert!(!aux_ok, "include entry with non-scalar auxiliary field must still evaluate scalar os: {aux_blocked:?}");
+            assert!(aux_blocked.contains_key("j"), "{aux_blocked:?}");
+
+            // With `platforms:` declared, include `{ platform: linux/arm64 }` injects platform constraint and fails on macOS-only fleet.
+            let (_, inc_plat_wf) = wf::check_model(
+                ".kiln/inc-plat.yaml",
+                "name: inc-plat\non: push\njobs:\n  j:\n    strategy:\n      matrix:\n        platforms: [darwin/arm64]\n        include:\n          - platform: linux/arm64\n    runs-on: local\n    steps: [{ run: echo hi }]\n",
+                None,
+            );
+            let inc_plat_wf = inc_plat_wf.ok_or_else(|| anyhow::anyhow!("missing inc_plat_wf"))?;
+            let (plat_ok, plat_blocked) = workflow_routability(&inc_plat_wf, ".kiln/inc-plat.yaml", "acme/plumb", &env);
+            assert!(!plat_ok, "include entry with platform: linux/arm64 under platforms: must inject platform requirement and fail on macOS-only fleet");
+            assert!(plat_blocked.get("j").is_some_and(|m| m.contains("linux") && m.contains("aarch64")), "{plat_blocked:?}");
+
+            // Without `platforms:` (plain GHA matrix axis named `platform`), include `{ platform: linux/arm64 }` on `runs-on: macos-latest` MUST stay routable!
+            let (_, plain_plat_wf) = wf::check_model(
+                ".github/workflows/plain-plat.yml",
+                "name: plain-plat\non: push\njobs:\n  j:\n    strategy:\n      matrix:\n        include:\n          - platform: linux/arm64\n    runs-on: macos-latest\n    steps: [{ run: echo hi }]\n",
+                None,
+            );
+            let plain_plat_wf = plain_plat_wf.ok_or_else(|| anyhow::anyhow!("missing plain_plat_wf"))?;
+            let (plain_ok, plain_blocked) = workflow_routability(&plain_plat_wf, ".github/workflows/plain-plat.yml", "acme/plumb", &env);
+            assert!(plain_ok && plain_blocked.is_empty(), "plain matrix axis named platform without spec.platforms must NOT inject platform constraint: {plain_blocked:?}");
+
+            // Round-4 P3: dynamic `platforms: ${{ inputs.p }}` + 2 include platforms must yield independent combos (never fusing contradictory requirements).
+            let (_, dyn_plat_wf) = wf::check_model(
+                ".kiln/dyn-plat.yaml",
+                "name: dyn-plat\non: workflow_dispatch\njobs:\n  j:\n    strategy:\n      matrix:\n        platforms: ${{ inputs.p }}\n        include:\n          - platform: linux/arm64\n          - platform: darwin/arm64\n    runs-on: local\n    steps: [{ run: echo hi }]\n",
+                None,
+            );
+            let dyn_plat_job = dyn_plat_wf.as_ref().and_then(|w| w.jobs.first()).ok_or_else(|| anyhow::anyhow!("missing dyn_plat_job"))?;
+            let dyn_combos = static_matrix_combos(dyn_plat_job);
+            assert!(dyn_combos.iter().all(|(_, reqs)| reqs.len() <= 1), "include platforms under dynamic platforms: must stay independent: {dyn_combos:?}");
+            assert!(dyn_combos.iter().any(|(_, reqs)| reqs.iter().any(|r| r.contains("linux") && r.contains("aarch64"))), "{dyn_combos:?}");
+            assert!(dyn_combos.iter().any(|(_, reqs)| reqs.iter().any(|r| r.contains("macos") && r.contains("aarch64"))), "{dyn_combos:?}");
+
+            // Round-3 P2 #4: stale older unfinished run behind a newer finished run must NOT leak into seen_of!
+            let sql_stale = format!(
+                "INSERT INTO runs (id, repo_id, number, pipeline, workflow_id, event, branch, sha, message, author, status, created_at, finished_at, attempt, draft) VALUES
+                   ('gha-ci-new-fin', 'plumb-repo', 9, 'ci', '.github/workflows/ci.yml', 'push', 'main', '{sha}', 'fixed', 'ada', 'succeeded', 1700000200, 1700000250, 1, NULL);
+                 INSERT INTO jobs (id, run_id, key, display, job_id, run_attempt, status, wait_reason, labels, needs, spec, started_at, finished_at) VALUES
+                   ('j-gha-ci-fin', 'gha-ci-new-fin', 'linux_job', 'linux_job', 'linux_job', 1, 'succeeded', NULL, '[]', '[]', '{{}}', 1700000200, 1700000240);"
+            );
+            hub.store.call(move |c| Ok(c.execute_batch(&sql_stale)?)).await?;
+            let ci_seen_after = seen_of(&hub, &repo, "main", ".github/workflows/ci.yml", gha_ci_wf).await;
+            assert!(ci_seen_after.job_active.is_empty(), "older unfinished gha-ci-1 behind newer finished gha-ci-new-fin must not leak into job_active: {:?}", ci_seen_after.job_active);
+            assert!(ci_seen_after.job_blocked.is_empty(), "older blocked gha-ci-1 behind newer finished gha-ci-new-fin must not leak into job_blocked: {:?}", ci_seen_after.job_blocked);
+            assert_eq!(ci_seen_after.job_outcome.get("linux_job"), Some(&Outcome::Passed));
+
+            // 3) Model::hear must invalidate all on agent/runner.offline events and unknown job run_id!
+            let m = Model::default();
+            let mut runs_map = HashMap::new();
+            assert!(m.hear(r#"{"type":"agent","agent":{"name":"mac-1"}}"#, &mut runs_map), "agent event must trigger refresh");
+            assert!(m.all.swap(false, Ordering::AcqRel), "agent event must set all=true");
+            assert!(m.hear(r#"{"type":"runner.offline","runner":{"name":"mac-1"}}"#, &mut runs_map), "runner.offline must trigger refresh");
+            assert!(m.all.swap(false, Ordering::AcqRel), "runner.offline must set all=true");
+            assert!(m.hear(r#"{"type":"job","job":{"run_id":"pre-restart-run"}}"#, &mut runs_map), "unknown run_id job frame must trigger refresh");
+            assert!(m.all.swap(false, Ordering::AcqRel), "unknown run_id job frame must set all=true");
 
             Ok(())
         })

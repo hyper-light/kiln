@@ -192,6 +192,36 @@ fn leg_path(st: &State, path: Option<&str>) -> String {
     path
 }
 
+/// Variables never copied from the user's login shell into probes or host CI steps: kiln's own
+/// secrets/config, `PATH` (handled via `search_path`/`leg_path`), `TMPDIR` (owned by the runner),
+/// and terminal dimensions.
+pub(crate) fn is_skipped_host_login_var(key: &str) -> bool {
+    let upper = key.to_ascii_uppercase();
+    upper.starts_with("KILN_") || matches!(upper.as_str(), "KILN" | "PATH" | "TMPDIR" | "TERM" | "COLUMNS" | "LINES")
+}
+
+/// Fills only missing non-`KILN_*`, non-`PATH`, non-`TMPDIR`, non-TTY environment variables from
+/// the user's login shell onto a host CI leg step so tools discovered via `probe.rs` (e.g.
+/// `RUSTUP_HOME`, `CARGO_HOME`, `MISE_*`) resolve identically when steps run, without overriding
+/// runner process env or workflow/step `env:`.
+fn missing_host_login_env<'a>(login: &'a [(String, String)], step_env: &BTreeMap<String, String>) -> Vec<(&'a str, &'a str)> {
+    missing_host_login_env_with(login, step_env, |k| std::env::var_os(k).is_some())
+}
+
+fn missing_host_login_env_with<'a>(login: &'a [(String, String)], step_env: &BTreeMap<String, String>, mut is_set: impl FnMut(&str) -> bool) -> Vec<(&'a str, &'a str)> {
+    login
+        .iter()
+        .filter(|(k, _)| !is_skipped_host_login_var(k) && !is_set(k) && !step_env.keys().any(|ek| ek.eq_ignore_ascii_case(k)))
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect()
+}
+
+fn apply_host_login_env(c: &mut Command, login: &[(String, String)], step_env: &BTreeMap<String, String>) {
+    for (k, v) in missing_host_login_env(login, step_env) {
+        c.env(k, v);
+    }
+}
+
 /// Where `prog` is on `env`'s `PATH` (on Windows the `.exe` or `.cmd` there, never npm's or
 /// Maven's shell script of its name beside it).
 fn on_path(env: &BTreeMap<String, String>, prog: &str) -> Option<PathBuf> {
@@ -2978,6 +3008,9 @@ impl Leg {
             cli.exec_command(&j.id, j.user.as_deref(), &j.map.translate(&wd.to_string_lossy()), &inner, &j.map.translate(&prog), &args)
         } else {
             let mut c = shell_program(&prog, &args, shell);
+            if let Some(login) = crate::reach::serve::login_said() {
+                apply_host_login_env(&mut c, &login, &env);
+            }
             c.current_dir(wd).envs(&env);
             c
         };
@@ -4127,6 +4160,9 @@ impl Leg {
         for args in runs {
             self.note(idx, &format!("{prog} {}", args.join(" "))).await;
             let mut c = Command::new(&found);
+            if let Some(login) = crate::reach::serve::login_said() {
+                apply_host_login_env(&mut c, &login, &env);
+            }
             c.args(&args).current_dir(wd).envs(&env);
             let out = crate::proc::output(c, Duration::from_secs(3600)).await.map_err(|e| anyhow::anyhow!("{prog}: {e:#}"))?;
             let text = st.masker.mask(&format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr)));
@@ -4238,6 +4274,9 @@ impl Leg {
         };
         self.note(idx, &format!("{prog} {} → {registry}", args.iter().filter(|a| !a.contains(&token) || token.is_empty()).cloned().collect::<Vec<_>>().join(" "))).await;
         let mut c = Command::new(on_path(&env, &prog).unwrap_or_else(|| PathBuf::from(&prog)));
+        if let Some(login) = crate::reach::serve::login_said() {
+            apply_host_login_env(&mut c, &login, &env);
+        }
         c.args(&args).current_dir(wd).envs(&env);
         let out = crate::proc::output(c, Duration::from_secs(1800)).await.map_err(|e| anyhow::anyhow!("{prog}: {e:#}"))?;
         let said = st.masker.mask(&format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr)));
@@ -7186,5 +7225,25 @@ jobs:
         let osi = shards_image::osi::Config::parse(harness_file.text.as_bytes()).map_err(|e| anyhow::anyhow!("{e}"))?;
         assert_eq!(osi.name, crate::runner::shards_ci::DEFAULT_MEMBER);
         Ok(())
+    }
+
+    #[test]
+    fn w13_r03_host_login_env_fills_missing_vars_without_leaking_kiln_or_overriding_step_env() {
+        let login = vec![
+            ("RUNTIME_LOGIN_TOOL_HOME_TEST".to_owned(), "/opt/rustup".to_owned()),
+            ("STEP_OVERRIDE_TEST".to_owned(), "from-login".to_owned()),
+            ("ALREADY_SET_TEST".to_owned(), "/wrong/login/value".to_owned()),
+            ("PATH".to_owned(), "/wrong/path".to_owned()),
+            ("TMPDIR".to_owned(), "/wrong/tmp".to_owned()),
+            ("tmpdir".to_owned(), "/wrong/tmp".to_owned()),
+            ("TERM".to_owned(), "xterm".to_owned()),
+            ("KILN".to_owned(), "1".to_owned()),
+            ("kiln".to_owned(), "1".to_owned()),
+            ("KILN_TOKEN".to_owned(), "secret".to_owned()),
+            ("kiln_custom".to_owned(), "secret".to_owned()),
+        ];
+        let step_env = BTreeMap::from([("STEP_OVERRIDE_TEST".to_owned(), "from-workflow".to_owned())]);
+        let added = missing_host_login_env_with(&login, &step_env, |k| k == "ALREADY_SET_TEST");
+        assert_eq!(added, vec![("RUNTIME_LOGIN_TOOL_HOME_TEST", "/opt/rustup")], "only missing non-KILN non-PATH non-TMPDIR non-TTY vars should be injected: {added:?}");
     }
 }

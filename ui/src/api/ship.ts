@@ -102,7 +102,32 @@ export interface ShipPage {
 }
 
 /** A build part's state (`Part` in kiln_cd::journey): `none` when nothing built it. */
-export type ShipPart = "queued" | "running" | "passed" | "failed" | "superseded" | "none";
+export type ShipPart = "queued" | "running" | "passed" | "failed" | "superseded" | "blocked" | "none";
+
+/** A platform binary build in `ShipDetail.build.platforms`. */
+export interface ShipPlatform {
+  name: string;
+  state: ShipPart;
+  note?: string;
+  job?: string;
+  leg_id?: string;
+  run?: string;
+  start?: number;
+  end?: number;
+}
+
+/** A Checks leg in `ShipDetail.checks[].legs`. */
+export interface ShipLeg {
+  name: string;
+  state: string;
+  attempts: number;
+  note: string;
+  job?: string;
+  leg_id?: string;
+  run?: string;
+  start?: number;
+  end?: number;
+}
 
 /**
  * A mark of a lane group (W26-R14): a push, replay, comment, fix, resolution or approval with its
@@ -127,8 +152,8 @@ export interface ShipMark {
 export interface ShipDetail extends ShipCommit {
   /** The Review lane group's marks, oldest first; a commit with no change has the one, its push. */
   review?: ShipMark[];
-  checks?: { pipeline: string; legs: { name: string; state: string; attempts: number; note: string; job?: string; run?: string; start?: number; end?: number }[] }[];
-  build?: { platforms: { name: string; state: ShipPart; job?: string; run?: string; start?: number; end?: number }[]; image: { state: ShipPart; digest: string | null } };
+  checks?: { pipeline: string; legs: ShipLeg[] }[];
+  build?: { platforms: ShipPlatform[]; image: { state: ShipPart; digest: string | null; note?: string } };
   deployments?: { environment: string; production: boolean; state: string | null; description: string | null; at: number }[];
   releases?: { state: string; message: string | null; rolled_back: boolean }[];
   replant?: { name: string; state: string; why: string }[];
@@ -150,6 +175,7 @@ export interface ShipJob {
   run: string;
   pipeline: string;
   name: string;
+  kind?: "platform";
   runner?: string;
   paused_at?: number;
   verbs: ShipVerb[];

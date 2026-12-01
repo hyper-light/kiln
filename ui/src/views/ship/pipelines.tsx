@@ -302,9 +302,13 @@ export function DraftMark() {
   );
 }
 
-/** Whether a Ship Pipelines row can be run directly (W29-R14: published reusable workflows are only called by others). */
-export function isPipelineRunnable(row: Pick<ShipPipelineRow, "kind" | "draft">): boolean {
-  return row.kind === "workflow" || (row.kind === "reusable" && Boolean(row.draft));
+/** Whether a Ship Pipelines row can be run directly (W29-R14: published reusable workflows are only called by others, and rows that can't run, fail checks, or are off aren't directly runnable). */
+export function isPipelineRunnable(row: Pick<ShipPipelineRow, "kind" | "draft"> & Partial<Pick<ShipPipelineRow, "stand" | "word" | "pips">>): boolean {
+  if (!(row.kind === "workflow" || (row.kind === "reusable" && Boolean(row.draft)))) return false;
+  if (row.word === "Can't run" || row.word === "Off" || row.word === "Not run here") return false;
+  if (row.pips?.[0] === "failed" || row.pips?.[1] === "blocked") return false;
+  if (!row.draft && row.stand === "superseded") return false;
+  return true;
 }
 
 /** A workflow or action as Ship's row: its name, its stand and line, its pips, who changed it and when, where it is, plus direct Run workflow for runnable workflows. */
@@ -926,8 +930,8 @@ function wordsOf(l: ShipPipelineLine): { kind: string | null; name: string; valu
   }
 }
 
-/** A line's glyph: its own state where it has one; a setting off or a note as not yet; the rest as there. */
-const glyphFor = (l: ShipPipelineLine): string =>
+/** A line's glyph: its own state where it has one; an unstated job, setting off, or note as not yet; the rest as there. */
+export const glyphFor = (l: ShipPipelineLine): string =>
   // Access shared is as it should be (pl-5's ✓); not shared, not yet.
   l.key === "settings.access"
     ? l.state === "none"
@@ -935,7 +939,8 @@ const glyphFor = (l: ShipPipelineLine): string =>
       : "passed"
     : l.state === "flag" && (l.kind === "use" || l.kind === "consumer")
       ? "changes"
-      : (l.state ?? (l.kind === "version" && l.key !== "versions.head" ? "tag" : l.kind === "note" || (l.kind === "setting" && l.key !== "settings.on") ? "none" : "passed"));
+      : (l.state ??
+        (l.kind === "job" ? "none" : l.kind === "version" && l.key !== "versions.head" ? "tag" : l.kind === "note" || (l.kind === "setting" && l.key !== "settings.on") ? "none" : "passed"));
 
 /** What a picked line's detail shows (W29-R04): a job's YAML · Plan · Last run, a trigger's Times or Filters, a use's own, a run's jobs; an action's Changes · YAML · Try it. */
 function viewsFor(p: ShipPipelinePane, l: ShipPipelineLine | null): string[] {

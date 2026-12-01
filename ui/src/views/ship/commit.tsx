@@ -80,8 +80,8 @@ function Commit({ repo, sha }: { repo: string; sha: string }) {
         <section className="ship-sec ship-commit__errors" aria-label="Errors">
           <h2>Errors</h2>
           <ul>
-            {failed.map((f) => (
-              <li key={`${f.stage}/${f.name}`} className="ship-commit__error">
+            {failed.map((f, i) => (
+              <li key={`${f.stage}/${f.href ?? f.name}/${i}`} className="ship-commit__error">
                 <StatusGlyph state="failed" size={14} />
                 <span className="ship-commit__error-name">{f.name}</span>
                 <span className="ship-commit__error-stage">{STAGE_WORD[f.stage]}</span>
@@ -112,10 +112,11 @@ function Commit({ repo, sha }: { repo: string; sha: string }) {
           <>
             <ul className="ship-commit__builds">
               {c.build.platforms.map((p) => (
-                <li key={p.name} data-state={p.state}>
+                <li key={p.leg_id ?? p.name} data-state={p.state}>
                   <StatusGlyph state={p.state} size={14} />
                   <span className="ship-commit__env">{p.name}</span>
                   <span>{buildWord(p.state)}</span>
+                  {p.note ? <span className="ship-commit__env-note">{p.note}</span> : null}
                 </li>
               ))}
             </ul>
@@ -127,7 +128,8 @@ function Commit({ repo, sha }: { repo: string; sha: string }) {
                   <code>{c.build.image.digest.slice(0, 19)}</code>
                 </>
               ) : null}
-              : {buildWord(c.build.image.state)}.
+              : {buildWord(c.build.image.state)}
+              {c.build.image.note ? ` · ${c.build.image.note}` : ""}.
             </p>
           </>
         ) : (

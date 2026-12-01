@@ -426,6 +426,36 @@ pub enum Outcome {
     Cancelled,
 }
 
+/// How a workflow's (or tag's) newest unfinished run stands right now (W29-R02).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Active {
+    #[default]
+    None,
+    /// At least one leg is actively running.
+    Running,
+    /// Waiting on capacity, concurrency or dependencies; none running or blocked.
+    Queued,
+    /// No leg is running and at least one leg is hard-blocked (unroutable, approval, oversized, etc.).
+    Blocked,
+}
+
+impl Active {
+    /// Combine two active states: running takes precedence over blocked, which takes precedence over queued.
+    pub fn merge(self, other: Active) -> Active {
+        match (self, other) {
+            (Active::Running, _) | (_, Active::Running) => Active::Running,
+            (Active::Blocked, _) | (_, Active::Blocked) => Active::Blocked,
+            (Active::Queued, _) | (_, Active::Queued) => Active::Queued,
+            (Active::None, Active::None) => Active::None,
+        }
+    }
+
+    pub fn is_active(self) -> bool {
+        self != Active::None
+    }
+}
+
 /// How far a row's draft has come (W29-R10's words).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -478,9 +508,9 @@ pub struct Facts {
     /// Its newest finished run on the default branch (a workflow), or its newest tag's own
     /// checks (an action or a reusable workflow).
     pub latest: Option<Outcome>,
-    /// Whether a run (or a tag's checks) is under way now.
-    pub running: bool,
-    /// Its newest full-version tag, for what's shared.
+    /// How a newer unfinished run (or a tag's checks) stands right now: running, queued, blocked, or none.
+    pub active: Active,
+    /// Its newest full-version tag, for what's shared (or a release workflow's tag chip).
     pub released: Option<String>,
     /// Turned off (W29-R15).
     pub off: bool,
@@ -497,7 +527,7 @@ pub struct Standing {
     pub stand: &'static str,
     pub word: &'static str,
     pub pips: [&'static str; 3],
-    /// 0: needs someone (Review, Failing, Can't run); 1: a draft; 2: the rest.
+    /// 0: needs someone (Review, Failing, Can't run, Blocked); 1: a draft; 2: the rest.
     pub rank: u8,
 }
 
@@ -509,11 +539,13 @@ pub fn standing(f: &Facts) -> Standing {
         Some(false) => "blocked",
         None => "none",
     };
-    let latest = match (f.running, f.latest) {
-        (true, _) => "running",
-        (false, Some(Outcome::Passed)) => "passed",
-        (false, Some(Outcome::Failed)) => "failed",
-        (false, Some(Outcome::Cancelled) | None) => "none",
+    let latest = match (f.active, f.latest) {
+        (Active::Running, _) => "running",
+        (Active::Blocked, _) => "blocked",
+        (Active::Queued, _) => "queued",
+        (Active::None, Some(Outcome::Passed)) => "passed",
+        (Active::None, Some(Outcome::Failed)) => "failed",
+        (Active::None, Some(Outcome::Cancelled) | None) => "none",
     };
     let (stand, word, rank) = match f.draft {
         Some(Draft::Review) => ("needs_you", "Review", 0),
@@ -524,8 +556,13 @@ pub fn standing(f: &Facts) -> Standing {
         // A reusable workflow is called, not triggered: it's used wherever its file isn't run.
         None if !f.runs && f.kind == Kind::Workflow => ("superseded", "Not run here", 2),
         None if f.errors > 0 || f.routable == Some(false) => ("needs_you", "Can't run", 0),
+        None if f.active == Active::Blocked => ("needs_you", "Blocked", 0),
+        None if f.active == Active::Running => ("checking", "Running", 2),
+        None if f.active == Active::Queued => ("waiting", "Queued", 2),
         None if f.latest == Some(Outcome::Failed) => ("failing", "Failing", 0),
-        None if f.released.is_some() => ("shipped", "Released", 2),
+        // Only shared things (actions and reusable workflows) stand as Released by git tag;
+        // regular workflows that trigger on release tags keep standing by their runs.
+        None if f.released.is_some() && (f.kind.is_action() || f.kind == Kind::Reusable) => ("shipped", "Released", 2),
         None if f.latest == Some(Outcome::Passed) => ("shipped", "Passing", 2),
         None if f.kind.is_action() || f.kind == Kind::Reusable => ("waiting", "Not released", 2),
         None => ("waiting", "Not run yet", 2),
@@ -583,7 +620,7 @@ fn before(fa: &Facts, sa: &Standing, fb: &Facts, sb: &Standing) -> Ordering {
 
 /// W29-R02, pl-1: the same urgency decides both row and repository order.
 fn urgency(s: &Standing) -> (u8, u8) {
-    (s.rank, match s.word { "Review" => 0, "Failing" => 1, "Can't run" => 2, _ => 3 })
+    (s.rank, match s.word { "Review" => 0, "Failing" => 1, "Can't run" | "Blocked" => 2, _ => 3 })
 }
 
 /// A repository's rows in W29-R02's order.
@@ -959,7 +996,7 @@ pub struct RunSeen {
     pub number: i64,
     pub event: String,
     pub outcome: Option<Outcome>,
-    pub running: bool,
+    pub active: Active,
     /// Its commit, when it was made (seconds), and the jobs that failed in it.
     pub sha: String,
     pub at: i64,
@@ -1012,6 +1049,10 @@ pub struct Seen {
     /// Each job's outcome in that run, by job id, and the run's commit: the strip's `its last run
     /// passed in 18m 40s on a3f2c1d` (pl-2).
     pub job_outcome: HashMap<String, Outcome>,
+    /// Each job's live active state from the workflow's newest unfinished run (running, queued, blocked).
+    pub job_active: HashMap<String, Active>,
+    /// Each job's brief unroutable or blocked reason (from live W05-R20 routability or active leg wait_reason).
+    pub job_blocked: HashMap<String, String>,
     pub last_sha: Option<String>,
     /// By `uses`: `v2.4.0 is out` (and that it's behind) or `newest`.
     pub uses: HashMap<String, (String, bool)>,
@@ -1217,9 +1258,28 @@ fn job_line(j: &crate::wf::Job, seen: &Seen) -> Line {
         }
         _ => None,
     };
+    let blocked_why = seen.job_blocked.get(&j.id).map(String::as_str).map(str::trim).filter(|s| !s.is_empty());
+    let active = seen.job_active.get(&j.id).copied().unwrap_or(Active::None);
+    let state = if active == Active::Running {
+        "running"
+    } else if seen.job_blocked.contains_key(&j.id) || active == Active::Blocked {
+        "blocked"
+    } else if active == Active::Queued {
+        "queued"
+    } else {
+        match seen.job_outcome.get(&j.id) {
+            Some(Outcome::Passed) => "passed",
+            Some(Outcome::Failed) => "failed",
+            Some(Outcome::Cancelled) => "superseded",
+            None => "none",
+        }
+    };
+    if let Some(why) = blocked_why {
+        said.push(why.to_owned());
+    }
     said.extend(last);
     let name = called.and_then(|c| c.job.as_ref()).map(|id| format!("{} / {id}", j.id)).unwrap_or_else(|| j.id.clone());
-    Line::new(format!("jobs.{}", j.id), "job", name, parts.join(" · ")).note(said.join(" · "))
+    Line::new(format!("jobs.{}", j.id), "job", name, parts.join(" · ")).state(state).note(said.join(" · "))
 }
 
 /// What a job reserves (`resources:`), as pl-2's strip says it: `2 CPUs, 16 GiB`.
@@ -1256,12 +1316,14 @@ fn on_branch(cond: &str) -> Option<String> {
     .filter(|b| !b.is_empty() && !b.contains(' '))
 }
 
-fn outcome_glyph(outcome: Option<Outcome>, running: bool) -> &'static str {
-    match (running, outcome) {
-        (true, _) => "running",
-        (false, Some(Outcome::Passed)) => "passed",
-        (false, Some(Outcome::Failed)) => "failed",
-        (false, Some(Outcome::Cancelled) | None) => "none",
+fn outcome_glyph(outcome: Option<Outcome>, active: Active) -> &'static str {
+    match (active, outcome) {
+        (Active::Running, _) => "running",
+        (Active::Blocked, _) => "blocked",
+        (Active::Queued, _) => "queued",
+        (Active::None, Some(Outcome::Passed)) => "passed",
+        (Active::None, Some(Outcome::Failed)) => "failed",
+        (Active::None, Some(Outcome::Cancelled) | None) => "none",
     }
 }
 
@@ -1344,18 +1406,20 @@ pub fn workflow_groups(w: &Workflow, text: &str, runs: &[RunSeen], runs_here: bo
     let runs_lines: Vec<Line> = runs
         .iter()
         .map(|r| {
-            let status = match (r.running, r.outcome) {
-                (true, _) => "under way".to_owned(),
-                (false, Some(Outcome::Passed)) => "passed".to_owned(),
-                (false, Some(Outcome::Failed)) if !r.failed.is_empty() => format!("{} failed", r.failed.join(", ")),
-                (false, Some(Outcome::Failed)) if r.refused.is_some() => format!("refused ({})", r.refused.as_deref().unwrap_or_default()),
-                (false, Some(Outcome::Failed)) => "failed".to_owned(),
-                (false, Some(Outcome::Cancelled)) => "cancelled".to_owned(),
-                (false, None) => "queued".to_owned(),
+            let status = match (r.active, r.outcome) {
+                (Active::Running, _) => "under way".to_owned(),
+                (Active::Blocked, _) => "blocked".to_owned(),
+                (Active::Queued, _) => "queued".to_owned(),
+                (Active::None, Some(Outcome::Passed)) => "passed".to_owned(),
+                (Active::None, Some(Outcome::Failed)) if !r.failed.is_empty() => format!("{} failed", r.failed.join(", ")),
+                (Active::None, Some(Outcome::Failed)) if r.refused.is_some() => format!("refused ({})", r.refused.as_deref().unwrap_or_default()),
+                (Active::None, Some(Outcome::Failed)) => "failed".to_owned(),
+                (Active::None, Some(Outcome::Cancelled)) => "cancelled".to_owned(),
+                (Active::None, None) => "queued".to_owned(),
             };
             let value = if r.at > 0 && seen.now > 0 { format!("{status} · {}", span_words(seen.now - r.at)) } else { status };
             let name = r.subject.clone().unwrap_or_else(|| r.sha.get(..7).map_or_else(|| format!("#{}", r.number), str::to_owned));
-            Line::new(format!("runs.{}", r.number), "run", name, value).state(outcome_glyph(r.outcome, r.running)).note(r.event.clone())
+            Line::new(format!("runs.{}", r.number), "run", name, value).state(outcome_glyph(r.outcome, r.active)).note(r.event.clone())
         })
         .collect();
     out.push(group("Runs", runs_lines));
@@ -1581,15 +1645,22 @@ pub struct Viewer<'a> {
 pub fn verbs_for(row: &Row, viewer: Viewer<'_>, by_hand: bool) -> Vec<Verb> {
     let on = |verb: &'static str, label: &'static str| Verb { verb, label, enabled: true, why_not: None, asks: None, tags: Vec::new() };
     let dim = |verb: &'static str, label: &'static str, why: &'static str| Verb { verb, label, enabled: false, why_not: Some(why), asks: None, tags: Vec::new() };
-    let kind = row.facts.kind;
+    let f = &row.facts;
+    let kind = f.kind;
     let draft = row.draft.as_ref();
     let mine = draft.is_some_and(|d| d.author == viewer.name);
     let update = draft.is_some_and(|d| d.state == Draft::Update);
     let run = match draft {
+        Some(_) if f.errors > 0 => dim("run", "Run", "Fix its errors before running it (W29-R14)"),
+        Some(_) if f.routable == Some(false) => dim("run", "Run", "No connected runner can take every job (W29-R14)"),
         Some(_) if mine => on("run", "Run"),
         // kiln's update drafts are the repository's: whoever may submit to it runs them (pl-7).
         Some(_) if update && viewer.can_submit => on("run", "Run"),
         Some(_) => dim("run", "Run", "A draft runs only by its author's hand (W29-R14)"),
+        None if f.off => dim("run", "Run", "This workflow is turned off (W29-R15)"),
+        None if !f.runs && kind == Kind::Workflow => dim("run", "Run", "This workflow isn't run here (W29-R02)"),
+        None if f.errors > 0 => dim("run", "Run", "Fix its errors before running it (W29-R14)"),
+        None if f.routable == Some(false) => dim("run", "Run", "No connected runner can take every job (W29-R14)"),
         None if kind == Kind::Reusable => dim("run", "Run", "A reusable workflow runs where it's called (W29-R14)"),
         None if kind == Kind::Workflow && !by_hand => dim("run", "Run", "It has no workflow_dispatch or manual trigger to run it by hand (W29-R14)"),
         None => on("run", "Run"),
@@ -1746,14 +1817,16 @@ pub fn access_line(changes: &[crate::wf::diff::Change]) -> Option<Line> {
 
 /// A repository's own checks on a commit (pl-5's Changes): `ci-kit's own checks passed on e41a9c2
 /// · 4 jobs`.
-pub fn checks_line(repo: &str, sha: &str, outcome: Option<Outcome>, running: bool, jobs: usize) -> Line {
+pub fn checks_line(repo: &str, sha: &str, outcome: Option<Outcome>, active: Active, jobs: usize) -> Line {
     let (own, at) = (repo.rsplit('/').next().unwrap_or(repo), sha.get(..7).unwrap_or(sha));
-    let (said, state) = match (outcome, running) {
+    let (said, state) = match (outcome, active) {
         (Some(Outcome::Failed), _) => (format!("{own}'s own checks failed on {at}"), "failed"),
-        (_, true) => (format!("{own}'s own checks are running on {at}"), "running"),
-        (Some(Outcome::Passed), false) => (format!("{own}'s own checks passed on {at}"), "passed"),
-        (Some(Outcome::Cancelled), false) => (format!("{own}'s own checks were cancelled on {at}"), "none"),
-        (None, false) => (format!("{own}'s own checks haven't run on {at}"), "none"),
+        (_, Active::Running) => (format!("{own}'s own checks are running on {at}"), "running"),
+        (_, Active::Blocked) => (format!("{own}'s own checks are blocked on {at}"), "blocked"),
+        (_, Active::Queued) => (format!("{own}'s own checks are queued on {at}"), "queued"),
+        (Some(Outcome::Passed), Active::None) => (format!("{own}'s own checks passed on {at}"), "passed"),
+        (Some(Outcome::Cancelled), Active::None) => (format!("{own}'s own checks were cancelled on {at}"), "none"),
+        (None, Active::None) => (format!("{own}'s own checks haven't run on {at}"), "none"),
     };
     Line::new("changes.checks", "note", said, match jobs {
         0 => String::new(),
@@ -1766,13 +1839,18 @@ pub fn checks_line(repo: &str, sha: &str, outcome: Option<Outcome>, running: boo
 /// A draft's newest run (pl-7's Changes): its jobs by what's become of them, and how long it's
 /// taken: `#88's run on its draft: rust / check running, bench queued · 4m`. `jobs` are each job's
 /// key and status, in its run's order.
-pub fn draft_run_line(name: Option<&str>, jobs: &[(String, String)], outcome: Option<Outcome>, running: bool, secs: i64) -> Line {
+pub fn draft_run_line(name: Option<&str>, jobs: &[(String, String)], outcome: Option<Outcome>, active: Active, secs: i64) -> Line {
     let run = name.map_or_else(|| "the draft's run".to_owned(), |n| format!("{n}'s run on its draft"));
     let of = |states: &[&str]| jobs.iter().filter(|(_, s)| states.contains(&s.as_str())).map(|(k, _)| k.as_str()).collect::<Vec<_>>().join(", ");
-    let (failed, under_way, waiting) = (of(&["failed", "timed_out"]), of(&["running"]), of(&["queued", "pending"]));
-    let (said, state) = if running {
-        let parts: Vec<String> = [(failed, "failed"), (under_way, "running"), (waiting, "queued")].into_iter().filter(|(j, _)| !j.is_empty()).map(|(j, w)| format!("{j} {w}")).collect();
-        (if parts.is_empty() { format!("{run} is starting") } else { format!("{run}: {}", parts.join(", ")) }, "running")
+    let (failed, blocked, under_way, waiting) = (of(&["failed", "timed_out"]), of(&["blocked"]), of(&["running"]), of(&["queued", "pending", "waiting"]));
+    let (said, state) = if active.is_active() {
+        let parts: Vec<String> = [(failed, "failed"), (blocked, "blocked"), (under_way, "running"), (waiting, "queued")].into_iter().filter(|(j, _)| !j.is_empty()).map(|(j, w)| format!("{j} {w}")).collect();
+        let (fallback, state) = match active {
+            Active::Running => ("is starting", "running"),
+            Active::Blocked => ("is blocked", "blocked"),
+            Active::Queued | Active::None => ("is queued", "queued"),
+        };
+        (if parts.is_empty() { format!("{run} {fallback}") } else { format!("{run}: {}", parts.join(", ")) }, state)
     } else {
         match outcome {
             Some(Outcome::Passed) => (format!("{run} passed"), "passed"),
@@ -2089,7 +2167,7 @@ mod tests {
         let w = parse(text);
         // The newest finished run's: one under way says nothing yet, and a key that isn't a job is left out.
         let runs = [
-            RunSeen { running: true, ..RunSeen::default() },
+            RunSeen { active: Active::Running, ..RunSeen::default() },
             RunSeen { outcome: Some(Outcome::Failed), failed: vec!["ui".into(), "gone".into()], ..RunSeen::default() },
             RunSeen { outcome: Some(Outcome::Failed), failed: vec!["rust".into()], ..RunSeen::default() },
         ];
@@ -2127,12 +2205,12 @@ mod tests {
         assert_eq!(access_line(&targets).map(|l| (l.name, l.value)), Some(("no new secrets, permissions or egress".to_owned(), "same".to_owned())));
         assert!(access_line(&more).is_none(), "an update that may reach more says so line by line");
         // pl-5's own checks, pl-7's draft run.
-        let checks = checks_line("hyper-light/ci-kit", "e41a9c2b8d", Some(Outcome::Passed), false, 4);
+        let checks = checks_line("hyper-light/ci-kit", "e41a9c2b8d", Some(Outcome::Passed), Active::None, 4);
         assert_eq!((checks.name.as_str(), checks.value.as_str(), checks.state), ("ci-kit's own checks passed on e41a9c2", "4 jobs", Some("passed")));
         let jobs = [("rust / check".to_owned(), "running".to_owned()), ("bench".to_owned(), "queued".to_owned())];
-        let run = draft_run_line(Some("#88"), &jobs, None, true, 4 * 60 + 12);
+        let run = draft_run_line(Some("#88"), &jobs, None, Active::Running, 4 * 60 + 12);
         assert_eq!((run.name.as_str(), run.value.as_str(), run.state), ("#88's run on its draft: rust / check running, bench queued", "4m", Some("running")));
-        assert_eq!(draft_run_line(Some("#88"), &[], Some(Outcome::Passed), false, 600).name, "#88's run on its draft passed");
+        assert_eq!(draft_run_line(Some("#88"), &[], Some(Outcome::Passed), Active::None, 600).name, "#88's run on its draft passed");
         // pl-7's strip, and its bold words.
         let moved = [Moved { name: "rust-check".into(), uses: "hyper-light/ci-kit/.github/workflows/rust-check.yml".into(), from: "v2.3.0".into(), to: "v2.4.0".into(), commits: 3 }];
         let pr = DraftChange { kind: "change", name: "#88".into(), url: None };
@@ -2210,7 +2288,11 @@ mod tests {
             (Facts { draft: Some(Draft::Review), ..facts(Kind::Workflow) }, ("needs_you", "Review", ["passed", "passed", "none"], 0)),
             (Facts { draft: Some(Draft::NotSaved), ..facts(Kind::Workflow) }, ("waiting", "Not saved", ["passed", "passed", "none"], 1)),
             (Facts { draft: Some(Draft::Unpublished), routable: None, ..facts(Kind::Firecracker) }, ("waiting", "Unpublished", ["passed", "none", "none"], 1)),
-            (Facts { draft: Some(Draft::Update), running: true, ..facts(Kind::Workflow) }, ("waiting", "Update", ["passed", "passed", "running"], 1)),
+            (Facts { draft: Some(Draft::Update), active: Active::Running, ..facts(Kind::Workflow) }, ("waiting", "Update", ["passed", "passed", "running"], 1)),
+            (Facts { active: Active::Running, ..facts(Kind::Workflow) }, ("checking", "Running", ["passed", "passed", "running"], 2)),
+            (Facts { active: Active::Queued, ..facts(Kind::Workflow) }, ("waiting", "Queued", ["passed", "passed", "queued"], 2)),
+            (Facts { active: Active::Blocked, ..facts(Kind::Workflow) }, ("needs_you", "Blocked", ["passed", "passed", "blocked"], 0)),
+            (Facts { routable: Some(false), active: Active::Blocked, ..facts(Kind::Workflow) }, ("needs_you", "Can't run", ["passed", "blocked", "blocked"], 0)),
         ];
         for (f, (stand, word, pips, rank)) in cases {
             assert_eq!(standing(&f), Standing { stand, word, pips, rank }, "{f:?}");
@@ -2363,7 +2445,7 @@ mod tests {
         let w = w.unwrap_or_default();
         let runs = [
             RunSeen { number: 12, event: "push".into(), outcome: Some(Outcome::Failed), sha: "9e1b2c0d".into(), at: 1_000, failed: vec!["rust".into()], ..RunSeen::default() },
-            RunSeen { number: 13, event: "schedule".into(), running: true, ..RunSeen::default() },
+            RunSeen { number: 13, event: "schedule".into(), active: Active::Running, ..RunSeen::default() },
         ];
         let seen = Seen { job_secs: [("build".to_owned(), 18 * 60 + 40)].into(), set_in: [("TOKEN".to_owned(), "repository".to_owned())].into(), now: 1_000 + 2 * 3600, ..Seen::default() };
         let groups = workflow_groups(&w, EVERY_GITHUB_EVENT, &runs, true, "", None, &seen);
@@ -2718,7 +2800,7 @@ mod tests {
             ("buildImage", Facts { released: released("v1.4.0"), latest: passed, ..facts(Kind::Docker) }, ("shipped", "Released", ["passed", "passed", "passed"])),
             ("fuzz", Facts { released: released("v0.3.0"), latest: passed, ..facts(Kind::Firecracker) }, ("shipped", "Released", ["passed", "passed", "passed"])),
             ("sandbox", Facts { released: released("v0.1.0"), routable: Some(false), ..facts(Kind::Shards) }, ("needs_you", "Can't run", ["passed", "blocked", "none"])),
-            ("quiverCi", Facts { draft: Some(Draft::Update), running: true, update: Some("ci-kit v2.4.0".into()), ..facts(Kind::Workflow) }, ("waiting", "Update", ["passed", "passed", "running"])),
+            ("quiverCi", Facts { draft: Some(Draft::Update), active: Active::Running, update: Some("ci-kit v2.4.0".into()), ..facts(Kind::Workflow) }, ("waiting", "Update", ["passed", "passed", "running"])),
             ("fuzzTarget", Facts { draft: Some(Draft::Unpublished), ..facts(Kind::Firecracker) }, ("waiting", "Unpublished", ["passed", "passed", "none"])),
         ];
         for (name, f, (stand, word, pips)) in &rows {
@@ -2743,5 +2825,61 @@ mod tests {
         assert_eq!(heading(&kit, true), ("shared · 6 actions · 1 workflow · 1 draft".to_owned(), 1));
         let quiver = repo(&[("quiverCi", "ci"), ("release", "release"), ("nightly", "nightly")]);
         assert_eq!(heading(&quiver, false), ("3 workflows · ci-kit v2.4.0 is out".to_owned(), 0));
+    }
+
+    #[test]
+    fn w29_r02_regular_workflow_with_release_tag_is_not_released_and_unroutable_cannot_run() {
+        // A regular Kind::Workflow that triggers on release tags must NOT stand as "shipped" / "Released".
+        let wf_with_tag = Facts { released: Some("v0.1.0".into()), ..facts(Kind::Workflow) };
+        let s = standing(&wf_with_tag);
+        assert_eq!((s.stand, s.word), ("waiting", "Not run yet"), "regular workflow with matching tag isn't Released");
+
+        // Shared reusable workflows and actions still stand as Released when tagged.
+        let shared = standing(&Facts { released: Some("v0.1.0".into()), ..facts(Kind::Reusable) });
+        assert_eq!((shared.stand, shared.word), ("shipped", "Released"));
+
+        // verbs_for must disable "run" when off, !runs, errored, or unroutable.
+        let ada = Viewer { name: "ada", can_submit: true, can_land: true };
+        for (label, f) in [
+            ("off", Facts { off: true, ..facts(Kind::Workflow) }),
+            ("not_run_here", Facts { runs: false, ..facts(Kind::Workflow) }),
+            ("errored", Facts { errors: 1, ..facts(Kind::Workflow) }),
+            ("unroutable", Facts { routable: Some(false), ..facts(Kind::Workflow) }),
+        ] {
+            let row = Row::new(f, Some("kiln"), String::new(), None, None);
+            let run = verbs_for(&row, ada, true).into_iter().find(|v| v.verb == "run");
+            assert!(run.as_ref().is_some_and(|v| !v.enabled && v.why_not.is_some()), "{label}: run verb should be disabled: {run:?}");
+        }
+
+        // job_line must emit an explicit state ("none" when never run, "blocked"/"running"/"queued"/"passed"/"failed"/"superseded").
+        let text = "on: push\njobs:\n  build:\n    runs-on: ubuntu-latest\n    steps: [{run: echo hi}]\n";
+        let (_, w) = crate::wf::check_model(".github/workflows/ci.yml", text, None);
+        let w = w.unwrap_or_default();
+        let build = w.job("build").ok_or("missing build job");
+        assert!(build.is_ok());
+        if let Ok(j) = build {
+            assert_eq!(job_line(j, &Seen::default()).state, Some("none"), "unrun job line must have state Some(\"none\")");
+            let blocked_seen = Seen { job_blocked: [("build".to_owned(), "No runner matches: os == linux".to_owned())].into(), ..Seen::default() };
+            let bl = job_line(j, &blocked_seen);
+            assert_eq!(bl.state, Some("blocked"));
+            assert!(bl.note.as_deref().is_some_and(|n| n.contains("No runner matches: os == linux")), "{bl:?}");
+            let running_seen = Seen { job_active: [("build".to_owned(), Active::Running)].into(), ..Seen::default() };
+            assert_eq!(job_line(j, &running_seen).state, Some("running"));
+            // Active::Running takes precedence over a static/matrix job_blocked note while keeping the note text.
+            let running_with_note = Seen {
+                job_active: [("build".to_owned(), Active::Running)].into(),
+                job_blocked: [("build".to_owned(), "other matrix leg unroutable".to_owned())].into(),
+                ..Seen::default()
+            };
+            let rl = job_line(j, &running_with_note);
+            assert_eq!(rl.state, Some("running"), "running job must not be overridden to blocked: {rl:?}");
+            assert!(rl.note.as_deref().is_some_and(|n| n.contains("other matrix leg unroutable")), "{rl:?}");
+            let queued_seen = Seen { job_active: [("build".to_owned(), Active::Queued)].into(), ..Seen::default() };
+            assert_eq!(job_line(j, &queued_seen).state, Some("queued"));
+            let passed_seen = Seen { job_outcome: [("build".to_owned(), Outcome::Passed)].into(), ..Seen::default() };
+            assert_eq!(job_line(j, &passed_seen).state, Some("passed"));
+            let cancelled_seen = Seen { job_outcome: [("build".to_owned(), Outcome::Cancelled)].into(), ..Seen::default() };
+            assert_eq!(job_line(j, &cancelled_seen).state, Some("superseded"));
+        }
     }
 }

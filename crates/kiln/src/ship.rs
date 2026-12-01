@@ -63,6 +63,7 @@ pub struct RunnerSeen {
 struct RunRec {
     id: String,
     pipeline: String,
+    workflow_id: Option<String>,
     branch: String,
     message: String,
     actor: String,
@@ -91,6 +92,7 @@ struct LegRec {
     conclusion: Option<String>,
     reused: bool,
     error: Option<String>,
+    wait_reason: Option<String>,
     attempts: Vec<AttemptRec>,
     /// Paused since then (W26-R22), and the runner it runs on.
     paused_at: Option<i64>,
@@ -842,9 +844,180 @@ fn kilns_own(class: Option<&str>) -> bool {
     matches!(class, Some("runner-lost" | "infra" | "image-pull" | "disk-full"))
 }
 
-fn attempt_of(status: &str, conclusion: Option<&str>, class: Option<&str>) -> Attempt {
+/// Classifies a job's `wait_reason` JSON (W05-R13) into `(is_blocked, human_note)`: hard-blocked
+/// reasons (unroutable, no matching runner, capability mismatch, oversized, approval, denied quota,
+/// unable pinned runner) need action (`is_blocked = true`), while soft queue reasons (capacity,
+/// headroom, scaling, concurrency, cooldown, etc.) are waiting (`is_blocked = false`).
+pub(crate) fn wait_reason_info(raw: Option<&str>) -> (bool, String) {
+    let Some(raw) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return (false, String::new());
+    };
+    let Ok(Value::Object(o)) = serde_json::from_str::<Value>(raw) else {
+        return (false, raw.to_owned());
+    };
+    let reason = o.get("reason").and_then(Value::as_str).map(str::trim).unwrap_or_default();
+    let str_of = |k: &str| o.get(k).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty());
+    let list_of = |k: &str| -> Vec<&str> {
+        o.get(k)
+            .and_then(Value::as_array)
+            .map(|xs| xs.iter().filter_map(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).collect())
+            .unwrap_or_default()
+    };
+    let blocked = match reason {
+        "unroutable"
+        | "no-runner"
+        | "no_runner"
+        | "needs-runner"
+        | "needs_runner"
+        | "capability"
+        | "quota-denied"
+        | "quota_denied"
+        | "approval"
+        | "needs-approval"
+        | "needs_approval"
+        | "dependency-blocked"
+        | "dependency_blocked"
+        | "oversized" => true,
+        "pinned" => matches!(str_of("state"), Some("unable" | "offline")),
+        _ => false,
+    };
+    let note = match reason {
+        "unroutable" => {
+            let failing = list_of("failing");
+            let labels = list_of("labels");
+            let needs = list_of("needs");
+            if !failing.is_empty() {
+                format!("No runner matches: {}", failing.join(", "))
+            } else if !labels.is_empty() {
+                format!("No runner has labels: {}", labels.join(", "))
+            } else if !needs.is_empty() {
+                format!("No runner matches: {}", needs.join(", "))
+            } else {
+                "No runner matches this job".to_owned()
+            }
+        }
+        "no-runner" | "no_runner" | "needs-runner" | "needs_runner" => {
+            let offline = list_of("offline");
+            if !offline.is_empty() {
+                format!("No matching runner connected ({} offline)", offline.join(", "))
+            } else {
+                "No matching runner connected".to_owned()
+            }
+        }
+        "capability" => {
+            if let Some(msg) = str_of("message") {
+                msg.to_owned()
+            } else {
+                let runners = list_of("runners");
+                if !runners.is_empty() {
+                    format!("Matching runners need a newer kiln: {}", runners.join(", "))
+                } else {
+                    "Matching runners need a newer kiln".to_owned()
+                }
+            }
+        }
+        "oversized" => {
+            let short = list_of("short");
+            let asked = str_of("asked");
+            match (asked, short.is_empty()) {
+                (Some(a), false) => format!("Asks for more than any runner has ({a}): {}", short.join(", ")),
+                (Some(a), true) => format!("Asks for more than any runner has ({a})"),
+                (None, false) => format!("Asks for more than any runner has: {}", short.join(", ")),
+                (None, true) => "Asks for more than any runner has".to_owned(),
+            }
+        }
+        "approval" | "needs-approval" | "needs_approval" => match str_of("environment") {
+            Some(env) => format!("Waiting for approval ({env})"),
+            None => "Waiting for approval".to_owned(),
+        },
+        "quota-denied" | "quota_denied" => "Quota denied".to_owned(),
+        "dependency-blocked" | "dependency_blocked" => "Blocked by a dependency".to_owned(),
+        "pinned" => {
+            let runner = str_of("runner").unwrap_or("its runner");
+            match str_of("state") {
+                Some("unable") => format!("{runner} can't run this job"),
+                Some("offline") => format!("Waiting for {runner} (offline)"),
+                Some("draining") => format!("Waiting for {runner} (draining)"),
+                _ => format!("Waiting for {runner}"),
+            }
+        }
+        "capacity" | "busy" | "pool-busy" => {
+            let eligible = o.get("eligible").and_then(Value::as_u64);
+            let busy = o.get("busy").and_then(Value::as_u64);
+            let draining = o.get("draining").and_then(Value::as_u64).unwrap_or(0);
+            match (eligible, busy) {
+                (Some(e), Some(0)) if draining > 0 => format!("Waiting for a non-draining runner ({draining} of {e} draining)"),
+                (Some(e), Some(b)) if draining > 0 => format!("Waiting for a free runner ({b} busy, {draining} draining of {e})"),
+                (Some(e), Some(b)) => format!("Waiting for a free runner ({b} of {e} busy)"),
+                _ => "Waiting for a free runner".to_owned(),
+            }
+        }
+        "load" => "Waiting for runner load to drop".to_owned(),
+        "headroom" => "Waiting for runner headroom".to_owned(),
+        "draining" => "Waiting for a non-draining runner".to_owned(),
+        "scaling" => match str_of("pool") {
+            Some(pool) => format!("Pool {pool} is starting executors"),
+            None => "Starting pool executors".to_owned(),
+        },
+        "reservation" => match str_of("reservation") {
+            Some(r) => format!("Runners reserved ({r})"),
+            None => "Runners are reserved".to_owned(),
+        },
+        "reserved" | "behind" => "Waiting for runner room".to_owned(),
+        "concurrency" => {
+            if let Some(env) = str_of("environment") {
+                format!("Waiting for {env} deployments")
+            } else if let Some(group) = str_of("group") {
+                format!("Waiting for concurrency group {group}")
+            } else {
+                "Waiting for concurrency group".to_owned()
+            }
+        }
+        "quota" => "Repository concurrency limit reached".to_owned(),
+        "exclusive" => "Waiting for an exclusive runner".to_owned(),
+        "paused" => "Paused".to_owned(),
+        "needs" => "Waiting for dependencies".to_owned(),
+        "other-runner" => "Waiting for another runner".to_owned(),
+        "retry" | "backoff" | "cooldown" => "Waiting to retry".to_owned(),
+        "warm" => "Waiting for a warm runner".to_owned(),
+        "gang" => "Waiting for gang members".to_owned(),
+        "wait-timer" => "Waiting for environment timer".to_owned(),
+        "window" => "Waiting for deploy window".to_owned(),
+        "promotion" => "Waiting for earlier environment".to_owned(),
+        "gate" => "Waiting for environment gate".to_owned(),
+        "coalescing" => "Coalescing pushes".to_owned(),
+        "cadence" => "Waiting for workflow cadence".to_owned(),
+        "speculation" => "Waiting for speculation window".to_owned(),
+        "adopted" => "Waiting for adopted run".to_owned(),
+        "" => String::new(),
+        other => other.replace(['-', '_'], " "),
+    };
+    (blocked, note)
+}
+
+fn leg_note(leg: &LegRec) -> String {
+    if matches!(leg.status.as_str(), "queued" | "waiting" | "pending" | "blocked") {
+        let wait = wait_reason_info(leg.wait_reason.as_deref()).1;
+        if !wait.is_empty() {
+            return wait;
+        }
+    }
+    if let Some(err) = leg.error.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        return err.to_owned();
+    }
+    String::new()
+}
+
+fn attempt_of(status: &str, conclusion: Option<&str>, class: Option<&str>, wait_reason: Option<&str>) -> Attempt {
     match (status, conclusion) {
-        ("queued" | "waiting" | "pending" | "blocked", _) => Attempt::Queued,
+        ("blocked", _) => Attempt::Blocked,
+        ("queued" | "waiting" | "pending", _) => {
+            if wait_reason_info(wait_reason).0 {
+                Attempt::Blocked
+            } else {
+                Attempt::Queued
+            }
+        }
         ("running" | "in_progress", _) => Attempt::Running,
         (_, Some("success" | "neutral" | "skipped")) => Attempt::Passed,
         (_, Some("cancelled")) => Attempt::Cancelled,
@@ -859,14 +1032,103 @@ fn attempt_of(status: &str, conclusion: Option<&str>, class: Option<&str>) -> At
     }
 }
 
-fn part_of(status: &str, conclusion: Option<&str>) -> Part {
-    match attempt_of(status, conclusion, None) {
+fn part_of(status: &str, conclusion: Option<&str>, wait_reason: Option<&str>) -> Part {
+    match attempt_of(status, conclusion, None, wait_reason) {
         Attempt::Queued => Part::Queued,
+        Attempt::Blocked => Part::Blocked,
         Attempt::Running => Part::Running,
         Attempt::Passed | Attempt::Reused => Part::Passed,
         Attempt::Cancelled => Part::Superseded,
         Attempt::Failed | Attempt::KilnError => Part::Failed,
     }
+}
+
+fn workflow_qualifier(wf_id: &str) -> &str {
+    if wf_id.starts_with(".kiln/") {
+        ".kiln"
+    } else if wf_id.starts_with(".github/") {
+        ".github"
+    } else if let Some((dir, _)) = wf_id.rsplit_once('/') {
+        dir
+    } else {
+        wf_id
+    }
+}
+
+/// Disambiguates display pipeline names when a commit has runs from two or more distinct
+/// non-empty `workflow_id`s sharing the same `pipeline` stem (e.g. `.kiln/ci.yaml` and
+/// `.github/workflows/ci.yml` both have `pipeline = "ci"`). Single-workflow commits keep
+/// `r.pipeline` untouched. Returns `(run_id -> display_pipeline, run_id -> Option<qualifier>)`.
+fn pipeline_labels(runs: &[RunRec]) -> (HashMap<&str, String>, HashMap<&str, String>) {
+    let mut by_pipe: HashMap<&str, Vec<&str>> = HashMap::new();
+    for r in runs {
+        if let Some(wf) = r.workflow_id.as_deref().filter(|s| !s.is_empty()) {
+            let list = by_pipe.entry(r.pipeline.as_str()).or_default();
+            if !list.contains(&wf) {
+                list.push(wf);
+            }
+        }
+    }
+    let mut labels: HashMap<&str, String> = HashMap::with_capacity(runs.len());
+    let mut qualifiers: HashMap<&str, String> = HashMap::new();
+    for r in runs {
+        let colliding = by_pipe.get(r.pipeline.as_str()).filter(|wfs| wfs.len() >= 2);
+        match (colliding, r.workflow_id.as_deref().filter(|s| !s.is_empty())) {
+            (Some(wfs), Some(wf)) => {
+                let q = workflow_qualifier(wf);
+                let unique_q = wfs.iter().filter(|other| workflow_qualifier(other) == q).count() == 1;
+                let suffix = if unique_q { q } else { wf };
+                labels.insert(r.id.as_str(), format!("{} ({suffix})", r.pipeline));
+                qualifiers.insert(r.id.as_str(), suffix.to_owned());
+            }
+            _ => {
+                labels.insert(r.id.as_str(), r.pipeline.clone());
+            }
+        }
+    }
+    (labels, qualifiers)
+}
+
+/// Stable workflow identity for deduplicating reruns of the same workflow without merging distinct
+/// release/image workflows on a commit.
+fn run_workflow_key(r: &RunRec) -> String {
+    r.workflow_id.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned).unwrap_or_else(|| r.pipeline.clone())
+}
+
+/// Consistent display name for a release platform leg: unchanged unless two distinct release
+/// workflows on this commit both define a platform with the same `leg.name`. Uses raw `r.pipeline`
+/// for `is_release` classification so display disambiguation suffixes never distort classification.
+fn release_platform_names(rec: &Records, run_qual: &HashMap<&str, String>) -> HashMap<String, String> {
+    let run_raw: HashMap<&str, &str> = rec.runs.iter().map(|r| (r.id.as_str(), r.pipeline.as_str())).collect();
+    let run_wf_id: HashMap<&str, Option<&str>> = rec.runs.iter().map(|r| (r.id.as_str(), r.workflow_id.as_deref().map(str::trim).filter(|s| !s.is_empty()))).collect();
+    let run_wf: HashMap<&str, String> = rec.runs.iter().map(|r| (r.id.as_str(), run_workflow_key(r))).collect();
+    let mut wfs_by_name: HashMap<&str, Vec<(&str, &str)>> = HashMap::new();
+    for leg in &rec.legs {
+        let raw = run_raw.get(leg.run_id.as_str()).copied().unwrap_or_default();
+        if is_release(raw) {
+            let wf = run_wf.get(leg.run_id.as_str()).map(String::as_str).unwrap_or(raw);
+            let list = wfs_by_name.entry(leg.name.as_str()).or_default();
+            if !list.iter().any(|(w, _)| *w == wf) {
+                list.push((wf, raw));
+            }
+        }
+    }
+    let mut out = HashMap::new();
+    for leg in &rec.legs {
+        let raw = run_raw.get(leg.run_id.as_str()).copied().unwrap_or_default();
+        if is_release(raw)
+            && let Some(wfs) = wfs_by_name.get(leg.name.as_str()).filter(|wfs| wfs.len() >= 2)
+        {
+            let same_raw_collides = wfs.iter().filter(|(_, r)| *r == raw).count() >= 2;
+            let suffix = run_qual
+                .get(leg.run_id.as_str())
+                .map(String::as_str)
+                .or_else(|| same_raw_collides.then(|| run_wf_id.get(leg.run_id.as_str()).copied().flatten().map(workflow_qualifier)).flatten())
+                .unwrap_or(raw);
+            out.insert(leg.job.clone(), format!("{} ({suffix})", leg.name));
+        }
+    }
+    out
 }
 
 const DEPLOY_COLS: &str = "d.environment, (d.production = 1 OR lower(d.environment) = 'production'), d.sha,
@@ -948,18 +1210,19 @@ fn load(c: &rusqlite::Connection, repo: &str, sha: &str, deploys: &[CdDeploy]) -
 fn load_with(c: &rusqlite::Connection, ctx: &RepoCtx, sha: &str, first_row: i64) -> anyhow::Result<Records> {
     let (repo_id, sha) = (ctx.id.clone(), sha.to_string());
     let mut rec = Records { repo: ctx.name.clone(), sha: sha.clone(), first_row, ..Records::default() };
-    let mut st = c.prepare("SELECT id, pipeline, branch, message, author, created_at, status, conclusion FROM runs WHERE repo_id = ?1 AND sha = ?2 ORDER BY rowid")?;
+    let mut st = c.prepare("SELECT id, pipeline, workflow_id, branch, message, author, created_at, status, conclusion FROM runs WHERE repo_id = ?1 AND sha = ?2 ORDER BY rowid")?;
     rec.runs = st
         .query_map(params![repo_id, sha], |r| {
             Ok(RunRec {
                 id: r.get(0)?,
                 pipeline: r.get(1)?,
-                branch: r.get(2)?,
-                message: r.get(3)?,
-                actor: r.get(4)?,
-                created_at: r.get(5)?,
-                status: r.get(6)?,
-                conclusion: r.get(7)?,
+                workflow_id: r.get(2)?,
+                branch: r.get(3)?,
+                message: r.get(4)?,
+                actor: r.get(5)?,
+                created_at: r.get(6)?,
+                status: r.get(7)?,
+                conclusion: r.get(8)?,
             })
         })?
         .collect::<Result<_, _>>()?;
@@ -968,7 +1231,7 @@ fn load_with(c: &rusqlite::Connection, ctx: &RepoCtx, sha: &str, first_row: i64)
     // production's runs, 2026-10-28) are their run's, retried in place.
     let mut st = c.prepare(
         "SELECT j.id, j.run_id, COALESCE(NULLIF(j.display, ''), j.key), j.status, j.conclusion, j.reused_from IS NOT NULL, j.error, j.started_at, j.finished_at, j.paused_at, j.agent,
-                NULLIF(r.provider, 'kiln')
+                NULLIF(r.provider, 'kiln'), j.wait_reason
          FROM jobs j JOIN runs r ON r.id = j.run_id WHERE r.repo_id = ?1 AND r.sha = ?2 AND (j.job_id IS NULL OR j.run_attempt = r.attempt) ORDER BY j.rowid",
     )?;
     let legs: Vec<(String, LegRec)> = st
@@ -983,6 +1246,7 @@ fn load_with(c: &rusqlite::Connection, ctx: &RepoCtx, sha: &str, first_row: i64)
                     conclusion: r.get(4)?,
                     reused: r.get(5)?,
                     error: r.get(6)?,
+                    wait_reason: r.get(12)?,
                     started: r.get(7)?,
                     finished: r.get(8)?,
                     attempts: Vec::new(),
@@ -1068,82 +1332,152 @@ fn journey_of(rec: &Records, runners: &[RunnerSeen], now: i64) -> Journey {
         _ if change.is_some_and(|ch| !ch.is_landed()) => Land::NotYet,
         _ => Land::Landed,
     };
-    let run_pipeline: HashMap<&str, &str> = rec.runs.iter().map(|r| (r.id.as_str(), r.pipeline.as_str())).collect();
+    let (run_pipeline, run_qual) = pipeline_labels(&rec.runs);
+    let run_raw: HashMap<&str, &str> = rec.runs.iter().map(|r| (r.id.as_str(), r.pipeline.as_str())).collect();
+    let run_wf: HashMap<&str, String> = rec.runs.iter().map(|r| (r.id.as_str(), run_workflow_key(r))).collect();
+    let plat_names = release_platform_names(rec, &run_qual);
     let run_made: HashMap<&str, i64> = rec.runs.iter().map(|r| (r.id.as_str(), r.created_at)).collect();
     let mut checks: Vec<Check> = Vec::new();
-    // Each platform once, as the newest release run that builds it has it (a release run again
-    // replaces the one before, as a leg tried again keeps its lane), beside when that run was made.
-    let mut releases: Vec<(i64, Platform)> = Vec::new();
-    let mut image_parts: Vec<Part> = Vec::new();
+    // Each platform once per release workflow, as the newest release run that builds it has it (a
+    // release run again replaces the one before, as a leg tried again keeps its lane), beside when
+    // that run was made. Distinct release workflows stay separate.
+    let mut releases: Vec<(i64, String, Platform)> = Vec::new();
+    // Image pipeline legs deduplicated per (workflow, leg name), keeping newest run.
+    let mut image_parts: Vec<(i64, String, Part, String)> = Vec::new();
     for leg in &rec.legs {
-        let pipeline = run_pipeline.get(leg.run_id.as_str()).copied().unwrap_or_default();
+        let raw_pipeline = run_raw.get(leg.run_id.as_str()).copied().unwrap_or_default();
+        let pipeline = run_pipeline.get(leg.run_id.as_str()).map(String::as_str).unwrap_or(raw_pipeline);
+        let wf_key = run_wf.get(leg.run_id.as_str()).map(String::as_str).unwrap_or(raw_pipeline);
         // A leg names its job and run once it has run (Output streams that job's log).
         let ran = !matches!(leg.status.as_str(), "queued" | "waiting" | "pending" | "blocked" | "skipped");
-        if is_release(pipeline) {
+        let note = leg_note(leg);
+        if is_release(raw_pipeline) {
             let made = run_made.get(leg.run_id.as_str()).copied().unwrap_or_default();
+            let plat_name = plat_names.get(&leg.job).cloned().unwrap_or_else(|| leg.name.clone());
+            let dedup_key = format!("{wf_key}\0{}", leg.name);
             let p = Platform {
-                name: leg.name.clone(),
-                state: part_of(&leg.status, leg.conclusion.as_deref()),
+                name: plat_name,
+                state: part_of(&leg.status, leg.conclusion.as_deref(), leg.wait_reason.as_deref()),
+                note,
                 job: ran.then(|| leg.job.clone()),
+                leg_id: Some(leg.job.clone()),
                 run: ran.then(|| leg.run_id.clone()),
                 start: leg.started,
                 end: leg.finished,
             };
-            match releases.iter_mut().find(|(_, q)| q.name == p.name) {
-                Some(slot) if slot.0 <= made => *slot = (made, p),
+            match releases.iter_mut().find(|(_, k, _)| *k == dedup_key) {
+                Some(slot) if slot.0 <= made => *slot = (made, dedup_key, p),
                 Some(_) => {}
-                None => releases.push((made, p)),
+                None => releases.push((made, dedup_key, p)),
             }
             continue;
         }
-        if is_image(pipeline) {
-            image_parts.push(part_of(&leg.status, leg.conclusion.as_deref()));
+        if is_image(raw_pipeline) {
+            let made = run_made.get(leg.run_id.as_str()).copied().unwrap_or_default();
+            let dedup_key = format!("{wf_key}\0{}", leg.name);
+            let part = part_of(&leg.status, leg.conclusion.as_deref(), leg.wait_reason.as_deref());
+            match image_parts.iter_mut().find(|(_, k, _, _)| *k == dedup_key) {
+                Some(slot) if slot.0 <= made => *slot = (made, dedup_key, part, note),
+                Some(_) => {}
+                None => image_parts.push((made, dedup_key, part, note)),
+            }
             continue;
         }
         let attempts: Vec<Attempt> = if leg.reused {
             vec![Attempt::Reused]
         } else if leg.attempts.is_empty() {
-            vec![attempt_of(&leg.status, leg.conclusion.as_deref(), None)]
+            vec![attempt_of(&leg.status, leg.conclusion.as_deref(), None, leg.wait_reason.as_deref())]
         } else {
-            leg.attempts.iter().map(|a| attempt_of(&a.status, a.conclusion.as_deref(), a.class.as_deref())).collect()
+            let mut list: Vec<Attempt> = leg.attempts.iter().map(|a| attempt_of(&a.status, a.conclusion.as_deref(), a.class.as_deref(), None)).collect();
+            if matches!(leg.status.as_str(), "queued" | "waiting" | "pending" | "blocked") {
+                // Requeued retry waiting after a prior attempt: replace a stale non-terminal attempt in-place
+                // (same-attempt requeue) or append after a finished prior attempt.
+                let outer = attempt_of(&leg.status, None, None, leg.wait_reason.as_deref());
+                if let Some(last) = list.last_mut().filter(|a| matches!(a, Attempt::Running | Attempt::Queued | Attempt::Blocked)) {
+                    *last = outer;
+                } else {
+                    list.push(outer);
+                }
+            } else if matches!(leg.status.as_str(), "failed" | "timed_out" | "cancelled" | "skipped" | "succeeded") {
+                // Reconcile terminal outer job status so an exhausted infra-error attempt never stays Glyph::Error/Running forever.
+                let outer = attempt_of(&leg.status, leg.conclusion.as_deref(), None, None);
+                let needs_reconcile = match list.last() {
+                    Some(Attempt::KilnError) => true,
+                    Some(Attempt::Cancelled) => !matches!(outer, Attempt::Cancelled),
+                    Some(Attempt::Passed | Attempt::Reused) => !matches!(outer, Attempt::Passed | Attempt::Reused),
+                    Some(Attempt::Failed) => matches!(outer, Attempt::Cancelled | Attempt::Passed | Attempt::Reused),
+                    _ => true,
+                };
+                if needs_reconcile {
+                    if let Some(last) = list.last_mut().filter(|a| matches!(a, Attempt::KilnError | Attempt::Running | Attempt::Queued | Attempt::Blocked)) {
+                        *last = outer;
+                    } else {
+                        list.push(outer);
+                    }
+                }
+            }
+            list
         };
-        let l = Leg { name: leg.name.clone(), attempts, note: leg.error.clone().unwrap_or_default(), job: ran.then(|| leg.job.clone()), run: ran.then(|| leg.run_id.clone()), start: leg.started, end: leg.finished };
+        let l = Leg {
+            name: leg.name.clone(),
+            attempts,
+            note,
+            job: ran.then(|| leg.job.clone()),
+            leg_id: Some(leg.job.clone()),
+            run: ran.then(|| leg.run_id.clone()),
+            start: leg.started,
+            end: leg.finished,
+        };
         match checks.iter_mut().find(|c| c.pipeline == pipeline) {
             Some(c) => c.legs.push(l),
             None => checks.push(Check { pipeline: pipeline.to_string(), legs: vec![l] }),
         }
     }
-    let platforms: Vec<Platform> = releases.into_iter().map(|(_, p)| p).collect();
+    let platforms: Vec<Platform> = releases.into_iter().map(|(_, _, p)| p).collect();
     // The image: an image the commit's runs pushed; else what its image pipeline's job says; else
-    // under way while a release (the engine's, which pushes it) builds; else nothing built it.
-    let release_running = platforms.iter().any(|p| matches!(p.state, Part::Queued | Part::Running));
+    // under way ONLY while a release platform is actually running (never queued/blocked); else
+    // nothing built it. Passed beats Superseded when some image legs passed and others were cancelled.
+    let release_running = platforms.iter().any(|p| p.state == Part::Running);
+    let image_states: Vec<Part> = image_parts.iter().map(|(_, _, p, _)| *p).collect();
     let image = if !rec.images.is_empty() {
         Part::Passed
-    } else if let Some(p) = [Part::Failed, Part::Running, Part::Queued, Part::Superseded].into_iter().find(|p| image_parts.contains(p)) {
+    } else if let Some(p) = [Part::Failed, Part::Running, Part::Blocked, Part::Queued].into_iter().find(|p| image_states.contains(p)) {
         p
-    } else if !image_parts.is_empty() {
+    } else if !image_states.is_empty() && image_states.iter().all(|p| *p == Part::Superseded) {
+        Part::Superseded
+    } else if !image_states.is_empty() {
         Part::Passed
     } else if release_running {
         Part::Running
     } else {
         Part::NotYet
     };
-    let build = Build { platforms, image };
+    let image_note = if matches!(image, Part::Blocked | Part::Failed | Part::Queued) {
+        image_parts.iter().find(|(_, _, p, n)| *p == image && !n.trim().is_empty()).map(|(_, _, _, n)| n.clone()).unwrap_or_default()
+    } else {
+        String::new()
+    };
+    let build = Build { platforms, image, image_note };
 
-    let checks_ok = !matches!(journey::pips(&Journey { checks: checks.clone(), ..empty() }, now).into_iter().find(|p| p.stage == journey::Stage::Checks).map(|p| p.state), Some(journey::Glyph::Failed));
+    let checks_state = journey::pips(&Journey { checks: checks.clone(), ..empty() }, now).into_iter().find(|p| p.stage == journey::Stage::Checks).map(|p| p.state);
+    let checks_failed = checks_state == Some(journey::Glyph::Failed);
+    let checks_clear = matches!(
+        checks_state,
+        None | Some(journey::Glyph::None | journey::Glyph::Passed | journey::Glyph::Reused | journey::Glyph::Flaky | journey::Glyph::Superseded)
+    );
     let newer = |d: &DeployRec| d.first_row > rec.first_row;
     let own = |prod: bool| rec.own.iter().find(|d| d.production == prod && (prod || lower_is(&d.environment, "staging") || !rec.own.iter().any(|x| !x.production && lower_is(&x.environment, "staging"))));
     let current = |prod: bool| rec.current.iter().find(|d| d.production == prod && (prod || lower_is(&d.environment, "staging") || !rec.current.iter().any(|x| !x.production && lower_is(&x.environment, "staging"))));
 
     let staging = match (own(false), current(false)) {
-        _ if !checks_ok => Staging::Skipped,
+        _ if checks_failed => Staging::Skipped,
         (Some(d), cur) => match d.state.as_deref() {
             Some("success") if cur.map(|c| c.sha == rec.sha).unwrap_or(false) => Staging::Healthy,
             Some("success" | "inactive") => Staging::Moved,
             Some("queued" | "pending" | "in_progress") => Staging::Syncing,
             _ => Staging::NotYet,
         },
-        (None, Some(cur)) if newer(cur) => Staging::Rode { with: short(&cur.sha) },
+        (None, Some(cur)) if newer(cur) && checks_clear => Staging::Rode { with: short(&cur.sha) },
         _ => Staging::NotYet,
     };
 
@@ -1167,8 +1501,8 @@ fn journey_of(rec: &Records, runners: &[RunnerSeen], now: i64) -> Journey {
         }
     } else {
         match (cur_prod, &rec.waiting) {
-            (Some(cur), _) if newer(cur) && checks_ok => Production::Rode { with: short(&cur.sha) },
-            (_, Some((sha, row))) if *row > rec.first_row && checks_ok && cur_prod.map(|c| c.first_row < rec.first_row).unwrap_or(true) => Production::Rides { with: short(sha) },
+            (Some(cur), _) if newer(cur) && checks_clear => Production::Rode { with: short(&cur.sha) },
+            (_, Some((sha, row))) if *row > rec.first_row && checks_clear && cur_prod.map(|c| c.first_row < rec.first_row).unwrap_or(true) => Production::Rides { with: short(sha) },
             _ => Production::NotYet,
         }
     };
@@ -1214,7 +1548,7 @@ fn empty() -> Journey {
         author: Author::Person(String::new()),
         land: Land::Landed,
         checks: Vec::new(),
-        build: Build { platforms: Vec::new(), image: Part::Passed },
+        build: Build { platforms: Vec::new(), image: Part::Passed, image_note: String::new() },
         staging: Staging::NotYet,
         production: Production::NotYet,
         replant: None,
@@ -1284,7 +1618,7 @@ fn run_is_terminal(r: &RunRec) -> bool {
 /// The commit's newest failed check (not a release's platform): what Hand off is about.
 fn failed_leg(rec: &Records) -> Option<&LegRec> {
     let is_failed = |l: &&LegRec| {
-        matches!(attempt_of(&l.status, l.conclusion.as_deref(), None), Attempt::Failed)
+        matches!(attempt_of(&l.status, l.conclusion.as_deref(), None, l.wait_reason.as_deref()), Attempt::Failed)
             && !is_release(rec.runs.iter().find(|r| r.id == l.run_id).map(|r| r.pipeline.as_str()).unwrap_or_default())
     };
     rec.legs
@@ -1301,7 +1635,7 @@ fn retryable_failed_run(rec: &Records) -> Option<(&str, &'static str)> {
     if let Some(leg) = rec.legs.iter().rev().find(|l| {
         let run = rec.runs.iter().find(|r| r.id == l.run_id);
         let pipeline = run.map(|r| r.pipeline.as_str()).unwrap_or_default();
-        matches!(attempt_of(&l.status, l.conclusion.as_deref(), None), Attempt::Failed)
+        matches!(attempt_of(&l.status, l.conclusion.as_deref(), None, l.wait_reason.as_deref()), Attempt::Failed)
             && !is_release(pipeline)
             && run.is_none_or(run_is_terminal)
     }) {
@@ -1310,7 +1644,7 @@ fn retryable_failed_run(rec: &Records) -> Option<(&str, &'static str)> {
     rec.runs
         .iter()
         .rev()
-        .find(|r| !is_release(&r.pipeline) && run_is_terminal(r) && matches!(attempt_of(&r.status, r.conclusion.as_deref(), None), Attempt::Failed))
+        .find(|r| !is_release(&r.pipeline) && run_is_terminal(r) && matches!(attempt_of(&r.status, r.conclusion.as_deref(), None, None), Attempt::Failed))
         .map(|r| (r.id.as_str(), "all"))
 }
 
@@ -1460,6 +1794,7 @@ fn summary_of(rec: &Records, j: &Journey, now: i64, yours: bool) -> Value {
             machines.push(a);
         }
     }
+    let (run_pipeline, _) = pipeline_labels(&rec.runs);
     let row = json!({
         "repo": rec.repo, "sha": rec.sha, "short": short(&rec.sha),
         "ran": ran, "machines": machines,
@@ -1469,7 +1804,7 @@ fn summary_of(rec: &Records, j: &Journey, now: i64, yours: bool) -> Value {
         "at": first.map(|r| r.created_at).or_else(|| ch.map(|c| c.at)).unwrap_or_default(),
         "stand": s.stand, "line": s.line, "pips": s.pips,
         "environments": envs, "tags": rec.tags,
-        "runs": rec.runs.iter().map(|r| json!({ "id": r.id, "pipeline": r.pipeline })).collect::<Vec<_>>(),
+        "runs": rec.runs.iter().map(|r| json!({ "id": r.id, "pipeline": run_pipeline.get(r.id.as_str()).map(String::as_str).unwrap_or(r.pipeline.as_str()) })).collect::<Vec<_>>(),
         "cursor": rec.first_row,
         "kind": kind_of(rec), "host": ch.map(|c| c.host.clone()), "change": change,
         "fold_under": ch.map(ChangeRec::tip).filter(|tip| *tip != rec.sha),
@@ -1545,6 +1880,9 @@ fn leg_json(l: &journey::Leg) -> Value {
         if let Some(job) = &l.job {
             o.insert("job".into(), json!(job));
         }
+        if let Some(leg_id) = &l.leg_id {
+            o.insert("leg_id".into(), json!(leg_id));
+        }
         if let Some(run) = &l.run {
             o.insert("run".into(), json!(run));
         }
@@ -1563,8 +1901,14 @@ fn leg_json(l: &journey::Leg) -> Value {
 fn platform_json(p: &journey::Platform, state: &str) -> Value {
     let mut v = json!({ "name": p.name, "state": state });
     if let Some(o) = v.as_object_mut() {
+        if !p.note.is_empty() {
+            o.insert("note".into(), json!(p.note));
+        }
         if let Some(job) = &p.job {
             o.insert("job".into(), json!(job));
+        }
+        if let Some(leg_id) = &p.leg_id {
+            o.insert("leg_id".into(), json!(leg_id));
         }
         if let Some(run) = &p.run {
             o.insert("run".into(), json!(run));
@@ -1624,13 +1968,21 @@ fn job_verbs(leg: &LegRec, runners: &[RunnerSeen]) -> (Vec<&'static str>, serde_
 /// and run, its pipeline and name (a lane's), the runner it runs on, whether it's paused, and the
 /// verbs that apply.
 fn jobs_json(rec: &Records, runners: &[RunnerSeen]) -> Vec<Value> {
-    let pipeline: HashMap<&str, &str> = rec.runs.iter().map(|r| (r.id.as_str(), r.pipeline.as_str())).collect();
+    let (pipeline, run_qual) = pipeline_labels(&rec.runs);
+    let run_raw: HashMap<&str, &str> = rec.runs.iter().map(|r| (r.id.as_str(), r.pipeline.as_str())).collect();
+    let plat_names = release_platform_names(rec, &run_qual);
     rec.legs
         .iter()
         .map(|l| {
             let (can, why) = job_verbs(l, runners);
-            let mut v = json!({ "id": l.job, "run": l.run_id, "pipeline": pipeline.get(l.run_id.as_str()).copied().unwrap_or_default(), "name": l.name, "verbs": can, "why_not": why });
+            let raw = run_raw.get(l.run_id.as_str()).copied().unwrap_or_default();
+            let pipe = pipeline.get(l.run_id.as_str()).map(String::as_str).unwrap_or(raw);
+            let name = plat_names.get(&l.job).map(String::as_str).unwrap_or(l.name.as_str());
+            let mut v = json!({ "id": l.job, "run": l.run_id, "pipeline": pipe, "name": name, "verbs": can, "why_not": why });
             if let Some(o) = v.as_object_mut() {
+                if is_release(raw) {
+                    o.insert("kind".into(), json!("platform"));
+                }
                 if let Some(a) = &l.agent {
                     o.insert("runner".into(), json!(a));
                 }
@@ -1706,15 +2058,22 @@ fn detail_parts(rec: &Records, j: &Journey, runners: &[RunnerSeen]) -> serde_jso
         .collect();
     let part = |p: Part| match p {
         Part::Queued => "queued",
+        Part::Blocked => "blocked",
         Part::Running => "running",
         Part::Passed => "passed",
         Part::Failed => "failed",
         Part::Superseded => "superseded",
         Part::NotYet => "none",
     };
+    let mut image_obj = serde_json::Map::new();
+    image_obj.insert("state".into(), json!(part(j.build.image)));
+    image_obj.insert("digest".into(), json!(rec.images.last()));
+    if !j.build.image_note.is_empty() {
+        image_obj.insert("note".into(), json!(j.build.image_note));
+    }
     let build = json!({
         "platforms": j.build.platforms.iter().map(|p| platform_json(p, part(p.state))).collect::<Vec<_>>(),
-        "image": { "state": part(j.build.image), "digest": rec.images.last() },
+        "image": Value::Object(image_obj),
     });
     let deployments: Vec<Value> = rec.own.iter().map(|d| json!({ "environment": d.environment, "production": d.production, "state": d.state, "description": d.description, "at": d.at })).collect();
     let replant: Vec<Value> = j.replant.as_ref().map(|r| r.runners.iter().map(|x| json!({ "name": x.name, "state": format!("{:?}", x.state).to_lowercase(), "why": x.why })).collect()).unwrap_or_default();
@@ -2680,7 +3039,7 @@ async fn jobs_in(hub: &std::sync::Arc<Hub>, caller: &crate::authz::Caller, body:
             let status = |l: &LegRec| crate::store::Status::parse(&l.status);
             let ended = |l: &LegRec| status(l).is_terminal() || l.status == "completed";
             let pick = |l: &LegRec| match scope {
-                "failed" => part_of(&l.status, l.conclusion.as_deref()) == Part::Failed,
+                "failed" => part_of(&l.status, l.conclusion.as_deref(), l.wait_reason.as_deref()) == Part::Failed,
                 "running" => !ended(l) && status(l) == crate::store::Status::Running,
                 "waiting" => !ended(l) && status(l) != crate::store::Status::Running,
                 _ => true,
@@ -3033,7 +3392,7 @@ fn handed_text(rec: &Records, ch: &ChangeRec, conflicts: &[kiln_ci::review::Conf
     }
     if let Some((leg, excerpt)) = failed {
         let run_of = |l: &LegRec| rec.runs.iter().find(|r| r.id == l.run_id).map(|r| r.pipeline.as_str()).unwrap_or_default();
-        let names: Vec<&str> = rec.legs.iter().filter(|l| matches!(attempt_of(&l.status, l.conclusion.as_deref(), None), Attempt::Failed) && !is_release(run_of(l))).map(|l| l.name.as_str()).collect();
+        let names: Vec<&str> = rec.legs.iter().filter(|l| matches!(attempt_of(&l.status, l.conclusion.as_deref(), None, l.wait_reason.as_deref()), Attempt::Failed) && !is_release(run_of(l))).map(|l| l.name.as_str()).collect();
         text.push_str(&format!("\n\nIts checks failed: {}.", names.join(", ")));
         let lines: Vec<&str> = excerpt.and_then(|f| f.get("lines")).and_then(Value::as_array).into_iter().flatten().filter_map(|l| l.get("text").and_then(Value::as_str)).collect();
         if !lines.is_empty() {
@@ -3283,9 +3642,9 @@ mod tests {
             assert_eq!(
                 platforms,
                 vec![
-                    json!({ "name": "Linux (x86-64, ARM64)", "state": "running", "job": "r2a", "run": "release2", "start": NOW_S + 3100 }),
-                    json!({ "name": "macOS (ARM64), on a Mac", "state": "queued" }),
-                    json!({ "name": "Windows (x86-64, cross-built)", "state": "passed", "job": "j9", "run": "release", "start": NOW_S + 292, "end": NOW_S + 855 }),
+                    json!({ "name": "Linux (x86-64, ARM64)", "state": "running", "job": "r2a", "leg_id": "r2a", "run": "release2", "start": NOW_S + 3100 }),
+                    json!({ "name": "macOS (ARM64), on a Mac", "state": "queued", "leg_id": "r2b" }),
+                    json!({ "name": "Windows (x86-64, cross-built)", "state": "passed", "job": "j9", "leg_id": "j9", "run": "release", "start": NOW_S + 292, "end": NOW_S + 855 }),
                 ]
             );
             Ok(())
@@ -5157,6 +5516,232 @@ mod tests {
         assert_eq!(retryable_failed_run(&rec), Some(("r-gha", "all")));
         let acts = actions(&rec, &empty(), false);
         assert!(acts.iter().any(|a| a.get("name") == Some(&json!("retry")) && a.get("path") == Some(&json!("/api/ci/runs/r-gha/rerun"))));
+    }
+
+    #[test]
+    fn ship_plumbing_queued_unroutable_commit_is_blocked_with_note_zero_in_flight_and_disambiguated_pipelines() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = crate::store::Store::open(&dir.path().join("kiln.db"))?;
+        within(async move {
+            let sha = "539cab47329333710d6df6f1d8ca2d1ffb244b20";
+            let unroutable = r#"{"reason":"unroutable","failing":["os == linux","arch == x86_64"]}"#;
+            let sql = format!(
+                "INSERT INTO repos (id, name, clone_url, created_at) VALUES ('kiln', 'hyper-light/kiln', 'https://example.invalid/kiln.git', 1);
+                 INSERT INTO runs (id, repo_id, number, pipeline, workflow_id, event, branch, sha, message, author, status, created_at, attempt) VALUES
+                   ('r1', 'kiln', 1, 'release', '.github/workflows/release.yml', 'push', 'main', '{sha}', 'commit', 'ada', 'queued', {NOW_S}, 1),
+                   ('r2', 'kiln', 2, 'ci', '.github/workflows/ci.yml', 'push', 'main', '{sha}', 'commit', 'ada', 'queued', {NOW_S}, 1),
+                   ('r3', 'kiln', 3, 'ci', '.kiln/ci.yaml', 'push', 'main', '{sha}', 'commit', 'ada', 'queued', {NOW_S}, 1),
+                   ('r4', 'kiln', 4, 'release', '.kiln/release.yaml', 'push', 'main', '{sha}', 'commit', 'ada', 'queued', {NOW_S}, 1);
+                 INSERT INTO jobs (id, run_id, key, display, job_id, run_attempt, status, wait_reason, labels, needs, spec) VALUES
+                   ('j1', 'r1', 'linux', 'Linux', 'linux', 1, 'queued', '{unroutable}', '[]', '[]', '{{}}'),
+                   ('j2', 'r2', 'ui', 'ui', 'ui', 1, 'queued', '{unroutable}', '[]', '[]', '{{}}'),
+                   ('j3', 'r3', 'ui', 'ui', 'ui', 1, 'queued', '{unroutable}', '[]', '[]', '{{}}'),
+                   ('j4', 'r4', 'linux', 'Linux', 'linux', 1, 'queued', '{unroutable}', '[]', '[]', '{{}}');"
+            );
+            store.call(move |c| Ok(c.execute_batch(&sql)?)).await?;
+
+            let cache = ShipCache::new();
+            cache.refresh(&store, &[], &[], (NOW_S + 10) * 1000).await.map_err(|(_, m)| anyhow::anyhow!(m))?;
+            let pace = cache.pace(Some("hyper-light/kiln"), None, &[]).ok_or_else(|| anyhow::anyhow!("missing pace"))?;
+            assert_eq!(pace.get("in_flight").and_then(Value::as_u64), Some(0), "blocked/queued commit must have 0 in_flight: {pace}");
+
+            let detail = get_in(&store, "hyper-light/kiln", sha, None, Vec::new(), &[], (NOW_S + 10) * 1000).await.map_err(|(_, m)| anyhow::anyhow!(m))?;
+            let text = |v: &Value, k: &str| v.get(k).and_then(Value::as_str).unwrap_or_default().to_string();
+            let pip = |v: &Value, stage: &str| {
+                v.get("pips")
+                    .and_then(Value::as_array)
+                    .and_then(|ps| ps.iter().find(|p| p.get("stage").and_then(Value::as_str) == Some(stage)))
+                    .map(|p| text(p, "state"))
+                    .unwrap_or_default()
+            };
+            assert_eq!(pip(&detail, "checks"), "blocked", "{detail}");
+            assert_eq!(pip(&detail, "build"), "blocked", "{detail}");
+            assert_eq!(text(&detail, "stand"), "needs_you", "{detail}");
+            assert!(text(&detail, "line").contains("os == linux"), "line should mention failing requirement: {}", text(&detail, "line"));
+
+            // Release platforms queued/blocked must NOT promote build.image to running.
+            assert_eq!(field(&detail, &["build", "image", "state"]).and_then(Value::as_str), Some("none"), "{detail}");
+
+            // Cross-workflow collision: .github/workflows/ci.yml and .kiln/ci.yaml must NOT collapse into one "ci" check!
+            let checks = detail.get("checks").and_then(Value::as_array).cloned().unwrap_or_default();
+            let check_pipelines: Vec<String> = checks.iter().map(|c| text(c, "pipeline")).collect();
+            assert_eq!(check_pipelines.len(), 2, "two colliding ci workflows must produce distinct check groups: {check_pipelines:?}");
+            assert_ne!(check_pipelines.first(), check_pipelines.get(1), "{check_pipelines:?}");
+            for c in &checks {
+                let leg = c.pointer("/legs/0").ok_or_else(|| anyhow::anyhow!("missing leg: {c}"))?;
+                assert_eq!(text(leg, "state"), "blocked", "{leg}");
+                assert!(text(leg, "note").contains("os == linux"), "leg note must surface wait_reason: {leg}");
+            }
+
+            // Build platforms from both colliding release workflows stay separate with populated notes!
+            let platforms = field(&detail, &["build", "platforms"]).and_then(Value::as_array).cloned().unwrap_or_default();
+            assert_eq!(platforms.len(), 2, "two colliding release workflows must keep both platforms: {platforms:?}");
+            let plat_names: Vec<String> = platforms.iter().map(|p| text(p, "name")).collect();
+            assert_ne!(plat_names.first(), plat_names.get(1), "colliding platform names must be disambiguated: {plat_names:?}");
+            for p in &platforms {
+                assert_eq!(text(p, "state"), "blocked", "{p}");
+                assert!(text(p, "note").contains("os == linux"), "platform note must surface wait_reason: {p}");
+            }
+
+            // jobs[] pipelines match checks/platforms consistently, and release jobs carry kind="platform".
+            let jobs = detail.get("jobs").and_then(Value::as_array).cloned().unwrap_or_default();
+            let ci_job_pipelines: Vec<String> = jobs.iter().filter(|j| text(j, "name") == "ui").map(|j| text(j, "pipeline")).collect();
+            assert_eq!(ci_job_pipelines, check_pipelines, "jobs[] pipelines must match checks[] pipelines");
+            assert!(jobs.iter().filter(|j| text(j, "name") == "ui").all(|j| j.get("kind").is_none()), "check jobs must omit kind: {jobs:?}");
+            assert_eq!(jobs.iter().filter(|j| j.get("kind") == Some(&json!("platform"))).count(), 2, "release jobs must carry kind=platform: {jobs:?}");
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn ship_plumbing_round1_multi_attempt_kiln_error_rode_gate_image_dedup_and_distinct_releases() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = crate::store::Store::open(&dir.path().join("kiln.db"))?;
+        within(async move {
+            let text = |v: &Value, k: &str| v.get(k).and_then(Value::as_str).unwrap_or_default().to_string();
+            let pip = |v: &Value, stage: &str| {
+                v.get("pips")
+                    .and_then(Value::as_array)
+                    .and_then(|ps| ps.iter().find(|p| p.get("stage").and_then(Value::as_str) == Some(stage)))
+                    .map(|p| text(p, "state"))
+                    .unwrap_or_default()
+            };
+            let sha_requeued = "1111111111111111111111111111111111111111";
+            let sha_exhausted = "2222222222222222222222222222222222222222";
+            let sha_no_checks = "2525252525252525252525252525252525252525";
+            let sha_kiln_err = "2626262626262626262626262626262626262626";
+            let sha_newer = "3333333333333333333333333333333333333333";
+            let sha_image_and_rel = "4444444444444444444444444444444444444444";
+            let no_runner = r#"{"reason":"no-runner","offline":["linux-1"]}"#;
+            let unroutable = r#"{"reason":"unroutable","failing":["os == linux"]}"#;
+            let sql = format!(
+                "INSERT INTO repos (id, name, clone_url, created_at) VALUES ('kiln', 'hyper-light/kiln', 'https://example.invalid/kiln.git', 1);
+                 -- (a) Multi-attempt requeued after runner-lost + wait_reason=no-runner, followed by newer deployed commit (must NOT Rode!)
+                 INSERT INTO runs (id, repo_id, number, pipeline, workflow_id, event, branch, sha, message, author, status, created_at, attempt) VALUES
+                   ('r-req', 'kiln', 1, 'ci', '.kiln/ci.yaml', 'push', 'main', '{sha_requeued}', 'requeued', 'ada', 'queued', {NOW_S}, 1),
+                   ('r-exh', 'kiln', 2, 'ci', '.kiln/ci.yaml', 'push', 'main', '{sha_exhausted}', 'exhausted', 'ada', 'failed', {t_exh}, 1),
+                   ('r-nocheck', 'kiln', 21, 'release', '.kiln/release.yaml', 'push', 'main', '{sha_no_checks}', 'docs-only', 'ada', 'succeeded', {t_exh}, 1),
+                   ('r-kerr', 'kiln', 22, 'ci', '.kiln/ci.yaml', 'push', 'main', '{sha_kiln_err}', 'infra-err', 'ada', 'running', {t_exh}, 1),
+                   ('r-new', 'kiln', 3, 'ci', '.kiln/ci.yaml', 'push', 'main', '{sha_newer}', 'newer', 'ada', 'succeeded', {t_new}, 1),
+                   ('r-img-old', 'kiln', 4, 'image', '.kiln/image.yaml', 'push', 'main', '{sha_image_and_rel}', 'img', 'ada', 'failed', {t_ir_old}, 1),
+                   ('r-img-new', 'kiln', 5, 'image', '.kiln/image.yaml', 'push', 'main', '{sha_image_and_rel}', 'img', 'ada', 'queued', {t_ir_new}, 1),
+                   ('r-rel-1', 'kiln', 6, 'release', '.kiln/release.yaml', 'push', 'main', '{sha_image_and_rel}', 'rel', 'ada', 'succeeded', {t_ir_old}, 1),
+                   ('r-rel-2', 'kiln', 7, 'release-nightly', '.kiln/release-nightly.yaml', 'push', 'main', '{sha_image_and_rel}', 'rel', 'ada', 'succeeded', {t_ir_old}, 1);
+                 INSERT INTO jobs (id, run_id, key, display, job_id, run_attempt, status, conclusion, wait_reason, labels, needs, spec) VALUES
+                   ('j-req', 'r-req', 'rust', 'rust', 'rust', 1, 'queued', NULL, '{no_runner}', '[]', '[]', '{{}}'),
+                   ('j-exh', 'r-exh', 'rust', 'rust', 'rust', 1, 'failed', 'failure', NULL, '[]', '[]', '{{}}'),
+                   ('j-nocheck', 'r-nocheck', 'linux', 'Linux', 'linux', 1, 'succeeded', 'success', NULL, '[]', '[]', '{{}}'),
+                   ('j-kerr', 'r-kerr', 'rust', 'rust', 'rust', 1, 'completed', 'failure', NULL, '[]', '[]', '{{}}'),
+                   ('j-new', 'r-new', 'rust', 'rust', 'rust', 1, 'succeeded', 'success', NULL, '[]', '[]', '{{}}'),
+                   ('j-img-old', 'r-img-old', 'img', 'image', 'img', 1, 'failed', 'failure', NULL, '[]', '[]', '{{}}'),
+                   ('j-img-new', 'r-img-new', 'img', 'image', 'img', 1, 'queued', NULL, '{unroutable}', '[]', '[]', '{{}}'),
+                   ('j-rel-1', 'r-rel-1', 'linux', 'Linux', 'linux', 1, 'succeeded', 'success', NULL, '[]', '[]', '{{}}'),
+                   ('j-rel-2', 'r-rel-2', 'linux', 'Linux', 'linux', 1, 'succeeded', 'success', NULL, '[]', '[]', '{{}}');
+                 INSERT INTO ci_attempts (leg_id, number, status, conclusion, failure_class) VALUES
+                   ('j-req', 1, 'done', 'failure', 'runner-lost'),
+                   ('j-exh', 1, 'done', 'failure', 'runner-lost'),
+                   ('j-kerr', 1, 'done', 'failure', 'runner-lost');
+                 INSERT INTO ci_deployments (id, repo_id, environment, sha, git_ref, creator, production, created_at, updated_at) VALUES
+                   (1, 'kiln', 'staging', '{sha_newer}', 'main', 'kiln', 0, {t_dep}, {t_dep}),
+                   (2, 'kiln', 'production', '{sha_newer}', 'main', 'kiln', 1, {t_dep}, {t_dep});
+                 INSERT INTO ci_deployment_statuses (deployment_id, state, description, creator, created_at) VALUES
+                   (1, 'success', 'ok', 'kiln', {t_dep}),
+                   (2, 'success', 'ok', 'kiln', {t_dep});",
+                t_exh = NOW_S + 10,
+                t_new = NOW_S + 20,
+                t_dep = NOW_S + 30,
+                t_ir_old = NOW_S + 40,
+                t_ir_new = NOW_S + 100
+            );
+            store.call(move |c| Ok(c.execute_batch(&sql)?)).await?;
+
+            let cache = ShipCache::new();
+            cache.refresh(&store, &[], &[], (NOW_S + 200) * 1000).await.map_err(|(_, m)| anyhow::anyhow!(m))?;
+            let pace = cache.pace(Some("hyper-light/kiln"), None, &[]).ok_or_else(|| anyhow::anyhow!("missing pace"))?;
+            // Only sha_kiln_err (non-terminal KilnError retrying) is in flight; requeued/exhausted commits contribute 0!
+            assert_eq!(pace.get("in_flight").and_then(Value::as_u64), Some(1), "only active KilnError commit should be in_flight: {pace}");
+
+            // Round-3 P2 #1: commit with 0 check legs (Glyph::None) MUST ride newer deployed commit,
+            // while commit with Glyph::Error (and Glyph::Blocked above) must NOT!
+            let d_nocheck = get_in(&store, "hyper-light/kiln", sha_no_checks, None, Vec::new(), &[], (NOW_S + 200) * 1000).await.map_err(|(_, m)| anyhow::anyhow!(m))?;
+            assert_eq!(pip(&d_nocheck, "checks"), "none", "{d_nocheck}");
+            assert_eq!(pip(&d_nocheck, "staging"), "rode", "0-check commit must reach Staging::Rode: {d_nocheck}");
+            assert_eq!(pip(&d_nocheck, "production"), "rode", "0-check commit must reach Production::Rode: {d_nocheck}");
+            let d_kerr = get_in(&store, "hyper-light/kiln", sha_kiln_err, None, Vec::new(), &[], (NOW_S + 200) * 1000).await.map_err(|(_, m)| anyhow::anyhow!(m))?;
+            assert_eq!(pip(&d_kerr, "checks"), "running", "{d_kerr}");
+            assert_eq!(pip(&d_kerr, "staging"), "none", "KilnError checks must NOT become Staging::Rode: {d_kerr}");
+            assert_eq!(pip(&d_kerr, "production"), "none", "KilnError checks must NOT become Production::Rode: {d_kerr}");
+
+            // (a) Requeued after runner-lost -> Blocked / NeedsYou, NOT Checking, and NOT Staging::Rode / Production::Rode!
+            let d_req = get_in(&store, "hyper-light/kiln", sha_requeued, None, Vec::new(), &[], (NOW_S + 200) * 1000).await.map_err(|(_, m)| anyhow::anyhow!(m))?;
+            assert_eq!(pip(&d_req, "checks"), "blocked", "{d_req}");
+            assert_eq!(pip(&d_req, "staging"), "none", "blocked checks must NOT become Staging::Rode: {d_req}");
+            assert_eq!(pip(&d_req, "production"), "none", "blocked checks must NOT become Production::Rode: {d_req}");
+            assert_eq!(text(&d_req, "stand"), "needs_you", "{d_req}");
+            assert!(text(&d_req, "line").contains("No matching runner connected"), "{d_req}");
+            assert_eq!(d_req.pointer("/checks/0/legs/0/leg_id").and_then(Value::as_str), Some("j-req"));
+
+            // (b) Terminal failed after runner-lost -> Failed / NeedsYou (NOT Checking / Running!)
+            let d_exh = get_in(&store, "hyper-light/kiln", sha_exhausted, None, Vec::new(), &[], (NOW_S + 200) * 1000).await.map_err(|(_, m)| anyhow::anyhow!(m))?;
+            assert_eq!(pip(&d_exh, "checks"), "failed", "{d_exh}");
+            assert_eq!(text(&d_exh, "stand"), "needs_you", "{d_exh}");
+
+            // (c) Newer blocked image replaces older failed image + surfaces wait_reason note (and image.note JSON); distinct release workflows stay separate!
+            let d_ir = get_in(&store, "hyper-light/kiln", sha_image_and_rel, None, Vec::new(), &[], (NOW_S + 200) * 1000).await.map_err(|(_, m)| anyhow::anyhow!(m))?;
+            assert_eq!(field(&d_ir, &["build", "image", "state"]).and_then(Value::as_str), Some("blocked"), "{d_ir}");
+            assert!(field(&d_ir, &["build", "image", "note"]).and_then(Value::as_str).is_some_and(|n| n.contains("os == linux")), "blocked image JSON must carry note: {d_ir}");
+            assert_eq!(pip(&d_ir, "build"), "blocked", "{d_ir}");
+            assert_eq!(text(&d_ir, "stand"), "needs_you", "{d_ir}");
+            assert!(text(&d_ir, "line").contains("os == linux"), "blocked image must surface image_note: {}", text(&d_ir, "line"));
+            let platforms = field(&d_ir, &["build", "platforms"]).and_then(Value::as_array).cloned().unwrap_or_default();
+            assert_eq!(platforms.len(), 2, "release and release-nightly must NOT overwrite each other: {platforms:?}");
+            let names: Vec<String> = platforms.iter().map(|p| text(p, "name")).collect();
+            assert_ne!(names.first(), names.get(1), "distinct release workflows with same platform name must disambiguate: {names:?}");
+
+            // (d) Round-2: same-attempt requeue (1 running attempt row + queued job with stale jobs.error + wait_reason)
+            // must keep attempts == 1 (no phantom retry) and surface wait_reason instead of stale jobs.error!
+            let sha_same = "5555555555555555555555555555555555555555";
+            let sql_r2 = format!(
+                "INSERT INTO runs (id, repo_id, number, pipeline, workflow_id, event, branch, sha, message, author, status, created_at, attempt) VALUES
+                   ('r-same', 'kiln', 8, 'ci', '.kiln/ci.yaml', 'push', 'main', '{sha_same}', 'requeue', 'ada', 'queued', {t_same}, 1);
+                 INSERT INTO jobs (id, run_id, key, display, job_id, run_attempt, status, error, wait_reason, labels, needs, spec) VALUES
+                   ('j-same', 'r-same', 'rust', 'rust', 'rust', 1, 'queued', 'retrying: attempt 2 at 1700000100', '{no_runner_r1}', '[]', '[]', '{{}}');
+                 INSERT INTO ci_attempts (leg_id, number, status) VALUES ('j-same', 1, 'running');",
+                t_same = NOW_S + 120,
+                no_runner_r1 = r#"{"reason":"no-runner","offline":["r1"]}"#,
+            );
+            store.call(move |c| Ok(c.execute_batch(&sql_r2)?)).await?;
+            let d_same = get_in(&store, "hyper-light/kiln", sha_same, None, Vec::new(), &[], (NOW_S + 200) * 1000).await.map_err(|(_, m)| anyhow::anyhow!(m))?;
+            assert_eq!(pip(&d_same, "checks"), "blocked", "{d_same}");
+            assert_eq!(text(&d_same, "stand"), "needs_you", "{d_same}");
+            assert!(text(&d_same, "line").contains("No matching runner connected (r1 offline)"), "line must prefer wait_reason over stale requeue error: {d_same}");
+            assert!(!text(&d_same, "line").contains("retrying:"), "stale jobs.error must not leak into line: {d_same}");
+            let same_leg = d_same.pointer("/checks/0/legs/0").ok_or_else(|| anyhow::anyhow!("missing leg: {d_same}"))?;
+            assert_eq!(same_leg.get("attempts").and_then(Value::as_u64), Some(1), "same-attempt requeue must NOT fabricate a 2nd attempt: {same_leg}");
+            assert_eq!(text(same_leg, "state"), "blocked", "{same_leg}");
+            assert_eq!(text(same_leg, "note"), "No matching runner connected (r1 offline)", "{same_leg}");
+
+            // Round-3 P3: mixed legacy v1 (workflow_id = NULL) + v2 (workflow_id = '.kiln/release.yaml') release runs disambiguate cleanly.
+            let sha_mixed = "6666666666666666666666666666666666666666";
+            let sql_r3 = format!(
+                "INSERT INTO runs (id, repo_id, number, pipeline, workflow_id, event, branch, sha, message, author, status, created_at, attempt) VALUES
+                   ('r-v1-rel', 'kiln', 9, 'release', NULL, 'push', 'main', '{sha_mixed}', 'mixed', 'ada', 'succeeded', {t_mix}, 1),
+                   ('r-v2-rel', 'kiln', 10, 'release', '.kiln/release.yaml', 'push', 'main', '{sha_mixed}', 'mixed', 'ada', 'succeeded', {t_mix}, 1);
+                 INSERT INTO jobs (id, run_id, key, display, job_id, run_attempt, status, conclusion, labels, needs, spec) VALUES
+                   ('j-v1-rel', 'r-v1-rel', 'linux', 'Linux', 'linux', 1, 'succeeded', 'success', '[]', '[]', '{{}}'),
+                   ('j-v2-rel', 'r-v2-rel', 'linux', 'Linux', 'linux', 1, 'succeeded', 'success', '[]', '[]', '{{}}');",
+                t_mix = NOW_S + 140,
+            );
+            store.call(move |c| Ok(c.execute_batch(&sql_r3)?)).await?;
+            let d_mix = get_in(&store, "hyper-light/kiln", sha_mixed, None, Vec::new(), &[], (NOW_S + 200) * 1000).await.map_err(|(_, m)| anyhow::anyhow!(m))?;
+            let mix_names: Vec<String> = field(&d_mix, &["build", "platforms"]).and_then(Value::as_array).into_iter().flatten().map(|p| text(p, "name")).collect();
+            assert_eq!(mix_names.len(), 2, "v1 and v2 release runs must both appear: {mix_names:?}");
+            assert_ne!(mix_names.first(), mix_names.get(1), "v1 and v2 release platform labels must not collide: {mix_names:?}");
+
+            // P3: capability wait_reason honors explicit message field before fallback.
+            assert_eq!(wait_reason_info(Some(r#"{"reason":"capability","message":"Needs runner v2"}"#)), (true, "Needs runner v2".to_owned()));
+            Ok(())
+        })
     }
 
     fn within(f: impl std::future::Future<Output = anyhow::Result<()>> + Send + 'static) -> anyhow::Result<()> {

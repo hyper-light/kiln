@@ -2340,6 +2340,7 @@ impl Hub {
         self.places.forget(agent);
         self.tailnet.wake.notify();
         self.update_slot_gauges();
+        crate::ship::pipelines::heard_fleet();
         Ok(())
     }
 
@@ -3655,6 +3656,7 @@ impl Hub {
                 self.instances.update(|i| i.set_wide(peer, caps));
                 // W29-R24: wide capabilities decide eligibility too, after Build's 32 bits.
                 self.ci.send(crate::ci::dispatch::Msg::RunnerFacts { agent: agent.to_string() });
+                crate::ship::pipelines::heard_fleet();
                 crate::api::boxed(|| crate::headroom::control::on_caps(self, &agent, caps)).await;
                 // One that takes hand-overs: its machine's older processes hand their sessions on.
                 if caps & proto::CAP_HANDOVER != 0 {
@@ -4282,6 +4284,7 @@ impl Hub {
                     });
                     if known.is_some() {
                         self.ci.send_held(crate::ci::dispatch::Msg::RunnerFacts { agent: agent.to_owned() }).await;
+                        crate::ship::pipelines::heard_fleet();
                     }
                     let kept = known.unwrap_or(false);
                     if let Some(m) = machine.filter(|_| kept) {

@@ -369,6 +369,9 @@ impl Leg {
             (cmd, in_container)
         } else {
             let mut cmd = Command::new(prog);
+            if let Some(login) = crate::reach::serve::login_said() {
+                super::apply_host_login_env(&mut cmd, &login, &env);
+            }
             cmd.args(args).current_dir(cwd).envs(&env);
             (cmd, None)
         }

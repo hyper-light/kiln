@@ -33,9 +33,48 @@ pub enum Event {
 static SHELL_CHANGES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// How long asking a login shell for its environment may take.
 const ENV_TIMEOUT: Duration = Duration::from_secs(8);
+/// Cooldown before retrying a failed or timed-out login shell probe (so a transient boot-time
+/// failure falls back briefly instead of poisoning `LOGIN_ENV` until a dotfile changes).
+const LOGIN_RETRY: Duration = Duration::from_secs(30);
+
+struct LoginCache {
+    seen: u64,
+    env: Vec<(String, String)>,
+    /// Last environment actually returned by the login shell (preserved across transient re-probe
+    /// timeouts so `login_path()`/`login_said()` never lose known-good values).
+    last_good: Option<Vec<(String, String)>>,
+    /// `Some(until)` when `ask_login_shell` failed/timed out on Unix and should be retried after
+    /// `until`; `None` when the login shell answered (or on Windows, which has no login shell).
+    retry_after: Option<Instant>,
+}
+
+impl LoginCache {
+    fn fresh(&self, seen: u64, now: Instant) -> bool {
+        self.seen == seen && self.retry_after.is_none_or(|until| now < until)
+    }
+
+    fn update(prev: Option<LoginCache>, seen: u64, answered: Option<Vec<(String, String)>>, fallback: Vec<(String, String)>, retry_after: Option<Instant>) -> LoginCache {
+        match answered {
+            Some(env) => LoginCache { seen, last_good: Some(env.clone()), env, retry_after: None },
+            None => {
+                let last_good = prev.and_then(|c| c.last_good);
+                let env = last_good.clone().unwrap_or(fallback);
+                LoginCache { seen, env, last_good, retry_after }
+            }
+        }
+    }
+
+    fn path(&self) -> Option<String> {
+        self.last_good.as_ref()?.iter().find(|(k, _)| k.eq_ignore_ascii_case("PATH")).map(|(_, v)| v.clone())
+    }
+
+    fn said(&self) -> Option<Vec<(String, String)>> {
+        self.last_good.clone()
+    }
+}
 
 /// The login shell's environment as it last said it, and [`SHELL_CHANGES`] as it stood then.
-static LOGIN_ENV: OnceLock<Mutex<Option<(u64, Vec<(String, String)>)>>> = OnceLock::new();
+static LOGIN_ENV: OnceLock<Mutex<Option<LoginCache>>> = OnceLock::new();
 
 /// One of the login shell's startup files changed: what it said is asked for again at the next
 /// [`login_env`].
@@ -169,13 +208,18 @@ fn started_agent(pid: u32, since: u64) -> bool {
 }
 
 /// The environment runs get: the login shell's (kept until one of its startup files changes,
-/// `crate::harness::kinds::watching`), else this process's. One shell is asked at a time: runs
-/// that start while it answers take its answer.
+/// `crate::harness::kinds::watching`), else this process's (retried after [`LOGIN_RETRY`] if the
+/// login shell timed out or failed). One shell is asked at a time: runs that start while it
+/// answers take its answer.
 pub async fn login_env() -> Vec<(String, String)> {
     static ASKING: OnceLock<futures::lock::Mutex<()>> = OnceLock::new();
     crate::harness::kinds::watching();
     let cell = LOGIN_ENV.get_or_init(|| Mutex::new(None));
-    let kept = || cell.lock().as_ref().filter(|(seen, _)| *seen == SHELL_CHANGES.load(std::sync::atomic::Ordering::SeqCst)).map(|(_, env)| env.clone());
+    let kept = || {
+        let now = Instant::now();
+        let cur = SHELL_CHANGES.load(std::sync::atomic::Ordering::SeqCst);
+        cell.lock().as_ref().filter(|c| c.fresh(cur, now)).map(|c| c.env.clone())
+    };
     if let Some(env) = kept() {
         return env;
     }
@@ -183,24 +227,38 @@ pub async fn login_env() -> Vec<(String, String)> {
     if let Some(env) = kept() {
         return env;
     }
-    let agent = cell.lock().as_ref().map(|(_, env)| agent_of(env)).unwrap_or_default();
+    let agent = cell.lock().as_ref().and_then(|c| c.last_good.as_ref()).map(|env| agent_of(env)).unwrap_or_default();
     // As they stood before it's asked: a change while it answers makes its answer old at once.
     let seen = SHELL_CHANGES.load(std::sync::atomic::Ordering::SeqCst);
-    let env = crate::rt::blocking(move || ask_login_shell(&login_shell(), agent)).await.ok().flatten().unwrap_or_else(|| std::env::vars().collect());
-    *cell.lock() = Some((seen, env.clone()));
+    let answered = crate::rt::blocking(move || ask_login_shell(&login_shell(), agent)).await.ok().flatten();
+    let fallback: Vec<(String, String)> = if answered.is_none() { std::env::vars().collect() } else { Vec::new() };
+    let retry_after = (!cfg!(windows)).then(|| Instant::now() + LOGIN_RETRY);
+    let mut guard = cell.lock();
+    let prev = guard.take();
+    let next = LoginCache::update(prev, seen, answered, fallback, retry_after);
+    let env = next.env.clone();
+    *guard = Some(next);
     env
 }
 
 /// The PATH the login shell said last (however long ago), without asking it: none before
-/// [`login_env`] first answered.
+/// [`login_env`] first answered. Preserves the last known-good PATH across transient re-probe
+/// failures.
 pub fn login_path() -> Option<String> {
-    LOGIN_ENV.get()?.lock().as_ref()?.1.iter().find(|(k, _)| k == "PATH").map(|(_, v)| v.clone())
+    LOGIN_ENV.get()?.lock().as_ref()?.path()
 }
 
 /// The environment the login shell said last (however long ago), without asking it: none before
-/// [`login_env`] first answered.
+/// [`login_env`] first answered. Preserves the last known-good environment across transient
+/// re-probe failures.
 pub fn login_said() -> Option<Vec<(String, String)>> {
-    LOGIN_ENV.get()?.lock().as_ref().map(|(_, env)| env.clone())
+    LOGIN_ENV.get()?.lock().as_ref()?.said()
+}
+
+/// When the next login-shell retry is due after a failed/timed-out probe; `None` on healthy
+/// runners (so idle watchers arm zero timers).
+pub fn login_retry_at() -> Option<Instant> {
+    LOGIN_ENV.get()?.lock().as_ref()?.retry_after
 }
 
 /// Where a run starts. `mirror_root`: the synced copy it runs in, when it names one.
@@ -847,5 +905,34 @@ mod tests {
             assert!(code.is_none() && error.is_some());
             Ok(())
         })
+    }
+
+    #[test]
+    fn login_cache_fallback_expires_without_poisoning() {
+        let t0 = Instant::now();
+        let fallback_env = vec![("PATH".into(), "/usr/bin".into())];
+        // First-probe timeout: no last_good, expires after cooldown, path()/said() are None.
+        let c1 = LoginCache::update(None, 1, None, fallback_env.clone(), Some(t0 + LOGIN_RETRY));
+        assert!(c1.fresh(1, t0), "fallback is held during short retry cooldown");
+        assert!(!c1.fresh(1, t0 + LOGIN_RETRY), "fallback expires after cooldown so login shell is retried");
+        assert!(!c1.fresh(2, t0), "startup file change invalidates fallback immediately");
+        assert_eq!(c1.path(), None);
+        assert_eq!(c1.said(), None);
+
+        // Successful probe records last_good and stays fresh until dotfiles change.
+        let good_env = vec![("Path".into(), "/custom/bin:/usr/bin".into()), ("RUSTUP_HOME".into(), "/opt/rustup".into())];
+        let c2 = LoginCache::update(Some(c1), 1, Some(good_env.clone()), fallback_env.clone(), Some(t0 + LOGIN_RETRY));
+        assert!(c2.retry_after.is_none());
+        assert!(c2.fresh(1, t0 + LOGIN_RETRY * 10), "answered login env stays fresh until dotfiles change");
+        assert!(!c2.fresh(2, t0), "answered login env invalidates when dotfiles change");
+        assert_eq!(c2.path().as_deref(), Some("/custom/bin:/usr/bin"), "PATH lookup must be case-insensitive");
+        assert_eq!(c2.said(), Some(good_env.clone()));
+
+        // Transient timeout on dotfile re-probe preserves last_good for path()/said() while scheduling retry!
+        let c3 = LoginCache::update(Some(c2), 2, None, fallback_env, Some(t0 + LOGIN_RETRY));
+        assert!(c3.retry_after.is_some());
+        assert_eq!(c3.path().as_deref(), Some("/custom/bin:/usr/bin"), "transient re-probe failure must NOT wipe last known-good PATH");
+        assert_eq!(c3.said(), Some(good_env), "transient re-probe failure must NOT wipe last known-good env");
+        assert!(!c3.fresh(2, t0 + LOGIN_RETRY), "retry expires after cooldown");
     }
 }

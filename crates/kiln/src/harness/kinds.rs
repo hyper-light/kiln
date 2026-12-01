@@ -578,23 +578,55 @@ pub fn watching() {
 
 async fn watch() {
     use futures::FutureExt as _;
+    const MAX_LOGIN_RETRIES: u32 = 3;
     let (named, names, whole) = shell_files();
     let names: Vec<&str> = names.iter().map(String::as_str).collect();
     let (files, folders) = (crate::os::watch::Watched::new(&named, false, &names), crate::os::watch::Watched::new(&whole, false, &[]));
     let mut was: Option<std::ffi::OsString> = None;
+    let mut seeded = false;
+    let mut retrying = false;
+    let mut retries: u32 = 0;
     loop {
         crate::reach::serve::login_env().await;
         let now = search_path();
         let dirs: Vec<std::path::PathBuf> = now.as_ref().map(|p| std::env::split_paths(p).filter(|d| d.is_absolute()).collect()).unwrap_or_default();
         let path = crate::os::watch::Watched::new(&dirs, false, &[]);
+        let retry_at = crate::reach::serve::login_retry_at();
         // What it offers with the search path as it stands now (the login shell's PATH known, or
-        // known anew); the facts again only when the path moved (they were probed on it).
+        // known anew); on initial startup record `was` without firing a redundant `PATH.notify()`,
+        // and notify on subsequent path changes or recovery from a login-shell retry.
         CHANGED.notify();
-        if was.is_some() && was != now {
-            PATH.notify();
+        if seeded {
+            if retrying && retry_at.is_none() {
+                super::agentenv::invalidate();
+            }
+            if (was != now || (retrying && retry_at.is_none())) && now.is_some() {
+                PATH.notify();
+            }
+        } else {
+            seeded = true;
         }
         was = now;
+        let retry_due = match retry_at {
+            Some(base) if retries < MAX_LOGIN_RETRIES => {
+                // Backoff 30s -> 60s -> 120s (base already includes the initial 30s LOGIN_RETRY).
+                let extra_secs = 30u64.saturating_mul((1u64 << retries).saturating_sub(1));
+                base.checked_add(std::time::Duration::from_secs(extra_secs))
+            }
+            Some(_) => None,
+            None => {
+                retries = 0;
+                None
+            }
+        };
+        retrying = false;
         loop {
+            let retry_fut = async {
+                match retry_due {
+                    Some(due) => crate::rt::sleep_until(due).await,
+                    None => futures::future::pending::<()>().await,
+                }
+            };
             futures::select_biased! {
                 () = path.changed().fuse() => {
                     CHANGED.notify();
@@ -602,9 +634,18 @@ async fn watch() {
                 }
                 () = files.changed().fuse() => break,
                 () = folders.changed().fuse() => break,
+                () = retry_fut.fuse() => {
+                    retrying = true;
+                    break;
+                }
             }
         }
-        // A startup file changed: the shell is asked again, and its PATH's folders watched anew.
+        if retrying {
+            retries = retries.saturating_add(1);
+            continue;
+        }
+        // A startup file changed: reset retry budget, ask the shell again, and watch its PATH anew.
+        retries = 0;
         crate::reach::serve::login_stale();
         super::agentenv::invalidate();
     }

@@ -79,21 +79,64 @@ pub fn version_in(text: &str) -> Option<String> {
 
 /// What `program args…` prints (out and err), when it runs and succeeds in time. It's looked for
 /// where a leg's steps look (W13-R03): the runner's PATH, then the folders only its user's login
-/// shell has (`crate::harness::kinds::search_path`). Both `which_in` and subprocess spawn run
-/// off-shard via `crate::rt::blocking` so probing never stalls a `hyper-rt` shard.
+/// shell has (`crate::harness::kinds::search_path`), and run with the login shell's environment
+/// (`RUSTUP_HOME`, `CARGO_HOME`, `NVM_DIR`, `MISE_*`, `GOROOT`, `JAVA_HOME`, …) in a neutral
+/// working directory so shims resolve as they do in a leg's step. Both `which_in` and subprocess
+/// spawn run off-shard via `crate::rt::blocking` so probing never stalls a `hyper-rt` shard.
 async fn output(program: &str, args: &[&str]) -> Option<String> {
+    let login = crate::reach::serve::login_env().await;
     let prog = program.to_owned();
-    let path = crate::rt::blocking(move || {
+    let (path, search) = crate::rt::blocking(move || {
         let search = crate::harness::kinds::search_path()?;
-        crate::os::which_in(&prog, &search)
+        let path = crate::os::which_in(&prog, &search)?;
+        Some((path, search))
     })
     .await
     .ok()
     .flatten()?;
+    output_with(&path, args, &login, Some(search.as_os_str()), program).await
+}
+
+/// Scrubs inherited `KILN` / `KILN_*` secrets/config, fills only missing environment variables
+/// from the user's login shell (preserving explicit runner process overrides like `HOME`/
+/// `RUSTUP_HOME`/`DOCKER_HOST`), applies `search_path` as `PATH`, and sets neutral `temp_dir` cwd.
+fn apply_probe_env(c: &mut std::process::Command, login_env: &[(String, String)], search_path: Option<&std::ffi::OsStr>) {
+    for (k, _) in std::env::vars_os() {
+        let upper = k.to_string_lossy().to_ascii_uppercase();
+        if upper.starts_with("KILN_") || upper == "KILN" {
+            c.env_remove(&k);
+        }
+    }
+    for (k, v) in login_env {
+        if super::runtime::is_skipped_host_login_var(k) || std::env::var_os(k).is_some() {
+            continue;
+        }
+        c.env(k, v);
+    }
+    if let Some(sp) = search_path {
+        c.env("PATH", sp);
+    }
+    let tmp = std::env::temp_dir();
+    if tmp.is_dir() {
+        c.current_dir(tmp);
+    }
+}
+
+async fn output_with(path: &Path, args: &[&str], login_env: &[(String, String)], search_path: Option<&std::ffi::OsStr>, program: &str) -> Option<String> {
     let mut c = std::process::Command::new(path);
+    apply_probe_env(&mut c, login_env, search_path);
     c.args(args);
-    let o = crate::proc::output(c, TOOL_TIMEOUT).await.ok()?;
-    o.status.success().then(|| format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr)))
+    match crate::proc::output(c, TOOL_TIMEOUT).await {
+        Ok(o) if o.status.success() => Some(format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr))),
+        Ok(o) => {
+            tracing::debug!(tool = %program, path = %path.display(), code = ?o.status.code(), stderr = %String::from_utf8_lossy(&o.stderr).trim(), "tool probe exited non-zero");
+            None
+        }
+        Err(err) => {
+            tracing::debug!(tool = %program, path = %path.display(), error = %err, "tool probe failed");
+            None
+        }
+    }
 }
 
 /// The tools a runner's facts report when they're on `PATH`: each as its fact names it, the program
@@ -398,7 +441,7 @@ pub async fn gather(work_dir: &Path, declared: &Declared, looked: bool) -> Runne
     // Tools are found where legs' steps find them (`output`), the folders only the user's login
     // shell has among them: that shell is asked first, unless it answered since its startup files
     // last changed.
-    crate::reach::serve::login_env().await;
+    let login = crate::reach::serve::login_env().await;
     let dir = work_dir.to_path_buf();
     let mut f = crate::rt::blocking(move || machine(&dir)).await.unwrap_or_default();
     // A test build posing as a runner of another platform (`--chaos platform=`, docs/ci.md
@@ -413,10 +456,16 @@ pub async fn gather(work_dir: &Path, declared: &Declared, looked: bool) -> Runne
     }
     (f.executors, f.tools, (f.gpus, f.gpu_unavailable), f.net) = futures::join!(executors(), tools(), gpus(), net());
     f.custom = declared.facts.clone();
+    let probe_search = if declared.probes.is_empty() {
+        None
+    } else {
+        crate::rt::blocking(crate::harness::kinds::search_path).await.ok().flatten()
+    };
     for (name, script) in &declared.probes {
         let script_owned = script.clone();
         let Ok((program, args)) = crate::rt::blocking(move || crate::os::default_step_shell(&script_owned)).await else { continue };
         let mut c = std::process::Command::new(program);
+        apply_probe_env(&mut c, &login, probe_search.as_deref());
         c.args(args);
         if let Ok(o) = crate::proc::output(c, Duration::from_secs(30)).await
             && o.status.success()
@@ -905,6 +954,62 @@ mod gpu_publisher_handoff_tests {
         let (dirs_explicit, names_explicit) = engine_sockets_for(home.path(), true, false, None, Some("unix:///custom/dir/custom.sock"));
         anyhow::ensure!(dirs_explicit.contains(&PathBuf::from("/custom/dir")));
         anyhow::ensure!(names_explicit.iter().any(|n| n == "custom.sock"));
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn w13_r01_probe_output_passes_login_env_and_uses_neutral_cwd() -> anyhow::Result<()> {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir()?;
+        let shim = dir.path().join("fake-cargo");
+        std::fs::write(
+            &shim,
+            "#!/bin/sh\nif [ \"$PROBE_RUSTUP_HOME_TEST\" != \"/expected/rustup\" ]; then echo missing login var >&2; exit 1; fi\nif [ \"$HOME\" = \"/wrong/login/home\" ]; then echo overwrote runner HOME >&2; exit 1; fi\nif [ -n \"$KILN_LEAKED_TEST\" ] || [ -n \"$kiln_lower_test\" ] || [ -n \"$KILN_PROBE_UNSET_VAR\" ]; then echo leaked KILN var >&2; exit 1; fi\nprintf 'cargo 1.85.0 cwd=%s\\n' \"$PWD\"\n",
+        )?;
+        let mut perms = std::fs::metadata(&shim)?.permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&shim, perms)?;
+
+        let login = vec![
+            ("KILN_PROBE_UNSET_VAR".to_owned(), "bad-kiln-prefix".to_owned()),
+            ("KILN".to_owned(), "1".to_owned()),
+            ("kiln".to_owned(), "1".to_owned()),
+            ("TMPDIR".to_owned(), "/wrong/login/tmp".to_owned()),
+            ("PROBE_RUSTUP_HOME_TEST".to_owned(), "/expected/rustup".to_owned()),
+            ("HOME".to_owned(), "/wrong/login/home".to_owned()),
+            ("KILN_LEAKED_TEST".to_owned(), "secret".to_owned()),
+            ("kiln_lower_test".to_owned(), "secret".to_owned()),
+            ("PATH".to_owned(), "/wrong/login/path".to_owned()),
+        ];
+        let search = std::ffi::OsString::from(dir.path());
+        // Direct Command inspection: inherited KILN / KILN_* is removed, existing runner env is preserved,
+        // missing login_env vars are applied, and PATH uses search_path.
+        let mut inspect_cmd = std::process::Command::new(&shim);
+        apply_probe_env(&mut inspect_cmd, &login, Some(search.as_os_str()));
+        let envs: std::collections::BTreeMap<std::ffi::OsString, Option<std::ffi::OsString>> = inspect_cmd.get_envs().map(|(k, v)| (k.to_os_string(), v.map(std::ffi::OsStr::to_os_string))).collect();
+        assert_eq!(envs.get(std::ffi::OsStr::new("PROBE_RUSTUP_HOME_TEST")), Some(&Some(std::ffi::OsString::from("/expected/rustup"))));
+        assert_eq!(envs.get(std::ffi::OsStr::new("PATH")), Some(&Some(search.clone())));
+        assert!(!envs.contains_key(std::ffi::OsStr::new("HOME")), "must not overwrite existing runner HOME");
+        assert!(!envs.contains_key(std::ffi::OsStr::new("TMPDIR")), "must not inject TMPDIR from login_env");
+        assert!(!envs.contains_key(std::ffi::OsStr::new("KILN")), "must not inject bare KILN from login_env");
+        assert!(!envs.contains_key(std::ffi::OsStr::new("kiln")), "must not inject bare kiln from login_env");
+        assert!(!envs.contains_key(std::ffi::OsStr::new("KILN_PROBE_UNSET_VAR")));
+        assert!(!envs.contains_key(std::ffi::OsStr::new("kiln_lower_test")));
+        for (k, _) in std::env::vars_os() {
+            let upper = k.to_string_lossy().to_ascii_uppercase();
+            if upper.starts_with("KILN_") || upper == "KILN" {
+                assert_eq!(envs.get(&k), Some(&None), "inherited KILN var {k:?} must be explicitly removed");
+            }
+        }
+        let shim_c = shim.clone();
+        let out = crate::rt::block_on(async move { Ok(output_with(&shim_c, &["--version"], &login, Some(search.as_os_str()), "cargo").await) })?
+            .ok_or_else(|| anyhow::anyhow!("probe output_with should pass missing login_env vars without overwriting runner env or leaking KILN_*"))?;
+        assert_eq!(version_in(&out).as_deref(), Some("1.85.0"), "{out}");
+        let expected_tmp = std::fs::canonicalize(std::env::temp_dir()).unwrap_or_else(|_| std::env::temp_dir());
+        let got_cwd = out.split("cwd=").nth(1).map(str::trim).unwrap_or_default();
+        let got_canon = std::fs::canonicalize(got_cwd).unwrap_or_else(|_| PathBuf::from(got_cwd));
+        assert_eq!(got_canon, expected_tmp, "tool probe must run in neutral temp_dir, got {got_cwd:?}");
         Ok(())
     }
 }

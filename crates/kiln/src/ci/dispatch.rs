@@ -1212,7 +1212,7 @@ fn lock_pod(pod: &mut super::pools::LegPod, pool_image: Option<&str>, locks: Opt
 
 /// A runner as the scheduler sees it: what its probes found (W13-R01), else what its build
 /// announced; never an executor its build didn't.
-fn runner_view(hub: &Hub, a: &crate::hub::AgentLive) -> RunnerView {
+pub(crate) fn runner_view(hub: &Hub, a: &crate::hub::AgentLive) -> RunnerView {
     let caps = hub.runner_wide_caps(&a.name);
     let mut facts = match &a.facts {
         Some(f) => (**f).clone(),

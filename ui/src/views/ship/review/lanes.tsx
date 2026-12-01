@@ -40,6 +40,8 @@ export interface ShipLane {
   /** The job a Checks leg or a build's platform ran, once it has: what Output shows when it's
    * picked (plan 01a1856fe81375b1bd1d1d86f270a45b, step 8; W26-R23). */
   job?: string;
+  /** The backing CI job id even before it starts, so Jobs pane actions bind directly without exposing unstarted logs in Output. */
+  legId?: string;
 }
 
 export interface ShipLaneGroup {
