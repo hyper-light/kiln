@@ -2087,6 +2087,7 @@ impl Dispatch {
     /// superseded by the leg's next.
     async fn regrant(&self, leg: &str, now: Option<(String, u32, Fence)>) {
         let Some((_, attempt, _)) = self.hub.ci.grant(leg, now) else { return };
+        super::services::cas::release_leg_chunks(leg);
         if let Err(e) = super::token::revoke_leg(&self.hub, leg).await {
             tracing::warn!(leg, attempt, error = %format!("{e:#}"), "the job token could not be revoked");
         }

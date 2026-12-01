@@ -110,10 +110,10 @@ pub(super) fn remove(p: &Path) {
     }
 }
 
-/// What a sweep of `root` removes at `now`: the workspaces no running leg uses that aren't kept
-/// past `now`.
-fn sweep(root: &Path, now: i64) -> usize {
-    let Ok(rd) = std::fs::read_dir(root) else { return 0 };
+/// What a sweep of `dir` removes at `now`: subdirectories no running leg/audit uses that aren't
+/// kept past `now`, plus orphaned `.lock` and `.docker.sock` files.
+fn sweep_dir(dir: &Path, now: i64) -> usize {
+    let Ok(rd) = std::fs::read_dir(dir) else { return 0 };
     let mut n = 0;
     for p in rd.filter_map(Result::ok).map(|e| e.path()) {
         if !p.is_dir() {
@@ -138,6 +138,33 @@ fn sweep(root: &Path, now: i64) -> usize {
         n += 1;
     }
     n
+}
+
+/// What a sweep of `root` removes at `now`: the workspaces no running leg uses that aren't kept
+/// past `now`, plus crash-orphaned `<work>/_audit/*` directories beside `<work>/w` (P1 #5).
+fn sweep(root: &Path, now: i64) -> usize {
+    let mut n = sweep_dir(root, now);
+    if root.file_name().and_then(|f| f.to_str()) == Some("w")
+        && let Some(parent) = root.parent()
+    {
+        n += sweep_dir(&parent.join("_audit"), now);
+    }
+    n
+}
+
+/// Registers an active `<work>/_audit/<id>` staging directory in `IN_USE` and acquires its sidecar
+/// `<id>.lock` file so neither this runner nor a sibling process sweeps it mid-audit (P1 #5).
+pub(super) fn claim_audit(dir: &Path) {
+    let held = lock(dir);
+    IN_USE.lock().insert(dir.to_path_buf(), held);
+}
+
+/// Releases an active `<work>/_audit/<id>` staging directory and removes its tree and `.lock` file.
+pub(super) fn release_audit(dir: &Path) {
+    let held = IN_USE.lock().remove(dir);
+    remove(dir);
+    drop(held);
+    let _ = std::fs::remove_file(lock_path(dir));
 }
 
 /// A leg starts using `ws` (under `<work>/w`): nothing removes it while it runs, and what earlier
@@ -257,6 +284,46 @@ mod tests {
         }
         assert_eq!(swept, 1, "once that leg ended");
         assert!(!theirs.exists() && !lock_path(&theirs).exists());
+        Ok(())
+    }
+
+    /// P1 #5: Crash-orphaned `<work>/_audit/<id>` directories are swept alongside `<work>/w`, while
+    /// active flocked/in-use audit directories are left untouched.
+    #[test]
+    fn ad2_sweep_cleans_orphaned_audit_dirs_and_leaves_active_ones() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path().join("w");
+        let audit_root = dir.path().join("_audit");
+        std::fs::create_dir_all(&root)?;
+        let active = audit_root.join("audit-active");
+        let sibling_active = audit_root.join("audit-sibling");
+        let orphan = audit_root.join("audit-orphan");
+        for p in [&active, &sibling_active, &orphan] {
+            std::fs::create_dir_all(p.join("ws"))?;
+            std::fs::write(p.join("ws/file"), "x")?;
+        }
+        std::fs::write(lock_path(&orphan), "")?;
+        claim_audit(&active);
+        let sibling_lock = lock(&sibling_active).ok_or_else(|| anyhow::anyhow!("sibling lock"))?;
+
+        assert_eq!(sweep(&root, 1000), 1);
+        assert!(active.exists(), "in-process active audit dir must survive sweep");
+        assert!(sibling_active.exists(), "flocked sibling-process audit dir must survive sweep");
+        assert!(!orphan.exists() && !lock_path(&orphan).exists(), "crash-orphaned audit dir and stale lock must be swept");
+
+        release_audit(&active);
+        assert!(!active.exists() && !lock_path(&active).exists());
+        drop(sibling_lock);
+        let mut swept = 0;
+        for _ in 0..200 {
+            swept += sweep(&root, 1000);
+            if swept > 0 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(swept, 1);
+        assert!(!sibling_active.exists() && !lock_path(&sibling_active).exists());
         Ok(())
     }
 }

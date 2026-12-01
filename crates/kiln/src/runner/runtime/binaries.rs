@@ -7,14 +7,20 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::time::{Duration, Instant};
 
+use futures::FutureExt as _;
+use kiln_ci::runner::commands::Processor;
 use kiln_ci::work::key::{PathSet, Platform, Read};
 use kiln_ci::work::tests::{self as test_results, Binary, Built, Context, Spec};
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
 
-use super::{End, Leg, Run, State};
+use super::{End, InContainer, Leg, Reading, State};
+
+/// Upper bound on captured stdout+stderr bytes per test binary or cargo build invocation (64 MiB).
+const MAX_CAPTURED_OUTPUT: usize = 64 << 20;
 
 /// A file's SHA-256, in hex.
 fn sha256_file(path: &Path) -> anyhow::Result<String> {
@@ -32,27 +38,102 @@ fn sha256_file(path: &Path) -> anyhow::Result<String> {
     Ok(h.finalize().iter().map(|b| format!("{b:02x}")).collect())
 }
 
+/// Normalizes a filesystem path into forward-slash form with Windows verbatim prefixes
+/// (`\\?\` / `\\?\UNC\`) stripped and trailing slashes trimmed (P2 #7).
+fn normalize_path_str(path: &Path) -> String {
+    let slash = path.to_string_lossy().replace('\\', "/");
+    let stripped = if let Some(unc) = slash.strip_prefix("//?/UNC/").or_else(|| slash.strip_prefix("//?/unc/")) {
+        format!("//{unc}")
+    } else if let Some(rest) = slash.strip_prefix("//?/") {
+        rest.to_owned()
+    } else {
+        slash
+    };
+    if stripped == "/" {
+        stripped
+    } else {
+        stripped.trim_end_matches('/').to_owned()
+    }
+}
+
+/// Strips `root` from `path` on a path-segment boundary (optionally ASCII case-insensitively for
+/// Windows drive letters and case-insensitive paths; P2 #7).
+fn strip_normalized_prefix(path: &str, root: &str, case_insensitive: bool) -> Option<String> {
+    if root.is_empty() || path.len() < root.len() {
+        return None;
+    }
+    let prefix = path.get(..root.len())?;
+    let rest = path.get(root.len()..)?;
+    let matches = if case_insensitive { prefix.eq_ignore_ascii_case(root) } else { prefix == root };
+    if !matches {
+        return None;
+    }
+    if rest.is_empty() {
+        Some(String::new())
+    } else {
+        rest.strip_prefix('/').map(str::to_owned)
+    }
+}
+
+/// `dir` from the workspace `wd`, canonicalized and normalized across symlinks and Windows `\\?\`
+/// verbatim prefixes / case differences, as files are keyed (P2 #7).
+fn root_rel(wd: &Path, dir: &str) -> String {
+    if dir.is_empty() {
+        return String::new();
+    }
+    let dir_path = Path::new(dir);
+    let case_insensitive = cfg!(windows);
+    if let (Ok(wd_c), Ok(dir_c)) = (wd.canonicalize(), dir_path.canonicalize()) {
+        let wd_norm = normalize_path_str(&wd_c);
+        let dir_norm = normalize_path_str(&dir_c);
+        if let Some(rel) = strip_normalized_prefix(&dir_norm, &wd_norm, case_insensitive) {
+            return rel;
+        }
+    }
+    let wd_norm = normalize_path_str(wd);
+    let dir_norm = normalize_path_str(dir_path);
+    strip_normalized_prefix(&dir_norm, &wd_norm, case_insensitive).unwrap_or_default()
+}
+
 /// Every file under `dir` (including `.gitignore`d fixtures, excluding build output `target` and
 /// `.git`), by normalized `/` path from `root`, with its SHA-256 digest.
 fn files_of(root: &Path, dir: &Path, out: &mut PathSet) -> anyhow::Result<()> {
     if !dir.is_dir() {
         return Ok(());
     }
+    let root_canon = root.canonicalize().ok();
+    let root_norm_canon = root_canon.as_deref().map(normalize_path_str);
+    let root_norm_raw = normalize_path_str(root);
+    files_of_inner(root_norm_canon.as_deref(), &root_norm_raw, dir, out)
+}
+
+fn files_of_inner(root_norm_canon: Option<&str>, root_norm_raw: &str, dir: &Path, out: &mut PathSet) -> anyhow::Result<()> {
+    let rel_of = |p: &Path| -> String {
+        let case_insensitive = cfg!(windows);
+        if let (Some(rc), Ok(pc)) = (root_norm_canon, p.canonicalize())
+            && let Some(r) = strip_normalized_prefix(&normalize_path_str(&pc), rc, case_insensitive)
+            && !r.is_empty()
+        {
+            return r;
+        }
+        let pn = normalize_path_str(p);
+        strip_normalized_prefix(&pn, root_norm_raw, case_insensitive)
+            .filter(|r| !r.is_empty())
+            .unwrap_or(pn)
+    };
     for e in std::fs::read_dir(dir)? {
         let e = e?;
         let (p, kind) = (e.path(), e.file_type()?);
         let name = e.file_name();
         if kind.is_dir() {
             if name != "target" && name != ".git" && name != "node_modules" {
-                files_of(root, &p, out)?;
+                files_of_inner(root_norm_canon, root_norm_raw, &p, out)?;
             }
         } else if kind.is_file() {
-            let rel = p.strip_prefix(root).unwrap_or(&p).to_string_lossy().replace('\\', "/");
-            out.insert(rel, Read::File(sha256_file(&p)?));
+            out.insert(rel_of(&p), Read::File(sha256_file(&p)?));
         } else if kind.is_symlink() {
-            let rel = p.strip_prefix(root).unwrap_or(&p).to_string_lossy().replace('\\', "/");
             let target = std::fs::read_link(&p).map(|t| t.to_string_lossy().into_owned()).unwrap_or_default();
-            out.insert(rel, Read::File(crate::util::sha256_hex(format!("link:{target}").as_bytes())));
+            out.insert(rel_of(&p), Read::File(crate::util::sha256_hex(format!("link:{target}").as_bytes())));
         }
     }
     Ok(())
@@ -141,26 +222,328 @@ pub(crate) fn capture_test_fixtures(root: &Path, package_dirs: &[PathBuf]) -> an
     Ok((files, shared_keys))
 }
 
-/// A shell word, quoted.
-fn quoted(s: &str) -> String {
-    format!("'{}'", s.replace('\'', "'\\''"))
+/// Result of running one direct process group (`cargo test --no-run` or one test binary) via
+/// [`crate::proc::spawn_group_at`] (P2 #7).
+struct BinaryRunOut {
+    end: End,
+    output: String,
+    ms: u64,
+}
+
+fn append_capped(dst: &mut Vec<u8>, chunk: &[u8]) {
+    let remain = MAX_CAPTURED_OUTPUT.saturating_sub(dst.len());
+    if remain == 0 {
+        return;
+    }
+    let take = chunk.len().min(remain);
+    if let Some(slice) = chunk.get(..take) {
+        dst.extend_from_slice(slice);
+    }
+}
+
+/// Extracts complete lines from `buf`, dropping JSON compiler-message lines (`{"reason":...`) so
+/// `cargo test --no-run --message-format=json-render-diagnostics` diagnostics stream cleanly to
+/// step logs while full JSON output is retained for `test_results::built`.
+fn take_filtered_log_lines(buf: &mut Vec<u8>, flush_tail: bool) -> Vec<u8> {
+    let mut out = Vec::new();
+    loop {
+        let pos = buf.iter().position(|b| *b == b'\n');
+        let Some(end) = pos.or_else(|| (flush_tail && !buf.is_empty()).then_some(buf.len())) else {
+            break;
+        };
+        let line: Vec<u8> = if pos.is_some() { buf.drain(..=end).collect() } else { std::mem::take(buf) };
+        let text = String::from_utf8_lossy(&line);
+        if !text.trim_start().starts_with("{\"reason\":") {
+            out.extend_from_slice(&line);
+        }
+    }
+    out
+}
+
+/// Standalone cross-OS process-group runner backed by [`crate::proc::spawn_group_at`] measuring
+/// elapsed wall-clock milliseconds in Rust and capturing stdout+stderr cleanly (P2 #7).
+#[cfg(test)]
+async fn spawn_binary_captured(cmd: Command, timeout: Duration, cancel: &crate::rt::Shutdown) -> anyhow::Result<BinaryRunOut> {
+    let started = Instant::now();
+    let home = crate::rt::shard_index();
+    let mut running = crate::rt::blocking(move || crate::proc::spawn_group_at(cmd, home)).await??;
+    let deadline = started + timeout;
+    let mut output_done = false;
+    let mut end: Option<End> = None;
+    let mut captured = Vec::new();
+    loop {
+        if output_done && end.is_some() {
+            break;
+        }
+        if end.is_some() {
+            match crate::rt::timeout(Duration::from_secs(2), running.output.recv()).await {
+                Ok(Ok(c)) => append_capped(&mut captured, &c),
+                Ok(Err(_)) | Err(_) => output_done = true,
+            }
+            continue;
+        }
+        enum Ev {
+            Chunk(Option<Vec<u8>>),
+            Exit(Option<i32>),
+            Cancel,
+            Timeout,
+        }
+        let ev = futures::select_biased! {
+            c = super::recv_if(&running.output, !output_done).fuse() => Ev::Chunk(c),
+            code = (&mut running.exit).fuse() => Ev::Exit(code.ok().flatten()),
+            () = cancel.cancelled().fuse() => Ev::Cancel,
+            () = crate::rt::sleep_until(deadline).fuse() => Ev::Timeout,
+        };
+        match ev {
+            Ev::Chunk(Some(c)) => append_capped(&mut captured, &c),
+            Ev::Chunk(None) => output_done = true,
+            Ev::Exit(code) => end = Some(End::Exit(code)),
+            Ev::Cancel => {
+                crate::proc::terminate_group(&mut running, Duration::from_secs(5)).await;
+                end = Some(End::Cancelled);
+                output_done = true;
+            }
+            Ev::Timeout => {
+                crate::proc::terminate_group(&mut running, Duration::from_secs(5)).await;
+                end = Some(End::TimedOut);
+                output_done = true;
+            }
+        }
+    }
+    let ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    Ok(BinaryRunOut {
+        end: end.unwrap_or(End::Exit(None)),
+        output: String::from_utf8_lossy(&captured).into_owned(),
+        ms,
+    })
 }
 
 impl Leg {
-    /// Runs a `tests:` step (W24-R10): the build, then the binaries the ledger says to run, each
-    /// run recorded; the others replayed, saying from which run and why.
+    /// Builds a host or job-container `Command` with full leg environment merged (matching
+    /// `Leg::exec`) for cross-OS direct `spawn_group_at` execution (P2 #7).
     #[allow(clippy::too_many_arguments)]
-    pub(super) async fn tests_step(&self, st: &mut State, idx: u32, spec: &Spec, wd: &Path, env: BTreeMap<String, String>, deadline: Instant, shell: Option<&str>) -> anyhow::Result<super::Ran> {
-        let temp = env.get("RUNNER_TEMP").map_or_else(std::env::temp_dir, PathBuf::from).join(format!("kiln-tests-{}", crate::util::new_id()));
-        std::fs::create_dir_all(&temp)?;
-        let messages = temp.join("build.json");
-        let args: Vec<String> = spec.cargo.iter().map(|a| quoted(a)).collect();
-        let build = format!("cargo test --no-run --message-format=json-render-diagnostics {} > {}", args.join(" "), quoted(&messages.to_string_lossy()));
-        let built = self.exec(st, idx, Run::Script { script: &build, shell }, wd, env.clone(), deadline).await?;
-        if !matches!(built.end, End::Exit(Some(0))) {
-            return Ok(built);
+    fn build_binary_command(
+        &self,
+        st: &State,
+        idx: u32,
+        prog: &str,
+        args: &[String],
+        cwd: &Path,
+        base_env: &BTreeMap<String, String>,
+        extra_env: &[(&str, String)],
+    ) -> (Command, Option<InContainer>) {
+        let mut env = base_env.clone();
+        for (k, v) in self.env_vars(st) {
+            env.entry(k).or_insert(v);
         }
-        let found = test_results::built(&std::fs::read_to_string(&messages).unwrap_or_default());
+        super::gh_env(&mut env, &self.a.runtime.github_token, &self.a.runtime.facade_url);
+        env.insert("KILN_LEG".into(), self.a.job_id.clone());
+        let path = super::leg_path(st, env.get("PATH").map(String::as_str));
+        env.insert("PATH".into(), path);
+        for (k, v) in extra_env {
+            env.insert((*k).to_owned(), v.clone());
+        }
+
+        if let Some((cli, j)) = st.containers.as_ref().and_then(|c| c.job.as_ref().map(|j| (c.cli.clone(), j.clone()))) {
+            let mut inner = j.map.translate_env(&env);
+            let mut cpath = st.path.apply(&j.path, ':');
+            if let Some(d) = &st.kiln_bin {
+                cpath = format!("{cpath}:{}", j.map.translate(&d.to_string_lossy()));
+            }
+            inner.insert("PATH".into(), cpath);
+            inner.insert("HOME".into(), j.home.clone());
+            for k in ["USER", "LOGNAME"] {
+                if let Some(l) = &j.login {
+                    inner.entry(k.to_owned()).or_insert_with(|| l.clone());
+                }
+            }
+            let translated_args: Vec<String> = args.iter().map(|a| j.map.translate(a)).collect();
+            let in_container = if j.has_sh {
+                let marker = format!("{}-{idx}", self.a.job_id);
+                inner.insert("KILN_STEP".into(), marker.clone());
+                Some(InContainer { cli: cli.clone(), id: j.id.clone(), user: j.user.clone(), marker: format!("KILN_STEP={marker}") })
+            } else {
+                None
+            };
+            let cmd = cli.exec_command(&j.id, j.user.as_deref(), &j.map.translate(&cwd.to_string_lossy()), &inner, &j.map.translate(prog), &translated_args);
+            (cmd, in_container)
+        } else {
+            let mut cmd = Command::new(prog);
+            cmd.args(args).current_dir(cwd).envs(&env);
+            (cmd, None)
+        }
+    }
+
+    /// Executes one direct process group via [`crate::proc::spawn_group_at`], measuring duration
+    /// in Rust, capturing bounded stdout+stderr, and streaming output live to step logs while
+    /// handling cancel/kill/stop/deadline cleanly across Windows, macOS, and Linux (P2 #7).
+    async fn exec_binary_direct(
+        &self,
+        st: &mut State,
+        idx: u32,
+        mut cmd: Command,
+        in_container: Option<InContainer>,
+        deadline: Instant,
+        filter_json_log: bool,
+    ) -> anyhow::Result<BinaryRunOut> {
+        let started = Instant::now();
+        crate::runner::freeze::enter(&self.a.job_id, &mut cmd);
+        let home = crate::rt::shard_index();
+        let mut running = crate::rt::blocking(move || crate::proc::spawn_group_at(cmd, home)).await??;
+        st.groups.push(running.pgid);
+        if let Some(f) = crate::runner::freeze::of(&self.a.job_id) {
+            f.step(&running);
+        }
+        let _pinned = crate::runner::cpus::Step::new(&self.a.job_id, running.pgid);
+
+        let mut r = Reading {
+            proc: Processor::new(st.allow_unsecure),
+            line: Vec::new(),
+            set_output: BTreeMap::new(),
+            matchers: st.matchers.step(),
+            failed: false,
+            enospc: false,
+        };
+        let mut captured = Vec::new();
+        let mut log_filter_buf = Vec::new();
+        let mut output_done = false;
+        let mut end: Option<End> = None;
+
+        let cleanup = st.cleanup;
+        let stop = st.stop.clone();
+        let stopped = async {
+            match &stop {
+                Some(s) => s.cancelled().await,
+                None => futures::future::pending().await,
+            }
+        }
+        .fuse();
+        futures::pin_mut!(stopped);
+
+        let cancel_wait = async {
+            if cleanup {
+                futures::future::pending::<()>().await;
+            }
+            self.cancel.cancelled().await;
+        }
+        .fuse();
+        futures::pin_mut!(cancel_wait);
+
+        loop {
+            if output_done && end.is_some() {
+                break;
+            }
+            if end.is_some() {
+                match crate::rt::timeout(Duration::from_secs(2), running.output.recv()).await {
+                    Ok(Ok(c)) => {
+                        append_capped(&mut captured, &c);
+                        if filter_json_log {
+                            log_filter_buf.extend_from_slice(&c);
+                            let to_log = take_filtered_log_lines(&mut log_filter_buf, false);
+                            if !to_log.is_empty() {
+                                self.feed(st, idx, &mut r, &to_log).await;
+                            }
+                        } else {
+                            self.feed(st, idx, &mut r, &c).await;
+                        }
+                    }
+                    Ok(Err(_)) | Err(_) => output_done = true,
+                }
+                continue;
+            }
+            enum Ev {
+                Chunk(Option<Vec<u8>>),
+                Exit(Option<i32>),
+                Kill,
+                Cancel,
+                Stop,
+                Timeout,
+            }
+            let ev = futures::select_biased! {
+                c = super::recv_if(&running.output, !output_done).fuse() => Ev::Chunk(c),
+                code = (&mut running.exit).fuse() => Ev::Exit(code.ok().flatten()),
+                () = self.kill.cancelled().fuse() => Ev::Kill,
+                () = cancel_wait => Ev::Cancel,
+                () = stopped => Ev::Stop,
+                () = crate::rt::sleep_until(deadline).fuse() => Ev::Timeout,
+            };
+            match ev {
+                Ev::Chunk(Some(c)) => {
+                    append_capped(&mut captured, &c);
+                    if filter_json_log {
+                        log_filter_buf.extend_from_slice(&c);
+                        let to_log = take_filtered_log_lines(&mut log_filter_buf, false);
+                        if !to_log.is_empty() {
+                            self.feed(st, idx, &mut r, &to_log).await;
+                        }
+                    } else {
+                        self.feed(st, idx, &mut r, &c).await;
+                    }
+                }
+                Ev::Chunk(None) => output_done = true,
+                Ev::Exit(code) => end = Some(End::Exit(code)),
+                Ev::Kill => {
+                    if let Some(c) = &in_container {
+                        super::signal_in(c, &mut running, &[]).await;
+                    } else {
+                        running.kill_group();
+                    }
+                    end = Some(End::Cancelled);
+                }
+                Ev::Cancel => {
+                    if let Some(c) = &in_container {
+                        super::signal_in(c, &mut running, &[("INT", super::SIGINT_GRACE), ("TERM", super::SIGTERM_GRACE)]).await;
+                    } else {
+                        crate::proc::terminate_group(&mut running, super::SIGINT_GRACE + super::SIGTERM_GRACE).await;
+                    }
+                    end = Some(End::Cancelled);
+                }
+                Ev::Stop => {
+                    if let Some(c) = &in_container {
+                        super::signal_in(c, &mut running, &[("TERM", super::BACKGROUND_GRACE)]).await;
+                    } else {
+                        crate::proc::terminate_group(&mut running, super::BACKGROUND_GRACE).await;
+                    }
+                    end = Some(End::Cancelled);
+                }
+                Ev::Timeout => {
+                    if let Some(c) = &in_container {
+                        super::signal_in(c, &mut running, &[("INT", super::SIGINT_GRACE), ("TERM", super::SIGTERM_GRACE)]).await;
+                    } else {
+                        crate::proc::terminate_group(&mut running, super::SIGINT_GRACE + super::SIGTERM_GRACE).await;
+                    }
+                    end = Some(End::TimedOut);
+                }
+            }
+        }
+        if filter_json_log && !log_filter_buf.is_empty() {
+            let tail = take_filtered_log_lines(&mut log_filter_buf, true);
+            if !tail.is_empty() {
+                self.feed(st, idx, &mut r, &tail).await;
+            }
+        }
+        self.partial(st, idx, &mut r).await;
+        let ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        Ok(BinaryRunOut {
+            end: end.unwrap_or(End::Exit(None)),
+            output: String::from_utf8_lossy(&captured).into_owned(),
+            ms,
+        })
+    }
+
+    /// Runs a `tests:` step (W24-R10): the build, then the binaries the ledger says to run via
+    /// direct cross-OS `spawn_group_at` execution (no POSIX shell dependency; P2 #7), each run
+    /// recorded; the others replayed, saying from which run and why.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn tests_step(&self, st: &mut State, idx: u32, spec: &Spec, wd: &Path, env: BTreeMap<String, String>, deadline: Instant, _shell: Option<&str>) -> anyhow::Result<super::Ran> {
+        let mut cargo_args = vec!["test".to_owned(), "--no-run".to_owned(), "--message-format=json-render-diagnostics".to_owned()];
+        cargo_args.extend(spec.cargo.iter().cloned());
+        let (build_cmd, build_in_container) = self.build_binary_command(st, idx, "cargo", &cargo_args, wd, &env, &[]);
+        let built = self.exec_binary_direct(st, idx, build_cmd, build_in_container, deadline, true).await?;
+        if !matches!(built.end, End::Exit(Some(0))) {
+            return Ok(super::Ran { end: built.end, outputs: BTreeMap::new(), state: Vec::new() });
+        }
+        let found = test_results::built(&built.output);
         // Each binary's digest, plus package files and workspace-level fixtures (including `.gitignore`d ones).
         let (root, list) = (wd.to_path_buf(), found.clone());
         let (binaries, files, shared_fixtures) = crate::rt::blocking(move || -> anyhow::Result<(Vec<Binary>, PathSet, BTreeSet<String>)> {
@@ -168,7 +551,9 @@ impl Leg {
             let mut pkg_dirs = Vec::new();
             for b in &list {
                 binaries.push(Binary { package: b.package.clone(), name: b.name.clone(), args: Vec::new(), digest: Some(sha256_file(Path::new(&b.executable))?) });
-                pkg_dirs.push(PathBuf::from(&b.dir));
+                if !b.dir.is_empty() {
+                    pkg_dirs.push(PathBuf::from(&b.dir));
+                }
             }
             let (files, shared) = capture_test_fixtures(&root, &pkg_dirs)?;
             Ok((binaries, files, shared))
@@ -224,30 +609,33 @@ impl Leg {
             self.note(idx, "tests: every test binary replayed; none ran").await;
             return Ok(super::Ran { end: End::Exit(Some(0)), outputs: BTreeMap::new(), state: Vec::new() });
         }
-        // Each binary to run in its package's folder, as cargo runs it, its output kept to read.
-        let mut script = String::new();
+        // Run each selected test binary directly via `spawn_group_at` in its package folder,
+        // measuring exact elapsed milliseconds in Rust and streaming stdout+stderr cleanly cross-OS (P2 #7).
+        let mut ran_outputs: Vec<(usize, &Built, BinaryRunOut)> = Vec::with_capacity(to_run.len());
+        let mut overall_end = End::Exit(Some(0));
         for (i, b, why) in &to_run {
-            script.push_str(&format!("echo {}\n", quoted(&format!("tests: running {}/{}: {why}", b.package, b.name))));
-            let (out, rc, secs) = (temp.join(format!("out.{i}")), temp.join(format!("rc.{i}")), temp.join(format!("s.{i}")));
-            // How long each took, in seconds, for the timing that balances shards (W16-R06).
-            script.push_str(&format!(
-                "t0=$(date +%s); {{ cd {} && CARGO_MANIFEST_DIR={} {}; echo $? > {}; }} 2>&1 | tee {}; echo $(( $(date +%s) - t0 )) > {}\n",
-                quoted(&b.dir),
-                quoted(&b.dir),
-                quoted(&b.executable),
-                quoted(&rc.to_string_lossy()),
-                quoted(&out.to_string_lossy()),
-                quoted(&secs.to_string_lossy())
-            ));
+            self.note(idx, &format!("tests: running {}/{}: {why}", b.package, b.name)).await;
+            let pkg_dir = if b.dir.is_empty() { wd.to_path_buf() } else { PathBuf::from(&b.dir) };
+            let extra_env = [("CARGO_MANIFEST_DIR", pkg_dir.to_string_lossy().into_owned())];
+            let (cmd, in_container) = self.build_binary_command(st, idx, &b.executable, &[], &pkg_dir, &env, &extra_env);
+            let out = self.exec_binary_direct(st, idx, cmd, in_container, deadline, false).await?;
+            let aborted = !matches!(out.end, End::Exit(_));
+            if aborted {
+                overall_end = out.end;
+                ran_outputs.push((*i, *b, out));
+                break;
+            }
+            ran_outputs.push((*i, *b, out));
         }
-        let ran = self.exec(st, idx, Run::Script { script: &script, shell }, wd, env, deadline).await?;
+
         let mut all_passed = true;
         let can_record = ledger_allowed && st.masks_added.len() == masks_before;
-        for (i, b, _) in &to_run {
-            let out = std::fs::read_to_string(temp.join(format!("out.{i}"))).unwrap_or_default();
-            let exit = std::fs::read_to_string(temp.join(format!("rc.{i}"))).ok().and_then(|s| s.trim().parse::<i32>().ok());
-            let ms = std::fs::read_to_string(temp.join(format!("s.{i}"))).ok().and_then(|s| s.trim().parse::<u64>().ok()).unwrap_or(0).saturating_mul(1000);
-            let r = test_results::Ran { exit, cases: test_results::libtest(&out), ms };
+        for (i, b, out) in &ran_outputs {
+            let End::Exit(exit) = out.end else {
+                all_passed = false;
+                continue;
+            };
+            let r = test_results::Ran { exit, cases: test_results::libtest(&out.output), ms: out.ms };
             all_passed &= r.passed();
             if !can_record {
                 continue;
@@ -267,19 +655,13 @@ impl Leg {
                 Err(e) => self.note(idx, &format!("tests: {}/{} not recorded: {e:#}", b.package, b.name)).await,
             }
         }
-        let _ = std::fs::remove_dir_all(&temp);
-        let end = match ran.end {
+        let end = match overall_end {
             End::Exit(_) if all_passed => End::Exit(Some(0)),
-            End::Exit(Some(0)) => End::Exit(Some(1)),
+            End::Exit(_) => End::Exit(Some(1)),
             other => other,
         };
-        Ok(super::Ran { end, ..ran })
+        Ok(super::Ran { end, outputs: BTreeMap::new(), state: Vec::new() })
     }
-}
-
-/// `dir` from the workspace `wd`, as files are keyed.
-fn root_rel(wd: &Path, dir: &str) -> String {
-    Path::new(dir).strip_prefix(wd).map(|p| p.to_string_lossy().replace('\\', "/")).unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -348,5 +730,77 @@ mod tests {
         let err = capture_test_env_checked(&leaky_env, dir.path(), &masker, &own_tokens);
         assert_eq!(err, Err("STRIPE_API_KEY".into()), "secret-bearing env var must block ledger payload emission");
         Ok(())
+    }
+
+    /// P2 #7: `root_rel` and path normalization canonicalize symlinked workspaces and strip
+    /// Windows `\\?\` / `\\?\UNC\` verbatim prefixes + case differences on segment boundaries.
+    #[test]
+    fn ad2_binaries_root_rel_canonicalizes_and_normalizes_windows_verbatim_and_case() -> anyhow::Result<()> {
+        // Pure normalization + prefix stripping (tested cross-OS for Windows verbatim & case rules).
+        assert_eq!(normalize_path_str(Path::new(r"\\?\C:\Work\Repo\crates\Foo\")), "C:/Work/Repo/crates/Foo");
+        assert_eq!(normalize_path_str(Path::new(r"\\?\UNC\srv\share\ws\pkg")), "//srv/share/ws/pkg");
+        assert_eq!(
+            strip_normalized_prefix("C:/Work/Repo/crates/Foo", "c:/work/repo", true),
+            Some("crates/Foo".into()),
+            "case-insensitive Windows prefix match must preserve relative path casing"
+        );
+        assert_eq!(strip_normalized_prefix("C:/Work/Repo2/crates/Foo", "C:/Work/Repo", true), None, "must check path boundary");
+        assert_eq!(strip_normalized_prefix("C:/Work/Repo", "c:/work/repo", true), Some(String::new()));
+
+        // Real filesystem canonicalization (symlink alias -> canonical target).
+        let dir = tempfile::tempdir()?;
+        let real_ws = dir.path().join("real_ws");
+        std::fs::create_dir_all(real_ws.join("crates/pkg"))?;
+        #[cfg(unix)]
+        {
+            let link_ws = dir.path().join("link_ws");
+            std::os::unix::fs::symlink(&real_ws, &link_ws)?;
+            assert_eq!(root_rel(&link_ws, &real_ws.join("crates/pkg").to_string_lossy()), "crates/pkg");
+            assert_eq!(root_rel(&real_ws, &link_ws.join("crates/pkg").to_string_lossy()), "crates/pkg");
+        }
+        assert_eq!(root_rel(&real_ws, &real_ws.join("crates/pkg").to_string_lossy()), "crates/pkg");
+        assert_eq!(root_rel(&real_ws, ""), "");
+        Ok(())
+    }
+
+    /// P2 #7: Direct `spawn_group_at` execution measures duration in Rust, captures stdout+stderr,
+    /// returns exact exit codes, and filters cargo JSON lines without POSIX shell wrappers.
+    #[test]
+    fn ad2_binaries_direct_spawn_group_captures_output_timing_and_exit_cross_os() -> anyhow::Result<()> {
+        let mut buf = b"{\"reason\":\"compiler-artifact\"}\nwarning: unused var\n{\"reason\":\"build-finished\"}\n".to_vec();
+        let filtered = take_filtered_log_lines(&mut buf, true);
+        assert_eq!(String::from_utf8_lossy(&filtered), "warning: unused var\n");
+
+        crate::rt::block_on(async {
+            let cancel = crate::rt::Shutdown::new();
+            let mut ok_cmd = if cfg!(windows) {
+                let mut c = Command::new("cmd");
+                c.args(["/C", "echo test a ... ok& echo stderr_line 1>&2"]);
+                c
+            } else {
+                let mut c = Command::new("sh");
+                c.args(["-c", "printf 'test a ... ok\\n'; printf 'stderr_line\\n' >&2"]);
+                c
+            };
+            ok_cmd.env("KILN_TEST_BIN_MARKER", "1");
+            let res_ok = spawn_binary_captured(ok_cmd, Duration::from_secs(15), &cancel).await?;
+            assert!(matches!(res_ok.end, End::Exit(Some(0))), "expected exit 0, got {:?}", res_ok.end);
+            assert!(res_ok.output.contains("test a ... ok"), "captured stdout: {}", res_ok.output);
+            assert!(res_ok.output.contains("stderr_line"), "captured stderr: {}", res_ok.output);
+            assert_eq!(test_results::libtest(&res_ok.output).get("a"), Some(&test_results::Case::Passed));
+
+            let fail_cmd = if cfg!(windows) {
+                let mut c = Command::new("cmd");
+                c.args(["/C", "exit /B 7"]);
+                c
+            } else {
+                let mut c = Command::new("sh");
+                c.args(["-c", "exit 7"]);
+                c
+            };
+            let res_fail = spawn_binary_captured(fail_cmd, Duration::from_secs(15), &cancel).await?;
+            assert!(matches!(res_fail.end, End::Exit(Some(7))), "expected exit 7, got {:?}", res_fail.end);
+            Ok(())
+        })
     }
 }

@@ -100,12 +100,17 @@ async fn repo_of_on(store: &crate::store::Store, id: &str) -> anyhow::Result<Opt
     Ok(store.repos().await?.into_iter().find(|r| r.id == id))
 }
 
-/// The scope a leg saves to (its ref's, GitHub's; the repository's; or the owner's, from its
-/// default branch alone), or why it may not save there.
+/// The scope a leg saves to (its ref's, GitHub's; the repository's, from trusted runs alone; or
+/// the owner's, from its default branch alone), or why it may not save there (P0 #2).
 async fn write_scope(hub: &Hub, claims: &Claims, scope: &str) -> Result<Result<String, String>, Fail> {
     let Some(own) = claims.write_scope() else { return Ok(Err(format!("cache write denied: this job's cache-mode is `{}`", claims.cm))) };
     Ok(Ok(match scope {
-        REPO_SCOPE => REPO_SCOPE.to_owned(),
+        REPO_SCOPE => {
+            if own.starts_with("untrusted/") {
+                return Ok(Err("cache write denied: untrusted runs may not write to the `repo` scope".into()));
+            }
+            REPO_SCOPE.to_owned()
+        }
         GLOBAL_SCOPE => {
             let Some(repo) = repo_of_on(&hub.store, &claims.repo).await.map_err(internal)? else { return Ok(Err("no such repository".into())) };
             let default = crate::ci::events::facts(hub, &repo).await.default_branch;
@@ -294,9 +299,11 @@ struct Missing {
     chunks: Vec<String>,
     #[serde(default)]
     scope: String,
+    #[serde(default)]
+    format: Option<String>,
 }
 
-async fn missing_core(be: &Backend<'_>, claims: &Claims, chunks: Vec<String>) -> Result<Vec<String>, Fail> {
+async fn missing_core(be: &Backend<'_>, claims: &Claims, chunks: Vec<String>, manifest_v2: bool) -> Result<Vec<String>, Fail> {
     let (repo, asked) = (claims.repo.clone(), chunks.clone());
     // Tenant isolation: only consider chunks owned by `claims.repo` (joined with `cas_chunks` so
     // size metadata is also present), never probing global `Blobs` for unowned chunks.
@@ -317,7 +324,15 @@ async fn missing_core(be: &Backend<'_>, claims: &Claims, chunks: Vec<String>) ->
     let mut need = Vec::new();
     let now_ms = crate::util::now_ms();
     for d in chunks {
-        let present = held.contains(&d) && cas::has_chunk_on(be.blobs, be.local, &d).await.map_err(internal)?;
+        let present = if !held.contains(&d) {
+            false
+        } else if manifest_v2 || be.local.is_none() {
+            // Verify `cas-chunks/<d>` directly on `be.blobs` under `stripe(d)` with NO legacy disk
+            // fallback so a deleted `cas-chunks/` key never masks behind a lingering disk file (P1 #3).
+            cas::has_chunk_blob_synced_on(be.blobs, &d).await.map_err(internal)?
+        } else {
+            cas::has_chunk_synced_on(be.blobs, be.local, &d).await.map_err(internal)?
+        };
         if present {
             cas::touch_chunk(&d, now_ms);
         } else {
@@ -331,12 +346,14 @@ async fn missing_core(be: &Backend<'_>, claims: &Claims, chunks: Vec<String>) ->
 /// still has. A chunk only another repository stored is asked for too (it's kept once anyway),
 /// so dedup never says what others hold.
 async fn missing(hub: &Arc<Hub>, claims: &Claims, req: Request) -> Result<Response, Fail> {
+    let headers = req.headers().clone();
     let m: Missing = srv::body_json(req.into_body(), 16 << 20).await.map_err(|e| (StatusCode::BAD_REQUEST, format!("{e:#}")))?;
     // Refused before any chunk is sent.
     if let Err(why) = write_scope(hub, claims, &m.scope).await? {
         return Ok(msg(StatusCode::FORBIDDEN, &why));
     }
-    let need = missing_core(&Backend::of(hub), claims, m.chunks).await?;
+    let manifest_v2 = wants_manifest_v2(&headers, m.format.as_deref());
+    let need = missing_core(&Backend::of(hub), claims, m.chunks, manifest_v2).await?;
     Ok(srv::json(StatusCode::OK, &json!({ "missing": need })))
 }
 
@@ -457,6 +474,9 @@ struct Committed {
 /// `(ci_cache_chunks, cas_chunks)` SQLite join, server-side Merkle manifest digest derivation,
 /// and forged digest rejection before commit/signing.
 async fn commit_core(be: &Backend<'_>, claims: &Claims, headers: &HeaderMap, scope: String, c: &Commit) -> Result<Result<Committed, (StatusCode, String)>, Fail> {
+    if scope == REPO_SCOPE && claims.write_scope().is_none_or(|w| w.starts_with("untrusted/")) {
+        return Ok(Err((StatusCode::FORBIDDEN, "cache write denied: untrusted runs may not write to the `repo` scope".into())));
+    }
     let manifest_v2 = wants_manifest_v2(headers, c.format.as_deref());
     if !manifest_v2 && be.local.is_none() {
         return Ok(Err((
@@ -481,13 +501,16 @@ async fn commit_core(be: &Backend<'_>, claims: &Claims, headers: &HeaderMap, sco
         return Ok(Err((StatusCode::BAD_REQUEST, "the chunks' digests or sizes don't add up to the object's".into())));
     }
 
-    // Tenant isolation & zero CAS poisoning (AD-2): verify EVERY chunk is owned by `claims.repo`
-    // AND has the exact verified byte size recorded at `put_chunk` via SQLite join over
-    // `(ci_cache_chunks, cas_chunks)`. NEVER adopt cross-repo chunks via global `Blobs::head`.
+    // Tenant isolation & zero CAS poisoning (AD-2; P1 #3): pin constituent chunks in
+    // `GUARD.uploading` (and touch recency) BEFORE the SQLite `(ci_cache_chunks, cas_chunks)`
+    // ownership query so concurrent `cas::collect_on` cannot evict chunks between SQLite check and
+    // blob existence verification!
     let unique_digests: Vec<String> = {
         let mut seen = HashSet::new();
         c.object.chunks.iter().filter(|(d, _)| seen.insert(d.clone())).map(|(d, _)| d.clone()).collect()
     };
+    let _uploading_pin = cas::pin_uploading_chunks(&unique_digests, crate::util::now_ms());
+
     let repo_id = claims.repo.clone();
     let check_digests = unique_digests.clone();
     let owned_sizes: HashMap<String, u64> = be
@@ -514,14 +537,17 @@ async fn commit_core(be: &Backend<'_>, claims: &Claims, headers: &HeaderMap, sco
         }
     }
 
-    // Pin constituent chunks in `GUARD.uploading` (and touch recency) across `has_chunk_on ->
-    // put_manifest_on -> INSERT ci_caches` so concurrent GC cannot race with commit (AD-2 Blocker #3).
-    let _uploading_pin = cas::pin_uploading_chunks(&unique_digests, crate::util::now_ms());
-
     // Confirm every repo-owned chunk still exists in `Blobs` (not evicted), serialized under
     // `stripe(d)` so any in-flight `cas::collect_on` deletion finishes before `head` runs.
+    // For `manifest-v2`, check `cas-chunks/<d>` directly on `be.blobs` with NO legacy disk fallback
+    // so a deleted `cas-chunks/` key on `LocalBlobs` never commits a corrupt manifest (P1 #3).
     for d in &unique_digests {
-        if !cas::has_chunk_synced_on(be.blobs, be.local, d).await.map_err(internal)? {
+        let exists = if manifest_v2 {
+            cas::has_chunk_blob_synced_on(be.blobs, d).await.map_err(internal)?
+        } else {
+            cas::has_chunk_synced_on(be.blobs, be.local, d).await.map_err(internal)?
+        };
+        if !exists {
             return Ok(Err((StatusCode::BAD_REQUEST, format!("chunk {d} isn't stored: upload it first"))));
         }
     }
@@ -703,7 +729,7 @@ mod tests {
             assert_eq!(put, Ok(secret.len() as u64));
 
             // Repo B's `missing` MUST NOT learn that `d` already exists in global `Blobs`.
-            let b_missing = missing_core(&be, &repo_b, vec![d.clone()]).await.map_err(|(_, m)| anyhow::anyhow!(m))?;
+            let b_missing = missing_core(&be, &repo_b, vec![d.clone()], true).await.map_err(|(_, m)| anyhow::anyhow!(m))?;
             assert_eq!(b_missing, vec![d.clone()], "dedup must not oracle cross-repo chunks");
 
             // Repo B attempts to commit Repo A's chunk without uploading it -> MUST be rejected.
@@ -931,6 +957,229 @@ mod tests {
                 match commit_res.map_err(|(_, m)| anyhow::anyhow!(m))? {
                     Ok(_) => assert!(cas::has_chunk_synced_on(blobs.as_ref(), None, &digest).await?, "committed manifest must never point to a deleted chunk"),
                     Err((status, _)) => assert_eq!(status, StatusCode::BAD_REQUEST, "evicted chunk must fail commit cleanly with 400"),
+                }
+            }
+            Ok(())
+        })
+    }
+
+    /// P0 #2: An untrusted fork PR (`untrusted/refs/pull/42/merge`) MUST receive 403 FORBIDDEN on
+    /// `scope: "repo"` for BOTH `/missing` (`write_scope`) and `/entries` (`write_scope` +
+    /// `commit_core`), while still permitted to write to its own `ref` scope and while trusted runs
+    /// continue to write `scope: "repo"`.
+    #[test]
+    fn ad2_untrusted_pr_cannot_write_repo_scope_on_missing_or_entries() -> anyhow::Result<()> {
+        crate::rt::block_on(async {
+            let hub = crate::hub::tests::scratch_hub().await?;
+            hub.store
+                .upsert_repo(Repo {
+                    id: "repo-a".into(),
+                    name: "acme/alpha".into(),
+                    clone_url: "https://example.com/acme/alpha.git".into(),
+                    branches: Vec::new(),
+                    poll_seconds: 60,
+                    enabled: true,
+                    created_at: 1,
+                    last_polled_at: None,
+                    last_error: None,
+                    mode: "native".into(),
+                    default_branch: Some("main".into()),
+                    mirror: None,
+                })
+                .await?;
+            let untrusted_pr = Claims {
+                iss: "kiln".into(),
+                aud: "kiln".into(),
+                sub: "leg-pr-42".into(),
+                run: "run-pr-42".into(),
+                repo: "repo-a".into(),
+                scp: "Actions.Results:run-pr-42:leg-pr-42".into(),
+                ac: vec![
+                    token::Access { scope: "untrusted/refs/pull/42/merge".into(), permission: token::READ | token::WRITE },
+                    token::Access { scope: "refs/heads/main".into(), permission: token::READ },
+                ],
+                cm: "write".into(),
+                iat: 1,
+                nbf: 1,
+                exp: i64::MAX,
+                att: None,
+                ep: None,
+                gn: None,
+            };
+            let trusted_main = Claims {
+                sub: "leg-main".into(),
+                run: "run-main".into(),
+                ac: vec![token::Access { scope: "refs/heads/main".into(), permission: token::READ | token::WRITE }],
+                ..untrusted_pr.clone()
+            };
+
+            // `/missing` and `/entries` both gate via `write_scope(hub, claims, scope)` -> 403 FORBIDDEN!
+            let denied = write_scope(&hub, &untrusted_pr, REPO_SCOPE).await.map_err(|(_, m)| anyhow::anyhow!(m))?;
+            assert_eq!(
+                denied,
+                Err("cache write denied: untrusted runs may not write to the `repo` scope".into()),
+                "untrusted PR must be refused write_scope on `repo`"
+            );
+            // Both handler entry points turn `write_scope == Err` into StatusCode::FORBIDDEN.
+            let missing_status = match write_scope(&hub, &untrusted_pr, REPO_SCOPE).await.map_err(|(_, m)| anyhow::anyhow!(m))? {
+                Ok(_) => StatusCode::OK,
+                Err(_) => StatusCode::FORBIDDEN,
+            };
+            assert_eq!(missing_status, StatusCode::FORBIDDEN, "/missing must return 403 for untrusted PR on repo scope");
+
+            // Defense-in-depth inside `commit_core` ALSO returns 403 FORBIDDEN even if invoked directly!
+            let be = Backend::of(&hub);
+            let chunk = b"untrusted-pr-poison-attempt".to_vec();
+            let d = crate::util::sha256_hex(&chunk);
+            put_chunk_core(&be, &untrusted_pr, &d, chunk.clone())
+                .await
+                .map_err(|(_, m)| anyhow::anyhow!(m))?
+                .map_err(|(s, m)| anyhow::anyhow!("{s}: {m}"))?;
+            let pairs = vec![(d.clone(), chunk.len() as u64)];
+            let poison = Commit {
+                key: "cargo-target-repo".into(),
+                version: "v1".into(),
+                scope: REPO_SCOPE.into(),
+                format: Some(cas::MANIFEST_FORMAT_V2.into()),
+                object: ObjectIn { digest: cas::manifest_digest(&pairs), size: chunk.len() as u64, chunks: pairs },
+            };
+            let res = commit_core(&be, &untrusted_pr, &v2_headers(), REPO_SCOPE.into(), &poison)
+                .await
+                .map_err(|(_, m)| anyhow::anyhow!(m))?;
+            let Err((status, message)) = res else { anyhow::bail!("untrusted PR must not commit to repo scope") };
+            assert_eq!(status, StatusCode::FORBIDDEN, "/entries must return 403: {message}");
+
+            // Own ref scope (`untrusted/refs/pull/42/merge`) remains writable for PR, and `repo` remains writable for trusted main.
+            assert_eq!(
+                write_scope(&hub, &untrusted_pr, "ref").await.map_err(|(_, m)| anyhow::anyhow!(m))?,
+                Ok("untrusted/refs/pull/42/merge".into())
+            );
+            assert_eq!(
+                write_scope(&hub, &trusted_main, REPO_SCOPE).await.map_err(|(_, m)| anyhow::anyhow!(m))?,
+                Ok(REPO_SCOPE.into())
+            );
+            Ok(())
+        })
+    }
+
+    /// P1 #3: On `LocalBlobs`, a deleted `cas-chunks/<d>` key with a lingering legacy disk file
+    /// MUST NOT mask as present in `missing_core` or commit a corrupt `manifest-v2` in `commit_core`,
+    /// AND racing `commit_core` (pinning before SQLite check) against `cas::collect_on` on
+    /// `LocalBlobs` NEVER commits a manifest pointing to a missing chunk.
+    #[test]
+    fn ad2_local_blobs_deleted_cas_chunk_key_cannot_commit_or_mask_behind_disk_file() -> anyhow::Result<()> {
+        crate::rt::block_on(async {
+            let dir = tempfile::tempdir()?;
+            let clock = Arc::new(kiln_seams::clock::SimClock::at_unix_ms(10_000));
+            let clock_dyn: Arc<dyn kiln_seams::Clock> = Arc::clone(&clock) as Arc<dyn kiln_seams::Clock>;
+            let store = crate::store::Store::in_memory()?;
+            store
+                .upsert_repo(Repo {
+                    id: "repo-a".into(),
+                    name: "acme/alpha".into(),
+                    clone_url: "https://example.com/acme/alpha.git".into(),
+                    branches: Vec::new(),
+                    poll_seconds: 60,
+                    enabled: true,
+                    created_at: 1,
+                    last_polled_at: None,
+                    last_error: None,
+                    mode: "native".into(),
+                    default_branch: Some("main".into()),
+                    mirror: None,
+                })
+                .await?;
+            let local = Arc::new(crate::blobs::local::LocalBlobs::new(
+                store.clone(),
+                dir.path().to_path_buf(),
+                clock_dyn,
+                crate::blobs::local::Limits::default(),
+                crate::blobs::local::Presign { base: "http://local.test".into(), key: [9u8; 32] },
+            ));
+            let repo_a = Claims {
+                iss: "kiln".into(),
+                aud: "kiln".into(),
+                sub: "leg-a".into(),
+                run: "run-a".into(),
+                repo: "repo-a".into(),
+                scp: "Actions.Results:run-a:leg-a".into(),
+                ac: vec![token::Access { scope: "refs/heads/main".into(), permission: token::READ | token::WRITE }],
+                cm: "write".into(),
+                iat: 1,
+                nbf: 1,
+                exp: i64::MAX,
+                att: None,
+                ep: None,
+                gn: None,
+            };
+            let be = Backend { store: &store, blobs: local.as_ref(), local: Some(&local), max_entry_gb: 10 };
+
+            // 1. Upload chunk (writes both `cas-chunks/<d>` in LocalBlobs and raw disk chunk file),
+            //    then delete ONLY `cas-chunks/<d>` from LocalBlobs (leaving the disk file behind).
+            let payload = b"local-blobs-chunk-with-lingering-disk-file".to_vec();
+            let d = crate::util::sha256_hex(&payload);
+            put_chunk_core(&be, &repo_a, &d, payload.clone())
+                .await
+                .map_err(|(_, m)| anyhow::anyhow!(m))?
+                .map_err(|(s, m)| anyhow::anyhow!("{s}: {m}"))?;
+            local.delete(&cas::chunk_key(&d)).await?;
+            assert!(cas::chunk_file_on(Some(local.as_ref()), &d).is_some(), "lingering disk chunk file exists");
+
+            // `missing_core` with manifest-v2 MUST report `d` missing (no disk-file masking!).
+            let need = missing_core(&be, &repo_a, vec![d.clone()], true).await.map_err(|(_, m)| anyhow::anyhow!(m))?;
+            assert_eq!(need, vec![d.clone()], "deleted cas-chunks/<d> must be reported missing");
+
+            // `commit_core` with manifest-v2 MUST reject with 400 (no corrupt manifest committed!).
+            let pairs = vec![(d.clone(), payload.len() as u64)];
+            let bad_commit = Commit {
+                key: "must-not-corrupt".into(),
+                version: "v1".into(),
+                scope: REPO_SCOPE.into(),
+                format: Some(cas::MANIFEST_FORMAT_V2.into()),
+                object: ObjectIn { digest: cas::manifest_digest(&pairs), size: payload.len() as u64, chunks: pairs },
+            };
+            let res = commit_core(&be, &repo_a, &v2_headers(), REPO_SCOPE.into(), &bad_commit)
+                .await
+                .map_err(|(_, m)| anyhow::anyhow!(m))?;
+            let Err((status, _)) = res else { anyhow::bail!("manifest-v2 commit must reject deleted cas-chunks/<d>") };
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+
+            // 2. Race `commit_core` against `cas::collect_on` on `LocalBlobs` past GRACE:
+            //    either commit wins (and chunk streams back cleanly) OR collect wins (commit 400s).
+            for i in 0u8..8 {
+                let bytes = format!("local-race-chunk-{i}").into_bytes();
+                let dig = crate::util::sha256_hex(&bytes);
+                put_chunk_core(&be, &repo_a, &dig, bytes.clone())
+                    .await
+                    .map_err(|(_, m)| anyhow::anyhow!(m))?
+                    .map_err(|(s, m)| anyhow::anyhow!("{s}: {m}"))?;
+                let pairs = vec![(dig.clone(), bytes.len() as u64)];
+                let commit = Commit {
+                    key: format!("local-race-{i}"),
+                    version: "v1".into(),
+                    scope: REPO_SCOPE.into(),
+                    format: Some(cas::MANIFEST_FORMAT_V2.into()),
+                    object: ObjectIn { digest: cas::manifest_digest(&pairs), size: bytes.len() as u64, chunks: pairs },
+                };
+                let far_s = crate::util::now_unix() + 40_000;
+                let far_ms = crate::util::now_ms() + 40_000_000;
+                let (collect_res, commit_res) = futures::future::join(
+                    cas::collect_on(&store, local.as_ref(), far_s, far_ms, cas::GRACE),
+                    commit_core(&be, &repo_a, &v2_headers(), REPO_SCOPE.into(), &commit),
+                )
+                .await;
+                collect_res?;
+                match commit_res.map_err(|(_, m)| anyhow::anyhow!(m))? {
+                    Ok(done) => {
+                        assert!(cas::has_chunk_blob_synced_on(local.as_ref(), &dig).await?, "committed manifest-v2 chunk must exist in LocalBlobs");
+                        let rx = cas::read_on(Arc::clone(&local) as Arc<dyn Blobs>, &cas::Object { digest: done.digest, size: bytes.len() as u64 }, 0, bytes.len() as u64);
+                        let mut streamed = Vec::new();
+                        while let Ok(b) = rx.recv().await {
+                            streamed.extend_from_slice(&b);
+                        }
+                        assert_eq!(streamed, bytes, "committed manifest-v2 must stream full bytes intact");
+                    }
+                    Err((status, _)) => assert_eq!(status, StatusCode::BAD_REQUEST),
                 }
             }
             Ok(())

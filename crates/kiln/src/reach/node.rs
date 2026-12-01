@@ -498,11 +498,14 @@ impl Handle {
         }
     }
 
-    /// Fetch a FastCDC chunk by SHA-256 digest from the first peer speaking `P2P_CAS_CHUNKS` that
-    /// holds it, bounding total wait across up to 3 peers to `timeout` (transparent `None` fallback
-    /// to server `Blobs`).
-    pub async fn fetch_cas_chunk(&self, digest: &str, timeout: std::time::Duration) -> Option<Vec<u8>> {
+    /// Fetch a tenant-scoped FastCDC chunk by `(digest, repo, scope)` from the first peer speaking
+    /// `P2P_CAS_CHUNKS` that holds it, bounding total wait across up to 3 peers to `timeout`
+    /// (transparent `None` fallback to server `Blobs`; P1 #4).
+    pub async fn fetch_cas_chunk(&self, digest: &str, repo: &str, scope: &str, timeout: std::time::Duration) -> Option<Vec<u8>> {
         let quic = self.quic.as_ref()?;
+        if repo.is_empty() || scope.is_empty() {
+            return None;
+        }
         let deadline = std::time::Instant::now() + timeout;
         let peers = quic.cas_chunk_peers();
         for peer in peers.into_iter().take(3) {
@@ -510,7 +513,7 @@ impl Handle {
             if remaining.is_zero() {
                 break;
             }
-            if let Some(bytes) = quic.fetch_cas_chunk(&peer, digest, remaining).await {
+            if let Some(bytes) = quic.fetch_cas_chunk(&peer, digest, repo, scope, remaining).await {
                 return Some(bytes);
             }
         }

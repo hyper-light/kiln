@@ -628,6 +628,21 @@ pub async fn has_chunk_synced_on(blobs: &dyn Blobs, local: Option<&Arc<crate::bl
     has_chunk_on(blobs, local, digest).await
 }
 
+/// Whether chunk `digest` exists directly at `cas-chunks/<digest>` in `blobs` (NO legacy disk
+/// fallback), serialized under `stripe(digest)` so any in-flight [`collect_on`] delete completes
+/// before existence is checked (P1 #3).
+pub async fn has_chunk_blob_synced_on(blobs: &dyn Blobs, digest: &str) -> anyhow::Result<bool> {
+    if !is_digest(digest) {
+        return Ok(false);
+    }
+    let _held = stripe(digest).turn().await;
+    match blobs.head(&chunk_key(digest)).await {
+        Ok(_) => Ok(true),
+        Err(Refusal::NotFound(_)) => Ok(false),
+        Err(e) => Err(refused(e)),
+    }
+}
+
 /// Multi-backend chunk existence check on `hub`.
 pub async fn has_chunk_blob(hub: &Hub, digest: &str) -> anyhow::Result<bool> {
     has_chunk_on(hub.blobs.blobs.as_ref(), chunked(hub), digest).await

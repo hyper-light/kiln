@@ -6,7 +6,7 @@
 //! first past `[agent] cache_max`, 10 GiB by default): a restore downloads only those it lacks,
 //! and a save uploads only those the server's copy of the repository's caches lacks.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock};
@@ -29,8 +29,111 @@ const CHUNK_CONCURRENCY: usize = 6;
 const P2P_CHUNK_TIMEOUT: Duration = Duration::from_secs(3);
 /// Default lease TTL for active-leg local chunk pins (1 hour; renewed or released on leg exit).
 const CHUNK_LEASE_TTL_MS: i64 = 3_600_000;
+/// Hard bound on tracked chunk digests in `LOCAL_OWNERS` so memory stays bounded on busy runners.
+const MAX_LOCAL_OWNERS: usize = 65_536;
+/// Hard bound on distinct `(repo, scope)` owners recorded per single chunk digest.
+const MAX_OWNERS_PER_CHUNK: usize = 32;
 
 static LOCAL_LEASES: LazyLock<Mutex<ChunkLeaseTable>> = LazyLock::new(|| Mutex::new(ChunkLeaseTable::new()));
+
+/// Bounded in-memory ownership map tracking which `(repo, scope)` pairs hold each locally cached
+/// chunk digest, enforcing tenant isolation on inbound P2P QUIC CAS requests (P1 #4).
+struct LocalOwners {
+    map: HashMap<String, HashSet<(String, String)>>,
+    order: VecDeque<String>,
+}
+
+impl LocalOwners {
+    fn new() -> Self {
+        Self { map: HashMap::new(), order: VecDeque::new() }
+    }
+
+    fn record(&mut self, digest: &str, repo: &str, scope: &str) {
+        if digest.is_empty() || repo.is_empty() || scope.is_empty() {
+            return;
+        }
+        if !self.map.contains_key(digest) {
+            while self.map.len() >= MAX_LOCAL_OWNERS {
+                let Some(evicted) = self.order.pop_front() else { break };
+                self.map.remove(&evicted);
+            }
+            self.order.push_back(digest.to_owned());
+        }
+        let owners = self.map.entry(digest.to_owned()).or_default();
+        if owners.len() < MAX_OWNERS_PER_CHUNK {
+            owners.insert((repo.to_owned(), scope.to_owned()));
+        }
+    }
+
+    fn remove(&mut self, digest: &str) {
+        self.map.remove(digest);
+    }
+
+    /// Returns whether this runner holds `digest` for exact `repo` AND a compatible scope:
+    /// `scope == owned_scope || (!scope.starts_with("untrusted/") && !owned_scope.starts_with("untrusted/"))`.
+    /// Never serves trusted chunks to untrusted requests, untrusted chunks to trusted requests,
+    /// cross-PR chunks, or cross-repo chunks (P1 #4).
+    fn allows(&self, digest: &str, repo: &str, scope: &str) -> bool {
+        if repo.is_empty() || scope.is_empty() {
+            return false;
+        }
+        let Some(owners) = self.map.get(digest) else {
+            return false;
+        };
+        owners.iter().any(|(owned_repo, owned_scope)| {
+            owned_repo == repo
+                && (scope == owned_scope
+                    || (!scope.starts_with("untrusted/") && !owned_scope.starts_with("untrusted/")))
+        })
+    }
+}
+
+static LOCAL_OWNERS: LazyLock<Mutex<LocalOwners>> = LazyLock::new(|| Mutex::new(LocalOwners::new()));
+
+pub(crate) fn record_local_chunk_owner(digest: &str, repo: &str, scope: &str) {
+    LOCAL_OWNERS.lock().record(digest, repo, scope);
+}
+
+pub(crate) fn local_chunk_allowed(digest: &str, repo: &str, scope: &str) -> bool {
+    LOCAL_OWNERS.lock().allows(digest, repo, scope)
+}
+
+/// Decodes the JWT payload of a leg's `ACTIONS_RUNTIME_TOKEN` to extract `(claims.repo, scope)`
+/// for tenant-scoped P2P CAS requests and local ownership tracking (P1 #4).
+fn token_claims(token: &str) -> Option<crate::ci::token::Claims> {
+    use base64::Engine as _;
+    let mut parts = token.trim().split('.');
+    let _head = parts.next()?;
+    let body = parts.next()?;
+    let _sig = parts.next()?;
+    let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(body).ok()?;
+    serde_json::from_slice::<crate::ci::token::Claims>(&bytes).ok()
+}
+
+/// Resolves the leg's canonical `(repo, scope)` P2P ownership identity from its JWT claims and
+/// requested cache scope. Untrusted legs ALWAYS carry their `untrusted/...` scope (never
+/// impersonating `repo` or a trusted ref).
+fn leg_owner(token: &str, requested_scope: &str) -> Option<(String, String)> {
+    let claims = token_claims(token)?;
+    if claims.repo.is_empty() {
+        return None;
+    }
+    let own = claims
+        .ac
+        .first()
+        .map(|a| a.scope.as_str())
+        .filter(|s| !s.is_empty())
+        .or_else(|| claims.ac.iter().find(|a| a.permission & crate::ci::token::WRITE != 0).map(|a| a.scope.as_str()))?;
+    if own.starts_with("untrusted/") {
+        return Some((claims.repo, own.to_owned()));
+    }
+    let eff = match requested_scope {
+        "repo" => "repo",
+        "global" => "global",
+        _ => own,
+    };
+    Some((claims.repo, eff.to_owned()))
+}
 
 /// Pin `chunks` in this runner's local chunk tier for active leg `leg_id` so [`Local::trim`]
 /// never evicts them mid-run (`kiln_ci::work::cow::ChunkLeaseTable`; AD-2).
@@ -68,6 +171,13 @@ fn snapshot_pinned() -> HashSet<String> {
     let mut table = LOCAL_LEASES.lock();
     table.expire(now_ms, CHUNK_LEASE_TTL_MS);
     table.pinned_chunks(now_ms, CHUNK_LEASE_TTL_MS).into_iter().collect()
+}
+
+pub(crate) fn is_chunk_pinned(digest: &str) -> bool {
+    let now_ms = crate::util::now_ms();
+    let mut table = LOCAL_LEASES.lock();
+    table.expire(now_ms, CHUNK_LEASE_TTL_MS);
+    table.is_pinned(digest, now_ms, CHUNK_LEASE_TTL_MS)
 }
 
 /// Where a leg reaches kiln's cache, and as whom.
@@ -144,20 +254,30 @@ impl Local {
     }
 
     pub(crate) fn put(&self, digest: &str, data: &[u8]) -> std::io::Result<()> {
+        self.put_owned(digest, data, None)
+    }
+
+    /// Stores `data` under `digest` and records `(repo, scope)` ownership in `LOCAL_OWNERS` when
+    /// provided (even when the chunk already exists on disk for another repo; P1 #4).
+    pub(crate) fn put_owned(&self, digest: &str, data: &[u8], owner: Option<(&str, &str)>) -> std::io::Result<()> {
         let p = self.path(digest);
-        if p.is_file() {
-            return Ok(());
+        if !p.is_file() {
+            if let Some(d) = p.parent() {
+                std::fs::create_dir_all(d)?;
+            }
+            let tmp = p.with_extension(format!("{}.tmp", crate::util::new_id()));
+            std::fs::write(&tmp, data)?;
+            std::fs::rename(tmp, p)?;
         }
-        if let Some(d) = p.parent() {
-            std::fs::create_dir_all(d)?;
+        if let Some((repo, scope)) = owner {
+            record_local_chunk_owner(digest, repo, scope);
         }
-        let tmp = p.with_extension(format!("{}.tmp", crate::util::new_id()));
-        std::fs::write(&tmp, data)?;
-        std::fs::rename(tmp, p)
+        Ok(())
     }
 
     /// Past its size, the least recently used unpinned chunks go; chunks pinned by active legs
-    /// (`LOCAL_LEASES`) are never evicted mid-run (AD-2).
+    /// (`LOCAL_LEASES`) are never evicted mid-run (AD-2). Re-checks `LOCAL_LEASES` right before
+    /// unlinking each chunk file so concurrent `pin_leg_chunks` cannot race with `trim()` (P3 #3).
     pub fn trim(&self) {
         let pinned = snapshot_pinned();
         let mut all: Vec<(std::time::SystemTime, u64, String, PathBuf)> = Vec::new();
@@ -177,10 +297,11 @@ impl Local {
             if total <= self.max {
                 break;
             }
-            if pinned.contains(&name) {
+            if pinned.contains(&name) || is_chunk_pinned(&name) {
                 continue;
             }
             if std::fs::remove_file(&p).is_ok() {
+                LOCAL_OWNERS.lock().remove(&name);
                 total = total.saturating_sub(n);
             }
         }
@@ -289,6 +410,10 @@ fn place(from: &Path, to: &Path) -> anyhow::Result<()> {
 
 /// A file's content-defined chunks (the store's cuts), and its SHA-256; each kept in `local`.
 pub fn chunks(path: &Path, local: Option<&Local>) -> anyhow::Result<(String, u64, Vec<Chunk>)> {
+    chunks_with_owner(path, local, None)
+}
+
+fn chunks_with_owner(path: &Path, local: Option<&Local>, owner: Option<(&str, &str)>) -> anyhow::Result<(String, u64, Vec<Chunk>)> {
     let mut f = std::fs::File::open(path)?;
     let mut whole = Sha256::new();
     let mut cut = Cdc::new();
@@ -318,7 +443,7 @@ pub fn chunks(path: &Path, local: Option<&Local>) -> anyhow::Result<(String, u64
                 let data = rest.get(..n).unwrap_or_default();
                 let digest = hex::encode(Sha256::digest(data));
                 if let Some(l) = local {
-                    l.put(&digest, data)?;
+                    l.put_owned(&digest, data, owner)?;
                 }
                 out.push(Chunk { digest, size: n as u64, offset });
                 offset += n as u64;
@@ -348,24 +473,35 @@ impl Service<'_> {
     }
 }
 
+/// Serves a locally cached chunk to a peer ONLY if `LOCAL_OWNERS` authorizes `(repo, scope)` for
+/// `digest`, enforcing strict repo & trust-scope isolation (P1 #4).
+pub(crate) fn serve_p2p_chunk(local: &Local, digest: &str, repo: &str, scope: &str) -> Option<Vec<u8>> {
+    if !local_chunk_allowed(digest, repo, scope) {
+        return None;
+    }
+    local.get(digest)
+}
+
 /// Register `local` with the runner's P2P `reach::node` so peers speaking `P2P_CAS_CHUNKS` can
-/// pull verified FastCDC chunks directly over sub-framed QUIC.
+/// pull verified, tenant-authorized FastCDC chunks directly over sub-framed QUIC.
 fn register_p2p_provider(local: &Local) {
     if let Some(node) = crate::reach::node::global() {
         let dir = local.dir.clone();
         let max = local.max;
-        node.register_cas_chunk_provider(Arc::new(move |digest: &str| {
+        node.register_cas_chunk_provider(Arc::new(move |digest: &str, repo: &str, scope: &str| {
             let tier = Local { dir: dir.clone(), max };
-            tier.get(digest)
+            serve_p2p_chunk(&tier, digest, repo, scope)
         }));
     }
 }
 
-/// Fetch one verified chunk: try P2P QUIC (`P2P_CAS_CHUNKS`) first when available, falling back
-/// transparently to the server HTTP endpoint on miss, timeout, or digest mismatch.
-async fn fetch_chunk_p2p_or_http(svc: &Service<'_>, entry_id: i64, digest: &str) -> anyhow::Result<Vec<u8>> {
-    if let Some(node) = crate::reach::node::global()
-        && let Some(bytes) = node.fetch_cas_chunk(digest, P2P_CHUNK_TIMEOUT).await
+/// Fetch one verified chunk: try tenant-scoped P2P QUIC (`P2P_CAS_CHUNKS`) first when `owner` and
+/// a reach node are available, falling back transparently to the server HTTP endpoint on miss,
+/// timeout, or digest mismatch (P1 #4).
+async fn fetch_chunk_p2p_or_http(svc: &Service<'_>, entry_id: i64, digest: &str, owner: Option<(&str, &str)>) -> anyhow::Result<Vec<u8>> {
+    if let Some((repo, scope)) = owner
+        && let Some(node) = crate::reach::node::global()
+        && let Some(bytes) = node.fetch_cas_chunk(digest, repo, scope, P2P_CHUNK_TIMEOUT).await
         && hex::encode(Sha256::digest(&bytes)) == digest
     {
         return Ok(bytes);
@@ -424,7 +560,8 @@ pub async fn restore(svc: &Service<'_>, keys: &[String], version: &str, scope: &
     let all_digests: Vec<String> = list.iter().map(|(d, _)| d.clone()).collect();
     let _pin_guard = LegPinGuard::pin(pin_id, &all_digests);
 
-    let (got, downloaded, local_bytes) = restore_chunks(svc, id, &list, &want, is_manifest_v2, local, archive).await?;
+    let owner = leg_owner(svc.token, scope);
+    let (got, downloaded, local_bytes) = restore_chunks(svc, id, &list, &want, is_manifest_v2, local, archive, owner.as_ref()).await?;
 
     let hand_on = v.get("hand_on").filter(|h| !h.is_null()).cloned();
     Ok(Some(Found { key, downloaded, local_bytes, digest: Some(got), hand_on }))
@@ -461,6 +598,7 @@ fn plan_chunk_offsets(list: &[(String, u64)]) -> anyhow::Result<(u64, Vec<(Strin
     Ok((offset, order))
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn restore_chunks(
     svc: &Service<'_>,
     id: i64,
@@ -469,6 +607,7 @@ async fn restore_chunks(
     is_manifest_v2: bool,
     local: Option<&Local>,
     archive: &Path,
+    owner: Option<&(String, String)>,
 ) -> anyhow::Result<(String, u64, u64)> {
     let (total_size, planned) = plan_chunk_offsets(list)?;
 
@@ -476,6 +615,7 @@ async fn restore_chunks(
     // inside `rt::blocking` (zero synchronous disk I/O on the async shard).
     let archive_path = archive.to_path_buf();
     let local_cfg = local.map(|l| Local { dir: l.dir.clone(), max: l.max });
+    let owner_local = owner.cloned();
     let (missing, local_bytes) = crate::rt::blocking(move || -> anyhow::Result<(Vec<(String, u64, Vec<u64>)>, u64)> {
         let mut f = std::fs::OpenOptions::new().create(true).truncate(true).write(true).open(&archive_path)?;
         f.set_len(total_size)?;
@@ -486,6 +626,9 @@ async fn restore_chunks(
                 && u64::try_from(data.len()).ok() == Some(expected_size)
             {
                 write_chunk_at_offsets(&mut f, &offsets, &data)?;
+                if let Some((repo, scope)) = &owner_local {
+                    record_local_chunk_owner(&digest, repo, scope);
+                }
                 local_bytes = local_bytes.saturating_add(expected_size.saturating_mul(u64::try_from(offsets.len()).unwrap_or(1)));
             } else {
                 missing.push((digest, expected_size, offsets));
@@ -498,11 +641,12 @@ async fn restore_chunks(
 
     // Fetch missing chunks in bounded parallel batches (`<= CHUNK_CONCURRENCY * 8 MiB` peak RAM)
     // and stream each batch directly to its target offsets in `archive` inside `rt::blocking`.
+    let owner_ref = owner.map(|(r, s)| (r.as_str(), s.as_str()));
     let mut downloaded = 0u64;
     for batch in missing.chunks(CHUNK_CONCURRENCY) {
         let futs: Vec<_> = batch
             .iter()
-            .map(|(d, sz, offs)| async move { (d.clone(), *sz, offs.clone(), fetch_chunk_p2p_or_http(svc, id, d).await) })
+            .map(|(d, sz, offs)| async move { (d.clone(), *sz, offs.clone(), fetch_chunk_p2p_or_http(svc, id, d, owner_ref).await) })
             .collect();
         let mut ready: Vec<(String, Vec<u64>, Vec<u8>)> = Vec::with_capacity(batch.len());
         for (digest, expected_size, offsets, res) in futures::future::join_all(futs).await {
@@ -513,12 +657,13 @@ async fn restore_chunks(
         }
         let archive_path = archive.to_path_buf();
         let local_cfg = local.map(|l| Local { dir: l.dir.clone(), max: l.max });
+        let owner_batch = owner.cloned();
         crate::rt::blocking(move || -> anyhow::Result<()> {
             let mut f = std::fs::OpenOptions::new().write(true).open(&archive_path)?;
             for (digest, offsets, data) in ready {
                 write_chunk_at_offsets(&mut f, &offsets, &data)?;
                 if let Some(l) = &local_cfg {
-                    l.put(&digest, &data)?;
+                    l.put_owned(&digest, &data, owner_batch.as_ref().map(|(r, s)| (r.as_str(), s.as_str())))?;
                 }
             }
             f.flush()?;
@@ -557,7 +702,11 @@ pub async fn save(svc: &Service<'_>, key: &str, version: &str, scope: &str, loca
     }
     let a = archive.to_path_buf();
     let keep = local.map(|l| Local { dir: l.dir.clone(), max: l.max });
-    let (whole_digest, size, list) = crate::rt::blocking(move || chunks(&a, keep.as_ref())).await??;
+    let owner = leg_owner(svc.token, scope);
+    let (whole_digest, size, list) = crate::rt::blocking(move || {
+        chunks_with_owner(&a, keep.as_ref(), owner.as_ref().map(|(r, s)| (r.as_str(), s.as_str())))
+    })
+    .await??;
     let digests: Vec<&String> = list.iter().map(|c| &c.digest).collect();
     let (status, v) = svc.post("missing", &json!({ "chunks": digests, "scope": scope })).await?;
     anyhow::ensure!((200..300).contains(&status), "{}", v.get("message").and_then(Value::as_str).unwrap_or("the cache refused the save"));
@@ -764,6 +913,74 @@ mod tests {
         }
         local.trim();
         assert_eq!(local.get(&da), None, "released automatically when LegPinGuard drops");
+        Ok(())
+    }
+
+    /// P1 #4: P2P CAS chunk provider enforces strict per-repo and trust-scope ownership via
+    /// `LOCAL_OWNERS`: cross-repo, untrusted-vs-trusted, trusted-vs-untrusted, cross-PR, and
+    /// unowned requests return `None` (`NotFound`), while same-repo matching requests succeed.
+    #[test]
+    fn ad2_p2p_cas_provider_enforces_repo_and_trust_scope_isolation() -> anyhow::Result<()> {
+        use base64::Engine as _;
+        let dir = tempfile::tempdir()?;
+        let local = Local { dir: dir.path().join("_cache"), max: 1 << 30 };
+
+        let trusted_bytes = b"repo-a-trusted-main-secret-chunk".to_vec();
+        let pr42_bytes = b"repo-a-pr42-untrusted-chunk".to_vec();
+        let unowned_bytes = b"legacy-unowned-chunk-bytes".to_vec();
+        let d_trusted = hex::encode(Sha256::digest(&trusted_bytes));
+        let d_pr42 = hex::encode(Sha256::digest(&pr42_bytes));
+        let d_unowned = hex::encode(Sha256::digest(&unowned_bytes));
+
+        local.put_owned(&d_trusted, &trusted_bytes, Some(("repo-a", "refs/heads/main")))?;
+        local.put_owned(&d_pr42, &pr42_bytes, Some(("repo-a", "untrusted/refs/pull/42/merge")))?;
+        local.put(&d_unowned, &unowned_bytes)?;
+
+        // Cross-repo request -> None!
+        assert_eq!(serve_p2p_chunk(&local, &d_trusted, "repo-b", "refs/heads/main"), None);
+        // Untrusted PR requesting trusted chunk -> None!
+        assert_eq!(serve_p2p_chunk(&local, &d_trusted, "repo-a", "untrusted/refs/pull/42/merge"), None);
+        // Cross-PR request -> None!
+        assert_eq!(serve_p2p_chunk(&local, &d_pr42, "repo-a", "untrusted/refs/pull/99/merge"), None);
+        // Trusted leg requesting untrusted PR chunk -> None!
+        assert_eq!(serve_p2p_chunk(&local, &d_pr42, "repo-a", "refs/heads/main"), None);
+        // Unowned chunk -> None for every caller!
+        assert_eq!(serve_p2p_chunk(&local, &d_unowned, "repo-a", "refs/heads/main"), None);
+
+        // Same-repo trusted requests (same ref, another trusted ref, or repo scope) -> Some!
+        assert_eq!(serve_p2p_chunk(&local, &d_trusted, "repo-a", "refs/heads/main"), Some(trusted_bytes.clone()));
+        assert_eq!(serve_p2p_chunk(&local, &d_trusted, "repo-a", "refs/heads/feature"), Some(trusted_bytes.clone()));
+        assert_eq!(serve_p2p_chunk(&local, &d_trusted, "repo-a", "repo"), Some(trusted_bytes));
+        // Same-repo matching untrusted PR -> Some!
+        assert_eq!(serve_p2p_chunk(&local, &d_pr42, "repo-a", "untrusted/refs/pull/42/merge"), Some(pr42_bytes));
+
+        // JWT `leg_owner` keeps untrusted PR strictly scoped to `untrusted/...` even if `scope == "repo"`.
+        let mk_jwt = |repo: &str, scope: &str| -> anyhow::Result<String> {
+            let claims = crate::ci::token::Claims {
+                iss: "kiln".into(),
+                aud: "kiln".into(),
+                sub: "leg-1".into(),
+                run: "run-1".into(),
+                repo: repo.into(),
+                scp: "Actions.Results:run-1:leg-1".into(),
+                ac: vec![crate::ci::token::Access { scope: scope.into(), permission: crate::ci::token::READ | crate::ci::token::WRITE }],
+                cm: "write".into(),
+                iat: 1,
+                nbf: 1,
+                exp: i64::MAX,
+                att: None,
+                ep: None,
+                gn: None,
+            };
+            let b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD;
+            Ok(format!("{}.{}.sig", b64.encode(b"{}"), b64.encode(serde_json::to_vec(&claims)?)))
+        };
+        let pr_tok = mk_jwt("repo-a", "untrusted/refs/pull/42/merge")?;
+        assert_eq!(leg_owner(&pr_tok, "repo"), Some(("repo-a".into(), "untrusted/refs/pull/42/merge".into())));
+        let main_tok = mk_jwt("repo-a", "refs/heads/main")?;
+        assert_eq!(leg_owner(&main_tok, "repo"), Some(("repo-a".into(), "repo".into())));
+        assert_eq!(leg_owner(&main_tok, "ref"), Some(("repo-a".into(), "refs/heads/main".into())));
+        assert_eq!(leg_owner("not-a-jwt", "repo"), None);
         Ok(())
     }
 }

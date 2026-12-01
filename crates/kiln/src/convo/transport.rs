@@ -263,16 +263,16 @@ pub const CAS_STALL_RETRANSMIT: Duration = Duration::from_millis(600);
 pub const CAS_TRANSFER_TIMEOUT: Duration = Duration::from_secs(4);
 
 /// Capability-gated (`P2P_CAS_CHUNKS`) wire frames carried on `LANE_SNAPSHOT_BULK` (`P2pKind::CasChunk`).
+/// Postcard variant indices are strictly append-only (never renumber!).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CasChunkFrame {
-    /// Request a chunk by SHA-256 digest. Empty `want_parts` asks for all slices; non-empty asks
-    /// only for the specific missing slice indices on retransmit.
+    /// Legacy unscoped chunk request (index 0); receivers reject fail-closed with `NotFound` (P1 #4).
     Request {
         transfer_id: u64,
         digest: String,
         want_parts: Vec<u16>,
     },
-    /// One `<= CAS_SUBFRAME_MAX` (2 MiB) slice of the chunk.
+    /// One `<= CAS_SUBFRAME_MAX` (2 MiB) slice of the chunk (index 1).
     Slice {
         transfer_id: u64,
         digest: String,
@@ -281,10 +281,19 @@ pub enum CasChunkFrame {
         total_bytes: u32,
         data: Vec<u8>,
     },
-    /// Peer does not hold the requested chunk locally; requester falls back immediately.
+    /// Peer does not hold (or refuses to serve) the requested chunk locally (index 2).
     NotFound {
         transfer_id: u64,
         digest: String,
+    },
+    /// Tenant-scoped chunk request carrying the leg's `(repo, scope)` and optional missing slice
+    /// indices on retransmit (append-only index 3, P1 #4).
+    ScopedRequest {
+        transfer_id: u64,
+        digest: String,
+        repo: String,
+        scope: String,
+        want_parts: Vec<u16>,
     },
 }
 
@@ -337,6 +346,12 @@ pub fn decode_cas_chunk_frame(bytes: &[u8]) -> anyhow::Result<CasChunkFrame> {
         }
         CasChunkFrame::NotFound { digest, .. } => {
             anyhow::ensure!(is_hex_sha256(digest), "invalid chunk digest in not-found");
+        }
+        CasChunkFrame::ScopedRequest { digest, repo, scope, want_parts, .. } => {
+            anyhow::ensure!(is_hex_sha256(digest), "invalid chunk digest in scoped request");
+            anyhow::ensure!(!repo.is_empty() && repo.len() <= 512, "invalid repo in scoped request");
+            anyhow::ensure!(!scope.is_empty() && scope.len() <= 512, "invalid scope in scoped request");
+            anyhow::ensure!(want_parts.len() <= usize::from(CAS_CHUNK_MAX_PARTS), "too many requested parts");
         }
     }
     Ok(frame)
@@ -415,6 +430,8 @@ pub enum RetransmitAction {
 pub struct CasChunkReassembler {
     transfer_id: u64,
     digest: String,
+    repo: String,
+    scope: String,
     expected_parts: Option<u16>,
     expected_bytes: Option<u32>,
     buffered_bytes: usize,
@@ -427,14 +444,24 @@ pub struct CasChunkReassembler {
 }
 
 impl CasChunkReassembler {
-    pub fn new(transfer_id: u64, digest: String, now: Instant) -> Self {
-        Self::with_limits(transfer_id, digest, now, CAS_MAX_RETRANSMITS, CAS_TRANSFER_TIMEOUT)
+    pub fn new(transfer_id: u64, digest: String, repo: String, scope: String, now: Instant) -> Self {
+        Self::with_limits(transfer_id, digest, repo, scope, now, CAS_MAX_RETRANSMITS, CAS_TRANSFER_TIMEOUT)
     }
 
-    pub fn with_limits(transfer_id: u64, digest: String, now: Instant, max_retransmits: u8, timeout: Duration) -> Self {
+    pub fn with_limits(
+        transfer_id: u64,
+        digest: String,
+        repo: String,
+        scope: String,
+        now: Instant,
+        max_retransmits: u8,
+        timeout: Duration,
+    ) -> Self {
         Self {
             transfer_id,
             digest,
+            repo,
+            scope,
             expected_parts: None,
             expected_bytes: None,
             buffered_bytes: 0,
@@ -448,7 +475,13 @@ impl CasChunkReassembler {
     }
 
     pub fn initial_request(&self) -> CasChunkFrame {
-        CasChunkFrame::Request { transfer_id: self.transfer_id, digest: self.digest.clone(), want_parts: Vec::new() }
+        CasChunkFrame::ScopedRequest {
+            transfer_id: self.transfer_id,
+            digest: self.digest.clone(),
+            repo: self.repo.clone(),
+            scope: self.scope.clone(),
+            want_parts: Vec::new(),
+        }
     }
 
     pub fn missing_parts(&self) -> Vec<u16> {
@@ -524,9 +557,11 @@ impl CasChunkReassembler {
         }
         self.retransmits = self.retransmits.saturating_add(1);
         self.last_activity = now;
-        Some(RetransmitAction::Retry(CasChunkFrame::Request {
+        Some(RetransmitAction::Retry(CasChunkFrame::ScopedRequest {
             transfer_id: self.transfer_id,
             digest: self.digest.clone(),
+            repo: self.repo.clone(),
+            scope: self.scope.clone(),
             want_parts: self.missing_parts(),
         }))
     }
@@ -1457,11 +1492,21 @@ mod tests {
         let payload = kiln_seams::blobs::noise(kiln_ci::store::cdc::MAX, 42);
         let digest = crate::util::sha256_hex(&payload);
         let t0 = Instant::now();
-        let mut rx = CasChunkReassembler::new(77, digest.clone(), t0);
+        let mut rx = CasChunkReassembler::new(77, digest.clone(), "repo-a".into(), "refs/heads/main".into(), t0);
         let req = rx.initial_request();
         let req_wire = encode_cas_chunk_frame(&req)?;
         assert!(req_wire.len() < crate::reach::wire::MAX_MESSAGE);
+        assert_eq!(req_wire.first(), Some(&3u8), "ScopedRequest must occupy append-only postcard index 3");
         assert_eq!(decode_cas_chunk_frame(&req_wire)?, req);
+        // Empty repo or scope MUST be rejected on decode.
+        let empty_repo = encode_cas_chunk_frame(&CasChunkFrame::ScopedRequest {
+            transfer_id: 1,
+            digest: digest.clone(),
+            repo: String::new(),
+            scope: "repo".into(),
+            want_parts: Vec::new(),
+        })?;
+        assert!(decode_cas_chunk_frame(&empty_repo).is_err());
 
         // Sender splits 8 MiB into 4 slices of <= 2 MiB each, every encoded frame strictly < 4 MiB.
         let slices = split_cas_chunk(77, &digest, &payload, &[])?;
@@ -1482,12 +1527,12 @@ mod tests {
         }
         assert_eq!(rx.missing_parts(), vec![1, 3]);
 
-        // Advance past stall interval: reassembler requests ONLY missing parts [1, 3].
+        // Advance past stall interval: reassembler requests ONLY missing parts [1, 3] with repo/scope.
         let retry = rx.poll_retransmit(t0 + Duration::from_millis(700), CAS_STALL_RETRANSMIT);
-        let Some(RetransmitAction::Retry(CasChunkFrame::Request { transfer_id: 77, digest: d, want_parts })) = retry else {
-            anyhow::bail!("expected targeted retransmit request, got {retry:?}");
+        let Some(RetransmitAction::Retry(CasChunkFrame::ScopedRequest { transfer_id: 77, digest: d, repo, scope, want_parts })) = retry else {
+            anyhow::bail!("expected targeted ScopedRequest retransmit, got {retry:?}");
         };
-        assert_eq!(d, digest);
+        assert_eq!((d, repo, scope), (digest.clone(), "repo-a".to_owned(), "refs/heads/main".to_owned()));
         assert_eq!(want_parts, vec![1, 3]);
 
         // Sender retransmits ONLY parts 1 and 3.
@@ -1506,13 +1551,13 @@ mod tests {
         assert_eq!(completed.as_deref(), Some(payload.as_slice()), "8 MiB chunk reassembled byte-for-byte");
 
         // Exhausting retransmit budget or hitting transfer deadline triggers transparent fallback to server Blobs.
-        let mut stalled = CasChunkReassembler::with_limits(88, digest.clone(), t0, 2, Duration::from_secs(3));
+        let mut stalled = CasChunkReassembler::with_limits(88, digest.clone(), "repo-a".into(), "repo".into(), t0, 2, Duration::from_secs(3));
         assert!(matches!(stalled.poll_retransmit(t0 + Duration::from_millis(700), CAS_STALL_RETRANSMIT), Some(RetransmitAction::Retry(_))));
         assert!(matches!(stalled.poll_retransmit(t0 + Duration::from_millis(1400), CAS_STALL_RETRANSMIT), Some(RetransmitAction::Retry(_))));
         assert!(matches!(stalled.poll_retransmit(t0 + Duration::from_millis(2100), CAS_STALL_RETRANSMIT), Some(RetransmitAction::Fallback(_))));
 
         // Corrupted payload triggers immediate fallback on SHA-256 verification.
-        let mut corrupt_rx = CasChunkReassembler::new(99, digest.clone(), t0);
+        let mut corrupt_rx = CasChunkReassembler::new(99, digest.clone(), "repo-a".into(), "repo".into(), t0);
         let mut bad_payload = vec![0xAAu8; 4096];
         let mut bad_slices = split_cas_chunk(99, &digest, &bad_payload, &[])?;
         bad_payload.clear();
@@ -1539,14 +1584,14 @@ mod tests {
         assert!(decode_cas_chunk_frame(&wire).is_err(), "decoder must reject total_parts != ceil(total_bytes / 2MiB)");
 
         let t0 = Instant::now();
-        let mut rx = CasChunkReassembler::new(5, digest.clone(), t0);
+        let mut rx = CasChunkReassembler::new(5, digest.clone(), "repo-a".into(), "repo".into(), t0);
         assert!(matches!(rx.on_frame(amp, t0), ReassemblyStep::Fallback(_)), "reassembler must reject amplification");
 
         // Duplicate slice or mismatched transfer_id returns Ignored (never NeedMore).
         let payload = kiln_seams::blobs::noise(CAS_SUBFRAME_MAX + 512, 9);
         let d2 = crate::util::sha256_hex(&payload);
         let slices = split_cas_chunk(6, &d2, &payload, &[])?;
-        let mut rx2 = CasChunkReassembler::new(6, d2, t0);
+        let mut rx2 = CasChunkReassembler::new(6, d2, "repo-a".into(), "repo".into(), t0);
         let s0 = slices.first().cloned().ok_or_else(|| anyhow::anyhow!("missing slice 0"))?;
         assert_eq!(rx2.on_frame(s0.clone(), t0 + Duration::from_millis(10)), ReassemblyStep::NeedMore);
         assert_eq!(rx2.on_frame(s0, t0 + Duration::from_millis(20)), ReassemblyStep::Ignored, "duplicate slice must return Ignored");

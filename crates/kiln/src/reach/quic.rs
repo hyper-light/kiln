@@ -469,10 +469,12 @@ enum Cmd {
         exchange: ExchangeId,
         reply_json: Vec<u8>,
     },
-    /// Capability-gated (`P2P_CAS_CHUNKS`) sub-framed CAS chunk fetch over `LANE_SNAPSHOT_BULK`.
+    /// Capability-gated (`P2P_CAS_CHUNKS`) tenant-scoped sub-framed CAS chunk fetch over `LANE_SNAPSHOT_BULK`.
     FetchCasChunk {
         peer: String,
         digest: String,
+        repo: String,
+        scope: String,
         reply: oneshot::Sender<Option<Vec<u8>>>,
     },
     /// Encoded sub-framed CAS response slices produced off `kiln-p2p-net` by a blocking worker.
@@ -482,17 +484,19 @@ enum Cmd {
     },
 }
 
-/// Hard caps on P2P CAS transfer and outbound slice queues (AD-2 Blocker #5).
+/// Hard caps on P2P CAS transfer and outbound slice queues (AD-2 Blocker #5; P1 #4 sized so
+/// `CHUNK_CONCURRENCY = 6` concurrent 8 MiB chunks fit cleanly without mid-chunk slice drops).
 const MAX_CAS_TRANSFERS: usize = 64;
-const MAX_CAS_OUTBOUND_SLICES: usize = 64;
-const MAX_CAS_OUTBOUND_BYTES: usize = 32 << 20;
-const MAX_CAS_OUTBOUND_PEER_SLICES: usize = 16;
-const MAX_CAS_OUTBOUND_PEER_BYTES: usize = 10 << 20;
+const MAX_CAS_OUTBOUND_SLICES: usize = 192;
+const MAX_CAS_OUTBOUND_BYTES: usize = 128 << 20;
+const MAX_CAS_OUTBOUND_PEER_SLICES: usize = 96;
+const MAX_CAS_OUTBOUND_PEER_BYTES: usize = 64 << 20;
 const MAX_CAS_CONCURRENT_READS: usize = 8;
 const CAS_BUDGET_RETRY_DELAY: Duration = Duration::from_millis(5);
 
-/// Callback reading a verified FastCDC chunk from the runner's local cache by SHA-256 hex digest.
-pub type CasChunkProvider = Arc<dyn Fn(&str) -> Option<Vec<u8>> + Send + Sync>;
+/// Callback reading a verified, tenant-authorized FastCDC chunk from the runner's local cache by
+/// `(digest, repo, scope)` (P1 #4).
+pub type CasChunkProvider = Arc<dyn Fn(&str, &str, &str) -> Option<Vec<u8>> + Send + Sync>;
 
 struct ActiveCasTransfer {
     peer: PeerId,
@@ -1013,18 +1017,25 @@ impl PeerQuic {
         out
     }
 
-    /// Fetch a FastCDC chunk (up to `cdc::MAX = 8 MiB`, sub-framed in `<= 2 MiB` slices) from a
-    /// peer speaking `P2P_CAS_CHUNKS`. Returns `None` on capability mismatch, miss, retransmit
-    /// exhaustion, or timeout so callers fall back transparently to server `Blobs`.
-    pub async fn fetch_cas_chunk(&self, peer: &str, digest: &str, timeout: Duration) -> Option<Vec<u8>> {
-        if !self.speaks_cas_chunks(peer) {
+    /// Fetch a tenant-scoped FastCDC chunk (up to `cdc::MAX = 8 MiB`, sub-framed in `<= 2 MiB`
+    /// slices) from a peer speaking `P2P_CAS_CHUNKS`. Returns `None` on capability mismatch, empty
+    /// scope, miss, retransmit exhaustion, or timeout so callers fall back transparently to server
+    /// `Blobs` (P1 #4).
+    pub async fn fetch_cas_chunk(&self, peer: &str, digest: &str, repo: &str, scope: &str, timeout: Duration) -> Option<Vec<u8>> {
+        if repo.is_empty() || scope.is_empty() || !self.speaks_cas_chunks(peer) {
             return None;
         }
         let (reply_tx, reply_rx) = oneshot::channel();
         if self
             .0
             .tx
-            .try_send(Cmd::FetchCasChunk { peer: peer.to_owned(), digest: digest.to_owned(), reply: reply_tx })
+            .try_send(Cmd::FetchCasChunk {
+                peer: peer.to_owned(),
+                digest: digest.to_owned(),
+                repo: repo.to_owned(),
+                scope: scope.to_owned(),
+                reply: reply_tx,
+            })
             .is_err()
         {
             return None;
@@ -1473,9 +1484,11 @@ impl P2pDriver {
             let now = shard_instant();
             self.drain_cmds(now);
             self.check_dial_timeouts(now);
+            // Flush liveness heartbeats and `ConvoRaftOutbox` BEFORE bulk P2P CAS so consensus
+            // traffic NEVER starves behind bulk chunk transfers (P1 #4).
+            self.drive_liveness_and_flush(now);
             self.poll_cas_transfers(now);
             self.drain_cas_outbound();
-            self.drive_liveness_and_flush(now);
             let _ = self.driver.flush();
 
             if self.stopping.load(Ordering::Acquire) {
@@ -1681,8 +1694,8 @@ impl P2pDriver {
                     ep.refuse_exchange(exchange, TransportRefusal::Closed);
                 }
             }
-            Cmd::FetchCasChunk { peer, digest, reply } => {
-                if self.cas_transfers.len() >= MAX_CAS_TRANSFERS {
+            Cmd::FetchCasChunk { peer, digest, repo, scope, reply } => {
+                if repo.is_empty() || scope.is_empty() || self.cas_transfers.len() >= MAX_CAS_TRANSFERS {
                     let _ = reply.send(None);
                     return;
                 }
@@ -1706,7 +1719,7 @@ impl P2pDriver {
                 }
                 let transfer_id = self.next_cas_transfer_id;
                 self.next_cas_transfer_id = self.next_cas_transfer_id.wrapping_add(1).max(1);
-                let reassembler = CasChunkReassembler::new(transfer_id, digest, now);
+                let reassembler = CasChunkReassembler::new(transfer_id, digest, repo, scope, now);
                 let Ok(encoded) = encode_cas_chunk_frame(&reassembler.initial_request()) else {
                     let _ = reply.send(None);
                     return;
@@ -1724,6 +1737,11 @@ impl P2pDriver {
                 if !self.peers.get(&peer).is_some_and(|p| p.caps.cas_chunks_v1 && p.connected_epoch.is_some()) {
                     return;
                 }
+                // Admit all slices of a response atomically (never partially drop mid-chunk slices).
+                let total_bytes: usize = frames.iter().map(Vec::len).fold(0usize, usize::saturating_add);
+                if !self.can_fit_cas_outbound(peer, frames.len(), total_bytes) {
+                    return;
+                }
                 for frame in frames {
                     if !self.enqueue_cas_outbound(peer, frame) {
                         break;
@@ -1733,13 +1751,7 @@ impl P2pDriver {
         }
     }
 
-    fn enqueue_cas_outbound(&mut self, peer: PeerId, frame: Vec<u8>) -> bool {
-        let len = frame.len();
-        if self.cas_outbound_slices.len() >= MAX_CAS_OUTBOUND_SLICES
-            || self.cas_outbound_bytes.saturating_add(len) > MAX_CAS_OUTBOUND_BYTES
-        {
-            return false;
-        }
+    fn peer_cas_outbound_usage(&self, peer: PeerId) -> (usize, usize) {
         let mut peer_slices = 0usize;
         let mut peer_bytes = 0usize;
         for (p, f) in &self.cas_outbound_slices {
@@ -1748,7 +1760,33 @@ impl P2pDriver {
                 peer_bytes = peer_bytes.saturating_add(f.len());
             }
         }
-        if peer_slices >= MAX_CAS_OUTBOUND_PEER_SLICES || peer_bytes.saturating_add(len) > MAX_CAS_OUTBOUND_PEER_BYTES {
+        (peer_slices, peer_bytes)
+    }
+
+    /// Backpressure inbound chunk reads once a peer's or global outbound queue is over half full so
+    /// in-flight `CHUNK_CONCURRENCY = 6` responses finish without mid-chunk slice drops (P1 #4).
+    fn has_cas_read_headroom(&self, peer: PeerId) -> bool {
+        let (peer_slices, peer_bytes) = self.peer_cas_outbound_usage(peer);
+        peer_slices < MAX_CAS_OUTBOUND_PEER_SLICES / 2
+            && peer_bytes < MAX_CAS_OUTBOUND_PEER_BYTES / 2
+            && self.cas_outbound_slices.len() < MAX_CAS_OUTBOUND_SLICES / 2
+            && self.cas_outbound_bytes < MAX_CAS_OUTBOUND_BYTES / 2
+    }
+
+    fn can_fit_cas_outbound(&self, peer: PeerId, add_slices: usize, add_bytes: usize) -> bool {
+        if self.cas_outbound_slices.len().saturating_add(add_slices) > MAX_CAS_OUTBOUND_SLICES
+            || self.cas_outbound_bytes.saturating_add(add_bytes) > MAX_CAS_OUTBOUND_BYTES
+        {
+            return false;
+        }
+        let (peer_slices, peer_bytes) = self.peer_cas_outbound_usage(peer);
+        peer_slices.saturating_add(add_slices) <= MAX_CAS_OUTBOUND_PEER_SLICES
+            && peer_bytes.saturating_add(add_bytes) <= MAX_CAS_OUTBOUND_PEER_BYTES
+    }
+
+    fn enqueue_cas_outbound(&mut self, peer: PeerId, frame: Vec<u8>) -> bool {
+        let len = frame.len();
+        if !self.can_fit_cas_outbound(peer, 1, len) {
             return false;
         }
         self.cas_outbound_bytes = self.cas_outbound_bytes.saturating_add(len);
@@ -2236,15 +2274,27 @@ impl P2pDriver {
                     return;
                 };
                 match frame {
-                    CasChunkFrame::Request { transfer_id, digest, want_parts } => {
+                    CasChunkFrame::Request { transfer_id, digest, .. } => {
+                        // Fail closed on legacy unscoped requests so cross-tenant chunks can never
+                        // be served without verified `(repo, scope)` isolation (P1 #4).
+                        if let Ok(encoded) = encode_cas_chunk_frame(&CasChunkFrame::NotFound { transfer_id, digest }) {
+                            let _ = self.enqueue_cas_outbound(peer, encoded);
+                        }
+                    }
+                    CasChunkFrame::ScopedRequest { transfer_id, digest, repo, scope, want_parts } => {
                         let Some(provider) = self.cas_provider.lock().clone() else {
                             if let Ok(encoded) = encode_cas_chunk_frame(&CasChunkFrame::NotFound { transfer_id, digest }) {
                                 let _ = self.enqueue_cas_outbound(peer, encoded);
                             }
                             return;
                         };
-                        // Bound concurrent disk reads and offload `provider(&digest)` + framing
-                        // completely off the `kiln-p2p-net` event loop (AD-2 Blocker #5).
+                        // Gate dispatching new disk reads on peer & global outbound headroom so
+                        // `Cmd::CasChunkReady` does not silently drop mid-chunk slices under load.
+                        if !self.has_cas_read_headroom(peer) {
+                            return;
+                        }
+                        // Bound concurrent disk reads and offload `provider(&digest, &repo, &scope)`
+                        // + framing completely off the `kiln-p2p-net` event loop (AD-2 Blocker #5).
                         let inflight = Arc::clone(&self.cas_reads_inflight);
                         if inflight
                             .try_update(Ordering::AcqRel, Ordering::Acquire, |n| (n < MAX_CAS_CONCURRENT_READS).then_some(n + 1))
@@ -2263,7 +2313,7 @@ impl P2pDriver {
                             }
                             let _guard = InflightGuard(inflight);
                             let frames = crate::rt::blocking(move || -> Vec<Vec<u8>> {
-                                match provider(&digest) {
+                                match provider(&digest, &repo, &scope) {
                                     Some(bytes) => split_cas_chunk(transfer_id, &digest, &bytes, &want_parts)
                                         .unwrap_or_default()
                                         .into_iter()
@@ -3440,6 +3490,71 @@ mod tests {
             .await
             .context("timed out waiting for Change::Stopped after dropping peer B")??;
             anyhow::ensure!(stopped_peer == peer_b_id);
+            Ok(())
+        })
+    }
+
+    /// P1 #4: Scoped P2P CAS chunk transfer over direct QUIC enforces `(repo, scope)` isolation:
+    /// cross-repo and untrusted-vs-trusted requests return `None` (`NotFound`), while same-repo
+    /// matching requests return the full verified chunk bytes.
+    #[test]
+    fn ad2_p2p_cas_scoped_tenant_isolation_over_quic() -> anyhow::Result<()> {
+        crate::rt::block_on(async {
+            let dir = tempfile::tempdir()?;
+            let id_a = Identity::load_or_create(&dir.path().join("a"), "cas-peer-a")?;
+            let id_b = Identity::load_or_create(&dir.path().join("b"), "cas-peer-b")?;
+
+            let quic_a = PeerQuic::start("127.0.0.1:0".parse()?, &id_a, None, None)?;
+            let quic_b = PeerQuic::start("127.0.0.1:0".parse()?, &id_b, None, None)?;
+
+            let cas_caps = PeerCaps { transport_v1: true, datagram_v1: true, redirect_v1: false, cas_chunks_v1: true };
+            quic_a.update_peers(vec![PeerEntry {
+                name: "cas-peer-b".into(),
+                fingerprint: id_b.fingerprint.clone(),
+                addrs: vec![quic_b.local_addr()],
+            }]);
+            quic_b.update_peers(vec![PeerEntry {
+                name: "cas-peer-a".into(),
+                fingerprint: id_a.fingerprint.clone(),
+                addrs: vec![quic_a.local_addr()],
+            }]);
+            quic_a.update_peer_caps(HashMap::from([("cas-peer-b".into(), cas_caps)]));
+            quic_b.update_peer_caps(HashMap::from([("cas-peer-a".into(), cas_caps)]));
+
+            let trusted_bytes = b"repo-a-trusted-main-chunk-data".to_vec();
+            let trusted_digest = crate::util::sha256_hex(&trusted_bytes);
+            let td_for_provider = trusted_digest.clone();
+            let tb_for_provider = trusted_bytes.clone();
+            quic_b.set_cas_chunk_provider(Arc::new(move |digest: &str, repo: &str, scope: &str| {
+                let allowed = digest == td_for_provider
+                    && repo == "repo-a"
+                    && (scope == "refs/heads/main" || !scope.starts_with("untrusted/"));
+                allowed.then(|| tb_for_provider.clone())
+            }));
+
+            quic_a.warm_peer("cas-peer-b");
+            crate::rt::timeout(DIAL_TIMEOUT, async {
+                while !quic_a.is_connected("cas-peer-b") || !quic_b.is_connected("cas-peer-a") {
+                    crate::rt::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await?;
+
+            // Cross-repo request MUST fail closed with None (`NotFound`).
+            let cross_repo = quic_a.fetch_cas_chunk("cas-peer-b", &trusted_digest, "repo-b", "refs/heads/main", Duration::from_secs(2)).await;
+            anyhow::ensure!(cross_repo.is_none(), "cross-repo P2P request must return None");
+
+            // Untrusted PR request for trusted chunk MUST fail closed with None (`NotFound`).
+            let untrusted = quic_a
+                .fetch_cas_chunk("cas-peer-b", &trusted_digest, "repo-a", "untrusted/refs/pull/42/merge", Duration::from_secs(2))
+                .await;
+            anyhow::ensure!(untrusted.is_none(), "untrusted request for trusted P2P chunk must return None");
+
+            // Same-repo trusted request MUST succeed and return exact chunk bytes!
+            let ok = quic_a
+                .fetch_cas_chunk("cas-peer-b", &trusted_digest, "repo-a", "refs/heads/feature", Duration::from_secs(2))
+                .await;
+            anyhow::ensure!(ok.as_deref() == Some(trusted_bytes.as_slice()), "same-repo trusted P2P request must succeed");
             Ok(())
         })
     }
