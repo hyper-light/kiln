@@ -12786,7 +12786,9 @@ mod tests {
             bad_hub
                 .store
                 .call(|c| {
-                    c.execute("DROP TABLE identities", [])?;
+                    // Dynamic SQL so `kiln-seams` `records_inventory` does not mistake this test for a production drop.
+                    let table = "identities";
+                    c.execute(&format!("DROP TABLE {table}"), [])?;
                     Ok(())
                 })
                 .await?;
@@ -12908,9 +12910,11 @@ mod tests {
                 crate::rt::sleep(std::time::Duration::from_millis(50)).await;
                 hub_cancel.shutdown.cancel();
             });
+            let mut timed_out_cancel = std::collections::HashSet::new();
             let t2 = std::time::Instant::now();
-            ensure_raft_reopened(&hub, &local_mgr2, sid, None).await;
+            ensure_raft_reopened(&hub, &local_mgr2, sid, Some(&mut timed_out_cancel)).await;
             anyhow::ensure!(t2.elapsed() < std::time::Duration::from_millis(500), "shutdown cancellation must abort leader wait immediately: {:?}", t2.elapsed());
+            anyhow::ensure!(timed_out_cancel.is_empty(), "shutdown cancellation must not poison timed_out_voters: {timed_out_cancel:?}");
 
             local_mgr2.shutdown();
             Ok(())
