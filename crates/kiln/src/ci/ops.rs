@@ -120,11 +120,6 @@ async fn artifact_link(cx: &Cx, run: &str, artifact: &str) -> Out {
     Ok(json!({ "url": format!("{base}/api/ci/runs/{run}/artifacts/{artifact}/download"), "with_token": true }))
 }
 
-/// A secret or variable scope (`repo:acme/app`, `env:acme/app:production`, …).
-async fn scope_of(cx: &Cx, v: &Value) -> Result<super::secrets::Scope, Fail> {
-    super::secrets::parse_scope(&cx.hub, &text(v, "scope")?).await.map_err(bad)
-}
-
 fn path(parts: &[&str]) -> Vec<String> {
     parts.iter().map(|s| (*s).to_owned()).collect()
 }
@@ -392,26 +387,32 @@ pub fn ops() -> &'static [Op] {
                 run: |cx: Cx, v: Value| async move { answer(super::reap::put(&cx.hub, &query(&v, &["scope"]), v.get("policy").cloned().unwrap_or(Value::Null), Some(&cx.caller)).await).await }),
             op!("ci.secrets.list", "A scope's secret names, with when each was set and last used (never their values).", ro: true, destructive: false,
                 input: Input::of::<input::CiSecretsList>(),
-                route: |v| Ok((Method::GET, path(&["secrets"]), query(v, &["scope"]))),
-                run: |cx: Cx, v: Value| async move { let scope = scope_of(&cx, &v).await?; Ok(json!({ "scope": text(&v, "scope")?, "secrets": super::secrets::list(&cx.hub, &scope).await.map_err(internal)? })) }),
+                route: |v| Ok((Method::GET, path(&["secrets"]), query(v, &["scope", "provider"]))),
+                run: |cx: Cx, v: Value| async move {
+                    answer(super::secrets::route_value(&cx.hub, &Method::GET, &["secrets"], &query(&v, &["scope", "provider"]), Value::Null, Some(&cx.caller)).await).await
+                }),
             op!("ci.secrets.set", "Set a secret in a scope (its value is stored encrypted and never shown again).", ro: false, destructive: true,
                 input: Input::of::<input::CiSecretsSet>(),
-                route: |v| Ok((Method::PUT, path(&["secrets", &text(v, "name")?]), query(v, &["scope"]))),
+                route: |v| Ok((Method::PUT, path(&["secrets", &text(v, "name")?]), query(v, &["scope", "provider"]))),
                 run: |cx: Cx, v: Value| async move {
-                    let scope = scope_of(&cx, &v).await?;
-                    super::secrets::set(&cx.hub, &scope, &text(&v, "name")?, &text(&v, "value")?, &by(&cx)).await.map_err(|e| (StatusCode::UNPROCESSABLE_ENTITY, e))?;
+                    let name = text(&v, "name")?;
+                    let body = json!({ "value": text(&v, "value")? });
+                    let _ = super::secrets::route_value(&cx.hub, &Method::PUT, &["secrets", &name], &query(&v, &["scope", "provider"]), body, Some(&cx.caller)).await?;
                     Ok(json!({ "set": true }))
                 }),
             op!("ci.variables.list", "A scope's variables, with their values.", ro: true, destructive: false,
                 input: Input::of::<input::CiVariablesList>(),
-                route: |v| Ok((Method::GET, path(&["variables"]), query(v, &["scope"]))),
-                run: |cx: Cx, v: Value| async move { let scope = scope_of(&cx, &v).await?; Ok(json!({ "scope": text(&v, "scope")?, "variables": super::secrets::list_vars(&cx.hub, &scope).await.map_err(internal)? })) }),
+                route: |v| Ok((Method::GET, path(&["variables"]), query(v, &["scope", "provider"]))),
+                run: |cx: Cx, v: Value| async move {
+                    answer(super::secrets::route_value(&cx.hub, &Method::GET, &["variables"], &query(&v, &["scope", "provider"]), Value::Null, Some(&cx.caller)).await).await
+                }),
             op!("ci.variables.set", "Set a variable in a scope.", ro: false, destructive: false,
                 input: Input::of::<input::CiVariablesSet>(),
-                route: |v| Ok((Method::PUT, path(&["variables", &text(v, "name")?]), query(v, &["scope"]))),
+                route: |v| Ok((Method::PUT, path(&["variables", &text(v, "name")?]), query(v, &["scope", "provider"]))),
                 run: |cx: Cx, v: Value| async move {
-                    let scope = scope_of(&cx, &v).await?;
-                    super::secrets::set_var(&cx.hub, &scope, &text(&v, "name")?, &text(&v, "value")?, &by(&cx)).await.map_err(|e| (StatusCode::UNPROCESSABLE_ENTITY, e))?;
+                    let name = text(&v, "name")?;
+                    let body = json!({ "value": text(&v, "value")? });
+                    let _ = super::secrets::route_value(&cx.hub, &Method::PUT, &["variables", &name], &query(&v, &["scope", "provider"]), body, Some(&cx.caller)).await?;
                     Ok(json!({ "set": true }))
                 }),
             op!("ci.integrations.list", "The integrations jobs and deployments use: kind, name, scope, what they're for (never their secrets).", ro: true, destructive: false,
@@ -579,13 +580,13 @@ pub fn ops() -> &'static [Op] {
                 }),
             op!("ci.caches.list", "A repository's caches: keys, sizes, scopes, last use.", ro: true, destructive: false,
                 input: Input::of::<input::CiCachesList>(),
-                route: |v| Ok((Method::GET, path(&["repos", &text(v, "repo")?, "caches"]), HashMap::new())),
-                run: |cx: Cx, v: Value| async move { answer(super::runs_api::caches(&cx.hub, &text(&v, "repo")?, None).await).await }),
+                route: |v| Ok((Method::GET, path(&["repos", &text(v, "repo")?, "caches"]), query(v, &["provider"]))),
+                run: |cx: Cx, v: Value| async move { answer(super::runs_api::caches(&cx.hub, &text(&v, "repo")?, None, &query(&v, &["provider"])).await).await }),
             // §4.1's other routes (W20-AC01): every one an operation.
             op!("ci.caches.delete", "Delete one of a repository's caches (its id, from ci.caches.list).", ro: false, destructive: true,
                 input: Input::of::<input::CiCachesDelete>(),
-                route: |v| Ok((Method::DELETE, path(&["repos", &text(v, "repo")?, "caches", &text(v, "cache")?]), HashMap::new())),
-                run: |cx: Cx, v: Value| async move { let id = text(&v, "cache")?; answer(super::runs_api::caches(&cx.hub, &text(&v, "repo")?, Some(id.as_str())).await).await }),
+                route: |v| Ok((Method::DELETE, path(&["repos", &text(v, "repo")?, "caches", &text(v, "cache")?]), query(v, &["provider"]))),
+                run: |cx: Cx, v: Value| async move { let id = text(&v, "cache")?; answer(super::runs_api::caches(&cx.hub, &text(&v, "repo")?, Some(id.as_str()), &query(&v, &["provider"])).await).await }),
             op!("ci.tests.history", "A test's last results on a branch (the default branch unless said), newest first: each one's run, leg, attempt, commit, outcome and duration (W16-R03).", ro: true, destructive: false,
                 input: Input::of::<input::CiTestsHistory>(),
                 route: |v| Ok((Method::GET, path(&["repos", &text(v, "repo")?, "tests", &text(v, "test")?, "history"]), query(v, &["branch", "limit"]))),
@@ -727,19 +728,19 @@ pub fn ops() -> &'static [Op] {
                 run: |cx: Cx, _v: Value| async move { answer(super::oidc::admin(&cx.hub, &Method::POST, &["publish"], json!({})).await).await }),
             op!("ci.secrets.delete", "Delete a secret from a scope.", ro: false, destructive: true,
                 input: Input::of::<input::CiSecretsDelete>(),
-                route: |v| Ok((Method::DELETE, path(&["secrets", &text(v, "name")?]), query(v, &["scope"]))),
+                route: |v| Ok((Method::DELETE, path(&["secrets", &text(v, "name")?]), query(v, &["scope", "provider"]))),
                 run: |cx: Cx, v: Value| async move {
-                    let scope = scope_of(&cx, &v).await?;
-                    let gone = super::secrets::delete(&cx.hub, &scope, &text(&v, "name")?).await.map_err(internal)?;
-                    if gone { Ok(json!({ "deleted": true })) } else { Err((StatusCode::NOT_FOUND, format!("no secret {} there", text(&v, "name")?))) }
+                    let name = text(&v, "name")?;
+                    let _ = super::secrets::route_value(&cx.hub, &Method::DELETE, &["secrets", &name], &query(&v, &["scope", "provider"]), Value::Null, Some(&cx.caller)).await?;
+                    Ok(json!({ "deleted": true }))
                 }),
             op!("ci.variables.delete", "Delete a variable from a scope.", ro: false, destructive: true,
                 input: Input::of::<input::CiVariablesDelete>(),
-                route: |v| Ok((Method::DELETE, path(&["variables", &text(v, "name")?]), query(v, &["scope"]))),
+                route: |v| Ok((Method::DELETE, path(&["variables", &text(v, "name")?]), query(v, &["scope", "provider"]))),
                 run: |cx: Cx, v: Value| async move {
-                    let scope = scope_of(&cx, &v).await?;
-                    let gone = super::secrets::delete_var(&cx.hub, &scope, &text(&v, "name")?).await.map_err(internal)?;
-                    if gone { Ok(json!({ "deleted": true })) } else { Err((StatusCode::NOT_FOUND, format!("no variable {} there", text(&v, "name")?))) }
+                    let name = text(&v, "name")?;
+                    let _ = super::secrets::route_value(&cx.hub, &Method::DELETE, &["variables", &name], &query(&v, &["scope", "provider"]), Value::Null, Some(&cx.caller)).await?;
+                    Ok(json!({ "deleted": true }))
                 }),
             op!("ci.integrations.kinds", "The kinds of integration there are: each one's fields, how it authenticates (a stored secret, or a job's ID token exchanged), and what kiln has built of it.", ro: true, destructive: false,
                 input: Input::of::<input::CiIntegrationsKinds>(),
@@ -1569,6 +1570,8 @@ pub mod input {
         /// Where: `server`, `org:<owner>`, `repo:<owner/name>`, `workflow:<repo>:<path>` or
         /// `env:<repo>:<environment>`.
         pub scope: String,
+        /// Optional provider filter (`kiln` or `github-actions`).
+        pub provider: Option<String>,
     }
 
     #[derive(Debug, Deserialize, JsonSchema)]
@@ -1579,6 +1582,8 @@ pub mod input {
         pub scope: String,
         pub name: String,
         pub value: String,
+        /// Optional target provider (`kiln` or `github-actions`).
+        pub provider: Option<String>,
     }
 
     #[derive(Debug, Deserialize, JsonSchema)]
@@ -1587,6 +1592,8 @@ pub mod input {
         /// Where: `server`, `org:<owner>`, `repo:<owner/name>`, `workflow:<repo>:<path>` or
         /// `env:<repo>:<environment>`.
         pub scope: String,
+        /// Optional provider filter (`kiln` or `github-actions`).
+        pub provider: Option<String>,
     }
 
     #[derive(Debug, Deserialize, JsonSchema)]
@@ -1597,6 +1604,8 @@ pub mod input {
         pub scope: String,
         pub name: String,
         pub value: String,
+        /// Optional target provider (`kiln` or `github-actions`).
+        pub provider: Option<String>,
     }
 
     #[derive(Debug, Deserialize, JsonSchema)]
@@ -2008,6 +2017,8 @@ pub mod input {
     pub struct CiCachesList {
         /// The repository, `owner/name`.
         pub repo: String,
+        /// Optional provider filter (`kiln` or `github-actions`).
+        pub provider: Option<String>,
     }
 
     #[derive(Debug, Deserialize, JsonSchema)]
@@ -2017,6 +2028,8 @@ pub mod input {
         pub repo: String,
         /// The cache's id.
         pub cache: String,
+        /// Optional target provider (`kiln` or `github-actions`).
+        pub provider: Option<String>,
     }
 
     #[derive(Debug, Deserialize, JsonSchema)]
@@ -2325,6 +2338,8 @@ pub mod input {
         /// `env:<repo>:<environment>`.
         pub scope: String,
         pub name: String,
+        /// Optional target provider (`kiln` or `github-actions`).
+        pub provider: Option<String>,
     }
 
     #[derive(Debug, Deserialize, JsonSchema)]
@@ -2334,6 +2349,8 @@ pub mod input {
         /// `env:<repo>:<environment>`.
         pub scope: String,
         pub name: String,
+        /// Optional target provider (`kiln` or `github-actions`).
+        pub provider: Option<String>,
     }
 
     #[derive(Debug, Deserialize, JsonSchema)]
@@ -2870,6 +2887,10 @@ pub mod input {
         pub r#ref: Option<String>,
         /// Run's commit, standing for `ref`; Release's commit.
         pub sha: Option<String>,
+        /// Run: set `false` to run the published workflow even when you have an open draft, or `true` to run the draft.
+        pub run_draft: Option<bool>,
+        /// Optional draft selector (boolean for `run`, or draft id string for `ready`/`discard`/`run`).
+        pub draft: Option<serde_json::Value>,
         /// Release's tag, a full version (`v1.2.0`).
         pub tag: Option<String>,
         /// Release: move the floating `vMAJOR` and `vMAJOR.MINOR` (true unless it's false).
@@ -2934,5 +2955,29 @@ mod tests {
             assert_eq!(op.read_only, method == Method::GET || rule.capability == "runs.read", "{}: read-only exactly when its route reads", op.name);
             assert!(op.input.schema().get("type").is_some(), "{}", op.name);
         }
+    }
+
+    /// RT-Fix-2 (P2 #5): `input::ShipPipelinesAct` accepts `run_draft` (Bugbash #9) and `draft`
+    /// (boolean or draft-ID selector) without `deny_unknown_fields` rejection, while still
+    /// rejecting genuinely unknown fields.
+    #[test]
+    fn rt2_p2_ship_pipelines_act_accepts_run_draft_and_draft() {
+        let input = Input::of::<input::ShipPipelinesAct>();
+        assert!(
+            input.fits(&json!({ "repo": "acme/app", "path": ".github/workflows/ci.yml", "verb": "run", "run_draft": false })).is_ok(),
+            "run_draft: false must be accepted"
+        );
+        assert!(
+            input.fits(&json!({ "repo": "acme/app", "path": ".github/workflows/ci.yml", "verb": "run", "draft": false })).is_ok(),
+            "boolean draft must be accepted"
+        );
+        assert!(
+            input.fits(&json!({ "repo": "acme/app", "path": ".github/workflows/ci.yml", "verb": "ready", "draft": "draft-01" })).is_ok(),
+            "string draft id must be accepted"
+        );
+        assert!(
+            input.fits(&json!({ "repo": "acme/app", "path": ".github/workflows/ci.yml", "verb": "run", "unknown_extra": 1 })).is_err(),
+            "unknown fields must still be rejected"
+        );
     }
 }

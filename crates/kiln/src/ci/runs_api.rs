@@ -891,14 +891,41 @@ pub async fn routing(hub: &Hub, id: &str) -> Result<Response, Fail> {
 }
 
 /// `GET /api/ci/repos/:repo/caches`, and `DELETE …/caches/:id` (AD-4: federates with GitHub
-/// Actions caches list / usage / delete when enabled for the repository).
-pub async fn caches(hub: &std::sync::Arc<Hub>, repo: &str, delete: Option<&str>) -> Result<Response, Fail> {
+/// Actions caches list / usage / delete when enabled for the repository; accepts optional
+/// `?provider=kiln|github-actions` to disambiguate colliding cache ids and degrades gracefully on
+/// GHA `403` during merged reads).
+pub async fn caches(hub: &std::sync::Arc<Hub>, repo: &str, delete: Option<&str>, q: &HashMap<String, String>) -> Result<Response, Fail> {
+    let want_provider = match q.get("provider").map(|s| s.trim()).filter(|s| !s.is_empty()) {
+        None => None,
+        Some(p) if matches!(p, super::providers::KILN | super::providers::GITHUB_ACTIONS) => Some(p),
+        Some(other) => {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                format!(
+                    "unknown provider `{other}`: expected `{}` or `{}`",
+                    super::providers::KILN,
+                    super::providers::GITHUB_ACTIONS
+                ),
+            ));
+        }
+    };
     let r = hub.store.repos().await.map_err(internal)?.into_iter().find(|r| r.id == repo || r.name == repo).ok_or_else(|| missing(format!("no repository `{repo}`")))?;
     let gha = super::providers::github_actions_enabled(hub, &r).await;
     let kiln = super::providers::kiln_runs(hub, &r).await;
+    if want_provider == Some(super::providers::GITHUB_ACTIONS) && !gha {
+        return Err((StatusCode::UNPROCESSABLE_ENTITY, format!("provider `{}` is not enabled for {}", super::providers::GITHUB_ACTIONS, r.name)));
+    }
+    let use_kiln = match want_provider {
+        Some(p) => p == super::providers::KILN,
+        None => kiln,
+    };
+    let use_gha = match want_provider {
+        Some(p) => p == super::providers::GITHUB_ACTIONS && gha,
+        None => gha,
+    };
     let repo_id = r.id.clone();
     if let Some(id) = delete {
-        if kiln
+        if use_kiln
             && let Ok(num_id) = id.parse::<i64>()
         {
             let rid = repo_id.clone();
@@ -907,14 +934,14 @@ pub async fn caches(hub: &std::sync::Arc<Hub>, repo: &str, delete: Option<&str>)
                 return Ok(srv::status(StatusCode::NO_CONTENT));
             }
         }
-        if gha {
+        if use_gha {
             super::providers::delete_cache(hub, &r, id).await?;
             return Ok(srv::status(StatusCode::NO_CONTENT));
         }
         return Err(missing("no such cache"));
     }
 
-    let mut rows: Vec<Value> = if kiln {
+    let mut rows: Vec<Value> = if use_kiln {
         hub.store
             .read(move |c| {
                 let mut st = c.prepare("SELECT id, scope, key, version, size, created_at, last_used_at, object IS NOT NULL FROM ci_caches WHERE repo_id = ?1 ORDER BY COALESCE(last_used_at, created_at) DESC")?;
@@ -931,30 +958,45 @@ pub async fn caches(hub: &std::sync::Arc<Hub>, repo: &str, delete: Option<&str>)
     };
 
     let mut total_size: i64 = rows.iter().filter_map(|c| c.get("size_in_bytes").and_then(Value::as_i64)).sum();
-    if gha {
-        let (gha_list, usage) = super::providers::list_caches(hub, &r).await?;
-        let mut gha_sum: i64 = 0;
-        for c in gha_list {
-            let size_i = i64::try_from(c.size_bytes).unwrap_or(i64::MAX);
-            gha_sum = gha_sum.saturating_add(size_i);
-            let id_val = c.external_id.parse::<i64>().map_or_else(|_| Value::String(c.external_id.clone()), Value::from);
-            rows.push(json!({
-                "id": id_val,
-                "ref": c.git_ref,
-                "key": c.key,
-                "version": c.version,
-                "size_in_bytes": size_i,
-                "created_at": c.created_at,
-                "last_accessed_at": c.last_accessed_at,
-                "ready": true,
-                "provider": super::providers::GITHUB_ACTIONS,
-            }));
+    let mut warning: Option<String> = None;
+    if use_gha {
+        match super::providers::list_caches(hub, &r).await {
+            Ok((gha_list, usage)) => {
+                let mut gha_sum: i64 = 0;
+                for c in gha_list {
+                    let size_i = i64::try_from(c.size_bytes).unwrap_or(i64::MAX);
+                    gha_sum = gha_sum.saturating_add(size_i);
+                    let id_val = c.external_id.parse::<i64>().map_or_else(|_| Value::String(c.external_id.clone()), Value::from);
+                    rows.push(json!({
+                        "id": id_val,
+                        "ref": c.git_ref,
+                        "key": c.key,
+                        "version": c.version,
+                        "size_in_bytes": size_i,
+                        "created_at": c.created_at,
+                        "last_accessed_at": c.last_accessed_at,
+                        "ready": true,
+                        "provider": super::providers::GITHUB_ACTIONS,
+                    }));
+                }
+                let gha_bytes = usage.map_or(gha_sum, |u| i64::try_from(u.active_caches_size_bytes).unwrap_or(gha_sum));
+                total_size = total_size.saturating_add(gha_bytes);
+            }
+            Err((StatusCode::FORBIDDEN, msg)) if use_kiln => {
+                tracing::debug!(repo = %r.name, error = %msg, "github-actions caches list forbidden on merged read; degrading to KilnCI caches");
+                warning = Some(msg);
+            }
+            Err(e) => return Err(e),
         }
-        let gha_bytes = usage.map_or(gha_sum, |u| i64::try_from(u.active_caches_size_bytes).unwrap_or(gha_sum));
-        total_size = total_size.saturating_add(gha_bytes);
     }
 
-    Ok(srv::json(StatusCode::OK, &json!({ "total_count": rows.len(), "total_size_in_bytes": total_size, "caches": rows })))
+    let mut resp = json!({ "total_count": rows.len(), "total_size_in_bytes": total_size, "caches": rows });
+    if let Some(w) = warning
+        && let Some(obj) = resp.as_object_mut()
+    {
+        obj.insert("provider_warning".into(), Value::String(w));
+    }
+    Ok(srv::json(StatusCode::OK, &resp))
 }
 
 #[cfg(test)]
@@ -1090,6 +1132,71 @@ mod tests {
             let off_err = rerun_as(&hub, "ci-run", &json!({}), None, "admin", None).await.err().ok_or_else(|| anyhow::anyhow!("expected 409 when engine off"))?;
             assert_eq!(off_err.0, StatusCode::CONFLICT, "{off_err:?}");
             assert!(off_err.1.contains("engine is off"), "{off_err:?}");
+            Ok(())
+        })
+    }
+
+    /// RT-Fix-2 (P3): `caches` rejects unknown `?provider=` with 400, degrades gracefully on GHA
+    /// 403 during merged `GET /caches`, and honors `?provider=kiln|github-actions` on `DELETE`.
+    #[test]
+    fn rt2_p3_caches_provider_filter_and_gha_403_degradation() -> anyhow::Result<()> {
+        use http_body_util::BodyExt as _;
+        crate::rt::block_on(async {
+            let hub = crate::hub::tests::scratch_hub().await?;
+            crate::githost::github::forget();
+            let repo = hub
+                .store
+                .upsert_repo(crate::store::Repo {
+                    id: "r-cache-p3".into(),
+                    name: "acme/cache-p3".into(),
+                    clone_url: "https://github.com/acme/cache-p3.git".into(),
+                    branches: vec![],
+                    poll_seconds: 60,
+                    enabled: true,
+                    created_at: 0,
+                    last_polled_at: None,
+                    last_error: None,
+                    mode: "upstream".into(),
+                    default_branch: None,
+                    mirror: None,
+                })
+                .await?;
+            let mut cfg = hub.store.project_ci_config(repo.id.clone()).await?;
+            cfg.providers = vec![super::super::providers::KILN.into(), super::super::providers::GITHUB_ACTIONS.into()];
+            cfg.credential_binding = json!({ "github": { "kind": "oauth" } });
+            hub.store.set_project_ci_config(cfg).await?;
+
+            let rid = repo.id.clone();
+            hub.store
+                .call(move |c| {
+                    c.execute(
+                        "INSERT INTO ci_caches (id, repo_id, scope, key, version, size, created_at, object) VALUES (42, ?1, 'refs/heads/main', 'cargo-1', 'v1', 1024, 100, 'obj-1')",
+                        [&rid],
+                    )?;
+                    Ok(())
+                })
+                .await?;
+
+            // Unknown provider returns 400 Bad Request.
+            let q_bad = HashMap::from([("provider".to_owned(), "unknown".to_owned())]);
+            assert!(matches!(caches(&hub, &repo.name, None, &q_bad).await, Err((StatusCode::BAD_REQUEST, _))));
+            assert!(matches!(caches(&hub, &repo.name, Some("42"), &q_bad).await, Err((StatusCode::BAD_REQUEST, _))));
+
+            // Merged GET degrades gracefully on GHA 403 and returns Kiln cache + provider_warning.
+            let resp = caches(&hub, &repo.name, None, &HashMap::new()).await.map_err(|(s, m)| anyhow::anyhow!("{s}: {m}"))?;
+            assert_eq!(resp.status(), StatusCode::OK);
+            let body: Value = serde_json::from_slice(&resp.into_body().collect().await?.to_bytes())?;
+            assert_eq!(body.get("total_count"), Some(&json!(1)));
+            assert!(body.get("provider_warning").and_then(Value::as_str).is_some(), "expected provider_warning on GHA 403: {body}");
+
+            // DELETE with `?provider=github-actions` targets GHA (403) and leaves Kiln cache 42 intact.
+            let q_gha = HashMap::from([("provider".to_owned(), "github-actions".to_owned())]);
+            assert!(matches!(caches(&hub, &repo.name, Some("42"), &q_gha).await, Err((StatusCode::FORBIDDEN, _))));
+
+            // DELETE with `?provider=kiln` removes Kiln cache 42 cleanly.
+            let q_kiln = HashMap::from([("provider".to_owned(), "kiln".to_owned())]);
+            let del = caches(&hub, &repo.name, Some("42"), &q_kiln).await.map_err(|(s, m)| anyhow::anyhow!("{s}: {m}"))?;
+            assert_eq!(del.status(), StatusCode::NO_CONTENT);
             Ok(())
         })
     }

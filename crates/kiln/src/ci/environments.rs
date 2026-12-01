@@ -937,6 +937,9 @@ pub async fn approve(hub: &std::sync::Arc<Hub>, run: &str, body: Value, caller: 
     if let Some((repo, provider, ext)) = super::providers::of_run(hub, run).await.map_err(internal)? {
         let owner = Caller::owner();
         let who = caller.unwrap_or(&owner);
+        if matches!(who.kind, crate::authz::gate::Kind::Agent | crate::authz::gate::Kind::Job) {
+            return Err((StatusCode::FORBIDDEN, format!("agents and jobs may not approve external {provider} deployments on {}", repo.name)));
+        }
         if !who.is_owner() && !who.can("runs.approve", &Scope::Repo { repo: repo.name.clone() }) {
             return Err((StatusCode::FORBIDDEN, format!("{} may not approve runs of {}: that needs runs.approve there", who.name, repo.name)));
         }
@@ -1080,5 +1083,100 @@ mod tests {
         assert!(m.get("staging").is_some_and(|s| s.protection.is_empty() && s.concurrency.is_none()));
         assert_eq!(p.concurrency, Some(1));
         Ok(())
+    }
+
+    /// RT-Fix-2 (P1 #1): `Kind::Agent` (and `Kind::Job`) callers with `user: Some("u-alice")` get
+    /// `403 Forbidden` on external deployment approvals and NEVER access Alice's personal OAuth
+    /// token via `providers::human_actor`.
+    #[test]
+    fn rt2_p1_agent_and_job_blocked_from_external_approval_and_oauth() -> anyhow::Result<()> {
+        crate::rt::block_on(async {
+            let dir = tempfile::tempdir()?;
+            let secret_path = dir.path().join("gh-sso-secret");
+            std::fs::write(&secret_path, "sso_client_secret_value\n")?;
+            let hub = crate::hub::tests::scratch_hub_with(move |cfg| {
+                cfg.sso.github = Some(crate::config::sso::Provider {
+                    client_id: Some("gh-client-id".into()),
+                    client_secret_file: Some(secret_path),
+                    web_url: Some("https://github.com".into()),
+                    ..Default::default()
+                });
+            })
+            .await?;
+            crate::githost::github::forget();
+            let repo = hub
+                .store
+                .upsert_repo(Repo {
+                    id: "r-ext-appr".into(),
+                    name: "acme/ext-appr".into(),
+                    clone_url: "https://github.com/acme/ext-appr.git".into(),
+                    branches: vec![],
+                    poll_seconds: 60,
+                    enabled: true,
+                    created_at: 0,
+                    last_polled_at: None,
+                    last_error: None,
+                    mode: "upstream".into(),
+                    default_branch: None,
+                    mirror: None,
+                })
+                .await?;
+            let (sealed_alice, nonce_alice) = crate::ci::secrets::seal_master(&hub, b"gho_alice_personal_oauth", b"sso-host-token")?;
+            hub.store
+                .call(move |c| {
+                    c.execute("INSERT INTO users (id, name, created_at, created_by) VALUES ('u-alice', 'alice', 1, 'admin')", [])?;
+                    c.execute(
+                        "INSERT INTO user_identities (provider, subject, user_id, login, created_at, last_at, token_sealed, token_nonce)
+                         VALUES ('github', '2001', 'u-alice', 'alice', 100, 100, ?1, ?2)",
+                        params![sealed_alice, nonce_alice],
+                    )?;
+                    Ok(())
+                })
+                .await?;
+
+            let ext_run = super::super::providers::ExtRun {
+                external_id: "99001".into(),
+                number: 1,
+                name: "Deploy".into(),
+                path: ".github/workflows/deploy.yml".into(),
+                event: "push".into(),
+                branch: "main".into(),
+                sha: "a".repeat(40),
+                actor: "alice".into(),
+                status: "queued".into(),
+                attempt: 1,
+                url: "https://github.com/acme/ext-appr/actions/runs/99001".into(),
+                created_at: 100,
+                ..super::super::providers::ExtRun::default()
+            };
+            let run_id = super::super::providers::record(&hub, &repo, super::super::providers::GITHUB_ACTIONS, &ext_run, None).await?;
+
+            let mut agent = Caller::with(crate::authz::gate::Kind::Agent, "agent:bot for user:alice", None, None);
+            agent.user = Some("u-alice".into());
+            let mut job = Caller::with(crate::authz::gate::Kind::Job, "job:leg1", None, None);
+            job.user = Some("u-alice".into());
+            let mut alice_user = Caller::with(crate::authz::gate::Kind::User, "user:alice", None, None);
+            alice_user.user = Some("u-alice".into());
+            let mut alice_pat = Caller::with(crate::authz::gate::Kind::Pat, "pat:p1 of user:alice", None, None);
+            alice_pat.user = Some("u-alice".into());
+
+            // 1) External deployment approval MUST refuse Agent and Job callers with 403 Forbidden.
+            let agent_res = approve(&hub, &run_id, json!({ "state": "approved" }), Some(&agent)).await;
+            assert!(matches!(agent_res, Err((StatusCode::FORBIDDEN, _))), "agent must be forbidden on external approval: {agent_res:?}");
+            let job_res = approve(&hub, &run_id, json!({ "state": "approved" }), Some(&job)).await;
+            assert!(matches!(job_res, Err((StatusCode::FORBIDDEN, _))), "job must be forbidden on external approval: {job_res:?}");
+
+            // 2) `human_actor` strips `user` from Agent and Job callers so they NEVER access Alice's OAuth token.
+            assert_eq!(super::super::providers::human_actor(Some(&agent)), None);
+            assert_eq!(super::super::providers::human_actor(Some(&job)), None);
+            assert_eq!(super::super::providers::human_actor(Some(&alice_user)), Some("u-alice"));
+            assert_eq!(super::super::providers::human_actor(Some(&alice_pat)), Some("u-alice"));
+
+            let avail_agent = super::super::providers::available_for(&hub, &repo, super::super::providers::human_actor(Some(&agent))).await;
+            assert!(!avail_agent.contains(&super::super::providers::GITHUB_ACTIONS), "agent must not unlock GHA via Alice's OAuth token: {avail_agent:?}");
+            let avail_alice = super::super::providers::available_for(&hub, &repo, super::super::providers::human_actor(Some(&alice_user))).await;
+            assert!(avail_alice.contains(&super::super::providers::GITHUB_ACTIONS), "human Alice may unlock GHA via her own OAuth token: {avail_alice:?}");
+            Ok(())
+        })
     }
 }

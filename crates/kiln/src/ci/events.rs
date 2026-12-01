@@ -537,6 +537,11 @@ pub async fn workflow_dispatch(hub: &Hub, repo: &Repo, git_ref: &str, which: &st
     dispatch(hub, repo, git_ref, which, given, asker, false).await.map(|_| ())
 }
 
+/// Like [`workflow_dispatch`], returning the created KilnCI run id when a run starts.
+pub async fn workflow_dispatch_run(hub: &Hub, repo: &Repo, git_ref: &str, which: &str, given: &serde_json::Map<String, serde_json::Value>, asker: Asker<'_>) -> Result<Option<String>, Refused> {
+    dispatch(hub, repo, git_ref, which, given, asker, false).await
+}
+
 /// [`workflow_dispatch`] for kiln's own reasons (a release's check, docs/deploy-api.md §9.1): of
 /// what's `offered`, the workflow is given the inputs it declares, and the run's id comes back.
 pub async fn dispatch_run(hub: &Hub, repo: &Repo, git_ref: &str, which: &str, offered: &serde_json::Map<String, serde_json::Value>, actor: &str) -> Result<String, Refused> {
@@ -618,9 +623,12 @@ pub async fn by_hand(hub: &Arc<Hub>, caller: &crate::authz::Caller, repo: &Repo,
     if let Some(e) = text("event").filter(|e| e != "workflow_dispatch" && e != "manual") {
         return Err((http::StatusCode::BAD_REQUEST, format!("a published workflow runs by hand as workflow_dispatch, not as `{e}`: a draft runs as the event you pick (W29-R14)")));
     }
-    let git_ref = match text("ref") {
-        Some(r) => r,
-        None => facts(hub, repo).await.default_branch,
+    let mut git_ref = match text("ref") {
+        Some(r) if !r.eq_ignore_ascii_case("HEAD") => r,
+        _ => {
+            let def = facts(hub, repo).await.default_branch;
+            if def.trim().is_empty() || def.trim().eq_ignore_ascii_case("HEAD") { "main".to_owned() } else { def }
+        }
     };
     let explicit_sha = if let Some(s) = text("sha") {
         if s.len() != 40 || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
@@ -636,6 +644,10 @@ pub async fn by_hand(hub: &Arc<Hub>, caller: &crate::authz::Caller, repo: &Repo,
     // Pre-validate local ref before calling external providers so invalid refs never trigger GHA.
     let resolved_kiln = if targets.iter().any(|p| p == super::providers::KILN) {
         let (full_ref, mut sha) = named_ref(hub, repo, &git_ref).await.map_err(|r| (r.status, r.message))?;
+        let resolved = full_ref.strip_prefix("refs/heads/").unwrap_or(&full_ref);
+        if !resolved.is_empty() && !resolved.eq_ignore_ascii_case("HEAD") {
+            git_ref = resolved.to_owned();
+        }
         if let Some(s) = explicit_sha.as_ref() {
             sha = s.clone();
         }
@@ -667,8 +679,15 @@ pub async fn by_hand(hub: &Arc<Hub>, caller: &crate::authz::Caller, repo: &Repo,
             (full_ref, sha)
         }
     };
-    dispatch_with(hub, repo, (full_ref, sha.clone()), (&which, &jobs), &inputs, (&caller.name, caller.started_by(), caller.agent.as_deref()), false).await.map_err(|r| (r.status, r.message))?;
+    let kiln_run_id = dispatch_with(hub, repo, (full_ref, sha.clone()), (&which, &jobs), &inputs, (&caller.name, caller.started_by(), caller.agent.as_deref()), false)
+        .await
+        .map_err(|r| (r.status, r.message))?;
     let mut out = serde_json::json!({ "dispatched": true, "ref": git_ref, "sha": sha });
+    if let Some(run_id) = kiln_run_id.or_else(|| dispatched.external_runs.iter().find_map(|(_, rid)| rid.clone()))
+        && let Some(o) = out.as_object_mut()
+    {
+        o.insert("run_id".into(), Value::String(run_id));
+    }
     if !ext_json.is_empty()
         && let Some(o) = out.as_object_mut()
     {
@@ -744,9 +763,9 @@ async fn dispatch_with(
         None => l,
     };
     let (tx, rx) = crate::memory::queue::answer();
-    let reply = super::dispatch::Given { reply: offered.then_some(tx), agent: session.map(str::to_owned), ..super::dispatch::Given::default() };
+    let reply = super::dispatch::Given { reply: Some(tx), agent: session.map(str::to_owned), ..super::dispatch::Given::default() };
     let started = start_given_opt(hub, repo, &e, l, (&message, actor), typed, reply, true).await.map_err(|err| refused(http::StatusCode::INTERNAL_SERVER_ERROR, format!("{err:#}")))?;
-    if !offered || !started {
+    if !started {
         return Ok(None);
     }
     Ok(crate::rt::timeout(std::time::Duration::from_secs(30), rx.recv()).await.ok().and_then(Result::ok))

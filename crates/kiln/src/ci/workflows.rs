@@ -1036,22 +1036,28 @@ fn should_read_init_blob(path: &str) -> bool {
 }
 
 /// `POST /api/ci/repos/:repo/init` (AD-4 / CI-W2-A pinned cross-lane contract):
-/// optional JSON body `{ "branch"?: string, "dry"?: boolean, "force"?: boolean }` (default
-/// `dry: false`, `force: false`). Detects polyglot subprojects via `kiln_ci::polyglot::detect`,
-/// synthesizes `.kiln/ci.yaml` via `kiln_ci::polyglot::scaffold_yaml`, refuses silent overwrites
-/// with `409 Conflict` unless `force: true`, and when `dry: false` commits via existing [`edit`]
-/// (zero bespoke git writer). Returns `201 Created` on commit (`200 OK` on `dry: true`).
+/// optional JSON body `{ "branch"?: string, "to"?: "diff" | "change" | "branch", "dry"?: boolean,
+/// "force"?: boolean }` (default `dry: false`, `force: false`). Detects polyglot subprojects via
+/// `kiln_ci::polyglot::detect`, synthesizes `.kiln/ci.yaml` via `kiln_ci::polyglot::scaffold_yaml`,
+/// refuses silent overwrites with `409 Conflict` unless `force: true`, and when `dry: false`
+/// commits or opens a diff/change via existing [`edit`] (zero bespoke git writer). Returns
+/// `201 Created` on write (`200 OK` on `dry: true`).
 pub async fn init(hub: &Arc<Hub>, caller: &Caller, repo_key: &str, body: &Value) -> Result<Response, Fail> {
     let repo = find_repo(hub, repo_key).await?;
     let dry = body.get("dry").and_then(Value::as_bool).unwrap_or(false);
     let force = body.get("force").and_then(Value::as_bool).unwrap_or(false);
+    let explicit_to = match body.get("to") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => match s.trim() {
+            "" => None,
+            t @ ("diff" | "change" | "branch") => Some(t),
+            other => return Err(bad(format!("`to` is diff, change or branch, not `{other}`"))),
+        },
+        Some(_) => return Err(bad("`to` must be a string (`diff`, `change`, or `branch`)")),
+    };
     let default_branch = super::events::facts(hub, &repo).await.default_branch;
-    let target_branch = body
-        .get("branch")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map_or_else(|| default_branch.clone(), str::to_owned);
+    let asked_branch = body.get("branch").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty());
+    let target_branch = asked_branch.map_or_else(|| default_branch.clone(), str::to_owned);
     if !load::ref_ok(&target_branch) || target_branch.starts_with("refs/") || target_branch == "HEAD" {
         return Err(bad(format!("`{target_branch}` is not a valid branch name")));
     }
@@ -1069,12 +1075,16 @@ pub async fn init(hub: &Arc<Hub>, caller: &Caller, repo_key: &str, body: &Value)
 
     let dir = crate::gitops::ensure_commit(hub, &repo, &tip).await.map_err(|e| internal(&e))?;
     let d = dir.to_string_lossy().into_owned();
-    let listing = crate::gitops::run_git(hub, &["-C", &d, "ls-tree", "-r", "--name-only", &tip], crate::gitops::LS_REMOTE_TIMEOUT)
+    let listing = crate::gitops::run_git(hub, &["-C", &d, "ls-tree", "-r", "-z", "--name-only", &tip], crate::gitops::LS_REMOTE_TIMEOUT)
         .await
-        .map(|o| String::from_utf8_lossy(&o).into_owned())
         .unwrap_or_default();
 
-    let paths: Vec<String> = listing.lines().filter(|l| !l.is_empty()).take(50_000).map(str::to_owned).collect();
+    let paths: Vec<String> = listing
+        .split(|b| *b == 0)
+        .filter(|p| !p.is_empty())
+        .take(50_000)
+        .map(|p| String::from_utf8_lossy(p).into_owned())
+        .collect();
     let already_exists = paths.iter().any(|p| p == ".kiln/ci.yaml");
     let mut contents: std::collections::BTreeMap<String, String> = std::collections::BTreeMap::new();
     for p in paths.iter().filter(|p| should_read_init_blob(p)).take(128) {
@@ -1134,21 +1144,88 @@ pub async fn init(hub: &Arc<Hub>, caller: &Caller, repo_key: &str, body: &Value)
         ));
     }
 
-    // Commit strictly through existing `workflows::edit` (zero bespoke git writer!).
-    let edit_ask = json!({
-        "content": content,
-        "to": "branch",
-        "branch": target_branch,
-        "title": "Initialize Kiln CI (.kiln/ci.yaml)",
-    });
-    let saved = edit(hub, caller, &repo.name, ".kiln/ci.yaml", &edit_ask).await?;
+    let is_kiln = host == Some("kiln");
+    let (trunk_list, direct_push_ok) = if is_kiln {
+        let review: super::hosting::Review = load::blob(hub, &repo, &tip, ".kiln/review.yaml")
+            .await
+            .ok()
+            .and_then(|s| super::hosting::Review::parse(&s).ok())
+            .unwrap_or_default();
+        let mut trunks = review.trunks.clone();
+        if !trunks.contains(&default_branch) {
+            trunks.push(default_branch.clone());
+        }
+        let u = super::hosting::Update {
+            old: "1".repeat(40),
+            new: "2".repeat(40),
+            name: format!("refs/heads/{target_branch}"),
+        };
+        let ok = super::hosting::refused(&super::hosting::Pusher::Caller(caller.clone()), &repo.name, &review, &trunks, &u, false).is_none();
+        (trunks, ok)
+    } else {
+        (vec![default_branch.clone()], caller.is_owner())
+    };
+    let targets_trunk = trunk_list.iter().any(|t| t == &target_branch);
+    let to = match explicit_to {
+        Some(t) => t,
+        None => {
+            if (asked_branch.is_none() || targets_trunk) && !direct_push_ok {
+                if is_kiln { "diff" } else { "change" }
+            } else {
+                "branch"
+            }
+        }
+    };
+
+    // Commit/propose strictly through existing `workflows::edit` (zero bespoke git writer!).
+    let mut edit_ask = serde_json::Map::new();
+    edit_ask.insert("content".into(), json!(content));
+    edit_ask.insert("to".into(), json!(to));
+    edit_ask.insert("title".into(), json!("Initialize Kiln CI (.kiln/ci.yaml)"));
+    match to {
+        "branch" => {
+            edit_ask.insert("branch".into(), json!(target_branch));
+        }
+        "diff" => {
+            if targets_trunk {
+                edit_ask.insert("trunk".into(), json!(target_branch));
+            }
+        }
+        "change" => {
+            if let Some(b) = asked_branch
+                && !targets_trunk
+            {
+                edit_ask.insert("branch".into(), json!(b));
+            }
+        }
+        _ => {}
+    }
+    let saved = edit(hub, caller, &repo.name, ".kiln/ci.yaml", &Value::Object(edit_ask)).await?;
     let mut out = serde_json::Map::new();
     out.insert("path".into(), json!(".kiln/ci.yaml"));
+    out.insert("to".into(), json!(to));
     if let Some(sha) = saved.get("sha").and_then(Value::as_str).filter(|s| !s.is_empty()) {
         out.insert("sha".into(), json!(sha));
     }
     let out_branch = saved.get("branch").and_then(Value::as_str).filter(|s| !s.is_empty()).unwrap_or(&target_branch);
     out.insert("branch".into(), json!(out_branch));
+    if let Some(diffs) = saved.get("diffs").filter(|v| !v.is_null()) {
+        out.insert("diffs".into(), diffs.clone());
+        if let Some(first) = diffs.as_array().and_then(|a| a.first()) {
+            if let Some(name) = first.get("name").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                out.insert("diff".into(), json!(name));
+            }
+            if let Some(url) = first.get("url").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                out.insert("url".into(), json!(url));
+            }
+        }
+    }
+    if let Some(change) = saved.get("change").filter(|v| !v.is_null()) {
+        out.insert("change".into(), change.clone());
+        if let Some(url) = change.get("url").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+            out.insert("url".into(), json!(url));
+        }
+    }
     out.insert("content".into(), json!(content));
     out.insert("roots".into(), Value::Array(roots));
     Ok(srv::json(StatusCode::CREATED, &Value::Object(out)))
@@ -1236,31 +1313,45 @@ pub async fn dispatch(hub: &Arc<Hub>, repo: &str, path: &str, body: Incoming, st
 
 async fn resolved_dispatch_ref(hub: &Hub, repo: &Repo, raw: &str) -> String {
     let trimmed = raw.trim();
-    if !trimmed.is_empty() {
+    if !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("HEAD") {
         return trimmed.to_owned();
     }
     let def = super::events::facts(hub, repo).await.default_branch;
-    if def.trim().is_empty() { "HEAD".to_owned() } else { def }
+    let def = def.trim();
+    if def.is_empty() || def.eq_ignore_ascii_case("HEAD") {
+        "main".to_owned()
+    } else {
+        def.to_owned()
+    }
 }
 
 /// [`dispatch`], its body read already.
 pub async fn dispatch_value(hub: &Arc<Hub>, repo: &str, path: &str, body: serde_json::Value, started_by: Option<serde_json::Value>) -> Result<Response, Fail> {
     let repo = find_repo(hub, repo).await?;
     let ask: DispatchAsk = serde_json::from_value(body).map_err(|e| bad(format!("{e}")))?;
-    let git_ref = resolved_dispatch_ref(hub, &repo, &ask.git_ref).await;
-    // Pre-validate local ref before calling external providers so invalid refs never fire GHA.
+    let mut git_ref = resolved_dispatch_ref(hub, &repo, &ask.git_ref).await;
+    // Pre-validate local ref before calling external providers so invalid refs never fire GHA,
+    // and pass the resolved branch name (stripped of `refs/heads/`) to external providers too.
     let selected = super::providers::chosen(hub, &repo).await;
     let targets = super::providers::select_dispatch_targets(&repo.name, &selected, ask.provider.as_deref())?;
     if targets.iter().any(|p| p == super::providers::KILN) {
-        let _ = super::events::named_ref(hub, &repo, &git_ref).await.map_err(|r| (r.status, r.message))?;
+        let (full_ref, _) = super::events::named_ref(hub, &repo, &git_ref).await.map_err(|r| (r.status, r.message))?;
+        let resolved = full_ref.strip_prefix("refs/heads/").unwrap_or(&full_ref);
+        if !resolved.is_empty() && !resolved.eq_ignore_ascii_case("HEAD") {
+            git_ref = resolved.to_owned();
+        }
     }
     let inputs = serde_json::Value::Object(ask.inputs.clone());
     let dispatched = super::providers::dispatch_all(hub, &repo, path, &git_ref, &inputs, ask.provider.as_deref()).await?;
-    if dispatched.run_kiln {
-        super::events::workflow_dispatch(hub, &repo, &git_ref, path, &ask.inputs, ("kiln", started_by, None)).await.map_err(|r| (r.status, r.message))?;
-    }
-    let first_id = dispatched.external_runs.iter().find_map(|(_, rid)| rid.clone());
-    if let Some(run_id) = first_id {
+    let kiln_run_id = if dispatched.run_kiln {
+        super::events::workflow_dispatch_run(hub, &repo, &git_ref, path, &ask.inputs, ("kiln", started_by, None))
+            .await
+            .map_err(|r| (r.status, r.message))?
+    } else {
+        None
+    };
+    let ext_run_id = dispatched.external_runs.iter().find_map(|(_, rid)| rid.clone());
+    if let Some(run_id) = kiln_run_id.or(ext_run_id) {
         let ext: Vec<Value> = dispatched.external_runs.iter().map(|(p, r)| json!({ "provider": p, "run_id": r })).collect();
         return Ok(srv::json(StatusCode::OK, &json!({ "dispatched": true, "run_id": run_id, "external_runs": ext })));
     }
@@ -1333,20 +1424,29 @@ pub async fn dispatch_named(hub: &Arc<Hub>, repo: &str, body: Incoming, started_
 pub async fn dispatch_named_value(hub: &Arc<Hub>, repo: &str, body: serde_json::Value, started_by: Option<serde_json::Value>) -> Result<Response, Fail> {
     let repo = find_repo(hub, repo).await?;
     let ask: NamedDispatchAsk = serde_json::from_value(body).map_err(|e| bad(format!("{e}")))?;
-    let git_ref = resolved_dispatch_ref(hub, &repo, &ask.git_ref).await;
-    // Pre-validate local ref before calling external providers so invalid refs never fire GHA.
+    let mut git_ref = resolved_dispatch_ref(hub, &repo, &ask.git_ref).await;
+    // Pre-validate local ref before calling external providers so invalid refs never fire GHA,
+    // and pass the resolved branch name (stripped of `refs/heads/`) to external providers too.
     let selected = super::providers::chosen(hub, &repo).await;
     let targets = super::providers::select_dispatch_targets(&repo.name, &selected, ask.provider.as_deref())?;
     if targets.iter().any(|p| p == super::providers::KILN) {
-        let _ = super::events::named_ref(hub, &repo, &git_ref).await.map_err(|r| (r.status, r.message))?;
+        let (full_ref, _) = super::events::named_ref(hub, &repo, &git_ref).await.map_err(|r| (r.status, r.message))?;
+        let resolved = full_ref.strip_prefix("refs/heads/").unwrap_or(&full_ref);
+        if !resolved.is_empty() && !resolved.eq_ignore_ascii_case("HEAD") {
+            git_ref = resolved.to_owned();
+        }
     }
     let inputs = serde_json::Value::Object(ask.inputs.clone());
     let dispatched = super::providers::dispatch_all(hub, &repo, &ask.workflow, &git_ref, &inputs, ask.provider.as_deref()).await?;
-    if dispatched.run_kiln {
-        super::events::workflow_dispatch(hub, &repo, &git_ref, &ask.workflow, &ask.inputs, ("kiln", started_by, None)).await.map_err(|r| (r.status, r.message))?;
-    }
-    let first_id = dispatched.external_runs.iter().find_map(|(_, rid)| rid.clone());
-    if let Some(run_id) = first_id {
+    let kiln_run_id = if dispatched.run_kiln {
+        super::events::workflow_dispatch_run(hub, &repo, &git_ref, &ask.workflow, &ask.inputs, ("kiln", started_by, None))
+            .await
+            .map_err(|r| (r.status, r.message))?
+    } else {
+        None
+    };
+    let ext_run_id = dispatched.external_runs.iter().find_map(|(_, rid)| rid.clone());
+    if let Some(run_id) = kiln_run_id.or(ext_run_id) {
         let ext: Vec<Value> = dispatched.external_runs.iter().map(|(p, r)| json!({ "provider": p, "run_id": r })).collect();
         return Ok(srv::json(StatusCode::OK, &json!({ "dispatched": true, "run_id": run_id, "external_runs": ext })));
     }
@@ -1493,6 +1593,144 @@ mod tests {
             let force_json: Value = serde_json::from_slice(&force_bytes)?;
             let force_sha = force_json.get("sha").and_then(Value::as_str).ok_or_else(|| anyhow::anyhow!("missing force commit sha"))?;
             assert_eq!(load::blob(&hub, &repo, force_sha, ".kiln/ci.yaml").await?, content);
+            Ok(())
+        })
+    }
+
+    /// RT-Fix-2 (P1 #3): non-owner `POST /api/ci/repos/:repo/init` on a Kiln-hosted repo opens a
+    /// `"diff"` cleanly with `201 Created` (never failing on trunk direct-push refusal), and
+    /// `git ls-tree -r -z` handles non-ASCII / space filenames without C-quoting.
+    #[test]
+    fn rt2_p1_init_non_owner_opens_diff_and_handles_non_ascii_paths() -> anyhow::Result<()> {
+        use http_body_util::BodyExt as _;
+        crate::rt::block_on(async {
+            let hub = crate::hub::tests::scratch_hub().await?;
+            let path = super::super::hosting::create(&hub, "acme/poly-dev", "main", None).await?;
+            let bare = path.to_string_lossy().into_owned();
+            let dir = tempfile::tempdir()?;
+            let work = dir.path().join("work");
+            let w = work.to_string_lossy().into_owned();
+            crate::gitops::run_git(&hub, &["init", "-q", "-b", "main", &w], crate::gitops::LS_REMOTE_TIMEOUT).await?;
+            std::fs::create_dir_all(work.join("src"))?;
+            std::fs::create_dir_all(work.join("docs"))?;
+            std::fs::write(work.join("Cargo.toml"), "[package]\nname = \"poly\"\nversion = \"0.1.0\"\nedition = \"2021\"\n")?;
+            std::fs::write(work.join("src/main.rs"), "fn main() {}\n")?;
+            std::fs::write(work.join("docs/café notes.txt"), "hello\n")?;
+            crate::gitops::run_git(&hub, &["-C", &w, "-c", "user.name=T", "-c", "user.email=t@x", "-c", "commit.gpgsign=false", "add", "."], crate::gitops::LS_REMOTE_TIMEOUT).await?;
+            crate::gitops::run_git(&hub, &["-C", &w, "-c", "user.name=T", "-c", "user.email=t@x", "-c", "commit.gpgsign=false", "commit", "-qm", "init"], crate::gitops::LS_REMOTE_TIMEOUT).await?;
+            crate::gitops::run_git(&hub, &["-C", &w, "push", "-q", &bare, "main"], crate::gitops::LS_REMOTE_TIMEOUT).await?;
+            let repo = hub
+                .store
+                .upsert_repo(Repo {
+                    id: crate::util::new_id(),
+                    name: "acme/poly-dev".into(),
+                    clone_url: bare,
+                    branches: Vec::new(),
+                    poll_seconds: 60,
+                    enabled: true,
+                    created_at: crate::util::now_unix(),
+                    last_polled_at: None,
+                    last_error: None,
+                    mode: "native".into(),
+                    default_branch: Some("main".into()),
+                    mirror: None,
+                })
+                .await?;
+
+            // Non-owner developer (has `developer` role = `diffs.submit`, NOT direct-push to trunk).
+            let grant = crate::authz::Grant { what: "developer".into(), scope: Scope::Repo { repo: repo.name.clone() }, deny: false };
+            let dev = Caller::with(
+                crate::authz::gate::Kind::User,
+                "user:dev",
+                Some(crate::authz::Rights { grants: vec![grant], ..Default::default() }),
+                None,
+            );
+
+            let resp = init(&hub, &dev, &repo.name, &json!({})).await.map_err(|(s, m)| anyhow::anyhow!("{s}: {m}"))?;
+            assert_eq!(resp.status(), StatusCode::CREATED);
+            let bytes = resp.into_body().collect().await?.to_bytes();
+            let body: Value = serde_json::from_slice(&bytes)?;
+            assert_eq!(body.get("to"), Some(&json!("diff")), "non-owner init on trunk must default to diff: {body}");
+            assert!(body.get("diff").and_then(Value::as_str).is_some_and(|s| s.starts_with('D')), "expected diff id: {body}");
+            assert!(body.get("url").and_then(Value::as_str).is_some_and(|s| !s.is_empty()), "expected diff url: {body}");
+            assert!(body.get("diffs").and_then(Value::as_array).is_some_and(|a| !a.is_empty()), "expected diffs list: {body}");
+            Ok(())
+        })
+    }
+
+    /// RT-Fix-2 (P1 #4 + Redteam-3 P2 #3): `"ref": "HEAD"` resolves to `default_branch` (never
+    /// literal `"HEAD"`), and KilnCI `dispatch_named_value` & `dispatch_value` return `200 OK`
+    /// with a non-null created `run_id`.
+    #[test]
+    fn rt2_p1_dispatch_head_resolves_default_branch_and_returns_kiln_run_id() -> anyhow::Result<()> {
+        use http_body_util::BodyExt as _;
+        crate::rt::block_on(async {
+            let hub = crate::hub::tests::scratch_hub_with(|cfg| cfg.ci.enabled = true).await?;
+            crate::ci::dispatch::spawn(Arc::clone(&hub));
+            struct Stop(Arc<Hub>);
+            impl Drop for Stop {
+                fn drop(&mut self) {
+                    self.0.shutdown.cancel();
+                }
+            }
+            let _stop = Stop(Arc::clone(&hub));
+
+            let dir = tempfile::tempdir()?;
+            let (origin, work) = (dir.path().join("origin.git"), dir.path().join("work"));
+            let o = origin.to_string_lossy().into_owned();
+            let w = work.to_string_lossy().into_owned();
+            crate::gitops::run_git(&hub, &["init", "-q", "--bare", "-b", "trunk", &o], crate::gitops::LS_REMOTE_TIMEOUT).await?;
+            crate::gitops::run_git(&hub, &["init", "-q", "-b", "trunk", &w], crate::gitops::LS_REMOTE_TIMEOUT).await?;
+            std::fs::create_dir_all(work.join(".github/workflows"))?;
+            std::fs::write(
+                work.join(".github/workflows/ci.yml"),
+                "name: CI\non:\n  workflow_dispatch: {}\njobs:\n  build:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo ok\n",
+            )?;
+            crate::gitops::run_git(&hub, &["-C", &w, "-c", "user.name=T", "-c", "user.email=t@x", "-c", "commit.gpgsign=false", "add", "."], crate::gitops::LS_REMOTE_TIMEOUT).await?;
+            crate::gitops::run_git(&hub, &["-C", &w, "-c", "user.name=T", "-c", "user.email=t@x", "-c", "commit.gpgsign=false", "commit", "-qm", "init"], crate::gitops::LS_REMOTE_TIMEOUT).await?;
+            crate::gitops::run_git(&hub, &["-C", &w, "push", "-q", &o, "trunk"], crate::gitops::LS_REMOTE_TIMEOUT).await?;
+            let repo = hub
+                .store
+                .upsert_repo(Repo {
+                    id: crate::util::new_id(),
+                    name: "acme/disp-head".into(),
+                    clone_url: o,
+                    branches: Vec::new(),
+                    poll_seconds: 60,
+                    enabled: true,
+                    created_at: crate::util::now_unix(),
+                    last_polled_at: None,
+                    last_error: None,
+                    mode: "upstream".into(),
+                    default_branch: Some("trunk".into()),
+                    mirror: None,
+                })
+                .await?;
+            crate::gitops::sync_mirror(&hub, &repo).await?;
+
+            // `"HEAD"`, `"head"`, and `""` ALL resolve to `default_branch` (`"trunk"`), NEVER `"HEAD"`.
+            assert_eq!(resolved_dispatch_ref(&hub, &repo, "HEAD").await, "trunk");
+            assert_eq!(resolved_dispatch_ref(&hub, &repo, "head").await, "trunk");
+            assert_eq!(resolved_dispatch_ref(&hub, &repo, "").await, "trunk");
+
+            // `dispatch_named_value` with `"ref": "HEAD"` returns `200 OK` with non-null `run_id`.
+            let resp = dispatch_named_value(&hub, &repo.name, json!({ "workflow": ".github/workflows/ci.yml", "ref": "HEAD" }), None)
+                .await
+                .map_err(|(s, m)| anyhow::anyhow!("{s}: {m}"))?;
+            assert_eq!(resp.status(), StatusCode::OK);
+            let body: Value = serde_json::from_slice(&resp.into_body().collect().await?.to_bytes())?;
+            assert_eq!(body.get("dispatched"), Some(&json!(true)));
+            let run_id = body.get("run_id").and_then(Value::as_str).filter(|s| !s.is_empty()).ok_or_else(|| anyhow::anyhow!("missing run_id: {body}"))?.to_owned();
+            let stored = hub.store.run(run_id).await?.ok_or_else(|| anyhow::anyhow!("run not persisted"))?;
+            assert_eq!(stored.branch, "trunk");
+
+            // `dispatch_value` also returns `200 OK` with non-null `run_id`.
+            let resp2 = dispatch_value(&hub, &repo.name, ".github/workflows/ci.yml", json!({ "ref": "HEAD" }), None)
+                .await
+                .map_err(|(s, m)| anyhow::anyhow!("{s}: {m}"))?;
+            assert_eq!(resp2.status(), StatusCode::OK);
+            let body2: Value = serde_json::from_slice(&resp2.into_body().collect().await?.to_bytes())?;
+            assert!(body2.get("run_id").and_then(Value::as_str).is_some_and(|s| !s.is_empty()), "expected run_id: {body2}");
             Ok(())
         })
     }

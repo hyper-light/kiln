@@ -4057,44 +4057,94 @@ struct TriggerReq {
     inputs: Option<serde_json::Value>,
 }
 
+/// Normalizes an optional `POST /api/repos/:id/trigger` branch selector once for both external
+/// provider dispatch and local `gitops::manual`: trims whitespace, maps empty / `"HEAD"` to
+/// `None` (default branch), and strips `refs/heads/` or `refs/tags/` prefixes.
+fn normalize_trigger_branch(raw: Option<&str>) -> Option<String> {
+    let trimmed = raw?.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("HEAD") {
+        return None;
+    }
+    let stripped = trimmed
+        .strip_prefix("refs/heads/")
+        .or_else(|| trimmed.strip_prefix("refs/tags/"))
+        .unwrap_or(trimmed);
+    if stripped.is_empty() || stripped.eq_ignore_ascii_case("HEAD") {
+        None
+    } else {
+        Some(stripped.to_owned())
+    }
+}
+
 async fn trigger(hub: &Arc<Hub>, id: &str, req: Request) -> R {
     let repo = find_repo(hub, id).await?;
     let t: TriggerReq = srv::body_json(req.into_body(), JSON_LIMIT).await.unwrap_or_default();
+    let normalized_branch = normalize_trigger_branch(t.branch.as_deref());
     let has_external = t.provider.is_some() || !crate::ci::providers::elsewhere(hub, &repo).await.is_empty();
     let mut runs = Vec::new();
     let mut run_kiln = true;
     if has_external {
         let hub2 = Arc::clone(hub);
         let repo2 = repo.clone();
-        let branch2 = t.branch.clone();
+        let branch2 = normalized_branch.clone();
         let pipeline2 = t.pipeline.clone();
         let provider2 = t.provider.clone();
         let inputs2 = t.inputs.clone().unwrap_or_else(|| json!({}));
         let dispatched = crate::rt::spawn(async move {
-            let git_ref = match branch2.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                Some(b) => b.to_owned(),
-                None => crate::ci::events::facts(&hub2, &repo2).await.default_branch,
-            };
-            let workflow = match pipeline2.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                Some(w) => w.to_owned(),
-                None => crate::ci::providers::list_workflows(&hub2, &repo2)
-                    .await
-                    .ok()
-                    .and_then(|wfs| wfs.into_iter().find(|w| w.state == kiln_seams::ci_provider::WorkflowState::Active).map(|w| w.path))
-                    .unwrap_or_default(),
-            };
             let selected = crate::ci::providers::chosen(&hub2, &repo2).await;
             let targets = crate::ci::providers::select_dispatch_targets(&repo2.name, &selected, provider2.as_deref())?;
+            let has_kiln = targets.iter().any(|p| p == crate::ci::providers::KILN);
+            let has_gha = targets.iter().any(|p| p == crate::ci::providers::GITHUB_ACTIONS);
             let explicit_provider = provider2.as_deref().map(str::trim).is_some_and(|s| !s.is_empty());
-            // Dual-provider resilience: when `provider` is omitted on a repo with both KilnCI and
-            // GitHub Actions and GHA has 0 active workflows, skip GHA cleanly so KilnCI still runs.
-            if workflow.is_empty() && !explicit_provider && targets.iter().any(|p| p == crate::ci::providers::KILN) {
-                let mut out = crate::ci::providers::DispatchResult { run_kiln: true, external_runs: Vec::new() };
-                for p in targets.into_iter().filter(|p| p != crate::ci::providers::KILN && p != crate::ci::providers::GITHUB_ACTIONS) {
-                    let one = crate::ci::providers::dispatch_all(&hub2, &repo2, &workflow, &git_ref, &inputs2, Some(&p)).await?;
-                    out.external_runs.extend(one.external_runs);
+
+            let mut git_ref = match branch2 {
+                Some(b) => b,
+                None => {
+                    let def = crate::ci::events::facts(&hub2, &repo2).await.default_branch;
+                    if def.trim().is_empty() || def.trim().eq_ignore_ascii_case("HEAD") { "main".to_owned() } else { def }
                 }
-                return Ok(out);
+            };
+            // Pre-validate local ref before calling external providers so invalid branches never
+            // fire a real GitHub Actions run while returning an HTTP 400/422 error!
+            if has_kiln {
+                let (full_ref, _) = crate::ci::events::named_ref(&hub2, &repo2, &git_ref)
+                    .await
+                    .map_err(|r| (r.status, r.message))?;
+                let resolved = full_ref
+                    .strip_prefix("refs/heads/")
+                    .or_else(|| full_ref.strip_prefix("refs/tags/"))
+                    .unwrap_or(&full_ref);
+                if !resolved.is_empty() && !resolved.eq_ignore_ascii_case("HEAD") {
+                    git_ref = resolved.to_owned();
+                }
+            }
+
+            let workflow = match pipeline2.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                Some(w) => w.to_owned(),
+                None if has_gha => {
+                    // Propagate `list_workflows` errors instead of swallowing via `.ok()`.
+                    let wfs = crate::ci::providers::list_workflows(&hub2, &repo2).await?;
+                    wfs.into_iter()
+                        .find(|w| w.state == kiln_seams::ci_provider::WorkflowState::Active)
+                        .map(|w| w.path)
+                        .unwrap_or_default()
+                }
+                None => String::new(),
+            };
+
+            if has_gha && workflow.is_empty() {
+                // Dual-provider resilience: skip GHA ONLY when `Ok(wfs)` genuinely contains 0
+                // active workflows on a repo with both KilnCI and GitHub Actions (and `provider`
+                // was omitted); return clear `422` when GHA is the sole or explicit target.
+                if !explicit_provider && has_kiln {
+                    let mut out = crate::ci::providers::DispatchResult { run_kiln: true, external_runs: Vec::new() };
+                    for p in targets.into_iter().filter(|p| p != crate::ci::providers::KILN && p != crate::ci::providers::GITHUB_ACTIONS) {
+                        let one = crate::ci::providers::dispatch_all(&hub2, &repo2, &workflow, &git_ref, &inputs2, Some(&p)).await?;
+                        out.external_runs.extend(one.external_runs);
+                    }
+                    return Ok(out);
+                }
+                return Err((StatusCode::UNPROCESSABLE_ENTITY, format!("{} has no active GitHub Actions workflows to dispatch", repo2.name)));
             }
             crate::ci::providers::dispatch_all(&hub2, &repo2, &workflow, &git_ref, &inputs2, provider2.as_deref()).await
         })
@@ -4111,12 +4161,12 @@ async fn trigger(hub: &Arc<Hub>, id: &str, req: Request) -> R {
         }
     }
     if run_kiln {
-        let local = crate::gitops::manual(hub, &repo, t.branch.clone(), t.pipeline)
+        let local = crate::gitops::manual(hub, &repo, normalized_branch.clone(), t.pipeline)
             .await
             .map_err(|e| err(StatusCode::BAD_REQUEST, format!("{e:#}")))?;
         runs.extend(local);
     }
-    hub.store.audit("admin".into(), "run.trigger".into(), format!("{} {:?}", repo.name, t.branch)).await;
+    hub.store.audit("admin".into(), "run.trigger".into(), format!("{} {:?}", repo.name, normalized_branch)).await;
     Ok(srv::json(StatusCode::OK, &runs))
 }
 
@@ -13251,6 +13301,93 @@ mod tests {
             for (method, uri) in [(Method::PUT, "/api/jobs/j1/artifacts/upload"), (Method::GET, "/api/jobs/j1/artifacts/upload"), (Method::POST, "/api/jobs/j1/artifacts/upload"), (Method::GET, "/api/jobs/j1/source")] {
                 let req = http::Request::builder().method(method.clone()).uri(uri).header(header::AUTHORIZATION, format!("Bearer {}", hub.admin_token)).body(srv::Incoming::empty())?;
                 assert_eq!(Arc::clone(&api).handle(req).await.status(), StatusCode::NOT_FOUND, "retired v1 route {method} {uri} must 404");
+            }
+            Ok(())
+        })
+    }
+
+    /// RT-Fix-2 (P2 #8): `POST /api/repos/:id/trigger` pre-validates the local ref via
+    /// `events::named_ref` BEFORE calling external providers, and propagates `list_workflows`
+    /// errors instead of swallowing them via `.ok()`.
+    #[test]
+    fn rt2_p2_trigger_prevalidates_ref_and_propagates_list_workflows_error() -> anyhow::Result<()> {
+        crate::rt::block_on(async {
+            let hub = crate::hub::tests::scratch_hub().await?;
+            crate::githost::github::forget();
+            let repo = hub
+                .store
+                .upsert_repo(Repo {
+                    id: "r-trig-p28".into(),
+                    name: "acme/trig-p28".into(),
+                    clone_url: "https://github.com/acme/trig-p28.git".into(),
+                    branches: vec![],
+                    poll_seconds: 60,
+                    enabled: true,
+                    created_at: 0,
+                    last_polled_at: None,
+                    last_error: None,
+                    mode: "upstream".into(),
+                    default_branch: Some("main".into()),
+                    mirror: None,
+                })
+                .await?;
+            // Plant `refs/heads/main` in store.refs so `main` resolves locally with zero network I/O,
+            // while an invalid revspec / missing branch fails pre-validation before touching GHA.
+            hub.store.advance_ref(repo.id.clone(), "refs/heads/main".into(), "a".repeat(40)).await?;
+            let mut cfg = hub.store.project_ci_config(repo.id.clone()).await?;
+            cfg.providers = vec![crate::ci::providers::KILN.into(), crate::ci::providers::GITHUB_ACTIONS.into()];
+            cfg.credential_binding = json!({ "github": { "kind": "oauth" } });
+            hub.store.set_project_ci_config(cfg).await?;
+
+            // 1) Invalid branch (`main~1`) fails pre-validation with 422 BEFORE `list_workflows` (which would return 403).
+            let (st_bad, body_bad) = test_post_json(&hub, &format!("/api/repos/{}/trigger", repo.id), &json!({ "branch": "main~1" })).await?;
+            assert_eq!(st_bad, StatusCode::UNPROCESSABLE_ENTITY, "invalid ref must fail pre-validation before GHA: {}", String::from_utf8_lossy(&body_bad));
+
+            // 2) Valid branch (`main`) with omitted `pipeline` calls `providers::list_workflows` and PROPAGATES its 403 error (never swallowed!).
+            let (st_err, body_err) = test_post_json(&hub, &format!("/api/repos/{}/trigger", repo.id), &json!({ "branch": "main" })).await?;
+            assert_eq!(st_err, StatusCode::FORBIDDEN, "list_workflows 403 must propagate instead of being swallowed: {}", String::from_utf8_lossy(&body_err));
+
+            // 3) Round-2 P2: `normalize_trigger_branch` normalizes `HEAD`, `""`, `refs/heads/...`,
+            //    and `refs/tags/...` once for both external dispatch and `gitops::manual`.
+            assert_eq!(normalize_trigger_branch(None), None);
+            assert_eq!(normalize_trigger_branch(Some("")), None);
+            assert_eq!(normalize_trigger_branch(Some("  HEAD  ")), None);
+            assert_eq!(normalize_trigger_branch(Some("head")), None);
+            assert_eq!(normalize_trigger_branch(Some("refs/heads/main")).as_deref(), Some("main"));
+            assert_eq!(normalize_trigger_branch(Some("refs/tags/v1.0")).as_deref(), Some("v1.0"));
+
+            // End-to-end check against a local bare git repo: `"HEAD"`, `""`, and `"refs/heads/main"`
+            // all succeed cleanly through `POST /api/repos/:id/trigger` -> `gitops::manual` (never 400!).
+            let dir = tempfile::tempdir()?;
+            let (origin, work) = (dir.path().join("origin.git"), dir.path().join("work"));
+            let o = origin.to_string_lossy().into_owned();
+            let w = work.to_string_lossy().into_owned();
+            crate::gitops::run_git(&hub, &["init", "-q", "--bare", "-b", "main", &o], crate::gitops::LS_REMOTE_TIMEOUT).await?;
+            crate::gitops::run_git(&hub, &["init", "-q", "-b", "main", &w], crate::gitops::LS_REMOTE_TIMEOUT).await?;
+            std::fs::write(work.join("README.md"), "hi\n")?;
+            crate::gitops::run_git(&hub, &["-C", &w, "-c", "user.name=T", "-c", "user.email=t@x", "-c", "commit.gpgsign=false", "add", "."], crate::gitops::LS_REMOTE_TIMEOUT).await?;
+            crate::gitops::run_git(&hub, &["-C", &w, "-c", "user.name=T", "-c", "user.email=t@x", "-c", "commit.gpgsign=false", "commit", "-qm", "init"], crate::gitops::LS_REMOTE_TIMEOUT).await?;
+            crate::gitops::run_git(&hub, &["-C", &w, "push", "-q", &o, "main"], crate::gitops::LS_REMOTE_TIMEOUT).await?;
+            let local_repo = hub
+                .store
+                .upsert_repo(Repo {
+                    id: "r-trig-norm".into(),
+                    name: "acme/trig-norm".into(),
+                    clone_url: o,
+                    branches: vec![],
+                    poll_seconds: 60,
+                    enabled: true,
+                    created_at: 0,
+                    last_polled_at: None,
+                    last_error: None,
+                    mode: "upstream".into(),
+                    default_branch: Some("main".into()),
+                    mirror: None,
+                })
+                .await?;
+            for b in ["HEAD", "", "refs/heads/main"] {
+                let (st, body) = test_post_json(&hub, &format!("/api/repos/{}/trigger", local_repo.id), &json!({ "branch": b })).await?;
+                assert_eq!(st, StatusCode::OK, "normalized branch {b:?} must succeed cleanly through gitops::manual: {}", String::from_utf8_lossy(&body));
             }
             Ok(())
         })
