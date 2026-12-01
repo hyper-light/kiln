@@ -359,6 +359,7 @@ dropped by a later migration, is listed too, and says so.
 | `.mcp.json` | `crates/kiln/src/skills/source.rs` |  |
 | `.sigstore.json` | `crates/kiln/src/runner/runtime.rs` |  |
 | `/../../docs/work-ops.schema.json` | `crates/kiln-ci/src/work/ops/schema.rs` | yes |
+| `/ci/harness.json` | `crates/kiln/src/runner/runtime.rs` | yes |
 | `/home/claude/.claude/settings.json` | `crates/kiln/src/sandbox/isolated.rs` | yes |
 | `/home/h/x.json` | `crates/kiln/src/harness/session.rs` | yes |
 | `/home/runner/work/_temp/_github_workflow/event.json` | `crates/kiln/src/runner/runtime.rs` | yes |
