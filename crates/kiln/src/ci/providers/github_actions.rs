@@ -1539,6 +1539,11 @@ async fn resolve_hub_token(
             }
         }
     }
+    if kind == "app" {
+        return Err(Refusal::PermissionDenied {
+            scope: format!("GitHub App installation required for {} ({required_scope})", repo.name),
+        });
+    }
 
     // 5. Fallback to per-project repository PAT secret or server `[gitops] github_token_file`.
     if let Some(t) = pat_token_for(hub, repo, gh_bind).await {
@@ -2445,7 +2450,10 @@ fn same_api_scope(api: &str, candidate: &str) -> bool {
         return false;
     }
     let cand_path = cand_uri.path();
-    if cand_path.split('/').any(|s| s == "..") {
+    if cand_path.split('/').any(|s| {
+        let low = s.to_ascii_lowercase();
+        matches!(low.as_str(), ".." | "%2e%2e" | ".%2e" | "%2e.")
+    }) {
         return false;
     }
     let prefix = api_uri.path().trim_end_matches('/');
@@ -3081,6 +3089,17 @@ mod tests {
             let fail_closed = resolve_hub_token(&hub, &repo, &slug, &web, &[], Some("u-bob"), "deployments:write").await;
             assert!(matches!(fail_closed, Err(Refusal::PermissionDenied { .. })), "explicit absent secret must fail closed even when GH_PAT exists: {fail_closed:?}");
 
+            // (e) Round-2 P2 fail-closed: explicit `kind: "app"` without a GitHub App installation
+            // MUST fail closed and NEVER fall through to `GH_PAT` or `github_token_file`!
+            let mut app_only = hub.store.project_ci_config(repo.id.clone()).await?;
+            app_only.credential_binding = json!({ "github": { "kind": "app" } });
+            hub.store.set_project_ci_config(app_only).await?;
+            let app_fail = resolve_hub_token(&hub, &repo, &slug, &web, &[], Some("u-bob"), "actions:write").await;
+            assert!(
+                matches!(app_fail, Err(Refusal::PermissionDenied { .. })),
+                "explicit kind=app without App installation must fail closed even when GH_PAT and github_token_file exist: {app_fail:?}"
+            );
+
             // Clearing the explicit secret binding allows bob's fallback to resolve `GH_PAT` as TokenSource::Pat (NEVER TokenSource::Person!).
             let mut cleared = hub.store.project_ci_config(repo.id.clone()).await?;
             cleared.credential_binding = json!({});
@@ -3120,6 +3139,10 @@ mod tests {
             "https://ghe.internal/admin/secret",
             "https://ghe.internal/api/v3evil/repos/acme/app",
             "https://ghe.internal/api/v3/../admin/secret",
+            "https://ghe.internal/api/v3/%2e%2e/admin/secret",
+            "https://ghe.internal/api/v3/%2E%2E/admin/secret",
+            "https://ghe.internal/api/v3/.%2e/admin/secret",
+            "https://ghe.internal/api/v3/%2e./admin/secret",
         ] {
             assert!(ghes.full_url(Endpoint::Cursor(bad_ghes)).is_err(), "GHES cursor {bad_ghes:?} must be rejected");
         }
