@@ -212,12 +212,15 @@ impl Package {
 
     pub fn stage_move(&mut self, manager: &crate::convo::raft::Manager, to: &str, in_place: bool) -> Result<String, String> {
         let status = manager.status(&self.id).ok_or_else(|| "session Raft custody is unavailable".to_owned())?;
-        let limbo = status.owner.is_none() && status.founded && !status.closed && !status.recovering;
+        if status.recovering {
+            return Err("session Raft group is recovering from a WAL reopen failure".to_owned());
+        }
+        let limbo = status.owner.is_none() && status.founded && !status.closed;
         let source = status
             .owner
             .filter(|owner| status.leader_name.as_ref() == Some(owner))
             .or_else(|| limbo.then(|| status.leader_name.clone()).flatten())
-            .ok_or_else(|| "session has no confirmed Raft leader".to_owned())?;
+            .ok_or_else(|| "session has no confirmed Raft leader (waiting for voter quorum)".to_owned())?;
         if status.epoch != self.state.epoch || (source == to && !in_place && !limbo) {
             return Err("session custody changed while preparing its move".into());
         }

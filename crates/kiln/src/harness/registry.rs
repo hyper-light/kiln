@@ -2252,11 +2252,44 @@ pub(crate) async fn confirm_starts(manager: &Arc<crate::convo::raft::Manager>, i
     Ok(())
 }
 
-async fn ensure_raft_reopened(mgr: &Arc<crate::convo::raft::Manager>, id: &str) {
-    if mgr.with_status(id, |s| s.recovering) != Some(true) {
-        return;
+async fn ensure_raft_reopened(hub: &Hub, mgr: &Arc<crate::convo::raft::Manager>, id: &str) {
+    if mgr.with_status(id, |s| s.recovering) == Some(true) {
+        mgr.trigger_reopen_and_wait(id, std::time::Duration::from_secs(5)).await;
     }
-    mgr.trigger_reopen_and_wait(id, std::time::Duration::from_secs(5)).await;
+    let awaiting_leader = mgr
+        .with_status(id, |s| {
+            (!s.recovering && s.leader_name.is_none() && s.founded && !s.closed).then(|| s.voters.clone())
+        })
+        .flatten();
+    if let Some(voters) = awaiting_leader {
+        let local_id = mgr.identity().1;
+        let voter_connected = voters.contains(&local_id)
+            || hub
+                .agents
+                .load()
+                .iter()
+                .any(|(name, agent)| agent.connected && voters.contains(&crate::convo::raft::node_id(name)));
+        tracing::warn!(
+            session = %id,
+            ?voters,
+            voter_connected,
+            "session Raft group has no confirmed leader before restart/move"
+        );
+        if voter_connected {
+            let changed = mgr.changed();
+            let _ = crate::rt::timeout(std::time::Duration::from_secs(4), async {
+                loop {
+                    let notice = changed.listen();
+                    let settled = mgr.with_status(id, |s| s.leader_name.is_some() || s.closed || s.recovering);
+                    if settled != Some(false) {
+                        return;
+                    }
+                    notice.await;
+                }
+            })
+            .await;
+        }
+    }
 }
 
 /// CP-T3.2. Stage the authorized native package before asking the current Raft leader to hand over.
@@ -6383,10 +6416,34 @@ impl Registry {
                                 Err(sent) => return sent,
                             }
                         }
+                        if self
+                            .session_consensus()
+                            .ok()
+                            .flatten()
+                            .and_then(|m| m.with_status(&attempt.id, |s| s.recovering))
+                            == Some(true)
+                        {
+                            return unavailable(format!(
+                                "session {} Raft group is recovering from a WAL reopen failure; retry with the same message id",
+                                attempt.id
+                            ));
+                        }
                         return unavailable(format!(
                             "session {} moved or redirect hop limit ({}) exceeded; retry with the same message id",
                             attempt.id,
                             super::route::HOPS_MAX
+                        ));
+                    }
+                    if self
+                        .session_consensus()
+                        .ok()
+                        .flatten()
+                        .and_then(|m| m.with_status(&attempt.id, |s| s.recovering))
+                        == Some(true)
+                    {
+                        return unavailable(format!(
+                            "session {} Raft group is recovering from a WAL reopen failure; retry with the same message id",
+                            attempt.id
                         ));
                     }
                     // No known holder anywhere on the central server: confirm terminal NoSession
@@ -7051,7 +7108,7 @@ impl Registry {
             if mgr.is_closed_or_terminal(id) {
                 return Err("cannot restart or resume a closed session".into());
             }
-            ensure_raft_reopened(mgr, id).await;
+            ensure_raft_reopened(hub, mgr, id).await;
             mgr.with_status(id, |s| s.epoch)
         } else {
             None
@@ -7196,7 +7253,7 @@ impl Registry {
             if mgr.is_closed_or_terminal(id) {
                 return Err("cannot restart or resume a closed session".into());
             }
-            ensure_raft_reopened(mgr, id).await;
+            ensure_raft_reopened(hub, mgr, id).await;
             mgr.with_status(id, |s| s.epoch)
         } else {
             None
