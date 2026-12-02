@@ -346,6 +346,23 @@ pub fn strain_changed() -> &'static crate::rt::Changed {
     &STRAIN
 }
 
+/// Whether `[server] shed` is enabled (lock-free, zero-alloc).
+pub fn enabled() -> bool {
+    ENABLED.load(Ordering::Relaxed)
+}
+
+/// Maximum overload level across every shard and pool: `0` calm, `1` Background shedding,
+/// `2` Normal + Background shedding (lock-free, zero-alloc).
+pub fn max_level() -> u8 {
+    let shard_max = shards().iter().fold(0u8, |acc, s| acc.max(s.level.load(Ordering::Relaxed)));
+    POOLS.level.iter().fold(shard_max, |acc, p| acc.max(p.load(Ordering::Relaxed)))
+}
+
+/// Whether any shard or pool currently reports overload strain (`max_level() > 0`, lock-free, zero-alloc).
+pub fn is_strained() -> bool {
+    max_level() > 0
+}
+
 /// What each shard sheds now and what work waiting in each pool does (`pool_health::QUEUES`, by name): 0
 /// nothing, 1 background requests, 2 the API's too. A shard's stands only on its own work (it ran most of the
 /// time: the module's notes); with shedding off (`[server] shed`) it says what would be shed.
@@ -1823,5 +1840,57 @@ mod tests {
             assert!(!terminal_ws(extra), "{extra} must not match terminal_ws");
         }
         Ok(())
+    }
+
+    #[test]
+    fn k0_lock_free_enabled_max_level_and_is_strained_track_atomics() {
+        struct Restore {
+            enabled: bool,
+            pools: [u8; QUEUES.len()],
+        }
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                ENABLED.store(self.enabled, Ordering::Relaxed);
+                for (slot, val) in POOLS.level.iter().zip(self.pools) {
+                    slot.store(val, Ordering::Relaxed);
+                }
+            }
+        }
+        let _restore = Restore {
+            enabled: ENABLED.load(Ordering::Relaxed),
+            pools: std::array::from_fn(pool_level),
+        };
+
+        // Ensure enabled() reflects ENABLED atomically without raising pool levels at the same time.
+        ENABLED.store(false, Ordering::Relaxed);
+        assert!(!enabled());
+        ENABLED.store(true, Ordering::Relaxed);
+        assert!(enabled());
+        ENABLED.store(false, Ordering::Relaxed);
+        assert!(!enabled());
+
+        // With ENABLED false, exercise max_level() and is_strained() across pool levels 0 -> 1 -> 2 -> 0.
+        for slot in &POOLS.level {
+            slot.store(0, Ordering::Relaxed);
+        }
+        let baseline = shards().iter().fold(0u8, |acc, s| acc.max(s.level.load(Ordering::Relaxed)));
+        assert_eq!(max_level(), baseline);
+        assert_eq!(is_strained(), baseline > 0);
+
+        if let Some(first) = POOLS.level.first() {
+            first.store(1, Ordering::Relaxed);
+            assert_eq!(max_level(), baseline.max(1));
+            assert!(is_strained());
+        }
+        if let Some(last) = POOLS.level.last() {
+            last.store(2, Ordering::Relaxed);
+            assert_eq!(max_level(), 2);
+            assert!(is_strained());
+        }
+        for slot in &POOLS.level {
+            slot.store(0, Ordering::Relaxed);
+        }
+        assert_eq!(max_level(), baseline);
+        assert_eq!(is_strained(), baseline > 0);
     }
 }

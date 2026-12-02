@@ -64,6 +64,12 @@ fn pools() -> &'static Pools {
 /// `kiln_store_commit_seconds_count`, the calls a commit.
 static STORE_COMMITTED_CALLS: AtomicU64 = AtomicU64::new(0);
 
+/// Monotonic count of calls committed by kiln.db's group-commit writer (lock-free, zero-alloc).
+#[allow(dead_code)] // Wired by K1 SWIM late-homework witness.
+pub(crate) fn store_committed_calls() -> u64 {
+    STORE_COMMITTED_CALLS.load(Ordering::Relaxed)
+}
+
 /// A group of calls kiln.db's writer committed together, in one transaction (goal 5, plan 01a1a59c2aae):
 /// how many, and how long its commit took (its number kept with the cluster group, `COMMIT`, its changes
 /// handed to the log and its callers told).
@@ -312,5 +318,8 @@ mod tests {
         store_write(std::time::Duration::ZERO, std::time::Duration::ZERO);
         assert!(STORE_WRITE_FORMED_MS.load(Ordering::Relaxed) > 0 && STORE_WRITE_ENDED_MS.load(Ordering::Relaxed) > 0);
         assert_eq!(store_writer_stuck(), None, "just finished one");
+        let before = store_committed_calls();
+        store_commit(5, std::time::Duration::from_micros(100));
+        assert!(store_committed_calls() >= before.saturating_add(5));
     }
 }

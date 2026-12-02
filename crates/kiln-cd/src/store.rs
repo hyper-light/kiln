@@ -134,7 +134,17 @@ fn open_member(
     let log = if fresh {
         Log::create(file, log_config(), LOG_ID).map_err(|e| anyhow::anyhow!("creating the log: {e:?}"))?
     } else {
-        Log::open(file, log_config(), LOG_ID).map(|(log, _)| log).map_err(|e| anyhow::anyhow!("opening the log: {e:?}"))?
+        let (log, recovery) = Log::open(file, log_config(), LOG_ID).map_err(|e| anyhow::anyhow!("opening the log: {e:?}"))?;
+        if !recovery.damaged.is_empty() || !recovery.restored.is_empty() {
+            tracing::warn!(
+                path = %path.display(),
+                frames = recovery.frames,
+                damaged = ?recovery.damaged,
+                restored = ?recovery.restored,
+                "deployments log recovery reported damaged or restored groups"
+            );
+        }
+        log
     };
     let store = GroupStore::claim(&log, GROUP).map_err(|e| anyhow::anyhow!("claiming the log's group: {e:?}"))?;
     let configuration = ConfState { voters: voters.to_vec(), ..ConfState::default() };

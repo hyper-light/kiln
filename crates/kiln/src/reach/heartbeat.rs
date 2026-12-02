@@ -14,7 +14,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
-use hyper_datagram::{Plane as DatagramPlane, Refusal as DatagramRefusal};
+use hyper_datagram::{PeerId, Plane as DatagramPlane, Refusal as DatagramRefusal};
 #[cfg(test)]
 use hyper_datagram::{LENGTH_BYTES, OVERHEAD_BYTES};
 use hyper_liveness::{Change, Output};
@@ -25,7 +25,7 @@ use hyper_timing::Exposure;
 use serde::{Deserialize, Serialize};
 
 use crate::convo::raft::node_id;
-use crate::convo::transport::{DG_LIVENESS_HEADER_BYTES, DG_TAG_LIVENESS, DG_TAG_SWIM};
+use crate::convo::transport::{DG_LIVENESS_HEADER_BYTES, DG_TAG_LIVENESS, DG_TAG_SWIM, PeerCaps};
 use crate::liveness::{Disk, Event, Shared};
 use crate::reach::quic::PeerEntry;
 
@@ -63,6 +63,12 @@ struct Peer {
     addr_freshness: (u64, u64),
     /// SWIM membership incarnation counter (independent of `AddrHint` freshness).
     swim_incarnation: u64,
+    /// Negotiated capabilities from the authenticated directory (read by K1 SWIM Detector gating).
+    #[allow(dead_code)]
+    caps: PeerCaps,
+    /// Whether this peer currently has a live keyed UDP datagram plane (read by K1 SWIM Detector gating).
+    #[allow(dead_code)]
+    plane_ready: bool,
 }
 
 impl Peer {
@@ -75,6 +81,8 @@ impl Peer {
             last: None,
             addr_freshness: (0, 0),
             swim_incarnation: 0,
+            caps: PeerCaps::default(),
+            plane_ready: false,
         }
     }
 
@@ -292,6 +300,26 @@ impl Plane {
         self.peers.retain(|_, peer| peer.listed);
     }
 
+    /// Update per-peer negotiated capabilities (`PeerCaps`) from the authenticated directory.
+    pub(super) fn set_peer_caps(&mut self, caps: &HashMap<String, PeerCaps>) {
+        for peer in self.peers.values_mut() {
+            peer.caps = PeerCaps::default();
+        }
+        for (name, &peer_caps) in caps {
+            if let Some(peer) = self.peers.get_mut(&node_id(name)) {
+                peer.caps = peer_caps;
+            }
+        }
+    }
+
+    /// Record whether `peer` currently has an active keyed UDP datagram plane (`PlaneHello`
+    /// installed and `datagram_v1` enabled) so SWIM probing only targets connected peers.
+    pub(super) fn set_peer_plane_ready(&mut self, peer: PeerId, ready: bool) {
+        if let Some(p) = self.peers.get_mut(&peer) {
+            p.plane_ready = ready;
+        }
+    }
+
     /// Record a peer's advertised `run` incarnation learned via an authenticated `PlaneHello`.
     pub(super) fn note_peer_run(&mut self, peer_id: u64, run: u64) {
         if run == 0 {
@@ -380,7 +408,7 @@ impl Plane {
     /// Deliver an already-authenticated `DG_TAG_SWIM` payload opened by
     /// `hyper_datagram::Plane::open`. Merges membership updates into `hyper_swim::Membership`
     /// (with SWIM self-refutation) and returns validated peer-address hints for already-pinned peers.
-    pub(super) fn receive_swim(&mut self, from: u64, body: &[u8]) -> Vec<(u64, SocketAddr)> {
+    pub(super) fn receive_swim(&mut self, from: u64, _stamp: u64, body: &[u8]) -> Vec<(u64, SocketAddr)> {
         if !self.peers.contains_key(&from) {
             return Vec::new();
         }
@@ -703,6 +731,8 @@ mod tests {
                     last: None,
                     addr_freshness: (0, 0),
                     swim_incarnation: 0,
+                    caps: PeerCaps::default(),
+                    plane_ready: false,
                 },
             )]);
             let mut detector = Liveness::new(Settings {
@@ -925,7 +955,7 @@ mod tests {
         );
         anyhow::ensure!(ok);
         let body = msg_buf.get(1..).context("missing tag")?;
-        let learned = plane_a.receive_swim(node_id("node-b"), body);
+        let learned = plane_a.receive_swim(node_id("node-b"), 1_000, body);
         anyhow::ensure!(learned == vec![(node_id("node-c"), migrated)]);
         anyhow::ensure!(plane_a.swim_digest() != before);
         anyhow::ensure!(
@@ -1007,9 +1037,49 @@ mod tests {
             &mut stale_buf,
         ));
         let body = stale_buf.get(1..).context("missing tag")?;
-        let learned = plane_a.receive_swim(node_id("node-b"), body);
+        let learned = plane_a.receive_swim(node_id("node-b"), 2_000, body);
         anyhow::ensure!(learned.is_empty(), "stale run hint must be rejected: {learned:?}");
         anyhow::ensure!(plane_a.peers.get(&c_id).and_then(|p| p.last) == Some(fresh_addr));
+        Ok(())
+    }
+
+    #[test]
+    fn k0_set_peer_caps_and_plane_ready_track_peer_state() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let id_a = Identity::load_or_create(&dir.path().join("a"), "node-a")?;
+        let id_b = Identity::load_or_create(&dir.path().join("b"), "node-b")?;
+        let id_c = Identity::load_or_create(&dir.path().join("c"), "node-c")?;
+        let wake = Arc::new(crate::rt::Notify::new());
+        let mut lp = Plane::open(&dir.path().join("a"), &id_a.name, &wake)?;
+        let entries = vec![
+            PeerEntry { name: "node-b".into(), fingerprint: id_b.fingerprint.clone(), addrs: vec!["127.0.0.1:9001".parse()?] },
+            PeerEntry { name: "node-c".into(), fingerprint: id_c.fingerprint.clone(), addrs: vec!["127.0.0.1:9002".parse()?] },
+        ];
+        lp.directory(&entries);
+
+        let b_id = node_id("node-b");
+        let c_id = node_id("node-c");
+        let b = lp.peers.get(&b_id).context("missing node-b")?;
+        anyhow::ensure!(!b.plane_ready && !b.caps.swim_detector_v1 && !b.caps.raft_control_v1);
+
+        let caps = HashMap::from([(
+            "node-b".to_owned(),
+            PeerCaps { swim_detector_v1: true, raft_control_v1: true, ..PeerCaps::default() },
+        )]);
+        lp.set_peer_caps(&caps);
+        lp.set_peer_plane_ready(b_id, true);
+        lp.set_peer_plane_ready(node_id("unknown-peer"), true);
+
+        let b = lp.peers.get(&b_id).context("missing node-b")?;
+        let c = lp.peers.get(&c_id).context("missing node-c")?;
+        anyhow::ensure!(b.plane_ready && b.caps.swim_detector_v1 && b.caps.raft_control_v1);
+        anyhow::ensure!(!c.plane_ready && !c.caps.swim_detector_v1 && !c.caps.raft_control_v1);
+
+        // Clearing caps for node-b resets to default false; clearing plane_ready sets false.
+        lp.set_peer_caps(&HashMap::new());
+        lp.set_peer_plane_ready(b_id, false);
+        let b = lp.peers.get(&b_id).context("missing node-b")?;
+        anyhow::ensure!(!b.plane_ready && !b.caps.swim_detector_v1 && !b.caps.raft_control_v1);
         Ok(())
     }
 

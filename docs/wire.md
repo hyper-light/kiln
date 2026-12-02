@@ -785,6 +785,13 @@ run out, and two lines can't take the same one by accident as they could a bit.
   `p2p-cas-chunks-v1`: capability-gated sub-framed peer-to-peer FastCDC CAS chunk transfer over `hyper-transport`
   QUIC (`P2pKind::CasChunk`, sub-framed into `<= 2 MiB` slices with bounded request/retransmit recovery and
   transparent fallback to server `Blobs`; AD-2); peers that didn't name it never receive `P2pKind::CasChunk` frames.
+  `p2p-swim-detector-v1`: capability-gated `hyper-swim::Detector` active probing (`Ping`, `PingReq`, `Ack`,
+  `IndirectAck`, `Nack`) and late-homework `SwimFrame::Extend` over `DG_TAG_SWIM = 2`; advertised only by nodes
+  with an active liveness detector (`proto::feature::for_session_host(..., true)`), while peers that didn't name it
+  keep receiving legacy `SwimMessage::Sync` + `AddrHint` unchanged.
+  `p2p-raft-control-v1`: capability-gated dedicated non-lossless `LANE_RAFT_CONTROL = 4` (`P2pKind::RaftControl = 6`,
+  rank `0`) on the `hyper-transport` P2P QUIC endpoint so Raft control RPCs bypass bulk `LANE_RAFT_DATA` without
+  sharing `LANE_CONTROL` with `PlaneHello`; peers that didn't name it never receive lane `4` frames.
 
 ## Registry
 

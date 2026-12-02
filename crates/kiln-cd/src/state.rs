@@ -643,7 +643,11 @@ impl Machine {
     }
 
     fn write_image(&self, at: Point, data: &Data) -> std::io::Result<()> {
-        let image = ImageRef { index: at.index, term: at.term, configuration: (&self.configuration).into(), data };
+        self.write_image_with(at, &self.configuration, data)
+    }
+
+    fn write_image_with(&self, at: Point, configuration: &ConfState, data: &Data) -> std::io::Result<()> {
+        let image = ImageRef { index: at.index, term: at.term, configuration: configuration.into(), data };
         let bytes = serde_json::to_vec(&image).map_err(std::io::Error::other)?;
         let tmp = self.file.with_extension("tmp");
         {
@@ -749,6 +753,18 @@ impl StateMachine for Machine {
         Ok(())
     }
 
+    fn install_configuration(&mut self, at: Point, configuration: &ConfState) -> Result<(), Fatal> {
+        {
+            let data = self.data.read();
+            self.write_image_with(at, configuration, &data)
+                .map_err(|_| Fatal("the configuration could not be written"))?;
+        }
+        self.configuration = configuration.clone();
+        self.applied = at;
+        self.durable = at;
+        Ok(())
+    }
+
     fn persist(&mut self) -> Result<(), Fatal> {
         if self.durable == self.applied {
             return Ok(());
@@ -843,5 +859,87 @@ pub(crate) mod tests {
         assert!(d.apply(Command::DeleteApp("default/web".into()), &mut ch).is_ok());
         assert!(d.history.is_empty());
         assert_eq!(ch.first(), Some(&Change::Cluster("in-cluster".into())));
+    }
+
+    #[test]
+    fn k0_install_configuration_persists_across_reopen_without_mutating_data() -> anyhow::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let file = tmp.path().join("cd.state");
+        let initial = ConfState { voters: vec![1], ..ConfState::default() };
+        let mut machine = Machine::open(&file, initial.clone())?;
+
+        // Apply and persist user state first so we prove install_configuration never wipes it.
+        let mut answers = Vec::new();
+        let cluster_cmd = serde_json::to_vec(&Command::PutCluster(Box::new(ClusterDef {
+            name: "prod".into(),
+            server: "https://prod.example:6443".into(),
+            ..ClusterDef::default()
+        })))?;
+        let app_cmd = serde_json::to_vec(&Command::PutApp(Box::new(app("web"))))?;
+        for (idx, payload) in [(1u64, cluster_cmd.as_slice()), (2u64, app_cmd.as_slice())] {
+            let entry = EntryRef {
+                index: idx,
+                term: 1,
+                kind: hyper_raft::proto::EntryType::EntryNormal,
+                context: &idx.to_le_bytes(),
+                data: payload,
+            };
+            StateMachine::apply(&mut machine, &entry, &mut answers)
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
+        }
+        StateMachine::persist(&mut machine).map_err(|e| anyhow::anyhow!("{e}"))?;
+        let _ = machine.take_changes();
+
+        // Install a newer witness/compaction configuration at a higher log point without mutating Data.
+        let at = Point { index: 42, term: 7 };
+        let updated = ConfState {
+            voters: vec![1, 2, 3],
+            learners: vec![4],
+            voters_outgoing: Vec::new(),
+            learners_next: Vec::new(),
+            auto_leave: false,
+        };
+        StateMachine::install_configuration(&mut machine, at, &updated)
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+        assert_eq!(StateMachine::durable(&machine), at);
+        assert_eq!(machine.applied(), at);
+        assert_eq!(StateMachine::configuration(&machine), &updated);
+        assert!(machine.take_changes().is_empty(), "install_configuration must not emit data changes");
+
+        // Reopen with a different fallback configuration and confirm (at, updated) and existing rows survived.
+        let mut reopened = Machine::open(&file, ConfState { voters: vec![99], ..ConfState::default() })?;
+        assert_eq!(StateMachine::durable(&reopened), at);
+        assert_eq!(reopened.applied(), at);
+        assert_eq!(StateMachine::configuration(&reopened), &updated);
+        {
+            let data = reopened.data();
+            let guard = data.read();
+            assert_eq!(guard.clusters.get("prod").map(|c| c.server.as_str()), Some("https://prod.example:6443"));
+            assert!(guard.apps.contains_key("default/web"));
+        }
+
+        // Subsequent normal apply at index 43 continues seamlessly after reopen.
+        let next_cmd = serde_json::to_vec(&Command::PutSetting("k".into(), serde_json::json!("v")))?;
+        let next_entry = EntryRef {
+            index: 43,
+            term: 7,
+            kind: hyper_raft::proto::EntryType::EntryNormal,
+            context: &43u64.to_le_bytes(),
+            data: &next_cmd,
+        };
+        StateMachine::apply(&mut reopened, &next_entry, &mut answers)
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+        assert_eq!(reopened.applied(), Point { index: 43, term: 7 });
+
+        // Witness machine starting empty persists (at, updated) cleanly on its own too.
+        let witness_file = tmp.path().join("witness.state");
+        let mut witness = Machine::open(&witness_file, initial)?;
+        StateMachine::install_configuration(&mut witness, at, &updated)
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+        let reopened_witness = Machine::open(&witness_file, ConfState::default())?;
+        assert_eq!(StateMachine::durable(&reopened_witness), at);
+        assert_eq!(StateMachine::configuration(&reopened_witness), &updated);
+        assert!(reopened_witness.data().read().apps.is_empty());
+        Ok(())
     }
 }

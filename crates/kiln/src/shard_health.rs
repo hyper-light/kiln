@@ -662,6 +662,12 @@ pub fn shards() -> &'static [Shard] {
     SHARDS.get().map_or(&[], |s| &s[..])
 }
 
+/// Total shard-health probe runs across all runtime shards (lock-free, zero-alloc).
+#[allow(dead_code)] // Wired by K1 SWIM late-homework witness.
+pub(crate) fn total_runs() -> u64 {
+    shards().iter().fold(0u64, |acc, s| acc.saturating_add(s.runs()))
+}
+
 /// Starts a probe on every shard, waking every `period`: once a process; later calls do nothing.
 /// How many shards took theirs.
 pub fn start(period: Duration) -> usize {
@@ -1702,5 +1708,7 @@ mod tests {
         ] {
             assert!(o.lines().any(|l| l == line), "{line:?} not in:\n{o}");
         }
+        let expected: u64 = shards().iter().map(Shard::runs).sum();
+        assert_eq!(total_runs(), expected);
     }
 }

@@ -25,7 +25,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs::{File, OpenOptions};
 use std::io::{self, BufReader, Read as _, Seek as _, SeekFrom, Write as _};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::task::Waker;
 use std::thread::{self, JoinHandle};
@@ -36,6 +36,16 @@ use hyper_raft::StorageError;
 use hyper_raft::proto::{Entry, EntryType, HardState};
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
+
+/// Process-wide monotonic count of durable conversation WAL flushes across all open WAL instances
+/// (lock-free, zero-alloc progress witness for SWIM late-homework extensions).
+static GLOBAL_WAL_FLUSHES: AtomicU64 = AtomicU64::new(0);
+
+/// Monotonic count of durable conversation WAL flushes across the process (lock-free, zero-alloc).
+#[allow(dead_code)] // Wired by K1 SWIM late-homework witness.
+pub(crate) fn global_flushes() -> u64 {
+    GLOBAL_WAL_FLUSHES.load(Ordering::Relaxed)
+}
 
 /// Segment file header magic (`KILNWAL1`, 8 bytes).
 pub const SEGMENT_MAGIC: [u8; 8] = *b"KILNWAL1";
@@ -3545,6 +3555,7 @@ impl WalWriter {
             core.active_segment_id = next_id;
             core.frames_written = core.frames_written.saturating_add(1);
             core.flushes = core.flushes.saturating_add(1);
+            GLOBAL_WAL_FLUSHES.fetch_add(1, Ordering::Relaxed);
             core.bytes_written = core.bytes_written.saturating_add(seal_total);
             if reason == "size" {
                 core.rotations_size = core.rotations_size.saturating_add(1);
@@ -3677,6 +3688,7 @@ impl WalWriter {
             let durable = stamped_min_live.min(actual_min);
             core.durable_min_live_segment = core.durable_min_live_segment.max(durable);
             core.flushes = core.flushes.saturating_add(1);
+            GLOBAL_WAL_FLUSHES.fetch_add(1, Ordering::Relaxed);
             core.frames_written = core.frames_written.saturating_add(1);
             core.bytes_written = core.bytes_written.saturating_add(frame_total);
             if flags & FLAG_RELOCATE_BATCH != 0 {
@@ -5614,6 +5626,43 @@ mod tests {
             anyhow::ensure!(!wal.shared.core.read().groups.contains_key(&20));
             wal.shutdown();
         }
+        Ok(())
+    }
+
+    #[test]
+    fn k0_global_flushes_advances_on_durable_wal_writes_and_rotations() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (_, clock) = TestClock::new(1_700_000_000_000);
+        let cfg = WalConfig {
+            rotate_max_bytes: MIN_ROTATE_MAX_BYTES,
+            rotate_max_age: Duration::from_secs(86_400),
+            compact_sparse_percent: 15,
+            max_open_sealed_readers: 4,
+            soft_disk_target_bytes: 0,
+            read_cache_bytes: 0,
+            clock,
+        };
+        let before = global_flushes();
+        let wal = ConvoWal::open(dir.path(), cfg)?;
+        let mut h = wal.claim(77)?;
+        let waker = noop_waker();
+        let payload = vec![b'A'; 3000];
+        for idx in 1..=3u64 {
+            let e = [make_entry(idx, 1, &payload)];
+            h.submit(&Write { entries: Some(Entries { first: idx, entries: &e }), ..Default::default() }, &waker)
+                .map_err(|err| anyhow::anyhow!("{err}"))?;
+            wal.tick_gc()?;
+            anyhow::ensure!(matches!(h.poll(), Some(Ok(()))));
+        }
+        let stats = wal.stats();
+        let delta = global_flushes().saturating_sub(before);
+        anyhow::ensure!(
+            delta >= stats.flushes && stats.flushes >= 4,
+            "expected global_flushes delta ({delta}) >= wal flushes ({}) including rotation seal",
+            stats.flushes
+        );
+        drop(h);
+        wal.shutdown();
         Ok(())
     }
 }

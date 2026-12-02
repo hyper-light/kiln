@@ -174,7 +174,7 @@ impl Config {
         use crate::proto::feature as f;
         let mut features = f::for_session_host(self.session_executor, detector);
         if self.sessions_only {
-            features.retain(|name| matches!(name.as_str(), f::LINK_FEATURES | f::SESSION_STARTS | f::P2P_MAIL | f::P2P_REDIRECT | f::AUTHORITY_MAIL | f::CONVO_RAFT | f::CONVO_RAFT_V2 | f::CONVO_RAFT_V3 | f::P2P_DATAGRAM_V1 | f::P2P_TRANSPORT_V1 | f::CONVO_EXECUTOR | f::CONVO_NAME_CHARTER | f::CONVO_LIVENESS));
+            features.retain(|name| matches!(name.as_str(), f::LINK_FEATURES | f::SESSION_STARTS | f::P2P_MAIL | f::P2P_REDIRECT | f::AUTHORITY_MAIL | f::CONVO_RAFT | f::CONVO_RAFT_V2 | f::CONVO_RAFT_V3 | f::P2P_DATAGRAM_V1 | f::P2P_TRANSPORT_V1 | f::P2P_SWIM_DETECTOR_V1 | f::P2P_RAFT_CONTROL_V1 | f::CONVO_EXECUTOR | f::CONVO_NAME_CHARTER | f::CONVO_LIVENESS));
             features.push(f::SESSION_LINK_ONLY.to_owned());
         }
         features
@@ -2426,6 +2426,8 @@ impl Node {
                     datagram_v1: crate::proto::feature::speaks(&r.features, crate::proto::feature::P2P_DATAGRAM_V1),
                     redirect_v1: crate::proto::feature::speaks(&r.features, crate::proto::feature::P2P_REDIRECT),
                     cas_chunks_v1: crate::proto::feature::speaks(&r.features, crate::proto::feature::P2P_CAS_CHUNKS),
+                    swim_detector_v1: crate::proto::feature::speaks(&r.features, crate::proto::feature::P2P_SWIM_DETECTOR_V1),
+                    raft_control_v1: crate::proto::feature::speaks(&r.features, crate::proto::feature::P2P_RAFT_CONTROL_V1),
                 },
             );
             if !r.connected {
@@ -4591,6 +4593,10 @@ mod tests {
         let cfg = Config { sessions_only: true, session_executor: true, ..Config::for_runner("server", state.path(), true) };
         let announced = cfg.link_features(true);
         assert!(f::speaks(&announced, f::SESSION_STARTS) && f::speaks(&announced, f::SESSION_LINK_ONLY));
+        assert!(f::speaks(&announced, f::P2P_SWIM_DETECTOR_V1) && f::speaks(&announced, f::P2P_RAFT_CONTROL_V1));
+        let without_detector = cfg.link_features(false);
+        assert!(!f::speaks(&without_detector, f::CONVO_LIVENESS) && !f::speaks(&without_detector, f::P2P_SWIM_DETECTOR_V1));
+        assert!(f::speaks(&without_detector, f::P2P_RAFT_CONTROL_V1));
         assert!(f::can_elect(&announced));
         assert!(!f::speaks(&announced, f::PLACE));
         assert!(cfg.accepts_word(&Ask::HarnessSend { id: 1, session: String::new(), epoch: None, json: String::new() }));

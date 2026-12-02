@@ -937,11 +937,19 @@ pub mod feature {
     /// recovery and transparent fallback to server `Blobs`; AD-2). Older peers lacking this feature
     /// never receive `P2pKind::CasChunk` frames during rolling upgrades.
     pub const P2P_CAS_CHUNKS: &str = "p2p-cas-chunks-v1";
-    pub const ALL: &[&str] = &[PLACE, LINK_FEATURES, OFFERS, TOLD, SIZES, SESSIONS, PLACE_HEALTH, PLACE_SYNC, FAST, KEEP, PLACE_BUDGET, PLACE_HANDOFF, PLACE_TOKENS, SKILLS, STATE_PAGES, MAIL_FLOW, MAIL_TRANSFER, NATIVE_RESUME, PLACE_KEEPER, HISTORY_VOLUMES, ADOPT_POLICY, PREBUILD, LEASES, VOLUMES, PREBUILD_END, SLATES_MOVE, AGENTENV, VOLUME_EXEC, RUNNER_ROLE, WORKSPACE_HOLD, MAIL_ROUTE, RESET, P2P_MAIL, P2P_REDIRECT, CONVO_RAFT, CONVO_RAFT_V2, CONVO_RAFT_V3, P2P_DATAGRAM_V1, P2P_TRANSPORT_V1, ROUTE_RECEIPT, CONVO_MOVE, CONVO_EXECUTOR, CONVO_NAME_CHARTER, CONVO_LIVENESS, SESSION_STARTS, AUTHORITY_MAIL, HARNESS_INSTALL, HARNESS_ACCOUNT, P2P_CAS_CHUNKS];
+    /// Append-only extension negotiating `hyper-swim::Detector` active probing (`Ping`, `PingReq`,
+    /// `Ack`, `IndirectAck`, `Nack`) and late-homework `SwimFrame::Extend` over `DG_TAG_SWIM = 2`.
+    /// Advertised only when the node has an active liveness detector (`for_session_host(..., true)`).
+    pub const P2P_SWIM_DETECTOR_V1: &str = "p2p-swim-detector-v1";
+    /// Append-only extension negotiating dedicated non-lossless `LANE_RAFT_CONTROL = 4`
+    /// (`P2pKind::RaftControl = 6`, rank `0`) on the `hyper-transport` P2P QUIC endpoint so Raft
+    /// control frames bypass bulk appends without sharing `LANE_CONTROL` with `PlaneHello`.
+    pub const P2P_RAFT_CONTROL_V1: &str = "p2p-raft-control-v1";
+    pub const ALL: &[&str] = &[PLACE, LINK_FEATURES, OFFERS, TOLD, SIZES, SESSIONS, PLACE_HEALTH, PLACE_SYNC, FAST, KEEP, PLACE_BUDGET, PLACE_HANDOFF, PLACE_TOKENS, SKILLS, STATE_PAGES, MAIL_FLOW, MAIL_TRANSFER, NATIVE_RESUME, PLACE_KEEPER, HISTORY_VOLUMES, ADOPT_POLICY, PREBUILD, LEASES, VOLUMES, PREBUILD_END, SLATES_MOVE, AGENTENV, VOLUME_EXEC, RUNNER_ROLE, WORKSPACE_HOLD, MAIL_ROUTE, RESET, P2P_MAIL, P2P_REDIRECT, CONVO_RAFT, CONVO_RAFT_V2, CONVO_RAFT_V3, P2P_DATAGRAM_V1, P2P_TRANSPORT_V1, ROUTE_RECEIPT, CONVO_MOVE, CONVO_EXECUTOR, CONVO_NAME_CHARTER, CONVO_LIVENESS, SESSION_STARTS, AUTHORITY_MAIL, HARNESS_INSTALL, HARNESS_ACCOUNT, P2P_CAS_CHUNKS, P2P_SWIM_DETECTOR_V1, P2P_RAFT_CONTROL_V1];
 
     /// [`ALL`], as a message carries them.
     pub fn for_session_host(executable: bool, detector: bool) -> Vec<String> {
-        ALL.iter().filter(|n| (detector || **n != CONVO_LIVENESS) && (executable || !matches!(**n, CONVO_EXECUTOR | CONVO_NAME_CHARTER | SESSION_STARTS))).map(|n| (*n).to_owned()).collect()
+        ALL.iter().filter(|n| (detector || !matches!(**n, CONVO_LIVENESS | P2P_SWIM_DETECTOR_V1)) && (executable || !matches!(**n, CONVO_EXECUTOR | CONVO_NAME_CHARTER | SESSION_STARTS))).map(|n| (*n).to_owned()).collect()
     }
 
     pub fn can_elect(names: &[String]) -> bool {
@@ -2662,11 +2670,24 @@ mod tests {
         for name in feature::ALL {
             assert!(named.contains(&format!("`{name}`:")), "docs/wire.md's list of names doesn't say what `{name}` means");
         }
-        for name in [feature::OFFERS, feature::TOLD, feature::SIZES, feature::SESSIONS, feature::KEEP, feature::PLACE_TOKENS] {
+        for name in [feature::OFFERS, feature::TOLD, feature::SIZES, feature::SESSIONS, feature::KEEP, feature::PLACE_TOKENS, feature::P2P_SWIM_DETECTOR_V1, feature::P2P_RAFT_CONTROL_V1] {
             assert!(feature::speaks(&names, name), "this build speaks {name}");
         }
         assert!(feature::speaks(&names, feature::LINK_FEATURES) && !feature::speaks(&[], feature::LINK_FEATURES));
         Ok(())
+    }
+
+    #[test]
+    fn k0_swim_detector_feature_is_gated_on_detector_flag() {
+        let no_detector = feature::for_session_host(false, false);
+        assert!(!feature::speaks(&no_detector, feature::CONVO_LIVENESS));
+        assert!(!feature::speaks(&no_detector, feature::P2P_SWIM_DETECTOR_V1));
+        assert!(feature::speaks(&no_detector, feature::P2P_RAFT_CONTROL_V1));
+
+        let with_detector = feature::for_session_host(false, true);
+        assert!(feature::speaks(&with_detector, feature::CONVO_LIVENESS));
+        assert!(feature::speaks(&with_detector, feature::P2P_SWIM_DETECTOR_V1));
+        assert!(feature::speaks(&with_detector, feature::P2P_RAFT_CONTROL_V1));
     }
 
     /// W05-R34: what a runner sends about a leg it holds a grant for goes fenced by it (its steps,

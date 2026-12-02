@@ -1202,6 +1202,23 @@ impl Store {
         self.manifest_lock.clone()
     }
 
+    /// Persists `(at, conf)` into `MANIFEST` without cutting head, logs, spans, or blocks (witness
+    /// `StateMachine::install_configuration`). Leaves existing durable files and any uncut in-memory
+    /// rows untouched. Under the caller's hold of the store; beside queries, use
+    /// [`persist_configuration_shared`].
+    pub fn persist_configuration(&mut self, at: Point, conf: Membership) -> Result<(), StoreError> {
+        let dir = self.dir.clone().ok_or(StoreError::NoDir)?;
+        let mut manifest = self.manifest.clone();
+        manifest.durable = at;
+        manifest.conf = conf.clone();
+        manifest.save(&dir)?;
+        self.manifest.durable = at;
+        self.manifest.conf = conf.clone();
+        self.conf = conf;
+        self.applied = at.index;
+        Ok(())
+    }
+
     /// Writes the head into files, durably, and records that everything up to `at` (the log point
     /// of the last entry applied) is durable, with the replicated state there; the head is emptied.
     /// A head with nothing in it writes no file and still records `at`. If a file cannot be
@@ -2612,6 +2629,30 @@ fn write_store(store: &RwLock<Store>) -> WriteGuard<'_, Store> {
 // the disk. Each holds the manifest lock throughout, taken before the store's own and never while
 // holding it: one change of the files at a time, and no thread waits for the store's exclusive hold
 // while another holds a shared one to write (a waiting writer would hold every new reader back).
+
+/// Persists `(at, conf)` into `MANIFEST` beside queries ([`Store::persist_configuration`]) without
+/// cutting head, logs, spans, or blocks: acquires [`Store::manifest_lock`] before the store's own
+/// lock, atomically saves `MANIFEST` without holding an exclusive store lock, and updates only the
+/// durable point, applied index, and membership under a brief exclusive hold.
+pub fn persist_configuration_shared(store: &RwLock<Store>, at: Point, conf: Membership) -> Result<(), StoreError> {
+    let lock = read_store(store).manifest_lock();
+    let _held = lock.lock().unwrap_or_else(PoisonError::into_inner);
+    let (dir, manifest) = {
+        let s = read_store(store);
+        let dir = s.dir.clone().ok_or(StoreError::NoDir)?;
+        let mut manifest = s.manifest.clone();
+        manifest.durable = at;
+        manifest.conf = conf.clone();
+        (dir, manifest)
+    };
+    manifest.save(&dir)?;
+    let mut s = write_store(store);
+    s.manifest.durable = at;
+    s.manifest.conf = conf.clone();
+    s.conf = conf;
+    s.applied = at.index;
+    Ok(())
+}
 
 /// A cut ([`Store::cut`]) beside queries, by the one thread that applies (nothing changes the
 /// head meanwhile): its files written and its manifest saved under a shared hold, taken in under

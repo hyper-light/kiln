@@ -237,11 +237,22 @@ pub struct PeerCaps {
     pub redirect_v1: bool,
     /// Peer speaks `proto::feature::P2P_CAS_CHUNKS` (`P2pKind::CasChunk` sub-framed FastCDC chunks).
     pub cas_chunks_v1: bool,
+    /// Peer speaks `proto::feature::P2P_SWIM_DETECTOR_V1` (`hyper-swim::Detector` active probing & `SwimFrame::Extend`).
+    pub swim_detector_v1: bool,
+    /// Peer speaks `proto::feature::P2P_RAFT_CONTROL_V1` (dedicated non-lossless `LANE_RAFT_CONTROL = 4`).
+    pub raft_control_v1: bool,
 }
 
 impl Default for PeerCaps {
     fn default() -> Self {
-        Self { transport_v1: true, datagram_v1: true, redirect_v1: false, cas_chunks_v1: false }
+        Self {
+            transport_v1: true,
+            datagram_v1: true,
+            redirect_v1: false,
+            cas_chunks_v1: false,
+            swim_detector_v1: false,
+            raft_control_v1: false,
+        }
     }
 }
 
@@ -1483,8 +1494,10 @@ mod tests {
     /// FastCDC chunk (`cdc::MAX`) under `P2P_CAS_CHUNKS`, plus bounded fallback on timeout/corruption.
     #[test]
     fn ad2_p2p_cas_chunk_subframes_8mib_reassembles_and_recovers_dropped_slices() -> anyhow::Result<()> {
-        // Capability gate defaults off so legacy peers never receive unknown `P2pKind::CasChunk`.
+        // Capability gates default off so legacy peers never receive unknown frames or lanes.
         assert!(!PeerCaps::default().cas_chunks_v1);
+        assert!(!PeerCaps::default().swim_detector_v1);
+        assert!(!PeerCaps::default().raft_control_v1);
         assert_eq!(P2pClasses::kind_of(P2pClasses::kind_code(P2pKind::CasChunk)), Some(P2pKind::CasChunk));
         assert_eq!(P2pClasses::class_of(P2pKind::CasChunk, PeerRole::Initiator), Some(P2pClass::SnapshotBulk));
 

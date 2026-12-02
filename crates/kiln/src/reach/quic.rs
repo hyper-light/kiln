@@ -1591,6 +1591,7 @@ impl P2pDriver {
             Cmd::UpdatePeers(entries) => {
                 if let Some(lp) = &mut self.liveness {
                     lp.directory(&entries);
+                    lp.set_peer_caps(&self.caps_by_name);
                 }
                 self.driver.endpoint().directory_mut().update(&entries);
                 let mut seen_ids = HashSet::with_capacity(entries.len());
@@ -1624,17 +1625,30 @@ impl P2pDriver {
             }
             Cmd::UpdateCaps(caps) => {
                 self.caps_by_name = caps;
-                let mut ready = self.plane_ready_peers.lock();
-                for state in self.peers.values_mut() {
-                    state.caps = self.caps_by_name.get(&state.name).copied().unwrap_or_default();
-                    if !state.datagram_ready() {
-                        ready.remove(&state.name);
-                    } else {
-                        ready.insert(state.name.clone());
+                if let Some(lp) = &mut self.liveness {
+                    lp.set_peer_caps(&self.caps_by_name);
+                }
+                let mut ready_updates = Vec::with_capacity(self.peers.len());
+                {
+                    let mut ready = self.plane_ready_peers.lock();
+                    for (&id, state) in &mut self.peers {
+                        state.caps = self.caps_by_name.get(&state.name).copied().unwrap_or_default();
+                        let is_ready = state.datagram_ready();
+                        if !is_ready {
+                            ready.remove(&state.name);
+                        } else {
+                            ready.insert(state.name.clone());
+                        }
+                        ready_updates.push((id, is_ready));
+                        if !state.caps.transport_v1 && state.connected_epoch.is_none() {
+                            let name = state.name.clone();
+                            state.fail_pending_harness(&format!("direct QUIC peer {name} does not support p2p-transport-v1"));
+                        }
                     }
-                    if !state.caps.transport_v1 && state.connected_epoch.is_none() {
-                        let name = state.name.clone();
-                        state.fail_pending_harness(&format!("direct QUIC peer {name} does not support p2p-transport-v1"));
+                }
+                if let Some(lp) = &mut self.liveness {
+                    for (id, is_ready) in ready_updates {
+                        lp.set_peer_plane_ready(id, is_ready);
                     }
                 }
             }
@@ -1905,6 +1919,9 @@ impl P2pDriver {
             let name = state.name.clone();
             state.fail_pending_harness(&format!("peer {name} removed from directory"));
         }
+        if let Some(lp) = &mut self.liveness {
+            lp.set_peer_plane_ready(id, false);
+        }
         self.plane.remove_peer(id);
         self.fence.min_admitted.remove(&id);
         self.outbox.forget_peer(id);
@@ -2110,6 +2127,9 @@ impl P2pDriver {
                     }
                 }
                 if closed_active {
+                    if let Some(lp) = &mut self.liveness {
+                        lp.set_peer_plane_ready(peer, false);
+                    }
                     self.drop_cas_peer(peer);
                 }
             }
@@ -2213,6 +2233,9 @@ impl P2pDriver {
 
         self.connected_peers.lock().insert(peer_name.clone());
         self.plane_ready_peers.lock().remove(&peer_name);
+        if let Some(lp) = &mut self.liveness {
+            lp.set_peer_plane_ready(peer, false);
+        }
         self.failed_until.lock().remove(&peer_name);
         if let Some(outbox) = self.starts.get().and_then(std::sync::Weak::upgrade) {
             outbox.linked(&peer_name);
@@ -2470,6 +2493,7 @@ impl P2pDriver {
         }
 
         if let Some(lp) = &mut self.liveness {
+            lp.set_peer_plane_ready(peer, is_ready);
             lp.note_peer_run(peer, hello.run);
             if let Some(addr) = target_addr {
                 lp.note_peer_plane_addr(peer, addr);
@@ -2515,6 +2539,9 @@ impl P2pDriver {
             });
             self.plane.remove_peer(peer);
             self.driver.endpoint().disconnect(now, peer);
+            if let Some(lp) = &mut self.liveness {
+                lp.set_peer_plane_ready(peer, false);
+            }
             if let Some(name) = peer_name {
                 self.connected_peers.lock().remove(&name);
                 self.plane_ready_peers.lock().remove(&name);
@@ -2626,7 +2653,7 @@ impl P2pDriver {
             }
             DG_TAG_SWIM => {
                 if let Some(lp) = &mut self.liveness {
-                    for (hint_peer, hint_addr) in lp.receive_swim(sender, body) {
+                    for (hint_peer, hint_addr) in lp.receive_swim(sender, stamp, body) {
                         if let Some(p) = self.peers.get_mut(&hint_peer)
                             && p.plane_addr.is_none()
                         {
@@ -2804,6 +2831,9 @@ impl P2pDriver {
                     state.installed_epoch = None;
                     state.epoch_sent = 0;
                     self.plane_ready_peers.lock().remove(&state.name);
+                    if let Some(lp) = &mut self.liveness {
+                        lp.set_peer_plane_ready(peer, false);
+                    }
                 }
                 if let Some(entry) = to_rekey.iter_mut().find(|(id, _)| *id == peer) {
                     entry.1 = true;
@@ -3097,7 +3127,14 @@ mod tests {
             anyhow::ensure!(quic.has_direct("legacy-b"));
             quic.update_peer_caps(HashMap::from([(
                 "legacy-b".into(),
-                PeerCaps { transport_v1: false, datagram_v1: false, redirect_v1: false, cas_chunks_v1: false },
+                PeerCaps {
+                    transport_v1: false,
+                    datagram_v1: false,
+                    redirect_v1: false,
+                    cas_chunks_v1: false,
+                    swim_detector_v1: false,
+                    raft_control_v1: false,
+                },
             )]));
             anyhow::ensure!(!quic.has_direct("legacy-b"));
             anyhow::ensure!(!quic.send_convo_raft("legacy-b", "s1", "node-a", &[1, 2, 3]));
@@ -3266,7 +3303,14 @@ mod tests {
             }]);
             quic_a.update_peer_caps(HashMap::from([(
                 "presend-b".into(),
-                PeerCaps { transport_v1: false, datagram_v1: false, redirect_v1: false, cas_chunks_v1: false },
+                PeerCaps {
+                    transport_v1: false,
+                    datagram_v1: false,
+                    redirect_v1: false,
+                    cas_chunks_v1: false,
+                    swim_detector_v1: false,
+                    raft_control_v1: false,
+                },
             )]));
             let res_legacy = quic_a.begin_harness_message("presend-b", "s1", Some(1), "{}".into())?.await;
             anyhow::ensure!(
@@ -3507,7 +3551,14 @@ mod tests {
             let quic_a = PeerQuic::start("127.0.0.1:0".parse()?, &id_a, None, None)?;
             let quic_b = PeerQuic::start("127.0.0.1:0".parse()?, &id_b, None, None)?;
 
-            let cas_caps = PeerCaps { transport_v1: true, datagram_v1: true, redirect_v1: false, cas_chunks_v1: true };
+            let cas_caps = PeerCaps {
+                transport_v1: true,
+                datagram_v1: true,
+                redirect_v1: false,
+                cas_chunks_v1: true,
+                swim_detector_v1: false,
+                raft_control_v1: false,
+            };
             quic_a.update_peers(vec![PeerEntry {
                 name: "cas-peer-b".into(),
                 fingerprint: id_b.fingerprint.clone(),
