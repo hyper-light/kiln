@@ -1653,6 +1653,12 @@ struct ConvoMachine {
     removed_members: BTreeSet<u64>,
     /// Pre-built snapshot image produced off the shared owner thread, swapped in O(1) inside `image()`.
     prepared_image: Option<(Point, ConfState, Vec<u8>)>,
+    /// Verified on-disk `recovery_image` floor (`(wal_start, Point)`) recorded when
+    /// `recover_projection` accepts a SQLite projection ahead of `self.applied` on a compacted
+    /// WAL (`holds == true`). Used lazily in `ConvoMachine::image()` only while SQLite remains
+    /// ahead of `self.applied` (`projected > applied`), avoiding RAM pinning across idle reopened
+    /// groups (Amphora §7.6).
+    reopen_fallback: Option<(u64, Point)>,
     #[cfg(test)]
     fail_next_persist: Arc<AtomicBool>,
 }
@@ -1773,6 +1779,7 @@ impl ConvoMachine {
                 in_flight_parts: saved.in_flight_parts,
                 removed_members: saved.removed_members.into_iter().collect(),
                 prepared_image: None,
+                reopen_fallback: None,
                 #[cfg(test)]
                 fail_next_persist: Arc::new(AtomicBool::new(false)),
             });
@@ -1818,6 +1825,7 @@ impl ConvoMachine {
             in_flight_parts: BTreeMap::new(),
             removed_members: BTreeSet::new(),
             prepared_image: None,
+            reopen_fallback: None,
             #[cfg(test)]
             fail_next_persist: Arc::new(AtomicBool::new(false)),
         };
@@ -1909,6 +1917,7 @@ impl ConvoMachine {
         let path = saved.path(&self.state_file);
         save_atomic(&path, bytes).map_err(|_| Fatal("saving conversation recovery image failed"))?;
         let old = self.recovery_image.replace(saved);
+        self.reopen_fallback = None;
         self.save_checkpoint()?;
         if let Some(old) = old && old.path(&self.state_file) != path {
             let _ = std::fs::remove_file(old.path(&self.state_file));
@@ -2001,35 +2010,26 @@ impl ConvoMachine {
         Some((conf, bytes))
     }
 
-    /// Prime `self.prepared_image` from the verified on-disk `recovery_image` when reopening a
-    /// compacted WAL (`wal_start > 0`) so `Replica::open -> prepare() -> image()` serves it in
-    /// O(1) without calling `pin_raft_snapshot` on a SQLite projection that has already advanced
-    /// past `self.applied`.
-    fn prime_reopen_image(&mut self, log: &ConvoStore, wal_start: u64) -> bool {
-        if self.prepared_image.is_some() {
-            return true;
-        }
+    /// Verify that the on-disk `recovery_image` covers a compacted WAL (`wal_start`) and passes
+    /// SHA-256, identity/genesis, and historical `ConfState` checks, without retaining snapshot
+    /// bytes in RAM across idle reopened groups (Amphora §7.6 lazy imaging).
+    fn verified_reopen_image(&self, log: &ConvoStore, wal_start: u64) -> Option<Point> {
         // Mirror `hyper_durable::replica::repair_at_open`'s `holds` check: if `self.applied` is
-        // not held by the WAL, `Replica::open` advances `view.start` to `self.applied`, so
-        // priming an older `recovery_image` (`saved.index < self.applied.index`) would violate
+        // not held by the WAL, `Replica::open` advances `view.start` to `self.applied`, so an
+        // older `recovery_image` (`saved.index < self.applied.index`) would violate
         // `StateMachine::image()`'s `snapshot.index >= view.start.index` invariant.
         if self.applied.index > 0 && log.term(self.applied.index).ok() != Some(self.applied.term) {
-            return false;
+            return None;
         }
-        let Some(saved) = self.recovery_image.as_ref() else {
-            return false;
-        };
+        let saved = self.recovery_image.as_ref()?;
         if saved.index < wal_start
             || saved.index > self.applied.index
             || log.term(saved.index).ok() != Some(saved.term)
         {
-            return false;
+            return None;
         }
-        let Some((conf, bytes)) = self.load_verified_recovery_image(saved) else {
-            return false;
-        };
-        self.prepared_image = Some((Point { index: saved.index, term: saved.term }, conf, bytes));
-        true
+        let _ = self.load_verified_recovery_image(saved)?;
+        Some(Point { index: saved.index, term: saved.term })
     }
 
     /// A legacy checkpoint or a replacement database has no authoritative row baseline. Validate
@@ -2047,10 +2047,11 @@ impl ConvoMachine {
             // later projection is reusable only if the WAL independently proves its commitment.
             let ahead = index >= target.index && index <= durable.hard_state.commit.max(durable.start.index) && log.term(index).ok() == Some(term);
             if exact || ahead {
-                if durable.start.index == 0
-                    || self.prime_reopen_image(log, durable.start.index)
-                    || index <= target.index
-                {
+                if durable.start.index == 0 || index <= target.index {
+                    return Ok(());
+                }
+                if let Some(fallback) = self.verified_reopen_image(log, durable.start.index) {
+                    self.reopen_fallback = Some((durable.start.index, fallback));
                     return Ok(());
                 }
                 tracing::warn!(
@@ -2688,6 +2689,33 @@ impl StateMachine for ConvoMachine {
                 into.extend_from_slice(&bytes);
             }
             return Ok((self.applied, conf));
+        }
+        // Amphora §7.6 lazy fallback: after a compacted crash-reopen whose SQLite projection is
+        // strictly ahead of `self.applied` (`projected > applied`), `pin_raft_snapshot` at
+        // `self.applied` cannot read an older point. Serve the verified on-disk `recovery_image`
+        // (`wal_start <= saved.index <= self.applied.index`) only while SQLite remains ahead; once
+        // replay catches up (`projected <= applied`), build a fresh snapshot at `self.applied`.
+        if let Some((wal_start, fallback)) = self.reopen_fallback
+            && let Some(saved) = &self.recovery_image
+            && saved.index >= wal_start
+            && saved.index <= self.applied.index
+            && saved.index == fallback.index
+            && saved.term == fallback.term
+            && self.store.as_ref().is_some_and(|store| {
+                store
+                    .raft_projection_frontier(&self.session)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|(projected, _)| projected > self.applied.index)
+            })
+            && let Some((conf, bytes)) = self.load_verified_recovery_image(saved)
+        {
+            if into.is_empty() {
+                *into = bytes;
+            } else {
+                into.extend_from_slice(&bytes);
+            }
+            return Ok((fallback, conf));
         }
         // Fallback when called outside off-thread preparation: build from exact committed frontier.
         let spec = self.snapshot_spec().map_err(|err| {
@@ -4980,9 +5008,6 @@ impl ShardOwner {
             } else { None };
             machine.recover_projection(&group_store)?;
             let (base, last) = group_store.bounds().map_err(|e| anyhow::anyhow!("conversation WAL bounds: {e:?}"))?;
-            if base.index > 0 {
-                let _ = machine.prime_reopen_image(&group_store, base.index);
-            }
             let mut v2_suffix = machine.chunked_through > base.index;
             let mut v3_suffix = machine.v3_through > base.index;
             if (!v2_suffix || !v3_suffix) && last > machine.applied.index {
@@ -16497,11 +16522,12 @@ mod tests {
         Ok(())
     }
 
-    /// Regression (Blocker #2): when `SavedConvo.index` is not held by the WAL (`!holds` in
-    /// `hyper_durable::replica::repair_at_open`, advancing `view.start` to `self.applied > C`),
-    /// `prime_reopen_image` MUST NOT prime an older `recovery_image` at `C < self.applied`;
-    /// `ConvoMachine::image()` builds a fresh snapshot at `>= view.start.index` so a newly added
-    /// learner catches up cleanly without an infinite `MsgSnapshot` loop.
+    /// Regression (Blocker #2 / Amphora §7.6): when `SavedConvo.index` is not held by the WAL
+    /// (`!holds` in `hyper_durable::replica::repair_at_open`, advancing `view.start` to
+    /// `self.applied > C`), lazy reopen MUST NOT eagerly image or reuse older `recovery_image` at
+    /// `C < self.applied`; once a newly added learner requests a snapshot, `ConvoMachine::image()`
+    /// builds and persists a fresh snapshot at `>= view.start.index` so the learner catches up
+    /// cleanly without an infinite `MsgSnapshot` loop.
     #[test]
     fn reopen_repair_at_open_not_holds_builds_fresh_snapshot_for_new_learner() -> anyhow::Result<()> {
         let wal_dir = tempfile::tempdir()?;
@@ -16556,10 +16582,12 @@ mod tests {
             anyhow::ensure!(Instant::now() < deadline, "node-nh failed to lead after !holds reopen: {:?}", mgr2.status(sess));
             thread::sleep(TEST_POLL);
         }
-        let refreshed: SavedConvo = serde_json::from_slice(&mgr2.wal_pool.load_checkpoint_bytes(gid)?)?;
+        // Amphora §7.6: idle reopen never eagerly images the state machine; `recovery_image`
+        // remains at `C` until a peer actually needs a snapshot.
+        let before_learner: SavedConvo = serde_json::from_slice(&mgr2.wal_pool.load_checkpoint_bytes(gid)?)?;
         anyhow::ensure!(
-            refreshed.recovery_image.as_ref().is_some_and(|img| img.index >= target_index),
-            "image() must have built and remembered a fresh snapshot >= view.start ({target_index}): {refreshed:?}"
+            before_learner.recovery_image.as_ref().is_some_and(|img| img.index == c),
+            "lazy reopen must not eagerly rebuild recovery_image before a peer requests one: {before_learner:?}"
         );
 
         // Add a brand-new learner and prove it catches up cleanly with bounded MsgSnapshot frames
@@ -16623,6 +16651,11 @@ mod tests {
             thread::sleep(TEST_POLL);
         }
         anyhow::ensure!(snapshots_sent >= 1, "late-learner must have received the fresh snapshot");
+        let refreshed: SavedConvo = serde_json::from_slice(&mgr2.wal_pool.load_checkpoint_bytes(gid)?)?;
+        anyhow::ensure!(
+            refreshed.recovery_image.as_ref().is_some_and(|img| img.index >= target_index),
+            "lazy image() must have built and persisted a fresh snapshot >= view.start ({target_index}) once late-learner requested it: {refreshed:?}"
+        );
         let learner_kept = learner_store.kept(sess, 10)?.context("missing rows on late-learner")?;
         anyhow::ensure!(
             learner_kept.events.iter().any(|e| e.text == "before-repair-at-open"),
