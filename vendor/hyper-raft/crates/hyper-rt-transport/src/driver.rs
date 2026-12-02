@@ -676,7 +676,12 @@ impl<C: Classes, B: Budget<C::Class>, D: Directory<Role = C::Role>> Driver<C, B,
         self.take_ready(context)?;
         let whole = self.drain(cutoff)?;
         let cutoff = self.instant(cutoff);
-        if (whole || last) && self.endpoint.poll_timeout().is_some_and(|due| due <= cutoff) {
+        if (whole || last)
+            && self
+                .endpoint
+                .poll_timeout()
+                .is_some_and(|due| due <= cutoff)
+        {
             self.endpoint.handle_timeout(cutoff);
         }
         let now = self.now()?;
@@ -1183,9 +1188,9 @@ impl<C: Classes, B: Budget<C::Class>, D: Directory<Role = C::Role>> Driver<C, B,
     /// or the rest when the socket took no more.
     fn send_held(&mut self, mut held: Held) -> Option<Held> {
         let rest = held.bytes.get(held.done..).unwrap_or(&[]);
-        let sent = self
-            .socket_for(held.to)
-            .send_segments_from(held.to, held.from, rest, held.segment);
+        let sent =
+            self.socket_for(held.to)
+                .send_segments_from(held.to, held.from, rest, held.segment);
         held.done = held
             .done
             .saturating_add(sent.saturating_mul(held.segment))

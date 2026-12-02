@@ -37,7 +37,7 @@ own = ["UPSTREAM.md"]
 [projects.hyper-raft]
 kind = "git"
 repository = "https://github.com/hyper-light/hyper-raft"
-commit = "e0613f524b0df198cc61dc1e82b33c22d604cf7b"
+commit = "2fd413d088ad5d2cf80d289e932c024563a6fadd"
 path = "vendor/hyper-raft"
 take = [
     "Cargo.toml",

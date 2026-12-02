@@ -215,6 +215,31 @@ pub struct Recovery {
     pub restored: Vec<u128>,
 }
 
+/// One group quarantined during [`Log::open_quarantining`] because a verified frame held a
+/// group-scoped record whose inner entry checksum failed while outer framing remained intact.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct QuarantinedGroup {
+    /// The group that was quarantined and fenced as damaged.
+    pub group: u128,
+    /// The sequence number of the verified frame where corruption was first observed.
+    pub frame_sequence: u64,
+    /// The first failing entry or proposal index within that frame.
+    pub index: u64,
+}
+
+/// What [`Log::open_quarantining`] found: standard [`Recovery`] plus transient-read and
+/// per-group quarantine telemetry.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct QuarantineRecovery {
+    /// Standard recovery summary (quarantined groups are also listed in `recovery.damaged`
+    /// and fenced so the log serves none of them until removed).
+    pub recovery: Recovery,
+    /// Frames rescued via an uncached direct re-read after the windowed read failed.
+    pub transient_reads: u64,
+    /// Groups quarantined due to inner `entry_crc` failure inside an otherwise verified frame.
+    pub quarantined: Vec<QuarantinedGroup>,
+}
+
 /// Entries fetched: the caller's reservation, which the log fills with each entry's term and
 /// bytes. Handed back with its answer, it keeps its capacity for the next fetch, so a caller that
 /// fetches again with it allocates nothing once it has held the most it fetches.
@@ -368,6 +393,9 @@ pub(crate) struct Params {
     /// Whether the file writes the slots it grows by with zeros ahead of their frames
     /// (`BlockFile::fills_new_space`), as its file said when the log's threads started.
     pub(crate) fills: bool,
+    /// Opened via [`Log::open_quarantining`]: sweeps skip inner `entry_crc`-corrupt records of
+    /// already-quarantined groups inside verified frames.
+    pub(crate) quarantining: bool,
 }
 
 /// `update` for `group` in parts that each fit a frame of `room` payload bytes
@@ -656,7 +684,7 @@ impl<F: BlockFile + 'static> Log<F> {
         if let (Some(gate), Some(first)) = (gate.as_mut(), first) {
             gate.hold(first);
         }
-        let (log, _) = Self::start(file, config, id, state, Vec::new(), sealer, gate)?;
+        let (log, _) = Self::start(file, config, id, state, Vec::new(), sealer, gate, false)?;
         Ok(log)
     }
 
@@ -701,6 +729,45 @@ impl<F: BlockFile + 'static> Log<F> {
         Self::reopen(file, config, id, None, None)
     }
 
+    /// Opens log `id` in `file` with opt-in per-group quarantine for inner entry-CRC corruption
+    /// inside verified frames, reporting transient read rescues and quarantined groups.
+    ///
+    /// **Safety invariant:** any mid-file frame-CRC or sealed-log MAC failure strictly fails
+    /// closed (`LogError::Damaged` / `LogError::Tampered`) because shared frames carry no group
+    /// IDs in `FrameHeader` and reopening sibling groups could drop a durable vote (`HardState`).
+    pub fn open_quarantining(
+        file: F,
+        config: Config,
+        id: u128,
+    ) -> Result<(Self, QuarantineRecovery), LogError> {
+        Self::try_open_quarantining(file, config, id).map_err(|r| r.error)
+    }
+
+    /// Opens a log as [`Log::open_quarantining`] does, giving the file back with a refusal.
+    pub fn try_open_quarantining(
+        file: F,
+        config: Config,
+        id: u128,
+    ) -> Result<(Self, QuarantineRecovery), Refused<F>> {
+        Self::reopen_quarantining(file, config, id, None, None)
+    }
+
+    /// Opens log `id` in `file` with `with` (sealing keys and/or growth gate) and opt-in
+    /// per-group quarantine as [`Log::open_quarantining`] does.
+    pub fn open_quarantining_with(
+        file: F,
+        config: Config,
+        id: u128,
+        with: With,
+    ) -> Result<(Self, QuarantineRecovery), Refused<F>> {
+        let sealer = match with.sealing.map(|sealing| seal::Sealer::new(sealing, id)) {
+            None => None,
+            Some(Ok(sealer)) => Some(sealer),
+            Some(Err(error)) => return Err(Refused::with(error, file)),
+        };
+        Self::reopen_quarantining(file, config, id, sealer, with.growth)
+    }
+
     /// Opens sealed log `id` in `file` with the keys it was created with, and recovers it as
     /// [`Log::open`] does. Framing whose MAC fails, or a record that does not open, is
     /// [`LogError::Tampered`]: the log serves nothing from such a file.
@@ -740,6 +807,38 @@ impl<F: BlockFile + 'static> Log<F> {
             Ok(opened) => opened,
             Err(error) => return Err(Refused::with(error, file)),
         };
+        let log = Self::finish_reopen(file, config, id, state, restores, sealer, growth, false)?;
+        Ok((log, recovery))
+    }
+
+    fn reopen_quarantining(
+        file: F,
+        config: Config,
+        id: u128,
+        mut sealer: Option<seal::Sealer>,
+        growth: Option<Box<dyn Growth>>,
+    ) -> Result<(Self, QuarantineRecovery), Refused<F>> {
+        let opened =
+            device::guarded(|| recover::open_quarantining(&file, &config, id, sealer.as_mut()));
+        let (state, recovery, restores) = match opened {
+            Ok(opened) => opened,
+            Err(error) => return Err(Refused::with(error, file)),
+        };
+        let log = Self::finish_reopen(file, config, id, state, restores, sealer, growth, true)?;
+        Ok((log, recovery))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn finish_reopen(
+        file: F,
+        config: Config,
+        id: u128,
+        state: state::State,
+        restores: Vec<recover::Restore>,
+        mut sealer: Option<seal::Sealer>,
+        growth: Option<Box<dyn Growth>>,
+        quarantining: bool,
+    ) -> Result<Self, Refused<F>> {
         if let Some(sealer) = sealer.as_mut() {
             sealer.retain(|inc| state.is_live(inc));
         }
@@ -759,7 +858,16 @@ impl<F: BlockFile + 'static> Log<F> {
                 }
             }
         };
-        let (mut log, pending) = Self::start(file, config, id, state, restores, sealer, gate)?;
+        let (mut log, pending) = Self::start(
+            file,
+            config,
+            id,
+            state,
+            restores,
+            sealer,
+            gate,
+            quarantining,
+        )?;
         for p in pending {
             if let Err(error) = p.wait() {
                 return Err(Refused {
@@ -768,11 +876,12 @@ impl<F: BlockFile + 'static> Log<F> {
                 });
             }
         }
-        Ok((log, recovery))
+        Ok(log)
     }
 
     /// Starts the owner and the log's threads, the owner's first batch being `restores`: the
     /// handles that answer them.
+    #[allow(clippy::too_many_arguments)]
     fn start(
         file: F,
         config: Config,
@@ -781,12 +890,13 @@ impl<F: BlockFile + 'static> Log<F> {
         restores: Vec<recover::Restore>,
         sealer: Option<seal::Sealer>,
         gate: Option<growth::Gate>,
+        quarantining: bool,
     ) -> Result<(Self, Vec<Pending>), Refused<F>> {
         let align = match device::guarded(|| Ok(file.layout_block())) {
             Ok(align) => align,
             Err(error) => return Err(Refused::with(error, file)),
         };
-        match Self::prepare(align, config, id, restores, sealer.is_some()) {
+        match Self::prepare(align, config, id, restores, sealer.is_some(), quarantining) {
             Ok(prepared) => {
                 let log = Self::spawn(
                     file,
@@ -811,6 +921,7 @@ impl<F: BlockFile + 'static> Log<F> {
         id: u128,
         restores: Vec<recover::Restore>,
         sealed: bool,
+        quarantining: bool,
     ) -> Result<Prepared<F>, LogError> {
         let room_bytes = frame_room(&config, align, sealed)?;
         let queue_bytes = writer::charge(room_bytes)
@@ -824,6 +935,7 @@ impl<F: BlockFile + 'static> Log<F> {
             queue_bytes,
             tag: if sealed { format::TAG_LEN } else { 0 },
             fills: false,
+            quarantining,
         };
         let waiters = config
             .max_groups
@@ -947,6 +1059,7 @@ impl<F: BlockFile + 'static> Log<F> {
         let (more, told) = sync_channel(device::MORE);
         let device = device::Device::new(file, pool, config.segment_bytes, told)
             .steady(config.waits == Waits::Told)
+            .quarantining(p.quarantining)
             .sealed(sealer.as_ref().map(seal::Sealer::frame_mac));
         let wiring = owner::Wiring {
             device,

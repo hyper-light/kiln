@@ -88,7 +88,7 @@ use hyper_timing::{
 
 use crate::HostId;
 
-use crate::codec::Coordinate;
+use crate::codec::{Coordinate, ExtendMessage};
 use crate::coordinates::{CoordinateEngine, NetworkCoordinate};
 use crate::extension::{ExtensionDecision, ExtensionDenial, ExtensionTracker};
 use crate::gossip::Gossip;
@@ -712,6 +712,69 @@ struct Sent {
     seq: u64,
     nonce: u64,
     at_ns: u64,
+    /// Contiguous sequence number in this member's pool [`LinkEstimator`], assigned only to
+    /// pool-eligible probes of `Alive` peers so unanswered probes of `Suspect`/`Dead` peers
+    /// (and skipped far/configured probes) never open phantom loss gaps in the pool.
+    pool_seq: Option<u64>,
+}
+
+/// Per-peer relay reliability and overload state: whether the peer reported admission overload
+/// ([`ExtendMessage::overloaded`]), and its recent relay outcomes across a bounded window of one
+/// machine word (`u64::BITS` attempts, bit 0 = latest: `1` succeeded, `0` failed).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct RelayHealth {
+    /// The peer reported admission overload and should be avoided as a relay.
+    overloaded: bool,
+    /// Sliding bit-window of the latest `samples` relay outcomes (bit 0 = newest).
+    outcomes: u64,
+    /// Outcomes stored in `outcomes`, bounded at `u64::BITS`.
+    samples: u32,
+    /// Consecutive relay failures (NACKs or silent timeouts) since the latest relay success.
+    consecutive_failures: u32,
+}
+
+impl RelayHealth {
+    /// Records that this peer successfully relayed an indirect probe (`IndirectAck`).
+    fn record_success(&mut self) {
+        self.outcomes = (self.outcomes << 1) | 1;
+        self.samples = self.samples.saturating_add(1).min(u64::BITS);
+        self.consecutive_failures = 0;
+        self.overloaded = false;
+    }
+
+    /// Records that a relay request to this peer failed (`Nack` or timed out unanswered).
+    fn record_failure(&mut self) {
+        self.outcomes <<= 1;
+        self.samples = self.samples.saturating_add(1).min(u64::BITS);
+        self.consecutive_failures = self.consecutive_failures.saturating_add(1);
+    }
+
+    /// Failed relay attempts within the bounded window of `samples` attempts.
+    fn failures(&self) -> u32 {
+        let mask = if self.samples >= u64::BITS {
+            u64::MAX
+        } else {
+            1u64.checked_shl(self.samples)
+                .unwrap_or(0)
+                .saturating_sub(1)
+        };
+        let successes = (self.outcomes & mask).count_ones();
+        self.samples.saturating_sub(successes)
+    }
+
+    /// Orders healthier relays ahead of overloaded or recently failing relays.
+    fn cmp_reliability(&self, other: &Self) -> std::cmp::Ordering {
+        self.overloaded
+            .cmp(&other.overloaded)
+            .then_with(|| self.consecutive_failures.cmp(&other.consecutive_failures))
+            .then_with(|| {
+                let lhs =
+                    u64::from(self.failures()).saturating_mul(u64::from(other.samples.max(1)));
+                let rhs =
+                    u64::from(other.failures()).saturating_mul(u64::from(self.samples.max(1)));
+                lhs.cmp(&rhs)
+            })
+    }
 }
 
 /// A stream of round trips and the verdict configured from it: one peer's, or the pool's.
@@ -837,6 +900,8 @@ struct Peer {
     /// The peer's liveness in the view, kept as each change is adopted ([`Detector::adopted`]), so a
     /// judgement reads it without a lookup.
     liveness: Option<Liveness>,
+    /// Bounded per-peer relay reliability and overload state used to rank indirect relays.
+    relay: RelayHealth,
 }
 
 impl Peer {
@@ -858,6 +923,7 @@ impl Peer {
             reused: None,
             contribution: Contribution::default(),
             liveness: None,
+            relay: RelayHealth::default(),
         }
     }
 
@@ -1122,9 +1188,12 @@ pub struct Detector {
     probe: Option<Probe>,
     peers: BTreeMap<HostId, Peer>,
     /// Every round trip the member measured, to anyone: the judge of a pair that cannot configure
-    /// yet. Its sequence numbers are the member's probe nonces, so a probe never answered is a
-    /// loss.
+    /// yet. Its sequence numbers come from `pool_seq`, assigned only to pool-eligible probes of
+    /// `Alive` peers so unanswered probes of `Suspect`/`Dead` peers never open phantom loss gaps.
     pool: Stream,
+    /// Decoupled contiguous sequence counter for `pool`, incremented only when a pool-eligible
+    /// probe of an `Alive` peer is sent.
+    pool_seq: u64,
     gossip: Gossip,
     transmits: u32,
     shuffler: RandomizedOrder,
@@ -1172,8 +1241,13 @@ pub struct Detector {
     exposure: Exposure,
     /// Protocol periods run: the clock an extension's rate limit counts in.
     period: u64,
+    /// Base suspicion window in told probes and [`ExtensionTracker`] grant budget (default `1`).
+    extension_base: u32,
     /// The extensions granted to each suspected member (mantle note 32 S13).
     extensions: BTreeMap<HostId, ExtensionTracker>,
+    /// Direct probe misses observed in the current probe round, driving derived burst relay
+    /// widening up to [`OUTSTANDING`]; reset whenever a new shuffled round starts.
+    round_misses: usize,
     /// The suspects a condemnation visits, held across periods so it allocates nothing once grown.
     aging: Vec<(HostId, u64)>,
     /// The relays an indirect probe ranks, held for the same reason.
@@ -1290,6 +1364,7 @@ impl Detector {
             probe: None,
             peers: BTreeMap::new(),
             pool: Stream::default(),
+            pool_seq: 0,
             gossip: Gossip::default(),
             transmits: 1,
             shuffler: RandomizedOrder::seeded(local),
@@ -1311,7 +1386,9 @@ impl Detector {
             periods: Periods::default(),
             exposure: history,
             period: 0,
+            extension_base: 1,
             extensions: BTreeMap::new(),
+            round_misses: 0,
             aging: Vec::new(),
             relays: Vec::new(),
             awaiting: Vec::new(),
@@ -1410,21 +1487,57 @@ impl Detector {
         self.condemnation_cost = cost;
     }
 
+    /// Sets the base suspicion window, in told probes, used by witnessed extensions
+    /// ([`Detector::request_extension`], [`Detector::on_extend`]) and accounted for in
+    /// [`Detector::detection_bound`]. Defaults to `1`: one told probe before condemnation without
+    /// extensions, and at most one granted probe via [`ExtensionTracker`]. When set above `1`, a
+    /// suspect receives `base` told probes before condemnation without extensions and may earn
+    /// halving grants totalling up to `base` additional told probes while proving progress.
+    /// Setting `0` disables extensions while still requiring one told probe before condemnation.
+    pub fn set_extension_base(&mut self, base: u32) {
+        self.extension_base = base;
+    }
+
+    /// The configured base suspicion window for witnessed extensions
+    /// ([`Detector::set_extension_base`]).
+    pub fn extension_base(&self) -> u32 {
+        self.extension_base
+    }
+
+    /// Advances the local node's incarnation strictly past `observed_incarnation` (zombie rejoin
+    /// jump) and enqueues the revived `Alive` state for gossip. Returns the new incarnation if the
+    /// local incarnation advanced, or `None` if it was already past `observed_incarnation`.
+    pub fn rejoin_past(&mut self, observed_incarnation: u64) -> Option<u64> {
+        let Some(Change::Refuted { incarnation }) = self
+            .membership
+            .advance_incarnation_past(observed_incarnation)
+        else {
+            return None;
+        };
+        self.gossip.record(
+            self.local,
+            MemberState {
+                liveness: Liveness::Alive,
+                incarnation,
+            },
+        );
+        Some(incarnation)
+    }
+
     /// The least a judged period of this member lasts, nanoseconds: the detection budget's share of
-    /// one period. A dead member is declared within `2(2m − 1) + 1` periods of its last answer, `m`
-    /// the members a round probes (`docs/timing.md` §2.7), so periods of at least
-    /// `D / (2(2m − 1) + 1)` keep that within the owner's budget `D` while probing no faster than
-    /// it needs. SWIM sets its protocol period for load and bounds it below by the round trip (Das
-    /// et al. 2002, §3.1); here the round trip's deadline still bounds it below, and the budget
-    /// sets the load. Without the floor an idle pair probed at its round trip: about 1,700 probes a
-    /// second per member on loopback (slates, 2026-10-09).
+    /// one period. A dead member is declared within `(1 + B)(2m − 1) + 1` periods of its last
+    /// answer (`B = extension_base.max(1)`, `m` the members a round probes; `2(2m − 1) + 1` at the
+    /// default `B = 1`, `docs/timing.md` §2.7), so periods of at least `D / ((1 + B)(2m − 1) + 1)`
+    /// keep that within the owner's budget `D` while probing no faster than it needs. SWIM sets its
+    /// protocol period for load and bounds it below by the round trip (Das et al. 2002, §3.1);
+    /// here the round trip's deadline still bounds it below, and the budget sets the load. Without
+    /// the floor an idle pair probed at its round trip: about 1,700 probes a second per member on
+    /// loopback (slates, 2026-10-09).
     fn period_floor_ns(&self) -> u64 {
         let watched = u64::try_from(self.order.len()).unwrap_or(u64::MAX).max(1);
-        let periods = watched
-            .saturating_mul(2)
-            .saturating_sub(1)
-            .saturating_mul(2)
-            .saturating_add(1);
+        let spacing = watched.saturating_mul(2).saturating_sub(1);
+        let probes = u64::from(self.extension_base.max(1)).saturating_add(1);
+        let periods = spacing.saturating_mul(probes).saturating_add(1);
         self.detection_budget_ns.checked_div(periods).unwrap_or(0)
     }
 
@@ -1467,6 +1580,30 @@ impl Detector {
         self.start(now_ns)
     }
 
+    /// Allocates the next contiguous sequence number in the pool [`LinkEstimator`] when probing
+    /// `target` is eligible to feed the pool: `target` is `Alive` (unanswered probes of `Suspect`
+    /// or `Dead` peers must never poison pool loss), its path RTT is known and fits the pool, and
+    /// either the pair is not yet configured or the pool itself has no verdict yet.
+    fn next_pool_seq(&mut self, target: HostId, pooled_rtt: Option<u64>) -> Option<u64> {
+        let alive = self
+            .membership
+            .state(target)
+            .is_some_and(|state| state.liveness == Liveness::Alive);
+        let eligible = alive
+            && pooled_rtt.is_some()
+            && self.peers.get(&target).is_some_and(|peer| {
+                peer.path_rtt_ns.is_some()
+                    && !far(peer, pooled_rtt)
+                    && (!peer.report.configured || self.pool.verdict.is_none())
+            });
+        if !eligible {
+            return None;
+        }
+        let seq = self.pool_seq;
+        self.pool_seq = seq.saturating_add(1);
+        Some(seq)
+    }
+
     /// Starts a probe of the next member in the rotation at `now_ns`.
     fn start(&mut self, now_ns: u64) -> Option<Ping> {
         let target = self.next_target()?;
@@ -1480,6 +1617,8 @@ impl Detector {
         let pooled = self.pooled();
         let loss = self.probe_loss();
         let granularity_ns = self.granularity_ns();
+        let pooled_rtt = self.pool_round_trip();
+        let pool_seq = self.next_pool_seq(target, pooled_rtt);
         // The handshake that keyed the pair already measured its path: a round trip longer than the
         // pool's deadline is the same evidence a late answer gives, known before the first probe
         // ([`covered`]).
@@ -1493,6 +1632,7 @@ impl Detector {
             seq,
             nonce,
             at_ns: now_ns,
+            pool_seq,
         });
         let probe = Probe {
             target,
@@ -1684,6 +1824,18 @@ impl Detector {
         (lost as f64 + 0.5) / (lost as f64 + received as f64 + 1.0)
     }
 
+    /// Relays to ask for a probe whose direct deadline passed unanswered: the steady-state count
+    /// from the pair's measured loss ([`relay_count`]) widened by one additional relay per prior
+    /// direct miss in the current probe round, bounded by [`OUTSTANDING`] and `available`.
+    fn indirect_relay_count(&mut self, loss: f64, available: usize) -> usize {
+        let prior_misses = self.round_misses;
+        self.round_misses = self.round_misses.saturating_add(1);
+        let limit = OUTSTANDING.min(available);
+        relay_count(loss, limit)
+            .saturating_add(prior_misses)
+            .min(limit)
+    }
+
     /// Fills `requests` with the relays to ask for the period's probe (SWIM's indirect probe), and
     /// sets when the relay stage ends. Each relay judges its own leg to the target, by its own
     /// deadline for it, and with no answer by then it nacks (Lifeguard's nack, Dadgar et al.
@@ -1706,7 +1858,7 @@ impl Detector {
             return;
         };
         self.rank_relays(probe.target);
-        let count = relay_count(probe.verdict.loss, self.relays.len());
+        let count = self.indirect_relay_count(probe.verdict.loss, self.relays.len());
         let (pooled, loss, granularity_ns) =
             (self.pool.verdict, self.probe_loss(), self.granularity_ns());
         let mut awaiting = std::mem::take(&mut self.awaiting);
@@ -1742,8 +1894,9 @@ impl Detector {
             .max(until.saturating_sub(probe.sent_ns));
     }
 
-    /// Ranks the alive peers other than `target` that have stated a relay bound as relays, nearest
-    /// the target first.
+    /// Ranks the alive peers other than `target` that have stated a relay bound as relays:
+    /// non-overloaded and recently reliable peers first ([`RelayHealth::cmp_reliability`]), then
+    /// nearest the target in Vivaldi coordinate space, with deterministic host-id tie-breaking.
     fn rank_relays(&mut self, target: HostId) {
         let mut relays = std::mem::take(&mut self.relays);
         relays.clear();
@@ -1755,18 +1908,44 @@ impl Detector {
                     .get(host)
                     .is_some_and(|peer| peer.relay_within_ns.is_some())
         }));
-        relays.sort_by(|a, b| {
+        relays.sort_by(|a, b| self.compare_relays(*a, *b, target));
+        self.relays = relays;
+    }
+
+    /// Comparator for two relay candidates for `target`: healthier relay first, then nearest in
+    /// coordinate space, then host id.
+    fn compare_relays(&self, a: HostId, b: HostId, target: HostId) -> std::cmp::Ordering {
+        let health_a = self
+            .peers
+            .get(&a)
+            .map_or(RelayHealth::default(), |p| p.relay);
+        let health_b = self
+            .peers
+            .get(&b)
+            .map_or(RelayHealth::default(), |p| p.relay);
+        health_a.cmp_reliability(&health_b).then_with(|| {
             match (
-                self.predicted_between(*a, target),
-                self.predicted_between(*b, target),
+                self.predicted_between(a, target),
+                self.predicted_between(b, target),
             ) {
                 (Some(x), Some(y)) => x.total_cmp(&y).then(a.0.cmp(&b.0)),
                 (Some(_), None) => std::cmp::Ordering::Less,
                 (None, Some(_)) => std::cmp::Ordering::Greater,
                 (None, None) => a.0.cmp(&b.0),
             }
-        });
-        self.relays = relays;
+        })
+    }
+
+    /// Records a relay failure for every relay still awaiting a response when an unanswered probe's
+    /// relay stage expires, and clears `awaiting`.
+    fn fail_unanswered_relays(&mut self) {
+        let mut awaiting = std::mem::take(&mut self.awaiting);
+        for relay in awaiting.drain(..) {
+            if let Some(peer) = self.peers.get_mut(&relay) {
+                peer.relay.record_failure();
+            }
+        }
+        self.awaiting = awaiting;
     }
 
     /// The period ends: its length is folded, the exposure grows, and an unanswered judged probe
@@ -1777,6 +1956,11 @@ impl Detector {
         let watched = u32::try_from(self.order.len()).unwrap_or(u32::MAX);
         self.exposure
             .on_exposure(Duration::from_nanos(length).saturating_mul(watched));
+        if probe.answered {
+            self.awaiting.clear();
+        } else {
+            self.fail_unanswered_relays();
+        }
         let Some(peer) = self.peers.get_mut(&probe.target) else {
             return;
         };
@@ -1807,6 +1991,16 @@ impl Detector {
             report.condemnation_allowance += previous.min(verdict.mistake);
         }
         peer.last_mistake = Some(verdict.mistake);
+    }
+
+    /// The number of missed told probes required before `subject`'s condemnation becomes pending:
+    /// the configured base window (at least one told probe) plus any granted extensions.
+    fn told_threshold(&self, subject: HostId) -> u32 {
+        let granted = self
+            .extensions
+            .get(&subject)
+            .map_or(0, ExtensionTracker::total);
+        self.extension_base.max(1).saturating_add(granted)
     }
 
     /// A judged probe went unanswered: its target, alive, is suspected; suspected and told by it,
@@ -1840,15 +2034,12 @@ impl Detector {
                 self.findings.push(Finding::Suspected(unanswered));
             }
             Liveness::Suspect => {
-                let granted = self
-                    .extensions
-                    .get(&probe.target)
-                    .map_or(0, ExtensionTracker::total);
+                let threshold = self.told_threshold(probe.target);
                 if let Some(peer) = self.peers.get_mut(&probe.target)
                     && peer.suspected_from.is_some_and(|from| probe.seq >= from)
                 {
                     peer.told_missed = peer.told_missed.saturating_add(1);
-                    if peer.told_missed > granted && peer.pending_since.is_none() {
+                    if peer.told_missed >= threshold && peer.pending_since.is_none() {
                         peer.pending_since = Some(now_ns);
                         peer.pending_nonce = Some(probe.nonce);
                         peer.report.pending_since_ns = Some(now_ns);
@@ -1914,14 +2105,15 @@ impl Detector {
     /// The bound on the time from a peer's last answer to this member's condemnation of it pending,
     /// were it to crash then, `m` the members the view holds besides this one: its next probe is
     /// at most `2m − 1` periods away (SWIM §4.3), unanswered it suspects; the probe that tells it
-    /// starts at most as far again, and when its own period resolves it unanswered the
-    /// condemnation is pending. It then waits on an answer from another member, the evidence that
-    /// this member's own network works, which nothing bounds in advance: the member measures that
-    /// wait ([`PeerReport::pending_since_ns`]) and adds it. A period lasts at most the longest this
-    /// member has run, or, where longer, what an unanswered probe's deadlines allow: its target's
-    /// span, then its relay stage, until the slowest relay it could ask has its response due, plus
-    /// the latest this member has woken past a wake it asked, or is late for now; the period in
-    /// progress counts as run. `None` before a period.
+    /// starts at most as far again (repeated `extension_base.max(1)` times), and when the last
+    /// told probe's own period resolves it unanswered the condemnation is pending. It then waits
+    /// on an answer from another member, the evidence that this member's own network works, which
+    /// nothing bounds in advance: the member measures that wait ([`PeerReport::pending_since_ns`])
+    /// and adds it. A period lasts at most the longest this member has run, or, where longer, what
+    /// an unanswered probe's deadlines allow: its target's span, then its relay stage, until the
+    /// slowest relay it could ask has its response due, plus the latest this member has woken past
+    /// a wake it asked, or is late for now; the period in progress counts as run. `None` before a
+    /// period.
     pub fn detection_bound(&self, now_ns: u64) -> Option<Duration> {
         let period = self.period_bound(now_ns)?;
         Some(Duration::from_nanos(
@@ -1947,13 +2139,16 @@ impl Detector {
         ))
     }
 
-    /// The periods from a peer's last answer to its condemnation pending: `2(2m − 1) + 1`, `m` the
-    /// most members the view has held besides this one. No round is larger, whatever the rounds in
-    /// the window were (a member that condemned another, even falsely, runs smaller ones, and a
-    /// member forgotten since was in rounds before); the told probe's own period resolves it.
+    /// The periods from a peer's last answer to its condemnation pending: `(1 + B)(2m − 1) + 1`,
+    /// where `m` is the most members the view has held besides this one and `B =
+    /// extension_base.max(1)` (`2(2m − 1) + 1` at the default `extension_base == 1`). No round is
+    /// larger, whatever the rounds in the window were (a member that condemned another, even
+    /// falsely, runs smaller ones, and a member forgotten since was in rounds before); the final
+    /// told probe's own period resolves it.
     fn bound_periods(&self) -> u64 {
         let spacing = self.most_watched.saturating_mul(2).saturating_sub(1);
-        spacing.saturating_mul(2).saturating_add(1)
+        let probes = u64::from(self.extension_base.max(1)).saturating_add(1);
+        spacing.saturating_mul(probes).saturating_add(1)
     }
 
     /// The longest a period of this member lasts, nanoseconds: the longest it has run or, where
@@ -2124,6 +2319,7 @@ impl Detector {
         peer.path_rtt_ns = Some(rtt);
         peer.rto.take(rtt, !current);
         self.least_rtt_ns = Some(self.least_rtt_ns.map_or(rtt, |least| least.min(rtt)));
+        let mut pool_feed = None;
         if let Some(((granularity, period), interval)) = measure.zip(interval) {
             peer.stream.take(sent.seq, rtt, granularity, interval);
             if peer.stream.due() {
@@ -2131,16 +2327,18 @@ impl Detector {
                     .configure(mtbf, granularity, interval, condemnation_cost);
                 peer.report.configured = peer.stream.verdict.is_some();
             }
-            // The pool is fed while it judges: by pairs with no verdict of their own, until it has
-            // one; never by a far pair ([`far`]), whose round trips are another path's and would
-            // stretch the pool's span, and with it every period it judges, over the paths it fits.
-            if pools && (!peer.report.configured || self.pool.verdict.is_none()) {
-                self.pool
-                    .take(sent.nonce, rtt, granularity, Duration::from_nanos(period));
-                if let Some(estimates) = self.pool.estimator.as_ref().map(|pool| pool.estimates()) {
-                    self.pool_mean_ns = estimates.mean_delay.map(nanos);
-                    self.pool_counts = (estimates.lost, estimates.received);
-                }
+            // The pool is fed at the decoupled contiguous `pool_seq` assigned when this Alive
+            // probe was sent: unanswered probes of Suspect/Dead peers never leave sequence gaps,
+            // and far paths ([`far`]) never stretch the pool's span. A Suspect peer that answers
+            // its current probe in time on a pool-fitting path still contributes its round trip
+            // without opening a gap ahead of any in-flight Alive probe.
+            let wants_pool = pools && (!peer.report.configured || self.pool.verdict.is_none());
+            if let Some(pool_seq) = sent.pool_seq.filter(|_| pools) {
+                pool_feed = Some((pool_seq, granularity, period));
+            } else if wants_pool && current {
+                let seq = self.pool_seq;
+                self.pool_seq = seq.saturating_add(1);
+                pool_feed = Some((seq, granularity, period));
             }
         } else {
             self.unmeasured = self.unmeasured.saturating_add(1);
@@ -2149,6 +2347,9 @@ impl Detector {
             verdict.is_none() || peer.stream.verdict != verdict,
             restated,
         );
+        if let Some((pool_seq, granularity, period)) = pool_feed {
+            self.feed_pool_sample(pool_seq, rtt, granularity, period);
+        }
         // The error estimate remembers one round: one probe of each member the round holds.
         if let Some(coordinate) = self.peer_coordinates.get(&from) {
             let round = self.order.len();
@@ -2156,6 +2357,17 @@ impl Detector {
                 .update(coordinate, Duration::from_nanos(rtt), round);
         }
         rejudge
+    }
+
+    /// Feeds one measured round trip into the member's pool [`LinkEstimator`] at its decoupled
+    /// contiguous `pool_seq` and refreshes the cached pool mean and loss counts.
+    fn feed_pool_sample(&mut self, pool_seq: u64, rtt: u64, granularity: Duration, period: u64) {
+        self.pool
+            .take(pool_seq, rtt, granularity, Duration::from_nanos(period));
+        if let Some(estimates) = self.pool.estimator.as_ref().map(|pool| pool.estimates()) {
+            self.pool_mean_ns = estimates.mean_delay.map(nanos);
+            self.pool_counts = (estimates.lost, estimates.received);
+        }
     }
 
     /// The pool's round trip, nanoseconds: the mean of the round trips its estimator holds, and
@@ -2227,6 +2439,26 @@ impl Detector {
         }
     }
 
+    /// Records an indirect acknowledgement that `target` answered this member's probe `nonce`
+    /// through `relay`, at `at_ns`: credits `relay`'s bounded relay-reliability tracking only when
+    /// `relay` was awaiting a response for the active probe `(target, nonce)`, and then handles
+    /// the answer identically to [`Detector::on_indirect_ack`].
+    pub fn on_indirect_ack_from(&mut self, relay: HostId, target: HostId, nonce: u64, at_ns: u64) {
+        let matching = self
+            .probe
+            .is_some_and(|probe| probe.target == target && probe.nonce == nonce);
+        if matching {
+            let before = self.awaiting.len();
+            self.awaiting.retain(|asked| *asked != relay);
+            if self.awaiting.len() < before
+                && let Some(peer) = self.peers.get_mut(&relay)
+            {
+                peer.relay.record_success();
+            }
+        }
+        self.on_indirect_ack(target, nonce, at_ns);
+    }
+
     /// Records a relay's nack at `at_ns`: `relay`, asked to probe `target` for this member's probe
     /// `nonce`, had no answer from it by its own deadline for it, as the relayed [`Ping::due_ns`]
     /// stated (Lifeguard's nack, Dadgar et al. §IV-A): the relay judged its own leg to the target by
@@ -2238,7 +2470,13 @@ impl Detector {
             .probe
             .is_some_and(|probe| probe.target == target && probe.nonce == nonce)
         {
+            let before = self.awaiting.len();
             self.awaiting.retain(|asked| *asked != relay);
+            if self.awaiting.len() < before
+                && let Some(peer) = self.peers.get_mut(&relay)
+            {
+                peer.relay.record_failure();
+            }
         }
     }
 
@@ -2379,13 +2617,18 @@ impl Detector {
 
     /// A suspected `subject` asks for more time with a progress `witness` it cannot fake while
     /// stuck, saying whether it is `overloaded` (mantle note 32 S13; focal's witnessed extensions).
-    /// The base window is the one probe that tells a suspect, so a grant is one more probe.
+    /// Grants halve from half of [`Detector::extension_base`] (default `1`) and total at most `1×`
+    /// the configured base; `overloaded == true` always denies [`ExtensionDenial::Overloaded`] and
+    /// marks `subject` overloaded for indirect relay ranking.
     pub fn request_extension(
         &mut self,
         subject: HostId,
         witness: u64,
         overloaded: bool,
     ) -> ExtensionDecision {
+        if let Some(peer) = self.peers.get_mut(&subject) {
+            peer.relay.overloaded = overloaded;
+        }
         let suspected = self
             .membership
             .state(subject)
@@ -2393,10 +2636,36 @@ impl Detector {
         if !suspected {
             return ExtensionDecision::Denied(ExtensionDenial::NotSuspected);
         }
-        self.extensions
-            .entry(subject)
-            .or_default()
-            .request(self.period, 1, witness, overloaded)
+        let decision = self.extensions.entry(subject).or_default().request(
+            self.period,
+            self.extension_base,
+            witness,
+            overloaded,
+        );
+        if matches!(decision, ExtensionDecision::Granted { .. }) {
+            self.recheck_pending_after_grant(subject);
+        }
+        decision
+    }
+
+    /// Handles a decoded [`ExtendMessage`] (`TAG_EXTEND = 7`): updates `message.from`'s
+    /// overloaded-relay state and evaluates its witnessed extension request under the configured
+    /// [`Detector::extension_base`].
+    pub fn on_extend(&mut self, message: ExtendMessage) -> ExtensionDecision {
+        self.request_extension(message.from, message.witness, message.overloaded)
+    }
+
+    /// Clears a pending condemnation if a freshly granted extension pushed `subject`'s told-probe
+    /// threshold past the misses already recorded.
+    fn recheck_pending_after_grant(&mut self, subject: HostId) {
+        let threshold = self.told_threshold(subject);
+        if let Some(peer) = self.peers.get_mut(&subject)
+            && peer.told_missed < threshold
+        {
+            peer.pending_since = None;
+            peer.pending_nonce = None;
+            peer.report.pending_since_ns = None;
+        }
     }
 
     /// This node's own network coordinate, to gossip so peers can predict the round-trip time to it.
@@ -2486,7 +2755,10 @@ impl Detector {
         let peer = self.peers.entry(member).or_insert_with(Peer::new);
         peer.liveness = Some(state.liveness);
         match state.liveness {
-            Liveness::Alive => peer.clear_suspicion(),
+            Liveness::Alive => {
+                peer.clear_suspicion();
+                peer.relay.overloaded = false;
+            }
             // A suspicion already held, adopted again at a newer incarnation, keeps the probes
             // that told the peer: they carried a suspicion and went unanswered all the same.
             Liveness::Suspect if peer.suspected_from.is_none() => {
@@ -2844,6 +3116,7 @@ impl Detector {
             self.most_transmits = self.most_transmits.max(self.transmits);
             self.shuffler.shuffle(&mut self.order);
             self.cursor = 0;
+            self.round_misses = 0;
         }
     }
 }
@@ -5511,5 +5784,524 @@ mod tests {
             first.sort_unstable();
             assert_eq!(first, mates, "target {target}: {:?}", detector.relays);
         }
+    }
+
+    /// Configuring `extension_base > 1` grants halving probes totalling `1× base`, denies
+    /// `Overloaded` and `NoProgress`, updates `detection_bound` / `least_detection_bound`
+    /// mathematically as `(1 + base)(2m − 1) + 1` periods, and preserves the exact default bound
+    /// (`2(2m − 1) + 1`) when `extension_base == 1`.
+    #[test]
+    fn extension_base_halving_denials_and_detection_bound_math() {
+        let peers = [A, B, C];
+        let mut detector = detector(&peers);
+        let mut world = World::new();
+        configured(&mut detector, &mut world, &peers);
+        let period = detector.period_bound(world.now).unwrap();
+        let spacing = 2 * peers.len() as u64 - 1;
+        // Default extension_base == 1 keeps exact default bound `2(2m − 1) + 1`.
+        assert_eq!(detector.extension_base(), 1);
+        assert_eq!(
+            detector.detection_bound(world.now),
+            Some(Duration::from_nanos(period * (2 * spacing + 1)))
+        );
+
+        // Raising extension_base to 4 scales `detection_bound` and `least_detection_bound`
+        // mathematically to `(1 + 4)(2m − 1) + 1`.
+        detector.set_extension_base(4);
+        assert_eq!(detector.extension_base(), 4);
+        assert_eq!(
+            detector.detection_bound(world.now),
+            Some(Duration::from_nanos(period * (5 * spacing + 1)))
+        );
+        let least_period = detector.longest_unanswered + detector.wakes.latest_ns(world.now);
+        assert_eq!(
+            detector.least_detection_bound(world.now),
+            Some(Duration::from_nanos(least_period * (5 * spacing + 1)))
+        );
+
+        // Suspect A and exercise `on_extend` halving `[2, 1, 1]` plus Overloaded / NoProgress /
+        // RateLimited / Exhausted denials.
+        let mut state = 9;
+        while liveness(&detector, A) != Liveness::Suspect {
+            world.run(&mut detector, 0, |peer| {
+                (peer != A).then(|| jitter(&mut state))
+            });
+        }
+        assert_eq!(
+            detector.on_extend(ExtendMessage {
+                from: A,
+                nonce: 1,
+                witness: 10,
+                overloaded: true,
+            }),
+            ExtensionDecision::Denied(ExtensionDenial::Overloaded)
+        );
+        assert_eq!(
+            detector.on_extend(ExtendMessage {
+                from: A,
+                nonce: 2,
+                witness: 10,
+                overloaded: false,
+            }),
+            ExtensionDecision::Granted { periods: 2 }
+        );
+        assert_eq!(
+            detector.on_extend(ExtendMessage {
+                from: A,
+                nonce: 3,
+                witness: 11,
+                overloaded: false,
+            }),
+            ExtensionDecision::Denied(ExtensionDenial::RateLimited)
+        );
+        // Advance one protocol period and test NoProgress, then second halving grant (`1`).
+        world.run(&mut detector, 0, |peer| {
+            (peer != A).then(|| jitter(&mut state))
+        });
+        assert_eq!(
+            detector.on_extend(ExtendMessage {
+                from: A,
+                nonce: 4,
+                witness: 10,
+                overloaded: false,
+            }),
+            ExtensionDecision::Denied(ExtensionDenial::NoProgress)
+        );
+        assert_eq!(
+            detector.on_extend(ExtendMessage {
+                from: A,
+                nonce: 5,
+                witness: 11,
+                overloaded: false,
+            }),
+            ExtensionDecision::Granted { periods: 1 }
+        );
+        // Advance again for the third grant (`1`, total `4 == base`), then Exhausted.
+        world.run(&mut detector, 0, |peer| {
+            (peer != A).then(|| jitter(&mut state))
+        });
+        assert_eq!(
+            detector.on_extend(ExtendMessage {
+                from: A,
+                nonce: 6,
+                witness: 12,
+                overloaded: false,
+            }),
+            ExtensionDecision::Granted { periods: 1 }
+        );
+        world.run(&mut detector, 0, |peer| {
+            (peer != A).then(|| jitter(&mut state))
+        });
+        assert_eq!(
+            detector.on_extend(ExtendMessage {
+                from: A,
+                nonce: 7,
+                witness: 13,
+                overloaded: false,
+            }),
+            ExtensionDecision::Denied(ExtensionDenial::Exhausted)
+        );
+        assert_eq!(detector.told_threshold(A), 8, "base 4 + granted 4");
+        // Overloaded still returns Overloaded even after Exhausted.
+        assert_eq!(
+            detector.on_extend(ExtendMessage {
+                from: A,
+                nonce: 8,
+                witness: 14,
+                overloaded: true,
+            }),
+            ExtensionDecision::Denied(ExtensionDenial::Overloaded)
+        );
+    }
+
+    /// Unanswered probes targeting already-`Suspect` or `Dead` peers do NOT poison the pool
+    /// `LinkEstimator` with timeouts, and the decoupled contiguous `pool_seq` reports zero phantom
+    /// losses while real unanswered probes of `Alive` peers are still counted.
+    #[test]
+    fn suspect_and_dead_probe_misses_do_not_poison_pool_estimator() {
+        let peers = [A, B, C];
+        let mut member = detector(&peers);
+        let mut state = 0x2545_F491_4F6C_DD1D;
+        // Warm with `drive_many` (no dropped in-flight acks) until the pool has samples.
+        let mut now = drive_many(
+            &mut member,
+            MS,
+            600_000 * MS,
+            |_| Some(jitter(&mut state)),
+            |_, _, _, _| false,
+            |d| d.pool.samples >= 10,
+        );
+        assert_eq!(
+            member.pool.estimator.as_ref().unwrap().estimates().lost,
+            0,
+            "zero loss before A becomes suspect"
+        );
+        // Mark A already Suspect before silencing it so every probe to A targets a Suspect peer.
+        member
+            .apply(
+                A,
+                MemberState {
+                    liveness: Liveness::Suspect,
+                    incarnation: 0,
+                },
+            )
+            .unwrap();
+        // Drive until A is probed while Suspect and condemned Dead, while B and C answer every
+        // probe cleanly.
+        let before_samples = member.pool.samples;
+        now = drive_many(
+            &mut member,
+            now,
+            now + 600_000 * MS,
+            |peer| (peer != A).then(|| jitter(&mut state)),
+            |_, _, _, _| false,
+            |d| liveness(d, A) == Liveness::Dead && d.pool.samples >= before_samples + 10,
+        );
+        assert_eq!(liveness(&member, A), Liveness::Dead);
+        assert!(member.pool.samples >= before_samples + 10);
+        let estimates = member.pool.estimator.as_ref().unwrap().estimates();
+        assert_eq!(
+            estimates.lost, 0,
+            "unanswered Suspect probes left zero phantom losses in pool"
+        );
+        assert_eq!(member.pool_counts.0, 0);
+
+        // Also verify unanswered probes targeting Dead peers (when isolated) leave zero phantom
+        // pool losses.
+        for peer in [B, C] {
+            let inc = member.membership().state(peer).unwrap().incarnation;
+            member.apply(peer, dead(inc)).unwrap();
+        }
+        let pool_seq_before_dead = member.pool_seq;
+        let _ = drive_many(
+            &mut member,
+            now,
+            now + 100 * MS,
+            |_| None,
+            |_, _, _, _| false,
+            |d| d.periods.count >= 500,
+        );
+        assert_eq!(
+            member.pool_seq, pool_seq_before_dead,
+            "probes of Dead peers never advance pool_seq"
+        );
+
+        // Verify a real unanswered probe of an Alive peer DOES count as a pool loss.
+        let mut fresh = detector(&peers);
+        let mut s = 0x2545_F491_4F6C_DD1D;
+        let warmed_at = drive_many(
+            &mut fresh,
+            MS,
+            600_000 * MS,
+            |_| Some(jitter(&mut s)),
+            |_, _, _, _| false,
+            |d| d.pool.samples >= 10,
+        );
+        assert_eq!(fresh.pool.estimator.as_ref().unwrap().estimates().lost, 0);
+        // Silence Alive peer B until it misses once and becomes Suspect, then keep A/C answering
+        // so subsequent Suspect probes of B leave no additional losses.
+        let suspected_at = drive_many(
+            &mut fresh,
+            warmed_at,
+            warmed_at + 600_000 * MS,
+            |peer| (peer != B).then(|| jitter(&mut s)),
+            |_, _, _, _| false,
+            |d| liveness(d, B) == Liveness::Suspect,
+        );
+        let samples_at_suspect = fresh.pool.samples;
+        let _ = drive_many(
+            &mut fresh,
+            suspected_at,
+            suspected_at + 600_000 * MS,
+            |peer| (peer != B).then(|| jitter(&mut s)),
+            |_, _, _, _| false,
+            |d| liveness(d, B) == Liveness::Dead && d.pool.samples >= samples_at_suspect + 6,
+        );
+        let lost_after_alive_miss = fresh.pool.estimator.as_ref().unwrap().estimates().lost;
+        assert_eq!(
+            lost_after_alive_miss, 1,
+            "one real loss from Alive B's miss, zero from subsequent Suspect probes"
+        );
+    }
+
+    /// Relays that report `ExtendMessage.overloaded == true` or fail relay attempts (via NACK or
+    /// silent timeout) are ranked behind healthy relays in `PingReq` selection, and recover cleanly
+    /// when `overloaded == false` or `on_indirect_ack_from` succeeds.
+    #[test]
+    fn overloaded_and_unreliable_relays_are_deprioritized_in_ping_req() {
+        let d = HostId(5);
+        let peers = [A, B, C, d];
+        let mut ranker = detector(&[]);
+        // Coordinates place B nearest A, then C, then d.
+        for (host, x) in [(A, 0.0), (B, 1.0), (C, 2.0), (d, 10.0)] {
+            ranker.join(host).unwrap();
+            let mut coordinate = NetworkCoordinate::origin();
+            coordinate.position[0] = x;
+            coordinate.error = 0.05;
+            ranker.learn_coordinate(host, Coordinate::Held(&coordinate));
+        }
+        stated(&mut ranker, &peers);
+        ranker.rank_relays(A);
+        assert_eq!(ranker.relays, vec![B, C, d], "healthy coordinate order");
+
+        // Marking closest relay B overloaded via ExtendMessage deprioritizes B to the back.
+        assert_eq!(
+            ranker.on_extend(ExtendMessage {
+                from: B,
+                nonce: 0,
+                witness: 1,
+                overloaded: true,
+            }),
+            ExtensionDecision::Denied(ExtensionDenial::NotSuspected)
+        );
+        ranker.rank_relays(A);
+        assert_eq!(ranker.relays, vec![C, d, B], "overloaded B ranked last");
+
+        // Clearing overload restores B to the front.
+        let _ = ranker.on_extend(ExtendMessage {
+            from: B,
+            nonce: 0,
+            witness: 2,
+            overloaded: false,
+        });
+        ranker.rank_relays(A);
+        assert_eq!(
+            ranker.relays,
+            vec![B, C, d],
+            "B restored when not overloaded"
+        );
+
+        // Run a real indirect probe of A on a configured detector and have B NACK while C does
+        // not: B is deprioritized.
+        let mut detector = detector(&peers);
+        let mut world = World::new();
+        configured(&mut detector, &mut world, &peers);
+        for (host, x) in [(A, 0.0), (B, 1.0), (C, 2.0), (d, 10.0)] {
+            let mut coordinate = NetworkCoordinate::origin();
+            coordinate.position[0] = x;
+            coordinate.error = 0.05;
+            detector.learn_coordinate(host, Coordinate::Held(&coordinate));
+        }
+        let ping = relays_asked_about(&mut detector, &mut world, A);
+        assert!(world.requests.iter().any(|r| r.relay == B), "B asked first");
+        detector.on_indirect_nack(B, A, ping.nonce, world.now + 1);
+        detector.rank_relays(A);
+        assert_eq!(
+            detector.relays.last(),
+            Some(&B),
+            "recently nacking relay B ranked last"
+        );
+        // Unsolicited ack after B already nacked `ping.nonce` must NOT clear B's failure streak.
+        detector.on_indirect_ack_from(B, A, ping.nonce, world.now + 2);
+        assert_eq!(
+            detector.peers.get(&B).unwrap().relay.consecutive_failures,
+            1
+        );
+        // Mark d overloaded and trigger a fresh indirect probe where B IS legitimately asked
+        // (burst widening asks C and B), then B's genuine indirect ack clears its failure streak.
+        let _ = detector.on_extend(ExtendMessage {
+            from: d,
+            nonce: 0,
+            witness: 1,
+            overloaded: true,
+        });
+        let ping2 = relays_asked_about(&mut detector, &mut world, A);
+        assert!(
+            world.requests.iter().any(|r| r.relay == B),
+            "widened probe asks B alongside C: {:?}",
+            world.requests
+        );
+        detector.on_indirect_ack_from(B, A, ping2.nonce, world.now + 1);
+        assert_eq!(
+            detector.peers.get(&B).unwrap().relay.consecutive_failures,
+            0
+        );
+        // After B recovers, C (0 failures) still outranks B (1/2 historical failure rate), while
+        // both outrank overloaded relay d.
+        detector.rank_relays(A);
+        assert_eq!(detector.relays, vec![C, B, d]);
+    }
+
+    /// Unsolicited or duplicate `on_indirect_ack_from` calls (wrong nonce, unasked relay, or
+    /// repeated ack for the same probe) must NOT credit a relay's reliability tracker.
+    #[test]
+    fn unsolicited_and_duplicate_indirect_ack_from_does_not_credit_relay() {
+        let d = HostId(5);
+        let peers = [A, B, C, d];
+        let mut detector = detector(&peers);
+        let mut world = World::new();
+        configured(&mut detector, &mut world, &peers);
+        for (host, x) in [(A, 0.0), (B, 1.0), (C, 2.0), (d, 10.0)] {
+            let mut coordinate = NetworkCoordinate::origin();
+            coordinate.position[0] = x;
+            coordinate.error = 0.05;
+            detector.learn_coordinate(host, Coordinate::Held(&coordinate));
+        }
+        let ping = relays_asked_about(&mut detector, &mut world, A);
+        let asked = world.requests[0].relay;
+        let unasked = [B, C, d]
+            .into_iter()
+            .find(|r| !world.requests.iter().any(|req| req.relay == *r))
+            .expect("at least one relay not asked");
+
+        // Give both relays a prior failure so any spurious credit would clear
+        // `consecutive_failures` or bump `samples`.
+        detector
+            .peers
+            .get_mut(&unasked)
+            .unwrap()
+            .relay
+            .record_failure();
+        let unasked_before = detector.peers.get(&unasked).unwrap().relay;
+        // 1) Unasked relay sending an ack for the active probe must NOT be credited.
+        detector.on_indirect_ack_from(unasked, A, ping.nonce, world.now + 1);
+        assert_eq!(detector.peers.get(&unasked).unwrap().relay, unasked_before);
+
+        // 2) Asked relay sending an ack for a stale/wrong nonce must NOT be credited.
+        detector
+            .peers
+            .get_mut(&asked)
+            .unwrap()
+            .relay
+            .record_failure();
+        let asked_before = detector.peers.get(&asked).unwrap().relay;
+        detector.on_indirect_ack_from(asked, A, ping.nonce.saturating_sub(1), world.now + 2);
+        assert_eq!(detector.peers.get(&asked).unwrap().relay, asked_before);
+
+        // 3) First legitimate ack from asked relay credits it once.
+        detector.on_indirect_ack_from(asked, A, ping.nonce, world.now + 3);
+        let asked_after_one = detector.peers.get(&asked).unwrap().relay;
+        assert_eq!(asked_after_one.consecutive_failures, 0);
+        assert_eq!(asked_after_one.samples, asked_before.samples + 1);
+
+        // 4) Duplicate second ack from the same relay for the same probe must NOT double-credit.
+        detector.on_indirect_ack_from(asked, A, ping.nonce, world.now + 4);
+        assert_eq!(detector.peers.get(&asked).unwrap().relay, asked_after_one);
+    }
+
+    /// Derived burst relay widening adds one extra relay per prior miss in the current probe round
+    /// while staying strictly `<= OUTSTANDING`, and resets at the next round without weakening
+    /// `condemn_pending`'s local-health proof.
+    #[test]
+    fn burst_relay_widening_stays_within_outstanding() {
+        let peers = [
+            A,
+            B,
+            C,
+            HostId(5),
+            HostId(6),
+            HostId(7),
+            HostId(8),
+            HostId(9),
+        ];
+        let mut detector = detector(&peers);
+        let mut world = World::new();
+        configured(&mut detector, &mut world, &peers);
+        // Drive to the end of a round so the next probe starts a fresh round (`cursor == 1`,
+        // `round_misses == 0`) with an unanswered probe.
+        let mut state = 31;
+        while detector.cursor != peers.len() {
+            world.run(&mut detector, 0, |_| Some(jitter(&mut state)));
+        }
+        world.now = detector.wake().unwrap().max(world.now);
+        assert!(detector.poll(world.now, &mut world.requests).is_some());
+        assert_eq!(detector.cursor, 1);
+        assert_eq!(detector.round_misses, 0);
+        // Force a zero-loss verdict on each probe so steady-state relay_count is 1.
+        let mut counts = Vec::new();
+        for _ in 0..4 {
+            let probe = detector.probe.as_mut().unwrap();
+            assert!(!probe.answered);
+            probe.verdict.loss = 0.0;
+            world.now = probe.due_ns();
+            assert_eq!(detector.poll(world.now, &mut world.requests), None);
+            counts.push(world.requests.len());
+            assert!(
+                world.requests.len() <= OUTSTANDING,
+                "never exceeds OUTSTANDING: {}",
+                world.requests.len()
+            );
+            // Expire relay stage unanswered so the period ends and the next peer in the round starts.
+            let until = detector.wake().unwrap();
+            world.now = until;
+            assert!(detector.poll(world.now, &mut world.requests).is_some());
+        }
+        assert_eq!(
+            counts,
+            vec![1, 2, OUTSTANDING, OUTSTANDING],
+            "widens 1 -> 2 -> OUTSTANDING and caps at OUTSTANDING"
+        );
+        // Local health condemnation proof remains intact: none condemned when nobody answered.
+        for peer in peers {
+            assert_eq!(detector.report(peer).unwrap().condemnations, 0);
+        }
+    }
+
+    /// Zombie rejoin: a fresh detector starting at incarnation 0 jumps cleanly past any observed
+    /// `Dead(inc)` carried in an ack or gossip, as well as via `rejoin_past`, and enqueues the
+    /// revived higher-incarnation `Alive` update for dissemination.
+    #[test]
+    fn zombie_rejoin_advances_self_incarnation_past_observed_dead() {
+        let mut peer = Detector::new(A, Exposure::new(), room(), RESOLUTION, Duration::ZERO);
+        peer.join(LOCAL).unwrap();
+        peer.apply(LOCAL, dead(15)).unwrap();
+
+        let mut rejoined = detector(&[A]);
+        assert_eq!(rejoined.membership().local_incarnation(), 0);
+        let mut batch = Vec::new();
+        peer.ack_gossip_into(LOCAL, 10, &mut batch);
+        assert!(batch.contains(&(LOCAL, dead(15))));
+        rejoined.apply_gossip(batch.iter().copied());
+        assert_eq!(rejoined.membership().local_incarnation(), 16);
+
+        // The revival propagates through gossip and revives LOCAL at the peer.
+        rejoined.gossip_into(10, &mut batch);
+        assert!(batch.contains(&(LOCAL, alive(16))));
+        peer.apply_gossip(batch.iter().copied());
+        assert_eq!(liveness(&peer, LOCAL), Liveness::Alive);
+        assert_eq!(peer.membership().state(LOCAL), Some(alive(16)));
+
+        // Explicit `rejoin_past` advances cleanly and enqueues gossip too.
+        assert_eq!(rejoined.rejoin_past(25), Some(26));
+        assert_eq!(rejoined.rejoin_past(25), None);
+        rejoined.gossip_into(10, &mut batch);
+        assert!(batch.contains(&(LOCAL, alive(26))));
+    }
+
+    /// Regression test: same-incarnation `Alive` gossip is rejected and NOT re-gossiped, while a
+    /// higher-incarnation `Alive` refutation is adopted and propagates through gossip to other
+    /// members.
+    #[test]
+    fn same_incarnation_alive_rejected_while_higher_incarnation_refutation_gossips() {
+        let mut node_a = detector(&[B, C]);
+        let mut node_b = Detector::new(B, Exposure::new(), room(), RESOLUTION, Duration::ZERO);
+        node_b.join(LOCAL).unwrap();
+        node_b.join(C).unwrap();
+
+        let suspect_c = MemberState {
+            liveness: Liveness::Suspect,
+            incarnation: 4,
+        };
+        node_a.apply(C, suspect_c).unwrap();
+        node_b.apply(C, suspect_c).unwrap();
+        // Drain initial suspicion gossip.
+        let mut batch = Vec::new();
+        for _ in 0..8 {
+            node_a.gossip_into(10, &mut batch);
+        }
+        assert!(batch.is_empty());
+
+        // Same-incarnation Alive is rejected and produces no gossip.
+        assert_eq!(node_a.apply(C, alive(4)), Ok(None));
+        node_a.gossip_into(10, &mut batch);
+        assert!(batch.is_empty());
+        assert_eq!(liveness(&node_a, C), Liveness::Suspect);
+
+        // Higher-incarnation refutation is adopted and spreads through gossip to node_b.
+        assert!(node_a.apply(C, alive(5)).unwrap().is_some());
+        node_a.gossip_into(10, &mut batch);
+        assert!(batch.contains(&(C, alive(5))));
+        node_b.apply_gossip(batch.iter().copied());
+        assert_eq!(node_b.membership().state(C), Some(alive(5)));
     }
 }

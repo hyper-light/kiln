@@ -421,6 +421,12 @@ pub struct Replica<L: LogStore, M: StateMachine, B: Budget = Unbounded> {
     waiting: Vec<u64>,
     /// A page of a member's catch-up is being read or waits its turn: its answer wakes the owner.
     catching_up: bool,
+    /// A compaction's `Kind::Start` became durable; waiting explicit snapshot requests are served
+    /// once the replica is unstalled (`Replica::drive`).
+    serve_compacted: bool,
+    /// Whether this replica is a non-electable witness voter: persists full Raft WAL entries and
+    /// votes in quorums, but skips `StateMachine::apply` and never produces user-state snapshots.
+    witness: bool,
 }
 
 /// A value no other opening of a member states, with overwhelming likelihood: the keys std's
@@ -478,6 +484,25 @@ fn answers(message: &Message) -> bool {
     )
 }
 
+/// Whether a prepared snapshot at `offered` satisfies a peer's snapshot need: an explicit request
+/// (`pending_request != 0 && pending_request <= offered`), or — when `lag_start` is `Some(start)`
+/// — a lagging peer behind the compacted log's start (`pending_request == 0 && next_index <= start`
+/// with `offered >= start`).
+const fn snapshot_satisfies(
+    pending_request: u64,
+    next_index: u64,
+    offered: u64,
+    lag_start: Option<u64>,
+) -> bool {
+    if pending_request != 0 {
+        return pending_request <= offered;
+    }
+    match lag_start {
+        Some(start) => next_index <= start && offered >= start,
+        None => false,
+    }
+}
+
 /// Every member a configuration names.
 fn names(configuration: &ConfState, member: u64) -> bool {
     [
@@ -493,6 +518,7 @@ fn names(configuration: &ConfState, member: u64) -> bool {
 impl<L: LogStore, M: StateMachine, B: Budget> Replica<L, M, B> {
     /// Opens a member on what `log` and `machine` hold durably (`docs/durable.md` §4.3).
     pub fn open(settings: &Settings, mut log: L, machine: M, budget: B) -> Result<Self, OpenError> {
+        let witness = settings.core.witness;
         let durable = machine.durable();
         let view = repair_at_open(&mut log, durable)?;
         // What the member has yet to apply it reads back from its store, which may keep it.
@@ -571,16 +597,15 @@ impl<L: LogStore, M: StateMachine, B: Budget> Replica<L, M, B> {
             pages: Vec::new(),
             waiting: Vec::new(),
             catching_up: false,
+            serve_compacted: false,
+            witness,
         };
-        // A log compacted before the restart serves a lagging member only by snapshot, and its
-        // image is what the compaction rule weighs the log against; a log never compacted is
-        // weighed against the image of what the member opened with, as its machine states it.
-        replica.imaged = if view.start.index > 0 {
-            let prepared = replica.prepare().map_err(|e| match e {
-                ReplicaError::Fenced(Cause::Machine(fatal)) => OpenError::Machine(fatal),
-                _ => OpenError::Core(hyper_raft::Error::Invariant("a snapshot at open")),
-            })?;
-            Some(prepared)
+        // The compaction rule weighs the log against the image of what the member opened with,
+        // as its machine states it without making it. A log compacted before the restart serves
+        // a lagging member only by snapshot, prepared once the core first asks for one
+        // (`Replica::prepare_asked`): opening never images the whole state machine.
+        replica.imaged = if witness {
+            None
         } else {
             replica.machine.image_bytes()
         };
@@ -617,6 +642,50 @@ impl<L: LogStore, M: StateMachine, B: Budget> Replica<L, M, B> {
     /// Whether it leads.
     pub fn is_leader(&self) -> bool {
         self.node.raft.state() == StateRole::Leader
+    }
+
+    /// Whether this replica is a non-electable witness voter.
+    pub fn is_witness(&self) -> bool {
+        self.witness
+    }
+
+    /// Whether `member` is marked as a non-electable witness voter in this replica's view.
+    pub fn is_peer_witness(&self, member: u64) -> bool {
+        self.node.is_witness(member)
+    }
+
+    /// Marks or clears this replica as a non-electable witness voter.
+    ///
+    /// A witness persists full Raft WAL entries and votes in quorums, but never campaigns, never
+    /// accepts leadership transfers, skips [`StateMachine::apply`], and never holds or produces
+    /// user-state snapshots.
+    pub fn set_witness(&mut self, witness: bool) -> Result<(), ReplicaError> {
+        self.guarded(|r| {
+            let id = r.id();
+            let set = r.node.set_witness(id, witness);
+            r.heard(set)?;
+            r.witness = witness;
+            if witness {
+                r.imaged = None;
+                r.node.store_mut().snapshot = None;
+            } else {
+                r.imaged = r.machine.image_bytes();
+            }
+            Ok(())
+        })
+    }
+
+    /// Marks or clears peer `member` as a non-electable witness voter in this replica's core so
+    /// leadership hand-overs and transfers skip it. Calling with `self.id()` delegates to
+    /// [`Replica::set_witness`].
+    pub fn set_peer_witness(&mut self, member: u64, witness: bool) -> Result<(), ReplicaError> {
+        if member == self.id() {
+            return self.set_witness(witness);
+        }
+        self.guarded(|r| {
+            let set = r.node.set_witness(member, witness);
+            r.heard(set)
+        })
     }
 
     /// The last entry applied.
@@ -803,6 +872,7 @@ impl<L: LogStore, M: StateMachine, B: Budget> Replica<L, M, B> {
         self.paged = false;
         self.reads.clear();
         self.reports.clear();
+        self.serve_compacted = false;
         self.fenced = Some(cause.clone());
         ReplicaError::Fenced(cause)
     }
@@ -1198,7 +1268,9 @@ impl<L: LogStore, M: StateMachine, B: Budget> Replica<L, M, B> {
     /// member's log may lack keeps it from leading (`docs/durable.md` §5).
     pub fn campaign(&mut self) -> Result<(), ReplicaError> {
         self.guarded(|r| {
-            if r.owner_holds_campaigns { return Err(ReplicaError::Refused(hyper_raft::Error::NotPromotable)); }
+            if r.owner_holds_campaigns {
+                return Err(ReplicaError::Refused(hyper_raft::Error::NotPromotable));
+            }
             r.takes()?;
             match r.node.campaign() {
                 Err(hyper_raft::Error::Lost) => Err(ReplicaError::Marked),
@@ -1513,7 +1585,10 @@ impl<L: LogStore, M: StateMachine, B: Budget> Replica<L, M, B> {
             .iter()
             .copied()
             .filter(|&voter| {
-                voter != id && !self.node.raft.suspects(voter) && !self.disk_is_slow(voter)
+                voter != id
+                    && !self.node.is_witness(voter)
+                    && !self.node.raft.suspects(voter)
+                    && !self.disk_is_slow(voter)
             })
             .filter_map(|voter| tracker.get(voter).map(|p| (p.matched, voter)))
             .max()
@@ -1643,6 +1718,10 @@ impl<L: LogStore, M: StateMachine, B: Budget> Replica<L, M, B> {
                 r.take_light(out)?;
                 r.quiet_commit(now, waker)?;
                 r.stream_catch_up(waker, out)?;
+                if std::mem::take(&mut r.serve_compacted) {
+                    r.serve_snapshot_waiters(None, out)?;
+                }
+                r.prepare_asked(out)?;
             }
             r.release_reads(out);
             r.keep();
@@ -1770,7 +1849,9 @@ impl<L: LogStore, M: StateMachine, B: Budget> Replica<L, M, B> {
             if let Kind::Start(imaged) = write.kind {
                 // The log starts past what it compacted only now: a start refused changed
                 // nothing, and is the owner's to ask again (`Replica::make_again`).
-                self.imaged = Some(imaged);
+                if !self.witness {
+                    self.imaged = Some(imaged);
+                }
                 let start = self.node.store().log.bounds().map(|(start, _)| start.index);
                 let start =
                     start.map_err(|e| self.fence(Cause::Core(hyper_raft::Error::Storage(e))))?;
@@ -1779,27 +1860,9 @@ impl<L: LogStore, M: StateMachine, B: Budget> Replica<L, M, B> {
                     stall.freed = true;
                 }
                 // CP-T3.2. A peer may have requested an image before one existed.
-                // A durable compaction can satisfy that request even on a quiet group.
-                if self.is_leader() {
-                    let offered = self
-                        .node
-                        .store()
-                        .snapshot
-                        .as_ref()
-                        .map_or(0, hyper_raft::proto::snapshot_index);
-                    self.waiting.clear();
-                    self.waiting
-                        .extend(self.node.raft.tracker().iter().filter_map(|(peer, p)| {
-                            (p.pending_request_snapshot != 0
-                                && p.pending_request_snapshot <= offered
-                                && p.state != ProgressState::Snapshot)
-                                .then_some(peer)
-                        }));
-                    let sent = self
-                        .waiting
-                        .iter()
-                        .try_for_each(|&peer| self.node.send_append(peer));
-                    self.must(sent)?;
+                // Defer serving until `drive()` runs unstalled (after any `make_again()`).
+                if !self.witness {
+                    self.serve_compacted = true;
                 }
             }
             return self.tell_durable_commit();
@@ -2279,11 +2342,17 @@ impl<L: LogStore, M: StateMachine, B: Budget> Replica<L, M, B> {
         hard: Option<HardState>,
         waker: &Waker,
     ) -> Result<State, ReplicaError> {
-        let Self { node, machine, .. } = self;
+        let Self {
+            node,
+            machine,
+            witness,
+            ..
+        } = self;
+        let witness = *witness;
         let persist = node.to_persist();
         let start = match persist.snapshot {
             Some(snapshot) if !proto::snapshot_is_empty(snapshot) => {
-                Some(install(persist.store, machine, snapshot))
+                Some(install(persist.store, machine, snapshot, witness))
             }
             _ => None,
         };
@@ -2472,15 +2541,18 @@ impl<L: LogStore, M: StateMachine, B: Budget> Replica<L, M, B> {
             sizes_from,
             page,
             drive_applied,
+            witness,
             ..
         } = self;
+        let witness = *witness;
         let page = *page;
         let held = node.store();
         let unstable = node.raft.log().unstable().entries();
         let tail = unstable.first().map_or(u64::MAX, |e| e.index);
         let mut stop = Stop::Done;
         let mut step = |entry: EntryRef<'_>| -> bool {
-            let fenced = entry.changes_configuration() || machine.acts_at_start(&entry);
+            let fenced =
+                entry.changes_configuration() || (!witness && machine.acts_at_start(&entry));
             if fenced && entry.index > durable {
                 stop = Stop::Fence(entry.index);
                 return true;
@@ -2512,6 +2584,10 @@ impl<L: LogStore, M: StateMachine, B: Budget> Replica<L, M, B> {
                     Err(cause) => Stop::Failed(cause),
                 };
                 return true;
+            }
+            if witness {
+                *applied = point_of(&entry);
+                return false;
             }
             match machine.apply(&entry, &mut out.answers) {
                 Ok(()) => {
@@ -2554,11 +2630,16 @@ impl<L: LogStore, M: StateMachine, B: Budget> Replica<L, M, B> {
         let applied = self.node.apply_conf_change(change);
         let configuration = match applied {
             Ok(configuration) => configuration,
+            Err(error) if !error.is_fatal() && self.witness => {
+                self.node.store().configuration.clone()
+            }
             Err(error) if !error.is_fatal() => self.machine.configuration().clone(),
             Err(error) => return Err(self.fence(Cause::Core(error))),
         };
-        let kept = self.machine.apply_change(at, change, &configuration);
-        self.machine_did(kept)?;
+        if !self.witness {
+            let kept = self.machine.apply_change(at, change, &configuration);
+            self.machine_did(kept)?;
+        }
         self.applied = at;
         self.conf_index = at.index;
         // A member that left keeps no verdict of its disk (Focal's 5b).
@@ -2637,6 +2718,10 @@ impl<L: LogStore, M: StateMachine, B: Budget> Replica<L, M, B> {
     /// configuration applied since: a member installing it applies the changes after the
     /// image's point from the log, each once. Its bytes.
     fn prepare(&mut self) -> Result<u64, ReplicaError> {
+        if self.witness {
+            self.node.store_mut().snapshot = None;
+            return Ok(0);
+        }
         let mut data = Vec::new();
         let imaged = self.machine.image(&mut data);
         let (point, configuration) = self.machine_did(imaged)?;
@@ -2653,12 +2738,102 @@ impl<L: LogStore, M: StateMachine, B: Budget> Replica<L, M, B> {
         Ok(imaged)
     }
 
+    /// Serves waiting peers whose snapshot need is satisfied by the currently prepared snapshot:
+    /// on durable compaction (`lag_start: None`), only peers with a covered
+    /// `pending_request_snapshot`; on lazy preparation after reopen (`lag_start: Some(start)`),
+    /// lagging peers with `next_index <= start` as well (Amphora §7.6 / CP-T3.2).
+    fn serve_snapshot_waiters(
+        &mut self,
+        lag_start: Option<u64>,
+        out: &mut Output<M::Answer>,
+    ) -> Result<(), ReplicaError> {
+        if !self.is_leader() || self.stall.is_some() {
+            return Ok(());
+        }
+        let offered = self
+            .node
+            .store()
+            .snapshot
+            .as_ref()
+            .map_or(0, proto::snapshot_index);
+        let id = self.id();
+        self.waiting.clear();
+        self.waiting
+            .extend(self.node.raft.tracker().iter().filter_map(|(peer, p)| {
+                (peer != id
+                    && p.state != ProgressState::Snapshot
+                    && snapshot_satisfies(
+                        p.pending_request_snapshot,
+                        p.next_index,
+                        offered,
+                        lag_start,
+                    ))
+                .then_some(peer)
+            }));
+        if self.waiting.is_empty() {
+            return Ok(());
+        }
+        let sent = self
+            .waiting
+            .iter()
+            .try_for_each(|&peer| self.node.send_append(peer));
+        self.must(sent)?;
+        let messages = self.node.messages_now();
+        self.emit(messages, out);
+        Ok(())
+    }
+
+    /// Whether any active peer of this leader needs a snapshot from a compacted log starting at
+    /// `start` (explicit `pending_request_snapshot` or lagging `next_index <= start`).
+    fn any_peer_needs_snapshot(&self, start: u64) -> bool {
+        let id = self.id();
+        self.node.raft.tracker().iter().any(|(peer, p)| {
+            peer != id
+                && p.recent_active
+                && p.state != ProgressState::Snapshot
+                && (p.pending_request_snapshot != 0 || p.next_index <= start)
+        })
+    }
+
+    /// Prepares the snapshot the core asked for while none was prepared: a member that opened on
+    /// a compacted log holds none until then (Amphora §7.6). Once prepared on a leader (or already
+    /// prepared by a compaction before `drive()` ran), serves waiting peers immediately so quiet
+    /// suspicion-elected groups never deadlock waiting for a tick or proposal. A log never
+    /// compacted holds every entry a member lacks.
+    fn prepare_asked(&mut self, out: &mut Output<M::Answer>) -> Result<(), ReplicaError> {
+        if self.witness {
+            return Ok(());
+        }
+        let store = self.node.store();
+        let asked = store.asked.replace(false);
+        let has_snapshot = store.snapshot.is_some();
+        if (has_snapshot && !asked) || !self.is_leader() {
+            return Ok(());
+        }
+        let start = store.log.bounds().map(|(start, _)| start.index);
+        let start = start.map_err(|e| self.fence(Cause::Core(hyper_raft::Error::Storage(e))))?;
+        if start == 0 || (!asked && !self.any_peer_needs_snapshot(start)) {
+            return Ok(());
+        }
+        if !has_snapshot {
+            self.prepare()?;
+        }
+        self.serve_snapshot_waiters(Some(start), out)
+    }
+
     /// Makes the state machine's applied state durable and lets the log free what is before it,
     /// keeping `keep` entries for members that lag; true when a compaction's start went out.
     /// The start never passes the state machine's durable index (I8) nor what the log holds
     /// durably (`docs/durable.md` §4.2). Allowed while stalled: a compaction is what frees room.
+    ///
+    /// On a witness, persists `(applied, configuration)` via
+    /// [`StateMachine::install_configuration`] without calling [`StateMachine::image`] and
+    /// advances the WAL start so witness `sizes` and `compactable_bytes` drain cleanly.
     pub fn compact(&mut self, keep: u64, now: u64, waker: &Waker) -> Result<bool, ReplicaError> {
         self.guarded(|r| {
+            if r.witness {
+                return r.compact_witness(keep, now, waker);
+            }
             let persisted = r.machine.persist();
             r.machine_did(persisted)?;
             let durable = r.machine.durable().index;
@@ -2677,34 +2852,86 @@ impl<L: LogStore, M: StateMachine, B: Budget> Replica<L, M, B> {
             let term = term.map_err(|e| r.fence(Cause::Core(hyper_raft::Error::Storage(e))))?;
             // The image a member behind the new start is sent, ready before the start moves.
             let imaged = r.prepare()?;
-            // The log is compacted only through what it states committed, stated with it.
-            let hard = (index > r.issued.commit).then_some(HardState {
-                commit: index,
-                ..r.issued
-            });
-            let write = Write {
-                start: Some(Point { index, term }),
-                hard_state: hard,
-                ..Write::default()
-            };
-            let submitted = r.node.store_mut().log.submit(&write, waker);
-            let state = r.submitted_state(submitted)?;
-            if let Some(hard) = hard {
-                r.issued = hard;
-            }
-            r.writes_made.starts = r.writes_made.starts.saturating_add(1);
-            r.writes.push_back(Out {
-                kind: Kind::Start(imaged),
-                state,
-                messages: Vec::new(),
-                tip: (0, 0),
-                commit: hard.map(|h| h.commit),
-                vote: false,
-                start: true,
-                submitted: now,
-            });
-            Ok(true)
+            r.submit_compaction_start(index, term, imaged, now, waker)
         })
+    }
+
+    /// Persists a witness's metadata (`applied`, `configuration`) via
+    /// [`StateMachine::install_configuration`] without invoking [`StateMachine::image`], then
+    /// advances the WAL start up to `machine.durable().index.saturating_sub(keep).min(last)`
+    /// (upholding I8) so the witness's WAL and `sizes` / `compactable_bytes` stay bounded.
+    fn compact_witness(
+        &mut self,
+        keep: u64,
+        now: u64,
+        waker: &Waker,
+    ) -> Result<bool, ReplicaError> {
+        let (start, last) = self
+            .node
+            .store()
+            .log
+            .bounds()
+            .map_err(|e| self.fence(Cause::Core(hyper_raft::Error::Storage(e))))?;
+        let candidate = self.applied.index.saturating_sub(keep).min(last);
+        let moving = self.writes.iter().any(|w| w.start);
+        if candidate <= start.index || moving || !self.has_slot() || self.applied.index > last {
+            return Ok(false);
+        }
+        let configuration = self.node.store().configuration.clone();
+        let persisted = self
+            .machine
+            .install_configuration(self.applied, &configuration);
+        self.machine_did(persisted)?;
+        let durable = self.machine.durable().index;
+        let index = durable.saturating_sub(keep).min(last);
+        if index <= start.index {
+            return Ok(false);
+        }
+        let term = self
+            .node
+            .store()
+            .log
+            .term(index)
+            .map_err(|e| self.fence(Cause::Core(hyper_raft::Error::Storage(e))))?;
+        self.submit_compaction_start(index, term, 0, now, waker)
+    }
+
+    /// Submits a compaction's `Kind::Start` write moving the WAL start to `(index, term)`.
+    fn submit_compaction_start(
+        &mut self,
+        index: u64,
+        term: u64,
+        imaged: u64,
+        now: u64,
+        waker: &Waker,
+    ) -> Result<bool, ReplicaError> {
+        // The log is compacted only through what it states committed, stated with it.
+        let hard = (index > self.issued.commit).then_some(HardState {
+            commit: index,
+            ..self.issued
+        });
+        let write = Write {
+            start: Some(Point { index, term }),
+            hard_state: hard,
+            ..Write::default()
+        };
+        let submitted = self.node.store_mut().log.submit(&write, waker);
+        let state = self.submitted_state(submitted)?;
+        if let Some(hard) = hard {
+            self.issued = hard;
+        }
+        self.writes_made.starts = self.writes_made.starts.saturating_add(1);
+        self.writes.push_back(Out {
+            kind: Kind::Start(imaged),
+            state,
+            messages: Vec::new(),
+            tip: (0, 0),
+            commit: hard.map(|h| h.commit),
+            vote: false,
+            start: true,
+            submitted: now,
+        });
+        Ok(true)
     }
 
     /// Whether the log is due to be compacted by `rule` ([`Compaction`], Ongaro's thesis §5.1.2),
@@ -2713,6 +2940,9 @@ impl<L: LogStore, M: StateMachine, B: Budget> Replica<L, M, B> {
     /// member that lacks what it applied waited for as long as the log holds no more than twice
     /// the threshold. A machine that keeps no image is never due.
     pub fn compaction_due(&self, rule: Compaction) -> bool {
+        if self.witness {
+            return false;
+        }
         let Some(image) = self.imaged else {
             return false;
         };
@@ -2841,11 +3071,14 @@ fn entries_of(entries: &[Entry], start: Option<Point>) -> Option<Entries<'_>> {
 }
 
 /// Installs `snapshot` in the state machine, durably, before the write that moves the log's
-/// start to it (I8): its point.
+/// start to it (I8): its point. On a witness, skips `StateMachine::install` and retains no
+/// user-state snapshot, persisting `(point, configuration)` via
+/// [`StateMachine::install_configuration`] before advancing the WAL start cleanly.
 fn install<L: LogStore, M: StateMachine>(
     held: &mut Held<L>,
     machine: &mut M,
     snapshot: &Snapshot,
+    witness: bool,
 ) -> Result<Point, Cause> {
     let metadata = snapshot
         .metadata
@@ -2856,6 +3089,14 @@ fn install<L: LogStore, M: StateMachine>(
         term: metadata.term,
     };
     let configuration = metadata.conf_state.clone().unwrap_or_default();
+    if witness {
+        machine
+            .install_configuration(point, &configuration)
+            .map_err(Cause::Machine)?;
+        held.configuration = configuration;
+        held.snapshot = None;
+        return Ok(point);
+    }
     machine
         .install(&snapshot.data, point, &configuration)
         .map_err(Cause::Machine)?;

@@ -25,7 +25,7 @@ index f66cfbc934ba1ab814a6f960fb34756a45bcb5a2..b830fd642d13d00939d1c2edfbaec614
  # The oracles the simulated groups are held to, and their crash enumeration by fork (docs/sim.md
  # S-6, `tests/support/cluster.rs`).
 diff --git a/crates/hyper-durable/src/lib.rs b/crates/hyper-durable/src/lib.rs
-index 84745497b55c3f4ccfc42f75cb5e0bb51648b2a3..4eeba92f61e88afddc3e8cc03d286817c5608d0b 100644
+index 81eb38a00a18f931d654c70e8d493cf7408d01a6..caeb3a7fa971ff3dde90566acc680fa38e044127 100644
 --- a/crates/hyper-durable/src/lib.rs
 +++ b/crates/hyper-durable/src/lib.rs
 @@ -39,6 +39,10 @@ mod compaction;
@@ -39,11 +39,11 @@ index 84745497b55c3f4ccfc42f75cb5e0bb51648b2a3..4eeba92f61e88afddc3e8cc03d286817
  mod memory;
  mod owner;
  mod patience;
-@@ -50,6 +54,7 @@ pub use compaction::Compaction;
+@@ -51,6 +55,7 @@ pub use compaction::Compaction;
  pub use held::Held;
  pub use hyperlog::{ClaimError, ENTRY_OVERHEAD, GroupStore, LogGroups, decode_entry, encode_entry};
  pub use machine::{Fatal, StateMachine};
 +#[cfg(any(test, feature = "test-store"))]
  pub use memory::RamStore;
  pub use owner::{Full, Handle, Owner};
- pub use replica::{
+ pub use quorum_guard::{

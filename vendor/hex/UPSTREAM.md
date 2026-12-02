@@ -48,16 +48,12 @@ Each change is recorded in `vendor/patches/hex/`, applied in this order on upstr
 
 | File | Change | Why | Recorded as |
 |---|---|---|---|
-| `vendor/patches/hyper-raft/` | Hex's records of hyper-raft's changes made kiln's. Its hyper-raft pin has been kiln's own at each re-vendor since Hex `414aa30d` (at this revision `e0613f52`), so this change's pin parts dropped out as upstream's own; Hex takes Shards by git, which kiln's root `[patch]` points at kiln's copy | kiln holds one copy of each project, with one record of its changes, and Hex must build on it: one Shards revision serves Hex and kiln (the joint plan's step 16) | `0001-hex-builds-on-kiln-s-shards-and-hyper-raft.patch` |
+| `vendor/MANIFEST.toml`, `vendor/patches/hyper-raft/` | Hex's hyper-raft pin moved to kiln's `2fd413d0` (which carries Q34/Q35, Hex's `Endpoint::negotiated`, and all upstreamed kiln changes) and its records of hyper-raft's changes reduced to kiln's sole non-`Kiln-only` patch (`0001-ramstore-for-tests-alone-the-write-ahead-log-mandatory.patch`); Hex takes Shards by git, which kiln's root `[patch]` points at kiln's copy | kiln holds one copy of each project, with one record of its changes, and Hex must build on it: one Shards revision serves Hex and kiln (the joint plan's step 16) | `0001-hex-builds-on-kiln-s-shards-and-hyper-raft.patch` |
 | `crates/hex-sim/src/lib.rs`, `crates/hex-gpu/src/nvml.rs`, `crates/hex-gpu/src/adl.rs`, `crates/hex-gpu/src/amd.rs` | the files Hex includes by path (hyper-swim's `coordinates.rs`, cuda-rust's loader, all-smi's AMD readers) named at kiln's copies (`vendor/hyper-raft`, `vendor/cuda-rust`, `vendor/all-smi`) | kiln's copy leaves Hex's own copies of them out | `0002-files-hex-includes-by-path-from-kiln-s-copies.patch` |
-| `vendor/patches/hyper-raft/` | Record shared datagram addressing, exact detector history and quorum-loss resignation | AD-1 uses one hyper-raft implementation across Kiln and its consumers | `0004-record-shared-datagram-and-liveness-patches.patch` |
-| `vendor/patches/hyper-raft/` | Preserve a session’s campaign hold across replica wakeups | AD-1 lets only eligible voters campaign | `0005-preserve-shared-campaign-hold.patch` |
-| `vendor/patches/hyper-raft/0010-expose-the-observed-peer-incarnation.patch` | Record the shared detector’s peer incarnation query | AD-1 uses the same process identity evidence across Kiln and its consumers | `0006-record-the-shared-observed-peer-incarnation-patch.patch` |
-| `vendor/patches/hyper-raft/0011-send-requested-snapshots-when-compaction-becomes-durable.patch` | Record delivery of requested snapshots after a durable compaction | The shared Raft shell serves waiting peers when a group is idle | `0007-record-the-shared-snapshot-completion-fix.patch` |
 
 The second change is kiln's layout alone (`Kiln-only:`). The first is offered to Hex as it stands,
 with what it leaves for Hex and kiln to agree on:
-- Hex's own hyper-raft changes beside the one kiln takes (`Endpoint::negotiated`, kiln's fifth): hyper-transport
+- Hex's own hyper-raft changes beside `Endpoint::negotiated` (now upstream in `2fd413d0`): hyper-transport
   taking hyper-quic without its qlog traces, which would turn serde_json's `preserve_order` off for every crate
   of kiln's build, and its spare buffers grown as needed (`vendor/hyper-raft/UPSTREAM.md`). In kiln's build
   serde_json keeps `preserve_order`, so Hex's JSON maps keep their keys in the order they were written there.

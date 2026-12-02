@@ -213,6 +213,15 @@ const TAG_INDIRECT_ACK: u8 = 4;
 const TAG_SYNC: u8 = 5;
 /// Format: a relay's nack's tag.
 const TAG_NACK: u8 = 6;
+/// Format: a witnessed extension request's tag, append-only past [`TAG_NACK`] (tags `1..=6`
+/// remain [`SwimMessage`]'s wire format unchanged).
+pub const TAG_EXTEND: u8 = 7;
+
+/// Format: an [`ExtendMessage`]'s overloaded flag is one byte; admission not overloaded.
+const OVERLOADED_FALSE: u8 = 0;
+/// Format: the overloaded byte of an [`ExtendMessage`] whose sender reports admission refusing
+/// capacity.
+const OVERLOADED_TRUE: u8 = 1;
 
 /// Format: a view chunk's pull is one byte; a chunk that asks no view in return.
 const PULL_NONE: u8 = 0;
@@ -681,6 +690,139 @@ impl<'a> SwimMessage<'a> {
                 })
             }
             other => Err(SwimWireError::UnknownTag { tag: other }),
+        }
+    }
+}
+
+/// A witnessed extension request on the wire (`TAG_EXTEND = 7`): a peer asks its accuser for more
+/// time by carrying a monotonic progress witness it cannot fake while stuck, and reporting whether
+/// its own admission is currently overloaded ([`crate::extension`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ExtendMessage {
+    /// The host asking for an extension (or reporting admission overload).
+    pub from: HostId,
+    /// The probe nonce this request responds to (or `0` when sent proactively).
+    pub nonce: u64,
+    /// A monotonic progress witness that advances while the host is making forward work.
+    pub witness: u64,
+    /// Whether the sender's admission is refusing capacity; overloaded hosts are denied extension
+    /// and deprioritized as indirect relays.
+    pub overloaded: bool,
+}
+
+/// An append-only SWIM wire frame: either a core [`SwimMessage`] (tags `1..=6`, unchanged) or an
+/// [`ExtendMessage`] (`TAG_EXTEND = 7`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum SwimFrame<'a> {
+    /// A core SWIM message (tags `1..=6`).
+    Core(SwimMessage<'a>),
+    /// A witnessed extension message (`TAG_EXTEND = 7`).
+    Extend(ExtendMessage),
+}
+
+/// A refusal to decode a [`SwimFrame`] from received bytes. Kept beside [`SwimWireError`] so
+/// existing callers matching [`SwimWireError`] exhaustively stay source-compatible.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SwimFrameError {
+    /// A core wire error (truncated frame, unknown tag, or core [`SwimMessage`] error).
+    Wire(SwimWireError),
+    /// An [`ExtendMessage`]'s overloaded byte is neither `0` (false) nor `1` (true).
+    UnknownOverloaded {
+        /// The overloaded byte that arrived.
+        overloaded: u8,
+    },
+    /// Extra bytes followed an [`ExtendMessage`]'s fixed payload.
+    TrailingBytes,
+}
+
+impl From<SwimWireError> for SwimFrameError {
+    fn from(error: SwimWireError) -> Self {
+        Self::Wire(error)
+    }
+}
+
+impl std::fmt::Display for SwimFrameError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Debug::fmt(self, f)
+    }
+}
+
+impl std::error::Error for SwimFrameError {}
+
+impl ExtendMessage {
+    /// Writes the canonical little-endian bytes (`TAG_EXTEND = 7`, `from`, `nonce`, `witness`,
+    /// `overloaded`) into `out`, replacing what it held. Reuses `out`'s capacity with zero
+    /// allocations once grown.
+    pub fn encode_into(&self, out: &mut Vec<u8>) {
+        out.clear();
+        out.push(TAG_EXTEND);
+        out.extend_from_slice(&self.from.0.to_le_bytes());
+        out.extend_from_slice(&self.nonce.to_le_bytes());
+        out.extend_from_slice(&self.witness.to_le_bytes());
+        out.push(if self.overloaded {
+            OVERLOADED_TRUE
+        } else {
+            OVERLOADED_FALSE
+        });
+    }
+
+    /// Decodes the body of an [`ExtendMessage`] after [`TAG_EXTEND`].
+    fn decode_body(rest: &[u8]) -> Result<Self, SwimFrameError> {
+        let (from, rest) = take_host(rest)?;
+        let (nonce, rest) = take_word(rest)?;
+        let (witness, rest) = take_word(rest)?;
+        let (&overloaded, rest) = rest
+            .split_first()
+            .ok_or(SwimFrameError::Wire(SwimWireError::Truncated))?;
+        let overloaded = match overloaded {
+            OVERLOADED_FALSE => false,
+            OVERLOADED_TRUE => true,
+            other => return Err(SwimFrameError::UnknownOverloaded { overloaded: other }),
+        };
+        if !rest.is_empty() {
+            return Err(SwimFrameError::TrailingBytes);
+        }
+        Ok(Self {
+            from,
+            nonce,
+            witness,
+            overloaded,
+        })
+    }
+}
+
+impl<'a> SwimFrame<'a> {
+    /// The sender named in the frame (`from`).
+    pub fn from(&self) -> HostId {
+        match self {
+            SwimFrame::Core(message) => message.from(),
+            SwimFrame::Extend(extend) => extend.from,
+        }
+    }
+
+    /// Writes the canonical little-endian bytes into `out`, replacing what it held. Reuses `out`'s
+    /// capacity with zero allocations once grown; core messages encode identically to
+    /// [`SwimMessage::encode_into`].
+    pub fn encode_into(&self, out: &mut Vec<u8>) {
+        match self {
+            SwimFrame::Core(message) => message.encode_into(out),
+            SwimFrame::Extend(extend) => extend.encode_into(out),
+        }
+    }
+
+    /// Decodes a [`SwimFrame`] from received bytes in place without allocating: tags `1..=6`
+    /// decode identically through [`SwimMessage::decode`], and [`TAG_EXTEND`] (`7`) decodes as
+    /// [`SwimFrame::Extend`].
+    pub fn decode(bytes: &'a [u8]) -> Result<SwimFrame<'a>, SwimFrameError> {
+        let (&tag, rest) = bytes
+            .split_first()
+            .ok_or(SwimFrameError::Wire(SwimWireError::Truncated))?;
+        if tag == TAG_EXTEND {
+            ExtendMessage::decode_body(rest).map(SwimFrame::Extend)
+        } else {
+            SwimMessage::decode(bytes)
+                .map(SwimFrame::Core)
+                .map_err(SwimFrameError::Wire)
         }
     }
 }
@@ -1432,5 +1574,114 @@ mod tests {
             SwimMessage::decode(&short),
             Err(SwimWireError::GossipLengthMismatch)
         );
+    }
+
+    /// `SwimFrame::Extend` (`TAG_EXTEND = 7`) round-trips through encode/decode with golden
+    /// little-endian layout, refuses truncated/trailing/bad-bool/unknown-tag hostile inputs, and
+    /// leaves `SwimMessage::decode` (tags `1..=6`) and `TAG_ACK` byte-for-byte unchanged.
+    #[test]
+    fn extend_frame_round_trips_and_refuses_hostile_bytes() {
+        let mut buf = Vec::new();
+        for overloaded in [false, true] {
+            let extend = ExtendMessage {
+                from: HostId(0x0102_0304_0506_0708),
+                nonce: 42,
+                witness: 999,
+                overloaded,
+            };
+            let frame = SwimFrame::Extend(extend);
+            frame.encode_into(&mut buf);
+            let mut expected = vec![TAG_EXTEND];
+            expected.extend_from_slice(&0x0102_0304_0506_0708u64.to_le_bytes());
+            expected.extend_from_slice(&42u64.to_le_bytes());
+            expected.extend_from_slice(&999u64.to_le_bytes());
+            expected.push(u8::from(overloaded));
+            assert_eq!(buf, expected, "golden little-endian layout");
+            assert_eq!(SwimFrame::decode(&buf), Ok(frame));
+            assert_eq!(frame.from(), extend.from);
+            // Legacy `SwimMessage::decode` still rejects `TAG_EXTEND` as an unknown tag.
+            assert_eq!(
+                SwimMessage::decode(&buf),
+                Err(SwimWireError::UnknownTag { tag: TAG_EXTEND })
+            );
+            // Every strict prefix is refused as truncated.
+            for cut in 0..buf.len() {
+                assert_eq!(
+                    SwimFrame::decode(&buf[..cut]),
+                    Err(SwimFrameError::Wire(SwimWireError::Truncated)),
+                    "cut at {cut}"
+                );
+            }
+            // Trailing byte after the fixed payload is refused.
+            let mut extra = buf.clone();
+            extra.push(0);
+            assert_eq!(
+                SwimFrame::decode(&extra),
+                Err(SwimFrameError::TrailingBytes)
+            );
+        }
+        // Malformed overloaded byte (neither 0 nor 1) is refused with its offending byte.
+        let mut bad_bool = buf.clone();
+        *bad_bool.last_mut().unwrap() = 2;
+        assert_eq!(
+            SwimFrame::decode(&bad_bool),
+            Err(SwimFrameError::UnknownOverloaded { overloaded: 2 })
+        );
+        // Unknown tag is refused cleanly.
+        assert_eq!(
+            SwimFrame::decode(&[0xFF]),
+            Err(SwimFrameError::Wire(SwimWireError::UnknownTag {
+                tag: 0xFF
+            }))
+        );
+        assert_eq!(
+            SwimFrame::decode(&[8]),
+            Err(SwimFrameError::Wire(SwimWireError::UnknownTag { tag: 8 }))
+        );
+    }
+
+    /// `SwimFrame::Core` produces byte-for-byte identical bytes to `SwimMessage::encode_into`,
+    /// including `TAG_ACK`, and `TAG_ACK` still rejects any trailing byte past its coordinate.
+    #[test]
+    fn swim_frame_core_is_byte_identical_to_swim_message() {
+        let coordinate = sample_coordinate();
+        let ack = SwimMessage::Ack {
+            from: HostId(2),
+            nonce: 5,
+            boot_nonce: 7,
+            configuration_version: 9,
+            standing: Some(3),
+            promise_ns: 900_000_000,
+            relay_within_ns: 2_500_000,
+            gossip: GossipBatch::Entries(&SAMPLE_GOSSIP),
+            coordinate: Coordinate::Held(&coordinate),
+        };
+        let mut core_bytes = Vec::new();
+        let mut frame_bytes = Vec::new();
+        ack.encode_into(&mut core_bytes);
+        SwimFrame::Core(ack).encode_into(&mut frame_bytes);
+        assert_eq!(frame_bytes, core_bytes, "TAG_ACK bytes identical");
+        assert_eq!(SwimFrame::decode(&frame_bytes), Ok(SwimFrame::Core(ack)));
+        // Trailing bytes on TAG_ACK remain rejected by `decode_coordinate`.
+        let mut ack_trailing = core_bytes.clone();
+        ack_trailing.push(0);
+        assert_eq!(
+            SwimMessage::decode(&ack_trailing),
+            Err(SwimWireError::MalformedCoordinate)
+        );
+        assert_eq!(
+            SwimFrame::decode(&ack_trailing),
+            Err(SwimFrameError::Wire(SwimWireError::MalformedCoordinate))
+        );
+        // Reuse buffer without reallocating when encoding Extend after a larger Core frame.
+        let cap_before = frame_bytes.capacity();
+        SwimFrame::Extend(ExtendMessage {
+            from: A,
+            nonce: 1,
+            witness: 2,
+            overloaded: false,
+        })
+        .encode_into(&mut frame_bytes);
+        assert_eq!(frame_bytes.capacity(), cap_before);
     }
 }

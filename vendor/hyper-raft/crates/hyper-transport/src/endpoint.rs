@@ -60,6 +60,7 @@ use crate::pool::{Pool, PoolStats, Share};
 use crate::progress::{Carry, Delivered, LEAST_PROGRESS, Moved, Progress};
 use crate::receive::Receive;
 use crate::restart::RestartKey;
+use crate::shed::{LoadShedder, ShedDecision};
 use crate::state::{StateAccount, StateStats};
 use crate::tally::{Table, Tally};
 use crate::timing::PeerTiming;
@@ -741,6 +742,8 @@ struct Core<C: Classes, B, D> {
     /// What the connections' own state is charged, learned from what the owner observes the
     /// endpoint's work holds (docs/transport.md §4x).
     state: StateAccount,
+    /// Opt-in overload shedder (inactive by default; never sheds `rank == 0`).
+    shedder: LoadShedder,
 }
 
 /// The attempts an endpoint refused (its places taken, or a bound it holds), each by its client's
@@ -1001,6 +1004,7 @@ impl<C: Classes, B: Budget<C::Class>, D: Directory<Role = C::Role>> Endpoint<C, 
                     ..Refused::default()
                 },
                 state: StateAccount::new(state_charge::<C>(&limits)),
+                shedder: LoadShedder::new(),
             },
             receive: Receive::new(limits.receive_chunks),
             scratch: Vec::new(),
@@ -1121,7 +1125,13 @@ impl<C: Classes, B: Budget<C::Class>, D: Directory<Role = C::Role>> Endpoint<C, 
     /// When [`Endpoint::handle_timeout`] is next due.
     pub fn poll_timeout(&mut self) -> Option<Instant> {
         self.read_touched();
-        let first = self.deadlines.first().map(|(due, _)| *due);
+        let first = [
+            self.deadlines.first().map(|(due, _)| *due),
+            self.core.shedder.expiry(),
+        ]
+        .into_iter()
+        .flatten()
+        .min();
         #[cfg(feature = "oracle")]
         self.check_deadlines(first);
         first
@@ -1130,6 +1140,7 @@ impl<C: Classes, B: Budget<C::Class>, D: Directory<Role = C::Role>> Endpoint<C, 
     /// Time has reached `now`: fire every timer due.
     pub fn handle_timeout(&mut self, now: Instant) {
         self.core.now = now;
+        self.core.shedder.expire(now);
         self.retry_reserving();
         self.read_touched();
         let mut due = std::mem::take(&mut self.due);
@@ -1383,10 +1394,10 @@ impl<C: Classes, B: Budget<C::Class>, D: Directory<Role = C::Role>> Endpoint<C, 
             .values()
             .filter_map(|exchange| exchange.carry.due())
             .min();
-        let visited = match (connections, exchanges) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (a, b) => a.or(b),
-        };
+        let visited = [connections, exchanges, self.core.shedder.expiry()]
+            .into_iter()
+            .flatten()
+            .min();
         if visited != first {
             self.core.mismatches = self.core.mismatches.saturating_add(1);
         }
@@ -1534,6 +1545,7 @@ impl<C: Classes, B: Budget<C::Class>, D: Directory<Role = C::Role>> Endpoint<C, 
     ) -> Result<ExchangeId, Refusal> {
         self.core.now = now;
         let class = C::class_of(kind, self.core.role).ok_or(Refusal::Kind)?;
+        self.core.check_shed(now, class)?;
         let key = self.core.connection_of(peer).ok_or(Refusal::NotConnected)?;
         let mut conn = self.take(key).ok_or(Refusal::NotConnected)?;
         // A period that hears nothing ends an exchange whose request is being sent, so a period
@@ -1756,8 +1768,43 @@ impl<C: Classes, B: Budget<C::Class>, D: Directory<Role = C::Role>> Endpoint<C, 
     }
 
     /// Queue `frame` of `kind` on `peer`'s lane `lane`, in order after the lane's earlier frames.
+    ///
+    /// Evaluates overload shedding against the endpoint's last observed `now` (updated by
+    /// [`Endpoint::handle_timeout`], [`Endpoint::handle_datagram`], [`Endpoint::send_frame_at`],
+    /// and other timestamped methods). Use [`Endpoint::send_frame_at`] when sending without a
+    /// preceding clock update.
     pub fn send_frame(
         &mut self,
+        peer: PeerId,
+        lane: crate::LaneId,
+        kind: C::Kind,
+        frame: &[u8],
+    ) -> Result<(), Refusal> {
+        let now = self.core.now;
+        self.send_frame_inner(now, peer, lane, kind, frame)
+    }
+
+    /// Queue `frame` of `kind` on `peer`'s lane `lane` at `now`, in order after the lane's earlier
+    /// frames.
+    ///
+    /// Advances the endpoint's clock if `now` is later and evaluates overload shedding against
+    /// `now` so an expired shed window clears immediately even with zero intervening peer traffic.
+    pub fn send_frame_at(
+        &mut self,
+        now: Instant,
+        peer: PeerId,
+        lane: crate::LaneId,
+        kind: C::Kind,
+        frame: &[u8],
+    ) -> Result<(), Refusal> {
+        let now = self.core.now.max(now);
+        self.core.now = now;
+        self.send_frame_inner(now, peer, lane, kind, frame)
+    }
+
+    fn send_frame_inner(
+        &mut self,
+        now: Instant,
         peer: PeerId,
         lane: crate::LaneId,
         kind: C::Kind,
@@ -1770,6 +1817,7 @@ impl<C: Classes, B: Budget<C::Class>, D: Directory<Role = C::Role>> Endpoint<C, 
         if length(frame.len()) > C::frame_bound(class) {
             return Err(Refusal::FrameBound);
         }
+        self.core.check_shed(now, class)?;
         let key = self.core.connection_of(peer).ok_or(Refusal::NotConnected)?;
         let mut conn = self.take(key).ok_or(Refusal::NotConnected)?;
         let queued = self.core.send_frame(
@@ -2279,6 +2327,39 @@ impl<C: Classes, B: Budget<C::Class>, D: Directory<Role = C::Role>> Endpoint<C, 
         }
         self.core.pool.resize(u64::from(streams));
         Ok(())
+    }
+
+    /// Installs or replaces the endpoint's opt-in [`LoadShedder`].
+    ///
+    /// By default an endpoint starts with an inactive shedder (`shed_until: None`). Highest-urgency
+    /// traffic (`C::rank(class) == 0`) is always exempt.
+    pub fn set_load_shedder(&mut self, shedder: LoadShedder) {
+        self.core.shedder = shedder;
+    }
+
+    /// Arms or extends overload shedding for `duration` starting at `now`.
+    ///
+    /// While `now < shed_until`, non-critical (`C::rank(class) > 0`) work is refused with
+    /// [`Refusal::Busy`], while highest-urgency (`rank == 0`) work always passes. Once `now`
+    /// reaches `shed_until`, shedding auto-clears even with zero traffic.
+    pub fn shed_for(&mut self, now: Instant, duration: Duration) {
+        self.core.now = now;
+        self.core.shedder.shed_for(now, duration);
+    }
+
+    /// Whether overload shedding is currently active at `now`.
+    pub fn shed_active(&self, now: Instant) -> bool {
+        self.core.shedder.active(now)
+    }
+
+    /// Clears any active overload shed window immediately.
+    pub fn clear_shed(&mut self) {
+        self.core.shedder.clear();
+    }
+
+    /// Snapshot of the endpoint's [`LoadShedder`] state and counters.
+    pub fn load_shedder(&self) -> LoadShedder {
+        self.core.shedder
     }
 
     /// The budget, for the owner's accounting.
@@ -3321,6 +3402,7 @@ impl<C: Classes, B: Budget<C::Class>, D: Directory<Role = C::Role>> Core<C, B, D
         prefix: Prefix,
     ) -> Result<(), Refusal> {
         let exchange = self.exchanges.get_mut(id).ok_or(Refusal::UnknownExchange)?;
+        let inbound = !exchange.opened;
         let (class, waits) = if exchange.opened {
             if prefix.kind != 0 {
                 return Err(Refusal::Corrupt);
@@ -3337,6 +3419,7 @@ impl<C: Classes, B: Budget<C::Class>, D: Directory<Role = C::Role>> Core<C, B, D
         if prefix.head > self.limits.max_head || prefix.length() > C::frame_bound(class) {
             return Err(Refusal::FrameBound);
         }
+        self.check_inbound_shed(now, id, class, inbound)?;
         let head = if prefix.head == 0 {
             Reservation::default()
         } else {
@@ -5089,7 +5172,8 @@ impl<C: Classes, B: Budget<C::Class>, D: Directory<Role = C::Role>> Core<C, B, D
         let role = conn.peer.map(|(_, role)| role).ok_or(Refusal::Identity)?;
         let class = C::kind_of(prefix.kind).and_then(|kind| C::class_of(kind, role));
         let fits = class.filter(|class| prefix.length() <= C::frame_bound(*class));
-        let frame = fits.and_then(|class| {
+        let admitted = fits.filter(|class| self.lane_admits(*class));
+        let frame = admitted.and_then(|class| {
             self.budget
                 .reserve(prefix.length(), Lane::Class(class))
                 .ok()
@@ -5215,6 +5299,38 @@ impl<C: Classes, B: Budget<C::Class>, D: Directory<Role = C::Role>> Core<C, B, D
         lane.state = Reading::Prefix;
         self.stats.frames_dropped = self.stats.frames_dropped.saturating_add(1);
         Ok(true)
+    }
+
+    /// Checks whether an operation of `class` is shed at `now`, returning [`Refusal::Busy`].
+    fn check_shed(&mut self, now: Instant, class: C::Class) -> Result<(), Refusal> {
+        if self.shedder.decide::<C>(class, now) == ShedDecision::Shed {
+            return Err(Refusal::Busy);
+        }
+        Ok(())
+    }
+
+    /// Checks an inbound request against [`Core::shedder`]. Shed exchanges are marked ended before
+    /// returning [`Refusal::Busy`] so their slot and the server's event queue are never congested
+    /// while the peer still receives [`Refusal::Busy`] on the wire.
+    fn check_inbound_shed(
+        &mut self,
+        now: Instant,
+        id: u64,
+        class: C::Class,
+        inbound: bool,
+    ) -> Result<(), Refusal> {
+        if !inbound || self.shedder.decide::<C>(class, now) == ShedDecision::Admit {
+            return Ok(());
+        }
+        if let Some(exchange) = self.exchanges.get_mut(id) {
+            exchange.ended = true;
+        }
+        Err(Refusal::Busy)
+    }
+
+    /// Whether a non-lossless inbound lane frame of `class` is admitted under [`Core::shedder`].
+    fn lane_admits(&mut self, class: C::Class) -> bool {
+        C::lossless(class) || self.shedder.decide::<C>(class, self.now) == ShedDecision::Admit
     }
 }
 

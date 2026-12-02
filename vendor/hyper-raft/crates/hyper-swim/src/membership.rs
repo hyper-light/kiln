@@ -214,14 +214,15 @@ impl Membership {
         self.capacity.get()
     }
 
-    /// Refutes a suspicion or death about the local node: if the `update` is not `Alive` and reaches the
-    /// local incarnation, raise the incarnation past it and re-assert alive. An alive update about
-    /// ourselves, or a stale one below our incarnation, changes nothing.
-    fn refute(&mut self, update: MemberState) -> Option<Change> {
-        if update.liveness == Liveness::Alive || update.incarnation < self.local_incarnation {
+    /// Advances the local node's incarnation strictly past `observed` (zombie rejoin jump),
+    /// re-asserting `Alive` in the view and updating its digest. Returns `None` if the local
+    /// incarnation is already strictly past `observed` (or saturated at `u64::MAX`).
+    pub fn advance_incarnation_past(&mut self, observed: u64) -> Option<Change> {
+        let next = observed.saturating_add(1);
+        if next <= self.local_incarnation {
             return None;
         }
-        self.local_incarnation = update.incarnation.saturating_add(1);
+        self.local_incarnation = next;
         self.hold(
             self.local,
             MemberState {
@@ -232,6 +233,22 @@ impl Membership {
         Some(Change::Refuted {
             incarnation: self.local_incarnation,
         })
+    }
+
+    /// Refutes a suspicion or death about the local node, or advances past a higher-incarnation
+    /// `Alive` belief observed after a restart (zombie rejoin): if `update` is `Suspect`/`Dead`
+    /// at or above the local incarnation, or `Alive` strictly above it, raise the incarnation past
+    /// `update.incarnation` and re-assert `Alive`. An `Alive` update at or below our incarnation,
+    /// or a stale suspicion/death below our incarnation, changes nothing.
+    fn refute(&mut self, update: MemberState) -> Option<Change> {
+        let should_advance = match update.liveness {
+            Liveness::Alive => update.incarnation > self.local_incarnation,
+            Liveness::Suspect | Liveness::Dead => update.incarnation >= self.local_incarnation,
+        };
+        if !should_advance {
+            return None;
+        }
+        self.advance_incarnation_past(update.incarnation)
     }
 
     /// The members currently believed alive (the local node included), in id order — the neighbourhood
@@ -498,5 +515,94 @@ mod tests {
         assert_eq!(view.state(HostId(3)), None);
         assert!(view.dead().next().is_none());
         assert!(view.apply(HostId(4), state(Liveness::Alive, 0)).is_ok());
+    }
+
+    /// Regression test: same-incarnation `Alive` is strictly rejected against `Suspect` and `Dead`
+    /// (preserving SWIM's `Alive < Suspect < Dead` lattice and view digest), while a strictly
+    /// higher incarnation `Alive` refutation is adopted and clears the suspicion/death.
+    #[test]
+    fn same_incarnation_alive_is_rejected_while_higher_incarnation_refutes() {
+        let mut view = view();
+        view.apply(PEER, state(Liveness::Alive, 7)).unwrap();
+        view.apply(PEER, state(Liveness::Suspect, 7)).unwrap();
+        let suspect_digest = view.digest();
+        assert_eq!(
+            view.apply(PEER, state(Liveness::Alive, 7)),
+            Ok(None),
+            "same-incarnation Alive must not clear Suspect"
+        );
+        assert_eq!(view.state(PEER), Some(state(Liveness::Suspect, 7)));
+        assert_eq!(view.digest(), suspect_digest);
+
+        view.apply(PEER, state(Liveness::Dead, 7)).unwrap();
+        let dead_digest = view.digest();
+        assert_eq!(
+            view.apply(PEER, state(Liveness::Alive, 7)),
+            Ok(None),
+            "same-incarnation Alive must not clear Dead"
+        );
+        assert_eq!(view.state(PEER), Some(state(Liveness::Dead, 7)));
+        assert_eq!(view.digest(), dead_digest);
+
+        assert_eq!(
+            view.apply(PEER, state(Liveness::Alive, 8)),
+            Ok(Some(Change::Adopted {
+                member: PEER,
+                state: state(Liveness::Alive, 8),
+            })),
+            "higher-incarnation Alive refutes Dead"
+        );
+        assert_eq!(view.state(PEER), Some(state(Liveness::Alive, 8)));
+        assert_eq!(view.digest(), recomputed(&view));
+    }
+
+    /// Zombie rejoin: a restarted node starting at incarnation 0 advances its self-incarnation
+    /// cleanly past any observed `Dead(inc)` or higher-incarnation `Alive(inc)` belief, and via
+    /// explicit `advance_incarnation_past`, without looping on `Alive(local)` or `u64::MAX`.
+    #[test]
+    fn zombie_rejoin_advances_self_incarnation_past_observed_dead_and_stale_alive() {
+        let mut view = view();
+        assert_eq!(view.local_incarnation(), 0);
+        // Same-incarnation Alive about self is a no-op.
+        assert_eq!(view.apply(LOCAL, state(Liveness::Alive, 0)), Ok(None));
+        assert_eq!(view.local_incarnation(), 0);
+
+        // Observing Dead(12) about self jumps directly to incarnation 13.
+        assert_eq!(
+            view.apply(LOCAL, state(Liveness::Dead, 12)),
+            Ok(Some(Change::Refuted { incarnation: 13 }))
+        );
+        assert_eq!(view.local_incarnation(), 13);
+        assert_eq!(view.state(LOCAL), Some(state(Liveness::Alive, 13)));
+        assert_eq!(view.digest(), recomputed(&view));
+
+        // Observing a strictly higher Alive(20) about self (pre-crash state held by a peer) jumps
+        // past it to 21 so peers holding Suspect/Dead(20) also accept the revival.
+        assert_eq!(
+            view.apply(LOCAL, state(Liveness::Alive, 20)),
+            Ok(Some(Change::Refuted { incarnation: 21 }))
+        );
+        assert_eq!(view.local_incarnation(), 21);
+        assert_eq!(view.apply(LOCAL, state(Liveness::Alive, 21)), Ok(None));
+        assert_eq!(view.apply(LOCAL, state(Liveness::Dead, 20)), Ok(None));
+
+        // Explicit rejoin helper advances cleanly past an observed incarnation and is idempotent.
+        assert_eq!(
+            view.advance_incarnation_past(30),
+            Some(Change::Refuted { incarnation: 31 })
+        );
+        assert_eq!(view.advance_incarnation_past(30), None);
+        assert_eq!(view.local_incarnation(), 31);
+        assert_eq!(view.digest(), recomputed(&view));
+
+        // Saturation at u64::MAX does not loop.
+        assert_eq!(
+            view.advance_incarnation_past(u64::MAX),
+            Some(Change::Refuted {
+                incarnation: u64::MAX
+            })
+        );
+        assert_eq!(view.advance_incarnation_past(u64::MAX), None);
+        assert_eq!(view.apply(LOCAL, state(Liveness::Dead, u64::MAX)), Ok(None));
     }
 }

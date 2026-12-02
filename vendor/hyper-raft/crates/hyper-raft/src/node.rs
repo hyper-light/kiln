@@ -628,6 +628,14 @@ impl<S: Storage> RawNode<S> {
     pub fn set_inflight_bytes(&mut self, member: u64, bytes: u64) -> bool {
         self.raft.set_inflight_bytes(member, bytes)
     }
+    /// Marks or clears `member` as a non-electable witness voter ([`Raft::set_witness`]).
+    pub fn set_witness(&mut self, member: NodeId, witness: bool) -> Result<()> {
+        self.operate(|raft| raft.set_witness(member, witness))
+    }
+    /// Whether `member` is marked as a non-electable witness voter ([`Raft::is_witness`]).
+    pub fn is_witness(&self, member: NodeId) -> bool {
+        self.raft.is_witness(member)
+    }
     /// Where catching up the learner `member` stands, for its owner to
     /// promote it once ready ([`Raft::catch_up`], `crate::CatchUp`).
     pub fn catch_up(&mut self, member: NodeId) -> Result<crate::CatchUp> {
@@ -748,7 +756,10 @@ impl<S: Storage> RawNode<S> {
     /// when applied is refused here.
     pub fn propose_conf_change(&mut self, context: Vec<u8>, change: &ConfChangeV2) -> Result<()> {
         // What could not be read when it is applied is not proposed.
-        Plan::of(change)?;
+        let plan = Plan::of(change)?;
+        if self.raft.forbids_conf_change(&plan) {
+            return Err(Error::Settings("a shrink to an even quorum is forbidden"));
+        }
         // The empty change, leaving the joint configuration, is written as no data, as the
         // leader writes its own leave: one change, one encoding.
         let data = if *change == ConfChangeV2::default() {

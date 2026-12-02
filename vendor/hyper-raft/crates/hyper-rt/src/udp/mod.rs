@@ -306,7 +306,7 @@ impl UdpSocket {
     /// datagram: the path's MTU as the kernel holds it (the route's, or less where an ICMP "packet
     /// too big" taught it less) less the IP and UDP headers. It is RFC 8899's MAX_PLPMTU for the
     /// path (§5.1.2, "the largest size of PLPMTU", bounded by the local interface), so a search
-    /// for the path's MTU need not probe past it. `None` where the platform does not say (macOS),
+    /// for the path's MTU need not probe past it. `None` where the platform does not say,
     /// the socket has no peer, or on the simulation fabric.
     pub fn path_payload(&self) -> Result<Option<u16>, RtError> {
         match &self.inner {
@@ -323,10 +323,18 @@ impl UdpSocket {
     /// to one, a listener. `None` where the platform does not say, or on the simulation fabric.
     pub fn path_payload_to(&self, remote: SocketAddr) -> Result<Option<u16>, RtError> {
         match &self.inner {
-            Inner::Real { .. } => {
+            Inner::Real { socket } => {
                 let asked = netsys::dgram_socket(Family::of(remote))?;
                 netsys::connect(&asked, remote)?;
-                netsys::path_payload(&asked)
+                let path = netsys::path_payload(&asked)?;
+                #[cfg(target_os = "macos")]
+                let path = Some(
+                    path.unwrap_or(u16::MAX)
+                        .min(netsys::source_payload_room(socket)?),
+                );
+                #[cfg(not(target_os = "macos"))]
+                let _ = socket;
+                Ok(path)
             }
             Inner::Sim { .. } => Ok(None),
             Inner::Moved => Err(moved()),
