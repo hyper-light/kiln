@@ -413,6 +413,9 @@ pub struct Owner {
     /// The names people see of the machines kiln knows by their machine ids (the hub's), for what
     /// its activity says of them.
     labels: crate::hub::Labels,
+    /// Per-repo open/quarantine errors (fail-closed for 1-voter server groups quarantined on open
+    /// so healthy repos in `sync.log` keep serving while corrupt groups never reset term = 0).
+    repo_errors: HashMap<String, String>,
 }
 
 impl Owner {
@@ -424,7 +427,7 @@ impl Owner {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
             Err(e) => return Err(e.into()),
         };
-        let log = disk::open(&dir.join("sync.log"))?;
+        let (log, qr) = disk::open(&dir.join("sync.log"))?;
         let loaded = Activity::load(dir, repos.iter().map(|r| r.id.as_str()));
         let away = loaded.away();
         let recorded = loaded.recorded();
@@ -462,10 +465,26 @@ impl Owner {
             stats: HashMap::new(),
             started: now_ms(),
             labels,
+            repo_errors: HashMap::new(),
         };
         for repo in repos {
-            if let Err(e) = owner.open_group(&repo) {
+            if let Some(q) = qr.quarantined.iter().find(|q| q.group == u128::from(repo.group)) {
+                let reason = format!(
+                    "sync group {} quarantined fail-closed (frame {}, index {}): corrupt entry checksum",
+                    repo.group, q.frame_sequence, q.index
+                );
+                tracing::error!(
+                    repo = %repo.name,
+                    repo_id = %repo.id,
+                    group = repo.group,
+                    frame_sequence = q.frame_sequence,
+                    index = q.index,
+                    "skipping quarantined synced repo fail-closed while healthy repos continue serving"
+                );
+                owner.repo_errors.insert(repo.id.clone(), reason);
+            } else if let Err(e) = owner.open_group(&repo) {
                 tracing::warn!(repo = %repo.name, error = %format!("{e:#}"), "a synced repo's group did not open");
+                owner.repo_errors.insert(repo.id.clone(), format!("{e:#}"));
             }
             owner.repos.push(repo);
         }
@@ -1068,6 +1087,7 @@ impl Owner {
                 let r = self.repos.remove(at);
                 self.save()?;
                 self.groups.remove(&r.id);
+                self.repo_errors.remove(&r.id);
                 disk::remove(&self.log, u128::from(r.group))?;
                 let _ = std::fs::remove_file(self.dir.join(format!("{}.tree.json", r.id)));
                 self.statuses.retain(|(id, _), _| *id != r.id);
@@ -1175,7 +1195,7 @@ impl Owner {
                     conflicts,
                     copies,
                     error: match g {
-                        None => Some("its group did not open".to_owned()),
+                        None => self.repo_errors.get(&r.id).cloned().or_else(|| Some("its group did not open".to_owned())),
                         Some(g) => g.error.clone(),
                     },
                     transient: r.transient.clone(),
@@ -1458,5 +1478,127 @@ mod tests {
         assert!(add_copy(&mut r, "mac", "src/kiln").is_err(), "relative");
         assert!(add_copy(&mut r, "", "/x").is_err());
         assert_eq!(r.next_member, 4);
+    }
+
+    #[test]
+    fn k3_sync_server_open_quarantining_isolates_corrupt_repo_fail_closed() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let sync_dir = dir.path().join("sync");
+        let contents = Contents::empty(Arc::new(kiln_seams::blobs::SimBlobs::default()));
+        let hash = futures::executor::block_on(contents.put_bytes(b"payload".to_vec()))?;
+
+        let (good_id, bad_id, bad_group) = {
+            let (out_tx, _out_rx) = crate::memory::queue::unbounded(&crate::memory::owners::CHANNELS);
+            let view = Arc::new(Mutex::new(View::default()));
+            let activity = Arc::new(Mutex::new(Activity::default()));
+            let (tx, _rx) = std::sync::mpsc::channel();
+            let mut owner = Owner::open(&sync_dir, contents.clone(), out_tx, view, activity, tx, "key".into(), crate::hub::Labels::default())?;
+
+            let make_repo = |owner: &mut Owner, name: &str| -> anyhow::Result<String> {
+                let (reply, ans) = futures::channel::oneshot::channel();
+                owner.input(Input::Ask {
+                    ask: Ask::Create {
+                        name: name.into(),
+                        copies: vec![("mac".into(), format!("/src/{name}"))],
+                        exclude: Vec::new(),
+                        mode: super::super::Mode::Files,
+                        transient: None,
+                    },
+                    reply,
+                });
+                futures::executor::block_on(ans)?.map_err(anyhow::Error::msg)
+            };
+            let good_id = make_repo(&mut owner, "repo-good")?;
+            let bad_id = make_repo(&mut owner, "repo-bad")?;
+
+            // Drive both 1-voter leader groups to elect and commit one step each.
+            let step = |path: &str| Step {
+                by: String::new(),
+                member: 2,
+                seq: 1,
+                at: now_ms(),
+                changes: vec![Change { path: path.into(), to: Some(Version::File { hash: hash.clone(), exec: false }), base: None, bundle: None }],
+            };
+            let start = Instant::now();
+            while start.elapsed() < Duration::from_secs(10) {
+                owner.drive();
+                let both_lead = owner.groups.get(&good_id).is_some_and(|g| g.r.is_leader())
+                    && owner.groups.get(&bad_id).is_some_and(|g| g.r.is_leader());
+                if both_lead {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            owner.input(Input::From { machine: "mac".into(), msg: Msg::Steps { repo: good_id.clone(), steps: vec![step("good.txt")] }, raft: Vec::new() });
+            owner.input(Input::From { machine: "mac".into(), msg: Msg::Steps { repo: bad_id.clone(), steps: vec![step("bad.txt")] }, raft: Vec::new() });
+            let start = Instant::now();
+            while start.elapsed() < Duration::from_secs(10) {
+                owner.drive();
+                let committed = owner.groups.get(&good_id).is_some_and(|g| g.r.machine().tree.files.contains_key("good.txt") && g.r.in_flight() == 0)
+                    && owner.groups.get(&bad_id).is_some_and(|g| g.r.machine().tree.files.contains_key("bad.txt") && g.r.in_flight() == 0);
+                if committed {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            let bad_group = owner.repos.iter().find(|r| r.id == bad_id).map(|r| r.group).ok_or_else(|| anyhow::anyhow!("missing bad repo"))?;
+            (good_id, bad_id, bad_group)
+        };
+
+        // Corrupt ONLY `repo-bad`'s inner entry CRC inside `sync.log` (outer frame CRC valid).
+        disk::corrupt_group_inner_crc(&sync_dir.join("sync.log"), u128::from(bad_group))?;
+
+        // Reopen server `Owner`: `repo-bad` MUST fail closed and surface in `make_view()` while
+        // `repo-good` keeps serving commits cleanly!
+        let (out_tx, _out_rx) = crate::memory::queue::unbounded(&crate::memory::owners::CHANNELS);
+        let view = Arc::new(Mutex::new(View::default()));
+        let activity = Arc::new(Mutex::new(Activity::default()));
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let mut owner = Owner::open(&sync_dir, contents, out_tx, view, activity, tx, "key".into(), crate::hub::Labels::default())?;
+
+        assert!(owner.groups.contains_key(&good_id), "healthy sibling repo must open cleanly");
+        assert!(!owner.groups.contains_key(&bad_id), "quarantined 1-voter server repo must NEVER reset/reopen");
+        assert!(owner.repo_errors.contains_key(&bad_id), "quarantined repo reason must be recorded");
+        assert!(!owner.repo_errors.contains_key(&good_id), "healthy repo must have no error");
+
+        let v = owner.make_view();
+        let bad_view = v.repos.iter().find(|r| r.id == bad_id).ok_or_else(|| anyhow::anyhow!("missing bad repo view"))?;
+        assert!(bad_view.error.as_deref().is_some_and(|e| e.contains("quarantined")), "make_view must surface quarantine error: {:?}", bad_view.error);
+        let good_view = v.repos.iter().find(|r| r.id == good_id).ok_or_else(|| anyhow::anyhow!("missing good repo view"))?;
+        assert!(good_view.error.is_none(), "healthy repo must have no error in view: {:?}", good_view.error);
+
+        // Healthy repo continues electing and serving new commits.
+        let step2 = Step {
+            by: String::new(),
+            member: 2,
+            seq: 2,
+            at: now_ms(),
+            changes: vec![Change { path: "good2.txt".into(), to: Some(Version::File { hash, exec: false }), base: None, bundle: None }],
+        };
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(10) {
+            owner.drive();
+            if owner.groups.get(&good_id).is_some_and(|g| g.r.is_leader()) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        owner.input(Input::From { machine: "mac".into(), msg: Msg::Steps { repo: good_id.clone(), steps: vec![step2] }, raft: Vec::new() });
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(10) {
+            owner.drive();
+            if owner.groups.get(&good_id).is_some_and(|g| g.r.machine().tree.files.contains_key("good2.txt")) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(owner.groups.get(&good_id).is_some_and(|g| g.r.machine().tree.files.contains_key("good2.txt")));
+
+        // `Ask::Delete` cleans up `repo_errors`.
+        let (reply, ans) = futures::channel::oneshot::channel();
+        owner.input(Input::Ask { ask: Ask::Delete { repo: bad_id.clone() }, reply });
+        futures::executor::block_on(ans)?.map_err(anyhow::Error::msg)?;
+        assert!(!owner.repo_errors.contains_key(&bad_id), "Ask::Delete must remove repo_errors entry");
+        Ok(())
     }
 }

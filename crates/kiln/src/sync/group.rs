@@ -289,6 +289,12 @@ impl StateMachine for Index {
         self.save()
     }
 
+    fn install_configuration(&mut self, at: Point, configuration: &ConfState) -> Result<(), Fatal> {
+        self.applied = at;
+        self.configuration = configuration.clone();
+        self.save()
+    }
+
     fn persist(&mut self) -> Result<(), Fatal> {
         self.save()
     }
@@ -628,6 +634,15 @@ impl StateMachine for Feed {
         self.save().map_err(|_| Fatal("the copy's state could not be saved"))
     }
 
+    fn install_configuration(&mut self, at: Point, configuration: &ConfState) -> Result<(), Fatal> {
+        self.queue.clear();
+        self.applied = at;
+        self.configuration = configuration.clone();
+        self.reached = at;
+        self.reached_conf = configuration.clone();
+        self.save().map_err(|_| Fatal("the copy's configuration could not be saved"))
+    }
+
     fn persist(&mut self) -> Result<(), Fatal> {
         self.save().map_err(|_| Fatal("the copy's state could not be saved"))
     }
@@ -891,5 +906,66 @@ mod tests {
         assert_eq!(found.get("src/x.conflict-mac.local-20261017-151200.rs").map(String::as_str), Some("src/x.rs"));
         assert_eq!(found.get("notes.conflict-b-19700101-000002").map(String::as_str), Some("notes"));
         assert_eq!(found.len(), 2);
+    }
+
+    #[test]
+    fn k3_sync_index_and_feed_install_configuration_persist_without_mutating_tree() -> anyhow::Result<()> {
+        // Shared sync::group::settings() remains untouched (forbid_even_quorum_shrink == false).
+        let s = settings(SERVER, 4)?;
+        assert!(!s.core.forbid_even_quorum_shrink, "shared sync::group::settings() must stay untouched");
+
+        let dir = tempfile::tempdir()?;
+        let index_file = dir.path().join("index.json");
+        let mut idx = Index::open(Some(index_file.clone()))?;
+        let ver = crate::sync::Version::File { hash: "cd".repeat(32), exec: false };
+        idx.tree.files.insert("keep.txt".into(), ver.clone());
+        let expected_tree = idx.tree.clone();
+        let conf = ConfState { voters: vec![1, 2, 3], learners: vec![4], ..ConfState::default() };
+        let at = Point { index: 19, term: 4 };
+        idx.install_configuration(at, &conf).map_err(|e| anyhow::anyhow!("{e:?}"))?;
+        assert_eq!(idx.tree, expected_tree, "Index::install_configuration must not mutate tree");
+        let reopened_idx = Index::open(Some(index_file))?;
+        assert_eq!(reopened_idx.durable(), at);
+        assert_eq!(reopened_idx.configuration(), &conf);
+        assert_eq!(reopened_idx.tree, expected_tree);
+
+        let folder = dir.path().join("copy");
+        std::fs::create_dir_all(&folder)?;
+        let copy_file = dir.path().join("copy.json");
+        let mut feed = Feed::open(
+            &folder,
+            "m",
+            2,
+            CopyLimits::default(),
+            copy_file.clone(),
+        )?;
+        feed.copy.state.tree.files.insert("local.txt".into(), ver.clone());
+        let mut install_tree = Tree::default();
+        install_tree.files.insert("staged.txt".into(), ver);
+        feed.install = Some(install_tree.clone());
+        feed.queue.push_back(Fed::Mark(Point { index: 5, term: 1 }));
+        let before_tree = feed.copy.state.tree.clone();
+
+        feed.install_configuration(at, &conf).map_err(|e| anyhow::anyhow!("{e:?}"))?;
+        assert!(feed.queue.is_empty(), "Feed::install_configuration must clear pending queue");
+        assert_eq!(feed.applied, at);
+        assert_eq!(feed.reached, at);
+        assert_eq!(feed.durable(), at);
+        assert_eq!(feed.configuration(), &conf);
+        assert_eq!(feed.durable_conf, conf);
+        assert_eq!(feed.copy.state.tree, before_tree, "Feed::install_configuration must not mutate copy.state.tree");
+        assert_eq!(feed.install, Some(install_tree), "Feed::install_configuration must not mutate feed.install");
+
+        let reopened_feed = Feed::open(
+            &folder,
+            "m",
+            2,
+            CopyLimits::default(),
+            copy_file,
+        )?;
+        assert_eq!(reopened_feed.durable(), at);
+        assert_eq!(reopened_feed.configuration(), &conf);
+        assert_eq!(reopened_feed.copy.state.tree, before_tree);
+        Ok(())
     }
 }

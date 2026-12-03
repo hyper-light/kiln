@@ -55,6 +55,8 @@ const DISK_EVERY: Duration = Duration::from_secs(1);
 pub(crate) const DISK_MARGIN: u64 = 16 << 20;
 /// A replica that stopped is opened again after a second, then twice as long each time it stops
 /// again, up to this; once it has run this long, from a second again.
+/// Wait before reopening a stopped replica: base and ceiling for decorrelated jitter backoff.
+const REOPEN_BASE: Duration = Duration::from_secs(1);
 const REOPEN_MAX: Duration = Duration::from_secs(60);
 const MAINTAIN_EVERY: Duration = Duration::from_secs(60);
 /// How often the view the API shows is made again, at the most.
@@ -932,8 +934,10 @@ struct Owner {
     maintain: Option<Maintenance>,
     /// When the replica was last tried, while it is not open.
     tried: Option<Instant>,
-    /// Stops of the replica since it last ran well, and since when it runs.
+    /// Stops of the replica since it last ran well, the current decorrelated-jitter reopen delay,
+    /// and since when it runs.
     stops: u32,
+    reopen_delay: Duration,
     opened_at: Option<Instant>,
     /// When the disk was last looked at, what was free, and whether too little.
     disk_seen: Option<Instant>,
@@ -1016,6 +1020,7 @@ impl Owner {
             maintain: None,
             tried: None,
             stops: 0,
+            reopen_delay: STATUS_EVERY,
             opened_at: None,
             disk_seen: None,
             disk_free: None,
@@ -1092,8 +1097,36 @@ impl Owner {
                 }
             }
         }
+        let is_server = self.is_server();
+        let obs_log = self.dir.join("obs.log");
         let opened = (|| -> Result<Rep, String> {
-            let (log, store) = group::open_log(&self.dir.join("obs.log"))?;
+            let (log, store) = if is_server {
+                let (log, store, recovery) = group::open_log_with_recovery(&obs_log)?;
+                if !recovery.damaged.is_empty() || !recovery.restored.is_empty() {
+                    tracing::warn!(
+                        path = %obs_log.display(),
+                        frames = recovery.frames,
+                        damaged = ?recovery.damaged,
+                        restored = ?recovery.restored,
+                        "observe server log opened with recovery findings"
+                    );
+                }
+                (log, store)
+            } else {
+                let (log, store, qr) = group::open_log_quarantining(&obs_log)?;
+                if qr.transient_reads > 0 || !qr.quarantined.is_empty() || !qr.recovery.damaged.is_empty() || !qr.recovery.restored.is_empty() {
+                    tracing::warn!(
+                        path = %obs_log.display(),
+                        frames = qr.recovery.frames,
+                        transient_reads = qr.transient_reads,
+                        quarantined = ?qr.quarantined,
+                        damaged = ?qr.recovery.damaged,
+                        restored = ?qr.recovery.restored,
+                        "observe learner log opened with quarantine recovery"
+                    );
+                }
+                (log, store)
+            };
             let machine = Machine::open(&self.dir.join("store"), Keyed::new(), &group::founding(&[SERVER])).map_err(|e| format!("the store: {e}"))?;
             let depth = store.depth();
             let settings = group::settings(id, depth).map_err(|e| format!("the group's settings: {e:?}"))?;
@@ -1127,12 +1160,16 @@ impl Owner {
                 }
                 *lock(&self.store) = Some(rep.r.machine().shared());
                 self.opened_at = Some(Instant::now());
+                if self.stops == 0 {
+                    self.reopen_delay = STATUS_EVERY;
+                }
                 self.maintain = Some(Maintenance::start(rep.r.machine().shared(), self.dir.clone()));
                 self.rep = Some(rep);
                 self.error = None;
             }
             Err(e) => {
-                tracing::warn!(error = %e, "observe's group did not open");
+                self.advance_reopen_backoff();
+                tracing::warn!(error = %e, again_in = ?self.reopen_delay, "observe's group did not open");
                 self.error = Some(e);
             }
         }
@@ -1767,8 +1804,8 @@ impl Owner {
             let why = format!("{e:?}: {}", rep.r.machine().fault.clone().unwrap_or_default());
             // Opened again later, not at once: a fault that comes back (a full disk) would
             // otherwise have the log replayed and fail again, over and over.
-            self.stops = self.stops.saturating_add(1);
-            tracing::warn!(error = %why, again_in = ?self.reopen_after(), "observe's replica stopped; it opens again");
+            self.advance_reopen_backoff();
+            tracing::warn!(error = %why, again_in = ?self.reopen_delay, "observe's replica stopped; it opens again");
             self.error = Some(why);
             self.rep = None;
             self.replayed.store(false, Ordering::Release);
@@ -1841,14 +1878,18 @@ impl Owner {
         }
     }
 
-    /// How long after its last try a replica that is not open is tried again: a second after it
-    /// stopped once, doubling each stop since it last ran well, up to [`REOPEN_MAX`]; a replica
-    /// that never opened (another process holds its folder), every [`STATUS_EVERY`].
-    fn reopen_after(&self) -> Duration {
-        if self.stops == 0 {
-            return STATUS_EVERY;
-        }
-        Duration::from_secs(1u64 << self.stops.saturating_sub(1).min(6)).min(REOPEN_MAX)
+    /// Advances [`Self::reopen_delay`] once per stop or open failure using stateful decorrelated
+    /// jitter over `[REOPEN_BASE, REOPEN_MAX]`. Polling in [`Self::periodic`] compares against
+    /// `self.reopen_delay` read-only so backoff never mutates while waiting.
+    fn advance_reopen_backoff(&mut self) {
+        self.stops = self.stops.saturating_add(1);
+        let prev = if self.stops == 1 { REOPEN_BASE } else { self.reopen_delay };
+        self.reopen_delay = hyper_timing::backoff::decorrelated_jitter(
+            REOPEN_BASE,
+            prev,
+            REOPEN_MAX,
+            rand::random(),
+        );
     }
 
     /// Looks at the room left on observe's disk: too little for the next cut (the log's
@@ -1901,10 +1942,11 @@ impl Owner {
         // A replica that has run well a while: its next stop is retried quickly again.
         if self.rep.is_some() && self.opened_at.is_some_and(|t| t.elapsed() >= REOPEN_MAX) {
             self.stops = 0;
+            self.reopen_delay = STATUS_EVERY;
         }
         // A replica that did not open (its folder held by another process of this machine, or a
         // fault) is tried again.
-        if self.rep.is_none() && self.tried.is_none_or(|t| t.elapsed() >= self.reopen_after()) {
+        if self.rep.is_none() && self.tried.is_none_or(|t| t.elapsed() >= self.reopen_delay) {
             match (&self.role, &self.me) {
                 (Role::Server { .. }, _) => self.open(SERVER),
                 (Role::Runner { .. }, Some(me)) => {
@@ -2330,5 +2372,81 @@ mod tests {
         assert!(!reserve(&t, &l, 1, MAX));
         l.store(MAX * 3, Ordering::Release);
         assert!(reserve(&t, &l, 1, MAX));
+    }
+
+    #[test]
+    fn k3_reopen_backoff_decorrelated_jitter_read_only_polling_and_reset() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (out_tx, _out_rx) = crate::memory::queue::unbounded(&crate::memory::owners::CHANNELS);
+        let (in_tx, _in_rx) = std::sync::mpsc::channel();
+        let store = Arc::new(Mutex::new(None));
+        let replayed = Arc::new(AtomicBool::new(false));
+        let view = Arc::new(Mutex::new(View::default()));
+        let admission = Arc::new(Admission::default());
+        let feed = Feed::new();
+        let settings = Settings {
+            dir: dir.path().to_path_buf(),
+            role: Role::Runner {
+                me: "test-runner".into(),
+                http: Arc::new(Client::public()?),
+                server: "http://127.0.0.1:1".into(),
+            },
+            metrics_retention: Duration::from_secs(3600),
+            logs_retention: Duration::from_secs(3600),
+            spans_retention: Duration::from_secs(3600),
+            max_series: 0,
+        };
+        let mut owner = Owner::new(
+            settings,
+            store,
+            replayed,
+            view,
+            out_tx,
+            in_tx,
+            admission,
+            feed,
+            None,
+            Arc::new(crate::rt::Changed::new()),
+        );
+        assert_eq!(owner.reopen_delay, STATUS_EVERY, "initial delay starts at STATUS_EVERY");
+        assert_eq!(owner.stops, 0);
+
+        // Advance once per failure: stays strictly inside [REOPEN_BASE, REOPEN_MAX].
+        for i in 1..=25u32 {
+            owner.advance_reopen_backoff();
+            assert_eq!(owner.stops, i);
+            assert!(
+                owner.reopen_delay >= REOPEN_BASE && owner.reopen_delay <= REOPEN_MAX,
+                "decorrelated jitter delay {:?} out of [{:?}, {:?}]",
+                owner.reopen_delay,
+                REOPEN_BASE,
+                REOPEN_MAX
+            );
+        }
+
+        // Polling `periodic()` while waiting (`tried.elapsed() < reopen_delay`) must be strictly
+        // read-only and NEVER mutate `reopen_delay` or `stops`.
+        owner.tried = Some(Instant::now());
+        owner.reopen_delay = Duration::from_secs(60);
+        let before_delay = owner.reopen_delay;
+        let before_stops = owner.stops;
+        for _ in 0..5 {
+            owner.periodic();
+            assert_eq!(owner.reopen_delay, before_delay, "periodic() must never mutate reopen_delay while waiting");
+            assert_eq!(owner.stops, before_stops, "periodic() must not bump stops while waiting");
+        }
+
+        // After a healthy run >= REOPEN_MAX, `periodic()` resets `stops` and `reopen_delay`.
+        let obs_dir = dir.path().join("healthy");
+        std::fs::create_dir_all(&obs_dir)?;
+        owner.dir = obs_dir;
+        owner.open(2);
+        assert!(owner.rep.is_some(), "healthy learner open must succeed");
+        owner.opened_at = Instant::now().checked_sub(REOPEN_MAX + Duration::from_secs(1));
+        owner.periodic();
+        assert_eq!(owner.stops, 0, "healthy run past REOPEN_MAX must reset stops");
+        assert_eq!(owner.reopen_delay, STATUS_EVERY, "healthy run past REOPEN_MAX must reset reopen_delay");
+        owner.close();
+        Ok(())
     }
 }

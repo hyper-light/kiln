@@ -8,6 +8,7 @@ use hyper_block::file::{CachingRequest, DeviceFile};
 use hyper_log::{Config, Facts, Log};
 
 pub use hyper_durable::GroupStore;
+pub use hyper_log::{QuarantineRecovery, QuarantinedGroup};
 
 /// A machine's sync log.
 pub type SyncLog = Log<DeviceFile>;
@@ -54,8 +55,8 @@ fn config(align: Alignment) -> anyhow::Result<Config> {
     .map_err(|e| anyhow::anyhow!("the sync log's settings: {e:?}"))
 }
 
-/// Opens the log at `path`, or makes it there.
-pub fn open(path: &Path) -> anyhow::Result<SyncLog> {
+/// Opens the log at `path` with per-group inner-CRC quarantine, or makes it there.
+pub fn open(path: &Path) -> anyhow::Result<(SyncLog, QuarantineRecovery)> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
@@ -64,9 +65,22 @@ pub fn open(path: &Path) -> anyhow::Result<SyncLog> {
     let file = DeviceFile::open(path, true, CachingRequest::PreferDirect, align).map_err(|e| anyhow::anyhow!("{}: {e:?}", path.display()))?;
     let config = config(file.layout_block())?;
     if fresh {
-        Log::create(file, config, LOG_ID).map_err(|e| anyhow::anyhow!("making the sync log at {}: {e:?}", path.display()))
+        let log = Log::create(file, config, LOG_ID).map_err(|e| anyhow::anyhow!("making the sync log at {}: {e:?}", path.display()))?;
+        Ok((log, QuarantineRecovery::default()))
     } else {
-        Log::open(file, config, LOG_ID).map(|(log, _)| log).map_err(|e| anyhow::anyhow!("opening the sync log at {}: {e:?}", path.display()))
+        let (log, qr) = Log::open_quarantining(file, config, LOG_ID).map_err(|e| anyhow::anyhow!("opening the sync log at {}: {e:?}", path.display()))?;
+        if qr.transient_reads > 0 || !qr.quarantined.is_empty() || !qr.recovery.damaged.is_empty() || !qr.recovery.restored.is_empty() {
+            tracing::warn!(
+                path = %path.display(),
+                frames = qr.recovery.frames,
+                transient_reads = qr.transient_reads,
+                quarantined = ?qr.quarantined,
+                damaged = ?qr.recovery.damaged,
+                restored = ?qr.recovery.restored,
+                "sync log opened with recovery/quarantine findings"
+            );
+        }
+        Ok((log, qr))
     }
 }
 
@@ -108,6 +122,88 @@ pub fn keep<L: hyper_durable::LogStore, M: hyper_durable::StateMachine, B: hyper
     let entries = r.applied().index.saturating_sub(since).max(1);
     let mean = (r.compactable_bytes() / entries).max(1);
     (KEEP_BYTES / mean).min(KEEP_ENTRIES)
+}
+
+/// Test helper: corrupts the inner `entry_crc` of one `Owned::Entries` record belonging to
+/// `target_group` inside a real `hyper-log` file while recomputing the outer `FrameHeader` CRC
+/// cleanly. Default `Log::open` fails closed on the resulting file; `Log::open_quarantining`
+/// isolates `target_group` and preserves sibling groups intact.
+#[cfg(test)]
+pub(crate) fn corrupt_group_inner_crc(path: &Path, target_group: u128) -> anyhow::Result<()> {
+    let mut bytes = std::fs::read(path)?;
+    let mut patched = 0usize;
+    let mut off = 0usize;
+    while off + hyper_log::format::FRAME_HEADER_LEN <= bytes.len() {
+        let Some(hdr) = bytes.get(off..).and_then(hyper_log::format::FrameHeader::decode) else {
+            off += BLOCK;
+            continue;
+        };
+        let Some(frame_len) = hdr.frame_len() else {
+            off += BLOCK;
+            continue;
+        };
+        let payload_start = off + hyper_log::format::FRAME_HEADER_LEN;
+        let payload_end = payload_start + hdr.payload_len as usize;
+        if payload_end > bytes.len() || off + frame_len > bytes.len() {
+            off += BLOCK;
+            continue;
+        }
+        let frame_meta = hyper_log::format::Frame {
+            log: hdr.log,
+            incarnation: hdr.incarnation,
+            nonce: hdr.nonce,
+            sequence: hdr.sequence,
+            tail: hdr.tail,
+            records: hdr.records,
+            sealed: hdr.sealed,
+        };
+        let valid_outer = bytes
+            .get(payload_start..payload_end)
+            .zip(bytes.get(off..payload_start))
+            .is_some_and(|(payload, header)| {
+                frame_meta
+                    .header(payload)
+                    .is_some_and(|expected| expected.as_slice() == header)
+            });
+        if !valid_outer {
+            off += BLOCK;
+            continue;
+        }
+        if let Some(decoded) = bytes
+            .get(payload_start..payload_end)
+            .and_then(|payload| hyper_log::format::records(payload, hdr.records))
+        {
+            let entry_crc_rel = decoded.iter().find_map(|rec| match rec {
+                hyper_log::format::Owned::Entries { group, entries, .. }
+                    if *group == target_group =>
+                {
+                    // Inside `ENTRY_HEADER_LEN` (16 bytes): [0..8] term, [8..12] len, [12..16] crc.
+                    entries.first().map(|e| e.at + 12)
+                }
+                _ => None,
+            });
+            if let Some(rel) = entry_crc_rel {
+                let crc_byte = bytes
+                    .get_mut(payload_start + rel)
+                    .ok_or_else(|| anyhow::anyhow!("corrupt offset out of bounds"))?;
+                *crc_byte ^= 0x3c;
+                let updated = bytes
+                    .get(payload_start..payload_end)
+                    .and_then(|payload| frame_meta.header(payload))
+                    .ok_or_else(|| anyhow::anyhow!("recomputing outer frame CRC failed"))?;
+                let hdr_slice = bytes
+                    .get_mut(off..payload_start)
+                    .ok_or_else(|| anyhow::anyhow!("frame header slice out of bounds"))?;
+                hdr_slice.copy_from_slice(&updated);
+                patched += 1;
+            }
+        }
+        let step = frame_len.div_ceil(BLOCK).max(1) * BLOCK;
+        off += step;
+    }
+    anyhow::ensure!(patched > 0, "no valid Entries frame found for group {target_group} in {}", path.display());
+    std::fs::write(path, &bytes)?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -165,7 +261,7 @@ mod tests {
         let step =
             Step { by: "m".into(), member: 2, seq: 1, at: 1, changes: vec![Change { path: "a.txt".into(), to: Some(Version::File { hash: "ab".repeat(32), exec: false }), base: None, bundle: None }] };
         {
-            let log = open(&path)?;
+            let (log, _) = open(&path)?;
             let store = claim(&log, 7)?;
             let depth = hyper_durable::LogStore::depth(&store);
             let mut r = Replica::open(&group::settings(SERVER, depth)?, store, Index::open(None)?, Unbounded).map_err(|e| anyhow::anyhow!("{e:?}"))?;
@@ -176,13 +272,52 @@ mod tests {
             until(&mut r, |r| r.in_flight() == 0)?;
         }
         // Reopened from the file alone (the tree kept in memory only): the log gives it back.
-        let log = open(&path)?;
+        let (log, _) = open(&path)?;
         let store = claim(&log, 7)?;
         let depth = hyper_durable::LogStore::depth(&store);
         let mut r = Replica::open(&group::settings(SERVER, depth)?, store, Index::open(None)?, Unbounded).map_err(|e| anyhow::anyhow!("{e:?}"))?;
         r.campaign().map_err(|e| anyhow::anyhow!("{e:?}"))?;
         until(&mut r, |r| r.is_leader() && r.machine().tree.files.contains_key("a.txt"))?;
         assert_eq!(r.machine().tree.seqs.get(&2), Some(&1));
+        Ok(())
+    }
+
+    #[test]
+    fn k3_sync_disk_open_quarantining_isolates_corrupt_group() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("sync.log");
+        let step = |name: &str| Step {
+            by: "m".into(),
+            member: 2,
+            seq: 1,
+            at: 1,
+            changes: vec![Change { path: name.into(), to: Some(Version::File { hash: "ab".repeat(32), exec: false }), base: None, bundle: None }],
+        };
+        {
+            let (log, _) = open(&path)?;
+            for (gid, file) in [(7u128, "healthy.txt"), (9u128, "corrupt.txt")] {
+                let store = claim(&log, gid)?;
+                let depth = hyper_durable::LogStore::depth(&store);
+                let mut r = Replica::open(&group::settings(SERVER, depth)?, store, Index::open(None)?, Unbounded).map_err(|e| anyhow::anyhow!("{e:?}"))?;
+                r.campaign().map_err(|e| anyhow::anyhow!("{e:?}"))?;
+                until(&mut r, Replica::is_leader)?;
+                r.propose(Vec::new(), group::entry(&step(file))).map_err(|e| anyhow::anyhow!("{e:?}"))?;
+                until(&mut r, |r| r.machine().tree.files.contains_key(file))?;
+                until(&mut r, |r| r.in_flight() == 0)?;
+            }
+        }
+        corrupt_group_inner_crc(&path, 9)?;
+
+        let (log, qr) = open(&path)?;
+        assert!(qr.quarantined.iter().any(|q| q.group == 9), "group 9 must be quarantined: {:?}", qr.quarantined);
+        assert!(qr.quarantined.iter().all(|q| q.group != 7), "healthy sibling group 7 must not be quarantined");
+        assert!(claim(&log, 9).is_err(), "quarantined group 9 must fail closed on claim");
+
+        let store7 = claim(&log, 7)?;
+        let depth = hyper_durable::LogStore::depth(&store7);
+        let mut r7 = Replica::open(&group::settings(SERVER, depth)?, store7, Index::open(None)?, Unbounded).map_err(|e| anyhow::anyhow!("{e:?}"))?;
+        r7.campaign().map_err(|e| anyhow::anyhow!("{e:?}"))?;
+        until(&mut r7, |r| r.is_leader() && r.machine().tree.files.contains_key("healthy.txt"))?;
         Ok(())
     }
 }
