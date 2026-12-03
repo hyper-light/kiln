@@ -1524,18 +1524,25 @@ named features (`Announce.features`):
 
 - **QUIC Data & RPC Plane (`p2p-transport-v1`, ALPN `kiln-p2p-transport/1`):** runs on
   `hyper-transport::Endpoint` + `hyper-rt-transport::Driver` with mutual TLS 1.3 pinned by SPKI
-  fingerprint and four strict-priority classes:
-  - `LANE_CONTROL` (`0`, `Control`): carries `PlaneHello { conn_tag, plane_port, min_epoch, run, plane_addrs }`
+  fingerprint across four strict-priority ranks (`0`..`3`) and five persistent lanes per peer:
+  - `LANE_CONTROL` (`0`, `Control`, rank `0`, lossless): carries `PlaneHello { conn_tag, plane_port, min_epoch, run, plane_addrs, rekey }`
     immediately on `Event::Connected`, cryptographically bound to the live TLS handshake via
     RFC 5705 exporter `EXPORTER-kiln-plane-bind-v1`.
-  - Bidirectional `ExchangeId` (`SessionRpc`): carries `HarnessSend` / `P2pSendReply` RPCs with
-    progress-charged stall detection (`Progress`).
-  - `LANE_RAFT_DATA` (`2`, `RaftData`): carries ordered multi-KiB `MsgAppend` frames (and fallback
-    control RPCs while a peer's UDP plane is unkeyed or lacks `p2p-datagram-v1`), driven by
-    `Event::LaneRoom` backpressure.
-  - `LANE_SNAPSHOT_BULK` (`3`, `SnapshotBulk`): lowest-priority lane carrying `KRC1` chunked
-    snapshots and `MsgSnapshot` transfers so bulk snapshots never starve elections, heartbeats, or
-    interactive session RPCs.
+  - `LANE_RAFT_CONTROL` (`4`, `RaftControl`, `P2pKind::RaftControl = 6`, rank `0`, non-lossless,
+    frame bound `<= 4800 B`), capability-gated by `p2p-raft-control-v1`: carries per-conversation
+    Raft control-plane frames (`Vote`, `PreVote`, `Heartbeat`, `TimeoutNow`, `AppendResponse`,
+    empty `Append`, and `ContextControl` probes) when the UDP datagram plane is unkeyed or lacks
+    `p2p-datagram-v1`, so elections and probes run unstarved at rank `0` ahead of bulk appends
+    without sharing `LANE_CONTROL`'s 1-frame lossless `PlaneHello` queue.
+  - Bidirectional `ExchangeId` (`SessionRpc`, rank `1`, lossless): carries `HarnessSend` /
+    `P2pSendReply` RPCs with progress-charged stall detection (`Progress`).
+  - `LANE_RAFT_DATA` (`2`, `RaftData`, rank `2`, non-lossless): carries ordered multi-KiB `MsgAppend`
+    frames (and fallback control RPCs when a peer lacks `p2p-raft-control-v1` or a frame exceeds
+    `4800 B`), driven by `Event::LaneRoom` backpressure.
+  - `LANE_SNAPSHOT_BULK` (`3`, `SnapshotBulk`, rank `3`, non-lossless): lowest-priority lane
+    carrying `KRC1` chunked snapshots, `MsgSnapshot` transfers, and capability-gated
+    `p2p-cas-chunks-v1` (`P2pKind::CasChunk = 5`, `<= 2 MiB` FastCDC chunks) so bulk transfers never
+    starve elections, heartbeats, or interactive session RPCs.
 - **UDP Control Plane (`p2p-datagram-v1`, RFC 9221 §5 separation):** a dedicated batched UDP
   `PlaneSocket` (`hyper-datagram::Plane`) keyed from the peer's QUIC TLS exporter
   (`EXPORTER-hyper-datagram-v1`) under the agreed monotonic epoch `max(local_min, peer_min)`.
@@ -1544,8 +1551,11 @@ named features (`Announce.features`):
   - tag `1` (`DG_TAG_LIVENESS`): `[1, to_run_be(8), hyper_liveness::Heartbeat..]` — replaces
     222B per-beat ECDSA-P384 signing with 52B worst-case (11B incremental when packed) AEAD
     heartbeats stamped with kernel receive timestamps (`Arrival::at_ns`).
-  - tag `2` (`DG_TAG_SWIM`): `[2, swim_len_le(2), hyper_swim::SwimMessage::Sync.., addr_hints..]` —
-    piggybacks SWIM membership updates (with self-refutation) and observed peer UDP addresses.
+  - tag `2` (`DG_TAG_SWIM`): `[2, swim_len_le(2), SwimFrame.., postcard(Vec<AddrHint>)..]` —
+    under `p2p-swim-detector-v1`, carries `hyper_swim::codec::SwimFrame::Core` probe/relay
+    frames (`Ping`, `Ack`, `PingReq`, `IndirectAck`, `Nack`, `Sync`) and Late Homework
+    `SwimFrame::Extend` frames (always zero trailing hint bytes); falls back seamlessly to legacy
+    `SwimMessage::Sync` + `AddrHint` peer UDP address hints for peers lacking `p2p-swim-detector-v1`.
   - tag `3` (`DG_TAG_CONVO_RAFT`): `[3, session_len_le(2), session_utf8.., raft_wire..]` — packs
     coalesced Raft control RPCs (`Vote`, `PreVote`, `Heartbeat`, `TimeoutNow`, `AppendResponse`,
     empty `Append`) and small `DataAppend` frames fitting `path_max_datagram`.

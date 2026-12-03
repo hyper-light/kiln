@@ -470,25 +470,61 @@ pub(crate) fn mark_peer_unreachable_unless_monitored(
     true
 }
 
+fn parse_peer_caps(features: &[String]) -> crate::convo::transport::PeerCaps {
+    crate::convo::transport::PeerCaps {
+        transport_v1: crate::proto::feature::speaks(features, crate::proto::feature::P2P_TRANSPORT_V1),
+        datagram_v1: crate::proto::feature::speaks(features, crate::proto::feature::P2P_DATAGRAM_V1),
+        redirect_v1: crate::proto::feature::speaks(features, crate::proto::feature::P2P_REDIRECT),
+        cas_chunks_v1: crate::proto::feature::speaks(features, crate::proto::feature::P2P_CAS_CHUNKS),
+        swim_detector_v1: crate::proto::feature::speaks(features, crate::proto::feature::P2P_SWIM_DETECTOR_V1),
+        raft_control_v1: crate::proto::feature::speaks(features, crate::proto::feature::P2P_RAFT_CONTROL_V1),
+    }
+}
+
+fn merge_peer_caps(
+    parsed: crate::convo::transport::PeerCaps,
+    prior: crate::convo::transport::PeerCaps,
+) -> crate::convo::transport::PeerCaps {
+    crate::convo::transport::PeerCaps {
+        transport_v1: parsed.transport_v1 || prior.transport_v1,
+        datagram_v1: parsed.datagram_v1 || prior.datagram_v1,
+        redirect_v1: parsed.redirect_v1 || prior.redirect_v1,
+        cas_chunks_v1: parsed.cas_chunks_v1 || prior.cas_chunks_v1,
+        swim_detector_v1: parsed.swim_detector_v1 || prior.swim_detector_v1,
+        raft_control_v1: parsed.raft_control_v1 || prior.raft_control_v1,
+    }
+}
+
 /// Reconcile a directory snapshot into `mgr` (`convo::raft::Manager`): registers eligible connected
 /// peers, forgets absent peers on `complete == true`, marks `!eligible` peers unreachable unconditionally,
 /// and applies the active-monitoring P2P+liveness guard before marking absent (`complete == false`) or
-/// `!r.connected` peers unreachable (`K1`).
+/// `!r.connected` peers unreachable (`K1`, preserved across Hub restarts via `prior_caps`).
+#[allow(clippy::too_many_arguments)]
 fn reconcile_convo_raft_directory(
     local_name: &str,
     mgr: &crate::convo::raft::Manager,
     runners: &[RunnerInfo],
     previous: Option<(Instant, Vec<RunnerInfo>)>,
     previous_pins: Option<BTreeMap<String, crate::fleet::sessions::Member>>,
+    prior_caps: Option<&HashMap<String, crate::convo::transport::PeerCaps>>,
     complete: bool,
     peer_quic: Option<(&str, &super::quic::PeerQuic)>,
 ) -> (usize, usize) {
     let mut unreachable_calls = 0usize;
     let mut forgotten_calls = 0usize;
+    let is_outpost = |r: &RunnerInfo| r.labels.iter().any(|l| l == crate::proto::OUTPOST_LABEL);
     let eligible = |r: &RunnerInfo| {
         !r.stale
             && crate::proto::feature::speaks(&r.features, crate::proto::feature::CONVO_RAFT)
-            && !r.labels.iter().any(|l| l == crate::proto::OUTPOST_LABEL)
+            && !is_outpost(r)
+    };
+    let preserved_transport = |r: &RunnerInfo| {
+        !r.connected
+            && !r.stale
+            && !is_outpost(r)
+            && prior_caps
+                .and_then(|caps| caps.get(&r.name))
+                .is_some_and(|c| c.transport_v1)
     };
     mgr.register_members_v3(
         runners
@@ -504,7 +540,12 @@ fn reconcile_convo_raft_directory(
             })
             .collect(),
     );
-    mgr.note_enrolled(runners.iter().filter(|r| !r.connected && eligible(r)).map(|r| r.name.as_str()));
+    mgr.note_enrolled(
+        runners
+            .iter()
+            .filter(|r| !r.connected && (eligible(r) || preserved_transport(r)))
+            .map(|r| r.name.as_str()),
+    );
     let known: std::collections::HashSet<_> = runners.iter().filter(|r| !r.stale).map(|r| r.name.as_str()).collect();
     let prev_p2p_liveness: std::collections::HashSet<String> = previous
         .as_ref()
@@ -527,11 +568,15 @@ fn reconcile_convo_raft_directory(
             mgr.set_peer_executor(name, false);
         } else {
             let stale_now = runners.iter().any(|r| r.name == *name && r.stale);
+            let speaks_p2p = prev_p2p_liveness.contains(name.as_str())
+                || prior_caps
+                    .and_then(|caps| caps.get(name.as_str()))
+                    .is_some_and(|c| c.transport_v1);
             let monitored = !stale_now
                 && is_actively_monitored_p2p(
                     mgr.node_name(),
                     name,
-                    prev_p2p_liveness.contains(name.as_str()),
+                    speaks_p2p,
                     peer_quic,
                 );
             if !monitored {
@@ -550,16 +595,24 @@ fn reconcile_convo_raft_directory(
             mgr.set_peer_v3(crate::convo::raft::node_id(&r.name), false);
             mgr.set_peer_executor(&r.name, false);
         }
-        // `!eligible` peers are ALWAYS marked unreachable; `!r.connected` eligible peers skip
-        // raw-QUIC `peer_unreachable` when actively monitored over direct P2P + `hyper-liveness`.
-        let unreachable_disconnected = !r.connected
-            && !is_actively_monitored_p2p(
-                mgr.node_name(),
-                &r.name,
-                speaks_p2p_liveness(&r.features),
-                peer_quic,
-            );
-        if !is_eligible || unreachable_disconnected {
+        // `!eligible` peers when `r.connected || r.stale` (or labeled outposts) ALWAYS call
+        // `peer_unreachable`; `!r.connected` non-stale peers skip `peer_unreachable` when actively
+        // monitored over direct P2P + `hyper-liveness`, checking preserved `prior_caps` alongside
+        // `r.features` so Hub restarts with stripped features never poison live P2P peers.
+        let p2p_liveness = speaks_p2p_liveness(&r.features) || preserved_transport(r);
+        let actively_monitored = is_actively_monitored_p2p(
+            mgr.node_name(),
+            &r.name,
+            p2p_liveness,
+            peer_quic,
+        );
+        let ineligible_now = if r.connected || r.stale || is_outpost(r) {
+            !is_eligible
+        } else {
+            !is_eligible && !actively_monitored
+        };
+        let unreachable_disconnected = !r.connected && !actively_monitored;
+        if ineligible_now || unreachable_disconnected {
             mgr.peer_unreachable(&r.name);
             unreachable_calls = unreachable_calls.saturating_add(1);
         }
@@ -2520,12 +2573,14 @@ impl Node {
                 }
             }
             let peer_quic = self.quic.as_ref().map(|q| (self.cfg.name.as_str(), q));
+            let current_caps = self.handle_state.peer_caps.load();
             let _ = reconcile_convo_raft_directory(
                 &self.cfg.name,
                 &mgr,
                 &runners,
                 previous,
                 previous_pins,
+                Some(&*current_caps),
                 complete,
                 peer_quic,
             );
@@ -2561,32 +2616,30 @@ impl Node {
             if r.name == self.cfg.name { continue; }
             listed_names.insert(r.name.as_str());
             if r.stale { continue; }
-            peer_caps.insert(
-                r.name.clone(),
-                crate::convo::transport::PeerCaps {
-                    transport_v1: crate::proto::feature::speaks(&r.features, crate::proto::feature::P2P_TRANSPORT_V1),
-                    datagram_v1: crate::proto::feature::speaks(&r.features, crate::proto::feature::P2P_DATAGRAM_V1),
-                    redirect_v1: crate::proto::feature::speaks(&r.features, crate::proto::feature::P2P_REDIRECT),
-                    cas_chunks_v1: crate::proto::feature::speaks(&r.features, crate::proto::feature::P2P_CAS_CHUNKS),
-                    swim_detector_v1: crate::proto::feature::speaks(&r.features, crate::proto::feature::P2P_SWIM_DETECTOR_V1),
-                    raft_control_v1: crate::proto::feature::speaks(&r.features, crate::proto::feature::P2P_RAFT_CONTROL_V1),
-                },
-            );
+            let parsed_caps = parse_peer_caps(&r.features);
             if !r.connected {
                 // An offline machine stays in the authoritative directory. A removed or stale
                 // machine loses its pin here even if its former address still responds.
+                // Check `prior` BEFORE updating `peer_caps` so a restarted Hub reporting
+                // `!r.connected` with stripped `r.features` preserves live P2P `PeerCaps`.
                 if let Some(old) = prior.remove(&r.name)
                     && r.fingerprint.as_ref().is_none_or(|f| f == &old.key)
-                    && self.pins.get(&r.name).is_none_or(|p| p.fingerprint == old.key) {
-                    next.insert(r.name.clone(),old);
+                    && self.pins.get(&r.name).is_none_or(|p| p.fingerprint == old.key)
+                {
+                    next.insert(r.name.clone(), old);
+                    let merged = prior_caps
+                        .get(&r.name)
+                        .map_or(parsed_caps, |&prev| merge_peer_caps(parsed_caps, prev));
+                    peer_caps.insert(r.name.clone(), merged);
                     continue;
                 }
                 // This process has not met the offline member yet. The authenticated
                 // directory can still carry the reach pin and capabilities observed earlier.
-                if r.fingerprint.is_none() || !crate::proto::feature::speaks(&r.features,crate::proto::feature::CONVO_RAFT) { continue; }
+                if r.fingerprint.is_none() || !crate::proto::feature::speaks(&r.features, crate::proto::feature::CONVO_RAFT) { continue; }
             } else if !r.reach && !crate::proto::feature::speaks(&r.features, crate::proto::feature::SESSION_LINK_ONLY) { continue; }
             if r.fingerprint.is_none() { continue; }
             let Ok(key) = self.expected(&r.name) else { continue };
+            peer_caps.insert(r.name.clone(), parsed_caps);
             // Preserve the peer's advertised address priority order (LAN before VPN/overlay)
             // while deduplicating.
             let mut addrs: Vec<std::net::SocketAddr> = Vec::new();
@@ -5275,6 +5328,7 @@ mod tests {
                 &[],
                 prev.clone(),
                 None,
+                None,
                 false,
                 Some((&local, &quic_live)),
             );
@@ -5289,6 +5343,7 @@ mod tests {
                 &mgr,
                 &[],
                 prev,
+                None,
                 None,
                 true,
                 Some((&local, &quic_live)),
@@ -5308,6 +5363,7 @@ mod tests {
                 &[disc_monitored],
                 None,
                 None,
+                None,
                 false,
                 Some((&local, &quic_live)),
             );
@@ -5316,6 +5372,7 @@ mod tests {
                 &local,
                 &mgr,
                 &[inelig_monitored, disc_legacy],
+                None,
                 None,
                 None,
                 false,
@@ -5401,6 +5458,218 @@ mod tests {
                 !handle.state.peer_caps.load().contains_key(&peer_b_name),
                 "complete == true must evict absent peer caps"
             );
+
+            pump.abort();
+            mgr.shutdown();
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn k4_fix_hub_restart_preserves_peer_caps_and_skips_peer_unreachable_on_live_p2p() -> anyhow::Result<()> {
+        crate::rt::block_on(async {
+            let node_dir = tempfile::tempdir()?;
+            let local_name = format!("k4-restart-a-{}", crate::util::new_id());
+            let mut cfg = Config::for_runner(&local_name, node_dir.path(), true);
+            cfg.sense = false;
+            cfg.direct_quic = true;
+            let (handle, out_rx) = start(cfg)?;
+            handle.feed(In::Server(true)).await;
+
+            let peer_b = format!("k4-restart-b-{}", crate::util::new_id());
+            let peer_stale = format!("k4-restart-stale-{}", crate::util::new_id());
+            let id_b = e2e::Identity::load_or_create(&node_dir.path().join("id-b"), &peer_b)?;
+            let id_stale = e2e::Identity::load_or_create(&node_dir.path().join("id-s"), &peer_stale)?;
+            let full_features = crate::proto::feature::all();
+
+            let b_connected = RunnerInfo {
+                name: peer_b.clone(),
+                hostname: peer_b.clone(),
+                connected: true,
+                reach: true,
+                fingerprint: Some(id_b.fingerprint.clone()),
+                reach_version: Some(super::wire::VERSION),
+                features: full_features.clone(),
+                quic_addrs: vec!["127.0.0.1:9577".to_owned()],
+                ..Default::default()
+            };
+            // Simulated Hub restart: B hasn't reconnected to Hub yet (`connected: false`), so Hub
+            // reports stripped/empty features and no `quic_addrs` (and stale peer marked stale).
+            let b_restarted_hub_empty = RunnerInfo {
+                name: peer_b.clone(),
+                hostname: peer_b.clone(),
+                connected: false,
+                reach: false,
+                fingerprint: Some(id_b.fingerprint.clone()),
+                features: Vec::new(),
+                quic_addrs: Vec::new(),
+                ..Default::default()
+            };
+            let b_restarted_hub_partial = RunnerInfo {
+                name: peer_b.clone(),
+                hostname: peer_b.clone(),
+                connected: false,
+                reach: false,
+                fingerprint: Some(id_b.fingerprint.clone()),
+                features: vec![
+                    crate::proto::feature::CONVO_RAFT.to_owned(),
+                    crate::proto::feature::P2P_TRANSPORT_V1.to_owned(),
+                    crate::proto::feature::P2P_DATAGRAM_V1.to_owned(),
+                ],
+                quic_addrs: Vec::new(),
+                ..Default::default()
+            };
+            let stale_connected = RunnerInfo {
+                name: peer_stale.clone(),
+                hostname: peer_stale.clone(),
+                connected: true,
+                reach: true,
+                fingerprint: Some(id_stale.fingerprint.clone()),
+                features: full_features,
+                quic_addrs: vec!["127.0.0.1:9578".to_owned()],
+                ..Default::default()
+            };
+            let mut stale_now = stale_connected.clone();
+            stale_now.stale = true;
+            stale_now.connected = false;
+
+            let reply_queue = Arc::new(parking_lot::Mutex::new(std::collections::VecDeque::from([
+                serde_json::json!({ "runners": [b_connected, stale_connected], "server_peer": null, "complete": true }),
+                serde_json::json!({ "runners": [b_restarted_hub_empty.clone(), stale_now.clone()], "server_peer": null, "complete": true }),
+                serde_json::json!({ "runners": [b_restarted_hub_partial.clone()], "server_peer": null, "complete": true }),
+                serde_json::json!({ "runners": [], "server_peer": null, "complete": true }),
+            ])));
+            let rq = Arc::clone(&reply_queue);
+            let h_pump = handle.clone();
+            let pump = crate::rt::spawn(async move {
+                while let Ok(msg) = out_rx.recv().await {
+                    if let AgentMsg::ReachAsk { req, .. } = msg {
+                        let answer = rq.lock().pop_front();
+                        if let Some(answer) = answer {
+                            let _ = h_pump.feed(In::Answer { req, answer }).await;
+                        }
+                    }
+                }
+            });
+
+            // 1. Initial complete directory pins `peer_b` and `peer_stale` with full PeerCaps.
+            let _ = handle.directory().await?;
+            let caps_1 = handle.state.peer_caps.load();
+            anyhow::ensure!(
+                caps_1.get(&peer_b).is_some_and(|c| c.transport_v1
+                    && c.datagram_v1
+                    && c.redirect_v1
+                    && c.cas_chunks_v1
+                    && c.swim_detector_v1
+                    && c.raft_control_v1),
+                "expected full PeerCaps after initial connect: {:?}",
+                caps_1.get(&peer_b)
+            );
+            anyhow::ensure!(caps_1.contains_key(&peer_stale));
+            anyhow::ensure!(handle.has_direct(&peer_b));
+
+            // 2. Hub restart snapshot (`connected: false`, `features: []`, `complete: true`):
+            //    `peer_b` MUST preserve ALL PeerCaps and direct route; `peer_stale` MUST purge!
+            let _ = handle.start_directory("hub-restart-empty-features").await?;
+            let caps_2 = handle.state.peer_caps.load();
+            anyhow::ensure!(
+                caps_2.get(&peer_b).is_some_and(|c| c.transport_v1
+                    && c.datagram_v1
+                    && c.redirect_v1
+                    && c.cas_chunks_v1
+                    && c.swim_detector_v1
+                    && c.raft_control_v1),
+                "Hub restart with !connected + empty features MUST preserve prior PeerCaps: {:?}",
+                caps_2.get(&peer_b)
+            );
+            anyhow::ensure!(!caps_2.contains_key(&peer_stale), "stale peer must purge PeerCaps");
+            anyhow::ensure!(handle.cached_members().contains_key(&peer_b));
+            anyhow::ensure!(!handle.cached_members().contains_key(&peer_stale));
+            anyhow::ensure!(handle.has_direct(&peer_b));
+
+            // Verify `reconcile_convo_raft_directory` with preserved `PeerCaps` skips `peer_unreachable`
+            // for `peer_b` even when Hub announces `!connected` with empty `features` (while `stale_now`
+            // and `connected` `!eligible` outpost still call `peer_unreachable`).
+            let wal = tempfile::tempdir()?;
+            let (_sdir, store) = crate::convo::store::scratch()?;
+            let mgr = crate::convo::raft::Manager::open(&local_name, wal.path(), Some(store))?;
+            let quic = handle.quic.as_ref().ok_or_else(|| anyhow::anyhow!("missing PeerQuic"))?;
+            anyhow::ensure!(quic.has_liveness() && quic.has_direct(&peer_b));
+
+            let (unreach_b_empty, _) = reconcile_convo_raft_directory(
+                &local_name,
+                &mgr,
+                &[b_restarted_hub_empty],
+                None,
+                None,
+                Some(&*caps_2),
+                true,
+                Some((&local_name, quic)),
+            );
+            anyhow::ensure!(
+                unreach_b_empty == 0,
+                "live direct P2P peer with preserved PeerCaps must NEVER trigger peer_unreachable on Hub restart: {unreach_b_empty}"
+            );
+
+            // 3. Partial features from restarted Hub (`complete_reach_directory` synthesis): also preserves all bools!
+            let _ = handle.start_directory("hub-restart-partial-features").await?;
+            let caps_3 = handle.state.peer_caps.load();
+            anyhow::ensure!(
+                caps_3.get(&peer_b).is_some_and(|c| c.transport_v1
+                    && c.datagram_v1
+                    && c.swim_detector_v1
+                    && c.raft_control_v1),
+                "Hub restart with partial features MUST preserve swim_detector_v1/raft_control_v1: {:?}",
+                caps_3.get(&peer_b)
+            );
+            let (unreach_b_partial, _) = reconcile_convo_raft_directory(
+                &local_name,
+                &mgr,
+                &[b_restarted_hub_partial],
+                None,
+                None,
+                Some(&*caps_3),
+                true,
+                Some((&local_name, quic)),
+            );
+            anyhow::ensure!(unreach_b_partial == 0);
+
+            // Stale peer (even if in `prior_caps`) and connected outpost MUST still call `peer_unreachable`.
+            let mut outpost_connected = RunnerInfo {
+                name: peer_b.clone(),
+                connected: true,
+                reach: true,
+                features: crate::proto::feature::all(),
+                labels: vec![crate::proto::OUTPOST_LABEL.to_owned()],
+                ..Default::default()
+            };
+            let (unreach_stale, _) = reconcile_convo_raft_directory(
+                &local_name,
+                &mgr,
+                &[stale_now],
+                None,
+                None,
+                Some(&*caps_3),
+                false,
+                Some((&local_name, quic)),
+            );
+            anyhow::ensure!(unreach_stale == 1, "stale peer must call peer_unreachable: {unreach_stale}");
+            let (unreach_outpost, _) = reconcile_convo_raft_directory(
+                &local_name,
+                &mgr,
+                std::slice::from_mut(&mut outpost_connected),
+                None,
+                None,
+                Some(&*caps_3),
+                false,
+                Some((&local_name, quic)),
+            );
+            anyhow::ensure!(unreach_outpost == 1, "connected outpost must call peer_unreachable: {unreach_outpost}");
+
+            // 4. Complete directory omitting `peer_b` evicts BOTH route and PeerCaps cleanly.
+            let _ = handle.start_directory("hub-complete-evict").await?;
+            anyhow::ensure!(!handle.cached_members().contains_key(&peer_b));
+            anyhow::ensure!(!handle.state.peer_caps.load().contains_key(&peer_b));
 
             pump.abort();
             mgr.shutdown();

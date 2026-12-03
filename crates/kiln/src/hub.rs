@@ -2738,14 +2738,30 @@ impl Hub {
                     .and_then(|mgr| crate::frontdoor::replica::local_node().filter(|n| n.bound_to(&mgr)))
                     .and_then(|local| local.reach.as_ref().map(|r| r.cached_members())).unwrap_or_default()
             }).get(&row.name) {
-                for (speaks, feature) in [(member.raft, crate::proto::feature::CONVO_RAFT),(member.v2, crate::proto::feature::CONVO_RAFT_V2),(member.executor, crate::proto::feature::CONVO_EXECUTOR),(member.charter, crate::proto::feature::CONVO_NAME_CHARTER),(member.liveness, crate::proto::feature::CONVO_LIVENESS),(member.starts,crate::proto::feature::SESSION_STARTS)] {
-                    if speaks { entry.features.push(feature.to_owned()); }
-                }
+                Self::synthesize_cached_member_features(member, &mut entry.features);
                 entry.fingerprint = Some(member.key.clone());
                 entry.quic_addrs = member.addrs.iter().map(ToString::to_string).collect();
             }
         }
         Ok(out)
+    }
+
+    fn synthesize_cached_member_features(member: &crate::fleet::sessions::Member, out: &mut Vec<String>) {
+        let has_direct_addrs = !member.addrs.is_empty();
+        for (speaks, feature) in [
+            (member.raft, crate::proto::feature::CONVO_RAFT),
+            (member.v2, crate::proto::feature::CONVO_RAFT_V2),
+            (member.executor, crate::proto::feature::CONVO_EXECUTOR),
+            (member.charter, crate::proto::feature::CONVO_NAME_CHARTER),
+            (member.liveness, crate::proto::feature::CONVO_LIVENESS),
+            (member.starts, crate::proto::feature::SESSION_STARTS),
+            (has_direct_addrs, crate::proto::feature::P2P_TRANSPORT_V1),
+            (has_direct_addrs, crate::proto::feature::P2P_DATAGRAM_V1),
+        ] {
+            if speaks {
+                out.push(feature.to_owned());
+            }
+        }
     }
 
     /// Reach's directory (`crate::reach::directory`): every runner that is not a job pod — what it
@@ -8132,6 +8148,35 @@ pub(crate) mod tests {
             mgr.shutdown();
             Ok(())
         })
+    }
+
+    #[test]
+    fn k1_k4_fix_cached_member_features_include_p2p_when_addrs_present() -> anyhow::Result<()> {
+        let with_addrs = crate::fleet::sessions::Member {
+            aliases: Vec::new(),
+            key: "fp".to_owned(),
+            addrs: vec!["127.0.0.1:9444".parse()?],
+            v2: true,
+            raft: true,
+            executor: true,
+            charter: false,
+            liveness: true,
+            starts: false,
+            authority_mail: false,
+        };
+        let mut feats = Vec::new();
+        Hub::synthesize_cached_member_features(&with_addrs, &mut feats);
+        anyhow::ensure!(feats.contains(&proto::feature::CONVO_RAFT.to_owned()));
+        anyhow::ensure!(feats.contains(&proto::feature::CONVO_LIVENESS.to_owned()));
+        anyhow::ensure!(feats.contains(&proto::feature::P2P_TRANSPORT_V1.to_owned()));
+        anyhow::ensure!(feats.contains(&proto::feature::P2P_DATAGRAM_V1.to_owned()));
+
+        let without_addrs = crate::fleet::sessions::Member { addrs: Vec::new(), ..with_addrs };
+        let mut no_p2p = Vec::new();
+        Hub::synthesize_cached_member_features(&without_addrs, &mut no_p2p);
+        anyhow::ensure!(!no_p2p.contains(&proto::feature::P2P_TRANSPORT_V1.to_owned()));
+        anyhow::ensure!(!no_p2p.contains(&proto::feature::P2P_DATAGRAM_V1.to_owned()));
+        Ok(())
     }
 }
 

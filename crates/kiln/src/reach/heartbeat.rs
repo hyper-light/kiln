@@ -298,6 +298,17 @@ fn derive_detection_budget(l: &hyper_liveness::Liveness, peers: &HashMap<u64, Pe
     }
 }
 
+fn detector_resolution() -> Duration {
+    Duration::from_nanos(hyper_rt::machine::clock::shard_clock_step_ns().max(1))
+}
+
+fn new_detector(me: u64, exposure: Exposure, budget: Duration) -> Detector {
+    let cap = NonZeroUsize::new(SWIM_CAPACITY).unwrap_or(NonZeroUsize::MIN);
+    let mut detector = Detector::new(HostId(me), exposure, cap, detector_resolution(), budget);
+    detector.set_extension_base(SWIM_EXTENSION_BASE);
+    detector
+}
+
 /// Liveness + SWIM `Detector` + peer-address gossip state feeding `hyper-datagram::Plane`.
 pub(super) struct Plane {
     me: u64,
@@ -356,15 +367,7 @@ impl Plane {
         let disk = Disk::open(dir, &shared, wake)?;
         let cap = NonZeroUsize::new(SWIM_CAPACITY).unwrap_or(NonZeroUsize::MIN);
         let initial_history = shared.with(|l| l.history()).unwrap_or_default();
-        let resolution = Duration::from_nanos(hyper_rt::machine::clock::shard_clock_step_ns().max(1));
-        let mut detector = Detector::new(
-            HostId(me),
-            initial_history,
-            cap,
-            resolution,
-            UNMEASURED_DETECTION_BUDGET,
-        );
-        detector.set_extension_base(SWIM_EXTENSION_BASE);
+        let detector = new_detector(me, initial_history, UNMEASURED_DETECTION_BUDGET);
         let legacy_swim = Membership::new(HostId(me), cap);
         Ok(Self {
             me,
@@ -418,7 +421,106 @@ impl Plane {
     }
 
     fn detector_allows_member(&self, peer_id: u64) -> bool {
-        self.detector.membership().state(HostId(peer_id)).is_some() || self.is_swim_eligible(peer_id)
+        self.is_swim_eligible(peer_id)
+    }
+
+    fn measured_rtt_for(&self, peer_id: u64) -> Option<Duration> {
+        self.shared
+            .with_generation(self.disk.generation, |l| {
+                l.round_trip(peer_id)
+                    .filter(|r| r.samples() > 0)
+                    .map(|r| Duration::from_nanos(r.mean_ns()))
+            })
+            .flatten()
+            .filter(|rtt| !rtt.is_zero())
+    }
+
+    fn detector_has_ineligible_members(&self) -> bool {
+        self.detector
+            .membership()
+            .after(None)
+            .any(|(host, _)| host.0 != self.me && !self.is_swim_eligible(host.0))
+    }
+
+    /// Rebuild `self.detector` so any peer that became `!is_swim_eligible` is evicted without
+    /// faulting `Exposure` (`on_failure`), while preserving self-incarnation monotonicity,
+    /// eligible peers' `Alive`/`Suspect` states, calibrated RTTs, and pruning stale relays/outbox.
+    fn rebuild_detector(&mut self) {
+        let old_exposure = self.detector.exposure();
+        let old_self = self.detector.membership().state(HostId(self.me));
+        let mut eligible_peers: Vec<(u64, Option<MemberState>)> = self
+            .peers
+            .keys()
+            .copied()
+            .filter(|&id| id != self.me && self.is_swim_eligible(id))
+            .map(|id| {
+                let prev = self
+                    .detector
+                    .membership()
+                    .state(HostId(id))
+                    .filter(|s| s.liveness != SwimLiveness::Dead);
+                (id, prev)
+            })
+            .collect();
+        eligible_peers.sort_unstable_by_key(|(id, _)| *id);
+
+        let mut new_det = new_detector(self.me, old_exposure, self.detection_budget);
+        if let Some(state) = old_self.filter(|s| s.incarnation > 0) {
+            let _ = new_det.apply(
+                HostId(self.me),
+                MemberState { liveness: SwimLiveness::Alive, incarnation: state.incarnation },
+            );
+            let new_inc = new_det.membership().local_incarnation();
+            if new_inc > 0 {
+                let _ = self.legacy_swim.advance_incarnation_past(new_inc.saturating_sub(1));
+            }
+        }
+        for &(id, prev_state) in &eligible_peers {
+            let host = HostId(id);
+            let enrolled = match self.measured_rtt_for(id) {
+                Some(rtt) => new_det.join_measured(host, rtt).is_ok(),
+                None => new_det.join(host).is_ok(),
+            };
+            if enrolled
+                && let Some(state) = prev_state
+                && !(state.liveness == SwimLiveness::Alive && state.incarnation == 0)
+            {
+                let _ = new_det.apply(host, state);
+            }
+        }
+        self.detector = new_det;
+
+        let peers = &self.peers;
+        let eligible = |id: u64| {
+            peers
+                .get(&id)
+                .is_some_and(|p| p.caps.swim_detector_v1 && p.plane_ready)
+        };
+        let relay_by_nonce = &mut self.relay_by_nonce;
+        self.relays.retain(|(target, asker), queue| {
+            let keep = eligible(target.0) && eligible(asker.0);
+            if !keep {
+                for entry in queue.iter() {
+                    relay_by_nonce.remove(&entry.relay_nonce);
+                }
+            }
+            keep
+        });
+        self.sent_ping_reqs
+            .retain(|(relay, target, _)| eligible(relay.0) && eligible(target.0));
+        self.swim_outbox.retain(|(target, _)| eligible(*target));
+        self.ping_reqs_buf.clear();
+        self.swim_dirty_drive = !eligible_peers.is_empty();
+        self.swim_wake = None;
+        let earliest = self.earliest_relay_deadline();
+        self.relay_wake = match (earliest, self.relay_wake) {
+            (None, _) => None,
+            (Some(due), Some((old_due, old_inst))) if due == old_due => Some((due, old_inst)),
+            (Some(due), Some((old_due, old_inst))) if due > old_due => {
+                old_inst.checked_add(Duration::from_nanos(due - old_due)).map(|i| (due, i))
+            }
+            (Some(due), _) => Self::wake_from_ns(Some(due), self.shared.now_ns(), self.relay_wake),
+        };
     }
 
     fn ensure_detector_enrolled(&mut self, peer_id: u64) {
@@ -429,16 +531,7 @@ impl Plane {
         if self.detector.membership().state(host).is_some() {
             return;
         }
-        let measured_rtt = self
-            .shared
-            .with_generation(self.disk.generation, |l| {
-                l.round_trip(peer_id)
-                    .filter(|r| r.samples() > 0)
-                    .map(|r| Duration::from_nanos(r.mean_ns()))
-            })
-            .flatten()
-            .filter(|rtt| !rtt.is_zero());
-        let enrolled = match measured_rtt {
+        let enrolled = match self.measured_rtt_for(peer_id) {
             Some(rtt) => self.detector.join_measured(host, rtt).is_ok(),
             None => self.detector.join(host).is_ok(),
         };
@@ -465,6 +558,9 @@ impl Plane {
             peer.update_addresses(&e.addrs);
         }
         self.peers.retain(|_, peer| peer.listed);
+        if self.detector_has_ineligible_members() {
+            self.rebuild_detector();
+        }
         // Prune pending relays whose asker or target left the directory.
         let peers = &self.peers;
         let relay_by_nonce = &mut self.relay_by_nonce;
@@ -497,6 +593,9 @@ impl Plane {
                 }
             }
         }
+        if self.detector_has_ineligible_members() {
+            self.rebuild_detector();
+        }
         for id in eligible_ids {
             self.ensure_detector_enrolled(id);
         }
@@ -516,8 +615,13 @@ impl Plane {
         };
         if should_enroll {
             self.ensure_detector_enrolled(peer);
-        } else if !self.has_detector_peers() {
-            self.swim_wake = None;
+        } else {
+            if self.detector_has_ineligible_members() {
+                self.rebuild_detector();
+            }
+            if !self.has_detector_peers() {
+                self.swim_wake = None;
+            }
         }
     }
 
@@ -717,7 +821,7 @@ impl Plane {
                             gossip: GossipBatch::Entries(&gossip_buf),
                         });
                         self.enqueue_swim_frame(asker.0, &nack, &[]);
-                    } else {
+                    } else if self.is_swim_eligible(asker.0) {
                         self.ensure_detector_enrolled(target.0);
                         let ping = self.detector.on_ping_req(asker, target, stamp);
                         self.record_pending_relay(PendingRelay {
@@ -2535,6 +2639,160 @@ mod tests {
             second_overloaded == 1,
             "own_disk_slow must emit overloaded=true Extend after probe_period: got {second_overloaded}"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn k4_fix_ineligible_peer_evicted_from_detector_never_probed_or_faults_exposure() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let id_a = Identity::load_or_create(&dir.path().join("a"), "k4-evict-a")?;
+        let id_b = Identity::load_or_create(&dir.path().join("b"), "k4-evict-b")?;
+        let id_c = Identity::load_or_create(&dir.path().join("c"), "k4-evict-c")?;
+        let wake = Arc::new(crate::rt::Notify::new());
+        let mut plane_a = Plane::open(&dir.path().join("a"), &id_a.name, &wake)?;
+
+        let b_id = node_id("k4-evict-b");
+        let c_id = node_id("k4-evict-c");
+        let entry_b = PeerEntry {
+            name: "k4-evict-b".into(),
+            fingerprint: id_b.fingerprint.clone(),
+            addrs: vec!["127.0.0.1:9451".parse()?],
+        };
+        let entry_c = PeerEntry {
+            name: "k4-evict-c".into(),
+            fingerprint: id_c.fingerprint.clone(),
+            addrs: vec!["127.0.0.1:9452".parse()?],
+        };
+        let modern = PeerCaps { swim_detector_v1: true, ..PeerCaps::default() };
+
+        plane_a.directory(&[entry_b.clone(), entry_c.clone()]);
+        plane_a.set_peer_caps(&HashMap::from([
+            ("k4-evict-b".to_owned(), modern),
+            ("k4-evict-c".to_owned(), modern),
+        ]));
+        plane_a.set_peer_plane_ready(b_id, true);
+        plane_a.set_peer_plane_ready(c_id, true);
+
+        // Give A a non-zero self incarnation and C a Suspect state so rebuild preservation is exercised.
+        let _ = plane_a.detector.apply(
+            HostId(plane_a.me),
+            MemberState { liveness: SwimLiveness::Suspect, incarnation: 0 },
+        );
+        let inc_before_evict = plane_a.detector.membership().local_incarnation();
+        anyhow::ensure!(inc_before_evict >= 1);
+        let _ = plane_a.detector.apply(
+            HostId(c_id),
+            MemberState { liveness: SwimLiveness::Suspect, incarnation: 2 },
+        );
+
+        let exposures_before = plane_a.detector.exposure().failures();
+        anyhow::ensure!(plane_a.detector.membership().state(HostId(b_id)).is_some());
+        anyhow::ensure!(plane_a.detector.membership().state(HostId(c_id)).is_some());
+
+        // Seed a pending relay and queued outbox frame involving B to confirm rebuild prunes them.
+        plane_a.record_pending_relay(PendingRelay {
+            asker: HostId(c_id),
+            target: HostId(b_id),
+            asker_nonce: 55,
+            relay_nonce: u64::MAX,
+            due_ns: 2_000_000,
+            nacked: false,
+        });
+        plane_a.refresh_relay_wake(1_000_000);
+        plane_a.enqueue_swim_frame(
+            b_id,
+            &SwimFrame::Core(SwimMessage::Ping {
+                from: HostId(plane_a.me),
+                nonce: 1,
+                boot_nonce: plane_a.local_run(),
+                configuration_version: 0,
+                gossip: GossipBatch::Entries(&[]),
+            }),
+            &[],
+        );
+        anyhow::ensure!(!plane_a.swim_outbox.is_empty() && !plane_a.relays.is_empty());
+
+        // 1. Disconnected (`set_peer_plane_ready(b, false)`): B evicted, Exposure untouched, C & self preserved.
+        plane_a.set_peer_plane_ready(b_id, false);
+        anyhow::ensure!(
+            plane_a.detector.membership().state(HostId(b_id)).is_none(),
+            "disconnected B must be immediately evicted from Detector"
+        );
+        anyhow::ensure!(
+            plane_a.detector.membership().state(HostId(c_id))
+                == Some(MemberState { liveness: SwimLiveness::Suspect, incarnation: 2 }),
+            "healthy eligible peer C must retain non-dead state across rebuild"
+        );
+        anyhow::ensure!(
+            plane_a.detector.membership().local_incarnation() > inc_before_evict,
+            "self incarnation must advance strictly monotonically on rebuild"
+        );
+        anyhow::ensure!(
+            plane_a.detector.exposure().failures() == exposures_before,
+            "evicting B must NEVER fault Exposure"
+        );
+        anyhow::ensure!(plane_a.relays.is_empty() && plane_a.relay_wake.is_none());
+        anyhow::ensure!(plane_a.swim_outbox.iter().all(|(t, _)| *t != b_id));
+
+        // Stale gossip about disconnected B must NOT re-enroll or update B in Detector.
+        plane_a.apply_incoming_gossip(GossipBatch::Entries(&[(
+            HostId(b_id),
+            MemberState { liveness: SwimLiveness::Alive, incarnation: 9 },
+        )]));
+        anyhow::ensure!(plane_a.detector.membership().state(HostId(b_id)).is_none());
+
+        let mut now = 5_000_000u64;
+        for _ in 0..8 {
+            let mut reqs = Vec::new();
+            let ping = plane_a.detector.poll(now, &mut reqs);
+            anyhow::ensure!(
+                reqs.iter().all(|r| r.target != HostId(b_id) && r.relay != HostId(b_id)),
+                "detector.poll must NEVER pick evicted B as PingReq target/relay: {reqs:?}"
+            );
+            anyhow::ensure!(
+                ping.is_none_or(|p| p.to != HostId(b_id)),
+                "detector.poll must NEVER emit Ping for evicted B: {ping:?}"
+            );
+            if let Some(p) = ping {
+                plane_a.detector.on_ack(p.to, p.nonce, now + 100_000, 10_000_000);
+            }
+            now = plane_a.detector.wake().unwrap_or(now + 1_000_000).max(now + 1);
+        }
+        anyhow::ensure!(plane_a.detector.exposure().failures() == exposures_before);
+
+        // 2. Re-enroll B, then downgrade capability (`swim_detector_v1 = false`) -> immediate eviction!
+        plane_a.set_peer_plane_ready(b_id, true);
+        anyhow::ensure!(plane_a.detector.membership().state(HostId(b_id)).is_some());
+        plane_a.set_peer_caps(&HashMap::from([
+            ("k4-evict-b".to_owned(), PeerCaps { swim_detector_v1: false, ..PeerCaps::default() }),
+            ("k4-evict-c".to_owned(), modern),
+        ]));
+        anyhow::ensure!(
+            plane_a.detector.membership().state(HostId(b_id)).is_none(),
+            "downgraded !swim_detector_v1 B must be immediately evicted from Detector"
+        );
+        anyhow::ensure!(plane_a.detector.membership().state(HostId(c_id)).is_some());
+        anyhow::ensure!(plane_a.detector.exposure().failures() == exposures_before);
+
+        // 3. Re-enroll B, then drop B from `directory` -> immediate eviction!
+        plane_a.set_peer_caps(&HashMap::from([
+            ("k4-evict-b".to_owned(), modern),
+            ("k4-evict-c".to_owned(), modern),
+        ]));
+        anyhow::ensure!(plane_a.detector.membership().state(HostId(b_id)).is_some());
+        plane_a.directory(&[entry_c]);
+        anyhow::ensure!(
+            plane_a.detector.membership().state(HostId(b_id)).is_none(),
+            "directory-removed B must be immediately evicted from Detector"
+        );
+        anyhow::ensure!(plane_a.detector.membership().state(HostId(c_id)).is_some());
+        anyhow::ensure!(plane_a.detector.exposure().failures() == exposures_before);
+
+        let mut reqs = Vec::new();
+        let ping = plane_a.detector.poll(now + 1_000_000, &mut reqs);
+        anyhow::ensure!(ping.is_none_or(|p| p.to == HostId(c_id)));
+        anyhow::ensure!(reqs.is_empty());
+        anyhow::ensure!(plane_a.detector.exposure().failures() == exposures_before);
         Ok(())
     }
 }

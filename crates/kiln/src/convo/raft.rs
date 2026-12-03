@@ -4991,6 +4991,15 @@ struct ShardOwner {
     pending_closes: BTreeMap<String, i64>,
 }
 
+fn changing_wake_deadline(
+    changing: Option<&InFlightChange>,
+    election: Option<Duration>,
+) -> Option<Instant> {
+    let c = changing?;
+    let span = election.unwrap_or(super::liveness::FALLBACK_ELECTION_SPAN);
+    c.started_at.checked_add(span)
+}
+
 impl ShardOwner {
     #[allow(clippy::too_many_arguments)]
     fn open(
@@ -8093,7 +8102,7 @@ impl ShardOwner {
             .chain(sg.retire_retry.filter(|_| replica.fenced().is_none()).and_then(|t| now.checked_add(Duration::from_nanos(t.saturating_sub(clock)))))
             .chain(sg.close_forward_retry.filter(|_| replica.fenced().is_none()).and_then(|t| now.checked_add(Duration::from_nanos(t.saturating_sub(clock)))))
             .chain(sg.eviction_retry_ns.filter(|_| replica.fenced().is_none()).and_then(|t| now.checked_add(Duration::from_nanos(t.saturating_sub(clock)))))
-            .chain(sg.changing.as_ref().and_then(|c| c.started_at.checked_add(sg.membership.election()?)).filter(|t| *t > now)).min();
+            .chain(changing_wake_deadline(sg.changing.as_ref(), sg.membership.election()).filter(|t| *t > now)).min();
         if due == sg.deadline { return; }
         if let Some(old) = sg.deadline.take() { self.deadlines.remove(&(old, session.to_owned())); }
         if let Some(at) = due { self.deadlines.insert((at, session.to_owned())); sg.deadline = Some(at); }
@@ -11076,11 +11085,18 @@ fn reconcile_learners(
     let mut joined = false;
     if let Some(change) = &sg.changing {
         let done = change.is_done(replica.configuration());
-        if !done && sg.membership.election().is_none_or(|span| change.started_at.elapsed() < span) {
+        let span = sg
+            .membership
+            .election()
+            .unwrap_or(super::liveness::FALLBACK_ELECTION_SPAN);
+        if !done && change.started_at.elapsed() < span {
             return (false, false);
         }
         joined = done && change.counts_as_joined();
         sg.changing = None;
+    }
+    if replica.core().raft.has_pending_conf() {
+        return (false, joined);
     }
     // Demote/replace any voter whose executor capability was explicitly withdrawn (excluding
     // opted-in stateless witness voters) or that was forgotten.
@@ -17932,6 +17948,224 @@ mod tests {
             Ok(h) => h.view().map_or(true, |v| v.health != hyper_durable::Health::Whole),
         };
         assert!(bad_is_damaged, "corrupt legacy group must be marked Damaged during quarantine migration");
+        wal.shutdown();
+        Ok(())
+    }
+
+    #[test]
+    fn k4_fix_convo_raft_changing_fallback_wake_and_pending_conf_defers_without_burning_budget() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let meta = Arc::new(MetaStore::open(dir.path())?);
+        let wal = crate::convo::wal::ConvoWal::open(dir.path(), crate::convo::wal::WalConfig::default())?;
+        let (_store_dir, store) = crate::convo::store::scratch()?;
+        let names = Arc::new(parking_lot::RwLock::new(NameAdmission::default()));
+        let gid = group_id("sess-k4-pending-conf");
+        let init_conf = ConfState { voters: vec![1, 2, 3], learners: vec![4], ..ConfState::default() };
+        let machine = ConvoMachine::open_with_required(
+            "sess-k4-pending-conf".into(),
+            gid,
+            meta,
+            names,
+            false,
+            1,
+            Some(("n1".into(), init_conf)),
+            None,
+            true,
+            Some(store),
+            dir.path().join("state.json"),
+            false,
+        )?;
+        let wal_store = wal.claim(gid)?;
+        let depth = wal_store.depth();
+        let mut replica = Replica::open(&raft_settings(1, depth)?, wal_store, machine, Bytes::new(u64::MAX))
+            .map_err(|e| anyhow::anyhow!("{e:?}"))?;
+        let waker = Waker::noop();
+        let mut out = Output::default();
+        replica.campaign().map_err(|e| anyhow::anyhow!("{e:?}"))?;
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(10) {
+            out.clear();
+            let now = u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX);
+            let _ = replica.drive(now, waker, &mut out).map_err(|e| anyhow::anyhow!("{e:?}"))?;
+            for m in out.messages.drain(..) {
+                let resp_type = match m.msg_type {
+                    MessageType::MsgRequestPreVote => Some(MessageType::MsgRequestPreVoteResponse),
+                    MessageType::MsgRequestVote => Some(MessageType::MsgRequestVoteResponse),
+                    _ => None,
+                };
+                if let Some(rt) = resp_type {
+                    let mut v = hyper_raft::proto::message(1, rt);
+                    v.from = m.to;
+                    v.term = m.term;
+                    v.reject = false;
+                    let _ = replica.step(v);
+                }
+            }
+            if replica.is_leader() && replica.in_flight() == 0 {
+                break;
+            }
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert!(replica.is_leader(), "replica must elect leader 1");
+
+        // Mark learner 4 caught up so demote_plan would trigger SwapVoter + try_evict if not deferred.
+        let term = replica.term();
+        let last_idx = replica.core().raft.log().last_index().unwrap_or(1);
+        let mut ack4 = hyper_raft::proto::message(1, MessageType::MsgAppendResponse);
+        ack4.from = 4;
+        ack4.term = term;
+        ack4.index = last_idx;
+        ack4.commit = last_idx;
+        replica.step(ack4).map_err(|e| anyhow::anyhow!("{e:?}"))?;
+        let now = u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        out.clear();
+        let _ = replica.drive(now, waker, &mut out).map_err(|e| anyhow::anyhow!("{e:?}"))?;
+        assert!(replica.caught_up(4));
+
+        let (tx, _rx) = mpsc::channel();
+        let mut arenas = ShardArenas::new(tx);
+        let handle = arenas.insert("sess-k4-pending-conf".into(), replica)?;
+        let replica = arenas.get_mut(handle).context("missing arena replica")?;
+
+        let live = crate::liveness::Shared::isolated(1);
+        live.initialize_for_test(hyper_liveness::Settings {
+            local: 1,
+            run: 1,
+            max_peers: 16,
+            history: hyper_timing::Exposure::new(),
+            resolution: Duration::from_nanos(1),
+        })?;
+        live.set_test_clock(1_000_000_000);
+        let mut sg = SessionGroup {
+            handle,
+            membership: crate::convo::liveness::Membership::new(live, gid, None, true),
+            indexed_membership: 0,
+            local_disk_slow: false,
+            handed_over: 0,
+            more: false,
+            deferred_wake: false,
+            before_drive: None,
+            process_round: None,
+            process_watch: None,
+            reaffirm_term: None,
+            abandon_term: None,
+            cancelled_leadership_transfers: BTreeSet::new(),
+            held_owner: None,
+            lost_owner: None,
+            deadline: None,
+            rejected_witnesses: BTreeSet::new(),
+            genesis_witnesses: BTreeSet::new(),
+            sealing_term: None,
+            founding_epoch: None,
+            publication_term: None,
+            blocked_proof: 0,
+            sent_proof: None,
+            peer_commit: (0, 0),
+            founding_voter_commits: BTreeMap::new(),
+            applied_waiters: VecDeque::new(),
+            bookkeeping_term: 0,
+            v2_suffix: false,
+            v3_suffix: false,
+            wanted_learners: BTreeSet::new(),
+            removed_members: BTreeSet::new(),
+            changing: None,
+            quorum_guard: crate::convo::liveness::default_quorum_guard(),
+            eviction_retry_ns: None,
+            pending_proposals: VecDeque::new(),
+            credits: HashMap::new(),
+            commit_waiters: HashMap::new(),
+            pending_claim: None,
+            open_waiters: Vec::new(),
+            snapshot_building: false,
+            snapshot_pinning: false,
+            snapshot_failures: 0,
+            snapshot_held: None,
+            was_leader: true,
+            reopened_at_index: None,
+            compact_waiters: Vec::new(),
+            needs_restart_campaign: false,
+            needs_terminal_campaign: false,
+            retire_noticed: None,
+            retired_peers: BTreeSet::new(),
+            retire_beat_sent: false,
+            retire_retry: None,
+            retire_probe_attempts: 0,
+            pending_close: None,
+            close_proposed_term: None,
+            close_forward_retry: None,
+            close_forward_attempts: 0,
+            compacted: 0,
+            compacting: false,
+            writes_out: 0,
+        };
+        let peers = BTreeMap::from([(2u64, "n2".into()), (3, "n3".into()), (4, "n4".into()), (5, "n5".into())]);
+        let unreachable = BTreeSet::new();
+        let forgotten = BTreeSet::new();
+        let v2 = BTreeSet::from([2, 3, 4, 5]);
+        let v3 = BTreeSet::from([2, 3, 4, 5]);
+        // Keep executors all true first while checking `changing` expiry without triggering SwapVoter.
+        let all_executors = BTreeMap::from([(2, true), (3, true), (4, true), (5, true)]);
+        let witness_peers = BTreeSet::new();
+
+        // (a) With `election() == None`, `changing` schedules a bounded wake deadline via
+        //     `FALLBACK_ELECTION_SPAN` AND expires cleanly once elapsed!
+        assert!(sg.membership.election().is_none());
+        let armed_at = Instant::now();
+        sg.changing = Some(InFlightChange {
+            kind: PendingConf::AddLearners(vec![99]),
+            started_at: armed_at,
+        });
+        assert_eq!(
+            changing_wake_deadline(sg.changing.as_ref(), sg.membership.election()),
+            armed_at.checked_add(crate::convo::liveness::FALLBACK_ELECTION_SPAN)
+        );
+        let (proposed_armed, _) = reconcile_learners(&mut sg, replica, &peers, &unreachable, &forgotten, &v2, &v3, &all_executors, &witness_peers, true);
+        assert!(!proposed_armed);
+        assert!(sg.changing.is_some(), "unexpired changing must stay armed");
+
+        let expired_at = Instant::now()
+            .checked_sub(crate::convo::liveness::FALLBACK_ELECTION_SPAN + Duration::from_millis(50))
+            .context("Instant subtraction")?;
+        sg.changing = Some(InFlightChange {
+            kind: PendingConf::AddLearners(vec![99]),
+            started_at: expired_at,
+        });
+        let (proposed_expired, _) = reconcile_learners(&mut sg, replica, &peers, &unreachable, &forgotten, &v2, &v3, &all_executors, &witness_peers, true);
+        assert!(!proposed_expired);
+        assert!(
+            sg.changing.is_none(),
+            "changing MUST expire under FALLBACK_ELECTION_SPAN when election() == None"
+        );
+
+        // (b) When `has_pending_conf()` is true (uncommitted ConfChange in WAL), `reconcile_learners`
+        //     MUST defer proposals without silently appending a no-op Entry or burning QuorumGuard budget!
+        replica
+            .change(Vec::new(), &conf_change(5, ConfChangeType::AddLearnerNode))
+            .map_err(|e| anyhow::anyhow!("propose learner 5: {e:?}"))?;
+        let mut out = Output::default();
+        let _ = replica
+            .drive(2_000_000_000, waker, &mut out)
+            .map_err(|e| anyhow::anyhow!("drive pending conf: {e:?}"))?;
+        assert!(replica.core().raft.has_pending_conf(), "expected uncommitted pending conf in WAL");
+        let last_before = replica.core().raft.log().last_index().unwrap_or(0);
+
+        // Mark voter 3 non-executable so reconcile_learners would otherwise run SwapVoter + try_evict!
+        let demote_executors = BTreeMap::from([(2, true), (3, false), (4, true), (5, true)]);
+        let (proposed_deferred, _) = reconcile_learners(&mut sg, replica, &peers, &unreachable, &forgotten, &v2, &v3, &demote_executors, &witness_peers, true);
+        assert!(!proposed_deferred, "has_pending_conf() must defer ConfChangeV2 proposal");
+        assert!(sg.changing.is_none());
+        assert_eq!(
+            replica.core().raft.log().last_index().unwrap_or(0),
+            last_before,
+            "has_pending_conf() must NEVER silently append a blank Entry"
+        );
+        assert_eq!(
+            sg.quorum_guard.check_eviction(1_000_000_000, 3, 0, 0),
+            EvictionDecision::Allow,
+            "has_pending_conf() must NEVER burn QuorumGuard eviction budget"
+        );
+
+        drop(arenas);
         wal.shutdown();
         Ok(())
     }

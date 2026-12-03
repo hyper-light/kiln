@@ -576,6 +576,48 @@ fn cluster_settings(member: u64, members_cap: usize, witness: bool) -> anyhow::R
     })
 }
 
+fn persisted_conf_for_quarantine(db: &Path) -> anyhow::Result<Option<ConfState>> {
+    if !db.exists() {
+        return Ok(None);
+    }
+    let conn = Connection::open(db)
+        .with_context(|| format!("opening {} to check member role before WAL quarantine", db.display()))?;
+    conn.busy_timeout(Duration::from_secs(5))?;
+    let has_state: bool = conn.query_row(
+        &format!("SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = '{STATE}'"),
+        [],
+        |r| r.get::<_, i64>(0),
+    )? > 0;
+    if !has_state {
+        return Ok(None);
+    }
+    let has_conf: bool = conn.query_row(
+        &format!("SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = '{CONF}'"),
+        [],
+        |r| r.get::<_, i64>(0),
+    )? > 0;
+    if has_conf {
+        let (_, _, conf) = stands(&conn)?;
+        return Ok(Some(conf));
+    }
+    let wide: bool = conn.query_row(
+        &format!("SELECT COUNT(*) FROM pragma_table_info('{STATE}') WHERE name = 'conf'"),
+        [],
+        |r| r.get::<_, i64>(0),
+    )? > 0;
+    let conf = if wide {
+        let raw: Option<String> = conn
+            .query_row(&format!("SELECT conf FROM {STATE} WHERE one = 1"), [], |r| r.get(0))
+            .optional()?
+            .flatten();
+        raw.and_then(|c| serde_json::from_str::<Conf>(&c).ok())
+            .map_or_else(|| ConfState { voters: vec![SERVER], ..ConfState::default() }, |c| ConfState::from(&c))
+    } else {
+        ConfState { voters: vec![SERVER], ..ConfState::default() }
+    };
+    Ok(Some(conf))
+}
+
 fn open_replica_handles(
     db: &Path,
     dir: &Path,
@@ -592,10 +634,16 @@ fn open_replica_handles(
     let align = Alignment::new(BLOCK).map_err(|e| failed(anyhow::anyhow!("{e:?}")))?;
     let file = DeviceFile::open(&path, true, CachingRequest::PreferDirect, align).map_err(|e| failed(anyhow::anyhow!("{}: {e:?}", path.display())))?;
     let learner = fetch.is_some();
+    let is_persisted_voter = if learner && !fresh {
+        let persisted = persisted_conf_for_quarantine(db).map_err(failed)?;
+        persisted.is_some_and(|conf| conf.voters.contains(&member) || conf.voters_outgoing.contains(&member))
+    } else {
+        false
+    };
     let config = log_config(file.layout_block()).map_err(failed)?;
     let log = if fresh {
         Log::create(file, config, LOG_ID).map_err(|e| failed(anyhow::anyhow!("making the cluster log at {}: {e:?}", path.display())))?
-    } else if learner {
+    } else if learner && !is_persisted_voter {
         let (log, qr) = Log::open_quarantining(file, config, LOG_ID)
             .map_err(|e| failed(anyhow::anyhow!("opening the cluster log at {}: {e:?}", path.display())))?;
         if qr.transient_reads > 0 || !qr.quarantined.is_empty() || !qr.recovery.damaged.is_empty() || !qr.recovery.restored.is_empty() {
@@ -611,6 +659,17 @@ fn open_replica_handles(
         }
         let group_quarantined = qr.quarantined.iter().any(|q| q.group == GROUP) || qr.recovery.damaged.contains(&GROUP);
         if group_quarantined {
+            let persisted = persisted_conf_for_quarantine(db).map_err(failed)?;
+            if let Some(conf) = persisted
+                && (conf.voters.contains(&member) || conf.voters_outgoing.contains(&member))
+            {
+                drop(log);
+                return Err(failed(anyhow::anyhow!(
+                    "cluster group quarantined a promoted voter {member} (voters={:?}, outgoing={:?}); failing closed without wiping cluster.log",
+                    conf.voters,
+                    conf.voters_outgoing
+                )));
+            }
             // Drop `log` strictly BEFORE removing `cluster.log` so its threads stop and OS file
             // handle closes cleanly (mandatory on Windows).
             drop(log);
@@ -634,6 +693,12 @@ fn open_replica_handles(
                 restored = ?recovery.restored,
                 "cluster log opened with recovery findings"
             );
+        }
+        if is_persisted_voter && recovery.damaged.contains(&GROUP) {
+            drop(log);
+            return Err(failed(anyhow::anyhow!(
+                "cluster group persisted voter {member} found damaged in cluster.log; failing closed without wiping WAL"
+            )));
         }
         log
     };
@@ -1411,7 +1476,8 @@ struct Driver {
     quorum_guard: QuorumGuard,
     /// Earliest monotonic timestamp (`now_liveness`) when eviction budget next permits an eviction.
     eviction_retry_ns: Option<u64>,
-    /// Standalone observability-only flapping detector used before `bind_liveness`.
+    /// Single observability-only flapping detector for this group (preserved across
+    /// `bind_liveness` and calibrated with `membership.election()`).
     flapping: Option<FlappingDetector>,
     was_flapping: bool,
     flapping_active: Arc<AtomicBool>,
@@ -1483,33 +1549,26 @@ impl Driver {
         self.sync_timing_windows();
         let Some((replica, _)) = self.member.as_ref() else { return };
         let (term, leader) = (replica.term(), replica.leader());
-        let report = if let Some(m) = &mut self.membership {
-            m.observe_flapping(term, leader)
-        } else {
-            let now_ns = self.now();
-            let r = self.flapping.as_mut().map(|f| f.observe(now_ns, term, leader));
-            if let Some(rep) = r {
-                if rep.flapping && !self.was_flapping {
-                    tracing::warn!(
-                        transitions_in_window = rep.transitions_in_window,
-                        total_transitions = rep.total_transitions,
-                        term = rep.last_term,
-                        leader = rep.last_leader,
-                        "cluster group leader/term flapping detected"
-                    );
-                } else if !rep.flapping && self.was_flapping {
-                    tracing::info!(
-                        total_transitions = rep.total_transitions,
-                        term = rep.last_term,
-                        leader = rep.last_leader,
-                        "cluster group leader/term flapping cleared"
-                    );
-                }
-                self.was_flapping = rep.flapping;
-            }
-            r
-        };
+        let now_ns = self.now_liveness();
+        let report = self.flapping.as_mut().map(|f| f.observe(now_ns, term, leader));
         if let Some(rep) = report {
+            if rep.flapping && !self.was_flapping {
+                tracing::warn!(
+                    transitions_in_window = rep.transitions_in_window,
+                    total_transitions = rep.total_transitions,
+                    term = rep.last_term,
+                    leader = rep.last_leader,
+                    "cluster group leader/term flapping detected"
+                );
+            } else if !rep.flapping && self.was_flapping {
+                tracing::info!(
+                    total_transitions = rep.total_transitions,
+                    term = rep.last_term,
+                    leader = rep.last_leader,
+                    "cluster group leader/term flapping cleared"
+                );
+            }
+            self.was_flapping = rep.flapping;
             self.flapping_active.store(rep.flapping, Ordering::Release);
             self.flapping_transitions.store(rep.total_transitions, Ordering::Release);
         }
@@ -1979,14 +2038,7 @@ impl Driver {
                 self.away.store(away_count, Ordering::Relaxed);
                 self.reconcile();
             } else {
-                self.lease_confirmed_ns.store(0, Ordering::Release);
-                self.eviction_retry_ns = None;
-                for (_, reply) in self.pending_reads.drain() {
-                    let _ = reply.send(false);
-                }
-                if self.server {
-                    self.away.store(away_count, Ordering::Relaxed);
-                }
+                self.on_step_down(away_count);
             }
             self.log_reads.store(asked_reads, Ordering::Relaxed);
             if let Some(start_idx) = bounds_start {
@@ -2018,16 +2070,45 @@ impl Driver {
                     return;
                 }
             }
-            let now_live = self.now_liveness();
-            let wait = self.replica().ok().and_then(Member::deadline).map(|d| Duration::from_nanos(d.saturating_sub(self.now())))
-                .into_iter()
-                .chain(self.changing.as_ref().and_then(|c| self.membership.as_ref()?.election().map(|e| e.saturating_sub(c.started_at.elapsed()))))
-                .chain(self.eviction_retry_ns.map(|at| Duration::from_nanos(at.saturating_sub(now_live))))
-                .chain(self.compact_retry_after.map(|at| at.saturating_duration_since(Instant::now())))
-                .chain(stopping.map(|start| STOP_PATIENCE.saturating_sub(start.elapsed())))
-                .min();
-            if let Some(wait) = wait { thread::park_timeout(wait); } else { thread::park(); }
+            if let Some(wait) = self.next_park_wait(stopping) {
+                thread::park_timeout(wait);
+            } else {
+                thread::park();
+            }
         }
+    }
+
+    fn on_step_down(&mut self, away_count: u64) {
+        self.lease_confirmed_ns.store(0, Ordering::Release);
+        self.eviction_retry_ns = None;
+        self.changing = None;
+        for (_, reply) in self.pending_reads.drain() {
+            let _ = reply.send(false);
+        }
+        if self.server {
+            self.away.store(away_count, Ordering::Relaxed);
+        }
+    }
+
+    fn next_park_wait(&self, stopping: Option<Instant>) -> Option<Duration> {
+        let now_live = self.now_liveness();
+        self.replica()
+            .ok()
+            .and_then(Member::deadline)
+            .map(|d| Duration::from_nanos(d.saturating_sub(self.now())))
+            .into_iter()
+            .chain(self.changing.as_ref().map(|c| {
+                let span = self
+                    .membership
+                    .as_ref()
+                    .and_then(|m| m.election())
+                    .unwrap_or(crate::convo::liveness::FALLBACK_ELECTION_SPAN);
+                span.saturating_sub(c.started_at.elapsed())
+            }))
+            .chain(self.eviction_retry_ns.map(|at| Duration::from_nanos(at.saturating_sub(now_live))))
+            .chain(self.compact_retry_after.map(|at| at.saturating_duration_since(Instant::now())))
+            .chain(stopping.map(|start| STOP_PATIENCE.saturating_sub(start.elapsed())))
+            .min()
     }
 
     /// The server's member takes the lead: the sole voter elects itself, then a barrier (an entry
@@ -2191,10 +2272,18 @@ impl Driver {
         }
         if let Some(in_flight) = &self.changing {
             let done = in_flight.is_done(conf);
-            if !done && self.membership.as_ref().and_then(|m| m.election()).is_none_or(|span| in_flight.started_at.elapsed() < span) {
+            let span = self
+                .membership
+                .as_ref()
+                .and_then(|m| m.election())
+                .unwrap_or(crate::convo::liveness::FALLBACK_ELECTION_SPAN);
+            if !done && in_flight.started_at.elapsed() < span {
                 return;
             }
             self.changing = None;
+        }
+        if replica.core().raft.has_pending_conf() {
+            return;
         }
         let me = replica.id();
         let learners: BTreeSet<u64> = conf.learners.iter().copied().collect();
@@ -5046,6 +5135,345 @@ mod tests {
         let noop_fetch: Fetch = Arc::new(|_dest: &Path| anyhow::bail!("fetch not needed for repair_at_open"));
         let healed = Group::learner(&learner_db, &learner_cluster, member_of("l1"), noop_fetch)?;
         assert!(healed.stopped().is_none(), "healed learner must open cleanly after quarantining corrupt cluster.log");
+        Ok(())
+    }
+
+    #[test]
+    fn k4_fix_promoted_p3_voter_fails_closed_on_quarantine_never_wipes_wal() -> anyhow::Result<()> {
+        // Part 1: Real 3-node P3 quorum promotion -> shut down promoted voter p2 (persists ConfState
+        // with m2 in `voters`) -> corrupt p2's `cluster.log` inner CRC -> `Group::learner` MUST fail
+        // closed without deleting or wiping `cluster.log`!
+        let dir = tempfile::tempdir()?;
+        let server = Arc::new(Store::open_grouped(&dir.path().join("s").join("kiln.db"), &dir.path().join("s").join("cluster"))?);
+        let g = server.group().ok_or_else(|| anyhow::anyhow!("missing server group"))?;
+        set(&server, "seed", "1")?;
+        server.flush_group()?;
+
+        let fetch: Fetch = {
+            let server = server.clone();
+            Arc::new(move |dest: &Path| {
+                let (s, d) = (server.clone(), dest.to_path_buf());
+                crate::rt::block_on(async move { s.copy_for_learner(d).await })
+            })
+        };
+        let (m2, m3) = (member_of("p3-v2"), member_of("p3-v3"));
+        let p2_db = dir.path().join("n2").join("kiln.db");
+        let p2_cluster = dir.path().join("n2").join("cluster");
+        let p2 = Arc::new(Group::learner(&p2_db, &p2_cluster, m2, fetch.clone())?);
+        let p3 = Arc::new(Group::learner(&dir.path().join("n3").join("kiln.db"), &dir.path().join("n3").join("cluster"), m3, fetch.clone())?);
+
+        let done = Arc::new(AtomicBool::new(false));
+        let links = {
+            let (server, p2, p3, done) = (server.clone(), p2.clone(), p3.clone(), done.clone());
+            thread::spawn(move || {
+                let Some(g) = server.group() else { return };
+                let peers: [(u64, &Group); 3] = [(SERVER, g), (m2, &p2), (m3, &p3)];
+                while !done.load(Ordering::SeqCst) {
+                    let mut moved = false;
+                    for (_, src) in &peers {
+                        while let Ok((to, bytes)) = src.outgoing().try_recv() {
+                            moved = true;
+                            if let Some((_, dst)) = peers.iter().find(|(id, _)| *id == to) {
+                                let _ = dst.step(&bytes);
+                            }
+                        }
+                    }
+                    if !moved {
+                        thread::sleep(Duration::from_millis(1));
+                    }
+                }
+            })
+        };
+        let checked = (|| -> anyhow::Result<()> {
+            g.set_multi_voter(true);
+            g.learners([m2, m3].into());
+            until("3-voter quorum promoted", || {
+                let v = g.voters();
+                Ok(v.len() == 3 && v.contains(&SERVER) && v.contains(&m2) && v.contains(&m3))
+            })?;
+            set(&server, "after-promote", "val")?;
+            server.flush_group()?;
+            until("p2 applies promoted configuration and committed write", || {
+                Ok(p2.point().1.voters.contains(&m2) && p2.applied.load(Ordering::SeqCst) >= g.applied.load(Ordering::SeqCst))
+            })?;
+            Ok(())
+        })();
+        done.store(true, Ordering::SeqCst);
+        links.join().ok();
+        checked?;
+        // Clean drop stops p2's Driver cleanly and calls `Machine::persist()`, flushing `voters` to `kiln.db`.
+        drop(p2);
+        drop(p3);
+        drop(server);
+
+        let p2_log = p2_cluster.join("cluster.log");
+        crate::sync::disk::corrupt_group_inner_crc(&p2_log, GROUP)?;
+        let corrupt_bytes = std::fs::read(&p2_log)?;
+
+        let reopen = Group::learner(&p2_db, &p2_cluster, m2, fetch.clone());
+        assert!(reopen.is_err(), "quarantined promoted P3 voter MUST fail closed on reopen");
+        assert_eq!(
+            std::fs::read(&p2_log)?,
+            corrupt_bytes,
+            "promoted P3 voter cluster.log MUST NOT be wiped or recreated on quarantine"
+        );
+
+        // Part 2: Outgoing voter (`voters_outgoing` contains `member`) ALSO fails closed without wiping `cluster.log`.
+        let out_dir = tempfile::tempdir()?;
+        let out_db = out_dir.path().join("kiln.db");
+        let out_cluster = out_dir.path().join("cluster");
+        let out_log_path = out_cluster.join("cluster.log");
+        let m_out = member_of("p3-outgoing");
+        {
+            let _ = Machine::open(&out_db, None)?;
+            let conn = Connection::open(&out_db)?;
+            let outgoing_conf = ConfState {
+                voters: vec![SERVER],
+                voters_outgoing: vec![m_out],
+                ..ConfState::default()
+            };
+            stand(&conn, Point { index: 2, term: 1 }, &outgoing_conf)?;
+        }
+        std::fs::create_dir_all(&out_cluster)?;
+        {
+            let align = Alignment::new(BLOCK).map_err(|e| anyhow::anyhow!("{e:?}"))?;
+            let file = DeviceFile::open(&out_log_path, true, CachingRequest::PreferDirect, align)
+                .map_err(|e| anyhow::anyhow!("{e:?}"))?;
+            let config = log_config(file.layout_block())?;
+            let log = Log::create(file, config, LOG_ID).map_err(|e| anyhow::anyhow!("{e:?}"))?;
+            let mut store = GroupStore::claim(&log, GROUP).map_err(|e| anyhow::anyhow!("{e:?}"))?;
+            let entry = hyper_raft::proto::Entry {
+                entry_type: hyper_raft::proto::EntryType::EntryNormal,
+                term: 1,
+                index: 1,
+                data: b"vote-wal".to_vec(),
+                context: Vec::new(),
+            };
+            store
+                .write_now(&hyper_durable::Write {
+                    entries: Some(hyper_durable::Entries { first: 1, entries: &[entry] }),
+                    hard_state: Some(hyper_raft::proto::HardState { term: 3, vote: m_out, commit: 1, held_index: 0, held_term: 0 }),
+                    ..Default::default()
+                })
+                .map_err(|e| anyhow::anyhow!("{e:?}"))?;
+        }
+        crate::sync::disk::corrupt_group_inner_crc(&out_log_path, GROUP)?;
+        let out_corrupt_bytes = std::fs::read(&out_log_path)?;
+
+        let out_reopen = Group::learner(&out_db, &out_cluster, m_out, fetch);
+        assert!(out_reopen.is_err(), "quarantined outgoing P3 voter MUST fail closed on reopen");
+        assert_eq!(
+            std::fs::read(&out_log_path)?,
+            out_corrupt_bytes,
+            "outgoing P3 voter cluster.log MUST NOT be wiped or recreated on quarantine"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn k4_fix_driver_changing_fallback_stepdown_pending_conf_and_flapping() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let db = dir.path().join("kiln.db");
+        let cluster = dir.path().join("cluster");
+        let m2 = 2u64;
+        let m3 = 3u64;
+        {
+            let _ = Machine::open(&db, None)?;
+            let conn = Connection::open(&db)?;
+            let init_conf = ConfState { voters: vec![SERVER, m2, m3], ..ConfState::default() };
+            stand(&conn, Point { index: 1, term: 1 }, &init_conf)?;
+        }
+        let members_cap = max_members();
+        let (mut replica, log, seq, leaves, applied, conf) =
+            open_replica_handles(&db, &cluster, SERVER, members_cap, None, false, None)
+                .map_err(|e| match e {
+                    Opening::LogPastCopy => anyhow::anyhow!("log past copy"),
+                    Opening::Failed(err) => err,
+                })?;
+        // Elect SERVER in a 3-voter group via direct VoteResponse synthesis so `is_leader() == true`.
+        let waker = Waker::noop();
+        let mut out = hyper_durable::Output::default();
+        replica.campaign().map_err(|e| anyhow::anyhow!("{e:?}"))?;
+        let mut now_ns = 1_000_000u64;
+        for _ in 0..32 {
+            out.clear();
+            let _ = replica.drive(now_ns, waker, &mut out).map_err(|e| anyhow::anyhow!("{e:?}"))?;
+            for m in out.messages.drain(..) {
+                let rt = match m.msg_type {
+                    hyper_raft::proto::MessageType::MsgRequestPreVote => Some(hyper_raft::proto::MessageType::MsgRequestPreVoteResponse),
+                    hyper_raft::proto::MessageType::MsgRequestVote => Some(hyper_raft::proto::MessageType::MsgRequestVoteResponse),
+                    _ => None,
+                };
+                if let Some(resp_type) = rt {
+                    let mut resp = hyper_raft::proto::message(SERVER, resp_type);
+                    resp.from = m.to;
+                    resp.term = m.term;
+                    resp.reject = false;
+                    let _ = replica.step(resp);
+                }
+            }
+            if replica.is_leader() && replica.in_flight() == 0 {
+                break;
+            }
+            now_ns += 5_000_000;
+            thread::sleep(Duration::from_millis(2));
+        }
+        anyhow::ensure!(replica.is_leader(), "replica must elect leader SERVER");
+
+        let (_tx, rx) = mpsc::channel();
+        let (out_tx, _out_rx) = crate::memory::queue::unbounded(&crate::memory::owners::CHANNELS);
+        let initial_voters = replica.configuration().voters.clone();
+        let mut driver = Driver {
+            member: Some((replica, log)),
+            reopen_ctx: ReopenContext {
+                db: db.clone(),
+                dir: cluster.clone(),
+                member_id: SERVER,
+                members_cap,
+                fetch: None,
+                witness: false,
+                seq,
+                leaves,
+            },
+            reopen_failures: 0,
+            waker: waker.clone(),
+            rx,
+            pending: std::collections::HashMap::new(),
+            pending_reads: std::collections::HashMap::new(),
+            next: 1,
+            membership: None,
+            evidence: Arc::default(),
+            subscription: None,
+            since: 0,
+            image: 0,
+            compact_watermark: 0,
+            compact_failures: 0,
+            compact_retry_after: None,
+            broken: None,
+            last_seq: 0,
+            applied: Arc::new(AtomicU64::new(applied.index)),
+            applied_changed: Arc::new(crate::rt::Changed::new()),
+            point: Arc::new(Mutex::new((applied, conf))),
+            log_start: Arc::new(AtomicU64::new(0)),
+            outgoing: out_tx,
+            stopped: Arc::new(Mutex::default()),
+            term: Arc::new(AtomicU64::new(1)),
+            leading: Arc::new(AtomicBool::new(true)),
+            voter_count: Arc::new(AtomicU64::new(3)),
+            lease_confirmed_ns: Arc::new(AtomicU64::new(0)),
+            lease_window_ns: Arc::new(AtomicU64::new(0)),
+            last_quorum_commit: 0,
+            multi_voter: false,
+            server: true,
+            wanted: Some(BTreeSet::from([m2, m3])),
+            changing: None,
+            quorum_guard: crate::convo::liveness::default_quorum_guard(),
+            eviction_retry_ns: None,
+            flapping: crate::convo::liveness::default_flapping_detector(),
+            was_flapping: false,
+            flapping_active: Arc::new(AtomicBool::new(false)),
+            flapping_transitions: Arc::new(AtomicU64::new(0)),
+            wedged_peers: Arc::new(Mutex::default()),
+            witness_peers: BTreeSet::new(),
+            last_conf_voters: initial_voters,
+            held: Held::default(),
+            away: Arc::new(AtomicU64::new(0)),
+            log_reads: Arc::new(AtomicU64::new(0)),
+            inject_drive_failures: Arc::new(std::sync::atomic::AtomicU32::new(0)),
+            reopens: Arc::new(std::sync::atomic::AtomicU32::new(0)),
+            in_recovery_backoff: Arc::new(AtomicBool::new(false)),
+            pause_recovery_backoff: Arc::new(AtomicBool::new(false)),
+            deferred_copy_agains_seen: Arc::new(std::sync::atomic::AtomicU32::new(0)),
+        };
+
+        // (d) Pre-`bind_liveness` flapping transitions are preserved across `apply_bind`!
+        let rep_term = driver.replica()?.term();
+        driver.observe_health_and_flapping();
+        let t0 = driver.now_liveness();
+        if let Some(f) = driver.flapping.as_mut() {
+            // Simulate early term/leader transitions before `bind_liveness`.
+            let _ = f.observe(t0 + 1_000_000, rep_term + 1, m2);
+            let _ = f.observe(t0 + 2_000_000, rep_term + 2, m3);
+        }
+        let shared = crate::liveness::Shared::isolated(SERVER);
+        let (bind_tx, bind_rx) = mpsc::sync_channel(1);
+        driver.apply_bind(shared, 1, bind_tx);
+        let _ = bind_rx.recv_timeout(Duration::from_secs(2))?;
+        anyhow::ensure!(driver.membership.as_ref().and_then(|m| m.election()).is_none());
+        driver.observe_health_and_flapping();
+        assert!(
+            driver.flapping_transitions.load(Ordering::Acquire) >= 2,
+            "pre-bind_liveness flapping history must be preserved across apply_bind: {}",
+            driver.flapping_transitions.load(Ordering::Acquire)
+        );
+
+        // (a) With `election() == None`, `changing` schedules wake via FALLBACK_ELECTION_SPAN AND expires!
+        driver.changing = Some(InFlightConf {
+            step: ConfStep::AddLearner(99),
+            started_at: Instant::now(),
+        });
+        let wake = driver.next_park_wait(None);
+        assert!(
+            wake.is_some_and(|w| w <= crate::convo::liveness::FALLBACK_ELECTION_SPAN),
+            "changing with election() == None must schedule bounded fallback wake: {wake:?}"
+        );
+        driver.reconcile();
+        assert!(driver.changing.is_some(), "unexpired changing must stay armed");
+
+        // Advance past FALLBACK_ELECTION_SPAN -> must expire AND clear `driver.changing`!
+        let expired_start = Instant::now()
+            .checked_sub(crate::convo::liveness::FALLBACK_ELECTION_SPAN + Duration::from_millis(50))
+            .context("Instant subtraction")?;
+        driver.changing = Some(InFlightConf {
+            step: ConfStep::AddLearner(99),
+            started_at: expired_start,
+        });
+        // Set `wanted` equal to existing voters so after expiring `changing`, reconcile won't propose a new change.
+        driver.multi_voter = true;
+        driver.wanted = Some(BTreeSet::from([m2, m3]));
+        driver.reconcile();
+        assert!(
+            driver.changing.is_none(),
+            "changing MUST expire under FALLBACK_ELECTION_SPAN when election() == None"
+        );
+
+        // (c) `has_pending_conf()` defers proposals without burning QuorumGuard eviction budget!
+        let learner_4 = 4u64;
+        driver
+            .replica_mut()?
+            .change(Vec::new(), &crate::sync::group::learner(learner_4, true))
+            .map_err(|e| anyhow::anyhow!("{e:?}"))?;
+        // Drive once to append into WAL (still uncommitted because m2/m3 are absent), so `has_pending_conf() == true`.
+        driver.drive_once()?;
+        anyhow::ensure!(driver.replica()?.core().raft.has_pending_conf());
+        let last_before = driver.replica()?.core().raft.log().last_index().unwrap_or(0);
+        // Request a 3 -> 1 shrink (`multi_voter = false`), which would check QuorumGuard & propose ShrinkToOne if not deferred!
+        driver.multi_voter = false;
+        driver.changing = None;
+        driver.reconcile();
+        let last_after = driver.replica()?.core().raft.log().last_index().unwrap_or(0);
+        assert_eq!(last_after, last_before, "has_pending_conf() must defer without appending a silent no-op Entry");
+        assert!(driver.changing.is_none());
+        assert_eq!(
+            driver.quorum_guard.check_eviction(1_000_000_000, 3, 0, 0),
+            EvictionDecision::Allow,
+            "has_pending_conf() must NOT burn QuorumGuard eviction budget"
+        );
+
+        // (b) Step-down (`!is_leader`) clears `self.changing = None`!
+        driver.changing = Some(InFlightConf {
+            step: ConfStep::AddLearner(55),
+            started_at: Instant::now(),
+        });
+        let cur_term = driver.replica()?.term();
+        let mut hb = hyper_raft::proto::message(SERVER, hyper_raft::proto::MessageType::MsgHeartbeat);
+        hb.from = m2;
+        hb.term = cur_term + 1;
+        driver.replica_mut()?.step(hb).map_err(|e| anyhow::anyhow!("{e:?}"))?;
+        driver.drive_once()?;
+        anyhow::ensure!(!driver.replica()?.is_leader());
+        driver.on_step_down(0);
+        assert!(driver.changing.is_none(), "step-down MUST clear self.changing");
         Ok(())
     }
 }

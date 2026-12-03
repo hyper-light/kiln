@@ -4,7 +4,7 @@
 //! of the machine syncs at a time; the agent hands it what the server says ([`Runner::heard`]) and
 //! sends what it says back. Contents move over HTTP beside it.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -1185,28 +1185,47 @@ impl Owner {
     }
 }
 
-/// Removes quarantined learner groups from `sync.log`, deletes their saved copy state files
-/// (`copies/{safe}-{member}.json`), and prunes them from `registry` so they reopen fresh.
+/// Removes quarantined or previously damaged learner groups from `sync.log`, deletes their saved
+/// copy state files (`copies/{safe}-{member}.json`), and prunes them from `registry` so they
+/// reopen fresh.
 fn heal_quarantined_groups(dir: &Path, registry: &mut Registry, log: &SyncLog, qr: &disk::QuarantineRecovery) -> bool {
-    if qr.quarantined.is_empty() {
+    let affected: BTreeSet<u128> = qr
+        .quarantined
+        .iter()
+        .map(|q| q.group)
+        .chain(qr.recovery.damaged.iter().copied())
+        .collect();
+    if affected.is_empty() {
         return false;
     }
-    let mut registry_changed = false;
+    let mut quarantined_meta: BTreeMap<u128, (u64, u64)> = BTreeMap::new();
     for q in &qr.quarantined {
-        tracing::warn!(
-            target: "kiln.sync",
-            group = q.group,
-            frame_sequence = q.frame_sequence,
-            index = q.index,
-            "healing quarantined sync learner group by removing log records and copy state for fresh re-sync"
-        );
-        if let Err(e) = disk::remove(log, q.group) {
-            tracing::warn!(target: "kiln.sync", group = q.group, error = %format!("{e:#}"), "could not remove quarantined learner group from sync log");
+        quarantined_meta.entry(q.group).or_insert((q.frame_sequence, q.index));
+    }
+    let mut registry_changed = false;
+    for gid in affected {
+        if let Some((frame_sequence, index)) = quarantined_meta.get(&gid).copied() {
+            tracing::warn!(
+                target: "kiln.sync",
+                group = gid,
+                frame_sequence,
+                index,
+                "healing quarantined sync learner group by removing log records and copy state for fresh re-sync"
+            );
+        } else {
+            tracing::warn!(
+                target: "kiln.sync",
+                group = gid,
+                "healing previously damaged sync learner group by removing log records and copy state for fresh re-sync"
+            );
+        }
+        if let Err(e) = disk::remove(log, gid) {
+            tracing::warn!(target: "kiln.sync", group = gid, error = %format!("{e:#}"), "could not remove quarantined/damaged learner group from sync log");
         }
         let matching_keys: Vec<String> = registry
             .groups
             .iter()
-            .filter(|(_, g)| u128::from(**g) == q.group)
+            .filter(|(_, g)| u128::from(**g) == gid)
             .map(|(k, _)| k.clone())
             .collect();
         for key in matching_keys {
@@ -1302,6 +1321,92 @@ mod tests {
         // Healthy group 1 still has its entries intact.
         let healthy_store = disk::claim(&log, 1)?;
         assert!(healthy_store.view()?.last > 0, "healthy sibling group retains its WAL entries");
+        Ok(())
+    }
+
+    #[test]
+    fn k4_fix_sync_runner_heals_recovery_damaged_even_when_quarantined_empty() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let runner_dir = dir.path().join("runner");
+        std::fs::create_dir_all(runner_dir.join("copies"))?;
+        let log_path = runner_dir.join("sync.log");
+
+        let step = |file: &str| Step {
+            by: "m".into(),
+            member: 2,
+            seq: 1,
+            at: 1,
+            changes: vec![Change { path: file.into(), to: Some(Version::File { hash: "cd".repeat(32), exec: false }), base: None, bundle: None }],
+        };
+        let noop_waker = Waker::from(Arc::new(Wakeup { tx: mpsc::channel().0, pending: AtomicBool::new(false) }));
+        {
+            let (log, _) = disk::open(&log_path)?;
+            for (gid, file) in [(1u128, "healthy.txt"), (2u128, "damaged.txt")] {
+                let store = disk::claim(&log, gid)?;
+                let depth = hyper_durable::LogStore::depth(&store);
+                let mut r = Replica::open(&group::settings(SERVER, depth)?, store, Index::open(None)?, Unbounded).map_err(|e| anyhow::anyhow!("{e:?}"))?;
+                r.campaign().map_err(|e| anyhow::anyhow!("{e:?}"))?;
+                let start = Instant::now();
+                while start.elapsed() < Duration::from_secs(10) {
+                    let now = u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX);
+                    group::pump(&mut r, now, &noop_waker, &mut Output::default(), &mut Vec::new()).map_err(|e| anyhow::anyhow!("{e:?}"))?;
+                    if r.is_leader() {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                r.propose(Vec::new(), group::entry(&step(file))).map_err(|e| anyhow::anyhow!("{e:?}"))?;
+                let start = Instant::now();
+                while start.elapsed() < Duration::from_secs(10) {
+                    let now = u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX);
+                    group::pump(&mut r, now, &noop_waker, &mut Output::default(), &mut Vec::new()).map_err(|e| anyhow::anyhow!("{e:?}"))?;
+                    if r.machine().tree.files.contains_key(file) && r.in_flight() == 0 {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+            }
+            // Write a confirmed frame carrying a `Proposal` for group 2 as the final frame in `sync.log`
+            // so corrupting that tail frame surfaces group 2 strictly in `qr.recovery.damaged` (`qr.quarantined.is_empty()`).
+            let mut store2 = disk::claim(&log, 2)?;
+            let proposal = hyper_raft::proto::Entry {
+                entry_type: hyper_raft::proto::EntryType::EntryNormal,
+                term: 9,
+                index: 10,
+                data: b"tail-proposal".to_vec(),
+                context: Vec::new(),
+            };
+            store2
+                .write_now(&hyper_durable::Write {
+                    proposals: &[proposal],
+                    ..Default::default()
+                })
+                .map_err(|e| anyhow::anyhow!("{e:?}"))?;
+        }
+        disk::corrupt_last_frame_body(&log_path)?;
+
+        let mut reg = Registry {
+            groups: BTreeMap::from([("repo-good/2".to_owned(), 1u64), ("repo-bad/3".to_owned(), 2u64)]),
+        };
+        let copy_file = |safe: &str, member: u64| runner_dir.join("copies").join(format!("{safe}-{}.json", member));
+        let good_state = copy_file("repogood", 2);
+        let bad_state = copy_file("repobad", 3);
+        std::fs::write(&good_state, b"{}")?;
+        std::fs::write(&bad_state, b"{}")?;
+
+        let (log2, qr2) = disk::open(&log_path)?;
+        assert!(qr2.quarantined.is_empty(), "damaged tail proposal must surface in recovery.damaged only: {:?}", qr2.quarantined);
+        assert!(qr2.recovery.damaged.contains(&2), "recovery.damaged must contain damaged group 2");
+        assert!(heal_quarantined_groups(&runner_dir, &mut reg, &log2, &qr2));
+
+        assert!(!bad_state.exists(), "already-fenced damaged learner copy state file must be deleted");
+        assert!(good_state.exists(), "healthy sibling learner copy state file must stay intact");
+        assert!(!reg.groups.contains_key("repo-bad/3"), "already-fenced damaged group must be pruned from registry");
+        assert_eq!(reg.groups.get("repo-good/2"), Some(&1));
+        let healed_store = disk::claim(&log2, 2)?;
+        assert_eq!(healed_store.view()?.last, 0, "healed group 2 must claim cleanly fresh at index 0");
+        let healthy_store = disk::claim(&log2, 1)?;
+        assert!(healthy_store.view()?.last > 0, "healthy group 1 retains its WAL entries");
         Ok(())
     }
 }

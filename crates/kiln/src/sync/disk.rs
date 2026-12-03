@@ -206,6 +206,60 @@ pub(crate) fn corrupt_group_inner_crc(path: &Path, target_group: u128) -> anyhow
     Ok(())
 }
 
+/// Test helper: corrupts one payload byte inside the last valid `hyper-log` frame WITHOUT
+/// updating the outer frame header CRC, simulating an unrecoverable damaged tail frame so
+/// `Log::open_quarantining` isolates the affected group via `recovery.damaged` with empty `quarantined`.
+#[cfg(test)]
+pub(crate) fn corrupt_last_frame_body(path: &Path) -> anyhow::Result<()> {
+    let mut bytes = std::fs::read(path)?;
+    let mut best: Option<(u64, u64, usize)> = None;
+    let mut off = 0usize;
+    while off + hyper_log::format::FRAME_HEADER_LEN <= bytes.len() {
+        let Some(hdr) = bytes.get(off..).and_then(hyper_log::format::FrameHeader::decode) else {
+            off += BLOCK;
+            continue;
+        };
+        let Some(frame_len) = hdr.frame_len() else {
+            off += BLOCK;
+            continue;
+        };
+        let payload_start = off + hyper_log::format::FRAME_HEADER_LEN;
+        let payload_end = payload_start + hdr.payload_len as usize;
+        if payload_end <= bytes.len() && off + frame_len <= bytes.len() && hdr.payload_len > 0 {
+            let frame_meta = hyper_log::format::Frame {
+                log: hdr.log,
+                incarnation: hdr.incarnation,
+                nonce: hdr.nonce,
+                sequence: hdr.sequence,
+                tail: hdr.tail,
+                records: hdr.records,
+                sealed: hdr.sealed,
+            };
+            let valid_outer = bytes
+                .get(payload_start..payload_end)
+                .zip(bytes.get(off..payload_start))
+                .is_some_and(|(payload, header)| {
+                    frame_meta
+                        .header(payload)
+                        .is_some_and(|expected| expected.as_slice() == header)
+                });
+            if valid_outer
+                && best.is_none_or(|(b_inc, b_seq, _)| (hdr.incarnation, hdr.sequence) > (b_inc, b_seq))
+            {
+                best = Some((hdr.incarnation, hdr.sequence, payload_start));
+            }
+        }
+        off += BLOCK;
+    }
+    let (_, _, idx) = best.ok_or_else(|| anyhow::anyhow!("no valid frame found in {}", path.display()))?;
+    let byte = bytes
+        .get_mut(idx)
+        .ok_or_else(|| anyhow::anyhow!("corrupt offset out of bounds"))?;
+    *byte ^= 0x5a;
+    std::fs::write(path, &bytes)?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;

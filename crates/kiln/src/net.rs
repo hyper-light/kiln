@@ -287,6 +287,7 @@ impl HubOutboundShedder {
 struct ServerPathHealth {
     grader: Option<FailSlowGrader>,
     grades: HashMap<PeerId, FailSlowGrade>,
+    names: HashMap<PeerId, Option<String>>,
     degraded: HashSet<PeerId>,
     suspect_count: u64,
     drain_count: u64,
@@ -298,6 +299,7 @@ impl ServerPathHealth {
         Self {
             grader,
             grades: HashMap::new(),
+            names: HashMap::new(),
             degraded: HashSet::new(),
             suspect_count: 0,
             drain_count: 0,
@@ -332,6 +334,7 @@ impl ServerPathHealth {
         if let Some(prev) = self.grades.remove(&peer) {
             self.adjust_grade_gauge(prev, FailSlowGrade::Healthy);
         }
+        self.names.remove(&peer);
         if let Some(grader) = &mut self.grader {
             grader.remove_peer(peer);
         }
@@ -369,21 +372,27 @@ impl ServerPathHealth {
         let Some(grader) = &mut self.grader else {
             return;
         };
-        let mut sampled = Vec::new();
+        let mut tracked: HashSet<PeerId> = self.grades.keys().copied().collect();
         for (peer, name, rtt) in samples {
+            if let Some(n) = name {
+                self.names.insert(peer, Some(n));
+            } else {
+                self.names.entry(peer).or_insert(None);
+            }
+            tracked.insert(peer);
             if rtt.is_zero() {
                 continue;
             }
             let _ = grader.record(peer, rtt, now);
-            sampled.push((peer, name));
         }
         let _ = grader.evaluate(now);
         let median_ms = grader.last_summary().map_or(0.0, |s| s.peer_median_ns as f64 / 1e6);
         let mut changes = Vec::new();
-        for (peer, name) in sampled {
+        for peer in tracked {
             let next = grader.grade(peer).unwrap_or(FailSlowGrade::Healthy);
             let prev = self.grades.insert(peer, next).unwrap_or(FailSlowGrade::Healthy);
             if next != prev {
+                let name = self.names.get(&peer).cloned().flatten();
                 changes.push((peer, name, prev, next));
             }
         }
@@ -3408,6 +3417,62 @@ mod tests {
             assert_eq!(srv_health.grades.get(&4).copied(), Some(FailSlowGrade::Drain));
             assert_eq!(srv_health.drain_count, 1);
             assert!(fail_slow_transitions() > transitions_before);
+
+            // Even if peer 4 is omitted on the window-boundary evaluation tick itself, updating grades
+            // across ALL tracked peers captures its recovery to Healthy in `srv_health.grades`!
+            // (Run 4 windows because the last boundary tick above recorded one 100ms sample in the new window.)
+            for _window in 0..4 {
+                for step in 1..=6 {
+                    let at = cursor + Duration::from_millis(step * 1500);
+                    srv_health.sample_rtts(
+                        at,
+                        [
+                            (1, Some("r1".into()), Duration::from_millis(10)),
+                            (2, Some("r2".into()), Duration::from_millis(10)),
+                            (3, Some("r3".into()), Duration::from_millis(10)),
+                            (4, Some("r4-slow".into()), Duration::from_millis(10)),
+                        ],
+                    );
+                }
+                cursor += FAIL_SLOW_CONFIG.window;
+                srv_health.sample_rtts(
+                    cursor,
+                    [
+                        (1, Some("r1".into()), Duration::from_millis(10)),
+                        (2, Some("r2".into()), Duration::from_millis(10)),
+                        (3, Some("r3".into()), Duration::from_millis(10)),
+                    ],
+                );
+            }
+            assert_eq!(srv_health.grades.get(&4).copied(), Some(FailSlowGrade::Healthy));
+            assert_eq!(srv_health.drain_count, 0);
+
+            // Restore peer 4 to Drain (omitting peer 4 on boundary ticks too) to verify on_peer_gone cleanup.
+            for _window in 0..4 {
+                for step in 1..=6 {
+                    let at = cursor + Duration::from_millis(step * 1500);
+                    srv_health.sample_rtts(
+                        at,
+                        [
+                            (1, Some("r1".into()), Duration::from_millis(10)),
+                            (2, Some("r2".into()), Duration::from_millis(10)),
+                            (3, Some("r3".into()), Duration::from_millis(10)),
+                            (4, Some("r4-slow".into()), Duration::from_millis(100)),
+                        ],
+                    );
+                }
+                cursor += FAIL_SLOW_CONFIG.window;
+                srv_health.sample_rtts(
+                    cursor,
+                    [
+                        (1, Some("r1".into()), Duration::from_millis(10)),
+                        (2, Some("r2".into()), Duration::from_millis(10)),
+                        (3, Some("r3".into()), Duration::from_millis(10)),
+                    ],
+                );
+            }
+            assert_eq!(srv_health.grades.get(&4).copied(), Some(FailSlowGrade::Drain));
+            assert_eq!(srv_health.drain_count, 1);
 
             // Degrading / Progressing flags update without closing live connections.
             srv_health.on_degrading(2, Some("r2"), 1);
