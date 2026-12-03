@@ -73,9 +73,11 @@ pub fn panic_message(p: &(dyn std::any::Any + Send)) -> String {
 }
 
 pub fn jitter(d: Duration) -> Duration {
-    let ms = u64::try_from(d.as_millis()).unwrap_or(u64::MAX);
-    let j = rand::random::<u64>() % (ms / 4 + 1);
-    Duration::from_millis(ms.saturating_add(j))
+    hyper_timing::backoff::jitter_retry_after(d, d / 4, rand::random::<u64>())
+}
+
+fn next_restart_backoff(prev: Duration, random: u64) -> Duration {
+    hyper_timing::backoff::decorrelated_jitter(MIN_BACKOFF, prev, MAX_BACKOFF, random)
 }
 
 /// Run `make()` forever (until `cancel`), restarting on `Err` or panic. Returning `Ok(())` means the
@@ -139,6 +141,7 @@ async fn supervise_loop(
         if started.elapsed() >= HEALTHY_AFTER {
             backoff = MIN_BACKOFF;
         }
+        backoff = next_restart_backoff(backoff, rand::random::<u64>());
         tracing::error!(child = %name, error = %err, retry_in = ?backoff, "supervised task failed; restarting");
         reg.update(&name, |c| {
             c.state = "restarting";
@@ -146,11 +149,10 @@ async fn supervise_loop(
             c.last_error = Some(err);
         });
         crate::metrics::global().supervisor_restarts.inc();
-        if !cancel.sleep(jitter(backoff)).await {
+        if !cancel.sleep(backoff).await {
             reg.update(&name, |c| c.state = "stopped");
             return;
         }
-        backoff = (backoff * 2).min(MAX_BACKOFF);
     }
 }
 
@@ -287,5 +289,34 @@ mod tests {
         let fut = supervise_loop(Registry::default(), "test".into(), Shutdown::new(), make);
         let sz = std::mem::size_of_val(&fut);
         assert!(sz <= 2048, "supervise_loop future grew to {sz} bytes (must box child futures to stay off shard stacks)");
+    }
+
+    /// K2 deliverable 4 & 5(d): `sup::jitter(d)` uses `hyper_timing::backoff::jitter_retry_after`
+    /// keeping exact `[1.0 * d, 1.25 * d]` bounds, and supervisor restarts use `decorrelated_jitter`.
+    #[test]
+    fn k2_jitter_bounds_and_decorrelated_restart_backoff() {
+        for base in [
+            Duration::ZERO,
+            Duration::from_millis(1),
+            Duration::from_millis(250),
+            Duration::from_secs(1),
+            Duration::from_secs(30),
+        ] {
+            let max = base.saturating_add(base / 4);
+            for _ in 0..128 {
+                let got = jitter(base);
+                assert!(got >= base && got <= max, "jitter({base:?}) = {got:?} outside [{base:?}, {max:?}]");
+            }
+        }
+
+        // First restart step from MIN_BACKOFF draws in [MIN_BACKOFF, 3 * MIN_BACKOFF].
+        assert_eq!(next_restart_backoff(MIN_BACKOFF, 0), MIN_BACKOFF);
+        let hi_first = next_restart_backoff(MIN_BACKOFF, u64::MAX);
+        assert!(hi_first >= MIN_BACKOFF && hi_first <= MIN_BACKOFF * 3, "{hi_first:?}");
+
+        // Saturated previous backoff stays uniformly bounded in [MIN_BACKOFF, MAX_BACKOFF].
+        assert_eq!(next_restart_backoff(MAX_BACKOFF, 0), MIN_BACKOFF);
+        let hi_sat = next_restart_backoff(MAX_BACKOFF, u64::MAX);
+        assert!(hi_sat >= MIN_BACKOFF && hi_sat <= MAX_BACKOFF, "{hi_sat:?}");
     }
 }
