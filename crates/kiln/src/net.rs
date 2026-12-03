@@ -27,16 +27,18 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use futures::FutureExt as _;
 use hyper_rt::runtime::LocalRuntime;
 use hyper_rt_transport::{Driver, Io};
+use hyper_timing::{FailSlowConfig, FailSlowGrade, FailSlowGrader};
 use hyper_transport::tls::{CertificateDer, Credentials, PrivateKeyDer, Tls};
 use hyper_transport::{
-    AdmissionLimits, AskQueue, Authenticated, Classes, Config, Directory, Endpoint, Event, Limits, PeerId,
-    RECEIVE_CHUNK, Refusal, StreamCredit,
+    AdmissionLimits, AskQueue, Authenticated, Classes, Config, Directory, Endpoint, Event, Limits,
+    LoadShedder, PeerId, RECEIVE_CHUNK, Refusal, ShedDecision, StreamCredit,
 };
 
 use crate::net_budget::Spares;
@@ -51,6 +53,7 @@ pub const TCP_BACKLOG: u32 = 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Class {
+    Control,
     Interactive,
     Bulk,
 }
@@ -74,25 +77,27 @@ impl Classes for Kiln {
     type Class = Class;
     type Kind = Kind;
     type Role = Role;
-    const RANKS: u8 = 2;
+    const RANKS: u8 = 3;
 
     fn rank(class: Class) -> u8 {
         match class {
-            Class::Interactive => 0,
-            Class::Bulk => 1,
+            Class::Control => 0,
+            Class::Interactive => 1,
+            Class::Bulk => 2,
         }
     }
 
     fn class_of(kind: Kind, _role: Role) -> Option<Class> {
         Some(match kind {
-            Kind::Control | Kind::Term => Class::Interactive,
+            Kind::Control => Class::Control,
+            Kind::Term => Class::Interactive,
             Kind::Log => Class::Bulk,
         })
     }
 
     fn frame_bound(class: Class) -> u64 {
         match class {
-            Class::Interactive => 1 << 20,
+            Class::Control | Class::Interactive => 1 << 20,
             Class::Bulk => 4 << 20,
         }
     }
@@ -112,6 +117,307 @@ impl Classes for Kiln {
             3 => Some(Kind::Log),
             _ => None,
         }
+    }
+}
+
+/// Bounded auto-expiry window for outbound overload shedding on the server QUIC link.
+/// Refreshed on `overload::strain_changed()` and while strain persists; auto-clears if not renewed.
+const OUTBOUND_SHED_WINDOW: Duration = Duration::from_secs(5);
+
+/// Peer-median fail-slow grading parameters for multi-peer QUIC endpoints (server `net.rs` and P2P).
+pub(crate) const FAIL_SLOW_CONFIG: FailSlowConfig = FailSlowConfig {
+    window: Duration::from_secs(10),
+    slow_ratio: (2, 1),
+    stay_ratio: (3, 2),
+    consecutive_windows: 3,
+    min_samples: 5,
+    min_peers: 3,
+    max_peers: 4096,
+};
+
+/// Sampling cadence for `FailSlowGrader` (10 samples per 10 s window, safely above `min_samples = 5`).
+const FAIL_SLOW_SAMPLE_INTERVAL: Duration = Duration::from_secs(1);
+
+/// Lock-free telemetry counters updated on the net thread (zero locks on hot path; exported by K4).
+static OUTBOUND_SHED_FRAMES: AtomicU64 = AtomicU64::new(0);
+static FAIL_SLOW_SUSPECT_PEERS: AtomicU64 = AtomicU64::new(0);
+static FAIL_SLOW_DRAIN_PEERS: AtomicU64 = AtomicU64::new(0);
+static FAIL_SLOW_TRANSITIONS: AtomicU64 = AtomicU64::new(0);
+static PATH_DEGRADED_PEERS: AtomicU64 = AtomicU64::new(0);
+static PATH_DEGRADING_EVENTS: AtomicU64 = AtomicU64::new(0);
+static PATH_PROGRESSING_EVENTS: AtomicU64 = AtomicU64::new(0);
+
+/// Outbound frames immediately dropped by the two-stage hub QUIC `LoadShedder`.
+pub fn outbound_shed_frames() -> u64 {
+    OUTBOUND_SHED_FRAMES.load(Ordering::Relaxed)
+}
+
+/// Current number of server QUIC peers graded [`FailSlowGrade::Suspect`].
+pub fn fail_slow_suspect_peers() -> u64 {
+    FAIL_SLOW_SUSPECT_PEERS.load(Ordering::Relaxed)
+}
+
+/// Current number of server QUIC peers graded [`FailSlowGrade::Drain`].
+pub fn fail_slow_drain_peers() -> u64 {
+    FAIL_SLOW_DRAIN_PEERS.load(Ordering::Relaxed)
+}
+
+/// Total fail-slow grade transitions observed on the server QUIC endpoint.
+pub fn fail_slow_transitions() -> u64 {
+    FAIL_SLOW_TRANSITIONS.load(Ordering::Relaxed)
+}
+
+/// Current number of QUIC peers whose path reported `Event::Degrading` without `Event::Progressing`.
+pub fn path_degraded_peers() -> u64 {
+    PATH_DEGRADED_PEERS.load(Ordering::Relaxed)
+}
+
+/// Total `Event::Degrading` path signals observed on hub QUIC connections.
+pub fn path_degrading_events() -> u64 {
+    PATH_DEGRADING_EVENTS.load(Ordering::Relaxed)
+}
+
+/// Total `Event::Progressing` path recovery signals observed on hub QUIC connections.
+pub fn path_progressing_events() -> u64 {
+    PATH_PROGRESSING_EVENTS.load(Ordering::Relaxed)
+}
+
+fn atomic_saturating_sub(counter: &AtomicU64, delta: u64) {
+    if delta == 0 {
+        return;
+    }
+    let _ = counter.try_update(Ordering::Relaxed, Ordering::Relaxed, |cur| Some(cur.saturating_sub(delta)));
+}
+
+/// Single-owner two-stage outbound-only load shedder for the hub QUIC transport.
+///
+/// Never installed on `Endpoint::set_load_shedder`, so inbound `Reading::Skipping` never discards
+/// `LANE_CONVO`, `AgentMsg::Wire(Ack)`, `AgentMsg::Settled`, or `LANE_REACH`.
+struct HubOutboundShedder {
+    stage: u8,
+    shedder: LoadShedder,
+}
+
+impl Default for HubOutboundShedder {
+    fn default() -> Self {
+        Self { stage: 0, shedder: LoadShedder::from_rank(2) }
+    }
+}
+
+impl HubOutboundShedder {
+    fn sync(&mut self, enabled: bool, level: u8, now: Instant) {
+        if !enabled || level == 0 {
+            if self.stage != 0 || self.shedder.active(now) {
+                tracing::info!(
+                    prev_stage = self.stage,
+                    enabled,
+                    level,
+                    "hub QUIC outbound load shedding cleared"
+                );
+                self.stage = 0;
+                self.shedder.clear();
+            }
+            return;
+        }
+        let target_stage = if level >= 2 { 2 } else { 1 };
+        let min_rank = if target_stage >= 2 { 1 } else { 2 };
+        if self.stage != target_stage {
+            tracing::warn!(
+                prev_stage = self.stage,
+                stage = target_stage,
+                min_rank,
+                overload_level = level,
+                "hub QUIC outbound load shedding armed (opt-in [server] shed)"
+            );
+            self.shedder = LoadShedder::from_rank(min_rank);
+            self.stage = target_stage;
+        }
+        self.shedder.shed_for(now, OUTBOUND_SHED_WINDOW);
+    }
+
+    fn active(&self, now: Instant) -> bool {
+        self.shedder.active(now)
+    }
+
+    fn expiry(&self) -> Option<Instant> {
+        self.shedder.expiry()
+    }
+
+    /// Decide whether an outbound frame on `(lane, kind)` is admitted or shed at `now`.
+    ///
+    /// - `Kind::Control` (`Class::Control`, rank 0) is unconditionally exempt.
+    /// - `LANE_CONTROL`, `LANE_REACH`, `LANE_CONVO`, and `LANE_FILES` are never shed.
+    /// - Stage 1 (`from_rank(2)`) sheds outbound `Kind::Log` on sheddable job-log lanes only.
+    /// - Stage 2 (`from_rank(1)`) adds outbound `LANE_TERM` interactive terminal output only.
+    fn decide(&mut self, lane: u32, kind: Kind, now: Instant) -> ShedDecision {
+        if !self.shedder.active(now) {
+            self.shedder.expire(now);
+            self.stage = 0;
+            return ShedDecision::Admit;
+        }
+        match kind {
+            Kind::Control => self.shedder.decide::<Kiln>(Class::Control, now),
+            Kind::Log => {
+                if matches!(
+                    lane,
+                    crate::proto::LANE_CONTROL
+                        | crate::proto::LANE_REACH
+                        | crate::proto::LANE_CONVO
+                        | crate::proto::LANE_FILES
+                ) {
+                    return ShedDecision::Admit;
+                }
+                self.shedder.decide::<Kiln>(Class::Bulk, now)
+            }
+            Kind::Term => {
+                if lane != crate::proto::LANE_TERM {
+                    return ShedDecision::Admit;
+                }
+                self.shedder.decide::<Kiln>(Class::Interactive, now)
+            }
+        }
+    }
+}
+
+/// Single-owner path degradation & peer-median fail-slow tracker for `net::run_loop`.
+///
+/// `FailSlowGrader` is enabled ONLY on server endpoints (never 1-peer agent links), while
+/// `Event::Degrading`/`Event::Progressing` flags track live path degradation without closing
+/// healthy connections.
+struct ServerPathHealth {
+    grader: Option<FailSlowGrader>,
+    grades: HashMap<PeerId, FailSlowGrade>,
+    degraded: HashSet<PeerId>,
+    suspect_count: u64,
+    drain_count: u64,
+}
+
+impl ServerPathHealth {
+    fn new(server: bool, now: Instant) -> Self {
+        let grader = server.then(|| FailSlowGrader::new(FAIL_SLOW_CONFIG, now).ok()).flatten();
+        Self {
+            grader,
+            grades: HashMap::new(),
+            degraded: HashSet::new(),
+            suspect_count: 0,
+            drain_count: 0,
+        }
+    }
+
+    fn on_degrading(&mut self, peer: PeerId, name: Option<&str>, epoch: u64) {
+        if self.degraded.insert(peer) {
+            PATH_DEGRADING_EVENTS.fetch_add(1, Ordering::Relaxed);
+            PATH_DEGRADED_PEERS.fetch_add(1, Ordering::Relaxed);
+        }
+        tracing::warn!(
+            peer,
+            agent = ?name,
+            epoch,
+            "hub QUIC path degrading (4 unacknowledged PTOs); keeping connection open"
+        );
+    }
+
+    fn on_progressing(&mut self, peer: PeerId, name: Option<&str>, epoch: u64) {
+        if self.degraded.remove(&peer) {
+            PATH_PROGRESSING_EVENTS.fetch_add(1, Ordering::Relaxed);
+            atomic_saturating_sub(&PATH_DEGRADED_PEERS, 1);
+        }
+        tracing::info!(peer, agent = ?name, epoch, "hub QUIC path progressing again");
+    }
+
+    fn on_peer_gone(&mut self, peer: PeerId) {
+        if self.degraded.remove(&peer) {
+            atomic_saturating_sub(&PATH_DEGRADED_PEERS, 1);
+        }
+        if let Some(prev) = self.grades.remove(&peer) {
+            self.adjust_grade_gauge(prev, FailSlowGrade::Healthy);
+        }
+        if let Some(grader) = &mut self.grader {
+            grader.remove_peer(peer);
+        }
+    }
+
+    fn adjust_grade_gauge(&mut self, prev: FailSlowGrade, next: FailSlowGrade) {
+        if prev == next {
+            return;
+        }
+        match prev {
+            FailSlowGrade::Healthy => {}
+            FailSlowGrade::Suspect => {
+                self.suspect_count = self.suspect_count.saturating_sub(1);
+                atomic_saturating_sub(&FAIL_SLOW_SUSPECT_PEERS, 1);
+            }
+            FailSlowGrade::Drain => {
+                self.drain_count = self.drain_count.saturating_sub(1);
+                atomic_saturating_sub(&FAIL_SLOW_DRAIN_PEERS, 1);
+            }
+        }
+        match next {
+            FailSlowGrade::Healthy => {}
+            FailSlowGrade::Suspect => {
+                self.suspect_count = self.suspect_count.saturating_add(1);
+                FAIL_SLOW_SUSPECT_PEERS.fetch_add(1, Ordering::Relaxed);
+            }
+            FailSlowGrade::Drain => {
+                self.drain_count = self.drain_count.saturating_add(1);
+                FAIL_SLOW_DRAIN_PEERS.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+
+    fn sample_rtts(&mut self, now: Instant, samples: impl IntoIterator<Item = (PeerId, Option<String>, Duration)>) {
+        let Some(grader) = &mut self.grader else {
+            return;
+        };
+        let mut sampled = Vec::new();
+        for (peer, name, rtt) in samples {
+            if rtt.is_zero() {
+                continue;
+            }
+            let _ = grader.record(peer, rtt, now);
+            sampled.push((peer, name));
+        }
+        let _ = grader.evaluate(now);
+        let median_ms = grader.last_summary().map_or(0.0, |s| s.peer_median_ns as f64 / 1e6);
+        let mut changes = Vec::new();
+        for (peer, name) in sampled {
+            let next = grader.grade(peer).unwrap_or(FailSlowGrade::Healthy);
+            let prev = self.grades.insert(peer, next).unwrap_or(FailSlowGrade::Healthy);
+            if next != prev {
+                changes.push((peer, name, prev, next));
+            }
+        }
+        for (peer, name, prev, next) in changes {
+            self.adjust_grade_gauge(prev, next);
+            FAIL_SLOW_TRANSITIONS.fetch_add(1, Ordering::Relaxed);
+            if next > prev {
+                tracing::warn!(
+                    peer,
+                    agent = ?name,
+                    ?prev,
+                    ?next,
+                    median_ms,
+                    "hub QUIC peer fail-slow grade degraded"
+                );
+            } else {
+                tracing::info!(
+                    peer,
+                    agent = ?name,
+                    ?prev,
+                    ?next,
+                    median_ms,
+                    "hub QUIC peer fail-slow grade recovered"
+                );
+            }
+        }
+    }
+}
+
+impl Drop for ServerPathHealth {
+    fn drop(&mut self) {
+        atomic_saturating_sub(&PATH_DEGRADED_PEERS, u64::try_from(self.degraded.len()).unwrap_or(u64::MAX));
+        atomic_saturating_sub(&FAIL_SLOW_SUSPECT_PEERS, self.suspect_count);
+        atomic_saturating_sub(&FAIL_SLOW_DRAIN_PEERS, self.drain_count);
     }
 }
 
@@ -1210,7 +1516,12 @@ impl Drop for Outbox {
     }
 }
 
-fn flush_outbox<C, B, D>(ep: &mut Endpoint<C, B, D>, outbox: &mut Outbox) -> bool
+fn flush_outbox<C, B, D>(
+    ep: &mut Endpoint<C, B, D>,
+    now: Instant,
+    outbox: &mut Outbox,
+    shedder: &mut HubOutboundShedder,
+) -> bool
 where
     C: Classes<Kind = Kind>,
     B: hyper_transport::Budget<C::Class>,
@@ -1234,10 +1545,21 @@ where
     for key @ (peer, lane) in keys {
         let Some(q) = outbox.queues.get_mut(&key) else { continue };
         while let Some((kind, data)) = q.front() {
-            match ep.send_frame(peer, lane, *kind, data) {
+            if shedder.decide(lane, *kind, now) == ShedDecision::Shed {
+                q.pop_front();
+                crate::metrics::net().dropped(peer, lane, "shed", 1);
+                OUTBOUND_SHED_FRAMES.fetch_add(1, Ordering::Relaxed);
+                continue;
+            }
+            match ep.send_frame_at(now, peer, lane, *kind, data) {
                 Ok(()) => {
                     q.pop_front();
                     sent_any = true;
+                }
+                Err(Refusal::Busy) => {
+                    q.pop_front();
+                    crate::metrics::net().dropped(peer, lane, "shed", 1);
+                    OUTBOUND_SHED_FRAMES.fetch_add(1, Ordering::Relaxed);
                 }
                 Err(Refusal::LaneFull | Refusal::Budget) => break,
                 Err(Refusal::NotConnected | Refusal::Closed) => {
@@ -1314,6 +1636,14 @@ async fn run_loop(
     let mut holding_interactive = false;
     // This turn took what came in: it goes to the owner before the turn's sends.
     let mut received = false;
+    let init_now = with_driver!(&mut driver, d => clock!(d));
+    let mut outbound_shedder = HubOutboundShedder::default();
+    let mut path_health = ServerPathHealth::new(spec.server, init_now);
+    let mut strain_wait = spec.server.then(|| crate::overload::strain_changed().listen());
+    if spec.server {
+        outbound_shedder.sync(crate::overload::enabled(), crate::overload::max_level(), init_now);
+    }
+    let mut next_maintain: Option<Instant> = None;
 
     enum Ev {
         Cmd(Option<Out>),
@@ -1321,6 +1651,8 @@ async fn run_loop(
         Retry,
         DialDeadline,
         Handed(bool),
+        Strain,
+        Maintain,
     }
 
     loop {
@@ -1343,6 +1675,13 @@ async fn run_loop(
         if hold_interactive != holding_interactive {
             with_driver!(&mut driver, d => hold_lanes(d.endpoint(), peers.iter().copied(), 0, interactive_lanes, hold_interactive));
             holding_interactive = hold_interactive;
+        }
+        if spec.server && (!peers.is_empty() || outbound_shedder.expiry().is_some()) {
+            if next_maintain.is_none() {
+                next_maintain = Some(Instant::now() + FAIL_SLOW_SAMPLE_INTERVAL);
+            }
+        } else {
+            next_maintain = None;
         }
         let pending = !outbox.is_empty();
         let ev = {
@@ -1376,12 +1715,28 @@ async fn run_loop(
                 }
             }
             .fuse();
-            futures::pin_mut!(cmd, drv, retry, dial_timer, handed);
+            let strain = async {
+                match strain_wait.as_mut() {
+                    Some(w) => w.await,
+                    None => futures::future::pending::<()>().await,
+                }
+            }
+            .fuse();
+            let maintain = async {
+                match next_maintain {
+                    Some(at) => crate::rt::sleep_until(at).await,
+                    None => futures::future::pending::<()>().await,
+                }
+            }
+            .fuse();
+            futures::pin_mut!(cmd, drv, retry, dial_timer, handed, strain, maintain);
             futures::select_biased! {
                 h = handed => Ev::Handed(h),
                 c = cmd => Ev::Cmd(c.ok()),
                 e = drv => Ev::Driver(e),
+                () = strain => Ev::Strain,
                 () = dial_timer => Ev::DialDeadline,
+                () = maintain => Ev::Maintain,
                 () = retry => Ev::Retry,
             }
         };
@@ -1526,7 +1881,8 @@ async fn run_loop(
                     }
                 }
                 with_driver!(&mut driver, d => {
-                    flush_outbox(d.endpoint(), &mut outbox);
+                    let now = clock!(d);
+                    flush_outbox(d.endpoint(), now, &mut outbox, &mut outbound_shedder);
                     if let Err(e) = d.flush() {
                         tracing::debug!(error = %e, "flush");
                     }
@@ -1537,15 +1893,48 @@ async fn run_loop(
                 #[cfg(test)]
                 stamp(me, Step::Turn(sent_by(&driver)));
                 with_driver!(&mut driver, d => {
-                    on_event(d.endpoint(), ev, &mut events, &mut outbox);
+                    on_event(d.endpoint(), ev, &mut events, &mut outbox, &mut path_health);
                     while let Some(ev) = d.endpoint().poll_event() {
-                        on_event(d.endpoint(), ev, &mut events, &mut outbox);
+                        on_event(d.endpoint(), ev, &mut events, &mut outbox, &mut path_health);
                     }
                 });
                 #[cfg(test)]
                 stamp(me, Step::Received(events.len()));
                 // Its sends, the driver's own among them, wait for what came to go to the owner, below.
                 received = true;
+            }
+            Ev::Strain => {
+                strain_wait = spec.server.then(|| crate::overload::strain_changed().listen());
+                with_driver!(&mut driver, d => {
+                    let now = clock!(d);
+                    if spec.server {
+                        outbound_shedder.sync(crate::overload::enabled(), crate::overload::max_level(), now);
+                    }
+                    if !outbox.is_empty()
+                        && outbound_shedder.active(now)
+                        && flush_outbox(d.endpoint(), now, &mut outbox, &mut outbound_shedder)
+                        && let Err(e) = d.flush()
+                    {
+                        tracing::debug!(error = %e, "flush");
+                    }
+                });
+            }
+            Ev::Maintain => {
+                next_maintain = Some(Instant::now() + FAIL_SLOW_SAMPLE_INTERVAL);
+                with_driver!(&mut driver, d => {
+                    let now = clock!(d);
+                    if spec.server {
+                        outbound_shedder.sync(crate::overload::enabled(), crate::overload::max_level(), now);
+                        if !peers.is_empty() {
+                            let ep = d.endpoint();
+                            let samples: Vec<(PeerId, Option<String>, Duration)> = peers
+                                .iter()
+                                .filter_map(|&peer| ep.path(peer).map(|path| (peer, ep.directory().name_of(peer), path.rtt)))
+                                .collect();
+                            path_health.sample_rtts(now, samples);
+                        }
+                    }
+                });
             }
             Ev::DialDeadline => {
                 if let Dial::Dialing { addr, .. } = dial {
@@ -1563,7 +1952,8 @@ async fn run_loop(
             }
             Ev::Retry => {
                 with_driver!(&mut driver, d => {
-                    if flush_outbox(d.endpoint(), &mut outbox)
+                    let now = clock!(d);
+                    if flush_outbox(d.endpoint(), now, &mut outbox, &mut outbound_shedder)
                         && let Err(e) = d.flush()
                     {
                         tracing::debug!(error = %e, "flush");
@@ -1636,7 +2026,8 @@ async fn run_loop(
             stamp(me, Step::Sends(sent_by(&driver)));
             with_driver!(&mut driver, d => {
                 if !outbox.is_empty() {
-                    flush_outbox(d.endpoint(), &mut outbox);
+                    let now = clock!(d);
+                    flush_outbox(d.endpoint(), now, &mut outbox, &mut outbound_shedder);
                 }
                 if let Err(e) = d.flush() {
                     tracing::debug!(error = %e, "flush");
@@ -1680,6 +2071,7 @@ fn on_event<B, D>(
     ev: Event<Kiln>,
     out: &mut Vec<NetEvent>,
     outbox: &mut Outbox,
+    path_health: &mut ServerPathHealth,
 ) where
     B: hyper_transport::Budget<Class>,
     D: Directory<Role = Role> + PeerNames,
@@ -1698,6 +2090,7 @@ fn on_event<B, D>(
         }
         Event::Closed { peer, refusal, .. } => {
             outbox.forget(peer, "closed");
+            path_health.on_peer_gone(peer);
             out.push(NetEvent::Closed {
                 peer,
                 reason: refusal.map_or_else(|| "closed".to_owned(), |r| r.to_string()),
@@ -1705,6 +2098,7 @@ fn on_event<B, D>(
         }
         Event::Unreachable { peer, refusal } => {
             outbox.forget(peer, "closed");
+            path_health.on_peer_gone(peer);
             out.push(NetEvent::Unreachable {
                 peer,
                 reason: refusal.map_or_else(|| "unreachable".to_owned(), |r| r.to_string()),
@@ -1713,11 +2107,17 @@ fn on_event<B, D>(
         // kiln uses lanes only; refuse any exchange a peer tries to open.
         Event::Request { exchange, .. } => ep.refuse_exchange(exchange, Refusal::Kind),
         Event::Reply { exchange, .. } | Event::Refused { exchange, .. } => ep.end(exchange),
+        Event::Degrading { peer, epoch } => {
+            let name = ep.directory().name_of(peer);
+            path_health.on_degrading(peer, name.as_deref(), epoch);
+        }
+        Event::Progressing { peer, epoch } => {
+            let name = ep.directory().name_of(peer);
+            path_health.on_progressing(peer, name.as_deref(), epoch);
+        }
         // A lane that found a frame too full has room again: the loop flushes the outbox after
         // every event it handles.
-        // A path's degrading and its progress again (hyper-raft docs/transport.md §4ai): kiln's
-        // links keep their own liveness, as before these were said.
-        Event::BodyReady { .. } | Event::Writable { .. } | Event::LaneRoom { .. } | Event::Degrading { .. } | Event::Progressing { .. } => {}
+        Event::BodyReady { .. } | Event::Writable { .. } | Event::LaneRoom { .. } => {}
     }
 }
 
@@ -2861,6 +3261,168 @@ mod tests {
             assert_eq!((said.suite.as_str(), said.group.as_str()), ("TLS13_AES_256_GCM_SHA384", "secp384r1MLKEM1024"), "named as kiln's API says them");
             Ok(())
         })
+    }
+
+    /// K2 deliverable 1 & 5(a): `Kiln::RANKS == 3` (`Control=0, Interactive=1, Bulk=2`) while
+    /// keeping `kind_code` wire-invariant (`Control => 1, Term => 2, Log => 3`).
+    #[test]
+    fn k2_kiln_class_ranks_and_wire_kind_code_invariance() {
+        use hyper_transport::Classes as _;
+
+        assert_eq!(Kiln::RANKS, 3);
+        assert_eq!(Kiln::rank(Class::Control), 0);
+        assert_eq!(Kiln::rank(Class::Interactive), 1);
+        assert_eq!(Kiln::rank(Class::Bulk), 2);
+
+        assert_eq!(Kiln::kind_code(Kind::Control), 1);
+        assert_eq!(Kiln::kind_code(Kind::Term), 2);
+        assert_eq!(Kiln::kind_code(Kind::Log), 3);
+        assert_eq!(Kiln::kind_of(0), None);
+        assert_eq!(Kiln::kind_of(1), Some(Kind::Control));
+        assert_eq!(Kiln::kind_of(2), Some(Kind::Term));
+        assert_eq!(Kiln::kind_of(3), Some(Kind::Log));
+        assert_eq!(Kiln::kind_of(4), None);
+
+        assert_eq!(Kiln::class_of(Kind::Control, Role::Server), Some(Class::Control));
+        assert_eq!(Kiln::class_of(Kind::Term, Role::Server), Some(Class::Interactive));
+        assert_eq!(Kiln::class_of(Kind::Log, Role::Server), Some(Class::Bulk));
+        assert_eq!(Kiln::class_of(Kind::Control, Role::Agent), Some(Class::Control));
+        assert_eq!(Kiln::class_of(Kind::Term, Role::Agent), Some(Class::Interactive));
+        assert_eq!(Kiln::class_of(Kind::Log, Role::Agent), Some(Class::Bulk));
+
+        assert_eq!(Kiln::frame_bound(Class::Control), 1 << 20);
+        assert_eq!(Kiln::frame_bound(Class::Interactive), 1 << 20);
+        assert_eq!(Kiln::frame_bound(Class::Bulk), 4 << 20);
+    }
+
+    /// K2 deliverable 1 & 5(a): opt-in two-stage outbound hub `LoadShedder` stays off when
+    /// `!overload::enabled()`, sheds only job logs in Stage 1 (`LANE_LOGS`/`LANE_FENCED_LOGS`),
+    /// adds `LANE_TERM` in Stage 2, unconditionally exempts `Class::Control`, `LANE_CONTROL`,
+    /// `LANE_REACH`, `LANE_CONVO`, `LANE_FILES`, and auto-expires past `OUTBOUND_SHED_WINDOW`.
+    #[test]
+    fn k2_hub_outbound_shedder_opt_in_two_stage_exemptions_and_auto_expiry() {
+        use crate::proto::{
+            LANE_CONTROL, LANE_CONVO, LANE_FENCED_LOGS, LANE_FILES, LANE_LOGS, LANE_PORTS,
+            LANE_REACH, LANE_STREAM, LANE_TERM,
+        };
+        let t0 = Instant::now();
+        let mut shedder = HubOutboundShedder::default();
+
+        // Opt-in gate: disabled overload never sheds even at level 2.
+        shedder.sync(false, 2, t0);
+        assert!(!shedder.active(t0));
+        assert_eq!(shedder.decide(LANE_LOGS, Kind::Log, t0), ShedDecision::Admit);
+        assert_eq!(shedder.decide(LANE_TERM, Kind::Term, t0), ShedDecision::Admit);
+
+        // Stage 1 (max_level == 1): sheds outbound Kind::Log ONLY on sheddable job-log lanes.
+        shedder.sync(true, 1, t0);
+        assert!(shedder.active(t0));
+        assert_eq!(shedder.decide(LANE_LOGS, Kind::Log, t0), ShedDecision::Shed);
+        assert_eq!(shedder.decide(LANE_FENCED_LOGS, Kind::Log, t0), ShedDecision::Shed);
+        assert_eq!(shedder.decide(LANE_TERM, Kind::Term, t0), ShedDecision::Admit);
+        assert_eq!(shedder.decide(LANE_CONTROL, Kind::Control, t0), ShedDecision::Admit);
+        assert_eq!(shedder.decide(LANE_CONVO, Kind::Log, t0), ShedDecision::Admit);
+        assert_eq!(shedder.decide(LANE_FILES, Kind::Log, t0), ShedDecision::Admit);
+        assert_eq!(shedder.decide(LANE_REACH, Kind::Term, t0), ShedDecision::Admit);
+        assert_eq!(shedder.decide(LANE_REACH, Kind::Log, t0), ShedDecision::Admit);
+
+        // Stage 2 (max_level >= 2): adds outbound LANE_TERM while keeping critical lanes exempt.
+        let t1 = t0 + Duration::from_secs(1);
+        shedder.sync(true, 2, t1);
+        assert_eq!(shedder.decide(LANE_LOGS, Kind::Log, t1), ShedDecision::Shed);
+        assert_eq!(shedder.decide(LANE_FENCED_LOGS, Kind::Log, t1), ShedDecision::Shed);
+        assert_eq!(shedder.decide(LANE_TERM, Kind::Term, t1), ShedDecision::Shed);
+        assert_eq!(shedder.decide(LANE_CONTROL, Kind::Control, t1), ShedDecision::Admit);
+        assert_eq!(shedder.decide(LANE_CONVO, Kind::Log, t1), ShedDecision::Admit);
+        assert_eq!(shedder.decide(LANE_FILES, Kind::Log, t1), ShedDecision::Admit);
+        assert_eq!(shedder.decide(LANE_REACH, Kind::Term, t1), ShedDecision::Admit);
+        assert_eq!(shedder.decide(LANE_PORTS, Kind::Term, t1), ShedDecision::Admit);
+        assert_eq!(shedder.decide(LANE_STREAM, Kind::Term, t1), ShedDecision::Admit);
+
+        // Bounded auto-expiry clears shedding once OUTBOUND_SHED_WINDOW passes without refresh.
+        let expired = t1 + OUTBOUND_SHED_WINDOW + Duration::from_millis(1);
+        assert!(!shedder.active(expired));
+        assert_eq!(shedder.decide(LANE_LOGS, Kind::Log, expired), ShedDecision::Admit);
+        assert_eq!(shedder.decide(LANE_TERM, Kind::Term, expired), ShedDecision::Admit);
+
+        // Explicit clear on level == 0 restores Admit immediately.
+        shedder.sync(true, 2, expired);
+        assert_eq!(shedder.decide(LANE_LOGS, Kind::Log, expired), ShedDecision::Shed);
+        shedder.sync(true, 0, expired);
+        assert!(!shedder.active(expired));
+        assert_eq!(shedder.decide(LANE_LOGS, Kind::Log, expired), ShedDecision::Admit);
+    }
+
+    /// K2 deliverable 3 & 5(c): server `ServerPathHealth` instantiates `FailSlowGrader` (never on
+    /// 1-peer agent `net.rs`), grades a persistently slow peer across >= 3 peers while staying
+    /// healthy on uniform slowdown, and tracks `Degrading`/`Progressing` flags without closing
+    /// live connections.
+    #[test]
+    fn k2_server_path_health_fail_slow_and_degrading_progressing_signals() {
+        let t0 = Instant::now();
+
+        // Agent side (`server == false`): FailSlowGrader is NOT instantiated.
+        let mut agent_health = ServerPathHealth::new(false, t0);
+        assert!(agent_health.grader.is_none());
+        agent_health.sample_rtts(t0 + Duration::from_secs(1), [(1, Some("hub".into()), Duration::from_millis(200))]);
+        assert_eq!(agent_health.suspect_count, 0);
+        assert_eq!(agent_health.drain_count, 0);
+
+        // Server side (`server == true`): grades peer 4 slow across 4 peers over consecutive 10s windows.
+        let transitions_before = fail_slow_transitions();
+        let degrading_before = path_degrading_events();
+        let progressing_before = path_progressing_events();
+        {
+            let mut srv_health = ServerPathHealth::new(true, t0);
+            assert!(srv_health.grader.is_some());
+
+            // 4 windows (each 10s, 6 samples per window): peer 4 is 10x slower than median (10ms vs 100ms).
+            let mut cursor = t0;
+            for _window in 0..4 {
+                for step in 1..=6 {
+                    let at = cursor + Duration::from_millis(step * 1500);
+                    srv_health.sample_rtts(
+                        at,
+                        [
+                            (1, Some("r1".into()), Duration::from_millis(10)),
+                            (2, Some("r2".into()), Duration::from_millis(10)),
+                            (3, Some("r3".into()), Duration::from_millis(10)),
+                            (4, Some("r4-slow".into()), Duration::from_millis(100)),
+                        ],
+                    );
+                }
+                cursor += FAIL_SLOW_CONFIG.window;
+                srv_health.sample_rtts(
+                    cursor,
+                    [
+                        (1, Some("r1".into()), Duration::from_millis(10)),
+                        (2, Some("r2".into()), Duration::from_millis(10)),
+                        (3, Some("r3".into()), Duration::from_millis(10)),
+                        (4, Some("r4-slow".into()), Duration::from_millis(100)),
+                    ],
+                );
+            }
+            assert_eq!(srv_health.grades.get(&1).copied(), Some(FailSlowGrade::Healthy));
+            assert_eq!(srv_health.grades.get(&2).copied(), Some(FailSlowGrade::Healthy));
+            assert_eq!(srv_health.grades.get(&3).copied(), Some(FailSlowGrade::Healthy));
+            assert_eq!(srv_health.grades.get(&4).copied(), Some(FailSlowGrade::Drain));
+            assert_eq!(srv_health.drain_count, 1);
+            assert!(fail_slow_transitions() > transitions_before);
+
+            // Degrading / Progressing flags update without closing live connections.
+            srv_health.on_degrading(2, Some("r2"), 1);
+            assert!(srv_health.degraded.contains(&2));
+            assert!(path_degrading_events() > degrading_before);
+            srv_health.on_progressing(2, Some("r2"), 1);
+            assert!(!srv_health.degraded.contains(&2));
+            assert!(path_progressing_events() > progressing_before);
+
+            // Peer departure removes it from both degraded set and fail-slow gauges cleanly.
+            srv_health.on_degrading(4, Some("r4-slow"), 1);
+            srv_health.on_peer_gone(4);
+            assert!(!srv_health.degraded.contains(&4));
+            assert_eq!(srv_health.drain_count, 0);
+        }
     }
 }
 

@@ -125,6 +125,17 @@ pub fn open_log(path: &Path) -> Result<(Log<DeviceFile>, GroupStore<DeviceFile>)
 
 /// [`open_log`] with frames of `frame` bytes at least.
 pub fn open_log_framed(path: &Path, frame: usize) -> Result<(Log<DeviceFile>, GroupStore<DeviceFile>), String> {
+    let (log, store, _) = open_log_framed_with_recovery(path, frame)?;
+    Ok((log, store))
+}
+
+/// Fail-closed open for a 1-voter server observe log: uses strict [`Log::open`] and returns
+/// [`hyper_log::Recovery`] telemetry so the caller can log it.
+pub fn open_log_with_recovery(path: &Path) -> Result<(Log<DeviceFile>, GroupStore<DeviceFile>, hyper_log::Recovery), String> {
+    open_log_framed_with_recovery(path, FRAME_BYTES)
+}
+
+fn open_log_framed_with_recovery(path: &Path, frame: usize) -> Result<(Log<DeviceFile>, GroupStore<DeviceFile>, hyper_log::Recovery), String> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     }
@@ -132,13 +143,57 @@ pub fn open_log_framed(path: &Path, frame: usize) -> Result<(Log<DeviceFile>, Gr
     let align = Alignment::new(BLOCK).map_err(|e| format!("{e:?}"))?;
     let file = DeviceFile::open(path, true, CachingRequest::PreferDirect, align).map_err(|e| format!("{}: {e:?}", path.display()))?;
     let config = log_config_framed(file.layout_block(), frame).map_err(|e| format!("the observe log's layout: {e:?}"))?;
-    let log = if fresh {
-        Log::create(file, config, LOG_ID).map_err(|e| format!("making the observe log at {}: {e:?}", path.display()))?
+    let (log, recovery) = if fresh {
+        let log = Log::create(file, config, LOG_ID).map_err(|e| format!("making the observe log at {}: {e:?}", path.display()))?;
+        (log, hyper_log::Recovery::default())
     } else {
-        Log::open(file, config, LOG_ID).map(|(log, _)| log).map_err(|e| format!("opening the observe log at {}: {e:?}", path.display()))?
+        Log::open(file, config, LOG_ID).map_err(|e| format!("opening the observe log at {}: {e:?}", path.display()))?
     };
     let store = GroupStore::claim(&log, GROUP).map_err(|e| format!("the observe group of {}: {e:?}", path.display()))?;
-    Ok((log, store))
+    Ok((log, store, recovery))
+}
+
+/// Learner-side quarantining open: uses [`Log::open_quarantining`] and, if [`GROUP`] was
+/// quarantined, drops the [`Log`] handle BEFORE removing `path` (Windows file-handle safety!),
+/// recreates a fresh empty log via [`Log::create`], and returns [`hyper_log::QuarantineRecovery`]
+/// telemetry so the caller can log it and reconcile cleanly via `repair_at_open` / leader snapshot.
+pub fn open_log_quarantining(path: &Path) -> Result<(Log<DeviceFile>, GroupStore<DeviceFile>, hyper_log::QuarantineRecovery), String> {
+    open_log_framed_quarantining(path, FRAME_BYTES)
+}
+
+fn open_log_framed_quarantining(path: &Path, frame: usize) -> Result<(Log<DeviceFile>, GroupStore<DeviceFile>, hyper_log::QuarantineRecovery), String> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    }
+    let fresh = std::fs::metadata(path).map_or(true, |m| m.len() == 0);
+    let align = Alignment::new(BLOCK).map_err(|e| format!("{e:?}"))?;
+    let file = DeviceFile::open(path, true, CachingRequest::PreferDirect, align).map_err(|e| format!("{}: {e:?}", path.display()))?;
+    let config = log_config_framed(file.layout_block(), frame).map_err(|e| format!("the observe log's layout: {e:?}"))?;
+    let (log, qr) = if fresh {
+        let log = Log::create(file, config, LOG_ID).map_err(|e| format!("making the observe log at {}: {e:?}", path.display()))?;
+        (log, hyper_log::QuarantineRecovery::default())
+    } else {
+        let (log, qr) = Log::open_quarantining(file, config, LOG_ID).map_err(|e| format!("opening the observe log at {}: {e:?}", path.display()))?;
+        let group_quarantined = qr.quarantined.iter().any(|q| q.group == GROUP) || qr.recovery.damaged.contains(&GROUP);
+        if group_quarantined {
+            // Drop `log` strictly BEFORE removing `path` so its threads stop and the OS file
+            // handle closes cleanly (mandatory on Windows).
+            drop(log);
+            if let Err(e) = std::fs::remove_file(path)
+                && e.kind() != std::io::ErrorKind::NotFound
+            {
+                return Err(format!("removing quarantined observe log at {}: {e}", path.display()));
+            }
+            let fresh_file = DeviceFile::open(path, true, CachingRequest::PreferDirect, align).map_err(|e| format!("{}: {e:?}", path.display()))?;
+            let fresh_config = log_config_framed(fresh_file.layout_block(), frame).map_err(|e| format!("the observe log's layout: {e:?}"))?;
+            let fresh_log = Log::create(fresh_file, fresh_config, LOG_ID).map_err(|e| format!("recreating the observe log at {}: {e:?}", path.display()))?;
+            (fresh_log, qr)
+        } else {
+            (log, qr)
+        }
+    };
+    let store = GroupStore::claim(&log, GROUP).map_err(|e| format!("the observe group of {}: {e:?}", path.display()))?;
+    Ok((log, store, qr))
 }
 
 /// The configuration a group founded with `voters` starts from, on every member: they alone, every
@@ -229,6 +284,146 @@ mod tests {
         let before = LogConfig::derive(&facts(align, FRAME_BYTES, 8 << 20)).map_err(|e| format!("{e:?}"))?;
         assert_eq!(LogConfig { group_cache: before.group_cache, ..config }, before, "the cache alone differs");
         assert!(config.segment_bytes >= FRAME_BYTES as u64, "a frame still holds what one flush carries");
+        Ok(())
+    }
+
+    fn corrupt_obs_group_inner_crc(path: &Path, target_group: u128) -> Result<(), String> {
+        let mut bytes = std::fs::read(path).map_err(|e| format!("reading obs.log: {e}"))?;
+        let mut patched = 0usize;
+        let mut off = 0usize;
+        while off + hyper_log::format::FRAME_HEADER_LEN <= bytes.len() {
+            let Some(hdr) = bytes.get(off..).and_then(hyper_log::format::FrameHeader::decode) else {
+                off += BLOCK;
+                continue;
+            };
+            let Some(frame_len) = hdr.frame_len() else {
+                off += BLOCK;
+                continue;
+            };
+            let payload_start = off + hyper_log::format::FRAME_HEADER_LEN;
+            let payload_end = payload_start + hdr.payload_len as usize;
+            if payload_end > bytes.len() || off + frame_len > bytes.len() {
+                off += BLOCK;
+                continue;
+            }
+            let frame_meta = hyper_log::format::Frame {
+                log: hdr.log,
+                incarnation: hdr.incarnation,
+                nonce: hdr.nonce,
+                sequence: hdr.sequence,
+                tail: hdr.tail,
+                records: hdr.records,
+                sealed: hdr.sealed,
+            };
+            let valid_outer = bytes
+                .get(payload_start..payload_end)
+                .zip(bytes.get(off..payload_start))
+                .is_some_and(|(payload, header)| {
+                    frame_meta
+                        .header(payload)
+                        .is_some_and(|expected| expected.as_slice() == header)
+                });
+            if !valid_outer {
+                off += BLOCK;
+                continue;
+            }
+            if let Some(decoded) = bytes
+                .get(payload_start..payload_end)
+                .and_then(|payload| hyper_log::format::records(payload, hdr.records))
+            {
+                let entry_crc_rel = decoded.iter().find_map(|rec| match rec {
+                    hyper_log::format::Owned::Entries { group, entries, .. }
+                        if *group == target_group =>
+                    {
+                        entries.first().map(|e| e.at + 12)
+                    }
+                    _ => None,
+                });
+                if let Some(rel) = entry_crc_rel {
+                    let crc_byte = bytes
+                        .get_mut(payload_start + rel)
+                        .ok_or_else(|| "corrupt offset out of bounds".to_owned())?;
+                    *crc_byte ^= 0x3c;
+                    let updated = bytes
+                        .get(payload_start..payload_end)
+                        .and_then(|payload| frame_meta.header(payload))
+                        .ok_or_else(|| "recomputing outer frame CRC failed".to_owned())?;
+                    let hdr_slice = bytes
+                        .get_mut(off..payload_start)
+                        .ok_or_else(|| "frame header slice out of bounds".to_owned())?;
+                    hdr_slice.copy_from_slice(&updated);
+                    patched += 1;
+                }
+            }
+            let step = frame_len.div_ceil(BLOCK).max(1) * BLOCK;
+            off += step;
+        }
+        if patched == 0 {
+            return Err(format!("no valid Entries frame found for group {target_group}"));
+        }
+        std::fs::write(path, &bytes).map_err(|e| format!("writing corrupted obs.log: {e}"))
+    }
+
+    #[test]
+    fn k3_open_log_quarantining_heals_learner_while_open_log_with_recovery_fails_closed() -> Result<(), String> {
+        let dir = tempfile::tempdir().map_err(|e| format!("tempdir: {e}"))?;
+        let path = dir.path().join("obs.log");
+        {
+            let (log, store, rec) = open_log_with_recovery(&path)?;
+            assert!(rec.damaged.is_empty());
+            drop(store);
+            log.write(
+                GROUP,
+                hyper_log::Update {
+                    entries: Some(hyper_log::Entries {
+                        first: 1,
+                        entries: vec![
+                            hyper_log::Entry { term: 1, bytes: b"obs-entry-1".to_vec() },
+                            hyper_log::Entry { term: 1, bytes: b"obs-entry-2".to_vec() },
+                        ],
+                    }),
+                    ..hyper_log::Update::default()
+                },
+            )
+            .map_err(|e| format!("writing obs.log entry: {e:?}"))?;
+        }
+        corrupt_obs_group_inner_crc(&path, GROUP)?;
+
+        // 1-voter server path MUST fail closed (`Log::open`).
+        assert!(
+            open_log_with_recovery(&path).is_err(),
+            "server open_log_with_recovery must fail closed on corrupt inner entry CRC"
+        );
+
+        // Learner path (`open_log_quarantining`) detects quarantine, drops `log` BEFORE removing
+        // the file (Windows safety), recreates a fresh empty log via `Log::create`, and returns
+        // a clean writable log + quarantine telemetry!
+        let (healed, store, qr) = open_log_quarantining(&path)?;
+        assert!(
+            qr.quarantined.iter().any(|q| q.group == GROUP),
+            "quarantine recovery must report GROUP quarantine: {:?}",
+            qr.quarantined
+        );
+        assert_eq!(store.view().map_err(|e| format!("view: {e:?}"))?.last, 0, "recreated learner log starts empty");
+        drop(store);
+        healed
+            .write(
+                GROUP,
+                hyper_log::Update {
+                    entries: Some(hyper_log::Entries {
+                        first: 1,
+                        entries: vec![hyper_log::Entry { term: 2, bytes: b"re-synced".to_vec() }],
+                    }),
+                    ..hyper_log::Update::default()
+                },
+            )
+            .map_err(|e| format!("writing healed obs.log: {e:?}"))?;
+        drop(healed);
+
+        // Reopening the recreated log now succeeds cleanly even under fail-closed open.
+        let (_reopened, store, rec) = open_log_with_recovery(&path)?;
+        assert!(rec.damaged.is_empty());
+        assert_eq!(store.view().map_err(|e| format!("view: {e:?}"))?.last, 1);
         Ok(())
     }
 }

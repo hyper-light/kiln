@@ -50,11 +50,17 @@ use std::time::{Duration, Instant};
 use anyhow::{Context as _, bail};
 use hyper_block::buf::Alignment;
 use hyper_block::file::{CachingRequest, DeviceFile};
-use hyper_durable::{Fatal, GroupStore, LogStore as _, OpenError, Output, Point, Replica, Settings, StateMachine, Bytes};
+use hyper_durable::{
+    Bytes, EvictionDecision, Fatal, GroupStore, LogStore as _, OpenError, Output, Point,
+    QuorumGuard, Replica, Settings, ShrinkDecision, StateMachine,
+};
 use hyper_log::{Config as LogConfig, Facts, Log};
-use hyper_raft::proto::{ConfChangeV2, ConfState, Message, MessageType};
+use hyper_raft::proto::{
+    ConfChangeSingle, ConfChangeTransition, ConfChangeType, ConfChangeV2, ConfState, Message,
+    MessageType,
+};
 use hyper_raft::wire::Record as _;
-use hyper_raft::{Config, Elections, Limits, Stated};
+use hyper_raft::{Config, Elections, FlappingDetector, Limits, Stated};
 use parking_lot::Mutex;
 use rusqlite::{Connection, OptionalExtension as _};
 use serde::{Deserialize, Serialize};
@@ -113,6 +119,9 @@ const DISK: u64 = 4 << 30;
 /// The log's checkpoint cadence, entries and bytes, as its layout states it ([`log_facts`]): the log retains two, the
 /// one a compaction checkpoints and the one after it, and what's uncommitted past them (hyper-log's `Config::derive`).
 const CADENCE: (u64, u64) = (4096, 256 << 20);
+/// Compactable WAL byte threshold triggering compaction on opt-in stateless witnesses
+/// (`Replica::compaction_due` always returns `false` on witnesses).
+const WITNESS_COMPACT_BYTES: u64 = APPEND;
 /// Changes waiting for the log, at most: past them a write waits its turn.
 pub(super) const QUEUED: usize = 1024;
 /// The group's messages waiting for the links to the runners, at most (past them, they're
@@ -444,6 +453,9 @@ enum Request {
     /// Opt-in gate for P3 multi-voter promotion (only enabled once peer-to-peer cluster Raft
     /// transport carries arbitrary voter-to-voter frames rather than the star `AgentMsg::Cluster` link).
     MultiVoter(bool),
+    /// External peer-role metadata: marks or clears `member` as a non-electable stateless witness
+    /// voter so leadership transfers skip it across open, reopen, and membership changes.
+    PeerWitness(u64, bool),
     /// Linearizable quorum ReadIndex lease confirmation for P4 singletons.
     ConfirmLease(mpsc::SyncSender<bool>),
     /// A member no link reaches now: the group stops sending it entries until it answers again.
@@ -514,6 +526,11 @@ pub struct Group {
     /// The reads the group's handle asked of the log, past what it holds: entries older than its cache, from the log's
     /// file (hyper-log's `GroupLog::asked`).
     log_reads: Arc<AtomicU64>,
+    /// Observability-only leader/term flapping telemetry from [`FlappingDetector`].
+    flapping_active: Arc<AtomicBool>,
+    flapping_transitions: Arc<AtomicU64>,
+    /// Physical peer IDs currently flagged [`hyper_liveness::GroupState::Wedged`] by [`GroupHealth`].
+    wedged_peers: Arc<Mutex<Vec<u64>>>,
     #[cfg(test)]
     inject_drive_failures: Arc<std::sync::atomic::AtomicU32>,
     #[cfg(test)]
@@ -533,7 +550,7 @@ enum Opening {
     Failed(anyhow::Error),
 }
 
-fn cluster_settings(member: u64, members_cap: usize) -> anyhow::Result<Settings> {
+fn cluster_settings(member: u64, members_cap: usize, witness: bool) -> anyhow::Result<Settings> {
     let limits = Limits::derive(Stated {
         message: LARGEST + (64 << 10) + hyper_raft::wire::MESSAGE_RECORD_FIXED_BYTES,
         members: members_cap,
@@ -542,7 +559,15 @@ fn cluster_settings(member: u64, members_cap: usize) -> anyhow::Result<Settings>
     })
     .map_err(|e| anyhow::anyhow!("the cluster group's limits: {e:?}"))?;
     Ok(Settings {
-        core: Config { max_size_per_msg: APPEND, check_quorum: true, pre_vote: true, seed: member, ..Config::new(member, limits) },
+        core: Config {
+            max_size_per_msg: APPEND,
+            check_quorum: true,
+            pre_vote: true,
+            forbid_even_quorum_shrink: true,
+            witness,
+            seed: member,
+            ..Config::new(member, limits)
+        },
         // Driven by events: what's proposed is written at the first lull, together.
         quiet: Duration::ZERO,
         elections: Elections::Suspicion,
@@ -557,6 +582,7 @@ fn open_replica_handles(
     member: u64,
     members_cap: usize,
     fetch: Option<Fetch>,
+    witness: bool,
     shared: Option<(Arc<AtomicU64>, Arc<Mutex<Leaves>>)>,
 ) -> Result<(Member, Log<DeviceFile>, Arc<AtomicU64>, Arc<Mutex<Leaves>>, Point, ConfState), Opening> {
     let failed = Opening::Failed;
@@ -569,8 +595,47 @@ fn open_replica_handles(
     let config = log_config(file.layout_block()).map_err(failed)?;
     let log = if fresh {
         Log::create(file, config, LOG_ID).map_err(|e| failed(anyhow::anyhow!("making the cluster log at {}: {e:?}", path.display())))?
+    } else if learner {
+        let (log, qr) = Log::open_quarantining(file, config, LOG_ID)
+            .map_err(|e| failed(anyhow::anyhow!("opening the cluster log at {}: {e:?}", path.display())))?;
+        if qr.transient_reads > 0 || !qr.quarantined.is_empty() || !qr.recovery.damaged.is_empty() || !qr.recovery.restored.is_empty() {
+            tracing::warn!(
+                path = %path.display(),
+                frames = qr.recovery.frames,
+                transient_reads = qr.transient_reads,
+                quarantined = ?qr.quarantined,
+                damaged = ?qr.recovery.damaged,
+                restored = ?qr.recovery.restored,
+                "cluster learner log opened with quarantine recovery"
+            );
+        }
+        let group_quarantined = qr.quarantined.iter().any(|q| q.group == GROUP) || qr.recovery.damaged.contains(&GROUP);
+        if group_quarantined {
+            // Drop `log` strictly BEFORE removing `cluster.log` so its threads stop and OS file
+            // handle closes cleanly (mandatory on Windows).
+            drop(log);
+            remove(&path).map_err(failed)?;
+            let fresh_file = DeviceFile::open(&path, true, CachingRequest::PreferDirect, align)
+                .map_err(|e| failed(anyhow::anyhow!("{}: {e:?}", path.display())))?;
+            let fresh_config = log_config(fresh_file.layout_block()).map_err(failed)?;
+            Log::create(fresh_file, fresh_config, LOG_ID)
+                .map_err(|e| failed(anyhow::anyhow!("recreating quarantined cluster learner log at {}: {e:?}", path.display())))?
+        } else {
+            log
+        }
     } else {
-        Log::open(file, config, LOG_ID).map(|(log, _)| log).map_err(|e| failed(anyhow::anyhow!("opening the cluster log at {}: {e:?}", path.display())))?
+        let (log, recovery) = Log::open(file, config, LOG_ID)
+            .map_err(|e| failed(anyhow::anyhow!("opening the cluster log at {}: {e:?}", path.display())))?;
+        if !recovery.damaged.is_empty() || !recovery.restored.is_empty() {
+            tracing::warn!(
+                path = %path.display(),
+                frames = recovery.frames,
+                damaged = ?recovery.damaged,
+                restored = ?recovery.restored,
+                "cluster log opened with recovery findings"
+            );
+        }
+        log
     };
     let store = GroupStore::claim(&log, GROUP).map_err(|e| failed(anyhow::anyhow!("claiming the cluster log's group: {e:?}")))?;
     let machine = match shared {
@@ -581,7 +646,7 @@ fn open_replica_handles(
     let leaves = machine.leaves.clone();
     let initial_applied = machine.applied;
     let initial_conf = machine.configuration.clone();
-    let settings = cluster_settings(member, members_cap).map_err(failed)?;
+    let settings = cluster_settings(member, members_cap, witness).map_err(failed)?;
     let replica = match Replica::open(&settings, store, machine, Bytes::new(crate::memory::room::share() as u64)) {
         Ok(r) => r,
         Err(OpenError::StartPastMachine { .. }) if learner => return Err(Opening::LogPastCopy),
@@ -594,9 +659,26 @@ impl Group {
     /// Opens the server's member of the group for the database at `db`, its log in `dir`, and
     /// replays the log's writes kiln.db doesn't hold.
     pub fn open(db: &Path, dir: &Path) -> anyhow::Result<Group> {
-        match Self::start(db, dir, SERVER, None) {
+        match Self::start(db, dir, SERVER, None, false) {
             Ok(g) => Ok(g),
             Err(Opening::LogPastCopy) => bail!("the cluster log starts past kiln.db"),
+            Err(Opening::Failed(e)) => Err(e),
+        }
+    }
+
+    /// Opens an explicit opt-in stateless witness member of the cluster group (`member != SERVER`)
+    /// persisting WAL records and `(Point, ConfState)` metadata in `db` / `dir` without fetching
+    /// full database copies, applying user rows, or ever campaigning for leadership.
+    pub fn witness(db: &Path, dir: &Path, member: u64) -> anyhow::Result<Group> {
+        if member == SERVER {
+            bail!("a witness is never the server's founding member");
+        }
+        if let Some(d) = db.parent() {
+            std::fs::create_dir_all(d).with_context(|| format!("making {}", d.display()))?;
+        }
+        match Self::start(db, dir, member, None, true) {
+            Ok(g) => Ok(g),
+            Err(Opening::LogPastCopy) => bail!("the witness cluster log starts past its metadata"),
             Err(Opening::Failed(e)) => Err(e),
         }
     }
@@ -629,13 +711,13 @@ impl Group {
             std::fs::rename(&part, db).with_context(|| format!("keeping the copy at {}", db.display()))?;
             mark(db)?;
         }
-        match Self::start(db, dir, member, Some(fetch.clone())) {
+        match Self::start(db, dir, member, Some(fetch.clone()), false) {
             Ok(g) => Ok(g),
             Err(Opening::LogPastCopy) => {
                 // A log that went on past the copy (a copy older than it): it starts again at the
                 // copy's point, and the group sends what follows.
                 std::fs::remove_file(dir.join("cluster.log")).ok();
-                Self::start(db, dir, member, Some(fetch)).map_err(|e| match e {
+                Self::start(db, dir, member, Some(fetch), false).map_err(|e| match e {
                     Opening::LogPastCopy => anyhow::anyhow!("the learner's new log starts past its copy"),
                     Opening::Failed(e) => e,
                 })
@@ -644,11 +726,13 @@ impl Group {
         }
     }
 
-    fn start(db: &Path, dir: &Path, member: u64, fetch: Option<Fetch>) -> Result<Group, Opening> {
+    fn start(db: &Path, dir: &Path, member: u64, fetch: Option<Fetch>, witness: bool) -> Result<Group, Opening> {
         let failed = Opening::Failed;
         let learner = fetch.is_some();
+        let server = !learner && !witness;
         let members_cap = max_members();
-        let (replica, log, seq, leaves, initial_applied, initial_conf) = open_replica_handles(db, dir, member, members_cap, fetch.clone(), None)?;
+        let (replica, log, seq, leaves, initial_applied, initial_conf) =
+            open_replica_handles(db, dir, member, members_cap, fetch.clone(), witness, None)?;
         let point = Arc::new(Mutex::new((initial_applied, initial_conf)));
         let (tx, rx) = mpsc::sync_channel(QUEUED);
         let (out_tx, outgoing) = crate::memory::queue::unbounded(&crate::memory::owners::CHANNELS);
@@ -667,6 +751,9 @@ impl Group {
         .unwrap_or(u64::MAX);
         let lease_window_ns = Arc::new(AtomicU64::new(default_election_ns));
         let (away, log_reads) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)));
+        let flapping_active = Arc::new(AtomicBool::new(false));
+        let flapping_transitions = Arc::new(AtomicU64::new(0));
+        let wedged_peers = Arc::new(Mutex::new(Vec::new()));
         let (applied2, applied_changed2, point2, log_start2, stopped2, term2, leading2) = (
             applied.clone(),
             applied_changed.clone(),
@@ -678,12 +765,15 @@ impl Group {
         );
         let (voter_count2, lease_confirmed_ns2, lease_window_ns2) = (voter_count.clone(), lease_confirmed_ns.clone(), lease_window_ns.clone());
         let (away2, log_reads2) = (away.clone(), log_reads.clone());
+        let (flapping_active2, flapping_transitions2, wedged_peers2) =
+            (flapping_active.clone(), flapping_transitions.clone(), wedged_peers.clone());
         let reopen_ctx = ReopenContext {
             db: db.to_path_buf(),
             dir: dir.to_path_buf(),
             member_id: member,
             members_cap,
             fetch,
+            witness,
             seq: seq.clone(),
             leaves: leaves.clone(),
         };
@@ -708,6 +798,7 @@ impl Group {
         #[cfg(test)]
         let deferred_copy_agains_seen2 = deferred_copy_agains_seen.clone();
         let last_seq = seq.load(Ordering::SeqCst);
+        let initial_voters = replica.configuration().voters.clone();
         let join = thread::Builder::new()
             .name("kiln-cluster".into())
             .spawn(move || {
@@ -718,6 +809,7 @@ impl Group {
                     reopen_failures: 0,
                     waker,
                     rx,
+                    outgoing: out_tx,
                     pending: std::collections::HashMap::new(),
                     pending_reads: std::collections::HashMap::new(),
                     next: 1,
@@ -743,10 +835,18 @@ impl Group {
                     lease_window_ns: lease_window_ns2,
                     last_quorum_commit: 0,
                     multi_voter: false,
-                    outgoing: out_tx,
-                    server: !learner,
+                    server,
                     wanted: None,
                     changing: None,
+                    quorum_guard: crate::convo::liveness::default_quorum_guard(),
+                    eviction_retry_ns: None,
+                    flapping: crate::convo::liveness::default_flapping_detector(),
+                    was_flapping: false,
+                    flapping_active: flapping_active2,
+                    flapping_transitions: flapping_transitions2,
+                    wedged_peers: wedged_peers2,
+                    witness_peers: BTreeSet::new(),
+                    last_conf_voters: initial_voters,
                     held: Held::default(),
                     away: away2,
                     log_reads: log_reads2,
@@ -787,6 +887,9 @@ impl Group {
             leaves,
             away,
             log_reads,
+            flapping_active,
+            flapping_transitions,
+            wedged_peers,
             term,
             leading,
             voter_count,
@@ -943,6 +1046,29 @@ impl Group {
         if self.tx.try_send(Request::MultiVoter(enabled)).is_ok() {
             self.thread.unpark();
         }
+    }
+
+    /// Marks or clears `member` as a non-electable stateless witness voter in this member's view
+    /// (re-applied automatically on reopen and after every membership change).
+    pub fn set_peer_witness(&self, member: u64, witness: bool) {
+        if self.tx.try_send(Request::PeerWitness(member, witness)).is_ok() {
+            self.thread.unpark();
+        }
+    }
+
+    /// Whether leader/term flapping is currently flagged by [`FlappingDetector`] (observability only).
+    pub fn is_flapping(&self) -> bool {
+        self.flapping_active.load(Ordering::Acquire)
+    }
+
+    /// Cumulative term/leader transitions observed by [`FlappingDetector`].
+    pub fn flapping_transitions(&self) -> u64 {
+        self.flapping_transitions.load(Ordering::Acquire)
+    }
+
+    /// Physical peer IDs currently flagged [`hyper_liveness::GroupState::Wedged`] by [`GroupHealth`].
+    pub fn wedged_peers(&self) -> Vec<u64> {
+        self.wedged_peers.lock().clone()
     }
 
     /// Current committed cluster Raft voting members (P3).
@@ -1170,12 +1296,43 @@ impl Held {
 }
 
 /// Membership transition step in flight during [`Driver::reconcile`].
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum ConfStep {
-    AddLearner,
-    Remove,
-    PromoteVoter,
-    DemoteLearner,
+    AddLearner(u64),
+    Remove(u64),
+    PromoteVoters(Vec<u64>),
+    DemoteLearner(u64),
+    /// Atomic `3 -> 3` swap: promote `promote` and remove `remove` in one joint change.
+    SwapRemove { remove: u64, promote: u64 },
+    /// Atomic `N -> 1` shrink: remove `removed` voters and demote `demoted` voters to learners.
+    ShrinkToOne { removed: Vec<u64>, demoted: Vec<u64> },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct InFlightConf {
+    step: ConfStep,
+    started_at: Instant,
+}
+
+impl InFlightConf {
+    fn is_done(&self, conf: &ConfState) -> bool {
+        if !conf.voters_outgoing.is_empty() {
+            return false;
+        }
+        match &self.step {
+            ConfStep::AddLearner(member) => conf.learners.contains(member) || conf.voters.contains(member),
+            ConfStep::Remove(member) => !conf.learners.contains(member) && !conf.voters.contains(member),
+            ConfStep::PromoteVoters(members) => members.iter().all(|m| conf.voters.contains(m)),
+            ConfStep::DemoteLearner(member) => conf.learners.contains(member) && !conf.voters.contains(member),
+            ConfStep::SwapRemove { remove, promote } => {
+                !conf.voters.contains(remove) && !conf.learners.contains(remove) && conf.voters.contains(promote)
+            }
+            ConfStep::ShrinkToOne { removed, demoted } => {
+                removed.iter().all(|m| !conf.voters.contains(m) && !conf.learners.contains(m))
+                    && demoted.iter().all(|m| !conf.voters.contains(m) && conf.learners.contains(m))
+            }
+        }
+    }
 }
 
 /// Everything needed to perform a bounded fenced-replica reopen after a transient `drive()` error.
@@ -1185,6 +1342,7 @@ struct ReopenContext {
     member_id: u64,
     members_cap: usize,
     fetch: Option<Fetch>,
+    witness: bool,
     seq: Arc<AtomicU64>,
     leaves: Arc<Mutex<Leaves>>,
 }
@@ -1243,12 +1401,26 @@ struct Driver {
     last_quorum_commit: u64,
     /// Explicit opt-in for P3 multi-voter promotion (default false on star `AgentMsg::Cluster`).
     multi_voter: bool,
-    /// The server's member (the group's leader), or a runner's learner.
+    /// The server's member (the group's leader), or a runner's learner/witness.
     server: bool,
     /// The learners the group should have, once the server has said.
     wanted: Option<BTreeSet<u64>>,
-    /// A membership change under way: `(member, desired_kind, proposed_at)`.
-    changing: Option<(u64, ConfStep, Instant)>,
+    /// A membership change under way (supports multi-member atomic swaps and shrinks).
+    changing: Option<InFlightConf>,
+    /// Partition-safe eviction limiter + no-even-cliff configuration guard.
+    quorum_guard: QuorumGuard,
+    /// Earliest monotonic timestamp (`now_liveness`) when eviction budget next permits an eviction.
+    eviction_retry_ns: Option<u64>,
+    /// Standalone observability-only flapping detector used before `bind_liveness`.
+    flapping: Option<FlappingDetector>,
+    was_flapping: bool,
+    flapping_active: Arc<AtomicBool>,
+    flapping_transitions: Arc<AtomicU64>,
+    wedged_peers: Arc<Mutex<Vec<u64>>>,
+    /// External peer-role metadata for non-electable stateless witness voters.
+    witness_peers: BTreeSet<u64>,
+    /// Last observed voter list so witness marks are re-applied whenever membership changes.
+    last_conf_voters: Vec<u64>,
 
     /// Writes' parts and barriers waiting for room in the log, in order.
     held: Held,
@@ -1271,6 +1443,80 @@ struct Driver {
 impl Driver {
     fn now(&self) -> u64 {
         hyper_rt::machine::clock::shard_clock_ns()
+    }
+
+    /// Monotonic clock aligned with `membership.shared.now_ns()` when liveness is bound (so
+    /// `set_test_clock` drives `QuorumGuard`, `FlappingDetector`, and `GroupHealth` in lockstep).
+    fn now_liveness(&self) -> u64 {
+        self.membership
+            .as_ref()
+            .map_or_else(|| self.now(), |m| m.shared.now_ns())
+    }
+
+    fn sync_timing_windows(&mut self) {
+        if let Some(span) = self.membership.as_ref().and_then(|m| m.election()) {
+            self.quorum_guard.limiter_mut().set_window(
+                span.saturating_mul(crate::convo::liveness::EVICTION_WINDOW_MULTIPLIER),
+            );
+            if let Some(flapping) = &mut self.flapping {
+                flapping.set_window(
+                    span.saturating_mul(crate::convo::liveness::FLAPPING_SPAN_MULTIPLIER),
+                );
+            }
+        }
+    }
+
+    fn sync_peer_witnesses(&mut self) {
+        if self.witness_peers.is_empty() {
+            return;
+        }
+        let Some((replica, _)) = self.member.as_mut() else { return };
+        let conf = replica.configuration().clone();
+        for &peer in &self.witness_peers {
+            if conf.voters.contains(&peer) || conf.voters_outgoing.contains(&peer) {
+                let _ = replica.set_peer_witness(peer, true);
+            }
+        }
+    }
+
+    fn observe_health_and_flapping(&mut self) {
+        self.sync_timing_windows();
+        let Some((replica, _)) = self.member.as_ref() else { return };
+        let (term, leader) = (replica.term(), replica.leader());
+        let report = if let Some(m) = &mut self.membership {
+            m.observe_flapping(term, leader)
+        } else {
+            let now_ns = self.now();
+            let r = self.flapping.as_mut().map(|f| f.observe(now_ns, term, leader));
+            if let Some(rep) = r {
+                if rep.flapping && !self.was_flapping {
+                    tracing::warn!(
+                        transitions_in_window = rep.transitions_in_window,
+                        total_transitions = rep.total_transitions,
+                        term = rep.last_term,
+                        leader = rep.last_leader,
+                        "cluster group leader/term flapping detected"
+                    );
+                } else if !rep.flapping && self.was_flapping {
+                    tracing::info!(
+                        total_transitions = rep.total_transitions,
+                        term = rep.last_term,
+                        leader = rep.last_leader,
+                        "cluster group leader/term flapping cleared"
+                    );
+                }
+                self.was_flapping = rep.flapping;
+            }
+            r
+        };
+        if let Some(rep) = report {
+            self.flapping_active.store(rep.flapping, Ordering::Release);
+            self.flapping_transitions.store(rep.total_transitions, Ordering::Release);
+        }
+        if let Some(m) = &mut self.membership {
+            let _ = m.poll_group_health(replica);
+            *self.wedged_peers.lock() = m.wedged_peers();
+        }
     }
 
     fn replica(&self) -> anyhow::Result<&Member> {
@@ -1298,12 +1544,19 @@ impl Driver {
                 thread.unpark();
             }
         })));
-        let mut membership = crate::convo::liveness::Membership::new(stream, 0, Some((SERVER, bootstrap)), self.server);
+        let mut membership = crate::convo::liveness::Membership::new_with_capacity(
+            stream,
+            0,
+            Some((SERVER, bootstrap)),
+            self.server,
+            self.reopen_ctx.members_cap,
+        );
         let result = match self.member.as_mut() {
             Some((replica, _)) => membership.reconcile(replica, true).map(|_| ()).map_err(|e| e.to_string()),
             None => Err("cluster replica unavailable".to_owned()),
         };
         self.membership = Some(membership);
+        self.sync_timing_windows();
         let _ = answer.send(result);
     }
 
@@ -1325,6 +1578,7 @@ impl Driver {
             self.reopen_ctx.member_id,
             self.reopen_ctx.members_cap,
             self.reopen_ctx.fetch.clone(),
+            self.reopen_ctx.witness,
             Some((self.reopen_ctx.seq.clone(), self.reopen_ctx.leaves.clone())),
         )
         .map_err(|e| match e {
@@ -1334,8 +1588,11 @@ impl Driver {
         if let Some(m) = &mut self.membership {
             m.reconcile(&mut replica, true).map_err(|e| anyhow::anyhow!("reconciling membership on reopen: {e}"))?;
         }
+        self.last_conf_voters = replica.configuration().voters.clone();
         *self.point.lock() = (initial_applied, initial_conf);
         self.member = Some((replica, log));
+        self.sync_peer_witnesses();
+        self.sync_timing_windows();
         self.compact_watermark = 0;
         self.compact_failures = 0;
         self.compact_retry_after = None;
@@ -1415,6 +1672,13 @@ impl Driver {
                         }
                         Request::Learners(members) => self.wanted = Some(members),
                         Request::MultiVoter(enabled) => self.multi_voter = enabled,
+                        Request::PeerWitness(member, is_witness) => {
+                            if is_witness {
+                                self.witness_peers.insert(member);
+                            } else {
+                                self.witness_peers.remove(&member);
+                            }
+                        }
                         Request::Stop => {
                             #[cfg(test)]
                             self.in_recovery_backoff.store(false, Ordering::Release);
@@ -1528,8 +1792,20 @@ impl Driver {
                 for ev in verdicts.drain(..) {
                     let applied = match ev {
                         crate::liveness::Event::Change(c) => m.belief(replica, c).map_err(anyhow::Error::from),
-                        crate::liveness::Event::Timing(p) if m.peers.iter().any(|pair| pair.1 == p) => m.measure(replica),
-                        crate::liveness::Event::LocalDisk => m.yield_stalled_log(replica, |_| true).map(|_| ()).map_err(anyhow::Error::from),
+                        crate::liveness::Event::Timing(p) if m.peers.iter().any(|pair| pair.1 == p) => {
+                            let r = m.measure(replica);
+                            if r.is_ok() {
+                                let _ = m.poll_group_health(replica);
+                                *self.wedged_peers.lock() = m.wedged_peers();
+                            }
+                            r
+                        }
+                        crate::liveness::Event::LocalDisk => {
+                            let witness_peers = &self.witness_peers;
+                            m.yield_stalled_log(replica, |peer| !witness_peers.contains(&peer))
+                                .map(|_| ())
+                                .map_err(anyhow::Error::from)
+                        }
                         crate::liveness::Event::Ready => m.reconcile(replica, true).map(|_| ()),
                         _ => Ok(()),
                     };
@@ -1549,6 +1825,16 @@ impl Driver {
                     }
                     Request::Learners(members) => self.wanted = Some(members),
                     Request::MultiVoter(enabled) => self.multi_voter = enabled,
+                    Request::PeerWitness(member, is_witness) => {
+                        if is_witness {
+                            self.witness_peers.insert(member);
+                        } else {
+                            self.witness_peers.remove(&member);
+                        }
+                        if let Ok(r) = self.replica_mut() {
+                            let _ = r.set_peer_witness(member, is_witness);
+                        }
+                    }
                     Request::ConfirmLease(reply) => {
                         if !self.replica().is_ok_and(Member::is_leader) || self.broken.is_some() {
                             let _ = reply.send(false);
@@ -1663,7 +1949,8 @@ impl Driver {
                 tracing::info!(recovered_after = self.reopen_failures, "cluster group recovered cleanly");
                 self.reopen_failures = 0;
             }
-            let was_changing = self.changing;
+            let was_changing = self.changing.clone();
+            self.observe_health_and_flapping();
             let (is_leader, voters_len, cur_term, committed, away_count, asked_reads, bounds_start) = match self.replica_mut() {
                 Ok(r) => (
                     r.is_leader(),
@@ -1693,6 +1980,7 @@ impl Driver {
                 self.reconcile();
             } else {
                 self.lease_confirmed_ns.store(0, Ordering::Release);
+                self.eviction_retry_ns = None;
                 for (_, reply) in self.pending_reads.drain() {
                     let _ = reply.send(false);
                 }
@@ -1719,14 +2007,22 @@ impl Driver {
                 }
                 if self.pending.is_empty() {
                     if let Ok(r) = self.replica_mut() {
-                        r.machine_mut().persist().ok();
+                        if r.is_witness() {
+                            let conf = r.configuration().clone();
+                            let applied = r.applied();
+                            let _ = r.machine_mut().install_configuration(applied, &conf);
+                        } else {
+                            r.machine_mut().persist().ok();
+                        }
                     }
                     return;
                 }
             }
+            let now_live = self.now_liveness();
             let wait = self.replica().ok().and_then(Member::deadline).map(|d| Duration::from_nanos(d.saturating_sub(self.now())))
                 .into_iter()
-                .chain(self.changing.and_then(|(_, _, at)| self.membership.as_ref()?.election().map(|e| e.saturating_sub(at.elapsed()))))
+                .chain(self.changing.as_ref().and_then(|c| self.membership.as_ref()?.election().map(|e| e.saturating_sub(c.started_at.elapsed()))))
+                .chain(self.eviction_retry_ns.map(|at| Duration::from_nanos(at.saturating_sub(now_live))))
                 .chain(self.compact_retry_after.map(|at| at.saturating_duration_since(Instant::now())))
                 .chain(stopping.map(|start| STOP_PATIENCE.saturating_sub(start.elapsed())))
                 .min();
@@ -1774,15 +2070,54 @@ impl Driver {
     }
 
     /// Compacts the log once more entries have applied since its last compaction than it keeps ([`keep`]), or once it's
-    /// stalled for room. Uses a progress watermark and jittered exponential backoff so failed or no-op
-    /// compactions while stalled never tight-spin.
+    /// stalled for room. On opt-in stateless witnesses (where `Replica::compaction_due` is always
+    /// `false`), compacts directly on `is_stalled() || compactable_bytes() >= WITNESS_COMPACT_BYTES`
+    /// with `keep = 0`. Uses a progress watermark and jittered exponential backoff so failed or
+    /// no-op compactions while stalled never tight-spin.
     fn retain(&mut self) {
         let now_ns = self.now();
         let log_start = self.log_start.load(Ordering::SeqCst);
         let waker = self.waker.clone();
         let Some((replica, _)) = self.member.as_mut() else { return };
-        let (applied, stalled) = (replica.applied().index, replica.is_stalled());
+        let (applied, stalled, is_witness) = (replica.applied().index, replica.is_stalled(), replica.is_witness());
         let (since, held, held_bytes) = (applied.saturating_sub(self.since), applied.saturating_sub(log_start), replica.compactable_bytes());
+        if is_witness {
+            let witness_due = stalled || held_bytes >= WITNESS_COMPACT_BYTES || since >= CADENCE.0 / 2;
+            if !witness_due {
+                self.compact_retry_after = None;
+                self.compact_failures = 0;
+                return;
+            }
+            if applied != self.compact_watermark {
+                self.compact_retry_after = None;
+                self.compact_failures = 0;
+            }
+            if applied == self.compact_watermark && self.compact_retry_after.is_some_and(|at| Instant::now() < at) {
+                return;
+            }
+            match replica.compact(0, now_ns, &waker) {
+                Ok(true) => {
+                    self.since = applied;
+                    self.compact_watermark = applied;
+                    self.compact_failures = 0;
+                    self.compact_retry_after = None;
+                }
+                Ok(false) => {
+                    self.compact_failures = self.compact_failures.saturating_add(1);
+                    let delay = jittered_backoff(COMPACT_BASE, COMPACT_MAX, self.compact_failures - 1, now_ns);
+                    self.compact_watermark = applied;
+                    self.compact_retry_after = Some(Instant::now() + delay);
+                }
+                Err(e) => {
+                    self.compact_failures = self.compact_failures.saturating_add(1);
+                    let delay = jittered_backoff(COMPACT_BASE, COMPACT_MAX, self.compact_failures - 1, now_ns);
+                    self.compact_watermark = applied;
+                    self.compact_retry_after = Some(Instant::now() + delay);
+                    tracing::warn!(applied, failures = self.compact_failures, ?delay, "the witness cluster log didn't compact; backing off: {e:?}");
+                }
+            }
+            return;
+        }
         let due = |image| stalled || since > keep(held, held_bytes, image);
         if !due(self.image) {
             self.compact_retry_after = None;
@@ -1830,15 +2165,22 @@ impl Driver {
         }
     }
 
-    /// Brings the cluster group's membership to `wanted`, one joint-consensus change at a time:
-    /// 1. Removes departed learners/non-self voters FIRST (`ConfChangeType::RemoveNode`) so freeing
-    ///    stale slots before enrolling new peers never deadlocks at the member ceiling.
-    /// 2. Enrolls new peers as learners so they catch up via snapshot/log first.
-    /// 3. P3 multi-voter promotion: when total fleet size (`self + wanted`) is `>= CLUSTER_MIN_VOTERS`
-    ///    (3), automatically promotes caught-up learners to form an odd voting quorum (`3`), while
-    ///    keeping 1–2 node fleets as 1-voter so a single peer outage never loses quorum.
+    /// Brings the cluster group's membership to `wanted` without even-quorum cliffs or deadlocks:
+    /// 1. Removes departed learners (`learners.difference(&wanted)`).
+    /// 2. Adds missing `wanted` learners (`wanted.difference(&known)`) BEFORE any voter eviction so
+    ///    new replacements always enroll and catch up even while voter eviction is held or frozen.
+    /// 3. Reconciles voting quorum under [`QuorumGuard`] (`forbid_even_quorum_shrink = true`):
+    ///    - `target_voters == 1 && voters.len() > 1`: ONE atomic `N -> 1` `ConfChangeV2`
+    ///      (`RemoveNode` departed voters + `AddLearnerNode` remaining non-self voters).
+    ///    - `target_voters >= 3` with departed voter: ONE atomic `3 -> 3` swap
+    ///      `[AddNode(replacement), RemoveNode(departed)]` when a caught-up replacement exists
+    ///      (else holds at 3 voters without blocking learner enrollment).
+    ///    - `voters.len() < target_voters`: promotes caught-up wanted learners (atomic batch
+    ///      `1 -> 3` when all `needed` caught-up learners exist, or `1 -> 2 -> 3` growth).
     fn reconcile(&mut self) {
         let Some(wanted) = self.wanted.clone() else { return };
+        self.sync_timing_windows();
+        let now_ns = self.now_liveness();
         let Some((replica, _)) = self.member.as_mut() else { return };
         if !replica.is_leader() {
             return;
@@ -1847,14 +2189,9 @@ impl Driver {
         if !conf.voters_outgoing.is_empty() {
             return;
         }
-        if let Some((member, step, at)) = self.changing {
-            let done = match step {
-                ConfStep::AddLearner => conf.learners.contains(&member) || conf.voters.contains(&member),
-                ConfStep::Remove => !conf.learners.contains(&member) && !conf.voters.contains(&member),
-                ConfStep::PromoteVoter => conf.voters.contains(&member),
-                ConfStep::DemoteLearner => conf.learners.contains(&member) && !conf.voters.contains(&member),
-            };
-            if !done && self.membership.as_ref().and_then(|m| m.election()).is_none_or(|span| at.elapsed() < span) {
+        if let Some(in_flight) = &self.changing {
+            let done = in_flight.is_done(conf);
+            if !done && self.membership.as_ref().and_then(|m| m.election()).is_none_or(|span| in_flight.started_at.elapsed() < span) {
                 return;
             }
             self.changing = None;
@@ -1864,49 +2201,212 @@ impl Driver {
         let voters: BTreeSet<u64> = conf.voters.iter().copied().collect();
         let known: BTreeSet<u64> = learners.union(&voters).copied().collect();
 
-        // 1. Remove departed learners or departed non-self voters FIRST (ConfChangeType::RemoveNode)
-        //    so stale/forgotten machines free membership slots before new learners are added.
+        // 1. Remove departed learners (`learners.difference(&wanted)`).
         if let Some(&member) = learners.difference(&wanted).next() {
             if replica.change(Vec::new(), &crate::sync::group::learner(member, false)).is_ok() {
                 tracing::info!(member, "cluster group removing learner");
-                self.changing = Some((member, ConfStep::Remove, Instant::now()));
+                self.changing = Some(InFlightConf { step: ConfStep::Remove(member), started_at: Instant::now() });
             }
             return;
         }
-        if let Some(member) = voters.iter().copied().find(|&m| m != me && !wanted.contains(&m)) {
-            if replica.change(Vec::new(), &crate::sync::group::learner(member, false)).is_ok() {
-                tracing::info!(member, "cluster group removing departed voter");
-                self.changing = Some((member, ConfStep::Remove, Instant::now()));
-            }
-            return;
-        }
-        // 2. Add missing wanted members as learners.
+
+        // 2. Add missing `wanted` learners (`wanted.difference(&known)`). Running this BEFORE voter
+        //    reconciliation guarantees new 4th replacements always join and catch up even while
+        //    voter eviction is held at 3 or frozen by `QuorumGuard`.
         if let Some(&member) = wanted.difference(&known).next() {
             if replica.change(Vec::new(), &crate::sync::group::learner(member, true)).is_ok() {
                 tracing::info!(member, "cluster group adding learner");
-                self.changing = Some((member, ConfStep::AddLearner, Instant::now()));
+                self.changing = Some(InFlightConf { step: ConfStep::AddLearner(member), started_at: Instant::now() });
             }
             return;
         }
-        // 3. P3 odd multi-voter quorum: gated behind explicit `multi_voter` opt-in (enabled only
-        //    when peer-to-peer cluster Raft transport carries voter-to-voter messages, never on
-        //    the star-only `AgentMsg::Cluster` link). When enabled, promote caught-up learners to
-        //    3 voters on >= 3-peer fleets; 1–2 node fleets always stay 1-voter.
+
+        // Compute suspect voter and fleet-wide suspect peer counts directly via shared liveness.
+        let (suspect_voters, suspect_peers) = match self.membership.as_ref() {
+            Some(m) => {
+                let mut fleet: BTreeSet<u64> = known.iter().copied().collect();
+                fleet.extend(wanted.iter().copied());
+                m.suspect_counts(voters.iter().copied(), me, fleet)
+            }
+            None => (0, 0),
+        };
+
+        // 3. Reconcile voters under `QuorumGuard`.
         let total_peers = 1 + wanted.iter().filter(|&&m| m != me).count();
         let target_voters = if self.multi_voter && total_peers >= CLUSTER_MIN_VOTERS { CLUSTER_MIN_VOTERS } else { 1 };
+
+        // 3a. Intentional `N -> 1` shrink (e.g. `3 -> 1` when `multi_voter` turns off or fleet
+        //     drops below 3 nodes): ONE atomic `ConfChangeV2` (`ConfChangeTransition::Auto`:
+        //     `RemoveNode` departed non-self voters + `AddLearnerNode` remaining non-self voters).
+        if target_voters == 1 && voters.len() > 1 {
+            let mut changes = Vec::new();
+            let mut removed = Vec::new();
+            let mut demoted = Vec::new();
+            for &m in &voters {
+                if m == me {
+                    continue;
+                }
+                if wanted.contains(&m) {
+                    demoted.push(m);
+                    changes.push(ConfChangeSingle { change_type: ConfChangeType::AddLearnerNode, node_id: m });
+                } else {
+                    removed.push(m);
+                    changes.push(ConfChangeSingle { change_type: ConfChangeType::RemoveNode, node_id: m });
+                }
+            }
+            if changes.is_empty() {
+                return;
+            }
+            match self.quorum_guard.check_eviction(now_ns, voters.len(), suspect_voters, suspect_peers) {
+                EvictionDecision::Allow => {
+                    let shrink = ConfChangeV2 {
+                        transition: ConfChangeTransition::Auto,
+                        changes,
+                        context: Vec::new(),
+                    };
+                    if replica.change(Vec::new(), &shrink).is_ok() {
+                        let _ = self.quorum_guard.try_evict(now_ns, voters.len(), suspect_voters, suspect_peers);
+                        self.eviction_retry_ns = None;
+                        tracing::info!(?removed, ?demoted, before = voters.len(), "cluster group atomic shrink to 1 voter");
+                        self.changing = Some(InFlightConf {
+                            step: ConfStep::ShrinkToOne { removed, demoted },
+                            started_at: Instant::now(),
+                        });
+                    }
+                }
+                EvictionDecision::FrozenSystemic => {
+                    self.eviction_retry_ns = None;
+                    tracing::debug!(voters = voters.len(), suspect_voters, suspect_peers, "cluster group 3->1 shrink frozen by QuorumGuard (systemic suspects)");
+                }
+                EvictionDecision::FrozenBudget => {
+                    self.eviction_retry_ns = self.quorum_guard.limiter().next_budget_ns();
+                    tracing::debug!(voters = voters.len(), next_budget_ns = ?self.eviction_retry_ns, "cluster group 3->1 shrink frozen by QuorumGuard (eviction budget)");
+                }
+            }
+            return;
+        }
+
+        // 3b. Multi-voter fleet (`target_voters >= 3`) with a departed non-self voter:
+        //     propose ONE atomic `3 -> 3` swap `[AddNode(replacement), RemoveNode(departed)]` when
+        //     a caught-up wanted learner exists AND `QuorumGuard` admits it; otherwise hold at 3.
+        if target_voters >= CLUSTER_MIN_VOTERS
+            && let Some(departed) = voters.iter().copied().find(|&m| m != me && !wanted.contains(&m))
+        {
+            if let Some(replacement) = learners.iter().copied().find(|&m| wanted.contains(&m) && replica.caught_up(m)) {
+                match self.quorum_guard.check_eviction(now_ns, voters.len(), suspect_voters, suspect_peers) {
+                    EvictionDecision::Allow => {
+                        let swap = ConfChangeV2 {
+                            transition: ConfChangeTransition::Auto,
+                            changes: vec![
+                                ConfChangeSingle { change_type: ConfChangeType::AddNode, node_id: replacement },
+                                ConfChangeSingle { change_type: ConfChangeType::RemoveNode, node_id: departed },
+                            ],
+                            context: Vec::new(),
+                        };
+                        if replica.change(Vec::new(), &swap).is_ok() {
+                            let _ = self.quorum_guard.try_evict(now_ns, voters.len(), suspect_voters, suspect_peers);
+                            self.eviction_retry_ns = None;
+                            tracing::info!(departed, replacement, voters = voters.len(), "cluster group atomic voter swap");
+                            self.changing = Some(InFlightConf {
+                                step: ConfStep::SwapRemove { remove: departed, promote: replacement },
+                                started_at: Instant::now(),
+                            });
+                        }
+                    }
+                    EvictionDecision::FrozenSystemic => {
+                        self.eviction_retry_ns = None;
+                        tracing::debug!(departed, replacement, voters = voters.len(), suspect_voters, suspect_peers, "cluster group voter swap frozen by QuorumGuard (systemic suspects)");
+                    }
+                    EvictionDecision::FrozenBudget => {
+                        self.eviction_retry_ns = self.quorum_guard.limiter().next_budget_ns();
+                        tracing::debug!(departed, replacement, voters = voters.len(), next_budget_ns = ?self.eviction_retry_ns, "cluster group voter swap frozen by QuorumGuard (eviction budget)");
+                    }
+                }
+                return;
+            }
+            if voters.len() > target_voters
+                && self.quorum_guard.check_shrink(voters.len(), voters.len().saturating_sub(1), false) == ShrinkDecision::Allow
+            {
+                match self.quorum_guard.check_eviction(now_ns, voters.len(), suspect_voters, suspect_peers) {
+                    EvictionDecision::Allow => {
+                        if replica.change(Vec::new(), &crate::sync::group::learner(departed, false)).is_ok() {
+                            let _ = self.quorum_guard.try_evict(now_ns, voters.len(), suspect_voters, suspect_peers);
+                            self.eviction_retry_ns = None;
+                            tracing::info!(departed, voters = voters.len() - 1, "cluster group removing departed surplus voter");
+                            self.changing = Some(InFlightConf { step: ConfStep::Remove(departed), started_at: Instant::now() });
+                        }
+                    }
+                    EvictionDecision::FrozenSystemic => {
+                        self.eviction_retry_ns = None;
+                        tracing::debug!(departed, voters = voters.len(), suspect_voters, suspect_peers, "cluster group voter removal frozen by QuorumGuard (systemic suspects)");
+                    }
+                    EvictionDecision::FrozenBudget => {
+                        self.eviction_retry_ns = self.quorum_guard.limiter().next_budget_ns();
+                        tracing::debug!(departed, voters = voters.len(), next_budget_ns = ?self.eviction_retry_ns, "cluster group voter removal frozen by QuorumGuard (eviction budget)");
+                    }
+                }
+                return;
+            }
+            tracing::debug!(
+                departed,
+                voters = voters.len(),
+                target_voters,
+                "holding cluster group at current voter quorum until a caught-up learner replacement is ready"
+            );
+            return;
+        }
+
+        // 3c. Grow voter quorum toward `target_voters`: batch atomic `1 -> 3` when all `needed`
+        //     caught-up wanted learners exist, or incremental `1 -> 2 -> 3` growth otherwise.
         if voters.len() < target_voters {
-            if let Some(member) = learners.iter().copied().find(|&m| wanted.contains(&m) && replica.caught_up(m))
+            let needed = target_voters.saturating_sub(voters.len());
+            let ready: Vec<u64> = learners
+                .iter()
+                .copied()
+                .filter(|&m| wanted.contains(&m) && replica.caught_up(m))
+                .take(needed)
+                .collect();
+            if ready.len() == needed && !ready.is_empty() {
+                let batch = ConfChangeV2 {
+                    transition: ConfChangeTransition::Auto,
+                    changes: ready
+                        .iter()
+                        .map(|&node_id| ConfChangeSingle { change_type: ConfChangeType::AddNode, node_id })
+                        .collect(),
+                    context: Vec::new(),
+                };
+                if replica.change(Vec::new(), &batch).is_ok() {
+                    tracing::info!(promoted = ?ready, voters = voters.len() + ready.len(), target_voters, "cluster group promoting caught-up learners to voter quorum (P3)");
+                    self.changing = Some(InFlightConf { step: ConfStep::PromoteVoters(ready), started_at: Instant::now() });
+                }
+            } else if let Some(&member) = ready.first()
                 && replica.change(Vec::new(), &crate::sync::group::voter(member, true)).is_ok()
             {
                 tracing::info!(member, voters = voters.len() + 1, target_voters, "cluster group promoting caught-up learner to voter (P3)");
-                self.changing = Some((member, ConfStep::PromoteVoter, Instant::now()));
+                self.changing = Some(InFlightConf { step: ConfStep::PromoteVoters(vec![member]), started_at: Instant::now() });
             }
         } else if voters.len() > target_voters
+            && self.quorum_guard.check_shrink(voters.len(), voters.len().saturating_sub(1), false) == ShrinkDecision::Allow
             && let Some(member) = voters.iter().copied().rev().find(|&m| m != me)
-            && replica.change(Vec::new(), &crate::sync::group::voter(member, false)).is_ok()
         {
-            tracing::info!(member, voters = voters.len() - 1, target_voters, "cluster group demoting voter to learner on fleet shrink");
-            self.changing = Some((member, ConfStep::DemoteLearner, Instant::now()));
+            match self.quorum_guard.check_eviction(now_ns, voters.len(), suspect_voters, suspect_peers) {
+                EvictionDecision::Allow => {
+                    if replica.change(Vec::new(), &crate::sync::group::voter(member, false)).is_ok() {
+                        let _ = self.quorum_guard.try_evict(now_ns, voters.len(), suspect_voters, suspect_peers);
+                        self.eviction_retry_ns = None;
+                        tracing::info!(member, voters = voters.len() - 1, target_voters, "cluster group demoting surplus voter to learner");
+                        self.changing = Some(InFlightConf { step: ConfStep::DemoteLearner(member), started_at: Instant::now() });
+                    }
+                }
+                EvictionDecision::FrozenSystemic => {
+                    self.eviction_retry_ns = None;
+                    tracing::debug!(member, voters = voters.len(), suspect_voters, suspect_peers, "cluster group voter demotion frozen by QuorumGuard (systemic suspects)");
+                }
+                EvictionDecision::FrozenBudget => {
+                    self.eviction_retry_ns = self.quorum_guard.limiter().next_budget_ns();
+                    tracing::debug!(member, voters = voters.len(), next_budget_ns = ?self.eviction_retry_ns, "cluster group voter demotion frozen by QuorumGuard (eviction budget)");
+                }
+            }
         }
     }
 
@@ -2053,6 +2553,10 @@ impl Driver {
             let r = self.replica()?;
             (r.applied(), r.configuration().clone())
         };
+        if conf.voters != self.last_conf_voters {
+            self.last_conf_voters.clone_from(&conf.voters);
+            self.sync_peer_witnesses();
+        }
         let prev = self.applied.swap(at.index, Ordering::SeqCst);
         let cur_seq = self.reopen_ctx.seq.load(Ordering::SeqCst);
         let seq_moved = cur_seq != self.last_seq;
@@ -2386,6 +2890,25 @@ impl StateMachine for Machine {
         self.configuration = configuration.clone();
         // Its leaves start again at the entry the copy stands for, as its checkpoints do (the
         // server begins its period at the copy).
+        self.leaves.lock().restart(at.index);
+        Ok(())
+    }
+
+    fn install_configuration(&mut self, at: Point, configuration: &ConfState) -> Result<(), Fatal> {
+        // Uphold I8 strictly: NEVER swallow SQLite `busy` here (unlike `persist`), because
+        // `hyper-durable` advances the WAL start immediately on `Ok(())`.
+        stand(&self.conn, at, configuration).map_err(|e| {
+            tracing::error!(
+                index = at.index,
+                term = at.term,
+                error = %format!("{e:#}"),
+                "cluster group could not durably persist witness/snapshot configuration"
+            );
+            Fatal("kiln.db configuration couldn't be made durable")
+        })?;
+        self.applied = at;
+        self.durable = at;
+        self.configuration = configuration.clone();
         self.leaves.lock().restart(at.index);
         Ok(())
     }
@@ -3838,9 +4361,10 @@ mod tests {
             assert_eq!(g.voters(), vec![SERVER], "default star transport must stay 1-voter");
 
             // Enabling multi-voter on a 2-node fleet still stays 1-voter.
-            g.set_multi_voter(true);
             g.learners([m2].into());
             until("m3 removed as learner", || Ok(!g.point().1.learners.contains(&m3)))?;
+            g.set_multi_voter(true);
+            server.flush_group()?;
             assert_eq!(g.voters(), vec![SERVER], "2-node fleet must stay 1-voter");
 
             // 3-node fleet with P2P cluster links promotes both peers to a 3-voter quorum.
@@ -4078,6 +4602,450 @@ mod tests {
         until("learner stops permanently after deferred copy_again failure", || Ok(learner.stopped().is_some()))?;
         assert!(!holds_a_copy(&replica), "failed deferred copy_again must unmark the diverged replica");
         assert_eq!(learner.reopens.load(Ordering::Acquire), reopens_before + 1, "fatal deferred copy_again must not re-enter recovery loop");
+        Ok(())
+    }
+
+    #[test]
+    fn k3_cluster_settings_forbid_even_quorum_shrink_rejects_3_to_2() -> anyhow::Result<()> {
+        let s = cluster_settings(1, 8, false)?;
+        assert!(s.core.forbid_even_quorum_shrink, "cluster_settings must set forbid_even_quorum_shrink = true");
+
+        let dir = tempfile::tempdir()?;
+        let db = dir.path().join("kiln.db");
+        let init = ConfState { voters: vec![1, 2, 3], ..ConfState::default() };
+        let mut machine = Machine::open(&db, None)?;
+        machine.install_configuration(Point { index: 0, term: 0 }, &init).map_err(|e| anyhow::anyhow!("{e:?}"))?;
+        let mut r = Replica::open(&s, hyper_durable::RamStore::new(), machine, hyper_durable::Unbounded)
+            .map_err(|e| anyhow::anyhow!("{e:?}"))?;
+        let waker = Waker::from(Arc::new(Unpark(thread::current())));
+        let mut out = Output::default();
+        // Elect leader 1 with synthetic pre-votes + votes from 2 and 3.
+        r.campaign().map_err(|e| anyhow::anyhow!("{e:?}"))?;
+        let mut t = 1_000u64;
+        for _ in 0..8 {
+            out.clear();
+            let _ = r.drive(t, &waker, &mut out).map_err(|e| anyhow::anyhow!("{e:?}"))?;
+            t += 1_000;
+            for m in out.messages.drain(..) {
+                let resp_type = match m.msg_type {
+                    hyper_raft::proto::MessageType::MsgRequestPreVote => Some(hyper_raft::proto::MessageType::MsgRequestPreVoteResponse),
+                    hyper_raft::proto::MessageType::MsgRequestVote => Some(hyper_raft::proto::MessageType::MsgRequestVoteResponse),
+                    _ => None,
+                };
+                if let Some(rt) = resp_type {
+                    let mut v = hyper_raft::proto::message(1, rt);
+                    v.from = m.to;
+                    v.term = m.term;
+                    v.reject = false;
+                    r.step(v).map_err(|e| anyhow::anyhow!("{e:?}"))?;
+                }
+            }
+            if r.is_leader() {
+                break;
+            }
+        }
+        assert!(r.is_leader(), "node 1 must be leader");
+
+        // 3 -> 2 shrink MUST be rejected by `forbid_even_quorum_shrink: true`.
+        let shrink_3_to_2 = ConfChangeV2 {
+            transition: ConfChangeTransition::Implicit,
+            changes: vec![ConfChangeSingle { change_type: ConfChangeType::RemoveNode, node_id: 3 }],
+            context: Vec::new(),
+        };
+        assert!(
+            r.change(Vec::new(), &shrink_3_to_2).is_err(),
+            "3 -> 2 shrink must be rejected when forbid_even_quorum_shrink = true"
+        );
+
+        // Atomic 3 -> 3 swap [AddNode(4), RemoveNode(3)] MUST be accepted.
+        let swap_3_to_3 = ConfChangeV2 {
+            transition: ConfChangeTransition::Auto,
+            changes: vec![
+                ConfChangeSingle { change_type: ConfChangeType::AddNode, node_id: 4 },
+                ConfChangeSingle { change_type: ConfChangeType::RemoveNode, node_id: 3 },
+            ],
+            context: Vec::new(),
+        };
+        assert!(
+            r.change(Vec::new(), &swap_3_to_3).is_ok(),
+            "atomic 3 -> 3 swap must be accepted"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn k3_store_group_atomic_3_to_3_swap_3_to_1_shrink_and_no_deadlock_on_hold() -> anyhow::Result<()> {
+        // Part A: 3-voter group holds at 3 when voter m3 departs without a caught-up replacement,
+        // still enrolls m4 as a learner without deadlocking, swaps atomically 3 -> 3 to [1, m2, m4],
+        // and rate-limits an immediate 2nd eviction under QuorumGuard while still allowing learner m5
+        // to enroll!
+        {
+            let dir = tempfile::tempdir()?;
+            let server = Arc::new(Store::open_grouped(&dir.path().join("s").join("kiln.db"), &dir.path().join("s").join("cluster"))?);
+            let g = server.group().ok_or_else(|| anyhow::anyhow!("missing server group"))?;
+            set(&server, "seed", "1")?;
+            server.flush_group()?;
+
+            let fetch: Fetch = {
+                let server = server.clone();
+                Arc::new(move |dest: &Path| {
+                    let (s, d) = (server.clone(), dest.to_path_buf());
+                    crate::rt::block_on(async move { s.copy_for_learner(d).await })
+                })
+            };
+            let (m2, m3, m4, m5) = (member_of("n2"), member_of("n3"), member_of("n4"), member_of("n5"));
+            let p2 = Arc::new(Group::learner(&dir.path().join("n2").join("kiln.db"), &dir.path().join("n2").join("cluster"), m2, fetch.clone())?);
+            let p3 = Arc::new(Group::learner(&dir.path().join("n3").join("kiln.db"), &dir.path().join("n3").join("cluster"), m3, fetch.clone())?);
+            let p4 = Arc::new(Group::learner(&dir.path().join("n4").join("kiln.db"), &dir.path().join("n4").join("cluster"), m4, fetch.clone())?);
+            let p5 = Arc::new(Group::learner(&dir.path().join("n5").join("kiln.db"), &dir.path().join("n5").join("cluster"), m5, fetch)?);
+
+            let done = Arc::new(AtomicBool::new(false));
+            let saw_two_voters = Arc::new(AtomicBool::new(false));
+            let links = {
+                let (server, p2, p3, p4, p5, done, saw_two) = (
+                    server.clone(),
+                    p2.clone(),
+                    p3.clone(),
+                    p4.clone(),
+                    p5.clone(),
+                    done.clone(),
+                    saw_two_voters.clone(),
+                );
+                thread::spawn(move || {
+                    let Some(g) = server.group() else { return };
+                    let peers: [(u64, &Group); 5] = [(SERVER, g), (m2, &p2), (m3, &p3), (m4, &p4), (m5, &p5)];
+                    while !done.load(Ordering::SeqCst) {
+                        if g.voters().len() == 2 {
+                            saw_two.store(true, Ordering::Release);
+                        }
+                        let mut moved = false;
+                        for (_, src) in &peers {
+                            while let Ok((to, bytes)) = src.outgoing().try_recv() {
+                                moved = true;
+                                if let Some((_, dst)) = peers.iter().find(|(id, _)| *id == to) {
+                                    let _ = dst.step(&bytes);
+                                }
+                            }
+                        }
+                        if !moved {
+                            thread::sleep(Duration::from_millis(1));
+                        }
+                    }
+                })
+            };
+
+            let checked = (|| -> anyhow::Result<()> {
+                g.set_multi_voter(true);
+                g.learners([m2, m3].into());
+                until("initial 3-voter quorum promoted", || {
+                    let v = g.voters();
+                    Ok(v.len() == 3 && v.contains(&SERVER) && v.contains(&m2) && v.contains(&m3))
+                })?;
+                saw_two_voters.store(false, Ordering::Release);
+
+                // Swap m3 out for brand-new m4 (not yet a learner!): must enroll m4 WITHOUT
+                // deadlocking, catch m4 up, and atomically swap 3 -> 3 without ever shrinking to 2.
+                g.learners([m2, m4].into());
+                until("atomic 3 -> 3 swap replaces m3 with m4", || {
+                    let conf = g.point().1;
+                    Ok(conf.voters.len() == 3
+                        && conf.voters.contains(&SERVER)
+                        && conf.voters.contains(&m2)
+                        && conf.voters.contains(&m4)
+                        && !conf.voters.contains(&m3)
+                        && !conf.learners.contains(&m3))
+                })?;
+                assert!(!saw_two_voters.load(Ordering::Acquire), "must NEVER hit an even 2-voter cliff during 3 -> 3 swap");
+
+                // Immediate 2nd replacement (m4 -> m5) hits QuorumGuard FrozenBudget (1 eviction/18s):
+                // m5 MUST STILL enroll as a learner (no deadlock!), while voters stay safely at 3!
+                g.learners([m2, m5].into());
+                until("m5 enrolls as learner even while QuorumGuard budget freezes 2nd eviction", || {
+                    let conf = g.point().1;
+                    Ok(conf.learners.contains(&m5))
+                })?;
+                assert_eq!(g.voters().len(), 3, "voters must hold at 3 while QuorumGuard budget freezes 2nd swap");
+                Ok(())
+            })();
+            done.store(true, Ordering::SeqCst);
+            links.join().ok();
+            checked?;
+        }
+
+        // Part B: Intentional atomic `3 -> 1` shrink via `set_multi_voter(false)` AND via fleet
+        // shrinking below 3 nodes (`learners([m2])`).
+        for shrink_by_flag in [true, false] {
+            let dir = tempfile::tempdir()?;
+            let server = Arc::new(Store::open_grouped(&dir.path().join("s").join("kiln.db"), &dir.path().join("s").join("cluster"))?);
+            let g = server.group().ok_or_else(|| anyhow::anyhow!("missing server group"))?;
+            set(&server, "seed", "1")?;
+            server.flush_group()?;
+            let fetch: Fetch = {
+                let server = server.clone();
+                Arc::new(move |dest: &Path| {
+                    let (s, d) = (server.clone(), dest.to_path_buf());
+                    crate::rt::block_on(async move { s.copy_for_learner(d).await })
+                })
+            };
+            let (m2, m3) = (member_of("s2"), member_of("s3"));
+            let p2 = Arc::new(Group::learner(&dir.path().join("s2").join("kiln.db"), &dir.path().join("s2").join("cluster"), m2, fetch.clone())?);
+            let p3 = Arc::new(Group::learner(&dir.path().join("s3").join("kiln.db"), &dir.path().join("s3").join("cluster"), m3, fetch)?);
+
+            let done = Arc::new(AtomicBool::new(false));
+            let saw_two_voters = Arc::new(AtomicBool::new(false));
+            let links = {
+                let (server, p2, p3, done, saw_two) = (server.clone(), p2.clone(), p3.clone(), done.clone(), saw_two_voters.clone());
+                thread::spawn(move || {
+                    let Some(g) = server.group() else { return };
+                    let peers: [(u64, &Group); 3] = [(SERVER, g), (m2, &p2), (m3, &p3)];
+                    while !done.load(Ordering::SeqCst) {
+                        if g.voters().len() == 2 {
+                            saw_two.store(true, Ordering::Release);
+                        }
+                        let mut moved = false;
+                        for (_, src) in &peers {
+                            while let Ok((to, bytes)) = src.outgoing().try_recv() {
+                                moved = true;
+                                if let Some((_, dst)) = peers.iter().find(|(id, _)| *id == to) {
+                                    let _ = dst.step(&bytes);
+                                }
+                            }
+                        }
+                        if !moved {
+                            thread::sleep(Duration::from_millis(1));
+                        }
+                    }
+                })
+            };
+
+            let checked = (|| -> anyhow::Result<()> {
+                g.set_multi_voter(true);
+                g.learners([m2, m3].into());
+                until("3-voter quorum formed before shrink", || Ok(g.voters().len() == 3))?;
+                saw_two_voters.store(false, Ordering::Release);
+
+                if shrink_by_flag {
+                    g.set_multi_voter(false);
+                    until("atomic 3 -> 1 shrink on set_multi_voter(false)", || {
+                        let conf = g.point().1;
+                        Ok(conf.voters == vec![SERVER] && conf.learners.contains(&m2) && conf.learners.contains(&m3))
+                    })?;
+                } else {
+                    g.learners([m2].into());
+                    until("atomic 3 -> 1 shrink when fleet drops to 2 peers", || {
+                        let conf = g.point().1;
+                        Ok(conf.voters == vec![SERVER]
+                            && conf.learners.contains(&m2)
+                            && !conf.learners.contains(&m3)
+                            && !conf.voters.contains(&m3))
+                    })?;
+                }
+                assert!(!saw_two_voters.load(Ordering::Acquire), "atomic 3 -> 1 shrink must never pause at 2 voters");
+                Ok(())
+            })();
+            done.store(true, Ordering::SeqCst);
+            links.join().ok();
+            checked?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn k3_store_group_machine_install_configuration_persists_and_fails_closed_on_sqlite_busy() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let db = dir.path().join("kiln.db");
+        let conn = Connection::open(&db)?;
+        conn.pragma_update(None, "journal_mode", "WAL")?;
+        drop(conn);
+
+        let leaves = Arc::new(Mutex::new(Leaves::new(0, 64)));
+        let mut machine = Machine::open_sharing(&db, None, Arc::new(AtomicU64::new(0)), leaves.clone())?;
+        let at = Point { index: 42, term: 3 };
+        let conf = ConfState { voters: vec![1, 2, 3], learners: vec![4], ..ConfState::default() };
+        machine.install_configuration(at, &conf).map_err(|e| anyhow::anyhow!("{e:?}"))?;
+        assert_eq!(machine.durable(), at);
+        assert_eq!(machine.configuration(), &conf);
+        assert_eq!(leaves.lock().base(), 42, "install_configuration must restart leaves at at.index");
+
+        // Reopen verifies durability of `(at, conf)`.
+        let reopened = Machine::open(&db, None)?;
+        assert_eq!(reopened.durable(), at);
+        assert_eq!(reopened.configuration(), &conf);
+        drop(reopened);
+
+        // Hold an exclusive SQLite write lock (`BEGIN IMMEDIATE`) on a second connection and set
+        // a short busy timeout on `machine.conn`: `install_configuration` MUST return `Err(Fatal)`
+        // (NEVER swallow `SQLITE_BUSY`, upholding I8!).
+        machine.conn.busy_timeout(Duration::from_millis(20))?;
+        let blocker = Connection::open(&db)?;
+        blocker.execute_batch("BEGIN IMMEDIATE")?;
+        let at2 = Point { index: 50, term: 4 };
+        let busy_res = machine.install_configuration(at2, &conf);
+        assert!(busy_res.is_err(), "Machine::install_configuration must fail closed on SQLITE_BUSY (I8)");
+        assert_eq!(machine.durable(), at, "failed install_configuration must not advance durable point");
+
+        blocker.execute_batch("ROLLBACK")?;
+        machine.install_configuration(at2, &conf).map_err(|e| anyhow::anyhow!("{e:?}"))?;
+        assert_eq!(machine.durable(), at2);
+        Ok(())
+    }
+
+    #[test]
+    fn k3_store_group_opt_in_witness_votes_never_leads_and_compacts_wal() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let server = Arc::new(Store::open_grouped(&dir.path().join("s").join("kiln.db"), &dir.path().join("s").join("cluster"))?);
+        let g = server.group().ok_or_else(|| anyhow::anyhow!("missing server group"))?;
+        set(&server, "seed", "1")?;
+        server.flush_group()?;
+
+        let fetch: Fetch = {
+            let server = server.clone();
+            Arc::new(move |dest: &Path| {
+                let (s, d) = (server.clone(), dest.to_path_buf());
+                crate::rt::block_on(async move { s.copy_for_learner(d).await })
+            })
+        };
+        let m2 = member_of("node-2");
+        let m3 = member_of("witness-3");
+        let p2 = Arc::new(Group::learner(&dir.path().join("n2").join("kiln.db"), &dir.path().join("n2").join("cluster"), m2, fetch)?);
+        let p3 = Arc::new(Group::witness(&dir.path().join("w3").join("kiln.db"), &dir.path().join("w3").join("cluster"), m3)?);
+
+        let done = Arc::new(AtomicBool::new(false));
+        let drop_m2 = Arc::new(AtomicBool::new(false));
+        let links = {
+            let (server, p2, p3, done, drop_m2) = (server.clone(), p2.clone(), p3.clone(), done.clone(), drop_m2.clone());
+            thread::spawn(move || {
+                let Some(g) = server.group() else { return };
+                let peers: [(u64, &Group); 3] = [(SERVER, g), (m2, &p2), (m3, &p3)];
+                while !done.load(Ordering::SeqCst) {
+                    let cut2 = drop_m2.load(Ordering::Acquire);
+                    let mut moved = false;
+                    for (from, src) in &peers {
+                        while let Ok((to, bytes)) = src.outgoing().try_recv() {
+                            moved = true;
+                            if cut2 && (*from == m2 || to == m2) {
+                                continue;
+                            }
+                            if let Some((_, dst)) = peers.iter().find(|(id, _)| *id == to) {
+                                let _ = dst.step(&bytes);
+                            }
+                        }
+                    }
+                    if !moved {
+                        thread::sleep(Duration::from_millis(1));
+                    }
+                }
+            })
+        };
+
+        let checked = (|| -> anyhow::Result<()> {
+            g.set_peer_witness(m3, true);
+            p2.set_peer_witness(m3, true);
+            g.set_multi_voter(true);
+            g.learners([m2, m3].into());
+            until("3-voter quorum with opt-in witness m3 promoted", || {
+                let v = g.voters();
+                Ok(v.len() == 3 && v.contains(&SERVER) && v.contains(&m2) && v.contains(&m3))
+            })?;
+            assert!(!p3.is_leader(), "witness must never lead");
+
+            // Isolate m2 completely: commits MUST STILL succeed via [SERVER, witness m3] quorum!
+            drop_m2.store(true, Ordering::Release);
+            set(&server, "witness-quorum", "yes")?;
+            server.flush_group()?;
+            assert!(!p3.is_leader(), "witness must never become leader");
+
+            // Write > WITNESS_COMPACT_BYTES (256 KiB) of replicated rows: witness WAL MUST compact
+            // cleanly (`p3.log_start() > 0`) via `install_configuration` even though
+            // `Replica::compaction_due` always returns `false` on witnesses!
+            let payload = "w".repeat(16 * 1024);
+            for i in 0..24 {
+                set(&server, &format!("w-compact-{i}"), &payload)?;
+            }
+            server.flush_group()?;
+            until("witness WAL compacts past index 0 without starvation", || Ok(p3.log_start() > 0))?;
+            assert!(!p3.is_leader(), "witness still never leads after compaction");
+            Ok(())
+        })();
+        done.store(true, Ordering::SeqCst);
+        links.join().ok();
+        checked
+    }
+
+    #[test]
+    fn k3_store_group_learner_quarantines_corrupt_log_while_server_fails_closed() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let server_db = dir.path().join("s").join("kiln.db");
+        let server_cluster = dir.path().join("s").join("cluster");
+        {
+            let server = Store::open_grouped(&server_db, &server_cluster)?;
+            set(&server, "k1", "v1")?;
+            set(&server, "k2", "v2")?;
+            server.flush_group()?;
+        }
+
+        // Prepare a learner copy + learner cluster.log by copying the server's db + log, then
+        // corrupting inner `entry_crc` of `GROUP = 1` in BOTH copies!
+        let learner_dir = dir.path().join("l");
+        let learner_db = learner_dir.join("kiln.db");
+        let learner_cluster = learner_dir.join("cluster");
+        std::fs::create_dir_all(&learner_cluster)?;
+        {
+            // Open a clean server first to obtain a proper marked learner copy, then close.
+            let server = Arc::new(Store::open_grouped(&server_db, &server_cluster)?);
+            let s2 = server.clone();
+            let d2 = learner_db.clone();
+            crate::rt::block_on(async move { s2.copy_for_learner(d2).await })?;
+            let fetch: Fetch = {
+                let server = server.clone();
+                Arc::new(move |dest: &Path| {
+                    let (s, d) = (server.clone(), dest.to_path_buf());
+                    crate::rt::block_on(async move { s.copy_for_learner(d).await })
+                })
+            };
+            let learner = Group::learner(&learner_db, &learner_cluster, member_of("l1"), fetch)?;
+            // Write a fresh row AFTER opening the learner so it replicates a real `Entries` frame
+            // into its own `cluster.log`.
+            set(&server, "k3", "v3")?;
+            server.flush_group()?;
+            if let Some(g) = server.group() {
+                g.learners([member_of("l1")].into());
+                let target_applied = g.applied.load(Ordering::SeqCst);
+                let start = Instant::now();
+                while start.elapsed() < Duration::from_secs(10) {
+                    while let Ok((to, bytes)) = g.outgoing().try_recv() {
+                        if to == member_of("l1") {
+                            let _ = learner.step(&bytes);
+                        }
+                    }
+                    while let Ok((_, bytes)) = learner.outgoing().try_recv() {
+                        let _ = g.step(&bytes);
+                    }
+                    if learner.applied.load(Ordering::SeqCst) >= target_applied && target_applied > 0 {
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(2));
+                }
+            }
+            drop(learner);
+            drop(server);
+        }
+
+        // Corrupt inner `entry_crc` of `GROUP = 1` in BOTH server and learner `cluster.log` files.
+        crate::sync::disk::corrupt_group_inner_crc(&server_cluster.join("cluster.log"), GROUP)?;
+        crate::sync::disk::corrupt_group_inner_crc(&learner_cluster.join("cluster.log"), GROUP)?;
+
+        // 1-voter server MUST fail closed on corrupted `cluster.log`!
+        assert!(
+            Store::open_grouped(&server_db, &server_cluster).is_err(),
+            "1-voter server must fail closed on corrupt cluster.log"
+        );
+
+        // Runner learner MUST detect quarantine, drop `log` BEFORE removing `cluster.log`,
+        // recreate fresh empty log via `Log::create`, and open cleanly via `repair_at_open`!
+        let noop_fetch: Fetch = Arc::new(|_dest: &Path| anyhow::bail!("fetch not needed for repair_at_open"));
+        let healed = Group::learner(&learner_db, &learner_cluster, member_of("l1"), noop_fetch)?;
+        assert!(healed.stopped().is_none(), "healed learner must open cleanly after quarantining corrupt cluster.log");
         Ok(())
     }
 }

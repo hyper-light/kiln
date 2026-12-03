@@ -43,13 +43,17 @@ pub const LANE_CONTROL: LaneId = 0;
 /// bidirectional `ExchangeId` exchanges under [`P2pClass::SessionRpc`]).
 pub const LANE_SESSION_RPC: LaneId = 1;
 /// Persistent QUIC lane for ordered multi-KiB per-conversation Raft appends and fallback control
-/// frames when a peer's UDP datagram plane is not keyed yet.
+/// frames when a peer lacks `p2p-raft-control-v1` or a control frame exceeds `4800 B`.
 pub const LANE_RAFT_DATA: LaneId = 2;
 /// Persistent QUIC lane for chunked `KRC1` / `MsgSnapshot` transfers (lowest priority so bulk
 /// snapshots never starve heartbeats, votes, or interactive session RPCs).
 pub const LANE_SNAPSHOT_BULK: LaneId = 3;
+/// Dedicated non-lossless rank-0 QUIC lane for per-conversation Raft control-plane frames
+/// (`proto::feature::P2P_RAFT_CONTROL_V1`, `<= 4800 B`) so votes, heartbeats, and `ContextControl`
+/// probes bypass bulk appends without sharing `LANE_CONTROL`'s 1-frame lossless `PlaneHello` queue.
+pub const LANE_RAFT_CONTROL: LaneId = 4;
 /// Total persistent unidirectional lanes opened per peer.
-pub const LANES_PER_PEER: u32 = 4;
+pub const LANES_PER_PEER: u32 = 5;
 
 /// Datagram payload tag: `hyper-liveness` node-pair heartbeat (`[tag, to_run_be(8), beat..]`).
 pub const DG_TAG_LIVENESS: u8 = 1;
@@ -76,14 +80,16 @@ pub const DG_LIVENESS_HEADER_BYTES: usize = 1 + size_of::<u64>();
 /// Traffic priority classes for `hyper-transport::Endpoint` (strict priority: rank 0 first).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum P2pClass {
-    /// `PlaneHello` and transport-level control handshakes.
+    /// `PlaneHello` and transport-level control handshakes (`LANE_CONTROL`, lossless).
     Control = 0,
+    /// Dedicated non-lossless rank-0 Raft control-plane frames (`LANE_RAFT_CONTROL`, `<= 4800 B`).
+    RaftControl = 1,
     /// Interactive direct P2P session RPCs (`HarnessSend` / `P2pSendReply`).
-    SessionRpc = 1,
+    SessionRpc = 2,
     /// Ordered per-conversation Raft log appends (and fallback control frames).
-    RaftData = 2,
+    RaftData = 3,
     /// Bulk conversation snapshot transfers (`KRC1` chunks and `MsgSnapshot`).
-    SnapshotBulk = 3,
+    SnapshotBulk = 4,
 }
 
 /// Wire message kinds carried on the `hyper-transport` endpoint.
@@ -96,6 +102,9 @@ pub enum P2pKind {
     /// Capability-gated (`proto::feature::P2P_CAS_CHUNKS`) sub-framed FastCDC CAS chunk transfer
     /// carried on [`LANE_SNAPSHOT_BULK`] in `<= 2 MiB` slices (AD-2).
     CasChunk = 5,
+    /// Capability-gated (`proto::feature::P2P_RAFT_CONTROL_V1`) Raft control-plane frame carried
+    /// on [`LANE_RAFT_CONTROL`] at rank 0 (non-lossless, `<= 4800 B`).
+    RaftControl = 6,
 }
 
 /// Connection orientation surfaced by `Directory::identify`.
@@ -141,7 +150,7 @@ impl Classes for P2pClasses {
 
     fn rank(class: Self::Class) -> u8 {
         match class {
-            P2pClass::Control => 0,
+            P2pClass::Control | P2pClass::RaftControl => 0,
             P2pClass::SessionRpc => 1,
             P2pClass::RaftData => 2,
             P2pClass::SnapshotBulk => 3,
@@ -151,6 +160,7 @@ impl Classes for P2pClasses {
     fn class_of(kind: Self::Kind, _role: Self::Role) -> Option<Self::Class> {
         Some(match kind {
             P2pKind::PlaneHello => P2pClass::Control,
+            P2pKind::RaftControl => P2pClass::RaftControl,
             P2pKind::HarnessSend => P2pClass::SessionRpc,
             P2pKind::RaftData => P2pClass::RaftData,
             P2pKind::SnapshotBulk | P2pKind::CasChunk => P2pClass::SnapshotBulk,
@@ -166,9 +176,8 @@ impl Classes for P2pClasses {
             u64::try_from(LANE_CONVO_HEADER_BYTES.saturating_add(MAX_SESSION_ID_BYTES))
                 .unwrap_or(u64::MAX);
         match class {
-            // PlaneHello fits well inside one minimum QUIC datagram (RFC 9000 §14: 1200B);
-            // allow 4× MIN_DATAGRAM for future optional fields.
-            P2pClass::Control => hyper_transport::MIN_DATAGRAM.saturating_mul(4),
+            // PlaneHello and RaftControl fit well inside 4× MIN_DATAGRAM (4800 B).
+            P2pClass::Control | P2pClass::RaftControl => hyper_transport::MIN_DATAGRAM.saturating_mul(4),
             P2pClass::SessionRpc => max_msg,
             P2pClass::RaftData | P2pClass::SnapshotBulk => max_msg.saturating_add(lane_overhead),
         }
@@ -181,6 +190,7 @@ impl Classes for P2pClasses {
             P2pKind::RaftData => 3,
             P2pKind::SnapshotBulk => 4,
             P2pKind::CasChunk => 5,
+            P2pKind::RaftControl => 6,
         }
     }
 
@@ -191,13 +201,15 @@ impl Classes for P2pClasses {
             3 => Some(P2pKind::RaftData),
             4 => Some(P2pKind::SnapshotBulk),
             5 => Some(P2pKind::CasChunk),
+            6 => Some(P2pKind::RaftControl),
             _ => None,
         }
     }
 
     fn lossless(class: Self::Class) -> bool {
-        // Control and interactive session RPCs wait for budget; Raft replication frames are
-        // retransmitted by Raft itself so one busy lane never head-of-line stalls other groups.
+        // Control and interactive session RPCs wait for budget; Raft replication and control
+        // frames are retransmitted by Raft itself so one busy lane never head-of-line stalls other
+        // groups or wedges `LANE_CONTROL`'s 1-frame `PlaneHello` queue.
         matches!(class, P2pClass::Control | P2pClass::SessionRpc)
     }
 }
@@ -852,6 +864,16 @@ pub const fn select_route(
     RoutePlane::QuicRaftData
 }
 
+/// Exact QUIC lane frame bound for [`P2pClass::RaftControl`] (`4 × MIN_DATAGRAM = 4800 B`).
+pub fn raft_control_frame_bound() -> usize {
+    usize::try_from(P2pClasses::frame_bound(P2pClass::RaftControl)).unwrap_or(4800)
+}
+
+/// Encoded byte length of a persistent QUIC lane frame ([`encode_lane_convo_raft`]).
+pub const fn lane_convo_frame_len(session_len: usize, raft_len: usize) -> usize {
+    LANE_CONVO_HEADER_BYTES.saturating_add(session_len).saturating_add(raft_len)
+}
+
 struct QueuedRaft {
     session: String,
     bytes: Vec<u8>,
@@ -870,6 +892,9 @@ struct PeerOutbox {
     control: HashMap<(String, RaftMsgClass), Vec<u8>>,
     /// FIFO fairness order over coalesced control keys.
     control_order: VecDeque<(String, RaftMsgClass)>,
+    /// Dedicated FIFO queue for ordered Raft control frames (`ContextControl` when `!datagram_ready`
+    /// and MTU/UnknownPeer-promoted control frames `<= frame_bound(RaftControl)`).
+    control_ordered: VecDeque<QueuedRaft>,
     /// Ordered UDP-eligible non-coalescable frames (small appends, context-carrying probes, opaque).
     small_ordered: VecDeque<QueuedRaft>,
     /// Ordered frames bound for QUIC `LANE_RAFT_DATA`.
@@ -888,6 +913,7 @@ impl PeerOutbox {
         Self {
             control: HashMap::new(),
             control_order: VecDeque::new(),
+            control_ordered: VecDeque::new(),
             small_ordered: VecDeque::new(),
             data_lane: VecDeque::new(),
             snapshot_lane: VecDeque::new(),
@@ -898,6 +924,7 @@ impl PeerOutbox {
 
     fn is_empty(&self) -> bool {
         self.control.is_empty()
+            && self.control_ordered.is_empty()
             && self.small_ordered.is_empty()
             && self.data_lane.is_empty()
             && self.snapshot_lane.is_empty()
@@ -941,13 +968,17 @@ pub struct OutboxStats {
     pub coalesced: u64,
     /// Messages packed into the UDP `hyper-datagram` plane.
     pub packed_udp: u64,
+    /// Raft control-plane messages sent on dedicated rank-0 QUIC `LANE_RAFT_CONTROL`.
+    pub sent_quic_control: u64,
     /// Messages sent on QUIC `LANE_RAFT_DATA`.
     pub sent_quic_data: u64,
     /// Messages sent on QUIC `LANE_SNAPSHOT_BULK`.
     pub sent_quic_snapshot: u64,
     /// Messages refused because the peer's isolated byte budget was full.
     pub rejected_full: u64,
-    /// Unexpected `send_frame` errors on persistent QUIC lanes (excluding `LaneFull`/`NotConnected`).
+    /// Lossy outbound frames dropped cleanly on `TransportRefusal::Busy` (load shedding).
+    pub shed_busy: u64,
+    /// Unexpected `send_frame` errors on persistent QUIC lanes (excluding `LaneFull`/`NotConnected`/`Busy`).
     pub send_errors: u64,
 }
 
@@ -959,14 +990,16 @@ pub struct DatagramDrain {
     /// True when the peer's current datagram hit `Refusal::Busy` and more UDP-eligible messages
     /// remain pending for the next flush.
     pub datagram_full: bool,
-    /// True when at least one message exceeded the peer's MTU and was promoted to `LANE_RAFT_DATA`.
+    /// True when at least one message exceeded the peer's MTU and was promoted to a QUIC lane.
     pub promoted_to_quic: bool,
 }
 
-/// Outcome of draining a persistent QUIC lane (`LANE_RAFT_DATA` or `LANE_SNAPSHOT_BULK`).
+/// Outcome of draining a persistent QUIC lane (`LANE_RAFT_CONTROL`, `LANE_RAFT_DATA`, or `LANE_SNAPSHOT_BULK`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct LaneDrain {
     pub sent: usize,
+    /// Frames dropped cleanly on `TransportRefusal::Busy` (load shedding).
+    pub shed: usize,
     /// True when the lane returned `Refusal::LaneFull` and waits for `Event::LaneRoom`.
     pub lane_full: bool,
 }
@@ -1079,7 +1112,14 @@ impl ConvoRaftOutbox {
                 box_.small_ordered.push_back(item);
             }
             RoutePlane::QuicRaftData => {
-                box_.push_data_lane(item);
+                if matches!(item.class, RaftMsgClass::ContextControl)
+                    && lane_convo_frame_len(item.session.len(), item.bytes.len()) <= raft_control_frame_bound()
+                {
+                    box_.bytes = box_.bytes.saturating_add(item.footprint());
+                    box_.control_ordered.push_back(item);
+                } else {
+                    box_.push_data_lane(item);
+                }
             }
             RoutePlane::QuicSnapshotBulk => {
                 box_.bytes = box_.bytes.saturating_add(item.footprint());
@@ -1092,7 +1132,7 @@ impl ConvoRaftOutbox {
     /// Pack pending UDP-eligible messages for `peer` into `plane` (control RPCs first, then
     /// small ordered appends/probes) until the peer's current datagram fills (`Refusal::Busy`) or
     /// queues empty. Messages exceeding the peer's path MTU (`Refusal::TooLarge`) are promoted
-    /// seamlessly to `LANE_RAFT_DATA`.
+    /// seamlessly to `LANE_RAFT_CONTROL` (for control frames `<= 4800 B`) or `LANE_RAFT_DATA`.
     pub fn drain_for_plane(
         &mut self,
         peer: PeerId,
@@ -1104,6 +1144,7 @@ impl ConvoRaftOutbox {
         let Some(box_) = self.peers.get_mut(&peer) else {
             return outcome;
         };
+        let max_ctrl = raft_control_frame_bound();
 
         // 1. Coalesced control RPCs first (votes, heartbeats, transfers, append responses).
         while let Some(key) = box_.control_order.pop_front() {
@@ -1114,8 +1155,13 @@ impl ConvoRaftOutbox {
             if payload.len() > max_datagram_raft_payload(path_max_datagram, key.0.len())
                 || !encode_dg_convo_raft(&key.0, &payload, scratch)
             {
-                box_.bytes = box_.bytes.saturating_sub(footprint);
-                box_.push_data_lane(QueuedRaft { session: key.0, bytes: payload, class: key.1 });
+                let item = QueuedRaft { session: key.0, bytes: payload, class: key.1 };
+                if lane_convo_frame_len(item.session.len(), item.bytes.len()) <= max_ctrl {
+                    box_.control_ordered.push_back(item);
+                } else {
+                    box_.bytes = box_.bytes.saturating_sub(footprint);
+                    box_.push_data_lane(item);
+                }
                 outcome.promoted_to_quic = true;
                 continue;
             }
@@ -1132,23 +1178,24 @@ impl ConvoRaftOutbox {
                     outcome.datagram_full = true;
                     return outcome;
                 }
-                Err(DatagramRefusal::TooLarge | DatagramRefusal::UnknownPeer) => {
-                    // Path shrank or epoch not installed yet: promote seamlessly to QUIC lane.
-                    box_.bytes = box_.bytes.saturating_sub(footprint);
-                    box_.push_data_lane(QueuedRaft { session: key.0, bytes: payload, class: key.1 });
-                    outcome.promoted_to_quic = true;
-                }
-                Err(_) => {
-                    box_.bytes = box_.bytes.saturating_sub(footprint);
-                    box_.push_data_lane(QueuedRaft { session: key.0, bytes: payload, class: key.1 });
+                Err(DatagramRefusal::TooLarge | DatagramRefusal::UnknownPeer) | Err(_) => {
+                    // Path shrank or epoch not installed yet: promote fitting control frames to
+                    // `control_ordered` (rank-0 `LANE_RAFT_CONTROL`), oversized to `data_lane`.
+                    let item = QueuedRaft { session: key.0, bytes: payload, class: key.1 };
+                    if lane_convo_frame_len(item.session.len(), item.bytes.len()) <= max_ctrl {
+                        box_.control_ordered.push_back(item);
+                    } else {
+                        box_.bytes = box_.bytes.saturating_sub(footprint);
+                        box_.push_data_lane(item);
+                    }
                     outcome.promoted_to_quic = true;
                 }
             }
         }
 
         // 2. Small ordered frames (small appends, context-bearing heartbeats, ReadIndex).
-        // Collect promoted items in FIFO order and prepend them to `data_lane` so earlier
-        // `DataAppend` frames never invert behind later large appends already queued on QUIC!
+        // Collect promoted data/opaque items in FIFO order and prepend them to `data_lane` so
+        // earlier `DataAppend` frames never invert behind later large appends already queued on QUIC!
         let mut promoted_front = Vec::new();
         while let Some(item) = box_.small_ordered.pop_front() {
             let footprint = item.footprint();
@@ -1158,8 +1205,14 @@ impl ConvoRaftOutbox {
                 || item.bytes.len() > max_datagram_raft_payload(path_max_datagram, item.session.len())
                 || !encode_dg_convo_raft(&item.session, &item.bytes, scratch)
             {
-                box_.bytes = box_.bytes.saturating_sub(footprint);
-                promoted_front.push(item);
+                if matches!(item.class, RaftMsgClass::ContextControl)
+                    && lane_convo_frame_len(item.session.len(), item.bytes.len()) <= max_ctrl
+                {
+                    box_.control_ordered.push_back(item);
+                } else {
+                    box_.bytes = box_.bytes.saturating_sub(footprint);
+                    promoted_front.push(item);
+                }
                 outcome.promoted_to_quic = true;
                 continue;
             }
@@ -1175,8 +1228,14 @@ impl ConvoRaftOutbox {
                     break;
                 }
                 Err(_) => {
-                    box_.bytes = box_.bytes.saturating_sub(footprint);
-                    promoted_front.push(item);
+                    if matches!(item.class, RaftMsgClass::ContextControl)
+                        && lane_convo_frame_len(item.session.len(), item.bytes.len()) <= max_ctrl
+                    {
+                        box_.control_ordered.push_back(item);
+                    } else {
+                        box_.bytes = box_.bytes.saturating_sub(footprint);
+                        promoted_front.push(item);
+                    }
                     outcome.promoted_to_quic = true;
                 }
             }
@@ -1188,13 +1247,18 @@ impl ConvoRaftOutbox {
         outcome
     }
 
-    /// Drain frames for `peer` onto QUIC `LANE_RAFT_DATA`. When `datagram_ready` is `false` (e.g.
-    /// peer lacks `p2p-datagram-v1` or `PlaneHello` has not completed yet), queued control and
-    /// small-ordered frames also drain seamlessly over `LANE_RAFT_DATA` so consensus never stalls.
-    pub fn drain_raft_data_lane<F>(
+    /// Drain Raft control-plane frames (`box_.control` then `box_.control_ordered`) for `peer`
+    /// onto dedicated rank-0 non-lossless QUIC `LANE_RAFT_CONTROL` (`P2pKind::RaftControl`).
+    ///
+    /// Strictly gated on `raft_control_v1 == true` AND `encoded.len() <= frame_bound(RaftControl)`.
+    /// Oversized frames (`> 4800 B`) are demoted cleanly to `data_lane` (`LANE_RAFT_DATA`), and
+    /// peers with `!raft_control_v1` skip this lane completely so `drain_raft_data_lane` handles
+    /// backward-compatible fallback on `LANE_RAFT_DATA`.
+    pub fn drain_raft_control_lane<F>(
         &mut self,
         peer: PeerId,
         datagram_ready: bool,
+        raft_control_v1: bool,
         scratch: &mut Vec<u8>,
         mut send: F,
     ) -> LaneDrain
@@ -1202,24 +1266,50 @@ impl ConvoRaftOutbox {
         F: FnMut(&[u8]) -> Result<(), TransportRefusal>,
     {
         let mut drain = LaneDrain::default();
+        if !raft_control_v1 {
+            return drain;
+        }
         let Some(box_) = self.peers.get_mut(&peer) else {
             return drain;
         };
+        let max_ctrl = raft_control_frame_bound();
+
+        // If the UDP plane became unready after a fitting `ContextControl` entered `small_ordered`,
+        // extract it into `control_ordered` while keeping `DataAppend`/`Opaque` strictly FIFO.
+        if !datagram_ready && !box_.small_ordered.is_empty() {
+            let mut kept = VecDeque::with_capacity(box_.small_ordered.len());
+            while let Some(item) = box_.small_ordered.pop_front() {
+                if matches!(item.class, RaftMsgClass::ContextControl)
+                    && lane_convo_frame_len(item.session.len(), item.bytes.len()) <= max_ctrl
+                {
+                    box_.control_ordered.push_back(item);
+                } else {
+                    kept.push_back(item);
+                }
+            }
+            box_.small_ordered = kept;
+        }
 
         if !datagram_ready {
             while let Some(key) = box_.control_order.pop_front() {
                 let Some(payload) = box_.control.remove(&key) else {
                     continue;
                 };
+                let footprint = key.0.len().saturating_add(payload.len());
                 if !encode_lane_convo_raft(&key.0, &payload, scratch) {
-                    box_.bytes = box_.bytes.saturating_sub(key.0.len().saturating_add(payload.len()));
+                    box_.bytes = box_.bytes.saturating_sub(footprint);
+                    continue;
+                }
+                if scratch.len() > max_ctrl {
+                    box_.bytes = box_.bytes.saturating_sub(footprint);
+                    box_.push_data_lane(QueuedRaft { session: key.0, bytes: payload, class: key.1 });
                     continue;
                 }
                 match send(scratch) {
                     Ok(()) => {
-                        box_.bytes = box_.bytes.saturating_sub(key.0.len().saturating_add(payload.len()));
+                        box_.bytes = box_.bytes.saturating_sub(footprint);
                         drain.sent = drain.sent.saturating_add(1);
-                        self.stats.sent_quic_data = self.stats.sent_quic_data.saturating_add(1);
+                        self.stats.sent_quic_control = self.stats.sent_quic_control.saturating_add(1);
                     }
                     Err(TransportRefusal::LaneFull | TransportRefusal::NotConnected) => {
                         box_.control_order.push_front(key.clone());
@@ -1227,21 +1317,157 @@ impl ConvoRaftOutbox {
                         drain.lane_full = true;
                         return drain;
                     }
+                    Err(TransportRefusal::Busy) => {
+                        // Rank-0 Raft control is never shed; retain without warning spam.
+                        box_.control_order.push_front(key.clone());
+                        box_.control.insert(key, payload);
+                        return drain;
+                    }
                     Err(err) => {
-                        box_.bytes = box_.bytes.saturating_sub(key.0.len().saturating_add(payload.len()));
+                        box_.bytes = box_.bytes.saturating_sub(footprint);
                         self.stats.send_errors = self.stats.send_errors.saturating_add(1);
-                        tracing::warn!(peer, session = %key.0, ?err, bytes = scratch.len(), "direct QUIC control fallback send_frame failed");
+                        tracing::warn!(peer, session = %key.0, ?err, bytes = scratch.len(), "direct QUIC LANE_RAFT_CONTROL send_frame failed");
                     }
                 }
             }
-            while let Some(item) = box_.small_ordered.pop_front() {
+        }
+
+        while let Some(item) = box_.control_ordered.pop_front() {
+            let footprint = item.footprint();
+            if !encode_lane_convo_raft(&item.session, &item.bytes, scratch) {
+                box_.bytes = box_.bytes.saturating_sub(footprint);
+                continue;
+            }
+            if scratch.len() > max_ctrl {
+                box_.bytes = box_.bytes.saturating_sub(footprint);
+                box_.push_data_lane(item);
+                continue;
+            }
+            match send(scratch) {
+                Ok(()) => {
+                    box_.bytes = box_.bytes.saturating_sub(footprint);
+                    drain.sent = drain.sent.saturating_add(1);
+                    self.stats.sent_quic_control = self.stats.sent_quic_control.saturating_add(1);
+                }
+                Err(TransportRefusal::LaneFull | TransportRefusal::NotConnected) => {
+                    box_.control_ordered.push_front(item);
+                    drain.lane_full = true;
+                    return drain;
+                }
+                Err(TransportRefusal::Busy) => {
+                    box_.control_ordered.push_front(item);
+                    return drain;
+                }
+                Err(err) => {
+                    box_.bytes = box_.bytes.saturating_sub(footprint);
+                    self.stats.send_errors = self.stats.send_errors.saturating_add(1);
+                    tracing::warn!(peer, session = %item.session, ?err, bytes = scratch.len(), "direct QUIC LANE_RAFT_CONTROL ordered send_frame failed");
+                }
+            }
+        }
+
+        drain
+    }
+
+    /// Drain frames for `peer` onto QUIC `LANE_RAFT_DATA`.
+    ///
+    /// When `raft_control_v1 == false`, fallback control frames (`box_.control` when `!datagram_ready`
+    /// and `box_.control_ordered`) also drain seamlessly here (`is_control_fallback == true`).
+    /// `TransportRefusal::Busy` drops shed bulk appends cleanly without warning spam while keeping
+    /// control fallback frames protected.
+    pub fn drain_raft_data_lane<F>(
+        &mut self,
+        peer: PeerId,
+        datagram_ready: bool,
+        raft_control_v1: bool,
+        scratch: &mut Vec<u8>,
+        mut send: F,
+    ) -> LaneDrain
+    where
+        F: FnMut(&[u8], bool) -> Result<(), TransportRefusal>,
+    {
+        let mut drain = LaneDrain::default();
+        let Some(box_) = self.peers.get_mut(&peer) else {
+            return drain;
+        };
+
+        if !raft_control_v1 {
+            if !datagram_ready {
+                while let Some(key) = box_.control_order.pop_front() {
+                    let Some(payload) = box_.control.remove(&key) else {
+                        continue;
+                    };
+                    let footprint = key.0.len().saturating_add(payload.len());
+                    if !encode_lane_convo_raft(&key.0, &payload, scratch) {
+                        box_.bytes = box_.bytes.saturating_sub(footprint);
+                        continue;
+                    }
+                    match send(scratch, true) {
+                        Ok(()) => {
+                            box_.bytes = box_.bytes.saturating_sub(footprint);
+                            drain.sent = drain.sent.saturating_add(1);
+                            self.stats.sent_quic_data = self.stats.sent_quic_data.saturating_add(1);
+                        }
+                        Err(TransportRefusal::LaneFull | TransportRefusal::NotConnected) => {
+                            box_.control_order.push_front(key.clone());
+                            box_.control.insert(key, payload);
+                            drain.lane_full = true;
+                            return drain;
+                        }
+                        Err(TransportRefusal::Busy) => {
+                            box_.control_order.push_front(key.clone());
+                            box_.control.insert(key, payload);
+                            return drain;
+                        }
+                        Err(err) => {
+                            box_.bytes = box_.bytes.saturating_sub(footprint);
+                            self.stats.send_errors = self.stats.send_errors.saturating_add(1);
+                            tracing::warn!(peer, session = %key.0, ?err, bytes = scratch.len(), "direct QUIC control fallback send_frame failed");
+                        }
+                    }
+                }
+            }
+            while let Some(item) = box_.control_ordered.pop_front() {
+                let footprint = item.footprint();
                 if !encode_lane_convo_raft(&item.session, &item.bytes, scratch) {
-                    box_.bytes = box_.bytes.saturating_sub(item.footprint());
+                    box_.bytes = box_.bytes.saturating_sub(footprint);
                     continue;
                 }
-                match send(scratch) {
+                match send(scratch, true) {
                     Ok(()) => {
-                        box_.bytes = box_.bytes.saturating_sub(item.footprint());
+                        box_.bytes = box_.bytes.saturating_sub(footprint);
+                        drain.sent = drain.sent.saturating_add(1);
+                        self.stats.sent_quic_data = self.stats.sent_quic_data.saturating_add(1);
+                    }
+                    Err(TransportRefusal::LaneFull | TransportRefusal::NotConnected) => {
+                        box_.control_ordered.push_front(item);
+                        drain.lane_full = true;
+                        return drain;
+                    }
+                    Err(TransportRefusal::Busy) => {
+                        box_.control_ordered.push_front(item);
+                        return drain;
+                    }
+                    Err(err) => {
+                        box_.bytes = box_.bytes.saturating_sub(footprint);
+                        self.stats.send_errors = self.stats.send_errors.saturating_add(1);
+                        tracing::warn!(peer, session = %item.session, ?err, bytes = scratch.len(), "direct QUIC ordered control fallback send_frame failed");
+                    }
+                }
+            }
+        }
+
+        if !datagram_ready {
+            while let Some(item) = box_.small_ordered.pop_front() {
+                let footprint = item.footprint();
+                if !encode_lane_convo_raft(&item.session, &item.bytes, scratch) {
+                    box_.bytes = box_.bytes.saturating_sub(footprint);
+                    continue;
+                }
+                let is_control = matches!(item.class, RaftMsgClass::ContextControl);
+                match send(scratch, is_control) {
+                    Ok(()) => {
+                        box_.bytes = box_.bytes.saturating_sub(footprint);
                         drain.sent = drain.sent.saturating_add(1);
                         self.stats.sent_quic_data = self.stats.sent_quic_data.saturating_add(1);
                     }
@@ -1250,8 +1476,17 @@ impl ConvoRaftOutbox {
                         drain.lane_full = true;
                         return drain;
                     }
+                    Err(TransportRefusal::Busy) => {
+                        if is_control {
+                            box_.small_ordered.push_front(item);
+                            return drain;
+                        }
+                        box_.bytes = box_.bytes.saturating_sub(footprint);
+                        drain.shed = drain.shed.saturating_add(1);
+                        self.stats.shed_busy = self.stats.shed_busy.saturating_add(1);
+                    }
                     Err(err) => {
-                        box_.bytes = box_.bytes.saturating_sub(item.footprint());
+                        box_.bytes = box_.bytes.saturating_sub(footprint);
                         self.stats.send_errors = self.stats.send_errors.saturating_add(1);
                         tracing::warn!(peer, session = %item.session, ?err, bytes = scratch.len(), "direct QUIC small-ordered fallback send_frame failed");
                     }
@@ -1263,7 +1498,8 @@ impl ConvoRaftOutbox {
             if !encode_lane_convo_raft(&item.session, &item.bytes, scratch) {
                 continue;
             }
-            match send(scratch) {
+            let is_control = item.class.is_coalescable() || matches!(item.class, RaftMsgClass::ContextControl);
+            match send(scratch, is_control) {
                 Ok(()) => {
                     drain.sent = drain.sent.saturating_add(1);
                     self.stats.sent_quic_data = self.stats.sent_quic_data.saturating_add(1);
@@ -1272,6 +1508,15 @@ impl ConvoRaftOutbox {
                     box_.push_front_data_lane(item);
                     drain.lane_full = true;
                     return drain;
+                }
+                Err(TransportRefusal::Busy) => {
+                    if is_control {
+                        box_.push_front_data_lane(item);
+                        return drain;
+                    }
+                    // Lossy RaftData frame shed cleanly under Stage-2 overload; Raft retransmits.
+                    drain.shed = drain.shed.saturating_add(1);
+                    self.stats.shed_busy = self.stats.shed_busy.saturating_add(1);
                 }
                 Err(err) => {
                     self.stats.send_errors = self.stats.send_errors.saturating_add(1);
@@ -1284,6 +1529,7 @@ impl ConvoRaftOutbox {
     }
 
     /// Drain bulk snapshots for `peer` onto QUIC `LANE_SNAPSHOT_BULK`.
+    /// `TransportRefusal::Busy` drops shed frames cleanly without warning spam.
     pub fn drain_snapshot_lane<F>(&mut self, peer: PeerId, scratch: &mut Vec<u8>, mut send: F) -> LaneDrain
     where
         F: FnMut(&[u8]) -> Result<(), TransportRefusal>,
@@ -1293,13 +1539,14 @@ impl ConvoRaftOutbox {
             return drain;
         };
         while let Some(item) = box_.snapshot_lane.pop_front() {
+            let footprint = item.footprint();
             if !encode_lane_convo_raft(&item.session, &item.bytes, scratch) {
-                box_.bytes = box_.bytes.saturating_sub(item.footprint());
+                box_.bytes = box_.bytes.saturating_sub(footprint);
                 continue;
             }
             match send(scratch) {
                 Ok(()) => {
-                    box_.bytes = box_.bytes.saturating_sub(item.footprint());
+                    box_.bytes = box_.bytes.saturating_sub(footprint);
                     drain.sent = drain.sent.saturating_add(1);
                     self.stats.sent_quic_snapshot = self.stats.sent_quic_snapshot.saturating_add(1);
                 }
@@ -1308,8 +1555,14 @@ impl ConvoRaftOutbox {
                     drain.lane_full = true;
                     return drain;
                 }
+                Err(TransportRefusal::Busy) => {
+                    // Lossy SnapshotBulk frame shed cleanly under Stage-1/2 overload.
+                    box_.bytes = box_.bytes.saturating_sub(footprint);
+                    drain.shed = drain.shed.saturating_add(1);
+                    self.stats.shed_busy = self.stats.shed_busy.saturating_add(1);
+                }
                 Err(err) => {
-                    box_.bytes = box_.bytes.saturating_sub(item.footprint());
+                    box_.bytes = box_.bytes.saturating_sub(footprint);
                     self.stats.send_errors = self.stats.send_errors.saturating_add(1);
                     tracing::warn!(peer, session = %item.session, ?err, bytes = scratch.len(), "direct QUIC LANE_SNAPSHOT_BULK send_frame failed");
                 }
@@ -1392,7 +1645,7 @@ mod tests {
         assert!(d.promoted_to_quic && d.queued == 0);
 
         let mut delivered = Vec::new();
-        outbox.drain_raft_data_lane(2, true, &mut scratch, |frame| {
+        outbox.drain_raft_data_lane(2, true, false, &mut scratch, |frame, _| {
             if let Some((_, raw)) = decode_lane_convo_raft(frame)
                 && let Ok(msg) = Message::decode(raw)
             {
@@ -1474,7 +1727,7 @@ mod tests {
         assert!(outbox.enqueue(2, "big-s".into(), big_append, mtu, true));
         assert!(outbox.enqueue(2, "snap-s".into(), b"KRC1snapshotbytes".to_vec(), mtu, true));
         let mut data_seen = 0;
-        let d = outbox.drain_raft_data_lane(2, true, &mut scratch, |_| {
+        let d = outbox.drain_raft_data_lane(2, true, false, &mut scratch, |_, _| {
             data_seen += 1;
             Ok(())
         });
@@ -1614,5 +1867,179 @@ mod tests {
             "foreign transfer_id must return Ignored"
         );
         Ok(())
+    }
+
+    /// K2 deliverable 2 & 5(b): `LANE_RAFT_CONTROL = 4`, `LANES_PER_PEER = 5`, `P2pClass::RaftControl`
+    /// is rank 0, non-lossless (full `LANE_WINDOW`), with 4800 B frame bound (`MIN_DATAGRAM * 4`),
+    /// and `P2pKind::RaftControl = 6` round-trips cleanly while `P2pClasses::RANKS` stays 4.
+    #[test]
+    fn k2_p2p_classes_raft_control_rank0_non_lossless_and_bound() {
+        use hyper_transport::Classes as _;
+
+        assert_eq!(LANE_RAFT_CONTROL, 4);
+        assert_eq!(LANES_PER_PEER, 5);
+        assert_eq!(P2pClasses::RANKS, 4);
+
+        assert_eq!(P2pClasses::rank(P2pClass::Control), 0);
+        assert_eq!(P2pClasses::rank(P2pClass::RaftControl), 0);
+        assert_eq!(P2pClasses::rank(P2pClass::SessionRpc), 1);
+        assert_eq!(P2pClasses::rank(P2pClass::RaftData), 2);
+        assert_eq!(P2pClasses::rank(P2pClass::SnapshotBulk), 3);
+
+        assert!(P2pClasses::lossless(P2pClass::Control));
+        assert!(!P2pClasses::lossless(P2pClass::RaftControl));
+        assert_eq!(P2pClasses::frame_bound(P2pClass::RaftControl), 4800);
+        assert_eq!(raft_control_frame_bound(), 4800);
+
+        assert_eq!(P2pClasses::kind_code(P2pKind::RaftControl), 6);
+        assert_eq!(P2pClasses::kind_of(6), Some(P2pKind::RaftControl));
+        assert_eq!(
+            P2pClasses::class_of(P2pKind::RaftControl, PeerRole::Initiator),
+            Some(P2pClass::RaftControl)
+        );
+        assert_eq!(
+            P2pClasses::class_of(P2pKind::RaftControl, PeerRole::Acceptor),
+            Some(P2pClass::RaftControl)
+        );
+    }
+
+    /// K2 deliverable 2 & 5(b): `drain_raft_control_lane` delivers `box_.control` and
+    /// `ContextControl` (including MTU/UnknownPeer-promoted control frames <= 4800 B) over
+    /// `LANE_RAFT_CONTROL`, while NEVER routing `DataAppend` or `Opaque` off `LANE_RAFT_DATA`.
+    #[test]
+    fn k2_raft_control_lane_delivers_control_and_keeps_data_and_opaque_on_data_lane() -> anyhow::Result<()> {
+        let mut outbox = ConvoRaftOutbox::new(1 << 20);
+        let peer: PeerId = 42;
+        let hb = make_msg(MessageType::MsgHeartbeat, vec![], vec![]);
+        let ctx_ctrl = make_msg(MessageType::MsgHeartbeat, vec![], b"KPV1-witness-nonce".to_vec());
+        let append = make_msg(
+            MessageType::MsgAppend,
+            vec![Entry { data: vec![0x11; 64], ..Default::default() }],
+            vec![],
+        );
+        let opaque = vec![0xDE, 0xAD, 0xBE, 0xEF];
+
+        // When !datagram_ready: Heartbeat -> box_.control, ContextControl -> control_ordered,
+        // DataAppend & Opaque -> data_lane.
+        assert!(outbox.enqueue(peer, "s1".into(), hb.clone(), 1200, false));
+        assert!(outbox.enqueue(peer, "s1".into(), ctx_ctrl.clone(), 1200, false));
+        assert!(outbox.enqueue(peer, "s1".into(), append.clone(), 1200, false));
+        assert!(outbox.enqueue(peer, "s1".into(), opaque.clone(), 1200, false));
+
+        let mut scratch = Vec::new();
+        let mut ctrl_frames = Vec::new();
+        let ctrl_drain = outbox.drain_raft_control_lane(peer, false, true, &mut scratch, |frame| {
+            let (s, payload) = decode_lane_convo_raft(frame).ok_or(TransportRefusal::Kind)?;
+            ctrl_frames.push((s.to_owned(), payload.to_vec()));
+            Ok(())
+        });
+        assert_eq!(ctrl_drain.sent, 2);
+        assert_eq!(ctrl_frames, vec![("s1".into(), hb), ("s1".into(), ctx_ctrl)]);
+        assert_eq!(outbox.stats().sent_quic_control, 2);
+
+        // DataAppend and Opaque stayed strictly on LANE_RAFT_DATA.
+        let mut data_frames = Vec::new();
+        let data_drain = outbox.drain_raft_data_lane(peer, false, true, &mut scratch, |frame, is_ctrl| {
+            assert!(!is_ctrl, "DataAppend/Opaque must not be flagged as control fallback");
+            let (s, payload) = decode_lane_convo_raft(frame).ok_or(TransportRefusal::Kind)?;
+            data_frames.push((s.to_owned(), payload.to_vec()));
+            Ok(())
+        });
+        assert_eq!(data_drain.sent, 2);
+        assert_eq!(data_frames, vec![("s1".into(), append), ("s1".into(), opaque)]);
+
+        // MTU-promoted control frame (2000 B context <= 4800 B) from drain_for_plane lands in
+        // control_ordered and drains over LANE_RAFT_CONTROL.
+        let medium_ctx = make_msg(MessageType::MsgHeartbeat, vec![], vec![0x77; 2000]);
+        assert!(outbox.enqueue(peer, "s2".into(), medium_ctx.clone(), 1200, true));
+        let mut plane = Plane::new(
+            1,
+            PlaneLimits { max_peers: 4, epochs_per_peer: 2, window_limit: 64 },
+        )?;
+        let dg = outbox.drain_for_plane(peer, &mut plane, 1200, &mut scratch);
+        assert_eq!(dg.queued, 0);
+        assert!(outbox.has_pending(peer));
+        ctrl_frames.clear();
+        let ctrl_drain2 = outbox.drain_raft_control_lane(peer, true, true, &mut scratch, |frame| {
+            let (s, payload) = decode_lane_convo_raft(frame).ok_or(TransportRefusal::Kind)?;
+            ctrl_frames.push((s.to_owned(), payload.to_vec()));
+            Ok(())
+        });
+        assert_eq!(ctrl_drain2.sent, 1);
+        assert_eq!(ctrl_frames, vec![("s2".into(), medium_ctx)]);
+        assert!(!outbox.has_pending(peer));
+        Ok(())
+    }
+
+    /// K2 deliverable 2 & 5(b): legacy peers (`!raft_control_v1`) and oversized control frames
+    /// (`> 4800 B`) fall back cleanly to `LANE_RAFT_DATA` with `is_control_fallback == true`,
+    /// and Stage 1 / Stage 2 `TransportRefusal::Busy` shedding drops bulk frames cleanly while
+    /// keeping control frames protected with zero `send_errors`.
+    #[test]
+    fn k2_raft_control_fallback_and_shedding_busy_handling() {
+        let mut outbox = ConvoRaftOutbox::new(1 << 20);
+        let peer: PeerId = 77;
+        let hb = make_msg(MessageType::MsgHeartbeat, vec![], vec![]);
+        let ctx_small = make_msg(MessageType::MsgHeartbeat, vec![], b"KPV1-ok".to_vec());
+        let ctx_oversized = make_msg(MessageType::MsgHeartbeat, vec![], vec![0xAB; 5000]);
+        let append = make_msg(
+            MessageType::MsgAppend,
+            vec![
+                Entry { data: vec![0x22; 64], ..Default::default() },
+                Entry { data: vec![0x23; 64], ..Default::default() },
+            ],
+            vec![],
+        );
+        let snap = b"KRC1-bulk-snapshot".to_vec();
+
+        // 1. Legacy peer (`raft_control_v1 == false`): drain_raft_control_lane is a no-op and
+        //    control frames drain on LANE_RAFT_DATA with is_control == true even under Stage-2 Busy.
+        assert!(outbox.enqueue(peer, "legacy".into(), hb.clone(), 1200, false));
+        assert!(outbox.enqueue(peer, "legacy".into(), ctx_small.clone(), 1200, false));
+        assert!(outbox.enqueue(peer, "legacy".into(), append.clone(), 1200, false));
+        assert!(outbox.enqueue(peer, "legacy".into(), snap.clone(), 1200, false));
+
+        let mut scratch = Vec::new();
+        let ctrl_noop = outbox.drain_raft_control_lane(peer, false, false, &mut scratch, |_| Ok(()));
+        assert_eq!(ctrl_noop.sent, 0);
+
+        let mut delivered_ctrl = 0usize;
+        let data_drain = outbox.drain_raft_data_lane(peer, false, false, &mut scratch, |_frame, is_ctrl| {
+            if is_ctrl {
+                delivered_ctrl += 1;
+                Ok(())
+            } else {
+                // Stage-2 sheds bulk RaftData via TransportRefusal::Busy.
+                Err(TransportRefusal::Busy)
+            }
+        });
+        assert_eq!(delivered_ctrl, 2, "legacy control fallback frames must survive Stage-2 shedding");
+        assert_eq!(data_drain.sent, 2);
+        assert_eq!(data_drain.shed, 1, "bulk DataAppend shed cleanly on Busy");
+
+        let snap_drain = outbox.drain_snapshot_lane(peer, &mut scratch, |_| Err(TransportRefusal::Busy));
+        assert_eq!(snap_drain.shed, 1, "SnapshotBulk shed cleanly on Busy");
+        assert_eq!(outbox.stats().send_errors, 0, "shed Busy must never count as send_errors");
+        assert_eq!(outbox.stats().shed_busy, 2);
+        assert!(!outbox.has_pending(peer));
+
+        // 2. Oversized control frame (> 4800 B) for a raft_control_v1 peer demotes cleanly to
+        //    LANE_RAFT_DATA with is_control == true (protected from Stage-2 shedding).
+        assert!(outbox.enqueue(peer, "big-ctx".into(), ctx_oversized.clone(), 1200, false));
+        let ctrl_over = outbox.drain_raft_control_lane(peer, false, true, &mut scratch, |_| Ok(()));
+        assert_eq!(ctrl_over.sent, 0, "oversized >4800B control frame must not go on LANE_RAFT_CONTROL");
+        let mut saw_oversized_ctrl = false;
+        let data_over = outbox.drain_raft_data_lane(peer, false, true, &mut scratch, |frame, is_ctrl| {
+            let (s, payload) = decode_lane_convo_raft(frame).ok_or(TransportRefusal::Kind)?;
+            if s == "big-ctx" {
+                assert!(is_ctrl, "demoted oversized control frame stays protected from Stage-2 shedding");
+                assert_eq!(payload, ctx_oversized.as_slice());
+                saw_oversized_ctrl = true;
+            }
+            Ok(())
+        });
+        assert_eq!(data_over.sent, 1);
+        assert!(saw_oversized_ctrl);
+        assert!(!outbox.has_pending(peer));
     }
 }

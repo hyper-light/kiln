@@ -35,8 +35,11 @@ use anyhow::Context as _;
 use base64::Engine as _;
 use hyper_block::buf::Alignment;
 use hyper_block::file::{CachingRequest, DeviceFile};
-use hyper_durable::{ENTRY_OVERHEAD, EntryRef, Fatal, LogStore as _, Output, Point, Replica, ReplicaError, Settings, StateMachine, Bytes};
-use hyper_log::{Config as LogConfig, Facts, Log, Recovery as LegacyRecovery};
+use hyper_durable::{
+    Bytes, ENTRY_OVERHEAD, EntryRef, EvictionDecision, Fatal, LogStore as _, Output, Point,
+    QuorumGuard, Replica, ReplicaError, Settings, ShrinkDecision, StateMachine,
+};
+use hyper_log::{Config as LogConfig, Facts, Log, QuarantineRecovery as LegacyQuarantineRecovery};
 use hyper_raft::proto::{ConfChangeSingle, ConfChangeTransition, ConfChangeType, ConfChangeV2, ConfState, EntryType, Message, MessageType};
 use hyper_raft::wire::Record as _;
 use kiln_seams::Spawn as _;
@@ -85,6 +88,12 @@ pub(crate) const TEST_POLL: Duration = Duration::from_millis(100);
 /// measurement has been made for a segment sent between the sender and receiver, the sender SHOULD set RTO <- 1
 /// second". A repair request to a peer whose path the liveness stream hasn't measured yet counts as lost after it.
 const RTO_UNMEASURED: Duration = Duration::from_secs(1);
+/// Stateful decorrelated-jitter backoff bounds for retrying failed terminal-group restorations.
+const TERMINAL_RETRY_BASE: Duration = Duration::from_secs(2);
+const TERMINAL_RETRY_CAP: Duration = Duration::from_secs(300);
+/// Compactable WAL byte threshold triggering compaction on opt-in stateless witnesses
+/// (`Replica::compaction_due` always returns `false` on witnesses).
+const WITNESS_COMPACT_BYTES: u64 = APPEND_MAX;
 
 /// Groups held per `hyper-log` WAL shard (`convo-raft-NNN.log`): `sync::disk::GROUPS^2 = 1024`.
 /// At 1024 groups/shard, `hyper-log`'s persist area is ~100 KiB and 10k concurrent live sessions
@@ -1139,9 +1148,19 @@ fn is_krtq_context(ctx: &[u8]) -> bool {
     ctx == b"KRTQ" || (ctx.len() == 36 && ctx.starts_with(b"KRTQ"))
 }
 
-fn retry_wait_ns(rto: Duration, shift: u32) -> u64 {
+fn retry_wait_ns(rto: Duration, shift: u32, gid: u128) -> u64 {
     let base = if rto.is_zero() { RTO_UNMEASURED } else { rto };
-    u64::try_from(base.as_nanos()).unwrap_or(u64::MAX).saturating_mul(1u64 << shift.min(6))
+    let delay = base.saturating_mul(1u32 << shift.min(6));
+    // Deterministic SplitMix64 draw seeded from `(gid, shift)` so concurrent retries across
+    // groups spread across `[0.5 * delay, 1.0 * delay]` without introducing unit-test flakiness.
+    let mut x = (gid as u64)
+        ^ ((gid >> 64) as u64)
+        ^ u64::from(shift).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^= x >> 31;
+    let spread = hyper_timing::backoff::spread(delay, x);
+    u64::try_from(spread.as_nanos()).unwrap_or(u64::MAX)
 }
 
 fn kcl1_context(at: i64, genesis: Option<[u8; 32]>) -> Vec<u8> {
@@ -1240,6 +1259,10 @@ struct SavedConvo {
     /// still preserve them in `TerminalGroup::unconfirmed_members`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     removed_members: Vec<u64>,
+    /// True when this checkpoint belongs to an opt-in stateless witness replica (skips SQLite
+    /// projection recovery and refuses non-witness promotion without a full `install`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    witness: bool,
 }
 
 struct SnapshotJob {
@@ -1476,6 +1499,15 @@ pub struct GroupStatus {
     pub epoch: u64,
     pub voters: Vec<u64>,
     pub learners: Vec<u64>,
+    /// True when this local replica is an opt-in stateless witness voter.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub witness: bool,
+    /// True while [`hyper_raft::FlappingDetector`] observes rapid term/leader churn (telemetry only).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub flapping: bool,
+    /// Physical peer IDs currently flagged [`hyper_liveness::GroupState::Wedged`] by [`GroupHealth`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub wedged_peers: Vec<u64>,
 }
 
 /// CP-T3.2. A hand-over its old leader gave up: the epoch it was asked at, its target and the
@@ -1659,6 +1691,9 @@ struct ConvoMachine {
     /// ahead of `self.applied` (`projected > applied`), avoiding RAM pinning across idle reopened
     /// groups (Amphora §7.6).
     reopen_fallback: Option<(u64, Point)>,
+    /// Explicit opt-in stateless witness flag (`SavedConvo::witness`). Kept strictly `false` on
+    /// non-executing server voters (`local_exec = false`) so local UI reads and `KGW2` stay intact.
+    witness: bool,
     #[cfg(test)]
     fail_next_persist: Arc<AtomicBool>,
 }
@@ -1714,10 +1749,16 @@ impl ConvoMachine {
         drop(n);
         self.save_checkpoint()
     }
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     fn open(session: String, gid: u128, meta: Arc<MetaStore>, names: Arc<parking_lot::RwLock<NameAdmission>>, local_id: u64, opening: Option<(String, ConfState)>, store: Option<Store>, state_file: PathBuf) -> anyhow::Result<Self> {
+        Self::open_with_witness(session, gid, meta, names, local_id, opening, store, state_file, false)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn open_with_witness(session: String, gid: u128, meta: Arc<MetaStore>, names: Arc<parking_lot::RwLock<NameAdmission>>, local_id: u64, opening: Option<(String, ConfState)>, store: Option<Store>, state_file: PathBuf, witness: bool) -> anyhow::Result<Self> {
         let names_required = names.read().required;
-        Self::open_with_required(session, gid, meta, names, names_required, local_id, opening, None, true, store, state_file)
+        Self::open_with_required(session, gid, meta, names, names_required, local_id, opening, None, true, store, state_file, witness)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1733,13 +1774,20 @@ impl ConvoMachine {
         persist_initial: bool,
         store: Option<Store>,
         state_file: PathBuf,
+        witness: bool,
     ) -> anyhow::Result<Self> {
         if let Some(raw) = meta.load_checkpoint_bytes(gid, &state_file)? {
             let saved: SavedConvo = serde_json::from_slice(&raw).with_context(|| format!("decoding checkpoint for {session} ({gid:032x})"))?;
             let at = Point { index: saved.index, term: saved.term };
             anyhow::ensure!(saved.session == session, "conversation checkpoint names a different session");
             anyhow::ensure!(saved.recovery_image.as_ref().is_none_or(|image| valid_digest(&image.digest)), "invalid conversation recovery-image digest");
-            store.as_ref().context("conversation store unavailable")?.begin_raft_projection(&session, at.index)?;
+            // Never allow silently promoting a stateless witness checkpoint into a full
+            // SQLite-backed non-witness replica without a full `StateMachine::install`.
+            anyhow::ensure!(!saved.witness || witness, "refusing to reopen stateless witness checkpoint for {session} as non-witness without full snapshot install");
+            let is_witness = saved.witness || witness;
+            if !is_witness {
+                store.as_ref().context("conversation store unavailable")?.begin_raft_projection(&session, at.index)?;
+            }
             return Ok(Self {
                 electorate_origin: saved.electorate_origin.unwrap_or_else(|| Arc::new((saved.index, saved.conf.clone()))),
                 local_id,
@@ -1750,7 +1798,7 @@ impl ConvoMachine {
                 genesis: saved.genesis,
                 founding_barrier: saved.founding_barrier,
                 founding_index: saved.founding_index,
-                projected: saved.projected,
+                projected: if is_witness { None } else { saved.projected },
                 native_move: saved.native_move,
                 abandoned_move: saved.abandoned_move,
                 owner_run: saved.owner_run,
@@ -1780,12 +1828,15 @@ impl ConvoMachine {
                 removed_members: saved.removed_members.into_iter().collect(),
                 prepared_image: None,
                 reopen_fallback: None,
+                witness: is_witness,
                 #[cfg(test)]
                 fail_next_persist: Arc::new(AtomicBool::new(false)),
             });
         }
         let (default_leader, initial_conf) = opening.with_context(|| format!("saved conversation {session} is missing its ownership checkpoint"))?;
-        store.as_ref().context("conversation store unavailable")?.begin_raft_projection(&session, 0)?;
+        if !witness {
+            store.as_ref().context("conversation store unavailable")?.begin_raft_projection(&session, 0)?;
+        }
         let mut machine = Self {
             electorate_origin: Arc::new((0, Conf::from(&initial_conf))),
             local_id,
@@ -1796,7 +1847,7 @@ impl ConvoMachine {
             genesis: None,
             founding_barrier: founding.unwrap_or(FoundingBarrier::Local),
             founding_index: None,
-            projected: Some((0, 0)),
+            projected: if witness { None } else { Some((0, 0)) },
             native_move: None,
             abandoned_move: None,
             owner_run: None,
@@ -1826,6 +1877,7 @@ impl ConvoMachine {
             removed_members: BTreeSet::new(),
             prepared_image: None,
             reopen_fallback: None,
+            witness,
             #[cfg(test)]
             fail_next_persist: Arc::new(AtomicBool::new(false)),
         };
@@ -1898,6 +1950,7 @@ impl ConvoMachine {
             return Err(Fatal("conversation Raft snapshot store replace failed"));
         }
         // `docs/durable.md` I8: snapshot state must be durable before returning.
+        self.witness = false;
         self.projected = Some((at.index, at.term));
         // Rewriting a verified repair also replaces a damaged file at the same hash path.
         let previous = if repair { self.recovery_image.take() } else { None };
@@ -2035,6 +2088,9 @@ impl ConvoMachine {
     /// A legacy checkpoint or a replacement database has no authoritative row baseline. Validate
     /// the complete retained history before replacing any visible rows or advancing its frontier.
     fn recover_projection(&mut self, log: &ConvoStore) -> anyhow::Result<()> {
+        if self.witness {
+            return Ok(());
+        }
         let store = self.store.clone().context("conversation store unavailable")?;
         let target = self.applied;
         let durable = log.view().map_err(|e| anyhow::anyhow!("reading durable conversation hard state: {e}"))?;
@@ -2230,6 +2286,7 @@ impl ConvoMachine {
 
             in_flight_parts: self.in_flight_parts.clone(),
             removed_members: self.removed_members.iter().copied().collect(),
+            witness: self.witness,
         };
         serde_json::to_vec(&saved).map_err(|_| Fatal("conversation Raft checkpoint failed to encode"))
     }
@@ -2669,6 +2726,9 @@ impl StateMachine for ConvoMachine {
     }
 
     fn image(&mut self, into: &mut Vec<u8>) -> Result<(Point, ConfState), Fatal> {
+        if self.witness {
+            return Err(Fatal("witness conversation replica has no user-state snapshot"));
+        }
         if let Some((at, conf, bytes)) = self.prepared_image.take() {
             self.remember_image(&bytes, at)?;
             if into.is_empty() {
@@ -2749,6 +2809,17 @@ impl StateMachine for ConvoMachine {
         let img = serde_json::from_slice(image).map_err(|_| Fatal("conversation Raft snapshot failed to decode"))?;
         self.validate_image(&img, at, false)?;
         self.install_decoded(img, image, at, configuration, false)
+    }
+
+    fn install_configuration(&mut self, at: Point, configuration: &ConfState) -> Result<(), Fatal> {
+        self.witness = true;
+        self.applied = at;
+        self.configuration = configuration.clone();
+        self.electorate_origin = Arc::new((at.index, Conf::from(configuration)));
+        self.in_flight_parts.clear();
+        self.prepared_image = None;
+        self.reopen_fallback = None;
+        self.save_checkpoint()
     }
 
     fn persist(&mut self) -> Result<(), Fatal> {
@@ -2926,14 +2997,14 @@ fn legacy_wal_config(align: Alignment, max_groups: usize) -> anyhow::Result<LogC
     .map_err(|e| anyhow::anyhow!("legacy conversation Raft WAL settings: {e:?}"))
 }
 
-fn open_legacy_wal_shard_existing(dir: &Path, shard: u32, max_groups: usize) -> anyhow::Result<(LegacyConvoLog, LegacyRecovery)> {
+fn open_legacy_wal_shard_existing(dir: &Path, shard: u32, max_groups: usize) -> anyhow::Result<(LegacyConvoLog, LegacyQuarantineRecovery)> {
     let path = shard_path(dir, shard);
     let align = Alignment::new(WAL_BLOCK).map_err(|e| anyhow::anyhow!("WAL block alignment: {e:?}"))?;
     let file = DeviceFile::open(&path, true, CachingRequest::PreferDirect, align)
         .map_err(|e| anyhow::anyhow!("opening legacy {}: {e:?}", path.display()))?;
     let cfg = legacy_wal_config(file.layout_block(), max_groups)?;
     let log_id = shard_log_id(shard);
-    Log::open(file, cfg, log_id)
+    Log::open_quarantining(file, cfg, log_id)
         .map_err(|e| anyhow::anyhow!("opening legacy conversation Raft WAL at {}: {e:?}", path.display()))
 }
 
@@ -3013,11 +3084,20 @@ fn migrate_legacy_hyper_logs(
                 );
                 continue;
             };
-            let (log, recovery) = match open_legacy_wal_shard_existing(dir, *shard, legacy_max_groups) {
+            let (log, qr) = match open_legacy_wal_shard_existing(dir, *shard, legacy_max_groups) {
                 Ok(v) => v,
                 Err(_) if legacy_max_groups != SHARD_GROUPS => open_legacy_wal_shard_existing(dir, *shard, SHARD_GROUPS)?,
                 Err(e) => return Err(e),
             };
+            if qr.transient_reads > 0 || !qr.quarantined.is_empty() {
+                tracing::warn!(
+                    shard,
+                    transient_reads = qr.transient_reads,
+                    quarantined = ?qr.quarantined,
+                    "legacy conversation Raft WAL shard opened with quarantine recovery"
+                );
+            }
+            let recovery = qr.recovery;
 
             let damaged_set: HashSet<u128> = recovery.damaged.iter().copied().collect();
             let mut live_damaged_ops: Vec<super::wal::WalOp> = Vec::new();
@@ -3200,8 +3280,15 @@ pub(crate) fn raft_settings(id: u64, depth: usize) -> anyhow::Result<Settings> {
     let mut settings = crate::sync::group::settings(id, depth)?;
     settings.core.pre_vote = true;
     settings.core.check_quorum = true;
+    settings.core.forbid_even_quorum_shrink = true;
     settings.elections = hyper_raft::Elections::Suspicion;
     settings.disk = hyper_durable::Disk::Apart;
+    Ok(settings)
+}
+
+fn raft_settings_with_witness(id: u64, depth: usize, witness: bool) -> anyhow::Result<Settings> {
+    let mut settings = raft_settings(id, depth)?;
+    settings.core.witness = witness;
     Ok(settings)
 }
 
@@ -4114,6 +4201,7 @@ enum Input {
     SetPeerV2(String, bool),
     SetPeerV3(u64, bool),
     SetPeerExecutor(String, bool),
+    SetPeerWitness(u64, bool),
     PeerUnreachable(String),
     ForgetPeer(String),
     ReportSnapshot {
@@ -4232,16 +4320,53 @@ struct ObservedBefore {
     learners_len: usize,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ChangeKind {
-    AddLearner,
-    PromoteVoter,
-    RemoveNode,
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum PendingConf {
+    AddLearners(Vec<u64>),
+    PromoteVoters(Vec<u64>),
+    RemoveNodes(Vec<u64>),
+    /// Atomic `N -> N` (e.g. `3 -> 3`) voter swap: demote `demote` to learner AND promote
+    /// `promote` to voter in one joint configuration change.
+    SwapVoter { demote: u64, promote: u64 },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct InFlightChange {
+    kind: PendingConf,
+    started_at: Instant,
+}
+
+impl InFlightChange {
+    fn is_done(&self, conf: &ConfState) -> bool {
+        if !conf.voters_outgoing.is_empty() {
+            return false;
+        }
+        match &self.kind {
+            PendingConf::AddLearners(ids) => {
+                ids.iter().all(|id| conf.learners.contains(id) || conf.learners_next.contains(id) || conf.voters.contains(id))
+            }
+            PendingConf::PromoteVoters(ids) => ids.iter().all(|id| conf.voters.contains(id)),
+            PendingConf::RemoveNodes(ids) => {
+                ids.iter().all(|id| !conf.learners.contains(id) && !conf.learners_next.contains(id) && !conf.voters.contains(id))
+            }
+            PendingConf::SwapVoter { demote, promote } => {
+                !conf.voters.contains(demote) && conf.voters.contains(promote)
+            }
+        }
+    }
+
+    fn counts_as_joined(&self) -> bool {
+        !matches!(self.kind, PendingConf::RemoveNodes(_))
+    }
 }
 
 struct SessionGroup {
     handle: ArenaHandle,
     membership: super::liveness::Membership,
+    /// Partition-safe eviction limiter + no-even-cliff configuration guard.
+    quorum_guard: QuorumGuard,
+    /// Earliest monotonic `liveness.now_ns()` when eviction budget next allows a voter eviction.
+    eviction_retry_ns: Option<u64>,
     // Process failure and storage handover are deliberately independent.
     indexed_membership: u64,
     local_disk_slow: bool,
@@ -4277,8 +4402,8 @@ struct SessionGroup {
     /// Peers removed from this group via `ConfChangeType::RemoveNode` so `TerminalGroup` keeps
     /// recognizing them for anti-resurrection `KRT1` replies after retirement.
     removed_members: BTreeSet<u64>,
-    /// In-flight membership change: `(member_id, kind, started_at)`.
-    changing: Option<(u64, ChangeKind, Instant)>,
+    /// In-flight membership change (supports multi-member batches and atomic voter swaps).
+    changing: Option<InFlightChange>,
     /// Queued proposals awaiting leader election, WAL window, or stall recovery (oversized rows
     /// are lazily chunked per Raft term and reset cleanly on term change or `reopen_fenced`).
     pending_proposals: VecDeque<PendingProposal>,
@@ -4810,6 +4935,10 @@ struct ShardOwner {
     // capability withdrawal can demote a voter in the committed configuration.
     executors: BTreeMap<u64, bool>,
     local_exec: bool,
+    /// Explicit opt-in stateless witness mode for this node (`false` on non-executing servers!).
+    witness: bool,
+    /// External peer-role metadata for non-electable stateless witness voters.
+    witness_peers: BTreeSet<u64>,
     /// Peers currently reported unreachable so closed-session retirement never wedges on dead nodes.
     unreachable_peers: BTreeSet<u64>,
     /// Peers definitively removed from fleet enrollment (`Manager::forget_member`): `reconcile_learners`
@@ -4825,7 +4954,8 @@ struct ShardOwner {
     recovering: HashMap<String, RecoveryWork>,
     repair_requests: HashMap<String, (u64, u64, Instant)>,
     terminal_pending: BTreeSet<String>,
-    terminal_retry: BTreeMap<String, (u32, Instant)>,
+    /// Stateful decorrelated-jitter retry schedule `(prev_delay, next_try)` for terminal restores.
+    terminal_retry: BTreeMap<String, (Duration, Instant)>,
     arenas: ShardArenas,
     groups: HashMap<String, SessionGroup>,
     /// Sessions whose `GroupStatus` changed since the last `publish_shared` (O(dirty) lock hold).
@@ -4874,6 +5004,7 @@ impl ShardOwner {
         me: String,
         my_id: u64,
         local_exec: bool,
+        witness: bool,
         store: Option<Store>,
         out_tx: crate::memory::queue::Sender<Outgoing>,
         failover_tx: crate::memory::queue::Sender<FailoverEvent>,
@@ -4917,8 +5048,10 @@ impl ShardOwner {
             announced: BTreeSet::new(),
             v2_peers: BTreeSet::from([my_id]),
             v3_peers: BTreeSet::from([my_id]),
-            executors: BTreeMap::from([(my_id, local_exec)]),
-            local_exec,
+            executors: BTreeMap::from([(my_id, local_exec && !witness)]),
+            local_exec: local_exec && !witness,
+            witness,
+            witness_peers: BTreeSet::new(),
             unreachable_peers: BTreeSet::new(),
             forgotten_peers: BTreeSet::new(),
             reopen_attempts: HashMap::new(),
@@ -4994,14 +5127,37 @@ impl ShardOwner {
                 .all(|id| *id == self.my_id || self.v3_peers.contains(id))
     }
 
+    fn sync_peer_witnesses(replica: &mut SessionReplica, witness_peers: &BTreeSet<u64>) {
+        if witness_peers.is_empty() {
+            return;
+        }
+        let conf = replica.configuration().clone();
+        for &peer in witness_peers {
+            if conf.voters.contains(&peer) || conf.voters_outgoing.contains(&peer) {
+                let _ = replica.set_peer_witness(peer, true);
+            }
+        }
+    }
+
     fn reopen_persisted(&mut self, session: &str, slot: SessionSlot) -> anyhow::Result<()> {
         let state_file = self.state_path(slot.gid);
         let mut group_store = self.wal_pool.claim_existing(session, slot)?;
+        let witness_peers = self.witness_peers.clone();
         let opened = (|| -> anyhow::Result<(SessionReplica, bool, bool, u64)> {
             let depth = group_store.depth();
-            let mut machine = ConvoMachine::open(session.to_owned(), slot.gid, self.wal_pool.meta(), self.names.clone(), self.my_id, None, self.store.clone(), state_file)?;
+            let mut machine = ConvoMachine::open_with_witness(
+                session.to_owned(),
+                slot.gid,
+                self.wal_pool.meta(),
+                self.names.clone(),
+                self.my_id,
+                None,
+                self.store.clone(),
+                state_file,
+                self.witness,
+            )?;
             let journal = machine.state_file.with_extension("peer-repair");
-            let repair = if journal.try_exists()? {
+            let repair = if !machine.witness && journal.try_exists()? {
                 let repair = Message::decode(&std::fs::read(&journal)?).map_err(|e| anyhow::anyhow!("invalid session repair journal: {e:?}"))?;
                 machine.repair_from(&mut group_store, &repair, self.my_id, &journal, false)?;
                 Some(repair)
@@ -5017,8 +5173,10 @@ impl ShardOwner {
                     v2_suffix && v3_suffix
                 }).map_err(|e| anyhow::anyhow!("reading unapplied WAL suffix: {e:?}"))?;
             }
-            let mut replica = Replica::open(&raft_settings(self.my_id, depth)?, group_store, machine, Bytes::new(u64::try_from(crate::memory::room::share()).unwrap_or(u64::MAX)))
+            let replica_witness = machine.witness || self.witness;
+            let mut replica = Replica::open(&raft_settings_with_witness(self.my_id, depth, replica_witness)?, group_store, machine, Bytes::new(u64::try_from(crate::memory::room::share()).unwrap_or(u64::MAX)))
                 .map_err(|e| anyhow::anyhow!("reopening Raft group for {session}: {e:?}"))?;
+            Self::sync_peer_witnesses(&mut replica, &witness_peers);
             if let Some(mut snapshot) = repair {
                 // The journal restored the WAL. The reopened follower still needs the
                 // authenticated leader frame to recognize it and acknowledge that WAL.
@@ -5058,6 +5216,8 @@ impl ShardOwner {
             SessionGroup {
                 handle,
                 membership: super::liveness::Membership::new(self.liveness.clone(), slot.gid, None, self.local_exec),
+                quorum_guard: super::liveness::default_quorum_guard(),
+                eviction_retry_ns: None,
                 indexed_membership: 0,
                 local_disk_slow: false,
                 handed_over,
@@ -5192,6 +5352,67 @@ impl ShardOwner {
         }
     }
 
+    /// Compacts a stateless witness replica directly via [`Replica::compact`] (calling
+    /// [`ConvoMachine::install_configuration`] and advancing the WAL start without building a
+    /// SQLite snapshot on `SHARE_FS`).
+    fn compact_witness_group(&mut self, session: &str, keep: u64) {
+        let now = self.now_ns();
+        let mut fenced = false;
+        let mut compacted_ok = false;
+        let mut compact_res: anyhow::Result<()> = Ok(());
+        if let Some(sg) = self.groups.get_mut(session) {
+            let handle = sg.handle;
+            let waker = self.arenas.waker(handle).cloned();
+            if let Some(replica) = self.arenas.get_mut(handle) {
+                let outcome = match waker.as_ref() {
+                    Some(w) => replica.compact(keep, now, w),
+                    None => Err(ReplicaError::Marked),
+                };
+                match outcome {
+                    Ok(true) => {
+                        sg.compacting = true;
+                        sg.snapshot_failures = 0;
+                        sg.snapshot_held = None;
+                        compacted_ok = true;
+                        self.scheduled.insert(session.to_owned());
+                    }
+                    Ok(false) => {
+                        sg.snapshot_failures = 0;
+                        sg.snapshot_held = None;
+                    }
+                    Err(ReplicaError::Fenced(cause)) => {
+                        tracing::error!(%session, %cause, "witness conversation Raft replica fenced during compact");
+                        fenced = true;
+                        compact_res = Err(anyhow::anyhow!("witness fenced during compact: {cause}"));
+                    }
+                    Err(e) => {
+                        sg.snapshot_failures = sg.snapshot_failures.saturating_add(1);
+                        sg.snapshot_held = Some((replica.applied().index, replica.compactable_bytes()));
+                        tracing::warn!(%session, error = %e, failures = sg.snapshot_failures, "witness conversation Raft compact deferred");
+                        compact_res = Err(anyhow::anyhow!("witness compact deferred: {e}"));
+                    }
+                }
+            }
+            #[cfg(test)]
+            for tx in sg.compact_waiters.drain(..) {
+                let res = match &compact_res {
+                    Ok(()) => Ok(()),
+                    Err(e) => Err(anyhow::anyhow!("{e:#}")),
+                };
+                let _ = tx.send(res);
+            }
+            let _ = compact_res;
+        }
+        if compacted_ok
+            && let Some(slot) = self.wal_pool.slot_of(session)
+        {
+            self.broadcast_resume_wal_shard(slot.shard);
+        }
+        if fenced {
+            self.reopen_fenced(session);
+        }
+    }
+
     /// Submit a snapshot build for `session` onto the shared `SHARE_FS` blocking pool so shard
     /// worker threads never block on SQLite reads or encoding while other sessions heartbeat/commit,
     /// bounded globally by [`SnapshotBudget`].
@@ -5200,6 +5421,10 @@ impl ShardOwner {
         if sg.snapshot_building || sg.more { return; }
         let handle = sg.handle;
         let Some(replica) = self.arenas.get(handle) else { return };
+        if replica.is_witness() {
+            self.compact_witness_group(session, keep);
+            return;
+        }
         // SQLite rows and their encoded image coexist. Use this group's measured encoded state
         // size and process headroom; one oversized group can still progress on its own.
         let charge = usize::try_from(replica.machine().applied_bytes).unwrap_or(usize::MAX).saturating_mul(2);
@@ -5319,7 +5544,7 @@ impl ShardOwner {
     }
 
     fn restore_terminal(&mut self, session: &str) -> anyhow::Result<()> {
-        if self.wal_pool.has_slot(session) { self.terminal_retry.remove(session); return Ok(()); }
+        if self.wal_pool.has_slot(session) || self.witness { self.terminal_retry.remove(session); return Ok(()); }
         let record = self.wal_pool.terminal_get(session).context("missing terminal record")?;
         let saved: SavedConvo = serde_json::from_slice(&self.wal_pool.load_checkpoint_bytes(group_id(session))?)?;
         let anchor = saved.recovery_image.context("terminal session lacks recovery image")?;
@@ -5439,7 +5664,7 @@ impl ShardOwner {
             term: at.term,
             hard: view.hard_state.encode_to_vec(),
             members,
-            can_serve_late: was_leader || conf.voters.contains(&self.my_id),
+            can_serve_late: !replica.is_witness() && (was_leader || conf.voters.contains(&self.my_id)),
             genesis,
             unconfirmed_members,
         };
@@ -5578,7 +5803,16 @@ impl ShardOwner {
             let Some(sg) = self.groups.get_mut(&session) else { continue };
             let handle = sg.handle;
             let Some(replica) = self.arenas.get_mut(handle) else { continue };
-            let Some(close_idx) = replica.machine().closed_at_index else {
+            let close_idx = if let Some(close_idx) = replica.machine().closed_at_index {
+                close_idx
+            } else if replica.is_witness()
+                && let Some((noticed_term, commit)) = sg.retire_noticed
+                && noticed_term >= replica.term()
+                && replica.durable_commit() >= commit
+                && commit > 0
+            {
+                commit
+            } else {
                 // Follower/learner received an authenticated `KRT1` before `MsgHeartbeat` advanced
                 // commit (e.g., dropped commit heartbeat): probe reachable voters so the active
                 // leader beats or a `TerminalGroup` verifies `(index, log_term)` before advancing commit.
@@ -5623,7 +5857,7 @@ impl ShardOwner {
                         if !targets.is_empty() {
                             let shift = sg.retire_probe_attempts.min(6);
                             sg.retire_probe_attempts = sg.retire_probe_attempts.saturating_add(1);
-                            let wait_ns = retry_wait_ns(max_rto, shift);
+                            let wait_ns = retry_wait_ns(max_rto, shift, replica.machine().gid);
                             sg.retire_retry = Some(now_ns.saturating_add(wait_ns));
                             wake_sessions.push(session.clone());
                         } else {
@@ -5662,7 +5896,8 @@ impl ShardOwner {
             }
             // Never remove the WAL while final rows still await SQLite commit: force a checkpoint
             // sync past `close_idx` first and abort retirement if SQLite failed/lost a batch!
-            if replica.machine().durable.index < close_idx
+            if !replica.is_witness()
+                && replica.machine().durable.index < close_idx
                 && let Err(cause) = replica.machine_mut().save_checkpoint()
             {
                 tracing::warn!(%session, %cause, "deferring closed-group retirement because SQLite checkpoint has not synced past close");
@@ -5722,7 +5957,7 @@ impl ShardOwner {
                         if !sg.retire_beat_sent || sg.retire_retry.is_some_and(|at| now_ns >= at) {
                             let _ = replica.beat();
                             sg.retire_beat_sent = true;
-                            let wait_ns = retry_wait_ns(rto, 0);
+                            let wait_ns = retry_wait_ns(rto, 0, replica.machine().gid);
                             sg.retire_retry = Some(now_ns.saturating_add(wait_ns));
                             self.scheduled.insert(session.clone());
                             wake_sessions.push(session.clone());
@@ -5785,7 +6020,7 @@ impl ShardOwner {
                     if !targets.is_empty() {
                         let shift = sg.retire_probe_attempts.min(6);
                         sg.retire_probe_attempts = sg.retire_probe_attempts.saturating_add(1);
-                        let wait_ns = retry_wait_ns(max_rto, shift);
+                        let wait_ns = retry_wait_ns(max_rto, shift, replica.machine().gid);
                         sg.retire_retry = Some(now_ns.saturating_add(wait_ns));
                         wake_sessions.push(session.clone());
                     } else {
@@ -5795,7 +6030,7 @@ impl ShardOwner {
                 false
             };
             if ready_to_retire {
-                if replica.machine().recovery_image.as_ref().is_some_and(|image| image.index == replica.applied().index) {
+                if replica.is_witness() || replica.machine().recovery_image.as_ref().is_some_and(|image| image.index == replica.applied().index) {
                     to_retire.push(session);
                 } else {
                     if sg.snapshot_free(replica) {
@@ -5841,9 +6076,10 @@ impl ShardOwner {
             self.on_deadline();
             let driving = Instant::now();
             if let Some(session) = self.terminal_pending.pop_first() && let Err(e) = self.restore_terminal(&session) {
-                let attempt = self.terminal_retry.get(&session).map_or(1, |(n, _)| n.saturating_add(1));
-                self.terminal_retry.insert(session.clone(), (attempt, Instant::now() + crate::events::backoff(i64::from(attempt))));
-                tracing::warn!(%session, %e, "restoring terminal conversation for new member failed");
+                let prev = self.terminal_retry.get(&session).map_or(TERMINAL_RETRY_BASE, |(delay, _)| *delay);
+                let delay = hyper_timing::backoff::decorrelated_jitter(TERMINAL_RETRY_BASE, prev, TERMINAL_RETRY_CAP, rand::random());
+                self.terminal_retry.insert(session.clone(), (delay, Instant::now() + delay));
+                tracing::warn!(%session, %e, retry_in = ?delay, "restoring terminal conversation for new member failed");
             }
             self.drive_all();
             self.retire_closed_groups();
@@ -5962,7 +6198,7 @@ impl ShardOwner {
                 }
                 let conf = replica.configuration();
                 let multi_node = conf.voters.len() > 1 || !conf.learners.is_empty();
-                let blocked = unconfirmable(sg, replica, self.my_id, &self.peers, &self.executors, &self.unreachable_peers).is_some();
+                let blocked = unconfirmable(sg, replica, self.my_id, &self.peers, &self.executors, &self.witness_peers, &self.unreachable_peers).is_some();
                 let stalled_idle = replica.is_stalled() && !sg.compacting && !sg.snapshot_building;
                 if !sg.pending_proposals.is_empty() && (!multi_node || !out_closed) && !blocked && !stalled_idle {
                     has_progressable_work = true;
@@ -6190,6 +6426,9 @@ impl ShardOwner {
             }
             incoming_epoch = Some(incoming_epoch.map_or(ce.epoch, |epoch: u64| epoch.max(ce.epoch)));
         }
+        if self.witness {
+            return true;
+        }
         let Some(store) = &self.store else { return false; };
         // Bugbash #15: NEVER spawn a Raft group for an already-closed session on incoming RPCs.
         if store.is_closed(session).unwrap_or(false) {
@@ -6329,6 +6568,7 @@ impl ShardOwner {
                     self.peers.get(&id) == Some(name)
                         && !self.unreachable_peers.contains(&id)
                         && self.executors.get(&id) == Some(&true)
+                        && !self.witness_peers.contains(&id)
                 };
                 anyhow::ensure!(eligible, "transfer target {name} is not an eligible reachable executor");
                 Ok((id, name.clone(), local))
@@ -6340,6 +6580,7 @@ impl ShardOwner {
                 anyhow::ensure!(
                     !self.unreachable_peers.contains(id)
                         && self.executors.get(id) == Some(&true)
+                        && !self.witness_peers.contains(id)
                         && !sg.membership.refuses_lead(*id)
                         && liveness_ok,
                     "target peer {name} ({id}) is not an eligible reachable trusted executor"
@@ -6360,6 +6601,7 @@ impl ShardOwner {
                             && self.peers.contains_key(id)
                             && !self.unreachable_peers.contains(id)
                             && self.executors.get(id) == Some(&true)
+                            && !self.witness_peers.contains(id)
                             && !sg.membership.refuses_lead(*id)
                             && (!has_detector || sg.membership.can_receive_lead(*id))
                     })
@@ -6562,6 +6804,18 @@ impl ShardOwner {
             Input::SetPeerExecutor(peer_name, supported) => {
                 let peer = node_id(&peer_name);
                 if peer != self.my_id && self.executors.insert(peer, supported) != Some(supported) { self.scheduled.extend(self.groups.keys().cloned()); }
+            }
+            Input::SetPeerWitness(peer, supported) => {
+                if peer == self.my_id { return true; }
+                let changed = if supported { self.witness_peers.insert(peer) } else { self.witness_peers.remove(&peer) };
+                if changed {
+                    for (session, sg) in &self.groups {
+                        if let Some(replica) = self.arenas.get_mut(sg.handle) {
+                            let _ = replica.set_peer_witness(peer, supported);
+                            self.scheduled.insert(session.clone());
+                        }
+                    }
+                }
             }
             Input::PeerUnreachable(peer_name) => {
                 let pid = node_id(&peer_name);
@@ -6972,7 +7226,7 @@ impl ShardOwner {
             Input::NextTimer(reply) => {
                 let next = self.groups.values().flat_map(|g| {
                     let replica_deadline = self.arenas.get(g.handle).and_then(Replica::deadline);
-                    [replica_deadline, g.process_round.as_ref().and_then(|r| r.retry), g.retire_retry, g.close_forward_retry]
+                    [replica_deadline, g.process_round.as_ref().and_then(|r| r.retry), g.retire_retry, g.close_forward_retry, g.eviction_retry_ns]
                 }).flatten().min();
                 let _ = reply.send(next);
             }
@@ -6982,7 +7236,7 @@ impl ShardOwner {
                 let now = self.now_ns();
                 for (id, g) in &self.groups {
                     let replica_deadline = self.arenas.get(g.handle).and_then(Replica::deadline);
-                    if [replica_deadline, g.process_round.as_ref().and_then(|r| r.retry), g.retire_retry, g.close_forward_retry].into_iter().flatten().any(|at| at <= now) {
+                    if [replica_deadline, g.process_round.as_ref().and_then(|r| r.retry), g.retire_retry, g.close_forward_retry, g.eviction_retry_ns].into_iter().flatten().any(|at| at <= now) {
                         self.scheduled.insert(id.clone());
                     }
                     if g.retire_retry.is_some_and(|at| at <= now) {
@@ -7120,7 +7374,7 @@ impl ShardOwner {
             }
         } else {
             let journal = state.with_extension("peer-repair");
-            let mut machine = ConvoMachine::open(session.to_owned(), slot.gid, self.wal_pool.meta(), self.names.clone(), self.my_id, None, self.store.clone(), state)?;
+            let mut machine = ConvoMachine::open_with_witness(session.to_owned(), slot.gid, self.wal_pool.meta(), self.names.clone(), self.my_id, None, self.store.clone(), state, self.witness)?;
             machine.repair_from(&mut log, msg, self.my_id, &journal, true)?;
             drop(log);
             self.reopen_attempts.remove(session);
@@ -7569,7 +7823,7 @@ impl ShardOwner {
         } else { None };
         let existing = self.groups.contains_key(session);
         let result = (|| -> anyhow::Result<()> {
-            anyhow::ensure!(self.local_exec, "this node has no session host");
+            anyhow::ensure!(self.local_exec && !self.witness, "this node has no session host");
             let already_founded = self.groups.get(session).is_some_and(|sg| {
                 sg.founding_epoch.is_some() || self.arenas.get(sg.handle).is_some_and(|r| r.machine().founded)
             });
@@ -7609,7 +7863,7 @@ impl ShardOwner {
                 anyhow::ensure!(!self.store.as_ref().context("conversation store unavailable")?.raft_projection_frontier(session)?.is_some_and(|(index, _)| index != 0), "session {session} has prior committed history but no active WAL slot");
                 let conf = ConfState { voters: vec![self.my_id], ..ConfState::default() };
                 let mut connected = self.peers.keys().filter(|id| **id != self.my_id);
-                let eligible = connected.clone().filter(|id| self.executors.get(id) == Some(&true)).count();
+                let eligible = connected.clone().filter(|id| self.executors.get(id) == Some(&true) || self.witness_peers.contains(id)).count();
                 let barrier = if policy.auto_failover && eligible.saturating_add(1) >= policy.voters() {
                     FoundingBarrier::VotingFleet
                 } else if connected.next().is_some() { FoundingBarrier::RemoteCopy } else { FoundingBarrier::Local };
@@ -7674,10 +7928,12 @@ impl ShardOwner {
                 false,
                 self.store.clone(),
                 state_file,
+                self.witness,
             )?;
             let initial_checkpoint = machine.encode_checkpoint().map_err(|e| anyhow::anyhow!("{e}"))?;
-            let mut replica = Replica::open(&raft_settings(self.my_id, depth)?, group_store, machine, Bytes::new(u64::try_from(crate::memory::room::share()).unwrap_or(u64::MAX)))
+            let mut replica = Replica::open(&raft_settings_with_witness(self.my_id, depth, self.witness)?, group_store, machine, Bytes::new(u64::try_from(crate::memory::room::share()).unwrap_or(u64::MAX)))
                 .map_err(|e| anyhow::anyhow!("opening WAL Raft group for {session}: {e:?}"))?;
+            Self::sync_peer_witnesses(&mut replica, &self.witness_peers);
             let compacted = replica.log().bounds().map_or(0, |(base, _)| base.index);
             let wanted_learners = if founding.is_some() {
                 anyhow::ensure!(self.local_exec && replica.configuration().voters.as_slice() == [self.my_id], "selected founder must be its group's executable sole voter");
@@ -7754,6 +8010,8 @@ impl ShardOwner {
                 wanted_learners,
                 removed_members: restored_removed,
                 changing: None,
+                quorum_guard: super::liveness::default_quorum_guard(),
+                eviction_retry_ns: None,
                 pending_proposals: VecDeque::new(),
                 credits: HashMap::new(),
                 commit_waiters: HashMap::new(),
@@ -7834,7 +8092,8 @@ impl ShardOwner {
             .chain(sg.process_round.as_ref().filter(|_| !sg.snapshot_pinning && replica.fenced().is_none()).and_then(|r| r.retry).and_then(|t| now.checked_add(Duration::from_nanos(t.saturating_sub(clock)))))
             .chain(sg.retire_retry.filter(|_| replica.fenced().is_none()).and_then(|t| now.checked_add(Duration::from_nanos(t.saturating_sub(clock)))))
             .chain(sg.close_forward_retry.filter(|_| replica.fenced().is_none()).and_then(|t| now.checked_add(Duration::from_nanos(t.saturating_sub(clock)))))
-            .chain(sg.changing.and_then(|(_, _, at)| at.checked_add(sg.membership.election()?)).filter(|t| *t > now)).min();
+            .chain(sg.eviction_retry_ns.filter(|_| replica.fenced().is_none()).and_then(|t| now.checked_add(Duration::from_nanos(t.saturating_sub(clock)))))
+            .chain(sg.changing.as_ref().and_then(|c| c.started_at.checked_add(sg.membership.election()?)).filter(|t| *t > now)).min();
         if due == sg.deadline { return; }
         if let Some(old) = sg.deadline.take() { self.deadlines.remove(&(old, session.to_owned())); }
         if let Some(at) = due { self.deadlines.insert((at, session.to_owned())); sg.deadline = Some(at); }
@@ -7855,12 +8114,15 @@ impl ShardOwner {
             }
         }
         if sg.indexed_membership != sg.membership.revision {
+            Self::sync_peer_witnesses(replica, &self.witness_peers);
             sg.indexed_membership = sg.membership.revision;
             self.by_peer.retain(|peer, ids| {
                 if !sg.membership.peers.iter().any(|p| p.1 == *peer) { ids.remove(session); }
                 !ids.is_empty()
             });
             for &(_, id) in &sg.membership.peers { self.by_peer.entry(id).or_default().insert(session.to_owned()); }
+        } else if force {
+            Self::sync_peer_witnesses(replica, &self.witness_peers);
         }
         Ok(())
     }
@@ -7947,6 +8209,17 @@ impl ShardOwner {
                 // The first measurement can release an unarmed election or retry.
                 // Recalibration leaves ordinary idle groups parked.
                 let next = sg.membership.election();
+                if let Some(span) = next {
+                    sg.quorum_guard
+                        .limiter_mut()
+                        .set_window(span.saturating_mul(super::liveness::EVICTION_WINDOW_MULTIPLIER));
+                }
+                if sg.membership.has_pending_health() {
+                    let changes = sg.membership.poll_group_health(replica);
+                    if !changes.is_empty() {
+                        self.dirty_sessions.insert(id.clone());
+                    }
+                }
                 if (previous != next && (previous.is_none() || next.is_none() || sg.changing.is_some()))
                     || (sg.needs_terminal_campaign && next.is_some())
                 {
@@ -8392,7 +8665,7 @@ impl ShardOwner {
             if replica.is_leader() {
                 sg.was_leader = true;
                 if sg.local_disk_slow {
-                    mutated |= sg.membership.yield_stalled_log(replica, |peer| self.executors.get(&peer) == Some(&true)).unwrap_or(false);
+                    mutated |= sg.membership.yield_stalled_log(replica, |peer| self.executors.get(&peer) == Some(&true) && !self.witness_peers.contains(&peer)).unwrap_or(false);
                 }
                 if !sg.local_disk_slow
                     && sg.pending_claim.is_none()
@@ -8588,7 +8861,7 @@ impl ShardOwner {
                         if sent {
                             let shift = sg.close_forward_attempts.min(6);
                             sg.close_forward_attempts = sg.close_forward_attempts.saturating_add(1);
-                            let wait_ns = retry_wait_ns(max_rto, shift);
+                            let wait_ns = retry_wait_ns(max_rto, shift, replica.machine().gid);
                             sg.close_forward_retry = Some(now_ns.saturating_add(wait_ns));
                         } else {
                             sg.close_forward_retry = None;
@@ -8762,7 +9035,7 @@ impl ShardOwner {
                     continue;
                 }
                 let failover = replica.machine().policy.unwrap_or_default().auto_failover && sg.genesis_quorum(replica, self.my_id);
-                let (proposed_change, learner_joined) = reconcile_learners(sg, replica, &self.unreachable_peers, &self.forgotten_peers, &self.v2_peers, &self.v3_peers, &self.executors, failover);
+                let (proposed_change, learner_joined) = reconcile_learners(sg, replica, &self.peers, &self.unreachable_peers, &self.forgotten_peers, &self.v2_peers, &self.v3_peers, &self.executors, &self.witness_peers, failover);
                 if proposed_change {
                     mutated = true;
                 }
@@ -8786,6 +9059,7 @@ impl ShardOwner {
                         .any(|m| *m != self.my_id && !self.unreachable_peers.contains(m) && !self.v3_peers.contains(m))
                 };
                 if needs_v3
+                    && !replica.is_witness()
                     && !sg.compacting
                     && !sg.snapshot_building
                     && sg.snapshot_free(replica)
@@ -8891,6 +9165,7 @@ impl ShardOwner {
                 if let Some(target_id) = transferring
                     && !self.unreachable_peers.contains(&target_id)
                     && self.executors.get(&target_id) == Some(&true)
+                    && !self.witness_peers.contains(&target_id)
                     && (!sg.membership.has_detector() || sg.membership.can_receive_lead(target_id))
                     && replica.caught_up(target_id)
                 {
@@ -8902,7 +9177,7 @@ impl ShardOwner {
                         && replica.configuration().learners.contains(&target_id)
                         && replica.change(Vec::new(), &conf_change(target_id, ConfChangeType::AddNode)).is_ok()
                     {
-                        sg.changing = Some((target_id, ChangeKind::PromoteVoter, Instant::now()));
+                        sg.changing = Some(InFlightChange { kind: PendingConf::PromoteVoters(vec![target_id]), started_at: Instant::now() });
                         mutated = true;
                     }
                 }
@@ -9000,9 +9275,21 @@ impl ShardOwner {
                     }
                 }
             }
-            // Schedule off-thread snapshot + compaction when WAL retention reaches `sync::disk::due`
-            // AND compacting with `keep` will genuinely advance `sg.compacted`.
-            if !sg.compacting
+            // Schedule compaction when WAL retention reaches cadence AND compacting will advance
+            // `sg.compacted`. Stateless witnesses cannot rely on `compaction_due` (which returns
+            // `false` on witnesses): trigger directly on stall, compactable bytes, or applied span.
+            if replica.is_witness() {
+                if !sg.compacting
+                    && !sg.snapshot_building
+                    && sg.snapshot_free(replica)
+                    && replica.applied().index > sg.compacted
+                    && (replica.is_stalled()
+                        || replica.compactable_bytes() >= WITNESS_COMPACT_BYTES
+                        || replica.applied().index.saturating_sub(sg.compacted) >= CADENCE_ENTRIES / 2)
+                {
+                    snapshot_requests.push((session.clone(), 0));
+                }
+            } else if !sg.compacting
                 && !sg.snapshot_building
                 && sg.snapshot_free(replica)
                 && replica.machine().in_flight_parts.is_empty()
@@ -9016,7 +9303,14 @@ impl ShardOwner {
                     snapshot_requests.push((session.clone(), keep));
                 }
             }
+            if let Some(span) = sg.membership.election() {
+                sg.quorum_guard
+                    .limiter_mut()
+                    .set_window(span.saturating_mul(super::liveness::EVICTION_WINDOW_MULTIPLIER));
+            }
             let lid = replica.leader();
+            let flapping_changed = sg.membership.observe_flapping(replica.term(), lid);
+            let health_changes = sg.membership.poll_group_health(replica);
             if self.transfers.get(session).is_some_and(|(t, _)| lid == *t || !replica.is_leader()) {
                 finished_transfers.push(session.clone());
             }
@@ -9029,13 +9323,21 @@ impl ShardOwner {
                 });
             }
             // Mark session dirty for incremental `publish_shared()` only if observable status changed.
-            let conf = replica.configuration();
+            let (voters_len, learners_len) = {
+                let conf = replica.configuration();
+                (conf.voters.len(), conf.learners.len())
+            };
+            if voters_len != before.voters_len {
+                Self::sync_peer_witnesses(replica, &self.witness_peers);
+            }
             if replica.applied().index != before.applied
                 || replica.term() != before.term
                 || lid != before.leader
                 || replica.machine().epoch != before.epoch
-                || conf.voters.len() != before.voters_len
-                || conf.learners.len() != before.learners_len
+                || voters_len != before.voters_len
+                || learners_len != before.learners_len
+                || flapping_changed.is_some()
+                || !health_changes.is_empty()
             {
                 self.dirty_sessions.insert(session.clone());
             }
@@ -9108,7 +9410,7 @@ impl ShardOwner {
             let published = machine.published();
             // Applies arrive in log-index order. A delayed cross-machine receipt retains its
             // original admission credit; a partition cannot build an uncharged waiter list.
-            let blocked = unconfirmable(sg, replica, self.my_id, &self.peers, &self.executors, &self.unreachable_peers);
+            let blocked = unconfirmable(sg, replica, self.my_id, &self.peers, &self.executors, &self.witness_peers, &self.unreachable_peers);
             while let Some(&(tag, index, charge)) = sg.applied_waiters.front() {
                 let current = replica.is_leader() && tag.term == replica.term();
                 let success = published && current && index <= replicated;
@@ -9301,6 +9603,9 @@ impl ShardOwner {
                             applied: last.map_or(0, |s| s.applied),
                             voters: Vec::new(),
                             learners: Vec::new(),
+                            witness: self.witness,
+                            flapping: false,
+                            wedged_peers: Vec::new(),
                         }
                     })
                 });
@@ -9308,7 +9613,7 @@ impl ShardOwner {
                 let new_lead = st.is_leader;
                 let old = sh.statuses.get(&session);
                 if st.founded && !old.is_some_and(|s| s.founded) && let Some(holds) = sh.start_holds.upgrade() { holds.founded(&session); }
-                if old.is_none_or(|old| old.recovering != st.recovering || old.founded != st.founded || old.closed != st.closed || old.name_conflict != st.name_conflict || old.execution_held != st.execution_held || old.native_move_digest != st.native_move_digest || old.native_move_ready != st.native_move_ready || old.abandoned_move != st.abandoned_move || old.owner != st.owner || old.committed_owner != st.committed_owner || old.is_leader != st.is_leader || old.term != st.term || old.epoch != st.epoch || old.leader_id != st.leader_id || old.leader_name != st.leader_name) {
+                if old.is_none_or(|old| old.recovering != st.recovering || old.founded != st.founded || old.closed != st.closed || old.name_conflict != st.name_conflict || old.execution_held != st.execution_held || old.native_move_digest != st.native_move_digest || old.native_move_ready != st.native_move_ready || old.abandoned_move != st.abandoned_move || old.owner != st.owner || old.committed_owner != st.committed_owner || old.is_leader != st.is_leader || old.term != st.term || old.epoch != st.epoch || old.leader_id != st.leader_id || old.leader_name != st.leader_name || old.witness != st.witness || old.flapping != st.flapping || old.wedged_peers != st.wedged_peers) {
                     custody_changed = true;
                     sh.note_custody(&session);
                 }
@@ -9478,7 +9783,7 @@ impl Manager {
     /// Open (or create) a WAL-backed conversation Raft manager with an explicit replication and
     /// failover [`Policy`].
     pub fn open_with_policy(me: impl Into<String>, dir: &Path, store: Option<Store>, policy: Policy) -> anyhow::Result<Arc<Self>> {
-        Self::open_with_options(me, dir, store, SHARD_GROUPS, policy, true, !cfg!(test), Self::default_worker_shards(), super::wal::WalConfig::default())
+        Self::open_with_options(me, dir, store, SHARD_GROUPS, policy, true, false, !cfg!(test), Self::default_worker_shards(), super::wal::WalConfig::default())
     }
 
     pub fn open_for_host(me: impl Into<String>, dir: &Path, store: Option<Store>, policy: Policy, executable: bool) -> anyhow::Result<Arc<Self>> {
@@ -9494,17 +9799,44 @@ impl Manager {
         executable: bool,
         wal_config: super::wal::WalConfig,
     ) -> anyhow::Result<Arc<Self>> {
-        Self::open_with_options(me, dir, store, SHARD_GROUPS, policy, executable, true, Self::default_worker_shards(), wal_config)
+        Self::open_with_options(me, dir, store, SHARD_GROUPS, policy, executable, false, true, Self::default_worker_shards(), wal_config)
+    }
+
+    /// Open (or create) an explicit opt-in stateless conversation Raft witness node.
+    ///
+    /// A witness persists full Raft WAL entries and votes in quorums, never campaigns or leads,
+    /// never opens or projects into a local conversation SQLite store (`store: None`), and
+    /// compacts its WAL via [`hyper_durable::StateMachine::install_configuration`].
+    ///
+    /// Note: non-executing server voters (`open_for_host(..., executable: false)`) stay
+    /// non-witness so they continue serving local UI reads and `KGW2` attestations.
+    pub fn open_witness(me: impl Into<String>, dir: &Path, policy: Policy) -> anyhow::Result<Arc<Self>> {
+        Self::open_witness_with_wal(me, dir, policy, super::wal::WalConfig::default())
+    }
+
+    /// Open (or create) an explicit opt-in stateless conversation Raft witness with custom WAL config.
+    pub fn open_witness_with_wal(
+        me: impl Into<String>,
+        dir: &Path,
+        policy: Policy,
+        wal_config: super::wal::WalConfig,
+    ) -> anyhow::Result<Arc<Self>> {
+        Self::open_with_options(me, dir, None, SHARD_GROUPS, policy, false, true, true, Self::default_worker_shards(), wal_config)
+    }
+
+    #[cfg(test)]
+    fn open_witness_for_test(me: impl Into<String>, dir: &Path, policy: Policy) -> anyhow::Result<Arc<Self>> {
+        Self::open_with_options(me, dir, None, SHARD_GROUPS, policy, false, true, false, Self::default_worker_shards(), super::wal::WalConfig::default())
     }
 
     #[cfg(test)]
     fn open_with_wal_config(me: impl Into<String>, dir: &Path, store: Option<Store>, wal_config: super::wal::WalConfig) -> anyhow::Result<Arc<Self>> {
-        Self::open_with_options(me, dir, store, SHARD_GROUPS, Policy::default(), true, false, Self::default_worker_shards(), wal_config)
+        Self::open_with_options(me, dir, store, SHARD_GROUPS, Policy::default(), true, false, false, Self::default_worker_shards(), wal_config)
     }
 
     #[cfg(test)]
     fn open_with_worker_shards(me: impl Into<String>, dir: &Path, store: Option<Store>, worker_shards: usize) -> anyhow::Result<Arc<Self>> {
-        Self::open_with_options(me, dir, store, SHARD_GROUPS, Policy::default(), true, false, worker_shards.max(1), super::wal::WalConfig::default())
+        Self::open_with_options(me, dir, store, SHARD_GROUPS, Policy::default(), true, false, false, worker_shards.max(1), super::wal::WalConfig::default())
     }
 
     /// Runtime statistics snapshot for the underlying segmented conversation WAL.
@@ -9520,11 +9852,13 @@ impl Manager {
         legacy_shard_groups: usize,
         policy: Policy,
         executable: bool,
+        witness: bool,
         require_names: bool,
         num_shards: usize,
         wal_config: super::wal::WalConfig,
     ) -> anyhow::Result<Arc<Self>> {
-        anyhow::ensure!(store.is_some(), "conversation Raft requires an open conversation store");
+        anyhow::ensure!(witness || store.is_some(), "conversation Raft requires an open conversation store");
+        let executable = executable && !witness;
         let me = me.into();
         let my_id = node_id(&me);
         let dir = dir.to_path_buf();
@@ -9625,6 +9959,7 @@ impl Manager {
                         me_t,
                         my_id,
                         executable,
+                        witness,
                         store_t,
                         out_t,
                         fail_t,
@@ -9725,6 +10060,17 @@ impl Manager {
 
     pub fn set_peer_executor(&self, peer_name: &str, supported: bool) {
         self.broadcast(|| Input::SetPeerExecutor(peer_name.to_owned(), supported));
+    }
+
+    /// Record whether peer `peer_name` is an opted-in stateless Raft witness so leaders never
+    /// transfer leadership to it and re-apply `Replica::set_peer_witness` across open/reconfig.
+    pub fn set_peer_witness(&self, peer_name: &str, witness: bool) {
+        if !peer_name.is_empty() {
+            let id = node_id(peer_name);
+            if id != self.my_id {
+                self.broadcast(|| Input::SetPeerWitness(id, witness));
+            }
+        }
     }
 
     pub fn set_peer_v2(&self, peer_name: &str, supported: bool) {
@@ -10638,7 +10984,7 @@ impl Manager {
 /// the detector's verdicts and the fleet's reports so far; `None` while it still can be. Each
 /// verdict that changes it drives the group again (`ShardOwner::node_evidence`), so no waiter is
 /// timed.
-fn unconfirmable(sg: &SessionGroup, replica: &SessionReplica, me: u64, peers: &BTreeMap<u64, String>, executors: &BTreeMap<u64, bool>, unreachable: &BTreeSet<u64>) -> Option<&'static str> {
+fn unconfirmable(sg: &SessionGroup, replica: &SessionReplica, me: u64, peers: &BTreeMap<u64, String>, executors: &BTreeMap<u64, bool>, witness_peers: &BTreeSet<u64>, unreachable: &BTreeSet<u64>) -> Option<&'static str> {
     if sg.local_disk_slow { return Some("this node's WAL is judged slow"); }
     let able = |p: &u64| *p != me && !unreachable.contains(p) && !sg.membership.lost(*p);
     let conf = replica.configuration();
@@ -10648,14 +10994,14 @@ fn unconfirmable(sg: &SessionGroup, replica: &SessionReplica, me: u64, peers: &B
     }
     let copies = || conf.voters.iter().chain(&conf.learners).chain(&sg.wanted_learners).any(able);
     match machine.founding_barrier {
-        // As `reconcile_learners` promotes: reachable executors, and in a founding group with
-        // enrolled `g.members` even when one member is temporarily partitioned/unreachable, so
-        // long as a majority can answer.
+        // As `reconcile_learners` promotes: reachable executors (and opted-in stateless witnesses),
+        // and in a founding group with enrolled `g.members` even when one member is temporarily
+        // partitioned/unreachable, so long as a majority can answer.
         FoundingBarrier::VotingFleet if machine.founded => {
             let target = machine.policy.unwrap_or_default().voters();
-            let live = peers.keys().chain(&conf.voters).chain(&conf.learners).filter(|p| able(p) && executors.get(*p) == Some(&true)).collect::<BTreeSet<_>>();
+            let live = peers.keys().chain(&conf.voters).chain(&conf.learners).filter(|p| able(p) && (executors.get(*p) == Some(&true) || witness_peers.contains(*p))).collect::<BTreeSet<_>>();
             let enrolled = machine.genesis.as_ref().filter(|g| !g.members.is_empty() && machine.founding_index.is_some())
-                .map_or(0, |g| g.members.iter().filter(|m| **m != me && !live.contains(m) && executors.get(*m) == Some(&true)).count());
+                .map_or(0, |g| g.members.iter().filter(|m| **m != me && !live.contains(m) && (executors.get(*m) == Some(&true) || witness_peers.contains(*m))).count());
             if live.len().saturating_add(enrolled).saturating_add(1) < target || live.len().saturating_add(1) <= target / 2 {
                 return Some("too few executors remain to form its voters");
             }
@@ -10710,46 +11056,166 @@ fn settle_committed_tags(session: &str, sg: &mut SessionGroup, replica: &Session
 fn reconcile_learners(
     sg: &mut SessionGroup,
     replica: &mut SessionReplica,
+    peers: &BTreeMap<u64, String>,
     unreachable_peers: &BTreeSet<u64>,
     forgotten_peers: &BTreeSet<u64>,
     v2_peers: &BTreeSet<u64>,
     v3_peers: &BTreeSet<u64>,
     executors: &BTreeMap<u64, bool>,
+    witness_peers: &BTreeSet<u64>,
     auto_failover: bool,
 ) -> (bool, bool) {
     if !replica.is_leader() {
         return (false, false);
     }
-    let conf = replica.configuration();
+    if let Some(span) = sg.membership.election() {
+        sg.quorum_guard
+            .limiter_mut()
+            .set_window(span.saturating_mul(super::liveness::EVICTION_WINDOW_MULTIPLIER));
+    }
     let mut joined = false;
-    if let Some((member, kind, at)) = sg.changing {
-        let done = match kind {
-            ChangeKind::PromoteVoter => conf.voters.contains(&member),
-            ChangeKind::AddLearner => conf.learners.contains(&member) || conf.learners_next.contains(&member),
-            ChangeKind::RemoveNode => {
-                !conf.learners.contains(&member) && !conf.learners_next.contains(&member) && !conf.voters.contains(&member)
-            }
-        };
-        if !done && sg.membership.election().is_none_or(|span| at.elapsed() < span) {
+    if let Some(change) = &sg.changing {
+        let done = change.is_done(replica.configuration());
+        if !done && sg.membership.election().is_none_or(|span| change.started_at.elapsed() < span) {
             return (false, false);
         }
-        joined = done && kind != ChangeKind::RemoveNode;
+        joined = done && change.counts_as_joined();
         sg.changing = None;
     }
-    // Demote any voter whose executor capability was explicitly withdrawn (including forgotten voters
-    // in multi-voter groups, which are then removed as learners on the next reconciliation round).
-    if conf.voters_outgoing.is_empty() && conf.voters.len() > 1 && let Some(member) = conf.voters.iter().copied().find(|m| executors.get(m) == Some(&false)) {
-        let mut changes = vec![ConfChangeSingle { change_type: ConfChangeType::AddLearnerNode, node_id: member }];
-        if let Some(replacement) = conf.learners.iter().copied().find(|m| executors.get(m) == Some(&true) && !unreachable_peers.contains(m) && !forgotten_peers.contains(m) && replica.caught_up(*m)) {
-            changes.push(ConfChangeSingle { change_type: ConfChangeType::AddNode, node_id: replacement });
+    // Demote/replace any voter whose executor capability was explicitly withdrawn (excluding
+    // opted-in stateless witness voters) or that was forgotten.
+    // Under `forbid_even_quorum_shrink: true`, NEVER shrink 3 -> 2: either propose ONE atomic
+    // `3 -> 3` swap `[AddLearnerNode(member), AddNode(replacement)]` gated by `QuorumGuard`,
+    // or hold at 3 and FALL THROUGH so F-02 forgotten-learner removal and Phase 1
+    // `wanted_learners` enrollment still run and a 4th replacement can join and catch up!
+    let demote_plan = {
+        let conf = replica.configuration();
+        if conf.voters_outgoing.is_empty() && conf.voters.len() > 1 {
+            conf.voters.iter().copied().find(|m| {
+                *m != replica.id()
+                    && ((executors.get(m) == Some(&false) && !witness_peers.contains(m))
+                        || forgotten_peers.contains(m))
+            }).map(|member| {
+                let fleet: BTreeSet<u64> = peers
+                    .keys()
+                    .copied()
+                    .chain(conf.voters.iter().copied())
+                    .chain(conf.learners.iter().copied())
+                    .chain(sg.wanted_learners.iter().copied())
+                    .collect();
+                let (suspect_voters, suspect_peers) =
+                    sg.membership.suspect_counts(conf.voters.iter().copied(), replica.id(), fleet);
+                let replacement = conf.learners.iter().copied().find(|m| {
+                    (executors.get(m) == Some(&true) || witness_peers.contains(m))
+                        && !unreachable_peers.contains(m)
+                        && !forgotten_peers.contains(m)
+                        && replica.caught_up(*m)
+                });
+                (member, conf.voters.len(), suspect_voters, suspect_peers, replacement)
+            })
+        } else {
+            None
         }
-        let reconfigure = ConfChangeV2 { transition: ConfChangeTransition::Implicit, changes, context: Vec::new() };
-        if replica.change(Vec::new(), &reconfigure).is_ok() {
-            sg.changing = Some((member, ChangeKind::AddLearner, Instant::now()));
-            return (true, joined);
+    };
+    if let Some((member, voter_count, suspect_voters, suspect_peers, replacement)) = demote_plan {
+        let now_ns = sg.membership.shared.now_ns();
+        if let Some(replacement) = replacement {
+            match sg.quorum_guard.check_eviction(now_ns, voter_count, suspect_voters, suspect_peers) {
+                EvictionDecision::Allow => {
+                    let reconfigure = ConfChangeV2 {
+                        transition: ConfChangeTransition::Auto,
+                        changes: vec![
+                            ConfChangeSingle { change_type: ConfChangeType::AddLearnerNode, node_id: member },
+                            ConfChangeSingle { change_type: ConfChangeType::AddNode, node_id: replacement },
+                        ],
+                        context: Vec::new(),
+                    };
+                    if replica.change(Vec::new(), &reconfigure).is_ok() {
+                        let _ = sg.quorum_guard.try_evict(now_ns, voter_count, suspect_voters, suspect_peers);
+                        sg.eviction_retry_ns = None;
+                        sg.changing = Some(InFlightChange {
+                            kind: PendingConf::SwapVoter { demote: member, promote: replacement },
+                            started_at: Instant::now(),
+                        });
+                        return (true, joined);
+                    }
+                }
+                EvictionDecision::FrozenSystemic => {
+                    sg.eviction_retry_ns = None;
+                    tracing::warn!(
+                        member,
+                        replacement,
+                        voters = voter_count,
+                        suspect_voters,
+                        suspect_peers,
+                        "quorum guard froze conversation Raft voter swap due to systemic suspects; holding at {} voters",
+                        voter_count
+                    );
+                }
+                EvictionDecision::FrozenBudget => {
+                    sg.eviction_retry_ns = sg.quorum_guard.limiter().next_budget_ns();
+                    tracing::warn!(
+                        member,
+                        replacement,
+                        voters = voter_count,
+                        next_budget_ns = ?sg.eviction_retry_ns,
+                        "quorum guard froze conversation Raft voter swap due to eviction rate budget; holding at {} voters",
+                        voter_count
+                    );
+                }
+            }
+        } else if sg.quorum_guard.check_shrink(voter_count, voter_count.saturating_sub(1), false)
+            == ShrinkDecision::Allow
+        {
+            match sg.quorum_guard.check_eviction(now_ns, voter_count, suspect_voters, suspect_peers) {
+                EvictionDecision::Allow => {
+                    let reconfigure = ConfChangeV2 {
+                        transition: ConfChangeTransition::Implicit,
+                        changes: vec![ConfChangeSingle { change_type: ConfChangeType::AddLearnerNode, node_id: member }],
+                        context: Vec::new(),
+                    };
+                    if replica.change(Vec::new(), &reconfigure).is_ok() {
+                        let _ = sg.quorum_guard.try_evict(now_ns, voter_count, suspect_voters, suspect_peers);
+                        sg.eviction_retry_ns = None;
+                        sg.changing = Some(InFlightChange {
+                            kind: PendingConf::AddLearners(vec![member]),
+                            started_at: Instant::now(),
+                        });
+                        return (true, joined);
+                    }
+                }
+                EvictionDecision::FrozenSystemic => {
+                    sg.eviction_retry_ns = None;
+                    tracing::warn!(
+                        member,
+                        voters = voter_count,
+                        suspect_voters,
+                        suspect_peers,
+                        "quorum guard froze conversation Raft voter demotion due to systemic suspects"
+                    );
+                }
+                EvictionDecision::FrozenBudget => {
+                    sg.eviction_retry_ns = sg.quorum_guard.limiter().next_budget_ns();
+                    tracing::warn!(
+                        member,
+                        voters = voter_count,
+                        next_budget_ns = ?sg.eviction_retry_ns,
+                        "quorum guard froze conversation Raft voter demotion due to eviction rate budget"
+                    );
+                }
+            }
+        } else {
+            tracing::debug!(
+                member,
+                voters = voter_count,
+                "holding conversation Raft quorum at {} voters until a caught-up replacement learner is ready",
+                voter_count
+            );
         }
-        return (false, joined);
+        // Always fall through when holding/frozen so F-02 forgotten-learner removal and
+        // Phase 1 `wanted_learners` enrollment still run and new replacements can catch up.
     }
+    let conf = replica.configuration();
     // F-02: Remove forgotten peers lingering in `conf.learners` via `ConfChangeType::RemoveNode`
     // instead of leaving dead peers in the configuration forever.
     if conf.voters_outgoing.is_empty() {
@@ -10770,14 +11236,20 @@ fn reconcile_learners(
             };
             if replica.change(Vec::new(), &batch).is_ok() {
                 sg.removed_members.extend(learners_to_remove.iter().copied());
-                sg.changing = Some((first, ChangeKind::RemoveNode, Instant::now()));
+                sg.changing = Some(InFlightChange {
+                    kind: PendingConf::RemoveNodes(learners_to_remove),
+                    started_at: Instant::now(),
+                });
                 return (true, joined);
             }
             if learners_to_remove.len() > 1
                 && replica.change(Vec::new(), &conf_change(first, ConfChangeType::RemoveNode)).is_ok()
             {
                 sg.removed_members.insert(first);
-                sg.changing = Some((first, ChangeKind::RemoveNode, Instant::now()));
+                sg.changing = Some(InFlightChange {
+                    kind: PendingConf::RemoveNodes(vec![first]),
+                    started_at: Instant::now(),
+                });
                 return (true, joined);
             }
             return (false, joined);
@@ -10806,10 +11278,20 @@ fn reconcile_learners(
                     .collect(),
                 context: Vec::new(),
             };
-            if replica.change(Vec::new(), &batch).is_ok()
-                || (learners_to_add.len() > 1 && replica.change(Vec::new(), &conf_change(first, ConfChangeType::AddLearnerNode)).is_ok())
+            if replica.change(Vec::new(), &batch).is_ok() {
+                sg.changing = Some(InFlightChange {
+                    kind: PendingConf::AddLearners(learners_to_add),
+                    started_at: Instant::now(),
+                });
+                return (true, joined);
+            }
+            if learners_to_add.len() > 1
+                && replica.change(Vec::new(), &conf_change(first, ConfChangeType::AddLearnerNode)).is_ok()
             {
-                sg.changing = Some((first, ChangeKind::AddLearner, Instant::now()));
+                sg.changing = Some(InFlightChange {
+                    kind: PendingConf::AddLearners(vec![first]),
+                    started_at: Instant::now(),
+                });
                 return (true, joined);
             }
             return (false, joined);
@@ -10817,32 +11299,64 @@ fn reconcile_learners(
     }
     // Phase 2: promote caught-up reachable learners to voters to establish a fault-tolerant
     // odd quorum (`2f + 1`, `Policy::voters`), so leader failure automatically triggers failover.
+    // Prioritize executable learners ahead of opted-in stateless witness tie-breakers.
     let target = replica.machine().policy.unwrap_or_default().voters();
     if auto_failover && conf.voters_outgoing.is_empty() && conf.voters.len() < target {
         let needed = target - conf.voters.len();
-        let ready = |m: &u64| executors.get(m) == Some(&true) && !unreachable_peers.contains(m) && !forgotten_peers.contains(m) && replica.caught_up(*m);
-        let learners = || conf.learners.iter().copied().filter(|m| ready(m)).take(needed);
+        let exec_ready = |m: &u64| {
+            executors.get(m) == Some(&true)
+                && !witness_peers.contains(m)
+                && !unreachable_peers.contains(m)
+                && !forgotten_peers.contains(m)
+                && replica.caught_up(*m)
+        };
+        let witness_ready = |m: &u64| {
+            witness_peers.contains(m)
+                && !unreachable_peers.contains(m)
+                && !forgotten_peers.contains(m)
+                && replica.caught_up(*m)
+        };
+        let learners: Vec<u64> = conf
+            .learners
+            .iter()
+            .copied()
+            .filter(exec_ready)
+            .chain(conf.learners.iter().copied().filter(witness_ready))
+            .take(needed)
+            .collect();
         let machine = replica.machine();
         // The caller has already checked the founding quorum's durable witnesses.
         // Raft must also be able to commit under the incoming session voter configuration.
         let current = conf.voters.iter().filter(|v| **v == replica.leader() || (!unreachable_peers.contains(v) && !forgotten_peers.contains(v) && replica.caught_up(**v))).count();
-        let enrolled = || machine.genesis.as_ref()
-            .filter(|g| !g.members.is_empty() && machine.founding_index.is_some() && current + learners().count() > target / 2)
-            .into_iter().flat_map(|g| g.members.iter().copied())
-            .filter(|v| {
-                !conf.voters.contains(v)
-                    && !learners().any(|c| c == *v)
-                    && !forgotten_peers.contains(v)
-                    && executors.get(v) == Some(&true)
-                    && (!needs_v2 || unreachable_peers.contains(v) || v2_peers.contains(v))
-                    && (!needs_v3 || unreachable_peers.contains(v) || v3_peers.contains(v))
-            });
-        let candidates = || learners().chain(enrolled()).take(needed);
-        if candidates().count() == needed && let Some(first) = candidates().next() {
-            let changes = candidates().map(|node_id| ConfChangeSingle { change_type: ConfChangeType::AddNode, node_id }).collect();
+        let mut candidates = learners.clone();
+        if candidates.len() < needed
+            && let Some(g) = machine.genesis.as_ref().filter(|g| {
+                !g.members.is_empty() && machine.founding_index.is_some() && current + learners.len() > target / 2
+            })
+        {
+            for &v in &g.members {
+                if candidates.len() >= needed {
+                    break;
+                }
+                if !conf.voters.contains(&v)
+                    && !candidates.contains(&v)
+                    && !forgotten_peers.contains(&v)
+                    && (executors.get(&v) == Some(&true) || witness_peers.contains(&v))
+                    && (!needs_v2 || unreachable_peers.contains(&v) || v2_peers.contains(&v))
+                    && (!needs_v3 || unreachable_peers.contains(&v) || v3_peers.contains(&v))
+                {
+                    candidates.push(v);
+                }
+            }
+        }
+        if candidates.len() == needed {
+            let changes = candidates.iter().map(|&node_id| ConfChangeSingle { change_type: ConfChangeType::AddNode, node_id }).collect();
             let change = ConfChangeV2 { transition: ConfChangeTransition::Auto, changes, context: Vec::new() };
             if replica.change(Vec::new(), &change).is_ok() {
-                sg.changing = Some((first, ChangeKind::PromoteVoter, Instant::now()));
+                sg.changing = Some(InFlightChange {
+                    kind: PendingConf::PromoteVoters(candidates),
+                    started_at: Instant::now(),
+                });
                 return (true, joined);
             }
         }
@@ -10978,6 +11492,9 @@ fn group_status(session: &str, me: &str, my_id: u64, sg: &SessionGroup, replica:
         epoch: replica.machine().epoch,
         voters: conf.voters.clone(),
         learners: conf.learners.clone(),
+        witness: replica.is_witness(),
+        flapping: sg.membership.flapping_report().is_some_and(|r| r.flapping),
+        wedged_peers: sg.membership.wedged_peers(),
     }
 }
 
@@ -16748,6 +17265,674 @@ mod tests {
             mgr2.peer_progress(sess, "caught-up-learner")?
         );
         mgr2.shutdown();
+        Ok(())
+    }
+
+    #[test]
+    fn k3_retry_wait_ns_deterministic_bounded_jitter() {
+        let rto = Duration::from_millis(400);
+        let shift = 2u32;
+        let expected_max = u64::try_from(rto.saturating_mul(1u32 << shift).as_nanos()).unwrap_or(u64::MAX);
+        let expected_min = expected_max / 2;
+        let mut distinct = BTreeSet::new();
+        for g in 1u128..=32 {
+            let a = retry_wait_ns(rto, shift, g);
+            let b = retry_wait_ns(rto, shift, g);
+            assert_eq!(a, b, "retry_wait_ns must be deterministic for identical (rto, shift, gid)");
+            assert!(
+                a >= expected_min && a <= expected_max,
+                "jittered wait {a}ns out of [{expected_min}, {expected_max}]"
+            );
+            distinct.insert(a);
+        }
+        assert!(distinct.len() > 16, "distinct group IDs should spread across the jitter range: {}", distinct.len());
+    }
+
+    #[test]
+    fn k3_convo_raft_settings_forbids_even_quorum_shrink_and_holds_without_deadlocking_enrollment() -> anyhow::Result<()> {
+        let s = raft_settings(node_id("qa"), 4)?;
+        assert!(s.core.forbid_even_quorum_shrink, "raft_settings must set forbid_even_quorum_shrink = true");
+
+        let mut fleet = Fleet::new_with_policy(&["qa", "qb", "qc"], Policy { auto_failover: true, ..Policy::default() })?;
+        let sid = "sess-k3-atomic-swap";
+        let st = fleet.open("qa", sid, 1, vec![user_event(sid, 1, "hello")])?;
+        anyhow::ensure!(st.owner.as_deref() == Some("qa") && st.voters.len() == 3);
+        fleet.settle()?;
+
+        // Withdraw executor capability from voter `qc` when NO 4th replacement exists yet:
+        // must hold at 3 voters (NEVER shrinking 3 -> 2!).
+        for name in ["qa", "qb", "qc"] {
+            fleet.mgr(name)?.set_peer_executor("qc", false);
+        }
+        fleet.settle()?;
+        let held = fleet.mgr("qa")?.status(sid).context("missing qa status")?;
+        assert_eq!(held.voters.len(), 3, "must hold at 3 voters when no replacement exists: {:?}", held.voters);
+        assert!(held.voters.contains(&node_id("qc")), "qc stays voter until replacement catches up");
+
+        // Now add a 4th node `qd`: holding at 3 MUST fall through (NEVER deadlock Phase 1
+        // learner enrollment!), enroll `qd`, let it catch up, and atomically swap 3 -> 3!
+        fleet.add_node("qd")?;
+        for name in ["qa", "qb", "qc", "qd"] {
+            fleet.mgr(name)?.set_peer_executor("qc", false);
+        }
+        let until = Instant::now() + Duration::from_secs(15);
+        loop {
+            fleet.settle()?;
+            if let Some(st) = fleet.mgr("qa")?.status(sid)
+                && st.voters.len() == 3
+                && st.voters.contains(&node_id("qa"))
+                && st.voters.contains(&node_id("qb"))
+                && st.voters.contains(&node_id("qd"))
+                && !st.voters.contains(&node_id("qc"))
+                && st.learners.contains(&node_id("qc"))
+            {
+                break;
+            }
+            if let Some(st) = fleet.mgr("qa")?.status(sid) {
+                anyhow::ensure!(st.voters.len() != 2, "must NEVER hit 2-voter cliff during swap: {:?}", st.voters);
+            }
+            anyhow::ensure!(Instant::now() < until, "atomic 3 -> 3 swap did not complete: qa={:?} qd={:?}", fleet.mgr("qa")?.status(sid), fleet.mgr("qd")?.status(sid));
+        }
+
+        // Immediately withdraw `qb` AND add 5th node `qe`: QuorumGuard rate budget (1 eviction /
+        // 18s fallback window) initially freezes the 2nd swap (recording `eviction_retry_ns`) while
+        // STILL enrolling `qe` as a learner (no deadlock!). Once `Fleet::settle()` advances the
+        // simulated test clock past `eviction_retry_ns`, the 2nd atomic `3 -> 3` swap (`qb -> qe`)
+        // completes cleanly without ever dropping to 2 voters!
+        fleet.add_node("qe")?;
+        for name in ["qa", "qb", "qc", "qd", "qe"] {
+            fleet.mgr(name)?.set_peer_executor("qc", false);
+            fleet.mgr(name)?.set_peer_executor("qb", false);
+        }
+        // Pump messages WITHOUT advancing timers first: `qe` MUST enroll as a learner even while
+        // `QuorumGuard` budget freezes the 2nd swap (`qb` stays voter)!
+        let until = Instant::now() + Duration::from_secs(15);
+        loop {
+            for (from, (mgr, _, _, _)) in &fleet.nodes {
+                flushed(mgr)?;
+                while let Ok(msg) = mgr.outgoing().try_recv() {
+                    if let Some((target, _, _, _)) = fleet.nodes.get(&msg.to_name) {
+                        target.step(from, &msg.session, &msg.bytes)?;
+                    }
+                }
+            }
+            if let Some(st) = fleet.mgr("qa")?.status(sid)
+                && st.learners.contains(&node_id("qe"))
+            {
+                assert_eq!(st.voters.len(), 3, "voters must stay at 3 while QuorumGuard freezes 2nd swap");
+                assert!(st.voters.contains(&node_id("qb")), "qb must stay voter while eviction budget is frozen");
+                break;
+            }
+            anyhow::ensure!(Instant::now() < until, "qe never enrolled while QuorumGuard froze 2nd swap: {:?}", fleet.mgr("qa")?.status(sid));
+            thread::sleep(Duration::from_millis(2));
+        }
+        // Now settle (advancing simulated test clock through `eviction_retry_ns`): the 2nd atomic
+        // `3 -> 3` swap completes cleanly (`voters == [qa, qd, qe]`, `learners == [qc, qb]`)!
+        let until = Instant::now() + Duration::from_secs(15);
+        loop {
+            fleet.settle()?;
+            if let Some(st) = fleet.mgr("qa")?.status(sid) {
+                anyhow::ensure!(st.voters.len() != 2, "must NEVER hit 2-voter cliff during 2nd swap: {:?}", st.voters);
+                if st.voters.len() == 3
+                    && st.voters.contains(&node_id("qa"))
+                    && st.voters.contains(&node_id("qd"))
+                    && st.voters.contains(&node_id("qe"))
+                    && st.learners.contains(&node_id("qb"))
+                    && st.learners.contains(&node_id("qc"))
+                {
+                    break;
+                }
+            }
+            anyhow::ensure!(Instant::now() < until, "2nd atomic swap after eviction budget expiry did not complete: {:?}", fleet.mgr("qa")?.status(sid));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn k3_convo_raft_quorum_guard_freeze_preserves_budget_on_refused_and_falls_through() -> anyhow::Result<()> {
+        #[derive(Default)]
+        struct CollectLivenessOut {
+            beats: Vec<(u64, Vec<u8>)>,
+        }
+        impl hyper_liveness::Output for CollectLivenessOut {
+            fn heartbeat(&mut self, peer: u64, message: &[u8]) {
+                self.beats.push((peer, message.to_vec()));
+            }
+            fn flush(&mut self) {}
+            fn change(&mut self, _change: hyper_liveness::Change) {}
+        }
+
+        // Direct unit proof on `reconcile_learners`:
+        // 1. When `QuorumGuard` returns `FrozenSystemic`, voter swap is blocked AND falls through
+        //    to Phase 1 so `wanted_learners` still enrolls!
+        // 2. When `replica.change(...)` is refused (pending uncommitted conf change), `try_evict`
+        //    is NOT charged (eviction budget remains intact for the next eligible proposal).
+        let dir = tempfile::tempdir()?;
+        let meta = Arc::new(MetaStore::open(dir.path())?);
+        let wal = crate::convo::wal::ConvoWal::open(dir.path(), crate::convo::wal::WalConfig::default())?;
+        let (_store_dir, store) = crate::convo::store::scratch()?;
+        let names = Arc::new(parking_lot::RwLock::new(NameAdmission::default()));
+        let gid = group_id("sess-qg-unit");
+        let init_conf = ConfState { voters: vec![1, 2, 3], learners: vec![4], ..ConfState::default() };
+        let machine = ConvoMachine::open_with_required(
+            "sess-qg-unit".into(),
+            gid,
+            meta,
+            names,
+            false,
+            1,
+            Some(("n1".into(), init_conf)),
+            None,
+            true,
+            Some(store),
+            dir.path().join("state.json"),
+            false,
+        )?;
+        let wal_store = wal.claim(gid)?;
+        let depth = wal_store.depth();
+        let mut replica = Replica::open(&raft_settings(1, depth)?, wal_store, machine, Bytes::new(u64::MAX))
+            .map_err(|e| anyhow::anyhow!("{e:?}"))?;
+        let waker = Waker::noop();
+        let mut out = Output::default();
+        replica.campaign().map_err(|e| anyhow::anyhow!("{e:?}"))?;
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(10) {
+            out.clear();
+            let now = u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX);
+            let _ = replica.drive(now, waker, &mut out).map_err(|e| anyhow::anyhow!("{e:?}"))?;
+            for m in out.messages.drain(..) {
+                let resp_type = match m.msg_type {
+                    MessageType::MsgRequestPreVote => Some(MessageType::MsgRequestPreVoteResponse),
+                    MessageType::MsgRequestVote => Some(MessageType::MsgRequestVoteResponse),
+                    _ => None,
+                };
+                if let Some(rt) = resp_type {
+                    let mut v = hyper_raft::proto::message(1, rt);
+                    v.from = m.to;
+                    v.term = m.term;
+                    v.reject = false;
+                    let _ = replica.step(v);
+                }
+            }
+            if replica.is_leader() && replica.in_flight() == 0 {
+                break;
+            }
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert!(replica.is_leader(), "replica must elect leader 1");
+
+        // Mark learner 4 caught-up by delivering its MsgAppendResponse for the leader's last index.
+        let term = replica.term();
+        let last_idx = replica.core().raft.log().last_index().unwrap_or(1);
+        let mut ack4 = hyper_raft::proto::message(1, MessageType::MsgAppendResponse);
+        ack4.from = 4;
+        ack4.term = term;
+        ack4.index = last_idx;
+        ack4.commit = last_idx;
+        replica.step(ack4).map_err(|e| anyhow::anyhow!("{e:?}"))?;
+        let now = u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        out.clear();
+        let _ = replica.drive(now, waker, &mut out).map_err(|e| anyhow::anyhow!("{e:?}"))?;
+        assert!(replica.caught_up(4), "learner 4 must be caught up");
+
+        let (tx, _rx) = mpsc::channel();
+        let mut arenas = ShardArenas::new(tx);
+        let handle = arenas.insert("sess-qg-unit".into(), replica)?;
+        let replica = arenas.get_mut(handle).context("missing arena replica")?;
+
+        let mut history = hyper_timing::Exposure::new();
+        history.on_exposure(Duration::from_secs(3_600));
+        let live = crate::liveness::Shared::isolated(1);
+        live.initialize_for_test(hyper_liveness::Settings {
+            local: 1,
+            run: 1,
+            max_peers: 16,
+            history,
+            resolution: Duration::from_nanos(1),
+        })?;
+        live.with(|l| l.on_durable(hyper_liveness::Write::Log, 1_000, 101_000));
+        // Exchange initial heartbeats with peers 2 & 3 so node 1 takes their run 1, then deliver
+        // their stop heartbeats so `live.stopped(2)` and `live.stopped(3)` become `true`!
+        let mut t = 1_000_000u64;
+        for p in [2u64, 3] {
+            let mut peer_liveness = hyper_liveness::Liveness::new(hyper_liveness::Settings {
+                local: p,
+                run: 1,
+                max_peers: 8,
+                history,
+                resolution: Duration::from_nanos(1),
+            })?;
+            peer_liveness.on_durable(hyper_liveness::Write::Log, 1_000, 101_000);
+            peer_liveness.attach(1)?;
+            peer_liveness.set_election(1, Duration::from_millis(5))?;
+            live.with(|l| {
+                let _ = l.attach(p);
+                let _ = l.set_election(p, Duration::from_millis(5));
+            });
+            let mut peer_out = CollectLivenessOut::default();
+            for step in 0..40u64 {
+                t = peer_liveness.wake().unwrap_or(t + 2_000_000).max(t + 1_000_000);
+                peer_liveness.on_durable(hyper_liveness::Write::Log, t, t + 100_000);
+                t += 100_000;
+                peer_out.beats.clear();
+                peer_liveness.poll(t, &mut peer_out);
+                peer_liveness.on_durable(hyper_liveness::Write::Liveness, t, t + 100_000);
+                peer_liveness.poll(t + 100_000, &mut peer_out);
+                t += 200_000;
+                live.with(|l| {
+                    let mut sink = CollectLivenessOut::default();
+                    for (_, msg) in peer_out.beats.drain(..) {
+                        let _ = l.on_heartbeat(p, &msg, t, &mut sink);
+                    }
+                });
+                if live.with(|l| l.trust(p).is_some()) == Some(true) || step >= 10 {
+                    break;
+                }
+            }
+            peer_liveness.stop(t + 1_000_000, &mut peer_out);
+            t += 1_000_000;
+            live.with(|l| {
+                let mut sink = CollectLivenessOut::default();
+                for (_, msg) in peer_out.beats.drain(..) {
+                    let _ = l.on_heartbeat(p, &msg, t, &mut sink);
+                }
+            });
+        }
+        live.set_test_clock(t);
+        assert_eq!(live.with(|l| (l.stopped(2), l.stopped(3))), Some((true, true)));
+
+        let mut sg = SessionGroup {
+            handle,
+            membership: crate::convo::liveness::Membership::new(live.clone(), gid, None, true),
+            indexed_membership: 0,
+            local_disk_slow: false,
+            handed_over: 0,
+            more: false,
+            deferred_wake: false,
+            before_drive: None,
+            process_round: None,
+            process_watch: None,
+            reaffirm_term: None,
+            abandon_term: None,
+            cancelled_leadership_transfers: BTreeSet::new(),
+            held_owner: None,
+            lost_owner: None,
+            deadline: None,
+            rejected_witnesses: BTreeSet::new(),
+            genesis_witnesses: BTreeSet::new(),
+            sealing_term: None,
+            founding_epoch: None,
+            publication_term: None,
+            blocked_proof: 0,
+            sent_proof: None,
+            peer_commit: (0, 0),
+            founding_voter_commits: BTreeMap::new(),
+            applied_waiters: VecDeque::new(),
+            bookkeeping_term: 0,
+            v2_suffix: false,
+            v3_suffix: false,
+            wanted_learners: BTreeSet::from([5u64]),
+            removed_members: BTreeSet::new(),
+            changing: None,
+            quorum_guard: crate::convo::liveness::default_quorum_guard(),
+            eviction_retry_ns: None,
+            pending_proposals: VecDeque::new(),
+            credits: HashMap::new(),
+            commit_waiters: HashMap::new(),
+            pending_claim: None,
+            open_waiters: Vec::new(),
+            snapshot_building: false,
+            snapshot_pinning: false,
+            snapshot_failures: 0,
+            snapshot_held: None,
+            was_leader: true,
+            reopened_at_index: None,
+            compact_waiters: Vec::new(),
+            needs_restart_campaign: false,
+            needs_terminal_campaign: false,
+            retire_noticed: None,
+            retired_peers: BTreeSet::new(),
+            retire_beat_sent: false,
+            retire_retry: None,
+            retire_probe_attempts: 0,
+            pending_close: None,
+            close_proposed_term: None,
+            close_forward_retry: None,
+            close_forward_attempts: 0,
+            compacted: 0,
+            compacting: false,
+            writes_out: 0,
+        };
+        let peers = BTreeMap::from([(2u64, "n2".into()), (3, "n3".into()), (4, "n4".into()), (5, "n5".into())]);
+        let unreachable = BTreeSet::new();
+        let forgotten = BTreeSet::new();
+        let v2 = BTreeSet::from([2, 3, 4, 5]);
+        let v3 = BTreeSet::from([2, 3, 4, 5]);
+        let executors = BTreeMap::from([(2, true), (3, false), (4, true), (5, true)]);
+        let witness_peers = BTreeSet::new();
+
+        // 1) While systemic suspects freeze the 3 -> 3 swap (voter 3 -> learner 4), `reconcile_learners`
+        //    MUST fall through and enroll wanted learner 5 without burning eviction budget!
+        let (proposed, _) = reconcile_learners(&mut sg, replica, &peers, &unreachable, &forgotten, &v2, &v3, &executors, &witness_peers, true);
+        assert!(proposed, "wanted learner 5 must still be proposed while voter swap is FrozenSystemic");
+        assert!(
+            matches!(sg.changing.as_ref().map(|c| &c.kind), Some(PendingConf::AddLearners(ids)) if ids == &[5]),
+            "in-flight change must be Phase 1 AddLearners([5]), got {:?}",
+            sg.changing.as_ref().map(|c| &c.kind)
+        );
+        assert_eq!(
+            sg.quorum_guard.check_eviction(1_000_000_000, 3, 0, 0),
+            EvictionDecision::Allow,
+            "FrozenSystemic must never burn eviction budget"
+        );
+
+        // 2) Clear systemic suspects (fresh liveness with 0 suspects) while leadership transfer
+        //    is in progress (`replica.transfer(2)` -> `lead_transferee.is_some()`): `replica.change`
+        //    returns `Err(ReplicaError::Refused(_))`, and `try_evict` MUST NOT be charged on the
+        //    refused proposal!
+        let clean_live = crate::liveness::Shared::isolated(1);
+        clean_live.initialize_for_test(hyper_liveness::Settings {
+            local: 1,
+            run: 1,
+            max_peers: 16,
+            history: hyper_timing::Exposure::new(),
+            resolution: Duration::from_nanos(1),
+        })?;
+        clean_live.set_test_clock(t + 1_000_000_000);
+        sg.membership = crate::convo::liveness::Membership::new(clean_live, gid, None, true);
+        sg.changing = None;
+        sg.wanted_learners.clear();
+        replica.transfer(2).map_err(|e| anyhow::anyhow!("transfer(2): {e:?}"))?;
+        let (proposed_refused, _) = reconcile_learners(&mut sg, replica, &peers, &unreachable, &forgotten, &v2, &v3, &executors, &witness_peers, true);
+        assert!(!proposed_refused, "replica.change must be refused during active leadership transfer");
+        assert_eq!(
+            sg.quorum_guard.check_eviction(t + 1_000_000_000, 3, 0, 0),
+            EvictionDecision::Allow,
+            "refused replica.change must NEVER burn eviction budget"
+        );
+        drop(arenas);
+        wal.shutdown();
+        Ok(())
+    }
+
+    #[test]
+    fn k3_convo_machine_install_configuration_and_witness_reopen_invariants() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let meta = Arc::new(MetaStore::open(dir.path())?);
+        let names = Arc::new(parking_lot::RwLock::new(NameAdmission::default()));
+        let gid = group_id("sess-witness-machine");
+        let state = dir.path().join("w.json");
+
+        // Open stateless witness ConvoMachine with `store: None`.
+        let init_conf = ConfState { voters: vec![1, 2, 3], ..ConfState::default() };
+        let mut machine = ConvoMachine::open_with_witness(
+            "sess-witness-machine".into(),
+            gid,
+            meta.clone(),
+            names.clone(),
+            3,
+            Some(("n1".into(), init_conf)),
+            None,
+            state.clone(),
+            true,
+        )?;
+        let at = Point { index: 17, term: 3 };
+        let conf = ConfState { voters: vec![1, 2, 3], ..ConfState::default() };
+        machine.install_configuration(at, &conf).map_err(|e| anyhow::anyhow!("{e:?}"))?;
+        assert!(machine.witness);
+        assert_eq!(machine.durable(), at);
+        assert_eq!(machine.configuration(), &conf);
+        assert!(machine.image(&mut Vec::new()).is_err(), "witness image() must fail cleanly");
+
+        // Reopen as witness with `store: None` succeeds and restores `(at, conf, witness: true)`.
+        let reopened = ConvoMachine::open_with_witness(
+            "sess-witness-machine".into(),
+            gid,
+            meta.clone(),
+            names.clone(),
+            3,
+            None,
+            None,
+            state.clone(),
+            true,
+        )?;
+        assert!(reopened.witness);
+        assert_eq!(reopened.durable(), at);
+        assert_eq!(reopened.configuration(), &conf);
+        drop(reopened);
+
+        // Reopening the same witness checkpoint as NON-witness (`witness: false`) MUST fail closed
+        // (cannot silently promote a witness without a full `install`)!
+        let (_sdir, store) = crate::convo::store::scratch()?;
+        let promoted = ConvoMachine::open_with_witness(
+            "sess-witness-machine".into(),
+            gid,
+            meta,
+            names,
+            3,
+            None,
+            Some(store.clone()),
+            state,
+            false,
+        );
+        assert!(promoted.is_err(), "non-witness reopen of witness checkpoint must fail closed");
+
+        // Non-executing server voter (`open_for_host(..., executable: false)`) MUST stay non-witness!
+        let host_dir = tempfile::tempdir()?;
+        let non_exec = Manager::open_with_options(
+            "server-non-exec",
+            host_dir.path(),
+            Some(store),
+            SHARD_GROUPS,
+            Policy::default(),
+            false,
+            false,
+            false,
+            1,
+            crate::convo::wal::WalConfig::default(),
+        )?;
+        assert!(!non_exec.can_execute());
+        non_exec.shutdown();
+        Ok(())
+    }
+
+    #[test]
+    fn k3_convo_raft_opt_in_witness_participates_in_quorum_never_leads_and_compacts() -> anyhow::Result<()> {
+        let policy = Policy { auto_failover: true, ..Policy::default() };
+        let (_sd_a, store_a) = crate::convo::store::scratch()?;
+        let (_sd_b, store_b) = crate::convo::store::scratch()?;
+        let wd_a = tempfile::tempdir()?;
+        let wd_b = tempfile::tempdir()?;
+        let wd_w = tempfile::tempdir()?;
+
+        let a = Manager::open_with_policy("wa", wd_a.path(), Some(store_a), policy)?;
+        let b = Manager::open_with_policy("wb", wd_b.path(), Some(store_b), policy)?;
+        let w = Manager::open_witness_for_test("wc", wd_w.path(), policy)?;
+        assert!(!w.can_execute(), "witness must not be executable");
+
+        let all = ["wa", "wb", "wc"];
+        for m in [&a, &b, &w] {
+            m.register_peers(all);
+            for p in all {
+                m.mark_peer_v2(p);
+                m.set_peer_v3(node_id(p), true);
+                m.set_peer_executor(p, p != "wc");
+                if p == "wc" {
+                    m.set_peer_witness(p, true);
+                }
+            }
+        }
+        let nodes: Vec<(&str, Arc<Manager>)> = vec![("wa", a.clone()), ("wb", b.clone()), ("wc", w.clone())];
+        let pump = |offline: &[&str]| -> anyhow::Result<()> {
+            for _ in 0..8 {
+                let mut moved = false;
+                for (name, mgr) in &nodes {
+                    if offline.contains(name) {
+                        while mgr.outgoing().try_recv().is_ok() {}
+                        continue;
+                    }
+                    flushed(mgr)?;
+                    while let Ok(out) = mgr.outgoing().try_recv() {
+                        if offline.contains(&out.to_name.as_str()) {
+                            continue;
+                        }
+                        if let Some((_, dst)) = nodes.iter().find(|(n, _)| *n == out.to_name) {
+                            let _ = dst.step_owned(name, &out.session, out.bytes);
+                            moved = true;
+                        }
+                    }
+                }
+                for (name, mgr) in &nodes {
+                    if !offline.contains(name) {
+                        flushed(mgr)?;
+                    }
+                }
+                if !moved {
+                    break;
+                }
+            }
+            Ok(())
+        };
+
+        // Open session on `wa` while pumping messages so `wb` and witness `wc` join and form 3 voters.
+        let sid = "sess-k3-witness";
+        let open_res = thread::scope(|scope| {
+            let a2 = a.clone();
+            let job = scope.spawn(move || a2.open_leader(sid, 1, vec![user_event(sid, 1, "start")]));
+            let until = Instant::now() + HANG;
+            while !job.is_finished() && Instant::now() < until {
+                pump(&[])?;
+                thread::sleep(Duration::from_millis(2));
+            }
+            job.join().map_err(|_| anyhow::anyhow!("open job panicked"))?
+        })?;
+        assert_eq!(open_res.owner.as_deref(), Some("wa"));
+        let until = Instant::now() + HANG;
+        loop {
+            pump(&[])?;
+            if let Some(sa) = a.status(sid)
+                && let Some(sw) = w.status(sid)
+                && sa.voters.len() == 3
+                && sa.voters.contains(&node_id("wc"))
+                && sw.witness
+                && !sw.is_leader
+            {
+                break;
+            }
+            anyhow::ensure!(Instant::now() < until, "witness wc never promoted to 3rd voter: a={:?} w={:?}", a.status(sid), w.status(sid));
+            thread::sleep(Duration::from_millis(2));
+        }
+
+        // Partition `wb` offline: `wa` + stateless witness `wc` STILL achieve 2-of-3 quorum commit!
+        let big = "x".repeat(48 * 1024);
+        for seq in 2..=10u64 {
+            let text = if seq >= 4 { big.as_str() } else { "quorum-via-witness" };
+            let row = user_event(sid, seq, text);
+            thread::scope(|scope| {
+                let a2 = a.clone();
+                let job = scope.spawn(move || a2.propose_sync(sid, 1, vec![row]));
+                let until = Instant::now() + HANG;
+                while !job.is_finished() && Instant::now() < until {
+                    pump(&["wb"])?;
+                    thread::sleep(Duration::from_millis(2));
+                }
+                job.join().map_err(|_| anyhow::anyhow!("propose job panicked"))?
+            })?;
+        }
+        pump(&["wb"])?;
+        let sw = w.status(sid).context("missing witness status")?;
+        assert!(sw.witness, "wc must report witness = true");
+        assert!(!sw.is_leader, "witness must never lead");
+        assert!(sw.applied >= 10, "witness must have replicated committed quorum entries: {:?}", sw);
+
+        // Explicit witness compaction (`force_compact` -> `compact_witness_group` ->
+        // `replica.compact` -> `install_configuration`) succeeds with NO Store / SQLite snapshot!
+        w.force_compact(sid, 0)?;
+        flushed(&w)?;
+        assert!(w.status(sid).is_some_and(|s| s.witness && !s.is_leader && !s.recovering));
+
+        a.shutdown();
+        b.shutdown();
+        w.shutdown();
+        Ok(())
+    }
+
+    #[test]
+    fn k3_convo_raft_legacy_wal_open_quarantining_isolates_corrupt_group() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let meta = Arc::new(MetaStore::open(dir.path())?);
+        let good_sess = "sess-legacy-healthy";
+        let bad_sess = "sess-legacy-corrupt";
+        let good_gid = group_id(good_sess);
+        let bad_gid = group_id(bad_sess);
+        let shard = 0u32;
+        let legacy_path = shard_path(dir.path(), shard);
+
+        // Create a real legacy hyper-log shard containing both groups and register them in meta.db.
+        {
+            let align = Alignment::new(WAL_BLOCK).map_err(|e| anyhow::anyhow!("{e:?}"))?;
+            let file = DeviceFile::open(&legacy_path, true, CachingRequest::PreferDirect, align)
+                .map_err(|e| anyhow::anyhow!("creating legacy shard: {e:?}"))?;
+            let cfg = legacy_wal_config(file.layout_block(), 16)?;
+            let log = Log::create(file, cfg, shard_log_id(shard))
+                .map_err(|e| anyhow::anyhow!("creating legacy hyper-log: {e:?}"))?;
+            let make_entry = |index: u64, data: &[u8]| hyper_raft::proto::Entry {
+                entry_type: EntryType::EntryNormal,
+                term: 1,
+                index,
+                data: data.to_vec(),
+                context: Vec::new(),
+            };
+            let good_entries = [make_entry(1, b"healthy-entry-1"), make_entry(2, b"healthy-entry-2")];
+            let mut good_store = hyper_durable::GroupStore::claim(&log, good_gid)
+                .map_err(|e| anyhow::anyhow!("claiming good group: {e:?}"))?;
+            good_store
+                .write_now(&hyper_durable::Write {
+                    entries: Some(hyper_durable::Entries { first: 1, entries: &good_entries }),
+                    hard_state: Some(hyper_raft::proto::HardState { term: 1, vote: 1, commit: 2, held_index: 0, held_term: 0 }),
+                    ..Default::default()
+                })
+                .map_err(|e| anyhow::anyhow!("writing good group: {e:?}"))?;
+            drop(good_store);
+            let bad_entries = [make_entry(1, b"corrupt-entry-1")];
+            let mut bad_store = hyper_durable::GroupStore::claim(&log, bad_gid)
+                .map_err(|e| anyhow::anyhow!("claiming bad group: {e:?}"))?;
+            bad_store
+                .write_now(&hyper_durable::Write {
+                    entries: Some(hyper_durable::Entries { first: 1, entries: &bad_entries }),
+                    hard_state: Some(hyper_raft::proto::HardState { term: 1, vote: 1, commit: 1, held_index: 0, held_term: 0 }),
+                    ..Default::default()
+                })
+                .map_err(|e| anyhow::anyhow!("writing bad group: {e:?}"))?;
+            drop(bad_store);
+        }
+        meta.record_slot(good_sess, SessionSlot { shard, gid: good_gid })?;
+        meta.record_slot(bad_sess, SessionSlot { shard, gid: bad_gid })?;
+
+        // Corrupt ONLY `bad_gid`'s inner `entry_crc` (outer frame CRC valid).
+        crate::sync::disk::corrupt_group_inner_crc(&legacy_path, bad_gid)?;
+
+        // Migrate via `migrate_legacy_hyper_logs`: `open_quarantining` must isolate `bad_gid` as
+        // `Damaged` (`WalOp::MarkDamaged`) while migrating `good_gid` completely intact!
+        let wal = migrate_legacy_hyper_logs(
+            dir.path(),
+            &[(shard, legacy_path)],
+            &crate::convo::wal::WalConfig::default(),
+            16,
+            &meta,
+        )?;
+        let good_handle = wal.claim(good_gid)?;
+        let good_view = good_handle.view().map_err(|e| anyhow::anyhow!("{e:?}"))?;
+        assert_eq!(good_view.last, 2, "healthy legacy group must migrate with all entries intact");
+        assert_eq!(good_view.health, hyper_durable::Health::Whole);
+
+        let bad_claim = wal.claim(bad_gid);
+        let bad_is_damaged = match bad_claim {
+            Err(_) => true,
+            Ok(h) => h.view().map_or(true, |v| v.health != hyper_durable::Health::Whole),
+        };
+        assert!(bad_is_damaged, "corrupt legacy group must be marked Damaged during quarantine migration");
+        wal.shutdown();
         Ok(())
     }
 }

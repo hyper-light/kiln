@@ -45,11 +45,16 @@ use hyper_rt::futures::sleep;
 use hyper_rt::runtime::LocalRuntime;
 use hyper_rt::udp::Io;
 use hyper_rt_transport::{Driver, PlaneSocket, shard_instant};
+use hyper_timing::{
+    BreakerRefusal, BreakerState, CircuitBreaker, CircuitBreakerConfig, FailSlowGrade,
+    FailSlowGrader,
+};
 use hyper_transport::tls::Tls;
 use hyper_transport::{
     Acknowledgement, AdmissionLimits, AskQueue, Authenticated, Classes as _,
     Config as TransportConfig, Directory, Endpoint, Event as TransportEvent, ExchangeId, Fixed,
-    Limits, PeerId, Progress, RECEIVE_CHUNK, Refusal as TransportRefusal, StreamCredit, congestion,
+    Limits, LoadShedder, PeerId, Progress, RECEIVE_CHUNK, Refusal as TransportRefusal,
+    ShedDecision, StreamCredit, congestion,
 };
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
@@ -59,12 +64,153 @@ use super::wire::{self, P2pSendReply};
 use crate::convo::raft::node_id;
 use crate::convo::transport::{
     CAS_STALL_RETRANSMIT, CasChunkFrame, CasChunkReassembler, ConvoRaftOutbox, DG_TAG_CONVO_RAFT,
-    DG_TAG_LIVENESS, DG_TAG_SWIM, LANE_CONTROL, LANE_CONVO_HEADER_BYTES, LANE_RAFT_DATA,
-    LANE_SNAPSHOT_BULK, LANES_PER_PEER, P2P_TRANSPORT_ALPN, P2pClass, P2pClasses, P2pKind,
-    PLANE_BIND_LABEL, PeerCaps, PeerRole, PlaneHello, ReassemblyStep, RetransmitAction,
+    DG_TAG_LIVENESS, DG_TAG_SWIM, LANE_CONTROL, LANE_CONVO_HEADER_BYTES, LANE_RAFT_CONTROL,
+    LANE_RAFT_DATA, LANE_SNAPSHOT_BULK, LANES_PER_PEER, P2P_TRANSPORT_ALPN, P2pClass, P2pClasses,
+    P2pKind, PLANE_BIND_LABEL, PeerCaps, PeerRole, PlaneHello, ReassemblyStep, RetransmitAction,
     datagram_role_for, decode_cas_chunk_frame, decode_dg_convo_raft, decode_lane_convo_raft,
     encode_cas_chunk_frame, is_canonical_role, split_cas_chunk,
 };
+
+/// Bounded auto-expiry window for outbound P2P load shedding.
+const P2P_OUTBOUND_SHED_WINDOW: Duration = Duration::from_secs(5);
+/// Sampling cadence for P2P peer-median fail-slow grading (10 samples per 10 s window).
+const P2P_FAIL_SLOW_SAMPLE_INTERVAL: Duration = Duration::from_secs(1);
+/// Per-peer direct QUIC dial circuit breaker bounds: one exhausted multi-addr dial cycle trips
+/// open with decorrelated jittered backoff in `[DIAL_TIMEOUT, 16 * DIAL_TIMEOUT]`.
+const P2P_DIAL_BREAKER_CONFIG: CircuitBreakerConfig = CircuitBreakerConfig {
+    failure_threshold: 1,
+    half_open_probes: 1,
+    recovery_threshold: 1,
+    open_base: DIAL_TIMEOUT,
+    open_cap: DIAL_TIMEOUT.saturating_mul(16),
+};
+
+/// Lock-free telemetry counters for P2P hardening signals (exported by K4).
+static P2P_OUTBOUND_SHED_FRAMES: AtomicU64 = AtomicU64::new(0);
+static P2P_FAIL_SLOW_SUSPECT_PEERS: AtomicU64 = AtomicU64::new(0);
+static P2P_FAIL_SLOW_DRAIN_PEERS: AtomicU64 = AtomicU64::new(0);
+static P2P_FAIL_SLOW_TRANSITIONS: AtomicU64 = AtomicU64::new(0);
+static P2P_PATH_DEGRADING_EVENTS: AtomicU64 = AtomicU64::new(0);
+static P2P_PATH_PROGRESSING_EVENTS: AtomicU64 = AtomicU64::new(0);
+static P2P_DISK_SLOW_EVENTS: AtomicU64 = AtomicU64::new(0);
+static P2P_DIAL_BREAKER_TRIPS: AtomicU64 = AtomicU64::new(0);
+
+pub fn p2p_outbound_shed_frames() -> u64 {
+    P2P_OUTBOUND_SHED_FRAMES.load(Ordering::Relaxed)
+}
+
+pub fn p2p_fail_slow_suspect_peers() -> u64 {
+    P2P_FAIL_SLOW_SUSPECT_PEERS.load(Ordering::Relaxed)
+}
+
+pub fn p2p_fail_slow_drain_peers() -> u64 {
+    P2P_FAIL_SLOW_DRAIN_PEERS.load(Ordering::Relaxed)
+}
+
+pub fn p2p_fail_slow_transitions() -> u64 {
+    P2P_FAIL_SLOW_TRANSITIONS.load(Ordering::Relaxed)
+}
+
+pub fn p2p_path_degrading_events() -> u64 {
+    P2P_PATH_DEGRADING_EVENTS.load(Ordering::Relaxed)
+}
+
+pub fn p2p_path_progressing_events() -> u64 {
+    P2P_PATH_PROGRESSING_EVENTS.load(Ordering::Relaxed)
+}
+
+pub fn p2p_disk_slow_events() -> u64 {
+    P2P_DISK_SLOW_EVENTS.load(Ordering::Relaxed)
+}
+
+pub fn p2p_dial_breaker_trips() -> u64 {
+    P2P_DIAL_BREAKER_TRIPS.load(Ordering::Relaxed)
+}
+
+fn atomic_sub_sat(counter: &AtomicU64, delta: u64) {
+    if delta == 0 {
+        return;
+    }
+    let _ = counter.try_update(Ordering::Relaxed, Ordering::Relaxed, |cur| Some(cur.saturating_sub(delta)));
+}
+
+/// Compute the active P2P outbound load-shedding stage (`0` off, `1` `SnapshotBulk`/`CasChunk`,
+/// `2` adds `RaftData` bulk appends) from opt-in server overload and runner headroom signals.
+fn p2p_shed_stage(
+    server_enabled: bool,
+    overload_level: u8,
+    runner_enabled: bool,
+    pressure: crate::headroom::Pressure,
+) -> u8 {
+    let server_stage = if server_enabled { overload_level.min(2) } else { 0 };
+    let runner_stage = if runner_enabled {
+        if pressure.alarmed {
+            2
+        } else if pressure.strained() {
+            1
+        } else {
+            0
+        }
+    } else {
+        0
+    };
+    server_stage.max(runner_stage)
+}
+
+/// Single-owner outbound-only two-stage `LoadShedder` for `P2pDriver`.
+///
+/// Never installed on `Endpoint::set_load_shedder`, so inbound CAS/snapshot frames never trigger
+/// silent `Reading::Skipping` drops. Rank 0 (`Control`, `RaftControl`) and rank 1 (`SessionRpc`)
+/// stay unconditionally protected across both stages.
+struct P2pOutboundShedder {
+    stage: u8,
+    shedder: LoadShedder,
+}
+
+impl Default for P2pOutboundShedder {
+    fn default() -> Self {
+        Self { stage: 0, shedder: LoadShedder::from_rank(3) }
+    }
+}
+
+impl P2pOutboundShedder {
+    fn sync(&mut self, stage: u8, now: Instant) {
+        if stage == 0 {
+            if self.stage != 0 || self.shedder.active(now) {
+                tracing::info!(prev_stage = self.stage, "direct P2P outbound load shedding cleared");
+                self.stage = 0;
+                self.shedder.clear();
+            }
+            return;
+        }
+        let target_stage = stage.min(2);
+        let min_rank = if target_stage >= 2 { 2 } else { 3 };
+        if self.stage != target_stage {
+            tracing::warn!(
+                prev_stage = self.stage,
+                stage = target_stage,
+                min_rank,
+                "direct P2P outbound load shedding armed (opt-in)"
+            );
+            self.shedder = LoadShedder::from_rank(min_rank);
+            self.stage = target_stage;
+        }
+        self.shedder.shed_for(now, P2P_OUTBOUND_SHED_WINDOW);
+    }
+
+    fn expiry(&self) -> Option<Instant> {
+        self.shedder.expiry()
+    }
+
+    fn decide(&mut self, class: P2pClass, now: Instant) -> ShedDecision {
+        if !self.shedder.active(now) {
+            self.shedder.expire(now);
+            self.stage = 0;
+            return ShedDecision::Admit;
+        }
+        self.shedder.decide::<P2pClasses>(class, now)
+    }
+}
 
 /// Maximum payload carried on one direct QUIC frame or exchange (matches reach wire ceiling).
 const MAX_STREAM_PAYLOAD: usize = wire::MAX_MESSAGE;
@@ -482,6 +628,11 @@ enum Cmd {
         peer: PeerId,
         frames: Vec<Vec<u8>>,
     },
+    /// Node-pair liveness disk-slow signal (`hyper_liveness::Change::DiskSlow` / `DiskCaughtUp`).
+    PeerDiskSlow {
+        peer: PeerId,
+        slow: bool,
+    },
 }
 
 /// Hard caps on P2P CAS transfer and outbound slice queues (AD-2 Blocker #5; P1 #4 sized so
@@ -561,6 +712,10 @@ struct PeerQuicInner {
     plane_ready_peers: Arc<Mutex<HashSet<String>>>,
     starts: Arc<std::sync::OnceLock<std::sync::Weak<crate::frontdoor::start_outbox::Outbox>>>,
     failed_until: Arc<Mutex<HashMap<String, Instant>>>,
+    degraded_peers: Arc<Mutex<HashSet<String>>>,
+    peer_path_degraded: Arc<Mutex<HashSet<String>>>,
+    peer_disk_slow: Arc<Mutex<HashSet<String>>>,
+    load_shedding_enabled: Arc<AtomicBool>,
     cas_provider: Arc<Mutex<Option<CasChunkProvider>>>,
     plane_sent_datagrams: Arc<AtomicU64>,
     #[cfg(test)]
@@ -598,6 +753,10 @@ impl PeerQuic {
         let plane_ready_peers: Arc<Mutex<HashSet<String>>> = Arc::default();
         let starts = Arc::new(std::sync::OnceLock::new());
         let failed_until: Arc<Mutex<HashMap<String, Instant>>> = Arc::default();
+        let degraded_peers: Arc<Mutex<HashSet<String>>> = Arc::default();
+        let peer_path_degraded: Arc<Mutex<HashSet<String>>> = Arc::default();
+        let peer_disk_slow: Arc<Mutex<HashSet<String>>> = Arc::default();
+        let load_shedding_enabled = Arc::new(AtomicBool::new(false));
         let cas_provider: Arc<Mutex<Option<CasChunkProvider>>> = Arc::default();
         let stopping = Arc::new(AtomicBool::new(false));
         let plane_sent_datagrams = Arc::new(AtomicU64::new(0));
@@ -624,6 +783,10 @@ impl PeerQuic {
         let plane_ready_t = Arc::clone(&plane_ready_peers);
         let starts_t = Arc::clone(&starts);
         let failed_t = Arc::clone(&failed_until);
+        let degraded_t = Arc::clone(&degraded_peers);
+        let path_degraded_t = Arc::clone(&peer_path_degraded);
+        let disk_slow_t = Arc::clone(&peer_disk_slow);
+        let shed_enabled_t = Arc::clone(&load_shedding_enabled);
         let cas_provider_t = Arc::clone(&cas_provider);
         let plane_sent_t = Arc::clone(&plane_sent_datagrams);
         #[cfg(test)]
@@ -652,6 +815,10 @@ impl PeerQuic {
                         plane_ready_t,
                         starts_t,
                         failed_t,
+                        degraded_t,
+                        path_degraded_t,
+                        disk_slow_t,
+                        shed_enabled_t,
                         cas_provider_t,
                         incoming,
                         plane_sent_t,
@@ -699,11 +866,42 @@ impl PeerQuic {
             plane_ready_peers,
             starts,
             failed_until,
+            degraded_peers,
+            peer_path_degraded,
+            peer_disk_slow,
+            load_shedding_enabled,
             cas_provider,
             plane_sent_datagrams,
             #[cfg(test)]
             driver_turns,
         })))
+    }
+
+    /// Opt-in toggle for outbound P2P load shedding driven by runner headroom pressure (default `false`).
+    /// On servers, `[server] shed` (`crate::overload::enabled()`) also enables outbound shedding.
+    pub fn set_load_shedding_enabled(&self, enabled: bool) {
+        self.0.load_shedding_enabled.store(enabled, Ordering::Release);
+        self.0.wake.notify();
+    }
+
+    /// Whether explicit outbound P2P load shedding is enabled on this endpoint.
+    pub fn load_shedding_enabled(&self) -> bool {
+        self.0.load_shedding_enabled.load(Ordering::Acquire)
+    }
+
+    /// Whether `peer` is currently marked degraded by path degradation, disk-slow, or fail-slow Drain.
+    pub fn is_peer_degraded(&self, peer: &str) -> bool {
+        self.0.degraded_peers.lock().contains(peer)
+    }
+
+    /// Whether `peer`'s direct QUIC path is currently reporting `Event::Degrading`.
+    pub fn is_peer_path_degraded(&self, peer: &str) -> bool {
+        self.0.peer_path_degraded.lock().contains(peer)
+    }
+
+    /// Whether `peer` is currently reporting `hyper_liveness::Change::DiskSlow`.
+    pub fn is_peer_disk_slow(&self, peer: &str) -> bool {
+        self.0.peer_disk_slow.lock().contains(peer)
     }
 
     #[cfg(test)]
@@ -890,7 +1088,7 @@ impl PeerQuic {
         if self.0.peer_caps.lock().get(peer).is_some_and(|c| !c.transport_v1) {
             return false;
         }
-        if self.0.failed_until.lock().get(peer).is_some_and(|until| Instant::now() < *until) {
+        if self.0.failed_until.lock().get(peer).is_some_and(|until| shard_instant() < *until) {
             return false;
         }
         self.0.known_peers.lock().get(peer).is_some_and(|a| !a.is_empty())
@@ -1005,15 +1203,23 @@ impl PeerQuic {
         self.0.peer_caps.lock().get(peer).is_some_and(|c| c.cas_chunks_v1)
     }
 
-    /// Peers eligible for `P2P_CAS_CHUNKS` chunk fetch (already-connected peers first).
+    /// Peers eligible for `P2P_CAS_CHUNKS` chunk fetch (healthy connected peers first; degraded
+    /// path/disk/fail-slow peers deprioritized without tearing down live connections).
     pub fn cas_chunk_peers(&self) -> Vec<String> {
         let caps: Vec<String> = {
             let guard = self.0.peer_caps.lock();
             guard.iter().filter(|(_, c)| c.transport_v1 && c.cas_chunks_v1).map(|(n, _)| n.clone()).collect()
         };
         let connected: HashSet<String> = self.0.connected_peers.lock().clone();
+        let degraded: HashSet<String> = self.0.degraded_peers.lock().clone();
         let mut out: Vec<String> = caps.into_iter().filter(|p| self.has_direct(p)).collect();
-        out.sort_by(|a, b| connected.contains(b).cmp(&connected.contains(a)).then_with(|| a.cmp(b)));
+        out.sort_by(|a, b| {
+            degraded
+                .contains(a)
+                .cmp(&degraded.contains(b))
+                .then_with(|| connected.contains(b).cmp(&connected.contains(a)))
+                .then_with(|| a.cmp(b))
+        });
         out
     }
 
@@ -1181,6 +1387,10 @@ struct PeerState {
     /// Number of addresses already dialed in the current dial cycle (resets on connect,
     /// directory address change, or cooldown).
     dial_attempts: usize,
+    /// Per-peer dial circuit breaker replacing flat `DIAL_TIMEOUT` cooldown.
+    dial_breaker: CircuitBreaker,
+    /// True while a dial cycle admitted by `dial_breaker.allow(now)` is in flight.
+    dial_probe_inflight: bool,
     caps: PeerCaps,
     connected_epoch: Option<u64>,
     /// Exported TLS secrets & tags for active QUIC connections to this peer (bounded to
@@ -1200,18 +1410,25 @@ struct PeerState {
     dialing_until: Option<Instant>,
     /// Pending `HarnessSend` asks awaiting connection establishment.
     pending_harness: VecDeque<PendingHarness>,
-    /// True when `LANE_RAFT_DATA` or `LANE_SNAPSHOT_BULK` hit `LaneFull` and awaits `Event::LaneRoom`.
+    /// True when `LANE_RAFT_CONTROL`, `LANE_RAFT_DATA`, or `LANE_SNAPSHOT_BULK` hit `LaneFull`.
+    raft_control_lane_full: bool,
     data_lane_full: bool,
     snap_lane_full: bool,
+    /// Immediate path/disk/fail-slow degradation flags (deprioritized without closing live links).
+    path_degraded: bool,
+    disk_slow: bool,
+    fail_slow_grade: FailSlowGrade,
 }
 
 impl PeerState {
-    fn new(name: String, addrs: Vec<SocketAddr>, caps: PeerCaps) -> Self {
+    fn new(name: String, addrs: Vec<SocketAddr>, caps: PeerCaps, dial_breaker: CircuitBreaker) -> Self {
         Self {
             name,
             addrs,
             addr_cursor: 0,
             dial_attempts: 0,
+            dial_breaker,
+            dial_probe_inflight: false,
             caps,
             connected_epoch: None,
             live_conns: Vec::new(),
@@ -1222,8 +1439,23 @@ impl PeerState {
             path_mtu: UNMEASURED_DATAGRAM_BYTES,
             dialing_until: None,
             pending_harness: VecDeque::new(),
+            raft_control_lane_full: false,
             data_lane_full: false,
             snap_lane_full: false,
+            path_degraded: false,
+            disk_slow: false,
+            fail_slow_grade: FailSlowGrade::Healthy,
+        }
+    }
+
+    fn is_degraded(&self) -> bool {
+        self.path_degraded || self.disk_slow || self.fail_slow_grade == FailSlowGrade::Drain
+    }
+
+    fn cancel_dial_probe(&mut self) {
+        if self.dial_probe_inflight {
+            self.dial_probe_inflight = false;
+            self.dial_breaker.on_cancel();
         }
     }
 
@@ -1266,7 +1498,17 @@ struct P2pDriver {
     plane: DatagramPlane,
     fence: PeerEpochFence,
     outbox: ConvoRaftOutbox,
+    outbound_shedder: P2pOutboundShedder,
+    load_shedding_enabled: Arc<AtomicBool>,
+    last_pressure_seq: u64,
+    last_overload_level: u8,
+    dial_breaker_template: CircuitBreaker,
+    fail_slow: FailSlowGrader,
+    fail_slow_suspect: u64,
+    fail_slow_drain: u64,
+    next_fail_slow_sample: Option<Instant>,
     liveness: Option<super::heartbeat::Plane>,
+    _liveness_disk_sub: Option<crate::liveness::Subscription>,
     peers: HashMap<PeerId, PeerState>,
     name_to_id: HashMap<String, PeerId>,
     caps_by_name: HashMap<String, PeerCaps>,
@@ -1277,6 +1519,9 @@ struct P2pDriver {
     plane_ready_peers: Arc<Mutex<HashSet<String>>>,
     starts: Arc<std::sync::OnceLock<std::sync::Weak<crate::frontdoor::start_outbox::Outbox>>>,
     failed_until: Arc<Mutex<HashMap<String, Instant>>>,
+    degraded_peers: Arc<Mutex<HashSet<String>>>,
+    peer_path_degraded: Arc<Mutex<HashSet<String>>>,
+    peer_disk_slow: Arc<Mutex<HashSet<String>>>,
     cas_provider: Arc<Mutex<Option<CasChunkProvider>>>,
     cas_transfers: HashMap<u64, ActiveCasTransfer>,
     next_cas_transfer_id: u64,
@@ -1300,6 +1545,13 @@ struct P2pDriver {
     refused_buf: Vec<(PeerId, Option<DatagramRefusal>)>,
 }
 
+impl Drop for P2pDriver {
+    fn drop(&mut self) {
+        atomic_sub_sat(&P2P_FAIL_SLOW_SUSPECT_PEERS, self.fail_slow_suspect);
+        atomic_sub_sat(&P2P_FAIL_SLOW_DRAIN_PEERS, self.fail_slow_drain);
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn init_driver(
     bind: SocketAddr,
@@ -1314,6 +1566,10 @@ fn init_driver(
     plane_ready_peers: Arc<Mutex<HashSet<String>>>,
     starts: Arc<std::sync::OnceLock<std::sync::Weak<crate::frontdoor::start_outbox::Outbox>>>,
     failed_until: Arc<Mutex<HashMap<String, Instant>>>,
+    degraded_peers: Arc<Mutex<HashSet<String>>>,
+    peer_path_degraded: Arc<Mutex<HashSet<String>>>,
+    peer_disk_slow: Arc<Mutex<HashSet<String>>>,
+    load_shedding_enabled: Arc<AtomicBool>,
     cas_provider: Arc<Mutex<Option<CasChunkProvider>>>,
     incoming: Arc<crate::memory::queue::Room>,
     plane_sent_datagrams: Arc<AtomicU64>,
@@ -1364,6 +1620,10 @@ fn init_driver(
     };
     let book = P2pBook::new(by_fp);
     let now = shard_instant();
+    let dial_breaker_template = CircuitBreaker::new(P2P_DIAL_BREAKER_CONFIG)
+        .map_err(|e| anyhow::anyhow!("create p2p dial circuit breaker: {e}"))?;
+    let fail_slow = FailSlowGrader::new(crate::net::FAIL_SLOW_CONFIG, now)
+        .map_err(|e| anyhow::anyhow!("create p2p fail-slow grader: {e}"))?;
     let endpoint = Endpoint::<P2pClasses, Fixed, P2pBook>::new(
         config,
         Fixed::new(budget_bytes, 64),
@@ -1405,6 +1665,28 @@ fn init_driver(
     let liveness = state_dir
         .map(|dir| super::heartbeat::Plane::open(dir, local_name, &wake))
         .transpose()?;
+    let liveness_disk_sub = liveness.as_ref().and_then(|lp| {
+        let (shared_weak, _) = lp.incarnation();
+        let shared = shared_weak.upgrade()?;
+        let sub_tx = cmd_tx.clone();
+        let sub_wake = Arc::clone(&wake);
+        Some(shared.subscribe(Arc::new(move |ev| {
+            let crate::liveness::Event::Change(change) = ev else {
+                return;
+            };
+            match change {
+                hyper_liveness::Change::DiskSlow { peer, .. } => {
+                    let _ = sub_tx.try_send(Cmd::PeerDiskSlow { peer, slow: true });
+                    sub_wake.notify();
+                }
+                hyper_liveness::Change::DiskCaughtUp { peer, .. } => {
+                    let _ = sub_tx.try_send(Cmd::PeerDiskSlow { peer, slow: false });
+                    sub_wake.notify();
+                }
+                _ => {}
+            }
+        })))
+    });
 
     Ok(P2pDriver {
         local_id,
@@ -1417,7 +1699,17 @@ fn init_driver(
         plane,
         fence: PeerEpochFence::default(),
         outbox: ConvoRaftOutbox::new(usize::try_from(window_ceiling).unwrap_or(16 << 20)),
+        outbound_shedder: P2pOutboundShedder::default(),
+        load_shedding_enabled,
+        last_pressure_seq: crate::headroom::pressure().seq,
+        last_overload_level: crate::overload::max_level(),
+        dial_breaker_template,
+        fail_slow,
+        fail_slow_suspect: 0,
+        fail_slow_drain: 0,
+        next_fail_slow_sample: None,
         liveness,
+        _liveness_disk_sub: liveness_disk_sub,
         peers: HashMap::new(),
         name_to_id: HashMap::new(),
         caps_by_name: HashMap::new(),
@@ -1427,6 +1719,9 @@ fn init_driver(
         plane_ready_peers,
         starts,
         failed_until,
+        degraded_peers,
+        peer_path_degraded,
+        peer_disk_slow,
         cas_provider,
         cas_transfers: HashMap::new(),
         next_cas_transfer_id: 1,
@@ -1482,13 +1777,15 @@ impl P2pDriver {
             }
 
             let now = shard_instant();
+            self.sync_outbound_shedder(now);
             self.drain_cmds(now);
             self.check_dial_timeouts(now);
+            self.poll_fail_slow(now);
             // Flush liveness heartbeats and `ConvoRaftOutbox` BEFORE bulk P2P CAS so consensus
             // traffic NEVER starves behind bulk chunk transfers (P1 #4).
             self.drive_liveness_and_flush(now);
             self.poll_cas_transfers(now);
-            self.drain_cas_outbound();
+            self.drain_cas_outbound(now);
             let _ = self.driver.flush();
 
             if self.stopping.load(Ordering::Acquire) {
@@ -1524,7 +1821,20 @@ impl P2pDriver {
         let due = self.next_deadline();
         let wait_ns = due.map(|d| u64::try_from(d.saturating_duration_since(now).as_nanos()).unwrap_or(u64::MAX));
 
-        let P2pDriver { driver, plane_socket, plane, fence, wake, stopping, last_rx_ns, .. } = self;
+        let P2pDriver {
+            driver,
+            plane_socket,
+            plane,
+            fence,
+            wake,
+            stopping,
+            last_rx_ns,
+            last_pressure_seq,
+            last_overload_level,
+            ..
+        } = self;
+        let seen_pressure_seq = *last_pressure_seq;
+        let seen_overload_level = *last_overload_level;
         let kernel_stamps = plane_socket.stats().kernel_stamps;
         let mut arrived: Vec<(PeerId, SocketAddr, u64, Vec<u8>)> = Vec::new();
         let outcome = {
@@ -1540,13 +1850,23 @@ impl P2pDriver {
                 }
             }));
             let mut wake_fut = pin!(wake.notified());
+            let mut strain_fut = pin!(crate::overload::strain_changed().listen());
+            let mut pressure_fut = pin!(crate::headroom::pressure_changed());
             let mut timer_fut = wait_ns.map(sleep);
 
             poll_fn(|cx| {
                 if stopping.load(Ordering::Acquire) {
                     return Poll::Ready(Some(StepWake::Stopped));
                 }
-                if wake_fut.as_mut().poll(cx).is_ready() {
+                if crate::overload::max_level() != seen_overload_level
+                    || crate::headroom::pressure().seq != seen_pressure_seq
+                {
+                    return Poll::Ready(Some(StepWake::Cmd));
+                }
+                if wake_fut.as_mut().poll(cx).is_ready()
+                    || strain_fut.as_mut().poll(cx).is_ready()
+                    || pressure_fut.as_mut().poll(cx).is_ready()
+                {
                     return Poll::Ready(Some(StepWake::Cmd));
                 }
                 if let Poll::Ready(res) = ev_fut.as_mut().poll(cx) {
@@ -1577,7 +1897,131 @@ impl P2pDriver {
         let liveness_due = self.liveness.as_ref().and_then(super::heartbeat::Plane::deadline);
         let dial_due = self.peers.values().filter_map(|p| p.dialing_until).min();
         let cas_due = self.cas_transfers.values().map(|t| t.next_check).min();
-        [liveness_due, dial_due, cas_due, self.cas_budget_retry].into_iter().flatten().min()
+        [
+            liveness_due,
+            dial_due,
+            cas_due,
+            self.cas_budget_retry,
+            self.next_fail_slow_sample,
+            self.outbound_shedder.expiry(),
+        ]
+        .into_iter()
+        .flatten()
+        .min()
+    }
+
+    fn sync_outbound_shedder(&mut self, now: Instant) {
+        let overload_level = crate::overload::max_level();
+        let pressure = crate::headroom::pressure();
+        self.last_overload_level = overload_level;
+        self.last_pressure_seq = pressure.seq;
+        let stage = p2p_shed_stage(
+            crate::overload::enabled(),
+            overload_level,
+            self.load_shedding_enabled.load(Ordering::Acquire),
+            pressure,
+        );
+        self.outbound_shedder.sync(stage, now);
+    }
+
+    fn sync_peer_degraded_flags(&self, name: &str, path_degraded: bool, disk_slow: bool, degraded: bool) {
+        {
+            let mut set = self.peer_path_degraded.lock();
+            if path_degraded {
+                set.insert(name.to_owned());
+            } else {
+                set.remove(name);
+            }
+        }
+        {
+            let mut set = self.peer_disk_slow.lock();
+            if disk_slow {
+                set.insert(name.to_owned());
+            } else {
+                set.remove(name);
+            }
+        }
+        {
+            let mut set = self.degraded_peers.lock();
+            if degraded {
+                set.insert(name.to_owned());
+            } else {
+                set.remove(name);
+            }
+        }
+    }
+
+    fn apply_fail_slow_grade(&mut self, peer: PeerId, new_grade: FailSlowGrade) {
+        let transition = {
+            let Some(state) = self.peers.get_mut(&peer) else {
+                return;
+            };
+            let prev = state.fail_slow_grade;
+            if prev == new_grade {
+                return;
+            }
+            state.fail_slow_grade = new_grade;
+            (prev, state.name.clone(), state.path_degraded, state.disk_slow, state.is_degraded())
+        };
+        let (prev, name, path_degraded, disk_slow, degraded) = transition;
+        match prev {
+            FailSlowGrade::Suspect => {
+                self.fail_slow_suspect = self.fail_slow_suspect.saturating_sub(1);
+                atomic_sub_sat(&P2P_FAIL_SLOW_SUSPECT_PEERS, 1);
+            }
+            FailSlowGrade::Drain => {
+                self.fail_slow_drain = self.fail_slow_drain.saturating_sub(1);
+                atomic_sub_sat(&P2P_FAIL_SLOW_DRAIN_PEERS, 1);
+            }
+            FailSlowGrade::Healthy => {}
+        }
+        match new_grade {
+            FailSlowGrade::Suspect => {
+                self.fail_slow_suspect = self.fail_slow_suspect.saturating_add(1);
+                P2P_FAIL_SLOW_SUSPECT_PEERS.fetch_add(1, Ordering::Relaxed);
+                tracing::warn!(peer = %name, ?prev, grade = ?new_grade, "direct P2P peer graded fail-slow suspect");
+            }
+            FailSlowGrade::Drain => {
+                self.fail_slow_drain = self.fail_slow_drain.saturating_add(1);
+                P2P_FAIL_SLOW_DRAIN_PEERS.fetch_add(1, Ordering::Relaxed);
+                tracing::warn!(peer = %name, ?prev, grade = ?new_grade, "direct P2P peer graded fail-slow drain; deprioritizing");
+            }
+            FailSlowGrade::Healthy => {
+                tracing::info!(peer = %name, ?prev, "direct P2P peer recovered from fail-slow");
+            }
+        }
+        P2P_FAIL_SLOW_TRANSITIONS.fetch_add(1, Ordering::Relaxed);
+        self.sync_peer_degraded_flags(&name, path_degraded, disk_slow, degraded);
+    }
+
+    fn poll_fail_slow(&mut self, now: Instant) {
+        let any_connected = self.peers.values().any(|p| p.connected_epoch.is_some());
+        if !any_connected {
+            self.next_fail_slow_sample = None;
+            return;
+        }
+        if self.next_fail_slow_sample.is_some_and(|due| now < due) {
+            return;
+        }
+        self.next_fail_slow_sample = Some(now + P2P_FAIL_SLOW_SAMPLE_INTERVAL);
+
+        let samples: Vec<(PeerId, Duration)> = self
+            .peers
+            .iter()
+            .filter(|(_, st)| st.connected_epoch.is_some())
+            .filter_map(|(&id, _)| self.driver.endpoint().path(id).map(|p| (id, p.rtt)))
+            .filter(|(_, rtt)| !rtt.is_zero())
+            .collect();
+        for &(id, rtt) in &samples {
+            let _ = self.fail_slow.record(id, rtt, now);
+        }
+        let _ = self.fail_slow.evaluate(now);
+
+        let peer_ids: Vec<PeerId> = self.peers.keys().copied().collect();
+        for id in peer_ids {
+            let grade = self.fail_slow.grade(id).unwrap_or(FailSlowGrade::Healthy);
+            self.apply_fail_slow_grade(id, grade);
+        }
     }
 
     fn drain_cmds(&mut self, now: Instant) {
@@ -1596,23 +2040,27 @@ impl P2pDriver {
                 self.driver.endpoint().directory_mut().update(&entries);
                 let mut seen_ids = HashSet::with_capacity(entries.len());
                 self.name_to_id.clear();
+                let dial_breaker_template = self.dial_breaker_template;
                 for entry in entries {
                     let id = node_id(&entry.name);
                     seen_ids.insert(id);
                     self.name_to_id.insert(entry.name.clone(), id);
                     let caps = self.caps_by_name.get(&entry.name).copied().unwrap_or_default();
-                    let state = self
-                        .peers
-                        .entry(id)
-                        .or_insert_with(|| PeerState::new(entry.name.clone(), Vec::new(), caps));
+                    let state = self.peers.entry(id).or_insert_with(|| {
+                        PeerState::new(entry.name.clone(), Vec::new(), caps, dial_breaker_template)
+                    });
                     state.name = entry.name;
                     state.caps = caps;
                     if state.addrs != entry.addrs {
                         state.addrs = entry.addrs;
                         state.addr_cursor = 0;
                         state.dial_attempts = 0;
+                        state.dial_breaker.reset();
+                        state.dial_probe_inflight = false;
+                        self.failed_until.lock().remove(&state.name);
                     }
                     if state.connected_epoch.is_none() && (state.addrs.is_empty() || !state.caps.transport_v1) {
+                        state.cancel_dial_probe();
                         let name = state.name.clone();
                         state.fail_pending_harness(&format!("direct QUIC peer {name} has no eligible direct transport"));
                     }
@@ -1641,6 +2089,7 @@ impl P2pDriver {
                         }
                         ready_updates.push((id, is_ready));
                         if !state.caps.transport_v1 && state.connected_epoch.is_none() {
+                            state.cancel_dial_probe();
                             let name = state.name.clone();
                             state.fail_pending_harness(&format!("direct QUIC peer {name} does not support p2p-transport-v1"));
                         }
@@ -1762,6 +2211,27 @@ impl P2pDriver {
                     }
                 }
             }
+            Cmd::PeerDiskSlow { peer, slow } => {
+                let updated = self.peers.get_mut(&peer).and_then(|state| {
+                    if state.disk_slow == slow {
+                        return None;
+                    }
+                    state.disk_slow = slow;
+                    Some((state.name.clone(), state.path_degraded, state.disk_slow, state.is_degraded()))
+                });
+                if let Some((name, path_degraded, disk_slow, degraded)) = updated {
+                    if slow {
+                        P2P_DISK_SLOW_EVENTS.fetch_add(1, Ordering::Relaxed);
+                        tracing::warn!(
+                            peer = %name,
+                            "direct P2P peer reported DiskSlow; deprioritizing without dropping live connection"
+                        );
+                    } else {
+                        tracing::info!(peer = %name, "direct P2P peer disk caught up");
+                    }
+                    self.sync_peer_degraded_flags(&name, path_degraded, disk_slow, degraded);
+                }
+            }
         }
     }
 
@@ -1863,10 +2333,11 @@ impl P2pDriver {
         }
     }
 
-    fn drain_cas_outbound(&mut self) {
+    fn drain_cas_outbound(&mut self, now: Instant) {
         self.cas_budget_retry = None;
         let count = self.cas_outbound_slices.len();
         let mut hit_budget = false;
+        let shed_bulk = self.outbound_shedder.decide(P2pClass::SnapshotBulk, now) == ShedDecision::Shed;
         for _ in 0..count {
             let Some((peer, frame)) = self.cas_outbound_slices.pop_front() else {
                 break;
@@ -1880,12 +2351,18 @@ impl P2pDriver {
             if !speaks || !connected {
                 continue;
             }
+            if shed_bulk {
+                // Outbound-only Stage-1 shedding drops bulk CAS chunks immediately without
+                // requeue spin; callers fall back cleanly via stall/retransmit timeout.
+                P2P_OUTBOUND_SHED_FRAMES.fetch_add(1, Ordering::Relaxed);
+                continue;
+            }
             if snap_full {
                 self.cas_outbound_bytes = self.cas_outbound_bytes.saturating_add(len);
                 self.cas_outbound_slices.push_back((peer, frame));
                 continue;
             }
-            match self.driver.endpoint().send_frame(peer, LANE_SNAPSHOT_BULK, P2pKind::CasChunk, &frame) {
+            match self.driver.endpoint().send_frame_at(now, peer, LANE_SNAPSHOT_BULK, P2pKind::CasChunk, &frame) {
                 Ok(()) => {}
                 Err(TransportRefusal::LaneFull) => {
                     if let Some(state) = self.peers.get_mut(&peer) {
@@ -1903,22 +2380,42 @@ impl P2pDriver {
                     self.cas_outbound_slices.push_back((peer, frame));
                     continue;
                 }
+                Err(TransportRefusal::Busy) => {
+                    // Shed cleanly on explicit transport Busy refusal without warning spam.
+                    P2P_OUTBOUND_SHED_FRAMES.fetch_add(1, Ordering::Relaxed);
+                }
                 Err(_) => {}
             }
         }
         if hit_budget {
-            self.cas_budget_retry = Some(shard_instant() + CAS_BUDGET_RETRY_DELAY);
+            self.cas_budget_retry = Some(now + CAS_BUDGET_RETRY_DELAY);
         }
     }
 
     fn remove_peer(&mut self, id: PeerId, now: Instant) {
         if let Some(mut state) = self.peers.remove(&id) {
+            state.cancel_dial_probe();
+            match state.fail_slow_grade {
+                FailSlowGrade::Suspect => {
+                    self.fail_slow_suspect = self.fail_slow_suspect.saturating_sub(1);
+                    atomic_sub_sat(&P2P_FAIL_SLOW_SUSPECT_PEERS, 1);
+                }
+                FailSlowGrade::Drain => {
+                    self.fail_slow_drain = self.fail_slow_drain.saturating_sub(1);
+                    atomic_sub_sat(&P2P_FAIL_SLOW_DRAIN_PEERS, 1);
+                }
+                FailSlowGrade::Healthy => {}
+            }
             self.connected_peers.lock().remove(&state.name);
             self.plane_ready_peers.lock().remove(&state.name);
             self.failed_until.lock().remove(&state.name);
+            self.degraded_peers.lock().remove(&state.name);
+            self.peer_path_degraded.lock().remove(&state.name);
+            self.peer_disk_slow.lock().remove(&state.name);
             let name = state.name.clone();
             state.fail_pending_harness(&format!("peer {name} removed from directory"));
         }
+        self.fail_slow.remove_peer(id);
         if let Some(lp) = &mut self.liveness {
             lp.set_peer_plane_ready(id, false);
         }
@@ -1948,14 +2445,28 @@ impl P2pDriver {
                 state.fail_pending_harness(&format!("direct QUIC peer {peer} has no direct addresses"));
                 return;
             }
-            state.dial_attempts = 0;
+            match state.dial_breaker.allow(now) {
+                Ok(()) => {
+                    state.dial_probe_inflight = true;
+                    state.dial_attempts = 0;
+                }
+                Err(BreakerRefusal::Open { retry_at, .. }) => {
+                    self.failed_until.lock().insert(state.name.clone(), retry_at);
+                    state.fail_pending_harness(&format!("direct QUIC peer {peer} dial circuit breaker open"));
+                    return;
+                }
+                Err(BreakerRefusal::ProbeLimitReached { .. }) => {
+                    state.fail_pending_harness(&format!("direct QUIC peer {peer} dial probe already in flight"));
+                    return;
+                }
+            }
         }
         self.dial_next_addr(id, now, &format!("direct QUIC dial to {peer} failed"));
     }
 
     /// Step across advertised addresses for `id` with a bounded per-address dial slice, entering
-    /// cooldown and failing pending requests with [`DirectSendErr::PreSend`] only once every
-    /// candidate address in this cycle has failed.
+    /// jittered circuit-breaker cooldown and failing pending requests with [`DirectSendErr::PreSend`]
+    /// only once every candidate address in this cycle has failed.
     fn dial_next_addr(&mut self, id: PeerId, now: Instant, last_reason: &str) {
         let mut reason = last_reason.to_owned();
         loop {
@@ -1966,6 +2477,7 @@ impl P2pDriver {
                 if state.connected_epoch.is_some() {
                     state.dialing_until = None;
                     state.dial_attempts = 0;
+                    state.cancel_dial_probe();
                     return;
                 }
                 if !state.caps.transport_v1 || !state.has_more_dial_addrs() {
@@ -1984,7 +2496,14 @@ impl P2pDriver {
                 if let Some(state) = self.peers.get_mut(&id) {
                     state.dialing_until = None;
                     state.dial_attempts = 0;
-                    self.failed_until.lock().insert(state.name.clone(), Instant::now() + DIAL_TIMEOUT);
+                    state.dial_probe_inflight = false;
+                    state.dial_breaker.on_failure_jittered(now, rand::random::<u64>());
+                    P2P_DIAL_BREAKER_TRIPS.fetch_add(1, Ordering::Relaxed);
+                    let until = match state.dial_breaker.state(now) {
+                        BreakerState::Open { until } => until,
+                        BreakerState::Closed | BreakerState::HalfOpen { .. } => now + DIAL_TIMEOUT,
+                    };
+                    self.failed_until.lock().insert(state.name.clone(), until);
                     state.fail_pending_harness(&reason);
                 }
                 return;
@@ -2074,7 +2593,9 @@ impl P2pDriver {
             }
             TransportEvent::LaneRoom { peer, lane, .. } => {
                 if let Some(state) = self.peers.get_mut(&peer) {
-                    if lane == LANE_RAFT_DATA {
+                    if lane == LANE_RAFT_CONTROL {
+                        state.raft_control_lane_full = false;
+                    } else if lane == LANE_RAFT_DATA {
                         state.data_lane_full = false;
                     } else if lane == LANE_SNAPSHOT_BULK {
                         state.snap_lane_full = false;
@@ -2112,6 +2633,7 @@ impl P2pDriver {
             }
             TransportEvent::Closed { peer, epoch, .. } => {
                 let mut closed_active = false;
+                let mut sync_flags: Option<(String, bool, bool, bool)> = None;
                 if let Some(state) = self.peers.get_mut(&peer) {
                     state.live_conns.retain(|c| c.quic_epoch != epoch);
                     if state.connected_epoch == Some(epoch) {
@@ -2120,13 +2642,31 @@ impl P2pDriver {
                         state.installed_epoch = None;
                         state.epoch_sent = 0;
                         state.plane_addr = None;
+                        state.raft_control_lane_full = false;
                         state.data_lane_full = false;
                         state.snap_lane_full = false;
+                        state.path_degraded = false;
+                        if state.dialing_until.is_none() {
+                            state.cancel_dial_probe();
+                        }
                         self.connected_peers.lock().remove(&state.name);
                         self.plane_ready_peers.lock().remove(&state.name);
+                        sync_flags = Some((
+                            state.name.clone(),
+                            state.path_degraded,
+                            state.disk_slow,
+                            state.is_degraded(),
+                        ));
+                    } else if state.connected_epoch.is_none() && state.dialing_until.is_none() {
+                        state.cancel_dial_probe();
                     }
                 }
+                if let Some((name, path_degraded, disk_slow, degraded)) = sync_flags {
+                    self.sync_peer_degraded_flags(&name, path_degraded, disk_slow, degraded);
+                }
                 if closed_active {
+                    self.fail_slow.remove_peer(peer);
+                    self.apply_fail_slow_grade(peer, FailSlowGrade::Healthy);
                     if let Some(lp) = &mut self.liveness {
                         lp.set_peer_plane_ready(peer, false);
                     }
@@ -2149,10 +2689,39 @@ impl P2pDriver {
                     self.dial_next_addr(peer, now, &reason);
                 }
             }
-            TransportEvent::BodyReady { .. }
-            | TransportEvent::Writable { .. }
-            | TransportEvent::Degrading { .. }
-            | TransportEvent::Progressing { .. } => {}
+            TransportEvent::Degrading { peer, epoch } => {
+                let updated = self.peers.get_mut(&peer).and_then(|state| {
+                    if state.connected_epoch != Some(epoch) || state.path_degraded {
+                        return None;
+                    }
+                    state.path_degraded = true;
+                    Some((state.name.clone(), state.path_degraded, state.disk_slow, state.is_degraded()))
+                });
+                if let Some((name, path_degraded, disk_slow, degraded)) = updated {
+                    P2P_PATH_DEGRADING_EVENTS.fetch_add(1, Ordering::Relaxed);
+                    tracing::warn!(
+                        peer = %name,
+                        epoch,
+                        "direct P2P QUIC path degrading; deprioritizing without dropping live connection"
+                    );
+                    self.sync_peer_degraded_flags(&name, path_degraded, disk_slow, degraded);
+                }
+            }
+            TransportEvent::Progressing { peer, epoch } => {
+                let updated = self.peers.get_mut(&peer).and_then(|state| {
+                    if state.connected_epoch != Some(epoch) || !state.path_degraded {
+                        return None;
+                    }
+                    state.path_degraded = false;
+                    Some((state.name.clone(), state.path_degraded, state.disk_slow, state.is_degraded()))
+                });
+                if let Some((name, path_degraded, disk_slow, degraded)) = updated {
+                    P2P_PATH_PROGRESSING_EVENTS.fetch_add(1, Ordering::Relaxed);
+                    tracing::info!(peer = %name, epoch, "direct P2P QUIC path progressing again");
+                    self.sync_peer_degraded_flags(&name, path_degraded, disk_slow, degraded);
+                }
+            }
+            TransportEvent::BodyReady { .. } | TransportEvent::Writable { .. } => {}
         }
     }
 
@@ -2183,11 +2752,11 @@ impl P2pDriver {
         let caps = self.caps_by_name.get(&peer_name).copied().unwrap_or_default();
         self.name_to_id.insert(peer_name.clone(), peer);
         let canonical = is_canonical_role(self.local_id, peer, role);
+        let dial_breaker_template = self.dial_breaker_template;
         let ep = self.driver.endpoint();
-        let state = self
-            .peers
-            .entry(peer)
-            .or_insert_with(|| PeerState::new(peer_name.clone(), Vec::new(), caps));
+        let state = self.peers.entry(peer).or_insert_with(|| {
+            PeerState::new(peer_name.clone(), Vec::new(), caps, dial_breaker_template)
+        });
         state.live_conns.retain(|c| c.quic_epoch != epoch && ep.connection_live(peer, c.quic_epoch));
         // Resolve the exact remote SocketAddr belonging to this newly established connection rather
         // than picking an arbitrary slot from `established_buf` when 2 connections coexist.
@@ -2202,13 +2771,22 @@ impl P2pDriver {
         state.connected_epoch = Some(epoch);
         state.dialing_until = None;
         state.dial_attempts = 0;
+        state.dial_probe_inflight = false;
+        if matches!(state.dial_breaker.state(now), BreakerState::Open { .. }) {
+            state.dial_breaker.reset();
+        } else {
+            state.dial_breaker.on_success();
+        }
         state.path_mtu = path_mtu;
+        state.raft_control_lane_full = false;
         state.data_lane_full = false;
         state.snap_lane_full = false;
+        state.path_degraded = false;
         // Re-bind the datagram plane on every new QUIC epoch so a restarted peer immediately
         // switches to its new UDP port and fresh exporter keys (frames during the 1-RTT bind ride
-        // QUIC LANE_RAFT_DATA seamlessly onto the new connection). Keep all live connections'
-        // secrets in `live_conns` so simultaneous mutual dials converge deterministically.
+        // QUIC LANE_RAFT_CONTROL / LANE_RAFT_DATA seamlessly onto the new connection). Keep all
+        // live connections' secrets in `live_conns` so simultaneous mutual dials converge
+        // deterministically.
         state.installed_epoch = None;
         state.epoch_sent = 0;
         state.plane_addr = None;
@@ -2229,8 +2807,10 @@ impl P2pDriver {
                 state.live_conns.remove(0);
             }
         }
+        let degraded_snapshot = (state.path_degraded, state.disk_slow, state.is_degraded());
         let pending: Vec<PendingHarness> = state.pending_harness.drain(..).collect();
 
+        self.sync_peer_degraded_flags(&peer_name, degraded_snapshot.0, degraded_snapshot.1, degraded_snapshot.2);
         self.connected_peers.lock().insert(peer_name.clone());
         self.plane_ready_peers.lock().remove(&peer_name);
         if let Some(lp) = &mut self.liveness {
@@ -2244,7 +2824,7 @@ impl P2pDriver {
         // Send PlaneHello over LANE_CONTROL so both ends install the exact same shared epoch and
         // learn each other's dedicated UDP PlaneSocket port.
         if secret_ok && tag_ok {
-            self.send_plane_hello(peer, conn_tag, min_epoch, 0);
+            self.send_plane_hello(now, peer, conn_tag, min_epoch, 0);
         }
 
         for item in pending {
@@ -2252,7 +2832,7 @@ impl P2pDriver {
         }
     }
 
-    fn send_plane_hello(&mut self, peer: PeerId, conn_tag: [u8; 8], min_epoch: u32, rekey: u32) -> bool {
+    fn send_plane_hello(&mut self, now: Instant, peer: PeerId, conn_tag: [u8; 8], min_epoch: u32, rekey: u32) -> bool {
         self.plane_advertised =
             p2p_advertised_addrs(self.plane_addr).into_iter().filter_map(|s| s.parse().ok()).collect();
         let hello = PlaneHello {
@@ -2268,7 +2848,7 @@ impl P2pDriver {
         };
         self.driver
             .endpoint()
-            .send_frame(peer, LANE_CONTROL, P2pKind::PlaneHello, &encoded)
+            .send_frame_at(now, peer, LANE_CONTROL, P2pKind::PlaneHello, &encoded)
             .is_ok()
     }
 
@@ -2280,7 +2860,9 @@ impl P2pDriver {
                 };
                 self.on_plane_hello(peer, hello, now);
             }
-            (LANE_RAFT_DATA, P2pKind::RaftData) | (LANE_SNAPSHOT_BULK, P2pKind::SnapshotBulk) => {
+            (LANE_RAFT_CONTROL, P2pKind::RaftControl)
+            | (LANE_RAFT_DATA, P2pKind::RaftData)
+            | (LANE_SNAPSHOT_BULK, P2pKind::SnapshotBulk) => {
                 let Some(from) = self.peers.get(&peer).map(|p| p.name.clone()) else {
                     return;
                 };
@@ -2489,7 +3071,7 @@ impl P2pDriver {
         }
 
         if let Some((agreed_min, rekey)) = echo {
-            let _ = self.send_plane_hello(peer, hello.conn_tag, agreed_min, rekey);
+            let _ = self.send_plane_hello(now, peer, hello.conn_tag, agreed_min, rekey);
         }
 
         if let Some(lp) = &mut self.liveness {
@@ -2518,7 +3100,7 @@ impl P2pDriver {
         });
 
         if let Some((conn_tag, min_epoch, next_rekey)) = live_attempt {
-            if self.send_plane_hello(peer, conn_tag, min_epoch, next_rekey) {
+            if self.send_plane_hello(now, peer, conn_tag, min_epoch, next_rekey) {
                 return;
             }
             if let Some(state) = self.peers.get_mut(&peer)
@@ -2529,20 +3111,26 @@ impl P2pDriver {
         }
 
         if exhausted {
-            let peer_name = self.peers.get_mut(&peer).map(|state| {
+            let peer_info = self.peers.get_mut(&peer).map(|state| {
                 state.connected_epoch = None;
                 state.live_conns.clear();
                 state.installed_epoch = None;
                 state.epoch_sent = 0;
                 state.plane_addr = None;
-                state.name.clone()
+                state.raft_control_lane_full = false;
+                state.data_lane_full = false;
+                state.snap_lane_full = false;
+                state.path_degraded = false;
+                state.cancel_dial_probe();
+                (state.name.clone(), state.path_degraded, state.disk_slow, state.is_degraded())
             });
             self.plane.remove_peer(peer);
             self.driver.endpoint().disconnect(now, peer);
             if let Some(lp) = &mut self.liveness {
                 lp.set_peer_plane_ready(peer, false);
             }
-            if let Some(name) = peer_name {
+            if let Some((name, path_degraded, disk_slow, degraded)) = peer_info {
+                self.sync_peer_degraded_flags(&name, path_degraded, disk_slow, degraded);
                 self.connected_peers.lock().remove(&name);
                 self.plane_ready_peers.lock().remove(&name);
                 self.ensure_connected(&name, now);
@@ -2710,7 +3298,7 @@ impl P2pDriver {
         let peer_ids = std::mem::take(&mut self.pending_peers_buf);
 
         for &peer in &peer_ids {
-            let (connected, dg_ready, mtu, data_full, snap_full) = {
+            let (connected, dg_ready, mtu, raft_control_v1, ctrl_full, data_full, snap_full) = {
                 let path_mtu = self.driver.endpoint().path(peer).map(|p| usize::from(p.max_datagram));
                 let Some(state) = self.peers.get_mut(&peer) else {
                     continue;
@@ -2725,6 +3313,8 @@ impl P2pDriver {
                     state.connected_epoch.is_some(),
                     state.datagram_ready(),
                     state.path_mtu,
+                    state.caps.raft_control_v1,
+                    state.raft_control_lane_full,
                     state.data_lane_full,
                     state.snap_lane_full,
                 )
@@ -2747,25 +3337,63 @@ impl P2pDriver {
             }
 
             // Re-read `dg_ready` after `flush_plane` in case `CounterExhausted` cleared
-            // `installed_epoch` so pending frames fall back onto `LANE_RAFT_DATA` immediately!
+            // `installed_epoch` so pending frames fall back onto QUIC immediately!
             let dg_ready = self.peers.get(&peer).is_some_and(PeerState::datagram_ready);
             if connected {
-                if !data_full {
+                // 1. Dedicated rank-0 `LANE_RAFT_CONTROL` (unconditionally exempt from shedding).
+                if raft_control_v1 && !ctrl_full {
                     let ep = self.driver.endpoint();
-                    let drain = self.outbox.drain_raft_data_lane(peer, dg_ready, &mut self.scratch, |frame| {
-                        ep.send_frame(peer, LANE_RAFT_DATA, P2pKind::RaftData, frame)
-                    });
+                    let drain = self.outbox.drain_raft_control_lane(
+                        peer,
+                        dg_ready,
+                        raft_control_v1,
+                        &mut self.scratch,
+                        |frame| ep.send_frame_at(now, peer, LANE_RAFT_CONTROL, P2pKind::RaftControl, frame),
+                    );
+                    if drain.lane_full
+                        && let Some(state) = self.peers.get_mut(&peer)
+                    {
+                        state.raft_control_lane_full = true;
+                    }
+                }
+                // 2. `LANE_RAFT_DATA`: Stage-2 sheds bulk appends; control fallback frames stay exempt.
+                if !data_full {
+                    let shed_raft_data = self.outbound_shedder.decide(P2pClass::RaftData, now) == ShedDecision::Shed;
+                    let ep = self.driver.endpoint();
+                    let drain = self.outbox.drain_raft_data_lane(
+                        peer,
+                        dg_ready,
+                        raft_control_v1,
+                        &mut self.scratch,
+                        |frame, is_control_fallback| {
+                            if !is_control_fallback && shed_raft_data {
+                                return Err(TransportRefusal::Busy);
+                            }
+                            ep.send_frame_at(now, peer, LANE_RAFT_DATA, P2pKind::RaftData, frame)
+                        },
+                    );
+                    if drain.shed > 0 {
+                        P2P_OUTBOUND_SHED_FRAMES.fetch_add(drain.shed as u64, Ordering::Relaxed);
+                    }
                     if drain.lane_full
                         && let Some(state) = self.peers.get_mut(&peer)
                     {
                         state.data_lane_full = true;
                     }
                 }
+                // 3. `LANE_SNAPSHOT_BULK`: Stage-1 sheds outbound bulk snapshots cleanly.
                 if !snap_full {
+                    let shed_snapshot = self.outbound_shedder.decide(P2pClass::SnapshotBulk, now) == ShedDecision::Shed;
                     let ep = self.driver.endpoint();
                     let drain = self.outbox.drain_snapshot_lane(peer, &mut self.scratch, |frame| {
-                        ep.send_frame(peer, LANE_SNAPSHOT_BULK, P2pKind::SnapshotBulk, frame)
+                        if shed_snapshot {
+                            return Err(TransportRefusal::Busy);
+                        }
+                        ep.send_frame_at(now, peer, LANE_SNAPSHOT_BULK, P2pKind::SnapshotBulk, frame)
                     });
+                    if drain.shed > 0 {
+                        P2P_OUTBOUND_SHED_FRAMES.fetch_add(drain.shed as u64, Ordering::Relaxed);
+                    }
                     if drain.lane_full
                         && let Some(state) = self.peers.get_mut(&peer)
                     {
@@ -3606,6 +4234,340 @@ mod tests {
                 .fetch_cas_chunk("cas-peer-b", &trusted_digest, "repo-a", "refs/heads/feature", Duration::from_secs(2))
                 .await;
             anyhow::ensure!(ok.as_deref() == Some(trusted_bytes.as_slice()), "same-repo trusted P2P request must succeed");
+            Ok(())
+        })
+    }
+
+    /// K2 deliverable 2 & 5(b): outbound-only two-stage `P2pOutboundShedder` is opt-in (off by
+    /// default), Stage 1 sheds `SnapshotBulk` only, Stage 2 adds `RaftData`, while rank-0
+    /// `Control`/`RaftControl` and rank-1 `SessionRpc` stay unconditionally protected.
+    #[test]
+    fn k2_p2p_outbound_shedder_opt_in_and_two_stage_protects_control_and_rpc() {
+        let calm = crate::headroom::Pressure::default();
+        let strained = crate::headroom::Pressure { write_pressure_pm: 1_200, ..Default::default() };
+        let alarmed = crate::headroom::Pressure { alarmed: true, ..Default::default() };
+
+        // Disabled (default opt-in): stage stays 0 regardless of overload/pressure.
+        assert_eq!(p2p_shed_stage(false, 2, false, alarmed), 0);
+        // Server opt-in drives Stage 1 and Stage 2.
+        assert_eq!(p2p_shed_stage(true, 1, false, calm), 1);
+        assert_eq!(p2p_shed_stage(true, 2, false, calm), 2);
+        // Runner opt-in drives Stage 1 (strained) and Stage 2 (alarmed).
+        assert_eq!(p2p_shed_stage(false, 0, true, calm), 0);
+        assert_eq!(p2p_shed_stage(false, 0, true, strained), 1);
+        assert_eq!(p2p_shed_stage(false, 0, true, alarmed), 2);
+
+        let t0 = Instant::now();
+        let mut shedder = P2pOutboundShedder::default();
+        assert_eq!(shedder.decide(P2pClass::SnapshotBulk, t0), ShedDecision::Admit);
+
+        // Stage 1: sheds SnapshotBulk only.
+        shedder.sync(1, t0);
+        assert_eq!(shedder.decide(P2pClass::Control, t0), ShedDecision::Admit);
+        assert_eq!(shedder.decide(P2pClass::RaftControl, t0), ShedDecision::Admit);
+        assert_eq!(shedder.decide(P2pClass::SessionRpc, t0), ShedDecision::Admit);
+        assert_eq!(shedder.decide(P2pClass::RaftData, t0), ShedDecision::Admit);
+        assert_eq!(shedder.decide(P2pClass::SnapshotBulk, t0), ShedDecision::Shed);
+
+        // Stage 2: sheds SnapshotBulk + RaftData, unconditionally protecting rank 0 & rank 1.
+        let t1 = t0 + Duration::from_secs(1);
+        shedder.sync(2, t1);
+        assert_eq!(shedder.decide(P2pClass::Control, t1), ShedDecision::Admit);
+        assert_eq!(shedder.decide(P2pClass::RaftControl, t1), ShedDecision::Admit);
+        assert_eq!(shedder.decide(P2pClass::SessionRpc, t1), ShedDecision::Admit);
+        assert_eq!(shedder.decide(P2pClass::RaftData, t1), ShedDecision::Shed);
+        assert_eq!(shedder.decide(P2pClass::SnapshotBulk, t1), ShedDecision::Shed);
+
+        // Auto-expires cleanly after P2P_OUTBOUND_SHED_WINDOW.
+        let expired = t1 + P2P_OUTBOUND_SHED_WINDOW + Duration::from_millis(1);
+        assert_eq!(shedder.decide(P2pClass::SnapshotBulk, expired), ShedDecision::Admit);
+        assert_eq!(shedder.decide(P2pClass::RaftData, expired), ShedDecision::Admit);
+    }
+
+    /// K2 deliverable 2 & 5(b): live loopback direct QUIC delivers Raft control + `ContextControl`
+    /// over dedicated rank-0 `LANE_RAFT_CONTROL` when `raft_control_v1 == true` (without touching
+    /// `LANE_CONTROL`'s `PlaneHello`), and falls back cleanly to `LANE_RAFT_DATA` when
+    /// `raft_control_v1 == false` or a control frame exceeds `4800 B`.
+    #[test]
+    fn k2_raft_control_lane_e2e_delivery_and_legacy_fallback_over_direct_quic() -> anyhow::Result<()> {
+        crate::rt::block_on(async {
+            let dir = tempfile::tempdir()?;
+            let id_a = Identity::load_or_create(&dir.path().join("a"), "rc-peer-a")?;
+            let id_b = Identity::load_or_create(&dir.path().join("b"), "rc-peer-b")?;
+
+            let (a_tx, _a_rx) =
+                crate::memory::queue::unbounded::<ConvoRaftIn>(&crate::memory::owners::CHANNELS);
+            let (b_tx, b_rx) =
+                crate::memory::queue::unbounded::<ConvoRaftIn>(&crate::memory::owners::CHANNELS);
+
+            let quic_a = PeerQuic::start("127.0.0.1:0".parse()?, &id_a, None, Some(a_tx))?;
+            let quic_b = PeerQuic::start("127.0.0.1:0".parse()?, &id_b, None, Some(b_tx))?;
+
+            // Opt-in runner load-shedding flag defaults to false and toggles lock-free.
+            anyhow::ensure!(!quic_a.load_shedding_enabled());
+            quic_a.set_load_shedding_enabled(true);
+            anyhow::ensure!(quic_a.load_shedding_enabled());
+            quic_a.set_load_shedding_enabled(false);
+
+            // Disable UDP datagram plane so all Raft control rides QUIC lanes (`LANE_RAFT_CONTROL` vs fallback).
+            let rc_caps = PeerCaps {
+                transport_v1: true,
+                datagram_v1: false,
+                redirect_v1: false,
+                cas_chunks_v1: false,
+                swim_detector_v1: false,
+                raft_control_v1: true,
+            };
+            quic_a.update_peers(vec![PeerEntry {
+                name: "rc-peer-b".into(),
+                fingerprint: id_b.fingerprint.clone(),
+                addrs: vec![quic_b.local_addr()],
+            }]);
+            quic_b.update_peers(vec![PeerEntry {
+                name: "rc-peer-a".into(),
+                fingerprint: id_a.fingerprint.clone(),
+                addrs: vec![quic_a.local_addr()],
+            }]);
+            quic_a.update_peer_caps(HashMap::from([("rc-peer-b".into(), rc_caps)]));
+            quic_b.update_peer_caps(HashMap::from([("rc-peer-a".into(), rc_caps)]));
+
+            quic_a.warm_peer("rc-peer-b");
+            crate::rt::timeout(DIAL_TIMEOUT, async {
+                while !quic_a.is_connected("rc-peer-b") || !quic_b.is_connected("rc-peer-a") {
+                    crate::rt::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await?;
+
+            // 1. raft_control_v1 == true: Heartbeat + ContextControl ride LANE_RAFT_CONTROL;
+            //    oversized >4800B ContextControl & DataAppend ride LANE_RAFT_DATA.
+            let hb = Message {
+                msg_type: MessageType::MsgHeartbeat,
+                to: node_id("rc-peer-b"),
+                from: node_id("rc-peer-a"),
+                term: 9,
+                ..Default::default()
+            }
+            .encode_to_vec();
+            let ctx_ctrl = Message {
+                msg_type: MessageType::MsgHeartbeat,
+                to: node_id("rc-peer-b"),
+                from: node_id("rc-peer-a"),
+                term: 9,
+                context: b"KPV1-probe-1".to_vec(),
+                ..Default::default()
+            }
+            .encode_to_vec();
+            let oversized_ctx = Message {
+                msg_type: MessageType::MsgHeartbeat,
+                to: node_id("rc-peer-b"),
+                from: node_id("rc-peer-a"),
+                term: 9,
+                context: vec![0x42; 5000],
+                ..Default::default()
+            }
+            .encode_to_vec();
+            let data_append = Message {
+                msg_type: MessageType::MsgAppend,
+                to: node_id("rc-peer-b"),
+                from: node_id("rc-peer-a"),
+                term: 9,
+                entries: vec![Entry { data: vec![0x33; 2048], ..Default::default() }],
+                ..Default::default()
+            }
+            .encode_to_vec();
+
+            anyhow::ensure!(quic_a.send_convo_raft("rc-peer-b", "rc-hb", "rc-peer-a", &hb));
+            anyhow::ensure!(quic_a.send_convo_raft("rc-peer-b", "rc-ctx", "rc-peer-a", &ctx_ctrl));
+            anyhow::ensure!(quic_a.send_convo_raft("rc-peer-b", "rc-big-ctx", "rc-peer-a", &oversized_ctx));
+            anyhow::ensure!(quic_a.send_convo_raft("rc-peer-b", "rc-data", "rc-peer-a", &data_append));
+
+            let mut received = HashMap::new();
+            crate::rt::timeout(Duration::from_secs(5), async {
+                while received.len() < 4 {
+                    let frame = b_rx.recv().await?;
+                    received.insert(frame.session, frame.bytes);
+                }
+                anyhow::Ok(())
+            })
+            .await??;
+            anyhow::ensure!(received.get("rc-hb") == Some(&hb));
+            anyhow::ensure!(received.get("rc-ctx") == Some(&ctx_ctrl));
+            anyhow::ensure!(received.get("rc-big-ctx") == Some(&oversized_ctx));
+            anyhow::ensure!(received.get("rc-data") == Some(&data_append));
+
+            // 2. Flip peer caps to legacy `!raft_control_v1`: control falls back to LANE_RAFT_DATA cleanly.
+            let legacy_caps = PeerCaps { raft_control_v1: false, ..rc_caps };
+            quic_a.update_peer_caps(HashMap::from([("rc-peer-b".into(), legacy_caps)]));
+            anyhow::ensure!(quic_a.send_convo_raft("rc-peer-b", "legacy-hb", "rc-peer-a", &hb));
+            let legacy = crate::rt::timeout(Duration::from_secs(3), b_rx.recv()).await??;
+            anyhow::ensure!(legacy.session == "legacy-hb" && legacy.bytes == hb);
+            Ok(())
+        })
+    }
+
+    /// K2 deliverable 3 & 5(c): P2P `FailSlowGrader` grades a slow peer across >= 3 peers, and
+    /// `DiskSlow`/`DiskCaughtUp` updates degraded flags and `cas_chunk_peers` preference order
+    /// without dropping live connections.
+    #[test]
+    fn k2_p2p_fail_slow_and_disk_slow_deprioritize_cas_peers_without_disconnect() -> anyhow::Result<()> {
+        // 1. Deterministic FailSlowGrader check across 4 peers (3 healthy @ 10ms, 1 slow @ 100ms).
+        let t0 = Instant::now();
+        let mut grader = FailSlowGrader::new(crate::net::FAIL_SLOW_CONFIG, t0)?;
+        let mut cursor = t0;
+        for _window in 0..4 {
+            for step in 1..=6 {
+                let at = cursor + Duration::from_millis(step * 1500);
+                let _ = grader.record(1, Duration::from_millis(10), at);
+                let _ = grader.record(2, Duration::from_millis(10), at);
+                let _ = grader.record(3, Duration::from_millis(10), at);
+                let _ = grader.record(4, Duration::from_millis(100), at);
+            }
+            cursor += crate::net::FAIL_SLOW_CONFIG.window;
+            let _ = grader.evaluate(cursor);
+        }
+        anyhow::ensure!(grader.grade(1) == Some(FailSlowGrade::Healthy));
+        anyhow::ensure!(grader.grade(4) == Some(FailSlowGrade::Drain));
+
+        // 2. Live PeerQuic DiskSlow deprioritizes degraded peer in `cas_chunk_peers` without closing.
+        crate::rt::block_on(async {
+            let dir = tempfile::tempdir()?;
+            let id_a = Identity::load_or_create(&dir.path().join("a"), "fs-a")?;
+            let id_b = Identity::load_or_create(&dir.path().join("b"), "fs-b")?;
+            let id_c = Identity::load_or_create(&dir.path().join("c"), "fs-c")?;
+
+            let quic_a = PeerQuic::start("127.0.0.1:0".parse()?, &id_a, None, None)?;
+            let quic_b = PeerQuic::start("127.0.0.1:0".parse()?, &id_b, None, None)?;
+            let quic_c = PeerQuic::start("127.0.0.1:0".parse()?, &id_c, None, None)?;
+
+            let caps = PeerCaps {
+                transport_v1: true,
+                datagram_v1: true,
+                redirect_v1: false,
+                cas_chunks_v1: true,
+                swim_detector_v1: false,
+                raft_control_v1: true,
+            };
+            quic_a.update_peers(vec![
+                PeerEntry { name: "fs-b".into(), fingerprint: id_b.fingerprint.clone(), addrs: vec![quic_b.local_addr()] },
+                PeerEntry { name: "fs-c".into(), fingerprint: id_c.fingerprint.clone(), addrs: vec![quic_c.local_addr()] },
+            ]);
+            quic_b.update_peers(vec![PeerEntry { name: "fs-a".into(), fingerprint: id_a.fingerprint.clone(), addrs: vec![quic_a.local_addr()] }]);
+            quic_c.update_peers(vec![PeerEntry { name: "fs-a".into(), fingerprint: id_a.fingerprint.clone(), addrs: vec![quic_a.local_addr()] }]);
+            quic_a.update_peer_caps(HashMap::from([("fs-b".into(), caps), ("fs-c".into(), caps)]));
+
+            quic_a.warm_peer("fs-b");
+            quic_a.warm_peer("fs-c");
+            crate::rt::timeout(DIAL_TIMEOUT, async {
+                while !quic_a.is_connected("fs-b") || !quic_a.is_connected("fs-c") {
+                    crate::rt::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await?;
+            anyhow::ensure!(quic_a.cas_chunk_peers() == vec!["fs-b".to_owned(), "fs-c".to_owned()]);
+
+            // Deliver DiskSlow for fs-b: fs-b stays connected, marked degraded, and moves behind fs-c.
+            let before_disk_events = p2p_disk_slow_events();
+            let _ = quic_a.0.tx.try_send(Cmd::PeerDiskSlow { peer: node_id("fs-b"), slow: true });
+            quic_a.0.wake.notify();
+            crate::rt::timeout(Duration::from_secs(2), async {
+                while !quic_a.is_peer_disk_slow("fs-b") {
+                    crate::rt::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await?;
+            anyhow::ensure!(quic_a.is_connected("fs-b"), "DiskSlow must NEVER drop a live connection");
+            anyhow::ensure!(quic_a.is_peer_degraded("fs-b"));
+            anyhow::ensure!(p2p_disk_slow_events() > before_disk_events);
+            anyhow::ensure!(quic_a.cas_chunk_peers() == vec!["fs-c".to_owned(), "fs-b".to_owned()]);
+
+            // DiskCaughtUp restores healthy ordering cleanly.
+            let _ = quic_a.0.tx.try_send(Cmd::PeerDiskSlow { peer: node_id("fs-b"), slow: false });
+            quic_a.0.wake.notify();
+            crate::rt::timeout(Duration::from_secs(2), async {
+                while quic_a.is_peer_disk_slow("fs-b") {
+                    crate::rt::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await?;
+            anyhow::ensure!(!quic_a.is_peer_degraded("fs-b"));
+            anyhow::ensure!(quic_a.cas_chunk_peers() == vec!["fs-b".to_owned(), "fs-c".to_owned()]);
+            Ok(())
+        })
+    }
+
+    /// K2 deliverable 4 & 5(d): per-peer P2P dial `CircuitBreaker` syncs jittered `Open { until }`
+    /// into `failed_until`, resets cleanly when `UpdatePeers` changes `addrs`, and cancels an
+    /// interrupted `HalfOpen` dial probe via `on_cancel()` without wedging `ProbeLimitReached`.
+    #[test]
+    fn k2_p2p_dial_circuit_breaker_syncs_failed_until_resets_and_cancels_half_open() -> anyhow::Result<()> {
+        // 1. Deterministic state machine check for jittered open, reset, and HalfOpen cancel.
+        let t0 = Instant::now();
+        let cb = CircuitBreaker::new(P2P_DIAL_BREAKER_CONFIG)?;
+        let mut st = PeerState::new("dead".into(), vec!["127.0.0.1:19991".parse()?], PeerCaps::default(), cb);
+        anyhow::ensure!(st.dial_breaker.allow(t0).is_ok());
+        st.dial_probe_inflight = true;
+        st.dial_probe_inflight = false;
+        st.dial_breaker.on_failure_jittered(t0, 0x1234_5678);
+        let open_until = match st.dial_breaker.state(t0) {
+            BreakerState::Open { until } => until,
+            other => anyhow::bail!("expected Open state after dial failure, got {other:?}"),
+        };
+        anyhow::ensure!(open_until >= t0 + DIAL_TIMEOUT, "jittered open must stay >= DIAL_TIMEOUT");
+        anyhow::ensure!(matches!(st.dial_breaker.allow(t0), Err(BreakerRefusal::Open { .. })));
+
+        // Advance past open_until -> enter HalfOpen probe, then interrupt via cancel_dial_probe().
+        let t_probe = open_until + Duration::from_millis(1);
+        anyhow::ensure!(st.dial_breaker.allow(t_probe).is_ok());
+        st.dial_probe_inflight = true;
+        // While in-flight, a second probe is refused with ProbeLimitReached.
+        anyhow::ensure!(matches!(
+            st.dial_breaker.allow(t_probe),
+            Err(BreakerRefusal::ProbeLimitReached { .. })
+        ));
+        // Canceling on disconnect/remove_peer frees the HalfOpen slot immediately.
+        st.cancel_dial_probe();
+        anyhow::ensure!(
+            st.dial_breaker.allow(t_probe).is_ok(),
+            "cancel_dial_probe must release HalfOpen slot instead of wedging ProbeLimitReached"
+        );
+        // Reset on address change closes the breaker cleanly.
+        st.dial_breaker.reset();
+        st.dial_probe_inflight = false;
+        anyhow::ensure!(matches!(st.dial_breaker.state(t_probe), BreakerState::Closed));
+
+        // 2. Live PeerQuic dial breaker trips on silent blackhole, syncs `failed_until`
+        //    (`has_direct == false`), and clears immediately on `UpdatePeers` with new `addrs`.
+        crate::rt::block_on(async {
+            let dir = tempfile::tempdir()?;
+            let id_a = Identity::load_or_create(&dir.path().join("a"), "cb-a")?;
+            let id_dead = Identity::load_or_create(&dir.path().join("dead"), "cb-dead")?;
+            let quic_a = PeerQuic::start("127.0.0.1:0".parse()?, &id_a, None, None)?;
+            let blackhole = std::net::UdpSocket::bind("127.0.0.1:0")?;
+            let dead_addr = blackhole.local_addr()?;
+
+            quic_a.update_peers(vec![PeerEntry {
+                name: "cb-dead".into(),
+                fingerprint: id_dead.fingerprint.clone(),
+                addrs: vec![dead_addr],
+            }]);
+            anyhow::ensure!(quic_a.has_direct("cb-dead"));
+            let trips_before = p2p_dial_breaker_trips();
+            let res = quic_a.begin_harness_message("cb-dead", "s1", Some(1), "{}".into())?.await;
+            anyhow::ensure!(matches!(res, Err(DirectSendErr::PreSend(_))));
+            anyhow::ensure!(p2p_dial_breaker_trips() > trips_before);
+            anyhow::ensure!(!quic_a.has_direct("cb-dead"), "open dial breaker must sync failed_until");
+
+            // Changing peer addrs resets dial_breaker and restores `has_direct == true` immediately.
+            let blackhole2 = std::net::UdpSocket::bind("127.0.0.1:0")?;
+            quic_a.update_peers(vec![PeerEntry {
+                name: "cb-dead".into(),
+                fingerprint: id_dead.fingerprint.clone(),
+                addrs: vec![blackhole2.local_addr()?],
+            }]);
+            anyhow::ensure!(quic_a.has_direct("cb-dead"), "addr change must clear dial breaker cooldown");
+            drop(blackhole);
+            drop(blackhole2);
             Ok(())
         })
     }

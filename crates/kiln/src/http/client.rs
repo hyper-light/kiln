@@ -3,16 +3,215 @@
 //! artifacts). One connection per request: the volumes are small and it keeps failure handling
 //! trivial (no pool to poison).
 
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use http::{HeaderName, HeaderValue, header};
 use http_body_util::BodyExt as _;
+use hyper_timing::{
+    BreakerRefusal, BreakerState, CircuitBreaker, CircuitBreakerConfig, RetryBudget,
+    RetryBudgetConfig, RetryRefusal, backoff,
+};
 use kiln_http::Incoming;
+use parking_lot::Mutex;
 
 use super::server::{Body, channel_body, empty, full};
 
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Maximum distinct origins (`scheme://host:port`) tracked per [`Client`] before LRU eviction.
+const MAX_ORIGINS: usize = 256;
+
+/// Default per-origin retry budget: 20% retry ratio with `reserve = 3` so single low-rate shed
+/// requests (like file uploads and `g6_s4_*` flows) always retry cleanly while retry storms cap.
+const HTTP_RETRY_BUDGET_CONFIG: RetryBudgetConfig = RetryBudgetConfig {
+    ratio: (1, 5),
+    reserve: 3,
+    capacity: 10,
+    window: Duration::from_secs(10),
+};
+
+/// Default per-origin circuit breaker: trips after 3 consecutive transport/timeout/5xx-outage
+/// failures (never on a single `503 x-kiln-shed`), with jittered open backoff `[2s, 30s]`.
+const HTTP_BREAKER_CONFIG: CircuitBreakerConfig = CircuitBreakerConfig {
+    failure_threshold: 3,
+    half_open_probes: 1,
+    recovery_threshold: 1,
+    open_base: Duration::from_secs(2),
+    open_cap: Duration::from_secs(30),
+};
+
+static HTTP_RETRY_BUDGET_REFUSED: AtomicU64 = AtomicU64::new(0);
+static HTTP_BREAKER_REFUSED: AtomicU64 = AtomicU64::new(0);
+static HTTP_BREAKER_TRIPS: AtomicU64 = AtomicU64::new(0);
+
+pub fn retry_budget_refused() -> u64 {
+    HTTP_RETRY_BUDGET_REFUSED.load(Ordering::Relaxed)
+}
+
+pub fn circuit_breaker_refused() -> u64 {
+    HTTP_BREAKER_REFUSED.load(Ordering::Relaxed)
+}
+
+pub fn circuit_breaker_trips() -> u64 {
+    HTTP_BREAKER_TRIPS.load(Ordering::Relaxed)
+}
+
+/// Canonical `scheme://host:port` key for per-origin retry budgeting and circuit breaking.
+fn origin_key(url: &str) -> Option<String> {
+    let uri: http::Uri = url.parse().ok()?;
+    let (scheme, default_port) = match uri.scheme_str()?.to_ascii_lowercase().as_str() {
+        "http" => ("http", 80),
+        "https" => ("https", 443),
+        "ws" => ("ws", 80),
+        "wss" => ("wss", 443),
+        _ => return None,
+    };
+    let host = uri.host()?.to_ascii_lowercase();
+    let port = uri.port_u16().unwrap_or(default_port);
+    Some(format!("{scheme}://{host}:{port}"))
+}
+
+struct OriginState {
+    retry_budget: RetryBudget,
+    breaker: CircuitBreaker,
+    last_used: u64,
+}
+
+struct OriginTable {
+    entries: HashMap<String, OriginState>,
+    clock: u64,
+    max_origins: usize,
+    retry_cfg: RetryBudgetConfig,
+    retry_template: RetryBudget,
+    breaker_template: CircuitBreaker,
+}
+
+impl OriginTable {
+    fn new(
+        max_origins: usize,
+        retry_cfg: RetryBudgetConfig,
+        breaker_cfg: CircuitBreakerConfig,
+        now: Instant,
+    ) -> anyhow::Result<Self> {
+        let retry_template = RetryBudget::new(retry_cfg, now)
+            .map_err(|e| anyhow::anyhow!("invalid HTTP retry budget config: {e}"))?;
+        let breaker_template = CircuitBreaker::new(breaker_cfg)
+            .map_err(|e| anyhow::anyhow!("invalid HTTP circuit breaker config: {e}"))?;
+        Ok(Self {
+            entries: HashMap::new(),
+            clock: 0,
+            max_origins: max_origins.max(1),
+            retry_cfg,
+            retry_template,
+            breaker_template,
+        })
+    }
+
+    fn get_or_insert_mut(&mut self, origin: &str, now: Instant) -> &mut OriginState {
+        self.clock = self.clock.saturating_add(1);
+        let tick = self.clock;
+        if !self.entries.contains_key(origin) {
+            if self.entries.len() >= self.max_origins
+                && let Some(evict_key) = self
+                    .entries
+                    .iter()
+                    .min_by_key(|(_, st)| st.last_used)
+                    .map(|(k, _)| k.clone())
+            {
+                self.entries.remove(&evict_key);
+            }
+            let retry_budget = RetryBudget::new(self.retry_cfg, now).unwrap_or(self.retry_template);
+            self.entries.insert(
+                origin.to_owned(),
+                OriginState {
+                    retry_budget,
+                    breaker: self.breaker_template,
+                    last_used: tick,
+                },
+            );
+        }
+        // Key is guaranteed present immediately after insertion above.
+        let entry = self.entries.entry(origin.to_owned()).or_insert_with(|| OriginState {
+            retry_budget: RetryBudget::new(self.retry_cfg, now).unwrap_or(self.retry_template),
+            breaker: self.breaker_template,
+            last_used: tick,
+        });
+        entry.last_used = tick;
+        entry
+    }
+}
+
+/// RAII probe guard for an in-flight HTTP/WebSocket request against an origin's [`CircuitBreaker`].
+///
+/// If the calling future is dropped or cancelled mid-flight (for example by an outer timeout or
+/// `select!`), [`Drop`] invokes `cb.on_cancel()` so a `HalfOpen` probe slot never wedges in
+/// `ProbeLimitReached`.
+struct BreakerProbeGuard {
+    origins: Arc<Mutex<OriginTable>>,
+    origin: String,
+    completed: bool,
+}
+
+impl BreakerProbeGuard {
+    fn success(mut self) {
+        self.completed = true;
+        if let Some(st) = self.origins.lock().entries.get_mut(&self.origin) {
+            st.breaker.on_success();
+        }
+    }
+
+    fn failure(mut self, now: Instant) {
+        self.completed = true;
+        let mut table = self.origins.lock();
+        if let Some(st) = table.entries.get_mut(&self.origin) {
+            let was_open = matches!(st.breaker.state(now), BreakerState::Open { .. });
+            st.breaker.on_failure_jittered(now, rand::random::<u64>());
+            if !was_open && matches!(st.breaker.state(now), BreakerState::Open { .. }) {
+                HTTP_BREAKER_TRIPS.fetch_add(1, Ordering::Relaxed);
+                tracing::warn!(origin = %self.origin, "HTTP circuit breaker tripped open");
+            }
+        }
+    }
+
+    fn cancel(mut self) {
+        self.completed = true;
+        if let Some(st) = self.origins.lock().entries.get_mut(&self.origin) {
+            st.breaker.on_cancel();
+        }
+    }
+}
+
+impl Drop for BreakerProbeGuard {
+    fn drop(&mut self) {
+        if !self.completed
+            && let Some(st) = self.origins.lock().entries.get_mut(&self.origin)
+        {
+            st.breaker.on_cancel();
+        }
+    }
+}
+
+/// Compute a jittered `Retry-After` pause that always respects `wait` as a lower bound and never
+/// exceeds `deadline` (leaving a small margin when a deadline is set). Returns `None` if `wait`
+/// alone would already reach or pass `deadline`.
+fn jittered_shed_wait(wait: Duration, deadline: Option<Instant>, now: Instant, random: u64) -> Option<Duration> {
+    let spread = match deadline {
+        Some(end) => {
+            let min_next = now.checked_add(wait)?;
+            if min_next >= end {
+                return None;
+            }
+            let left_slack = end.saturating_duration_since(min_next).saturating_sub(Duration::from_millis(1));
+            (wait / 4).min(left_slack)
+        }
+        None => wait / 4,
+    };
+    Some(backoff::jitter_retry_after(wait, spread, random))
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Method {
@@ -78,16 +277,79 @@ pub fn github() -> anyhow::Result<&'static Client> {
 pub struct Client {
     tls: super::tls::ClientTls,
     user_agent: &'static str,
+    origins: Arc<Mutex<OriginTable>>,
 }
 
 impl Client {
     pub fn new(roots: Roots, identity: Option<Identity>) -> anyhow::Result<Self> {
-        Ok(Self { tls: super::tls::ClientTls::new(roots, identity)?, user_agent: "kiln" })
+        Self::with_origin_policy(roots, identity, MAX_ORIGINS, HTTP_RETRY_BUDGET_CONFIG, HTTP_BREAKER_CONFIG)
+    }
+
+    fn with_origin_policy(
+        roots: Roots,
+        identity: Option<Identity>,
+        max_origins: usize,
+        retry_cfg: RetryBudgetConfig,
+        breaker_cfg: CircuitBreakerConfig,
+    ) -> anyhow::Result<Self> {
+        let origins = OriginTable::new(max_origins, retry_cfg, breaker_cfg, Instant::now())?;
+        Ok(Self {
+            tls: super::tls::ClientTls::new(roots, identity)?,
+            user_agent: "kiln",
+            origins: Arc::new(Mutex::new(origins)),
+        })
     }
 
     /// Trusts the public web roots; the right choice for GitHub and plain `http://` targets.
     pub fn public() -> anyhow::Result<Self> {
         Self::new(Roots::WebPki, None)
+    }
+
+    fn admit_origin(&self, origin: &str, fresh: bool, now: Instant) -> anyhow::Result<BreakerProbeGuard> {
+        let mut table = self.origins.lock();
+        let st = table.get_or_insert_mut(origin, now);
+        match st.breaker.allow(now) {
+            Ok(()) => {
+                if fresh {
+                    st.retry_budget.record_request(now);
+                }
+                Ok(BreakerProbeGuard {
+                    origins: Arc::clone(&self.origins),
+                    origin: origin.to_owned(),
+                    completed: false,
+                })
+            }
+            Err(BreakerRefusal::Open { retry_at, .. }) => {
+                HTTP_BREAKER_REFUSED.fetch_add(1, Ordering::Relaxed);
+                let retry_ms = retry_at.saturating_duration_since(now).as_millis();
+                anyhow::bail!("HTTP circuit breaker open for {origin} (retry in {retry_ms}ms)")
+            }
+            Err(BreakerRefusal::ProbeLimitReached { .. }) => {
+                HTTP_BREAKER_REFUSED.fetch_add(1, Ordering::Relaxed);
+                anyhow::bail!("HTTP circuit breaker half-open probe already in flight for {origin}")
+            }
+        }
+    }
+
+    fn try_retry_origin(&self, origin: &str, now: Instant) -> Result<(), RetryRefusal> {
+        let mut table = self.origins.lock();
+        let st = table.get_or_insert_mut(origin, now);
+        let res = st.retry_budget.try_retry(now);
+        if res.is_err() {
+            HTTP_RETRY_BUDGET_REFUSED.fetch_add(1, Ordering::Relaxed);
+        }
+        res
+    }
+
+    #[cfg(test)]
+    fn origin_count(&self) -> usize {
+        self.origins.lock().entries.len()
+    }
+
+    #[cfg(test)]
+    fn origin_breaker_state(&self, url: &str, now: Instant) -> Option<BreakerState> {
+        let key = origin_key(url)?;
+        self.origins.lock().entries.get(&key).map(|st| st.breaker.state(now))
     }
 
     pub fn request(&self, method: Method, url: &str) -> RequestBuilder<'_> {
@@ -122,24 +384,67 @@ impl Client {
     }
 
     /// [`Self::websocket`], with `headers` on the handshake. An opening a kiln server shed did nothing (goal 6, plan
-    /// 01a1a59c2abe step 4): it is opened again after the server's `Retry-After`, while that leaves time before the
-    /// deadline (a runner's tunnel then opens once the server takes it, not on a path of its own choosing).
-    #[allow(clippy::disallowed_methods)] // (b) retry backoff, doubling from a picked start
+    /// 01a1a59c2abe step 4): it is opened again after the server's `Retry-After` (with positive jitter bounded by
+    /// remaining deadline slack and the origin's retry budget), while that leaves time before the deadline (a runner's
+    /// tunnel then opens once the server takes it, not on a path of its own choosing).
+    #[allow(clippy::disallowed_methods)] // (b) retry backoff, jittered Retry-After
     pub async fn websocket_with(&self, url: &str, headers: &[(&str, &str)], max_message: usize) -> anyhow::Result<super::ws::ClientSocket> {
         let deadline = Instant::now().checked_add(DEFAULT_TIMEOUT);
+        let origin = origin_key(url);
+        let mut fresh = true;
         loop {
+            let mut guard = match origin.as_deref() {
+                Some(o) => Some(self.admit_origin(o, fresh, Instant::now())?),
+                None => None,
+            };
             let left = deadline.map_or(DEFAULT_TIMEOUT, |d| d.saturating_duration_since(Instant::now()));
             let opened = match crate::rt::timeout(left, super::ws::connect_with(&self.tls, url, headers, max_message)).await {
                 Ok(r) => r,
-                Err(_) => anyhow::bail!("WebSocket to {url} timed out after {DEFAULT_TIMEOUT:?}"),
-            };
-            let shed = opened.as_ref().err().and_then(|e| e.downcast_ref::<super::ws::Shed>()).map(|s| s.wait);
-            match shed {
-                Some(wait) if Instant::now().checked_add(wait).zip(deadline).is_some_and(|(next, end)| next < end) => {
-                    tracing::debug!(url, wait_s = wait.as_secs(), "the server shed the WebSocket's opening; opening it again after its Retry-After");
-                    crate::rt::sleep(wait).await;
+                Err(_) => {
+                    if let Some(g) = guard.take() {
+                        g.failure(Instant::now());
+                    }
+                    anyhow::bail!("WebSocket to {url} timed out after {DEFAULT_TIMEOUT:?}");
                 }
-                _ => return opened,
+            };
+            match opened {
+                Ok(sock) => {
+                    if let Some(g) = guard.take() {
+                        g.success();
+                    }
+                    return Ok(sock);
+                }
+                Err(err) => {
+                    if let Some(wait) = err.downcast_ref::<super::ws::Shed>().map(|s| s.wait) {
+                        // A shed opening does not trip the circuit breaker (nor wedge HalfOpen).
+                        if let Some(g) = guard.take() {
+                            g.cancel();
+                        }
+                        let now = Instant::now();
+                        if let Some(sleep_for) = jittered_shed_wait(wait, deadline, now, rand::random::<u64>()) {
+                            let budget_ok = origin
+                                .as_deref()
+                                .map_or(Ok(()), |o| self.try_retry_origin(o, now))
+                                .is_ok();
+                            if budget_ok {
+                                tracing::debug!(
+                                    url,
+                                    wait_ms = sleep_for.as_millis(),
+                                    "the server shed the WebSocket's opening; opening it again after jittered Retry-After"
+                                );
+                                crate::rt::sleep(sleep_for).await;
+                                fresh = false;
+                                continue;
+                            }
+                            tracing::debug!(url, "WebSocket shed retry budget exhausted");
+                        }
+                        return Err(err);
+                    }
+                    if let Some(g) = guard.take() {
+                        g.failure(Instant::now());
+                    }
+                    return Err(err);
+                }
             }
         }
     }
@@ -245,38 +550,85 @@ impl RequestBuilder<'_> {
         self
     }
 
-    #[allow(clippy::disallowed_methods)] // (b) retry backoff, doubling from a picked start
+    #[allow(clippy::disallowed_methods)] // (b) retry backoff, jittered Retry-After
     pub async fn send(self) -> anyhow::Result<Response> {
+        let client = self.client;
         let timeout = self.timeout;
         let deadline = timeout.and_then(|t| Instant::now().checked_add(t));
+        let origin = origin_key(&self.url);
         let mut request = self;
+        let mut fresh = true;
         loop {
+            let mut guard = match origin.as_deref() {
+                Some(o) => Some(client.admit_origin(o, fresh, Instant::now())?),
+                None => None,
+            };
             let again = request.again();
             let resp = match timeout {
                 Some(timeout) => {
                     let left = deadline.map_or(timeout, |d| d.saturating_duration_since(Instant::now()));
                     match crate::rt::timeout(left, request.send_inner()).await {
-                        Ok(r) => r?,
-                        Err(_) => anyhow::bail!("request timed out after {timeout:?}"),
+                        Ok(Ok(r)) => r,
+                        Ok(Err(e)) => {
+                            if let Some(g) = guard.take() {
+                                g.failure(Instant::now());
+                            }
+                            return Err(e);
+                        }
+                        Err(_) => {
+                            if let Some(g) = guard.take() {
+                                g.failure(Instant::now());
+                            }
+                            anyhow::bail!("request timed out after {timeout:?}");
+                        }
                     }
                 }
-                None => request.send_inner().await?,
+                None => match request.send_inner().await {
+                    Ok(r) => r,
+                    Err(e) => {
+                        if let Some(g) = guard.take() {
+                            g.failure(Instant::now());
+                        }
+                        return Err(e);
+                    }
+                },
             };
             // A kiln server that shed the request did nothing with it (goal 6, plan 01a1a59c2abe step 4):
-            // it is sent again after the server's `Retry-After`, while that leaves time before the deadline
-            // (a followed request has none).
-            let in_time = |wait: Duration| match timeout {
-                None => true,
-                Some(_) => Instant::now().checked_add(wait).zip(deadline).is_some_and(|(next, end)| next < end),
-            };
-            match (again, shed_wait(&resp)) {
-                (Some(again), Some(wait)) if in_time(wait) => {
-                    tracing::debug!(url = %again.url, wait_s = wait.as_secs(), "the server shed the request; sending it again after its Retry-After");
-                    crate::rt::sleep(wait).await;
-                    request = again;
+            // it is sent again after jittered `Retry-After` (bounded by remaining deadline slack and
+            // the origin's retry budget), without tripping the circuit breaker.
+            if let Some(wait) = shed_wait(&resp) {
+                if let Some(g) = guard.take() {
+                    g.cancel();
                 }
-                _ => return Ok(resp),
+                let now = Instant::now();
+                if let (Some(again), Some(sleep_for)) = (again, jittered_shed_wait(wait, deadline, now, rand::random::<u64>())) {
+                    let budget_ok = origin
+                        .as_deref()
+                        .map_or(Ok(()), |o| client.try_retry_origin(o, now))
+                        .is_ok();
+                    if budget_ok {
+                        tracing::debug!(
+                            url = %again.url,
+                            wait_ms = sleep_for.as_millis(),
+                            "the server shed the request; sending it again after jittered Retry-After"
+                        );
+                        crate::rt::sleep(sleep_for).await;
+                        request = again;
+                        fresh = false;
+                        continue;
+                    }
+                    tracing::debug!(url = %again.url, "HTTP retry budget exhausted; returning shed response");
+                }
+                return Ok(resp);
             }
+            if matches!(resp.status(), 502..=504) {
+                if let Some(g) = guard.take() {
+                    g.failure(Instant::now());
+                }
+            } else if let Some(g) = guard.take() {
+                g.success();
+            }
+            return Ok(resp);
         }
     }
 
@@ -564,5 +916,198 @@ mod tests {
             assert!(n > 1000, "downloaded {n} bytes");
             Ok(())
         })
+    }
+
+    /// K2 deliverable 4 & 5(d): origin table normalizes `scheme://host:port`, enforces bounded
+    /// capacity (`MAX_ORIGINS = 256`), and evicts the least-recently-used origin cleanly.
+    #[test]
+    fn k2_origin_table_lru_bounds_at_max_origins_and_evicts_oldest() -> anyhow::Result<()> {
+        assert_eq!(origin_key("http://Example.COM/path").as_deref(), Some("http://example.com:80"));
+        assert_eq!(origin_key("https://api.github.com/zen").as_deref(), Some("https://api.github.com:443"));
+        assert_eq!(origin_key("ws://127.0.0.1:9000/ws").as_deref(), Some("ws://127.0.0.1:9000"));
+        assert_eq!(origin_key("wss://relay.example.com/v1").as_deref(), Some("wss://relay.example.com:443"));
+        assert_eq!(origin_key("ftp://files.example.com/a"), None);
+
+        let now = Instant::now();
+        let mut table = OriginTable::new(MAX_ORIGINS, HTTP_RETRY_BUDGET_CONFIG, HTTP_BREAKER_CONFIG, now)?;
+        for i in 0..MAX_ORIGINS {
+            table.get_or_insert_mut(&format!("http://origin-{i}.local:80"), now);
+        }
+        assert_eq!(table.entries.len(), MAX_ORIGINS);
+        // Touch origin-0 so origin-1 becomes the least recently used entry.
+        table.get_or_insert_mut("http://origin-0.local:80", now);
+        table.get_or_insert_mut("http://origin-256.local:80", now);
+        assert_eq!(table.entries.len(), MAX_ORIGINS);
+        assert!(table.entries.contains_key("http://origin-0.local:80"), "touched origin must stay");
+        assert!(!table.entries.contains_key("http://origin-1.local:80"), "LRU origin must be evicted");
+        assert!(table.entries.contains_key("http://origin-256.local:80"));
+        Ok(())
+    }
+
+    /// K2 deliverable 4 & 5(d): `jittered_shed_wait` always respects `Retry-After` as a lower
+    /// bound, stays within `wait + min(wait/4, left_slack)`, and returns `None` when past deadline.
+    #[test]
+    fn k2_jittered_shed_wait_respects_retry_after_floor_and_deadline_slack() {
+        let now = Instant::now();
+        let wait = Duration::from_secs(2);
+        let generous_deadline = Some(now + Duration::from_secs(10));
+        let tight_deadline = Some(now + Duration::from_millis(2100));
+        let missed_deadline = Some(now + Duration::from_secs(2));
+
+        assert_eq!(jittered_shed_wait(wait, generous_deadline, now, 0), Some(wait));
+        let max_gen = jittered_shed_wait(wait, generous_deadline, now, u64::MAX).unwrap_or(Duration::ZERO);
+        assert!(max_gen >= wait && max_gen <= wait + wait / 4, "{max_gen:?}");
+
+        let max_tight = jittered_shed_wait(wait, tight_deadline, now, u64::MAX).unwrap_or(Duration::ZERO);
+        assert!(max_tight >= wait && max_tight < Duration::from_millis(2100), "{max_tight:?}");
+
+        assert_eq!(jittered_shed_wait(wait, missed_deadline, now, 0), None);
+        // Followed requests (no deadline) get `[wait, wait * 1.25]`.
+        let max_followed = jittered_shed_wait(wait, None, now, u64::MAX).unwrap_or(Duration::ZERO);
+        assert!(max_followed >= wait && max_followed <= wait + wait / 4, "{max_followed:?}");
+    }
+
+    /// K2 deliverable 4 & 5(d): per-origin `RetryBudget` caps shed amplification without tripping
+    /// `CircuitBreaker`; 3 non-shed 503s trip `CircuitBreaker` to `Open` (failing fast); dropping
+    /// a `HalfOpen` probe future mid-flight invokes `cb.on_cancel()` via RAII `Drop` so the
+    /// breaker never wedges in `ProbeLimitReached` and recovers cleanly on the next 200 OK.
+    #[test]
+    fn k2_http_retry_budget_circuit_breaker_and_half_open_drop_cancel() -> anyhow::Result<()> {
+        use std::io::{Read as _, Write as _};
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering as AOrd};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+        let addr = listener.local_addr()?;
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = Arc::clone(&hits);
+
+        // Scripted server responses (one connection each):
+        //   1..=3: 503 x-kiln-shed Retry-After: 0 (first attempt + 2 reserve retries -> 3rd returns 503 via budget)
+        //   4..=6: plain 503 (3 consecutive failures -> trips breaker to Open; 4th client req never hits server!)
+        //   7:     stalled HalfOpen probe (holds socket open until client cancels/drops future!)
+        //   8:     200 OK (proves HalfOpen slot was freed by Drop::on_cancel and breaker closes!)
+        let (hold_tx, hold_rx) = std::sync::mpsc::channel::<()>();
+        let stalled = Arc::new(AtomicBool::new(false));
+        let stalled_srv = Arc::clone(&stalled);
+        let server = std::thread::spawn(move || -> anyhow::Result<()> {
+            let responses = [
+                "HTTP/1.1 503 Service Unavailable\r\nretry-after: 0\r\nx-kiln-shed: bg\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+                "HTTP/1.1 503 Service Unavailable\r\nretry-after: 0\r\nx-kiln-shed: bg\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+                "HTTP/1.1 503 Service Unavailable\r\nretry-after: 0\r\nx-kiln-shed: bg\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+                "HTTP/1.1 503 Service Unavailable\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+                "HTTP/1.1 503 Service Unavailable\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+                "HTTP/1.1 503 Service Unavailable\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+            ];
+            for answer in responses {
+                let (mut s, _) = listener.accept()?;
+                hits_srv.fetch_add(1, AOrd::SeqCst);
+                s.set_read_timeout(Some(Duration::from_secs(5)))?;
+                let mut buf = [0u8; 1024];
+                let _ = s.read(&mut buf);
+                s.write_all(answer.as_bytes())?;
+            }
+            // Connection 7: HalfOpen probe that client will cancel/drop mid-flight.
+            let (mut s_stall, _) = listener.accept()?;
+            hits_srv.fetch_add(1, AOrd::SeqCst);
+            s_stall.set_read_timeout(Some(Duration::from_secs(5)))?;
+            let mut buf = [0u8; 1024];
+            let _ = s_stall.read(&mut buf);
+            stalled_srv.store(true, AOrd::Release);
+            // Connection 8: Recovery HalfOpen probe after cancellation.
+            let (mut s_ok, _) = listener.accept()?;
+            hits_srv.fetch_add(1, AOrd::SeqCst);
+            s_ok.set_read_timeout(Some(Duration::from_secs(5)))?;
+            let _ = s_ok.read(&mut buf);
+            s_ok.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\nok")?;
+            let _ = hold_rx.recv_timeout(Duration::from_secs(5));
+            drop(s_stall);
+            Ok(())
+        });
+
+        let url = format!("http://{addr}/test");
+        crate::rt::block_on(async move {
+            let client = Client::with_origin_policy(
+                Roots::WebPki,
+                None,
+                MAX_ORIGINS,
+                RetryBudgetConfig {
+                    ratio: (0, 1),
+                    reserve: 2,
+                    capacity: 2,
+                    window: Duration::ZERO,
+                },
+                CircuitBreakerConfig {
+                    failure_threshold: 3,
+                    half_open_probes: 1,
+                    recovery_threshold: 1,
+                    open_base: Duration::from_millis(60),
+                    open_cap: Duration::from_millis(120),
+                },
+            )?;
+
+            // 1. Shed request consumes reserve (2 retries) then stops when budget exhausted,
+            //    without tripping the circuit breaker.
+            let budget_refused_before = retry_budget_refused();
+            let r_shed = client.get(&url).send().await?;
+            anyhow::ensure!(r_shed.status() == 503);
+            anyhow::ensure!(hits.load(AOrd::SeqCst) == 3, "1 fresh + 2 budgeted retries = 3 hits");
+            anyhow::ensure!(retry_budget_refused() > budget_refused_before);
+            anyhow::ensure!(
+                matches!(client.origin_breaker_state(&url, Instant::now()), Some(BreakerState::Closed)),
+                "503 x-kiln-shed must NEVER trip circuit breaker"
+            );
+
+            // 2. Three non-shed 503s trip the circuit breaker Open; 4th request fails fast locally.
+            let trips_before = circuit_breaker_trips();
+            let refused_before = circuit_breaker_refused();
+            for _ in 0..3 {
+                let r = client.get(&url).send().await?;
+                anyhow::ensure!(r.status() == 503);
+            }
+            anyhow::ensure!(hits.load(AOrd::SeqCst) == 6);
+            anyhow::ensure!(circuit_breaker_trips() > trips_before);
+            anyhow::ensure!(matches!(
+                client.origin_breaker_state(&url, Instant::now()),
+                Some(BreakerState::Open { .. })
+            ));
+            let fast_fail = client.get(&url).send().await;
+            anyhow::ensure!(fast_fail.is_err(), "open breaker must refuse request fast");
+            anyhow::ensure!(circuit_breaker_refused() > refused_before);
+            anyhow::ensure!(hits.load(AOrd::SeqCst) == 6, "fast-failed request must not hit server");
+
+            // 3. Wait past open_cap so HalfOpen opens; start a probe and DROP/CANCEL it mid-flight!
+            crate::rt::sleep(Duration::from_millis(150)).await;
+            {
+                let mut probe = Box::pin(client.get(&url).send());
+                // Poll until the server accepted connection 7 and read the request.
+                let cancelled = crate::rt::timeout(Duration::from_secs(2), async {
+                    loop {
+                        if stalled.load(AOrd::Acquire) {
+                            return;
+                        }
+                        if futures::poll!(probe.as_mut()).is_ready() {
+                            return;
+                        }
+                        crate::rt::sleep(Duration::from_millis(5)).await;
+                    }
+                })
+                .await;
+                anyhow::ensure!(cancelled.is_ok(), "server did not accept HalfOpen probe");
+                // Dropping `probe` here triggers `BreakerProbeGuard::drop` -> `cb.on_cancel()`.
+            }
+
+            // 4. Next request MUST be admitted as HalfOpen probe (not ProbeLimitReached) and close breaker!
+            let recovered = client.get(&url).send().await?;
+            anyhow::ensure!(recovered.status() == 200, "expected 200 OK after cancelled HalfOpen probe");
+            anyhow::ensure!(client.origin_count() == 1);
+            anyhow::ensure!(matches!(
+                client.origin_breaker_state(&url, Instant::now()),
+                Some(BreakerState::Closed)
+            ));
+            let _ = hold_tx.send(());
+            Ok(())
+        })?;
+        server.join().map_err(|_| anyhow::anyhow!("server thread panicked"))??;
+        Ok(())
     }
 }

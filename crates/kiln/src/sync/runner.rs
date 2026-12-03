@@ -757,7 +757,10 @@ impl Owner {
         }
         if self.log.is_none() {
             match disk::open(&self.dir.join("sync.log")) {
-                Ok(log) => self.log = Some(log),
+                Ok((log, qr)) => {
+                    self.heal_quarantined(&log, &qr);
+                    self.log = Some(log);
+                }
                 Err(e) => {
                     self.error = Some(format!("{e:#}"));
                     return;
@@ -785,6 +788,17 @@ impl Owner {
                     self.say(Msg::Status(Box::new(CopyStatus { repo: spec.repo.clone(), member: spec.member, error: Some(format!("{e:#}")), at: now_ms() / 1000, ..CopyStatus::default() })), Vec::new());
                 }
             }
+        }
+    }
+
+    /// Heals any learner groups quarantined by `Log::open_quarantining`: removes their damaged
+    /// records from `sync.log` and deletes their saved copy state files (`copies/{safe}-{member}.json`)
+    /// so `hold()` reopens them fresh and re-syncs cleanly from the server leader.
+    fn heal_quarantined(&mut self, log: &SyncLog, qr: &disk::QuarantineRecovery) {
+        if heal_quarantined_groups(&self.dir, &mut self.registry, log, qr)
+            && let Err(e) = self.save_registry()
+        {
+            tracing::warn!(target: "kiln.sync", error = %format!("{e:#}"), "saving sync learner registry after quarantine heal failed");
         }
     }
 
@@ -1168,5 +1182,125 @@ impl Owner {
                 let _ = self.blobs.remove(&hash);
             }
         }
+    }
+}
+
+/// Removes quarantined learner groups from `sync.log`, deletes their saved copy state files
+/// (`copies/{safe}-{member}.json`), and prunes them from `registry` so they reopen fresh.
+fn heal_quarantined_groups(dir: &Path, registry: &mut Registry, log: &SyncLog, qr: &disk::QuarantineRecovery) -> bool {
+    if qr.quarantined.is_empty() {
+        return false;
+    }
+    let mut registry_changed = false;
+    for q in &qr.quarantined {
+        tracing::warn!(
+            target: "kiln.sync",
+            group = q.group,
+            frame_sequence = q.frame_sequence,
+            index = q.index,
+            "healing quarantined sync learner group by removing log records and copy state for fresh re-sync"
+        );
+        if let Err(e) = disk::remove(log, q.group) {
+            tracing::warn!(target: "kiln.sync", group = q.group, error = %format!("{e:#}"), "could not remove quarantined learner group from sync log");
+        }
+        let matching_keys: Vec<String> = registry
+            .groups
+            .iter()
+            .filter(|(_, g)| u128::from(**g) == q.group)
+            .map(|(k, _)| k.clone())
+            .collect();
+        for key in matching_keys {
+            if let Some((repo, member_str)) = key.rsplit_once('/')
+                && let Ok(member) = member_str.parse::<u64>()
+            {
+                let safe: String = repo.chars().filter(char::is_ascii_alphanumeric).collect();
+                let state_file = dir.join("copies").join(format!("{safe}-{member}.json"));
+                let _ = std::fs::remove_file(&state_file);
+            }
+            registry.groups.remove(&key);
+            registry_changed = true;
+        }
+    }
+    registry_changed
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sync::group::{Index, SERVER};
+    use crate::sync::{Change, Step, Version};
+    use hyper_durable::{Output, Replica, Unbounded};
+    use std::sync::mpsc;
+
+    #[test]
+    fn k3_sync_runner_open_quarantining_heals_corrupt_learner_group() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let runner_dir = dir.path().join("runner");
+        std::fs::create_dir_all(runner_dir.join("copies"))?;
+        let log_path = runner_dir.join("sync.log");
+
+        // Populate `sync.log` with two groups (1 = healthy, 2 = corrupt) and matching runner
+        // registry + copy state files (`copies/{safe}-{member}.json`).
+        let step = |file: &str| Step {
+            by: "m".into(),
+            member: 2,
+            seq: 1,
+            at: 1,
+            changes: vec![Change { path: file.into(), to: Some(Version::File { hash: "ab".repeat(32), exec: false }), base: None, bundle: None }],
+        };
+        let noop_waker = Waker::from(Arc::new(Wakeup { tx: mpsc::channel().0, pending: AtomicBool::new(false) }));
+        {
+            let (log, _) = disk::open(&log_path)?;
+            for (gid, file) in [(1u128, "healthy.txt"), (2u128, "corrupt.txt")] {
+                let store = disk::claim(&log, gid)?;
+                let depth = hyper_durable::LogStore::depth(&store);
+                let mut r = Replica::open(&group::settings(SERVER, depth)?, store, Index::open(None)?, Unbounded).map_err(|e| anyhow::anyhow!("{e:?}"))?;
+                r.campaign().map_err(|e| anyhow::anyhow!("{e:?}"))?;
+                let start = Instant::now();
+                while start.elapsed() < Duration::from_secs(10) {
+                    let now = u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX);
+                    group::pump(&mut r, now, &noop_waker, &mut Output::default(), &mut Vec::new()).map_err(|e| anyhow::anyhow!("{e:?}"))?;
+                    if r.is_leader() {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                r.propose(Vec::new(), group::entry(&step(file))).map_err(|e| anyhow::anyhow!("{e:?}"))?;
+                let start = Instant::now();
+                while start.elapsed() < Duration::from_secs(10) {
+                    let now = u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX);
+                    group::pump(&mut r, now, &noop_waker, &mut Output::default(), &mut Vec::new()).map_err(|e| anyhow::anyhow!("{e:?}"))?;
+                    if r.machine().tree.files.contains_key(file) && r.in_flight() == 0 {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+            }
+        }
+        disk::corrupt_group_inner_crc(&log_path, 2)?;
+
+        let mut reg = Registry {
+            groups: BTreeMap::from([("repo-good/2".to_owned(), 1u64), ("repo-bad/3".to_owned(), 2u64)]),
+        };
+        let good_state = runner_dir.join("copies").join("repogood-2.json");
+        let bad_state = runner_dir.join("copies").join("repobad-3.json");
+        std::fs::write(&good_state, b"{}")?;
+        std::fs::write(&bad_state, b"{}")?;
+
+        let (log, qr) = disk::open(&log_path)?;
+        assert!(qr.quarantined.iter().any(|q| q.group == 2), "group 2 must be quarantined on open");
+        assert!(heal_quarantined_groups(&runner_dir, &mut reg, &log, &qr));
+
+        assert!(!bad_state.exists(), "quarantined learner copy state file must be deleted");
+        assert!(good_state.exists(), "healthy sibling learner copy state file must remain untouched");
+        assert!(!reg.groups.contains_key("repo-bad/3"), "quarantined group must be pruned from registry");
+        assert_eq!(reg.groups.get("repo-good/2"), Some(&1), "healthy group stays in registry");
+        // Quarantined group 2 was removed from `sync.log` so reopening/claiming group 2 fresh succeeds!
+        let healed_store = disk::claim(&log, 2)?;
+        assert_eq!(healed_store.view()?.last, 0, "healed learner group starts fresh at index 0");
+        // Healthy group 1 still has its entries intact.
+        let healthy_store = disk::claim(&log, 1)?;
+        assert!(healthy_store.view()?.last > 0, "healthy sibling group retains its WAL entries");
+        Ok(())
     }
 }

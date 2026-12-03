@@ -33,9 +33,15 @@ const BATCH: usize = 256;
 /// (`Hub::emit`), as a change a trigger recorded is mostly followed by; it looks again this often
 /// for the rest.
 const LOOK_EVERY: Duration = Duration::from_secs(1);
-/// The longest the relay waits before trying again after it couldn't go on (the bus's persisted
-/// class not open, a refusal): it starts at a tenth of a second and doubles.
+/// Initial wait before retrying after the relay or a topic reader couldn't go on.
+const BACKOFF_MIN: Duration = Duration::from_millis(100);
+/// The longest the relay or reader waits before trying again after it couldn't go on (the bus's
+/// persisted class not open, a refusal): decorrelated jitter in `[BACKOFF_MIN, BACKOFF_MAX]`.
 const BACKOFF_MAX: Duration = Duration::from_secs(30);
+
+fn next_loop_backoff(prev: Duration, random: u64) -> Duration {
+    hyper_timing::backoff::decorrelated_jitter(BACKOFF_MIN, prev, BACKOFF_MAX, random)
+}
 
 /// An event's number: the outbox row it came from, and its place among that row's events. Every
 /// event kiln makes has its own, in the order they were recorded, and keeps it however often it's
@@ -194,14 +200,14 @@ pub fn spawn(hub: &Arc<Hub>) {
 
 async fn relay(weak: Weak<Hub>) {
     let mut ready = false;
-    let mut backoff = Duration::from_millis(100);
+    let mut backoff = BACKOFF_MIN;
     let mut said: Option<String> = None;
     let Some(recorded) = weak.upgrade().map(|hub| hub.store.changes().watch(&[OUTBOX])) else { return };
     loop {
         let Some(hub) = weak.upgrade() else { return };
         let rest = match relay_once(&hub, &mut ready, None).await {
             Ok(n) => {
-                backoff = Duration::from_millis(100);
+                backoff = BACKOFF_MIN;
                 if said.take().is_some() {
                     tracing::info!(target: "kiln.events", event = "relaying", "the relay goes on");
                 }
@@ -213,9 +219,8 @@ async fn relay(weak: Weak<Hub>) {
                     tracing::warn!(target: "kiln.events", event = "relay_stopped", error = %why, "kiln's events wait in the outbox until the relay can go on");
                     said = Some(why);
                 }
-                let rest = backoff;
-                backoff = (backoff * 2).min(BACKOFF_MAX);
-                Some(rest)
+                backoff = next_loop_backoff(backoff, rand::random::<u64>());
+                Some(backoff)
             }
         };
         let Some(rest) = rest else { continue };
@@ -513,13 +518,13 @@ pub fn read<R: Reader>(hub: &Arc<Hub>, reader: Arc<R>) {
 }
 
 async fn read_loop<R: Reader>(weak: Weak<Hub>, reader: Arc<R>) {
-    let mut backoff = Duration::from_millis(100);
+    let mut backoff = BACKOFF_MIN;
     let mut said: Option<String> = None;
     loop {
         let Some(hub) = weak.upgrade() else { return };
         match read_once(&hub, reader.as_ref()).await {
             Ok(_) => {
-                backoff = Duration::from_millis(100);
+                backoff = BACKOFF_MIN;
                 if said.take().is_some() {
                     tracing::info!(target: "kiln.events", event = "reading", reader = reader.name(), "the reader goes on");
                 }
@@ -530,10 +535,10 @@ async fn read_loop<R: Reader>(weak: Weak<Hub>, reader: Arc<R>) {
                     tracing::warn!(target: "kiln.events", event = "reader_stopped", reader = reader.name(), error = %why, "deliveries wait on the topic until the reader can go on");
                     said = Some(why);
                 }
+                backoff = next_loop_backoff(backoff, rand::random::<u64>());
                 let (rest, clock) = (backoff, Arc::clone(&hub.clock));
                 drop(hub);
                 clock.sleep(rest).await;
-                backoff = (backoff * 2).min(BACKOFF_MAX);
             }
         }
     }
@@ -949,5 +954,22 @@ mod tests {
             })?;
         }
         Ok(())
+    }
+
+    /// K2 deliverable 4 & 5(d): relay and reader error loops use `decorrelated_jitter` in
+    /// `[BACKOFF_MIN, BACKOFF_MAX]` while preserving the public delivery `backoff(tries)` contract.
+    #[test]
+    fn k2_events_loop_backoff_uses_decorrelated_jitter_and_preserves_delivery_backoff() {
+        assert_eq!(next_loop_backoff(BACKOFF_MIN, 0), BACKOFF_MIN);
+        let hi_first = next_loop_backoff(BACKOFF_MIN, u64::MAX);
+        assert!(hi_first >= BACKOFF_MIN && hi_first <= BACKOFF_MIN * 3, "{hi_first:?}");
+
+        assert_eq!(next_loop_backoff(BACKOFF_MAX, 0), BACKOFF_MIN);
+        let hi_sat = next_loop_backoff(BACKOFF_MAX, u64::MAX);
+        assert!(hi_sat >= BACKOFF_MIN && hi_sat <= BACKOFF_MAX, "{hi_sat:?}");
+
+        assert_eq!(backoff(1), Duration::from_secs(2));
+        assert_eq!(backoff(2), Duration::from_secs(4));
+        assert_eq!(backoff(20), BACKOFF_CAP);
     }
 }
