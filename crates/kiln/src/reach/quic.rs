@@ -696,6 +696,15 @@ impl Drop for PeerQuicInner {
     }
 }
 
+#[cfg(test)]
+#[derive(Default)]
+struct P2pTestCounters {
+    driver_turns: AtomicU64,
+    raft_control_rx: AtomicU64,
+    swim_detector_rx: AtomicU64,
+    swim_extend_rx: AtomicU64,
+}
+
 struct PeerQuicInner {
     local_name: String,
     detector: Option<(std::sync::Weak<crate::liveness::Shared>, u64)>,
@@ -719,7 +728,7 @@ struct PeerQuicInner {
     cas_provider: Arc<Mutex<Option<CasChunkProvider>>>,
     plane_sent_datagrams: Arc<AtomicU64>,
     #[cfg(test)]
-    driver_turns: Arc<AtomicU64>,
+    test_counters: Arc<P2pTestCounters>,
 }
 
 impl PeerQuic {
@@ -761,7 +770,7 @@ impl PeerQuic {
         let stopping = Arc::new(AtomicBool::new(false));
         let plane_sent_datagrams = Arc::new(AtomicU64::new(0));
         #[cfg(test)]
-        let driver_turns = Arc::new(AtomicU64::new(0));
+        let test_counters = Arc::new(P2pTestCounters::default());
         let incoming = Arc::new(crate::memory::queue::Room::new(
             &crate::memory::owners::CHANNELS,
             frame_budget(),
@@ -790,7 +799,7 @@ impl PeerQuic {
         let cas_provider_t = Arc::clone(&cas_provider);
         let plane_sent_t = Arc::clone(&plane_sent_datagrams);
         #[cfg(test)]
-        let driver_turns_t = Arc::clone(&driver_turns);
+        let test_counters_t = Arc::clone(&test_counters);
         let cmd_tx = tx.clone();
 
         std::thread::Builder::new()
@@ -823,7 +832,7 @@ impl PeerQuic {
                         incoming,
                         plane_sent_t,
                         #[cfg(test)]
-                        driver_turns_t,
+                        test_counters_t,
                         rx,
                         cmd_tx,
                         harness_send,
@@ -873,7 +882,7 @@ impl PeerQuic {
             cas_provider,
             plane_sent_datagrams,
             #[cfg(test)]
-            driver_turns,
+            test_counters,
         })))
     }
 
@@ -906,7 +915,22 @@ impl PeerQuic {
 
     #[cfg(test)]
     pub(crate) fn driver_turns(&self) -> u64 {
-        self.0.driver_turns.load(Ordering::Relaxed)
+        self.0.test_counters.driver_turns.load(Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn raft_control_rx(&self) -> u64 {
+        self.0.test_counters.raft_control_rx.load(Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn swim_detector_rx(&self) -> u64 {
+        self.0.test_counters.swim_detector_rx.load(Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn swim_extend_rx(&self) -> u64 {
+        self.0.test_counters.swim_extend_rx.load(Ordering::Relaxed)
     }
 
     pub(crate) fn has_liveness(&self) -> bool {
@@ -1532,7 +1556,7 @@ struct P2pDriver {
     incoming: Arc<crate::memory::queue::Room>,
     plane_sent_datagrams: Arc<AtomicU64>,
     #[cfg(test)]
-    driver_turns: Arc<AtomicU64>,
+    test_counters: Arc<P2pTestCounters>,
     cmd_rx: crate::memory::queue::Receiver<Cmd>,
     cmd_tx: crate::memory::queue::Sender<Cmd>,
     wake: Arc<crate::rt::Notify>,
@@ -1574,7 +1598,7 @@ fn init_driver(
     incoming: Arc<crate::memory::queue::Room>,
     plane_sent_datagrams: Arc<AtomicU64>,
     #[cfg(test)]
-    driver_turns: Arc<AtomicU64>,
+    test_counters: Arc<P2pTestCounters>,
     cmd_rx: crate::memory::queue::Receiver<Cmd>,
     cmd_tx: crate::memory::queue::Sender<Cmd>,
     harness_send: Option<crate::memory::queue::Sender<HarnessSendAsk>>,
@@ -1732,7 +1756,7 @@ fn init_driver(
         incoming,
         plane_sent_datagrams,
         #[cfg(test)]
-        driver_turns,
+        test_counters,
         cmd_rx,
         cmd_tx,
         wake,
@@ -1764,7 +1788,7 @@ impl P2pDriver {
     async fn run(&mut self) {
         loop {
             #[cfg(test)]
-            self.driver_turns.fetch_add(1, Ordering::Relaxed);
+            self.test_counters.driver_turns.fetch_add(1, Ordering::Relaxed);
             if self.stopping.load(Ordering::Acquire) {
                 let now_ns = self.now_ns();
                 if let Some(lp) = &mut self.liveness {
@@ -2863,6 +2887,10 @@ impl P2pDriver {
             (LANE_RAFT_CONTROL, P2pKind::RaftControl)
             | (LANE_RAFT_DATA, P2pKind::RaftData)
             | (LANE_SNAPSHOT_BULK, P2pKind::SnapshotBulk) => {
+                #[cfg(test)]
+                if lane == LANE_RAFT_CONTROL && kind == P2pKind::RaftControl {
+                    self.test_counters.raft_control_rx.fetch_add(1, Ordering::Relaxed);
+                }
                 let Some(from) = self.peers.get(&peer).map(|p| p.name.clone()) else {
                     return;
                 };
@@ -3240,6 +3268,28 @@ impl P2pDriver {
                 }
             }
             DG_TAG_SWIM => {
+                #[cfg(test)]
+                if let Some((len_bytes, rest)) = body.split_first_chunk::<2>()
+                    && let Some((swim_raw, _)) =
+                        rest.split_at_checked(usize::from(u16::from_le_bytes(*len_bytes)))
+                    && let Ok(frame) = hyper_swim::codec::SwimFrame::decode(swim_raw)
+                {
+                    match frame {
+                        hyper_swim::codec::SwimFrame::Extend(_) => {
+                            self.test_counters.swim_extend_rx.fetch_add(1, Ordering::Relaxed);
+                        }
+                        hyper_swim::codec::SwimFrame::Core(
+                            hyper_swim::codec::SwimMessage::Ping { .. }
+                            | hyper_swim::codec::SwimMessage::Ack { .. }
+                            | hyper_swim::codec::SwimMessage::PingReq { .. }
+                            | hyper_swim::codec::SwimMessage::IndirectAck { .. }
+                            | hyper_swim::codec::SwimMessage::Nack { .. },
+                        ) => {
+                            self.test_counters.swim_detector_rx.fetch_add(1, Ordering::Relaxed);
+                        }
+                        _ => {}
+                    }
+                }
                 if let Some(lp) = &mut self.liveness {
                     for (hint_peer, hint_addr) in lp.receive_swim(sender, stamp, body) {
                         if let Some(p) = self.peers.get_mut(&hint_peer)
@@ -4568,6 +4618,534 @@ mod tests {
             anyhow::ensure!(quic_a.has_direct("cb-dead"), "addr change must clear dial breaker cooldown");
             drop(blackhole);
             drop(blackhole2);
+            Ok(())
+        })
+    }
+
+    /// K4 cross-subsystem E2E integration test across K0 + K1 + K2 + K3 + K4:
+    /// - K0: negotiates `P2P_SWIM_DETECTOR_V1 + P2P_RAFT_CONTROL_V1` via `proto::feature::for_session_host`
+    ///   into `PeerCaps` (and verifies `detector == false` gates SWIM/liveness off).
+    /// - K1: two live `PeerQuic` endpoints exchange real UDP `heartbeat::Plane` liveness + SWIM `Detector`
+    ///   `Ping`/`Ack` + busy-healthy `SwimFrame::Extend` frames triggered by `note_local_progress()`.
+    /// - K2: delivers `LANE_RAFT_CONTROL` (`P2pKind::RaftControl`, rank `0`) unstarved while opt-in
+    ///   `P2pOutboundShedder` (`set_load_shedding_enabled(true)`) actively sheds outbound bulk
+    ///   `SnapshotBulk` and `RaftData` traffic and increments lock-free telemetry exported on `/metrics`.
+    /// - K3: live 3-voter Raft group wired to `shared_a` + `Membership` (`GroupHealth`, `FlappingDetector`)
+    ///   and `QuorumGuard` commits proposals over live `PeerQuic` and stays strictly healthy and unbroken
+    ///   (`3 -> 2` even-quorum shrink forbidden, zero wedged peers, `Trust::Trusted` preserved).
+    #[test]
+    fn k4_e2e_swim_detector_extend_raft_control_under_shedding_and_quorum_group_health() -> anyhow::Result<()> {
+        use hyper_durable::{
+            EntryRef, EvictionDecision, Fatal, Output as DurableOutput, Point, RamStore, Replica,
+            ShrinkDecision, StateMachine, Unbounded,
+        };
+        use hyper_raft::proto::{ConfChangeV2, ConfState};
+        use std::task::Waker;
+
+        struct K4Machine {
+            applied: Point,
+            conf: ConfState,
+        }
+        impl K4Machine {
+            fn new(voters: Vec<u64>) -> Self {
+                Self {
+                    applied: Point { index: 0, term: 0 },
+                    conf: ConfState { voters, ..ConfState::default() },
+                }
+            }
+        }
+        impl StateMachine for K4Machine {
+            type Answer = ();
+            fn apply(&mut self, entry: &EntryRef<'_>, _answers: &mut Vec<()>) -> Result<(), Fatal> {
+                self.applied = Point { index: entry.index, term: entry.term };
+                Ok(())
+            }
+            fn apply_change(
+                &mut self,
+                at: Point,
+                _change: &ConfChangeV2,
+                configuration: &ConfState,
+            ) -> Result<(), Fatal> {
+                self.applied = at;
+                self.conf = configuration.clone();
+                Ok(())
+            }
+            fn durable(&self) -> Point {
+                self.applied
+            }
+            fn configuration(&self) -> &ConfState {
+                &self.conf
+            }
+            fn acts_at_start(&self, _entry: &EntryRef<'_>) -> bool {
+                false
+            }
+            fn image(&mut self, _into: &mut Vec<u8>) -> Result<(Point, ConfState), Fatal> {
+                Ok((self.applied, self.conf.clone()))
+            }
+            fn image_bytes(&self) -> Option<u64> {
+                Some(0)
+            }
+            fn install(
+                &mut self,
+                _image: &[u8],
+                at: Point,
+                configuration: &ConfState,
+            ) -> Result<(), Fatal> {
+                self.applied = at;
+                self.conf = configuration.clone();
+                Ok(())
+            }
+            fn install_configuration(
+                &mut self,
+                at: Point,
+                configuration: &ConfState,
+            ) -> Result<(), Fatal> {
+                self.applied = at;
+                self.conf = configuration.clone();
+                Ok(())
+            }
+            fn persist(&mut self) -> Result<(), Fatal> {
+                Ok(())
+            }
+        }
+
+        let _pressure_guard = crate::headroom::pressure_test_guard();
+        crate::rt::block_on(async {
+            // 0. K0 feature negotiation -> PeerCaps (and non-detector gating).
+            let negotiated = crate::proto::feature::for_session_host(true, true);
+            let no_detector = crate::proto::feature::for_session_host(true, false);
+            anyhow::ensure!(negotiated.iter().any(|f| f == crate::proto::feature::P2P_SWIM_DETECTOR_V1));
+            anyhow::ensure!(negotiated.iter().any(|f| f == crate::proto::feature::P2P_RAFT_CONTROL_V1));
+            anyhow::ensure!(negotiated.iter().any(|f| f == crate::proto::feature::CONVO_LIVENESS));
+            anyhow::ensure!(!no_detector.iter().any(|f| f == crate::proto::feature::P2P_SWIM_DETECTOR_V1));
+            anyhow::ensure!(!no_detector.iter().any(|f| f == crate::proto::feature::CONVO_LIVENESS));
+            anyhow::ensure!(no_detector.iter().any(|f| f == crate::proto::feature::P2P_RAFT_CONTROL_V1));
+            let has = |feat: &str| negotiated.iter().any(|f| f == feat);
+            let full_caps = PeerCaps {
+                transport_v1: has(crate::proto::feature::P2P_TRANSPORT_V1),
+                datagram_v1: has(crate::proto::feature::P2P_DATAGRAM_V1),
+                redirect_v1: has(crate::proto::feature::P2P_REDIRECT),
+                cas_chunks_v1: has(crate::proto::feature::P2P_CAS_CHUNKS),
+                swim_detector_v1: has(crate::proto::feature::P2P_SWIM_DETECTOR_V1),
+                raft_control_v1: has(crate::proto::feature::P2P_RAFT_CONTROL_V1),
+            };
+            anyhow::ensure!(
+                full_caps.transport_v1
+                    && full_caps.datagram_v1
+                    && full_caps.swim_detector_v1
+                    && full_caps.raft_control_v1
+            );
+
+            // 1. Two live PeerQuic endpoints with live UDP heartbeat::Plane + liveness::Shared.
+            let dir = tempfile::tempdir()?;
+            let suffix = crate::util::new_id();
+            let name_a = format!("k4-e2e-a-{suffix}");
+            let name_b = format!("k4-e2e-b-{suffix}");
+            let name_c = format!("k4-e2e-c-{suffix}");
+            let id_a = Identity::load_or_create(&dir.path().join("a"), &name_a)?;
+            let id_b = Identity::load_or_create(&dir.path().join("b"), &name_b)?;
+            let peer_a_id = node_id(&name_a);
+            let peer_b_id = node_id(&name_b);
+            let peer_c_id = node_id(&name_c);
+
+            let (a_tx, a_rx) =
+                crate::memory::queue::unbounded::<ConvoRaftIn>(&crate::memory::owners::CHANNELS);
+            let (b_tx, b_rx) =
+                crate::memory::queue::unbounded::<ConvoRaftIn>(&crate::memory::owners::CHANNELS);
+            let quic_a = PeerQuic::start_on_node(
+                "127.0.0.1:0".parse()?,
+                &id_a,
+                None,
+                Some(a_tx),
+                Some(&dir.path().join("state-a")),
+            )?;
+            let quic_b = PeerQuic::start_on_node(
+                "127.0.0.1:0".parse()?,
+                &id_b,
+                None,
+                Some(b_tx),
+                Some(&dir.path().join("state-b")),
+            )?;
+            anyhow::ensure!(quic_a.has_liveness() && quic_b.has_liveness());
+
+            quic_a.update_peers(vec![PeerEntry {
+                name: name_b.clone(),
+                fingerprint: id_b.fingerprint.clone(),
+                addrs: vec![quic_b.local_addr()],
+            }]);
+            quic_b.update_peers(vec![PeerEntry {
+                name: name_a.clone(),
+                fingerprint: id_a.fingerprint.clone(),
+                addrs: vec![quic_a.local_addr()],
+            }]);
+            quic_a.update_peer_caps(HashMap::from([(name_b.clone(), full_caps)]));
+            quic_b.update_peer_caps(HashMap::from([(name_a.clone(), full_caps)]));
+
+            quic_a.warm_peer(&name_b);
+            crate::rt::timeout(DIAL_TIMEOUT, async {
+                while !quic_a.is_plane_ready(&name_b) || !quic_b.is_plane_ready(&name_a) {
+                    crate::rt::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .context("timed out waiting for PlaneHello ready on both live endpoints")?;
+
+            // 2. Live 3-voter Raft group (A <-> B over live PeerQuic, C local) + Membership + QuorumGuard.
+            let voters = vec![peer_a_id, peer_b_id, peer_c_id];
+            let open_replica = |id: u64| -> anyhow::Result<Replica<RamStore, K4Machine, Unbounded>> {
+                let s = crate::convo::raft::raft_settings(id, 4)?;
+                anyhow::ensure!(s.core.forbid_even_quorum_shrink, "K3 must enable forbid_even_quorum_shrink");
+                Replica::open(&s, RamStore::new(), K4Machine::new(voters.clone()), Unbounded)
+                    .map_err(|e| anyhow::anyhow!("open replica {id}: {e:?}"))
+            };
+            let mut r_a = open_replica(peer_a_id)?;
+            let mut r_b = open_replica(peer_b_id)?;
+            let mut r_c = open_replica(peer_c_id)?;
+            let session = "k4-e2e-raft-session";
+            let shared_a = crate::liveness::Shared::get(peer_a_id);
+            let shared_b = crate::liveness::Shared::get(peer_b_id);
+
+            // Helper pumping live Raft frames between r_a and r_b over real PeerQuic, and r_c in-process.
+            #[allow(clippy::too_many_arguments)]
+            async fn pump_group(
+                r_a: &mut Replica<RamStore, K4Machine, Unbounded>,
+                r_b: &mut Replica<RamStore, K4Machine, Unbounded>,
+                r_c: &mut Replica<RamStore, K4Machine, Unbounded>,
+                peer_a_id: u64,
+                peer_b_id: u64,
+                peer_c_id: u64,
+                quic_a: &PeerQuic,
+                quic_b: &PeerQuic,
+                name_a: &str,
+                name_b: &str,
+                session: &str,
+                a_rx: &crate::memory::queue::Receiver<ConvoRaftIn>,
+                b_rx: &crate::memory::queue::Receiver<ConvoRaftIn>,
+                shared_a: &crate::liveness::Shared,
+                target_applied: u64,
+            ) -> anyhow::Result<()> {
+                let waker = Waker::noop();
+                let mut out = DurableOutput::default();
+                let mut per_node = Vec::new();
+                let mut outbound = Vec::new();
+                for _ in 0..80 {
+                    let now_ns = shared_a.now_ns();
+                    while let Ok(frame) = a_rx.try_recv() {
+                        if frame.session == session
+                            && let Ok(m) = Message::decode(&frame.bytes)
+                        {
+                            let _ = r_a.step(m);
+                        }
+                    }
+                    while let Ok(frame) = b_rx.try_recv() {
+                        if frame.session == session
+                            && let Ok(m) = Message::decode(&frame.bytes)
+                        {
+                            let _ = r_b.step(m);
+                        }
+                    }
+                    outbound.clear();
+                    for (src_id, r) in [
+                        (peer_a_id, &mut *r_a),
+                        (peer_b_id, &mut *r_b),
+                        (peer_c_id, &mut *r_c),
+                    ] {
+                        per_node.clear();
+                        crate::sync::group::pump(r, now_ns, waker, &mut out, &mut per_node)
+                            .map_err(|e| anyhow::anyhow!("pump {src_id}: {e:?}"))?;
+                        for m in per_node.drain(..) {
+                            outbound.push((src_id, m));
+                        }
+                    }
+                    for (src_id, m) in outbound.drain(..) {
+                        match (src_id, m.to) {
+                            (s, t) if s == peer_a_id && t == peer_b_id => {
+                                let encoded = m.encode_to_vec();
+                                anyhow::ensure!(quic_a.send_convo_raft(name_b, session, name_a, &encoded));
+                            }
+                            (s, t) if s == peer_b_id && t == peer_a_id => {
+                                let encoded = m.encode_to_vec();
+                                anyhow::ensure!(quic_b.send_convo_raft(name_a, session, name_b, &encoded));
+                            }
+                            (_, t) if t == peer_a_id => {
+                                let _ = r_a.step(m);
+                            }
+                            (_, t) if t == peer_b_id => {
+                                let _ = r_b.step(m);
+                            }
+                            (_, t) if t == peer_c_id => {
+                                let _ = r_c.step(m);
+                            }
+                            _ => {}
+                        }
+                    }
+                    let leader_idx = r_a.applied().index;
+                    if r_a.is_leader()
+                        && leader_idx >= target_applied
+                        && r_b.applied().index == leader_idx
+                        && r_c.applied().index == leader_idx
+                        && r_a.in_flight() == 0
+                        && r_b.in_flight() == 0
+                    {
+                        break;
+                    }
+                    crate::rt::sleep(Duration::from_millis(10)).await;
+                }
+                Ok(())
+            }
+
+            // Elect r_a over live PeerQuic and commit baseline entry before attaching Membership.
+            r_a.campaign().map_err(|e| anyhow::anyhow!("campaign: {e:?}"))?;
+            pump_group(
+                &mut r_a, &mut r_b, &mut r_c, peer_a_id, peer_b_id, peer_c_id, &quic_a, &quic_b,
+                &name_a, &name_b, session, &a_rx, &b_rx, &shared_a, 1,
+            )
+            .await?;
+            anyhow::ensure!(r_a.is_leader(), "node A must win election over live PeerQuic");
+            let before_baseline = r_a.applied().index;
+            r_a.propose(Vec::new(), b"k4-baseline".to_vec())
+                .map_err(|e| anyhow::anyhow!("propose baseline: {e:?}"))?;
+            pump_group(
+                &mut r_a, &mut r_b, &mut r_c, peer_a_id, peer_b_id, peer_c_id, &quic_a, &quic_b,
+                &name_a, &name_b, session, &a_rx, &b_rx, &shared_a,
+                before_baseline.saturating_add(1),
+            )
+            .await?;
+            anyhow::ensure!(
+                r_b.applied().index == r_a.applied().index && r_b.applied().index > before_baseline,
+                "follower B must durably apply baseline entry via live PeerQuic: a={} b={}",
+                r_a.applied().index,
+                r_b.applied().index
+            );
+
+            // Attach K3 Membership (`GroupHealth`, `FlappingDetector`) & `QuorumGuard` to live `shared_a`.
+            let gid = u128::from(peer_a_id) ^ (u128::from(peer_b_id) << 64);
+            let mut m_a = crate::convo::liveness::Membership::new(shared_a.clone(), gid, None, true);
+            let guard = crate::convo::liveness::default_quorum_guard();
+            m_a.reconcile(&mut r_a, true)?;
+            shared_b
+                .with(|l| l.attach(peer_a_id))
+                .ok_or_else(|| anyhow::anyhow!("missing liveness B"))??;
+            let t0 = shared_a.now_ns();
+            shared_a.report_io(gid, Some((t0.saturating_sub(1_000_000), t0)), None);
+            shared_a.set_group_election(gid, peer_b_id, Some(Duration::from_millis(200)));
+            let t1 = shared_b.now_ns();
+            shared_b.report_io(gid, Some((t1.saturating_sub(1_000_000), t1)), None);
+            shared_b.set_group_election(gid, peer_a_id, Some(Duration::from_millis(200)));
+            shared_a.changed();
+            shared_b.changed();
+
+            // Wait for live UDP heartbeats -> Trust::Trusted + RTT samples AND live SWIM Detector Ping/Ack!
+            crate::rt::timeout(Duration::from_secs(5), async {
+                loop {
+                    let a_live = shared_a.with(|l| {
+                        matches!(l.trust(peer_b_id), Some(hyper_timing::Trust::Trusted { .. }))
+                            && l.round_trip(peer_b_id).is_some_and(|r| r.samples() > 0)
+                    }) == Some(true);
+                    let b_live = shared_b.with(|l| {
+                        matches!(l.trust(peer_a_id), Some(hyper_timing::Trust::Trusted { .. }))
+                            && l.round_trip(peer_a_id).is_some_and(|r| r.samples() > 0)
+                    }) == Some(true);
+                    let swim_live = quic_a.swim_detector_rx() > 0 && quic_b.swim_detector_rx() > 0;
+                    if a_live && b_live && swim_live {
+                        return anyhow::Ok(());
+                    }
+                    crate::rt::sleep(Duration::from_millis(15)).await;
+                }
+            })
+            .await
+            .context("timed out waiting for live UDP liveness + SWIM Detector Ping/Ack")??;
+            anyhow::ensure!(shared_a.monitors(peer_b_id) && shared_b.monitors(peer_a_id));
+            let _ = m_a.measure(&mut r_a);
+            anyhow::ensure!(m_a.poll_group_health(&r_a).iter().all(|c| c.state != hyper_liveness::GroupState::Wedged));
+            anyhow::ensure!(m_a.wedged_peers().is_empty());
+
+            // 3. Arm opt-in P2pOutboundShedder (Stage 2) + headroom strain -> live SWIM Extend +
+            //    bulk shedding while rank-0 LANE_RAFT_CONTROL delivers unstarved!
+            quic_a.set_load_shedding_enabled(true);
+            let shed_before = p2p_outbound_shed_frames();
+            let rc_rx_before = quic_b.raft_control_rx();
+            let extend_rx_before = quic_b.swim_extend_rx();
+            crate::liveness::note_local_progress();
+            crate::headroom::set_pressure_for_tests(crate::headroom::Pressure {
+                alarmed: true,
+                write_pressure_pm: 1_500,
+                ..crate::headroom::Pressure::default()
+            });
+
+            // Wait until peer B actually receives a live UDP SwimFrame::Extend from peer A
+            // (also confirming quic_a's P2pDriver woke on pressure_changed and armed Stage 2!).
+            crate::rt::timeout(Duration::from_secs(5), async {
+                while quic_b.swim_extend_rx() <= extend_rx_before {
+                    crate::liveness::note_local_progress();
+                    shared_a.changed();
+                    crate::rt::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .context("timed out waiting for live UDP SwimFrame::Extend under headroom strain")?;
+
+            // Flood bulk SnapshotBulk (`KRC1`) + oversized `DataAppend` (> 65_527 B max UDP payload ->
+            // guaranteed `LANE_RAFT_DATA`) while Stage-2 shedding is active AND `datagram_v1 == true`,
+            // then switch to `datagram_v1 == false, raft_control_v1 == true` (UDP-plane fallback window)
+            // to prove rank-0 `LANE_RAFT_CONTROL` (`P2pKind::RaftControl`) delivers unstarved alongside
+            // Stage-2 bulk shedding regardless of OS loopback MTU!
+            let bulk_snap = [b"KRC1".as_slice(), &[0xAAu8; 4096]].concat();
+            let bulk_append = Message {
+                msg_type: MessageType::MsgAppend,
+                to: peer_b_id,
+                from: peer_a_id,
+                term: r_a.term(),
+                entries: vec![Entry { data: vec![0xBBu8; 70_000], ..Default::default() }],
+                ..Default::default()
+            }
+            .encode_to_vec();
+            let ctrl_1 = Message {
+                msg_type: MessageType::MsgHeartbeat,
+                to: peer_b_id,
+                from: peer_a_id,
+                term: r_a.term(),
+                context: [b"K4RC-1".as_slice(), &[0x11u8; 2048]].concat(),
+                ..Default::default()
+            }
+            .encode_to_vec();
+            let ctrl_2 = Message {
+                msg_type: MessageType::MsgHeartbeat,
+                to: peer_b_id,
+                from: peer_a_id,
+                term: r_a.term(),
+                context: [b"K4RC-2".as_slice(), &[0x22u8; 2048]].concat(),
+                ..Default::default()
+            }
+            .encode_to_vec();
+
+            // 3a. Shed bulk SnapshotBulk + RaftData while UDP datagram plane is active.
+            for _ in 0..2 {
+                anyhow::ensure!(quic_a.send_convo_raft(&name_b, "k4-bulk-snap", &name_a, &bulk_snap));
+                anyhow::ensure!(quic_a.send_convo_raft(&name_b, "k4-bulk-data", &name_a, &bulk_append));
+            }
+            // 3b. Exercise rank-0 QUIC `LANE_RAFT_CONTROL` (`P2pKind::RaftControl`) directly under
+            //     active Stage-2 bulk shedding (simulating UDP-plane fallback/rekey window).
+            let quic_ctrl_caps = PeerCaps { datagram_v1: false, ..full_caps };
+            quic_a.update_peer_caps(HashMap::from([(name_b.clone(), quic_ctrl_caps)]));
+            for _ in 0..2 {
+                anyhow::ensure!(quic_a.send_convo_raft(&name_b, "k4-bulk-snap", &name_a, &bulk_snap));
+                anyhow::ensure!(quic_a.send_convo_raft(&name_b, "k4-bulk-data", &name_a, &bulk_append));
+            }
+            anyhow::ensure!(quic_a.send_convo_raft(&name_b, "k4-raft-ctrl-1", &name_a, &ctrl_1));
+            anyhow::ensure!(quic_a.send_convo_raft(&name_b, "k4-raft-ctrl-2", &name_a, &ctrl_2));
+
+            let mut got_ctrl = HashMap::new();
+            let mut got_bulk = 0usize;
+            crate::rt::timeout(Duration::from_secs(5), async {
+                while got_ctrl.len() < 2 {
+                    let frame = b_rx.recv().await?;
+                    match frame.session.as_str() {
+                        "k4-raft-ctrl-1" | "k4-raft-ctrl-2" => {
+                            got_ctrl.insert(frame.session, frame.bytes);
+                        }
+                        "k4-bulk-snap" | "k4-bulk-data" => {
+                            got_bulk = got_bulk.saturating_add(1);
+                        }
+                        _ => {}
+                    }
+                }
+                anyhow::Ok(())
+            })
+            .await
+            .context("timed out waiting for rank-0 LANE_RAFT_CONTROL frames under Stage-2 shedding")??;
+            // Restore full dual-plane caps immediately so UDP heartbeat::Plane continues uninterrupted.
+            quic_a.update_peer_caps(HashMap::from([(name_b.clone(), full_caps)]));
+            anyhow::ensure!(got_ctrl.get("k4-raft-ctrl-1") == Some(&ctrl_1));
+            anyhow::ensure!(got_ctrl.get("k4-raft-ctrl-2") == Some(&ctrl_2));
+            anyhow::ensure!(
+                quic_b.raft_control_rx() >= rc_rx_before.saturating_add(2),
+                "ContextControl frames must arrive on rank-0 LANE_RAFT_CONTROL: before={rc_rx_before} after={}",
+                quic_b.raft_control_rx()
+            );
+            anyhow::ensure!(
+                got_bulk == 0,
+                "Stage-2 P2pOutboundShedder must shed bulk SnapshotBulk and RaftData frames, delivered={got_bulk}"
+            );
+            let shed_after = p2p_outbound_shed_frames();
+            anyhow::ensure!(
+                shed_after >= shed_before.saturating_add(8),
+                "expected >= 8 outbound frames shed, before={shed_before} after={shed_after}"
+            );
+
+            // Verify K4 lock-free Prometheus exposition exports the live shed counter cleanly.
+            let prom = crate::metrics::render();
+            let rendered_shed = prom
+                .lines()
+                .find_map(|l| l.strip_prefix("kiln_p2p_outbound_shed_frames_total "))
+                .and_then(|v| v.parse::<u64>().ok())
+                .context("missing kiln_p2p_outbound_shed_frames_total in metrics::render()")?;
+            anyhow::ensure!(rendered_shed >= shed_after);
+
+            // 4. Relieve pressure & verify K3 QuorumGuard + GroupHealth + live Raft commit continuity!
+            crate::headroom::set_pressure_for_tests(crate::headroom::Pressure::default());
+            quic_a.set_load_shedding_enabled(false);
+            crate::rt::sleep(Duration::from_millis(30)).await;
+
+            let before_post = r_a.applied().index;
+            r_a.propose(Vec::new(), b"k4-after-shed".to_vec())
+                .map_err(|e| anyhow::anyhow!("propose after shed: {e:?}"))?;
+            pump_group(
+                &mut r_a, &mut r_b, &mut r_c, peer_a_id, peer_b_id, peer_c_id, &quic_a, &quic_b,
+                &name_a, &name_b, session, &a_rx, &b_rx, &shared_a,
+                before_post.saturating_add(1),
+            )
+            .await?;
+            anyhow::ensure!(
+                r_b.applied().index == r_a.applied().index && r_b.applied().index > before_post,
+                "follower B must stay in quorum and apply post-shedding entries over live PeerQuic: a={} b={}",
+                r_a.applied().index,
+                r_b.applied().index
+            );
+
+            // Verify node liveness, GroupHealth, FlappingDetector, and QuorumGuard all stay unbroken.
+            anyhow::ensure!(
+                shared_a.with(|l| matches!(l.trust(peer_b_id), Some(hyper_timing::Trust::Trusted { .. })))
+                    == Some(true),
+                "peer B must remain Trust::Trusted through shedding and SWIM Extend"
+            );
+            let health_changes: Vec<_> = m_a.poll_group_health(&r_a).to_vec();
+            anyhow::ensure!(
+                health_changes.iter().all(|c| c.state != hyper_liveness::GroupState::Wedged)
+                    && m_a.wedged_peers().is_empty(),
+                "GroupHealth must stay strictly healthy on live group: changes={health_changes:?} wedged={:?}",
+                m_a.wedged_peers()
+            );
+            // Live peer B has zero suspicion; in the 3-voter group `[A, B, C]`, only the local
+            // non-heartbeating member C can be suspected (`<= 1`), so `QuorumGuard` permits single-fault
+            // atomic swap while strictly forbidding `3 -> 2` shrink and freezing on systemic suspects.
+            let (live_b_suspect, _) =
+                m_a.suspect_counts([peer_a_id, peer_b_id], peer_a_id, [peer_b_id]);
+            anyhow::ensure!(live_b_suspect == 0, "live PeerQuic peer B must have 0 suspicion");
+            let (suspect_voters, suspect_peers) = m_a.suspect_counts(
+                r_a.configuration().voters.iter().copied(),
+                peer_a_id,
+                [peer_b_id, peer_c_id],
+            );
+            anyhow::ensure!(
+                suspect_voters <= 1 && suspect_peers <= 1,
+                "at most local non-networked voter C may be suspected: voters={suspect_voters} peers={suspect_peers}"
+            );
+            anyhow::ensure!(
+                guard.check_shrink(3, 2, false) == ShrinkDecision::EvenQuorumCliff { before: 3, after: 2 },
+                "QuorumGuard must forbid 3 -> 2 even-quorum shrink"
+            );
+            anyhow::ensure!(
+                guard.check_eviction(shared_a.now_ns(), 3, suspect_voters, suspect_peers)
+                    == EvictionDecision::Allow
+            );
+            anyhow::ensure!(
+                guard.check_eviction(shared_a.now_ns(), 3, 2, 2) == EvictionDecision::FrozenSystemic
+            );
+            let flap = m_a
+                .observe_flapping(r_a.term(), r_a.id())
+                .context("FlappingDetector must be active")?;
+            anyhow::ensure!(!flap.flapping, "healthy live leader must not report flapping: {flap:?}");
             Ok(())
         })
     }

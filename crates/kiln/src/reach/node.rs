@@ -4942,6 +4942,7 @@ mod tests {
     /// `headroom::pressure_changed()` -> `In::Woke` -> immediate `Placer::settle` + `Offers` emission.
     #[test]
     fn rt2_headroom_pressure_changed_wakes_sensing_reach_node() -> anyhow::Result<()> {
+        let _pressure_guard = crate::headroom::pressure_test_guard();
         crate::rt::block_on(async {
             let dir = tempfile::tempdir()?;
             let mirrors = dir.path().join("mirrors");

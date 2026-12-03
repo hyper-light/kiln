@@ -663,7 +663,6 @@ pub fn shards() -> &'static [Shard] {
 }
 
 /// Total shard-health probe runs across all runtime shards (lock-free, zero-alloc).
-#[allow(dead_code)] // Wired by K1 SWIM late-homework witness.
 pub(crate) fn total_runs() -> u64 {
     shards().iter().fold(0u64, |acc, s| acc.saturating_add(s.runs()))
 }

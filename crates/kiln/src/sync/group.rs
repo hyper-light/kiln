@@ -915,7 +915,8 @@ mod tests {
         assert!(!s.core.forbid_even_quorum_shrink, "shared sync::group::settings() must stay untouched");
 
         let dir = tempfile::tempdir()?;
-        let index_file = dir.path().join("index.json");
+        let member = 1u64;
+        let index_file = dir.path().join(format!("state-{member}.json"));
         let mut idx = Index::open(Some(index_file.clone()))?;
         let ver = crate::sync::Version::File { hash: "cd".repeat(32), exec: false };
         idx.tree.files.insert("keep.txt".into(), ver.clone());
@@ -931,7 +932,8 @@ mod tests {
 
         let folder = dir.path().join("copy");
         std::fs::create_dir_all(&folder)?;
-        let copy_file = dir.path().join("copy.json");
+        let member = 2u64;
+        let copy_file = dir.path().join(format!("state-{member}.json"));
         let mut feed = Feed::open(
             &folder,
             "m",

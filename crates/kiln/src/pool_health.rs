@@ -65,7 +65,6 @@ fn pools() -> &'static Pools {
 static STORE_COMMITTED_CALLS: AtomicU64 = AtomicU64::new(0);
 
 /// Monotonic count of calls committed by kiln.db's group-commit writer (lock-free, zero-alloc).
-#[allow(dead_code)] // Wired by K1 SWIM late-homework witness.
 pub(crate) fn store_committed_calls() -> u64 {
     STORE_COMMITTED_CALLS.load(Ordering::Relaxed)
 }

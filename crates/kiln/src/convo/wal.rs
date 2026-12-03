@@ -42,7 +42,6 @@ use serde::{Deserialize, Serialize};
 static GLOBAL_WAL_FLUSHES: AtomicU64 = AtomicU64::new(0);
 
 /// Monotonic count of durable conversation WAL flushes across the process (lock-free, zero-alloc).
-#[allow(dead_code)] // Wired by K1 SWIM late-homework witness.
 pub(crate) fn global_flushes() -> u64 {
     GLOBAL_WAL_FLUSHES.load(Ordering::Relaxed)
 }

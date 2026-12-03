@@ -973,6 +973,140 @@ fn render_net(o: &mut String) {
     global().runner_net_dropped.render(o, "kiln_runner_net_frames_dropped");
 }
 
+/// Lock-free hardening telemetry counters and gauges exported from `crate::net`,
+/// `crate::reach::quic`, and `crate::http::client` (zero locks on the hot `/metrics` path).
+fn render_hardening(o: &mut String) {
+    let scalar = |o: &mut String, name: &str, kind: &str, h: &str, v: u64| {
+        let _ = writeln!(o, "# HELP {name} {h}\n# TYPE {name} {kind}\n{name} {v}");
+    };
+    scalar(
+        o,
+        "kiln_net_outbound_shed_frames_total",
+        "counter",
+        "Outbound frames immediately dropped by the hub QUIC two-stage load shedder.",
+        crate::net::outbound_shed_frames(),
+    );
+    scalar(
+        o,
+        "kiln_net_fail_slow_suspect_peers",
+        "gauge",
+        "Server QUIC peers currently graded fail-slow Suspect.",
+        crate::net::fail_slow_suspect_peers(),
+    );
+    scalar(
+        o,
+        "kiln_net_fail_slow_drain_peers",
+        "gauge",
+        "Server QUIC peers currently graded fail-slow Drain.",
+        crate::net::fail_slow_drain_peers(),
+    );
+    scalar(
+        o,
+        "kiln_net_fail_slow_transitions_total",
+        "counter",
+        "Fail-slow grade transitions observed on the server QUIC endpoint.",
+        crate::net::fail_slow_transitions(),
+    );
+    scalar(
+        o,
+        "kiln_net_path_degraded_peers",
+        "gauge",
+        "QUIC peers whose path currently reports Degrading without Progressing.",
+        crate::net::path_degraded_peers(),
+    );
+    scalar(
+        o,
+        "kiln_net_path_degrading_events_total",
+        "counter",
+        "Path Degrading signals observed on hub QUIC connections.",
+        crate::net::path_degrading_events(),
+    );
+    scalar(
+        o,
+        "kiln_net_path_progressing_events_total",
+        "counter",
+        "Path Progressing recovery signals observed on hub QUIC connections.",
+        crate::net::path_progressing_events(),
+    );
+    scalar(
+        o,
+        "kiln_p2p_outbound_shed_frames_total",
+        "counter",
+        "Outbound P2P frames dropped by the two-stage load shedder or transport Busy refusal.",
+        crate::reach::quic::p2p_outbound_shed_frames(),
+    );
+    scalar(
+        o,
+        "kiln_p2p_fail_slow_suspect_peers",
+        "gauge",
+        "Direct P2P QUIC peers currently graded fail-slow Suspect.",
+        crate::reach::quic::p2p_fail_slow_suspect_peers(),
+    );
+    scalar(
+        o,
+        "kiln_p2p_fail_slow_drain_peers",
+        "gauge",
+        "Direct P2P QUIC peers currently graded fail-slow Drain.",
+        crate::reach::quic::p2p_fail_slow_drain_peers(),
+    );
+    scalar(
+        o,
+        "kiln_p2p_fail_slow_transitions_total",
+        "counter",
+        "Fail-slow grade transitions observed on the direct P2P QUIC endpoint.",
+        crate::reach::quic::p2p_fail_slow_transitions(),
+    );
+    scalar(
+        o,
+        "kiln_p2p_path_degrading_events_total",
+        "counter",
+        "Path Degrading signals observed on direct P2P QUIC connections.",
+        crate::reach::quic::p2p_path_degrading_events(),
+    );
+    scalar(
+        o,
+        "kiln_p2p_path_progressing_events_total",
+        "counter",
+        "Path Progressing recovery signals observed on direct P2P QUIC connections.",
+        crate::reach::quic::p2p_path_progressing_events(),
+    );
+    scalar(
+        o,
+        "kiln_p2p_disk_slow_events_total",
+        "counter",
+        "Peer DiskSlow liveness signals observed on the direct P2P QUIC endpoint.",
+        crate::reach::quic::p2p_disk_slow_events(),
+    );
+    scalar(
+        o,
+        "kiln_p2p_dial_breaker_trips_total",
+        "counter",
+        "Per-peer direct P2P QUIC dial circuit breaker open transitions.",
+        crate::reach::quic::p2p_dial_breaker_trips(),
+    );
+    scalar(
+        o,
+        "kiln_http_client_retry_budget_refused_total",
+        "counter",
+        "Outbound HTTP/WebSocket retries refused because the per-origin retry budget was exhausted.",
+        crate::http::client::retry_budget_refused(),
+    );
+    scalar(
+        o,
+        "kiln_http_client_circuit_breaker_refused_total",
+        "counter",
+        "Outbound HTTP/WebSocket requests refused by an open or probe-limited per-origin circuit breaker.",
+        crate::http::client::circuit_breaker_refused(),
+    );
+    scalar(
+        o,
+        "kiln_http_client_circuit_breaker_trips_total",
+        "counter",
+        "Per-origin outbound HTTP/WebSocket circuit breaker open transitions.",
+        crate::http::client::circuit_breaker_trips(),
+    );
+}
+
 /// kiln's bytes behind kiln-seams' `Blobs` (docs/blobs.md), by `store` (`local`, `s3`): requests by
 /// `op` and `outcome` (`ok`, `refused`: a typed refusal, `unavailable`: the store couldn't answer);
 /// how long each took; the bytes `written` and `read`; objects let go by what keeps them (`kind`:
@@ -1603,6 +1737,58 @@ mod tests {
     }
 
     #[test]
+    fn k4_hardening_telemetry_renders_and_parses_cleanly() -> anyhow::Result<()> {
+        let text = render();
+        let expected = [
+            ("kiln_net_outbound_shed_frames_total", "counter"),
+            ("kiln_net_fail_slow_suspect_peers", "gauge"),
+            ("kiln_net_fail_slow_drain_peers", "gauge"),
+            ("kiln_net_fail_slow_transitions_total", "counter"),
+            ("kiln_net_path_degraded_peers", "gauge"),
+            ("kiln_net_path_degrading_events_total", "counter"),
+            ("kiln_net_path_progressing_events_total", "counter"),
+            ("kiln_p2p_outbound_shed_frames_total", "counter"),
+            ("kiln_p2p_fail_slow_suspect_peers", "gauge"),
+            ("kiln_p2p_fail_slow_drain_peers", "gauge"),
+            ("kiln_p2p_fail_slow_transitions_total", "counter"),
+            ("kiln_p2p_path_degrading_events_total", "counter"),
+            ("kiln_p2p_path_progressing_events_total", "counter"),
+            ("kiln_p2p_disk_slow_events_total", "counter"),
+            ("kiln_p2p_dial_breaker_trips_total", "counter"),
+            ("kiln_http_client_retry_budget_refused_total", "counter"),
+            ("kiln_http_client_circuit_breaker_refused_total", "counter"),
+            ("kiln_http_client_circuit_breaker_trips_total", "counter"),
+        ];
+        for (name, kind) in expected {
+            anyhow::ensure!(
+                text.contains(&format!("# HELP {name} ")),
+                "missing # HELP for {name}"
+            );
+            anyhow::ensure!(
+                text.contains(&format!("# TYPE {name} {kind}\n")),
+                "missing # TYPE {kind} for {name}"
+            );
+            anyhow::ensure!(
+                text.lines().any(|l| {
+                    l.strip_prefix(&format!("{name} "))
+                        .is_some_and(|v| v.parse::<u64>().is_ok())
+                }),
+                "missing numeric sample line for {name}"
+            );
+        }
+        let scraped = kiln_obs::prom::parse(&text, 1_000, &[("host", "k4-test")]);
+        for (name, _) in expected {
+            anyhow::ensure!(
+                scraped.series.iter().any(|(k, _)| {
+                    kiln_obs::batch::parse_key(&k.key).is_ok_and(|p| p.metric == name)
+                }),
+                "kiln_obs::prom::parse did not parse series for {name}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn convo_wal_rotations_series_render_before_any_rotation() {
         let text = render();
         assert!(text.contains("# TYPE kiln_convo_wal_rotations_total counter\n"), "{text}");
@@ -1932,6 +2118,7 @@ pub fn render() -> String {
     render_convo_wal(&mut o);
     render_events(&mut o);
     render_net(&mut o);
+    render_hardening(&mut o);
     render_wire(&mut o);
     render_tls(&mut o);
     crate::live::render(&mut o);

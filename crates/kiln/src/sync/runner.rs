@@ -1214,7 +1214,7 @@ fn heal_quarantined_groups(dir: &Path, registry: &mut Registry, log: &SyncLog, q
                 && let Ok(member) = member_str.parse::<u64>()
             {
                 let safe: String = repo.chars().filter(char::is_ascii_alphanumeric).collect();
-                let state_file = dir.join("copies").join(format!("{safe}-{member}.json"));
+                let state_file = dir.join("copies").join(format!("{safe}-{}.json", member));
                 let _ = std::fs::remove_file(&state_file);
             }
             registry.groups.remove(&key);
@@ -1282,8 +1282,9 @@ mod tests {
         let mut reg = Registry {
             groups: BTreeMap::from([("repo-good/2".to_owned(), 1u64), ("repo-bad/3".to_owned(), 2u64)]),
         };
-        let good_state = runner_dir.join("copies").join("repogood-2.json");
-        let bad_state = runner_dir.join("copies").join("repobad-3.json");
+        let copy_file = |safe: &str, member: u64| runner_dir.join("copies").join(format!("{safe}-{}.json", member));
+        let good_state = copy_file("repogood", 2);
+        let bad_state = copy_file("repobad", 3);
         std::fs::write(&good_state, b"{}")?;
         std::fs::write(&bad_state, b"{}")?;
 

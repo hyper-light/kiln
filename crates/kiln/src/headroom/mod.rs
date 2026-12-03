@@ -191,6 +191,28 @@ pub(crate) fn set_pressure_for_tests(p: Pressure) {
     publish_pressure(p);
 }
 
+/// RAII test guard serializing mutations of process-global [`PRESSURE`] across concurrent unit
+/// tests and unconditionally restoring calm [`Pressure::default()`] on drop.
+#[cfg(test)]
+pub(crate) struct PressureTestGuard {
+    _guard: parking_lot::MutexGuard<'static, ()>,
+}
+
+#[cfg(test)]
+impl Drop for PressureTestGuard {
+    fn drop(&mut self) {
+        publish_pressure(Pressure::default());
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn pressure_test_guard() -> PressureTestGuard {
+    static LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+    let guard = LOCK.lock();
+    publish_pressure(Pressure::default());
+    PressureTestGuard { _guard: guard }
+}
+
 fn pressure_from_status(s: &kiln_ci::headroom::Status) -> Pressure {
     let alarmed = s.active_alarmed;
     let u64_pos = |v: Option<f64>| v.filter(|x| x.is_finite() && *x > 0.0).map_or(0, |x| x.round().min(u64::MAX as f64) as u64);

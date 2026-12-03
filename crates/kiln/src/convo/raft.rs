@@ -17661,7 +17661,7 @@ mod tests {
         let meta = Arc::new(MetaStore::open(dir.path())?);
         let names = Arc::new(parking_lot::RwLock::new(NameAdmission::default()));
         let gid = group_id("sess-witness-machine");
-        let state = dir.path().join("w.json");
+        let state = dir.path().join("state.json");
 
         // Open stateless witness ConvoMachine with `store: None`.
         let init_conf = ConfState { voters: vec![1, 2, 3], ..ConfState::default() };
