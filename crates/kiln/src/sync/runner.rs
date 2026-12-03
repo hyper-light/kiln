@@ -1220,7 +1220,13 @@ fn heal_quarantined_groups(dir: &Path, registry: &mut Registry, log: &SyncLog, q
             );
         }
         if let Err(e) = disk::remove(log, gid) {
-            tracing::warn!(target: "kiln.sync", group = gid, error = %format!("{e:#}"), "could not remove quarantined/damaged learner group from sync log");
+            tracing::warn!(
+                target: "kiln.sync",
+                group = gid,
+                error = %format!("{e:#}"),
+                "could not remove quarantined/damaged learner group from sync log; preserving registry and copy state for retry"
+            );
+            continue;
         }
         let matching_keys: Vec<String> = registry
             .groups
@@ -1248,6 +1254,7 @@ mod tests {
     use super::*;
     use crate::sync::group::{Index, SERVER};
     use crate::sync::{Change, Step, Version};
+    use anyhow::Context as _;
     use hyper_durable::{Output, Replica, Unbounded};
     use std::sync::mpsc;
 
@@ -1407,6 +1414,181 @@ mod tests {
         assert_eq!(healed_store.view()?.last, 0, "healed group 2 must claim cleanly fresh at index 0");
         let healthy_store = disk::claim(&log2, 1)?;
         assert!(healthy_store.view()?.last > 0, "healthy group 1 retains its WAL entries");
+        Ok(())
+    }
+
+    #[test]
+    fn k4_fix_sync_runner_preserves_registry_and_copy_on_remove_error() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let runner_dir = dir.path().join("runner");
+        std::fs::create_dir_all(runner_dir.join("copies"))?;
+        let log_path = runner_dir.join("sync.log");
+        let (log, _) = disk::open(&log_path)?;
+        // Hold a live `GroupStore` claim on group 1 so `disk::remove(&log, 1)` fails with `Claimed`.
+        let _held = disk::claim(&log, 1)?;
+        let mut reg = Registry {
+            groups: BTreeMap::from([("repo-good/2".to_owned(), 1u64)]),
+        };
+        let state_file = runner_dir.join("copies").join("repogood-2.json");
+        std::fs::write(&state_file, b"{\"keep\":true}")?;
+
+        let mut qr = disk::QuarantineRecovery::default();
+        qr.recovery.damaged.push(1);
+        assert!(
+            !heal_quarantined_groups(&runner_dir, &mut reg, &log, &qr),
+            "must not report registry change when disk::remove failed"
+        );
+        assert!(
+            state_file.exists(),
+            "copy state file MUST be preserved when disk::remove fails"
+        );
+        assert_eq!(
+            reg.groups.get("repo-good/2"),
+            Some(&1),
+            "registry entry MUST be preserved when disk::remove fails"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn k4_fix_sync_runner_owner_hold_heals_damaged_group_on_restart() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let runner_dir = dir.path().join("runner");
+        let good_folder = dir.path().join("folders").join("good");
+        let bad_folder = dir.path().join("folders").join("bad");
+        let log_path = runner_dir.join("sync.log");
+
+        let make_owner = |runner_dir: &Path| -> anyhow::Result<Owner> {
+            let (say_tx, _say_rx) = async_channel::unbounded();
+            let (job_tx, _job_rx) = async_channel::unbounded();
+            let (wake_tx, _wake_rx) = mpsc::channel();
+            let (repos_tx, _repos_rx) = async_channel::unbounded();
+            Owner::new(runner_dir.to_path_buf(), "runner-test".into(), say_tx, job_tx, wake_tx, repos_tx)
+        };
+        let good_spec = CopySpec {
+            repo: "repo-good".into(),
+            name: "good".into(),
+            member: 2,
+            path: good_folder.to_string_lossy().into_owned(),
+            exclude: Vec::new(),
+            max_size: None,
+            mode: super::super::Mode::Files,
+            adopt: None,
+        };
+        let bad_spec = CopySpec {
+            repo: "repo-bad".into(),
+            name: "bad".into(),
+            member: 3,
+            path: bad_folder.to_string_lossy().into_owned(),
+            exclude: Vec::new(),
+            max_size: None,
+            mode: super::super::Mode::Files,
+            adopt: None,
+        };
+
+        // 1. First Owner session creates sync.log, allocates registry entries, and saves copy state files.
+        let (good_gid, bad_gid, good_state, bad_state) = {
+            let mut owner1 = make_owner(&runner_dir)?;
+            owner1.wanted = vec![good_spec.clone(), bad_spec.clone()];
+            owner1.hold();
+            anyhow::ensure!(owner1.error.is_none(), "initial hold failed: {:?}", owner1.error);
+            for key in [("repo-good".to_owned(), 2u64), ("repo-bad".to_owned(), 3u64)] {
+                let held = owner1.held.get_mut(&key).context("missing initial held copy")?;
+                held.r.machine_mut().save()?;
+            }
+            let good_gid = owner1.held.get(&("repo-good".to_owned(), 2)).context("good missing")?.group;
+            let bad_gid = owner1.held.get(&("repo-bad".to_owned(), 3)).context("bad missing")?.group;
+            let good_state = owner1.state_file(&good_spec);
+            let bad_state = owner1.state_file(&bad_spec);
+            (good_gid, bad_gid, good_state, bad_state)
+        };
+        assert!(good_state.exists() && bad_state.exists());
+
+        // 2. Write committed entries to both groups and corrupt the tail proposal frame of `bad_gid`
+        //    so `disk::open` reports `bad_gid` strictly in `recovery.damaged` (`quarantined.is_empty()`).
+        {
+            let (log, _) = disk::open(&log_path)?;
+            for (gid, file) in [(u128::from(good_gid), "healthy.txt"), (u128::from(bad_gid), "damaged.txt")] {
+                let mut store = disk::claim(&log, gid)?;
+                let step = Step {
+                    by: "m".into(),
+                    member: 2,
+                    seq: 1,
+                    at: 1,
+                    changes: vec![Change {
+                        path: file.into(),
+                        to: Some(Version::File { hash: "ef".repeat(32), exec: false }),
+                        base: None,
+                        bundle: None,
+                    }],
+                };
+                let entry = hyper_raft::proto::Entry {
+                    entry_type: hyper_raft::proto::EntryType::EntryNormal,
+                    term: 1,
+                    index: 1,
+                    data: group::entry(&step),
+                    context: Vec::new(),
+                };
+                store
+                    .write_now(&hyper_durable::Write {
+                        entries: Some(hyper_durable::Entries { first: 1, entries: &[entry] }),
+                        hard_state: Some(hyper_raft::proto::HardState { term: 1, vote: SERVER, commit: 1, held_index: 0, held_term: 0 }),
+                        ..Default::default()
+                    })
+                    .map_err(|e| anyhow::anyhow!("{e:?}"))?;
+            }
+            let mut store_bad = disk::claim(&log, u128::from(bad_gid))?;
+            let proposal = hyper_raft::proto::Entry {
+                entry_type: hyper_raft::proto::EntryType::EntryNormal,
+                term: 2,
+                index: 2,
+                data: b"damaged-tail-proposal".to_vec(),
+                context: Vec::new(),
+            };
+            store_bad
+                .write_now(&hyper_durable::Write {
+                    proposals: &[proposal],
+                    ..Default::default()
+                })
+                .map_err(|e| anyhow::anyhow!("{e:?}"))?;
+        }
+        disk::corrupt_last_frame_body(&log_path)?;
+
+        // 3. Restart fresh `Owner` and call `Owner::hold`: heals `bad_gid` cleanly end-to-end while
+        //    preserving healthy `good_gid` WAL entries and state!
+        {
+            let mut owner2 = make_owner(&runner_dir)?;
+            owner2.wanted = vec![good_spec.clone(), bad_spec.clone()];
+            owner2.hold();
+            assert!(owner2.error.is_none(), "Owner::hold after recovery.damaged must succeed: {:?}", owner2.error);
+            let good_held = owner2.held.get(&("repo-good".to_owned(), 2)).context("healthy copy must reopen")?;
+            let bad_held = owner2.held.get(&("repo-bad".to_owned(), 3)).context("healed copy must reopen fresh")?;
+            assert_eq!(good_held.group, good_gid, "healthy group ID must remain stable");
+            assert_ne!(bad_held.group, good_gid, "healed group must never collide with healthy group ID");
+            assert!(
+                good_held.r.log().bounds().map_or(0, |(_, last)| last) >= 1,
+                "healthy group must retain its committed WAL entries"
+            );
+            assert_eq!(
+                bad_held.r.log().bounds().map_or(u64::MAX, |(_, last)| last),
+                0,
+                "healed damaged group must start fresh at index 0"
+            );
+            assert_eq!(bad_held.r.applied().index, 0);
+            assert!(good_state.exists(), "healthy copy state file must survive");
+            assert!(!bad_state.exists(), "stale damaged copy state file must be deleted during heal");
+            let reg_on_disk: Registry = serde_json::from_slice(&std::fs::read(runner_dir.join("copies.json"))?)?;
+            assert_eq!(reg_on_disk.groups.get("repo-good/2"), Some(&good_gid));
+            assert_eq!(reg_on_disk.groups.get("repo-bad/3"), Some(&bad_held.group));
+        }
+
+        // 4. Restart a third `Owner` and verify persisted registry + healed `sync.log` reopen cleanly.
+        let mut owner3 = make_owner(&runner_dir)?;
+        owner3.wanted = vec![good_spec, bad_spec];
+        owner3.hold();
+        assert!(owner3.error.is_none(), "second restart hold must succeed cleanly: {:?}", owner3.error);
+        assert!(owner3.held.contains_key(&("repo-good".to_owned(), 2)));
+        assert!(owner3.held.contains_key(&("repo-bad".to_owned(), 3)));
         Ok(())
     }
 }

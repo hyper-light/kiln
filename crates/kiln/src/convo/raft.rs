@@ -8102,7 +8102,7 @@ impl ShardOwner {
             .chain(sg.retire_retry.filter(|_| replica.fenced().is_none()).and_then(|t| now.checked_add(Duration::from_nanos(t.saturating_sub(clock)))))
             .chain(sg.close_forward_retry.filter(|_| replica.fenced().is_none()).and_then(|t| now.checked_add(Duration::from_nanos(t.saturating_sub(clock)))))
             .chain(sg.eviction_retry_ns.filter(|_| replica.fenced().is_none()).and_then(|t| now.checked_add(Duration::from_nanos(t.saturating_sub(clock)))))
-            .chain(changing_wake_deadline(sg.changing.as_ref(), sg.membership.election()).filter(|t| *t > now)).min();
+            .chain(changing_wake_deadline(sg.changing.as_ref(), sg.membership.election()).filter(|_| replica.fenced().is_none() && replica.is_leader()).map(|t| t.max(now))).min();
         if due == sg.deadline { return; }
         if let Some(old) = sg.deadline.take() { self.deadlines.remove(&(old, session.to_owned())); }
         if let Some(at) = due { self.deadlines.insert((at, session.to_owned())); sg.deadline = Some(at); }
@@ -9183,6 +9183,8 @@ impl ShardOwner {
                         // Its measured deadline reopens the attempt on a lost packet.
                         if replica.transfer(target_id).is_ok() { mutated = true; }
                     } else if sg.changing.is_none()
+                        && replica.configuration().voters_outgoing.is_empty()
+                        && !replica.core().raft.has_pending_conf()
                         && replica.configuration().learners.contains(&target_id)
                         && replica.change(Vec::new(), &conf_change(target_id, ConfChangeType::AddNode)).is_ok()
                     {
@@ -9318,6 +9320,9 @@ impl ShardOwner {
                     .set_window(span.saturating_mul(super::liveness::EVICTION_WINDOW_MULTIPLIER));
             }
             let lid = replica.leader();
+            if !replica.is_leader() {
+                sg.changing = None;
+            }
             let flapping_changed = sg.membership.observe_flapping(replica.term(), lid);
             let health_changes = sg.membership.poll_group_health(replica);
             if self.transfers.get(session).is_some_and(|(t, _)| lid == *t || !replica.is_leader()) {
@@ -18167,6 +18172,498 @@ mod tests {
 
         drop(arenas);
         wal.shutdown();
+        Ok(())
+    }
+
+    fn open_test_shard_owner_with_session(
+        dir: &Path,
+        session: &str,
+        voters: Vec<u64>,
+        learners: Vec<u64>,
+    ) -> anyhow::Result<(ShardOwner, tempfile::TempDir)> {
+        let meta = Arc::new(MetaStore::open(dir)?);
+        let (store_dir, store) = crate::convo::store::scratch()?;
+        let (wal_pool, persisted_slots) =
+            WalPool::open(dir.to_path_buf(), crate::convo::wal::WalConfig::default(), SHARD_GROUPS)?;
+        let snapshot_budget = Arc::new(SnapshotBudget::new());
+        let names = Arc::new(parking_lot::RwLock::new(NameAdmission::default()));
+        let live = crate::liveness::Shared::isolated(1);
+        live.set_test_clock(1_000_000_000);
+        let (out_tx, _out_rx) =
+            crate::memory::queue::bounded(&crate::memory::owners::CHANNELS, crate::memory::room::share());
+        let (failover_tx, _failover_rx) = crate::memory::queue::unbounded(&crate::memory::owners::CHANNELS);
+        let admission = Arc::new(Mutex::new(AdmissionState::default()));
+        let shared = Arc::new(Mutex::new(Shared {
+            store: Some(store.clone()),
+            v3_peers: BTreeSet::from([1]),
+            ..Shared::default()
+        }));
+        let (tx, _rx) = mpsc::channel();
+        let mut owner = ShardOwner::open(
+            0,
+            1,
+            persisted_slots.into_iter().collect(),
+            wal_pool,
+            snapshot_budget,
+            names.clone(),
+            live,
+            "n1".into(),
+            1,
+            true,
+            false,
+            Some(store.clone()),
+            out_tx,
+            failover_tx,
+            admission,
+            shared,
+            tx.clone(),
+            vec![tx],
+        )?;
+        owner.peers = BTreeMap::from([(1, "n1".into()), (2, "n2".into()), (3, "n3".into()), (4, "n4".into()), (5, "n5".into())]);
+        owner.executors = BTreeMap::from([(1, true), (2, true), (3, true), (4, true), (5, true)]);
+        owner.v2_peers = BTreeSet::from([1, 2, 3, 4, 5]);
+        owner.v3_peers = BTreeSet::from([1, 2, 3, 4, 5]);
+
+        let gid = group_id(session);
+        let init_conf = ConfState { voters, learners, ..ConfState::default() };
+        let mut machine = ConvoMachine::open_with_required(
+            session.to_owned(),
+            gid,
+            owner.wal_pool.meta(),
+            names,
+            false,
+            1,
+            Some(("n1".into(), init_conf)),
+            None,
+            true,
+            Some(store),
+            owner.state_path(gid),
+            false,
+        )?;
+        machine.founded = true;
+        machine.leader_name = "n1".into();
+        machine.founding_index = Some(1);
+        machine.founding_barrier = FoundingBarrier::Local;
+        machine.policy = Some(Policy { auto_failover: false, faults: None });
+        let _ = meta;
+
+        let wal_store = owner.wal_pool.wal.claim(gid)?;
+        let depth = wal_store.depth();
+        let mut replica = Replica::open(
+            &raft_settings(1, depth)?,
+            wal_store,
+            machine,
+            Bytes::new(u64::MAX),
+        )
+        .map_err(|e| anyhow::anyhow!("{e:?}"))?;
+        let waker = Waker::noop();
+        let mut out = Output::default();
+        replica.campaign().map_err(|e| anyhow::anyhow!("{e:?}"))?;
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(10) {
+            out.clear();
+            let now = u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX);
+            let _ = replica.drive(now, waker, &mut out).map_err(|e| anyhow::anyhow!("{e:?}"))?;
+            for m in out.messages.drain(..) {
+                let resp_type = match m.msg_type {
+                    MessageType::MsgRequestPreVote => Some(MessageType::MsgRequestPreVoteResponse),
+                    MessageType::MsgRequestVote => Some(MessageType::MsgRequestVoteResponse),
+                    _ => None,
+                };
+                if let Some(rt) = resp_type {
+                    let mut v = hyper_raft::proto::message(1, rt);
+                    v.from = m.to;
+                    v.term = m.term;
+                    v.reject = false;
+                    let _ = replica.step(v);
+                }
+            }
+            if replica.is_leader() && replica.in_flight() == 0 {
+                break;
+            }
+            thread::sleep(Duration::from_millis(2));
+        }
+        anyhow::ensure!(replica.is_leader(), "test replica must elect leader 1");
+        let term = replica.term();
+        replica.machine_mut().owner_term = term;
+
+        let handle = owner.arenas.insert(session.to_owned(), replica)?;
+        let sg = SessionGroup {
+            handle,
+            membership: crate::convo::liveness::Membership::new(owner.liveness.clone(), gid, None, true),
+            indexed_membership: 0,
+            local_disk_slow: false,
+            handed_over: 0,
+            more: false,
+            deferred_wake: false,
+            before_drive: None,
+            process_round: None,
+            process_watch: None,
+            reaffirm_term: None,
+            abandon_term: None,
+            cancelled_leadership_transfers: BTreeSet::new(),
+            held_owner: Some(1),
+            lost_owner: None,
+            deadline: None,
+            rejected_witnesses: BTreeSet::new(),
+            genesis_witnesses: BTreeSet::new(),
+            sealing_term: Some(term),
+            founding_epoch: None,
+            publication_term: None,
+            blocked_proof: 0,
+            sent_proof: None,
+            peer_commit: (0, 0),
+            founding_voter_commits: BTreeMap::new(),
+            applied_waiters: VecDeque::new(),
+            bookkeeping_term: term,
+            v2_suffix: false,
+            v3_suffix: false,
+            wanted_learners: BTreeSet::new(),
+            removed_members: BTreeSet::new(),
+            changing: None,
+            quorum_guard: crate::convo::liveness::default_quorum_guard(),
+            eviction_retry_ns: None,
+            pending_proposals: VecDeque::new(),
+            credits: HashMap::new(),
+            commit_waiters: HashMap::new(),
+            pending_claim: None,
+            open_waiters: Vec::new(),
+            snapshot_building: false,
+            snapshot_pinning: false,
+            snapshot_failures: 0,
+            snapshot_held: None,
+            was_leader: true,
+            reopened_at_index: None,
+            compact_waiters: Vec::new(),
+            needs_restart_campaign: false,
+            needs_terminal_campaign: false,
+            retire_noticed: None,
+            retired_peers: BTreeSet::new(),
+            retire_beat_sent: false,
+            retire_retry: None,
+            retire_probe_attempts: 0,
+            pending_close: None,
+            close_proposed_term: None,
+            close_forward_retry: None,
+            close_forward_attempts: 0,
+            compacted: 0,
+            compacting: false,
+            writes_out: 0,
+        };
+        owner.groups.insert(session.to_owned(), sg);
+        owner.link_group(session, true)?;
+        Ok((owner, store_dir))
+    }
+
+    #[test]
+    fn k4_fix_convo_raft_next_group_wake_clamps_expired_changing_and_phase4_clears_on_stepdown() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let session = "sess-k4-wake-clamp";
+        let (mut owner, _store_dir) = open_test_shard_owner_with_session(dir.path(), session, vec![1, 2, 3], Vec::new())?;
+
+        // (a) On a live leader (`fenced().is_none() && is_leader()`), an already-expired
+        //     `sg.changing` deadline MUST clamp to `now` instead of being dropped to `None`.
+        let expired_at = Instant::now()
+            .checked_sub(crate::convo::liveness::FALLBACK_ELECTION_SPAN + Duration::from_millis(50))
+            .context("Instant subtraction")?;
+        {
+            let sg = owner.groups.get_mut(session).context("missing group")?;
+            let replica = owner.arenas.get(sg.handle).context("missing replica")?;
+            anyhow::ensure!(replica.is_leader() && replica.fenced().is_none());
+            anyhow::ensure!(replica.deadline().is_none(), "untimed liveness should yield None replica deadline");
+            sg.changing = Some(InFlightChange {
+                kind: PendingConf::AddLearners(vec![99]),
+                started_at: expired_at,
+            });
+        }
+        let before = Instant::now();
+        owner.next_group_wake(session);
+        let after = Instant::now();
+        let clamped = owner
+            .groups
+            .get(session)
+            .and_then(|g| g.deadline)
+            .context("expired changing deadline on live leader must clamp to Some(now), not None")?;
+        assert!(clamped >= before && clamped <= after, "deadline must clamp to now: before={before:?} clamped={clamped:?} after={after:?}");
+        assert!(owner.deadlines.contains(&(clamped, session.to_owned())));
+
+        // (b) When NOT leader (`!replica.is_leader()`), `next_group_wake` MUST drop `sg.changing`
+        //     to `None` instead of scheduling a wake.
+        {
+            let sg = owner.groups.get_mut(session).context("missing group")?;
+            let replica = owner.arenas.get_mut(sg.handle).context("missing replica")?;
+            let term = replica.term();
+            let mut hb = hyper_raft::proto::message(1, MessageType::MsgHeartbeat);
+            hb.from = 2;
+            hb.term = term + 1;
+            replica.step(hb).map_err(|e| anyhow::anyhow!("{e:?}"))?;
+            let mut out = Output::default();
+            let _ = replica.drive(2_000_000_000, Waker::noop(), &mut out).map_err(|e| anyhow::anyhow!("{e:?}"))?;
+            anyhow::ensure!(!replica.is_leader(), "replica must step down on higher-term heartbeat");
+            sg.changing = Some(InFlightChange {
+                kind: PendingConf::AddLearners(vec![99]),
+                started_at: expired_at,
+            });
+        }
+        owner.next_group_wake(session);
+        assert!(
+            owner.groups.get(session).and_then(|g| g.deadline).is_none(),
+            "next_group_wake MUST return None when !replica.is_leader() even with expired changing"
+        );
+
+        // (c) `drive_all` Phase 4 clears `sg.changing = None` whenever `!replica.is_leader()`,
+        //     even if `sg.was_leader` is already false so Phase 2 step-down did not clear it.
+        {
+            let sg = owner.groups.get_mut(session).context("missing group")?;
+            sg.was_leader = false;
+            sg.changing = Some(InFlightChange {
+                kind: PendingConf::AddLearners(vec![99]),
+                started_at: Instant::now(),
+            });
+        }
+        owner.scheduled.insert(session.to_owned());
+        owner.drive_all();
+        assert!(
+            owner.groups.get(session).is_some_and(|g| g.changing.is_none()),
+            "drive_all Phase 4 MUST clear sg.changing when !replica.is_leader()"
+        );
+        owner.wal_pool.close_all();
+
+        // (d) When FENCED (`replica.fenced().is_some()`, even while `replica.is_leader()` is true),
+        //     `next_group_wake` MUST return `None`.
+        let dir2 = tempfile::tempdir()?;
+        let session2 = "sess-k4-wake-fenced";
+        let (mut owner2, _store_dir2) = open_test_shard_owner_with_session(dir2.path(), session2, vec![1], Vec::new())?;
+        {
+            let sg = owner2.groups.get_mut(session2).context("missing group2")?;
+            let replica = owner2.arenas.get_mut(sg.handle).context("missing replica2")?;
+            // Propose & commit one entry so `applied > durable`, then inject a persist fault on compact -> Fenced!
+            replica.propose(Vec::new(), Vec::new()).map_err(|e| anyhow::anyhow!("{e:?}"))?;
+            let mut out = Output::default();
+            let start = Instant::now();
+            while start.elapsed() < Duration::from_secs(5) {
+                out.clear();
+                let now = u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX);
+                let _ = replica.drive(now, Waker::noop(), &mut out).map_err(|e| anyhow::anyhow!("{e:?}"))?;
+                if replica.applied().index > replica.machine().durable().index && replica.in_flight() == 0 {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(2));
+            }
+            anyhow::ensure!(replica.applied().index > replica.machine().durable().index);
+            replica.machine().fail_next_persist.store(true, Ordering::Release);
+            let compact_res = replica.compact(0, 1_000_000_000, Waker::noop());
+            anyhow::ensure!(compact_res.is_err(), "compact with fail_next_persist must fence replica");
+            anyhow::ensure!(replica.fenced().is_some() && replica.is_leader(), "replica must be fenced while still marked leader");
+            sg.changing = Some(InFlightChange {
+                kind: PendingConf::AddLearners(vec![99]),
+                started_at: expired_at,
+            });
+        }
+        owner2.next_group_wake(session2);
+        assert!(
+            owner2.groups.get(session2).and_then(|g| g.deadline).is_none(),
+            "next_group_wake MUST return None when replica is fenced"
+        );
+        owner2.wal_pool.close_all();
+        Ok(())
+    }
+
+    #[test]
+    fn k4_fix_convo_raft_transfer_promotion_defers_on_pending_conf_and_joint_conf() -> anyhow::Result<()> {
+        let n4 = node_id("n4");
+        let setup_n4 = |owner: &mut ShardOwner| {
+            owner.peers.insert(n4, "n4".into());
+            owner.executors.insert(n4, true);
+            owner.v2_peers.insert(n4);
+            owner.v3_peers.insert(n4);
+        };
+
+        // Case 1: `has_pending_conf()` defers transfer promotion without appending a blank Entry or arming `sg.changing`.
+        let dir1 = tempfile::tempdir()?;
+        let session1 = "sess-k4-xfer-pending";
+        let (mut owner1, _store_dir1) = open_test_shard_owner_with_session(dir1.path(), session1, vec![1, 2, 3], vec![n4])?;
+        setup_n4(&mut owner1);
+        {
+            let sg = owner1.groups.get_mut(session1).context("missing group1")?;
+            anyhow::ensure!(!sg.membership.has_detector() || sg.membership.can_receive_lead(n4));
+            let replica = owner1.arenas.get_mut(sg.handle).context("missing replica1")?;
+            let term = replica.term();
+            let last_idx = replica.core().raft.log().last_index().unwrap_or(1);
+            // Mark learner n4 caught up so transfer promotion would fire if not deferred.
+            let mut ack4 = hyper_raft::proto::message(1, MessageType::MsgAppendResponse);
+            ack4.from = n4;
+            ack4.term = term;
+            ack4.index = last_idx;
+            ack4.commit = last_idx;
+            replica.step(ack4).map_err(|e| anyhow::anyhow!("{e:?}"))?;
+            // Propose an uncommitted learner add for node 5 so `has_pending_conf() == true`.
+            replica.change(Vec::new(), &conf_change(5, ConfChangeType::AddLearnerNode)).map_err(|e| anyhow::anyhow!("{e:?}"))?;
+            let mut out = Output::default();
+            let wait_start = Instant::now();
+            while wait_start.elapsed() < Duration::from_secs(5) {
+                out.clear();
+                let _ = replica.drive(2_000_000_000, Waker::noop(), &mut out).map_err(|e| anyhow::anyhow!("{e:?}"))?;
+                if replica.in_flight() == 0 && replica.core().raft.has_pending_conf() {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(2));
+            }
+            anyhow::ensure!(replica.caught_up(n4));
+            anyhow::ensure!(replica.core().raft.has_pending_conf(), "expected pending conf in WAL");
+            anyhow::ensure!(replica.configuration().learners.contains(&n4));
+
+            let epoch = replica.machine().epoch;
+            replica.machine_mut().native_move = Some(MoveIntent {
+                leadership_only: true,
+                cancel: false,
+                ready: false,
+                epoch,
+                target: "n4".into(),
+                digest: String::new(),
+            });
+        }
+        owner1.transfers.insert(session1.to_owned(), (n4, None));
+        let last_before_1 = {
+            let sg = owner1.groups.get(session1).context("missing group1")?;
+            owner1.arenas.get(sg.handle).context("missing replica1")?.core().raft.log().last_index().unwrap_or(0)
+        };
+        owner1.scheduled.insert(session1.to_owned());
+        owner1.drive_all();
+        {
+            let sg = owner1.groups.get(session1).context("missing group1")?;
+            let replica = owner1.arenas.get(sg.handle).context("missing replica1")?;
+            assert!(sg.changing.is_none(), "transfer promotion MUST defer without arming sg.changing when has_pending_conf()");
+            assert_eq!(
+                replica.core().raft.log().last_index().unwrap_or(0),
+                last_before_1,
+                "transfer promotion MUST NOT append a blank Entry::default() when has_pending_conf()"
+            );
+        }
+        owner1.wal_pool.close_all();
+
+        // Case 2: Non-empty `voters_outgoing` (even with `has_pending_conf() == false`) defers transfer promotion cleanly.
+        let dir2 = tempfile::tempdir()?;
+        let session2 = "sess-k4-xfer-joint";
+        let (mut owner2, _store_dir2) = open_test_shard_owner_with_session(dir2.path(), session2, vec![1, 2, 3], vec![n4, 5])?;
+        setup_n4(&mut owner2);
+        {
+            let sg = owner2.groups.get_mut(session2).context("missing group2")?;
+            anyhow::ensure!(!sg.membership.has_detector() || sg.membership.can_receive_lead(n4));
+            let replica = owner2.arenas.get_mut(sg.handle).context("missing replica2")?;
+            // Enter explicit joint consensus (`voters_outgoing = [1, 2, 3]`, `voters = [1, 2, 3, 5]`) leaving n4 as learner.
+            let joint = ConfChangeV2 {
+                transition: ConfChangeTransition::Explicit,
+                changes: vec![ConfChangeSingle { change_type: ConfChangeType::AddNode, node_id: 5 }],
+                context: Vec::new(),
+            };
+            replica.change(Vec::new(), &joint).map_err(|e| anyhow::anyhow!("{e:?}"))?;
+            let mut out = Output::default();
+            let wait1 = Instant::now();
+            while wait1.elapsed() < Duration::from_secs(5) {
+                out.clear();
+                let _ = replica.drive(2_000_000_000, Waker::noop(), &mut out).map_err(|e| anyhow::anyhow!("{e:?}"))?;
+                if replica.in_flight() == 0 {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(2));
+            }
+            let term = replica.term();
+            let joint_idx = replica.core().raft.log().last_index().unwrap_or(0);
+            for peer in [2u64, n4, 5] {
+                let mut ack = hyper_raft::proto::message(1, MessageType::MsgAppendResponse);
+                ack.from = peer;
+                ack.term = term;
+                ack.index = joint_idx;
+                ack.commit = joint_idx;
+                replica.step(ack).map_err(|e| anyhow::anyhow!("{e:?}"))?;
+            }
+            let wait2 = Instant::now();
+            while wait2.elapsed() < Duration::from_secs(5) {
+                out.clear();
+                let _ = replica.drive(2_005_000_000, Waker::noop(), &mut out).map_err(|e| anyhow::anyhow!("{e:?}"))?;
+                if replica.in_flight() == 0 && !replica.configuration().voters_outgoing.is_empty() {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(2));
+            }
+            anyhow::ensure!(!replica.configuration().voters_outgoing.is_empty(), "must be in joint configuration");
+            anyhow::ensure!(!replica.core().raft.has_pending_conf(), "Explicit joint transition has no pending conf");
+            anyhow::ensure!(replica.configuration().learners.contains(&n4));
+            anyhow::ensure!(replica.caught_up(n4));
+
+            let epoch = replica.machine().epoch;
+            replica.machine_mut().native_move = Some(MoveIntent {
+                leadership_only: true,
+                cancel: false,
+                ready: false,
+                epoch,
+                target: "n4".into(),
+                digest: String::new(),
+            });
+        }
+        owner2.transfers.insert(session2.to_owned(), (n4, None));
+        let last_before_2 = {
+            let sg = owner2.groups.get(session2).context("missing group2")?;
+            owner2.arenas.get(sg.handle).context("missing replica2")?.core().raft.log().last_index().unwrap_or(0)
+        };
+        owner2.scheduled.insert(session2.to_owned());
+        owner2.drive_all();
+        {
+            let sg = owner2.groups.get(session2).context("missing group2")?;
+            let replica = owner2.arenas.get(sg.handle).context("missing replica2")?;
+            assert!(sg.changing.is_none(), "transfer promotion MUST defer without arming sg.changing when voters_outgoing is non-empty");
+            assert_eq!(
+                replica.core().raft.log().last_index().unwrap_or(0),
+                last_before_2,
+                "transfer promotion MUST NOT append an entry while voters_outgoing is non-empty"
+            );
+        }
+        owner2.wal_pool.close_all();
+
+        // Case 3 (positive sanity control): when `!has_pending_conf()` and `voters_outgoing.is_empty()`,
+        // the exact same transfer setup DOES propose `AddNode(n4)` and arm `sg.changing = PromoteVoters([n4])`.
+        let dir3 = tempfile::tempdir()?;
+        let session3 = "sess-k4-xfer-promote-ok";
+        let (mut owner3, _store_dir3) = open_test_shard_owner_with_session(dir3.path(), session3, vec![1, 2, 3], vec![n4])?;
+        setup_n4(&mut owner3);
+        {
+            let sg = owner3.groups.get_mut(session3).context("missing group3")?;
+            anyhow::ensure!(!sg.membership.has_detector() || sg.membership.can_receive_lead(n4));
+            let replica = owner3.arenas.get_mut(sg.handle).context("missing replica3")?;
+            let term = replica.term();
+            let last_idx = replica.core().raft.log().last_index().unwrap_or(1);
+            let mut ack4 = hyper_raft::proto::message(1, MessageType::MsgAppendResponse);
+            ack4.from = n4;
+            ack4.term = term;
+            ack4.index = last_idx;
+            ack4.commit = last_idx;
+            replica.step(ack4).map_err(|e| anyhow::anyhow!("{e:?}"))?;
+            let mut out = Output::default();
+            let _ = replica.drive(2_000_000_000, Waker::noop(), &mut out).map_err(|e| anyhow::anyhow!("{e:?}"))?;
+            anyhow::ensure!(replica.caught_up(n4));
+            let epoch = replica.machine().epoch;
+            replica.machine_mut().native_move = Some(MoveIntent {
+                leadership_only: true,
+                cancel: false,
+                ready: false,
+                epoch,
+                target: "n4".into(),
+                digest: String::new(),
+            });
+        }
+        owner3.transfers.insert(session3.to_owned(), (n4, None));
+        owner3.scheduled.insert(session3.to_owned());
+        owner3.drive_all();
+        {
+            let sg = owner3.groups.get(session3).context("missing group3")?;
+            assert!(
+                matches!(sg.changing.as_ref().map(|c| &c.kind), Some(PendingConf::PromoteVoters(ids)) if ids == &[n4]),
+                "eligible transfer promotion must arm PromoteVoters([n4]) when clear, got {:?}",
+                sg.changing.as_ref().map(|c| &c.kind)
+            );
+        }
+        owner3.wal_pool.close_all();
         Ok(())
     }
 }
