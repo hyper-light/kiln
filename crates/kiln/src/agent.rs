@@ -1061,7 +1061,7 @@ enum Bg {
     Failed { job: String, why: String },
     /// Exact source manifest Abort is durable; only this event may stop green and resume blue.
     RollbackAuthorized { job: String, why: String },
-    ReopenRestoredWal { attempt: i64, device: u64, inode: u64 },
+    ReopenRestoredWal { delay: Duration, device: u64, inode: u64 },
     /// (The new build's runner.) A terminal handed over (Unix PTY): take it, and say how it went.
     #[cfg(unix)]
     TakeTerminal { session: String, command: Option<String>, cols: u16, rows: u16, replay: Vec<u8>, fd: std::os::fd::OwnedFd, pid: u32, done: futures::channel::oneshot::Sender<Result<(), String>> },
@@ -1308,7 +1308,7 @@ fn replay_held_on_rollback(
 /// A blue/green upgrade under way on the runner being upgraded (`crate::bluegreen`).
 struct Moving {
     stopped_green: bool,
-    rollback_attempts: i64,
+    rollback_delay: Duration,
     green: crate::bluegreen::Green,
     /// The new build's instance (its own directory under `<state>/instances/`).
     instance: String,
@@ -2329,13 +2329,25 @@ fn should_park_unconfirmable(attempted_peer_gen: u64, current_peer_gen: u64) -> 
     attempted_peer_gen == current_peer_gen
 }
 
+/// Base delay for decorrelated-jitter WAL reopen and rollback retry loops (`K1`).
+const RETRY_BACKOFF_BASE: Duration = Duration::from_secs(2);
+
+/// SplitMix64 mixer turning any caller salt into a uniform 64-bit draw for `hyper_timing::backoff`.
+fn mix_backoff_salt(mut z: u64) -> u64 {
+    z = z.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
+
 /// Exponential retry backoff with ±25% deterministic spread (`[0.75, 1.25] * base`).
 pub(crate) fn jittered_backoff(attempts: i64, salt: u64) -> Duration {
     let base = crate::events::backoff(attempts);
-    let base_ms = u64::try_from(base.as_millis()).unwrap_or(u64::MAX);
-    let factor = 750u64.saturating_add(salt % 501);
-    let jittered_ms = base_ms.saturating_mul(factor) / 1000;
-    Duration::from_millis(jittered_ms.max(1))
+    let quarter = base.checked_div(4).unwrap_or(Duration::ZERO);
+    let floor = base.saturating_sub(quarter);
+    let spread = quarter.saturating_mul(2);
+    hyper_timing::backoff::jitter_retry_after(floor, spread, mix_backoff_salt(salt))
+        .max(Duration::from_millis(1))
 }
 
 fn retry_salt(session: &str, attempts: i64) -> u64 {
@@ -4316,6 +4328,7 @@ async fn run_node_inner(o: Opts, shutdown: Shutdown, embedded: Option<Arc<crate:
             // Fairly rotated streaming channels (`own_rx`, `term_rx`, `harness_rx`, `up_rx`).
             ev = recv_fair_stream(stream_turn, &own_rx, &term_rx, &harness_rx, &up_rx).fuse() => ev,
         };
+        crate::liveness::note_local_progress();
         // What the fan handed this loop: once the server's earlier frames it may not overtake are taken where they went. A
         // frame a session loop handed this loop meanwhile (blue/green) goes first, this one put back behind it, as each
         // may be one of those (runner-fan).
@@ -4552,7 +4565,7 @@ async fn run_node_inner(o: Opts, shutdown: Shutdown, embedded: Option<Arc<crate:
                                 });
                                 moving = Some(Moving {
                                     stopped_green: false,
-                                    rollback_attempts: 0,
+                                    rollback_delay: Duration::ZERO,
                                     green,
                                     instance: gid,
                                     build,
@@ -5135,7 +5148,7 @@ async fn run_node_inner(o: Opts, shutdown: Shutdown, embedded: Option<Arc<crate:
                         let records = moving.as_ref().map(|moving| moving.items.iter().filter_map(|item| match item { Item::Session { record, .. } => Some((**record).clone()), #[cfg(unix)] Item::Terminal { .. } => None }).collect()).unwrap_or_default();
                         native_handover.prepare(&mut harness_operations, harness.clone(), NativePreparation::Rollback { job, why, records });
                     }
-                    Bg::ReopenRestoredWal { attempt, device, inode } => {
+                    Bg::ReopenRestoredWal { delay, device, inode } => {
                         let wal = own_dir.join("convo-raft");
                         #[cfg(unix)]
                         let wal_matches = {
@@ -5154,10 +5167,16 @@ async fn run_node_inner(o: Opts, shutdown: Shutdown, embedded: Option<Arc<crate:
                                 if let Some(host) = &harness { host.hold(false); }
                             }
                             None => {
+                                let wait = hyper_timing::backoff::decorrelated_jitter(
+                                    RETRY_BACKOFF_BASE,
+                                    delay.max(RETRY_BACKOFF_BASE),
+                                    crate::events::BACKOFF_CAP,
+                                    rand::random(),
+                                );
                                 let (send, shutdown) = (bg_tx.clone(), shutdown.clone());
                                 crate::rt::spawn(async move {
-                                    if matches!(futures::future::select(shutdown.cancelled().boxed(), crate::rt::sleep(crate::events::backoff(attempt)).boxed()).await, futures::future::Either::Right(_)) {
-                                        let _ = send.send(Bg::ReopenRestoredWal { attempt: attempt.saturating_add(1), device, inode }).await;
+                                    if matches!(futures::future::select(shutdown.cancelled().boxed(), crate::rt::sleep(wait).boxed()).await, futures::future::Either::Right(_)) {
+                                        let _ = send.send(Bg::ReopenRestoredWal { delay: wait, device, inode }).await;
                                     }
                                 });
                             }
@@ -5176,8 +5195,13 @@ async fn run_node_inner(o: Opts, shutdown: Shutdown, embedded: Option<Arc<crate:
                                 draining = true;
                                 let reason = rb_problems.join("; ");
                                 if mv.stopped_green {
-                                    mv.rollback_attempts = mv.rollback_attempts.saturating_add(1);
-                                    let delay = crate::events::backoff(mv.rollback_attempts);
+                                    let delay = hyper_timing::backoff::decorrelated_jitter(
+                                        RETRY_BACKOFF_BASE,
+                                        mv.rollback_delay.max(RETRY_BACKOFF_BASE),
+                                        crate::events::BACKOFF_CAP,
+                                        rand::random(),
+                                    );
+                                    mv.rollback_delay = delay;
                                     moving = Some(mv);
                                     let (send, end) = (bg_tx.clone(), shutdown.clone());
                                     tracing::warn!(%job, %reason, "rollback waiting for its original durable stores");
@@ -5227,7 +5251,7 @@ async fn run_node_inner(o: Opts, shutdown: Shutdown, embedded: Option<Arc<crate:
                                                 let _ = meta;
                                                 (0u64, 0u64)
                                             };
-                                            taken.push_back(Ev::Bg(Bg::ReopenRestoredWal { attempt: 1, device, inode }));
+                                            taken.push_back(Ev::Bg(Bg::ReopenRestoredWal { delay: RETRY_BACKOFF_BASE, device, inode }));
                                         }
                                     },
                                     Err(error) => rb_problems.push(format!("cannot verify restored conversation WAL: {error}")),
@@ -5854,7 +5878,13 @@ async fn run_node_inner(o: Opts, shutdown: Shutdown, embedded: Option<Arc<crate:
                     paths.disconnected();
                     if let Some(mgr) = &convo_raft {
                         let up_name = upstream_raft_name.read().clone();
-                        mgr.peer_unreachable(&up_name);
+                        let peer_quic = reach.as_ref().and_then(|r| r.peer_quic().map(|q| (r.name(), q)));
+                        crate::reach::node::mark_peer_unreachable_unless_monitored(
+                            mgr,
+                            &up_name,
+                            &server_features,
+                            peer_quic,
+                        );
                     }
                     // No word comes for agent sessions on their way to a newer process: they go on here.
                     crate::harness::handing::runner_link_lost();
@@ -10550,7 +10580,7 @@ mod native_handover_tests {
             // Rollback with `closed_during_handover` also skips restoring the closed session.
             let mut mv = Moving {
                 stopped_green: true,
-                rollback_attempts: 0,
+                rollback_delay: Duration::ZERO,
                 green: crate::bluegreen::Green { pid: 0 },
                 instance: "inst-green".into(),
                 build: "deadbeef1234".into(),
@@ -10636,7 +10666,7 @@ mod native_handover_tests {
             // 1:1 index alignment with `acks` while still blocking resurrection on rollback.
             let mut mv = Moving {
                 stopped_green: true,
-                rollback_attempts: 0,
+                rollback_delay: Duration::ZERO,
                 green: crate::bluegreen::Green { pid: 0 },
                 instance: "inst-green".into(),
                 build: "deadbeef1234".into(),
@@ -10740,7 +10770,7 @@ mod native_handover_tests {
         crate::rt::block_on(async {
             let mut mv = Moving {
                 stopped_green: false,
-                rollback_attempts: 0,
+                rollback_delay: Duration::ZERO,
                 green: crate::bluegreen::Green { pid: 0 },
                 instance: "inst-green".into(),
                 build: "deadbeef1234".into(),
@@ -10892,7 +10922,7 @@ mod native_handover_tests {
 
             let mut mv = Moving {
                 stopped_green: true,
-                rollback_attempts: 0,
+                rollback_delay: Duration::ZERO,
                 green: crate::bluegreen::Green { pid: 0 },
                 instance: "inst-green".into(),
                 build: "deadbeef1234".into(),
@@ -11043,7 +11073,7 @@ mod native_handover_tests {
 
             let mut mv = Moving {
                 stopped_green: false,
-                rollback_attempts: 0,
+                rollback_delay: Duration::ZERO,
                 green: crate::bluegreen::Green { pid: 0 },
                 instance: "inst-green".into(),
                 build: "deadbeef1234".into(),
@@ -11160,7 +11190,7 @@ mod native_handover_tests {
         let mut ops: HarnessOperations = futures::stream::FuturesUnordered::new();
         let mut mv = Moving {
             stopped_green: false,
-            rollback_attempts: 0,
+            rollback_delay: Duration::ZERO,
             green: crate::bluegreen::Green { pid: 0 },
             instance: "inst-green".into(),
             build: "deadbeef1234".into(),
@@ -11293,7 +11323,7 @@ mod native_handover_tests {
             let items: Vec<Item> = exported.into_iter().map(|(record, _, _)| Item::Session { record: Box::new(record), kept: None }).collect();
             let mut mv = Moving {
                 stopped_green: true,
-                rollback_attempts: 0,
+                rollback_delay: Duration::ZERO,
                 green: crate::bluegreen::Green { pid: 0 },
                 instance: "inst-green".into(),
                 build: "deadbeef1234".into(),
@@ -11701,6 +11731,42 @@ read_cache_bytes = "32MiB"
             load_convo_wal_config(Some(&bad_path)).is_err(),
             "invalid [conversations.wal] in kiln.toml must fail loudly instead of silently falling back"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn k1_backoff_cleanup_uses_hyper_timing_with_bounded_jitter_and_spread() -> anyhow::Result<()> {
+        // 1. `jittered_backoff` stays strictly within [0.75 * base, 1.25 * base] AND actually varies
+        //    across distinct salts rather than collapsing to the floor.
+        let mut distinct = std::collections::BTreeSet::new();
+        for salt in [0u64, 1, 250, 500, 9999] {
+            let d = jittered_backoff(3, salt);
+            let base = crate::events::backoff(3);
+            let min = base.saturating_sub(base / 4);
+            let max = base.saturating_add(base / 4);
+            anyhow::ensure!(d >= min && d <= max, "salt {salt}: {d:?} outside [{min:?}, {max:?}]");
+            distinct.insert(d);
+        }
+        anyhow::ensure!(distinct.len() >= 4, "expected distinct jittered draws across salts, got {distinct:?}");
+
+        // 2. Decorrelated jitter sequence for WAL reopen / rollback retries stays within
+        //    `[RETRY_BACKOFF_BASE, BACKOFF_CAP]`.
+        let mut prev = RETRY_BACKOFF_BASE;
+        for step in 0u64..16 {
+            let next = hyper_timing::backoff::decorrelated_jitter(
+                RETRY_BACKOFF_BASE,
+                prev.max(RETRY_BACKOFF_BASE),
+                crate::events::BACKOFF_CAP,
+                mix_backoff_salt(step),
+            );
+            anyhow::ensure!(
+                next >= RETRY_BACKOFF_BASE && next <= crate::events::BACKOFF_CAP,
+                "step {step}: {next:?} outside [{:?}, {:?}]",
+                RETRY_BACKOFF_BASE,
+                crate::events::BACKOFF_CAP
+            );
+            prev = next;
+        }
         Ok(())
     }
 }

@@ -415,6 +415,158 @@ pub fn global() -> Option<&'static Handle> {
     GLOBAL.get()
 }
 
+/// Whether `features` advertises both direct P2P transport (`P2P_TRANSPORT_V1`) and kernel-stamped
+/// node-pair liveness (`CONVO_LIVENESS`).
+pub(crate) fn speaks_p2p_liveness(features: &[String]) -> bool {
+    crate::proto::feature::speaks(features, crate::proto::feature::P2P_TRANSPORT_V1)
+        && crate::proto::feature::speaks(features, crate::proto::feature::CONVO_LIVENESS)
+}
+
+/// Active-monitoring guard (`K1`): whether `peer` is actively monitored over direct P2P +
+/// `hyper-liveness`, meaning raw-QUIC control-plane disconnects or directory `connected == false`
+/// updates MUST NOT immediately call `mgr.peer_unreachable(peer)`.
+///
+/// Returns `true` ONLY when ALL of:
+/// (a) `peer_speaks_p2p_liveness` (`P2P_TRANSPORT_V1` AND `CONVO_LIVENESS`),
+/// (b) local node has direct P2P (`PeerQuic`) matching `local_name` with `has_liveness() == true`,
+/// (c) `peer_quic.has_direct(peer)` OR `liveness::Shared::get(node_id(local_name)).monitors(node_id(peer))`.
+pub(crate) fn is_actively_monitored_p2p(
+    local_name: &str,
+    peer: &str,
+    peer_speaks_p2p_liveness: bool,
+    peer_quic: Option<(&str, &super::quic::PeerQuic)>,
+) -> bool {
+    if !peer_speaks_p2p_liveness {
+        return false;
+    }
+    let Some((quic_node_name, quic)) = peer_quic else {
+        return false;
+    };
+    if quic_node_name != local_name || !quic.has_liveness() {
+        return false;
+    }
+    quic.has_direct(peer)
+        || crate::liveness::Shared::get(crate::convo::raft::node_id(local_name))
+            .monitors(crate::convo::raft::node_id(peer))
+}
+
+/// Call `mgr.peer_unreachable(peer)` unless `peer` is actively monitored over direct P2P +
+/// `hyper-liveness`. Returns `true` when `peer_unreachable` was called, `false` when skipped.
+pub(crate) fn mark_peer_unreachable_unless_monitored(
+    mgr: &crate::convo::raft::Manager,
+    peer: &str,
+    peer_features: &[String],
+    peer_quic: Option<(&str, &super::quic::PeerQuic)>,
+) -> bool {
+    if is_actively_monitored_p2p(
+        mgr.node_name(),
+        peer,
+        speaks_p2p_liveness(peer_features),
+        peer_quic,
+    ) {
+        return false;
+    }
+    mgr.peer_unreachable(peer);
+    true
+}
+
+/// Reconcile a directory snapshot into `mgr` (`convo::raft::Manager`): registers eligible connected
+/// peers, forgets absent peers on `complete == true`, marks `!eligible` peers unreachable unconditionally,
+/// and applies the active-monitoring P2P+liveness guard before marking absent (`complete == false`) or
+/// `!r.connected` peers unreachable (`K1`).
+fn reconcile_convo_raft_directory(
+    local_name: &str,
+    mgr: &crate::convo::raft::Manager,
+    runners: &[RunnerInfo],
+    previous: Option<(Instant, Vec<RunnerInfo>)>,
+    previous_pins: Option<BTreeMap<String, crate::fleet::sessions::Member>>,
+    complete: bool,
+    peer_quic: Option<(&str, &super::quic::PeerQuic)>,
+) -> (usize, usize) {
+    let mut unreachable_calls = 0usize;
+    let mut forgotten_calls = 0usize;
+    let eligible = |r: &RunnerInfo| {
+        !r.stale
+            && crate::proto::feature::speaks(&r.features, crate::proto::feature::CONVO_RAFT)
+            && !r.labels.iter().any(|l| l == crate::proto::OUTPOST_LABEL)
+    };
+    mgr.register_members_v3(
+        runners
+            .iter()
+            .filter(|r| r.connected && r.name != local_name && eligible(r))
+            .map(|r| {
+                (
+                    r.name.clone(),
+                    crate::proto::feature::speaks(&r.features, crate::proto::feature::CONVO_RAFT_V2),
+                    crate::proto::feature::speaks(&r.features, crate::proto::feature::CONVO_RAFT_V3),
+                    crate::proto::feature::can_elect(&r.features),
+                )
+            })
+            .collect(),
+    );
+    mgr.note_enrolled(runners.iter().filter(|r| !r.connected && eligible(r)).map(|r| r.name.as_str()));
+    let known: std::collections::HashSet<_> = runners.iter().filter(|r| !r.stale).map(|r| r.name.as_str()).collect();
+    let prev_p2p_liveness: std::collections::HashSet<String> = previous
+        .as_ref()
+        .into_iter()
+        .flat_map(|(_, rs)| rs)
+        .filter(|r| !r.stale && speaks_p2p_liveness(&r.features))
+        .map(|r| r.name.clone())
+        .collect();
+    let old = previous
+        .into_iter()
+        .flat_map(|(_, rs)| rs.into_iter().map(|r| r.name))
+        .chain(previous_pins.into_iter().flat_map(|ps| ps.into_keys()))
+        .collect::<std::collections::HashSet<_>>();
+    for name in old.iter().filter(|n| n.as_str() != local_name && !known.contains(n.as_str())) {
+        if complete {
+            mgr.forget_member(name);
+            forgotten_calls = forgotten_calls.saturating_add(1);
+            mgr.set_peer_v2(name, false);
+            mgr.set_peer_v3(crate::convo::raft::node_id(name), false);
+            mgr.set_peer_executor(name, false);
+        } else {
+            let stale_now = runners.iter().any(|r| r.name == *name && r.stale);
+            let monitored = !stale_now
+                && is_actively_monitored_p2p(
+                    mgr.node_name(),
+                    name,
+                    prev_p2p_liveness.contains(name.as_str()),
+                    peer_quic,
+                );
+            if !monitored {
+                mgr.peer_unreachable(name);
+                unreachable_calls = unreachable_calls.saturating_add(1);
+                mgr.set_peer_v2(name, false);
+                mgr.set_peer_v3(crate::convo::raft::node_id(name), false);
+                mgr.set_peer_executor(name, false);
+            }
+        }
+    }
+    for r in runners.iter().filter(|r| r.name != local_name) {
+        let is_eligible = eligible(r);
+        if (r.connected || r.stale) && !is_eligible {
+            mgr.set_peer_v2(&r.name, false);
+            mgr.set_peer_v3(crate::convo::raft::node_id(&r.name), false);
+            mgr.set_peer_executor(&r.name, false);
+        }
+        // `!eligible` peers are ALWAYS marked unreachable; `!r.connected` eligible peers skip
+        // raw-QUIC `peer_unreachable` when actively monitored over direct P2P + `hyper-liveness`.
+        let unreachable_disconnected = !r.connected
+            && !is_actively_monitored_p2p(
+                mgr.node_name(),
+                &r.name,
+                speaks_p2p_liveness(&r.features),
+                peer_quic,
+            );
+        if !is_eligible || unreachable_disconnected {
+            mgr.peer_unreachable(&r.name);
+            unreachable_calls = unreachable_calls.saturating_add(1);
+        }
+    }
+    (unreachable_calls, forgotten_calls)
+}
+
 impl Handle {
     pub(crate) fn restore_session_members(&self, manager: &crate::convo::raft::Manager) -> anyhow::Result<()> {
         self.routes.restore(manager)
@@ -2344,7 +2496,7 @@ impl Node {
         let names_pending = self.take_name_page(&mut answer, false).await;
         let complete = answer.get("complete").and_then(Value::as_bool) == Some(true);
         let previous_pins = complete.then(|| self.routes.members());
-        self.sync_quic_peers(bans).await;
+        self.sync_quic_peers(bans, complete).await;
         let connected: std::collections::HashSet<&str> = previous.as_ref().into_iter().flat_map(|(_,peers)|peers).filter(|r|r.connected && !r.stale).map(|r|r.name.as_str()).collect();
         for r in &runners {
             if r.connected && !r.stale && r.name!=self.cfg.name && !connected.contains(r.name.as_str()) { self.starts.linked(&r.name); }
@@ -2367,30 +2519,16 @@ impl Node {
                     tracing::warn!(error=%e,"could not restore verified session name history");
                 }
             }
-            let eligible = |r: &RunnerInfo| !r.stale && crate::proto::feature::speaks(&r.features, crate::proto::feature::CONVO_RAFT) && !r.labels.iter().any(|l| l == crate::proto::OUTPOST_LABEL);
-            mgr.register_members_v3(runners.iter().filter(|r| r.connected && r.name != self.cfg.name && eligible(r)).map(|r| (
-                r.name.clone(),
-                crate::proto::feature::speaks(&r.features, crate::proto::feature::CONVO_RAFT_V2),
-                crate::proto::feature::speaks(&r.features, crate::proto::feature::CONVO_RAFT_V3),
-                crate::proto::feature::can_elect(&r.features),
-            )).collect());
-            mgr.note_enrolled(runners.iter().filter(|r| !r.connected && eligible(r)).map(|r| r.name.as_str()));
-            let known: std::collections::HashSet<_> = runners.iter().filter(|r| !r.stale).map(|r| r.name.as_str()).collect();
-            let old = previous.into_iter().flat_map(|(_,rs)|rs.into_iter().map(|r|r.name)).chain(previous_pins.into_iter().flat_map(|ps|ps.into_keys())).collect::<std::collections::HashSet<_>>();
-            for name in old.iter().filter(|n| *n != &self.cfg.name && !known.contains(n.as_str())) {
-                if complete { mgr.forget_member(name); } else { mgr.peer_unreachable(name); }
-                mgr.set_peer_v2(name,false);
-                mgr.set_peer_v3(crate::convo::raft::node_id(name), false);
-                mgr.set_peer_executor(name,false);
-            }
-            for r in runners.iter().filter(|r| r.name != self.cfg.name) {
-                if (r.connected || r.stale) && !eligible(r) {
-                    mgr.set_peer_v2(&r.name,false);
-                    mgr.set_peer_v3(crate::convo::raft::node_id(&r.name), false);
-                    mgr.set_peer_executor(&r.name,false);
-                }
-                if !r.connected || !eligible(r) { mgr.peer_unreachable(&r.name); }
-            }
+            let peer_quic = self.quic.as_ref().map(|q| (self.cfg.name.as_str(), q));
+            let _ = reconcile_convo_raft_directory(
+                &self.cfg.name,
+                &mgr,
+                &runners,
+                previous,
+                previous_pins,
+                complete,
+                peer_quic,
+            );
         }
         let mut outs = self.place.directory(&runners, crate::util::now_ms());
         // The person's budgets come with it (LB08): none from a server before them.
@@ -2411,14 +2549,18 @@ impl Node {
     }
 
     /// Push the latest known peer fingerprints and direct `hyper-quic` UDP addresses to [`PeerQuic`].
-    async fn sync_quic_peers(&self,bans:Option<crate::fleet::sessions::BansPage>) {
+    async fn sync_quic_peers(&self, bans: Option<crate::fleet::sessions::BansPage>, complete: bool) {
         use crate::fleet::sessions::Member;
         let Some((_, runners)) = self.directory.as_ref() else { return };
         let mut prior = self.routes.members();
+        let prior_caps = self.handle_state.peer_caps.load();
         let mut next = BTreeMap::new();
         let mut peer_caps = HashMap::new();
+        let mut listed_names = std::collections::HashSet::with_capacity(runners.len());
         for r in runners {
-            if r.name == self.cfg.name || r.stale { continue; }
+            if r.name == self.cfg.name { continue; }
+            listed_names.insert(r.name.as_str());
+            if r.stale { continue; }
             peer_caps.insert(
                 r.name.clone(),
                 crate::convo::transport::PeerCaps {
@@ -2464,6 +2606,23 @@ impl Node {
             let liveness = crate::proto::feature::speaks(&r.features, crate::proto::feature::CONVO_LIVENESS);
             let charter = executor && crate::proto::feature::speaks(&r.features, crate::proto::feature::CONVO_NAME_CHARTER);
             next.insert(r.name.clone(),Member { aliases, key, addrs, v2, raft, executor, charter, liveness, authority_mail: crate::proto::feature::speaks(&r.features,crate::proto::feature::AUTHORITY_MAIL), starts:crate::proto::feature::speaks(&r.features,crate::proto::feature::SESSION_STARTS) });
+        }
+        // On a partial directory response (`complete == false`), retain BOTH previously pinned
+        // route entries in `next` AND their existing `PeerCaps` so `PeerQuic` + `heartbeat::Plane`
+        // direct monitoring stays alive until a complete directory confirms eviction (`K1`).
+        if !complete {
+            for (name, old) in prior {
+                if name == self.cfg.name || listed_names.contains(name.as_str()) {
+                    continue;
+                }
+                if self.pins.get(&name).is_some_and(|p| p.fingerprint != old.key) {
+                    continue;
+                }
+                next.entry(name.clone()).or_insert(old);
+                if let Some(&caps) = prior_caps.get(&name) {
+                    peer_caps.entry(name).or_insert(caps);
+                }
+            }
         }
         let routes = Arc::clone(&self.routes);
         if let Err(e) = crate::rt::blocking(move || routes.replace(next,bans)).await.and_then(|r| r) {
@@ -3834,7 +3993,7 @@ impl Node {
                 // Resolving a start must not postpone the ordinary directory/charter/revocation refresh.
                 let at=self.directory.as_ref().map_or_else(Instant::now,|(at,_)|*at);
                 let old=self.directory.replace((at,runners));
-                self.sync_quic_peers(None).await;
+                self.sync_quic_peers(None, true).await;
                 let connected:std::collections::HashSet<_>=old.as_ref().into_iter().flat_map(|(_,rs)|rs).filter(|r|r.connected&&!r.stale).map(|r|r.name.as_str()).collect();
                 if let Some((_,runners))=&self.directory {
                     for r in runners.iter().filter(|r|r.connected&&!r.stale && r.name!=self.cfg.name && !connected.contains(r.name.as_str())){self.starts.linked(&r.name);}
@@ -4981,6 +5140,269 @@ mod tests {
             pump_a.abort();
             pump_b.abort();
             drop(blackhole);
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn k1_active_monitoring_guard_and_directory_partial_retention() -> anyhow::Result<()> {
+        crate::rt::block_on(async {
+            let dir = tempfile::tempdir()?;
+            let local = format!("k1-guard-local-{}", crate::util::new_id());
+            let peer_direct = format!("k1-guard-direct-{}", crate::util::new_id());
+            let peer_monitored = format!("k1-guard-mon-{}", crate::util::new_id());
+            let peer_legacy = format!("k1-guard-legacy-{}", crate::util::new_id());
+            let peer_unmon = format!("k1-guard-unmon-{}", crate::util::new_id());
+
+            let id_local = e2e::Identity::load_or_create(&dir.path().join("id-local"), &local)?;
+            let id_direct = e2e::Identity::load_or_create(&dir.path().join("id-direct"), &peer_direct)?;
+            let id_legacy = e2e::Identity::load_or_create(&dir.path().join("id-legacy"), &peer_legacy)?;
+
+            let quic_live = crate::reach::quic::PeerQuic::start_on_node(
+                "127.0.0.1:0".parse()?,
+                &id_local,
+                None,
+                None,
+                Some(&dir.path().join("state-live")),
+            )?;
+            let quic_no_liveness = crate::reach::quic::PeerQuic::start_on_node(
+                "127.0.0.1:0".parse()?,
+                &id_local,
+                None,
+                None,
+                None,
+            )?;
+            anyhow::ensure!(quic_live.has_liveness() && !quic_no_liveness.has_liveness());
+
+            // Give `peer_direct` a direct UDP address + P2P_TRANSPORT_V1 cap so `has_direct == true`.
+            quic_live.update_peer_caps(HashMap::from([(
+                peer_direct.clone(),
+                crate::convo::transport::PeerCaps { transport_v1: true, swim_detector_v1: true, ..Default::default() },
+            )]));
+            quic_live.update_peers(vec![crate::reach::quic::PeerEntry {
+                name: peer_direct.clone(),
+                fingerprint: id_direct.fingerprint.clone(),
+                addrs: vec!["127.0.0.1:9555".parse()?],
+            }]);
+            anyhow::ensure!(quic_live.has_direct(&peer_direct));
+
+            // Attach `peer_monitored` in `liveness::Shared` WITHOUT a direct UDP route (`has_direct == false`, `monitors == true`).
+            let shared_local = crate::liveness::Shared::get(crate::convo::raft::node_id(&local));
+            shared_local
+                .with(|l| l.attach(crate::convo::raft::node_id(&peer_monitored)))
+                .ok_or_else(|| anyhow::anyhow!("missing local liveness"))??;
+            anyhow::ensure!(!quic_live.has_direct(&peer_monitored));
+            anyhow::ensure!(shared_local.monitors(crate::convo::raft::node_id(&peer_monitored)));
+
+            let wal = tempfile::tempdir()?;
+            let (_sdir, store) = crate::convo::store::scratch()?;
+            let mgr = crate::convo::raft::Manager::open(&local, wal.path(), Some(store))?;
+
+            let p2p_features = vec![
+                crate::proto::feature::CONVO_RAFT.to_owned(),
+                crate::proto::feature::P2P_TRANSPORT_V1.to_owned(),
+                crate::proto::feature::CONVO_LIVENESS.to_owned(),
+            ];
+            let no_p2p = vec![
+                crate::proto::feature::CONVO_RAFT.to_owned(),
+                crate::proto::feature::CONVO_LIVENESS.to_owned(),
+            ];
+            let no_live = vec![
+                crate::proto::feature::CONVO_RAFT.to_owned(),
+                crate::proto::feature::P2P_TRANSPORT_V1.to_owned(),
+            ];
+
+            // 1. Active monitoring guard matrix:
+            anyhow::ensure!(
+                !mark_peer_unreachable_unless_monitored(&mgr, &peer_direct, &p2p_features, Some((&local, &quic_live))),
+                "direct P2P + liveness peer must skip raw-QUIC peer_unreachable"
+            );
+            anyhow::ensure!(
+                !mark_peer_unreachable_unless_monitored(&mgr, &peer_monitored, &p2p_features, Some((&local, &quic_live))),
+                "liveness::Shared::monitors peer must skip raw-QUIC peer_unreachable"
+            );
+            anyhow::ensure!(
+                mark_peer_unreachable_unless_monitored(&mgr, &peer_direct, &no_p2p, Some((&local, &quic_live))),
+                "peer missing P2P_TRANSPORT_V1 must still call peer_unreachable"
+            );
+            anyhow::ensure!(
+                mark_peer_unreachable_unless_monitored(&mgr, &peer_direct, &no_live, Some((&local, &quic_live))),
+                "peer missing CONVO_LIVENESS must still call peer_unreachable"
+            );
+            anyhow::ensure!(
+                mark_peer_unreachable_unless_monitored(&mgr, &peer_direct, &p2p_features, Some(("other-node", &quic_live))),
+                "mismatched PeerQuic node_name must still call peer_unreachable"
+            );
+            anyhow::ensure!(
+                mark_peer_unreachable_unless_monitored(&mgr, &peer_direct, &p2p_features, Some((&local, &quic_no_liveness))),
+                "PeerQuic without liveness must still call peer_unreachable"
+            );
+            anyhow::ensure!(
+                mark_peer_unreachable_unless_monitored(&mgr, &peer_unmon, &p2p_features, Some((&local, &quic_live))),
+                "unmonitored peer (!has_direct && !monitors) must still call peer_unreachable"
+            );
+
+            // 2. Directory reconciliation (`reconcile_convo_raft_directory`):
+            //    - `!r.connected` skips `peer_unreachable` for actively monitored P2P+liveness peers,
+            //      and STILL calls it for legacy peers;
+            //    - `!eligible(r)` (outpost / stale / missing CONVO_RAFT) ALWAYS calls `peer_unreachable`
+            //      even if actively monitored!
+            //    - `complete == false` skips `peer_unreachable` for absent actively monitored peer;
+            //      `complete == true` calls `forget_member`.
+            let direct_info = RunnerInfo {
+                name: peer_direct.clone(),
+                connected: true,
+                reach: true,
+                fingerprint: Some(id_direct.fingerprint.clone()),
+                features: p2p_features.clone(),
+                ..Default::default()
+            };
+            let legacy_info = RunnerInfo {
+                name: peer_legacy.clone(),
+                connected: true,
+                reach: true,
+                fingerprint: Some(id_legacy.fingerprint.clone()),
+                features: no_live.clone(),
+                ..Default::default()
+            };
+            let prev = Some((Instant::now(), vec![direct_info.clone(), legacy_info.clone()]));
+
+            // Case A: partial directory (`complete == false`) omitting `peer_direct` (monitored) and `peer_legacy` (legacy):
+            let (unreach_a, forgot_a) = reconcile_convo_raft_directory(
+                &local,
+                &mgr,
+                &[],
+                prev.clone(),
+                None,
+                false,
+                Some((&local, &quic_live)),
+            );
+            anyhow::ensure!(
+                unreach_a == 1 && forgot_a == 0,
+                "partial directory must skip peer_unreachable for monitored peer_direct and call it only for legacy: ({unreach_a}, {forgot_a})"
+            );
+
+            // Case B: complete directory (`complete == true`) omitting both -> calls `forget_member` for both!
+            let (_, forgot_b) = reconcile_convo_raft_directory(
+                &local,
+                &mgr,
+                &[],
+                prev,
+                None,
+                true,
+                Some((&local, &quic_live)),
+            );
+            anyhow::ensure!(forgot_b == 2, "complete directory must forget both absent peers: {forgot_b}");
+
+            // Case C: `!r.connected` (eligible monitored) vs `!eligible` (outpost monitored) vs `!r.connected` (legacy):
+            let mut disc_monitored = direct_info.clone();
+            disc_monitored.connected = false;
+            let mut inelig_monitored = direct_info;
+            inelig_monitored.labels = vec![crate::proto::OUTPOST_LABEL.to_owned()];
+            let mut disc_legacy = legacy_info;
+            disc_legacy.connected = false;
+            let (unreach_c1, _) = reconcile_convo_raft_directory(
+                &local,
+                &mgr,
+                &[disc_monitored],
+                None,
+                None,
+                false,
+                Some((&local, &quic_live)),
+            );
+            anyhow::ensure!(unreach_c1 == 0, "disconnected actively monitored peer must skip peer_unreachable: {unreach_c1}");
+            let (unreach_c2, _) = reconcile_convo_raft_directory(
+                &local,
+                &mgr,
+                &[inelig_monitored, disc_legacy],
+                None,
+                None,
+                false,
+                Some((&local, &quic_live)),
+            );
+            anyhow::ensure!(
+                unreach_c2 == 2,
+                "!eligible monitored peer and disconnected legacy peer must both call peer_unreachable: {unreach_c2}"
+            );
+
+            // 3. Full `reach::node::start` test verifying `sync_quic_peers` retains BOTH `routes`
+            //    AND `PeerCaps` on `complete == false`, and evicts both on `complete == true`!
+            let node_dir = tempfile::tempdir()?;
+            let mut cfg = Config::for_runner(&format!("k1-sync-a-{}", crate::util::new_id()), node_dir.path(), true);
+            cfg.sense = false;
+            cfg.direct_quic = true;
+            let (handle, out_rx) = start(cfg)?;
+            handle.feed(In::Server(true)).await;
+
+            let peer_b_name = "k1-sync-b".to_owned();
+            let id_b = e2e::Identity::load_or_create(&node_dir.path().join("id-b"), &peer_b_name)?;
+            let full_features = crate::proto::feature::all();
+            let info_b = RunnerInfo {
+                name: peer_b_name.clone(),
+                hostname: peer_b_name.clone(),
+                connected: true,
+                reach: true,
+                fingerprint: Some(id_b.fingerprint.clone()),
+                reach_version: Some(super::wire::VERSION),
+                features: full_features,
+                quic_addrs: vec!["127.0.0.1:9566".to_owned()],
+                ..Default::default()
+            };
+            let reply_queue = Arc::new(parking_lot::Mutex::new(std::collections::VecDeque::from([
+                serde_json::json!({ "runners": [info_b], "server_peer": null, "complete": true }),
+                serde_json::json!({ "runners": [], "server_peer": null, "complete": false }),
+                serde_json::json!({ "runners": [], "server_peer": null, "complete": true }),
+            ])));
+            let rq = Arc::clone(&reply_queue);
+            let h_pump = handle.clone();
+            let pump = crate::rt::spawn(async move {
+                while let Ok(msg) = out_rx.recv().await {
+                    if let AgentMsg::ReachAsk { req, .. } = msg {
+                        let answer = rq.lock().pop_front();
+                        if let Some(answer) = answer {
+                            let _ = h_pump.feed(In::Answer { req, answer }).await;
+                        }
+                    }
+                }
+            });
+
+            // Snapshot 1 (`complete: true`): pins `k1-sync-b` route and PeerCaps.
+            let _ = handle.directory().await?;
+            anyhow::ensure!(handle.cached_members().contains_key(&peer_b_name));
+            anyhow::ensure!(handle.has_direct(&peer_b_name));
+            anyhow::ensure!(
+                handle.state.peer_caps.load().get(&peer_b_name).is_some_and(|c| c.swim_detector_v1 && c.transport_v1),
+                "initial directory must install PeerCaps for k1-sync-b"
+            );
+
+            // Snapshot 2 (`complete: false`, missing `k1-sync-b`): MUST retain BOTH route and PeerCaps!
+            let _ = handle.start_directory("trigger-partial-refresh").await?;
+            anyhow::ensure!(
+                handle.cached_members().contains_key(&peer_b_name),
+                "complete == false must retain prior route entry for absent pinned peer"
+            );
+            anyhow::ensure!(
+                handle.state.peer_caps.load().get(&peer_b_name).is_some_and(|c| c.swim_detector_v1 && c.transport_v1),
+                "complete == false must retain existing PeerCaps for absent pinned peer"
+            );
+            anyhow::ensure!(
+                handle.has_direct(&peer_b_name),
+                "complete == false must keep direct P2P monitoring alive in PeerQuic"
+            );
+
+            // Snapshot 3 (`complete: true`, missing `k1-sync-b`): MUST evict route and PeerCaps!
+            let _ = handle.start_directory("trigger-complete-evict").await?;
+            anyhow::ensure!(
+                !handle.cached_members().contains_key(&peer_b_name),
+                "complete == true must evict absent peer route"
+            );
+            anyhow::ensure!(
+                !handle.state.peer_caps.load().contains_key(&peer_b_name),
+                "complete == true must evict absent peer caps"
+            );
+
+            pump.abort();
+            mgr.shutdown();
             Ok(())
         })
     }

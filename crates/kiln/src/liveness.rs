@@ -6,7 +6,23 @@ use parking_lot::Mutex;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock, Weak};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
+
+/// Lock-free monotonic local progress counter incremented on runner event-loop turns so runners
+/// advance their SWIM `ExtendMessage.witness` even though `shard_health` and `pool_health` run
+/// only on servers (`K1`).
+static LOCAL_PROGRESS: AtomicU64 = AtomicU64::new(0);
+
+/// Record one unit of forward local progress on the runner event loop (lock-free, zero alloc).
+pub(crate) fn note_local_progress() {
+    LOCAL_PROGRESS.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Read the monotonic local progress counter for SWIM `ExtendMessage.witness` composition.
+pub(crate) fn local_progress() -> u64 {
+    LOCAL_PROGRESS.load(Ordering::Relaxed)
+}
 
 #[derive(Clone, Copy, Debug)]
 pub enum Event {
@@ -110,6 +126,10 @@ impl Shared {
     }
     pub fn with<R>(&self, work: impl FnOnce(&mut Liveness) -> R) -> Option<R> {
         self.detector.lock().as_mut().map(work)
+    }
+    /// Whether this node's initialized `hyper-liveness` detector is actively monitoring `peer`.
+    pub fn monitors(&self, peer: u64) -> bool {
+        self.with(|l| l.trust(peer).is_some()) == Some(true)
     }
     pub fn subscribe(self: &Arc<Self>, f: Listener) -> Subscription {
         let key = self.next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -624,6 +644,32 @@ mod tests {
         let h = Exposure::of(Duration::new(1_234_567, 891_011), 13);
         hyper_block::record::write(&path, &encode_history(h))?;
         anyhow::ensure!(read_history(&path)? == h);
+        Ok(())
+    }
+
+    #[test]
+    fn k1_monitors_tracks_attached_peers_and_local_progress_advances_monotonically() -> Result<()> {
+        let shared = Shared::isolated(1);
+        ensure!(!shared.monitors(2), "uninitialized detector must not report monitoring");
+        shared.initialize_for_test(Settings {
+            local: 1,
+            run: 1,
+            history: Exposure::new(),
+            max_peers: 8,
+            resolution: Duration::from_nanos(1),
+        })?;
+        ensure!(!shared.monitors(2), "unattached peer must not report monitoring");
+        shared.with(|l| l.attach(2)).context("detector missing")??;
+        ensure!(shared.monitors(2), "attached peer must report monitoring");
+        ensure!(!shared.monitors(3), "other unattached peer must stay false");
+        shared.with(|l| l.detach(2)).context("detector missing")??;
+        ensure!(!shared.monitors(2), "detached peer must stop reporting monitoring");
+
+        let before = local_progress();
+        note_local_progress();
+        note_local_progress();
+        let after = local_progress();
+        ensure!(after >= before.wrapping_add(2), "local_progress must advance monotonically: {before} -> {after}");
         Ok(())
     }
 }

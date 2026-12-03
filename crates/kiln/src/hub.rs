@@ -3042,7 +3042,8 @@ impl Hub {
                     self.sync.machine(&name, syncing);
                     crate::observe::hub::lost(self, &name);
                     if self.instances.load().of(&name).is_empty() {
-                        crate::api::boxed(|| self.agent_lost(&name, &reason)).await;
+                        let lost_features = lost.as_ref().map_or(&[][..], |(i, _)| i.features.as_slice());
+                        crate::api::boxed(|| self.agent_lost(&name, lost_features, &reason)).await;
                     } else {
                         // Gone while another of its machine's processes goes on: retired, and its
                         // identity with it (docs/ci.md W27-R01).
@@ -3288,7 +3289,7 @@ impl Hub {
         self.topo.update(|t| t.restore(links.clone(), co.clone()));
     }
 
-    async fn agent_lost(&self, name: &str, reason: &str) {
+    async fn agent_lost(&self, name: &str, lost_features: &[String], reason: &str) {
         // Agents leaving as the server stops are expected.
         if self.shutdown.is_cancelled() {
             tracing::info!(agent = name, reason, "agent disconnected");
@@ -3340,7 +3341,8 @@ impl Hub {
         // Its agent sessions keep running there too; they are announced again on reconnect.
         self.harness.machine_lost(self, name).await;
         if let Ok(Some(mgr)) = self.harness.session_consensus() {
-            mgr.peer_unreachable(name);
+            let peer_quic = crate::reach::node::global().and_then(|r| r.peer_quic().map(|q| (r.name(), q)));
+            crate::reach::node::mark_peer_unreachable_unless_monitored(&mgr, name, lost_features, peer_quic);
         }
         if self.ai_sessions.update(|m| m.remove(name)).is_some() {
             self.emit(&ServerEvent::AiSessions { machine: name.to_owned() });
@@ -7111,7 +7113,7 @@ pub(crate) mod tests {
             let on_wire = size_of_val(&hub.on_wire(1, &Arc::from("a"), crate::wire::channel::Frame::Have(Vec::new()), &mut arrived));
             let on_read = size_of_val(&hub.on_read(1, &Arc::from("a"), FromRunner::AiSessions(Vec::new()), None, &mut arrived));
             // The largest of the rare handlers each boxes apart: a runner's machine gone, an identity's ask.
-            let agent_lost = size_of_val(&hub.agent_lost("a", "gone"));
+            let agent_lost = size_of_val(&hub.agent_lost("a", &[], "gone"));
             let on_ask = size_of_val(&crate::identities::on_ask(&hub, 1, "a", proto::IdentityAsk::default()));
             let holds = [
                 ("the loop's per-message future", per_message, "on_net_at", on_net_at),
@@ -8072,7 +8074,7 @@ pub(crate) mod tests {
             join_runner(&hub, 1, "box-drop", proto::CAP_HEADROOM);
             crate::headroom::control::on_status(&hub, 1, "box-drop", r#"{"active_alarmed":true,"cpu_budget":1.0,"wanted_cpu":4.0}"#.into());
             assert!(hub.headrooms.pressure("box-drop").alarmed, "alarm must be recorded");
-            hub.agent_lost("box-drop", "disconnected").await;
+            hub.agent_lost("box-drop", &[], "disconnected").await;
             assert!(!hub.headrooms.pressure("box-drop").alarmed, "agent_lost must clear stale alarmed pressure");
             assert_eq!(hub.headrooms.pressure("box-drop").pressure_pm, 0);
 
@@ -8093,6 +8095,41 @@ pub(crate) mod tests {
             let redir = hub.redirect_same_platform_peer("hot", 2_000, 0).ok_or_else(|| anyhow::anyhow!("expected redirect"))?;
             assert_eq!(redir.peer, "calm1");
             hub.shutdown.cancel();
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn k1_on_net_closed_captures_lost_features_before_instance_removal() -> anyhow::Result<()> {
+        crate::rt::block_on(async {
+            let hub = scratch_hub().await?;
+            let wal = tempfile::tempdir()?;
+            let (_sdir, store) = crate::convo::store::scratch()?;
+            let mgr = crate::convo::raft::Manager::open("k1-hub-srv", wal.path(), Some(store))?;
+            hub.harness.bind_session_consensus(&mgr)?;
+
+            join_runner(&hub, 42, "k1-hub-peer", proto::CAP_FEATURES);
+            let p2p_features = vec![
+                proto::feature::CONVO_RAFT.to_owned(),
+                proto::feature::CONVO_RAFT_V2.to_owned(),
+                proto::feature::CONVO_RAFT_V3.to_owned(),
+                proto::feature::P2P_TRANSPORT_V1.to_owned(),
+                proto::feature::CONVO_LIVENESS.to_owned(),
+            ];
+            hub.on_runner_msg(42, AgentMsg::Features { names: p2p_features.clone() }).await?;
+            anyhow::ensure!(
+                hub.instances.load().get(42).is_some_and(|i| i.features == p2p_features),
+                "instance must hold announced features before disconnect"
+            );
+
+            // Disconnecting removes the Instance cleanly and passes captured `lost_features` into
+            // `agent_lost`; without a matching local `PeerQuic`, the guard falls back to calling
+            // `mgr.peer_unreachable("k1-hub-peer")` safely.
+            hub.on_net(NetEvent::Closed { peer: 42, reason: "eof".into() }).await?;
+            anyhow::ensure!(hub.instances.load().get(42).is_none());
+            anyhow::ensure!(hub.agents.load().get("k1-hub-peer").is_some_and(|a| !a.connected));
+            hub.shutdown.cancel();
+            mgr.shutdown();
             Ok(())
         })
     }
