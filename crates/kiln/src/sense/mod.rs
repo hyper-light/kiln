@@ -191,7 +191,9 @@ pub struct Measure {
     pub cpu_idle: Option<f64>,
     pub mem_total: u64,
     /// Memory available to start new work without swapping (Linux `MemAvailable`; macOS its free
-    /// pages, read live, and the inactive ones beyond what its compressor holds, as XNU's shared copy
+    /// pages, read live, its purgeable ones and its inactive pages of files' contents, and while its
+    /// swap is in use no more than its free pages and the inactive ones beyond what its compressor
+    /// holds, as XNU's shared copy
     /// of them says up to a second after, [`kiln_ci::facts::VmPages::room`]; Windows `ullAvailPhys`),
     /// no more than the runner's cgroup still allows.
     pub mem_available: u64,

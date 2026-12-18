@@ -27,7 +27,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use nix::poll::{PollFd, PollFlags, PollTimeout};
 
-use crate::os::sense::{cf, sysctl};
+use crate::os::sense::{SwapUsage, cf, sysctl};
 use crate::sense::pace::Raw;
 
 const THERMAL: &CStr = c"com.apple.system.thermalpressurelevel";
@@ -35,17 +35,6 @@ const POWER: &CStr = c"com.apple.system.powersources.source";
 /// `kIOPSNotifyTimeRemaining` (IOPowerSources.h): posted "when percent remaining or time remaining
 /// changes", and as the source does: the battery's charge as it moves.
 const REMAINING: &CStr = c"com.apple.system.powersources.timeremaining";
-
-/// `struct xsw_usage` (`sys/sysctl.h`).
-#[repr(C)]
-#[derive(Default)]
-struct SwapUsage {
-    total: u64,
-    avail: u64,
-    used: u64,
-    pagesize: u32,
-    encrypted: i32,
-}
 
 /// `struct loadavg` (`sys/resource.h`): fixed-point loads and their scale.
 #[repr(C)]

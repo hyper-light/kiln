@@ -850,8 +850,9 @@ fn mem_free() -> f64 {
 }
 
 /// A Mac's memory free for new work, read from its pages as its runner's sample and facts read them
-/// ([`kiln_ci::facts::VmPages::room`]: its free pages and the inactive ones beyond what its compressor
-/// holds; kiln plan 01a1cd8e862e7169a074db3d5fa33f3d step 32). This guard read `kern.memorystatus_level`
+/// ([`kiln_ci::facts::VmPages::room`]: its free and purgeable pages and its inactive pages of files'
+/// contents, and while its swap is in use no more than its free pages and the inactive ones beyond what
+/// its compressor holds; kiln plan 01a1cd8e862e7169a074db3d5fa33f3d step 32). This guard read `kern.memorystatus_level`
 /// of `hw.memsize` before, which counts pages in use as XNU's available memory does: 79 % of a Mac
 /// with 37 GB of swap in use (2026-11-13). Free and inactive pages alone, before that, said 37 GB
 /// were free when a Mac's memory ran out (2026-11-05).
@@ -1305,18 +1306,19 @@ pub(crate) mod tests {
     /// Kiln plan 01a1cd8e862e7169a074db3d5fa33f3d step 32 (ROOT, 2026-11-13): this guard reads a Mac's
     /// free memory as the balancer does, here from the Macs recorded for `kiln_ci::facts`' test: the
     /// two swapping ones their free pages alone, the others their free pages and the inactive ones
-    /// beyond what their compressor holds. Before, it read `kern.memorystatus_level` of `hw.memsize`,
+    /// beyond what their compressor holds (their swap in use; their file-backed pages, not recorded, as
+    /// many as their inactive ones). Before, it read `kern.memorystatus_level` of `hw.memsize`,
     /// which counts their active, inactive and free pages: 78.3 % of the recorded 06:55Z Mac's (the
     /// kernel said 79), 69.1 % of the desktop's (70) and 86.6 % of the idle Mac's (87).
     #[test]
     fn step32_the_guard_reads_a_macs_free_memory_as_the_balancer_does() {
         use kiln_ci::facts::VmPages;
         let page = 16_384;
-        let swapping = VmPages { free: 3_805, active: 769_543, inactive: 750_125, compressor: 2_309_113, ..VmPages::default() };
-        let crowded = VmPages { free: 3_971 + 31_637, active: 442_304, inactive: 408_933, compressor: 1_287_005, ..VmPages::default() };
-        let after = VmPages { free: 539_938 + 696_358, active: 1_266_849, inactive: 782_394, compressor: 564_488, ..VmPages::default() };
-        let desktop = VmPages { free: 337_310 + 472_318, active: 2_731_319, inactive: 2_259_298, compressor: 2_028_728, ..VmPages::default() };
-        let idle = VmPages { free: 563_065 + 132_218, active: 719_425, inactive: 628_564, compressor: 95_903, ..VmPages::default() };
+        let swapping = VmPages { free: 3_805, active: 769_543, inactive: 750_125, compressor: 2_309_113, file_backed: 750_125, swap_used: Some(61_999 << 20), ..VmPages::default() };
+        let crowded = VmPages { free: 3_971 + 31_637, active: 442_304, inactive: 408_933, compressor: 1_287_005, file_backed: 408_933, swap_used: Some(22_584 << 20), ..VmPages::default() };
+        let after = VmPages { free: 539_938 + 696_358, active: 1_266_849, inactive: 782_394, compressor: 564_488, file_backed: 782_394, swap_used: Some(37_347 << 20), ..VmPages::default() };
+        let desktop = VmPages { free: 337_310 + 472_318, active: 2_731_319, inactive: 2_259_298, compressor: 2_028_728, file_backed: 2_259_298, swap_used: Some(10_745 << 20), ..VmPages::default() };
+        let idle = VmPages { free: 563_065 + 132_218, active: 719_425, inactive: 628_564, compressor: 95_903, file_backed: 628_564, swap_used: Some(1_809 << 20), ..VmPages::default() };
         let read = [swapping, crowded, after, desktop, idle].map(|mac| mac_free(&mac, page));
         assert_eq!(read, [3_805, 35_608, 1_454_202, 1_040_198, 1_227_944].map(|pages: u64| (pages * page) as f64));
         assert_eq!(read, [swapping, crowded, after, desktop, idle].map(|mac| mac.room(page) as f64), "the room the runner's sample and facts read");
