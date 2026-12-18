@@ -31,6 +31,9 @@ const BRANCHES: &str = "refs/remotes/kiln/";
 const WIP: &str = "refs/kiln/wip/";
 /// Where the tips of a bundle being made are named.
 const TIPS: &str = "refs/kiln-share/tip-";
+/// How old a lock on a tip's name is before it's taken for left over ([`clear_stale_lock`]): kiln
+/// ends a git past [`STATUS_TIME`], and so holds none longer.
+const STALE_LOCK: std::time::Duration = STATUS_TIME.saturating_mul(2);
 /// A folder's work in progress is left out when its changed files are more, or weigh more, than this.
 const WIP_FILES: usize = 5_000;
 const WIP_BYTES: u64 = 64 << 20;
@@ -201,6 +204,7 @@ async fn bundle(repo: &Path, tips: &[String], not: &[String], out: &Path) -> any
     let names: Vec<String> = (0..tips.len()).map(|n| format!("{TIPS}{n}")).collect();
     let made = async {
         for (name, tip) in names.iter().zip(tips) {
+            clear_stale_lock(repo, name);
             run(Some(repo), &["update-ref", name, tip], STATUS_TIME).await?;
         }
         let mut args: Vec<String> = vec!["bundle".into(), "create".into(), "--quiet".into(), out.to_string_lossy().into_owned()];
@@ -220,6 +224,26 @@ async fn bundle(repo: &Path, tips: &[String], not: &[String], out: &Path) -> any
         let _ = run(Some(repo), &["update-ref", "-d", name], STATUS_TIME).await;
     }
     made
+}
+
+/// Removes the lock git left on tip `name` in `repo` (`<name>.lock`, which `git update-ref` holds
+/// while it writes the name) once it's older than [`STALE_LOCK`]. A git ended mid-write leaves its
+/// lock behind (kiln ends one past [`STATUS_TIME`] with SIGKILL, which git can't clean up after),
+/// and every `update-ref` of that name after fails ("Unable to create …lock: File exists"): from
+/// 2026-12-15, mantle's and reliquary's work went unshared on every look, each after a disk stall
+/// ran its `update-ref` past 20 s. The names are kiln's alone ([`TIPS`]), and kiln holds none longer
+/// than [`STATUS_TIME`]: a lock older than that is no one's. A younger one is left to its holder.
+fn clear_stale_lock(repo: &Path, name: &str) {
+    let lock = repo.join(format!("{name}.lock"));
+    let Ok(modified) = std::fs::metadata(&lock).and_then(|m| m.modified()) else { return };
+    let age = modified.elapsed().unwrap_or_default();
+    if age <= STALE_LOCK {
+        return;
+    }
+    match std::fs::remove_file(&lock) {
+        Ok(()) => tracing::info!(target: "kiln.sync", lock = %lock.display(), age_s = age.as_secs(), "removed the lock an ended git left on a share's tip"),
+        Err(e) => tracing::warn!(target: "kiln.sync", lock = %lock.display(), error = %e, "the lock an ended git left on a share's tip couldn't be removed"),
+    }
 }
 
 /// Runs git in `repo` with `input` on its standard input: what it printed. Its input is fed while
@@ -540,6 +564,39 @@ mod tests {
             crate::rt::timeout(std::time::Duration::from_secs(60), held(&repo, &ids)).await.map_err(|_| anyhow::anyhow!("git cat-file never answered"))
         })?;
         assert_eq!(have, HashSet::from([commit]));
+        Ok(())
+    }
+
+    /// docs/sync.md, "Work between machines": a lock git left on a tip's name (a `git update-ref`
+    /// ended mid-write, as kiln ends one past its time with SIGKILL) is cleared once it's older than
+    /// kiln holds any, and the bundle is made; a younger one is left to its holder.
+    #[test]
+    fn a_lock_an_ended_git_left_on_a_tip_s_name_is_cleared_once_stale() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let work = dir.path().join("work");
+        std::fs::create_dir_all(&work)?;
+        git(&work, &["init", "-q", "-b", "main"])?;
+        std::fs::write(work.join("README"), "hello\n")?;
+        git(&work, &["add", "README"])?;
+        git(&work, &["commit", "-q", "-m", "first"])?;
+        let tip = git(&work, &["rev-parse", "main"])?;
+        let repo = work.join(".git");
+        let lock = repo.join(format!("{TIPS}0.lock"));
+        std::fs::create_dir_all(lock.parent().context("the tips' folder")?)?;
+        std::fs::write(&lock, "")?;
+        let out = dir.path().join("work.bundle");
+        let make = || {
+            let (repo, tip, out) = (repo.clone(), tip.clone(), out.clone());
+            crate::rt::block_on(async move { bundle(&repo, &[tip], &[], &out).await })
+        };
+        assert!(make().is_err(), "a fresh lock: its holder may still be writing");
+        assert!(lock.exists(), "a fresh lock is left to its holder");
+        let long_ago = std::time::SystemTime::now().checked_sub(STALE_LOCK.saturating_mul(3)).context("a time long ago")?;
+        std::fs::File::options().write(true).open(&lock)?.set_modified(long_ago)?;
+        assert!(make()?, "the stale lock cleared, the bundle made");
+        assert!(!lock.exists());
+        assert_eq!(git(&work, &["for-each-ref", "refs/kiln-share/"])?, "", "the tips' names are gone again");
+        git(&work, &["bundle", "verify", "-q", &out.to_string_lossy()])?;
         Ok(())
     }
 

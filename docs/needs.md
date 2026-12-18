@@ -747,8 +747,11 @@ declared `[telemetry] sample_seconds` cadence (W21-R15); placement measures inde
   interval; each level as read): CPU idle share (`/proc/stat`, Mach's `PROCESSOR_CPU_LOAD_INFO`
   for each CPU, `GetSystemTimes`; not `HOST_CPU_LOAD_INFO`, which XNU answers from a copy every
   process but Apple's shares, fresh for only 2 to 10 calls a second), memory available (Linux's
-  `MemAvailable`; on macOS the free pages, read live (`vm.page_free_count`, `vm.page_speculative_count`), and the
-  inactive ones beyond what the compressor holds, as `host_statistics64` counts them (its shared copy,
+  `MemAvailable`; on macOS what the kernel frees without compressing or swapping any process's memory:
+  the free pages, read live (`vm.page_free_count`, `vm.page_speculative_count`), the purgeable ones and
+  the inactive pages of files' contents (as many inactive pages as are file-backed, at most), and while
+  swap is in use (`vm.swapusage`) no more than the free pages and the inactive ones beyond what the
+  compressor holds, as `host_statistics64` counts them (its shared copy,
   up to a second old and saying so), since the
   kernel's own available memory counts pages in use; no more than the runner's cgroup leaves), the work
   directory's free space (APFS's important-use figure too), pressure (Linux PSI `some`/`full` for

@@ -190,6 +190,18 @@ pub(crate) fn sysctl<T: Default>(name: &std::ffi::CStr) -> Option<T> {
     (rc == 0 && len == std::mem::size_of::<T>()).then_some(v)
 }
 
+/// `struct xsw_usage` (`sys/sysctl.h`): the swap space, `vm.swapusage`'s, total and in use (pace's
+/// read too).
+#[repr(C)]
+#[derive(Default)]
+pub(crate) struct SwapUsage {
+    pub(crate) total: u64,
+    avail: u64,
+    pub(crate) used: u64,
+    pagesize: u32,
+    encrypted: i32,
+}
+
 /// The copy of XNU's this process saw last (its counts), and when it first saw it.
 static SEEN: parking_lot::Mutex<Option<([u64; 13], std::time::Instant)>> = parking_lot::Mutex::new(None);
 
@@ -215,8 +227,9 @@ fn copy_of(v: &nix::libc::vm_statistics64) -> (u64, std::time::Duration) {
 
 /// The host's pages ([`kiln_ci::facts::VmPages`]), and the size of each (`host_page_size`): what its
 /// room for new work is read from ([`kiln_ci::facts::VmPages::room`]). The counts XNU keeps live are
-/// read live: its free pages (`vm.page_free_count` and `vm.page_speculative_count`) and, where it has
-/// the sysctl, its swap-ins (`vm.compressor.swapper.swapins_total`; bsd/vm/vm_unix.c). The rest are
+/// read live: its free pages (`vm.page_free_count` and `vm.page_speculative_count`), its swap in use
+/// (`vm.swapusage`) and, where it has the sysctl, its swap-ins (`vm.compressor.swapper.swapins_total`;
+/// bsd/vm/vm_unix.c). The rest are
 /// `host_statistics64(HOST_VM_INFO64)`'s, a copy shared with every process that isn't Apple's
 /// (osfmk/kern/host.c), saying which copy and how old ([`copy_of`]). None when any can't be read.
 fn pages_of(host: MachPort) -> Option<(kiln_ci::facts::VmPages, u64)> {
@@ -241,8 +254,11 @@ fn pages_of(host: MachPort) -> Option<(kiln_ci::facts::VmPages, u64)> {
         active: u64::from(v.active_count),
         inactive: u64::from(v.inactive_count),
         compressor: u64::from(v.compressor_page_count),
+        file_backed: u64::from(v.external_page_count),
+        purgeable: u64::from(v.purgeable_count),
         swapins: live.unwrap_or(v.swapins),
         swapins_live: live.is_some(),
+        swap_used: sysctl::<SwapUsage>(c"vm.swapusage").map(|s| s.used),
         copy,
         copy_age,
     };

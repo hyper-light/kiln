@@ -94,9 +94,12 @@ pub fn digest_of(entries: &[super::wire::Entry], mut hash: impl FnMut(&super::wi
 }
 
 /// The run as a unit of work (W24-R01): its command and folder in the tree, the environment given
-/// it, the machine it runs on, the tree, and whose it is.
+/// it, the machine it runs on, the tree, and whose it is. The environment given it is never what
+/// its runner alone is told ([`super::told::strip`]): the names an agent's MCP server gives each run
+/// it starts are new for every run, and keyed by them no run found another's result (W24-R24: five
+/// identical runs through MCP, 2026-12-17, each ran again).
 pub fn unit(req: &RunReq, rel: &str, tree: &str, runner: &RunnerInfo, person: &str) -> Unit {
-    let env: BTreeMap<String, String> = req.env.iter().cloned().collect();
+    let env: BTreeMap<String, String> = super::told::strip(&req.env).into_iter().collect();
     Unit {
         kind: Kind::Run,
         definition: json!({ "command": req.command, "cwd": rel }).to_string(),
@@ -355,6 +358,11 @@ mod tests {
         for (i, o) in others.iter().enumerate() {
             assert_ne!(*o, base, "edit {i} changes the key");
         }
+        // What an agent's MCP server names each run for its runner alone ([`super::super::told`]) is
+        // new for every run, and the command never sees it: it doesn't move the key.
+        let told = |key: &str, id: &str| RunReq { env: vec![("MODE".into(), "fast".into()), (super::super::told::KEY_ENV.into(), key.into()), (super::super::told::ID_ENV.into(), id.into())], ..req.clone() };
+        assert_eq!(k(&told("mcp-r1", "r1"), "crates/app", "t1", "fedora", "person:ada"), base, "W24-R24: a run an agent's MCP server started");
+        assert_eq!(k(&told("mcp-r2", "r2"), "crates/app", "t1", "fedora", "person:ada"), base, "W24-R24: the same run again, under its next names");
         assert!(unkeyable(&RunReq { stdin: true, ..req.clone() }).is_some() && unkeyable(&RunReq { shell: Some("s".into()), ..req.clone() }).is_some());
         assert!(unkeyable(&req).is_none());
         assert!(person().starts_with("person:") && crate::runner::work::token::is_person(&person()));

@@ -487,12 +487,22 @@ pub struct VmPages {
     /// `compressor_page_count`: the pages holding what the compressor pressed small, memory in use
     /// that didn't fit.
     pub compressor: u64,
+    /// `external_page_count`: the pages holding files' contents (`vm_stat`'s "File-backed pages",
+    /// Activity Monitor's cached files), active or inactive: an inactive one the kernel drops for new
+    /// work at no process's cost.
+    pub file_backed: u64,
+    /// `purgeable_count`: the pages of memory its owners marked purgeable, which the kernel discards
+    /// for new work at once.
+    pub purgeable: u64,
     /// `swapins`: pages swapped in from the compressor's swap files since the host started, what its
     /// pace reads its swap-ins a second from (docs/needs.md, "Swap").
     pub swapins: u64,
     /// `swapins` is the host's live count (`vm.compressor.swapper.swapins_total`, the counter
     /// `HOST_VM_INFO64`'s is read from), not the copy's: a host before macOS 26.4 keeps no such sysctl.
     pub swapins_live: bool,
+    /// Swap in use, in bytes (`vm.swapusage`'s `xsu_used`, read live), none when it couldn't be read:
+    /// whether what the compressor holds has needed the disk ([`Self::room`]).
+    pub swap_used: Option<u64>,
     /// Which copy of XNU's the other counts are of (two readings of one copy say the same): a count a
     /// copy said before says nothing of the time since, which is why a rate is never read from it.
     pub copy: u64,
@@ -503,14 +513,31 @@ pub struct VmPages {
 
 impl VmPages {
     /// What the host can give new work, in bytes (`page`: the size of the pages it counts,
-    /// `host_page_size`): its free pages, and its inactive pages beyond as many as its compressor
-    /// holds. The compressor holds memory in use that didn't fit, and inactive pages are what makes
-    /// room for it as it's used again: only those beyond it are room, and a host whose compressor
-    /// holds more reads its free pages alone. The kernel's own words miss this: its available memory
-    /// counts pages in use, and its pressure level read normal on Macs with 37 and 10.7 GB of swap in
-    /// use (the recorded hosts in this module's tests; ROOT, 2026-11-13).
+    /// `host_page_size`): what the kernel frees for it without compressing or swapping any process's
+    /// memory. Its free pages, its purgeable ones, and its inactive pages holding files' contents,
+    /// which it drops (as many of its inactive pages as hold files, at most: its counts don't say
+    /// which inactive pages those are). Not its pages in use, nor the inactive ones of processes'
+    /// memory: the kernel frees those only by compressing them, each into part of a page, at a cost to
+    /// the processes that use them again. Linux's `MemAvailable` counts a Linux host's the same way:
+    /// its free memory and the cache it can drop.
+    ///
+    /// While its swap is in use, no more than its free pages and its inactive pages beyond as many as
+    /// its compressor holds. The compressor holds memory in use that didn't fit, and inactive pages are
+    /// what makes room for it as it's used again: only those beyond it are room, and a host whose
+    /// compressor holds more reads its free pages alone. The kernel's own words miss this: its
+    /// available memory counts pages in use, and its pressure level read normal on Macs with 37 and
+    /// 10.7 GB of swap in use (the recorded hosts in this module's tests; ROOT, 2026-11-13). Swap that
+    /// couldn't be read counts as in use.
+    ///
+    /// With that bound alone, a 64 GiB Mac with no swap in use, none used in the 27 days since it
+    /// started, read its free pages, 0.2 GB, and was refused every command that asked for memory
+    /// (2026-12-17): its compressor held 55 GB of memory in 27 GB, more pages than were inactive,
+    /// though 9.1 GB of its pages held files. Its free and inactive pages together, the reading
+    /// before 2026-11-13, said 37 GB were free when a Mac's memory ran out (2026-11-05).
     pub fn room(&self, page: u64) -> u64 {
-        self.free.saturating_add(self.inactive.saturating_sub(self.compressor)).saturating_mul(page)
+        let dropped = self.free.saturating_add(self.purgeable).saturating_add(self.inactive.min(self.file_backed));
+        let pages = if self.swap_used == Some(0) { dropped } else { dropped.min(self.free.saturating_add(self.inactive.saturating_sub(self.compressor))) };
+        pages.saturating_mul(page)
     }
 }
 
@@ -619,32 +646,56 @@ mod tests {
         Ok(())
     }
 
-    /// Kiln plan 01a1cd8e862e7169a074db3d5fa33f3d step 32 (ROOT, 2026-11-13): a Mac's room is its
-    /// free pages and its inactive pages beyond as many as its compressor holds, never pages in use.
-    /// Macs' `vm_stat` (their `vm_statistics64`, 16 KiB pages) as recorded on 2026-11-13; `free` is
-    /// "Pages free" and "Pages speculative", which the kernel's `free_count` counts together.
+    /// Kiln plan 01a1cd8e862e7169a074db3d5fa33f3d step 32 (ROOT, 2026-11-13): while its swap is in
+    /// use, a Mac's room is no more than its free pages and its inactive pages beyond as many as its
+    /// compressor holds, never pages in use. Macs' `vm_stat` (their `vm_statistics64`, 16 KiB pages)
+    /// as recorded on 2026-11-13; `free` is "Pages free" and "Pages speculative", which the kernel's
+    /// `free_count` counts together. Their file-backed pages weren't recorded: each is given as many as
+    /// its inactive pages, the most there could be, which reads it highest.
     #[test]
     fn step32_a_macs_room_is_its_free_pages_and_the_inactive_beyond_its_compressors() {
         let page = 16_384;
         // A 64 GiB Mac at 06:40:14Z, nine compilers at once: 61,999 of 62,464 MiB of swap in use,
         // load 91. Its runner read 25 GB free (its free, active and inactive pages), and work was
         // placed on it. Its speculative pages weren't kept: `free` is "Pages free" alone.
-        let swapping = VmPages { free: 3_805, active: 769_543, inactive: 750_125, compressor: 2_309_113, ..VmPages::default() };
+        let swapping = VmPages { free: 3_805, active: 769_543, inactive: 750_125, compressor: 2_309_113, file_backed: 750_125, swap_used: Some(61_999 << 20), ..VmPages::default() };
         assert_eq!(swapping.room(page), 3_805 * page, "its compressor holds more pages than are inactive: its free pages alone");
         // A 36 GiB Mac at 07:23:27Z, six kiln compiles at once moved onto it: 22,584 of 23,552 MiB
         // of swap in use, load 23. Its runner said 13 GB free.
-        let crowded = VmPages { free: 3_971 + 31_637, active: 442_304, inactive: 408_933, compressor: 1_287_005, ..VmPages::default() };
+        let crowded = VmPages { free: 3_971 + 31_637, active: 442_304, inactive: 408_933, compressor: 1_287_005, file_backed: 408_933, swap_used: Some(22_584 << 20), ..VmPages::default() };
         assert_eq!(crowded.room(page), 35_608 * page, "the same: its free pages alone");
         // The same Mac at 06:55:29Z, its builds moved off: 37,347 of 38,912 MiB of swap in use, and
         // the kernel's pressure level 1, normal.
-        let after = VmPages { free: 539_938 + 696_358, active: 1_266_849, inactive: 782_394, compressor: 564_488, ..VmPages::default() };
+        let after = VmPages { free: 539_938 + 696_358, active: 1_266_849, inactive: 782_394, compressor: 564_488, file_backed: 782_394, swap_used: Some(37_347 << 20), ..VmPages::default() };
         assert_eq!(after.room(page), (1_236_296 + 217_906) * page);
         // A 128 GiB desktop Mac at 06:55:25Z, load 41: 10,745 of 12,288 MiB of swap in use, its
         // pressure level normal.
-        let desktop = VmPages { free: 337_310 + 472_318, active: 2_731_319, inactive: 2_259_298, compressor: 2_028_728, ..VmPages::default() };
+        let desktop = VmPages { free: 337_310 + 472_318, active: 2_731_319, inactive: 2_259_298, compressor: 2_028_728, file_backed: 2_259_298, swap_used: Some(10_745 << 20), ..VmPages::default() };
         assert_eq!(desktop.room(page), (809_628 + 230_570) * page);
         // An idle 36 GiB Mac at 06:55:39Z, load 2.4: 1,809 of 3,072 MiB of swap in use.
-        let idle = VmPages { free: 563_065 + 132_218, active: 719_425, inactive: 628_564, compressor: 95_903, ..VmPages::default() };
+        let idle = VmPages { free: 563_065 + 132_218, active: 719_425, inactive: 628_564, compressor: 95_903, file_backed: 628_564, swap_used: Some(1_809 << 20), ..VmPages::default() };
         assert_eq!(idle.room(page), (695_283 + 532_661) * page);
+        for mac in [swapping, crowded, after, desktop, idle] {
+            assert_eq!(VmPages { swap_used: None, ..mac }.room(page), mac.room(page), "swap unread counts as in use");
+            assert_eq!(VmPages { file_backed: 0, ..mac }.room(page), mac.free * page, "none of its inactive pages files: its free pages alone");
+        }
+    }
+
+    /// Kiln plan 01a1cd8e862e7169a074db3d5fa33f3d step 32: a Mac's room is what its kernel frees for
+    /// new work without compressing or swapping any process's memory: its free and purgeable pages and
+    /// its inactive pages of files' contents. A 64 GiB Mac's `vm_stat` on 2026-12-17, 27 days after
+    /// it started: its compressor holding 3,365,712 pages in 1,653,179, 556,404 file-backed pages and
+    /// 1,689,996 anonymous ones, no swap in use and none swapped in or out since it started, its
+    /// pressure level normal. Its runner read its free pages alone, 0.2 GB, and refused every command
+    /// that asked for memory.
+    #[test]
+    fn step32_a_macs_room_is_what_its_kernel_frees_without_compressing_any_process() {
+        let page = 16_384;
+        let mac = VmPages { free: 4_115 + 8_688, active: 1_123_700, inactive: 1_114_012, compressor: 1_653_179, file_backed: 556_404, purgeable: 274, swap_used: Some(0), ..VmPages::default() };
+        assert_eq!(mac.room(page), (12_803 + 274 + 556_404) * page, "its free and purgeable pages and its files' inactive pages: 9.3 GB");
+        assert_eq!(VmPages { file_backed: 2_000_000, ..mac }.room(page), (12_803 + 274 + 1_114_012) * page, "no more of its files' pages than are inactive");
+        assert_eq!(VmPages { file_backed: 0, ..mac }.room(page), (12_803 + 274) * page, "its processes' inactive pages aren't room: freed only by compressing them");
+        assert_eq!(VmPages { swap_used: Some(1 << 30), ..mac }.room(page), 12_803 * page, "a GiB of swap in use: its compressor holds more pages than are inactive, its free pages alone");
+        assert_eq!(VmPages { swap_used: None, ..mac }.room(page), 12_803 * page, "swap unread counts as in use");
     }
 }
